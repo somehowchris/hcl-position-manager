@@ -80,9 +80,10 @@ pub async fn hydrate_discovered_route_pools(
             "pair discovery and snapshot must be pinned to the same block",
         )));
     }
+    let mut seed_index = SnapshotSeedIndex::with_query_hint(report.pools.len());
     let mut pools = Vec::new();
     for seed in report.pools {
-        if !is_seed_already_indexed(snapshot, &seed)? {
+        if !seed_index.is_seed_indexed(snapshot, &seed)? {
             pools.push(seed);
         }
     }
@@ -1260,13 +1261,14 @@ impl<'a> DeltaSyncEngine<'a> {
         let mut seen_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut candidate_records: Vec<PersistedDiscoveredPool> = Vec::new();
         let mut candidate_seeds: Vec<PoolSeed> = Vec::new();
+        let mut working_seed_index = SnapshotSeedIndex::with_query_hint(probed.len());
         for rec in probed {
             let key = rec.seed.storage_key_hash();
             if !seen_keys.insert(key) {
                 continue;
             }
             let seed = reconstruct_seed_ref(&rec.seed);
-            if is_seed_already_indexed(working, &seed)? {
+            if working_seed_index.is_seed_indexed(working, &seed)? {
                 continue;
             }
             candidate_records.push(rec);
@@ -1373,8 +1375,10 @@ impl<'a> DeltaSyncEngine<'a> {
                     ))
                 })?;
                 let mut watch_set: BTreeSet<Address> = BTreeSet::new();
+                let mut addition_seed_index =
+                    SnapshotSeedIndex::with_query_hint(candidate_seeds.len());
                 for (rec, seed) in candidate_records.into_iter().zip(candidate_seeds) {
-                    if is_seed_already_indexed(&addition, &seed)? {
+                    if addition_seed_index.is_seed_indexed(&addition, &seed)? {
                         if let PoolSeed::CurveNg { address, .. } = &seed {
                             newly_hydrated_curve_pools_by_factory
                                 .entry(rec.factory_address.to_address())
@@ -5306,6 +5310,271 @@ fn is_creation_already_indexed(
     Ok(found)
 }
 
+const SEED_INDEX_MIN_QUERIES: usize = 8;
+const SEED_INDEX_MIN_COLUMN_LEN: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeedLookupMode {
+    Linear,
+    LazyHash,
+}
+
+struct LazyColumnSet<K: Eq + std::hash::Hash + Copy> {
+    set: Option<HashSet<K>>,
+}
+
+impl<K: Eq + std::hash::Hash + Copy> Default for LazyColumnSet<K> {
+    fn default() -> Self {
+        Self { set: None }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy> LazyColumnSet<K> {
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.set = None;
+    }
+
+    fn contains_slice(&mut self, mode: SeedLookupMode, col: &[K], needle: K) -> bool {
+        if mode == SeedLookupMode::Linear || col.len() < SEED_INDEX_MIN_COLUMN_LEN {
+            return col.contains(&needle);
+        }
+        let set = self.set.get_or_insert_with(|| {
+            let mut s = HashSet::with_capacity(col.len());
+            for &item in col {
+                s.insert(item);
+            }
+            s
+        });
+        set.contains(&needle)
+    }
+}
+
+/// Lazy per-column membership index over a pinned [`PoolSnapshot`] avoiding repeated `O(R * M)`
+/// scans and repeated `UniV4` `PoolKey` hashing during route/factory seed deduplication while
+/// preserving zero-allocation linear scans on tiny snapshots or small query batches.
+struct SnapshotSeedIndex {
+    mode: SeedLookupMode,
+    uni_v2: LazyColumnSet<AddressBytes>,
+    aero_v2: LazyColumnSet<AddressBytes>,
+    uni_v3: LazyColumnSet<AddressBytes>,
+    uni_v3_pool_key_id: LazyColumnSet<B256Bytes>,
+    aero_cl: LazyColumnSet<AddressBytes>,
+    uni_v4_ids: Option<HashSet<B256>>,
+    curve_ng: LazyColumnSet<AddressBytes>,
+    balancer: LazyColumnSet<AddressBytes>,
+    pendle: LazyColumnSet<AddressBytes>,
+    erc4626: LazyColumnSet<AddressBytes>,
+    convex_booster: Option<HashSet<(AddressBytes, u32)>>,
+    curve_crypto: LazyColumnSet<AddressBytes>,
+    gyro: LazyColumnSet<AddressBytes>,
+    discrete_bin: LazyColumnSet<AddressBytes>,
+    discrete_bin_pool_key_id: LazyColumnSet<B256Bytes>,
+    proactive_pmm: LazyColumnSet<AddressBytes>,
+    shifted_cp: LazyColumnSet<AddressBytes>,
+}
+
+impl SnapshotSeedIndex {
+    fn with_query_hint(query_count: usize) -> Self {
+        let mode = if query_count >= SEED_INDEX_MIN_QUERIES {
+            SeedLookupMode::LazyHash
+        } else {
+            SeedLookupMode::Linear
+        };
+        Self::with_mode(mode)
+    }
+
+    fn with_mode(mode: SeedLookupMode) -> Self {
+        Self {
+            mode,
+            uni_v2: LazyColumnSet::default(),
+            aero_v2: LazyColumnSet::default(),
+            uni_v3: LazyColumnSet::default(),
+            uni_v3_pool_key_id: LazyColumnSet::default(),
+            aero_cl: LazyColumnSet::default(),
+            uni_v4_ids: None,
+            curve_ng: LazyColumnSet::default(),
+            balancer: LazyColumnSet::default(),
+            pendle: LazyColumnSet::default(),
+            erc4626: LazyColumnSet::default(),
+            convex_booster: None,
+            curve_crypto: LazyColumnSet::default(),
+            gyro: LazyColumnSet::default(),
+            discrete_bin: LazyColumnSet::default(),
+            discrete_bin_pool_key_id: LazyColumnSet::default(),
+            proactive_pmm: LazyColumnSet::default(),
+            shifted_cp: LazyColumnSet::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.uni_v2.clear();
+        self.aero_v2.clear();
+        self.uni_v3.clear();
+        self.uni_v3_pool_key_id.clear();
+        self.aero_cl.clear();
+        self.uni_v4_ids = None;
+        self.curve_ng.clear();
+        self.balancer.clear();
+        self.pendle.clear();
+        self.erc4626.clear();
+        self.convex_booster = None;
+        self.curve_crypto.clear();
+        self.gyro.clear();
+        self.discrete_bin.clear();
+        self.discrete_bin_pool_key_id.clear();
+        self.proactive_pmm.clear();
+        self.shifted_cp.clear();
+    }
+
+    fn contains_convex_booster(
+        &mut self,
+        working: &PoolSnapshot,
+        booster: Address,
+        pid: u32,
+    ) -> bool {
+        let addrs = &working.erc4626.vault_addresses;
+        let pids = &working.erc4626.booster_pid;
+        let pair_len = addrs.len().min(pids.len());
+        let needle = (AddressBytes::from(booster), pid);
+        if self.mode == SeedLookupMode::Linear || pair_len < SEED_INDEX_MIN_COLUMN_LEN {
+            return addrs
+                .iter()
+                .zip(pids)
+                .any(|(&address, &id)| address == needle.0 && id == needle.1);
+        }
+        let set = self.convex_booster.get_or_insert_with(|| {
+            let mut s = HashSet::with_capacity(pair_len);
+            for (&address, &id) in addrs.iter().zip(pids) {
+                s.insert((address, id));
+            }
+            s
+        });
+        set.contains(&needle)
+    }
+
+    fn contains_univ4(
+        &mut self,
+        working: &PoolSnapshot,
+        target: B256,
+    ) -> Result<bool, IndexerError> {
+        let keys = &working.uni_v4.pool_keys;
+        if self.mode == SeedLookupMode::Linear || keys.len() < SEED_INDEX_MIN_COLUMN_LEN {
+            for key in keys {
+                if compute_univ4_pool_id(key)? == target {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(ids) = self.uni_v4_ids.as_ref() {
+            return Ok(ids.contains(&target));
+        }
+        let mut ids = HashSet::with_capacity(keys.len());
+        for key in keys {
+            ids.insert(compute_univ4_pool_id(key)?);
+        }
+        let found = ids.contains(&target);
+        self.uni_v4_ids = Some(ids);
+        Ok(found)
+    }
+
+    fn is_seed_indexed(
+        &mut self,
+        working: &PoolSnapshot,
+        seed: &PoolSeed,
+    ) -> Result<bool, IndexerError> {
+        let m = self.mode;
+        let found = match seed {
+            PoolSeed::ConvexBooster { booster, pid, .. } => {
+                self.contains_convex_booster(working, *booster, *pid)
+            }
+            PoolSeed::WooFi { .. } => false,
+            PoolSeed::Ambient { .. }
+            | PoolSeed::Ekubo { .. }
+            | PoolSeed::PancakeInfinityCl { .. }
+            | PoolSeed::PancakeInfinityBin { .. } => {
+                if let crate::hydration::PoolFeeCapKey::UniV4PoolId(id) = seed.fee_cap_key()? {
+                    let k = B256Bytes::from(id);
+                    if seed.kind_tag() == PoolKindTag::DiscreteBin {
+                        self.discrete_bin_pool_key_id.contains_slice(
+                            m,
+                            &working.discrete_bin.pool_key_id,
+                            k,
+                        )
+                    } else {
+                        self.uni_v3_pool_key_id
+                            .contains_slice(m, &working.uni_v3.pool_key_id, k)
+                    }
+                } else {
+                    false
+                }
+            }
+            PoolSeed::UniV2 { address, .. } => {
+                self.uni_v2
+                    .contains_slice(m, &working.uni_v2.addresses, (*address).into())
+            }
+            PoolSeed::AeroV2 { address, .. } => {
+                self.aero_v2
+                    .contains_slice(m, &working.aero_v2.addresses, (*address).into())
+            }
+            PoolSeed::UniV3 { address, .. } => {
+                self.uni_v3
+                    .contains_slice(m, &working.uni_v3.addresses, (*address).into())
+            }
+            PoolSeed::AeroCl { address, .. } => {
+                self.aero_cl
+                    .contains_slice(m, &working.aero_cl.addresses, (*address).into())
+            }
+            PoolSeed::UniV4 { pool_key, .. } => {
+                let target = compute_univ4_pool_id(pool_key)?;
+                self.contains_univ4(working, target)?
+            }
+            PoolSeed::CurveNg { address, .. } => {
+                self.curve_ng
+                    .contains_slice(m, &working.curve_ng.addresses, (*address).into())
+            }
+            PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => self
+                .balancer
+                .contains_slice(m, &working.balancer.addresses, (*address).into()),
+            PoolSeed::Pendle { market, .. } => {
+                self.pendle
+                    .contains_slice(m, &working.pendle.addresses, (*market).into())
+            }
+            PoolSeed::Erc4626 { vault, .. } => {
+                self.erc4626
+                    .contains_slice(m, &working.erc4626.vault_addresses, (*vault).into())
+            }
+            PoolSeed::CurveCrypto { address, .. } => self.curve_crypto.contains_slice(
+                m,
+                &working.curve_crypto.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::GyroElliptic { address, .. } => {
+                self.gyro
+                    .contains_slice(m, &working.gyro.addresses, (*address).into())
+            }
+            PoolSeed::DiscreteBin { address, .. } => self.discrete_bin.contains_slice(
+                m,
+                &working.discrete_bin.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::ProactivePmm { address, .. } => self.proactive_pmm.contains_slice(
+                m,
+                &working.proactive_pmm.addresses,
+                (*address).into(),
+            ),
+            PoolSeed::ShiftedCp { address, .. } => {
+                self.shifted_cp
+                    .contains_slice(m, &working.shifted_cp.addresses, (*address).into())
+            }
+        };
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
 fn is_seed_already_indexed(working: &PoolSnapshot, seed: &PoolSeed) -> Result<bool, IndexerError> {
     let found = match seed {
         PoolSeed::ConvexBooster { booster, pid, .. } => working
@@ -6646,4 +6915,434 @@ fn merge_hydrated_pools_into_snapshot(
     merged.validate_invariants()?;
     *working = merged;
     Ok(())
+}
+
+#[cfg(test)]
+mod seed_index_tests {
+    use super::*;
+    use crate::hydration::PoolFeeCapKey;
+    use hpm_pool_state::{
+        BinFlavor, GyroFlavor, HookPolicy, PancakeInfinityPoolKey, PmmFlavor, PoolSnapshotHeader,
+        ShiftedFlavor, SolidlyCurveKind, UniV4PoolKey,
+    };
+
+    fn synthetic_addr(family: u8, idx: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = family;
+        let idx_bytes = idx.to_be_bytes();
+        bytes[16..20].copy_from_slice(&idx_bytes);
+        Address::new(bytes)
+    }
+
+    fn empty_snapshot() -> PoolSnapshot {
+        PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: Chain::EthereumMainnet.chain_id().0,
+                block_number: 1_000,
+                block_hash: B256::repeat_byte(0xaa).into(),
+                parent_hash: B256::ZERO.into(),
+                state_root: B256::ZERO.into(),
+                timestamp: 1_700_000_000,
+            },
+            Vec::new(),
+            PoolGraphCsr::build(0, &[], Vec::new()).expect("empty csr"),
+            PoolBitmaps::default(),
+        )
+    }
+
+    fn make_all_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let mut out = make_core_family_seeds(idx);
+        out.extend(make_extended_family_seeds(idx));
+        out
+    }
+
+    fn make_core_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let t0 = synthetic_addr(0xe0, idx);
+        let t1 = synthetic_addr(0xe1, idx);
+        let v4_key = UniV4PoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            fee: 3_000,
+            tick_spacing: if idx.is_multiple_of(2) { 60 } else { -60 },
+            hooks: AddressBytes::from(synthetic_addr(0xe2, idx)),
+        };
+        vec![
+            PoolSeed::UniV2 {
+                address: synthetic_addr(0x01, idx),
+                token0: t0,
+                token1: t1,
+                fee_bps: 30,
+                gas_overhead: 110_000,
+                expected_codehash: None,
+            },
+            PoolSeed::AeroV2 {
+                address: synthetic_addr(0x02, idx),
+                token0: t0,
+                token1: t1,
+                curve_kind: SolidlyCurveKind::Volatile,
+                fee_ppm: 3_000,
+                expected_codehash: None,
+            },
+            PoolSeed::UniV3 {
+                address: synthetic_addr(0x03, idx),
+                token0: t0,
+                token1: t1,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::AeroCl {
+                address: synthetic_addr(0x04, idx),
+                token0: t0,
+                token1: t1,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::UniV4 {
+                state_view: synthetic_addr(0x05, 0),
+                pool_manager: synthetic_addr(0x05, 1),
+                pool_key: v4_key,
+                hook_policy: HookPolicy::Hookless,
+                tick_window_words: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::CurveNg {
+                address: synthetic_addr(0x06, idx),
+                coins: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::Balancer {
+                address: synthetic_addr(0x07, idx),
+                vault_binding: BalancerVaultBinding::V3 {
+                    vault: synthetic_addr(0x07, 999),
+                },
+                tokens: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::CowBPool {
+                address: synthetic_addr(0x07, idx.saturating_add(10_000)),
+                tokens: vec![t0, t1],
+            },
+            PoolSeed::Pendle {
+                market: synthetic_addr(0x08, idx),
+                sy: t0,
+                pt: t1,
+                router: synthetic_addr(0x08, 999),
+                initial_anchor: 1_000_000_000_000_000_000,
+                expected_codehash: None,
+            },
+            PoolSeed::Erc4626 {
+                vault: synthetic_addr(0x09, idx),
+                asset: t0,
+                share: synthetic_addr(0x09, idx),
+                entry_fee_bps: 0,
+                exit_fee_bps: 0,
+                pause_state: VaultPauseState::Active,
+                expected_codehash: None,
+            },
+        ]
+    }
+
+    fn make_extended_family_seeds(idx: u32) -> Vec<PoolSeed> {
+        let t0 = synthetic_addr(0xe0, idx);
+        let t1 = synthetic_addr(0xe1, idx);
+        let infinity_cl_key = PancakeInfinityPoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            hooks: AddressBytes::from(Address::ZERO),
+            pool_manager: AddressBytes::from(synthetic_addr(0xd1, idx)),
+            fee: 2_500,
+            parameters: B256Bytes::from(B256::with_last_byte(u8::try_from(idx % 251).unwrap_or(1))),
+        };
+        let infinity_bin_key = PancakeInfinityPoolKey {
+            currency0: AddressBytes::from(t0),
+            currency1: AddressBytes::from(t1),
+            hooks: AddressBytes::from(Address::ZERO),
+            pool_manager: AddressBytes::from(synthetic_addr(0xd2, idx)),
+            fee: 1_500,
+            parameters: B256Bytes::from(B256::with_last_byte(u8::try_from(idx % 241).unwrap_or(2))),
+        };
+        vec![
+            PoolSeed::ConvexBooster {
+                booster: synthetic_addr(0x0a, idx),
+                pid: idx,
+                lp_token: t0,
+                deposit_token: t1,
+                underlying_curve_pool: synthetic_addr(0x06, idx),
+            },
+            PoolSeed::CurveCrypto {
+                address: synthetic_addr(0x0b, idx),
+                coins: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::GyroElliptic {
+                address: synthetic_addr(0x0c, idx),
+                vault_binding: BalancerVaultBinding::V3 {
+                    vault: synthetic_addr(0x0c, 999),
+                },
+                flavor: GyroFlavor::Gyro2,
+                tokens: vec![t0, t1],
+                expected_codehash: None,
+            },
+            PoolSeed::DiscreteBin {
+                address: synthetic_addr(0x0d, idx),
+                token0: t0,
+                token1: t1,
+                flavor: BinFlavor::LiquidityBook,
+                bin_step: 10,
+                pool_key_id: B256::ZERO,
+                bin_window: 0,
+                expected_codehash: None,
+            },
+            PoolSeed::ProactivePmm {
+                address: synthetic_addr(0x0e, idx),
+                token0: t0,
+                token1: t1,
+                flavor: PmmFlavor::Dodo,
+                oracle: Address::ZERO,
+                expected_codehash: None,
+            },
+            PoolSeed::ShiftedCp {
+                address: synthetic_addr(0x0f, idx),
+                token0: t0,
+                token1: t1,
+                flavor: ShiftedFlavor::FluidDex,
+                fee_ppm_01: 100,
+                fee_ppm_10: 100,
+                expected_codehash: None,
+            },
+            PoolSeed::WooFi {
+                address: synthetic_addr(0x10, idx),
+                base: t0,
+                quote: t1,
+                second_base: None,
+                oracle: Address::ZERO,
+            },
+            PoolSeed::Ambient {
+                dex: synthetic_addr(0x11, 0),
+                query: synthetic_addr(0x11, 1),
+                base: t0,
+                quote: t1,
+                pool_idx: u128::from(idx),
+            },
+            PoolSeed::Ekubo {
+                core: synthetic_addr(0x12, 0),
+                token0: t0,
+                token1: t1,
+                fee: u64::from(idx),
+                tick_spacing: 60,
+                extension: Address::ZERO,
+            },
+            PoolSeed::PancakeInfinityCl {
+                key: infinity_cl_key,
+            },
+            PoolSeed::PancakeInfinityBin {
+                key: infinity_bin_key,
+                bin_window: 0,
+            },
+        ]
+    }
+
+    fn insert_seed_into_snapshot(snapshot: &mut PoolSnapshot, seed: &PoolSeed) {
+        match seed {
+            PoolSeed::UniV2 { address, .. } => {
+                snapshot.uni_v2.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::AeroV2 { address, .. } => {
+                snapshot
+                    .aero_v2
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::UniV3 { address, .. } => {
+                snapshot.uni_v3.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::AeroCl { address, .. } => {
+                snapshot
+                    .aero_cl
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::UniV4 { pool_key, .. } => {
+                snapshot.uni_v4.pool_keys.push(*pool_key);
+            }
+            PoolSeed::CurveNg { address, .. } => {
+                snapshot
+                    .curve_ng
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => {
+                snapshot
+                    .balancer
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Pendle { market, .. } => {
+                snapshot.pendle.addresses.push(AddressBytes::from(*market));
+            }
+            PoolSeed::Erc4626 { vault, .. } => {
+                snapshot
+                    .erc4626
+                    .vault_addresses
+                    .push(AddressBytes::from(*vault));
+                snapshot.erc4626.booster_pid.push(u32::MAX);
+            }
+            PoolSeed::ConvexBooster { booster, pid, .. } => {
+                snapshot
+                    .erc4626
+                    .vault_addresses
+                    .push(AddressBytes::from(*booster));
+                snapshot.erc4626.booster_pid.push(*pid);
+            }
+            PoolSeed::CurveCrypto { address, .. } => {
+                snapshot
+                    .curve_crypto
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::GyroElliptic { address, .. } => {
+                snapshot.gyro.addresses.push(AddressBytes::from(*address));
+            }
+            PoolSeed::DiscreteBin { address, .. } => {
+                snapshot
+                    .discrete_bin
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::ProactivePmm { address, .. } => {
+                snapshot
+                    .proactive_pmm
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::ShiftedCp { address, .. } => {
+                snapshot
+                    .shifted_cp
+                    .addresses
+                    .push(AddressBytes::from(*address));
+            }
+            PoolSeed::Ambient { .. }
+            | PoolSeed::Ekubo { .. }
+            | PoolSeed::PancakeInfinityCl { .. } => {
+                if let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() {
+                    snapshot.uni_v3.pool_key_id.push(B256Bytes::from(id));
+                }
+            }
+            PoolSeed::PancakeInfinityBin { .. } => {
+                if let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() {
+                    snapshot.discrete_bin.pool_key_id.push(B256Bytes::from(id));
+                }
+            }
+            PoolSeed::WooFi { .. } => {}
+        }
+    }
+
+    #[test]
+    fn snapshot_seed_index_differential_parity_across_all_families_linear_and_lazy_hash() {
+        for rows_per_family in [6_u32, 48_u32] {
+            let mut snapshot = empty_snapshot();
+            for i in 0..rows_per_family {
+                for seed in &make_all_family_seeds(i) {
+                    insert_seed_into_snapshot(&mut snapshot, seed);
+                }
+            }
+
+            let mut queries = Vec::new();
+            // Present seeds (even & odd indices) + absent seeds + mismatched Convex pid.
+            for i in [
+                0_u32,
+                rows_per_family - 1,
+                rows_per_family,
+                rows_per_family + 5,
+            ] {
+                queries.extend(make_all_family_seeds(i));
+            }
+            queries.push(PoolSeed::ConvexBooster {
+                booster: synthetic_addr(0x0a, 0),
+                pid: 999_999,
+                lp_token: Address::ZERO,
+                deposit_token: Address::ZERO,
+                underlying_curve_pool: Address::ZERO,
+            });
+
+            let mut linear_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::Linear);
+            let mut hash_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
+            let mut hinted_idx = SnapshotSeedIndex::with_query_hint(queries.len());
+
+            for seed in &queries {
+                let reference = is_seed_already_indexed(&snapshot, seed).expect("ref ok");
+                let linear = linear_idx
+                    .is_seed_indexed(&snapshot, seed)
+                    .expect("linear ok");
+                let hashed = hash_idx.is_seed_indexed(&snapshot, seed).expect("hash ok");
+                let hinted = hinted_idx
+                    .is_seed_indexed(&snapshot, seed)
+                    .expect("hint ok");
+                assert_eq!(
+                    linear, reference,
+                    "Linear mode parity mismatch for {seed:?}"
+                );
+                assert_eq!(
+                    hashed, reference,
+                    "LazyHash mode parity mismatch for {seed:?}"
+                );
+                assert_eq!(
+                    hinted, reference,
+                    "Hinted mode parity mismatch for {seed:?}"
+                );
+            }
+
+            if rows_per_family >= 32 {
+                assert!(hash_idx.uni_v4_ids.is_some());
+                assert!(hash_idx.convex_booster.is_some());
+            } else {
+                assert!(hash_idx.uni_v4_ids.is_none());
+                assert!(hash_idx.convex_booster.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_seed_index_clear_exposes_post_mutation_pools_across_all_families() {
+        let mut snapshot = empty_snapshot();
+        for i in 0..40_u32 {
+            for seed in &make_all_family_seeds(i) {
+                insert_seed_into_snapshot(&mut snapshot, seed);
+            }
+        }
+
+        let new_seeds = make_all_family_seeds(777);
+        let mut seed_index = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
+
+        // Warm every column cache while `777` is absent.
+        for seed in &new_seeds {
+            assert!(
+                !seed_index.is_seed_indexed(&snapshot, seed).expect("before"),
+                "new seed must initially be absent"
+            );
+        }
+        assert!(seed_index.uni_v4_ids.is_some());
+        assert!(seed_index.convex_booster.is_some());
+
+        // Mutate snapshot with new seeds and invalidate index via `clear()`.
+        for seed in &new_seeds {
+            insert_seed_into_snapshot(&mut snapshot, seed);
+        }
+        seed_index.clear();
+        assert!(seed_index.uni_v4_ids.is_none());
+        assert!(seed_index.convex_booster.is_none());
+
+        for seed in &new_seeds {
+            let expected = !matches!(seed, PoolSeed::WooFi { .. });
+            assert_eq!(
+                seed_index.is_seed_indexed(&snapshot, seed).expect("after"),
+                expected,
+                "after clear(), seed_index must reflect snapshot mutations for {seed:?}"
+            );
+        }
+    }
 }
