@@ -1,33 +1,48 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useState } from "react";
 import { Action, Block, Brand, Icon, Ledger, Lock, type Option, type Specimen } from "./shared";
 import "./print.css";
 
+const ENGRAVE_RADII = [58, 94, 112, 165, 200, 216, 274, 292, 352, 425, 448, 505, 584, 665, 710, 804] as const;
+
+let cachedPlates: readonly [string, string, string] | null = null;
+
 // Broken elliptical strata, printed with a repeatable distribution of fine and coarse dots.
 // Use three compound paths, keeping tens of thousands of points out of the DOM.
-function engrave() {
+function engrave(): readonly [string, string, string] {
   let seed = 8453;
   const random = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
-  const plates = ["", "", ""];
-  for (const radius of [58, 94, 112, 165, 200, 216, 274, 292, 352, 425, 448, 505, 584, 665, 710, 804]) {
+  const p0: string[] = [];
+  const p1: string[] = [];
+  const p2: string[] = [];
+  for (const radius of ENGRAVE_RADII) {
     for (let i = 0; i < radius * 5; i++) {
       const t = random() * Math.PI * 2;
-      const wave = Math.sin(5 * t + radius) + Math.sin(11 * t + radius * .1);
-      const scatter = Math.pow(random(), 3) * (random() - .5);
-      const r = radius + wave * 3 + scatter * (80 + radius * .1) + random() * 7;
+      const wave = Math.sin(5 * t + radius) + Math.sin(11 * t + radius * 0.1);
+      const scatter = Math.pow(random(), 3) * (random() - 0.5);
+      const r = radius + wave * 3 + scatter * (80 + radius * 0.1) + random() * 7;
       const x = 720 + r * Math.cos(t);
-      const y = 110 + r * .141 * Math.sin(t) + scatter * 7;
-      const size = random() + wave * .12 - Math.abs(scatter) - radius / 3200;
-      const plate = size > .6 ? 2 : size > .2 ? 1 : 0;
-      plates[plate] += `M${x.toFixed(1)} ${y.toFixed(1)}h.1`;
+      const y = 110 + r * 0.141 * Math.sin(t) + scatter * 7;
+      const size = random() + wave * 0.12 - Math.abs(scatter) - radius / 3200;
+      const seg = `M${x.toFixed(1)} ${y.toFixed(1)}h.1`;
+      if (size > 0.6) p2.push(seg);
+      else if (size > 0.2) p1.push(seg);
+      else p0.push(seg);
     }
   }
-  return plates;
+  return [p0.join(""), p1.join(""), p2.join("")];
+}
+
+export function getBrandArtPlates(): readonly [string, string, string] {
+  if (cachedPlates === null) {
+    cachedPlates = engrave();
+  }
+  return cachedPlates;
 }
 
 function Horizon() {
   const clip = useId();
   const fade = useId();
-  const plates = useMemo(engrave, []);
+  const plates = getBrandArtPlates();
   return (
     <svg data-studio-art="" className="fd-horizon" viewBox="0 0 1440 220"
       preserveAspectRatio="xMidYMid slice" aria-hidden="true">
