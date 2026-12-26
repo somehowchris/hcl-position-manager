@@ -1,5 +1,6 @@
 //! End-to-end execution orchestrator for `doctor`, `run`, `diff`, `approve`, and `pr-summary`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -9,8 +10,8 @@ use crate::cli::{ApproveArgs, DiffArgs, DoctorArgs, OutputFormat, PrSummaryArgs,
 use crate::doctor::{format_doctor_human, run_doctor};
 use crate::driver::PlatformDriver;
 use crate::error::{HarnessError, HarnessExitCode, HarnessResult};
-use crate::html_report::write_offline_html_report;
-use crate::image_io::{PixelRect, RgbaImage, file_sha256};
+use crate::html_report::{EmbeddedStepImages, write_offline_html_report_with_images};
+use crate::image_io::{PixelRect, RgbaImage, bytes_sha256};
 use crate::motion::evaluate_motion;
 use crate::pr_summary::{PrSummaryOptions, build_pr_summary, write_pr_summary_files};
 use crate::report::{
@@ -58,6 +59,7 @@ pub fn execute_run(args: &RunArgs) -> HarnessResult<HarnessExitCode> {
     let mut golden_manifest = GoldenManifest::load_or_empty(&args.goldens)?;
 
     let mut scenario_reports = Vec::new();
+    let mut embedded_images: BTreeMap<String, EmbeddedStepImages> = BTreeMap::new();
     let mut missing_golden_seen = false;
     let mut regression_seen = false;
 
@@ -95,45 +97,21 @@ pub fn execute_run(args: &RunArgs) -> HarnessResult<HarnessExitCode> {
             let golden_a11y_rel = format!("{golden_rel_dir}/a11y.json");
             let golden_png_path = args.goldens.join(&golden_png_rel);
             let golden_a11y_path = args.goldens.join(&golden_a11y_rel);
-
-            if args.update_goldens {
-                if let Some(parent) = golden_png_path.parent() {
-                    fs::create_dir_all(parent).map_err(|err| HarnessError::io(parent, err))?;
-                }
-                obs.screenshot.save_png(&golden_png_path)?;
-                let a11y_str = serde_json::to_string_pretty(&obs.a11y)
-                    .map_err(|err| HarnessError::json("serializing golden a11y", err))?;
-                fs::write(&golden_a11y_path, format!("{a11y_str}\n"))
-                    .map_err(|err| HarnessError::io(&golden_a11y_path, err))?;
-
-                golden_manifest.entries.insert(
-                    golden_rel_dir,
-                    GoldenEntry {
-                        png_path: golden_png_rel,
-                        png_sha256: file_sha256(&golden_png_path)?,
-                        a11y_path: golden_a11y_rel,
-                        a11y_sha256: file_sha256(&golden_a11y_path)?,
-                    },
-                );
-            }
-
-            let baseline_img = if golden_png_path.exists() {
-                Some(RgbaImage::load_png(&golden_png_path)?)
-            } else {
-                None
+            let golden_loc = GoldenLocation {
+                rel_dir: &golden_rel_dir,
+                png_rel: &golden_png_rel,
+                a11y_rel: &golden_a11y_rel,
+                png_path: &golden_png_path,
+                a11y_path: &golden_a11y_path,
             };
-            let baseline_a11y: Option<A11yTree> = if golden_a11y_path.exists() {
-                let raw = fs::read_to_string(&golden_a11y_path)
-                    .map_err(|err| HarnessError::io(&golden_a11y_path, err))?;
-                Some(serde_json::from_str(&raw).map_err(|err| {
-                    HarnessError::json(
-                        format!("parsing golden a11y '{}'", golden_a11y_path.display()),
-                        err,
-                    )
-                })?)
-            } else {
-                None
-            };
+
+            let (baseline_img, baseline_sha256, baseline_a11y) = load_or_update_golden(
+                args.update_goldens,
+                &obs.screenshot,
+                &obs.a11y,
+                golden_loc,
+                &mut golden_manifest,
+            )?;
 
             let vcfg = VisualDiffConfig {
                 max_diff_ratio: step.assertions.max_diff_ratio,
@@ -143,7 +121,12 @@ pub fn execute_run(args: &RunArgs) -> HarnessResult<HarnessExitCode> {
                 detect_anti_aliasing: true,
             };
             let vdiff = compare_images(baseline_img.as_ref(), &obs.screenshot, &vcfg)?;
-            vdiff.write_artifacts(&step_dir)?;
+            let encoded_pngs = vdiff.write_artifacts_encoded(&step_dir)?;
+            let actual_sha256 = bytes_sha256(&encoded_pngs.actual_png);
+            embedded_images.insert(
+                format!("{}/{}", scenario.id, step.id),
+                EmbeddedStepImages::from_encoded_artifacts(&encoded_pngs),
+            );
 
             // Persist a11y JSONs
             let actual_a11y_path = step_dir.join("a11y-actual.json");
@@ -316,13 +299,6 @@ pub fn execute_run(args: &RunArgs) -> HarnessResult<HarnessExitCode> {
                 "failed"
             };
 
-            let actual_sha256 = file_sha256(&step_dir.join("actual.png"))?;
-            let baseline_sha256 = if golden_png_path.exists() {
-                Some(file_sha256(&golden_png_path)?)
-            } else {
-                None
-            };
-
             step_reports.push(StepReport {
                 id: step.id.clone(),
                 index: step_idx,
@@ -416,7 +392,7 @@ pub fn execute_run(args: &RunArgs) -> HarnessResult<HarnessExitCode> {
         .map_err(|err| HarnessError::io(&report_path, err))?;
 
     let trace_path = args.out.join("trace.html");
-    write_offline_html_report(&report, &args.out, &trace_path)?;
+    write_offline_html_report_with_images(&report, &args.out, &trace_path, embedded_images)?;
 
     match args.format {
         OutputFormat::Human => {
@@ -457,7 +433,14 @@ pub fn execute_diff(args: &DiffArgs) -> HarnessResult<HarnessExitCode> {
         detect_anti_aliasing: true,
     };
     let vdiff = compare_images(Some(&base_img), &act_img, &vcfg)?;
-    vdiff.write_artifacts(&args.out)?;
+    let encoded_pngs = vdiff.write_artifacts_encoded(&args.out)?;
+    let actual_sha256 = bytes_sha256(&encoded_pngs.actual_png);
+    let baseline_sha256 = Some(bytes_sha256(&encoded_pngs.baseline_png));
+    let mut embedded_images = BTreeMap::new();
+    embedded_images.insert(
+        "standalone-diff/compare".to_owned(),
+        EmbeddedStepImages::from_encoded_artifacts(&encoded_pngs),
+    );
 
     let base_a11y = load_optional_a11y(args.baseline_a11y.as_deref())?;
     let act_a11y = load_optional_a11y(args.actual_a11y.as_deref())?.unwrap_or_else(|| A11yTree {
@@ -558,8 +541,8 @@ pub fn execute_diff(args: &DiffArgs) -> HarnessResult<HarnessExitCode> {
                     side_by_side_png: "side-by-side.png".to_owned(),
                     baseline_a11y_json: None,
                     actual_a11y_json: "a11y-actual.json".to_owned(),
-                    actual_sha256: file_sha256(&args.out.join("actual.png"))?,
-                    baseline_sha256: Some(file_sha256(&args.out.join("baseline.png"))?),
+                    actual_sha256,
+                    baseline_sha256,
                 },
                 failure_reasons: reasons,
             }],
@@ -573,7 +556,7 @@ pub fn execute_diff(args: &DiffArgs) -> HarnessResult<HarnessExitCode> {
         .map_err(|err| HarnessError::io(&diff_json_path, err))?;
 
     let trace_path = args.out.join("trace.html");
-    write_offline_html_report(&report, &args.out, &trace_path)?;
+    write_offline_html_report_with_images(&report, &args.out, &trace_path, embedded_images)?;
 
     match args.format {
         OutputFormat::Human => {
@@ -649,6 +632,77 @@ pub fn execute_pr_summary(args: &PrSummaryArgs) -> HarnessResult<HarnessExitCode
     } else {
         Ok(HarnessExitCode::Pass)
     }
+}
+
+#[derive(Clone, Copy)]
+struct GoldenLocation<'a> {
+    rel_dir: &'a str,
+    png_rel: &'a str,
+    a11y_rel: &'a str,
+    png_path: &'a Path,
+    a11y_path: &'a Path,
+}
+
+fn load_or_update_golden(
+    update_goldens: bool,
+    screenshot: &RgbaImage,
+    a11y: &A11yTree,
+    loc: GoldenLocation<'_>,
+    golden_manifest: &mut GoldenManifest,
+) -> HarnessResult<(Option<RgbaImage>, Option<String>, Option<A11yTree>)> {
+    if update_goldens {
+        if let Some(parent) = loc.png_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| HarnessError::io(parent, err))?;
+        }
+        let golden_png_bytes = screenshot.encode_png_bytes()?;
+        fs::write(loc.png_path, &golden_png_bytes)
+            .map_err(|err| HarnessError::io(loc.png_path, err))?;
+        let a11y_str = serde_json::to_string_pretty(a11y)
+            .map_err(|err| HarnessError::json("serializing golden a11y", err))?;
+        let golden_a11y_payload = format!("{a11y_str}\n");
+        fs::write(loc.a11y_path, &golden_a11y_payload)
+            .map_err(|err| HarnessError::io(loc.a11y_path, err))?;
+
+        let png_sha256 = bytes_sha256(&golden_png_bytes);
+        let a11y_sha256 = bytes_sha256(golden_a11y_payload.as_bytes());
+        golden_manifest.entries.insert(
+            loc.rel_dir.to_owned(),
+            GoldenEntry {
+                png_path: loc.png_rel.to_owned(),
+                png_sha256: png_sha256.clone(),
+                a11y_path: loc.a11y_rel.to_owned(),
+                a11y_sha256,
+            },
+        );
+        return Ok((
+            Some(screenshot.clone()),
+            Some(png_sha256),
+            Some(a11y.clone()),
+        ));
+    }
+
+    let (baseline_img, baseline_sha256) = match fs::read(loc.png_path) {
+        Ok(bytes) => {
+            let decoded = RgbaImage::decode_png_bytes(&bytes, loc.png_path)?;
+            let sha = bytes_sha256(&bytes);
+            (Some(decoded), Some(sha))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(err) => return Err(HarnessError::io(loc.png_path, err)),
+    };
+
+    let baseline_a11y = match fs::read_to_string(loc.a11y_path) {
+        Ok(raw) => Some(serde_json::from_str(&raw).map_err(|err| {
+            HarnessError::json(
+                format!("parsing golden a11y '{}'", loc.a11y_path.display()),
+                err,
+            )
+        })?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(HarnessError::io(loc.a11y_path, err)),
+    };
+
+    Ok((baseline_img, baseline_sha256, baseline_a11y))
 }
 
 fn load_optional_a11y(path: Option<&Path>) -> HarnessResult<Option<A11yTree>> {

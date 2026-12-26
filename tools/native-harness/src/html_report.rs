@@ -9,28 +9,54 @@
 //! - Semantic Accessibility Tree Diff table, Layout Shift table, Touch-Target & Contrast audits
 //! - Inline SVG Frame-Pacing & Motion Progress timeline chart
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
 
 use crate::error::{HarnessError, HarnessResult};
-use crate::image_io::file_to_png_data_uri;
+use crate::image_io::{bytes_to_png_data_uri, file_to_png_data_uri};
 use crate::report::HarnessReport;
+use crate::visual_diff::EncodedVisualArtifacts;
 
-#[derive(Debug, Serialize)]
-struct EmbeddedStepImages {
-    baseline: String,
-    actual: String,
-    heatmap: String,
-    side_by_side: String,
+/// Pre-encoded base64 data URIs for a single step's 4 canonical PNG artifacts.
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddedStepImages {
+    /// `data:image/png;base64,...` URI for `baseline.png`.
+    pub baseline: String,
+    /// `data:image/png;base64,...` URI for `actual.png`.
+    pub actual: String,
+    /// `data:image/png;base64,...` URI for `diff-heatmap.png`.
+    pub heatmap: String,
+    /// `data:image/png;base64,...` URI for `side-by-side.png`.
+    pub side_by_side: String,
+}
+
+impl EmbeddedStepImages {
+    /// Encode base64 data URIs directly from in-memory PNG bytes without disk re-reads.
+    #[must_use]
+    pub fn from_encoded_artifacts(artifacts: &EncodedVisualArtifacts) -> Self {
+        let actual = bytes_to_png_data_uri(&artifacts.actual_png);
+        let baseline = if artifacts.baseline_png == artifacts.actual_png {
+            actual.clone()
+        } else {
+            bytes_to_png_data_uri(&artifacts.baseline_png)
+        };
+        Self {
+            baseline,
+            actual,
+            heatmap: bytes_to_png_data_uri(&artifacts.heatmap_png),
+            side_by_side: bytes_to_png_data_uri(&artifacts.side_by_side_png),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
 struct TracePayload<'a> {
     report: &'a HarnessReport,
     /// Map keyed by `<scenario_id>/<step_id>` to base64 data URIs.
-    images: std::collections::BTreeMap<String, EmbeddedStepImages>,
+    images: BTreeMap<String, EmbeddedStepImages>,
 }
 
 /// Render and write the self-contained offline HTML trace viewer to `out_html`.
@@ -39,10 +65,24 @@ pub fn write_offline_html_report(
     report_root_dir: &Path,
     out_html: &Path,
 ) -> HarnessResult<()> {
-    let mut images = std::collections::BTreeMap::new();
+    write_offline_html_report_with_images(report, report_root_dir, out_html, BTreeMap::new())
+}
+
+/// Render and write the offline HTML trace viewer, reusing any pre-encoded step images in memory.
+pub fn write_offline_html_report_with_images(
+    report: &HarnessReport,
+    report_root_dir: &Path,
+    out_html: &Path,
+    mut preloaded_images: BTreeMap<String, EmbeddedStepImages>,
+) -> HarnessResult<()> {
+    let mut images = BTreeMap::new();
     for scenario in &report.scenarios {
         for step in &scenario.steps {
             let key = format!("{}/{}", scenario.id, step.id);
+            if let Some(embedded) = preloaded_images.remove(&key) {
+                images.insert(key, embedded);
+                continue;
+            }
             let load = |rel: &str| -> HarnessResult<String> {
                 let path = report_root_dir.join(rel);
                 if path.exists() {
