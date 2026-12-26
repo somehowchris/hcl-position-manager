@@ -9,10 +9,13 @@
 //! - **`90 s`** multi-position correlation coalescing via `collapse_id`.
 //! - Focus / Quiet Hours compliance and strictly opt-in Tier-4 `Critical-Shield` DND bypass.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use serde::de::{self, DeserializeSeed as _};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -221,6 +224,26 @@ const CURRENCY_TOKENS: [&str; 15] = [
     "gbp", "wei", "gwei",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvelopeFieldScan {
+    ScanFields,
+    AlreadyScanned,
+}
+
+/// Zero-allocation writer counting exact serialized JSON byte length without building a `Vec<u8>`.
+struct ByteCountWriter(usize);
+
+impl std::io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Validates that a [`ZeroPiiPushEnvelope`] carries strictly encrypted payload bytes and ZERO
 /// cleartext EVM addresses or currency amounts in any unencrypted metadata field (`NAT-008`).
 ///
@@ -228,6 +251,13 @@ const CURRENCY_TOKENS: [&str; 15] = [
 ///
 /// Returns [`NotifyError`] on missing fields, invalid base64, size `> 4,096 B`, or detected PII.
 pub fn validate_zero_pii_envelope(envelope: &ZeroPiiPushEnvelope) -> Result<(), NotifyError> {
+    validate_zero_pii_envelope_inner(envelope, EnvelopeFieldScan::ScanFields)
+}
+
+fn validate_zero_pii_envelope_inner(
+    envelope: &ZeroPiiPushEnvelope,
+    scan_mode: EnvelopeFieldScan,
+) -> Result<(), NotifyError> {
     if envelope.notification_id.trim().is_empty() {
         return Err(NotifyError::MissingField {
             field: "notification_id",
@@ -238,30 +268,44 @@ pub fn validate_zero_pii_envelope(envelope: &ZeroPiiPushEnvelope) -> Result<(), 
             field: "collapse_id",
         });
     }
-    if envelope.ciphertext_b64.trim().is_empty() {
+    let trimmed_b64 = envelope.ciphertext_b64.trim();
+    if trimmed_b64.is_empty() {
         return Err(NotifyError::MissingField {
             field: "ciphertext_b64",
         });
     }
 
-    let decoded = BASE64_STANDARD
-        .decode(envelope.ciphertext_b64.trim())
-        .map_err(|_| NotifyError::InvalidCiphertextBase64)?;
-    if decoded.is_empty() {
+    let decoded_len = {
+        let mut stack_buf = [0u8; MAX_PUSH_ENVELOPE_BYTES];
+        match BASE64_STANDARD.decode_slice(trimmed_b64, &mut stack_buf) {
+            Ok(n) => n,
+            Err(base64::DecodeSliceError::DecodeError(_)) => {
+                return Err(NotifyError::InvalidCiphertextBase64);
+            }
+            Err(base64::DecodeSliceError::OutputSliceTooSmall) => BASE64_STANDARD
+                .decode(trimmed_b64)
+                .map_err(|_| NotifyError::InvalidCiphertextBase64)?
+                .len(),
+        }
+    };
+    if decoded_len == 0 {
         return Err(NotifyError::InvalidCiphertextBase64);
     }
 
-    scan_unencrypted_field("notification_id", &envelope.notification_id)?;
-    scan_unencrypted_field("collapse_id", &envelope.collapse_id)?;
-    if let Some(title) = envelope.title_generic.as_deref() {
-        scan_unencrypted_field("title_generic", title)?;
+    if scan_mode == EnvelopeFieldScan::ScanFields {
+        scan_unencrypted_field("notification_id", &envelope.notification_id)?;
+        scan_unencrypted_field("collapse_id", &envelope.collapse_id)?;
+        if let Some(title) = envelope.title_generic.as_deref() {
+            scan_unencrypted_field("title_generic", title)?;
+        }
     }
 
-    let serialized = serde_json::to_vec(envelope)
+    let mut counter = ByteCountWriter(0);
+    serde_json::to_writer(&mut counter, envelope)
         .map_err(|e| NotifyError::Codec(format!("encode failed: {e}")))?;
-    if serialized.len() > MAX_PUSH_ENVELOPE_BYTES {
+    if counter.0 > MAX_PUSH_ENVELOPE_BYTES {
         return Err(NotifyError::EnvelopeTooLarge {
-            actual_bytes: serialized.len(),
+            actual_bytes: counter.0,
             max_bytes: MAX_PUSH_ENVELOPE_BYTES,
         });
     }
@@ -282,51 +326,684 @@ pub fn validate_zero_pii_json(raw_json: &str) -> Result<ZeroPiiPushEnvelope, Not
             max_bytes: MAX_PUSH_ENVELOPE_BYTES,
         });
     }
-    let val: serde_json::Value = serde_json::from_str(raw_json)
+    let mut state = StreamingPiiState::default();
+    let mut de = serde_json::Deserializer::from_str(raw_json);
+    let maybe_envelope = RootEnvelopeSeed { state: &mut state }
+        .deserialize(&mut de)
         .map_err(|e| NotifyError::Codec(format!("invalid JSON: {e}")))?;
-    scan_json_value("root", &val)?;
-    let envelope: ZeroPiiPushEnvelope = serde_json::from_value(val)
-        .map_err(|e| NotifyError::Codec(format!("envelope schema mismatch: {e}")))?;
-    validate_zero_pii_envelope(&envelope)?;
+    de.end()
+        .map_err(|e| NotifyError::Codec(format!("invalid JSON: {e}")))?;
+
+    if let Some(pii_err) = state.pii_err {
+        return Err(pii_err);
+    }
+    if let Some(schema_err) = state.schema_err {
+        return Err(NotifyError::Codec(format!(
+            "envelope schema mismatch: {schema_err}"
+        )));
+    }
+    let envelope = maybe_envelope.ok_or_else(|| {
+        NotifyError::Codec(String::from(
+            "envelope schema mismatch: expected JSON object",
+        ))
+    })?;
+    validate_zero_pii_envelope_inner(&envelope, EnvelopeFieldScan::AlreadyScanned)?;
     Ok(envelope)
 }
 
-fn scan_json_value(path: &str, value: &serde_json::Value) -> Result<(), NotifyError> {
-    match value {
-        serde_json::Value::String(s) => {
-            if path.ends_with(".ciphertext_b64") || path == "ciphertext_b64" {
-                // Opaque base64 ciphertext — still verify it is not unencrypted UTF-8 with `0x<40hex>`
-                // or plain currency literals slipped inside fake base64.
-                if contains_evm_address(s) {
-                    return Err(NotifyError::CleartextAddressDetected {
-                        field: String::from(path),
-                    });
+#[derive(Default)]
+struct StreamingPiiState {
+    pii_err: Option<NotifyError>,
+    schema_err: Option<String>,
+}
+
+impl StreamingPiiState {
+    fn scan_field(&mut self, path: &str, text: &str) {
+        if self.pii_err.is_none()
+            && let Err(err) = scan_unencrypted_field(path, text)
+        {
+            self.pii_err = Some(err);
+        }
+    }
+
+    fn scan_ciphertext(&mut self, path: &str, text: &str) {
+        if self.pii_err.is_none() && contains_evm_address(text) {
+            self.pii_err = Some(NotifyError::CleartextAddressDetected {
+                field: String::from(path),
+            });
+        }
+    }
+
+    fn record_schema_error(&mut self, msg: impl Into<String>) {
+        if self.schema_err.is_none() {
+            self.schema_err = Some(msg.into());
+        }
+    }
+}
+
+struct CowStrVisitor;
+
+impl<'de> de::Visitor<'de> for CowStrVisitor {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a JSON string")
+    }
+
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Cow::Borrowed(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Cow::Owned(String::from(v)))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Cow::Owned(v))
+    }
+}
+
+struct CowStrSeed;
+
+impl<'de> de::DeserializeSeed<'de> for CowStrSeed {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(CowStrVisitor)
+    }
+}
+
+/// Streaming recursive JSON visitor that scans every key and string value for PII without
+/// constructing a `serde_json::Value` DOM tree.
+struct PiiScanSeed<'a> {
+    state: &'a mut StreamingPiiState,
+    path: &'a str,
+}
+
+impl<'de> de::DeserializeSeed<'de> for PiiScanSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for PiiScanSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        if self.path.ends_with(".ciphertext_b64") || self.path == "ciphertext_b64" {
+            self.state.scan_ciphertext(self.path, v);
+        } else {
+            self.state.scan_field(self.path, v);
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::SeqAccess<'de>,
+    {
+        let mut idx = 0usize;
+        let mut child_path = String::new();
+        while seq
+            .next_element_seed({
+                child_path.clear();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut child_path,
+                    format_args!("{}[{idx}]", self.path),
+                );
+                PiiScanSeed {
+                    state: self.state,
+                    path: child_path.as_str(),
                 }
-                return Ok(());
+            })?
+            .is_some()
+        {
+            idx = idx.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        let mut child_path = String::new();
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            self.state.scan_field(self.path, k.as_ref());
+            child_path.clear();
+            if self.path != "root" {
+                child_path.push_str(self.path);
+                child_path.push('.');
             }
-            scan_unencrypted_field(path, s)
+            child_path.push_str(k.as_ref());
+            map.next_value_seed(PiiScanSeed {
+                state: self.state,
+                path: child_path.as_str(),
+            })?;
         }
-        serde_json::Value::Array(items) => {
-            for (idx, item) in items.iter().enumerate() {
-                scan_json_value(&format!("{path}[{idx}]"), item)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringFieldKind {
+    PlainRequired,
+    CiphertextRequired,
+    PlainOptional,
+}
+
+struct StringFieldSeed<'a> {
+    state: &'a mut StreamingPiiState,
+    field: &'static str,
+    kind: StringFieldKind,
+}
+
+impl<'de> de::DeserializeSeed<'de> for StringFieldSeed<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for StringFieldSeed<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a JSON string")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        if self.kind == StringFieldKind::CiphertextRequired {
+            self.state.scan_ciphertext(self.field, v);
+        } else {
+            self.state.scan_field(self.field, v);
+        }
+        Ok(Some(String::from(v)))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        if self.kind == StringFieldKind::CiphertextRequired {
+            self.state.scan_ciphertext(self.field, &v);
+        } else {
+            self.state.scan_field(self.field, &v);
+        }
+        Ok(Some(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        if self.kind != StringFieldKind::PlainOptional {
+            self.state.record_schema_error(format!(
+                "invalid type for `{}`: expected string",
+                self.field
+            ));
+        }
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.visit_unit()
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        self.state.record_schema_error(format!(
+            "invalid type for `{}`: expected string",
+            self.field
+        ));
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        self.state.record_schema_error(format!(
+            "invalid type for `{}`: expected string",
+            self.field
+        ));
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        self.state.record_schema_error(format!(
+            "invalid type for `{}`: expected string",
+            self.field
+        ));
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        self.state.record_schema_error(format!(
+            "invalid type for `{}`: expected string",
+            self.field
+        ));
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::SeqAccess<'de>,
+    {
+        self.state.record_schema_error(format!(
+            "invalid type for `{}`: expected string",
+            self.field
+        ));
+        PiiScanSeed {
+            state: self.state,
+            path: self.field,
+        }
+        .visit_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        self.state.record_schema_error(format!(
+            "invalid type for `{}`: expected string",
+            self.field
+        ));
+        PiiScanSeed {
+            state: self.state,
+            path: self.field,
+        }
+        .visit_map(map)?;
+        Ok(None)
+    }
+}
+
+struct TopicKindSeed<'a> {
+    state: &'a mut StreamingPiiState,
+}
+
+impl<'de> de::DeserializeSeed<'de> for TopicKindSeed<'_> {
+    type Value = Option<PushTopicKind>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for TopicKindSeed<'_> {
+    type Value = Option<PushTopicKind>;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a PushTopicKind string")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        match v {
+            "silent_sync" => Ok(Some(PushTopicKind::SilentSync)),
+            "saga" => Ok(Some(PushTopicKind::Saga)),
+            "signing" => Ok(Some(PushTopicKind::Signing)),
+            "sentinel" => Ok(Some(PushTopicKind::Sentinel)),
+            other => {
+                self.state.scan_field("topic_kind", other);
+                self.state
+                    .record_schema_error(format!("unknown variant `{other}` for `topic_kind`"));
+                Ok(None)
             }
-            Ok(())
         }
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                scan_unencrypted_field(path, k)?;
-                let child = if path == "root" {
-                    String::from(k.as_str())
-                } else {
-                    format!("{path}.{k}")
-                };
-                scan_json_value(&child, v)?;
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        self.state
+            .record_schema_error("invalid type for `topic_kind`");
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        self.state
+            .record_schema_error("invalid type for `topic_kind`");
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        self.state
+            .record_schema_error("invalid type for `topic_kind`");
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        self.state
+            .record_schema_error("invalid type for `topic_kind`");
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        self.state
+            .record_schema_error("invalid type for `topic_kind`");
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::SeqAccess<'de>,
+    {
+        self.state
+            .record_schema_error("invalid type for `topic_kind`");
+        PiiScanSeed {
+            state: self.state,
+            path: "topic_kind",
+        }
+        .visit_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        self.state
+            .record_schema_error("invalid type for `topic_kind`");
+        PiiScanSeed {
+            state: self.state,
+            path: "topic_kind",
+        }
+        .visit_map(map)?;
+        Ok(None)
+    }
+}
+
+struct TierSeed<'a> {
+    state: &'a mut StreamingPiiState,
+}
+
+impl<'de> de::DeserializeSeed<'de> for TierSeed<'_> {
+    type Value = Option<NotificationTier>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for TierSeed<'_> {
+    type Value = Option<NotificationTier>;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a NotificationTier string")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        match v {
+            "silent" => Ok(Some(NotificationTier::Silent)),
+            "passive" => Ok(Some(NotificationTier::Passive)),
+            "active" => Ok(Some(NotificationTier::Active)),
+            "time_sensitive" => Ok(Some(NotificationTier::TimeSensitive)),
+            "critical_shield" => Ok(Some(NotificationTier::CriticalShield)),
+            other => {
+                self.state.scan_field("tier", other);
+                self.state
+                    .record_schema_error(format!("unknown variant `{other}` for `tier`"));
+                Ok(None)
             }
-            Ok(())
         }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
-            Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        self.state.record_schema_error("invalid type for `tier`");
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        self.state.record_schema_error("invalid type for `tier`");
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        self.state.record_schema_error("invalid type for `tier`");
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        self.state.record_schema_error("invalid type for `tier`");
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        self.state.record_schema_error("invalid type for `tier`");
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::SeqAccess<'de>,
+    {
+        self.state.record_schema_error("invalid type for `tier`");
+        PiiScanSeed {
+            state: self.state,
+            path: "tier",
         }
+        .visit_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        self.state.record_schema_error("invalid type for `tier`");
+        PiiScanSeed {
+            state: self.state,
+            path: "tier",
+        }
+        .visit_map(map)?;
+        Ok(None)
+    }
+}
+
+/// Single-pass streaming deserializer for [`ZeroPiiPushEnvelope`] that scans every key and string
+/// value in-stream while populating the typed envelope without allocating a `serde_json::Value`.
+struct RootEnvelopeSeed<'a> {
+    state: &'a mut StreamingPiiState,
+}
+
+impl<'de> de::DeserializeSeed<'de> for RootEnvelopeSeed<'_> {
+    type Value = Option<ZeroPiiPushEnvelope>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for RootEnvelopeSeed<'_> {
+    type Value = Option<ZeroPiiPushEnvelope>;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a ZeroPiiPushEnvelope JSON object")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        self.state.record_schema_error("expected JSON object");
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        self.state.record_schema_error("expected JSON object");
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        self.state.record_schema_error("expected JSON object");
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        self.state.record_schema_error("expected JSON object");
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        self.state.record_schema_error("expected JSON object");
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        self.state.scan_field("root", v);
+        self.state.record_schema_error("expected JSON object");
+        Ok(None)
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::SeqAccess<'de>,
+    {
+        self.state.record_schema_error("expected JSON object");
+        PiiScanSeed {
+            state: self.state,
+            path: "root",
+        }
+        .visit_seq(seq)?;
+        Ok(None)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        let mut notification_id: Option<String> = None;
+        let mut topic_kind: Option<PushTopicKind> = None;
+        let mut tier: Option<NotificationTier> = None;
+        let mut collapse_id: Option<String> = None;
+        let mut ciphertext_b64: Option<String> = None;
+        let mut title_generic: Option<String> = None;
+
+        while let Some(key) = map.next_key_seed(CowStrSeed)? {
+            match key.as_ref() {
+                "notification_id" => {
+                    notification_id = map.next_value_seed(StringFieldSeed {
+                        state: self.state,
+                        field: "notification_id",
+                        kind: StringFieldKind::PlainRequired,
+                    })?;
+                }
+                "topic_kind" => {
+                    topic_kind = map.next_value_seed(TopicKindSeed { state: self.state })?;
+                }
+                "tier" => {
+                    tier = map.next_value_seed(TierSeed { state: self.state })?;
+                }
+                "collapse_id" => {
+                    collapse_id = map.next_value_seed(StringFieldSeed {
+                        state: self.state,
+                        field: "collapse_id",
+                        kind: StringFieldKind::PlainRequired,
+                    })?;
+                }
+                "ciphertext_b64" => {
+                    ciphertext_b64 = map.next_value_seed(StringFieldSeed {
+                        state: self.state,
+                        field: "ciphertext_b64",
+                        kind: StringFieldKind::CiphertextRequired,
+                    })?;
+                }
+                "title_generic" => {
+                    title_generic = map.next_value_seed(StringFieldSeed {
+                        state: self.state,
+                        field: "title_generic",
+                        kind: StringFieldKind::PlainOptional,
+                    })?;
+                }
+                unknown => {
+                    self.state.scan_field("root", unknown);
+                    map.next_value_seed(PiiScanSeed {
+                        state: self.state,
+                        path: unknown,
+                    })?;
+                }
+            }
+        }
+
+        let Some(notification_id) = notification_id else {
+            self.state
+                .record_schema_error("missing field `notification_id`");
+            return Ok(None);
+        };
+        let Some(topic_kind) = topic_kind else {
+            self.state.record_schema_error("missing field `topic_kind`");
+            return Ok(None);
+        };
+        let Some(tier) = tier else {
+            self.state.record_schema_error("missing field `tier`");
+            return Ok(None);
+        };
+        let Some(collapse_id) = collapse_id else {
+            self.state
+                .record_schema_error("missing field `collapse_id`");
+            return Ok(None);
+        };
+        let Some(ciphertext_b64) = ciphertext_b64 else {
+            self.state
+                .record_schema_error("missing field `ciphertext_b64`");
+            return Ok(None);
+        };
+
+        Ok(Some(ZeroPiiPushEnvelope {
+            notification_id,
+            topic_kind,
+            tier,
+            collapse_id,
+            ciphertext_b64,
+            title_generic,
+        }))
     }
 }
 
@@ -584,11 +1261,17 @@ pub struct NotificationRateLimiter {
     /// Timestamps (Unix ms) of `TimeSensitive` pushes in the rolling `86,400 s` window.
     ts_day_history: VecDeque<u64>,
     /// Last `TimeSensitive` push timestamp (Unix ms) per `collapse_id` (30m per-incident cap).
-    ts_last_by_collapse: BTreeMap<String, u64>,
+    ts_last_by_collapse: BTreeMap<Arc<str>, u64>,
+    /// Chronological expiry queue `(ts, collapse_id)` for amortized `O(1)`/`O(log M)` pruning.
+    ts_expiry_queue: VecDeque<(u64, Arc<str>)>,
     /// Count of `CriticalShield` pushes delivered per `collapse_id` (`<= 1/incident` unless action changes).
     critical_count_by_collapse: BTreeMap<String, u32>,
     /// Per-`collapse_id` 90-second correlation windows.
-    correlation_windows: BTreeMap<String, CoalesceBucket>,
+    correlation_windows: BTreeMap<Arc<str>, CoalesceBucket>,
+    /// Chronological expiry queue `(window_start_ms, collapse_id)` for 90s correlation pruning.
+    correlation_expiry_queue: VecDeque<(u64, Arc<str>)>,
+    /// Latest monotonic pruning timestamp used to detect backward clock jumps cleanly.
+    last_prune_unix_ms: u64,
     /// Open root-cause incidents keyed by [`IncidentKey`].
     open_incidents: BTreeMap<IncidentKey, OpenIncident>,
     /// Queued overnight Guardian-handled events awaiting morning summary release.
@@ -610,8 +1293,11 @@ impl NotificationRateLimiter {
             ts_hour_history: VecDeque::new(),
             ts_day_history: VecDeque::new(),
             ts_last_by_collapse: BTreeMap::new(),
+            ts_expiry_queue: VecDeque::new(),
             critical_count_by_collapse: BTreeMap::new(),
             correlation_windows: BTreeMap::new(),
+            correlation_expiry_queue: VecDeque::new(),
+            last_prune_unix_ms: 0,
             open_incidents: BTreeMap::new(),
             overnight_handled: Vec::new(),
             dismissals_by_class: BTreeMap::new(),
@@ -700,7 +1386,9 @@ impl NotificationRateLimiter {
         }
 
         // 90-second multi-position correlation coalescing across Levels 1..=4 (same `collapse_id`).
-        if let Some(bucket) = self.correlation_windows.get_mut(&candidate.collapse_id)
+        if let Some(bucket) = self
+            .correlation_windows
+            .get_mut(candidate.collapse_id.as_str())
             && candidate.now_unix_ms.saturating_sub(bucket.window_start_ms)
                 < CORRELATION_COALESCE_WINDOW_MS
         {
@@ -794,7 +1482,7 @@ impl NotificationRateLimiter {
                         ),
                     };
                 }
-                if let Some(&last_ms) = self.ts_last_by_collapse.get(&candidate.collapse_id)
+                if let Some(&last_ms) = self.ts_last_by_collapse.get(candidate.collapse_id.as_str())
                     && candidate.now_unix_ms.saturating_sub(last_ms)
                         < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS
                 {
@@ -821,10 +1509,7 @@ impl NotificationRateLimiter {
                 }
                 self.ts_hour_history.push_back(candidate.now_unix_ms);
                 self.ts_day_history.push_back(candidate.now_unix_ms);
-                self.ts_last_by_collapse.insert(
-                    String::from(candidate.collapse_id.as_str()),
-                    candidate.now_unix_ms,
-                );
+                self.record_ts_last(&candidate.collapse_id, candidate.now_unix_ms);
                 self.record_correlation(&candidate.collapse_id, candidate.now_unix_ms);
                 NotificationDecision::Deliver {
                     effective_tier: NotificationTier::TimeSensitive,
@@ -1369,14 +2054,67 @@ impl NotificationRateLimiter {
         }
     }
 
+    fn record_ts_last(&mut self, collapse_id: &str, now_unix_ms: u64) {
+        let key: Arc<str> = Arc::from(collapse_id);
+        self.ts_last_by_collapse
+            .insert(Arc::clone(&key), now_unix_ms);
+        let out_of_order = self
+            .ts_expiry_queue
+            .back()
+            .is_some_and(|&(back_ts, _)| now_unix_ms < back_ts);
+        self.ts_expiry_queue.push_back((now_unix_ms, key));
+        let max_len = self
+            .ts_last_by_collapse
+            .len()
+            .saturating_mul(2)
+            .saturating_add(64);
+        if out_of_order || self.ts_expiry_queue.len() > max_len {
+            self.rebuild_ts_expiry_queue();
+        }
+    }
+
     fn record_correlation(&mut self, collapse_id: &str, now_unix_ms: u64) {
+        let key: Arc<str> = Arc::from(collapse_id);
         self.correlation_windows.insert(
-            String::from(collapse_id),
+            Arc::clone(&key),
             CoalesceBucket {
                 window_start_ms: now_unix_ms,
                 merged_count: 1,
             },
         );
+        let out_of_order = self
+            .correlation_expiry_queue
+            .back()
+            .is_some_and(|&(back_ts, _)| now_unix_ms < back_ts);
+        self.correlation_expiry_queue.push_back((now_unix_ms, key));
+        let max_len = self
+            .correlation_windows
+            .len()
+            .saturating_mul(2)
+            .saturating_add(64);
+        if out_of_order || self.correlation_expiry_queue.len() > max_len {
+            self.rebuild_correlation_expiry_queue();
+        }
+    }
+
+    fn rebuild_ts_expiry_queue(&mut self) {
+        let mut entries: Vec<(u64, Arc<str>)> = self
+            .ts_last_by_collapse
+            .iter()
+            .map(|(k, &ts)| (ts, Arc::clone(k)))
+            .collect();
+        entries.sort_unstable_by_key(|(ts, _)| *ts);
+        self.ts_expiry_queue = VecDeque::from(entries);
+    }
+
+    fn rebuild_correlation_expiry_queue(&mut self) {
+        let mut entries: Vec<(u64, Arc<str>)> = self
+            .correlation_windows
+            .iter()
+            .map(|(k, bucket)| (bucket.window_start_ms, Arc::clone(k)))
+            .collect();
+        entries.sort_unstable_by_key(|(ts, _)| *ts);
+        self.correlation_expiry_queue = VecDeque::from(entries);
     }
 
     fn prune_expired(&mut self, now_unix_ms: u64) {
@@ -1390,11 +2128,47 @@ impl NotificationRateLimiter {
         if self.tier2_active_history.is_empty() {
             self.tier2_hourly_summary_count = 0;
         }
-        self.ts_last_by_collapse
-            .retain(|_, ts| now_unix_ms.saturating_sub(*ts) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS);
-        self.correlation_windows.retain(|_, bucket| {
-            now_unix_ms.saturating_sub(bucket.window_start_ms) < CORRELATION_COALESCE_WINDOW_MS
-        });
+        if now_unix_ms < self.last_prune_unix_ms {
+            self.ts_last_by_collapse.retain(|_, ts| {
+                now_unix_ms.saturating_sub(*ts) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS
+            });
+            self.correlation_windows.retain(|_, bucket| {
+                now_unix_ms.saturating_sub(bucket.window_start_ms) < CORRELATION_COALESCE_WINDOW_MS
+            });
+            self.rebuild_ts_expiry_queue();
+            self.rebuild_correlation_expiry_queue();
+            return;
+        }
+        self.last_prune_unix_ms = now_unix_ms;
+        while let Some(&(ts, _)) = self.ts_expiry_queue.front() {
+            if now_unix_ms.saturating_sub(ts) >= TIME_SENSITIVE_INCIDENT_COOLDOWN_MS {
+                if let Some((expired_ts, key)) = self.ts_expiry_queue.pop_front()
+                    && self
+                        .ts_last_by_collapse
+                        .get(key.as_ref())
+                        .copied()
+                        .is_some_and(|current_ts| current_ts == expired_ts)
+                {
+                    let _ = self.ts_last_by_collapse.remove(key.as_ref());
+                }
+            } else {
+                break;
+            }
+        }
+        while let Some(&(ts, _)) = self.correlation_expiry_queue.front() {
+            if now_unix_ms.saturating_sub(ts) >= CORRELATION_COALESCE_WINDOW_MS {
+                if let Some((expired_ts, key)) = self.correlation_expiry_queue.pop_front()
+                    && self
+                        .correlation_windows
+                        .get(key.as_ref())
+                        .is_some_and(|bucket| bucket.window_start_ms == expired_ts)
+                {
+                    let _ = self.correlation_windows.remove(key.as_ref());
+                }
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -2256,5 +3030,318 @@ pub fn evaluate_pipeline_heartbeat(
         }
     } else {
         HeartbeatStatus::Healthy { silence_secs }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_valid_envelope() -> ZeroPiiPushEnvelope {
+        ZeroPiiPushEnvelope {
+            notification_id: String::from("0193a8b2-0001-7000-8000-000000000001"),
+            topic_kind: PushTopicKind::Saga,
+            tier: NotificationTier::Active,
+            collapse_id: String::from("hpm.saga.milestone"),
+            ciphertext_b64: String::from("aGVsbG8tZW5jcnlwdGVkLWJ5dGVz"),
+            title_generic: Some(String::from("Glacier Ledger update ready")),
+        }
+    }
+
+    #[test]
+    fn rate_limiter_monotonic_burst_and_repeated_same_key_compaction_bound() {
+        let mut limiter = NotificationRateLimiter::new();
+        let focus = FocusPolicy::default();
+
+        // 1. Monotonic burst across distinct collapse IDs expires cleanly in O(1) amortized time.
+        for i in 0u64..1_000u64 {
+            let decision = limiter.evaluate(
+                &NotificationCandidate {
+                    tier: NotificationTier::Passive,
+                    topic: PushTopicKind::Sentinel,
+                    collapse_id: format!("pos.{i}"),
+                    now_unix_ms: 1_000_000 + i * 1_000,
+                },
+                focus,
+            );
+            assert!(
+                matches!(decision, NotificationDecision::Deliver { .. }),
+                "distinct passive keys must deliver at i={i}"
+            );
+        }
+        assert!(
+            limiter.correlation_windows.len() <= 95,
+            "expired correlation windows must be pruned (got {})",
+            limiter.correlation_windows.len()
+        );
+        assert!(
+            limiter.correlation_expiry_queue.len()
+                <= limiter
+                    .correlation_windows
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(64),
+            "correlation expiry queue must stay bounded after monotonic burst"
+        );
+
+        // 2. Repeated updates to the SAME collapse_id across windows must NEVER grow queue unboundedly.
+        let mut repeat_limiter = NotificationRateLimiter::new();
+        for step in 0u64..2_000u64 {
+            let ts = 10_000_000 + step * (CORRELATION_COALESCE_WINDOW_MS + 1);
+            let _ = repeat_limiter.evaluate(
+                &NotificationCandidate {
+                    tier: NotificationTier::Passive,
+                    topic: PushTopicKind::Saga,
+                    collapse_id: String::from("hot.same.key"),
+                    now_unix_ms: ts,
+                },
+                focus,
+            );
+            assert!(
+                repeat_limiter.correlation_expiry_queue.len()
+                    <= repeat_limiter
+                        .correlation_windows
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(64),
+                "correlation queue exceeded O(M) compaction bound at step={step}"
+            );
+        }
+
+        // 3. Direct repeated updates to the same key WITHOUT expiring still trigger compaction!
+        let mut same_key_limiter = NotificationRateLimiter::new();
+        for step in 0u64..500u64 {
+            same_key_limiter.record_correlation("pinned.key", 5_000_000 + step);
+            same_key_limiter.record_ts_last("pinned.key", 5_000_000 + step);
+            assert!(
+                same_key_limiter.correlation_expiry_queue.len()
+                    <= same_key_limiter
+                        .correlation_windows
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(64),
+                "in-window repeat updates must compact correlation queue at step={step}"
+            );
+            assert!(
+                same_key_limiter.ts_expiry_queue.len()
+                    <= same_key_limiter
+                        .ts_last_by_collapse
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(64),
+                "in-window repeat updates must compact ts queue at step={step}"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limiter_backward_clock_jump_matches_exact_retain_semantics() {
+        let focus = FocusPolicy::default();
+        let events = [
+            ("k1", NotificationTier::Passive, 1_000_000u64),
+            ("k2", NotificationTier::Passive, 1_050_000u64),
+            ("k3", NotificationTier::Passive, 950_000u64), // backward jump
+            ("k1", NotificationTier::Passive, 1_060_000u64), // still inside 90s of 1_000_000
+            ("k3", NotificationTier::Passive, 1_060_000u64), // 110s after 950_000 -> expired!
+            ("k2", NotificationTier::Passive, 1_139_999u64), // 89,999ms after 1_050_000 -> coalesced
+            ("k2", NotificationTier::Passive, 1_140_000u64), // 90,000ms after 1_050_000 -> expired!
+        ];
+
+        let mut limiter = NotificationRateLimiter::new();
+        let mut decisions = Vec::with_capacity(events.len());
+        for (key, tier, ts) in events {
+            decisions.push(limiter.evaluate(
+                &NotificationCandidate {
+                    tier,
+                    topic: PushTopicKind::Sentinel,
+                    collapse_id: String::from(key),
+                    now_unix_ms: ts,
+                },
+                focus,
+            ));
+        }
+
+        assert!(
+            matches!(
+                decisions.get(3),
+                Some(NotificationDecision::Coalesced {
+                    merged_count: 2,
+                    ..
+                })
+            ),
+            "k1 at 1_060_000 must still coalesce inside 90s window after backward jump"
+        );
+        assert!(
+            matches!(decisions.get(4), Some(NotificationDecision::Deliver { .. })),
+            "k3 inserted at backward timestamp 950_000 must expire by 1_060_000"
+        );
+        assert!(
+            matches!(
+                decisions.get(5),
+                Some(NotificationDecision::Coalesced {
+                    merged_count: 2,
+                    ..
+                })
+            ),
+            "k2 at 1_139_999 must coalesce"
+        );
+        assert!(
+            matches!(decisions.get(6), Some(NotificationDecision::Deliver { .. })),
+            "k2 at 1_140_000 must expire and deliver fresh"
+        );
+
+        // Separate limiter verifying TimeSensitive 30m per-incident cooldown across a backward jump
+        // without saturating MAX_TIME_SENSITIVE_PER_HOUR (2/hr).
+        let mut ts_limiter = NotificationRateLimiter::new();
+        let _ = ts_limiter.evaluate(
+            &NotificationCandidate {
+                tier: NotificationTier::Passive,
+                topic: PushTopicKind::Sentinel,
+                collapse_id: String::from("seed"),
+                now_unix_ms: 2_000_000,
+            },
+            focus,
+        );
+        let d_first = ts_limiter.evaluate(
+            &NotificationCandidate {
+                tier: NotificationTier::TimeSensitive,
+                topic: PushTopicKind::Sentinel,
+                collapse_id: String::from("t2"),
+                now_unix_ms: 1_500_000, // backward jump!
+            },
+            focus,
+        );
+        assert!(
+            matches!(d_first, NotificationDecision::Deliver { .. }),
+            "t2 initial TimeSensitive at backward timestamp must deliver"
+        );
+        let d_still_cool = ts_limiter.evaluate(
+            &NotificationCandidate {
+                tier: NotificationTier::TimeSensitive,
+                topic: PushTopicKind::Sentinel,
+                collapse_id: String::from("t2"),
+                now_unix_ms: 3_299_999, // 1,799,999ms after 1_500_000 -> inside 30m cooldown
+            },
+            focus,
+        );
+        assert!(
+            matches!(d_still_cool, NotificationDecision::Coalesced { .. }),
+            "t2 at 3_299_999 must still coalesce under 30m per-incident cooldown"
+        );
+        let d_expired = ts_limiter.evaluate(
+            &NotificationCandidate {
+                tier: NotificationTier::TimeSensitive,
+                topic: PushTopicKind::Sentinel,
+                collapse_id: String::from("t2"),
+                now_unix_ms: 3_300_000, // 1,800,000ms after 1_500_000 -> cooldown expired!
+            },
+            focus,
+        );
+        assert!(
+            matches!(d_expired, NotificationDecision::Deliver { .. }),
+            "t2 inserted at backward timestamp 1_500_000 must expire after 30m cooldown"
+        );
+    }
+
+    #[test]
+    fn zero_pii_single_pass_validator_matches_reference_across_edge_cases() {
+        let valid = sample_valid_envelope();
+        let raw_ok = serde_json::to_string(&valid).expect("serialize valid");
+        let parsed = validate_zero_pii_json(&raw_ok).expect("valid envelope must pass");
+        assert_eq!(parsed, valid, "round-trip envelope must match bit-for-bit");
+
+        // Optional null and omitted title_generic both produce None.
+        let with_null = r#"{"notification_id":"id-1","topic_kind":"signing","tier":"time_sensitive","collapse_id":"c.1","ciphertext_b64":"YWJj","title_generic":null}"#;
+        let parsed_null = validate_zero_pii_json(with_null).expect("null title_generic allowed");
+        assert_eq!(
+            parsed_null.title_generic, None,
+            "null title must parse as None"
+        );
+
+        // Extra unknown clean nested object/array passes while nested PII is rejected with exact path!
+        let nested_clean = r#"{"notification_id":"id-1","topic_kind":"saga","tier":"passive","collapse_id":"c.1","ciphertext_b64":"YWJj","meta":{"tags":["calm","ready"],"ciphertext_b64":"500 USDC"}}"#;
+        assert!(
+            validate_zero_pii_json(nested_clean).is_ok(),
+            "clean unknown nested fields and nested ciphertext_b64 must pass"
+        );
+
+        let nested_pii_amount = r#"{"notification_id":"id-1","topic_kind":"saga","tier":"passive","collapse_id":"c.1","ciphertext_b64":"YWJj","meta":{"items":["ok","$50,000"]}}"#;
+        assert_eq!(
+            validate_zero_pii_json(nested_pii_amount),
+            Err(NotifyError::CleartextAmountDetected {
+                field: String::from("meta.items[1]"),
+            }),
+            "nested currency amount must report exact field path"
+        );
+
+        let nested_pii_addr = r#"{"notification_id":"id-1","topic_kind":"saga","tier":"passive","collapse_id":"c.1","ciphertext_b64":"0x1111111111111111111111111111111111111111"}"#;
+        assert_eq!(
+            validate_zero_pii_json(nested_pii_addr),
+            Err(NotifyError::CleartextAddressDetected {
+                field: String::from("ciphertext_b64"),
+            }),
+            "cleartext EVM address inside ciphertext_b64 must be rejected"
+        );
+
+        let key_pii = r#"{"notification_id":"id-1","topic_kind":"saga","tier":"passive","collapse_id":"c.1","ciphertext_b64":"YWJj","$99":"x"}"#;
+        assert_eq!(
+            validate_zero_pii_json(key_pii),
+            Err(NotifyError::CleartextAmountDetected {
+                field: String::from("root"),
+            }),
+            "PII in JSON key must be rejected at parent path"
+        );
+
+        // Invalid base64, oversized valid base64, oversized invalid base64, and invalid JSON.
+        let mut bad_b64 = valid.clone();
+        bad_b64.ciphertext_b64 = String::from("!!!not-base64!!!");
+        assert_eq!(
+            validate_zero_pii_envelope(&bad_b64),
+            Err(NotifyError::InvalidCiphertextBase64),
+            "invalid base64 must return InvalidCiphertextBase64"
+        );
+
+        let mut oversized_valid_b64 = valid.clone();
+        oversized_valid_b64.ciphertext_b64 = BASE64_STANDARD.encode([0x42u8; 4_200]);
+        assert!(
+            matches!(
+                validate_zero_pii_envelope(&oversized_valid_b64),
+                Err(NotifyError::EnvelopeTooLarge {
+                    max_bytes: MAX_PUSH_ENVELOPE_BYTES,
+                    ..
+                })
+            ),
+            "valid oversized base64 must report EnvelopeTooLarge"
+        );
+
+        let mut oversized_bad_b64 = valid;
+        oversized_bad_b64.ciphertext_b64 = "!".repeat(6_000);
+        assert_eq!(
+            validate_zero_pii_envelope(&oversized_bad_b64),
+            Err(NotifyError::InvalidCiphertextBase64),
+            "invalid oversized base64 must still report InvalidCiphertextBase64"
+        );
+
+        assert!(
+            matches!(
+                validate_zero_pii_json("{not valid json"),
+                Err(NotifyError::Codec(_))
+            ),
+            "syntax error must return Codec"
+        );
+        assert!(
+            matches!(
+                validate_zero_pii_json(r#"{"notification_id":"id-1"} trailing"#),
+                Err(NotifyError::Codec(_))
+            ),
+            "trailing tokens must return Codec"
+        );
+        assert_eq!(
+            validate_zero_pii_json(r#""$500""#),
+            Err(NotifyError::CleartextAmountDetected {
+                field: String::from("root"),
+            }),
+            "root string PII must report CleartextAmountDetected at root"
+        );
     }
 }
