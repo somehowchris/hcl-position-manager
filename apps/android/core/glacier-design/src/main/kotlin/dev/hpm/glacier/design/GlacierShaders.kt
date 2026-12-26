@@ -361,17 +361,13 @@ object GlacierShaders {
             bottom = topLeft.y + rectSize.height,
         ) {
             drawRect(color = baseColor, topLeft = topLeft, size = rectSize)
-            val step = snappedCell
-            val rows = ceil(rectSize.height / step).toInt() + 1
-            val cols = ceil(rectSize.width / step).toInt() + 2
-            for (r in 0 until rows) {
-                val y = round(topLeft.y + (r + 0.5f) * step)
-                val xShift = if (r % 2 == 1) step * 0.5f else 0f
-                for (c in -1 until cols) {
-                    val x = round(topLeft.x + (c + 0.5f) * step + xShift)
-                    drawCircle(color = dotColor, radius = dotRadiusPx, center = Offset(x, y))
-                }
-            }
+            drawBatchedFirnStippleDots(
+                topLeft = topLeft,
+                rectSize = rectSize,
+                snappedCellPx = snappedCell,
+                dotRadiusPx = dotRadiusPx,
+                dotColor = dotColor,
+            )
         }
     }
 
@@ -400,23 +396,14 @@ object GlacierShaders {
             bottom = topLeft.y + rectSize.height,
         ) {
             drawRect(color = groundColor, topLeft = topLeft, size = rectSize)
-            val step = periodPx.coerceAtLeast(4f)
-            val span = rectSize.width + rectSize.height
-            var offset = -rectSize.height
-            while (offset <= span) {
-                val start = if (reverseSlope) {
-                    Offset(topLeft.x + offset, topLeft.y + rectSize.height)
-                } else {
-                    Offset(topLeft.x + offset, topLeft.y)
-                }
-                val end = if (reverseSlope) {
-                    Offset(topLeft.x + offset + rectSize.height, topLeft.y)
-                } else {
-                    Offset(topLeft.x + offset + rectSize.height, topLeft.y + rectSize.height)
-                }
-                drawLine(color = stripeColor, start = start, end = end, strokeWidth = strokePx)
-                offset += step
-            }
+            drawBatchedDiagonalHatchLines(
+                topLeft = topLeft,
+                rectSize = rectSize,
+                periodPx = periodPx,
+                strokePx = strokePx,
+                reverseSlope = reverseSlope,
+                stripeColor = stripeColor,
+            )
         }
     }
 
