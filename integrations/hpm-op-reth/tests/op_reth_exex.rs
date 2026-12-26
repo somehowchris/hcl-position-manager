@@ -705,7 +705,8 @@ fn op_indexer_advances_finished_height_strictly_on_canonical_commit_never_precon
     };
 
     let idx_dir = TempDir::new().expect("idx dir");
-    let idx_cfg = ExExIndexerConfig::new(Chain::Optimism, idx_dir.path());
+    let mut idx_cfg = ExExIndexerConfig::new(Chain::Optimism, idx_dir.path());
+    idx_cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
     let mut indexer = ExExIndexerEngine::open(
         idx_cfg,
         empty_pool_snapshot(genesis_ref).expect("empty op snapshot"),

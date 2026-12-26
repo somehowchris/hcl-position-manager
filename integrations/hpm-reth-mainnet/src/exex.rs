@@ -50,7 +50,7 @@ use hpm_exex_indexer::{
     DEFAULT_EXEX_UNDO_DEPTH, DEFAULT_WATCHLIST_CHANNEL_CAPACITY, DiscoveredEntityRecord,
     DiscoveredPoolParams, ExExIndexerConfig, ExExIndexerEngine, ExExUndoWal,
     IndexerSubscriberReceiver, InitialLiquidity, PoolSnapshotMutator, SnapshotPublisher,
-    decode_univ2_slot8, decode_univ3_slot0, find_pool_by_address,
+    WalDurabilityPolicy, decode_univ2_slot8, decode_univ3_slot0, find_pool_by_address,
 };
 use hpm_exex_sentinel::{
     ActionLadderConfig, AdminMutationFlags, AntiGriefingConfig, AntiGriefingFlags, BidTierSpec,
@@ -1913,6 +1913,7 @@ where
     let mut idx_cfg = ExExIndexerConfig::new(Chain::EthereumMainnet, &config.data_dir);
     idx_cfg.max_undo_depth = config.max_undo_depth;
     idx_cfg.enable_channel3_replay = config.enable_channel3_replay;
+    idx_cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
     idx_cfg.publisher.rkyv_checkpoint_cadence_blocks = config.rkyv_checkpoint_cadence_blocks.max(1);
 
     let initial_pools = resolve_initial_indexer_pools(

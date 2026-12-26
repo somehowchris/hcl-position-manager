@@ -546,6 +546,7 @@ fn i15_01_five_level_nested_safe_weiroll_delegatecall_achieves_zero_wei_parity()
     let baseline = build_baseline_snapshot(chain, 24_000_100, g_hash);
     let mut cfg = ExExIndexerConfig::new(chain, dir.path());
     cfg.cross_verify_interval_blocks = 1; // force live Tier-A vs Tier-B cross-check!
+    cfg.wal_durability_policy = hpm_exex_indexer::WalDurabilityPolicy::Immediate;
     let mut engine = ExExIndexerEngine::open(cfg, baseline, Some(post_reader)).expect("open");
     engine
         .decoders_mut()
@@ -1118,6 +1119,7 @@ fn i15_05_adversarial_1_to_32_block_reorg_and_revert_bit_for_bit_restoration() {
     let mut cfg = ExExIndexerConfig::new(chain, dir.path());
     cfg.max_undo_depth = 32;
     cfg.cross_verify_interval_blocks = 0;
+    cfg.wal_durability_policy = hpm_exex_indexer::WalDurabilityPolicy::Immediate;
 
     let mut engine = ExExIndexerEngine::open(cfg.clone(), baseline, Some(reader)).expect("open");
     engine

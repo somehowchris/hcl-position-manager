@@ -14,7 +14,7 @@ use hpm_exex_core::{
     BlockStateDeltaHeader, BundleDiffView, CanonicalBlockFrame, CanonicalStateReader,
     ChainFeedEvent, CommittedBlockTransition, CommittedReceiptLog, DiscoveredEntityEvent,
     DiscoveredEntityKind, ExExCheckpoint, IndexerIpcEvent, ProtocolRiskSignal,
-    PublishedSnapshotHeader, SentinelWatchlistSync, WatchlistAck,
+    PublishedSnapshotHeader, RiskSeverity, SentinelWatchlistSync, WatchlistAck,
 };
 use hpm_indexer::ReversibleAuxiliaryDelta;
 use hpm_pool_state::{
@@ -66,7 +66,7 @@ pub struct ExExIndexerConfig {
     /// Whether to invoke Channel-3 selective `evm2` replay when a canonical state reader is
     /// attached (`true` in production).
     pub enable_channel3_replay: bool,
-    /// `redb` WAL durability policy (defaults to [`WalDurabilityPolicy::Immediate`]).
+    /// `redb` WAL durability policy (defaults to bounded [`WalDurabilityPolicy::GroupCommit`]).
     pub wal_durability_policy: WalDurabilityPolicy,
 }
 
@@ -84,7 +84,7 @@ impl ExExIndexerConfig {
             cross_verify_interval_blocks: CROSS_VERIFY_INTERVAL_BLOCKS,
             protocol_risk_thresholds: ProtocolRiskThresholds::default(),
             enable_channel3_replay: true,
-            wal_durability_policy: WalDurabilityPolicy::Immediate,
+            wal_durability_policy: WalDurabilityPolicy::default(),
         }
     }
 }
@@ -1139,22 +1139,35 @@ impl ExExIndexerEngine {
             rkyv_snapshot_file: &staged.header().rkyv_snapshot_path,
             watchlist_revision: self.watchlist_revision,
         };
-        let (committed_ckpt, barrier_opt) =
-            match self.wal.commit_block_with_policy_and_subsystem_state(
+        let force_durable = has_structural_amm_admission
+            || risk_signals
+                .iter()
+                .any(|sig| sig.severity == RiskSeverity::Critical);
+        let commit_res = if force_durable {
+            self.wal
+                .commit_block_atomic_with_subsystem_state(
+                    &wal_input,
+                    subsystem_snapshot_opt.as_ref(),
+                )
+                .map(|(ckpt, barrier)| (ckpt, Some(barrier)))
+        } else {
+            self.wal.commit_block_with_policy_and_subsystem_state(
                 &wal_input,
                 subsystem_snapshot_opt.as_ref(),
-            ) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    self.rollback_uncommitted_subsystems(
-                        &discovery_outcome.undo,
-                        &bridge_outcome.undo,
-                        &protocol_outcome.undo,
-                        pool_index_rollback,
-                    );
-                    return Err(err);
-                }
-            };
+            )
+        };
+        let (committed_ckpt, barrier_opt) = match commit_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.rollback_uncommitted_subsystems(
+                    &discovery_outcome.undo,
+                    &bridge_outcome.undo,
+                    &protocol_outcome.undo,
+                    pool_index_rollback,
+                );
+                return Err(err);
+            }
+        };
         self.checkpoint = committed_ckpt;
         self.last_persisted_subsystem_epochs = current_subsystem_epochs;
 
@@ -1292,9 +1305,10 @@ impl ExExIndexerEngine {
         )?;
 
         // Phase 2: Compute the exact unwound ancestor snapshots on staging copies without mutating
-        // `self` until both `.rkyv` files AND the WAL revert transaction succeed!
-        let working_bytes = self.working_pools.to_rkyv_bytes()?;
-        let mut next_pools = PoolSnapshot::from_rkyv_bytes(working_bytes.as_slice())?;
+        // `self.working_pools` (or subsystem state) until both `.rkyv` files AND the WAL revert
+        // transaction succeed! Avoids the full `rkyv` serialize+deserialize round-trip clone by
+        // reusing double-buffered `spare_pools` in-place when available or direct in-memory CoW
+        // `Arc::make_mut` otherwise.
         let mut next_discovery = UniversalDiscoveryEngine::for_chain(self.chain);
         next_discovery.restore_from_state_snapshot(self.discovery.state_snapshot());
         let mut next_bridges = BridgeStateIndexer::for_chain(self.chain);
@@ -1304,21 +1318,7 @@ impl ExExIndexerEngine {
         next_protocols.restore_from_full_state(&self.protocols.full_state_snapshot());
 
         let mut reorged_entity_keys = Vec::new();
-        let mut structural_unwound = false;
         for entry in &plan.entries_desc {
-            if let Some(pre_bytes) = &entry.pool_undo.pre_block_snapshot_rkyv {
-                next_pools = PoolSnapshot::from_rkyv_bytes(pre_bytes)?;
-                structural_unwound = true;
-            } else {
-                apply_reverse_deltas(
-                    &mut next_pools,
-                    core::slice::from_ref(&entry.pool_undo.block_delta),
-                )?;
-                let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
-                reverse_aux_delta_onto_snapshot(&mut next_pools, &aux)?;
-                next_pools.header = entry.pool_undo.prev_header;
-            }
-
             let disc_keys = next_discovery.apply_undo(&entry.discovery_undo);
             reorged_entity_keys.extend(disc_keys);
             next_bridges.apply_undo(&entry.bridge_undo);
@@ -1327,7 +1327,154 @@ impl ExExIndexerEngine {
 
         let expected_snap_header =
             block_header_to_snapshot_header(self.chain, plan.restored_header);
-        PoolSnapshotMutator::finalize_and_validate(&mut next_pools, expected_snap_header)?;
+        let last_structural_idx = plan
+            .entries_desc
+            .iter()
+            .rposition(|e| e.pool_undo.pre_block_snapshot_rkyv.is_some());
+        let structural_unwound = last_structural_idx.is_some();
+        let mut touched_revert_pids: Vec<PoolId> = Vec::new();
+
+        let mut next_pools_arc: Arc<PoolSnapshot> = if let Some(struct_idx) = last_structural_idx {
+            let pre_bytes = plan
+                .entries_desc
+                .get(struct_idx)
+                .and_then(|e| e.pool_undo.pre_block_snapshot_rkyv.as_deref())
+                .ok_or_else(|| {
+                    ExExIndexerError::WalOrCheckpointCorrupt(
+                        "missing structural pre-block snapshot bytes".to_owned(),
+                    )
+                })?;
+            let mut pools = PoolSnapshot::from_rkyv_bytes(pre_bytes)?;
+            for entry in plan.entries_desc.iter().skip(struct_idx.saturating_add(1)) {
+                apply_reverse_deltas(
+                    &mut pools,
+                    core::slice::from_ref(&entry.pool_undo.block_delta),
+                )?;
+                let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                reverse_aux_delta_onto_snapshot(&mut pools, &aux)?;
+                pools.header = entry.pool_undo.prev_header;
+            }
+            Arc::new(pools)
+        } else if plan.entries_desc.is_empty() {
+            Arc::clone(&self.working_pools)
+        } else {
+            let mut reused_spare = false;
+            let mut pools_arc = if let Some(mut spare) = self.spare_pools.take() {
+                if let Some(spare_mut) = Arc::get_mut(&mut spare) {
+                    let pending_len = self.pending_spare_deltas.len();
+                    let spare_block = spare_mut.header.block_number;
+                    if pending_len > 0
+                        && pending_len <= plan.entries_desc.len()
+                        && spare_block >= target_block_number
+                        && plan
+                            .entries_desc
+                            .get(pending_len.saturating_sub(1))
+                            .is_some_and(|e| e.pool_undo.prev_header == spare_mut.header)
+                    {
+                        for entry in plan.entries_desc.iter().take(pending_len) {
+                            let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                            collect_delta_touched_pool_ids(
+                                spare_mut,
+                                &entry.pool_undo.block_delta,
+                                &aux,
+                                &mut touched_revert_pids,
+                            );
+                        }
+                        for entry in plan.entries_desc.iter().skip(pending_len) {
+                            apply_reverse_deltas(
+                                spare_mut,
+                                core::slice::from_ref(&entry.pool_undo.block_delta),
+                            )?;
+                            let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                            reverse_aux_delta_onto_snapshot(spare_mut, &aux)?;
+                            collect_delta_touched_pool_ids(
+                                spare_mut,
+                                &entry.pool_undo.block_delta,
+                                &aux,
+                                &mut touched_revert_pids,
+                            );
+                            spare_mut.header = entry.pool_undo.prev_header;
+                        }
+                        self.pending_spare_deltas.clear();
+                        reused_spare = true;
+                        spare
+                    } else {
+                        let mut caught_up = true;
+                        for catchup in self.pending_spare_deltas.drain(..) {
+                            if apply_forward_delta(spare_mut, &catchup.block_delta).is_err()
+                                || forward_aux_delta_onto_snapshot(spare_mut, &catchup.aux_delta)
+                                    .is_err()
+                            {
+                                caught_up = false;
+                                break;
+                            }
+                            spare_mut.header = catchup.next_header;
+                        }
+                        if caught_up && spare_mut.header == self.working_pools.header {
+                            for entry in &plan.entries_desc {
+                                apply_reverse_deltas(
+                                    spare_mut,
+                                    core::slice::from_ref(&entry.pool_undo.block_delta),
+                                )?;
+                                let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                                reverse_aux_delta_onto_snapshot(spare_mut, &aux)?;
+                                collect_delta_touched_pool_ids(
+                                    spare_mut,
+                                    &entry.pool_undo.block_delta,
+                                    &aux,
+                                    &mut touched_revert_pids,
+                                );
+                                spare_mut.header = entry.pool_undo.prev_header;
+                            }
+                            reused_spare = true;
+                            spare
+                        } else {
+                            self.pending_spare_deltas.clear();
+                            Arc::clone(&self.working_pools)
+                        }
+                    }
+                } else {
+                    self.pending_spare_deltas.clear();
+                    Arc::clone(&self.working_pools)
+                }
+            } else {
+                self.pending_spare_deltas.clear();
+                Arc::clone(&self.working_pools)
+            };
+
+            if !reused_spare {
+                let pools_mut = Arc::make_mut(&mut pools_arc);
+                for entry in &plan.entries_desc {
+                    apply_reverse_deltas(
+                        pools_mut,
+                        core::slice::from_ref(&entry.pool_undo.block_delta),
+                    )?;
+                    let aux = decode_aux_delta(&entry.pool_undo.aux_delta_rkyv)?;
+                    reverse_aux_delta_onto_snapshot(pools_mut, &aux)?;
+                    collect_delta_touched_pool_ids(
+                        pools_mut,
+                        &entry.pool_undo.block_delta,
+                        &aux,
+                        &mut touched_revert_pids,
+                    );
+                    pools_mut.header = entry.pool_undo.prev_header;
+                }
+            }
+            pools_arc
+        };
+
+        if structural_unwound {
+            PoolSnapshotMutator::finalize_and_validate(
+                Arc::make_mut(&mut next_pools_arc),
+                expected_snap_header,
+            )?;
+        } else if !plan.entries_desc.is_empty() {
+            PoolSnapshotMutator::finalize_and_validate_incremental(
+                Arc::make_mut(&mut next_pools_arc),
+                expected_snap_header,
+                &touched_revert_pids,
+            )?;
+        }
         next_bridges.set_head(
             plan.restored_header.block_number,
             plan.restored_header.block_hash,
@@ -1337,7 +1484,6 @@ impl ExExIndexerEngine {
             plan.restored_header.block_hash,
         );
 
-        let next_pools_arc = Arc::new(next_pools);
         let unwound_subsystems = build_subsystem_state_snapshot(
             self.chain,
             plan.restored_header.block_number,
@@ -1414,6 +1560,48 @@ impl ExExIndexerEngine {
             copy_published_header(&pub_outcome.snapshot.header),
             pub_outcome.warnings,
         ))
+    }
+}
+
+fn collect_delta_touched_pool_ids(
+    snapshot: &PoolSnapshot,
+    block_delta: &ReversibleBlockDelta,
+    aux: &ReversibleAuxiliaryDelta,
+    out: &mut Vec<PoolId>,
+) {
+    for d in &block_delta.uni_v2_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = snapshot.uni_v2.pool_ids.get(row)
+        {
+            out.push(pid);
+        }
+    }
+    for d in &block_delta.clmm_deltas {
+        if let Ok(row) = usize::try_from(d.row_index) {
+            let pid_opt = match d.protocol {
+                PoolKindTag::UniV3 => snapshot.uni_v3.pool_ids.get(row).copied(),
+                PoolKindTag::AeroCl => snapshot.aero_cl.pool_ids.get(row).copied(),
+                PoolKindTag::UniV4 => snapshot.uni_v4.clmm.pool_ids.get(row).copied(),
+                _ => None,
+            };
+            if let Some(pid) = pid_opt {
+                out.push(pid);
+            }
+        }
+    }
+    for d in &aux.aero_v2_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = snapshot.aero_v2.pool_ids.get(row)
+        {
+            out.push(pid);
+        }
+    }
+    for d in &aux.erc4626_deltas {
+        if let Ok(row) = usize::try_from(d.row_index)
+            && let Some(&pid) = snapshot.erc4626.pool_ids.get(row)
+        {
+            out.push(pid);
+        }
     }
 }
 
@@ -2495,6 +2683,7 @@ mod tests {
         let mut cfg = ExExIndexerConfig::new(chain, dir.path());
         cfg.max_undo_depth = 16;
         cfg.cross_verify_interval_blocks = 0;
+        cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
 
         let mut engine = ExExIndexerEngine::open(
             cfg.clone(),
@@ -3054,6 +3243,7 @@ mod tests {
 
         let mut cfg = ExExIndexerConfig::new(chain, dir.path());
         cfg.cross_verify_interval_blocks = 0;
+        cfg.wal_durability_policy = WalDurabilityPolicy::Immediate;
         let mut engine = ExExIndexerEngine::open(
             cfg,
             initial,
@@ -3849,5 +4039,160 @@ mod tests {
             vec!["BlockDelta", "SnapshotPublished"],
             "BlockDelta MUST be delivered strictly before SnapshotPublished on lane_id = 1"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies warm spare-buffer revert and cold back-to-back revert bit-for-bit parity under default GroupCommit"
+    )]
+    fn group_commit_engine_warm_and_cold_reorg_unwind_matches_anchor_bit_for_bit() {
+        let dir = tempdir().expect("tempdir");
+        let chain = Chain::Base;
+        let hash_100 = B256::repeat_byte(0x95);
+        let initial = build_baseline_snapshot(chain, 100, hash_100);
+        let (db, pool_codehash) = seed_univ2_witness();
+
+        // Uses default GroupCommit policy!
+        let mut cfg = ExExIndexerConfig::new(chain, dir.path());
+        cfg.cross_verify_interval_blocks = 0;
+        cfg.publisher.rkyv_checkpoint_cadence_blocks = 100;
+        let mut engine = ExExIndexerEngine::open(
+            cfg,
+            initial,
+            Some(CanonicalStateReader::InMemoryFixture(db)),
+        )
+        .expect("open default GroupCommit engine");
+        engine.decoders_mut().pin_binding(
+            UNIV2_POOL_ADDR,
+            pool_codehash,
+            crate::materialize::SlotLayoutKind::UniV2PackedSlot8,
+        );
+
+        let hash_101 = B256::repeat_byte(0x96);
+        let frame_101 = mk_frame(chain, 101, hash_100, hash_101, 1_750_000_002);
+        let ref_101 = frame_101.header;
+        let out_101 = engine
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: vec![frame_101],
+                diff: Arc::new(BundleDiffView {
+                    first_block: 101,
+                    storage_diffs: vec![StorageSlotDiff {
+                        address: UNIV2_POOL_ADDR,
+                        slot: U256::from(8u64),
+                        prev_value: crate::materialize::encode_univ2_slot8(
+                            1_000_000,
+                            2_000_000,
+                            1_750_000_000,
+                        ),
+                        next_value: crate::materialize::encode_univ2_slot8(
+                            1_100_000,
+                            1_900_000,
+                            1_750_000_002,
+                        ),
+                    }],
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("commit 101");
+        assert_eq!(out_101.finished_height_to_emit, None);
+        let anchor_101_bytes = engine.working_pools().to_rkyv_bytes().expect("anchor 101");
+
+        // Commit blocks 102..=105 (4 more reserve updates under GroupCommit).
+        let mut prev_hash = hash_101;
+        let mut prev_r0 = 1_100_000u128;
+        let mut prev_r1 = 1_900_000u128;
+        let mut block_refs = Vec::new();
+        for step in 2u64..=5u64 {
+            let blk = 100u64.saturating_add(step);
+            let next_hash = B256::repeat_byte(0x95u8.wrapping_add(u8::try_from(step).unwrap_or(0)));
+            let next_r0 = prev_r0.saturating_add(100_000);
+            let next_r1 = prev_r1.saturating_sub(50_000);
+            let ts = 1_750_000_000u64.saturating_add(step.saturating_mul(2));
+            let frame = mk_frame(chain, blk, prev_hash, next_hash, ts);
+            block_refs.push(frame.header);
+            let out = engine
+                .process_event(ChainFeedEvent::CanonicalCommitted {
+                    chain,
+                    blocks: vec![frame],
+                    diff: Arc::new(BundleDiffView {
+                        first_block: blk,
+                        storage_diffs: vec![StorageSlotDiff {
+                            address: UNIV2_POOL_ADDR,
+                            slot: U256::from(8u64),
+                            prev_value: crate::materialize::encode_univ2_slot8(
+                                prev_r0,
+                                prev_r1,
+                                u32::try_from(ts.saturating_sub(2)).unwrap_or(0),
+                            ),
+                            next_value: crate::materialize::encode_univ2_slot8(
+                                next_r0,
+                                next_r1,
+                                u32::try_from(ts).unwrap_or(0),
+                            ),
+                        }],
+                        ..BundleDiffView::default()
+                    }),
+                })
+                .expect("commit step");
+            assert_eq!(out.finished_height_to_emit, None);
+            prev_hash = next_hash;
+            prev_r0 = next_r0;
+            prev_r1 = next_r1;
+        }
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_500_000)
+        );
+
+        // 1. Warm 1-block revert (105 -> 104): reuses double-buffered `spare_pools` in-place!
+        let ref_104 = *block_refs.get(2).expect("ref 104");
+        let ref_105 = *block_refs.get(3).expect("ref 105");
+        let rev_warm = engine
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: vec![ref_105],
+                reverted_to: ref_104,
+            })
+            .expect("warm 1-block revert");
+        assert_eq!(rev_warm.finished_height_to_emit, None);
+        assert_eq!(engine.checkpoint().block_number, 104);
+        assert_eq!(engine.checkpoint().finished_height, 100);
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve0.first().copied(),
+            Some(1_400_000)
+        );
+        assert_eq!(
+            engine.working_pools().uni_v2.reserve1.first().copied(),
+            Some(1_750_000)
+        );
+
+        // 2. Cold back-to-back 3-block revert (104 -> 101): `spare_pools` is None, uses direct CoW
+        //    `Arc::make_mut` without `rkyv` round-trip clone -> MUST match anchor 101 bit-for-bit!
+        let rev_cold = engine
+            .process_event(ChainFeedEvent::CanonicalReverted {
+                chain,
+                reverted_blocks: block_refs.get(0..3).expect("102..=104").to_vec(),
+                reverted_to: ref_101,
+            })
+            .expect("cold 3-block revert");
+        assert_eq!(rev_cold.finished_height_to_emit, None);
+        assert_eq!(engine.checkpoint().block_number, 101);
+        assert_eq!(engine.checkpoint().finished_height, 100);
+        let restored_101_bytes = engine
+            .working_pools()
+            .to_rkyv_bytes()
+            .expect("restored 101");
+        assert_eq!(
+            restored_101_bytes.as_slice(),
+            anchor_101_bytes.as_slice(),
+            "warm + cold zero-rkyv reverts must restore anchor PoolSnapshot bit-for-bit"
+        );
+
+        // 3. Explicit flush_durable advances FinishedHeight monotonically from 100 -> 101!
+        let flushed = engine.flush_durable().expect("flush durable");
+        assert_eq!(flushed, Some(101));
+        assert_eq!(engine.checkpoint().finished_height, 101);
     }
 }
