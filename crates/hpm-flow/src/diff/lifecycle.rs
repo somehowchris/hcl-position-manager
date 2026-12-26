@@ -6,7 +6,8 @@
 //! no binding is decided by the ids discovery found (DD-40), and so is the create of a replace;
 //! a managed position the chain holds goes on to the per-attribute rules (`attr.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry as HashMapEntry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{Chain, ResourceAddress, ResourceTypeRef, RunId, UnavailableReason};
@@ -91,44 +92,68 @@ enum Pending {
     No,
 }
 
+/// Claims recorded for one `(type_ref, chain, nft_id)` across `records.bindings`.
+#[derive(Debug)]
+enum BoundClaim<'a> {
+    /// Claimed only by unmanaged binding(s).
+    UnmanagedOnly,
+    /// Claimed by a single managed binding (avoids a heap `Vec` in the common unshared case).
+    ManagedOne(&'a ResourceAddress),
+    /// Claimed by two or more managed bindings, in ascending address order (`E6104 SharedId`).
+    ManagedMany(Vec<&'a ResourceAddress>),
+}
+
 /// The inputs every position of one diff reads, indexed once.
 #[derive(Debug)]
 pub(super) struct Inputs<'a> {
     /// Provider specs by resource type.
     specs: &'a ResourceSpecs,
-    /// The holder's records.
-    records: &'a StateSnapshot,
     /// What outstanding transactions and active runs touch.
     touched: Touched<'a>,
-    /// The managed positions bound to each NFT id, by resource type and chain, in address
-    /// order.
-    bound_ids: BTreeMap<(&'a ResourceTypeRef, Chain, U256), Vec<&'a ResourceAddress>>,
-    /// Every bound NFT id claimed by any binding (managed or unmanaged) of `(type_ref, chain)`.
-    claimed_ids: BTreeSet<(&'a ResourceTypeRef, Chain, U256)>,
+    /// Every bound NFT id claimed by any binding (managed or unmanaged) of `(type_ref, chain)`,
+    /// together with the managed positions bound to it in ascending address order.
+    bound_claims: HashMap<(&'a ResourceTypeRef, Chain, U256), BoundClaim<'a>>,
 }
 
 impl<'a> Inputs<'a> {
     /// Indexes the records once for every position.
     pub(super) fn new(specs: &'a ResourceSpecs, records: &'a StateSnapshot) -> Self {
-        let mut bound_ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        let mut claimed_ids: BTreeSet<(&'a ResourceTypeRef, Chain, U256)> = BTreeSet::new();
+        let mut bound_claims: HashMap<(&'a ResourceTypeRef, Chain, U256), BoundClaim<'a>> =
+            HashMap::new();
         for (address, binding) in &records.bindings {
             if let BindingIdentity::Bound { id } = binding.identity {
-                claimed_ids.insert((&binding.type_ref, binding.chain, id));
-                if binding.management == Management::Managed {
-                    bound_ids
-                        .entry((&binding.type_ref, binding.chain, id))
-                        .or_default()
-                        .push(address);
+                let key = (&binding.type_ref, binding.chain, id);
+                match bound_claims.entry(key) {
+                    HashMapEntry::Vacant(slot) => {
+                        let claim = match binding.management {
+                            Management::Managed => BoundClaim::ManagedOne(address),
+                            Management::Unmanaged => BoundClaim::UnmanagedOnly,
+                        };
+                        slot.insert(claim);
+                    }
+                    HashMapEntry::Occupied(mut slot) => {
+                        if binding.management == Management::Managed {
+                            let claim = slot.get_mut();
+                            match claim {
+                                BoundClaim::UnmanagedOnly => {
+                                    *claim = BoundClaim::ManagedOne(address);
+                                }
+                                BoundClaim::ManagedOne(first) => {
+                                    *claim = BoundClaim::ManagedMany(vec![*first, address]);
+                                }
+                                BoundClaim::ManagedMany(positions) => {
+                                    positions.push(address);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         Self {
             specs,
-            records,
             touched: Touched::new(records),
-            bound_ids,
-            claimed_ids,
+            bound_claims,
         }
     }
 
@@ -147,14 +172,17 @@ impl<'a> Inputs<'a> {
         let BindingIdentity::Bound { id } = binding.identity else {
             return Ok(());
         };
-        match self.bound_ids.get(&(&binding.type_ref, binding.chain, id)) {
-            Some(positions) if positions.len() > 1 => {
+        match self
+            .bound_claims
+            .get(&(&binding.type_ref, binding.chain, id))
+        {
+            Some(BoundClaim::ManagedMany(positions)) => {
                 Err(DiffError::ImportRequired(ImportReason::SharedId {
                     id,
                     positions: positions.iter().copied().cloned().collect(),
                 }))
             }
-            Some(_) | None => Ok(()),
+            Some(BoundClaim::UnmanagedOnly | BoundClaim::ManagedOne(_)) | None => Ok(()),
         }
     }
 }
@@ -165,9 +193,9 @@ pub(super) fn classify(
     inputs: &Inputs<'_>,
     address: &ResourceAddress,
     desired: Option<&DesiredResource>,
+    binding: Option<&BindingRecord>,
     observed: &ObservedState,
 ) -> Verdict {
-    let binding = inputs.records.bindings.get(address);
     let Some(chain) = desired
         .map(|desired| desired.chain)
         .or_else(|| binding.map(|binding| binding.chain))
@@ -416,8 +444,8 @@ fn unbound_ids(
         .copied()
         .filter(|&id| {
             !inputs
-                .claimed_ids
-                .contains(&(&desired.type_ref, desired.chain, id))
+                .bound_claims
+                .contains_key(&(&desired.type_ref, desired.chain, id))
         })
         .collect())
 }
@@ -538,28 +566,51 @@ fn remove(
 /// names and those of its run; an active run touches the positions its intents and buckets
 /// name. An outstanding record that names no position and whose run is not in the records
 /// touches every position on its chain, so a store that lost a run fails closed.
+const fn chain_bit(chain: Chain) -> u8 {
+    match chain {
+        Chain::EthereumMainnet => 1 << 0,
+        Chain::Base => 1 << 1,
+        Chain::Optimism => 1 << 2,
+        Chain::ArbitrumOne => 1 << 3,
+    }
+}
+
 #[derive(Debug)]
 struct Touched<'a> {
     /// Positions touched by name.
-    positions: BTreeSet<&'a ResourceAddress>,
-    /// Chains every position of which is touched.
-    chains: BTreeSet<Chain>,
+    positions: HashSet<&'a ResourceAddress>,
+    /// Bitmask of chains every position of which is touched.
+    chains_mask: u8,
 }
 
 impl<'a> Touched<'a> {
     /// Indexes the outstanding records and active runs of `records`.
     fn new(records: &'a StateSnapshot) -> Self {
-        let runs: BTreeMap<RunId, &ApplyRun> =
-            records.runs.iter().map(|run| (run.run, run)).collect();
+        let has_outstanding = records
+            .pending
+            .iter()
+            .any(|record| is_outstanding(&record.state));
         let mut touched = Self {
-            positions: records
-                .runs
-                .iter()
-                .filter(|run| is_active(&run.state))
-                .flat_map(run_positions)
-                .collect(),
-            chains: BTreeSet::new(),
+            positions: HashSet::new(),
+            chains_mask: 0,
         };
+        if !has_outstanding {
+            for run in &records.runs {
+                if is_active(&run.state) {
+                    touched.positions.extend(run_positions(run));
+                }
+            }
+            return touched;
+        }
+
+        let mut runs: HashMap<RunId, &'a ApplyRun> = HashMap::with_capacity(records.runs.len());
+        let mut expanded_runs: HashSet<RunId> = HashSet::new();
+        for run in &records.runs {
+            runs.insert(run.run, run);
+            if is_active(&run.state) && expanded_runs.insert(run.run) {
+                touched.positions.extend(run_positions(run));
+            }
+        }
         for record in records
             .pending
             .iter()
@@ -568,9 +619,13 @@ impl<'a> Touched<'a> {
             let named = pending_positions(&record.kind);
             touched.positions.extend(named);
             match runs.get(&record.run) {
-                Some(run) => touched.positions.extend(run_positions(run)),
+                Some(run) => {
+                    if expanded_runs.insert(record.run) {
+                        touched.positions.extend(run_positions(run));
+                    }
+                }
                 None if named.is_empty() => {
-                    touched.chains.insert(record.chain);
+                    touched.chains_mask |= chain_bit(record.chain);
                 }
                 None => {}
             }
@@ -580,7 +635,7 @@ impl<'a> Touched<'a> {
 
     /// The pending column for the position at `address` on `chain`.
     fn touches(&self, address: &ResourceAddress, chain: Chain) -> Pending {
-        if self.positions.contains(address) || self.chains.contains(&chain) {
+        if (self.chains_mask & chain_bit(chain)) != 0 || self.positions.contains(address) {
             Pending::Yes
         } else {
             Pending::No
