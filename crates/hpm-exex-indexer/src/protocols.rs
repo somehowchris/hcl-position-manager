@@ -22,6 +22,7 @@ use std::path::Path;
 
 use alloy_primitives::{Address, B256, I256, U256};
 use alloy_sol_types::{SolEvent, sol};
+use hashbrown::{HashMap, HashSet};
 use hpm_domain::{Chain, ProtocolId};
 use hpm_exex_core::{
     BundleDiffView, CanonicalBlockFrame, ProtocolRiskKind, ProtocolRiskSignal, RiskSeverity,
@@ -32,6 +33,7 @@ use hpm_pool_state::{AddressBytes, B256Bytes, I256Bytes, U256Bytes};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use smallvec::SmallVec;
 
 use crate::bridges::write_bytes_crash_atomic;
 use crate::error::ExExIndexerError;
@@ -450,6 +452,54 @@ pub struct ProtocolIndexerStateSnapshot {
     pub morpho_watched_markets: Vec<(AddressBytes, B256Bytes)>,
 }
 
+/// Lazy O(1) lookup index over watched Morpho Blue `(morpho_contract, market_id)` pairs and
+/// their precomputed storage slots (`[slot0, slot1, slot2]`).
+///
+/// Stored behind `Option<MorphoWatchIndex>` so [`ProtocolStateIndexer::new`] remains `const fn`
+/// with zero heap allocation when no Morpho Blue markets are watched.
+#[derive(Clone, Debug, Default)]
+struct MorphoWatchIndex {
+    /// O(1) deduplication set over `(morpho_contract, market_id)`.
+    watched_set: HashSet<(Address, B256)>,
+    /// Distinct watched Morpho Blue singleton contract addresses in registration order.
+    watched_addrs: SmallVec<[Address; 2]>,
+    /// Per-Morpho-contract slot lookup mapping `slot -> (market_idx, slot_kind)` where
+    /// `slot_kind` is `0`, `1`, or `2` corresponding to `morpho_blue_market_slots`.
+    slots_by_addr: HashMap<Address, HashMap<U256, (usize, u8)>>,
+}
+
+impl MorphoWatchIndex {
+    fn with_capacity(expected_markets: usize) -> Self {
+        Self {
+            watched_set: HashSet::with_capacity(expected_markets),
+            watched_addrs: SmallVec::new(),
+            slots_by_addr: HashMap::with_capacity(1),
+        }
+    }
+
+    fn insert_slots(
+        &mut self,
+        morpho_addr: Address,
+        market_idx: usize,
+        slots: [U256; 3],
+        expected_markets_for_first_addr: usize,
+    ) {
+        let [s0, s1, s2] = slots;
+        let is_first_addr = self.watched_addrs.is_empty();
+        let slot_map = self.slots_by_addr.entry(morpho_addr).or_insert_with(|| {
+            self.watched_addrs.push(morpho_addr);
+            if is_first_addr && expected_markets_for_first_addr > 0 {
+                HashMap::with_capacity(expected_markets_for_first_addr.saturating_mul(3))
+            } else {
+                HashMap::new()
+            }
+        });
+        slot_map.insert(s0, (market_idx, 0));
+        slot_map.insert(s1, (market_idx, 1));
+        slot_map.insert(s2, (market_idx, 2));
+    }
+}
+
 /// Extended protocol state indexer maintaining lending markets, vaults, staking gauges, oracles,
 /// and governance timelocks with exact reorg unwind and `lane_id = 0` risk alert generation.
 #[derive(Clone, Debug)]
@@ -466,6 +516,8 @@ pub struct ProtocolStateIndexer {
     /// Tracked Morpho Blue `(morpho_contract, market_id, [slot0, slot1, slot2])` tuples watched
     /// directly in Channel 2 (slots precomputed once at registration).
     morpho_watched_markets: Vec<(Address, B256, [U256; 3])>,
+    /// Lazy O(1) Morpho watch index synchronized with `morpho_watched_markets`.
+    morpho_watch_index: Option<MorphoWatchIndex>,
     /// Monotonic mutation epoch incremented whenever tracked protocol state changes.
     state_epoch: u64,
 }
@@ -485,6 +537,7 @@ impl ProtocolStateIndexer {
             oracles: BTreeMap::new(),
             timelock_ops: BTreeMap::new(),
             morpho_watched_markets: Vec::new(),
+            morpho_watch_index: None,
             state_epoch: 0,
         }
     }
@@ -514,7 +567,11 @@ impl ProtocolStateIndexer {
 
     /// Iterates over all tracked Morpho Blue singleton contract addresses.
     pub fn watched_morpho_singletons(&self) -> impl Iterator<Item = Address> + '_ {
-        self.morpho_watched_markets.iter().map(|(addr, _, _)| *addr)
+        self.morpho_watch_index
+            .as_ref()
+            .map_or(&[][..], |idx| idx.watched_addrs.as_slice())
+            .iter()
+            .copied()
     }
 
     /// Iterates over all tracked lending, vault, gauge, and timelock contract addresses.
@@ -585,18 +642,52 @@ impl ProtocolStateIndexer {
             self.timelock_ops.insert(key, *op);
         }
         self.morpho_watched_markets.clear();
-        for &(addr, id) in &snap.morpho_watched_markets {
-            let morpho_addr = addr.to_address();
-            let market_id = id.to_b256();
-            if !self
-                .morpho_watched_markets
-                .iter()
-                .any(|(a, m, _)| *a == morpho_addr && *m == market_id)
-            {
-                let slots = morpho_blue_market_slots(market_id);
-                self.morpho_watched_markets
-                    .push((morpho_addr, market_id, slots));
+        if snap.morpho_watched_markets.is_empty() {
+            self.morpho_watch_index = None;
+        } else {
+            let expected = snap.morpho_watched_markets.len();
+            self.morpho_watched_markets.reserve(expected);
+            let mut index = MorphoWatchIndex::with_capacity(expected);
+            let single_morpho_addr =
+                snap.morpho_watched_markets
+                    .first()
+                    .and_then(|&(first_addr, _)| {
+                        snap.morpho_watched_markets
+                            .iter()
+                            .all(|&(a, _)| a == first_addr)
+                            .then(|| first_addr.to_address())
+                    });
+            if let Some(morpho_addr) = single_morpho_addr {
+                index.watched_addrs.push(morpho_addr);
+                let mut slot_map = HashMap::with_capacity(expected.saturating_mul(3));
+                for &(_, id) in &snap.morpho_watched_markets {
+                    let market_id = id.to_b256();
+                    if index.watched_set.insert((morpho_addr, market_id)) {
+                        let slots = morpho_blue_market_slots(market_id);
+                        let [s0, s1, s2] = slots;
+                        let market_idx = self.morpho_watched_markets.len();
+                        self.morpho_watched_markets
+                            .push((morpho_addr, market_id, slots));
+                        slot_map.insert(s0, (market_idx, 0));
+                        slot_map.insert(s1, (market_idx, 1));
+                        slot_map.insert(s2, (market_idx, 2));
+                    }
+                }
+                index.slots_by_addr.insert(morpho_addr, slot_map);
+            } else {
+                for &(addr, id) in &snap.morpho_watched_markets {
+                    let morpho_addr = addr.to_address();
+                    let market_id = id.to_b256();
+                    if index.watched_set.insert((morpho_addr, market_id)) {
+                        let slots = morpho_blue_market_slots(market_id);
+                        let market_idx = self.morpho_watched_markets.len();
+                        self.morpho_watched_markets
+                            .push((morpho_addr, market_id, slots));
+                        index.insert_slots(morpho_addr, market_idx, slots, expected);
+                    }
+                }
             }
+            self.morpho_watch_index = Some(index);
         }
         self.state_epoch = self.state_epoch.wrapping_add(1);
     }
@@ -614,14 +705,15 @@ impl ProtocolStateIndexer {
     /// Registers a Morpho Blue `(morpho_contract, market_id)` for direct Channel-2 slot `3`
     /// tracking, precomputing its three `keccak256(id, 3) + {0, 1, 2}` storage slots once.
     pub fn register_morpho_market(&mut self, morpho_contract: Address, market_id: B256) {
-        if !self
-            .morpho_watched_markets
-            .iter()
-            .any(|(addr, id, _)| *addr == morpho_contract && *id == market_id)
-        {
+        let index = self
+            .morpho_watch_index
+            .get_or_insert_with(MorphoWatchIndex::default);
+        if index.watched_set.insert((morpho_contract, market_id)) {
             let slots = morpho_blue_market_slots(market_id);
+            let market_idx = self.morpho_watched_markets.len();
             self.morpho_watched_markets
                 .push((morpho_contract, market_id, slots));
+            index.insert_slots(morpho_contract, market_idx, slots, 0);
             self.state_epoch = self.state_epoch.wrapping_add(1);
         }
     }
@@ -757,82 +849,35 @@ impl ProtocolStateIndexer {
         };
 
         // 1. Direct Channel-2 Morpho Blue slot-3 updates (zero logs needed!)
-        for idx in 0..self.morpho_watched_markets.len() {
-            let Some(&(morpho_addr, market_id, [s0, s1, s2])) =
-                self.morpho_watched_markets.get(idx)
-            else {
-                break;
-            };
-            let mut w0 = None;
-            let mut w1 = None;
-            let mut w2 = None;
-            if let Some(diffs) = extracted.ch2.storage_by_address.get(&morpho_addr) {
-                for d in diffs {
-                    if d.slot == s0 {
-                        w0 = Some(d.next_value);
-                    } else if d.slot == s1 {
-                        w1 = Some(d.next_value);
-                    } else if d.slot == s2 {
-                        w2 = Some(d.next_value);
-                    }
-                }
-            } else {
-                for d in &diff.storage_diffs {
-                    if d.address != morpho_addr || d.prev_value == d.next_value {
-                        continue;
-                    }
-                    if d.slot == s0 {
-                        w0 = Some(d.next_value);
-                    } else if d.slot == s1 {
-                        w1 = Some(d.next_value);
-                    } else if d.slot == s2 {
-                        w2 = Some(d.next_value);
-                    }
-                }
+        let mut touched_morpho = self.collect_touched_morpho_writes(diff, extracted);
+        if !touched_morpho.is_empty() {
+            if touched_morpho.len() > 1 {
+                // Stable sort preserves exact intra-block write order for last-write-wins parity
+                // while ordering market updates identically to `0..morpho_watched_markets.len()`.
+                touched_morpho.sort_by_key(|&(idx, _, _)| idx);
             }
-            if w0.is_some() || w1.is_some() || w2.is_some() {
-                let key = lending_key(morpho_addr, Some(market_id), Address::ZERO);
-                let prev = self.lending_markets.get(&key).copied();
-                let decoded = decode_morpho_blue_market(
-                    w0.unwrap_or(U256::ZERO),
-                    w1.unwrap_or(U256::ZERO),
-                    w2.unwrap_or(U256::ZERO),
+            let mut pos: usize = 0;
+            while let Some(&(market_idx, first_kind, first_val)) = touched_morpho.get(pos) {
+                let mut words = [None, None, None];
+                if let Some(slot_opt) = words.get_mut(usize::from(first_kind)) {
+                    *slot_opt = Some(first_val);
+                }
+                pos = pos.saturating_add(1);
+                while let Some(&(next_idx, slot_kind, next_val)) = touched_morpho.get(pos) {
+                    if next_idx != market_idx {
+                        break;
+                    }
+                    if let Some(slot_opt) = words.get_mut(usize::from(slot_kind)) {
+                        *slot_opt = Some(next_val);
+                    }
+                    pos = pos.saturating_add(1);
+                }
+                self.apply_morpho_market_update(
+                    market_idx,
+                    words,
+                    frame.header.timestamp,
+                    &mut outcome,
                 );
-                let mut next = prev.unwrap_or_else(|| LendingMarketState {
-                    protocol_id: ProtocolId::MorphoBlue.as_u8(),
-                    market_address: AddressBytes::from(morpho_addr),
-                    market_id: Some(B256Bytes::from(market_id)),
-                    asset: AddressBytes::default(),
-                    total_supply_assets: U256Bytes::default(),
-                    total_borrow_assets: U256Bytes::default(),
-                    liquidity_index_ray: U256Bytes::default(),
-                    borrow_index_ray: U256Bytes::default(),
-                    supply_rate_ray: U256Bytes::default(),
-                    borrow_rate_ray: U256Bytes::default(),
-                    supply_cap: U256Bytes::default(),
-                    borrow_cap: U256Bytes::default(),
-                    ltv_bps: 0,
-                    liquidation_threshold_bps: 0,
-                    status_flags: LENDING_FLAG_ACTIVE | LENDING_FLAG_BORROWING_ENABLED,
-                    last_update_ts: frame.header.timestamp,
-                });
-                if w0.is_some() {
-                    next.total_supply_assets =
-                        U256Bytes::from(U256::from(decoded.total_supply_assets));
-                }
-                if w1.is_some() {
-                    next.total_borrow_assets =
-                        U256Bytes::from(U256::from(decoded.total_borrow_assets));
-                }
-                if w2.is_some() {
-                    next.last_update_ts =
-                        u64::try_from(decoded.last_update).unwrap_or(frame.header.timestamp);
-                }
-                self.lending_markets.insert(key, next);
-                outcome
-                    .undo
-                    .lending_diffs
-                    .push((B256Bytes::from(key), prev));
             }
         }
 
@@ -1277,6 +1322,135 @@ impl ProtocolStateIndexer {
         }
     }
 
+    fn collect_touched_morpho_writes(
+        &self,
+        diff: &BundleDiffView,
+        extracted: &BlockExtractionResult,
+    ) -> SmallVec<[(usize, u8, U256); 4]> {
+        let mut touched: SmallVec<[(usize, u8, U256); 4]> = SmallVec::new();
+        let Some(index) = self.morpho_watch_index.as_ref() else {
+            return touched;
+        };
+
+        let mut missing_addrs: SmallVec<[Address; 2]> = SmallVec::new();
+        for &morpho_addr in &index.watched_addrs {
+            if let Some(diffs) = extracted.ch2.storage_by_address.get(&morpho_addr) {
+                if let Some(slot_map) = index.slots_by_addr.get(&morpho_addr) {
+                    for d in diffs {
+                        if let Some(&(market_idx, slot_kind)) = slot_map.get(&d.slot) {
+                            touched.push((market_idx, slot_kind, d.next_value));
+                        }
+                    }
+                }
+            } else {
+                missing_addrs.push(morpho_addr);
+            }
+        }
+
+        if missing_addrs.len() == 1 {
+            if let Some(&target_addr) = missing_addrs.first() {
+                let mut slot_map: Option<&HashMap<U256, (usize, u8)>> = None;
+                for d in &diff.storage_diffs {
+                    if d.address != target_addr || d.prev_value == d.next_value {
+                        continue;
+                    }
+                    let slots = match slot_map {
+                        Some(s) => s,
+                        None => match index.slots_by_addr.get(&target_addr) {
+                            Some(s) => {
+                                slot_map = Some(s);
+                                s
+                            }
+                            None => break,
+                        },
+                    };
+                    if let Some(&(market_idx, slot_kind)) = slots.get(&d.slot) {
+                        touched.push((market_idx, slot_kind, d.next_value));
+                    }
+                }
+            }
+        } else if !missing_addrs.is_empty() {
+            if missing_addrs.len() <= 4 {
+                for d in &diff.storage_diffs {
+                    if d.prev_value == d.next_value || !missing_addrs.contains(&d.address) {
+                        continue;
+                    }
+                    if let Some(slot_map) = index.slots_by_addr.get(&d.address)
+                        && let Some(&(market_idx, slot_kind)) = slot_map.get(&d.slot)
+                    {
+                        touched.push((market_idx, slot_kind, d.next_value));
+                    }
+                }
+            } else {
+                let missing_set: HashSet<Address> = missing_addrs.iter().copied().collect();
+                for d in &diff.storage_diffs {
+                    if d.prev_value == d.next_value || !missing_set.contains(&d.address) {
+                        continue;
+                    }
+                    if let Some(slot_map) = index.slots_by_addr.get(&d.address)
+                        && let Some(&(market_idx, slot_kind)) = slot_map.get(&d.slot)
+                    {
+                        touched.push((market_idx, slot_kind, d.next_value));
+                    }
+                }
+            }
+        }
+
+        touched
+    }
+
+    fn apply_morpho_market_update(
+        &mut self,
+        market_idx: usize,
+        words: [Option<U256>; 3],
+        block_timestamp: u64,
+        outcome: &mut ProtocolBlockOutcome,
+    ) {
+        let Some(&(morpho_addr, market_id, _)) = self.morpho_watched_markets.get(market_idx) else {
+            return;
+        };
+        let [w0, w1, w2] = words;
+        let key = lending_key(morpho_addr, Some(market_id), Address::ZERO);
+        let prev = self.lending_markets.get(&key).copied();
+        let decoded = decode_morpho_blue_market(
+            w0.unwrap_or(U256::ZERO),
+            w1.unwrap_or(U256::ZERO),
+            w2.unwrap_or(U256::ZERO),
+        );
+        let mut next = prev.unwrap_or_else(|| LendingMarketState {
+            protocol_id: ProtocolId::MorphoBlue.as_u8(),
+            market_address: AddressBytes::from(morpho_addr),
+            market_id: Some(B256Bytes::from(market_id)),
+            asset: AddressBytes::default(),
+            total_supply_assets: U256Bytes::default(),
+            total_borrow_assets: U256Bytes::default(),
+            liquidity_index_ray: U256Bytes::default(),
+            borrow_index_ray: U256Bytes::default(),
+            supply_rate_ray: U256Bytes::default(),
+            borrow_rate_ray: U256Bytes::default(),
+            supply_cap: U256Bytes::default(),
+            borrow_cap: U256Bytes::default(),
+            ltv_bps: 0,
+            liquidation_threshold_bps: 0,
+            status_flags: LENDING_FLAG_ACTIVE | LENDING_FLAG_BORROWING_ENABLED,
+            last_update_ts: block_timestamp,
+        });
+        if w0.is_some() {
+            next.total_supply_assets = U256Bytes::from(U256::from(decoded.total_supply_assets));
+        }
+        if w1.is_some() {
+            next.total_borrow_assets = U256Bytes::from(U256::from(decoded.total_borrow_assets));
+        }
+        if w2.is_some() {
+            next.last_update_ts = u64::try_from(decoded.last_update).unwrap_or(block_timestamp);
+        }
+        self.lending_markets.insert(key, next);
+        outcome
+            .undo
+            .lending_diffs
+            .push((B256Bytes::from(key), prev));
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal oracle update helper checking deviation, staleness, and circuit breaker"
@@ -1622,5 +1796,252 @@ mod tests {
         // Reorg unwind restores exact bit-for-bit baseline snapshot!
         indexer.apply_undo(&out.undo);
         assert_eq!(indexer.snapshot(), baseline);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive bit-exact parity test for MorphoWatchIndex across untouched, active, multi-singleton, duplicate-write, revert, and restore paths"
+    )]
+    fn morpho_watch_index_parity_across_untouched_active_multi_addr_revert_and_restore() {
+        use hpm_exex_core::StorageSlotDiff;
+
+        // Verify `const fn new()` remains const-constructible.
+        const CONST_INDEXER: ProtocolStateIndexer = ProtocolStateIndexer::new(
+            Chain::Base,
+            ProtocolRiskThresholds {
+                oracle_jump_alert_bps: 500,
+                vault_share_drop_bps: 100,
+                default_oracle_heartbeat_secs: 3_600,
+            },
+        );
+        assert_eq!(CONST_INDEXER.state_epoch(), 0);
+        assert_eq!(CONST_INDEXER.watched_morpho_singletons().count(), 0);
+
+        let mut indexer = ProtocolStateIndexer::new(Chain::Base, ProtocolRiskThresholds::default());
+        let morpho_a = Address::repeat_byte(0xA1);
+        let morpho_b = Address::repeat_byte(0xA2);
+        let morpho_c = Address::repeat_byte(0xA3);
+        let morpho_d = Address::repeat_byte(0xA4);
+        let morpho_e = Address::repeat_byte(0xA5);
+        let morpho_f = Address::repeat_byte(0xA6);
+
+        let id_0 = B256::repeat_byte(0x10);
+        let id_1 = B256::repeat_byte(0x11);
+        let id_2 = B256::repeat_byte(0x12);
+        let id_3 = B256::repeat_byte(0x13);
+        let id_4 = B256::repeat_byte(0x14);
+        let id_5 = B256::repeat_byte(0x15);
+        let id_6 = B256::repeat_byte(0x16);
+
+        // Register across 6 singletons + verify duplicate registration is idempotent.
+        indexer.register_morpho_market(morpho_a, id_0);
+        let epoch_after_first = indexer.state_epoch();
+        indexer.register_morpho_market(morpho_a, id_0);
+        assert_eq!(
+            indexer.state_epoch(),
+            epoch_after_first,
+            "duplicate Morpho registration must not bump state_epoch"
+        );
+        indexer.register_morpho_market(morpho_a, id_1);
+        indexer.register_morpho_market(morpho_b, id_2);
+        indexer.register_morpho_market(morpho_c, id_3);
+        indexer.register_morpho_market(morpho_d, id_4);
+        indexer.register_morpho_market(morpho_e, id_5);
+        indexer.register_morpho_market(morpho_f, id_6);
+
+        let singletons: Vec<Address> = indexer.watched_morpho_singletons().collect();
+        assert_eq!(
+            singletons,
+            vec![morpho_a, morpho_b, morpho_c, morpho_d, morpho_e, morpho_f]
+        );
+
+        let frame = CanonicalBlockFrame {
+            header: BlockRef {
+                chain: Chain::Base,
+                number: 42,
+                hash: B256::repeat_byte(0x42),
+                parent_hash: B256::repeat_byte(0x41),
+                state_root: B256::repeat_byte(0x43),
+                timestamp: 1_793_902_000,
+            },
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: B256::ZERO,
+            timestamp_ms: None,
+            transactions: Vec::new(),
+        };
+
+        // 1. Untouched block with unrelated + noop Morpho diffs produces zero lending updates.
+        let baseline = indexer.snapshot();
+        let [s0_a0, _, _] = morpho_blue_market_slots(id_0);
+        let untouched_diff = BundleDiffView {
+            first_block: 42,
+            storage_diffs: vec![
+                StorageSlotDiff {
+                    address: Address::repeat_byte(0xEE),
+                    slot: U256::from(1u64),
+                    prev_value: U256::ZERO,
+                    next_value: U256::from(99u64),
+                },
+                StorageSlotDiff {
+                    address: morpho_a,
+                    slot: s0_a0,
+                    prev_value: U256::from(77u64),
+                    next_value: U256::from(77u64), // noop must be ignored
+                },
+            ],
+            ..BundleDiffView::default()
+        };
+        let untouched_out =
+            indexer.process_block(&frame, &untouched_diff, &BlockExtractionResult::default());
+        assert_eq!(untouched_out.undo.lending_diffs.len(), 0);
+        indexer.apply_undo(&untouched_out.undo);
+        assert_eq!(indexer.snapshot(), baseline);
+
+        // 2. Active block mixing storage_by_address (out-of-order + duplicate slot last-write-wins)
+        //    AND > 4 missing singletons falling back to diff.storage_diffs.
+        let [a0_s0, a0_s1, a0_s2] = morpho_blue_market_slots(id_0);
+        let [a1_s0, _, _] = morpho_blue_market_slots(id_1);
+        let [f6_s0, f6_s1, _] = morpho_blue_market_slots(id_6);
+
+        let mut extracted = BlockExtractionResult::default();
+        extracted.ch2.storage_by_address.insert(
+            morpho_a,
+            vec![
+                // Market idx 1 written BEFORE market idx 0 to verify deterministic ascending sort.
+                StorageSlotDiff {
+                    address: morpho_a,
+                    slot: a1_s0,
+                    prev_value: U256::ZERO,
+                    next_value: U256::from(2_222u128),
+                },
+                // Market idx 0 slot 0 written twice -> last write (5_555) must win!
+                StorageSlotDiff {
+                    address: morpho_a,
+                    slot: a0_s0,
+                    prev_value: U256::ZERO,
+                    next_value: U256::from(1_111u128),
+                },
+                StorageSlotDiff {
+                    address: morpho_a,
+                    slot: a0_s0,
+                    prev_value: U256::from(1_111u128),
+                    next_value: U256::from(5_555u128),
+                },
+                StorageSlotDiff {
+                    address: morpho_a,
+                    slot: a0_s1,
+                    prev_value: U256::ZERO,
+                    next_value: U256::from(3_333u128),
+                },
+                StorageSlotDiff {
+                    address: morpho_a,
+                    slot: a0_s2,
+                    prev_value: U256::ZERO,
+                    next_value: U256::from(1_793_901_999u128),
+                },
+            ],
+        );
+        // morpho_b..morpho_f are NOT in storage_by_address (5 missing > 4 -> exercises missing_set).
+        let active_diff = BundleDiffView {
+            first_block: 42,
+            storage_diffs: vec![
+                StorageSlotDiff {
+                    address: morpho_f,
+                    slot: f6_s0,
+                    prev_value: U256::ZERO,
+                    next_value: U256::from(8_888u128),
+                },
+                StorageSlotDiff {
+                    address: morpho_f,
+                    slot: f6_s1,
+                    prev_value: U256::from(9u64),
+                    next_value: U256::from(9u64), // noop skipped
+                },
+            ],
+            ..BundleDiffView::default()
+        };
+
+        let active_out = indexer.process_block(&frame, &active_diff, &extracted);
+        let expected_keys = vec![
+            B256Bytes::from(lending_key(morpho_a, Some(id_0), Address::ZERO)),
+            B256Bytes::from(lending_key(morpho_a, Some(id_1), Address::ZERO)),
+            B256Bytes::from(lending_key(morpho_f, Some(id_6), Address::ZERO)),
+        ];
+        let actual_keys: Vec<B256Bytes> = active_out
+            .undo
+            .lending_diffs
+            .iter()
+            .map(|&(k, _)| k)
+            .collect();
+        assert_eq!(
+            actual_keys, expected_keys,
+            "undo lending_diffs ordering must match registration order bit-for-bit"
+        );
+
+        let m0 = indexer
+            .lending_markets
+            .get(&lending_key(morpho_a, Some(id_0), Address::ZERO))
+            .copied()
+            .expect("market 0 updated");
+        assert_eq!(m0.total_supply_assets.to_u256(), U256::from(5_555u128));
+        assert_eq!(m0.total_borrow_assets.to_u256(), U256::from(3_333u128));
+        assert_eq!(m0.last_update_ts, 1_793_901_999);
+
+        let m6 = indexer
+            .lending_markets
+            .get(&lending_key(morpho_f, Some(id_6), Address::ZERO))
+            .copied()
+            .expect("market 6 updated via missing_set");
+        assert_eq!(m6.total_supply_assets.to_u256(), U256::from(8_888u128));
+        assert_eq!(m6.total_borrow_assets.to_u256(), U256::ZERO);
+
+        // 3. Reorg unwind restores exact baseline.
+        indexer.apply_undo(&active_out.undo);
+        assert_eq!(indexer.snapshot(), baseline);
+
+        // 4. Restore with duplicate markets + empty restore + single-singleton restore parity.
+        let mut full_snap = indexer.full_state_snapshot();
+        full_snap
+            .morpho_watched_markets
+            .push((AddressBytes::from(morpho_a), B256Bytes::from(id_0)));
+        let mut restored =
+            ProtocolStateIndexer::new(Chain::Base, ProtocolRiskThresholds::default());
+        restored.restore_from_full_state(&full_snap);
+        assert_eq!(
+            restored.full_state_snapshot().morpho_watched_markets,
+            indexer.full_state_snapshot().morpho_watched_markets
+        );
+        let restored_out = restored.process_block(&frame, &active_diff, &extracted);
+        assert_eq!(restored_out.undo, active_out.undo);
+
+        // Restore to empty list clears lazy watch index cleanly.
+        restored.restore_from_full_state(&ProtocolIndexerStateSnapshot::default());
+        assert_eq!(restored.watched_morpho_singletons().count(), 0);
+        let empty_out = restored.process_block(&frame, &active_diff, &extracted);
+        assert_eq!(empty_out.undo.lending_diffs.len(), 0);
+
+        // Single-singleton restore fast path preserves dedup + active block parity.
+        let single_snap = ProtocolIndexerStateSnapshot {
+            chain_id: Chain::Base.chain_id().0,
+            morpho_watched_markets: vec![
+                (AddressBytes::from(morpho_a), B256Bytes::from(id_0)),
+                (AddressBytes::from(morpho_a), B256Bytes::from(id_0)),
+                (AddressBytes::from(morpho_a), B256Bytes::from(id_1)),
+            ],
+            ..ProtocolIndexerStateSnapshot::default()
+        };
+        restored.restore_from_full_state(&single_snap);
+        assert_eq!(restored.morpho_watched_markets.len(), 2);
+        let single_out = restored.process_block(&frame, &BundleDiffView::default(), &extracted);
+        assert_eq!(single_out.undo.lending_diffs.len(), 2);
+        assert_eq!(
+            restored
+                .lending_markets
+                .get(&lending_key(morpho_a, Some(id_0), Address::ZERO))
+                .map(|m| m.total_supply_assets.to_u256()),
+            Some(U256::from(5_555u128))
+        );
     }
 }
