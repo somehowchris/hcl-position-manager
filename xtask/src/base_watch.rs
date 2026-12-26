@@ -1379,9 +1379,10 @@ mod tests {
         let watch = std::fs::read_to_string(root.join(".github/workflows/base-upgrade-watch.yml"))
             .expect("read base-upgrade-watch.yml");
         for call in [
-            "cargo run -q --locked -p xtask -- base-watch pins",
-            "cargo run -q --locked -p xtask -- base-watch schedule",
-            "cargo run -q --locked -p xtask -- base-watch anvil-lock",
+            "cargo build --locked -p xtask --no-default-features --features base-watch",
+            "cargo run -q --locked -p xtask --no-default-features --features base-watch -- base-watch pins",
+            "cargo run -q --locked -p xtask --no-default-features --features base-watch -- base-watch schedule",
+            "cargo run -q --locked -p xtask --no-default-features --features base-watch -- base-watch anvil-lock",
         ] {
             assert!(watch.contains(call), "the workflow must run `{call}`");
         }
