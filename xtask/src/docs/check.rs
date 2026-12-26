@@ -240,10 +240,8 @@ const SPECIFICITY_WHY: &str =
 /// them only raises specificity (`:has()` arguments describe other elements).
 const SAME_ELEMENT_PSEUDOS: [&str; 4] = ["is", "not", "where", "matches"];
 
-pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
+fn check_generated_docs_step(workspace_root: &Path) -> Result<(usize, Vec<String>), String> {
     let mut violations = Vec::new();
-
-    // 1. 0-byte diff against all Stage-1 generated files.
     let expected = collect_generated_files(workspace_root)?;
     let docs_root = workspace_root.join("apps").join("docs");
     for (rel_path, expected_content) in &expected {
@@ -271,6 +269,21 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
             "apps/docs/{stale}: stale OpenAPI override page; no OpenAPI group mounts it (delete it, then run docs generate)"
         ));
     }
+    Ok((expected.len(), violations))
+}
+
+struct RemainingDocsChecks {
+    hcl_stats: HclCheckStats,
+    web_ui_routes: usize,
+    crate_readmes: usize,
+    ask_ai_pages: usize,
+    token_refs: usize,
+    violations: Vec<String>,
+}
+
+fn run_remaining_docs_checks(workspace_root: &Path) -> Result<RemainingDocsChecks, String> {
+    let mut violations = Vec::new();
+    let docs_root = workspace_root.join("apps").join("docs");
 
     // 2. Canonical OpenAPI byte parity vs fixtures/ui/openapi.json.
     let fixture_openapi = fs::read(workspace_root.join("fixtures/ui/openapi.json"))
@@ -296,7 +309,7 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     check_agents_md(workspace_root, &mut violations);
 
     // 7. Check the site for internal paths, secrets, held-out addresses and example 04 references.
-    check_public_docs_hygiene(workspace_root, &mut violations)?;
+    check_public_docs_hygiene_parallel(workspace_root, &mut violations)?;
 
     // 8. Ask AI is off on every page (Vocs has no global switch).
     let ask_ai_pages = check_ask_ai_off(workspace_root, &mut violations)?;
@@ -310,6 +323,32 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     // 11. The docs theme stays native: Vocs tokens and plain unlayered rules only.
     check_docs_theme(workspace_root, &mut violations)?;
 
+    Ok(RemainingDocsChecks {
+        hcl_stats,
+        web_ui_routes,
+        crate_readmes,
+        ask_ai_pages,
+        token_refs,
+        violations,
+    })
+}
+
+pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
+    // Overlap Step 1 (Stage-1 generated-file drift & stale override check) concurrently with
+    // Steps 2–11, merging violations and errors in exact deterministic Step 1..=11 order.
+    let (step1_res, rest_res) = std::thread::scope(|scope| {
+        let step1 = scope.spawn(|| check_generated_docs_step(workspace_root));
+        let rest = run_remaining_docs_checks(workspace_root);
+        let step1_joined = step1
+            .join()
+            .unwrap_or_else(|_| Err(String::from("docs check Step 1 worker panicked")));
+        (step1_joined, rest)
+    });
+
+    let (expected_len, mut violations) = step1_res?;
+    let rest = rest_res?;
+    violations.extend(rest.violations);
+
     if !violations.is_empty() {
         return Err(format!(
             "xtask docs check found {} violation(s):\n  - {}",
@@ -319,12 +358,15 @@ pub(super) fn run(workspace_root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "xtask docs check PASS: {} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), {web_ui_routes} Web UI routes synced, {crate_readmes} crate READMEs wired, AGENTS.md & public-docs hygiene clean, Ask AI off on {ask_ai_pages} pages, {token_refs} Glacier token references resolve, inline literals fit a phone line, docs theme native",
-        expected.len(),
-        hcl_stats.total(),
-        hcl_stats.valid,
-        hcl_stats.expect_error,
-        hcl_stats.roadmap,
+        "xtask docs check PASS: {expected_len} generated files exact, openapi byte-equal, {} HCL blocks verified ({} valid, {} expect-error, {} roadmap), {} Web UI routes synced, {} crate READMEs wired, AGENTS.md & public-docs hygiene clean, Ask AI off on {} pages, {} Glacier token references resolve, inline literals fit a phone line, docs theme native",
+        rest.hcl_stats.total(),
+        rest.hcl_stats.valid,
+        rest.hcl_stats.expect_error,
+        rest.hcl_stats.roadmap,
+        rest.web_ui_routes,
+        rest.crate_readmes,
+        rest.ask_ai_pages,
+        rest.token_refs,
     ))
 }
 
@@ -500,6 +542,8 @@ fn check_fenced_hcl_blocks_in_source(
     }
 }
 
+type HclFileOutcome = Result<(HclCheckStats, Vec<String>), String>;
+
 fn check_fenced_hcl_blocks(
     workspace_root: &Path,
     violations: &mut Vec<String>,
@@ -520,23 +564,86 @@ fn check_fenced_hcl_blocks(
     collect_files_by_ext(&pages_dir, &["md", "mdx"], &mut md_files)?;
     md_files.sort();
 
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(md_files.len())
+        .min(16);
+
+    if workers <= 1 {
+        let mut stats = HclCheckStats::default();
+        for file in md_files {
+            let rel = file
+                .strip_prefix(workspace_root)
+                .unwrap_or(&file)
+                .display()
+                .to_string();
+            let raw = fs::read_to_string(&file)
+                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+            check_fenced_hcl_blocks_in_source(
+                &rel,
+                &raw,
+                &contracts,
+                &compile_opts,
+                &mut stats,
+                violations,
+            );
+        }
+        return Ok(stats);
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut outcomes: Vec<(usize, HclFileOutcome)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(file) = md_files.get(idx) else {
+                        break;
+                    };
+                    let rel = file
+                        .strip_prefix(workspace_root)
+                        .unwrap_or(file)
+                        .display()
+                        .to_string();
+                    let res = fs::read_to_string(file)
+                        .map_err(|e| format!("failed reading {}: {e}", file.display()))
+                        .map(|raw| {
+                            let mut local_stats = HclCheckStats::default();
+                            let mut local_violations = Vec::new();
+                            check_fenced_hcl_blocks_in_source(
+                                &rel,
+                                &raw,
+                                &contracts,
+                                &compile_opts,
+                                &mut local_stats,
+                                &mut local_violations,
+                            );
+                            (local_stats, local_violations)
+                        });
+                    local.push((idx, res));
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(md_files.len());
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+    outcomes.sort_unstable_by_key(|(idx, _)| *idx);
+
     let mut stats = HclCheckStats::default();
-    for file in md_files {
-        let rel = file
-            .strip_prefix(workspace_root)
-            .unwrap_or(&file)
-            .display()
-            .to_string();
-        let raw = fs::read_to_string(&file)
-            .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-        check_fenced_hcl_blocks_in_source(
-            &rel,
-            &raw,
-            &contracts,
-            &compile_opts,
-            &mut stats,
-            violations,
-        );
+    for (_, res) in outcomes {
+        let (file_stats, file_violations) = res?;
+        stats.valid = stats.valid.saturating_add(file_stats.valid);
+        stats.expect_error = stats.expect_error.saturating_add(file_stats.expect_error);
+        stats.roadmap = stats.roadmap.saturating_add(file_stats.roadmap);
+        violations.extend(file_violations);
     }
 
     Ok(stats)
@@ -590,9 +697,8 @@ fn check_web_ui_routes(
     Ok(real_routes.len())
 }
 
-fn lib_has_readme_doc_attr(src: &str) -> Result<bool, String> {
-    let parsed = syn::parse_file(src).map_err(|e| format!("failed parsing lib.rs: {e}"))?;
-    Ok(parsed.attrs.iter().any(|attr| {
+fn parsed_has_readme_doc_attr(parsed: &syn::File) -> bool {
+    parsed.attrs.iter().any(|attr| {
         if !matches!(attr.style, syn::AttrStyle::Inner(_)) || !attr.path().is_ident("doc") {
             return false;
         }
@@ -613,7 +719,188 @@ fn lib_has_readme_doc_attr(src: &str) -> Result<bool, String> {
         }
         syn::parse2::<syn::LitStr>(m.mac.tokens.clone())
             .is_ok_and(|lit| lit.value() == "../README.md")
-    }))
+    })
+}
+
+fn skip_nested_block_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start.saturating_add(2);
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if bytes.get(i..i.saturating_add(2)) == Some(b"/*") {
+            depth = depth.saturating_add(1);
+            i = i.saturating_add(2);
+        } else if bytes.get(i..i.saturating_add(2)) == Some(b"*/") {
+            depth = depth.saturating_sub(1);
+            i = i.saturating_add(2);
+            if depth == 0 {
+                return Some(i);
+            }
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    None
+}
+
+fn skip_inner_attr_brackets(bytes: &[u8], open_bracket: usize) -> Option<usize> {
+    let mut i = open_bracket.saturating_add(1);
+    let mut depth = 1usize;
+    let mut in_string = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                i = i.saturating_add(1);
+            }
+            b'r' if matches!(bytes.get(i.saturating_add(1)), Some(b'"' | b'#')) => {
+                return None;
+            }
+            b'\''
+                if bytes.get(i.saturating_add(1)) == Some(&b'\\')
+                    || bytes.get(i.saturating_add(2)) == Some(&b'\'') =>
+            {
+                return None;
+            }
+            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'/') => {
+                i = i.saturating_add(2);
+                while let Some(&c) = bytes.get(i) {
+                    i = i.saturating_add(1);
+                    if c == b'\n' {
+                        break;
+                    }
+                }
+            }
+            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'*') => return None,
+            b'[' => {
+                depth = depth.saturating_add(1);
+                i = i.saturating_add(1);
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                i = i.saturating_add(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i = i.saturating_add(1),
+        }
+    }
+    None
+}
+
+/// Returns the UTF-8 byte offset right after the crate's leading comments and `#![...]` inner
+/// attributes so `syn::parse_file` only needs to parse the small header. Returns `None` on any
+/// exotic lexical construct (shebang, raw string / char literal / block comment inside `#![...]`,
+/// unclosed delimiter) so callers transparently fall back to full `syn::parse_file(src)`.
+fn leading_inner_attr_prefix_end(src: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut i: usize = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else {
+        0
+    };
+
+    // Shebang at start of file (`#!` not followed by optional whitespace + `[`) -> full parse.
+    if bytes.get(i..i.saturating_add(2)) == Some(b"#!") {
+        let mut probe = i.saturating_add(2);
+        while let Some(&b) = bytes.get(probe) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                probe = probe.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        if bytes.get(probe) != Some(&b'[') {
+            return None;
+        }
+    }
+
+    loop {
+        while let Some(&b) = bytes.get(i) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+                i = i.saturating_add(1);
+            } else if b >= 0x80 {
+                let ch = src.get(i..)?.chars().next()?;
+                if ch.is_whitespace() {
+                    i = i.saturating_add(ch.len_utf8());
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if bytes.get(i..i.saturating_add(2)) == Some(b"//") {
+            // `///` (not `////`) is an outer doc comment -> crate header ends before it.
+            if bytes.get(i.saturating_add(2)) == Some(&b'/')
+                && bytes.get(i.saturating_add(3)) != Some(&b'/')
+            {
+                return Some(i);
+            }
+            i = i.saturating_add(2);
+            while let Some(&b) = bytes.get(i) {
+                i = i.saturating_add(1);
+                if b == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if bytes.get(i..i.saturating_add(2)) == Some(b"/*") {
+            // `/**` (not `/**/` or `/***`) is an outer block doc comment -> crate header ends.
+            if bytes.get(i.saturating_add(2)) == Some(&b'*')
+                && !matches!(bytes.get(i.saturating_add(3)), Some(b'*' | b'/'))
+            {
+                return Some(i);
+            }
+            i = skip_nested_block_comment(bytes, i)?;
+            continue;
+        }
+
+        if bytes.get(i..i.saturating_add(2)) == Some(b"#!") {
+            let mut j = i.saturating_add(2);
+            while let Some(&b) = bytes.get(j) {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    j = j.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if bytes.get(j) == Some(&b'[') {
+                i = skip_inner_attr_brackets(bytes, j)?;
+                continue;
+            }
+            return None;
+        }
+
+        return Some(i);
+    }
+}
+
+fn lib_has_readme_doc_attr(src: &str) -> Result<bool, String> {
+    if let Some(end) = leading_inner_attr_prefix_end(src)
+        && let Some(prefix) = src.get(..end)
+        && let Some(rest) = src.get(end..)
+        && !rest.contains("#!")
+        && let Ok(parsed) = syn::parse_file(prefix)
+    {
+        return Ok(parsed_has_readme_doc_attr(&parsed));
+    }
+    let parsed = syn::parse_file(src).map_err(|e| format!("failed parsing lib.rs: {e}"))?;
+    Ok(parsed_has_readme_doc_attr(&parsed))
 }
 
 fn check_crate_readmes(
@@ -701,6 +988,92 @@ fn check_agents_md(workspace_root: &Path, violations: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Parallel LPT-scheduled variant of [`check_public_docs_hygiene`] that scans every public file
+/// concurrently across worker threads while reassembling errors and violations in exact sorted
+/// path order. Delegates to [`check_public_docs_hygiene`] when at most one worker is available.
+fn check_public_docs_hygiene_parallel(
+    workspace_root: &Path,
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut scan_files = Vec::new();
+    let apps_docs = workspace_root.join("apps/docs");
+    match public_entry(&apps_docs)? {
+        None => {}
+        Some(kind) if kind.is_dir() => {
+            collect_public_doc_files(&apps_docs, Path::new(""), &mut scan_files)?;
+        }
+        Some(kind) => return Err(unscannable(&apps_docs, kind)),
+    }
+    for root_file in ["README.md", "AGENTS.md"] {
+        let p = workspace_root.join(root_file);
+        match public_entry(&p)? {
+            None => {}
+            Some(kind) if kind.is_file() => scan_files.push(p),
+            Some(kind) => return Err(unscannable(&p, kind)),
+        }
+    }
+    scan_files.sort();
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(scan_files.len())
+        .min(16);
+    if workers <= 1 {
+        return check_public_docs_hygiene(workspace_root, violations);
+    }
+
+    // Schedule largest files first (LPT) so multi-hundred-KB PNG/lock assets never tail-stall.
+    let mut order: Vec<(usize, u64)> = scan_files
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| (idx, fs::metadata(path).map_or(0, |meta| meta.len())))
+        .collect();
+    order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<(usize, Result<Vec<String>, String>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let job = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(orig_idx, _)) = order.get(job) else {
+                        break;
+                    };
+                    let Some(file) = scan_files.get(orig_idx) else {
+                        break;
+                    };
+                    let rel = file
+                        .strip_prefix(workspace_root)
+                        .unwrap_or(file)
+                        .display()
+                        .to_string()
+                        .replace('\\', "/");
+                    let outcome = fs::read(file)
+                        .map_err(|e| format!("failed reading {rel}: {e}"))
+                        .map(|bytes| public_doc_violations(&rel, &bytes, &HELD_OUT));
+                    local.push((orig_idx, outcome));
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(scan_files.len());
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+    results.sort_unstable_by_key(|(idx, _)| *idx);
+
+    for (_, outcome) in results {
+        violations.extend(outcome?);
+    }
+    Ok(())
 }
 
 /// Tokens no public file may contain.
@@ -1279,6 +1652,32 @@ fn without_strings(value: &str) -> String {
     out
 }
 
+/// Zero-alloc lookup against sorted [`NAMED_COLOURS`] and the two sorted segments of
+/// [`SYSTEM_COLOURS`] (`..19` current CSS Color 4 keywords, `19..` deprecated keywords).
+fn is_css_colour_keyword(word: &str) -> bool {
+    let len = word.len();
+    if !(3..=20).contains(&len) || !word.is_ascii() {
+        return false;
+    }
+    let mut lower_buf = [0u8; 20];
+    for (dst, &src) in lower_buf.iter_mut().zip(word.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let Some(lower_bytes) = lower_buf.get(..len) else {
+        return false;
+    };
+    let Ok(lower) = std::str::from_utf8(lower_bytes) else {
+        return false;
+    };
+    NAMED_COLOURS.binary_search(&lower).is_ok()
+        || SYSTEM_COLOURS
+            .get(..19)
+            .is_some_and(|cur| cur.binary_search(&lower).is_ok())
+        || SYSTEM_COLOURS
+            .get(19..)
+            .is_some_and(|dep| dep.binary_search(&lower).is_ok())
+}
+
 /// Colour functions anywhere, in any case, and hex colours and named or system colours (whole
 /// identifiers) in the value of a property that takes a colour, so selectors such as `mark`,
 /// properties such as `background`, ids and `transition-property: background` pass.
@@ -1301,14 +1700,146 @@ fn colour_words(css: &str) -> Vec<String> {
         let value = without_strings(value);
         keywords.extend(theme::hex_colours(&value).into_iter().map(String::from));
         for word in value.split(|c: char| !is_ident_char(c)) {
-            let lower = word.to_ascii_lowercase();
-            if NAMED_COLOURS.contains(&lower.as_str()) || SYSTEM_COLOURS.contains(&lower.as_str()) {
+            if is_css_colour_keyword(word) {
                 keywords.insert(word.to_owned());
             }
         }
     }
     found.extend(keywords);
     found
+}
+
+#[cfg(test)]
+mod pipeline_parity_tests {
+    use super::{
+        NAMED_COLOURS, SYSTEM_COLOURS, check_public_docs_hygiene,
+        check_public_docs_hygiene_parallel, colour_words, is_css_colour_keyword,
+        lib_has_readme_doc_attr, parsed_has_readme_doc_attr,
+    };
+    use crate::scratch::Scratch;
+
+    fn reference_lib_has_readme_doc_attr(src: &str) -> Result<bool, String> {
+        let parsed = syn::parse_file(src).map_err(|e| format!("failed parsing lib.rs: {e}"))?;
+        Ok(parsed_has_readme_doc_attr(&parsed))
+    }
+
+    #[test]
+    fn leading_header_readme_check_matches_full_syn_parse_across_edge_cases() {
+        let cases = [
+            // Inner line & block doc comments and nested block comments before include_str!
+            "//! Crate line doc\n/*! Inner block /* nested */ doc */\n#![doc = include_str!(\"../README.md\")]\npub fn ok() {}\n",
+            // UTF-8 BOM + regular comments + multiple inner attrs with strings containing `]`
+            "\u{feff}// lead\n/* regular /* nested */ */\n#![forbid(unsafe_code)]\n#![expect(clippy::all, reason = \"contains ] and \\\"quote\\\"\")]\n#![doc = include_str!(\"../README.md\")]\nmod a;\n",
+            // Raw string and char literal containing `]` / `"` inside preceding `#![...]`
+            "#![cfg_attr(all(), doc = r#\"has ] inside\"#)]\n#![doc = include_str!(\"../README.md\")]\npub struct S;\n",
+            "#![allow(dead_code)] // ] in line comment\n#![expect(\n    // comment with ] inside\n    unused_imports,\n)]\n#![doc = include_str!(\"../README.md\")]\n",
+            // Block comment inside inner attr
+            "#![/* ] */ doc = include_str!(\"../README.md\")]\n",
+            // Char literal `']'` inside macro-like inner attr
+            "#![custom_attr(']')]\n#![doc = include_str!(\"../README.md\")]\n",
+            // Commented-out attribute must return Ok(false)
+            "//! docs\n// #![doc = include_str!(\"../README.md\")]\n/* #![doc = include_str!(\"../README.md\")] */\npub fn nope() {}\n",
+            // Outer attribute (not inner) must return Ok(false)
+            "#[doc = include_str!(\"../README.md\")]\npub mod m {}\n",
+            // Outer doc comments (`///` and `/**`) followed by item (no readme attr)
+            "/// outer doc\npub fn a() {}\n",
+            "/** outer block doc */\npub fn b() {}\n",
+            // Inner attribute illegally placed AFTER outer doc comment -> Err like full syn
+            "/// outer doc\n#![doc = include_str!(\"../README.md\")]\npub fn bad() {}\n",
+            // Inner attribute illegally placed AFTER item -> Err like full syn
+            "pub fn before() {}\n#![doc = include_str!(\"../README.md\")]\n",
+            // Missing README attr in clean crate
+            "#![forbid(unsafe_code)]\npub mod core;\n",
+            // Shebang at start of file
+            "#!/usr/bin/env rust-script\n#![doc = include_str!(\"../README.md\")]\nfn main() {}\n",
+            // Unclosed block comment -> Err like full syn
+            "/* unclosed comment\n#![doc = include_str!(\"../README.md\")]\n",
+            // Syntax error inside header attr -> Err like full syn
+            "#![doc = include_str!(]\n",
+        ];
+
+        for src in cases {
+            let got = lib_has_readme_doc_attr(src);
+            let expected = reference_lib_has_readme_doc_attr(src);
+            assert_eq!(
+                got.is_ok(),
+                expected.is_ok(),
+                "Ok/Err mismatch on {src:?}: got={got:?} expected={expected:?}"
+            );
+            if let (Ok(g), Ok(e)) = (got, expected) {
+                assert_eq!(g, e, "bool mismatch on {src:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_hygiene_preserves_exact_deterministic_violation_order() {
+        let scratch = Scratch::new("docs-check-hygiene-par");
+        scratch.write("README.md", b"root ok\n");
+        scratch.write("AGENTS.md", b"agents ok\n");
+        // Different sizes (large file sorted late alphabetically) to exercise LPT reordering
+        let mut big = vec![b'a'; 128 * 1024];
+        big.extend_from_slice(b"\ndocs/reviews/z.md\n");
+        scratch.write("apps/docs/docs/pages/z-big.mdx", &big);
+        scratch.write(
+            "apps/docs/docs/pages/a-small.mdx",
+            b"bad .reference/ and legacy-audit\n",
+        );
+        scratch.write(
+            "apps/docs/docs/pages/m-mid.mdx",
+            b"examples/desired-state/04 leak\n",
+        );
+        scratch.write("apps/docs/docs/pages/b-clean.mdx", b"clean page\n");
+
+        let mut serial_violations = Vec::new();
+        check_public_docs_hygiene(scratch.root(), &mut serial_violations).expect("serial scan ok");
+        let mut parallel_violations = Vec::new();
+        check_public_docs_hygiene_parallel(scratch.root(), &mut parallel_violations)
+            .expect("parallel scan ok");
+
+        assert_eq!(parallel_violations, serial_violations);
+        assert_eq!(parallel_violations.len(), 4);
+    }
+
+    #[test]
+    fn colour_keyword_binary_search_matches_full_tables_and_colour_words() {
+        assert!(NAMED_COLOURS.windows(2).all(|w| w.first() < w.get(1)));
+        assert!(
+            SYSTEM_COLOURS
+                .get(..19)
+                .is_some_and(|s| s.windows(2).all(|w| w.first() < w.get(1)))
+        );
+        assert!(
+            SYSTEM_COLOURS
+                .get(19..)
+                .is_some_and(|s| s.windows(2).all(|w| w.first() < w.get(1)))
+        );
+
+        for &kw in NAMED_COLOURS.iter().chain(SYSTEM_COLOURS.iter()) {
+            assert!(is_css_colour_keyword(kw), "missing lowercase {kw}");
+            assert!(
+                is_css_colour_keyword(&kw.to_ascii_uppercase()),
+                "missing uppercase {kw}"
+            );
+        }
+        for non in [
+            "",
+            "a",
+            "re",
+            "transparent",
+            "currentColor",
+            "lightgoldenrodyellowx",
+            "r\u{00e9}d",
+        ] {
+            assert!(!is_css_colour_keyword(non), "false positive on {non}");
+        }
+
+        let css = "a { color: LightGoldenRodYellow; background: WindowText; border-color: transparent; outline-color: #abc; }";
+        assert_eq!(
+            colour_words(css),
+            vec!["#abc", "LightGoldenRodYellow", "WindowText"]
+        );
+    }
 }
 
 /// True when `css` (lowercase) holds an important flag, with or without space after the `!`.
