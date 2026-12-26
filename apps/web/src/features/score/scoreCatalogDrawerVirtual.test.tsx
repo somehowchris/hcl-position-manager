@@ -101,7 +101,15 @@ test("ScoreCatalogDrawer keeps search input mounted when closed with 0 module ro
   assert.ok(openBigRows > 0 && openBigRows <= 20, `expected virtualized catalog slice, got ${openBigRows}`);
   assert.ok(openBigHtml.includes('aria-setsize="400"'));
   assert.ok(openBigHtml.includes('aria-posinset="1"'));
-  assert.ok(openBigHtml.includes("padding-bottom:"));
+  // Must use inner presentation spacer <li> (NEVER padding-top/padding-bottom on border-box scroll <ul>!)
+  assert.equal(openBigHtml.includes("padding-top:"), false);
+  assert.equal(openBigHtml.includes("padding-bottom:"), false);
+  assert.ok(
+    /<li aria-hidden="true" role="presentation" data-virtual-spacer="bottom" style="height:\d+px;border-top-width:0"/.test(
+      openBigHtml,
+    ),
+    "expected inner bottom spacer <li> inside virtualized catalog <ul>",
+  );
 });
 
 test("ScoreDiagnosticsList preserves unvirtualized list <= 40 items and virtualizes > 40 items with jump-to-line buttons", () => {
@@ -146,4 +154,13 @@ test("ScoreDiagnosticsList preserves unvirtualized list <= 40 items and virtuali
   assert.ok(bigRows > 0 && bigRows <= 20, `expected virtualized diag slice, got ${bigRows}`);
   assert.ok(bigHtml.includes('aria-setsize="400"'));
   assert.ok(bigHtml.includes('aria-posinset="1"'));
+  // Regression guard: border-box scroll <ul> must NEVER carry virtual paddingTop/paddingBottom
+  assert.equal(bigHtml.includes("padding-top:"), false);
+  assert.equal(bigHtml.includes("padding-bottom:"), false);
+  assert.ok(
+    /<li aria-hidden="true" role="presentation" data-virtual-spacer="bottom" style="height:\d+px;border-top-width:0"/.test(
+      bigHtml,
+    ),
+    "expected inner bottom spacer <li> inside virtualized diagnostics <ul>",
+  );
 });

@@ -1293,10 +1293,11 @@ export const ScoreDiagnosticsList = React.memo(function ScoreDiagnosticsList({
     if (!virtualize) {
       return { start: 0, end: diagnostics.length, topPad: 0, bottomPad: 0 };
     }
-    const visibleStart = Math.floor(scrollTop / SCORE_DIAG_ROW_ESTIMATE_PX);
     const visibleCount = Math.ceil(SCORE_DIAG_VIEWPORT_PX / SCORE_DIAG_ROW_ESTIMATE_PX) + 1;
-    const start = Math.max(0, visibleStart - SCORE_LIST_OVERSCAN);
-    const end = Math.min(diagnostics.length, visibleStart + visibleCount + SCORE_LIST_OVERSCAN);
+    const maxStart = Math.max(0, diagnostics.length - visibleCount);
+    const visibleStart = Math.floor(scrollTop / SCORE_DIAG_ROW_ESTIMATE_PX);
+    const start = Math.min(maxStart, Math.max(0, visibleStart - SCORE_LIST_OVERSCAN));
+    const end = Math.min(diagnostics.length, start + visibleCount + SCORE_LIST_OVERSCAN * 2);
     return {
       start,
       end,
@@ -1316,12 +1317,18 @@ export const ScoreDiagnosticsList = React.memo(function ScoreDiagnosticsList({
           ? {
               maxHeight: "22rem",
               overflowY: "auto",
-              paddingTop: `${slice.topPad}px`,
-              paddingBottom: `${slice.bottomPad}px`,
             }
           : undefined
       }
     >
+      {virtualize && slice.topPad > 0 && (
+        <li
+          aria-hidden="true"
+          role="presentation"
+          data-virtual-spacer="top"
+          style={{ height: `${slice.topPad}px`, borderTopWidth: 0 }}
+        />
+      )}
       {rendered.map((d, offset) => (
         <li
           key={d.id}
@@ -1356,6 +1363,14 @@ export const ScoreDiagnosticsList = React.memo(function ScoreDiagnosticsList({
           <p className="type-caption text-ink-2">{d.help}</p>
         </li>
       ))}
+      {virtualize && slice.bottomPad > 0 && (
+        <li
+          aria-hidden="true"
+          role="presentation"
+          data-virtual-spacer="bottom"
+          style={{ height: `${slice.bottomPad}px`, borderTopWidth: 0 }}
+        />
+      )}
     </ul>
   );
 });
@@ -1391,6 +1406,7 @@ export const ScoreCatalogDrawer = React.memo(function ScoreCatalogDrawer({
   initialOpen = false,
 }: ScoreCatalogDrawerProps) {
   const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
   const [isOpen, setIsOpen] = useState(initialOpen);
   const [scrollTop, setScrollTop] = useState(0);
   const virtualize = isOpen && filteredModules.length > SCORE_CATALOG_VIRTUAL_THRESHOLD;
@@ -1403,11 +1419,18 @@ export const ScoreCatalogDrawer = React.memo(function ScoreCatalogDrawer({
     }
   }, []);
 
+  const resetListScroll = useCallback(() => {
+    setScrollTop(0);
+    if (listRef.current) {
+      listRef.current.scrollTop = 0;
+    }
+  }, []);
+
   const handleToggle = useCallback((ev: React.SyntheticEvent<HTMLDetailsElement>) => {
     const open = ev.currentTarget.open;
     setIsOpen(open);
-    if (!open) setScrollTop(0);
-  }, []);
+    if (!open) resetListScroll();
+  }, [resetListScroll]);
 
   const handleListScroll = useCallback((ev: React.UIEvent<HTMLUListElement>) => {
     setScrollTop(ev.currentTarget.scrollTop);
@@ -1418,10 +1441,11 @@ export const ScoreCatalogDrawer = React.memo(function ScoreCatalogDrawer({
     if (!virtualize) {
       return { start: 0, end: filteredModules.length, topPad: 0, bottomPad: 0 };
     }
-    const visibleStart = Math.floor(scrollTop / SCORE_CATALOG_ROW_ESTIMATE_PX);
     const visibleCount = Math.ceil(SCORE_CATALOG_VIEWPORT_PX / SCORE_CATALOG_ROW_ESTIMATE_PX) + 1;
-    const start = Math.max(0, visibleStart - SCORE_LIST_OVERSCAN);
-    const end = Math.min(filteredModules.length, visibleStart + visibleCount + SCORE_LIST_OVERSCAN);
+    const maxStart = Math.max(0, filteredModules.length - visibleCount);
+    const visibleStart = Math.floor(scrollTop / SCORE_CATALOG_ROW_ESTIMATE_PX);
+    const start = Math.min(maxStart, Math.max(0, visibleStart - SCORE_LIST_OVERSCAN));
+    const end = Math.min(filteredModules.length, start + visibleCount + SCORE_LIST_OVERSCAN * 2);
     return {
       start,
       end,
@@ -1475,7 +1499,7 @@ export const ScoreCatalogDrawer = React.memo(function ScoreCatalogDrawer({
             value={catalogSearch}
             onChange={(ev) => {
               onSearchChange(ev.target.value);
-              setScrollTop(0);
+              resetListScroll();
             }}
             placeholder={t("score.catalogSearch")}
             className="score-catalog-search type-caption"
@@ -1489,7 +1513,7 @@ export const ScoreCatalogDrawer = React.memo(function ScoreCatalogDrawer({
                 aria-pressed={catalogKind === k}
                 onClick={() => {
                   onKindChange(k);
-                  setScrollTop(0);
+                  resetListScroll();
                 }}
                 className="score-tab firn-tab type-caption"
               >
@@ -1499,19 +1523,20 @@ export const ScoreCatalogDrawer = React.memo(function ScoreCatalogDrawer({
           </div>
 
           <ul
+            ref={listRef}
             tabIndex={0}
             aria-label={t("score.catalogListAria")}
             onScroll={virtualize ? handleListScroll : undefined}
             className="score-catalog-list divide-y divide-rule"
-            style={
-              virtualize
-                ? {
-                    paddingTop: `${slice.topPad}px`,
-                    paddingBottom: `${slice.bottomPad}px`,
-                  }
-                : undefined
-            }
           >
+            {virtualize && slice.topPad > 0 && (
+              <li
+                aria-hidden="true"
+                role="presentation"
+                data-virtual-spacer="top"
+                style={{ height: `${slice.topPad}px`, borderTopWidth: 0 }}
+              />
+            )}
             {renderedModules.map((mod, offset) => {
               const isProviderV2 = mod.kind === "provider";
               const v2HintId = `score-v2-hint-${mod.id}`;
@@ -1587,6 +1612,14 @@ export const ScoreCatalogDrawer = React.memo(function ScoreCatalogDrawer({
                 </li>
               );
             })}
+            {virtualize && slice.bottomPad > 0 && (
+              <li
+                aria-hidden="true"
+                role="presentation"
+                data-virtual-spacer="bottom"
+                style={{ height: `${slice.bottomPad}px`, borderTopWidth: 0 }}
+              />
+            )}
           </ul>
         </div>
       </details>
