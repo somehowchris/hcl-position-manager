@@ -46,6 +46,11 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            examples/strategy-returns
+            examples/atomic-strategies
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: "1.10.0"
@@ -55,12 +60,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Run Workspace Tests (incl. examples/*.hcl strict check & plan)
+      - name: Run Workspace Tests (incl. examples/*.hcl & compiled hpm-examples)
         run: cargo nextest run --workspace --locked
       - name: Run Workspace Doctests (Tier-1 Crate Entrypoints)
         run: cargo test --doc --workspace --locked
-      - name: Run Compiled Rust SDK Examples (hpm-examples)
-        run: cargo nextest run -p hpm-examples --locked
       - name: Run Strategy Returns Standalone Example Tests
         run: cargo nextest run --manifest-path examples/strategy-returns/Cargo.toml --locked
       - name: Run Atomic Strategies Standalone Example Tests
@@ -96,30 +99,68 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
-      - name: Enforce Zero First-Party dyn
-        run: cargo run --locked -p xtask -- no-dyn
-      - name: Enforce Signer Custody Isolation
-        run: cargo run --locked -p xtask -- check-signer-isolation
-      - name: Enforce Held-Out Benchmark Isolation (ADR-010 / D6)
-        run: cargo run --locked -p xtask -- check-heldout
-      - name: Verify Content-Addressed Contract Registry
-        run: cargo run --locked -p xtask -- verify-contracts
-      - name: Verify Content-Addressed HCL Protocol Modules (ADR-025)
-        run: cargo run --locked -p xtask -- verify-protocols
-      - name: Verify Pinned ONNX Sentinel Models & Golden Vectors (SPEC-14)
-        run: cargo run --locked -p xtask -- verify-models
-      - name: Verify Protocol Module SHA-256 Pins Are Current (xtask protocols pin --check)
-        run: cargo run --locked -p xtask -- protocols pin --check
-      - name: Verify the Base EVM Rev Equals base-anvil's BASE_NODE_COMMIT (D4)
-        run: cargo run --locked -p xtask -- check-base-rev
-      - name: Enforce Allocation & Clone Budget (BL-112 / ADR-024)
-        run: cargo run --locked -p xtask -- alloc-budget --fail-on-regression
-      - name: Verify Zero-Drift Docs, Fenced HCL Compilation & Public Hygiene
-        run: cargo run --locked -p xtask -- docs check
+        with:
+          shared-key: "xtask-release"
+      - name: Build xtask Binary Once (Release, Cached)
+        run: cargo build --release --locked -p xtask
+      - name: Run All 10 Independent Read-Only Xtask Invariant Checks in Parallel
+        shell: bash
+        run: |
+          set -euo pipefail
+          XTASK="./target/release/xtask"
+          LOG_DIR="$(mktemp -d)"
+          trap 'rm -rf "${LOG_DIR}"' EXIT
+
+          CHECKS=(
+            "docs check"
+            "check-heldout"
+            "no-dyn"
+            "alloc-budget --fail-on-regression"
+            "check-signer-isolation"
+            "check-base-rev"
+            "verify-protocols"
+            "verify-contracts"
+            "protocols pin --check"
+            "verify-models"
+          )
+
+          MAX_JOBS=4
+          PIDS=()
+          for i in "${!CHECKS[@]}"; do
+            while [ "$(jobs -pr | wc -l)" -ge "${MAX_JOBS}" ]; do
+              wait -n || true
+            done
+            (
+              set +e
+              read -r -a ARGS <<<"${CHECKS[$i]}"
+              "${XTASK}" "${ARGS[@]}" >"${LOG_DIR}/${i}.log" 2>&1
+              echo $? >"${LOG_DIR}/${i}.rc"
+            ) &
+            PIDS+=("$!")
+          done
+
+          for pid in "${PIDS[@]}"; do
+            wait "${pid}" || true
+          done
+
+          FAILED=0
+          for i in "${!CHECKS[@]}"; do
+            RC="$(cat "${LOG_DIR}/${i}.rc")"
+            echo "=== xtask ${CHECKS[$i]} (exit=${RC}) ==="
+            cat "${LOG_DIR}/${i}.log"
+            if [ "${RC}" -ne 0 ]; then
+              echo "::error title=xtask ${CHECKS[$i]} failed::xtask ${CHECKS[$i]} exited with code ${RC}" >&2
+              FAILED=1
+            fi
+          done
+
+          if [ "${FAILED}" -ne 0 ]; then
+            exit 1
+          fi
       - name: Verify Deterministic UI Fixtures & OpenAPI 3.1 Schema
         run: |
           set -euo pipefail
-          cargo run --locked -p xtask -- emit-ui-fixtures
+          ./target/release/xtask emit-ui-fixtures
           git diff --exit-code -- fixtures/ui/
           if [ -n "$(git status --porcelain -- fixtures/ui/)" ]; then
             echo "ERROR: xtask emit-ui-fixtures produced untracked or drifted files under fixtures/ui/!" >&2
@@ -211,16 +252,58 @@ jobs:
         run: npm ci
       - name: Generate Next.js Route Types (next typegen)
         run: npx next typegen
-      - name: Typecheck Next.js App (tsc --noEmit)
-        run: npm run typecheck
-      - name: Lint Web Sources (oxlint --deny-warnings)
-        run: npm run lint
-      - name: Typecheck and Lint Storybook
-        run: npm run check:storybook
+      - name: Typecheck, Lint & Storybook Static Checks (Parallel)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_DIR="$(mktemp -d)"
+          trap 'rm -rf "${LOG_DIR}"' EXIT
+
+          CHECKS=("typecheck" "lint" "check:storybook")
+          PIDS=()
+          for i in "${!CHECKS[@]}"; do
+            (
+              set +e
+              npm run "${CHECKS[$i]}" >"${LOG_DIR}/${i}.log" 2>&1
+              echo $? >"${LOG_DIR}/${i}.rc"
+            ) &
+            PIDS+=("$!")
+          done
+
+          for pid in "${PIDS[@]}"; do
+            wait "${pid}" || true
+          done
+
+          FAILED=0
+          for i in "${!CHECKS[@]}"; do
+            RC="$(cat "${LOG_DIR}/${i}.rc")"
+            echo "=== npm run ${CHECKS[$i]} (exit=${RC}) ==="
+            cat "${LOG_DIR}/${i}.log"
+            if [ "${RC}" -ne 0 ]; then
+              echo "::error title=web ${CHECKS[$i]} failed::npm run ${CHECKS[$i]} exited with code ${RC}" >&2
+              FAILED=1
+            fi
+          done
+
+          if [ "${FAILED}" -ne 0 ]; then
+            exit 1
+          fi
       - name: Production Build (next build)
         run: npm run build
+      - name: Restore Playwright Chromium Cache
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
       - name: Install Chromium for Web UI Tests
-        run: npx playwright install --with-deps chromium
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install-deps chromium
+          fi
       - name: Exercise Critical User Journeys on Next.js
         env:
           E2E_START_SERVER: "1"
@@ -244,7 +327,20 @@ jobs:
           cache: "npm"
           cache-dependency-path: apps/web/package-lock.json
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
+      - name: Restore Playwright Chromium Cache
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+      - name: Install Chromium for Storybook Tests
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install-deps chromium
+          fi
       - run: npm run build-storybook
       - name: Run Storybook browser tests
         run: bash .storybook/run-shard.sh "${{ matrix.shard }}" "${{ strategy.job-total }}"
