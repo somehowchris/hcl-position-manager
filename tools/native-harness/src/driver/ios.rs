@@ -208,11 +208,8 @@ impl IosSimulatorDriver {
         _work_dir: &Path,
     ) -> HarnessResult<Vec<String>> {
         self.last_tree = None;
-        let mut trace = Vec::new();
-        for cmd in Self::deterministic_simctl_plan(&self.device_udid, self.family, &scenario.env) {
-            run_argv(&cmd)?;
-            trace.push(cmd.join(" "));
-        }
+        let plan = Self::deterministic_simctl_plan(&self.device_udid, self.family, &scenario.env);
+        let mut trace = run_simctl_plan(&plan)?;
         if let Some(bundle_id) = &scenario.app_target {
             let launch_cmd = vec![
                 "xcrun".to_owned(),
@@ -278,10 +275,8 @@ impl IosSimulatorDriver {
                 trace.push(cmd.join(" "));
             }
             StepAction::SetEnvironment { env } => {
-                for cmd in Self::deterministic_simctl_plan(&self.device_udid, self.family, env) {
-                    run_argv(&cmd)?;
-                    trace.push(cmd.join(" "));
-                }
+                let plan = Self::deterministic_simctl_plan(&self.device_udid, self.family, env);
+                trace.extend(run_simctl_plan(&plan)?);
             }
             StepAction::Click { .. } | StepAction::SetValue { .. } => {
                 let xctestrun = self.xcuitest_xctestrun.as_deref().ok_or_else(|| {
@@ -443,6 +438,64 @@ fn map_font_scale_to_dynamic_type(scale: f64) -> &'static str {
     }
 }
 
+/// Execute a deterministic `simctl` plan, treating `boot`/`bootstatus` as an explicit barrier
+/// before running independent `status_bar`, `appearance`, `content_size`, and accessibility
+/// overrides concurrently while preserving canonical trace order and first-error-by-index semantics.
+fn run_simctl_plan(commands: &[Vec<String>]) -> HarnessResult<Vec<String>> {
+    if let Some((first, rest)) = commands.split_first()
+        && matches!(
+            first.get(2).map(String::as_str),
+            Some("boot" | "bootstatus")
+        )
+    {
+        run_argv(first)?;
+        let mut trace = Vec::with_capacity(commands.len());
+        trace.push(first.join(" "));
+        trace.extend(run_argv_parallel(rest)?);
+        return Ok(trace);
+    }
+    run_argv_parallel(commands)
+}
+
+fn run_argv_parallel(commands: &[Vec<String>]) -> HarnessResult<Vec<String>> {
+    if commands.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let [single] = commands {
+        run_argv(single)?;
+        return Ok(vec![single.join(" ")]);
+    }
+
+    let results: Vec<HarnessResult<()>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(commands.len());
+        for cmd in commands {
+            handles.push(scope.spawn(move || run_argv(cmd)));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for (idx, handle) in handles.into_iter().enumerate() {
+            let res = handle.join().unwrap_or_else(|_| {
+                let program = commands
+                    .get(idx)
+                    .and_then(|cmd| cmd.first())
+                    .cloned()
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                Err(HarnessError::Command {
+                    program,
+                    message: "command worker thread panicked".to_owned(),
+                })
+            });
+            out.push(res);
+        }
+        out
+    });
+
+    for res in results {
+        res?;
+    }
+
+    Ok(commands.iter().map(|cmd| cmd.join(" ")).collect())
+}
+
 fn run_argv(command_line: &[String]) -> HarnessResult<()> {
     let Some((prog, args)) = command_line.split_first() else {
         return Err(HarnessError::InvalidInput("empty command argv".to_owned()));
@@ -467,6 +520,8 @@ fn run_argv(command_line: &[String]) -> HarnessResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{AppleSimFamily, IosSimulatorDriver, parse_simctl_devices_json};
+    #[cfg(unix)]
+    use super::{run_argv_parallel, run_simctl_plan};
     use crate::scenario::{DeterministicEnv, ThemeMode};
 
     #[test]
@@ -513,5 +568,103 @@ mod tests {
         assert_eq!(devices.len(), 2);
         assert!(devices.iter().any(|d| d.name.contains("iPhone 16 Pro")));
         assert!(devices.iter().any(|d| d.name.contains("Apple Watch")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_simctl_plan_enforces_boot_barrier_trace_order_and_first_error() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let marker = tmp.path().join("booted.flag");
+        let script = tmp.path().join("fake-xcrun.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$2\" in\n\
+                   bootstatus)\n\
+                     sleep 0.05\n\
+                     : > '{}'\n\
+                     ;;\n\
+                   status_bar)\n\
+                     [ -f '{}' ] || {{ echo 'boot barrier violated' >&2; exit 2; }}\n\
+                     sleep 0.06\n\
+                     ;;\n\
+                   ui)\n\
+                     [ -f '{}' ] || {{ echo 'boot barrier violated' >&2; exit 2; }}\n\
+                     sleep 0.01\n\
+                     ;;\n\
+                   spawn)\n\
+                     [ -f '{}' ] || {{ echo 'boot barrier violated' >&2; exit 2; }}\n\
+                     sleep 0.03\n\
+                     ;;\n\
+                 esac\n",
+                marker.display(),
+                marker.display(),
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .expect("write fake-xcrun");
+        let mut perms = fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod");
+        let bin = script.display().to_string();
+
+        let plan = vec![
+            vec![
+                bin.clone(),
+                "simctl".to_owned(),
+                "bootstatus".to_owned(),
+                "UDID".to_owned(),
+            ],
+            vec![
+                bin.clone(),
+                "simctl".to_owned(),
+                "status_bar".to_owned(),
+                "UDID".to_owned(),
+            ],
+            vec![
+                bin.clone(),
+                "simctl".to_owned(),
+                "ui".to_owned(),
+                "UDID".to_owned(),
+                "appearance".to_owned(),
+            ],
+            vec![
+                bin,
+                "simctl".to_owned(),
+                "spawn".to_owned(),
+                "UDID".to_owned(),
+                "defaults".to_owned(),
+            ],
+        ];
+        let trace = run_simctl_plan(&plan).expect("plan succeeds with boot barrier");
+        let expected: Vec<String> = plan.iter().map(|c| c.join(" ")).collect();
+        assert_eq!(trace, expected);
+
+        // First-error-by-index: slower index-0 error must win over faster index-1 error
+        let fail_script = tmp.path().join("fail.sh");
+        fs::write(
+            &fail_script,
+            "#!/bin/sh\nsleep \"$1\"\necho \"$2\" >&2\nexit 1\n",
+        )
+        .expect("write fail.sh");
+        let mut fperms = fs::metadata(&fail_script).expect("meta").permissions();
+        fperms.set_mode(0o755);
+        fs::set_permissions(&fail_script, fperms).expect("chmod");
+        let fbin = fail_script.display().to_string();
+
+        let err = run_argv_parallel(&[
+            vec![fbin.clone(), "0.06".to_owned(), "ios-err-first".to_owned()],
+            vec![fbin, "0.01".to_owned(), "ios-err-second".to_owned()],
+        ])
+        .expect_err("must fail");
+        assert!(
+            err.to_string().contains("ios-err-first"),
+            "expected first-by-index error, got: {err}"
+        );
     }
 }

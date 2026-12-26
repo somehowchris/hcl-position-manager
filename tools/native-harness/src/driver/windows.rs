@@ -78,11 +78,8 @@ impl WindowsDriver {
         _work_dir: &Path,
     ) -> HarnessResult<Vec<String>> {
         self.last_tree = None;
-        let mut trace = Vec::new();
-        for cmd in Self::deterministic_setup_commands(&scenario.env) {
-            run_argv(&cmd)?;
-            trace.push(cmd.join(" "));
-        }
+        let cmds = Self::deterministic_setup_commands(&scenario.env);
+        let mut trace = run_argv_parallel(&cmds)?;
         let _ = self.cua.start_session()?;
         if let Some(app) = &scenario.app_target {
             let _ = self.cua.invoke(
@@ -136,10 +133,8 @@ impl WindowsDriver {
                 trace.push(format!("windows toast placeholder '{title}'"));
             }
             StepAction::SetEnvironment { env } => {
-                for cmd in Self::deterministic_setup_commands(env) {
-                    run_argv(&cmd)?;
-                    trace.push(cmd.join(" "));
-                }
+                let cmds = Self::deterministic_setup_commands(env);
+                trace.extend(run_argv_parallel(&cmds)?);
             }
         }
 
@@ -202,6 +197,45 @@ impl WindowsDriver {
     }
 }
 
+fn run_argv_parallel(commands: &[Vec<String>]) -> HarnessResult<Vec<String>> {
+    if commands.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let [single] = commands {
+        run_argv(single)?;
+        return Ok(vec![single.join(" ")]);
+    }
+
+    let results: Vec<HarnessResult<()>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(commands.len());
+        for cmd in commands {
+            handles.push(scope.spawn(move || run_argv(cmd)));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for (idx, handle) in handles.into_iter().enumerate() {
+            let res = handle.join().unwrap_or_else(|_| {
+                let program = commands
+                    .get(idx)
+                    .and_then(|cmd| cmd.first())
+                    .cloned()
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                Err(HarnessError::Command {
+                    program,
+                    message: "command worker thread panicked".to_owned(),
+                })
+            });
+            out.push(res);
+        }
+        out
+    });
+
+    for res in results {
+        res?;
+    }
+
+    Ok(commands.iter().map(|cmd| cmd.join(" ")).collect())
+}
+
 fn run_argv(command_line: &[String]) -> HarnessResult<()> {
     let Some((prog, args)) = command_line.split_first() else {
         return Err(HarnessError::InvalidInput("empty command argv".to_owned()));
@@ -226,6 +260,8 @@ fn run_argv(command_line: &[String]) -> HarnessResult<()> {
 #[cfg(test)]
 mod tests {
     use super::WindowsDriver;
+    #[cfg(unix)]
+    use super::run_argv_parallel;
     use crate::scenario::{DeterministicEnv, ThemeMode};
 
     #[test]
@@ -239,6 +275,50 @@ mod tests {
         assert!(
             cmds.first()
                 .is_some_and(|c| c.iter().any(|s| s.contains("AppsUseLightTheme -Value 0")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_argv_parallel_preserves_trace_order_and_first_error_by_index() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ok_script = tmp.path().join("ok.sh");
+        fs::write(&ok_script, "#!/bin/sh\nsleep \"$1\"\n").expect("write ok.sh");
+        let mut perms = fs::metadata(&ok_script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ok_script, perms).expect("chmod");
+        let ok_bin = ok_script.display().to_string();
+
+        let cmds = vec![
+            vec![ok_bin.clone(), "0.05".to_owned(), "theme".to_owned()],
+            vec![ok_bin, "0.01".to_owned(), "motion".to_owned()],
+        ];
+        let trace = run_argv_parallel(&cmds).expect("parallel ok");
+        let expected: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
+        assert_eq!(trace, expected);
+
+        let fail_script = tmp.path().join("fail.sh");
+        fs::write(
+            &fail_script,
+            "#!/bin/sh\nsleep \"$1\"\necho \"$2\" >&2\nexit 1\n",
+        )
+        .expect("write fail.sh");
+        let mut fperms = fs::metadata(&fail_script).expect("meta").permissions();
+        fperms.set_mode(0o755);
+        fs::set_permissions(&fail_script, fperms).expect("chmod");
+        let fail_bin = fail_script.display().to_string();
+
+        let err = run_argv_parallel(&[
+            vec![fail_bin.clone(), "0.05".to_owned(), "win-err-0".to_owned()],
+            vec![fail_bin, "0.01".to_owned(), "win-err-1".to_owned()],
+        ])
+        .expect_err("must fail");
+        assert!(
+            err.to_string().contains("win-err-0"),
+            "expected first-by-index error, got: {err}"
         );
     }
 }
