@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { type ReactNode, useId } from "react";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import { Caution } from "./Caution";
 import { CertificateLatch } from "./CertificateLatch";
@@ -8,22 +8,68 @@ import { Hazard } from "./Hazard";
 import { LockedStates } from "./LockedStates";
 import { Binding, ExportControls, Money, Pin, Solo, useReview } from "./Review";
 
-// Stippled, non-concentric contours on a shallow elliptical projection. Reuse the
-// same print in every comparison frame and scope its clipping path locally.
-const contours = Array.from({ length: 94 }, (_, index) => {
-  const radius = 26 + index * 9;
-  const d = Array.from({ length: 101 }, (_, i) => {
-    const angle = i * Math.PI / 50;
-    const ripple = Math.sin(9 * angle + index * 0.12) + Math.cos(5 * angle - index * 0.08);
-    const r = radius + ripple * 7 + 2 * Math.sin(index * 1.7 + angle * 19);
-    const x = 720 + r * Math.cos(angle);
-    const y = 108 + r * Math.sin(angle) * 0.146 + ripple * 1.1;
-    return (i === 0 ? "M" : "L") + x.toFixed(1) + " " + y.toFixed(1);
-  }).join("");
-  const strong = (index + Math.round(2 * Math.sin(index / 8))) % 9 < 4;
-  return <path key={index} d={d} strokeWidth={strong ? 1.5 : 0.8}
-    strokeDasharray={strong ? ".15 2.8 .4 4 .2 1.9" : ".2 5 .1 7 .3 3"} strokeDashoffset={index * 7} />;
-});
+const CONTOUR_RINGS = 94;
+const CONTOUR_STEPS = 101;
+
+let cachedContours: readonly ReactNode[] | null = null;
+
+// Stippled, non-concentric contours on a shallow elliptical projection. Built lazily
+// on first `<Horizon />` render so non-Horizon imports do zero trig/JSX work, reusing
+// a single 101-point `(angle, cos, sin)` table across all 94 rings.
+function buildContours(): readonly ReactNode[] {
+  const cosTable = new Float64Array(CONTOUR_STEPS);
+  const sinTable = new Float64Array(CONTOUR_STEPS);
+  const angle9 = new Float64Array(CONTOUR_STEPS);
+  const angle5 = new Float64Array(CONTOUR_STEPS);
+  const angle19 = new Float64Array(CONTOUR_STEPS);
+  for (let i = 0; i < CONTOUR_STEPS; i++) {
+    const angle = (i * Math.PI) / 50;
+    cosTable[i] = Math.cos(angle);
+    sinTable[i] = Math.sin(angle);
+    angle9[i] = 9 * angle;
+    angle5[i] = 5 * angle;
+    angle19[i] = angle * 19;
+  }
+
+  const parts: string[] = [];
+  const nodes: ReactNode[] = [];
+  for (let index = 0; index < CONTOUR_RINGS; index++) {
+    const radius = 26 + index * 9;
+    const phase9 = index * 0.12;
+    const phase5 = index * 0.08;
+    const phase19 = index * 1.7;
+    for (let i = 0; i < CONTOUR_STEPS; i++) {
+      const ripple = Math.sin(angle9[i]! + phase9) + Math.cos(angle5[i]! - phase5);
+      const r = radius + ripple * 7 + 2 * Math.sin(phase19 + angle19[i]!);
+      const x = 720 + r * cosTable[i]!;
+      const y = 108 + r * sinTable[i]! * 0.146 + ripple * 1.1;
+      parts[i] = (i === 0 ? "M" : "L") + x.toFixed(1) + " " + y.toFixed(1);
+    }
+    const d = parts.join("");
+    const strong = (index + Math.round(2 * Math.sin(index / 8))) % 9 < 4;
+    nodes.push(
+      <path
+        key={index}
+        d={d}
+        strokeWidth={strong ? 1.5 : 0.8}
+        strokeDasharray={strong ? ".15 2.8 .4 4 .2 1.9" : ".2 5 .1 7 .3 3"}
+        strokeDashoffset={index * 7}
+      />,
+    );
+  }
+  return nodes;
+}
+
+export function isVerdictContoursInitialized(): boolean {
+  return cachedContours !== null;
+}
+
+export function getVerdictContours(): readonly ReactNode[] {
+  if (cachedContours === null) {
+    cachedContours = buildContours();
+  }
+  return cachedContours;
+}
 
 export function Waymark() {
   return (
@@ -41,7 +87,7 @@ function Horizon() {
       <svg viewBox="0 0 1440 224" preserveAspectRatio="none">
         <defs><clipPath id={clip}><path d={edge} /></clipPath></defs>
         <path d={edge} fill="var(--art-sand)" />
-        <g clipPath={"url(#" + clip + ")"} stroke="var(--field)" fill="none" strokeLinecap="round">{contours}</g>
+        <g clipPath={"url(#" + clip + ")"} stroke="var(--field)" fill="none" strokeLinecap="round">{getVerdictContours()}</g>
       </svg>
       <Waymark />
     </div>
