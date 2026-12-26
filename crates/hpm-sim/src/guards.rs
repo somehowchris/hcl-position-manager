@@ -505,9 +505,7 @@ fn check_untrusted_code_and_safe_failures(
     }
 
     // 1b. Silent Multicall3 sub-call failures / non-reverting ERC-20 `false` returns
-    let mut reported_subcall_failures: BTreeSet<(usize, Address)> = BTreeSet::new();
     for failure in ctx.multicall3_failures {
-        reported_subcall_failures.insert((failure.call_index, failure.target));
         alerts.push(AnomalyAlert {
             alert_id: next_id("E7002-MC3-FALSE", seq),
             severity: AlertSeverity::Critical,
@@ -523,36 +521,7 @@ fn check_untrusted_code_and_safe_failures(
 
     // 1b-ii. Committed ERC-20 silent `false` returns directly from `CallFrame`s (defense-in-depth
     // when `evaluate_all_guards` is invoked outside the Multicall3 return decoder).
-    let erc20_false_slice: std::borrow::Cow<'_, [Erc20SilentFalseReturn]> = precomputed_erc20_false
-        .map_or_else(
-            || {
-                std::borrow::Cow::Owned(HpmInspector::detect_erc20_silent_false_returns(
-                    ctx.call_frames,
-                ))
-            },
-            std::borrow::Cow::Borrowed,
-        );
-    for silent in erc20_false_slice.as_ref() {
-        if reported_subcall_failures.contains(&(silent.frame_index, silent.token)) {
-            continue;
-        }
-        alerts.push(AnomalyAlert {
-            alert_id: next_id("E7002-ERC20-FALSE", seq),
-            severity: AlertSeverity::Critical,
-            kind: AnomalyKind::UntrustedCodeExecution {
-                target: silent.token,
-                call_type: "ERC20_SILENT_FALSE_RETURN".to_owned(),
-                observed_codehash: B256::ZERO,
-            },
-            summary: format!(
-                "committed ERC-20 call (0x{}) from {} to {} silently returned bool(false)",
-                hex::encode(silent.selector),
-                silent.caller,
-                silent.token
-            ),
-            blocks_approval: true,
-        });
-    }
+    check_erc20_silent_false_returns(ctx, precomputed_erc20_false, alerts, seq);
 
     // 1c. Proxy/implementation drift requiring operator reapproval (`FC-02`)
     for &addr in ctx.reapproval_required_addresses {
@@ -593,13 +562,84 @@ fn check_untrusted_code_and_safe_failures(
     check_call_frame_codehashes(ctx, alerts, seq);
 }
 
-fn check_call_frame_codehashes(
+fn check_erc20_silent_false_returns(
     ctx: &GuardEvalContext<'_>,
+    precomputed_erc20_false: Option<&[Erc20SilentFalseReturn]>,
     alerts: &mut Vec<AnomalyAlert>,
     seq: &mut u32,
 ) {
-    // Note: DELEGATECALL/CALLCODE to an unverified target is ALWAYS blocked even when
-    // `verified_codehashes` is empty!
+    let erc20_false_slice: std::borrow::Cow<'_, [Erc20SilentFalseReturn]> = precomputed_erc20_false
+        .map_or_else(
+            || {
+                std::borrow::Cow::Owned(HpmInspector::detect_erc20_silent_false_returns(
+                    ctx.call_frames,
+                ))
+            },
+            std::borrow::Cow::Borrowed,
+        );
+    let erc20_false_items = erc20_false_slice.as_ref();
+    if erc20_false_items.is_empty() {
+        return;
+    }
+    let reported_large: Option<BTreeSet<(usize, Address)>> = if ctx.multicall3_failures.len() > 8 {
+        Some(
+            ctx.multicall3_failures
+                .iter()
+                .map(|f| (f.call_index, f.target))
+                .collect(),
+        )
+    } else {
+        None
+    };
+    for silent in erc20_false_items {
+        let already_reported = reported_large.as_ref().map_or_else(
+            || {
+                ctx.multicall3_failures
+                    .iter()
+                    .any(|f| f.call_index == silent.frame_index && f.target == silent.token)
+            },
+            |set| set.contains(&(silent.frame_index, silent.token)),
+        );
+        if already_reported {
+            continue;
+        }
+        alerts.push(AnomalyAlert {
+            alert_id: next_id("E7002-ERC20-FALSE", seq),
+            severity: AlertSeverity::Critical,
+            kind: AnomalyKind::UntrustedCodeExecution {
+                target: silent.token,
+                call_type: "ERC20_SILENT_FALSE_RETURN".to_owned(),
+                observed_codehash: B256::ZERO,
+            },
+            summary: format!(
+                "committed ERC-20 call (0x{}) from {} to {} silently returned bool(false)",
+                hex::encode(silent.selector),
+                silent.caller,
+                silent.token
+            ),
+            blocks_approval: true,
+        });
+    }
+}
+
+#[inline]
+fn codehash_cache_slot(addr: Address, mask: u8) -> usize {
+    let [b0, .., b11, _, _, _, _, _, _, b18, b19] = addr.into_array();
+    let mix = b0 ^ b11 ^ b18.rotate_left(3) ^ b19;
+    usize::from(mix & mask)
+}
+
+fn check_call_frame_codehashes_cached<const SLOTS: usize>(
+    ctx: &GuardEvalContext<'_>,
+    mask: u8,
+    alerts: &mut Vec<AnomalyAlert>,
+    seq: &mut u32,
+) {
+    let has_eip7702 = !ctx.verified_eip7702_delegates.is_empty();
+    // Direct-mapped stack cache of verified `(bytecode_address, expected_codehash)` pairs.
+    // Collision-free because empty slots hold `B256::ZERO`, and `frame.codehash == B256::ZERO` is
+    // rejected before probing.
+    let mut cache = [(Address::ZERO, B256::ZERO); SLOTS];
     for frame in ctx.call_frames {
         // Plain ETH transfers to EOAs have empty codehash; skip if no bytecode executed.
         if frame.codehash == B256::ZERO || frame.codehash == KECCAK256_EMPTY {
@@ -609,14 +649,10 @@ fn check_call_frame_codehashes(
         if is_standard_evm_precompile(frame.bytecode_address) {
             continue;
         }
-        let is_delegate = matches!(
-            frame.kind,
-            CallFrameKind::DelegateCall | CallFrameKind::CallCode
-        );
-        if !ctx.require_all_contract_frames_verified
-            && ctx.verified_codehashes.is_empty()
-            && ctx.verified_eip7702_delegates.is_empty()
-            && !is_delegate
+        let slot_idx = codehash_cache_slot(frame.bytecode_address, mask);
+        if let Some(&(cached_addr, cached_hash)) = cache.get(slot_idx)
+            && cached_addr == frame.bytecode_address
+            && cached_hash == frame.codehash
         {
             continue;
         }
@@ -625,13 +661,22 @@ fn check_call_frame_codehashes(
         // `codehash = keccak256(delegate_runtime_code)`. We also check `verified_eip7702_delegates`
         // first so frames keying on the delegated EOA address validate against the delegate
         // runtime hash rather than the 23-byte `0xef0100 || delegate` designator hash.
-        let expected_hash = ctx
-            .verified_eip7702_delegates
-            .get(&frame.bytecode_address)
-            .or_else(|| ctx.verified_codehashes.get(&frame.bytecode_address))
-            .copied();
+        let expected_hash = if has_eip7702 {
+            ctx.verified_eip7702_delegates
+                .get(&frame.bytecode_address)
+                .or_else(|| ctx.verified_codehashes.get(&frame.bytecode_address))
+                .copied()
+        } else {
+            ctx.verified_codehashes
+                .get(&frame.bytecode_address)
+                .copied()
+        };
         match expected_hash {
-            Some(expected) if expected == frame.codehash => {}
+            Some(expected) if expected == frame.codehash => {
+                if let Some(slot) = cache.get_mut(slot_idx) {
+                    *slot = (frame.bytecode_address, expected);
+                }
+            }
             Some(expected) => {
                 alerts.push(AnomalyAlert {
                     alert_id: next_id("E3031-DRIFT", seq),
@@ -651,34 +696,130 @@ fn check_call_frame_codehashes(
                 });
             }
             None => {
-                // DELEGATECALL/CALLCODE to unverified code is ALWAYS critical; regular calls to
-                // unverified contracts when a verification map was supplied are also blocked.
-                let label = if matches!(
-                    frame.kind,
-                    CallFrameKind::DelegateCall | CallFrameKind::CallCode
-                ) {
-                    "E3032-UNVERIFIED-DELEGATE"
-                } else {
-                    "E3031-UNVERIFIED-CALL"
-                };
-                alerts.push(AnomalyAlert {
-                    alert_id: next_id(label, seq),
-                    severity: AlertSeverity::Critical,
-                    kind: AnomalyKind::UntrustedCodeExecution {
-                        target: frame.bytecode_address,
-                        call_type: frame.kind.as_str().to_owned(),
-                        observed_codehash: frame.codehash,
-                    },
-                    summary: format!(
-                        "{} invoked unverified contract {} (codehash {})",
-                        frame.kind.as_str(),
-                        frame.bytecode_address,
-                        frame.codehash
-                    ),
-                    blocks_approval: true,
-                });
+                push_unverified_call_alert(frame, alerts, seq);
             }
         }
+    }
+}
+
+fn push_unverified_call_alert(frame: &CallFrame, alerts: &mut Vec<AnomalyAlert>, seq: &mut u32) {
+    // DELEGATECALL/CALLCODE to unverified code is ALWAYS critical; regular calls to
+    // unverified contracts when a verification map was supplied are also blocked.
+    let label = if matches!(
+        frame.kind,
+        CallFrameKind::DelegateCall | CallFrameKind::CallCode
+    ) {
+        "E3032-UNVERIFIED-DELEGATE"
+    } else {
+        "E3031-UNVERIFIED-CALL"
+    };
+    alerts.push(AnomalyAlert {
+        alert_id: next_id(label, seq),
+        severity: AlertSeverity::Critical,
+        kind: AnomalyKind::UntrustedCodeExecution {
+            target: frame.bytecode_address,
+            call_type: frame.kind.as_str().to_owned(),
+            observed_codehash: frame.codehash,
+        },
+        summary: format!(
+            "{} invoked unverified contract {} (codehash {})",
+            frame.kind.as_str(),
+            frame.bytecode_address,
+            frame.codehash
+        ),
+        blocks_approval: true,
+    });
+}
+
+fn check_call_frame_codehashes(
+    ctx: &GuardEvalContext<'_>,
+    alerts: &mut Vec<AnomalyAlert>,
+    seq: &mut u32,
+) {
+    if ctx.call_frames.is_empty() {
+        return;
+    }
+    let has_eip7702 = !ctx.verified_eip7702_delegates.is_empty();
+    let has_verified_maps = has_eip7702 || !ctx.verified_codehashes.is_empty();
+
+    if !has_verified_maps {
+        // Note: DELEGATECALL/CALLCODE to an unverified target is ALWAYS blocked even when
+        // `verified_codehashes` is empty!
+        for frame in ctx.call_frames {
+            if frame.codehash == B256::ZERO || frame.codehash == KECCAK256_EMPTY {
+                continue;
+            }
+            if is_standard_evm_precompile(frame.bytecode_address) {
+                continue;
+            }
+            let is_delegate = matches!(
+                frame.kind,
+                CallFrameKind::DelegateCall | CallFrameKind::CallCode
+            );
+            if !ctx.require_all_contract_frames_verified && !is_delegate {
+                continue;
+            }
+            push_unverified_call_alert(frame, alerts, seq);
+        }
+        return;
+    }
+
+    if ctx.call_frames.len() <= 32 {
+        check_call_frame_codehashes_cached::<8>(ctx, 0x07, alerts, seq);
+    } else {
+        check_call_frame_codehashes_cached::<64>(ctx, 0x3F, alerts, seq);
+    }
+}
+
+/// Zero-allocation stack-backed membership set for small `BTreeSet<Address>` inputs (`<= 8`),
+/// transparently falling back to the borrowed `BTreeSet` for larger sets.
+struct FastAddressSet<'a> {
+    inline: [Address; 8],
+    inline_len: usize,
+    fallback: Option<&'a BTreeSet<Address>>,
+}
+
+impl<'a> FastAddressSet<'a> {
+    #[inline]
+    fn from_btree(set: &'a BTreeSet<Address>) -> Self {
+        let len = set.len();
+        if len == 0 {
+            Self {
+                inline: [Address::ZERO; 8],
+                inline_len: 0,
+                fallback: None,
+            }
+        } else if len <= 8 {
+            let mut inline = [Address::ZERO; 8];
+            for (slot, &addr) in inline.iter_mut().zip(set.iter()) {
+                *slot = addr;
+            }
+            Self {
+                inline,
+                inline_len: len,
+                fallback: None,
+            }
+        } else {
+            Self {
+                inline: [Address::ZERO; 8],
+                inline_len: 0,
+                fallback: Some(set),
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, target: Address) -> bool {
+        self.fallback.map_or_else(
+            || {
+                self.inline_len != 0
+                    && self
+                        .inline
+                        .get(..self.inline_len)
+                        .is_some_and(|s| s.contains(&target))
+            },
+            |set| set.contains(&target),
+        )
     }
 }
 
@@ -687,6 +828,14 @@ fn check_recipient_mismatch(
     alerts: &mut Vec<AnomalyAlert>,
     seq: &mut u32,
 ) {
+    if ctx.custody_accounts.is_empty()
+        || (ctx.erc20_transfers.is_empty() && ctx.call_frames.is_empty())
+    {
+        return;
+    }
+    let custody = FastAddressSet::from_btree(ctx.custody_accounts);
+    let allowed = FastAddressSet::from_btree(ctx.allowed_recipients);
+
     // Check outbound ERC-20 transfers FROM managed custody accounts to destinations outside
     // `custody_accounts ∪ allowed_recipients` (NEVER skipping when `allowed_recipients` is empty,
     // and NEVER false-flagging third-party AMM internal transfers!).
@@ -694,11 +843,10 @@ fn check_recipient_mismatch(
         if xfer.amount.is_zero() || xfer.to.is_zero() {
             continue;
         }
-        if !ctx.custody_accounts.contains(&xfer.from) {
+        if !custody.contains(xfer.from) {
             continue;
         }
-        let is_allowed =
-            ctx.custody_accounts.contains(&xfer.to) || ctx.allowed_recipients.contains(&xfer.to);
+        let is_allowed = custody.contains(xfer.to) || allowed.contains(xfer.to);
         if !is_allowed {
             alerts.push(AnomalyAlert {
                 alert_id: next_id("E5010-RECIPIENT", seq),
@@ -724,11 +872,10 @@ fn check_recipient_mismatch(
         if frame.value.is_zero() || !frame.committed {
             continue;
         }
-        if !ctx.custody_accounts.contains(&frame.caller) {
+        if !custody.contains(frame.caller) {
             continue;
         }
-        let is_allowed = ctx.custody_accounts.contains(&frame.target)
-            || ctx.allowed_recipients.contains(&frame.target);
+        let is_allowed = custody.contains(frame.target) || allowed.contains(frame.target);
         if !is_allowed {
             alerts.push(AnomalyAlert {
                 alert_id: next_id("E5010-ETH-RECIP", seq),
@@ -830,6 +977,37 @@ fn check_health_factors(
     Ok(())
 }
 
+fn compute_unexplained_tax_bps(missing: U256, logged_net_in: U256) -> Result<u32, SimError> {
+    if let (Ok(missing_u128), Ok(logged_u128)) =
+        (u128::try_from(missing), u128::try_from(logged_net_in))
+    {
+        if let Some(prod) = missing_u128.checked_mul(u128::from(BPS_DENOMINATOR))
+            && let Some(q) = prod.checked_div(logged_u128)
+        {
+            let ceil_q = if prod.checked_rem(logged_u128) == Some(0) {
+                q
+            } else {
+                q.saturating_add(1)
+            };
+            return Ok(u32::try_from(ceil_q).unwrap_or(u32::MAX));
+        }
+        let raw = hpm_kernel::checked_mul_div_u128(
+            missing_u128,
+            u128::from(BPS_DENOMINATOR),
+            logged_u128,
+            Rounding::Up,
+        )?;
+        return Ok(u32::try_from(raw).unwrap_or(u32::MAX));
+    }
+    let bps_limbs = checked_mul_div_u256(
+        *missing.as_limbs(),
+        [u64::from(BPS_DENOMINATOR), 0, 0, 0],
+        *logged_net_in.as_limbs(),
+        Rounding::Up,
+    )?;
+    Ok(u32::try_from(U256::from_limbs(bps_limbs)).unwrap_or(u32::MAX))
+}
+
 fn check_hidden_transfer_tax(
     ctx: &GuardEvalContext<'_>,
     alerts: &mut Vec<AnomalyAlert>,
@@ -840,14 +1018,7 @@ fn check_hidden_transfer_tax(
             continue;
         }
         let missing = entry.logged_net_in.saturating_sub(entry.actual_net_in);
-        let bps_limbs = checked_mul_div_u256(
-            *missing.as_limbs(),
-            [u64::from(BPS_DENOMINATOR), 0, 0, 0],
-            *entry.logged_net_in.as_limbs(),
-            Rounding::Up,
-        )?;
-        let bps_u256 = U256::from_limbs(bps_limbs);
-        let unexplained_bps = u32::try_from(bps_u256).unwrap_or(u32::MAX);
+        let unexplained_bps = compute_unexplained_tax_bps(missing, entry.logged_net_in)?;
         if unexplained_bps > 0 {
             let severe = unexplained_bps > ctx.mandate.max_slippage_bps.raw();
             alerts.push(AnomalyAlert {
@@ -907,11 +1078,556 @@ fn check_expected_output_slippage(
     Ok(())
 }
 
-fn is_standard_evm_precompile(addr: Address) -> bool {
-    let bytes = addr.as_slice();
-    let prefix_18_zero = bytes.get(0..18).is_some_and(|p| p.iter().all(|&b| b == 0));
-    let byte18 = bytes.get(18).copied().unwrap_or(0);
-    let byte19 = bytes.get(19).copied().unwrap_or(0);
-    prefix_18_zero
-        && ((byte18 == 0 && (1..=0x13).contains(&byte19)) || (byte18 == 1 && byte19 == 0))
+#[inline]
+const fn is_standard_evm_precompile(addr: Address) -> bool {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.into_array();
+    let w0 = u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let w1 = u64::from_ne_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let tail = u16::from_ne_bytes([b16, b17]);
+    (w0 | w1) == 0 && tail == 0 && ((b18 == 0 && matches!(b19, 1..=0x13)) || (b18 == 1 && b19 == 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address};
+    use hpm_domain::{
+        AnomalyKind, AssetId, BorrowAuthority, Bps, Chain, DualValuation, FrictionBreakdown,
+        HealthBand, InefficiencyStatus, MandateMode, MetamorphicPolicy, ProtocolId,
+        RawCalldataPolicy, RiskMandate, ValuationCompleteness, ValuationOutcome,
+    };
+    use hpm_kernel::{BPS_DENOMINATOR, Rounding, checked_mul_div_u256};
+
+    use super::{
+        BalanceReconciliationEntry, FastAddressSet, GuardEvalContext, Multicall3SubcallFailure,
+        WitnessPinningStatus, compute_unexplained_tax_bps, evaluate_all_guards,
+        evaluate_all_guards_with_precomputed, is_standard_evm_precompile,
+    };
+    use crate::decode::DecodedErc20Transfer;
+    use crate::inspector::{CallFrame, CallFrameKind, Erc20SilentFalseReturn};
+
+    const SENDER: Address = address!("0x1000000000000000000000000000000000000001");
+    const RECEIVER: Address = address!("0x2000000000000000000000000000000000000002");
+    const ATTACKER: Address = address!("0x9000000000000000000000000000000000000009");
+
+    fn addr_with_u16(v: u16) -> Address {
+        let mut bytes = [0u8; 20];
+        let be = v.to_be_bytes();
+        if let Some(tail) = bytes.get_mut(18..20) {
+            tail.copy_from_slice(&be);
+        }
+        Address::from(bytes)
+    }
+
+    fn test_mandate() -> RiskMandate {
+        let mut chains = BTreeSet::new();
+        chains.insert(Chain::EthereumMainnet);
+        let mut protocols = BTreeSet::new();
+        protocols.insert(ProtocolId::Weth);
+        let health =
+            HealthBand::new(15_000, 500, 12_000, BorrowAuthority::Forbidden).expect("health");
+        RiskMandate {
+            name: "unit".to_owned(),
+            chains,
+            protocols,
+            max_slippage_bps: Bps::new(50).expect("bps"),
+            max_drain_bps: Bps::new(500).expect("bps"),
+            health,
+            mode: MandateMode::Passive,
+            raw_calldata: RawCalldataPolicy::Allowed,
+            metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+        }
+    }
+
+    fn nominal_dual_val() -> DualValuation {
+        DualValuation {
+            base_currency: AssetId::native(Chain::EthereumMainnet),
+            mark_outcome: ValuationOutcome::Valued,
+            unwind_outcome: ValuationOutcome::Valued,
+            onchain_mark_base: Some("1000".to_owned()),
+            swap_realizable_base: Some("1000".to_owned()),
+            joint_realizable_base: Some("1000".to_owned()),
+            inefficiency_gap_base: Some("0".to_owned()),
+            inefficiency_gap_bps: Some(0),
+            friction_breakdown: FrictionBreakdown {
+                slippage_base: "0".to_owned(),
+                protocol_exit_fees_base: "0".to_owned(),
+                gas_cost_base: "0".to_owned(),
+                unexplained_leak_base: "0".to_owned(),
+            },
+            status: InefficiencyStatus::Nominal,
+            completeness: ValuationCompleteness::Complete,
+        }
+    }
+
+    fn make_frame(kind: CallFrameKind, bytecode_address: Address, codehash: B256) -> CallFrame {
+        CallFrame {
+            depth: 1,
+            kind,
+            caller: SENDER,
+            target: bytecode_address,
+            bytecode_address,
+            codehash,
+            value: U256::ZERO,
+            gas_limit: 50_000,
+            gas_used: 1_000,
+            input: Bytes::new(),
+            output: Bytes::new(),
+            succeeded: true,
+            committed: true,
+        }
+    }
+
+    #[test]
+    fn is_standard_evm_precompile_matches_exact_address_set() {
+        assert!(
+            !is_standard_evm_precompile(Address::ZERO),
+            "0x00 is not a precompile"
+        );
+        for i in 1u16..=0x13 {
+            assert!(
+                is_standard_evm_precompile(addr_with_u16(i)),
+                "0x{i:04x} must be a standard precompile"
+            );
+        }
+        assert!(
+            !is_standard_evm_precompile(addr_with_u16(0x14)),
+            "0x14 is outside 0x01..=0x13"
+        );
+        assert!(
+            !is_standard_evm_precompile(addr_with_u16(0x00ff)),
+            "0x00ff is not a precompile"
+        );
+        assert!(
+            is_standard_evm_precompile(addr_with_u16(0x0100)),
+            "0x0100 (P256VERIFY) must be a precompile"
+        );
+        assert!(
+            !is_standard_evm_precompile(addr_with_u16(0x0101)),
+            "0x0101 is not a precompile"
+        );
+        // Any non-zero byte in bytes 0..18 disqualifies the address.
+        for byte_pos in 0..18 {
+            let mut raw = [0u8; 20];
+            if let Some(slot) = raw.get_mut(byte_pos) {
+                *slot = 1;
+            }
+            if let Some(last) = raw.last_mut() {
+                *last = 1;
+            }
+            assert!(
+                !is_standard_evm_precompile(Address::from(raw)),
+                "non-zero byte at index {byte_pos} must not be a precompile"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_address_set_matches_btree_for_empty_inline_and_spilled() {
+        for count in [0usize, 1, 4, 8, 9, 20] {
+            let mut set = BTreeSet::new();
+            for i in 1..=count {
+                set.insert(addr_with_u16(u16::try_from(i).expect("u16")));
+            }
+            let fast = FastAddressSet::from_btree(&set);
+            for probe in 0u16..=25 {
+                let addr = addr_with_u16(probe);
+                assert_eq!(
+                    fast.contains(addr),
+                    set.contains(&addr),
+                    "FastAddressSet mismatch for count={count}, probe={probe}"
+                );
+            }
+        }
+    }
+
+    fn empty_guard_ctx<'a>(
+        mandate: &'a RiskMandate,
+        dual_valuation: &'a DualValuation,
+        empty_set: &'a BTreeSet<Address>,
+        empty_map: &'a BTreeMap<Address, B256>,
+    ) -> GuardEvalContext<'a> {
+        GuardEvalContext {
+            mandate,
+            pre_base_value: 1_000,
+            post_base_value: 1_000,
+            dual_valuation,
+            approval_deltas: &[],
+            allowed_spenders: empty_set,
+            allowed_recipients: empty_set,
+            verified_codehashes: empty_map,
+            verified_eip7702_delegates: empty_map,
+            require_all_contract_frames_verified: false,
+            call_frames: &[],
+            safe_module_failures: &[],
+            multicall3_failures: &[],
+            selfdestructs: &[],
+            erc20_transfers: &[],
+            reconciliations: &[],
+            health_readings: &[],
+            expected_outputs: &[],
+            chain: Chain::EthereumMainnet,
+            sender: SENDER,
+            executor: SENDER,
+            custody_accounts: empty_set,
+            unpriced_custody_assets: &[],
+            reapproval_required_addresses: &[],
+            protocol_probe_failures: &[],
+            postcondition_failures: &[],
+            balance_of_failures: &[],
+            allowance_failures: &[],
+            witness_pinning: WitnessPinningStatus::Pinned,
+        }
+    }
+
+    #[test]
+    fn codehash_stack_cache_rejects_zero_hash_drift_collisions_and_honors_eip7702() {
+        let mandate = test_mandate();
+        let dual_val = nominal_dual_val();
+        let empty_set = BTreeSet::new();
+        let empty_map = BTreeMap::new();
+
+        let (hash_a, hash_b, hash_drift, hash_7702) = (
+            B256::repeat_byte(0xAA),
+            B256::repeat_byte(0xBB),
+            B256::repeat_byte(0xDD),
+            B256::repeat_byte(0x77),
+        );
+
+        let mut verified = BTreeMap::new();
+        verified.insert(Address::ZERO, hash_a);
+        let addrs: Vec<Address> = (0u16..70)
+            .map(|i| {
+                let mut raw = [0u8; 20];
+                if let Some(first) = raw.first_mut() {
+                    *first = 0xCC;
+                }
+                if let Some(tail) = raw.get_mut(18..20) {
+                    tail.copy_from_slice(&i.to_be_bytes());
+                }
+                Address::from(raw)
+            })
+            .collect();
+        for &addr in &addrs {
+            verified.insert(addr, hash_b);
+        }
+
+        let eoa_7702 = addr_with_u16(0x7702);
+        verified.insert(eoa_7702, hash_a);
+        let mut eip7702 = BTreeMap::new();
+        eip7702.insert(eoa_7702, hash_7702);
+
+        let mut frames = vec![
+            make_frame(CallFrameKind::Call, ATTACKER, B256::ZERO),
+            make_frame(CallFrameKind::Call, ATTACKER, KECCAK256_EMPTY),
+            make_frame(CallFrameKind::StaticCall, addr_with_u16(0x0100), hash_drift),
+            make_frame(CallFrameKind::Call, Address::ZERO, hash_a),
+            make_frame(CallFrameKind::Call, Address::ZERO, hash_a),
+            make_frame(CallFrameKind::Call, Address::ZERO, hash_drift),
+        ];
+        for _ in 0..2 {
+            frames.extend(
+                addrs
+                    .iter()
+                    .map(|&a| make_frame(CallFrameKind::Call, a, hash_b)),
+            );
+        }
+        if let Some(&first_addr) = addrs.first() {
+            frames.push(make_frame(CallFrameKind::Call, first_addr, hash_drift));
+        }
+        frames.push(make_frame(CallFrameKind::Call, eoa_7702, hash_7702));
+        frames.push(make_frame(CallFrameKind::Call, eoa_7702, hash_a));
+        frames.push(make_frame(CallFrameKind::DelegateCall, ATTACKER, hash_a));
+
+        let mut ctx = empty_guard_ctx(&mandate, &dual_val, &empty_set, &empty_map);
+        ctx.verified_codehashes = &verified;
+        ctx.verified_eip7702_delegates = &eip7702;
+        ctx.require_all_contract_frames_verified = true;
+        ctx.call_frames = &frames;
+
+        let alerts = evaluate_all_guards(&ctx).expect("guard eval");
+        let prefixes: Vec<&str> = alerts
+            .iter()
+            .map(|a| a.alert_id.rsplit_once('-').map_or("", |(p, _)| p))
+            .collect();
+        assert_eq!(
+            prefixes,
+            vec![
+                "E3031-DRIFT",
+                "E3031-DRIFT",
+                "E3031-DRIFT",
+                "E3032-UNVERIFIED-DELEGATE",
+            ],
+            "expected 3 drift + 1 unverified delegate alerts"
+        );
+    }
+
+    #[test]
+    fn multicall3_and_erc20_false_dedup_matches_for_small_and_large_failure_lists() {
+        let mandate = test_mandate();
+        let dual_val = nominal_dual_val();
+        let empty_set = BTreeSet::new();
+        let empty_map = BTreeMap::new();
+
+        for mc3_count in [0usize, 3, 8, 12] {
+            let mc3_failures: Vec<Multicall3SubcallFailure> = (0..mc3_count)
+                .map(|i| Multicall3SubcallFailure {
+                    call_index: i,
+                    target: addr_with_u16(u16::try_from(i + 100).expect("u16")),
+                    selector: None,
+                    reason: format!("fail {i}"),
+                })
+                .collect();
+            let dup_token = addr_with_u16(100);
+            let fresh_token = addr_with_u16(999);
+            let precomputed = vec![
+                Erc20SilentFalseReturn {
+                    frame_index: 0,
+                    caller: SENDER,
+                    token: dup_token,
+                    selector: [0xa9, 0x05, 0x9c, 0xbb],
+                },
+                Erc20SilentFalseReturn {
+                    frame_index: 50,
+                    caller: SENDER,
+                    token: fresh_token,
+                    selector: [0xa9, 0x05, 0x9c, 0xbb],
+                },
+            ];
+            let ctx = GuardEvalContext {
+                mandate: &mandate,
+                pre_base_value: 1_000,
+                post_base_value: 1_000,
+                dual_valuation: &dual_val,
+                approval_deltas: &[],
+                allowed_spenders: &empty_set,
+                allowed_recipients: &empty_set,
+                verified_codehashes: &empty_map,
+                verified_eip7702_delegates: &empty_map,
+                require_all_contract_frames_verified: false,
+                call_frames: &[],
+                safe_module_failures: &[],
+                multicall3_failures: &mc3_failures,
+                selfdestructs: &[],
+                erc20_transfers: &[],
+                reconciliations: &[],
+                health_readings: &[],
+                expected_outputs: &[],
+                chain: Chain::EthereumMainnet,
+                sender: SENDER,
+                executor: SENDER,
+                custody_accounts: &empty_set,
+                unpriced_custody_assets: &[],
+                reapproval_required_addresses: &[],
+                protocol_probe_failures: &[],
+                postcondition_failures: &[],
+                balance_of_failures: &[],
+                allowance_failures: &[],
+                witness_pinning: WitnessPinningStatus::Pinned,
+            };
+            let alerts =
+                evaluate_all_guards_with_precomputed(&ctx, Some(&precomputed), None).expect("eval");
+            let expected_erc20_alerts = if mc3_count == 0 { 2 } else { 1 };
+            assert_eq!(
+                alerts.len(),
+                mc3_count + expected_erc20_alerts,
+                "dedup mismatch for mc3_count={mc3_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn recipient_mismatch_inline_and_spilled_custody_sets_match() {
+        let mandate = test_mandate();
+        let dual_val = nominal_dual_val();
+        let empty_set = BTreeSet::new();
+        let empty_map = BTreeMap::new();
+
+        for custody_extra in [0usize, 10] {
+            let mut custody = BTreeSet::new();
+            custody.insert(SENDER);
+            for i in 0..custody_extra {
+                custody.insert(addr_with_u16(u16::try_from(500 + i).expect("u16")));
+            }
+            let mut allowed = BTreeSet::new();
+            allowed.insert(RECEIVER);
+            let xfers = vec![
+                DecodedErc20Transfer {
+                    token: addr_with_u16(0x42),
+                    from: SENDER,
+                    to: RECEIVER,
+                    amount: U256::from(100u64),
+                },
+                DecodedErc20Transfer {
+                    token: addr_with_u16(0x42),
+                    from: SENDER,
+                    to: ATTACKER,
+                    amount: U256::from(250u64),
+                },
+                // Non-custody third-party transfer must not trigger alert
+                DecodedErc20Transfer {
+                    token: addr_with_u16(0x42),
+                    from: RECEIVER,
+                    to: ATTACKER,
+                    amount: U256::from(999u64),
+                },
+            ];
+            let ctx = GuardEvalContext {
+                mandate: &mandate,
+                pre_base_value: 1_000,
+                post_base_value: 1_000,
+                dual_valuation: &dual_val,
+                approval_deltas: &[],
+                allowed_spenders: &empty_set,
+                allowed_recipients: &allowed,
+                verified_codehashes: &empty_map,
+                verified_eip7702_delegates: &empty_map,
+                require_all_contract_frames_verified: false,
+                call_frames: &[],
+                safe_module_failures: &[],
+                multicall3_failures: &[],
+                selfdestructs: &[],
+                erc20_transfers: &xfers,
+                reconciliations: &[],
+                health_readings: &[],
+                expected_outputs: &[],
+                chain: Chain::EthereumMainnet,
+                sender: SENDER,
+                executor: SENDER,
+                custody_accounts: &custody,
+                unpriced_custody_assets: &[],
+                reapproval_required_addresses: &[],
+                protocol_probe_failures: &[],
+                postcondition_failures: &[],
+                balance_of_failures: &[],
+                allowance_failures: &[],
+                witness_pinning: WitnessPinningStatus::Pinned,
+            };
+            let alerts = evaluate_all_guards(&ctx).expect("eval");
+            assert_eq!(alerts.len(), 1, "expected 1 recipient mismatch alert");
+            assert!(
+                matches!(
+                    alerts.first().map(|a| &a.kind),
+                    Some(AnomalyKind::RecipientMismatch {
+                        actual_recipient,
+                        ..
+                    }) if *actual_recipient == ATTACKER
+                ),
+                "alert must flag ATTACKER"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_transfer_tax_u128_fast_path_matches_u256_reference() {
+        let cases = [
+            // Standard u128 exact & rounding-up remainders
+            (U256::from(1u64), U256::from(10_000u64)),
+            (U256::from(1u64), U256::from(10_001u64)),
+            (U256::from(500u64), U256::from(10_000u64)),
+            (U256::from(1u64), U256::from(1_000_000_000_000_000_000u128)),
+            // missing * 10_000 overflows u128 (exercises checked_mul_div_u128 fallback)
+            (U256::from(u128::MAX / 2), U256::from(u128::MAX)),
+            (U256::from(u128::MAX), U256::from(u128::MAX)),
+            // Full U256 (> u128::MAX) fallback
+            (
+                U256::from_limbs([1, 0, 1, 0]),
+                U256::from_limbs([0, 0, 100, 0]),
+            ),
+            (U256::MAX / U256::from(3u64), U256::MAX),
+            (U256::MAX, U256::MAX),
+        ];
+        for (missing, logged) in cases {
+            let actual = compute_unexplained_tax_bps(missing, logged).expect("fast tax bps");
+            let ref_limbs = checked_mul_div_u256(
+                *missing.as_limbs(),
+                [u64::from(BPS_DENOMINATOR), 0, 0, 0],
+                *logged.as_limbs(),
+                Rounding::Up,
+            )
+            .expect("ref tax bps");
+            let expected = u32::try_from(U256::from_limbs(ref_limbs)).unwrap_or(u32::MAX);
+            assert_eq!(
+                actual, expected,
+                "tax bps mismatch for missing={missing}, logged={logged}"
+            );
+        }
+
+        // End-to-end guard check for full U256 tax entry
+        let mandate = test_mandate();
+        let dual_val = nominal_dual_val();
+        let empty_set = BTreeSet::new();
+        let empty_map = BTreeMap::new();
+        let recons = [BalanceReconciliationEntry {
+            account: SENDER,
+            asset: AssetId::erc20(Chain::EthereumMainnet, addr_with_u16(0x55)),
+            logged_net_in: U256::from_limbs([0, 0, 1_000, 0]),
+            actual_net_in: U256::from_limbs([0, 0, 900, 0]),
+        }];
+        let ctx = GuardEvalContext {
+            mandate: &mandate,
+            pre_base_value: 1_000,
+            post_base_value: 1_000,
+            dual_valuation: &dual_val,
+            approval_deltas: &[],
+            allowed_spenders: &empty_set,
+            allowed_recipients: &empty_set,
+            verified_codehashes: &empty_map,
+            verified_eip7702_delegates: &empty_map,
+            require_all_contract_frames_verified: false,
+            call_frames: &[],
+            safe_module_failures: &[],
+            multicall3_failures: &[],
+            selfdestructs: &[],
+            erc20_transfers: &[],
+            reconciliations: &recons,
+            health_readings: &[],
+            expected_outputs: &[],
+            chain: Chain::EthereumMainnet,
+            sender: SENDER,
+            executor: SENDER,
+            custody_accounts: &empty_set,
+            unpriced_custody_assets: &[],
+            reapproval_required_addresses: &[],
+            protocol_probe_failures: &[],
+            postcondition_failures: &[],
+            balance_of_failures: &[],
+            allowance_failures: &[],
+            witness_pinning: WitnessPinningStatus::Pinned,
+        };
+        let alerts = evaluate_all_guards(&ctx).expect("eval");
+        assert_eq!(alerts.len(), 1, "expected 1 hidden tax alert");
+        assert!(
+            matches!(
+                alerts.first().map(|a| &a.kind),
+                Some(AnomalyKind::HiddenTransferTax {
+                    unexplained_bps: 1_000,
+                    ..
+                })
+            ),
+            "10% U256 tax must report 1000 bps"
+        );
+    }
 }
