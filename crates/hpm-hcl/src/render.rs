@@ -210,11 +210,41 @@ fn build_help_text(diag: &Diagnostic) -> Option<String> {
     }
 }
 
+/// Maximum cached wrapped footer entries per `LineTable` render pass (`O(1)` bounded memory).
+const MAX_FOOTER_CACHE_ENTRIES: usize = 64;
+
+/// Lazily initialized, bounded cache of `miette`-wrapped help footers rendered without scanning
+/// any source text (`MietteDiagnostic::new("x").with_help(...)`).
+struct FooterWrapCache {
+    theme: RenderTheme,
+    handler: Option<GraphicalReportHandler>,
+    entries: std::collections::HashMap<String, String>,
+}
+
+impl FooterWrapCache {
+    fn new() -> Self {
+        Self {
+            theme: RenderTheme::UnicodeNoColor,
+            handler: None,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn reset_for_theme(&mut self, theme: RenderTheme) {
+        if self.theme != theme {
+            self.entries.clear();
+            self.handler = None;
+            self.theme = theme;
+        }
+    }
+}
+
 /// Precomputed byte-offset index of every line start in a source file (`\n`, `\r\n`, or `\r`).
 struct LineTable {
     starts: Vec<usize>,
     ends_with_newline: bool,
     has_bare_cr: bool,
+    footer_cache: core::cell::RefCell<FooterWrapCache>,
 }
 
 impl LineTable {
@@ -245,6 +275,7 @@ impl LineTable {
             starts,
             ends_with_newline,
             has_bare_cr,
+            footer_cache: core::cell::RefCell::new(FooterWrapCache::new()),
         }
     }
 
@@ -503,8 +534,15 @@ fn write_fast_help_lines(out: &mut String, diag: &Diagnostic, glyphs: FastThemeG
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastHelpMode {
+    InlineAscii,
+    CachedMietteFooter,
+}
+
 struct FastSingleLinePlan<'a> {
     glyphs: FastThemeGlyphs,
+    help_mode: FastHelpMode,
     path: &'a str,
     line_no: usize,
     col0: usize,
@@ -532,14 +570,20 @@ fn plan_fast_single_line<'a>(
     }
 
     let path = source.path();
-    if path.is_empty() || path.len() > FAST_MAX_PATH_LEN || !is_printable_ascii(path) {
+    // `miette` never wraps `[path:line:col]`, so allow real OS paths well past `PATH_MAX`
+    // while keeping `FAST_MAX_PATH_LEN` anchored.
+    let max_path_len = FAST_MAX_PATH_LEN.saturating_mul(64);
+    if path.is_empty() || path.len() > max_path_len || !is_printable_ascii(path) {
         return None;
     }
-    if !is_wrap_identity_ascii(diag.message.as_str(), FAST_MAX_MESSAGE_LEN)
-        || !help_is_fast_safe(diag)
-    {
+    if !is_wrap_identity_ascii(diag.message.as_str(), FAST_MAX_MESSAGE_LEN) {
         return None;
     }
+    let help_mode = if help_is_fast_safe(diag) {
+        FastHelpMode::InlineAscii
+    } else {
+        FastHelpMode::CachedMietteFooter
+    };
 
     // Match `build_miette_diagnostic` label selection exactly: either exactly 1 in-file label,
     // or 0 in-file labels with an in-file `primary_span` ("here").
@@ -606,6 +650,7 @@ fn plan_fast_single_line<'a>(
 
     Some(FastSingleLinePlan {
         glyphs,
+        help_mode,
         path,
         line_no: li.saturating_add(1),
         col0,
@@ -615,6 +660,58 @@ fn plan_fast_single_line<'a>(
         after_line,
         lbl_msg,
     })
+}
+
+/// Renders a wrapped / non-ASCII `help` footer via sourceless `MietteDiagnostic::new("x")`
+/// cached inside `table.footer_cache`, guaranteeing byte-exact `textwrap` Knuth-Plass parity
+/// with zero source-file scanning.
+fn write_cached_miette_footer(
+    out: &mut String,
+    diag: &Diagnostic,
+    table: &LineTable,
+    theme: RenderTheme,
+) -> bool {
+    let help_key: std::borrow::Cow<'_, str> = if diag.remediations.is_empty() {
+        match diag.help.as_deref() {
+            Some(help) => std::borrow::Cow::Borrowed(help),
+            None => return true,
+        }
+    } else {
+        match build_help_text(diag) {
+            Some(built) => std::borrow::Cow::Owned(built),
+            None => return true,
+        }
+    };
+
+    let Ok(mut cache) = table.footer_cache.try_borrow_mut() else {
+        return false;
+    };
+    cache.reset_for_theme(theme);
+    if let Some(cached) = cache.entries.get(help_key.as_ref()) {
+        out.push_str(cached);
+        return true;
+    }
+
+    let handler = cache.handler.get_or_insert_with(|| make_handler(theme));
+    let miette_diag = MietteDiagnostic::new("x").with_help(String::from(help_key.as_ref()));
+    let report = Report::new(miette_diag);
+    let mut rendered = String::with_capacity(help_key.len().saturating_add(64));
+    if handler
+        .render_report(&mut rendered, report.as_ref())
+        .is_err()
+    {
+        return false;
+    }
+    let Some((_, footer)) = rendered.split_once('\n') else {
+        return false;
+    };
+    out.push_str(footer);
+    if cache.entries.len() < MAX_FOOTER_CACHE_ENTRIES {
+        cache
+            .entries
+            .insert(help_key.into_owned(), String::from(footer));
+    }
+    true
 }
 
 /// Fast `O(log L)` single-line renderer producing output byte-for-byte identical to
@@ -634,11 +731,43 @@ fn try_render_fast_single_line(
     let Some(plan) = plan_fast_single_line(diag, source, table, theme) else {
         return false;
     };
-    emit_fast_single_line(out, diag, &plan);
-    true
+    let saved_len = out.len();
+    emit_fast_single_line_body(out, diag, &plan);
+    match plan.help_mode {
+        FastHelpMode::InlineAscii => {
+            write_fast_help_lines(out, diag, plan.glyphs);
+            true
+        }
+        FastHelpMode::CachedMietteFooter => {
+            if write_cached_miette_footer(out, diag, table, theme) {
+                true
+            } else {
+                out.truncate(saved_len);
+                false
+            }
+        }
+    }
 }
 
-fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleLinePlan<'_>) {
+fn write_numbered_source_line(
+    out: &mut String,
+    glyphs: FastThemeGlyphs,
+    line_no: usize,
+    lineno_w: usize,
+    content: &str,
+) {
+    let _ = writeln!(
+        out,
+        " {}{:>w$}{} {} {content}",
+        glyphs.lineno_prefix,
+        line_no,
+        glyphs.lineno_suffix,
+        glyphs.vbar,
+        w = lineno_w
+    );
+}
+
+fn emit_fast_single_line_body(out: &mut String, diag: &Diagnostic, plan: &FastSingleLinePlan<'_>) {
     let glyphs = plan.glyphs;
     let line_no = plan.line_no;
     let col0 = plan.col0;
@@ -673,30 +802,11 @@ fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleL
         glyphs.ltop, glyphs.link_prefix, plan.path, glyphs.link_suffix
     );
 
-    // Context before (1 line)
+    // Context before (1 line) & target line
     if let Some(prev) = plan.before_line {
-        let _ = writeln!(
-            out,
-            " {}{:>w$}{} {} {prev}",
-            glyphs.lineno_prefix,
-            line_no.saturating_sub(1),
-            glyphs.lineno_suffix,
-            glyphs.vbar,
-            w = lineno_w
-        );
+        write_numbered_source_line(out, glyphs, line_no.saturating_sub(1), lineno_w, prev);
     }
-
-    // Target line
-    let _ = writeln!(
-        out,
-        " {}{:>w$}{} {} {}",
-        glyphs.lineno_prefix,
-        line_no,
-        glyphs.lineno_suffix,
-        glyphs.vbar,
-        plan.cur_line,
-        w = lineno_w
-    );
+    write_numbered_source_line(out, glyphs, line_no, lineno_w, plan.cur_line);
 
     // Underline bar (`vbar_offset = start + len / 2`, matching `miette::GraphicalReportHandler`)
     let mid = len / 2;
@@ -733,15 +843,7 @@ fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleL
 
     // Context after (1 line)
     if let Some(next) = plan.after_line {
-        let _ = writeln!(
-            out,
-            " {}{:>w$}{} {} {next}",
-            glyphs.lineno_prefix,
-            line_no.saturating_add(1),
-            glyphs.lineno_suffix,
-            glyphs.vbar,
-            w = lineno_w
-        );
+        write_numbered_source_line(out, glyphs, line_no.saturating_add(1), lineno_w, next);
     }
 
     // Bottom border: `<spaces>╰────\n`
@@ -749,9 +851,6 @@ fn emit_fast_single_line(out: &mut String, diag: &Diagnostic, plan: &FastSingleL
     out.push_str(glyphs.lbot);
     push_repeat(out, glyphs.hbar, 3);
     out.push('\n');
-
-    // Streamed help & fix-it lines (zero intermediate allocations)
-    write_fast_help_lines(out, diag, glyphs);
 }
 
 const fn decimal_digits(mut n: usize) -> usize {
@@ -1322,7 +1421,7 @@ mod tests {
                     &table,
                     RenderTheme::UnicodeColor,
                 );
-                let expect_fast = msg_len <= 108 && help_len <= 100;
+                let expect_fast = msg_len <= 108;
                 assert_eq!(
                     hit_fast, expect_fast,
                     "unexpected fast-path gate for msg_len={msg_len} help_len={help_len}"
@@ -1413,5 +1512,69 @@ mod tests {
             reference_render_envelope(&cr_env, &bare_cr_src, RenderTheme::UnicodeColor),
             "bare CR UnicodeColor fallback mismatch"
         );
+    }
+
+    #[test]
+    fn long_os_path_and_wrapped_e1002_help_footer_cache_match_miette_exactly() {
+        let long_path = "/home/operator/worktrees/hcl-position-manager/deployments/production/base-mainnet/strategies/aave_v3_loop.hcl";
+        assert!(long_path.len() > 100, "test path must exceed 100 bytes");
+        let long_help = "allowed attributes for `position`: `chain`, `protocol`, `pool`, `base_currency`, `collateral`, `debt`, `target_health_factor`, `min_health_factor`, `max_slippage_bps`, `rebalance_threshold_bps`";
+        assert!(long_help.len() > 180, "test help must exceed 180 bytes");
+
+        let mut text = String::new();
+        let mut env = DiagnosticEnvelope::default();
+        // Include > 64 distinct long help strings to exercise bounded cache cap as well as repeated hits.
+        for i in 0usize..80usize {
+            let start = text.len();
+            let _ = write!(
+                text,
+                "position \"pos_{i}\" {{\n  chain = \"base\"\n  unknown_{i} = true\n}}\n"
+            );
+            let span = SourceSpan::new(
+                FileId(0),
+                u32::try_from(start).expect("u32"),
+                u32::try_from(start + 8).expect("u32"),
+            );
+            let help_str = if i < 10 {
+                String::from(long_help)
+            } else if i == 10 {
+                "non-ascii footer café € 🚀 with wrapping ".repeat(4)
+            } else if i == 11 {
+                String::new()
+            } else {
+                format!("{long_help} [variant {i}]")
+            };
+            let diag = make_diag_with_severity(
+                Severity::Error,
+                DiagCode::E1002,
+                &format!("unknown attribute `unknown_{i}` in `position` block"),
+                span,
+                Some("unexpected attribute"),
+            )
+            .with_help(help_str);
+            env.push(diag);
+        }
+
+        let src = SourceFile::new(FileId(0), long_path, text).expect("source");
+        let table = LineTable::new(src.text());
+        for theme in [
+            RenderTheme::UnicodeNoColor,
+            RenderTheme::AsciiNoColor,
+            RenderTheme::UnicodeColor,
+        ] {
+            for (i, diag) in env.diagnostics.iter().enumerate() {
+                let mut probe = String::new();
+                assert!(
+                    try_render_fast_single_line(&mut probe, diag, &src, &table, theme),
+                    "expected fast path hit on long OS path + wrapped help (idx={i}, theme={theme:?})"
+                );
+            }
+            let actual = render_envelope(&env, &src, theme);
+            let expected = reference_render_envelope(&env, &src, theme);
+            assert_eq!(
+                actual, expected,
+                "long OS path + wrapped E1002 help parity mismatch for {theme:?}"
+            );
+        }
     }
 }
