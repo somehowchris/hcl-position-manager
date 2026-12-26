@@ -48,9 +48,10 @@ while [[ ! -d "${PROBE_DIR}" && "${PROBE_DIR}" != "/" ]]; do
   PROBE_DIR="$(dirname "${PROBE_DIR}")"
 done
 
-AVAIL_KIB="$(df -Pk "${PROBE_DIR}" | awk 'NR==2 {print $4}')"
-TOTAL_KIB="$(df -Pk "${PROBE_DIR}" | awk 'NR==2 {print $2}')"
-MOUNT_PT="$(df -Pk "${PROBE_DIR}" | awk 'NR==2 {print $6}')"
+{
+  read -r _
+  read -r _ TOTAL_KIB _ AVAIL_KIB _ MOUNT_PT
+} < <(df -Pk "${PROBE_DIR}")
 AVAIL_GIB="$((AVAIL_KIB / 1048576))"
 TOTAL_GIB="$((TOTAL_KIB / 1048576))"
 
