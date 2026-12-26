@@ -89,17 +89,19 @@ cargo run --locked -p xtask -- emit-ui-fixtures
 
 ### 3. Run the Interactive CLI (`hpm`) & Base HCL Examples
 
+A release build takes longer to compile than a debug build, but the resulting binary runs several times faster.
+
 ```bash
 # Build the CLI binary
-cargo build -p hpm-cli --bin hpm
+cargo build --release -p hpm-cli --bin hpm
 
 # Strictly validate and plan the SHA-256-pinned Base HCL strategies
-target/debug/hpm check --strict examples/01-aave-v3-lending.hcl
-target/debug/hpm check --strict examples/02-aerodrome-cl-autocompound.hcl --var gas_cost_usdc=0.45 --var swap_fee_bps=25
-target/debug/hpm plan examples/03-base-stablecoin-portfolio.hcl --var total_capital_usdc=100000
+target/release/hpm check --strict examples/01-aave-v3-lending.hcl
+target/release/hpm check --strict examples/02-aerodrome-cl-autocompound.hcl --var gas_cost_usdc=0.45 --var swap_fee_bps=25
+target/release/hpm plan examples/03-base-stablecoin-portfolio.hcl --var total_capital_usdc=100000
 
 # Inspect the 35-module / 58-protocol declarative HCL catalog
-target/debug/hpm protocols list
+target/release/hpm protocols list
 ```
 
 ### 4. Start the Local eRPC Gateway, Rust API & Glacier Ledger Web UI
@@ -112,7 +114,7 @@ docker compose -f infra/erpc/docker-compose.erpc.yml up -d
 export HPM_SESSION_TOKEN="$(openssl rand -hex 32)"
 
 # Terminal 1: Start the Axum/utoipa OpenAPI 3.1 backend (127.0.0.1:8787)
-target/debug/hpm serve \
+target/release/hpm serve \
   --bind 127.0.0.1:8787 \
   --rpc-mainnet http://127.0.0.1:4000/main/evm/1 \
   --rpc-base http://127.0.0.1:4000/main/evm/8453

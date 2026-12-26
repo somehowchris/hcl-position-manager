@@ -35,12 +35,12 @@ The two valuations are Accounting NAV and Realizable Exit. The exit gap is the s
 
 ## Run it locally
 
-Start `hpm serve` with a fresh session token. Then build and start the web app in a second terminal, with the same `HPM_SESSION_TOKEN` exported.
+First [build the release `hpm` binary](/guides/getting-started#prerequisites-and-build). Start `hpm serve` from the repository root with a fresh session token, then build and start the web app in a second terminal, with the same `HPM_SESSION_TOKEN` exported.
 
 ```bash
 # 1. Generate a high-entropy session token and start hpm serve
 export HPM_SESSION_TOKEN="$(openssl rand -hex 32)"
-target/debug/hpm serve --bind 127.0.0.1:8787
+target/release/hpm serve --bind 127.0.0.1:8787
 
 # 2. Start the web UI against the local API server
 export HPM_API_INTERNAL_URL="http://127.0.0.1:8787"
