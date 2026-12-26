@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { decodeBase64DataUrl, decodeBase64Lut } from "../analyzer.worker";
+import { fileURLToPath } from "node:url";
+import type * as Base64DataUrlModule from "../base64DataUrl";
+
+async function loadBase64DataUrlModule(): Promise<typeof Base64DataUrlModule> {
+  const directTsUrl = new URL("../base64DataUrl.ts", import.meta.url);
+  if (existsSync(fileURLToPath(directTsUrl))) {
+    return (await import(directTsUrl.href)) as typeof Base64DataUrlModule;
+  }
+  return await import("../base64DataUrl");
+}
+
+const { decodeBase64DataUrl, decodeBase64Lut } = await loadBase64DataUrlModule();
 
 function legacyUnpack(dataUrl: string): Uint8Array {
   return Uint8Array.from(atob(dataUrl.slice(dataUrl.indexOf(",") + 1)), (c) => c.charCodeAt(0));
@@ -61,7 +72,10 @@ test("decodeBase64DataUrl and decodeBase64Lut match legacy atob across empty, pa
 });
 
 test("decodeBase64DataUrl and decodeBase64Lut match real 2.33 MB WASM binary and pinned gzip catalog byte-for-byte", () => {
-  const publicWasmDir = path.resolve(process.cwd(), "public/wasm");
+  const relativePublicWasmDir = fileURLToPath(new URL("../../../../../public/wasm", import.meta.url));
+  const publicWasmDir = existsSync(relativePublicWasmDir)
+    ? relativePublicWasmDir
+    : path.resolve(process.cwd(), "public/wasm");
   for (const filename of ["hpm_wasm_bg.wasm", "hpm-catalog.gz.bin"]) {
     const expected = new Uint8Array(readFileSync(path.join(publicWasmDir, filename)));
     assert.ok(expected.byteLength > 100_000, `${filename} should be non-trivial`);
