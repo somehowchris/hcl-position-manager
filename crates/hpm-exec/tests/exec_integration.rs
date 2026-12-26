@@ -6838,6 +6838,800 @@ mod desired_state {
             assert_eq!(settled.state, SagaState::Settled);
         }
     }
+
+    struct BatchMockRpcState {
+        http_posts: AtomicUsize,
+        receipt_calls: AtomicUsize,
+        tx_count_calls: AtomicUsize,
+        canonical_block_hash: AsyncMutex<B256>,
+        receipts_by_tx: AsyncMutex<BTreeMap<B256, Value>>,
+        logs: AsyncMutex<Vec<Value>>,
+        onchain_nonce_by_sender: AsyncMutex<BTreeMap<Address, u64>>,
+    }
+
+    impl Default for BatchMockRpcState {
+        fn default() -> Self {
+            Self {
+                http_posts: AtomicUsize::new(0),
+                receipt_calls: AtomicUsize::new(0),
+                tx_count_calls: AtomicUsize::new(0),
+                canonical_block_hash: AsyncMutex::new(b256!(
+                    "7777777777777777777777777777777777777777777777777777777777777777"
+                )),
+                receipts_by_tx: AsyncMutex::new(BTreeMap::new()),
+                logs: AsyncMutex::new(Vec::new()),
+                onchain_nonce_by_sender: AsyncMutex::new(BTreeMap::new()),
+            }
+        }
+    }
+
+    async fn spawn_batch_capable_mock_rpc(state: Arc<BatchMockRpcState>) -> Result<Url, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr failed: {e}"))?;
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut read = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    while let Ok(n) = read.read_line(&mut line).await {
+                        if n == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse::<usize>().ok();
+                        }
+                        line.clear();
+                    }
+                    let Some(len) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0u8; len];
+                    if read.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    st.http_posts.fetch_add(1, Ordering::SeqCst);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+
+                    let resp_val = if let Some(arr) = parsed.as_array() {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            out.push(handle_batch_mock_item(item, &st).await);
+                        }
+                        Value::Array(out)
+                    } else {
+                        handle_batch_mock_item(&parsed, &st).await
+                    };
+                    let payload = resp_val.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+        Url::parse(&format!("http://127.0.0.1:{}/", addr.port())).map_err(|e| e.to_string())
+    }
+
+    async fn handle_batch_mock_item(item: &Value, st: &BatchMockRpcState) -> Value {
+        let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+        let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = item
+            .get("params")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        match method {
+            "eth_sendRawTransaction" => {
+                let raw_hex = params.first().and_then(Value::as_str).unwrap_or("");
+                let raw_bytes = hex::decode(raw_hex.trim_start_matches("0x")).unwrap_or_default();
+                let tx_hash = keccak256(&raw_bytes);
+                json!({ "jsonrpc": "2.0", "id": id, "result": format!("{tx_hash:#x}") })
+            }
+            "eth_getTransactionReceipt" => {
+                st.receipt_calls.fetch_add(1, Ordering::SeqCst);
+                let req_hex = params.first().and_then(Value::as_str).unwrap_or("");
+                if let Ok(h) = req_hex.parse::<B256>()
+                    && let Some(rec) = st.receipts_by_tx.lock().await.get(&h).cloned()
+                {
+                    return json!({ "jsonrpc": "2.0", "id": id, "result": rec });
+                }
+                json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null })
+            }
+            "eth_getBlockByHash" => {
+                let hash = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("{:#x}", B256::ZERO), ToOwned::to_owned);
+                mock_block_response(&id, &hash)
+            }
+            "eth_getBlockByNumber" => {
+                let canonical = *st.canonical_block_hash.lock().await;
+                mock_block_response(&id, &format!("{canonical:#x}"))
+            }
+            "eth_getTransactionCount" => {
+                st.tx_count_calls.fetch_add(1, Ordering::SeqCst);
+                let sender = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<Address>().ok())
+                    .unwrap_or(Address::ZERO);
+                let nonce = st
+                    .onchain_nonce_by_sender
+                    .lock()
+                    .await
+                    .get(&sender)
+                    .copied()
+                    .unwrap_or(0);
+                json!({ "jsonrpc": "2.0", "id": id, "result": format!("0x{nonce:x}") })
+            }
+            "eth_getLogs" => {
+                let logs = st.logs.lock().await.clone();
+                json!({ "jsonrpc": "2.0", "id": id, "result": logs })
+            }
+            "eth_getBalance" => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": "0x8ac7230489e80000" })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unsupported method {method}") }
+            }),
+        }
+    }
+
+    fn make_multi_tx_bundle(
+        chain: Chain,
+        sender: Address,
+        start_nonce: u64,
+        count: usize,
+        wave: u16,
+        boundaries: Vec<BoundaryId>,
+        expires_at: u64,
+    ) -> LoweredBundle {
+        let target = address!("000000000000000000000000000000000000dEaD");
+        let value = U256::from(100_000_000_000_000u64);
+        let mut txs = Vec::with_capacity(count);
+        let mut raw_txs = Vec::with_capacity(count);
+        for idx in 0..count {
+            let idx_u64 = u64::try_from(idx).expect("idx fits u64");
+            let mut data = vec![0xa9, 0x05, 0x9c, 0xbb, 0x00, 0x00];
+            data.extend_from_slice(&idx_u64.to_be_bytes());
+            let bytes = Bytes::from(data);
+            txs.push(SealedTxEnvelope {
+                to: target,
+                value,
+                nonce: start_nonce + idx_u64,
+                data: Bytes::clone(&bytes),
+            });
+            raw_txs.push(RawCallTx {
+                to: target,
+                value,
+                call_data: bytes,
+            });
+        }
+        LoweredBundle {
+            bundle_id: 501,
+            program_id: ProgramId(b256!(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )),
+            wave,
+            chain,
+            target: ExecutionTarget::RawCalldata,
+            sender,
+            executor: sender,
+            target_address: target,
+            native_value: value * U256::from(count),
+            nonce: start_nonce,
+            max_fee_per_gas: 20_000_000_000,
+            max_priority_fee_per_gas: 1_500_000_000,
+            gas_limit: 210_000,
+            block_ref: sample_block_ref(chain),
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            mandate_hash: test_sim_mandate().expect("mandate").canonical_hash(),
+            expires_at_unix_secs: expires_at,
+            transactions: txs,
+            required_boundaries: boundaries,
+            sealed_code_pins: Vec::new(),
+            postcondition_commitment: None,
+            payload: LoweredPayload::RawCalldata { txs: raw_txs },
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies atomic rollback, batch confirmation, lease release, pending-index sync, and idempotency"
+    )]
+    #[tokio::test]
+    async fn mark_confirmed_batch_is_atomic_idempotent_and_syncs_pending_index() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(BatchMockRpcState::default());
+        let url = spawn_batch_capable_mock_rpc(Arc::clone(&state))
+            .await
+            .expect("spawn");
+        let signer = deterministic_signer(71).expect("signer");
+        let now = 1_764_370_500;
+        let bundle = make_multi_tx_bundle(
+            Chain::Base,
+            signer.address(),
+            10,
+            4,
+            0,
+            Vec::new(),
+            now + 120,
+        );
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("batch_confirm.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let sent = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect("broadcast 4 txs");
+        let blk = *state.canonical_block_hash.lock().await;
+        assert_eq!(
+            broadcaster
+                .journal()
+                .list_pending_entries()
+                .expect("pending")
+                .len(),
+            4
+        );
+
+        // 1. One invalid tx_hash in batch MUST abort the ENTIRE write transaction (all-or-nothing!).
+        let mut bad_batch = Vec::new();
+        for tx in &sent.transactions {
+            bad_batch.push((
+                exec_id,
+                tx.tx_index,
+                TxConfirmation {
+                    tx_hash: if tx.tx_index == 2 {
+                        B256::repeat_byte(0xFE)
+                    } else {
+                        tx.tx_hash
+                    },
+                    block_hash: blk,
+                    block_number: 26_515_168,
+                    execution_status: ReceiptExecutionStatus::Succeeded,
+                    now_unix_secs: now + 5,
+                    logs: Vec::new(),
+                },
+            ));
+        }
+        assert!(matches!(
+            broadcaster.journal().mark_confirmed_batch(bad_batch),
+            Err(ExecError::JournalTransitionError { tx_index: 2, .. })
+        ));
+        assert_eq!(
+            broadcaster
+                .journal()
+                .list_pending_entries()
+                .expect("still pending")
+                .len(),
+            4,
+            "failed mark_confirmed_batch must NOT partially confirm earlier rows"
+        );
+        assert_eq!(
+            broadcaster
+                .journal()
+                .load_nonce_lease(Chain::Base, signer.address(), 10)
+                .expect("lease")
+                .expect("some")
+                .status,
+            LeaseStatus::Active
+        );
+
+        // 2. Valid batch confirms all 4 rows in ONE atomic transaction and clears pending index.
+        let make_good_batch = || {
+            sent.transactions
+                .iter()
+                .map(|tx| {
+                    (
+                        exec_id,
+                        tx.tx_index,
+                        TxConfirmation {
+                            tx_hash: tx.tx_hash,
+                            block_hash: blk,
+                            block_number: 26_515_168,
+                            execution_status: ReceiptExecutionStatus::Succeeded,
+                            now_unix_secs: now + 10,
+                            logs: Vec::new(),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let committed = broadcaster
+            .journal()
+            .mark_confirmed_batch(make_good_batch())
+            .expect("batch confirm succeeds");
+        assert_eq!(committed.len(), 4);
+        assert_eq!(
+            broadcaster
+                .journal()
+                .list_pending_entries()
+                .expect("pending empty")
+                .len(),
+            0
+        );
+        for offset in 0..4_u64 {
+            assert_eq!(
+                broadcaster
+                    .journal()
+                    .load_nonce_lease(Chain::Base, signer.address(), 10 + offset)
+                    .expect("lease")
+                    .expect("some")
+                    .status,
+                LeaseStatus::ReleasedConfirmed
+            );
+        }
+
+        // 3. Re-running identical batch is idempotent (zero-mutation abort path).
+        let idempotent = broadcaster
+            .journal()
+            .mark_confirmed_batch(make_good_batch())
+            .expect("idempotent batch confirm");
+        assert_eq!(idempotent.len(), 4);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises pending nonce deduplication plus all 6 mixed reconciliation outcomes in one bundle"
+    )]
+    #[tokio::test]
+    async fn reconcile_execution_batch_deduplicates_sender_nonces_and_handles_mixed_states() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(BatchMockRpcState::default());
+        let url = spawn_batch_capable_mock_rpc(Arc::clone(&state))
+            .await
+            .expect("spawn");
+        let signer = deterministic_signer(72).expect("signer");
+        let now = 1_764_370_500;
+        let bundle = make_multi_tx_bundle(
+            Chain::Base,
+            signer.address(),
+            20,
+            6,
+            0,
+            Vec::new(),
+            now + 120,
+        );
+        let cert = issue_valid_certificate(&bundle);
+        let exec_id = bundle.compute_execution_id();
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("batch_reconcile.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: None,
+            boundary_claims: &[],
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let sent = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect("broadcast 6 txs");
+        let blk = *state.canonical_block_hash.lock().await;
+
+        // 1. All 6 pending: 1 sender -> strictly 1 `eth_getTransactionCount` call (NOT 6!).
+        state
+            .onchain_nonce_by_sender
+            .lock()
+            .await
+            .insert(signer.address(), 20);
+        state.http_posts.store(0, Ordering::SeqCst);
+        state.tx_count_calls.store(0, Ordering::SeqCst);
+        let pending_res = broadcaster
+            .reconcile_execution_batch(exec_id, now + 5)
+            .await
+            .expect("batch pending reconcile");
+        assert_eq!(pending_res.len(), 6);
+        for (i, (tx_idx, outcome)) in pending_res.iter().enumerate() {
+            assert_eq!(*tx_idx, u32::try_from(i).expect("u32"));
+            assert_eq!(
+                *outcome,
+                ReconciliationOutcome::StillPending {
+                    leased_nonce: 20 + u64::try_from(i).expect("u64"),
+                    onchain_nonce: 20,
+                }
+            );
+        }
+        assert_eq!(
+            state.tx_count_calls.load(Ordering::SeqCst),
+            1,
+            "6 pending txs from 1 sender must issue strictly 1 nonce query"
+        );
+        assert_eq!(
+            state.http_posts.load(Ordering::SeqCst),
+            3,
+            "1 batched receipts POST + 1 overlapped Latest POST + 1 nonce POST"
+        );
+
+        // 2. Mixed states:
+        //    - tx0: newly confirmed succeeded
+        //    - tx1: newly confirmed reverted (status=0x0)
+        //    - tx2: nonce consumed by another tx (onchain_nonce=23 > 22)
+        //    - tx3: still pending (onchain_nonce=23 <= 23)
+        //    - tx4: already replaced
+        //    - tx5: previously confirmed at old blk, then reorged!
+        let tx0 = sent.transactions.first().expect("tx0").tx_hash;
+        let tx1 = sent.transactions.get(1).expect("tx1").tx_hash;
+        let tx5 = sent.transactions.get(5).expect("tx5").tx_hash;
+        let repl_hash = B256::repeat_byte(0xAA);
+        broadcaster
+            .journal()
+            .mark_replaced(
+                exec_id,
+                4,
+                repl_hash,
+                30_000_000_000,
+                2_500_000_000,
+                now + 6,
+            )
+            .expect("mark tx4 replaced");
+        broadcaster
+            .journal()
+            .mark_confirmed(
+                exec_id,
+                5,
+                TxConfirmation {
+                    tx_hash: tx5,
+                    block_hash: B256::repeat_byte(0x66),
+                    block_number: 26_515_168,
+                    execution_status: ReceiptExecutionStatus::Succeeded,
+                    now_unix_secs: now + 6,
+                    logs: Vec::new(),
+                },
+            )
+            .expect("confirm tx5 at evicted block");
+
+        {
+            let mut receipts = state.receipts_by_tx.lock().await;
+            receipts.insert(
+                tx0,
+                mock_custom_receipt_value(
+                    tx0,
+                    blk,
+                    signer.address(),
+                    MockTxReceiptOutcome::Succeeded,
+                ),
+            );
+            receipts.insert(
+                tx1,
+                mock_custom_receipt_value(
+                    tx1,
+                    blk,
+                    signer.address(),
+                    MockTxReceiptOutcome::Reverted,
+                ),
+            );
+        }
+        state
+            .onchain_nonce_by_sender
+            .lock()
+            .await
+            .insert(signer.address(), 23);
+
+        let mixed = broadcaster
+            .reconcile_execution_batch(exec_id, now + 10)
+            .await
+            .expect("mixed batch reconcile");
+        assert_eq!(mixed.len(), 6);
+        assert!(matches!(
+            mixed.first(),
+            Some((0, ReconciliationOutcome::Confirmed { tx_hash, evm_succeeded: true, .. })) if *tx_hash == tx0
+        ));
+        assert!(matches!(
+            mixed.get(1),
+            Some((1, ReconciliationOutcome::Confirmed { tx_hash, evm_succeeded: false, .. })) if *tx_hash == tx1
+        ));
+        assert_eq!(
+            mixed.get(2),
+            Some(&(
+                2,
+                ReconciliationOutcome::NonceConsumedByOtherTx {
+                    leased_nonce: 22,
+                    onchain_nonce: 23,
+                }
+            ))
+        );
+        assert_eq!(
+            mixed.get(3),
+            Some(&(
+                3,
+                ReconciliationOutcome::StillPending {
+                    leased_nonce: 23,
+                    onchain_nonce: 23,
+                }
+            ))
+        );
+        assert_eq!(
+            mixed.get(4),
+            Some(&(
+                4,
+                ReconciliationOutcome::AlreadyReplaced {
+                    replacement_tx_hash: repl_hash,
+                }
+            ))
+        );
+        assert_eq!(
+            mixed.get(5),
+            Some(&(
+                5,
+                ReconciliationOutcome::Reorged {
+                    tx_hash: tx5,
+                    evicted_block_hash: B256::repeat_byte(0x66),
+                }
+            ))
+        );
+        assert_eq!(
+            broadcaster
+                .journal()
+                .load_nonce_lease(Chain::Base, signer.address(), 25)
+                .expect("lease5")
+                .expect("some")
+                .status,
+            LeaseStatus::Active,
+            "reorged tx5 lease must be re-locked Active"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Wave-1 post-async settlement test proving 2-RTT single-probe execution and R3-M1 enforcement"
+    )]
+    #[tokio::test]
+    async fn verify_and_settle_post_async_saga_uses_single_batched_probe_and_enforces_r3_m1() {
+        let dir = TempDir::new().expect("tempdir");
+        let state = Arc::new(BatchMockRpcState::default());
+        let url = spawn_batch_capable_mock_rpc(Arc::clone(&state))
+            .await
+            .expect("spawn");
+        let signer = deterministic_signer(73).expect("signer");
+        let now = 1_764_370_500;
+        let bundle = make_multi_tx_bundle(
+            Chain::Base,
+            signer.address(),
+            50,
+            5,
+            1,
+            vec![BoundaryId(42)],
+            now + 120,
+        );
+        let dst_asset = AssetId::native(Chain::Base);
+        let (cert, att) = simulate_and_certify_wave_bundle(&bundle, dst_asset).expect("sim");
+        let exec_id = bundle.compute_execution_id();
+        let spend_u64 = u64::try_from(att.certified_debit_amount()).expect("u64");
+        let delivered = spend_u64 * 2;
+
+        let saga_id = b256!("1212121212121212121212121212121212121212121212121212121212121212");
+        let store =
+            CrossChainSagaStore::open(dir.path().join("r3_m1_batch_saga.redb")).expect("open saga");
+        let blk = *state.canonical_block_hash.lock().await;
+        let src_tx_hash = b256!("4545454545454545454545454545454545454545454545454545454545454545");
+        let deposit_id = 4242u32;
+        state.receipts_by_tx.lock().await.insert(
+            src_tx_hash,
+            encode_across_v3_funds_deposited_receipt(
+                src_tx_hash,
+                blk,
+                signer.address(),
+                dst_asset,
+                deposit_id,
+                U256::from(delivered),
+            ),
+        );
+        let _ = store
+            .create_saga(CreateSagaRequest {
+                saga_id,
+                boundary_id: BoundaryId(42),
+                protocol: BridgeProtocol::AcrossV3,
+                strategy: AsyncExecutionStrategy::ParallelPreAsync,
+                src_chain: Chain::EthereumMainnet,
+                dst_chain: Chain::Base,
+                sender: signer.address(),
+                recipient: signer.address(),
+                expected_src_emitter: ACROSS_V3_SPOKEPOOL_ETH,
+                expected_dst_asset: dst_asset,
+                expected_dst_emitter: ACROSS_V3_SPOKEPOOL_BASE,
+                expected_source_bridge_id: None,
+                amount_in: U256::from(delivered),
+                min_amount_out: U256::from(spend_u64),
+                fill_deadline_unix_secs: now + 3_600,
+                sla_timeout_unix_secs: now + 1_800,
+                now_unix_secs: now - 20,
+            })
+            .expect("create");
+        let _ = store
+            .record_source_broadcasted(
+                saga_id,
+                SourceBroadcastRecord {
+                    source_exec_id: ExecutionId(B256::repeat_byte(0xAA)),
+                    approval_expires_at_unix_secs: now + 300,
+                    source_nonce_lease_digest: B256::repeat_byte(0xBB),
+                    source_tx_hash: src_tx_hash,
+                    now_unix_secs: now - 15,
+                },
+            )
+            .expect("src broadcast");
+        let mut eps = BTreeMap::new();
+        eps.insert(Chain::EthereumMainnet, url.clone());
+        eps.insert(Chain::Base, url.clone());
+        let verifier_erpc = build_test_erpc_multi(eps).expect("erpc");
+        let verifier = ArrivalVerifier::new(&verifier_erpc);
+        let src_conf = verifier
+            .verify_source_tx_confirmation(&store, saga_id, now - 10)
+            .await
+            .expect("src conf");
+        let _ = store.record_source_confirmed(&src_conf).expect("rec src");
+        *state.logs.lock().await = vec![encode_across_v3_filled_relay_log(
+            blk,
+            B256::repeat_byte(0xC1),
+            signer.address(),
+            dst_asset,
+            deposit_id,
+            U256::from(delivered),
+        )];
+        let ArrivalCheckOutcome::Finalized(arrival) = verifier
+            .verify_arrival(
+                &ArrivalVerificationRequest {
+                    src_chain: Chain::EthereumMainnet,
+                    dst_chain: Chain::Base,
+                    dst_asset,
+                    recipient: signer.address(),
+                    min_amount_out: U256::from(1u64),
+                    probe: ArrivalProtocolProbe::AcrossV3 {
+                        spoke_pool: ACROSS_V3_SPOKEPOOL_BASE,
+                        deposit_id: U256::from(deposit_id),
+                    },
+                },
+                &ArrivalScanWindow {
+                    from_block: 26_515_160,
+                    to_block: 26_515_168,
+                    policy: ConfirmationPolicy::Finalized,
+                },
+            )
+            .await
+            .expect("arrival")
+        else {
+            return;
+        };
+        let _ = store
+            .finalize_and_reserve_credit(saga_id, &arrival, now - 5)
+            .expect("reserve");
+        let _ = store
+            .approve_post_async(ApprovePostAsyncRequest {
+                saga_id,
+                post_exec_id: exec_id,
+                spend_amt: U256::from(spend_u64),
+                expires_at_unix_secs: now + 90,
+                now_unix_secs: now - 2,
+            })
+            .expect("approve");
+        let claim = store
+            .acquire_submission_claim(BoundaryId(42), &att, now - 1)
+            .expect("claim");
+
+        let broadcaster = Broadcaster::with_clock(
+            build_test_erpc(Chain::Base, url).expect("erpc"),
+            ExecutionJournal::open(dir.path().join("r3_m1_batch_j.redb")).expect("journal"),
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+        )
+        .expect("broadcaster");
+        let auth = BroadcastAuthorization {
+            bundle: &bundle,
+            certificate: Some(&cert),
+            expected_approval_digest: cert.approval_digest,
+            now_unix_secs: now,
+            saga_store: Some(&store),
+            boundary_claims: std::slice::from_ref(&claim),
+            mode: ExecutionMode::LiveBroadcast,
+        };
+        let sent = broadcaster
+            .broadcast_bundle(&auth, &signer)
+            .await
+            .expect("broadcast 5-tx wave-1 bundle");
+
+        // 1. Wrong sender on tx #4 MUST fail closed BEFORE settling saga (R3-M1!).
+        {
+            let mut map = state.receipts_by_tx.lock().await;
+            for tx in &sent.transactions {
+                let from = if tx.tx_index == 4 {
+                    address!("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+                } else {
+                    signer.address()
+                };
+                map.insert(
+                    tx.tx_hash,
+                    mock_custom_receipt_value(
+                        tx.tx_hash,
+                        blk,
+                        from,
+                        MockTxReceiptOutcome::Succeeded,
+                    ),
+                );
+            }
+        }
+        assert!(matches!(
+            broadcaster
+                .verify_and_settle_post_async_saga(&store, saga_id, exec_id, now + 10)
+                .await,
+            Err(ExecError::SenderMismatch { .. })
+        ));
+        assert_eq!(
+            store.load_saga(saga_id).expect("load").expect("some").state,
+            SagaState::PostAsyncApproved
+        );
+
+        // 2. Fix tx #4 sender -> settles all 5 envelopes in STRICTLY 2 HTTP POSTs & 5 receipt RPCs (ZERO double fetch!).
+        let tx4_hash = sent.transactions.get(4).expect("tx4").tx_hash;
+        state.receipts_by_tx.lock().await.insert(
+            tx4_hash,
+            mock_custom_receipt_value(
+                tx4_hash,
+                blk,
+                signer.address(),
+                MockTxReceiptOutcome::Succeeded,
+            ),
+        );
+        state.http_posts.store(0, Ordering::SeqCst);
+        state.receipt_calls.store(0, Ordering::SeqCst);
+
+        let settled = broadcaster
+            .verify_and_settle_post_async_saga(&store, saga_id, exec_id, now + 15)
+            .await
+            .expect("5-tx wave-1 settles cleanly");
+        assert_eq!(settled.state, SagaState::Settled);
+        assert_eq!(
+            state.http_posts.load(Ordering::SeqCst),
+            2,
+            "5-tx post-async settlement must issue strictly 2 batched HTTP POSTs (1 receipts + 1 canonical headers)"
+        );
+        assert_eq!(
+            state.receipt_calls.load(Ordering::SeqCst),
+            5,
+            "ZERO double fetch: strictly 5 eth_getTransactionReceipt calls total across journal + saga"
+        );
+        assert_eq!(
+            broadcaster
+                .journal()
+                .list_pending_entries()
+                .expect("pending")
+                .len(),
+            0
+        );
+        store.verify_store_invariants().expect("invariants pass");
+    }
 }
 
 mod wave3_batch_broadcast_tests {

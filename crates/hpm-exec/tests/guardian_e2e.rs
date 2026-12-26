@@ -6454,3 +6454,285 @@ async fn submit_l2_raw_bytes_batch_caches_supported_for_zero_probe_subsequent_ba
     assert_eq!(rpc_state.send_http_posts.load(Ordering::SeqCst), 1);
     assert!(rpc_state.saw_send_batch_array.load(Ordering::SeqCst));
 }
+
+/// Verifies `ErpcReplayStateProvider`'s bounded 4-entry LRU `(chain, block_hash)` `ErpcForkDb`
+/// cache: reuses warm storage cache on same-block pins, evicts LRU past capacity 4, and still
+/// rejects non-canonical / reorged / tampered pins fail-closed.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end loopback RPC test covering warm reuse, LRU promotion/eviction, reorg invalidation, and tampered pin rejection"
+)]
+async fn erpc_replay_state_provider_caches_warm_fork_db_evicts_lru_and_rejects_non_canonical_pins()
+{
+    use std::sync::atomic::AtomicUsize;
+
+    use hpm_exec::ErpcReplayStateProvider;
+    use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use hpm_sim::{SimError, SimStateRead};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let canonical_by_num: Arc<tokio::sync::Mutex<BTreeMap<u64, B256>>> =
+        Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
+    let storage_calls = Arc::new(AtomicUsize::new(0));
+    let header_calls = Arc::new(AtomicUsize::new(0));
+
+    let blk_hash = |num: u64| {
+        let mut bytes = [0u8; 32];
+        if let Some(tail) = bytes.get_mut(24..32) {
+            tail.copy_from_slice(&num.to_be_bytes());
+        }
+        if let Some(first) = bytes.first_mut() {
+            *first = 0xAB;
+        }
+        B256::from(bytes)
+    };
+    let parent_hash = B256::repeat_byte(0x22);
+    let state_root = B256::repeat_byte(0x33);
+    let prevrandao = B256::repeat_byte(0x44);
+
+    {
+        let mut map = canonical_by_num.lock().await;
+        for num in 1_001_u64..=1_006 {
+            map.insert(num, blk_hash(num));
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let canon_c = Arc::clone(&canonical_by_num);
+    let stor_c = Arc::clone(&storage_calls);
+    let hdr_c = Arc::clone(&header_calls);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let canon = Arc::clone(&canon_c);
+            let stor = Arc::clone(&stor_c);
+            let hdrs = Arc::clone(&hdr_c);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                let mut content_length = None;
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().ok();
+                    }
+                    line.clear();
+                }
+                let Some(len) = content_length else {
+                    return;
+                };
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                let id = parsed.get("id").cloned().unwrap_or_else(|| json!(1));
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = parsed
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+
+                let resp = match method {
+                    "eth_getBlockByNumber" => {
+                        hdrs.fetch_add(1, Ordering::SeqCst);
+                        let num_hex = params.first().and_then(Value::as_str).unwrap_or("0x0");
+                        let num =
+                            u64::from_str_radix(num_hex.trim_start_matches("0x"), 16).unwrap_or(0);
+                        let hash = canon
+                            .lock()
+                            .await
+                            .get(&num)
+                            .copied()
+                            .unwrap_or(B256::repeat_byte(0xFF));
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "number": format!("0x{num:x}"),
+                                "hash": format!("{hash:#x}"),
+                                "parentHash": format!("{parent_hash:#x}"),
+                                "nonce": "0x0000000000000000",
+                                "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                "logsBloom": format!("0x{}", "00".repeat(256)),
+                                "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                "stateRoot": format!("{state_root:#x}"),
+                                "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                "miner": "0x0000000000000000000000000000000000000000",
+                                "difficulty": "0x0",
+                                "extraData": "0x",
+                                "size": "0x100",
+                                "gasLimit": "0x1c9c380",
+                                "gasUsed": "0x5208",
+                                "timestamp": "0x692a0000",
+                                "baseFeePerGas": "0x3b9aca00",
+                                "mixHash": format!("{prevrandao:#x}"),
+                                "transactions": [],
+                                "uncles": []
+                            }
+                        })
+                    }
+                    "eth_getStorageAt" => {
+                        stor.fetch_add(1, Ordering::SeqCst);
+                        let slot_hex = params.get(1).and_then(Value::as_str).unwrap_or("0x0");
+                        let slot =
+                            u64::from_str_radix(slot_hex.trim_start_matches("0x"), 16).unwrap_or(0);
+                        let word = U256::from(slot.saturating_add(77));
+                        json!({ "jsonrpc": "2.0", "id": id, "result": format!("{word:#066x}") })
+                    }
+                    _ => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("unsupported {method}") }
+                    }),
+                };
+                let payload = resp.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("url");
+    let mut eps = BTreeMap::new();
+    eps.insert(Chain::Base, url);
+    let cfg = ErpcConfig::from_endpoints(
+        eps,
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::AllowLocalForkPath,
+    )
+    .expect("cfg");
+    let provider = Arc::new(ErpcReplayStateProvider::new(Arc::new(
+        ErpcClient::new(cfg).expect("client"),
+    )));
+    let target = address!("1111111111111111111111111111111111111111");
+
+    let make_pin = |num: u64, hash: B256| OverlayPin {
+        chain: Chain::Base,
+        canonical_block_number: num,
+        canonical_block_hash: hash,
+        canonical_parent_hash: parent_hash,
+        canonical_state_root: state_root,
+        preconf_index: None,
+        effective_timestamp: 0x692a_0000,
+        effective_timestamp_ms: Some(0x692a_0000_u64 * 1_000),
+        effective_base_fee_wei: 0x3b9a_ca00,
+        prevrandao,
+        reorg_epoch: 1,
+    };
+
+    let p1 = Arc::clone(&provider);
+    let stor_check = Arc::clone(&storage_calls);
+    let hdr_check = Arc::clone(&header_calls);
+    let pin1 = make_pin(1_001, blk_hash(1_001));
+    let pin2 = make_pin(1_002, blk_hash(1_002));
+    let pin3 = make_pin(1_003, blk_hash(1_003));
+    let pin4 = make_pin(1_004, blk_hash(1_004));
+    let pin5 = make_pin(1_005, blk_hash(1_005));
+    let bad_pin = make_pin(1_006, B256::repeat_byte(0xDD));
+    let mut tampered_pin1 = pin1;
+    tampered_pin1.canonical_state_root = B256::repeat_byte(0x99);
+
+    tokio::task::spawn_blocking(move || {
+        // 1. Burst of 5 triggers on pin1: 10 storage RPCs on trigger 1, 0 on triggers 2..5,
+        //    while `verify_header_canonical` runs on ALL 5 calls!
+        for _ in 0..5 {
+            let db = p1.resolve_for_pin(&pin1).expect("resolve pin1");
+            for slot in 0_u64..10 {
+                assert_eq!(
+                    db.storage_at(target, U256::from(slot)).expect("slot"),
+                    U256::from(slot.saturating_add(77))
+                );
+            }
+        }
+        assert_eq!(p1.cached_block_count(), 1);
+        assert_eq!(stor_check.load(Ordering::SeqCst), 10);
+        assert_eq!(hdr_check.load(Ordering::SeqCst), 5);
+
+        // 2. Tampered pin with same block_hash but wrong state_root MUST fail closed.
+        assert!(matches!(
+            p1.resolve_for_pin(&tampered_pin1),
+            Err(GuardianError::Sim(SimError::ReorgDetected { .. }))
+        ));
+
+        // 3. Fill LRU cache to capacity 4 (pin1, pin2, pin3, pin4), touch pin1 (MRU), then
+        //    resolve pin5 -> evicts pin2 (LRU) while retaining pin1!
+        for pin in [pin2, pin3, pin4] {
+            let db = p1.resolve_for_pin(&pin).expect("resolve pin");
+            assert_eq!(
+                db.storage_at(target, U256::ZERO).expect("s0"),
+                U256::from(77)
+            );
+        }
+        assert_eq!(p1.cached_block_count(), 4);
+        let _ = p1.resolve_for_pin(&pin1).expect("promote pin1 to MRU");
+        let db5 = p1.resolve_for_pin(&pin5).expect("resolve pin5 evicts pin2");
+        assert_eq!(
+            db5.storage_at(target, U256::ZERO).expect("s0"),
+            U256::from(77)
+        );
+        assert_eq!(p1.cached_block_count(), 4);
+
+        // pin1 is STILL cached (0 new storage RPCs); pin2 was evicted (1 new storage RPC).
+        let stor_before = stor_check.load(Ordering::SeqCst);
+        let db1_again = p1.resolve_for_pin(&pin1).expect("pin1 still warm");
+        assert_eq!(
+            db1_again.storage_at(target, U256::ZERO).expect("s0"),
+            U256::from(77)
+        );
+        assert_eq!(
+            stor_check.load(Ordering::SeqCst),
+            stor_before,
+            "LRU-promoted pin1 must still hit warm cache"
+        );
+        let db2_again = p1.resolve_for_pin(&pin2).expect("pin2 cold reload");
+        assert_eq!(
+            db2_again.storage_at(target, U256::ZERO).expect("s0"),
+            U256::from(77)
+        );
+        assert_eq!(
+            stor_check.load(Ordering::SeqCst),
+            stor_before.saturating_add(1),
+            "evicted LRU pin2 must reload cold from RPC"
+        );
+
+        // 4. Non-canonical pin on miss fails closed and NEVER enters cache.
+        assert!(matches!(
+            p1.resolve_for_pin(&bad_pin),
+            Err(GuardianError::Sim(SimError::ReorgDetected { .. }))
+        ));
+        assert_eq!(p1.cached_block_count(), 4);
+    })
+    .await
+    .expect("blocking join");
+
+    // 5. Reorging an ALREADY-CACHED warm block (pin1) MUST fail closed AND evict it from cache!
+    canonical_by_num
+        .lock()
+        .await
+        .insert(1_001, B256::repeat_byte(0xEE));
+    let p2 = Arc::clone(&provider);
+    tokio::task::spawn_blocking(move || {
+        assert!(matches!(
+            p2.resolve_for_pin(&pin1),
+            Err(GuardianError::Sim(SimError::ReorgDetected { .. }))
+        ));
+        assert_eq!(
+            p2.cached_block_count(),
+            3,
+            "reorged warm entry must be evicted immediately"
+        );
+    })
+    .await
+    .expect("blocking join 2");
+}

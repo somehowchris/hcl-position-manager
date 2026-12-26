@@ -1530,35 +1530,23 @@ impl HpmRuntime {
         }
 
         let active_sagas = saga_store.list_active_sagas()?;
-        let mut claims: Vec<BoundarySubmissionClaim> =
-            Vec::with_capacity(bundle.required_boundaries.len());
-        let acquire_res: Result<(), RuntimeError> = (|| {
-            for &boundary_id in &bundle.required_boundaries {
-                let saga = find_unique_approved_saga(&active_sagas, boundary_id)?;
-                let attestation = sim_output
-                    .certify_wave_spend_for_recipient(
-                        bundle,
-                        saga.expected_dst_asset,
-                        saga.recipient,
-                    )
-                    .map_err(|_| RuntimeError::ApprovalRejected {
-                        detail: Cow::Borrowed(
-                            "R3-B2/FC-07: SimulationOutput failed sealed CertifiedWaveSpendAttestation verification",
-                        ),
-                    })?;
-                let claim =
-                    saga_store.acquire_submission_claim(boundary_id, &attestation, live_now)?;
-                claims.push(claim);
-            }
-            Ok(())
-        })();
-        if let Err(err) = acquire_res {
-            for acquired in claims {
-                let _ = saga_store.release_submission_claim(acquired);
-            }
-            return Err(err);
+        let mut batch_reqs = Vec::with_capacity(bundle.required_boundaries.len());
+        for &boundary_id in &bundle.required_boundaries {
+            let saga = find_unique_approved_saga(&active_sagas, boundary_id)?;
+            let attestation = sim_output
+                .certify_wave_spend_for_recipient(
+                    bundle,
+                    saga.expected_dst_asset,
+                    saga.recipient,
+                )
+                .map_err(|_| RuntimeError::ApprovalRejected {
+                    detail: Cow::Borrowed(
+                        "R3-B2/FC-07: SimulationOutput failed sealed CertifiedWaveSpendAttestation verification",
+                    ),
+                })?;
+            batch_reqs.push((boundary_id, attestation));
         }
-        Ok(claims)
+        Ok(saga_store.acquire_submission_claims_batch(&batch_reqs, live_now)?)
     }
 
     /// Reconciles a durable journal entry against live canonical chain state via

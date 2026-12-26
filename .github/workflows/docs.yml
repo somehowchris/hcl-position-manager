@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: pages-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   DOCS_BASE_PATH: /hcl-position-manager
@@ -48,6 +48,11 @@ jobs:
 
       - name: Stage 3 — Assemble Stable Rustdoc, Root .md Mirrors & llms*.txt
         run: |
+          # Reuse Stage 1 intermediates for PRs. xtask still recreates the
+          # staging directory and deployed builds keep their original layout.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            export CARGO_BUILD_BUILD_DIR="$GITHUB_WORKSPACE/target"
+          fi
           cargo run --locked -p xtask -- docs assemble \
             --base-path "${DOCS_BASE_PATH}" \
             --site-origin "${DOCS_SITE_ORIGIN}"

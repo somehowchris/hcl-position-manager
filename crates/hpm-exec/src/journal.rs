@@ -1303,37 +1303,196 @@ impl ExecutionJournal {
             });
         }
         self.update_entry_atomic(execution_id, tx_index, |entry, lease| {
-            if entry.attempt_of(confirmation.tx_hash).is_none() {
+            let _ = apply_confirmed_transition(execution_id, tx_index, confirmation, entry, lease)?;
+            Ok(())
+        })
+    }
+
+    /// Atomically transitions multiple journal entries to `Confirmed` and updates their
+    /// associated nonce leases to [`LeaseStatus::ReleasedConfirmed`] inside a SINGLE
+    /// `Durability::Immediate` `redb` write transaction (1 fsync instead of `N`).
+    ///
+    /// Strictly all-or-nothing: if ANY entry fails validation (zero `block_hash`, missing row or
+    /// lease, stale lease ownership, mismatched `tx_hash`, or illegal state transition), the
+    /// entire write transaction aborts without mutating any row.
+    ///
+    /// Returns the updated [`JournalEntry`] records in exact input order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::JournalTransitionError`] or [`ExecError::JournalStorage`].
+    pub fn mark_confirmed_batch(
+        &self,
+        confirmations: Vec<(ExecutionId, u32, TxConfirmation)>,
+    ) -> Result<Vec<JournalEntry>, ExecError> {
+        if confirmations.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &(execution_id, tx_index, ref confirmation) in &confirmations {
+            if confirmation.block_hash.is_zero() {
                 return Err(ExecError::JournalTransitionError {
                     execution_id,
                     tx_index,
-                    detail: Cow::Borrowed(
-                        "confirmed tx_hash disagrees with journaled raw_tx_digest",
-                    ),
+                    detail: Cow::Borrowed("confirmed block_hash must be non-zero"),
                 });
             }
-            let confirmed = TxJournalState::Confirmed {
-                tx_hash: confirmation.tx_hash,
-                block_hash: confirmation.block_hash,
-                block_number: confirmation.block_number,
-                execution_status: confirmation.execution_status,
-                logs: confirmation.logs,
-            };
-            if entry.state.is_pending_reconciliation() {
-                entry.state = confirmed;
-                entry.updated_at_unix_secs = confirmation.now_unix_secs;
-                lease.status = LeaseStatus::ReleasedConfirmed;
-                Ok(())
-            } else if entry.state == confirmed {
-                Ok(())
-            } else {
-                Err(ExecError::JournalTransitionError {
+        }
+
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
+
+        let (updated, any_mutated) = {
+            let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+                ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+            })?;
+            let mut leases = write_txn
+                .open_table(NONCE_LEASES_TABLE)
+                .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+            let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+                ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+            })?;
+
+            let mut out = Vec::with_capacity(confirmations.len());
+            let mut mutated_any = false;
+
+            for (execution_id, tx_index, confirmation) in confirmations {
+                let journal_key = encode_journal_key(execution_id, tx_index);
+                let (mut entry, lease_key, mut lease) = load_owned_entry_and_lease_in_txn(
+                    &journal,
+                    &leases,
+                    &journal_key,
                     execution_id,
                     tx_index,
-                    detail: Cow::Borrowed("cannot mark_confirmed from current state"),
-                })
+                )?;
+
+                let changed = apply_confirmed_transition(
+                    execution_id,
+                    tx_index,
+                    confirmation,
+                    &mut entry,
+                    &mut lease,
+                )?;
+                if changed {
+                    persist_entry_and_lease_in_txn(
+                        &mut journal,
+                        &mut leases,
+                        &mut pending_idx,
+                        &journal_key,
+                        &lease_key,
+                        &entry,
+                        &lease,
+                    )?;
+                    mutated_any = true;
+                }
+                out.push(entry);
             }
-        })
+            (out, mutated_any)
+        };
+
+        if any_mutated {
+            write_txn.commit().map_err(|e| {
+                ExecError::JournalStorage(format!("journal batch confirm commit failed: {e}"))
+            })?;
+        } else {
+            write_txn.abort().map_err(|e| {
+                ExecError::JournalStorage(format!("journal batch confirm abort failed: {e}"))
+            })?;
+        }
+
+        Ok(updated)
+    }
+
+    /// Atomically transitions multiple previously `Confirmed` entries to `Reorged` and re-locks
+    /// their [`NonceLeaseRecord`]s as [`LeaseStatus::Active`] inside a SINGLE
+    /// `Durability::Immediate` `redb` write transaction (1 fsync instead of `N`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::JournalTransitionError`] or [`ExecError::JournalStorage`].
+    pub fn mark_reorged_batch(
+        &self,
+        reorgs: Vec<(ExecutionId, u32, B256, u64)>,
+    ) -> Result<Vec<JournalEntry>, ExecError> {
+        if reorgs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_write failed: {e}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| ExecError::JournalStorage(format!("set_durability failed: {e}")))?;
+
+        let updated = {
+            let mut journal = write_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+                ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+            })?;
+            let mut leases = write_txn
+                .open_table(NONCE_LEASES_TABLE)
+                .map_err(|e| ExecError::JournalStorage(format!("open nonce_leases failed: {e}")))?;
+            let mut pending_idx = write_txn.open_table(PENDING_JOURNAL_INDEX).map_err(|e| {
+                ExecError::JournalStorage(format!("open pending_journal_index failed: {e}"))
+            })?;
+
+            let mut out = Vec::with_capacity(reorgs.len());
+            for (execution_id, tx_index, evicted_block_hash, now_unix_secs) in reorgs {
+                let journal_key = encode_journal_key(execution_id, tx_index);
+                let (mut entry, lease_key, mut lease) = load_owned_entry_and_lease_in_txn(
+                    &journal,
+                    &leases,
+                    &journal_key,
+                    execution_id,
+                    tx_index,
+                )?;
+
+                match entry.state {
+                    TxJournalState::Confirmed {
+                        tx_hash,
+                        block_hash,
+                        ..
+                    } if block_hash == evicted_block_hash => {
+                        entry.state = TxJournalState::Reorged {
+                            tx_hash,
+                            evicted_block_hash,
+                        };
+                        entry.updated_at_unix_secs = now_unix_secs;
+                        lease.status = LeaseStatus::Active;
+                    }
+                    _ => {
+                        return Err(ExecError::JournalTransitionError {
+                            execution_id,
+                            tx_index,
+                            detail: Cow::Borrowed(
+                                "mark_reorged requires Confirmed entry matching evicted_block_hash",
+                            ),
+                        });
+                    }
+                }
+
+                persist_entry_and_lease_in_txn(
+                    &mut journal,
+                    &mut leases,
+                    &mut pending_idx,
+                    &journal_key,
+                    &lease_key,
+                    &entry,
+                    &lease,
+                )?;
+                out.push(entry);
+            }
+            out
+        };
+
+        write_txn.commit().map_err(|e| {
+            ExecError::JournalStorage(format!("journal batch reorg commit failed: {e}"))
+        })?;
+        Ok(updated)
     }
 
     /// Transitions a previously `Confirmed` entry to `Reorged` when its block hash is evicted off
@@ -1549,6 +1708,45 @@ impl ExecutionJournal {
         let entry = serde_json::from_slice(guard.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
         Ok(Some(entry))
+    }
+
+    /// Loads multiple journal rows by `(execution_id, tx_index)` inside a SINGLE `redb` read
+    /// transaction and table handle.
+    ///
+    /// Returns entries in the exact input order of `targets`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::JournalStorage`] on read or deserialization failure.
+    pub fn load_entries_batch(
+        &self,
+        targets: &[(ExecutionId, u32)],
+    ) -> Result<Vec<Option<JournalEntry>>, ExecError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| ExecError::JournalStorage(format!("begin_read failed: {e}")))?;
+        let table = read_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
+            ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
+        })?;
+        let mut out = Vec::with_capacity(targets.len());
+        for &(execution_id, tx_index) in targets {
+            let key = encode_journal_key(execution_id, tx_index);
+            let entry = match table
+                .get(&key)
+                .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
+            {
+                Some(guard) => Some(serde_json::from_slice(guard.value()).map_err(|e| {
+                    ExecError::JournalStorage(format!("corrupt journal entry: {e}"))
+                })?),
+                None => None,
+            };
+            out.push(entry);
+        }
+        Ok(out)
     }
 
     /// Loads multiple executable journal rows (`executable_id ‖ 0`) inside a SINGLE `redb` read
@@ -2144,6 +2342,115 @@ fn apply_replaced_transition(
     Ok(())
 }
 
+fn load_owned_entry_and_lease_in_txn(
+    journal: &redb::Table<'_, &[u8; 36], &[u8]>,
+    leases: &redb::Table<'_, &[u8; 36], &[u8]>,
+    journal_key: &[u8; 36],
+    execution_id: ExecutionId,
+    tx_index: u32,
+) -> Result<(JournalEntry, [u8; 36], NonceLeaseRecord), ExecError> {
+    let entry: JournalEntry = {
+        let Some(guard) = journal
+            .get(journal_key)
+            .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
+        else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("journal entry not found"),
+            });
+        };
+        serde_json::from_slice(guard.value())
+            .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
+    };
+
+    let lease_key = encode_nonce_key(entry.chain, entry.sender, entry.nonce);
+    let lease: NonceLeaseRecord = {
+        let Some(guard) = leases
+            .get(&lease_key)
+            .map_err(|e| ExecError::JournalStorage(format!("nonce_leases get failed: {e}")))?
+        else {
+            return Err(ExecError::JournalTransitionError {
+                execution_id,
+                tx_index,
+                detail: Cow::Borrowed("matching nonce lease record missing"),
+            });
+        };
+        serde_json::from_slice(guard.value())
+            .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
+    };
+
+    if lease.execution_id != entry.execution_id || lease.tx_index != entry.tx_index {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed(
+                "nonce lease is owned by a superseding execution entry; refusing to mutate stale lease",
+            ),
+        });
+    }
+    Ok((entry, lease_key, lease))
+}
+
+fn persist_entry_and_lease_in_txn(
+    journal: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    leases: &mut redb::Table<'_, &[u8; 36], &[u8]>,
+    pending_idx: &mut redb::Table<'_, &[u8; 36], ()>,
+    journal_key: &[u8; 36],
+    lease_key: &[u8; 36],
+    entry: &JournalEntry,
+    lease: &NonceLeaseRecord,
+) -> Result<(), ExecError> {
+    let new_entry_bytes = serde_json::to_vec(entry)
+        .map_err(|e| ExecError::JournalStorage(format!("serialize journal entry failed: {e}")))?;
+    let new_lease_bytes = serde_json::to_vec(lease)
+        .map_err(|e| ExecError::JournalStorage(format!("serialize nonce lease failed: {e}")))?;
+    journal
+        .insert(journal_key, new_entry_bytes.as_slice())
+        .map_err(|e| ExecError::JournalStorage(format!("execution_journal insert failed: {e}")))?;
+    leases
+        .insert(lease_key, new_lease_bytes.as_slice())
+        .map_err(|e| ExecError::JournalStorage(format!("nonce_leases insert failed: {e}")))?;
+    sync_pending_index_entry(pending_idx, journal_key, &entry.state)?;
+    Ok(())
+}
+
+fn apply_confirmed_transition(
+    execution_id: ExecutionId,
+    tx_index: u32,
+    confirmation: TxConfirmation,
+    entry: &mut JournalEntry,
+    lease: &mut NonceLeaseRecord,
+) -> Result<bool, ExecError> {
+    if entry.attempt_of(confirmation.tx_hash).is_none() {
+        return Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed("confirmed tx_hash disagrees with journaled raw_tx_digest"),
+        });
+    }
+    let confirmed = TxJournalState::Confirmed {
+        tx_hash: confirmation.tx_hash,
+        block_hash: confirmation.block_hash,
+        block_number: confirmation.block_number,
+        execution_status: confirmation.execution_status,
+        logs: confirmation.logs,
+    };
+    if entry.state.is_pending_reconciliation() {
+        entry.state = confirmed;
+        entry.updated_at_unix_secs = confirmation.now_unix_secs;
+        lease.status = LeaseStatus::ReleasedConfirmed;
+        Ok(true)
+    } else if entry.state == confirmed {
+        Ok(false)
+    } else {
+        Err(ExecError::JournalTransitionError {
+            execution_id,
+            tx_index,
+            detail: Cow::Borrowed("cannot mark_confirmed from current state"),
+        })
+    }
+}
 fn validate_reserve_tx_request(req: &ReserveTxRequest) -> Result<(), ExecError> {
     if req.raw_eip2718.is_empty()
         || alloy_primitives::keccak256(&req.raw_eip2718) != req.raw_tx_digest

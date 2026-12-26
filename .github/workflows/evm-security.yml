@@ -613,9 +613,13 @@ jobs:
           helm template hpm infra/helm/hpm-stack -f infra/helm/hpm-stack/values-minikube.yaml \
             | kubeconform -strict -summary -kubernetes-version 1.32.0 -ignore-missing-schemas
 
-  tla-saga-formal-check:
-    name: TLA+ / TLC Formal Verification (CrossChainSaga FC-07)
+  tla-model:
+    name: TLC (${{ matrix.config }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [CrossChainSaga.cfg, CrossChainSagaLiveness.cfg]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
@@ -624,6 +628,7 @@ jobs:
           java-version: "21"
       - name: Run TLC Exhaustive Model Check on CrossChainSaga.tla
         env:
+          TLC_CONFIG: ${{ matrix.config }}
           TLA_VERSION: "v1.7.4"
           TLA_JAR_SHA256: "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
         run: |
@@ -636,16 +641,10 @@ jobs:
           java -XX:+UseParallelGC -cp "${TMPDIR}/tla2tools.jar" tlc2.TLC \
             -workers auto \
             -deadlock \
-            -config verification/tla/CrossChainSaga.cfg \
+            -config "verification/tla/${TLC_CONFIG}" \
             verification/tla/CrossChainSaga.tla
-          if [ -f verification/tla/CrossChainSagaLiveness.cfg ]; then
-            java -XX:+UseParallelGC -cp "${TMPDIR}/tla2tools.jar" tlc2.TLC \
-              -workers auto \
-              -deadlock \
-              -config verification/tla/CrossChainSagaLiveness.cfg \
-              verification/tla/CrossChainSaga.tla
-          fi
-          if [ -f verification/tla/CrossChainSagaProofs.tla ]; then
+          # Parse the proof module once, alongside the shorter safety check.
+          if [[ "${TLC_CONFIG}" == CrossChainSaga.cfg && -f verification/tla/CrossChainSagaProofs.tla ]]; then
             mkdir -p "${TMPDIR}/tlaps-lib"
             cat <<'TLA' > "${TMPDIR}/tlaps-lib/TLAPS.tla"
           ---- MODULE TLAPS ----
@@ -676,6 +675,15 @@ jobs:
               exit 1
             fi
           fi
+
+  tla-saga-formal-check:
+    name: TLA+ / TLC Formal Verification (CrossChainSaga FC-07)
+    if: always()
+    needs: tla-model
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both model checks
+        run: test "${{ needs.tla-model.result }}" = success
 
   formal-z3-and-creusot-sync:
     name: Formal Z3 SMT-LIB2 Kernel Proofs & Creusot Parity
