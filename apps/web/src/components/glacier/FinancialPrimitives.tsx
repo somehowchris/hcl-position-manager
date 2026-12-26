@@ -10,7 +10,7 @@
  * - <SvgPatternsDefs>: Firn stipple + Ice solid + all 8 mandatory CVD+ chart patterns.
  */
 
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   formatDecimalString,
   formatBps,
@@ -42,7 +42,67 @@ export interface AmountProps {
   readonly "data-testid"?: string;
 }
 
-export function Amount({
+function renderAmountInner({
+  value,
+  denom,
+  signed,
+  decimals,
+  compact,
+  outcome,
+  prefixAtLeast,
+  className,
+  locale,
+  t,
+}: {
+  readonly value: string | null | undefined;
+  readonly denom?: string;
+  readonly signed: boolean;
+  readonly decimals?: number;
+  readonly compact: boolean;
+  readonly outcome: ValuationOutcomeKind;
+  readonly prefixAtLeast: boolean;
+  readonly className: string;
+  readonly locale: ReturnType<typeof usePreferences>["locale"];
+  readonly t: ReturnType<typeof usePreferences>["t"];
+}) {
+  const isUnpriced = outcome === "unpriced" || value === null || value === undefined;
+  const isUnavailable = outcome === "locked" || outcome === "no_executable_route";
+
+  const formatted = isUnpriced
+    ? "—"
+    : formatDecimalString(value, {
+        locale,
+        signed,
+        minimumFractionDigits: decimals ?? 2,
+        maximumFractionDigits: decimals,
+        compact,
+        prefixAtLeast: prefixAtLeast || outcome === "incomplete",
+      });
+
+  return (
+    <span className="inline-flex items-baseline gap-1.5">
+      {outcome === "incomplete" && <StatusGlyph state="incomplete" decorative />}
+      <bdi
+        dir="ltr"
+        data-ui-number="true"
+        className={className ? `text-ink tabular-nums ${className}`.trim() : "text-ink tabular-nums"}
+      >
+        {isUnavailable ? t("fin.exitUnavailable") : formatted}
+      </bdi>
+      {denom && !isUnavailable && !isUnpriced && (
+        <span className="type-caption text-ink-3 font-normal">{denom}</span>
+      )}
+      {isUnpriced && (
+        <span className="inline-flex items-center gap-1 rounded-full border border-line-control bg-well px-2 py-0.5 type-caption text-ink-2">
+          <StatusGlyph state="incomplete" decorative />
+          {t("fin.unpriced")}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function ProvenanceAmount({
   value,
   denom,
   signed = false,
@@ -53,8 +113,13 @@ export function Amount({
   provenance,
   className = "",
   "data-testid": testId,
-}: AmountProps) {
-  const { locale, t } = usePreferences();
+  locale,
+  t,
+}: AmountProps & {
+  readonly provenance: AmountProvenance;
+  readonly locale: ReturnType<typeof usePreferences>["locale"];
+  readonly t: ReturnType<typeof usePreferences>["t"];
+}) {
   const [open, setOpen] = useState(false);
   const [alignEnd, setAlignEnd] = useState(false);
   const containerRef = useRef<HTMLSpanElement | null>(null);
@@ -96,20 +161,6 @@ export function Amount({
     };
   }, [open]);
 
-  const isUnpriced = outcome === "unpriced" || value === null || value === undefined;
-  const isUnavailable = outcome === "locked" || outcome === "no_executable_route";
-
-  const formatted = isUnpriced
-    ? "—"
-    : formatDecimalString(value, {
-        locale,
-        signed,
-        minimumFractionDigits: decimals ?? 2,
-        maximumFractionDigits: decimals,
-        compact,
-        prefixAtLeast: prefixAtLeast || outcome === "incomplete",
-      });
-
   const onKeyDown = useCallback(
     (ev: React.KeyboardEvent<HTMLButtonElement>) => {
       if (ev.key === "i" || ev.key === "I") {
@@ -122,31 +173,18 @@ export function Amount({
     [togglePopover],
   );
 
-  const innerContent = (
-    <span className="inline-flex items-baseline gap-1.5">
-      {outcome === "incomplete" && <StatusGlyph state="incomplete" decorative />}
-      <bdi dir="ltr" data-ui-number="true" className={`text-ink tabular-nums ${className}`.trim()}>
-        {isUnavailable ? t("fin.exitUnavailable") : formatted}
-      </bdi>
-      {denom && !isUnavailable && !isUnpriced && (
-        <span className="type-caption text-ink-3 font-normal">{denom}</span>
-      )}
-      {isUnpriced && (
-        <span className="inline-flex items-center gap-1 rounded-full border border-line-control bg-well px-2 py-0.5 type-caption text-ink-2">
-          <StatusGlyph state="incomplete" decorative />
-          {t("fin.unpriced")}
-        </span>
-      )}
-    </span>
-  );
-
-  if (!provenance) {
-    return (
-      <span data-testid={testId} className="inline-flex items-baseline">
-        {innerContent}
-      </span>
-    );
-  }
+  const innerContent = renderAmountInner({
+    value,
+    denom,
+    signed,
+    decimals,
+    compact,
+    outcome,
+    prefixAtLeast,
+    className,
+    locale,
+    t,
+  });
 
   return (
     <span ref={containerRef} className="relative inline-flex items-baseline">
@@ -207,7 +245,56 @@ export function Amount({
   );
 }
 
-export function AddressChip({
+export const Amount = React.memo(function Amount({
+  value,
+  denom,
+  signed = false,
+  decimals,
+  compact = false,
+  outcome = "valued",
+  prefixAtLeast = false,
+  provenance,
+  className = "",
+  "data-testid": testId,
+}: AmountProps) {
+  const { locale, t } = usePreferences();
+  if (!provenance) {
+    return (
+      <span data-testid={testId} className="inline-flex items-baseline">
+        {renderAmountInner({
+          value,
+          denom,
+          signed,
+          decimals,
+          compact,
+          outcome,
+          prefixAtLeast,
+          className,
+          locale,
+          t,
+        })}
+      </span>
+    );
+  }
+  return (
+    <ProvenanceAmount
+      value={value}
+      denom={denom}
+      signed={signed}
+      decimals={decimals}
+      compact={compact}
+      outcome={outcome}
+      prefixAtLeast={prefixAtLeast}
+      provenance={provenance}
+      className={className}
+      data-testid={testId}
+      locale={locale}
+      t={t}
+    />
+  );
+});
+
+export const AddressChip = React.memo(function AddressChip({
   address: raw,
   label,
   head = 6,
@@ -222,7 +309,10 @@ export function AddressChip({
   readonly className?: string;
   readonly "data-testid"?: string;
 }) {
-  const address = /^0x[0-9a-f]{40}$/i.test(raw) ? toChecksumAddress(raw) : raw;
+  const address = useMemo(
+    () => (/^0x[0-9a-f]{40}$/i.test(raw) ? toChecksumAddress(raw) : raw),
+    [raw],
+  );
   const { t } = usePreferences();
   const [copied, setCopied] = useState(false);
 
@@ -267,12 +357,16 @@ export function AddressChip({
       </button>
     </span>
   );
-}
+});
 
 /**
  * Shared SVG <defs> for Firn & Ice valuation encoding + all 8 CVD+ semantic patterns.
  */
-export function SvgPatternsDefs({ idPrefix = "glacier" }: { readonly idPrefix?: string }) {
+export const SvgPatternsDefs = React.memo(function SvgPatternsDefs({
+  idPrefix = "glacier",
+}: {
+  readonly idPrefix?: string;
+}) {
   return (
     <defs>
       {/* Firn (Accounting Mark): porous compressed-snow stipple — CVD-safe by density */}
@@ -352,7 +446,7 @@ export function SvgPatternsDefs({ idPrefix = "glacier" }: { readonly idPrefix?: 
       </pattern>
     </defs>
   );
-}
+});
 
 // Same four decades and piecewise interpolation as hpm-app-core::format.
 // The scale is geometric only, never used to calculate a monetary amount.
@@ -367,7 +461,10 @@ export function gapPosition(bps: number): number {
   return (decade * 2500 + low + Math.round((mantissa[index + 1]! - low) * (tick % 1))) / 100;
 }
 
-export function ExitGap({ bps, cap = RISK_THRESHOLDS.spreadCapBps }: {
+export const ExitGap = React.memo(function ExitGap({
+  bps,
+  cap = RISK_THRESHOLDS.spreadCapBps,
+}: {
   readonly bps: number | null;
   readonly cap?: number;
 }) {
@@ -382,4 +479,4 @@ export function ExitGap({ bps, cap = RISK_THRESHOLDS.spreadCapBps }: {
         style={{ "--gap": `${gapPosition(bps)}%`, "--cap": `${gapPosition(cap)}%` } as React.CSSProperties} />
     </span>
   );
-}
+});
