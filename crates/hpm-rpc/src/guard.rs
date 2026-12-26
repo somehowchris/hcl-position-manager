@@ -3,6 +3,8 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use alloy_transport_http::reqwest;
@@ -17,11 +19,75 @@ pub const DEFAULT_ERPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default per-request HTTP timeout applied to hardened `erpc` HTTP clients.
 pub const DEFAULT_ERPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Builds a hardened `reqwest::Client` for `erpc` transports (`Policy::none()`, `.no_proxy()`,
-/// bounded connect and request timeouts).
+/// Maximum number of distinct non-default `(connect_timeout, request_timeout)` `reqwest::Client`
+/// pools retained process-wide (bounded LRU eviction prevents unbounded memory growth under
+/// arbitrary caller timeouts).
+const MAX_CACHED_CUSTOM_TIMEOUT_CLIENTS: usize = 16;
+
+type TimeoutPair = (Duration, Duration);
+
+struct CachedCustomClient {
+    last_used: AtomicU64,
+    client: reqwest::Client,
+}
+
+static DEFAULT_STRICT_ERPC_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static CUSTOM_STRICT_ERPC_HTTP_CLIENTS: LazyLock<scc::HashMap<TimeoutPair, CachedCustomClient>> =
+    LazyLock::new(scc::HashMap::new);
+static CUSTOM_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Shares an `O(1)` `Arc`-backed handle to a cached `reqwest::Client` (reusing its initialized
+/// TLS root store and HTTP/1.1 keep-alive connection pool with zero heap allocation).
+#[inline]
+fn share_client_handle(client: &reqwest::Client) -> reqwest::Client {
+    client.clone()
+}
+
+fn evict_lru_custom_client(
+    cache: &scc::HashMap<TimeoutPair, CachedCustomClient>,
+    keep_key: TimeoutPair,
+) -> bool {
+    let mut oldest: Option<(u64, TimeoutPair)> = None;
+    cache.iter_sync(|&k, entry| {
+        if k != keep_key {
+            let seq = entry.last_used.load(Ordering::Relaxed);
+            if oldest.is_none_or(|(best_seq, _)| seq < best_seq) {
+                oldest = Some((seq, k));
+            }
+        }
+        true
+    });
+    if let Some((_, victim)) = oldest {
+        let _ = cache.remove_sync(&victim);
+        true
+    } else {
+        false
+    }
+}
+
+fn construct_strict_erpc_http_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, RpcError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(64)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .map_err(|e| RpcError::TransportBuild(e.to_string()))
+}
+
+/// Builds (or returns a cached handle to) a hardened `reqwest::Client` for `erpc` transports
+/// (`Policy::none()`, `.no_proxy()`, bounded connect and request timeouts).
 ///
 /// Disables HTTP redirects and implicit system environment proxies so an allowed gateway can never
 /// redirect traffic to an unapproved/banned origin or leak RPC calls via ambient proxy variables.
+/// Caching the client process-wide avoids reloading the system TLS CA store and preserves warm
+/// HTTP keep-alive connection pools across repeated [`crate::ErpcClient::new`] calls.
 ///
 /// # Errors
 ///
@@ -33,8 +99,13 @@ pub fn build_strict_erpc_http_client() -> Result<reqwest::Client, RpcError> {
     )
 }
 
-/// Builds a hardened `reqwest::Client` for `erpc` transports with explicit connect and request
-/// timeouts (`Policy::none()`, `.no_proxy()`).
+/// Builds (or returns a cached handle to) a hardened `reqwest::Client` for `erpc` transports with
+/// explicit connect and request timeouts (`Policy::none()`, `.no_proxy()`).
+///
+/// The default `(10s, 30s)` timeout pair uses a lock-free `OnceLock` fast path; non-default
+/// timeout pairs share a bounded 16-entry lock-free LRU cache keyed by
+/// `(connect_timeout, request_timeout)` so arbitrary caller timeouts can never leak unbounded
+/// memory.
 ///
 /// # Errors
 ///
@@ -48,16 +119,51 @@ pub fn build_strict_erpc_http_client_with_timeouts(
             "eRPC connect and request timeouts must be non-zero".to_owned(),
         ));
     }
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .build()
-        .map_err(|e| RpcError::TransportBuild(e.to_string()))
+    if connect_timeout == DEFAULT_ERPC_CONNECT_TIMEOUT
+        && request_timeout == DEFAULT_ERPC_REQUEST_TIMEOUT
+    {
+        if let Some(cached) = DEFAULT_STRICT_ERPC_HTTP_CLIENT.get() {
+            return Ok(share_client_handle(cached));
+        }
+        let built = construct_strict_erpc_http_client(connect_timeout, request_timeout)?;
+        return Ok(share_client_handle(
+            DEFAULT_STRICT_ERPC_HTTP_CLIENT.get_or_init(|| built),
+        ));
+    }
+
+    let key = (connect_timeout, request_timeout);
+    let cache = &*CUSTOM_STRICT_ERPC_HTTP_CLIENTS;
+    let seq = CUSTOM_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(handle) = cache.read_sync(&key, |_, entry| {
+        entry.last_used.store(seq, Ordering::Relaxed);
+        share_client_handle(&entry.client)
+    }) {
+        return Ok(handle);
+    }
+
+    // Construct outside any map bucket lock so TLS root-store init never blocks concurrent readers.
+    let built = construct_strict_erpc_http_client(connect_timeout, request_timeout)?;
+    let handle = share_client_handle(&built);
+    match cache.insert_sync(
+        key,
+        CachedCustomClient {
+            last_used: AtomicU64::new(seq),
+            client: built,
+        },
+    ) {
+        Ok(()) => {
+            while cache.len() > MAX_CACHED_CUSTOM_TIMEOUT_CLIENTS
+                && evict_lru_custom_client(cache, key)
+            {}
+            Ok(handle)
+        }
+        Err(_) => Ok(cache
+            .read_sync(&key, |_, entry| {
+                entry.last_used.store(seq, Ordering::Relaxed);
+                share_client_handle(&entry.client)
+            })
+            .unwrap_or(handle)),
+    }
 }
 
 /// Default local `erpc` base URL (`http://127.0.0.1:4000`).
@@ -394,5 +500,212 @@ impl fmt::Debug for ErpcConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{
+        CUSTOM_STRICT_ERPC_HTTP_CLIENTS, MAX_CACHED_CUSTOM_TIMEOUT_CLIENTS,
+        build_strict_erpc_http_client, build_strict_erpc_http_client_with_timeouts,
+    };
+    use crate::types::RpcError;
+
+    #[test]
+    fn strict_http_client_rejects_zero_timeouts() {
+        for (conn, req) in [
+            (Duration::ZERO, Duration::from_secs(5)),
+            (Duration::from_secs(5), Duration::ZERO),
+            (Duration::ZERO, Duration::ZERO),
+        ] {
+            let err = build_strict_erpc_http_client_with_timeouts(conn, req).unwrap_err();
+            assert!(matches!(err, RpcError::TransportBuild(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_http_client_reuses_keepalive_pool_across_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    if let Some(slice) = tmp.get(..n) {
+                                        buf.extend_from_slice(slice);
+                                    }
+                                }
+                            }
+                        };
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        buf.drain(..header_end + 4);
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/ping");
+        // 1. Default-timeout cached client reuses a single TCP connection across 20 calls.
+        for _ in 0..20 {
+            let client = build_strict_erpc_http_client().unwrap();
+            let resp = client.get(&url).send().await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.text().await.unwrap(), "ok");
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "default cached reqwest::Client must share one keep-alive TCP socket"
+        );
+
+        // 2. Custom-timeout cached client also reuses a single TCP connection across calls.
+        accepts.store(0, Ordering::SeqCst);
+        let custom_conn = Duration::from_secs(7);
+        let custom_req = Duration::from_secs(17);
+        for _ in 0..10 {
+            let client =
+                build_strict_erpc_http_client_with_timeouts(custom_conn, custom_req).unwrap();
+            let resp = client.get(&url).send().await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.text().await.unwrap(), "ok");
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "custom-timeout cached reqwest::Client must share one keep-alive TCP socket"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn strict_http_client_preserves_no_redirect_ssrf_guard_when_cached() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirected_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&redirected_hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+                    let resp = if req.starts_with("GET /redirected ") {
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nleak"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/start");
+        for _ in 0..3 {
+            let client = build_strict_erpc_http_client().unwrap();
+            let resp = client.get(&url).send().await.unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                302,
+                "cached strict HTTP client must never follow HTTP redirects"
+            );
+        }
+        assert_eq!(redirected_hits.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn strict_http_client_enforces_distinct_custom_request_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Accept TCP connections and deliberately never reply so request timeout fires.
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _keep_open = stream;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/stall");
+        let short_req = Duration::from_millis(120);
+        for _ in 0..2 {
+            let client =
+                build_strict_erpc_http_client_with_timeouts(Duration::from_secs(2), short_req)
+                    .unwrap();
+            let started = Instant::now();
+            let err = client.get(&url).send().await.unwrap_err();
+            assert!(err.is_timeout(), "expected timeout error, got: {err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "custom 120ms request timeout must not alias default 30s client"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[test]
+    fn strict_http_client_custom_cache_is_bounded_and_concurrent_safe() {
+        let mut handles = Vec::new();
+        for tid in 0u64..8 {
+            handles.push(std::thread::spawn(move || {
+                for step in 0u64..8 {
+                    let conn = Duration::from_millis(1_100 + tid * 50 + step * 7);
+                    let req = Duration::from_millis(5_100 + tid * 50 + step * 11);
+                    let client = build_strict_erpc_http_client_with_timeouts(conn, req).unwrap();
+                    std::hint::black_box(client);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let cached_len = CUSTOM_STRICT_ERPC_HTTP_CLIENTS.len();
+        assert!(
+            cached_len <= MAX_CACHED_CUSTOM_TIMEOUT_CLIENTS,
+            "custom client cache exceeded bound: {cached_len} > {MAX_CACHED_CUSTOM_TIMEOUT_CLIENTS}"
+        );
+        assert!(cached_len > 0);
     }
 }

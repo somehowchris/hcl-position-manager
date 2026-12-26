@@ -282,13 +282,13 @@ impl ErpcClient {
                 reason: "at least one chain endpoint must be configured".to_owned(),
             });
         }
-        let http_client = build_strict_erpc_http_client_with_timeouts(
-            config.connect_timeout(),
-            config.request_timeout(),
-        )?;
         let mut clients = BTreeMap::new();
         for (&chain, url) in config.endpoints() {
-            let client = RpcClient::new_http_with_client(http_client.clone(), url.clone());
+            let http_client = build_strict_erpc_http_client_with_timeouts(
+                config.connect_timeout(),
+                config.request_timeout(),
+            )?;
+            let client = RpcClient::new_http_with_client(http_client, url.clone());
             clients.insert(chain, client);
         }
         Ok(Self {
