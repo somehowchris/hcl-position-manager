@@ -1763,94 +1763,160 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
     // Build consistent edges for the derived strategy (adding explicit ordering edge for shifted pre-async steps)
     const derivedEdges: RailEdgeData[] = [...dag.edges];
+    const incomingByTarget = new Map<string, RailEdgeData[]>();
+    for (const e of derivedEdges) {
+      const list = incomingByTarget.get(e.to);
+      if (list !== undefined) {
+        list.push(e);
+      } else {
+        incomingByTarget.set(e.to, [e]);
+      }
+    }
     if (strategy === "sequential_source_first" && bridgeNode) {
       for (const shiftedId of shiftedIds) {
-        const hasIncoming = derivedEdges.some((e) => e.to === shiftedId);
-        if (!hasIncoming) {
-          derivedEdges.push({
+        if (!incomingByTarget.has(shiftedId)) {
+          const orderEdge: RailEdgeData = {
             id: `e-seq-${bridgeNode.id}-${shiftedId}`,
             from: bridgeNode.id,
             to: shiftedId,
             kind: "order",
             live: false,
-          });
+          };
+          derivedEdges.push(orderEdge);
+          incomingByTarget.set(shiftedId, [orderEdge]);
         }
       }
     }
 
     // Recompute non-overlapping X coordinates per lane consistently from derived edges & waves
+    const chainIndexByName = new Map<string, number>();
+    for (let i = 0; i < dag.chains.length; i++) {
+      const chain = dag.chains[i];
+      if (chain !== undefined && !chainIndexByName.has(chain)) {
+        chainIndexByName.set(chain, i);
+      }
+    }
     const laneCursors = new Map<string, number>();
     const colById = new Map<string, number>();
     const chainById = new Map<string, string>();
     for (const n of updatedNodes) chainById.set(n.id, n.chain);
 
+    const nodeLookup = new Map<string, RailNodeData>();
+    let maxNodeX = Number.NEGATIVE_INFINITY;
     const laidOutNodes: RailNodeData[] = updatedNodes.map((n) => {
-      const laneIdx = Math.max(0, dag.chains.indexOf(n.chain));
+      const laneIdx = chainIndexByName.get(n.chain) ?? 0;
       let col = laneCursors.get(n.chain) ?? 0;
       if (strategy === "sequential_source_first" && n.chain !== firstChain && n.wave >= 1) {
         col = Math.max(col, bridgeCol);
       }
-      for (const e of derivedEdges) {
-        if (e.to !== n.id) continue;
-        const srcCol = colById.get(e.from);
-        if (srcCol === undefined) continue;
-        const sameLane = chainById.get(e.from) === n.chain;
-        col = Math.max(col, sameLane ? srcCol + 1 : srcCol);
+      const incoming = incomingByTarget.get(n.id);
+      if (incoming !== undefined) {
+        for (const e of incoming) {
+          const srcCol = colById.get(e.from);
+          if (srcCol === undefined) continue;
+          const sameLane = chainById.get(e.from) === n.chain;
+          col = Math.max(col, sameLane ? srcCol + 1 : srcCol);
+        }
       }
       colById.set(n.id, col);
       laneCursors.set(n.chain, col + 1);
-      return {
+      const x = RAIL_ORIGIN_X + col * (RAIL_NODE_W + RAIL_NODE_GAP_X);
+      const y = RAIL_NODE_TOP + laneIdx * RAIL_LANE_HEIGHT;
+      maxNodeX = Math.max(maxNodeX, x + RAIL_NODE_W);
+      const laidOut: RailNodeData = {
         ...n,
-        x: RAIL_ORIGIN_X + col * (RAIL_NODE_W + RAIL_NODE_GAP_X),
-        y: RAIL_NODE_TOP + laneIdx * RAIL_LANE_HEIGHT,
+        x,
+        y,
       };
+      nodeLookup.set(laidOut.id, laidOut);
+      return laidOut;
     });
 
-    const nodeLookup = new Map<string, RailNodeData>();
-    for (const n of laidOutNodes) nodeLookup.set(n.id, n);
-
     // Recompute bundle brackets directly around the derived node coordinates & updated waves
-    const derivedBundles: RailBundleData[] = dag.bundles
-      .map((b) => {
-        const members = b.nodeIds
-          .map((id) => nodeLookup.get(id))
-          .filter((n): n is RailNodeData => n !== undefined);
-        if (members.length === 0) return null;
-        const minX = Math.min(...members.map((m) => m.x));
-        const maxX = Math.max(...members.map((m) => m.x + RAIL_NODE_W));
-        const minY = Math.min(...members.map((m) => m.y));
-        const wave = Math.max(...members.map((m) => m.wave));
-        return {
-          ...b,
-          wave,
-          x: minX - 16,
-          y: minY - 26,
-          width: maxX - minX + 32,
-          height: RAIL_NODE_H + 38,
-        };
-      })
-      .filter((b): b is RailBundleData => b !== null);
+    const derivedBundles: RailBundleData[] = [];
+    for (const b of dag.bundles) {
+      let memberCount = 0;
+      let minX = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let wave = Number.NEGATIVE_INFINITY;
+      for (const id of b.nodeIds) {
+        const member = nodeLookup.get(id);
+        if (member === undefined) continue;
+        memberCount += 1;
+        minX = Math.min(minX, member.x);
+        maxX = Math.max(maxX, member.x + RAIL_NODE_W);
+        minY = Math.min(minY, member.y);
+        wave = Math.max(wave, member.wave);
+      }
+      if (memberCount === 0) continue;
+      derivedBundles.push({
+        ...b,
+        wave,
+        x: minX - 16,
+        y: minY - 26,
+        width: maxX - minX + 32,
+        height: RAIL_NODE_H + 38,
+      });
+    }
 
     // Position every async boundary badge on its OWN bridge edge midpoint (supports multi-bridge plans cleanly!)
-    const asyncBridgeEdges = derivedEdges.filter((e) => e.kind === "async_bridge");
+    const asyncBridgeEdges: RailEdgeData[] = [];
+    const bridgeEdgesByPair = new Map<string, RailEdgeData[]>();
+    for (const e of derivedEdges) {
+      if (e.kind !== "async_bridge") continue;
+      asyncBridgeEdges.push(e);
+      const s = nodeLookup.get(e.from);
+      const d = nodeLookup.get(e.to);
+      if (s !== undefined && d !== undefined) {
+        const pairKey = `${s.chain.toLowerCase()}\0${d.chain.toLowerCase()}`;
+        const bucket = bridgeEdgesByPair.get(pairKey);
+        if (bucket !== undefined) {
+          bucket.push(e);
+        } else {
+          bridgeEdgesByPair.set(pairKey, [e]);
+        }
+      }
+    }
     const usedEdgeIds = new Set<string>();
+    const pairCursor = new Map<string, number>();
     const derivedBoundaries: RailAsyncBoundaryData[] = dag.boundaries.map((ab, idx) => {
-      const [srcLabel = "", dstLabel = ""] = ab.label.split("→").map((s) => s.trim().toLowerCase());
-      const matchedEdge =
-        asyncBridgeEdges.find((e) => {
-          if (usedEdgeIds.has(e.id)) return false;
-          const s = nodeLookup.get(e.from);
-          const d = nodeLookup.get(e.to);
-          return (
-            s !== undefined &&
-            d !== undefined &&
-            s.chain.toLowerCase() === srcLabel &&
-            d.chain.toLowerCase() === dstLabel
-          );
-        }) ??
-        asyncBridgeEdges[idx] ??
-        null;
-      if (matchedEdge) usedEdgeIds.add(matchedEdge.id);
+      const arrowIdx = ab.label.indexOf("→");
+      let srcLabel: string;
+      let dstLabel: string;
+      if (arrowIdx === -1) {
+        srcLabel = ab.label.trim().toLowerCase();
+        dstLabel = "";
+      } else {
+        srcLabel = ab.label.slice(0, arrowIdx).trim().toLowerCase();
+        const secondArrowIdx = ab.label.indexOf("→", arrowIdx + 1);
+        dstLabel = (
+          secondArrowIdx === -1
+            ? ab.label.slice(arrowIdx + 1)
+            : ab.label.slice(arrowIdx + 1, secondArrowIdx)
+        )
+          .trim()
+          .toLowerCase();
+      }
+      const pairKey = `${srcLabel}\0${dstLabel}`;
+      const bucket = bridgeEdgesByPair.get(pairKey);
+      let matchedEdge: RailEdgeData | null = null;
+      if (bucket !== undefined) {
+        let cursor = pairCursor.get(pairKey) ?? 0;
+        while (cursor < bucket.length) {
+          const candidate = bucket[cursor];
+          cursor += 1;
+          if (candidate !== undefined && !usedEdgeIds.has(candidate.id)) {
+            matchedEdge = candidate;
+            break;
+          }
+        }
+        pairCursor.set(pairKey, cursor);
+      }
+      if (matchedEdge === null) {
+        matchedEdge = asyncBridgeEdges[idx] ?? null;
+      }
+      if (matchedEdge !== null) usedEdgeIds.add(matchedEdge.id);
       const srcNode = matchedEdge ? nodeLookup.get(matchedEdge.from) : null;
       const dstNode = matchedEdge ? nodeLookup.get(matchedEdge.to) : null;
       const midX =
@@ -1870,7 +1936,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
       };
     });
 
-    const maxNodeX = Math.max(...laidOutNodes.map((n) => n.x + RAIL_NODE_W));
     return {
       nodes: laidOutNodes,
       edges: derivedEdges,
@@ -1915,8 +1980,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   // Content bounds: every lane plus the right edge of the furthest derived node.
   const contentBounds = useMemo(() => {
     if (!dag || activeNodes.length === 0) return null;
-    const maxX = Math.max(...activeNodes.map((n) => n.x + RAIL_NODE_W)) + 24;
-    return { minX: 0, minY: 0, maxX, maxY: dag.chains.length * RAIL_LANE_HEIGHT };
+    let maxRight = Number.NEGATIVE_INFINITY;
+    for (const n of activeNodes) {
+      maxRight = Math.max(maxRight, n.x + RAIL_NODE_W);
+    }
+    return { minX: 0, minY: 0, maxX: maxRight + 24, maxY: dag.chains.length * RAIL_LANE_HEIGHT };
   }, [dag, activeNodes]);
 
   const fitCanvas = useCallback(() => {
