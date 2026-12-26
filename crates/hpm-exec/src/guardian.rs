@@ -6440,6 +6440,177 @@ async fn execute_prepared_broadcast(
     })
 }
 
+fn apply_l1_bundle_partial_failure(
+    table: &mut redb::Table<'_, &'static [u8; 16], &'static [u8]>,
+    by_block: &mut redb::Table<'_, &'static [u8; 56], ()>,
+    uuid: [u8; 16],
+    chain: Chain,
+    orphaned_block_hash: B256,
+    intent_seq: u64,
+    remaining_builders: Vec<String>,
+) -> Result<(), GuardianError> {
+    if remaining_builders.is_empty() {
+        if let Some(removed) = table
+            .remove(&uuid)
+            .map_err(|e| GuardianError::Storage(format!("remove active bundle failed: {e}")))?
+        {
+            let rec: ActiveBundleRecord = serde_json::from_slice(removed.value()).map_err(|e| {
+                GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+            })?;
+            let idx_key =
+                encode_bundle_block_key(rec.chain, rec.pinned_block_hash, rec.replacement_uuid);
+            let _ = by_block.remove(&idx_key).map_err(|e| {
+                GuardianError::Storage(format!("remove active bundle block index failed: {e}"))
+            })?;
+        }
+        return Ok(());
+    }
+
+    let (updated, old_idx_key) = {
+        if let Some(existing) = table
+            .get(&uuid)
+            .map_err(|e| GuardianError::Storage(format!("read active bundle failed: {e}")))?
+        {
+            let mut prev: ActiveBundleRecord =
+                serde_json::from_slice(existing.value()).map_err(|e| {
+                    GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+                })?;
+            let prev_key =
+                encode_bundle_block_key(prev.chain, prev.pinned_block_hash, prev.replacement_uuid);
+            prev.outstanding_builders = remaining_builders;
+            (prev, Some(prev_key))
+        } else {
+            (
+                ActiveBundleRecord {
+                    replacement_uuid: uuid,
+                    chain,
+                    pinned_block_hash: orphaned_block_hash,
+                    tx_hash: B256::ZERO,
+                    executable_id: ExecutableId(B256::ZERO),
+                    intent_seq,
+                    outstanding_builders: remaining_builders,
+                },
+                None,
+            )
+        }
+    };
+
+    let encoded = serde_json::to_vec(&updated)
+        .map_err(|e| GuardianError::Storage(format!("serialize ActiveBundleRecord failed: {e}")))?;
+    let new_idx_key = encode_bundle_block_key(
+        updated.chain,
+        updated.pinned_block_hash,
+        updated.replacement_uuid,
+    );
+    if let Some(stale_key) = old_idx_key
+        && stale_key != new_idx_key
+    {
+        let _ = by_block.remove(&stale_key).map_err(|e| {
+            GuardianError::Storage(format!("remove stale active bundle index failed: {e}"))
+        })?;
+    }
+    let _ = table
+        .insert(&updated.replacement_uuid, encoded.as_slice())
+        .map_err(|e| GuardianError::Storage(format!("insert active bundle failed: {e}")))?;
+    let _ = by_block.insert(&new_idx_key, ()).map_err(|e| {
+        GuardianError::Storage(format!("insert active bundle block index failed: {e}"))
+    })?;
+    Ok(())
+}
+
+fn reconcile_l1_bundle_cancellations_atomic(
+    journal: &ExecutionJournal,
+    chain: Chain,
+    orphaned_block_hash: B256,
+    intent_seq: u64,
+    results: Vec<BundleCancelResult>,
+) -> Result<(usize, Option<(String, String)>), GuardianError> {
+    if results.is_empty() {
+        return Ok((0, None));
+    }
+
+    let mut fully_cancelled: usize = 0;
+    let mut first_failure: Option<(String, String)> = None;
+
+    let db = journal.database();
+    let mut write_txn = db
+        .begin_write()
+        .map_err(|e| GuardianError::Storage(format!("begin_write failed: {e}")))?;
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| GuardianError::Storage(format!("set_durability failed: {e}")))?;
+    {
+        let mut table = write_txn.open_table(GUARDIAN_BUNDLES_TABLE).map_err(|e| {
+            GuardianError::Storage(format!("open guardian_active_bundles failed: {e}"))
+        })?;
+        let mut by_block = write_txn
+            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+            .map_err(|e| {
+                GuardianError::Storage(format!("open guardian_active_bundles_by_block failed: {e}"))
+            })?;
+
+        // `C2-13`: Reconcile all full removals and partial unacknowledged-builder updates in one
+        // `Durability::Immediate` `redb` transaction (eliminating N sequential fsync barriers and
+        // any torn partial-commit window across bundles in one reorg epoch).
+        for res in results {
+            if res.failed_builders.is_empty() {
+                if let Some(removed) = table.remove(&res.replacement_uuid).map_err(|e| {
+                    GuardianError::Storage(format!("remove active bundle failed: {e}"))
+                })? {
+                    let rec: ActiveBundleRecord =
+                        serde_json::from_slice(removed.value()).map_err(|e| {
+                            GuardianError::Storage(format!("decode ActiveBundleRecord failed: {e}"))
+                        })?;
+                    let idx_key = encode_bundle_block_key(
+                        rec.chain,
+                        rec.pinned_block_hash,
+                        rec.replacement_uuid,
+                    );
+                    let _ = by_block.remove(&idx_key).map_err(|e| {
+                        GuardianError::Storage(format!(
+                            "remove active bundle block index failed: {e}"
+                        ))
+                    })?;
+                }
+                fully_cancelled = fully_cancelled.saturating_add(1);
+            } else {
+                if first_failure.is_none()
+                    && let Some((endpoint, detail)) = res.failed_builders.first()
+                {
+                    first_failure = Some((
+                        endpoint.to_owned(),
+                        format!(
+                            "incomplete cancellation for {}: {} builder(s) still unacknowledged ({detail})",
+                            GuardianBroadcaster::format_replacement_uuid(res.replacement_uuid),
+                            res.failed_builders.len()
+                        ),
+                    ));
+                }
+                let remaining_urls: Vec<String> = res
+                    .failed_builders
+                    .into_iter()
+                    .map(|(endpoint, _)| endpoint)
+                    .collect();
+                apply_l1_bundle_partial_failure(
+                    &mut table,
+                    &mut by_block,
+                    res.replacement_uuid,
+                    chain,
+                    orphaned_block_hash,
+                    intent_seq,
+                    remaining_urls,
+                )?;
+            }
+        }
+    }
+    write_txn.commit().map_err(|e| {
+        GuardianError::Storage(format!(
+            "commit L1 bundle cancellation reconciliation failed: {e}"
+        ))
+    })?;
+    Ok((fully_cancelled, first_failure))
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "handles L1 multi-builder cancellation reconciliation and L2 same-nonce replacement"
@@ -6471,43 +6642,13 @@ async fn execute_prepared_cancel(
                 });
             }
             let results = broadcaster.cancel_l1_bundle_targets(&targets).await?;
-            let mut fully_cancelled: usize = 0;
-            let mut first_failure: Option<(String, String)> = None;
-
-            // `C2-13`: Remove ONLY builders that acknowledged cancellation; retain any failing
-            // builder(s) durably in `redb` and fail closed until EVERY builder acknowledges.
-            for res in results {
-                if res.failed_builders.is_empty() {
-                    remove_active_bundles(&journal, &[res.replacement_uuid])?;
-                    fully_cancelled = fully_cancelled.saturating_add(1);
-                } else {
-                    let remaining_urls: Vec<String> = res
-                        .failed_builders
-                        .iter()
-                        .map(|(endpoint, _)| endpoint.to_owned())
-                        .collect();
-                    if first_failure.is_none()
-                        && let Some((endpoint, detail)) = res.failed_builders.first()
-                    {
-                        first_failure = Some((
-                            endpoint.to_owned(),
-                            format!(
-                                "incomplete cancellation for {}: {} builder(s) still unacknowledged ({detail})",
-                                GuardianBroadcaster::format_replacement_uuid(res.replacement_uuid),
-                                res.failed_builders.len()
-                            ),
-                        ));
-                    }
-                    update_active_bundle_builders(
-                        &journal,
-                        &res.replacement_uuid,
-                        chain,
-                        orphaned_block_hash,
-                        intent_seq,
-                        remaining_urls,
-                    )?;
-                }
-            }
+            let (fully_cancelled, first_failure) = reconcile_l1_bundle_cancellations_atomic(
+                &journal,
+                chain,
+                orphaned_block_hash,
+                intent_seq,
+                results,
+            )?;
 
             if let Some((endpoint, detail)) = first_failure {
                 return Err(GuardianError::BuilderBroadcastFailed { endpoint, detail });
@@ -8861,6 +9002,373 @@ mod tests {
                 .expect("collect b after backfill"),
             vec![uuid2, uuid3],
             "one-time backfill restores all secondary index entries"
+        );
+    }
+
+    fn dump_guardian_bundle_tables_keccak(journal: &ExecutionJournal) -> B256 {
+        let read_txn = journal.database().begin_read().expect("begin_read");
+        let table = read_txn
+            .open_table(GUARDIAN_BUNDLES_TABLE)
+            .expect("open bundles");
+        let by_block = read_txn
+            .open_table(GUARDIAN_BUNDLES_BY_BLOCK_TABLE)
+            .expect("open by_block");
+
+        let mut hasher = Keccak256::new();
+        hasher.update(b"bundles:");
+        for entry in table.iter().expect("iter bundles") {
+            let (k, v) = entry.expect("row");
+            hasher.update(k.value());
+            hasher.update(u64::try_from(v.value().len()).unwrap_or(0).to_le_bytes());
+            hasher.update(v.value());
+        }
+        hasher.update(b"by_block:");
+        for entry in by_block.iter().expect("iter by_block") {
+            let (k, _unit) = entry.expect("idx row");
+            hasher.update(k.value());
+        }
+        hasher.finalize()
+    }
+
+    fn seed_active_bundles(journal: &ExecutionJournal, count: usize, blk: B256) -> Vec<[u8; 16]> {
+        let mut uuids = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut uuid = [0u8; 16];
+            let seq = u64::try_from(i).unwrap_or(0).saturating_add(1);
+            uuid[..8].copy_from_slice(&seq.to_be_bytes());
+            uuid[8..].copy_from_slice(&(seq ^ 0xa5a5_5a5a_1234_5678u64).to_be_bytes());
+            let rec = ActiveBundleRecord {
+                replacement_uuid: uuid,
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: blk,
+                tx_hash: B256::repeat_byte(u8::try_from(i % 251).unwrap_or(1)),
+                executable_id: ExecutableId(B256::repeat_byte(
+                    u8::try_from(i.saturating_add(7) % 251).unwrap_or(1),
+                )),
+                intent_seq: seq,
+                outstanding_builders: vec![
+                    "https://builder-a.example/".to_owned(),
+                    "https://builder-b.example/".to_owned(),
+                    "https://builder-c.example/".to_owned(),
+                ],
+            };
+            persist_active_bundle(journal, &rec).expect("seed bundle");
+            uuids.push(uuid);
+        }
+        uuids
+    }
+
+    fn reconcile_l1_bundle_cancellations_sequential_ref(
+        journal: &ExecutionJournal,
+        chain: Chain,
+        orphaned_block_hash: B256,
+        intent_seq: u64,
+        results: Vec<BundleCancelResult>,
+    ) -> Result<(usize, Option<(String, String)>), GuardianError> {
+        let mut fully_cancelled: usize = 0;
+        let mut first_failure: Option<(String, String)> = None;
+        for res in results {
+            if res.failed_builders.is_empty() {
+                remove_active_bundles(journal, &[res.replacement_uuid])?;
+                fully_cancelled = fully_cancelled.saturating_add(1);
+            } else {
+                let remaining_urls: Vec<String> = res
+                    .failed_builders
+                    .iter()
+                    .map(|(endpoint, _)| endpoint.to_owned())
+                    .collect();
+                if first_failure.is_none()
+                    && let Some((endpoint, detail)) = res.failed_builders.first()
+                {
+                    first_failure = Some((
+                        endpoint.to_owned(),
+                        format!(
+                            "incomplete cancellation for {}: {} builder(s) still unacknowledged ({detail})",
+                            GuardianBroadcaster::format_replacement_uuid(res.replacement_uuid),
+                            res.failed_builders.len()
+                        ),
+                    ));
+                }
+                update_active_bundle_builders(
+                    journal,
+                    &res.replacement_uuid,
+                    chain,
+                    orphaned_block_hash,
+                    intent_seq,
+                    remaining_urls,
+                )?;
+            }
+        }
+        Ok((fully_cancelled, first_failure))
+    }
+
+    #[test]
+    fn atomic_l1_bundle_cancel_reconciliation_matches_sequential_keccak_across_workloads() {
+        let blk = B256::repeat_byte(0xab);
+        let workloads: [(&str, usize, bool); 3] = [
+            ("normal_5_all_ack", 5, false),
+            ("stress_64_all_ack", 64, false),
+            ("mixed_64_half_partial_failure", 64, true),
+        ];
+
+        for (label, count, mixed) in workloads {
+            let dir_seq = TempDir::new().expect("seq tempdir");
+            let j_seq = ExecutionJournal::open(dir_seq.path().join("seq.redb")).expect("seq db");
+            let _ = init_guardian_tables(&j_seq).expect("init seq");
+            let uuids = seed_active_bundles(&j_seq, count, blk);
+
+            let dir_atm = TempDir::new().expect("atm tempdir");
+            let j_atm = ExecutionJournal::open(dir_atm.path().join("atm.redb")).expect("atm db");
+            let _ = init_guardian_tables(&j_atm).expect("init atm");
+            let uuids_atm = seed_active_bundles(&j_atm, count, blk);
+            assert_eq!(uuids, uuids_atm);
+
+            let make_results = || -> Vec<BundleCancelResult> {
+                uuids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &uuid)| {
+                        if mixed && i % 2 == 1 {
+                            BundleCancelResult {
+                                replacement_uuid: uuid,
+                                acknowledged_builders: vec![
+                                    "https://builder-a.example/".to_owned(),
+                                ],
+                                failed_builders: vec![
+                                    (
+                                        "https://builder-b.example/".to_owned(),
+                                        format!("timeout-b-{i}"),
+                                    ),
+                                    (
+                                        "https://builder-c.example/".to_owned(),
+                                        format!("503-c-{i}"),
+                                    ),
+                                ],
+                            }
+                        } else {
+                            BundleCancelResult {
+                                replacement_uuid: uuid,
+                                acknowledged_builders: vec![
+                                    "https://builder-a.example/".to_owned(),
+                                    "https://builder-b.example/".to_owned(),
+                                    "https://builder-c.example/".to_owned(),
+                                ],
+                                failed_builders: Vec::new(),
+                            }
+                        }
+                    })
+                    .collect()
+            };
+
+            let seq_out = reconcile_l1_bundle_cancellations_sequential_ref(
+                &j_seq,
+                Chain::EthereumMainnet,
+                blk,
+                999,
+                make_results(),
+            )
+            .expect("seq reconcile");
+            let atm_out = reconcile_l1_bundle_cancellations_atomic(
+                &j_atm,
+                Chain::EthereumMainnet,
+                blk,
+                999,
+                make_results(),
+            )
+            .expect("atomic reconcile");
+
+            assert_eq!(
+                atm_out, seq_out,
+                "{label}: outcome & first_failure must match"
+            );
+            assert_eq!(
+                dump_guardian_bundle_tables_keccak(&j_atm),
+                dump_guardian_bundle_tables_keccak(&j_seq),
+                "{label}: full redb table + secondary index Keccak-256 dump must match bit-for-bit"
+            );
+
+            let remaining_idx =
+                collect_active_bundles_for_block(&j_atm, Chain::EthereumMainnet, blk)
+                    .expect("collect remaining");
+            let expected_remaining = if mixed { count / 2 } else { 0 };
+            assert_eq!(
+                remaining_idx.len(),
+                expected_remaining,
+                "{label}: secondary index cardinality must match remaining active bundles"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_l1_bundle_cancel_handles_empty_and_missing_entries_with_seq_parity() {
+        let dir = TempDir::new().expect("tempdir");
+        let journal = ExecutionJournal::open(dir.path().join("edge.redb")).expect("open db");
+        let _ = init_guardian_tables(&journal).expect("init");
+        let blk = B256::repeat_byte(0xcc);
+
+        // 1. Empty results is a no-op.
+        assert_eq!(
+            reconcile_l1_bundle_cancellations_atomic(
+                &journal,
+                Chain::EthereumMainnet,
+                blk,
+                1,
+                Vec::new(),
+            )
+            .expect("empty"),
+            (0, None)
+        );
+
+        // 2. Missing UUIDs: full removal succeeds and increments count; partial failure inserts
+        // fallback record + secondary index matching sequential behavior bit-for-bit.
+        let missing_rm = [0x11u8; 16];
+        let missing_partial = [0x22u8; 16];
+        let missing_results = vec![
+            BundleCancelResult {
+                replacement_uuid: missing_rm,
+                acknowledged_builders: vec!["https://builder-a.example/".to_owned()],
+                failed_builders: Vec::new(),
+            },
+            BundleCancelResult {
+                replacement_uuid: missing_partial,
+                acknowledged_builders: Vec::new(),
+                failed_builders: vec![(
+                    "https://builder-b.example/".to_owned(),
+                    "connection refused".to_owned(),
+                )],
+            },
+        ];
+        let dir_seq = TempDir::new().expect("seq tempdir");
+        let j_seq = ExecutionJournal::open(dir_seq.path().join("edge_seq.redb")).expect("seq db");
+        let _ = init_guardian_tables(&j_seq).expect("init seq");
+
+        let seq_missing = reconcile_l1_bundle_cancellations_sequential_ref(
+            &j_seq,
+            Chain::EthereumMainnet,
+            blk,
+            77,
+            missing_results.clone(),
+        )
+        .expect("seq missing");
+        let atm_missing = reconcile_l1_bundle_cancellations_atomic(
+            &journal,
+            Chain::EthereumMainnet,
+            blk,
+            77,
+            missing_results,
+        )
+        .expect("atm missing");
+        assert_eq!(atm_missing, seq_missing);
+        assert_eq!(
+            dump_guardian_bundle_tables_keccak(&journal),
+            dump_guardian_bundle_tables_keccak(&j_seq),
+            "missing-entry fallback records and secondary index must match sequentially"
+        );
+    }
+
+    #[test]
+    fn atomic_l1_bundle_cancel_rolls_back_atomically_on_corrupt_entry_and_cleans_stale_index() {
+        let dir = TempDir::new().expect("tempdir");
+        let journal = ExecutionJournal::open(dir.path().join("corrupt.redb")).expect("open db");
+        let _ = init_guardian_tables(&journal).expect("init");
+        let blk = B256::repeat_byte(0xcc);
+        let other_blk = B256::repeat_byte(0xdd);
+
+        // Full removal cleans secondary index on the record's stored block hash even when different
+        // from the trigger's orphaned_block_hash.
+        let cross_blk_uuid = [0x55u8; 16];
+        persist_active_bundle(
+            &journal,
+            &ActiveBundleRecord {
+                replacement_uuid: cross_blk_uuid,
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: other_blk,
+                tx_hash: B256::repeat_byte(0x55),
+                executable_id: ExecutableId(B256::repeat_byte(0x55)),
+                intent_seq: 80,
+                outstanding_builders: vec!["https://builder-a.example/".to_owned()],
+            },
+        )
+        .expect("persist cross block");
+        let (cancelled, failure) = reconcile_l1_bundle_cancellations_atomic(
+            &journal,
+            Chain::EthereumMainnet,
+            blk,
+            81,
+            vec![BundleCancelResult {
+                replacement_uuid: cross_blk_uuid,
+                acknowledged_builders: vec!["https://builder-a.example/".to_owned()],
+                failed_builders: Vec::new(),
+            }],
+        )
+        .expect("reconcile cross block");
+        assert_eq!((cancelled, failure), (1, None));
+        assert!(
+            collect_active_bundles_for_block(&journal, Chain::EthereumMainnet, other_blk)
+                .expect("collect other_blk")
+                .is_empty(),
+            "secondary index entry on stored block hash must be removed"
+        );
+
+        // Corrupt JSON entry fails closed AND rolls back earlier mutations in the same batch.
+        let valid_uuid = [0x33u8; 16];
+        let corrupt_uuid = [0x44u8; 16];
+        persist_active_bundle(
+            &journal,
+            &ActiveBundleRecord {
+                replacement_uuid: valid_uuid,
+                chain: Chain::EthereumMainnet,
+                pinned_block_hash: blk,
+                tx_hash: B256::repeat_byte(0x33),
+                executable_id: ExecutableId(B256::repeat_byte(0x33)),
+                intent_seq: 88,
+                outstanding_builders: vec!["https://builder-a.example/".to_owned()],
+            },
+        )
+        .expect("persist valid");
+        {
+            let write_txn = journal.database().begin_write().expect("begin_write");
+            {
+                let mut table = write_txn
+                    .open_table(GUARDIAN_BUNDLES_TABLE)
+                    .expect("open bundles");
+                let _ = table
+                    .insert(&corrupt_uuid, b"{not valid json".as_slice())
+                    .expect("insert corrupt");
+            }
+            write_txn.commit().expect("commit corrupt");
+        }
+        let pre_err_digest = dump_guardian_bundle_tables_keccak(&journal);
+        let err = reconcile_l1_bundle_cancellations_atomic(
+            &journal,
+            Chain::EthereumMainnet,
+            blk,
+            89,
+            vec![
+                BundleCancelResult {
+                    replacement_uuid: valid_uuid,
+                    acknowledged_builders: vec!["https://builder-a.example/".to_owned()],
+                    failed_builders: Vec::new(),
+                },
+                BundleCancelResult {
+                    replacement_uuid: corrupt_uuid,
+                    acknowledged_builders: Vec::new(),
+                    failed_builders: vec![(
+                        "https://builder-b.example/".to_owned(),
+                        "timeout".to_owned(),
+                    )],
+                },
+            ],
+        )
+        .expect_err("corrupt JSON entry must fail closed");
+        assert!(
+            matches!(err, GuardianError::Storage(_)),
+            "expected Storage error on corrupt JSON, got {err:?}"
+        );
+        assert_eq!(
+            dump_guardian_bundle_tables_keccak(&journal),
+            pre_err_digest,
+            "atomic transaction rollback must preserve prior bundle state when a later entry is corrupt"
         );
     }
 
