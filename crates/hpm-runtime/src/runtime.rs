@@ -70,8 +70,8 @@ use hpm_pool_state::{
     PoolVenueMeta, ShiftedFlavor, SolidlyCurveKind, WrapperMode,
 };
 use hpm_protocols::amm_registry::{
-    DiscoveryAdapterKind, factory_registry_for_protocol_wire, router_for_protocol_wire,
-    router_for_venue_wire, venue_by_factory, venues_by_factory,
+    DiscoveryAdapterKind, factory_registry_for_protocol_wire_indexed,
+    router_for_protocol_wire_indexed, router_for_venue_wire_indexed, venues_by_factory_indexed,
 };
 use hpm_protocols::protocol_from_manifest_fields;
 use hpm_registry::ContractRegistry;
@@ -702,14 +702,14 @@ impl HpmRuntime {
         let dynamic_router = if let (Some(store), Some(meta)) =
             (self.indexer_store(), snapshot.venue_meta(leg.pool_id))
             && let Some(parent) =
-                factory_registry_for_protocol_wire(chain, meta.protocol_id, meta.wire_abi)
+                factory_registry_for_protocol_wire_indexed(chain, meta.protocol_id, meta.wire_abi)
             && store.get_factory_registry_parent_at(
                 chain,
                 meta.venue_anchor.to_address(),
                 snapshot.header.block_number,
             )? == Some(parent)
         {
-            router_for_protocol_wire(chain, meta.protocol_id, meta.wire_abi)
+            router_for_protocol_wire_indexed(chain, meta.protocol_id, meta.wire_abi)
         } else {
             None
         };
@@ -2585,8 +2585,9 @@ fn verified_venue_anchor(
     chain: Chain,
 ) -> bool {
     let anchor = meta.venue_anchor.to_address();
-    if venue_by_factory(chain, anchor).is_some() {
-        return venues_by_factory(chain, anchor).any(|venue| {
+    let venues = venues_by_factory_indexed(chain, anchor);
+    if !venues.is_empty() {
+        return venues.iter().any(|venue| {
             venue.pool_kind == kind
                 && venue.protocol_id == meta.protocol_id
                 && venue.wire_abi == meta.wire_abi
@@ -2602,9 +2603,10 @@ fn verified_venue_anchor(
 
 fn venue_anchor_matches_wire(chain: Chain, meta: PoolVenueMeta) -> bool {
     let anchor = meta.venue_anchor.to_address();
-    let mut entries = venues_by_factory(chain, anchor).peekable();
-    entries.peek().is_none()
+    let entries = venues_by_factory_indexed(chain, anchor);
+    entries.is_empty()
         || entries
+            .iter()
             .any(|venue| venue.protocol_id == meta.protocol_id && venue.wire_abi == meta.wire_abi)
 }
 
@@ -2621,7 +2623,8 @@ fn curve_anchor_matches(chain: Chain, kind: PoolKindTag, meta: PoolVenueMeta) ->
             ProtocolId::CurveCryptoSwap,
             SwapWireAbi::CurveV2Uint256 | SwapWireAbi::CurveCryptoReceiver
         )
-    ) && venues_by_factory(chain, meta.venue_anchor.to_address())
+    ) && venues_by_factory_indexed(chain, meta.venue_anchor.to_address())
+        .iter()
         .any(|venue| venue.pool_kind == kind && venue.protocol_family == "curve")
 }
 
@@ -2683,7 +2686,7 @@ where
         return None;
     }
     let anchor = meta.venue_anchor.to_address();
-    router_for_venue_wire(chain, meta.protocol_id, anchor, meta.wire_abi)
+    router_for_venue_wire_indexed(chain, meta.protocol_id, anchor, meta.wire_abi)
         .or_else(|| {
             manifest_router_abi_for_wire(meta.protocol_id, meta.wire_abi)
                 .and_then(|abi_path| resolve_manifest_router(contracts, chain, abi_path))
@@ -3190,7 +3193,8 @@ where
         }
         SwapWireAbi::DodoProxy => {
             let proxy = require_router_for_meta(leg, contracts, chain, meta, router_lookup)?;
-            let approval_spender = venues_by_factory(chain, anchor)
+            let approval_spender = venues_by_factory_indexed(chain, anchor)
+                .iter()
                 .find(|d| {
                     d.discovery_adapter == DiscoveryAdapterKind::DodoFactory
                         && d.router == Some(proxy)
@@ -3246,7 +3250,9 @@ where
                 anchor
             };
             let is_deposit = resolve_erc4626_direction(leg, row, in_addr, out_addr, snapshot)?;
-            if venues_by_factory(chain, booster)
+            let booster_venues = venues_by_factory_indexed(chain, booster);
+            if booster_venues
+                .iter()
                 .any(|d| d.discovery_adapter == DiscoveryAdapterKind::ConvexCrvDepositor)
             {
                 if !is_deposit {
@@ -3263,7 +3269,8 @@ where
             .flatten()
             .ok_or_else(|| missing_native_venue_metadata(leg, meta))?;
             if chain != Chain::EthereumMainnet
-                && venues_by_factory(chain, booster)
+                && booster_venues
+                    .iter()
                     .any(|d| d.discovery_adapter == DiscoveryAdapterKind::ConvexBooster)
             {
                 return Ok(SwapVenueEncoding::ConvexSidechainBooster {
@@ -3341,10 +3348,11 @@ fn resolve_infinity_venue(
     chain: Chain,
 ) -> Result<SwapVenueEncoding, RuntimeError> {
     let anchor = meta.venue_anchor.to_address();
-    let adapter = venues_by_factory(chain, anchor)
+    let adapter = venues_by_factory_indexed(chain, anchor)
+        .iter()
         .find(|venue| venue.protocol_id == meta.protocol_id && venue.wire_abi == meta.wire_abi);
     let (Some(universal_router), Some(permit2)) = (
-        router_for_venue_wire(chain, meta.protocol_id, anchor, meta.wire_abi),
+        router_for_venue_wire_indexed(chain, meta.protocol_id, anchor, meta.wire_abi),
         adapter.and_then(|venue| venue.aux_address),
     ) else {
         return Err(missing_native_venue_metadata(leg, meta));

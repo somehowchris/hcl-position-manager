@@ -34,7 +34,7 @@ use hpm_protocols::abi::{
 };
 use hpm_protocols::amm_registry::{
     AmmVenueDescriptor, DiscoveryAdapterKind, PENDLE_ROUTER_V4, SINGLETON_GROUP_NONE,
-    SLIPSTREAM_TICK_SPACINGS, UNIV3_FEE_TIERS, gas_profile_for_wire_abi, venue_by_factory,
+    SLIPSTREAM_TICK_SPACINGS, UNIV3_FEE_TIERS, gas_profile_for_wire_abi, venue_by_factory_indexed,
     venues_for_chain, venues_for_pool_kind,
 };
 use hpm_protocols::discovery::{FactoryDescriptor, factories_for_chain};
@@ -176,7 +176,7 @@ impl ComposedDiscoveryVenue {
         reason = "maps all 14 PoolKindTag variants from manifest FactoryDescriptor to ComposedDiscoveryVenue"
     )]
     fn from_manifest_factory(factory: &FactoryDescriptor, chain: Chain) -> Option<Self> {
-        if let Some(desc) = venue_by_factory(chain, factory.address) {
+        if let Some(desc) = venue_by_factory_indexed(chain, factory.address) {
             return Some(Self::from_amm_descriptor(desc, true));
         }
         let pool_kind = factory.pool_kind?;
@@ -2058,7 +2058,7 @@ pub(crate) async fn expand_dynamic_registries(
                     {
                         continue;
                     }
-                    if let Some(known) = venue_by_factory(parent.chain, child) {
+                    if let Some(known) = venue_by_factory_indexed(parent.chain, child) {
                         if existing.insert((known.factory_or_vault, known.discovery_adapter)) {
                             extra.push(ComposedDiscoveryVenue::from_amm_descriptor(
                                 known,
@@ -3858,7 +3858,7 @@ async fn probe_univ2_pairs_with_fee(
         out.push(PersistedDiscoveredPool {
             discovered_block: header.block_number,
             factory_address: AddressBytes::from(factory),
-            fee_cap_ppm: match venue_by_factory(header.chain, factory)
+            fee_cap_ppm: match venue_by_factory_indexed(header.chain, factory)
                 .map(|venue| venue.protocol_id)
             {
                 Some(ProtocolId::CamelotV2) => 20_000,
@@ -4011,7 +4011,8 @@ async fn probe_clmm_pools(
     if pools.is_empty() {
         return Ok(Vec::new());
     }
-    let adapter = venue_by_factory(header.chain, factory).map(|venue| venue.discovery_adapter);
+    let adapter =
+        venue_by_factory_indexed(header.chain, factory).map(|venue| venue.discovery_adapter);
     let mut reqs = Vec::with_capacity(pools.len().saturating_mul(4));
     for &pool in pools {
         reqs.push(mc_allow(pool, univ2_ext::token0Call {}.abi_encode()));
@@ -5898,7 +5899,7 @@ pub(crate) async fn probe_factory_creations_to_seeds(
             .iter()
             .find(|v| v.factory_or_vault == factory && v.pool_kind == PoolKindTag::UniV2)
             .map(|v| v.default_fee_ppm)
-            .or_else(|| venue_by_factory(header.chain, factory).map(|v| v.default_fee_ppm))
+            .or_else(|| venue_by_factory_indexed(header.chain, factory).map(|v| v.default_fee_ppm))
             .unwrap_or(3_000);
         let fee_bps =
             u16::try_from(fee_ppm / 100).map_err(|_| IndexerError::Overflow("factory fee bps"))?;

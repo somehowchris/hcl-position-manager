@@ -3692,7 +3692,7 @@ fn decode_factory_creation_log(
             pool_address: AddressBytes::from(ev.pair),
             pool_id: None,
             tokens: vec![AddressBytes::from(ev.token0), AddressBytes::from(ev.token1)],
-            fee_param: hpm_protocols::amm_registry::venue_by_factory(header.chain, emitter)
+            fee_param: hpm_protocols::amm_registry::venue_by_factory_indexed(header.chain, emitter)
                 .map(|venue| venue.default_fee_ppm),
             tick_spacing: None,
             hooks: None,

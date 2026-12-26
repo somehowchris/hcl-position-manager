@@ -531,7 +531,8 @@ pub(super) async fn read_bancor_states(
         .into_iter()
         .filter(|&(network, base, bnt)| {
             base != bnt
-                && super::venue_by_factory(header.chain, network).and_then(|v| v.aux_address)
+                && super::venue_by_factory_indexed(header.chain, network)
+                    .and_then(|v| v.aux_address)
                     == Some(bnt)
         })
         .collect();
