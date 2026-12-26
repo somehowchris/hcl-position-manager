@@ -3328,7 +3328,7 @@ fn assemble_live_fallback_offline_env(
 
 fn prepare_offline_witness_env(params: &SimEnvParams<'_>) -> Result<PreparedSimEnv, ApiError> {
     let offline_header = build_local_revm_header(params.chain, params.now_secs);
-    let mc3_hash = keccak256(params.multicall3_bytes);
+    let mc3_hash = cached_local_sim_codehash(params.multicall3_bytes);
     let offline_nonce = params.nonce_override.unwrap_or(0);
 
     let mut witness_contracts: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
@@ -3360,7 +3360,7 @@ fn prepare_offline_witness_env(params: &SimEnvParams<'_>) -> Result<PreparedSimE
                 diagnostics: Vec::new(),
             });
         }
-        let code_hash = keccak256(params.weth9_bytes);
+        let code_hash = cached_local_sim_codehash(params.weth9_bytes);
         let _ = verified_codehashes.insert(target_addr, code_hash);
         sealed_code_pins.push(SealedCodePin {
             address: target_addr,
@@ -3457,29 +3457,62 @@ fn build_offline_witness_db(
     )))
 }
 
+struct CachedLocalSimBytecodes {
+    multicall3: Bytes,
+    weth9: Bytes,
+    multicall3_hash: B256,
+    weth9_hash: B256,
+}
+
+static CACHED_LOCAL_SIM_BYTECODES: std::sync::LazyLock<Result<CachedLocalSimBytecodes, String>> =
+    std::sync::LazyLock::new(|| {
+        let multicall3_vec = hex::decode(PROOF_MULTICALL3_RUNTIME_HEX)
+            .map_err(|err| format!("failed decoding Multicall3 witness bytecode: {err}"))?;
+        let weth9_vec = hex::decode(WETH9_RUNTIME_HEX)
+            .map_err(|err| format!("failed decoding WETH9 witness bytecode: {err}"))?;
+        let multicall3_hash = keccak256(&multicall3_vec);
+        let weth9_hash = keccak256(&weth9_vec);
+        Ok(CachedLocalSimBytecodes {
+            multicall3: Bytes::from(multicall3_vec),
+            weth9: Bytes::from(weth9_vec),
+            multicall3_hash,
+            weth9_hash,
+        })
+    });
+
+fn cached_local_sim_codehash(bytes: &[u8]) -> B256 {
+    if let Ok(cached) = CACHED_LOCAL_SIM_BYTECODES.as_ref() {
+        if std::ptr::eq(bytes, cached.multicall3.as_ref()) {
+            return cached.multicall3_hash;
+        }
+        if std::ptr::eq(bytes, cached.weth9.as_ref()) {
+            return cached.weth9_hash;
+        }
+    }
+    keccak256(bytes)
+}
+
 struct LocalSimBytecodes {
-    multicall3: Vec<u8>,
-    weth9: Vec<u8>,
+    multicall3: Bytes,
+    weth9: Bytes,
 }
 
 fn decode_embedded_local_sim_bytecodes(
     instance: &str,
     trace_id: &str,
 ) -> Result<LocalSimBytecodes, ApiError> {
-    let multicall3 =
-        hex::decode(PROOF_MULTICALL3_RUNTIME_HEX).map_err(|err| ApiError::Internal {
+    let cached = CACHED_LOCAL_SIM_BYTECODES
+        .as_ref()
+        .map_err(|detail| ApiError::Internal {
             diag_code: DiagCode::E7002,
-            detail: format!("failed decoding Multicall3 witness bytecode: {err}"),
+            detail: String::from(detail.as_str()),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
         })?;
-    let weth9 = hex::decode(WETH9_RUNTIME_HEX).map_err(|err| ApiError::Internal {
-        diag_code: DiagCode::E7002,
-        detail: format!("failed decoding WETH9 witness bytecode: {err}"),
-        instance: String::from(instance),
-        trace_id: String::from(trace_id),
-    })?;
-    Ok(LocalSimBytecodes { multicall3, weth9 })
+    Ok(LocalSimBytecodes {
+        multicall3: Bytes::clone(&cached.multicall3),
+        weth9: Bytes::clone(&cached.weth9),
+    })
 }
 
 /// Solc-compiled runtime bytecode for canonical `WETH9` (used ONLY in non-signable offline witness mode).
@@ -3752,6 +3785,71 @@ mod tests {
             canonical_weth_for_chain(Chain::ArbitrumOne),
             canonical_weth_for_chain(Chain::Base)
         );
+    }
+
+    #[test]
+    fn cached_local_sim_bytecodes_match_fresh_decode_keccak_and_custom_slice_fallback()
+    -> Result<(), String> {
+        let first = decode_embedded_local_sim_bytecodes("/v1/simulate", "trace-1")
+            .map_err(|e| format!("first decode failed: {e:?}"))?;
+        let second = decode_embedded_local_sim_bytecodes("/v1/simulate", "trace-2")
+            .map_err(|e| format!("second decode failed: {e:?}"))?;
+
+        let expected_mc3 = hex::decode(PROOF_MULTICALL3_RUNTIME_HEX)
+            .map_err(|e| format!("fresh mc3 hex decode: {e}"))?;
+        let expected_weth =
+            hex::decode(WETH9_RUNTIME_HEX).map_err(|e| format!("fresh weth hex decode: {e}"))?;
+
+        if first.multicall3.as_ref() != expected_mc3.as_slice() {
+            return Err(String::from(
+                "cached Multicall3 bytes differ from fresh hex decode",
+            ));
+        }
+        if first.weth9.as_ref() != expected_weth.as_slice() {
+            return Err(String::from(
+                "cached WETH9 bytes differ from fresh hex decode",
+            ));
+        }
+        if !std::ptr::eq(first.multicall3.as_ref(), second.multicall3.as_ref()) {
+            return Err(String::from(
+                "repeated calls must share the same O(1) refcounted Multicall3 buffer",
+            ));
+        }
+        if !std::ptr::eq(first.weth9.as_ref(), second.weth9.as_ref()) {
+            return Err(String::from(
+                "repeated calls must share the same O(1) refcounted WETH9 buffer",
+            ));
+        }
+        if cached_local_sim_codehash(&first.multicall3) != keccak256(&expected_mc3) {
+            return Err(String::from(
+                "cached Multicall3 codehash differs from fresh keccak256",
+            ));
+        }
+        if cached_local_sim_codehash(&first.weth9) != keccak256(&expected_weth) {
+            return Err(String::from(
+                "cached WETH9 codehash differs from fresh keccak256",
+            ));
+        }
+
+        // Non-cached slices (both distinct buffers and shorter subslices sharing base pointer)
+        // must fall back cleanly to keccak256(bytes).
+        let custom = [0x60u8, 0x00, 0x60, 0x00, 0xf3];
+        if cached_local_sim_codehash(&custom) != keccak256(custom) {
+            return Err(String::from(
+                "custom bytecode slice must fall back to keccak256",
+            ));
+        }
+        let prefix_len = first.multicall3.len().saturating_sub(1);
+        let prefix = first
+            .multicall3
+            .get(..prefix_len)
+            .ok_or_else(|| String::from("expected non-empty multicall3 prefix"))?;
+        if cached_local_sim_codehash(prefix) != keccak256(prefix) {
+            return Err(String::from(
+                "prefix slice sharing base pointer must NOT hit cached hash",
+            ));
+        }
+        Ok(())
     }
 
     #[test]
