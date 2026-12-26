@@ -494,7 +494,7 @@ async fn mock_erpc_verifies_eip1898_pinning_archive_calls_and_adaptive_logs() {
     assert!(matches!(ts_err, RpcError::BlockNotFound { .. }));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pinned_call_preserves_context_and_distinguishes_revert_from_rpc_error() {
     let (url, _) = spawn_mock_erpc().await.unwrap();
     let chain = Chain::EthereumMainnet;
@@ -827,7 +827,7 @@ async fn checked_multicall_adds_context_to_every_split_and_rejects_mismatched_co
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pinned_reads_retry_header_lag_but_never_retry_or_split_a_noncanonical_pin() {
     let chain = Chain::EthereumMainnet;
     let (url, requests) = spawn_scripted_erpc(chain, {
@@ -3327,7 +3327,7 @@ async fn wide_range_adaptive_logs_fanned_out_concurrently_preserves_block_order(
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
     let chain = Chain::Optimism;
     let attempts = Arc::new(AtomicUsize::new(0));
