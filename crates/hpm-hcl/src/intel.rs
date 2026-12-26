@@ -2019,9 +2019,10 @@ fn append_smart_quick_fixes(
                 }
             } else if diag.message.contains("asset") {
                 let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
-                let refs: Vec<&str> = syms.assets.keys().map(String::as_str).collect();
                 let leaf = bad_unquoted.strip_prefix("asset.").unwrap_or(bad_unquoted);
-                if let Some((best, _)) = closest_match(leaf, &refs, 3) {
+                if let Some((best, _)) =
+                    closest_match_iter(leaf, syms.assets.keys().map(String::as_str), 3)
+                {
                     let replacement = if bad_unquoted.starts_with("asset.") {
                         format!("asset.{best}")
                     } else {
@@ -2038,11 +2039,12 @@ fn append_smart_quick_fixes(
                 }
             } else if diag.message.contains("position") {
                 let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
-                let refs: Vec<&str> = syms.positions.keys().map(String::as_str).collect();
                 let leaf = bad_unquoted
                     .strip_prefix("position.")
                     .unwrap_or(bad_unquoted);
-                if let Some((best, _)) = closest_match(leaf, &refs, 3) {
+                if let Some((best, _)) =
+                    closest_match_iter(leaf, syms.positions.keys().map(String::as_str), 3)
+                {
                     let replacement = if bad_unquoted.starts_with("position.") {
                         format!("position.{best}")
                     } else {
@@ -2059,18 +2061,17 @@ fn append_smart_quick_fixes(
                 }
             } else if diag.message.contains("registry")
                 && let Some(reg) = registry
+                && let Some((best, _)) =
+                    closest_match_iter(bad_unquoted, reg.iter_contracts().map(|c| c.id.as_str()), 3)
             {
-                let ids: Vec<&str> = reg.iter_contracts().map(|c| c.id.as_str()).collect();
-                if let Some((best, _)) = closest_match(bad_unquoted, &ids, 3) {
-                    out.push(QuickFixDto {
-                        title: format!("Replace with `{best}`"),
-                        applicability: QuickFixApplicability::MaybeIncorrect,
-                        edits: vec![QuickFixEditDto {
-                            span: mapper.span_to_dto(span),
-                            replacement: format!("\"{best}\""),
-                        }],
-                    });
-                }
+                out.push(QuickFixDto {
+                    title: format!("Replace with `{best}`"),
+                    applicability: QuickFixApplicability::MaybeIncorrect,
+                    edits: vec![QuickFixEditDto {
+                        span: mapper.span_to_dto(span),
+                        replacement: format!("\"{best}\""),
+                    }],
+                });
             }
         }
         _ => {}
@@ -5254,9 +5255,91 @@ fn closest_match<'a>(
     candidates: &[&'a str],
     max_dist: usize,
 ) -> Option<(&'a str, usize)> {
-    if needle.is_empty() || needle.len() > 64 {
+    closest_match_iter(needle, candidates.iter().copied(), max_dist)
+}
+
+fn closest_match_iter<'a, I>(
+    needle: &str,
+    candidates: I,
+    max_dist: usize,
+) -> Option<(&'a str, usize)>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    if needle.is_empty() || needle.len() > 64 || max_dist == 0 {
         return None;
     }
+    if needle.is_ascii() {
+        closest_match_ascii_iter(needle, candidates, max_dist)
+    } else {
+        closest_match_unicode_iter(needle, candidates, max_dist)
+    }
+}
+
+/// Fast ASCII candidate matcher using an `O(L)` edit-distance-1 check when `current_limit == 1`
+/// and Myers' 1999 64-bit bit-parallel Levenshtein algorithm for `1 <= len <= 64`.
+fn closest_match_ascii_iter<'a, I>(
+    needle: &str,
+    candidates: I,
+    max_dist: usize,
+) -> Option<(&'a str, usize)>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let needle_bytes = needle.as_bytes();
+    let m = needle_bytes.len();
+    let mut peq = [0u64; 128];
+    if max_dist > 1 {
+        for (i, &b) in needle_bytes.iter().enumerate() {
+            if let Some(slot) = peq.get_mut(usize::from(b)) {
+                *slot |= 1u64 << i;
+            }
+        }
+    }
+
+    let mut best: Option<(&'a str, usize)> = None;
+    let mut current_limit = max_dist;
+
+    for cand in candidates {
+        if cand == needle || cand.len() > 64 {
+            continue;
+        }
+        let dist = if cand.is_ascii() {
+            let cand_bytes = cand.as_bytes();
+            let n = cand_bytes.len();
+            if m.abs_diff(n) > current_limit {
+                continue;
+            }
+            if current_limit == 1 {
+                is_edit_dist_one_bytes(needle_bytes, cand_bytes).then_some(1)
+            } else {
+                myers_64_ascii(&peq, m, cand_bytes, current_limit)
+            }
+        } else {
+            levenshtein_utf8_str_bounded(needle, cand, current_limit)
+        };
+
+        if let Some(d) = dist {
+            best = Some((cand, d));
+            if d <= 1 {
+                // `cand != needle` implies `d >= 1`, so distance 1 is optimal and preserves
+                // first-candidate tie-breaking.
+                break;
+            }
+            current_limit = d.saturating_sub(1);
+        }
+    }
+    best
+}
+
+fn closest_match_unicode_iter<'a, I>(
+    needle: &str,
+    candidates: I,
+    max_dist: usize,
+) -> Option<(&'a str, usize)>
+where
+    I: IntoIterator<Item = &'a str>,
+{
     let mut a_buf = ['\0'; 64];
     let mut m = 0usize;
     for ch in needle.chars() {
@@ -5272,7 +5355,7 @@ fn closest_match<'a>(
     let mut best: Option<(&'a str, usize)> = None;
     let mut current_limit = max_dist;
 
-    for &cand in candidates {
+    for cand in candidates {
         if cand == needle || cand.len() > 64 {
             continue;
         }
@@ -5297,14 +5380,93 @@ fn closest_match<'a>(
         {
             best = Some((cand, d));
             if d <= 1 {
-                // `cand != needle` implies `d >= 1`, so distance 1 is optimal and preserves
-                // first-candidate tie-breaking.
                 break;
             }
             current_limit = d.saturating_sub(1);
         }
     }
     best
+}
+
+/// Cold fallback for comparing an ASCII needle (`len <= 64`) against a non-ASCII UTF-8 candidate.
+#[cold]
+fn levenshtein_utf8_str_bounded(needle: &str, cand: &str, limit: usize) -> Option<usize> {
+    let mut a_buf = ['\0'; 64];
+    let mut m = 0usize;
+    for ch in needle.chars() {
+        let slot = a_buf.get_mut(m)?;
+        *slot = ch;
+        m = m.saturating_add(1);
+    }
+    let mut b_buf = ['\0'; 64];
+    let mut n = 0usize;
+    for ch in cand.chars() {
+        let slot = b_buf.get_mut(n)?;
+        *slot = ch;
+        n = n.saturating_add(1);
+    }
+    if m.abs_diff(n) > limit {
+        return None;
+    }
+    let mut prev = [0usize; 65];
+    let mut curr = [0usize; 65];
+    levenshtein_bounded(
+        a_buf.get(..m)?,
+        b_buf.get(..n)?,
+        limit,
+        &mut prev,
+        &mut curr,
+    )
+}
+
+/// Returns `true` iff the exact Levenshtein edit distance between ASCII slices `a` and `b` is `1`.
+#[inline]
+fn is_edit_dist_one_bytes(a: &[u8], b: &[u8]) -> bool {
+    let m = a.len();
+    let n = b.len();
+    if m.abs_diff(n) > 1 {
+        return false;
+    }
+    let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    if common == m && common == n {
+        return false;
+    }
+    match m.cmp(&n) {
+        core::cmp::Ordering::Equal => {
+            let next = common.saturating_add(1);
+            a.get(next..) == b.get(next..)
+        }
+        core::cmp::Ordering::Less => a.get(common..) == b.get(common.saturating_add(1)..),
+        core::cmp::Ordering::Greater => a.get(common.saturating_add(1)..) == b.get(common..),
+    }
+}
+
+/// Branchless Myers 64-bit bit-parallel Levenshtein distance for ASCII strings (`1 <= m <= 64`).
+///
+/// Returns `Some(d)` iff `d <= limit`.
+#[inline]
+fn myers_64_ascii(peq: &[u64; 128], m: usize, cand: &[u8], limit: usize) -> Option<usize> {
+    let high_bit = 1u64 << m.saturating_sub(1);
+    let mut pv = u64::MAX;
+    let mut mv = 0u64;
+    let mut score = m;
+
+    for &b in cand {
+        let eq = peq.get(usize::from(b)).copied().unwrap_or(0);
+        let xv = eq | mv;
+        let xh = ((eq & pv).wrapping_add(pv) ^ pv) | eq;
+        let mut ph = mv | !(xh | pv);
+        let mut mh = pv & xh;
+        score = score
+            .saturating_add(usize::from((ph & high_bit) != 0))
+            .saturating_sub(usize::from((mh & high_bit) != 0));
+        ph = (ph << 1) | 1;
+        mh <<= 1;
+        pv = mh | !(xv | ph);
+        mv = ph & xv;
+    }
+
+    (score <= limit).then_some(score)
 }
 
 /// Stack-allocated banded Levenshtein edit distance returning `Some(d)` iff `d <= limit`.
@@ -5327,7 +5489,9 @@ fn levenshtein_bounded(
         return (m <= limit).then_some(m);
     }
     let inf = limit.saturating_add(1);
-    for (j, slot) in prev.iter_mut().take(n.saturating_add(1)).enumerate() {
+    let mut prev_row: &mut [usize; 65] = prev;
+    let mut curr_row: &mut [usize; 65] = curr;
+    for (j, slot) in prev_row.iter_mut().take(n.saturating_add(1)).enumerate() {
         *slot = j;
     }
 
@@ -5337,14 +5501,14 @@ fn levenshtein_bounded(
         let j_hi = i.saturating_add(limit).saturating_add(1).min(n);
 
         if j_lo == 0 {
-            if let Some(c0) = curr.first_mut() {
+            if let Some(c0) = curr_row.first_mut() {
                 *c0 = row;
             }
-        } else if let Some(slot) = curr.get_mut(j_lo) {
+        } else if let Some(slot) = curr_row.get_mut(j_lo) {
             *slot = inf;
         }
         if j_hi < n
-            && let Some(slot) = curr.get_mut(j_hi.saturating_add(1))
+            && let Some(slot) = curr_row.get_mut(j_hi.saturating_add(1))
         {
             *slot = inf;
         }
@@ -5354,11 +5518,15 @@ fn levenshtein_bounded(
             let j = j_lo.saturating_add(offset);
             let j_next = j.saturating_add(1);
             let cost = usize::from(ac != bc);
-            let del = prev.get(j_next).copied().unwrap_or(inf).saturating_add(1);
-            let ins = curr.get(j).copied().unwrap_or(inf).saturating_add(1);
-            let sub = prev.get(j).copied().unwrap_or(inf).saturating_add(cost);
+            let del = prev_row
+                .get(j_next)
+                .copied()
+                .unwrap_or(inf)
+                .saturating_add(1);
+            let ins = curr_row.get(j).copied().unwrap_or(inf).saturating_add(1);
+            let sub = prev_row.get(j).copied().unwrap_or(inf).saturating_add(cost);
             let cell = del.min(ins).min(sub);
-            if let Some(slot) = curr.get_mut(j_next) {
+            if let Some(slot) = curr_row.get_mut(j_next) {
                 *slot = cell;
             }
             if cell < row_min {
@@ -5368,10 +5536,10 @@ fn levenshtein_bounded(
         if row_min > limit {
             return None;
         }
-        core::mem::swap(prev, curr);
+        (prev_row, curr_row) = (curr_row, prev_row);
     }
 
-    let dist = prev.get(n).copied().unwrap_or(inf);
+    let dist = prev_row.get(n).copied().unwrap_or(inf);
     (dist <= limit).then_some(dist)
 }
 
@@ -5839,6 +6007,191 @@ call "wrap" {
             got,
             Some(("position", 1)),
             "closest_match must preserve optimal distance and first-match tie-breaking"
+        );
+    }
+
+    fn naive_levenshtein_ref(a: &str, b: &str) -> usize {
+        let ac: Vec<char> = a.chars().collect();
+        let bc: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=bc.len()).collect();
+        let mut curr = vec![0usize; bc.len().saturating_add(1)];
+        for (i, &ca) in ac.iter().enumerate() {
+            if let Some(c0) = curr.first_mut() {
+                *c0 = i.saturating_add(1);
+            }
+            for (j, &cb) in bc.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                let del = prev.get(j.saturating_add(1)).copied().unwrap_or(usize::MAX);
+                let ins = curr.get(j).copied().unwrap_or(usize::MAX);
+                let sub = prev.get(j).copied().unwrap_or(usize::MAX);
+                if let Some(slot) = curr.get_mut(j.saturating_add(1)) {
+                    *slot = del
+                        .saturating_add(1)
+                        .min(ins.saturating_add(1))
+                        .min(sub.saturating_add(cost));
+                }
+            }
+            core::mem::swap(&mut prev, &mut curr);
+        }
+        prev.get(bc.len()).copied().unwrap_or(usize::MAX)
+    }
+
+    #[test]
+    fn myers_64_and_edit_dist_one_match_naive_across_lengths_and_utf8() {
+        let s63 = "a".repeat(63);
+        let s64 = "a".repeat(64);
+        let s64_end_diff = format!("{}b", "a".repeat(63));
+        let s64_mid_diff = format!("{}x{}", "a".repeat(31), "a".repeat(32));
+        let s64_two_diff = format!("b{}b", "a".repeat(62));
+        let s65 = "a".repeat(65);
+        let pool: Vec<&str> = vec![
+            "",
+            "a",
+            "A",
+            "b",
+            "ab",
+            "ba",
+            "abc",
+            "abcd",
+            "Position",
+            "position",
+            "positiom",
+            "positio",
+            "pozition",
+            "caf",
+            "café",
+            "cafe",
+            "café…",
+            "😀a",
+            "😀b",
+            &s63,
+            &s64,
+            &s64_end_diff,
+            &s64_mid_diff,
+            &s64_two_diff,
+            &s65,
+        ];
+
+        let mut prev = [0usize; 65];
+        let mut curr = [0usize; 65];
+        for &a in &pool {
+            let ac: Vec<char> = a.chars().collect();
+            let mut peq = [0u64; 128];
+            if a.is_ascii() && !a.is_empty() && a.len() <= 64 {
+                for (i, &byte) in a.as_bytes().iter().enumerate() {
+                    if let Some(slot) = peq.get_mut(usize::from(byte)) {
+                        *slot |= 1u64 << i;
+                    }
+                }
+            }
+            for &b in &pool {
+                let bc: Vec<char> = b.chars().collect();
+                let exact = naive_levenshtein_ref(a, b);
+                if a.is_ascii() && b.is_ascii() {
+                    assert_eq!(
+                        is_edit_dist_one_bytes(a.as_bytes(), b.as_bytes()),
+                        exact == 1,
+                        "is_edit_dist_one_bytes mismatch for ({a:?}, {b:?})"
+                    );
+                }
+                for limit in 0..=4 {
+                    let expected = (exact <= limit).then_some(exact);
+                    if a.len() <= 64 && b.len() <= 64 {
+                        assert_eq!(
+                            levenshtein_bounded(&ac, &bc, limit, &mut prev, &mut curr),
+                            expected,
+                            "levenshtein_bounded mismatch for ({a:?}, {b:?}, limit={limit})"
+                        );
+                    }
+                    if a.is_ascii() && b.is_ascii() && !a.is_empty() && a.len() <= 64 {
+                        assert_eq!(
+                            myers_64_ascii(&peq, a.len(), b.as_bytes(), limit),
+                            expected,
+                            "myers_64_ascii mismatch for ({a:?}, {b:?}, limit={limit})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closest_match_iter_matches_naive_and_preserves_tie_breaking() {
+        let s63 = "a".repeat(63);
+        let s64 = "a".repeat(64);
+        let s64_end_diff = format!("{}b", "a".repeat(63));
+        let s64_mid_diff = format!("{}x{}", "a".repeat(31), "a".repeat(32));
+        let s64_two_diff = format!("b{}b", "a".repeat(62));
+        let s65 = "a".repeat(65);
+        let pool: Vec<&str> = vec![
+            "",
+            "a",
+            "A",
+            "b",
+            "ab",
+            "ba",
+            "abc",
+            "abcd",
+            "Position",
+            "position",
+            "positiom",
+            "positio",
+            "pozition",
+            "caf",
+            "café",
+            "cafe",
+            "café…",
+            "😀a",
+            "😀b",
+            &s63,
+            &s64,
+            &s64_end_diff,
+            &s64_mid_diff,
+            &s64_two_diff,
+            &s65,
+        ];
+
+        for &needle in &pool {
+            for max_dist in 0..=4 {
+                let expected = if needle.is_empty() || needle.len() > 64 {
+                    None
+                } else {
+                    let mut best: Option<(&str, usize)> = None;
+                    for &cand in &pool {
+                        if cand == needle || cand.len() > 64 {
+                            continue;
+                        }
+                        let d = naive_levenshtein_ref(needle, cand);
+                        if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((cand, d));
+                        }
+                    }
+                    best
+                };
+                assert_eq!(
+                    closest_match(needle, &pool, max_dist),
+                    expected,
+                    "closest_match mismatch for needle={needle:?} max_dist={max_dist}"
+                );
+                assert_eq!(
+                    closest_match_iter(needle, pool.iter().copied(), max_dist),
+                    expected,
+                    "closest_match_iter mismatch for needle={needle:?} max_dist={max_dist}"
+                );
+            }
+        }
+
+        let tie_cands = ["abxx", "xbyy", "axby", "abx", "aby", "abz"];
+        assert_eq!(
+            closest_match_iter("abc", tie_cands.iter().copied(), 3),
+            Some(("abx", 1)),
+            "first d=1 winner must beat later d=1 and earlier d=2"
+        );
+        let tie_d2 = ["abxx", "axbx", "xxbc"];
+        assert_eq!(
+            closest_match_iter("abcd", tie_d2.iter().copied(), 3),
+            Some(("abxx", 2)),
+            "equal-distance d=2 must preserve first-winner tie-breaking"
         );
     }
 
