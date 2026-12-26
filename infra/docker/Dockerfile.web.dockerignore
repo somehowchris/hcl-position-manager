@@ -13,3 +13,10 @@ apps/web/node_modules
 apps/web/.next
 apps/web/e2e
 apps/web/playwright.config.ts
+apps/web/coverage
+apps/web/playwright-report
+apps/web/test-results
+apps/web/src/**/*.test.ts
+apps/web/src/**/*.test.tsx
+apps/web/src/**/*.spec.ts
+apps/web/src/**/*.spec.tsx

@@ -15,14 +15,14 @@ RUN apt-get update \
 
 WORKDIR /src
 
+# Copy only Rust workspace manifests and members needed by Cargo so edits to contracts/,
+# protocols/, or non-Rust HCL/standalone examples never invalidate `cargo build`.
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY crates ./crates
 COPY bins ./bins
 COPY xtask ./xtask
-COPY contracts ./contracts
-COPY protocols ./protocols
-COPY examples ./examples
+COPY examples/rust ./examples/rust
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -47,9 +47,9 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=builder --chown=65532:65532 /out/hpm /app/hpm
-COPY --from=builder --chown=65532:65532 /src/contracts /app/contracts
-COPY --from=builder --chown=65532:65532 /src/protocols /app/protocols
-COPY --from=builder --chown=65532:65532 /src/examples /app/examples
+COPY --chown=65532:65532 contracts /app/contracts
+COPY --chown=65532:65532 protocols /app/protocols
+COPY --chown=65532:65532 examples /app/examples
 
 ENV HPM_NON_INTERACTIVE=1 \
     HPM_WORKSPACE_ROOT=/app \
