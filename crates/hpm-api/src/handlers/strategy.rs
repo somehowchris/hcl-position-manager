@@ -4032,6 +4032,9 @@ call "wrap_eth" {
         let rt_cfg =
             hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
         let state = ApiState::from_workspace(&root, cfg, rt_cfg).expect("ApiState");
+        // Pin server clock so sequential `/v1/simulate` calls cannot cross a wall-clock second
+        // boundary and mint differing `approval_digest` / certificate expiry values.
+        state.set_clock_override_for_testing(Some(1_795_876_210));
         let app = crate::build_router(state.share());
         let source = TEST_CACHED_PLAN_WETH_HCL;
 
@@ -4113,5 +4116,7 @@ call "wrap_eth" {
             .await;
             assert_eq!(sim.report.approval_digest, sim_plan.report.approval_digest);
         }
+
+        state.set_clock_override_for_testing(None);
     }
 }
