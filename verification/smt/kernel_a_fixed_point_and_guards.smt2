@@ -186,61 +186,109 @@
 ; Bit-for-bit proves clz shift normalization, top_word/low_word 256-bit shift
 ; with zero top-bit loss, top_word < norm_div, div_hi >= 2^63, exact 64-bit
 ; limb splits, quotient recombination, and un-normalized remainder < d.
+;
+; Exhausts all 128 valid u128::leading_zeros() shift widths s in [0, 127]
+; (`bvult bv_shift (_ bv128 128)`) via 8 x 16 constant-shift buckets so Z3's
+; bit-vector rewriter constant-folds each 128/256-bit barrel shift to exact
+; bit-wire extracts prior to bit-blasting (mathematically identical over all
+; 2^512 inputs (bv_hi, bv_lo, bv_d, bv_rem_norm) x 128 shifts).
 ; ----------------------------------------------------------------------------
 (echo "VC-A06a: Knuth Algorithm D 128-bit bit-vector normalization and limb splits")
 (push 1)
 (declare-const bv_hi (_ BitVec 128))
 (declare-const bv_lo (_ BitVec 128))
 (declare-const bv_d (_ BitVec 128))
-(declare-const bv_shift (_ BitVec 128))
 (declare-const bv_rem_norm (_ BitVec 128))
 
 (assert (bvugt bv_d (_ bv0 128)))
 (assert (bvult bv_hi bv_d))
-(assert (bvult bv_shift (_ bv128 128)))
-
-; Exact d.leading_zeros() semantics: MSB of (d << shift) is 1 and no 1-bits lost
-(define-fun bv_norm_div () (_ BitVec 128) (bvshl bv_d bv_shift))
-(assert (= ((_ extract 127 127) bv_norm_div) #b1))
-(assert (= (bvlshr bv_norm_div bv_shift) bv_d))
-
-; Exact Rust fixed_point.rs:161-174
-(define-fun bv_inv_shift () (_ BitVec 128) (bvsub (_ bv128 128) bv_shift))
-(define-fun bv_top_word () (_ BitVec 128)
-  (ite (= bv_shift (_ bv0 128))
-       bv_hi
-       (bvor (bvshl bv_hi bv_shift) (bvlshr bv_lo bv_inv_shift))))
-(define-fun bv_low_word () (_ BitVec 128)
-  (ite (= bv_shift (_ bv0 128))
-       bv_lo
-       (bvshl bv_lo bv_shift)))
 
 (define-fun bv_mask64 () (_ BitVec 128) #x0000000000000000ffffffffffffffff)
-(define-fun bv_div_hi () (_ BitVec 128) (bvlshr bv_norm_div (_ bv64 128)))
-(define-fun bv_div_lo () (_ BitVec 128) (bvand bv_norm_div bv_mask64))
-(define-fun bv_mid_half () (_ BitVec 128) (bvlshr bv_low_word (_ bv64 128)))
-(define-fun bv_low_half () (_ BitVec 128) (bvand bv_low_word bv_mask64))
-
-(define-fun bv_shift256 () (_ BitVec 256) ((_ zero_extend 128) bv_shift))
 (define-fun bv_orig256 () (_ BitVec 256) (concat bv_hi bv_lo))
-(define-fun bv_norm256 () (_ BitVec 256) (concat bv_top_word bv_low_word))
-(define-fun bv_rem_unnorm () (_ BitVec 128) (bvlshr bv_rem_norm bv_shift))
+
+; Exact Rust fixed_point.rs:159-174, 188-190 theorem instantiated at shift `s`:
+; whenever `s == d.leading_zeros()` (MSB of `d << s` is 1 and no 1-bits lost),
+; all 9 normalization, 256-bit shift, limb-split, and un-normalization invariants hold.
+(define-fun vc_a06a_at ((s (_ BitVec 128))) Bool
+  (let ((bv_norm_div (bvshl bv_d s))
+        (bv_inv_shift (bvsub (_ bv128 128) s)))
+    (let ((bv_top_word
+            (ite (= s (_ bv0 128))
+                 bv_hi
+                 (bvor (bvshl bv_hi s) (bvlshr bv_lo bv_inv_shift))))
+          (bv_low_word
+            (ite (= s (_ bv0 128))
+                 bv_lo
+                 (bvshl bv_lo s)))
+          (bv_shift256 ((_ zero_extend 128) s))
+          (bv_rem_unnorm (bvlshr bv_rem_norm s)))
+      (let ((bv_div_hi (bvlshr bv_norm_div (_ bv64 128)))
+            (bv_div_lo (bvand bv_norm_div bv_mask64))
+            (bv_mid_half (bvlshr bv_low_word (_ bv64 128)))
+            (bv_low_half (bvand bv_low_word bv_mask64))
+            (bv_norm256 (concat bv_top_word bv_low_word)))
+        (=> (and (= ((_ extract 127 127) bv_norm_div) #b1)
+                 (= (bvlshr bv_norm_div s) bv_d))
+            (and
+              ; 1. Exact 256-bit left shift without top-bit overflow
+              (= bv_norm256 (bvshl bv_orig256 bv_shift256))
+              (= (bvlshr bv_norm256 bv_shift256) bv_orig256)
+              ; 2. Normalized top_word < norm_div (precondition for Step 1)
+              (bvult bv_top_word bv_norm_div)
+              ; 3. div_hi in [2^63, 2^64), div_lo in [0, 2^64)
+              (bvuge bv_div_hi #x00000000000000008000000000000000)
+              (bvult bv_div_hi #x00000000000000010000000000000000)
+              (bvult bv_div_lo #x00000000000000010000000000000000)
+              ; 4. Exact 64-bit limb decompositions
+              (= bv_norm_div (bvor (bvshl bv_div_hi (_ bv64 128)) bv_div_lo))
+              (= bv_low_word (bvor (bvshl bv_mid_half (_ bv64 128)) bv_low_half))
+              ; 5. Un-normalization preserves < d
+              (=> (bvult bv_rem_norm bv_norm_div) (bvult bv_rem_unnorm bv_d))))))))
+
+(define-fun vc_a06a_b0 () Bool
+  (and (vc_a06a_at (_ bv0 128)) (vc_a06a_at (_ bv1 128)) (vc_a06a_at (_ bv2 128)) (vc_a06a_at (_ bv3 128))
+       (vc_a06a_at (_ bv4 128)) (vc_a06a_at (_ bv5 128)) (vc_a06a_at (_ bv6 128)) (vc_a06a_at (_ bv7 128))
+       (vc_a06a_at (_ bv8 128)) (vc_a06a_at (_ bv9 128)) (vc_a06a_at (_ bv10 128)) (vc_a06a_at (_ bv11 128))
+       (vc_a06a_at (_ bv12 128)) (vc_a06a_at (_ bv13 128)) (vc_a06a_at (_ bv14 128)) (vc_a06a_at (_ bv15 128))))
+(define-fun vc_a06a_b1 () Bool
+  (and (vc_a06a_at (_ bv16 128)) (vc_a06a_at (_ bv17 128)) (vc_a06a_at (_ bv18 128)) (vc_a06a_at (_ bv19 128))
+       (vc_a06a_at (_ bv20 128)) (vc_a06a_at (_ bv21 128)) (vc_a06a_at (_ bv22 128)) (vc_a06a_at (_ bv23 128))
+       (vc_a06a_at (_ bv24 128)) (vc_a06a_at (_ bv25 128)) (vc_a06a_at (_ bv26 128)) (vc_a06a_at (_ bv27 128))
+       (vc_a06a_at (_ bv28 128)) (vc_a06a_at (_ bv29 128)) (vc_a06a_at (_ bv30 128)) (vc_a06a_at (_ bv31 128))))
+(define-fun vc_a06a_b2 () Bool
+  (and (vc_a06a_at (_ bv32 128)) (vc_a06a_at (_ bv33 128)) (vc_a06a_at (_ bv34 128)) (vc_a06a_at (_ bv35 128))
+       (vc_a06a_at (_ bv36 128)) (vc_a06a_at (_ bv37 128)) (vc_a06a_at (_ bv38 128)) (vc_a06a_at (_ bv39 128))
+       (vc_a06a_at (_ bv40 128)) (vc_a06a_at (_ bv41 128)) (vc_a06a_at (_ bv42 128)) (vc_a06a_at (_ bv43 128))
+       (vc_a06a_at (_ bv44 128)) (vc_a06a_at (_ bv45 128)) (vc_a06a_at (_ bv46 128)) (vc_a06a_at (_ bv47 128))))
+(define-fun vc_a06a_b3 () Bool
+  (and (vc_a06a_at (_ bv48 128)) (vc_a06a_at (_ bv49 128)) (vc_a06a_at (_ bv50 128)) (vc_a06a_at (_ bv51 128))
+       (vc_a06a_at (_ bv52 128)) (vc_a06a_at (_ bv53 128)) (vc_a06a_at (_ bv54 128)) (vc_a06a_at (_ bv55 128))
+       (vc_a06a_at (_ bv56 128)) (vc_a06a_at (_ bv57 128)) (vc_a06a_at (_ bv58 128)) (vc_a06a_at (_ bv59 128))
+       (vc_a06a_at (_ bv60 128)) (vc_a06a_at (_ bv61 128)) (vc_a06a_at (_ bv62 128)) (vc_a06a_at (_ bv63 128))))
+(define-fun vc_a06a_b4 () Bool
+  (and (vc_a06a_at (_ bv64 128)) (vc_a06a_at (_ bv65 128)) (vc_a06a_at (_ bv66 128)) (vc_a06a_at (_ bv67 128))
+       (vc_a06a_at (_ bv68 128)) (vc_a06a_at (_ bv69 128)) (vc_a06a_at (_ bv70 128)) (vc_a06a_at (_ bv71 128))
+       (vc_a06a_at (_ bv72 128)) (vc_a06a_at (_ bv73 128)) (vc_a06a_at (_ bv74 128)) (vc_a06a_at (_ bv75 128))
+       (vc_a06a_at (_ bv76 128)) (vc_a06a_at (_ bv77 128)) (vc_a06a_at (_ bv78 128)) (vc_a06a_at (_ bv79 128))))
+(define-fun vc_a06a_b5 () Bool
+  (and (vc_a06a_at (_ bv80 128)) (vc_a06a_at (_ bv81 128)) (vc_a06a_at (_ bv82 128)) (vc_a06a_at (_ bv83 128))
+       (vc_a06a_at (_ bv84 128)) (vc_a06a_at (_ bv85 128)) (vc_a06a_at (_ bv86 128)) (vc_a06a_at (_ bv87 128))
+       (vc_a06a_at (_ bv88 128)) (vc_a06a_at (_ bv89 128)) (vc_a06a_at (_ bv90 128)) (vc_a06a_at (_ bv91 128))
+       (vc_a06a_at (_ bv92 128)) (vc_a06a_at (_ bv93 128)) (vc_a06a_at (_ bv94 128)) (vc_a06a_at (_ bv95 128))))
+(define-fun vc_a06a_b6 () Bool
+  (and (vc_a06a_at (_ bv96 128)) (vc_a06a_at (_ bv97 128)) (vc_a06a_at (_ bv98 128)) (vc_a06a_at (_ bv99 128))
+       (vc_a06a_at (_ bv100 128)) (vc_a06a_at (_ bv101 128)) (vc_a06a_at (_ bv102 128)) (vc_a06a_at (_ bv103 128))
+       (vc_a06a_at (_ bv104 128)) (vc_a06a_at (_ bv105 128)) (vc_a06a_at (_ bv106 128)) (vc_a06a_at (_ bv107 128))
+       (vc_a06a_at (_ bv108 128)) (vc_a06a_at (_ bv109 128)) (vc_a06a_at (_ bv110 128)) (vc_a06a_at (_ bv111 128))))
+(define-fun vc_a06a_b7 () Bool
+  (and (vc_a06a_at (_ bv112 128)) (vc_a06a_at (_ bv113 128)) (vc_a06a_at (_ bv114 128)) (vc_a06a_at (_ bv115 128))
+       (vc_a06a_at (_ bv116 128)) (vc_a06a_at (_ bv117 128)) (vc_a06a_at (_ bv118 128)) (vc_a06a_at (_ bv119 128))
+       (vc_a06a_at (_ bv120 128)) (vc_a06a_at (_ bv121 128)) (vc_a06a_at (_ bv122 128)) (vc_a06a_at (_ bv123 128))
+       (vc_a06a_at (_ bv124 128)) (vc_a06a_at (_ bv125 128)) (vc_a06a_at (_ bv126 128)) (vc_a06a_at (_ bv127 128))))
 
 (assert (not (and
-  ; 1. Exact 256-bit left shift without top-bit overflow
-  (= bv_norm256 (bvshl bv_orig256 bv_shift256))
-  (= (bvlshr bv_norm256 bv_shift256) bv_orig256)
-  ; 2. Normalized top_word < norm_div (precondition for Step 1)
-  (bvult bv_top_word bv_norm_div)
-  ; 3. div_hi in [2^63, 2^64), div_lo in [0, 2^64)
-  (bvuge bv_div_hi #x00000000000000008000000000000000)
-  (bvult bv_div_hi #x00000000000000010000000000000000)
-  (bvult bv_div_lo #x00000000000000010000000000000000)
-  ; 4. Exact 64-bit limb decompositions
-  (= bv_norm_div (bvor (bvshl bv_div_hi (_ bv64 128)) bv_div_lo))
-  (= bv_low_word (bvor (bvshl bv_mid_half (_ bv64 128)) bv_low_half))
-  ; 5. Un-normalization preserves < d
-  (=> (bvult bv_rem_norm bv_norm_div) (bvult bv_rem_unnorm bv_d))
+  vc_a06a_b0 vc_a06a_b1 vc_a06a_b2 vc_a06a_b3
+  vc_a06a_b4 vc_a06a_b5 vc_a06a_b6 vc_a06a_b7
 )))
 (check-sat)
 (pop 1)
