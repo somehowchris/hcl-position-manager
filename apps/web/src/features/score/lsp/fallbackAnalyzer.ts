@@ -1545,6 +1545,104 @@ function makeCompletion(
   };
 }
 
+const KNOWN_TEMPLATE_BY_NAME = new Map(KNOWN_TEMPLATES.map((t) => [t.name, t]));
+const FALLBACK_DOC_INDEX_CACHE_MAX = 2;
+
+interface FallbackDocIndex {
+  readonly blocks: readonly ParsedBlock[];
+  readonly blocksByKind: ReadonlyMap<string, readonly ParsedBlock[]>;
+  readonly firstBlockByKindLabel: ReadonlyMap<string, ReadonlyMap<string, ParsedBlock>>;
+  readonly importedModules: ReadonlySet<string>;
+  readonly disjointBodyOrder: boolean;
+}
+
+/**
+ * Bounded exact-string-equality cache (`source === key`) for parsed fallback block indexes.
+ * Any single-character document edit misses immediately (zero stale hits) and FIFO eviction
+ * caps retained memory to at most `FALLBACK_DOC_INDEX_CACHE_MAX` snapshots.
+ */
+const fallbackDocIndexCache = new Map<string, FallbackDocIndex>();
+
+function getCachedFallbackDocIndex(source: string): FallbackDocIndex {
+  const cached = fallbackDocIndexCache.get(source);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const { blocks } = scanSyntaxAndBlocks(source);
+  const blocksByKind = new Map<string, ParsedBlock[]>();
+  const firstBlockByKindLabel = new Map<string, Map<string, ParsedBlock>>();
+  const importedModules = new Set<string>();
+  let disjointBodyOrder = true;
+  let prevBodyEnd = -1;
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i]!;
+    if (b.bodyStart <= prevBodyEnd || b.bodyEnd < b.bodyStart) {
+      disjointBodyOrder = false;
+    }
+    prevBodyEnd = b.bodyEnd;
+
+    let kindList = blocksByKind.get(b.kind);
+    if (!kindList) {
+      kindList = [];
+      blocksByKind.set(b.kind, kindList);
+    }
+    kindList.push(b);
+
+    if (b.label) {
+      if (b.kind === "module") {
+        importedModules.add(b.label);
+      }
+      let labelMap = firstBlockByKindLabel.get(b.kind);
+      if (!labelMap) {
+        labelMap = new Map<string, ParsedBlock>();
+        firstBlockByKindLabel.set(b.kind, labelMap);
+      }
+      if (!labelMap.has(b.label)) {
+        labelMap.set(b.label, b);
+      }
+    }
+  }
+
+  const index: FallbackDocIndex = {
+    blocks,
+    blocksByKind,
+    firstBlockByKindLabel,
+    importedModules,
+    disjointBodyOrder,
+  };
+  if (fallbackDocIndexCache.size >= FALLBACK_DOC_INDEX_CACHE_MAX) {
+    const oldest = fallbackDocIndexCache.keys().next().value;
+    if (oldest !== undefined) fallbackDocIndexCache.delete(oldest);
+  }
+  fallbackDocIndexCache.set(source, index);
+  return index;
+}
+
+function findEnclosingBlockByBody(
+  index: FallbackDocIndex,
+  cursor: number,
+): ParsedBlock | undefined {
+  const { blocks } = index;
+  if (index.disjointBodyOrder) {
+    let lo = 0;
+    let hi = blocks.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const b = blocks[mid]!;
+      if (cursor < b.bodyStart) {
+        hi = mid - 1;
+      } else if (cursor > b.bodyEnd) {
+        lo = mid + 1;
+      } else {
+        return b;
+      }
+    }
+    return undefined;
+  }
+  return blocks.find((b) => cursor >= b.bodyStart && cursor <= b.bodyEnd);
+}
+
 /**
  * Pure TypeScript fallback for `complete`.
  */
@@ -1554,7 +1652,6 @@ export function completeFallback(
 ): HclCompletionsResponse {
   const { source, cursor_utf16 } = req;
   const cursor = Math.max(0, Math.min(cursor_utf16, source.length));
-  const { blocks } = scanSyntaxAndBlocks(source);
 
   const lineStart = source.lastIndexOf("\n", Math.max(0, cursor - 1)) + 1;
   const linePrefix = source.slice(lineStart, cursor);
@@ -1581,15 +1678,18 @@ export function completeFallback(
                 ? "local"
                 : "action";
     const items: CompletionItemDto[] = [];
-    for (const b of blocks) {
-      if (b.kind === targetKind && b.label && b.label.startsWith(prefix)) {
-        const ch = getAttr(b, "chain")?.stringValue;
-        const dec = getAttr(b, "decimals")?.rawValue;
-        const src = getAttr(b, "source")?.stringValue;
-        const tpl = getAttr(b, "template")?.stringValue;
-        const detail =
-          [ch, dec ? `${dec} dec` : null, src, tpl].filter(Boolean).join(" · ") || targetKind;
-        items.push(makeCompletion(b.label, b.label, kindTag, detail, null, 20));
+    const kindBlocks = getCachedFallbackDocIndex(source).blocksByKind.get(targetKind);
+    if (kindBlocks) {
+      for (const b of kindBlocks) {
+        if (b.label && b.label.startsWith(prefix)) {
+          const ch = getAttr(b, "chain")?.stringValue;
+          const dec = getAttr(b, "decimals")?.rawValue;
+          const src = getAttr(b, "source")?.stringValue;
+          const tpl = getAttr(b, "template")?.stringValue;
+          const detail =
+            [ch, dec ? `${dec} dec` : null, src, tpl].filter(Boolean).join(" · ") || targetKind;
+          items.push(makeCompletion(b.label, b.label, kindTag, detail, null, 20));
+        }
       }
     }
     return { items, replace_from_utf16: replaceFrom };
@@ -1603,11 +1703,10 @@ export function completeFallback(
     const replaceFrom = cursor - typed.length;
 
     if (attrKey === "template") {
-      const importedMods = new Set(
-        blocks.filter((b) => b.kind === "module" && b.label).map((b) => b.label as string),
-      );
+      const importedMods = getCachedFallbackDocIndex(source).importedModules;
+      const typedLower = typed.toLowerCase();
       const items: CompletionItemDto[] = KNOWN_TEMPLATES.filter((t) =>
-        t.name.toLowerCase().includes(typed.toLowerCase()),
+        t.name.toLowerCase().includes(typedLower),
       ).map((t) =>
         makeCompletion(
           t.name,
@@ -1622,8 +1721,9 @@ export function completeFallback(
     }
 
     if (attrKey === "source") {
+      const typedLower = typed.toLowerCase();
       const items = catalogModules
-        .filter((m) => m.path.toLowerCase().includes(typed.toLowerCase()))
+        .filter((m) => m.path.toLowerCase().includes(typedLower))
         .slice(0, 30)
         .map((m) =>
           makeCompletion(
@@ -1647,29 +1747,9 @@ export function completeFallback(
     }
   }
 
-  // Determine enclosing block
-  const enclosing = blocks.find((b) => cursor >= b.bodyStart && cursor <= b.bodyEnd);
   const wordMatch = /[a-zA-Z_][a-zA-Z0-9_]*$/.exec(linePrefix);
   const word = wordMatch?.[0] ?? "";
   const replaceFrom = cursor - word.length;
-
-  // 3. Inside `params = { ... }` of a `use` block
-  if (enclosing && enclosing.kind === "use") {
-    const paramsAttr = getAttr(enclosing, "params");
-    if (paramsAttr && cursor >= paramsAttr.valueStart && cursor <= paramsAttr.valueEnd + 2) {
-      const tplName = getAttr(enclosing, "template")?.stringValue;
-      const tpl = KNOWN_TEMPLATES.find((t) => t.name === tplName);
-      const existing = new Set(enclosing.paramsAttrs.map((a) => a.key));
-      if (tpl && !linePrefix.includes("=")) {
-        const items = tpl.params
-          .filter((p) => !existing.has(p.key) && p.key.startsWith(word))
-          .map((p) => makeCompletion(p.key, `${p.key} = `, "param", p.detail, tpl.summary, 35));
-        if (items.length > 0) {
-          return { items, replace_from_utf16: replaceFrom };
-        }
-      }
-    }
-  }
 
   // 4. Value position after `=` -> builtins + namespace roots (skip completed literals/delimiters)
   if (linePrefix.includes("=")) {
@@ -1700,6 +1780,27 @@ export function completeFallback(
       }
     }
     return { items, replace_from_utf16: replaceFrom };
+  }
+
+  // Determine enclosing block via cached document index
+  const enclosing = findEnclosingBlockByBody(getCachedFallbackDocIndex(source), cursor);
+
+  // 3. Inside `params = { ... }` of a `use` block
+  if (enclosing && enclosing.kind === "use") {
+    const paramsAttr = getAttr(enclosing, "params");
+    if (paramsAttr && cursor >= paramsAttr.valueStart && cursor <= paramsAttr.valueEnd + 2) {
+      const tplName = getAttr(enclosing, "template")?.stringValue;
+      const tpl = tplName ? KNOWN_TEMPLATE_BY_NAME.get(tplName) : undefined;
+      if (tpl) {
+        const existing = new Set(enclosing.paramsAttrs.map((a) => a.key));
+        const items = tpl.params
+          .filter((p) => !existing.has(p.key) && p.key.startsWith(word))
+          .map((p) => makeCompletion(p.key, `${p.key} = `, "param", p.detail, tpl.summary, 35));
+        if (items.length > 0) {
+          return { items, replace_from_utf16: replaceFrom };
+        }
+      }
+    }
   }
 
   // 5. Inside a block body -> remaining allowed attributes
@@ -1887,7 +1988,6 @@ export function hoverFallback(
 export function definitionFallback(req: HclCursorRequest): HclDefinitionResponse {
   const { source, cursor_utf16 } = req;
   const cursor = Math.max(0, Math.min(cursor_utf16, source.length));
-  const { blocks } = scanSyntaxAndBlocks(source);
 
   const tok = tokenBoundsAt(source, cursor);
   const dotIdx = tok.text.indexOf(".");
@@ -1896,7 +1996,8 @@ export function definitionFallback(req: HclCursorRequest): HclDefinitionResponse
     const ns = tok.text.slice(0, dotIdx);
     const name = tok.text.slice(dotIdx + 1);
     const targetKind = ns === "var" ? "variable" : ns;
-    const decl = blocks.find((b) => b.kind === targetKind && b.label === name);
+    const docIndex = getCachedFallbackDocIndex(source);
+    const decl = docIndex.firstBlockByKindLabel.get(targetKind)?.get(name);
     if (decl) {
       const def: DefinitionLocationDto = {
         target_span: spanFromUtf16(source, decl.labelStart, decl.labelEnd),
@@ -1909,7 +2010,7 @@ export function definitionFallback(req: HclCursorRequest): HclDefinitionResponse
     }
 
     // Template prefix inside `"weth.wrap_base"` -> jump to `module "weth"`
-    const modDecl = blocks.find((b) => b.kind === "module" && b.label === ns);
+    const modDecl = docIndex.firstBlockByKindLabel.get("module")?.get(ns);
     if (modDecl) {
       const extPath = getAttr(modDecl, "source")?.stringValue ?? null;
       return {
