@@ -119,7 +119,11 @@ pub const DEFAULT_SNAPSHOT_CHECKPOINT_CADENCE_BLOCKS: u64 = 32;
 
 /// Maximum concurrent `eth_getBlockByNumber` RPC requests issued per batch when fetching a
 /// contiguous header range in [`DeltaSyncEngine`].
-const HEADER_FETCH_CONCURRENCY: usize = 8;
+const HEADER_FETCH_CONCURRENCY: usize = 16;
+
+/// Maximum concurrent blocks prefetched ahead for read-only EIP-1898-pinned non-log pool
+/// refreshes during multi-block catch-up windows in [`DeltaSyncEngine`].
+const BLOCK_REFRESH_PIPELINE_CONCURRENCY: usize = 16;
 
 /// Controls which non-log-reconstructible pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`)
 /// are re-queried via EIP-1898-pinned `Multicall3` during each synced block.
@@ -484,65 +488,110 @@ impl<'a> DeltaSyncEngine<'a> {
             None
         };
 
-        for (idx, hdr) in headers.iter().enumerate() {
-            let block_logs = logs_by_block
-                .get(&hdr.block_number)
-                .map_or(&[][..], Vec::as_slice);
-            let block_log_count = block_logs.len();
-            let blocks_since_disk = last_disk_checkpoint_block
-                .map_or(u64::MAX, |prev| hdr.block_number.saturating_sub(prev));
-            let checkpoint_mode = if cadence <= 1
-                || hdr.block_number.rem_euclid(cadence) == 0
-                || blocks_since_disk >= cadence
-            {
-                DiskCheckpointMode::WriteNow
-            } else {
-                DiskCheckpointMode::Defer
-            };
-            let (counts, block_creations, new_watch_addrs, snap_path) = self
-                .apply_and_journal_single_block(
-                    chain,
-                    &mut working,
-                    &lookup,
-                    hdr,
-                    block_logs,
-                    &factory_watch,
-                    &mut refresh_meta,
-                    checkpoint_mode,
-                )
-                .await?;
-            blocks_applied = blocks_applied.saturating_add(1);
-            logs_processed = logs_processed.saturating_add(block_log_count);
-            uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
-            clmm_updates = clmm_updates.saturating_add(counts.clmm);
-            auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
-            factory_pool_creations.extend(block_creations);
-            if let Some(path) = snap_path {
-                last_disk_checkpoint_block = Some(hdr.block_number);
-                last_snapshot_path = Some(path);
-            }
+        let mut win_start: usize = 0;
+        while win_start < headers.len() {
+            let win_end = win_start
+                .saturating_add(BLOCK_REFRESH_PIPELINE_CONCURRENCY)
+                .min(headers.len());
+            let window_headers = headers.get(win_start..win_end).unwrap_or(&[]);
 
-            if !new_watch_addrs.is_empty() {
-                // Rebuild O(1) pool address lookup immediately so subsequent blocks in this
-                // sync pass dispatch swaps/syncs on newly created & hydrated pools.
-                lookup = PoolAddressLookup::from_snapshot(
-                    &working,
-                    &refresh_meta,
-                    &factory_watch.factories,
-                )?;
-                if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
-                    && !remaining_headers.is_empty()
-                {
-                    self.fetch_and_merge_new_pool_logs(
-                        chain,
-                        remaining_headers,
-                        &lookup,
-                        &new_watch_addrs,
-                        &mut logs_by_block,
+            // Prefetch read-only EIP-1898-pinned non-log pool state concurrently across multi-block
+            // catch-up windows while keeping all state mutations and journal commits strictly
+            // ascending block-by-block!
+            let mut prefetched_window: Vec<Option<PrefetchedNonLogRefresh>> =
+                if window_headers.len() > 1 && has_non_log_pools(&working) {
+                    let working_ref = &working;
+                    let refresh_meta_ref = &refresh_meta;
+                    let logs_map_ref = &logs_by_block;
+                    crate::discovery::run_bounded_indexed(
+                        BLOCK_REFRESH_PIPELINE_CONCURRENCY,
+                        window_headers.iter().map(|hdr| async move {
+                            let block_logs = logs_map_ref
+                                .get(&hdr.block_number)
+                                .map_or(&[][..], Vec::as_slice);
+                            self.prefetch_non_log_pools_pinned(
+                                working_ref,
+                                hdr,
+                                block_logs,
+                                refresh_meta_ref,
+                            )
+                            .await
+                            .map(Some)
+                        }),
                     )
+                    .await?
+                } else {
+                    (0..window_headers.len()).map(|_| None).collect()
+                };
+
+            let mut next_win_start = win_end;
+            for (offset, hdr) in window_headers.iter().enumerate() {
+                let idx = win_start.saturating_add(offset);
+                let block_logs = logs_by_block
+                    .get(&hdr.block_number)
+                    .map_or(&[][..], Vec::as_slice);
+                let block_log_count = block_logs.len();
+                let blocks_since_disk = last_disk_checkpoint_block
+                    .map_or(u64::MAX, |prev| hdr.block_number.saturating_sub(prev));
+                let checkpoint_mode = if cadence <= 1
+                    || hdr.block_number.rem_euclid(cadence) == 0
+                    || blocks_since_disk >= cadence
+                {
+                    DiskCheckpointMode::WriteNow
+                } else {
+                    DiskCheckpointMode::Defer
+                };
+                let prefetched = prefetched_window.get_mut(offset).and_then(Option::take);
+                let (counts, block_creations, new_watch_addrs, snap_path) =
+                    Box::pin(self.apply_and_journal_single_block(
+                        chain,
+                        &mut working,
+                        &lookup,
+                        hdr,
+                        block_logs,
+                        &factory_watch,
+                        &mut refresh_meta,
+                        checkpoint_mode,
+                        prefetched,
+                    ))
                     .await?;
+                blocks_applied = blocks_applied.saturating_add(1);
+                logs_processed = logs_processed.saturating_add(block_log_count);
+                uni_v2_updates = uni_v2_updates.saturating_add(counts.uni_v2);
+                clmm_updates = clmm_updates.saturating_add(counts.clmm);
+                auxiliary_pool_updates = auxiliary_pool_updates.saturating_add(counts.auxiliary);
+                factory_pool_creations.extend(block_creations);
+                if let Some(path) = snap_path {
+                    last_disk_checkpoint_block = Some(hdr.block_number);
+                    last_snapshot_path = Some(path);
+                }
+
+                if !new_watch_addrs.is_empty() {
+                    // Rebuild O(1) pool address lookup immediately so subsequent blocks in this
+                    // sync pass dispatch swaps/syncs on newly created & hydrated pools, and
+                    // discard any prefetched responses from the old pool topology!
+                    lookup = PoolAddressLookup::from_snapshot(
+                        &working,
+                        &refresh_meta,
+                        &factory_watch.factories,
+                    )?;
+                    if let Some(remaining_headers) = headers.get(idx.saturating_add(1)..)
+                        && !remaining_headers.is_empty()
+                    {
+                        self.fetch_and_merge_new_pool_logs(
+                            chain,
+                            remaining_headers,
+                            &lookup,
+                            &new_watch_addrs,
+                            &mut logs_by_block,
+                        )
+                        .await?;
+                    }
+                    next_win_start = idx.saturating_add(1);
+                    break;
                 }
             }
+            win_start = next_win_start;
         }
 
         let published_arc = self.store.set_active_snapshot_in_memory(chain, working)?;
@@ -937,6 +986,7 @@ impl<'a> DeltaSyncEngine<'a> {
         factory_watch: &FactoryWatch,
         refresh_meta: &mut HashMap<Address, PoolRefreshMeta>,
         checkpoint_mode: DiskCheckpointMode,
+        prefetched_non_log: Option<PrefetchedNonLogRefresh>,
     ) -> Result<
         (
             BlockApplyCounts,
@@ -964,28 +1014,32 @@ impl<'a> DeltaSyncEngine<'a> {
         } else {
             Some(working.to_rkyv_bytes()?.into_vec())
         };
-        // Refresh CurveNg, Balancer, Pendle, and ERC-4626 state pinned to `header.block_hash`
-        // so `snapshot.header` NEVER advances with stale non-log reserves or share prices (`M10`).
-        self.refresh_non_log_pools_pinned(working, header, logs, refresh_meta, &mut aux_delta)
-            .await?;
-
-        aux_delta
-            .extended_pool_deltas
-            .extend(refresh_extended_pools(self.client, header, working, refresh_meta).await?);
-        aux_delta.extended_pool_deltas.extend(
+        // Execute independent read-only EIP-1898-pinned refresh phases concurrently via
+        // `tokio::try_join!` (reusing any pipelined non-log prefetch result) and merge deltas in
+        // exact deterministic order so `snapshot.header` NEVER advances with stale state (`M10`).
+        let (non_log_prefetched, extended_deltas, v4_fee_deltas, solidly_fee_deltas) = tokio::try_join!(
+            self.prefetch_or_reuse_non_log_pools(
+                working,
+                header,
+                logs,
+                refresh_meta,
+                prefetched_non_log,
+            ),
+            refresh_extended_pools(self.client, header, working, refresh_meta),
             crate::hydration::refresh::refresh_v4_fees(
                 self.client,
                 header,
                 working,
                 refresh_meta,
                 self.state_view_addr,
-            )
-            .await?,
-        );
+            ),
+            crate::hydration::refresh::refresh_solidly_fees(self.client, header, working),
+        )?;
 
-        aux_delta.extended_pool_deltas.extend(
-            crate::hydration::refresh::refresh_solidly_fees(self.client, header, working).await?,
-        );
+        decode_prefetched_non_log_pools(working, header, &non_log_prefetched, &mut aux_delta)?;
+        aux_delta.extended_pool_deltas.extend(extended_deltas);
+        aux_delta.extended_pool_deltas.extend(v4_fee_deltas);
+        aux_delta.extended_pool_deltas.extend(solidly_fee_deltas);
 
         let aux_count = aux_delta.total_updates();
         let counts = BlockApplyCounts {
@@ -1575,31 +1629,42 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(bindings)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "batches EIP-1898-pinned Multicall3 state refreshes across CurveNg, Balancer V2/V3, Pendle, and ERC-4626 with fail-closed decode"
-    )]
-    async fn refresh_non_log_pools_pinned(
+    async fn prefetch_or_reuse_non_log_pools(
         &self,
         working: &PoolSnapshot,
         header: &SnapshotHeader,
         logs: &[Log],
         refresh_meta: &HashMap<Address, PoolRefreshMeta>,
-        aux_delta: &mut ReversibleAuxiliaryDelta,
-    ) -> Result<(), IndexerError> {
-        if working.curve_ng.pool_ids.is_empty()
-            && working.balancer.pool_ids.is_empty()
-            && working.pendle.pool_ids.is_empty()
-            && working.erc4626.pool_ids.is_empty()
-        {
-            return Ok(());
+        prefetched_non_log: Option<PrefetchedNonLogRefresh>,
+    ) -> Result<PrefetchedNonLogRefresh, IndexerError> {
+        if let Some(prefetched) = prefetched_non_log {
+            Ok(prefetched)
+        } else {
+            self.prefetch_non_log_pools_pinned(working, header, logs, refresh_meta)
+                .await
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prefetches EIP-1898-pinned Multicall3 state refreshes across CurveNg, Balancer V2/V3, Pendle, and ERC-4626 purely read-only"
+    )]
+    async fn prefetch_non_log_pools_pinned(
+        &self,
+        working: &PoolSnapshot,
+        header: &SnapshotHeader,
+        logs: &[Log],
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    ) -> Result<PrefetchedNonLogRefresh, IndexerError> {
+        if !has_non_log_pools(working) {
+            return Ok(PrefetchedNonLogRefresh::default());
         }
 
         let touched_addresses: Option<HashSet<Address>> = match self.non_log_refresh_mode {
             NonLogRefreshMode::EveryBlock => None,
             NonLogRefreshMode::TouchedByLogsOnly => {
                 if logs.is_empty() {
-                    return Ok(());
+                    return Ok(PrefetchedNonLogRefresh::default());
                 }
                 let mut touched = HashSet::with_capacity(logs.len());
                 for log in logs {
@@ -1843,7 +1908,7 @@ impl<'a> DeltaSyncEngine<'a> {
         }
 
         if reqs.is_empty() {
-            return Ok(());
+            return Ok(PrefetchedNonLogRefresh::default());
         }
 
         let results = self.client.multicall3_pinned(header, &reqs).await?;
@@ -1881,108 +1946,141 @@ impl<'a> DeltaSyncEngine<'a> {
                 refresh_balancer_surge(self.client, header, working, &bal_spans, &results).await
             },
         )?;
-        for (row, n, start, end) in curve_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "CurveNg refresh slice out of bounds",
-                    )))?;
-            let pool = *working
-                .curve_ng
-                .pool_ids
-                .get(row)
-                .ok_or(IndexerError::Overflow("Curve row"))?;
-            let address = working
-                .curve_ng
-                .addresses
-                .get(row)
-                .ok_or(IndexerError::Overflow("Curve address row"))?
-                .to_address();
-            let meta = curve_metadata.get(&address);
-            let base_price = meta
-                .map(|meta| meta.base_virtual_price)
-                .filter(|price| !price.is_zero());
-            if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
-                aux_delta.curve_ng_deltas.push(d);
-            }
-            if let Some(delta) =
-                crate::hydration::refresh::curve_metadata_delta(working, pool, meta)?
-            {
-                aux_delta.extended_pool_deltas.push(delta);
-            }
-        }
-        for (row, binding, start, end) in bal_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "Balancer refresh slice out of bounds",
-                    )))?;
-            if let Some(d) = decode_balancer_refresh_delta(
-                working,
-                row,
-                binding,
-                slice,
-                surge_configs.get(&row).copied(),
-            )? {
-                aux_delta.balancer_deltas.push(d);
-            }
-        }
-        for (row, start, end) in pendle_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "Pendle refresh slice out of bounds",
-                    )))?;
-            if let Some(d) = decode_pendle_refresh_delta(working, row, header.timestamp, slice)? {
-                aux_delta.pendle_deltas.push(d);
-            }
-        }
-        for (row, start, end) in erc4626_spans {
-            let slice =
-                results
-                    .get(start..end)
-                    .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                        "ERC4626 refresh slice out of bounds",
-                    )))?;
-            let state = decode_erc4626_refresh_delta(working, row, slice)?;
-            let pool = *working
-                .erc4626
-                .pool_ids
-                .get(row)
-                .ok_or(IndexerError::Overflow("ERC4626 refresh row"))?;
-            let liquid = state.as_ref().map_or_else(
-                || {
-                    [
-                        working.erc4626.max_deposit.get(row),
-                        working.erc4626.max_redeem.get(row),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| !value.to_u256().is_zero())
-                },
-                |state| {
-                    !state.next_max_deposit.to_u256().is_zero()
-                        || !state.next_max_redeem.to_u256().is_zero()
-                },
-            );
-            if let Some(delta) = crate::hydration::refresh::vault_spread_delta(
-                working,
-                pool,
-                slice.get(4..).unwrap_or_default(),
-                liquid,
-            )? {
-                aux_delta.extended_pool_deltas.push(delta);
-            }
-            if let Some(d) = state {
-                aux_delta.erc4626_deltas.push(d);
-            }
-        }
 
-        Ok(())
+        Ok(PrefetchedNonLogRefresh {
+            results,
+            curve_spans,
+            bal_spans,
+            pendle_spans,
+            erc4626_spans,
+            curve_metadata,
+            surge_configs,
+        })
     }
+}
+
+#[derive(Default)]
+struct PrefetchedNonLogRefresh {
+    results: Vec<MulticallResult>,
+    curve_spans: Vec<(usize, usize, usize, usize)>,
+    bal_spans: Vec<(usize, BalancerVaultBinding, usize, usize)>,
+    pendle_spans: Vec<(usize, usize, usize)>,
+    erc4626_spans: Vec<(usize, usize, usize)>,
+    curve_metadata: BTreeMap<Address, crate::hydration::curve::CurveMetadata>,
+    surge_configs: BTreeMap<usize, [u64; 2]>,
+}
+
+const fn has_non_log_pools(working: &PoolSnapshot) -> bool {
+    !working.curve_ng.pool_ids.is_empty()
+        || !working.balancer.pool_ids.is_empty()
+        || !working.pendle.pool_ids.is_empty()
+        || !working.erc4626.pool_ids.is_empty()
+}
+
+fn decode_prefetched_non_log_pools(
+    working: &PoolSnapshot,
+    header: &SnapshotHeader,
+    prefetched: &PrefetchedNonLogRefresh,
+    aux_delta: &mut ReversibleAuxiliaryDelta,
+) -> Result<(), IndexerError> {
+    if prefetched.results.is_empty() {
+        return Ok(());
+    }
+    let results = &prefetched.results;
+    for &(row, n, start, end) in &prefetched.curve_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "CurveNg refresh slice out of bounds",
+            )))?;
+        let pool = *working
+            .curve_ng
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::Overflow("Curve row"))?;
+        let address = working
+            .curve_ng
+            .addresses
+            .get(row)
+            .ok_or(IndexerError::Overflow("Curve address row"))?
+            .to_address();
+        let meta = prefetched.curve_metadata.get(&address);
+        let base_price = meta
+            .map(|meta| meta.base_virtual_price)
+            .filter(|price| !price.is_zero());
+        if let Some(d) = decode_curve_ng_refresh_delta(working, row, n, slice, base_price)? {
+            aux_delta.curve_ng_deltas.push(d);
+        }
+        if let Some(delta) = crate::hydration::refresh::curve_metadata_delta(working, pool, meta)? {
+            aux_delta.extended_pool_deltas.push(delta);
+        }
+    }
+    for &(row, binding, start, end) in &prefetched.bal_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "Balancer refresh slice out of bounds",
+            )))?;
+        if let Some(d) = decode_balancer_refresh_delta(
+            working,
+            row,
+            binding,
+            slice,
+            prefetched.surge_configs.get(&row).copied(),
+        )? {
+            aux_delta.balancer_deltas.push(d);
+        }
+    }
+    for &(row, start, end) in &prefetched.pendle_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "Pendle refresh slice out of bounds",
+            )))?;
+        if let Some(d) = decode_pendle_refresh_delta(working, row, header.timestamp, slice)? {
+            aux_delta.pendle_deltas.push(d);
+        }
+    }
+    for &(row, start, end) in &prefetched.erc4626_spans {
+        let slice = results
+            .get(start..end)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "ERC4626 refresh slice out of bounds",
+            )))?;
+        let state = decode_erc4626_refresh_delta(working, row, slice)?;
+        let pool = *working
+            .erc4626
+            .pool_ids
+            .get(row)
+            .ok_or(IndexerError::Overflow("ERC4626 refresh row"))?;
+        let liquid = state.as_ref().map_or_else(
+            || {
+                [
+                    working.erc4626.max_deposit.get(row),
+                    working.erc4626.max_redeem.get(row),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.to_u256().is_zero())
+            },
+            |state| {
+                !state.next_max_deposit.to_u256().is_zero()
+                    || !state.next_max_redeem.to_u256().is_zero()
+            },
+        );
+        if let Some(delta) = crate::hydration::refresh::vault_spread_delta(
+            working,
+            pool,
+            slice.get(4..).unwrap_or_default(),
+            liquid,
+        )? {
+            aux_delta.extended_pool_deltas.push(delta);
+        }
+        if let Some(d) = state {
+            aux_delta.erc4626_deltas.push(d);
+        }
+    }
+    Ok(())
 }
 
 fn mc_allow(target: Address, calldata: Vec<u8>) -> MulticallRequest {
@@ -2934,7 +3032,7 @@ async fn fetch_contiguous_headers(
     let mut expected_parent = initial_parent;
     let mut parent_mismatch: Option<(u64, B256, B256)> = None;
 
-    let batch_width = u64::try_from(HEADER_FETCH_CONCURRENCY).unwrap_or(8);
+    let batch_width = u64::try_from(HEADER_FETCH_CONCURRENCY).unwrap_or(16);
     let mut batch_start = from_block;
     while batch_start <= target_block && parent_mismatch.is_none() {
         let batch_end = batch_start

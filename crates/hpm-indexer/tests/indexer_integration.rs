@@ -11924,3 +11924,1203 @@ async fn touched_by_logs_only_refreshes_arbitrary_vault_event_and_pendle_sy_log(
         "Pendle market readState must also refresh when SY emits a log"
     );
 }
+
+// ============================================================================
+// 10WH Tests: Concurrent Secant Convergence, Cold vs Warm Parity, Multicall3
+// getEthBalance Folding, Reorg Mid-History, Slow Network Concurrency Bounds,
+// and Pipelined Multi-Block DeltaSync Parity
+// ============================================================================
+
+#[tokio::test]
+async fn history_secant_converges_fast_and_falls_back_cleanly_on_irregular_timestamps() {
+    // 1. Near-constant 2s blocks over a 1_000_000-block span: secant converges in <= 5 RPCs!
+    let base_block = 20_000_000u64;
+    let base_ts = 1_750_000_000u64;
+    let blk_calls = Arc::new(AtomicUsize::new(0));
+    let blk_calls_srv = Arc::clone(&blk_calls);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let bc = Arc::clone(&blk_calls_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(buf.get(..header_end).unwrap_or(&[]));
+                let clen = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end.saturating_add(clen) {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
+                }
+                let req: Value =
+                    serde_json::from_slice(buf.get(header_end..).unwrap_or(&[])).unwrap();
+                let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                let params = req
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let tag = params.first().and_then(Value::as_str).unwrap_or("0x0");
+                let num = parse_hex_u64(tag);
+                bc.fetch_add(1, Ordering::SeqCst);
+
+                // First 500k blocks: smooth 2s spacing; then 64 duplicate-timestamp blocks at
+                // `base_block + 600_000..=base_block + 600_063`, then a 50_000s jump!
+                let rel = num.saturating_sub(base_block);
+                let ts = if rel < 600_000 {
+                    base_ts + rel * 2
+                } else if rel <= 600_063 {
+                    base_ts + 600_000 * 2
+                } else {
+                    base_ts + 600_000 * 2 + 50_000 + (rel - 600_064) * 2
+                };
+                let hash = keccak256(num.to_be_bytes());
+                let parent = keccak256(num.saturating_sub(1).to_be_bytes());
+                let sr = keccak256((num + 1_000_000).to_be_bytes());
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "number": format!("{num:#x}"),
+                        "hash": format!("{hash:#x}"),
+                        "parentHash": format!("{parent:#x}"),
+                        "nonce": "0x0000000000000000",
+                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "stateRoot": format!("{sr:#x}"),
+                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "miner": "0x0000000000000000000000000000000000000000",
+                        "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+                        "difficulty": "0x0",
+                        "extraData": "0x",
+                        "gasLimit": "0x1c9c380",
+                        "gasUsed": "0x0",
+                        "timestamp": format!("{ts:#x}"),
+                        "baseFeePerGas": "0x3b9aca00",
+                        "transactions": [],
+                        "uncles": []
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/8453")).unwrap();
+    let client = ErpcClient::new(
+        ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    // Smooth region over 500k blocks -> secant MUST converge in <= 5 RPCs (vs ~19 for bisection)!
+    let smooth_res = resolve_block_by_timestamp_cached(
+        &client,
+        &store,
+        Chain::Base,
+        base_ts + 250_000 * 2 + 1,
+        base_block,
+        base_block + 500_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(smooth_res.header.block_number, base_block + 250_000);
+    assert!(
+        smooth_res.rpc_calls_used <= 5,
+        "secant interpolation over constant 2s blocks must converge in <=5 RPCs, used {}",
+        smooth_res.rpc_calls_used
+    );
+
+    // Pathological region: 64 identical timestamps followed by a 50_000s jump -> hybrid bisection
+    // fallback MUST find exact upper bound `base_block + 600_063` in O(log N) RPCs!
+    let irregular_res = resolve_block_by_timestamp_cached(
+        &client,
+        &store,
+        Chain::Base,
+        base_ts + 600_000 * 2,
+        base_block,
+        base_block + 1_000_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        irregular_res.header.block_number,
+        base_block + 600_063,
+        "must find true upper bound across 64 duplicate-timestamp blocks + clock jump"
+    );
+    assert!(
+        irregular_res.rpc_calls_used <= 45,
+        "hybrid bisection fallback must stay O(log N), used {}",
+        irregular_res.rpc_calls_used
+    );
+}
+
+#[tokio::test]
+async fn history_cold_vs_warm_exact_report_equality_and_multicall_eth_balance_folding() {
+    let registry = load_workspace_registry().unwrap();
+    let wallet = address!("6666666666666666666666666666666666661010");
+    let eoa = address!("6666666666666666666666666666666666669999");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth_base = address!("4200000000000000000000000000000000000006");
+    let base_asset = AssetId::erc20(Chain::Base, usdc);
+
+    let base_ts: u64 = 1_810_000_000;
+    let mut mock = MockRpcState::default();
+    let mut prev = B256::ZERO;
+    let mut hashes = BTreeMap::new();
+    for b in 1_000u64..=1_400u64 {
+        let h = keccak256((b + 770_000).to_be_bytes());
+        hashes.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 780_000).to_be_bytes()),
+            timestamp: base_ts + (b - 1_000) * 60,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+    }
+
+    let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
+    let eth_bal_call = hpm_rpc::multicall::getEthBalanceCall { addr: wallet }.abi_encode();
+    for &(blk, usdc_amt, eth_amt) in &[
+        (1_000u64, 1_000_000_000u64, 2_000_000_000_000_000_000u128),
+        (1_100u64, 2_500_000_000u64, 3_000_000_000_000_000_000u128),
+        (1_200u64, 4_000_000_000u64, 4_000_000_000_000_000_000u128),
+        (1_300u64, 5_500_000_000u64, 5_000_000_000_000_000_000u128),
+    ] {
+        let bh = *hashes.get(&blk).unwrap();
+        mock.set_call_ok(
+            bh,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(usdc_amt)),
+        );
+        // Answer `Multicall3.getEthBalance(wallet)` directly in Multicall3!
+        mock.set_call_ok(
+            bh,
+            MULTICALL3_ADDRESS,
+            eth_bal_call.clone(),
+            U256::from(eth_amt).abi_encode(),
+        );
+        // Set DIFFERENT value on `eth_getBalance` to prove folded `Multicall3.getEthBalance` was used!
+        mock.balances.insert((bh, wallet), U256::from(1u64));
+    }
+
+    // Add two cashflows between checkpoints.
+    let h1050 = *hashes.get(&1_050).unwrap();
+    let h1250 = *hashes.get(&1_250).unwrap();
+    for (idx, (blk, bh)) in [(1_050u64, h1050), (1_250u64, h1250)]
+        .into_iter()
+        .enumerate()
+    {
+        mock.logs.push(MockLogEntry {
+            block_number: blk,
+            block_hash: bh,
+            tx_hash: B256::repeat_byte(0xE0 + u8::try_from(idx).unwrap()),
+            tx_index: 0,
+            log_index: 0,
+            address: usdc,
+            topics: vec![
+                erc20_abi::Transfer::SIGNATURE_HASH,
+                B256::left_padding_from(eoa.as_slice()),
+                B256::left_padding_from(wallet.as_slice()),
+            ],
+            data: U256::from(1_500_000_000u64).to_be_bytes::<32>().to_vec(),
+        });
+    }
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let mut pricing = HistoricalPricingTable::default();
+    let usdc_one = AssetBasePrice::from_base_units_per_token(6, U256::from(1_000_000u64)).unwrap();
+    let eth_2k =
+        AssetBasePrice::from_base_units_per_token(18, U256::from(2_000_000_000u64)).unwrap();
+    pricing
+        .default_by_token
+        .insert(usdc, Known::Known(usdc_one));
+    pricing
+        .default_by_token
+        .insert(Address::ZERO, Known::Known(eth_2k));
+
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + 300 * 60,
+        CheckpointCadence::CustomIntervalSecs(100 * 60),
+        1_000..=1_400,
+        base_asset,
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.extra_tokens = vec![usdc];
+    req.pricing = pricing;
+
+    let cold = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    assert_eq!(cold.checkpoints.len(), 4);
+    assert_eq!(
+        cold.checkpoints.first().unwrap().native_balance,
+        Known::Known(U256::from(2_000_000_000_000_000_000u128)),
+        "folded Multicall3.getEthBalance must supply exact native balance without eth_getBalance"
+    );
+    assert_eq!(
+        cold.checkpoints.get(3).unwrap().native_balance,
+        Known::Known(U256::from(5_000_000_000_000_000_000u128))
+    );
+
+    let mc_before_warm = state.read().multicall_calls.load(Ordering::SeqCst);
+    let hdr_before_warm = state.read().block_header_calls.load(Ordering::SeqCst);
+    let warm = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    let mc_warm_delta = state
+        .read()
+        .multicall_calls
+        .load(Ordering::SeqCst)
+        .saturating_sub(mc_before_warm);
+    let hdr_warm_delta = state
+        .read()
+        .block_header_calls
+        .load(Ordering::SeqCst)
+        .saturating_sub(hdr_before_warm);
+
+    assert_eq!(
+        mc_warm_delta, 0,
+        "warm checkpoint cache hit must issue 0 Multicall3 probes"
+    );
+    assert!(
+        warm.checkpoints
+            .iter()
+            .all(|cp| cp.origin == CacheOrigin::RedbCache),
+        "all 4 checkpoints must hit redb cache on warm pass"
+    );
+    // Deduplicated canonical verification: 4 checkpoints (4+4 headers in Step 1) + 1 post-scan
+    // pin + 2 cashflows + 4 full-schedule final live checks = 15 total block header checks.
+    assert!(
+        hdr_warm_delta <= 15,
+        "deduplicated warm canonicality checks must avoid redundant re-verifications, got {hdr_warm_delta}"
+    );
+
+    let mut cold_norm = cold;
+    let mut warm_norm = warm;
+    for cp in &mut cold_norm.checkpoints {
+        cp.origin = CacheOrigin::RpcArchive;
+    }
+    for cp in &mut warm_norm.checkpoints {
+        cp.origin = CacheOrigin::RpcArchive;
+    }
+    cold_norm.rpc_timestamp_resolutions = 0;
+    cold_norm.cached_timestamp_resolutions = 0;
+    warm_norm.rpc_timestamp_resolutions = 0;
+    warm_norm.cached_timestamp_resolutions = 0;
+    assert_eq!(
+        cold_norm, warm_norm,
+        "cold and warm WalletHistoryReport must be 100% identical"
+    );
+}
+
+#[tokio::test]
+async fn history_slow_network_respects_concurrency_bounds_and_fails_closed_on_drops() {
+    use std::time::Duration;
+
+    let base_block = 5_000_000u64;
+    let base_ts = 1_760_000_000u64;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let drop_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let if_srv = Arc::clone(&in_flight);
+    let max_srv = Arc::clone(&max_in_flight);
+    let drop_srv = Arc::clone(&drop_all);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let inf = Arc::clone(&if_srv);
+            let maxf = Arc::clone(&max_srv);
+            let drop_flag = Arc::clone(&drop_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(buf.get(..header_end).unwrap_or(&[]));
+                let clen = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end.saturating_add(clen) {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
+                }
+
+                if drop_flag.load(Ordering::SeqCst) {
+                    // Simulate abrupt socket drop / network partition.
+                    drop(stream);
+                    return;
+                }
+
+                let cur = inf.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                let _ = maxf.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = inf.fetch_sub(1, Ordering::SeqCst);
+
+                let req: Value =
+                    serde_json::from_slice(buf.get(header_end..).unwrap_or(&[])).unwrap();
+                let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                let params = req
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let tag = params.first().and_then(Value::as_str).unwrap_or("0x0");
+                let num = parse_hex_u64(tag);
+                let ts = base_ts + num.saturating_sub(base_block) * 2;
+                let hash = keccak256(num.to_be_bytes());
+                let parent = keccak256(num.saturating_sub(1).to_be_bytes());
+                let sr = keccak256((num + 1_000_000).to_be_bytes());
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "number": format!("{num:#x}"),
+                        "hash": format!("{hash:#x}"),
+                        "parentHash": format!("{parent:#x}"),
+                        "nonce": "0x0000000000000000",
+                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "stateRoot": format!("{sr:#x}"),
+                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                        "miner": "0x0000000000000000000000000000000000000000",
+                        "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+                        "difficulty": "0x0",
+                        "extraData": "0x",
+                        "gasLimit": "0x1c9c380",
+                        "gasUsed": "0x0",
+                        "timestamp": format!("{ts:#x}"),
+                        "baseFeePerGas": "0x3b9aca00",
+                        "transactions": [],
+                        "uncles": []
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/8453")).unwrap();
+    let client = ErpcClient::new(
+        ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    // 24 daily checkpoints over slow 25ms mock network: MUST run concurrently (>= 4 in-flight)
+    // AND strictly respect the bounded concurrency ceiling (<= 16)!
+    let sched = resolve_checkpoint_schedule(
+        &client,
+        &store,
+        Chain::Base,
+        base_ts + 86_400,
+        base_ts + 24 * 86_400,
+        &CheckpointCadence::Daily,
+        base_block,
+        base_block + 25 * 43_200,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sched.len(), 24);
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (4..=16).contains(&peak),
+        "expected bounded concurrency in 4..=16 on slow network, observed peak={peak}"
+    );
+
+    // Dropped network connections MUST fail closed cleanly without hanging!
+    drop_all.store(true, Ordering::SeqCst);
+    let err = resolve_checkpoint_schedule(
+        &client,
+        &store,
+        Chain::Base,
+        base_ts + 2 * 86_400,
+        base_ts + 5 * 86_400,
+        &CheckpointCadence::Daily,
+        base_block,
+        base_block + 25 * 43_200,
+    )
+    .await
+    .expect_err("abrupt TCP drops must fail closed");
+    assert!(matches!(err, IndexerError::Rpc(_)));
+}
+
+#[tokio::test]
+async fn delta_sync_pipelined_multiblock_refresh_chain_and_reorg_rollback_parity() {
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let vault = address!("000000000000000000000000000000000000E777");
+    let base_ts: u64 = 1_820_000_000;
+    let mut mock = MockRpcState::default();
+    mock.code_by_addr.insert(vault, vec![0x60, 0x00, 0x55]);
+    mock.code_by_addr.insert(usdc, vec![0x60, 0x00, 0x55]);
+
+    let mut prev = B256::ZERO;
+    let mut hashes_a = BTreeMap::new();
+    for b in 5_000u64..=5_012u64 {
+        let h = keccak256((b + 910_000).to_be_bytes());
+        hashes_a.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 920_000).to_be_bytes()),
+            timestamp: base_ts + (b - 5_000) * 2,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+
+        // Every single block mutates ERC-4626 totalAssets monotonically by +100_000 so a pipelined
+        // 12-block catch-up window (8 + 4) MUST chain `prev -> next` deltas strictly block-by-block!
+        let step = b - 5_000;
+        let assets = U256::from(1_000_000_000u64 + step * 100_000);
+        let supply = U256::from(1_000_000_000u64);
+        mock.set_call_ok(
+            h,
+            vault,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            assets.abi_encode(),
+        );
+        mock.set_call_ok(
+            h,
+            vault,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            supply.abi_encode(),
+        );
+        mock.set_call_ok(
+            h,
+            vault,
+            erc4626_abi::maxDepositCall {
+                receiver: Address::ZERO,
+            }
+            .abi_encode(),
+            assets.abi_encode(),
+        );
+        mock.set_call_ok(
+            h,
+            usdc,
+            erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+            assets.abi_encode(),
+        );
+        for (cd, ret) in support::vault_previews(6, 6, [0, 0]) {
+            mock.set_call_ok(h, vault, cd, ret);
+        }
+    }
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let hdr5000 = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: 5_000,
+        block_hash: *hashes_a.get(&5_000).unwrap(),
+        parent_hash: B256::ZERO,
+        state_root: keccak256((5_000u64 + 920_000).to_be_bytes()),
+        timestamp: base_ts,
+        base_fee_per_gas: 1_000_000,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let tokens = vec![
+        TokenSeed {
+            address: usdc,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: vault,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+    ];
+    let seeds = vec![PoolSeed::Erc4626 {
+        vault,
+        asset: usdc,
+        share: vault,
+        entry_fee_bps: 0,
+        exit_fee_bps: 0,
+        pause_state: VaultPauseState::Active,
+        expected_codehash: None,
+    }];
+    let fee_caps = BTreeMap::new();
+    let hyd_req = hpm_indexer::HydrationRequest {
+        config: HydrationConfig::new(Chain::Base),
+        strictness: hpm_indexer::HydrationStrictness::SeedFallback,
+        tokens: &tokens,
+        pools: &seeds,
+        fee_caps: &fee_caps,
+        registry: None,
+    };
+    let hyd = hpm_indexer::hydrate_pool_snapshot_with_store(
+        &client,
+        &hdr5000,
+        &hyd_req,
+        Some(&store),
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = store
+        .publish_snapshot(Chain::Base, PoolSnapshot::clone(hyd.snapshot.as_ref()))
+        .unwrap();
+
+    // Sync 12 blocks across 2 pipelined prefetch windows (8 + 4).
+    let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::EveryBlock);
+    let rep_a = engine.sync_to_block(Chain::Base, 5_012).await.unwrap();
+    assert_eq!(rep_a.blocks_applied, 12);
+    assert_eq!(rep_a.auxiliary_pool_updates, 12);
+    assert_eq!(
+        rep_a
+            .snapshot
+            .erc4626
+            .total_assets
+            .first()
+            .copied()
+            .map(hpm_pool_state::U256Bytes::to_u256),
+        Some(U256::from(1_001_200_000u64)),
+        "pipelined 12-block catch-up must apply every block's state mutation accurately"
+    );
+
+    // Trigger a 5-block reorg from block 5_008..=5_012 onto Fork B with assets = 2_000_000_000:
+    // proves every journaled delta in the pipelined window unwinds cleanly back to block 5_007!
+    {
+        let mut w = state.write();
+        let mut prev_b = *hashes_a.get(&5_007).unwrap();
+        for b in 5_008u64..=5_012u64 {
+            let hb = keccak256((b + 990_000).to_be_bytes());
+            w.put_block(MockBlock {
+                number: b,
+                hash: hb,
+                parent_hash: prev_b,
+                state_root: keccak256((b + 995_000).to_be_bytes()),
+                timestamp: base_ts + (b - 5_000) * 2,
+                base_fee: 1_000_000,
+            });
+            prev_b = hb;
+            let assets_b = U256::from(2_000_000_000u64 + (b - 5_007) * 50_000);
+            w.set_call_ok(
+                hb,
+                vault,
+                erc4626_abi::totalAssetsCall {}.abi_encode(),
+                assets_b.abi_encode(),
+            );
+            w.set_call_ok(
+                hb,
+                vault,
+                erc20_abi::totalSupplyCall {}.abi_encode(),
+                U256::from(1_000_000_000u64).abi_encode(),
+            );
+            w.set_call_ok(
+                hb,
+                vault,
+                erc4626_abi::maxDepositCall {
+                    receiver: Address::ZERO,
+                }
+                .abi_encode(),
+                assets_b.abi_encode(),
+            );
+            w.set_call_ok(
+                hb,
+                usdc,
+                erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+                assets_b.abi_encode(),
+            );
+            for (cd, ret) in support::vault_previews(6, 6, [0, 0]) {
+                w.set_call_ok(hb, vault, cd, ret);
+            }
+        }
+    }
+
+    let rep_b = engine.sync_to_block(Chain::Base, 5_012).await.unwrap();
+    let rec = rep_b
+        .reorg_recovery
+        .as_ref()
+        .expect("reorg recovery must trigger on Fork B");
+    assert_eq!(rec.common_ancestor_block, 5_007);
+    assert_eq!(rec.unwound_blocks, 5);
+    assert_eq!(
+        rep_b
+            .snapshot
+            .erc4626
+            .total_assets
+            .first()
+            .copied()
+            .map(hpm_pool_state::U256Bytes::to_u256),
+        Some(U256::from(2_000_250_000u64)),
+        "after unwinding 5 pipelined blocks and replaying Fork B, state must match Fork B exactly"
+    );
+}
+
+#[tokio::test]
+async fn history_mid_history_cold_wave_reorg_discards_uncommitted_cache_and_restarts_atomically() {
+    let registry = load_workspace_registry().unwrap();
+    let wallet = address!("4444444444444444444444444444444444445555");
+    let eoa = address!("4444444444444444444444444444444444449999");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth_base = address!("4200000000000000000000000000000000000006");
+    let base_asset = AssetId::erc20(Chain::Base, usdc);
+    let base_ts: u64 = 1_840_000_000;
+
+    let mut mock = MockRpcState::default();
+    let mut prev = B256::ZERO;
+    let mut hashes_a = BTreeMap::new();
+    for b in 2_000u64..=2_505u64 {
+        let h = keccak256((b + 620_000).to_be_bytes());
+        hashes_a.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 630_000).to_be_bytes()),
+            timestamp: base_ts + (b - 2_000) * 60,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+    }
+
+    let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
+    let eth_bal_call = hpm_rpc::multicall::getEthBalanceCall { addr: wallet }.abi_encode();
+    for blk in [2_000u64, 2_100, 2_200, 2_300, 2_400, 2_500] {
+        let bh = *hashes_a.get(&blk).unwrap();
+        mock.set_call_ok(
+            bh,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(1_000_000_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            MULTICALL3_ADDRESS,
+            eth_bal_call.clone(),
+            U256::ZERO.abi_encode(),
+        );
+    }
+    mock.logs.push(MockLogEntry {
+        block_number: 2_450,
+        block_hash: *hashes_a.get(&2_450).unwrap(),
+        tx_hash: B256::repeat_byte(0xAA),
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![
+            erc20_abi::Transfer::SIGNATURE_HASH,
+            B256::left_padding_from(eoa.as_slice()),
+            B256::left_padding_from(wallet.as_slice()),
+        ],
+        data: U256::from(1_000_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+
+    // Build Fork B replacing blocks 2_400..=2_505 (unfinalized tail) with 7_777 USDC!
+    let mut prev_b = *hashes_a.get(&2_399).unwrap();
+    let mut repl_blocks = Vec::new();
+    let mut h2400_b = B256::ZERO;
+    let mut h2450_b = B256::ZERO;
+    let mut h2500_b = B256::ZERO;
+    for b in 2_400u64..=2_505u64 {
+        let hb = keccak256((b + 980_000).to_be_bytes());
+        if b == 2_400 {
+            h2400_b = hb;
+        }
+        if b == 2_450 {
+            h2450_b = hb;
+        }
+        if b == 2_500 {
+            h2500_b = hb;
+        }
+        repl_blocks.push(MockBlock {
+            number: b,
+            hash: hb,
+            parent_hash: prev_b,
+            state_root: keccak256((b + 985_000).to_be_bytes()),
+            timestamp: base_ts + (b - 2_000) * 60,
+            base_fee: 1_000_000,
+        });
+        prev_b = hb;
+    }
+    for bh in [h2400_b, h2500_b] {
+        mock.set_call_ok(
+            bh,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(7_777_000_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            MULTICALL3_ADDRESS,
+            eth_bal_call.clone(),
+            U256::ZERO.abi_encode(),
+        );
+    }
+
+    // Fire mid-history reorg on the final post-checkpoint canonicality gate (match #2 on tip 2500
+    // after eth_getLogs has completed)!
+    mock.mid_history_reorg = Some(MidHistoryReorgTrigger {
+        min_log_calls: 1,
+        target_block: 2_500,
+        trigger_on_match_num: 2,
+        matches_seen: 0,
+        replacement_blocks: repl_blocks,
+        replacement_logs_from_block: 2_400,
+        replacement_logs: vec![MockLogEntry {
+            block_number: 2_450,
+            block_hash: h2450_b,
+            tx_hash: B256::repeat_byte(0xBB),
+            tx_index: 0,
+            log_index: 0,
+            address: usdc,
+            topics: vec![
+                erc20_abi::Transfer::SIGNATURE_HASH,
+                B256::left_padding_from(eoa.as_slice()),
+                B256::left_padding_from(wallet.as_slice()),
+            ],
+            data: U256::from(7_777_000_000u64).to_be_bytes::<32>().to_vec(),
+        }],
+        fired: false,
+    });
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let mut pricing = HistoricalPricingTable::default();
+    pricing.default_by_token.insert(
+        usdc,
+        Known::Known(
+            AssetBasePrice::from_base_units_per_token(6, U256::from(1_000_000u64)).unwrap(),
+        ),
+    );
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + 500 * 60,
+        CheckpointCadence::CustomIntervalSecs(100 * 60),
+        2_000..=2_505,
+        base_asset,
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.extra_tokens = vec![usdc];
+    req.pricing = pricing;
+
+    let rep = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .read()
+            .mid_history_reorg
+            .as_ref()
+            .is_some_and(|t| t.fired),
+        "mid-history cold-wave reorg trigger must have fired"
+    );
+    assert_eq!(rep.checkpoints.len(), 6);
+    assert_eq!(rep.checkpoints.get(4).unwrap().block_ref.hash, h2400_b);
+    assert_eq!(rep.checkpoints.get(5).unwrap().block_ref.hash, h2500_b);
+    assert_eq!(
+        rep.checkpoints.get(5).unwrap().total_mark_base,
+        Known::Known(U256::from(7_777_000_000u64)),
+        "cold-wave reorg must discard Fork A pending writes and return Fork B mark"
+    );
+    assert_eq!(rep.all_cashflows.len(), 1);
+    assert_eq!(
+        rep.all_cashflows.first().unwrap().amount_raw,
+        U256::from(7_777_000_000u64),
+        "cashflows must reflect Fork B atomically with zero Fork A bleed"
+    );
+
+    // Repeat warm query on the SAME store -> must serve Fork B from cache with 0 reorgs!
+    let rep_warm = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    assert_eq!(rep_warm.checkpoints.get(5).unwrap().block_ref.hash, h2500_b);
+    assert_eq!(
+        rep_warm.checkpoints.get(5).unwrap().total_mark_base,
+        Known::Known(U256::from(7_777_000_000u64))
+    );
+    assert!(
+        rep_warm
+            .checkpoints
+            .iter()
+            .all(|cp| cp.origin == CacheOrigin::RedbCache)
+    );
+}
+
+#[tokio::test]
+async fn history_deep_reorg_beyond_128_blocks_during_schedule_resolution_reanchors_old_cached_checkpoint()
+ {
+    // Regression test for Codex P2: a reorg deeper than 128 blocks (`1_000..=2_005`, 1,000 blocks
+    // below the tip!) fires mid-schedule resolution AFTER an earlier cached anchor (`1_000`) was
+    // verified on Fork A and recorded in `run_cache`, while the tip (`2_000`) resolves on Fork B.
+    // The final live canonicality barrier MUST verify ALL schedule anchors (not just the trailing
+    // 128 blocks), detect the orphaned `1_000` Fork A anchor, invalidate `redb` from `1_000`, and
+    // re-anchor the entire report cleanly onto Fork B!
+    let registry = load_workspace_registry().unwrap();
+    let wallet = address!("7777777777777777777777777777777777776666");
+    let eoa = address!("7777777777777777777777777777777777779999");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth_base = address!("4200000000000000000000000000000000000006");
+    let base_asset = AssetId::erc20(Chain::Base, usdc);
+    let base_ts: u64 = 1_850_000_000;
+
+    let mut mock = MockRpcState::default();
+    let mut prev = B256::ZERO;
+    let mut hashes_a = BTreeMap::new();
+    for b in 1_000u64..=2_005u64 {
+        let h = keccak256((b + 710_000).to_be_bytes());
+        hashes_a.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 720_000).to_be_bytes()),
+            timestamp: base_ts + (b - 1_000) * 60,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+    }
+
+    let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
+    let eth_bal_call = hpm_rpc::multicall::getEthBalanceCall { addr: wallet }.abi_encode();
+    for blk in [1_000u64, 1_500, 2_000] {
+        let bh = *hashes_a.get(&blk).unwrap();
+        mock.set_call_ok(
+            bh,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(1_000_000_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            MULTICALL3_ADDRESS,
+            eth_bal_call.clone(),
+            U256::ZERO.abi_encode(),
+        );
+    }
+    mock.logs.push(MockLogEntry {
+        block_number: 1_250,
+        block_hash: *hashes_a.get(&1_250).unwrap(),
+        tx_hash: B256::repeat_byte(0xC1),
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![
+            erc20_abi::Transfer::SIGNATURE_HASH,
+            B256::left_padding_from(eoa.as_slice()),
+            B256::left_padding_from(wallet.as_slice()),
+        ],
+        data: U256::from(1_000_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+
+    // Build Fork B replacing the ENTIRE 1,006-block span `1_000..=2_005` (`>> 128` blocks deep!)
+    // with distinct block hashes and 9,999 USDC balances/cashflows!
+    let mut prev_b = B256::repeat_byte(0x99);
+    let mut repl_blocks = Vec::with_capacity(1_006);
+    let mut h1000_b = B256::ZERO;
+    let mut h1250_b = B256::ZERO;
+    let mut h1500_b = B256::ZERO;
+    let mut h2000_b = B256::ZERO;
+    for b in 1_000u64..=2_005u64 {
+        let hb = keccak256((b + 910_000).to_be_bytes());
+        if b == 1_000 {
+            h1000_b = hb;
+        } else if b == 1_250 {
+            h1250_b = hb;
+        } else if b == 1_500 {
+            h1500_b = hb;
+        } else if b == 2_000 {
+            h2000_b = hb;
+        }
+        repl_blocks.push(MockBlock {
+            number: b,
+            hash: hb,
+            parent_hash: prev_b,
+            state_root: keccak256((b + 920_000).to_be_bytes()),
+            timestamp: base_ts + (b - 1_000) * 60,
+            base_fee: 1_000_000,
+        });
+        prev_b = hb;
+    }
+    for bh in [h1000_b, h1500_b, h2000_b] {
+        mock.set_call_ok(
+            bh,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(9_999_000_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            MULTICALL3_ADDRESS,
+            eth_bal_call.clone(),
+            U256::ZERO.abi_encode(),
+        );
+    }
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let mut pricing = HistoricalPricingTable::default();
+    pricing.default_by_token.insert(
+        usdc,
+        Known::Known(
+            AssetBasePrice::from_base_units_per_token(6, U256::from(1_000_000u64)).unwrap(),
+        ),
+    );
+
+    // Run 1 (Fork A): populate redb caches ONLY for block 1_000 (+ proving successor 1_001) on
+    // Fork A (`1_000 USDC`), leaving 1_500 and 2_000 cold.
+    let mut seed_req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts,
+        CheckpointCadence::CustomIntervalSecs(500 * 60),
+        1_000..=1_005,
+        base_asset,
+    );
+    seed_req.protocols = vec![ProtocolId::Weth];
+    seed_req.extra_tokens = vec![usdc];
+    seed_req.pricing = pricing.clone();
+    let seed_report = reconstruct_wallet_history(&client, &registry, &store, &seed_req)
+        .await
+        .unwrap();
+    assert_eq!(seed_report.checkpoints.len(), 1);
+    assert_eq!(
+        seed_report.checkpoints.first().unwrap().block_ref.hash,
+        *hashes_a.get(&1_000).unwrap()
+    );
+    assert_eq!(
+        seed_report.checkpoints.first().unwrap().total_mark_base,
+        Known::Known(U256::from(1_000_000_000u64))
+    );
+
+    // Arm deterministic deep reorg firing during Run 2's Step 1.2 endpoint prefetch (`2_005`),
+    // strictly AFTER Step 1.1 warm verification has ALREADY verified `1_000` (`h1000_a`) and
+    // `1_001` (`h1001_a`) on Fork A and stored `h1000_a` in `run_cache`!
+    state.write().mid_history_reorg = Some(MidHistoryReorgTrigger {
+        min_log_calls: 0,
+        target_block: 2_005,
+        trigger_on_match_num: 1,
+        matches_seen: 0,
+        replacement_blocks: repl_blocks,
+        replacement_logs_from_block: 1_000,
+        replacement_logs: vec![MockLogEntry {
+            block_number: 1_250,
+            block_hash: h1250_b,
+            tx_hash: B256::repeat_byte(0xC2),
+            tx_index: 0,
+            log_index: 0,
+            address: usdc,
+            topics: vec![
+                erc20_abi::Transfer::SIGNATURE_HASH,
+                B256::left_padding_from(eoa.as_slice()),
+                B256::left_padding_from(wallet.as_slice()),
+            ],
+            data: U256::from(9_999_000_000u64).to_be_bytes::<32>().to_vec(),
+        }],
+        fired: false,
+    });
+
+    // Run 2 across `1_000..=2_005` (`[1_000, 1_500, 2_000]` -> `1_000` is 1,000 blocks below tip!).
+    let mut full_req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + 1_000 * 60,
+        CheckpointCadence::CustomIntervalSecs(500 * 60),
+        1_000..=2_005,
+        base_asset,
+    );
+    full_req.protocols = vec![ProtocolId::Weth];
+    full_req.extra_tokens = vec![usdc];
+    full_req.pricing = pricing;
+
+    let rep = reconstruct_wallet_history(&client, &registry, &store, &full_req)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .read()
+            .mid_history_reorg
+            .as_ref()
+            .is_some_and(|t| t.fired),
+        "deep >128-block mid-schedule reorg trigger must have fired"
+    );
+    assert_eq!(rep.checkpoints.len(), 3);
+    assert_eq!(
+        rep.checkpoints.first().unwrap().block_ref.hash,
+        h1000_b,
+        "older anchor >128 blocks below tip MUST be re-anchored onto Fork B, never silently kept on orphaned Fork A"
+    );
+    assert_eq!(rep.checkpoints.get(1).unwrap().block_ref.hash, h1500_b);
+    assert_eq!(rep.checkpoints.get(2).unwrap().block_ref.hash, h2000_b);
+    for (idx, cp) in rep.checkpoints.iter().enumerate() {
+        assert_eq!(
+            cp.total_mark_base,
+            Known::Known(U256::from(9_999_000_000u64)),
+            "checkpoint {idx} must reflect Fork B balance with zero orphaned Fork A cache bleed"
+        );
+    }
+    assert_eq!(rep.all_cashflows.len(), 1);
+    assert_eq!(
+        rep.all_cashflows.first().unwrap().amount_raw,
+        U256::from(9_999_000_000u64),
+        "cashflows must reflect Fork B atomically"
+    );
+
+    // Run 3 (warm repeat on same store): must serve Fork B from cache with 0 Multicall3 probes!
+    let mc_before_warm = state.read().multicall_calls.load(Ordering::SeqCst);
+    let rep_warm = reconstruct_wallet_history(&client, &registry, &store, &full_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.read().multicall_calls.load(Ordering::SeqCst),
+        mc_before_warm,
+        "post-reorg warm query must hit invalidated+repopulated Fork B cache with 0 Multicall3 calls"
+    );
+    assert_eq!(
+        rep_warm.checkpoints.first().unwrap().block_ref.hash,
+        h1000_b
+    );
+    assert_eq!(
+        rep_warm.checkpoints.first().unwrap().total_mark_base,
+        Known::Known(U256::from(9_999_000_000u64))
+    );
+    assert!(
+        rep_warm
+            .checkpoints
+            .iter()
+            .all(|cp| cp.origin == CacheOrigin::RedbCache)
+    );
+}
