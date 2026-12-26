@@ -7,12 +7,14 @@
 //! only inside a `binds` block (`E4102` elsewhere). Numeric builtins call `hpm-kernel`.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hasher};
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use hpm_domain::{AssetId, Bps, DiagCode, Diagnostic, SourceSpan};
 use hpm_execution_ir::model::Reversibility;
 use hpm_kernel::{BPS_DENOMINATOR, KernelMathError, Rounding, checked_mul_div_u256};
+use smallvec::SmallVec;
 
 use super::eval::{MapKey, RecipeError, RecipeValue, Scope};
 use super::{
@@ -170,7 +172,39 @@ impl BuiltinId {
     /// The builtin a recipe name calls.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|id| id.name() == name)
+        match name {
+            "min" => Some(Self::Min),
+            "max" => Some(Self::Max),
+            "mul_div" => Some(Self::MulDiv),
+            "mul_div_up" => Some(Self::MulDivUp),
+            "apply_bps" => Some(Self::ApplyBps),
+            "sum" => Some(Self::Sum),
+            "len" => Some(Self::Len),
+            "keys" => Some(Self::Keys),
+            "values" => Some(Self::Values),
+            "contains" => Some(Self::Contains),
+            "range" => Some(Self::Range),
+            "zero_address" => Some(Self::ZeroAddress),
+            "bytes32_zero" => Some(Self::Bytes32Zero),
+            "max_uint256" => Some(Self::MaxUint256),
+            "bytes" => Some(Self::Bytes),
+            "merge" => Some(Self::Merge),
+            "flatten" => Some(Self::Flatten),
+            "concat" => Some(Self::Concat),
+            "get" => Some(Self::Get),
+            "join_key" => Some(Self::JoinKey),
+            "sort_by" => Some(Self::SortBy),
+            "same_set" => Some(Self::SameSet),
+            "uint" => Some(Self::Uint),
+            "min_out" => Some(Self::MinOut),
+            "max_in" => Some(Self::MaxIn),
+            "native_if" => Some(Self::NativeIf),
+            "reversible" => Some(Self::Reversible),
+            "permanent" => Some(Self::Permanent),
+            "locked_until" => Some(Self::LockedUntil),
+            "queued_exit" => Some(Self::QueuedExit),
+            _ => None,
+        }
     }
 }
 
@@ -564,9 +598,11 @@ pub(super) fn apply(
             let list = args.list()?;
             sort_by(list, &args.text()?)
         }
-        BuiltinId::SameSet => Ok(RecipeValue::Bool(
-            address_set(args.list()?)? == address_set(args.list()?)?,
-        )),
+        BuiltinId::SameSet => {
+            let left = args.list()?;
+            let right = args.list()?;
+            Ok(RecipeValue::Bool(same_address_set(left, right)?))
+        }
         BuiltinId::ZeroAddress => Ok(RecipeValue::Address(Address::ZERO)),
         BuiltinId::Bytes32Zero => Ok(RecipeValue::FixedBytes(B256::ZERO, 32)),
         BuiltinId::MaxUint256 => Ok(uint(U256::MAX)),
@@ -849,12 +885,18 @@ fn merge(maps: Vec<RecipeValue>) -> Result<RecipeValue, RecipeError> {
 
 /// The elements of `lists`, in order.
 fn flatten(lists: Vec<RecipeValue>) -> Result<RecipeValue, RecipeError> {
-    let mut flat = Vec::new();
-    for list in lists {
+    let mut total = 0usize;
+    for list in &lists {
         let RecipeValue::List(items) = list else {
             return Err(RecipeError::Kind { expected: "a list" });
         };
-        flat.extend(items);
+        total = total.saturating_add(items.len());
+    }
+    let mut flat = Vec::with_capacity(total);
+    for list in lists {
+        if let RecipeValue::List(items) = list {
+            flat.extend(items);
+        }
     }
     Ok(RecipeValue::List(flat))
 }
@@ -873,29 +915,44 @@ fn canonical_text(part: RecipeValue) -> Result<String, RecipeError> {
 }
 
 fn sort_by(list: Vec<RecipeValue>, field: &str) -> Result<RecipeValue, RecipeError> {
-    let mut keyed = list
-        .into_iter()
-        .map(|item| Ok((sort_key(&item, field)?, item)))
-        .collect::<Result<Vec<_>, RecipeError>>()?;
+    let mut keyed = Vec::with_capacity(list.len());
+    let mut cached_pos: Option<usize> = None;
+    for item in list {
+        let key = sort_key(&item, field, &mut cached_pos)?;
+        keyed.push((key, item));
+    }
     keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
     Ok(RecipeValue::List(
         keyed.into_iter().map(|(_, item)| item).collect(),
     ))
 }
 
-fn sort_key(item: &RecipeValue, field: &str) -> Result<MapKey, RecipeError> {
+fn sort_key(
+    item: &RecipeValue,
+    field: &str,
+    cached_pos: &mut Option<usize>,
+) -> Result<MapKey, RecipeError> {
     let RecipeValue::Tuple(fields) = item else {
         return Err(RecipeError::Kind {
             expected: "a tuple",
         });
     };
-    let value = fields
-        .iter()
-        .find(|(name, _)| name.as_deref() == Some(field))
-        .map(|(_, value)| value)
-        .ok_or_else(|| RecipeError::MissingKey {
-            key: String::from(field),
-        })?;
+    let value = if let Some(pos) = *cached_pos
+        && let Some((name, value)) = fields.get(pos)
+        && name.as_deref() == Some(field)
+    {
+        value
+    } else {
+        let (pos, (_, value)) = fields
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _))| name.as_deref() == Some(field))
+            .ok_or_else(|| RecipeError::MissingKey {
+                key: String::from(field),
+            })?;
+        *cached_pos = Some(pos);
+        value
+    };
     match value {
         RecipeValue::Address(_) | RecipeValue::Uint(_) => MapKey::from_ref(value),
         _ => Err(RecipeError::Kind {
@@ -904,16 +961,103 @@ fn sort_key(item: &RecipeValue, field: &str) -> Result<MapKey, RecipeError> {
     }
 }
 
-fn address_set(items: Vec<RecipeValue>) -> Result<BTreeSet<Address>, RecipeError> {
-    items
-        .into_iter()
-        .map(|item| match item {
-            RecipeValue::Address(address) => Ok(address),
-            _ => Err(RecipeError::Kind {
+/// Fast deterministic 64-bit FNV-1a hasher for bounded recipe address sets (`<= MAX_WORK`).
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h ^ u64::from_ne_bytes(chunk)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        for &byte in remainder {
+            h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h ^ (h >> 33);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AddressBuildHasher;
+
+impl BuildHasher for AddressBuildHasher {
+    type Hasher = AddressHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        AddressHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+fn same_address_set(left: Vec<RecipeValue>, right: Vec<RecipeValue>) -> Result<bool, RecipeError> {
+    if left.len() <= 32 && right.len() <= 32 {
+        let mut left_addrs: SmallVec<[Address; 32]> = SmallVec::new();
+        for item in left {
+            let RecipeValue::Address(address) = item else {
+                return Err(RecipeError::Kind {
+                    expected: "an address",
+                });
+            };
+            left_addrs.push(address);
+        }
+        let mut right_addrs: SmallVec<[Address; 32]> = SmallVec::new();
+        for item in right {
+            let RecipeValue::Address(address) = item else {
+                return Err(RecipeError::Kind {
+                    expected: "an address",
+                });
+            };
+            right_addrs.push(address);
+        }
+        left_addrs.sort_unstable();
+        left_addrs.dedup();
+        right_addrs.sort_unstable();
+        right_addrs.dedup();
+        return Ok(left_addrs.as_slice() == right_addrs.as_slice());
+    }
+
+    let mut seen: HashMap<Address, bool, AddressBuildHasher> =
+        HashMap::with_capacity_and_hasher(left.len(), AddressBuildHasher);
+    for item in left {
+        let RecipeValue::Address(address) = item else {
+            return Err(RecipeError::Kind {
                 expected: "an address",
-            }),
-        })
-        .collect()
+            });
+        };
+        seen.insert(address, false);
+    }
+    let mut unmatched = seen.len();
+    let mut right_iter = right.into_iter();
+    for item in &mut right_iter {
+        let RecipeValue::Address(address) = item else {
+            return Err(RecipeError::Kind {
+                expected: "an address",
+            });
+        };
+        let Some(matched) = seen.get_mut(&address) else {
+            for rest in right_iter {
+                if !matches!(rest, RecipeValue::Address(_)) {
+                    return Err(RecipeError::Kind {
+                        expected: "an address",
+                    });
+                }
+            }
+            return Ok(false);
+        };
+        if !*matched {
+            *matched = true;
+            unmatched = unmatched.saturating_sub(1);
+        }
+    }
+    Ok(unmatched == 0)
 }
 
 /// Decodes hex text with an optional `0x` prefix; the empty text is empty bytes.
@@ -1366,5 +1510,171 @@ mod tests {
     #[test]
     fn fixture_addresses_are_distinct() {
         assert_ne!(POOL, TOKEN);
+    }
+
+    #[test]
+    fn builtin_from_name_round_trips_all_variants() {
+        for id in BuiltinId::ALL {
+            assert_eq!(BuiltinId::from_name(id.name()), Some(id));
+        }
+        for reserved in RESERVED_BUILTINS {
+            assert_eq!(BuiltinId::from_name(reserved), None);
+        }
+        assert_eq!(BuiltinId::from_name(""), None);
+        assert_eq!(BuiltinId::from_name("not_a_builtin"), None);
+    }
+
+    #[test]
+    fn same_set_handles_inline_and_spilled_lists_with_duplicates() {
+        let fixture = Fixture::new();
+        let make_addr = |idx: u16| {
+            let mut bytes = [0u8; 20];
+            let hi_lo = idx.to_be_bytes();
+            bytes[18] = hi_lo[0];
+            bytes[19] = hi_lo[1];
+            RecipeValue::Address(Address::from(bytes))
+        };
+
+        for distinct_count in [12u16, 48u16] {
+            let mut left = Vec::new();
+            let mut right = Vec::new();
+            for i in 0..distinct_count {
+                left.push(make_addr(i));
+                if i % 3 == 0 {
+                    left.push(make_addr(i));
+                }
+            }
+            for i in (0..distinct_count).rev() {
+                right.push(make_addr(i));
+                if i % 4 == 0 {
+                    right.push(make_addr(i));
+                }
+            }
+            assert_eq!(
+                apply(
+                    BuiltinId::SameSet,
+                    vec![
+                        RecipeValue::List(left.clone()),
+                        RecipeValue::List(right.clone()),
+                    ],
+                    &fixture.scope(),
+                ),
+                Ok(RecipeValue::Bool(true)),
+            );
+
+            right.push(make_addr(distinct_count));
+            assert_eq!(
+                apply(
+                    BuiltinId::SameSet,
+                    vec![
+                        RecipeValue::List(left.clone()),
+                        RecipeValue::List(right.clone()),
+                    ],
+                    &fixture.scope(),
+                ),
+                Ok(RecipeValue::Bool(false)),
+            );
+
+            // Trailing non-address after an unmatched address must still return Kind error.
+            let mut bad_right = right;
+            bad_right.push(uint(99));
+            assert_eq!(
+                apply(
+                    BuiltinId::SameSet,
+                    vec![RecipeValue::List(left), RecipeValue::List(bad_right)],
+                    &fixture.scope(),
+                ),
+                Err(RecipeError::Kind {
+                    expected: "an address",
+                }),
+            );
+        }
+
+        assert_eq!(
+            apply(
+                BuiltinId::SameSet,
+                vec![
+                    RecipeValue::List(vec![uint(1)]),
+                    RecipeValue::List(Vec::new()),
+                ],
+                &fixture.scope(),
+            ),
+            Err(RecipeError::Kind {
+                expected: "an address",
+            }),
+        );
+    }
+
+    #[test]
+    fn sort_by_handles_heterogeneous_tuple_field_orderings() {
+        let fixture = Fixture::new();
+        let row0 = RecipeValue::Tuple(vec![
+            (Some(String::from("a")), uint(100)),
+            (Some(String::from("k")), uint(30)),
+        ]);
+        let row1 = RecipeValue::Tuple(vec![
+            (Some(String::from("k")), uint(10)),
+            (Some(String::from("a")), uint(200)),
+        ]);
+        let row2 = RecipeValue::Tuple(vec![
+            (Some(String::from("x")), uint(1)),
+            (Some(String::from("y")), uint(2)),
+            (Some(String::from("k")), uint(20)),
+        ]);
+        let sorted = apply(
+            BuiltinId::SortBy,
+            vec![
+                RecipeValue::List(vec![row0.clone(), row1.clone(), row2.clone()]),
+                text("k"),
+            ],
+            &fixture.scope(),
+        )
+        .expect("heterogeneous field order sorts");
+        assert_eq!(sorted, RecipeValue::List(vec![row1, row2, row0]));
+
+        let missing = apply(
+            BuiltinId::SortBy,
+            vec![
+                RecipeValue::List(vec![RecipeValue::Tuple(vec![(
+                    Some(String::from("other")),
+                    uint(1),
+                )])]),
+                text("k"),
+            ],
+            &fixture.scope(),
+        );
+        assert_eq!(
+            missing,
+            Err(RecipeError::MissingKey {
+                key: String::from("k"),
+            }),
+        );
+    }
+
+    #[test]
+    fn flatten_rejects_non_list_inner_items() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            apply(
+                BuiltinId::Flatten,
+                vec![RecipeValue::List(vec![
+                    RecipeValue::List(vec![uint(1), uint(2)]),
+                    RecipeValue::List(vec![uint(3)]),
+                ])],
+                &fixture.scope(),
+            ),
+            Ok(RecipeValue::List(vec![uint(1), uint(2), uint(3)])),
+        );
+        assert_eq!(
+            apply(
+                BuiltinId::Flatten,
+                vec![RecipeValue::List(vec![
+                    RecipeValue::List(vec![uint(1)]),
+                    uint(2),
+                ])],
+                &fixture.scope(),
+            ),
+            Err(RecipeError::Kind { expected: "a list" }),
+        );
     }
 }

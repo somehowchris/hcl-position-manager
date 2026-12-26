@@ -1,6 +1,7 @@
 //! Provider resource headers and schema attributes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use alloy_primitives::{B256, U256};
 use hpm_domain::{Bps, Chain, DiagCode, Diagnostic, ResourceAddress, ResourceTypeRef, SourceSpan};
@@ -86,11 +87,23 @@ impl CompiledResource {
     /// Returns the typed action recipe for `(chain, key)`.
     #[must_use]
     pub fn action(&self, chain: Chain, key: &TransitionKey) -> Option<&ProviderAction> {
-        // BTreeMap<(Chain, TransitionKey), _> requires a key ref without cloning TransitionKey.
-        self.actions
-            .iter()
-            .find(|((c, k), _)| *c == chain && k == key)
-            .map(|(_, action)| action)
+        match key {
+            TransitionKey::Create => self.actions.get(&(chain, TransitionKey::Create)),
+            TransitionKey::Increase => self.actions.get(&(chain, TransitionKey::Increase)),
+            TransitionKey::Decrease => self.actions.get(&(chain, TransitionKey::Decrease)),
+            TransitionKey::Harvest => self.actions.get(&(chain, TransitionKey::Harvest)),
+            TransitionKey::Destroy => self.actions.get(&(chain, TransitionKey::Destroy)),
+            TransitionKey::Update(name) => self
+                .actions
+                .range((
+                    Bound::Excluded((chain, TransitionKey::Decrease)),
+                    Bound::Excluded((chain, TransitionKey::Harvest)),
+                ))
+                .find(|((_, candidate), _)| {
+                    matches!(candidate, TransitionKey::Update(other) if other == name)
+                })
+                .map(|(_, action)| action),
+        }
     }
 }
 
@@ -867,41 +880,67 @@ fn check_successors(
     transitions: &BTreeSet<TransitionKey>,
     followed_by: &BTreeMap<TransitionKey, Vec<AttrName>>,
 ) -> Result<(), Diagnostic> {
-    for list in followed_by.values() {
+    if followed_by.is_empty() {
+        return Ok(());
+    }
+    let mut update_ids: BTreeMap<&str, usize> = BTreeMap::new();
+    for key in transitions {
+        if let TransitionKey::Update(attr) = key {
+            let id = update_ids.len();
+            update_ids.insert(attr.as_str(), id);
+        }
+    }
+    let update_count = update_ids.len();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); update_count];
+    let mut remaining_deps: Vec<usize> = vec![0; update_count];
+    for (key, list) in followed_by {
+        let source_update = match key {
+            TransitionKey::Update(attr) => update_ids.get(attr.as_str()).copied(),
+            TransitionKey::Create
+            | TransitionKey::Increase
+            | TransitionKey::Decrease
+            | TransitionKey::Harvest
+            | TransitionKey::Destroy => None,
+        };
         for attr in list {
-            if !transitions.contains(&TransitionKey::Update(attr.clone())) {
+            let Some(&target_id) = update_ids.get(attr.as_str()) else {
                 return Err(error(
                     DiagCode::E2107,
                     block.ident_span,
                     format!("followed_by has no update action for {attr}"),
                 ));
+            };
+            if let Some(source_id) = source_update {
+                if let Some(slot) = dependents.get_mut(target_id) {
+                    slot.push(source_id);
+                }
+                if let Some(count) = remaining_deps.get_mut(source_id) {
+                    *count = count.saturating_add(1);
+                }
             }
         }
     }
-    let mut added: BTreeSet<&TransitionKey> = transitions
-        .iter()
-        .filter(|key| !followed_by.contains_key(*key))
-        .collect();
-    loop {
-        let ready: Vec<_> = followed_by
-            .iter()
-            .filter_map(|(key, refs)| {
-                if added.contains(key)
-                    || !refs
-                        .iter()
-                        .all(|attr| added.contains(&TransitionKey::Update(attr.clone())))
-                {
-                    return None;
-                }
-                Some(key)
-            })
-            .collect();
-        if ready.is_empty() {
-            break;
+    let mut ready: Vec<usize> = Vec::with_capacity(update_count);
+    for (id, &deps) in remaining_deps.iter().enumerate() {
+        if deps == 0 {
+            ready.push(id);
         }
-        added.extend(ready);
     }
-    if added.len() != transitions.len() {
+    let mut resolved: usize = 0;
+    while let Some(node) = ready.pop() {
+        resolved = resolved.saturating_add(1);
+        if let Some(waiters) = dependents.get(node) {
+            for &dependent in waiters {
+                if let Some(count) = remaining_deps.get_mut(dependent) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        ready.push(dependent);
+                    }
+                }
+            }
+        }
+    }
+    if resolved != update_count {
         return Err(error(
             DiagCode::E4103,
             block.ident_span,
@@ -1182,4 +1221,216 @@ pub(super) fn validate_fields(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::RangeSlice;
+    use hpm_domain::FileId;
+    use hpm_execution_ir::model::Completion;
+    use hpm_hcl_test_helpers::dummy_block;
+
+    mod hpm_hcl_test_helpers {
+        use super::*;
+
+        pub(super) fn dummy_block() -> BlockNode {
+            BlockNode {
+                kind: BlockKind::Resource,
+                ident: hpm_domain::Sym(0),
+                ident_span: SourceSpan::new(FileId(0), 0, 8),
+                labels: RangeSlice { start: 0, len: 0 },
+                attrs: RangeSlice { start: 0, len: 0 },
+                blocks: RangeSlice { start: 0, len: 0 },
+                span: SourceSpan::new(FileId(0), 0, 8),
+            }
+        }
+    }
+
+    fn attr_name(name: &str) -> AttrName {
+        AttrName::new(name).expect("valid attr name")
+    }
+
+    #[test]
+    fn check_successors_unknown_target_preserves_first_e2107_order() {
+        let block = dummy_block();
+        let transitions = BTreeSet::from([
+            TransitionKey::Create,
+            TransitionKey::Update(attr_name("alpha")),
+            TransitionKey::Update(attr_name("beta")),
+        ]);
+        let mut followed_by = BTreeMap::new();
+        followed_by.insert(
+            TransitionKey::Create,
+            vec![attr_name("alpha"), attr_name("missing_from_create")],
+        );
+        followed_by.insert(
+            TransitionKey::Update(attr_name("alpha")),
+            vec![attr_name("missing_from_update")],
+        );
+
+        // `TransitionKey::Create` sorts before `TransitionKey::Update(_)`, so its missing target
+        // must be reported first.
+        let err = check_successors(&block, &transitions, &followed_by).expect_err("missing target");
+        assert_eq!(err.code, DiagCode::E2107);
+        assert!(
+            err.message.contains("missing_from_create"),
+            "unexpected E2107 message: {}",
+            err.message
+        );
+
+        // Fixing Create's list reports Update("alpha")'s missing target next.
+        followed_by.insert(TransitionKey::Create, vec![attr_name("alpha")]);
+        let err2 = check_successors(&block, &transitions, &followed_by).expect_err("second miss");
+        assert_eq!(err2.code, DiagCode::E2107);
+        assert!(err2.message.contains("missing_from_update"));
+    }
+
+    #[test]
+    fn check_successors_detects_cycles_and_accepts_150_action_chain() {
+        let block = dummy_block();
+
+        // 2-node cycle: u0 -> u1 -> u0.
+        let u0 = attr_name("u0");
+        let u1 = attr_name("u1");
+        let two_transitions = BTreeSet::from([
+            TransitionKey::Update(u0.clone()),
+            TransitionKey::Update(u1.clone()),
+        ]);
+        let two_cycle = BTreeMap::from([
+            (TransitionKey::Update(u0.clone()), vec![u1.clone()]),
+            (TransitionKey::Update(u1), vec![u0.clone()]),
+        ]);
+        let cycle_err = check_successors(&block, &two_transitions, &two_cycle).expect_err("cycle");
+        assert_eq!(cycle_err.code, DiagCode::E4103);
+
+        // Self-loop: u0 -> u0.
+        let self_loop = BTreeMap::from([(TransitionKey::Update(u0.clone()), vec![u0.clone()])]);
+        let self_err = check_successors(
+            &block,
+            &BTreeSet::from([TransitionKey::Update(u0)]),
+            &self_loop,
+        )
+        .expect_err("self-loop");
+        assert_eq!(self_err.code, DiagCode::E4103);
+
+        // 150-action acyclic chain + Create -> u0.
+        let mut transitions = BTreeSet::from([TransitionKey::Create]);
+        let mut followed_by = BTreeMap::new();
+        followed_by.insert(TransitionKey::Create, vec![attr_name("u0")]);
+        for i in 0usize..150 {
+            let cur = attr_name(&format!("u{i}"));
+            transitions.insert(TransitionKey::Update(cur.clone()));
+            let next_idx = i.saturating_add(1);
+            if next_idx < 150 {
+                followed_by.insert(
+                    TransitionKey::Update(cur),
+                    vec![attr_name(&format!("u{next_idx}"))],
+                );
+            }
+        }
+        assert_eq!(check_successors(&block, &transitions, &followed_by), Ok(()));
+    }
+
+    #[test]
+    fn compiled_resource_action_matches_all_transition_keys_across_chains() {
+        let type_ref = ResourceTypeRef {
+            module_source: String::from("test/provider.hcl"),
+            module_sha256: B256::ZERO,
+            resource: String::from("vault"),
+        };
+        let header = ResourceHeader {
+            spec: ResourceSpec {
+                type_ref,
+                identity: IdentityKind::Derived,
+                fungibility: Fungibility::Fungible,
+                funding: FundingMode::Single,
+                initial: InitialPolicy::Refused,
+                absorbs: AbsorbsDecl::Undeclared,
+                chains: Chain::ALL.into_iter().collect(),
+                attrs: BTreeMap::new(),
+                transitions: BTreeSet::new(),
+                followed_by: BTreeMap::new(),
+                discovery: Discovery::Absent,
+                destroy: DestroyMode::Action,
+            },
+            fields: BTreeMap::new(),
+            observations: BTreeMap::new(),
+        };
+        let dummy_rev = TypedExpr {
+            ty: RecipeType::Reversibility,
+            span: SourceSpan::new(FileId(0), 0, 0),
+            node: recipe::Node::Literal(recipe::Literal::Bool(true)),
+        };
+
+        let keys = [
+            TransitionKey::Create,
+            TransitionKey::Increase,
+            TransitionKey::Decrease,
+            TransitionKey::Update(attr_name("alpha")),
+            TransitionKey::Update(attr_name("beta")),
+            TransitionKey::Harvest,
+            TransitionKey::Destroy,
+        ];
+        let mut actions = BTreeMap::new();
+        let mut gas_counter = 10_000u64;
+        for chain in [Chain::EthereumMainnet, Chain::Base, Chain::ArbitrumOne] {
+            for key in &keys {
+                gas_counter = gas_counter.saturating_add(1);
+                actions.insert(
+                    (chain, key.clone()),
+                    ProviderAction {
+                        key: key.clone(),
+                        consumes: Vec::new(),
+                        yields: Vec::new(),
+                        approves: Vec::new(),
+                        followed_by: Vec::new(),
+                        completion: Completion::Immediate,
+                        reversibility: dummy_rev.clone(),
+                        gas_hint: gas_counter,
+                        quotes: Vec::new(),
+                        vars: Vec::new(),
+                        calls: Vec::new(),
+                        preconditions: Vec::new(),
+                        verifies: Vec::new(),
+                        binds: None,
+                        yields_discovered: Vec::new(),
+                    },
+                );
+            }
+        }
+        let resource = CompiledResource {
+            header,
+            absorbs: BTreeMap::new(),
+            funding: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            valuations: BTreeMap::new(),
+            actions,
+        };
+
+        let mut expected_gas = 10_000u64;
+        for chain in [Chain::EthereumMainnet, Chain::Base, Chain::ArbitrumOne] {
+            for key in &keys {
+                expected_gas = expected_gas.saturating_add(1);
+                let found = resource.action(chain, key).expect("action present");
+                assert_eq!(found.gas_hint, expected_gas);
+                assert_eq!(&found.key, key);
+            }
+            assert!(
+                resource
+                    .action(chain, &TransitionKey::Update(attr_name("missing")))
+                    .is_none()
+            );
+        }
+        assert!(
+            resource
+                .action(Chain::Optimism, &TransitionKey::Create)
+                .is_none()
+        );
+        assert!(
+            resource
+                .action(Chain::Optimism, &TransitionKey::Update(attr_name("alpha")))
+                .is_none()
+        );
+    }
 }

@@ -20,7 +20,7 @@
 pub mod builtins;
 pub mod eval;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -30,6 +30,7 @@ use hpm_domain::{DiagCode, Diagnostic, FileId, SourceSpan, Sym};
 use hpm_execution_ir::model::{
     AbiScalar, AbiShape, ArgPath, ArgStep, FundingMode, IdentityKind, InitialPolicy, TransitionKey,
 };
+use smallvec::SmallVec;
 
 pub use builtins::{BuiltinId, RESERVED_BUILTINS};
 pub use eval::{
@@ -316,7 +317,21 @@ impl Root {
     /// The root a keyword names.
     #[must_use]
     pub fn from_keyword(keyword: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|root| root.keyword() == keyword)
+        match keyword {
+            "self" => Some(Self::SelfRef),
+            "read" => Some(Self::Read),
+            "snapshot" => Some(Self::Snapshot),
+            "contract" => Some(Self::Contract),
+            "deployment" => Some(Self::Deployment),
+            "each" => Some(Self::Each),
+            "quote" => Some(Self::Quote),
+            "plan" => Some(Self::Plan),
+            "vars" => Some(Self::Vars),
+            "pending" => Some(Self::Pending),
+            "log" => Some(Self::Log),
+            "pool" => Some(Self::Pool),
+            _ => None,
+        }
     }
 }
 
@@ -508,8 +523,11 @@ impl Lowering<'_> {
     }
 
     fn object(&self, entries: RangeSlice, span: SourceSpan) -> Result<RecipeExpr, Diagnostic> {
-        let mut fields: Vec<(String, RecipeExpr)> = Vec::new();
-        for entry in self.arena.object_entries(entries) {
+        let entry_slice = self.arena.object_entries(entries);
+        let mut fields: Vec<(String, RecipeExpr)> = Vec::with_capacity(entry_slice.len());
+        let mut seen_by_hash: Option<HashMap<u64, SmallVec<[usize; 2]>>> =
+            (entry_slice.len() > 16).then(|| HashMap::with_capacity(entry_slice.len()));
+        for entry in entry_slice {
             let name = match entry.key {
                 ObjectKeyKind::Ident(sym) => self.text(sym, entry.key_span)?,
                 ObjectKeyKind::Expr(key) => match self.expr(key)? {
@@ -525,13 +543,22 @@ impl Lowering<'_> {
                     }
                 },
             };
-            if fields.iter().any(|(existing, _)| *existing == name) {
+            let is_duplicate = seen_by_hash.as_ref().map_or_else(
+                || fields.iter().any(|(existing, _)| *existing == name),
+                |seen| has_duplicate_field(&fields, seen, fnv1a_hash(&name), &name),
+            );
+            if is_duplicate {
                 return Err(type_error(
                     entry.key_span,
                     format!("field `{name}` is set twice"),
                 ));
             }
-            fields.push((name, self.expr(entry.value)?));
+            let value = self.expr(entry.value)?;
+            let new_idx = fields.len();
+            if let Some(seen) = seen_by_hash.as_mut() {
+                seen.entry(fnv1a_hash(&name)).or_default().push(new_idx);
+            }
+            fields.push((name, value));
         }
         Ok(RecipeExpr::Object { fields, span })
     }
@@ -875,8 +902,7 @@ impl RecipeType {
             (Self::Map(key, value), Self::Map(want_key, want_value)) => {
                 key.fits(want_key) && value.fits(want_value)
             }
-            (Self::Tuple(fields), Self::Tuple(want)) => tuple_pairs(fields, want)
-                .is_some_and(|pairs| pairs.iter().all(|(field, want)| field.fits(want))),
+            (Self::Tuple(fields), Self::Tuple(want)) => tuple_types_match(fields, want, Self::fits),
             _ => self == expected,
         }
     }
@@ -962,32 +988,77 @@ impl RecipeType {
     }
 }
 
-/// Pairs the fields of `fields` with those of `want`: by name when both are fully named (in
-/// `fields`' order), else by position with equal names.
-fn tuple_pairs<'t>(
-    fields: &'t [(Option<String>, RecipeType)],
-    want: &'t [(Option<String>, RecipeType)],
-) -> Option<Vec<(&'t RecipeType, &'t RecipeType)>> {
-    if fields.len() != want.len() {
-        return None;
+/// Deterministic 64-bit FNV-1a hash used for large object/tuple field deduplication.
+fn fnv1a_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in text.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let all_named = |list: &[(Option<String>, RecipeType)]| list.iter().all(|(n, _)| n.is_some());
-    if all_named(fields) && all_named(want) {
-        fields
-            .iter()
-            .map(|(name, field)| {
-                want.iter()
-                    .find(|(other, _)| other == name)
-                    .map(|(_, other)| (field, other))
-            })
-            .collect()
-    } else {
-        fields
+    hash
+}
+
+/// Checks whether `name` already exists in `fields` using a hash-bucket index with exact string
+/// verification to handle hash collisions soundly.
+fn has_duplicate_field<T>(
+    fields: &[(String, T)],
+    seen: &HashMap<u64, SmallVec<[usize; 2]>>,
+    hash: u64,
+    name: &str,
+) -> bool {
+    seen.get(&hash).is_some_and(|bucket| {
+        bucket.iter().any(|&idx| {
+            fields
+                .get(idx)
+                .is_some_and(|(existing, _)| existing == name)
+        })
+    })
+}
+
+/// Checks whether every paired field of `fields` and `want` satisfies `pred`, without allocating
+/// an intermediate pair vector. Uses O(F) positional matching when names align, zero-alloc scans
+/// for small tuples (`<= 16`), and an O(F) `HashMap` lookup for larger reordered named tuples.
+fn tuple_types_match<R>(
+    fields: &[(Option<String>, RecipeType)],
+    want: &[(Option<String>, R)],
+    pred: impl Fn(&RecipeType, &R) -> bool,
+) -> bool {
+    if fields.len() != want.len() {
+        return false;
+    }
+    if fields
+        .iter()
+        .zip(want)
+        .all(|((left, _), (right, _))| left == right)
+    {
+        return fields
             .iter()
             .zip(want)
-            .map(|((name, field), (other, want))| (name == other).then_some((field, want)))
-            .collect()
+            .all(|((_, field), (_, want_ty))| pred(field, want_ty));
     }
+    let all_named =
+        fields.iter().all(|(n, _)| n.is_some()) && want.iter().all(|(n, _)| n.is_some());
+    if !all_named {
+        return false;
+    }
+    if fields.len() <= 16 {
+        return fields.iter().all(|(name, field)| {
+            want.iter()
+                .find(|(other, _)| other == name)
+                .is_some_and(|(_, other)| pred(field, other))
+        });
+    }
+    let mut want_by_name: HashMap<&str, &R> = HashMap::with_capacity(want.len());
+    for (name, want_ty) in want {
+        if let Some(name) = name.as_deref() {
+            want_by_name.entry(name).or_insert(want_ty);
+        }
+    }
+    fields.iter().all(|(name, field)| {
+        name.as_deref()
+            .and_then(|n| want_by_name.get(n).copied())
+            .is_some_and(|other| pred(field, other))
+    })
 }
 
 impl fmt::Display for RecipeType {
@@ -1576,13 +1647,11 @@ impl Checker<'_> {
             ),
             RecipeExpr::List { items, span } => list(self.checks(items)?, *span),
             RecipeExpr::Object { fields, span } => {
-                let fields = fields
-                    .iter()
-                    .map(|(name, value)| {
-                        Ok((Some(String::from(name.as_str())), self.check(value)?))
-                    })
-                    .collect::<Result<Vec<_>, Diagnostic>>()?;
-                Ok(tuple(fields, *span))
+                let mut typed = Vec::with_capacity(fields.len());
+                for (name, value) in fields {
+                    typed.push((Some(String::from(name.as_str())), self.check(value)?));
+                }
+                Ok(tuple(typed, *span))
             }
             RecipeExpr::For(comprehension) => self.comprehension(comprehension),
             RecipeExpr::Builtin { id, args, span } => {
@@ -1601,7 +1670,11 @@ impl Checker<'_> {
     }
 
     fn checks(&mut self, exprs: &[RecipeExpr]) -> Result<Vec<TypedExpr>, Diagnostic> {
-        exprs.iter().map(|expr| self.check(expr)).collect()
+        let mut out = Vec::with_capacity(exprs.len());
+        for expr in exprs {
+            out.push(self.check(expr)?);
+        }
+        Ok(out)
     }
 
     fn local(&self, name: &str, span: SourceSpan) -> Result<TypedExpr, Diagnostic> {
@@ -1927,13 +2000,20 @@ impl Checker<'_> {
                 },
             ));
         }
-        let candidates: Vec<&Arc<AbiFunction>> = overloads
-            .iter()
-            .filter(|candidate| accepts(candidate, &args))
-            .collect();
-        let selected = match candidates.as_slice() {
-            [selected] => *selected,
-            [] => {
+        let mut selected: Option<&Arc<AbiFunction>> = None;
+        let mut ambiguous = false;
+        for candidate in overloads {
+            if accepts(candidate, &args) {
+                if selected.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                selected = Some(candidate);
+            }
+        }
+        let selected = match (selected, ambiguous) {
+            (Some(selected), false) => selected,
+            (None, _) => {
                 return Err(error(
                     DiagCode::E3101,
                     span,
@@ -1946,7 +2026,7 @@ impl Checker<'_> {
                     ),
                 ));
             }
-            _ => {
+            (Some(_), true) => {
                 return Err(error(
                     DiagCode::E3101,
                     span,
@@ -1959,17 +2039,11 @@ impl Checker<'_> {
         let AbiShape::Tuple(params) = &selected.inputs else {
             return Err(type_error(span, "function parameters are not a tuple"));
         };
-        let args = params
-            .iter()
-            .zip(args)
-            .map(|((_, param), arg)| {
-                coerce_abi(
-                    arg,
-                    &RecipeType::of_shape(param, Provenance::PinnedRead),
-                    DiagCode::E3101,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut coerced_args = Vec::with_capacity(params.len());
+        for ((_, param), arg) in params.iter().zip(args) {
+            coerced_args.push(coerce_abi_shape(arg, param, DiagCode::E3101)?);
+        }
+        let args = coerced_args;
         let result = RecipeType::of_shape(
             output_value_shape(&selected.outputs),
             Provenance::PinnedRead,
@@ -1985,112 +2059,452 @@ impl Checker<'_> {
     }
 }
 
+/// Controls whether ABI-boundary unit conversions (`quantity`/`bps` -> `uint`) are admitted
+/// during direct [`AbiShape`] checking and coercion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapeCoerceMode {
+    /// Standard recipe coercions only (also used inside list elements below depth 1).
+    Strict,
+    /// ABI call boundary: also admits `quantity`/`bps` -> `uint`, `list<quantity|bps>` -> `uint[]`,
+    /// and recurses into struct tuple fields.
+    AbiBoundary,
+}
+
 /// Whether `function` takes `args`, with the implicit coercions (including `quantity`/`bps` ->
-/// ABI `uint` at the contract boundary).
+/// ABI `uint` at the contract boundary), checked directly against [`AbiShape`] without
+/// materializing intermediate [`RecipeType`] trees.
 fn accepts(function: &AbiFunction, args: &[TypedExpr]) -> bool {
     match &function.inputs {
         AbiShape::Tuple(params) => {
             params.len() == args.len()
                 && params.iter().zip(args).all(|((_, param), arg)| {
-                    can_coerce_abi(arg, &RecipeType::of_shape(param, Provenance::PinnedRead))
+                    can_coerce_shape(arg, param, ShapeCoerceMode::AbiBoundary)
                 })
         }
         AbiShape::Scalar(_) | AbiShape::Array(_) | AbiShape::FixedArray(..) => false,
     }
 }
 
-fn can_coerce_abi(expr: &TypedExpr, target: &RecipeType) -> bool {
-    if can_coerce(expr, target) {
+/// Whether `ty` fits `shape` directly (equivalent to `ty.fits(&RecipeType::of_shape(shape, ..))`).
+fn ty_fits_shape(ty: &RecipeType, shape: &AbiShape) -> bool {
+    if *ty == RecipeType::Nothing {
         return true;
     }
-    match (&expr.ty, target) {
-        (RecipeType::Quantity | RecipeType::Bps, RecipeType::Uint) => true,
-        (RecipeType::List(item), RecipeType::List(want)) => {
-            matches!(
-                (&**item, &**want),
-                (RecipeType::Quantity | RecipeType::Bps, RecipeType::Uint)
-            )
+    match (ty, shape) {
+        (RecipeType::Bool, AbiShape::Scalar(AbiScalar::Bool))
+        | (RecipeType::Uint, AbiShape::Scalar(AbiScalar::Uint(_)))
+        | (RecipeType::Int, AbiShape::Scalar(AbiScalar::Int(_)))
+        | (RecipeType::Address(_), AbiShape::Scalar(AbiScalar::Address))
+        | (RecipeType::Bytes, AbiShape::Scalar(AbiScalar::Bytes))
+        | (RecipeType::Text, AbiShape::Scalar(AbiScalar::String)) => true,
+        (RecipeType::FixedBytes(have), AbiShape::Scalar(AbiScalar::FixedBytes(want))) => {
+            have == want
         }
-        (RecipeType::Tuple(fields), RecipeType::Tuple(want)) => {
-            if let Node::Tuple(items) = &expr.node {
-                literal_fields(items, want).is_some_and(|pairs| {
-                    pairs.iter().all(|(pos, want_ty)| {
-                        items
-                            .get(*pos)
-                            .is_some_and(|(_, field)| can_coerce_abi(field, want_ty))
-                    })
-                })
-            } else {
-                tuple_pairs(fields, want).is_some_and(|pairs| {
-                    pairs.iter().all(|(f, w)| {
-                        f.fits(w)
-                            || matches!(
-                                (f, w),
-                                (RecipeType::Quantity | RecipeType::Bps, RecipeType::Uint)
-                            )
-                    })
-                })
-            }
+        (RecipeType::List(item), AbiShape::Array(elem) | AbiShape::FixedArray(elem, _)) => {
+            ty_fits_shape(item, elem)
+        }
+        (RecipeType::Tuple(fields), AbiShape::Tuple(want)) => {
+            tuple_types_match(fields, want, ty_fits_shape)
         }
         _ => false,
     }
 }
 
-fn coerce_abi(
+/// Whether `expr` can coerce to `shape` under `mode` in a single bottom-up check.
+fn can_coerce_shape(expr: &TypedExpr, shape: &AbiShape, mode: ShapeCoerceMode) -> bool {
+    if mode == ShapeCoerceMode::AbiBoundary
+        && matches!(
+            (&expr.ty, shape),
+            (
+                RecipeType::Quantity | RecipeType::Bps,
+                AbiShape::Scalar(AbiScalar::Uint(_))
+            )
+        )
+    {
+        return true;
+    }
+    match (&expr.node, shape) {
+        (Node::List(items), AbiShape::Array(elem) | AbiShape::FixedArray(elem, _)) => {
+            if items.is_empty() {
+                return true;
+            }
+            if mode == ShapeCoerceMode::AbiBoundary
+                && matches!(
+                    (&expr.ty, elem.as_ref()),
+                    (
+                        RecipeType::List(item),
+                        AbiShape::Scalar(AbiScalar::Uint(_))
+                    ) if matches!(**item, RecipeType::Quantity | RecipeType::Bps)
+                )
+            {
+                return true;
+            }
+            items
+                .iter()
+                .all(|item| can_coerce_shape(item, elem, ShapeCoerceMode::Strict))
+        }
+        (Node::Tuple(items), AbiShape::Tuple(want)) => {
+            if items.len() != want.len() {
+                return false;
+            }
+            if want.iter().all(|(name, _)| name.is_some()) {
+                literal_fields_match(items, want, |field, want_shape| {
+                    can_coerce_shape(field, want_shape, mode)
+                })
+            } else {
+                ty_fits_shape(&expr.ty, shape)
+            }
+        }
+        _ => can_coerce_non_literal_shape(expr, shape, mode),
+    }
+}
+
+fn can_coerce_non_literal_shape(expr: &TypedExpr, shape: &AbiShape, mode: ShapeCoerceMode) -> bool {
+    if ty_fits_shape(&expr.ty, shape) {
+        return true;
+    }
+    match (&expr.node, &expr.ty, shape) {
+        (_, RecipeType::Asset(_), AbiShape::Scalar(AbiScalar::Address)) => true,
+        (Node::Literal(Literal::Text(text)), _, AbiShape::Scalar(AbiScalar::Uint(_))) => {
+            decimal(text).is_some()
+        }
+        (_, RecipeType::List(item), AbiShape::Array(elem) | AbiShape::FixedArray(elem, _))
+            if mode == ShapeCoerceMode::AbiBoundary =>
+        {
+            matches!(
+                (&**item, elem.as_ref()),
+                (
+                    RecipeType::Quantity | RecipeType::Bps,
+                    AbiShape::Scalar(AbiScalar::Uint(_))
+                )
+            )
+        }
+        (_, RecipeType::Tuple(fields), AbiShape::Tuple(want))
+            if mode == ShapeCoerceMode::AbiBoundary =>
+        {
+            tuple_types_match(fields, want, |field, want_shape| {
+                ty_fits_shape(field, want_shape)
+                    || matches!(
+                        (field, want_shape),
+                        (
+                            RecipeType::Quantity | RecipeType::Bps,
+                            AbiShape::Scalar(AbiScalar::Uint(_))
+                        )
+                    )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn expected_shape_error(
+    code: DiagCode,
+    span: SourceSpan,
+    shape: &AbiShape,
+    found: &RecipeType,
+) -> Diagnostic {
+    let target = RecipeType::of_shape(shape, Provenance::PinnedRead);
+    error(code, span, format!("expected `{target}`, found `{found}`"))
+}
+
+fn coerce_abi_shape(
     expr: TypedExpr,
-    target: &RecipeType,
+    shape: &AbiShape,
     code: DiagCode,
 ) -> Result<TypedExpr, Diagnostic> {
-    if can_coerce(&expr, target) {
-        return coerce(expr, target, code);
+    let (typed, _) = coerce_shape_inner(expr, shape, ShapeCoerceMode::AbiBoundary, code)?;
+    Ok(typed)
+}
+
+/// Single-pass bottom-up coercion against [`AbiShape`], returning `(coerced, already_fit)`.
+/// When `already_fit` is `true`, no node in the subtree required coercion and original named
+/// tuple field ordering is preserved identically to `if expr.ty.fits(target) { return Ok(expr); }`.
+fn coerce_shape_inner(
+    expr: TypedExpr,
+    shape: &AbiShape,
+    mode: ShapeCoerceMode,
+    code: DiagCode,
+) -> Result<(TypedExpr, bool), Diagnostic> {
+    let span = expr.span;
+    if expr.ty == RecipeType::Nothing {
+        return Ok((expr, true));
     }
-    if !can_coerce_abi(&expr, target) {
-        return Err(error(
+    match (expr.node, shape) {
+        (Node::List(items), AbiShape::Array(elem) | AbiShape::FixedArray(elem, _)) => {
+            coerce_list_shape(items, expr.ty, span, shape, elem, mode, code)
+        }
+        (Node::Tuple(fields), AbiShape::Tuple(want)) => {
+            coerce_tuple_shape(fields, expr.ty, span, shape, want, mode, code)
+        }
+        (node, _) => coerce_leaf_shape(
+            TypedExpr {
+                ty: expr.ty,
+                span,
+                node,
+            },
+            shape,
+            mode,
             code,
-            expr.span,
-            format!("expected `{target}`, found `{}`", expr.ty),
+        ),
+    }
+}
+
+fn coerce_list_shape(
+    mut items: Vec<TypedExpr>,
+    ty: RecipeType,
+    span: SourceSpan,
+    shape: &AbiShape,
+    elem: &AbiShape,
+    mode: ShapeCoerceMode,
+    code: DiagCode,
+) -> Result<(TypedExpr, bool), Diagnostic> {
+    if items.is_empty() {
+        return Ok((
+            TypedExpr {
+                ty,
+                span,
+                node: Node::List(items),
+            },
+            true,
         ));
     }
-    match (&expr.ty, target) {
-        (RecipeType::Quantity | RecipeType::Bps, RecipeType::Uint) => Ok(TypedExpr {
-            ty: RecipeType::Uint,
-            ..expr
-        }),
-        (RecipeType::List(_), RecipeType::List(want_item)) => {
-            let span = expr.span;
-            if let Node::List(items) = expr.node {
-                let items = items
-                    .into_iter()
-                    .map(|item| coerce_abi(item, want_item, code))
-                    .collect::<Result<Vec<_>, _>>()?;
-                list(items, span)
-            } else {
-                Ok(TypedExpr {
+    let abi_unit_list = mode == ShapeCoerceMode::AbiBoundary
+        && matches!(
+            (&ty, elem),
+            (
+                RecipeType::List(item),
+                AbiShape::Scalar(AbiScalar::Uint(_))
+            ) if matches!(**item, RecipeType::Quantity | RecipeType::Bps)
+        );
+    let elem_mode = if abi_unit_list {
+        ShapeCoerceMode::AbiBoundary
+    } else {
+        ShapeCoerceMode::Strict
+    };
+    let mut all_fit = !abi_unit_list;
+    for slot in &mut items {
+        let placeholder = TypedExpr {
+            ty: RecipeType::Nothing,
+            span,
+            node: Node::List(Vec::new()),
+        };
+        let item = core::mem::replace(slot, placeholder);
+        let (coerced, fit) = coerce_shape_inner(item, elem, elem_mode, code)
+            .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
+        *slot = coerced;
+        all_fit &= fit;
+    }
+    if all_fit {
+        Ok((
+            TypedExpr {
+                ty,
+                span,
+                node: Node::List(items),
+            },
+            true,
+        ))
+    } else {
+        Ok((list(items, span)?, false))
+    }
+}
+
+fn coerce_tuple_shape(
+    mut fields: Vec<(Option<String>, TypedExpr)>,
+    ty: RecipeType,
+    span: SourceSpan,
+    shape: &AbiShape,
+    want: &[(Option<String>, AbiShape)],
+    mode: ShapeCoerceMode,
+    code: DiagCode,
+) -> Result<(TypedExpr, bool), Diagnostic> {
+    if fields.len() != want.len() {
+        return Err(expected_shape_error(code, span, shape, &ty));
+    }
+    if !want.iter().all(|(name, _)| name.is_some()) {
+        if ty_fits_shape(&ty, shape) {
+            return Ok((
+                TypedExpr {
+                    ty,
+                    span,
+                    node: Node::Tuple(fields),
+                },
+                true,
+            ));
+        }
+        return Err(expected_shape_error(code, span, shape, &ty));
+    }
+    let same_order = fields
+        .iter()
+        .zip(want)
+        .all(|((left, _), (right, _))| left == right);
+    if same_order {
+        let mut all_fit = true;
+        for ((_, field_expr), (_, want_shape)) in fields.iter_mut().zip(want) {
+            let placeholder = TypedExpr {
+                ty: RecipeType::Nothing,
+                span,
+                node: Node::List(Vec::new()),
+            };
+            let current = core::mem::replace(field_expr, placeholder);
+            let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code)
+                .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
+            *field_expr = coerced;
+            all_fit &= fit;
+        }
+        return if all_fit {
+            Ok((
+                TypedExpr {
+                    ty,
+                    span,
+                    node: Node::Tuple(fields),
+                },
+                true,
+            ))
+        } else {
+            Ok((tuple(fields, span), false))
+        };
+    }
+    let Some(order) = resolve_literal_order(&fields, want) else {
+        return Err(expected_shape_error(code, span, shape, &ty));
+    };
+    let mut all_fit = true;
+    for (want_idx, &field_pos) in order.iter().enumerate() {
+        let Some((_, field_expr)) = fields.get_mut(field_pos) else {
+            return Err(expected_shape_error(code, span, shape, &ty));
+        };
+        let Some((_, want_shape)) = want.get(want_idx) else {
+            return Err(expected_shape_error(code, span, shape, &ty));
+        };
+        let placeholder = TypedExpr {
+            ty: RecipeType::Nothing,
+            span,
+            node: Node::List(Vec::new()),
+        };
+        let current = core::mem::replace(field_expr, placeholder);
+        let (coerced, fit) = coerce_shape_inner(current, want_shape, mode, code)
+            .map_err(|_| expected_shape_error(code, span, shape, &ty))?;
+        *field_expr = coerced;
+        all_fit &= fit;
+    }
+    if all_fit {
+        return Ok((
+            TypedExpr {
+                ty,
+                span,
+                node: Node::Tuple(fields),
+            },
+            true,
+        ));
+    }
+    let mut slots: Vec<Option<(Option<String>, TypedExpr)>> =
+        fields.into_iter().map(Some).collect();
+    let mut reordered = Vec::with_capacity(order.len());
+    for position in order {
+        if let Some(entry) = slots.get_mut(position).and_then(Option::take) {
+            reordered.push(entry);
+        }
+    }
+    Ok((tuple(reordered, span), false))
+}
+
+fn coerce_leaf_shape(
+    expr: TypedExpr,
+    shape: &AbiShape,
+    mode: ShapeCoerceMode,
+    code: DiagCode,
+) -> Result<(TypedExpr, bool), Diagnostic> {
+    if ty_fits_shape(&expr.ty, shape) {
+        return Ok((expr, true));
+    }
+    let span = expr.span;
+    if mode == ShapeCoerceMode::AbiBoundary
+        && matches!(
+            (&expr.ty, shape),
+            (
+                RecipeType::Quantity | RecipeType::Bps,
+                AbiShape::Scalar(AbiScalar::Uint(_))
+            )
+        )
+    {
+        return Ok((
+            TypedExpr {
+                ty: RecipeType::Uint,
+                ..expr
+            },
+            false,
+        ));
+    }
+    match (expr.node, expr.ty, shape) {
+        (Node::Literal(Literal::Text(text)), found_ty, AbiShape::Scalar(AbiScalar::Uint(_))) => {
+            let Some(number) = decimal(&text) else {
+                return Err(expected_shape_error(code, span, shape, &found_ty));
+            };
+            Ok((
+                TypedExpr {
+                    ty: RecipeType::Uint,
+                    span,
+                    node: Node::Literal(Literal::Uint(number)),
+                },
+                false,
+            ))
+        }
+        (node, RecipeType::Asset(provenance), AbiShape::Scalar(AbiScalar::Address)) => Ok((
+            TypedExpr {
+                ty: RecipeType::Address(provenance),
+                span,
+                node: Node::Coerce {
+                    coercion: Coercion::AssetToAddress,
+                    inner: Box::new(TypedExpr {
+                        ty: RecipeType::Asset(provenance),
+                        span,
+                        node,
+                    }),
+                },
+            },
+            false,
+        )),
+        (node, RecipeType::List(item), AbiShape::Array(elem) | AbiShape::FixedArray(elem, _))
+            if mode == ShapeCoerceMode::AbiBoundary
+                && matches!(
+                    (&*item, elem.as_ref()),
+                    (
+                        RecipeType::Quantity | RecipeType::Bps,
+                        AbiShape::Scalar(AbiScalar::Uint(_))
+                    )
+                ) =>
+        {
+            Ok((
+                TypedExpr {
                     ty: RecipeType::List(Box::new(RecipeType::Uint)),
-                    ..expr
-                })
-            }
+                    span,
+                    node,
+                },
+                false,
+            ))
         }
-        (RecipeType::Tuple(_), RecipeType::Tuple(want)) => {
-            let span = expr.span;
-            if let Node::Tuple(fields) = expr.node {
-                let order = literal_fields(&fields, want)
-                    .ok_or_else(|| error(code, span, format!("expected `{target}`")))?;
-                let mut slots: Vec<Option<(Option<String>, TypedExpr)>> =
-                    fields.into_iter().map(Some).collect();
-                let fields = order
-                    .into_iter()
-                    .filter_map(|(position, want)| {
-                        let (name, field) = slots.get_mut(position)?.take()?;
-                        Some(coerce_abi(field, want, code).map(|field| (name, field)))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(tuple(fields, span))
-            } else {
-                Ok(expr)
-            }
+        (node, RecipeType::Tuple(fields), AbiShape::Tuple(want))
+            if mode == ShapeCoerceMode::AbiBoundary
+                && tuple_types_match(&fields, want, |field, want_shape| {
+                    ty_fits_shape(field, want_shape)
+                        || matches!(
+                            (field, want_shape),
+                            (
+                                RecipeType::Quantity | RecipeType::Bps,
+                                AbiShape::Scalar(AbiScalar::Uint(_))
+                            )
+                        )
+                }) =>
+        {
+            Ok((
+                TypedExpr {
+                    ty: RecipeType::Tuple(fields),
+                    span,
+                    node,
+                },
+                false,
+            ))
         }
-        _ => Ok(expr),
+        (_, found_ty, _) => Err(expected_shape_error(code, span, shape, &found_ty)),
     }
 }
 
@@ -2458,6 +2872,9 @@ fn list(items: Vec<TypedExpr>, span: SourceSpan) -> Result<TypedExpr, Diagnostic
     };
     let mut element = RecipeType::Nothing;
     for item in &items {
+        if !matches!(element, RecipeType::Call(_)) && element == item.ty {
+            continue;
+        }
         element = element.unify(&item.ty).ok_or_else(|| {
             type_error(
                 item.span,
@@ -2514,36 +2931,88 @@ pub(crate) fn can_coerce(expr: &TypedExpr, target: &RecipeType) -> bool {
         (Node::List(items), _, RecipeType::List(item)) => {
             items.iter().all(|element| can_coerce(element, item))
         }
-        (Node::Tuple(fields), _, RecipeType::Tuple(want)) => literal_fields(fields, want)
-            .is_some_and(|pairs| {
-                pairs.iter().all(|(position, want)| {
-                    fields
-                        .get(*position)
-                        .is_some_and(|(_, field)| can_coerce(field, want))
-                })
-            }),
+        (Node::Tuple(fields), _, RecipeType::Tuple(want)) => {
+            literal_fields_match(fields, want, can_coerce)
+        }
         _ => false,
     }
 }
 
-/// Pairs each field `want` names with the position of the literal field of that name; `None`
-/// unless the names match exactly (every wanted field present, nothing extra).
-fn literal_fields<'w>(
+/// Checks whether every named field of `want` exists in `fields` and satisfies `pred`, without
+/// allocating an intermediate pairing vector.
+fn literal_fields_match<R>(
     fields: &[(Option<String>, TypedExpr)],
-    want: &'w [(Option<String>, RecipeType)],
-) -> Option<Vec<(usize, &'w RecipeType)>> {
+    want: &[(Option<String>, R)],
+    pred: impl Fn(&TypedExpr, &R) -> bool,
+) -> bool {
+    if fields.len() != want.len() {
+        return false;
+    }
+    if fields
+        .iter()
+        .zip(want)
+        .all(|((left, _), (right, _))| right.is_some() && left == right)
+    {
+        return fields
+            .iter()
+            .zip(want)
+            .all(|((_, field), (_, want_ty))| pred(field, want_ty));
+    }
+    if fields.len() <= 16 {
+        return want.iter().all(|(name, want_ty)| {
+            let Some(name) = name.as_deref() else {
+                return false;
+            };
+            fields
+                .iter()
+                .find(|(field_name, _)| field_name.as_deref() == Some(name))
+                .is_some_and(|(_, field)| pred(field, want_ty))
+        });
+    }
+    let mut by_name: HashMap<&str, &TypedExpr> = HashMap::with_capacity(fields.len());
+    for (name, field) in fields {
+        if let Some(name) = name.as_deref() {
+            by_name.entry(name).or_insert(field);
+        }
+    }
+    want.iter().all(|(name, want_ty)| {
+        name.as_deref()
+            .and_then(|n| by_name.get(n).copied())
+            .is_some_and(|field| pred(field, want_ty))
+    })
+}
+
+/// Maps each index in `want` to the matching literal field position in `fields`; returns `None`
+/// unless every wanted field is named and present.
+fn resolve_literal_order<R>(
+    fields: &[(Option<String>, TypedExpr)],
+    want: &[(Option<String>, R)],
+) -> Option<SmallVec<[usize; 16]>> {
     if fields.len() != want.len() {
         return None;
     }
-    want.iter()
-        .map(|(name, want)| {
+    let mut order: SmallVec<[usize; 16]> = SmallVec::with_capacity(want.len());
+    if fields.len() <= 16 {
+        for (name, _) in want {
             let name = name.as_deref()?;
-            fields
+            let pos = fields
                 .iter()
-                .position(|(field, _)| field.as_deref() == Some(name))
-                .map(|position| (position, want))
-        })
-        .collect()
+                .position(|(field_name, _)| field_name.as_deref() == Some(name))?;
+            order.push(pos);
+        }
+        return Some(order);
+    }
+    let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(fields.len());
+    for (pos, (name, _)) in fields.iter().enumerate() {
+        if let Some(name) = name.as_deref() {
+            by_name.entry(name).or_insert(pos);
+        }
+    }
+    for (name, _) in want {
+        let name = name.as_deref()?;
+        order.push(*by_name.get(name)?);
+    }
+    Some(order)
 }
 
 /// Inserts the implicit conversions that make `expr` a `target` (design §3.4 "Coercions"):
@@ -2595,26 +3064,32 @@ pub(crate) fn coerce(
                 node: Node::Literal(Literal::Uint(number)),
             })
         }
-        (Node::List(items), RecipeType::List(item)) => list(
-            items
-                .into_iter()
-                .map(|element| coerce(element, item, code))
-                .collect::<Result<_, _>>()?,
-            span,
-        ),
+        (Node::List(mut items), RecipeType::List(item)) => {
+            for slot in &mut items {
+                let placeholder = TypedExpr {
+                    ty: RecipeType::Nothing,
+                    span,
+                    node: Node::List(Vec::new()),
+                };
+                let element = core::mem::replace(slot, placeholder);
+                *slot = coerce(element, item, code)?;
+            }
+            list(items, span)
+        }
         (Node::Tuple(fields), RecipeType::Tuple(want)) => {
-            let order = literal_fields(&fields, want)
+            let order = resolve_literal_order(&fields, want)
                 .ok_or_else(|| error(code, span, format!("expected `{target}`")))?;
             let mut slots: Vec<Option<(Option<String>, TypedExpr)>> =
                 fields.into_iter().map(Some).collect();
-            let fields = order
-                .into_iter()
-                .filter_map(|(position, want)| {
-                    let (name, field) = slots.get_mut(position)?.take()?;
-                    Some(coerce(field, want, code).map(|field| (name, field)))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(tuple(fields, span))
+            let mut coerced = Vec::with_capacity(order.len());
+            for (want_idx, position) in order.into_iter().enumerate() {
+                if let Some((name, field)) = slots.get_mut(position).and_then(Option::take)
+                    && let Some((_, want_ty)) = want.get(want_idx)
+                {
+                    coerced.push((name, coerce(field, want_ty, code)?));
+                }
+            }
+            Ok(tuple(coerced, span))
         }
         (node, _) => {
             let inner = TypedExpr {
@@ -2671,32 +3146,53 @@ pub fn check_call_provenance(call: &TypedExpr, recipients: &[ArgPath]) -> Result
     let AbiShape::Tuple(params) = &function.inputs else {
         return Err(type_error(call.span, "function parameters are not a tuple"));
     };
+    let mut path: SmallVec<[PathStep<'_>; 8]> = SmallVec::new();
     for (position, ((name, _), arg)) in params.iter().zip(args).enumerate() {
+        if !type_has_unproven_address(&arg.ty) {
+            continue;
+        }
         let first = name
             .as_deref()
-            .map_or(PathStep::Index(Some(position)), |name| {
-                PathStep::Field(String::from(name))
-            });
-        let mut path = vec![first];
+            .map_or(PathStep::Index(Some(position)), PathStep::Field);
+        path.clear();
+        path.push(first);
         check_arg(arg, &mut path, recipients)?;
     }
     Ok(())
 }
 
+/// Fast zero-alloc check for whether `ty` contains any unproven `address` leaf.
+fn type_has_unproven_address(ty: &RecipeType) -> bool {
+    match ty {
+        RecipeType::Address(provenance) => !provenance.is_proven(),
+        RecipeType::List(item) => type_has_unproven_address(item),
+        RecipeType::Tuple(fields) => fields
+            .iter()
+            .any(|(_, field)| type_has_unproven_address(field)),
+        _ => false,
+    }
+}
+
 /// One step of an argument path; `Index(None)` is an element of a computed list.
 #[derive(Debug)]
-enum PathStep {
-    Field(String),
+enum PathStep<'a> {
+    Field(&'a str),
     Index(Option<usize>),
 }
 
-fn check_arg(
-    arg: &TypedExpr,
-    path: &mut Vec<PathStep>,
+fn check_arg<'a>(
+    arg: &'a TypedExpr,
+    path: &mut SmallVec<[PathStep<'a>; 8]>,
     recipients: &[ArgPath],
 ) -> Result<(), Diagnostic> {
+    if !type_has_unproven_address(&arg.ty) {
+        return Ok(());
+    }
     match &arg.node {
         Node::List(items) => items.iter().enumerate().try_for_each(|(index, item)| {
+            if !type_has_unproven_address(&item.ty) {
+                return Ok(());
+            }
             path.push(PathStep::Index(Some(index)));
             let result = check_arg(item, path, recipients);
             path.pop();
@@ -2707,11 +3203,12 @@ fn check_arg(
                 .iter()
                 .enumerate()
                 .try_for_each(|(position, (name, field))| {
+                    if !type_has_unproven_address(&field.ty) {
+                        return Ok(());
+                    }
                     path.push(
                         name.as_deref()
-                            .map_or(PathStep::Index(Some(position)), |name| {
-                                PathStep::Field(String::from(name))
-                            }),
+                            .map_or(PathStep::Index(Some(position)), PathStep::Field),
                     );
                     let result = check_arg(field, path, recipients);
                     path.pop();
@@ -2722,9 +3219,9 @@ fn check_arg(
     }
 }
 
-fn check_type(
-    ty: &RecipeType,
-    path: &mut Vec<PathStep>,
+fn check_type<'a>(
+    ty: &'a RecipeType,
+    path: &mut SmallVec<[PathStep<'a>; 8]>,
     span: SourceSpan,
     recipients: &[ArgPath],
 ) -> Result<(), Diagnostic> {
@@ -2757,9 +3254,7 @@ fn check_type(
                 .try_for_each(|(position, (name, field))| {
                     path.push(
                         name.as_deref()
-                            .map_or(PathStep::Index(Some(position)), |name| {
-                                PathStep::Field(String::from(name))
-                            }),
+                            .map_or(PathStep::Index(Some(position)), PathStep::Field),
                     );
                     let result = check_type(field, path, span, recipients);
                     path.pop();
@@ -2770,10 +3265,10 @@ fn check_type(
     }
 }
 
-fn matches_path(exempt: &ArgPath, path: &[PathStep]) -> bool {
+fn matches_path(exempt: &ArgPath, path: &[PathStep<'_>]) -> bool {
     let mut steps = exempt.steps();
     path.iter().all(|step| match (step, steps.next()) {
-        (PathStep::Field(name), Some(ArgStep::Field(exempt))) => name == exempt,
+        (PathStep::Field(name), Some(ArgStep::Field(exempt))) => *name == exempt,
         (PathStep::Index(Some(index)), Some(ArgStep::Index(exempt))) => {
             u32::try_from(*index).is_ok_and(|index| index == exempt)
         }
@@ -2781,7 +3276,7 @@ fn matches_path(exempt: &ArgPath, path: &[PathStep]) -> bool {
     }) && steps.next().is_none()
 }
 
-fn render_path(path: &[PathStep]) -> String {
+fn render_path(path: &[PathStep<'_>]) -> String {
     let mut out = String::new();
     for step in path {
         match step {
@@ -3982,5 +4477,204 @@ mod typecheck {
             lazy_missing.overloads("nonexistent").is_empty(),
             "missing function must yield empty overloads"
         );
+    }
+
+    #[test]
+    fn root_from_keyword_round_trips_all_variants() {
+        for root in Root::ALL {
+            assert_eq!(Root::from_keyword(root.keyword()), Some(root));
+        }
+        assert_eq!(Root::from_keyword(""), None);
+        assert_eq!(Root::from_keyword("unknown"), None);
+        assert_eq!(Root::from_keyword("SELF"), None);
+    }
+
+    #[test]
+    fn provenance_reports_exact_nested_path_and_never_skips_real_errors() {
+        let env = action(TransitionKey::Create);
+        let typed = checked(
+            "allocator::allocate(1, [{ chainId = 1, recipient = self.account, data = bytes(\"\") }, { chainId = 2, recipient = self.vault, data = bytes(\"\") }], 0)",
+            &env,
+        )
+        .expect("mixed-provenance call types");
+
+        let err = check_call_provenance(&typed, &[]).expect_err("must reject unproven element 1");
+        assert_eq!(err.code, DiagCode::E3108);
+        assert!(
+            err.message.contains("params[1].recipient"),
+            "unexpected diagnostic message: {}",
+            err.message
+        );
+
+        let wrong_exempt = [ArgPath::new("params[0].recipient").expect("valid path")];
+        let err_wrong = check_call_provenance(&typed, &wrong_exempt)
+            .expect_err("exempting index 0 must not exempt index 1");
+        assert_eq!(err_wrong.code, DiagCode::E3108);
+        assert!(err_wrong.message.contains("params[1].recipient"));
+
+        let right_exempt = [ArgPath::new("params[1].recipient").expect("valid path")];
+        assert_eq!(check_call_provenance(&typed, &right_exempt), Ok(()));
+
+        let computed = checked(
+            "allocator::allocate(1, [for n in self.names : { chainId = 1, recipient = self.vault, data = bytes(\"\") }], 0)",
+            &env,
+        )
+        .expect("computed list call types");
+        let computed_err = check_call_provenance(&computed, &right_exempt)
+            .expect_err("computed list element cannot match indexed exemption");
+        assert_eq!(computed_err.code, DiagCode::E3108);
+        assert!(
+            computed_err.message.contains("params[*].recipient"),
+            "unexpected computed-list path: {}",
+            computed_err.message
+        );
+    }
+
+    #[test]
+    fn overloaded_abi_nested_tuple_and_list_coercion_preserves_order_and_errors() {
+        fn first_arg_tuple_names(expr: &TypedExpr) -> Option<Vec<Option<&str>>> {
+            let Node::Call { args, .. } = &expr.node else {
+                return None;
+            };
+            let Node::Tuple(fields) = &args.first()?.node else {
+                return None;
+            };
+            Some(fields.iter().map(|(n, _)| n.as_deref()).collect())
+        }
+
+        let mut large_components = Vec::with_capacity(20);
+        for idx in 0usize..20 {
+            let ty = match idx % 3 {
+                0 => "uint256",
+                1 => "address",
+                _ => "bool",
+            };
+            large_components.push(format!(r#"{{"name":"f{idx}","type":"{ty}"}}"#));
+        }
+        let abi_json = format!(
+            r#"[
+              {{"type":"function","name":"exec","stateMutability":"nonpayable",
+                "inputs":[{{"name":"x","type":"uint256"}}],"outputs":[]}},
+              {{"type":"function","name":"exec","stateMutability":"nonpayable",
+                "inputs":[{{"name":"p","type":"tuple","components":[
+                    {{"name":"a","type":"uint256"}},
+                    {{"name":"b","type":"bool"}},
+                    {{"name":"c","type":"address"}}
+                ]}}],"outputs":[]}},
+              {{"type":"function","name":"exec","stateMutability":"nonpayable",
+                "inputs":[{{"name":"big","type":"tuple","components":[{}]}}],"outputs":[]}},
+              {{"type":"function","name":"matrix","stateMutability":"nonpayable",
+                "inputs":[{{"name":"m","type":"uint256[][]"}}],"outputs":[]}},
+              {{"type":"function","name":"ambig","stateMutability":"nonpayable",
+                "inputs":[{{"name":"a","type":"uint256"}}],"outputs":[]}},
+              {{"type":"function","name":"ambig","stateMutability":"nonpayable",
+                "inputs":[{{"name":"a","type":"uint128"}}],"outputs":[]}}
+            ]"#,
+            large_components.join(",")
+        );
+        let abi: JsonAbi = serde_json::from_str(&abi_json).expect("abi parses");
+        let mut env = action(TransitionKey::Create);
+        env.namespaces
+            .insert(String::from("ov"), Namespace::from_abi(&abi));
+
+        // 1. Already-fitting reordered tuple preserves original field order.
+        let fitting =
+            checked("ov::exec({ c = self.account, b = true, a = 7 })", &env).expect("fits");
+        assert_eq!(
+            first_arg_tuple_names(&fitting),
+            Some(vec![Some("c"), Some("b"), Some("a")])
+        );
+
+        // 2. Coerced reordered tuple reorders into ABI component order.
+        let coerced =
+            checked("ov::exec({ c = self.account, b = true, a = \"7\" })", &env).expect("coerces");
+        assert_eq!(
+            first_arg_tuple_names(&coerced),
+            Some(vec![Some("a"), Some("b"), Some("c")])
+        );
+
+        // 3. Large (>16 fields) reordered tuple with quantity/decimal coercions.
+        let mut big_fields = Vec::with_capacity(20);
+        for idx in (0usize..20).rev() {
+            let val = match idx % 3 {
+                0 if idx == 0 => "self.amount",
+                0 => "\"42\"",
+                1 => "self.account",
+                _ => "true",
+            };
+            big_fields.push(format!("f{idx} = {val}"));
+        }
+        let big_call = format!("ov::exec({{ {} }})", big_fields.join(", "));
+        let big_typed = checked(&big_call, &env).expect("20-field tuple coerces");
+        let expected: Vec<String> = (0usize..20).map(|i| format!("f{i}")).collect();
+        let expected_opt: Vec<Option<&str>> = expected.iter().map(|s| Some(s.as_str())).collect();
+        assert_eq!(first_arg_tuple_names(&big_typed), Some(expected_opt));
+
+        // 4. Nested list coercion admits decimal strings, refuses depth-2 quantity.
+        assert!(checked("ov::matrix([[\"1\", \"2\"], [\"3\"]])", &env).is_ok());
+        let bad_matrix = checked("ov::matrix([[self.amount]])", &env)
+            .expect_err("nested list of quantity must be rejected");
+        assert_eq!(bad_matrix.code, DiagCode::E3101);
+
+        // 5. Ambiguous overloads remain rejected with E3101.
+        let ambig = checked("ov::ambig(1)", &env).expect_err("ambiguous overload");
+        assert_eq!(ambig.code, DiagCode::E3101);
+        assert!(ambig.message.contains("ambiguous call"));
+    }
+
+    #[test]
+    fn lowering_object_duplicate_detection_small_large_and_hash_collision() {
+        let lower_expr = |expr: &str| {
+            let source = SourceFile::new(FileId(0), "dup.hcl", format!("v = {expr}\n"))
+                .expect("valid source");
+            let parsed = parse_source(&source);
+            assert!(
+                !parsed.diagnostics.has_errors(),
+                "parse errors: {:?}",
+                parsed.diagnostics
+            );
+            let attr = parsed
+                .arena
+                .get_attr(*parsed.arena.top_attrs.first().expect("attr"))
+                .expect("attr node");
+            lower(&parsed.arena, attr.value)
+        };
+
+        // Small (<= 16 fields) duplicate detection (ident + quoted key lowering to same name).
+        let small_dup = lower_expr(r#"{ f0 = 0, f1 = 1, f2 = 2, f3 = 3, f4 = 4, "f3" = 99 }"#)
+            .expect_err("dup");
+        assert_eq!(small_dup.code, DiagCode::E3107);
+        assert!(small_dup.message.contains("field `f3` is set twice"));
+
+        // Large (> 16 fields) unique object succeeds; duplicate at tail is rejected.
+        let unique_parts: Vec<String> = (0usize..24).map(|i| format!("f{i} = {i}")).collect();
+        let ok_large = lower_expr(&format!("{{ {} }}", unique_parts.join(", ")))
+            .expect("24 unique fields lower");
+        assert!(matches!(ok_large, RecipeExpr::Object { ref fields, .. } if fields.len() == 24));
+
+        let mut dup_parts = unique_parts;
+        dup_parts.push(String::from(r#""f0" = 999"#));
+        let large_dup =
+            lower_expr(&format!("{{ {} }}", dup_parts.join(", "))).expect_err("large dup");
+        assert_eq!(large_dup.code, DiagCode::E3107);
+        assert!(large_dup.message.contains("field `f0` is set twice"));
+
+        // Explicit FNV-1a bucket collision safety verification.
+        let fields = vec![
+            (String::from("alpha"), 0usize),
+            (String::from("beta"), 1usize),
+        ];
+        let mut seen: HashMap<u64, SmallVec<[usize; 2]>> = HashMap::new();
+        let synthetic_hash = 0xdead_beef_cafe_babe_u64;
+        seen.entry(synthetic_hash).or_default().push(0);
+        seen.entry(synthetic_hash).or_default().push(1);
+        assert!(!has_duplicate_field(
+            &fields,
+            &seen,
+            synthetic_hash,
+            "gamma"
+        ));
+        assert!(has_duplicate_field(&fields, &seen, synthetic_hash, "alpha"));
+        assert!(has_duplicate_field(&fields, &seen, synthetic_hash, "beta"));
     }
 }
