@@ -41,10 +41,11 @@
 //! harness, its [`crate::ChainClock`] and the loopback gateway the harness hands out
 //! ([`crate::EphemeralAnvilHarness::rpc_url`]), which serves only the reads and the signed sends.
 
+use std::ffi::OsString;
 use std::fmt;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{B256, Bytes};
@@ -299,12 +300,24 @@ pub struct NodeLink {
 }
 
 /// How the link knows the child still holds its listening socket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Pre-stores the `/proc/<pid>/fd/<fd>` path and `socket:[<inode>]` target once at listener
+/// witness time so per-RPC ownership verification performs zero heap formatting allocations.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Listener {
-    /// The descriptor in the child.
-    fd: u64,
-    /// The socket's inode.
-    inode: u64,
+    /// Pre-formatted `/proc/<pid>/fd/<fd>` path.
+    fd_path: PathBuf,
+    /// Pre-formatted `socket:[<inode>]` symlink target.
+    expected_link: OsString,
+}
+
+impl Listener {
+    fn new(pid: u32, fd: u64, inode: u64) -> Self {
+        Self {
+            fd_path: PathBuf::from(format!("/proc/{pid}/fd/{fd}")),
+            expected_link: OsString::from(format!("socket:[{inode}]")),
+        }
+    }
 }
 
 /// Whether the host exposes the listener table and descriptor inspection required by the link.
@@ -475,16 +488,11 @@ impl NodeLink {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
             .await
             .map_err(transport)?;
+        let _ = stream.set_nodelay(true);
         // Check that the child still holds the witnessed listener after the connect.
         self.require_child(method)?;
-        let head = format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n",
-            self.port,
-            body.len()
-        );
-        stream.write_all(head.as_bytes()).await.map_err(transport)?;
-        stream.write_all(body).await.map_err(transport)?;
+        let request = format_http_post_request(self.port, body);
+        stream.write_all(&request).await.map_err(transport)?;
         stream.flush().await.map_err(transport)?;
         #[cfg(test)]
         if let Some(sent) = self.sent_notification(method) {
@@ -508,7 +516,7 @@ impl NodeLink {
             .listener
             .get()
             .ok_or(LinkError::NotListening { method, pid })?;
-        if !holds_socket(pid, listener.fd, listener.inode) {
+        if !holds_listener(listener) {
             return Err(gone(String::from("no longer holds its listening socket")));
         }
         match self.child.exit_status() {
@@ -541,19 +549,35 @@ fn listening_socket(pid: u32, port: u16) -> io::Result<Option<Listener>> {
         let Some(fd) = entry.file_name().to_str().and_then(|fd| fd.parse().ok()) else {
             continue;
         };
-        if holds_socket(pid, fd, inode) {
-            return Ok(Some(Listener { fd, inode }));
+        let candidate = Listener::new(pid, fd, inode);
+        if holds_listener(&candidate) {
+            return Ok(Some(candidate));
         }
     }
     Ok(None)
 }
 
-/// Whether the child's descriptor `fd` still names socket `inode`. An exiting process loses its
-/// descriptors before its sockets close, so this is false before another process can bind the
-/// socket's port.
-fn holds_socket(pid: u32, fd: u64, inode: u64) -> bool {
-    std::fs::read_link(format!("/proc/{pid}/fd/{fd}"))
-        .is_ok_and(|link| link.as_os_str().to_str() == Some(format!("socket:[{inode}]").as_str()))
+/// Whether the child's witnessed descriptor still names its socket inode. An exiting process
+/// loses its descriptors before its sockets close, so this is false before another process can
+/// bind the socket's port.
+fn holds_listener(listener: &Listener) -> bool {
+    std::fs::read_link(&listener.fd_path)
+        .is_ok_and(|link| link.as_os_str() == listener.expected_link.as_os_str())
+}
+
+/// Coalesces an HTTP/1.1 `POST /` header and JSON-RPC request body into one contiguous buffer so
+/// `NodeLink::exchange` submits the full request in a single loopback write.
+fn format_http_post_request(port: u16, body: &[u8]) -> Vec<u8> {
+    const HEADER_RESERVE: usize = 128;
+    let mut request = Vec::with_capacity(HEADER_RESERVE.saturating_add(body.len()));
+    let _ = write!(
+        request,
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    request.extend_from_slice(body);
+    request
 }
 
 /// Decodes the node's JSON-RPC answer `body` to `method`.
@@ -781,5 +805,70 @@ mod tests {
                 String::from_utf8_lossy(broken)
             );
         }
+    }
+
+    #[test]
+    fn link_coalesced_http_post_matches_head_plus_body_byte_for_byte() {
+        for (port, body) in [
+            (8545_u16, &b""[..]),
+            (
+                18_545_u16,
+                &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}"[..],
+            ),
+            (65_535_u16, &vec![b'x'; 4_096][..]),
+        ] {
+            let expected_head = format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut expected = expected_head.into_bytes();
+            expected.extend_from_slice(body);
+            assert_eq!(format_http_post_request(port, body), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_listener_verifies_prestored_proc_fd_and_rejects_closed_or_mismatched() {
+        let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let pid = std::process::id();
+
+        let listener = listening_socket(pid, port)
+            .unwrap()
+            .expect("bound loopback listener must be witnessed in /proc");
+        assert!(
+            listener.fd_path.starts_with(format!("/proc/{pid}/fd")),
+            "unexpected fd_path: {}",
+            listener.fd_path.display()
+        );
+        assert!(
+            listener
+                .expected_link
+                .to_string_lossy()
+                .starts_with("socket:["),
+            "unexpected expected_link: {:?}",
+            listener.expected_link
+        );
+        assert!(
+            holds_listener(&listener),
+            "live socket must pass pre-stored Listener verification"
+        );
+
+        let mismatched = Listener {
+            fd_path: listener.fd_path.clone(),
+            expected_link: OsString::from("socket:[0]"),
+        };
+        assert!(
+            !holds_listener(&mismatched),
+            "mismatched socket inode must be rejected"
+        );
+
+        drop(socket);
+        assert!(
+            !holds_listener(&listener),
+            "closed listening socket must be rejected"
+        );
     }
 }
