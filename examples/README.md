@@ -68,7 +68,7 @@ These three declarative desired-state strategies (ADR-028) declare **what** port
 
 ## Quickstart CLI Walkthrough
 
-Build the CLI from the workspace root (or invoke `cargo run --release -p hpm-cli -- ...`). A release build takes longer to compile than a debug build, but the resulting binary runs several times faster.
+Build the CLI from the workspace root (or invoke `cargo run --release -p hpm-cli -- ...`). A release build takes longer to compile than a debug build, but `check` and `serve` compile requests run several times faster.
 
 ```bash
 cargo build --release -p hpm-cli --bin hpm

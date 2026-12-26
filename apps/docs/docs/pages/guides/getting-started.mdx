@@ -19,7 +19,7 @@ HCL Position Manager, or `hpm`, treats DeFi portfolio management like infrastruc
 
 Clone the [repository](https://github.com/somehowchris/hcl-position-manager) and run every command on this page from its root. You need Rust 1.100+, plus Foundry 1.10+ for contract tests and Node 22+ for the web UI.
 
-The first command builds the CLI. A release build takes longer to compile than a debug build, but the resulting binary runs several times faster. The two `xtask` commands are repository checks for the contract and protocol registries.
+The first command builds the CLI. A release build takes longer to compile than a debug build, but `check` and `serve` compile requests run several times faster. The two `xtask` commands are repository checks for the contract and protocol registries.
 
 ```bash
 cargo build --release -p hpm-cli --bin hpm

@@ -89,7 +89,7 @@ cargo run --locked -p xtask -- emit-ui-fixtures
 
 ### 3. Run the Interactive CLI (`hpm`) & Base HCL Examples
 
-A release build takes longer to compile than a debug build, but the resulting binary runs several times faster.
+A release build takes longer to compile than a debug build, but `check` and `serve` compile requests run several times faster.
 
 ```bash
 # Build the CLI binary
