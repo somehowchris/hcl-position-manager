@@ -10,7 +10,7 @@ use alloy_primitives::{Address, B256, Log, U256};
 use hashbrown::HashMap;
 use hpm_domain::{
     AnomalyAlert, ApprovalDeltaDto, AssetId, Chain, DualValuation, ExecutionId, FrictionBreakdown,
-    GasBreakdown, InefficiencyStatus, SimulationReport, TokenDeltaDto, ValuationCompleteness,
+    GasBreakdown, InefficiencyStatus, Sign, SimulationReport, TokenDeltaDto, ValuationCompleteness,
     ValuationOutcome,
 };
 use hpm_execution_ir::LoweredBundle;
@@ -528,6 +528,57 @@ fn finalize_output_bundle(
     }
 }
 
+/// Zero-allocation stack-backed membership set for small `BTreeSet<Address>` inputs (`<= 8`).
+struct FastAddressSet<'a> {
+    inline: [Address; 8],
+    inline_len: usize,
+    fallback: Option<&'a BTreeSet<Address>>,
+}
+
+impl<'a> FastAddressSet<'a> {
+    #[inline]
+    fn from_btree(set: &'a BTreeSet<Address>) -> Self {
+        let len = set.len();
+        if len == 0 {
+            Self {
+                inline: [Address::ZERO; 8],
+                inline_len: 0,
+                fallback: None,
+            }
+        } else if len <= 8 {
+            let mut inline = [Address::ZERO; 8];
+            for (slot, &addr) in inline.iter_mut().zip(set.iter()) {
+                *slot = addr;
+            }
+            Self {
+                inline,
+                inline_len: len,
+                fallback: None,
+            }
+        } else {
+            Self {
+                inline: [Address::ZERO; 8],
+                inline_len: 0,
+                fallback: Some(set),
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, target: Address) -> bool {
+        self.fallback.map_or_else(
+            || {
+                self.inline_len != 0
+                    && self
+                        .inline
+                        .get(..self.inline_len)
+                        .is_some_and(|s| s.contains(&target))
+            },
+            |set| set.contains(&target),
+        )
+    }
+}
+
 fn build_token_deltas(
     chain: Chain,
     managed_custody: &BTreeSet<Address>,
@@ -536,39 +587,71 @@ fn build_token_deltas(
     pre_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
     post_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
 ) -> Vec<TokenDeltaDto> {
-    let mut deltas = Vec::new();
+    let cap = pre_eth
+        .len()
+        .min(post_eth.len())
+        .saturating_add(pre_erc20.len().min(post_erc20.len()));
+    let mut deltas = Vec::with_capacity(cap);
 
-    for (&addr, &pre) in pre_eth {
-        let Some(&post) = post_eth.get(&addr) else {
-            continue;
-        };
-        // R5-B1: Emit an explicit entry for every managed custody account (even when pre == post)
-        // AND every non-zero native balance change so `certify_wave_spend_for_recipient` can
-        // distinguish REVM-observed zero-delta custody accounts from unobserved accounts.
-        if pre != post || managed_custody.contains(&addr) {
-            let signed = format_u256_diff(pre, post);
-            deltas.push(TokenDeltaDto {
-                account: addr,
-                asset: AssetId::native(chain),
-                display: format!("{signed} wei"),
-                delta_raw_signed: signed,
-            });
+    if !pre_eth.is_empty() && !post_eth.is_empty() {
+        let custody = FastAddressSet::from_btree(managed_custody);
+        let native_asset = AssetId::native(chain);
+        let mut pre_it = pre_eth.iter();
+        let mut post_it = post_eth.iter();
+        let mut cur_pre = pre_it.next();
+        let mut cur_post = post_it.next();
+        while let (Some((&addr, &pre)), Some((&post_addr, &post))) = (cur_pre, cur_post) {
+            match addr.cmp(&post_addr) {
+                core::cmp::Ordering::Less => cur_pre = pre_it.next(),
+                core::cmp::Ordering::Greater => cur_post = post_it.next(),
+                core::cmp::Ordering::Equal => {
+                    // R5-B1: Emit an explicit entry for every managed custody account (even when
+                    // pre == post) AND every non-zero native balance change so
+                    // `certify_wave_spend_for_recipient` can distinguish REVM-observed zero-delta
+                    // custody accounts from unobserved accounts.
+                    if pre != post || custody.contains(addr) {
+                        let (delta_raw_signed, display) =
+                            format_u256_diff_with_suffix(pre, post, " wei");
+                        deltas.push(TokenDeltaDto {
+                            account: addr,
+                            asset: native_asset,
+                            delta_raw_signed,
+                            display,
+                        });
+                    }
+                    cur_pre = pre_it.next();
+                    cur_post = post_it.next();
+                }
+            }
         }
     }
 
-    for (&q, &pre) in pre_erc20 {
-        let Some(&post) = post_erc20.get(&q) else {
-            continue;
-        };
-        // R5-B1: Always emit every explicitly observed pre/post ERC-20 `balanceOf` pair (even when
-        // pre == post) so unobserved `(custody_account, token)` pairs fail closed.
-        let signed = format_u256_diff(pre, post);
-        deltas.push(TokenDeltaDto {
-            account: q.account,
-            asset: AssetId::erc20(chain, q.token),
-            display: format!("{signed} raw"),
-            delta_raw_signed: signed,
-        });
+    if !pre_erc20.is_empty() && !post_erc20.is_empty() {
+        let mut pre_it = pre_erc20.iter();
+        let mut post_it = post_erc20.iter();
+        let mut cur_pre = pre_it.next();
+        let mut cur_post = post_it.next();
+        while let (Some((&q, &pre)), Some((&post_q, &post))) = (cur_pre, cur_post) {
+            match q.cmp(&post_q) {
+                core::cmp::Ordering::Less => cur_pre = pre_it.next(),
+                core::cmp::Ordering::Greater => cur_post = post_it.next(),
+                core::cmp::Ordering::Equal => {
+                    // R5-B1: Always emit every explicitly observed pre/post ERC-20 `balanceOf`
+                    // pair (even when pre == post) so unobserved `(custody_account, token)` pairs
+                    // fail closed.
+                    let (delta_raw_signed, display) =
+                        format_u256_diff_with_suffix(pre, post, " raw");
+                    deltas.push(TokenDeltaDto {
+                        account: q.account,
+                        asset: AssetId::erc20(chain, q.token),
+                        delta_raw_signed,
+                        display,
+                    });
+                    cur_pre = pre_it.next();
+                    cur_post = post_it.next();
+                }
+            }
+        }
     }
 
     deltas
@@ -748,8 +831,8 @@ fn reconcile_approval_deltas(
                 token: AssetId::erc20(chain, q.token),
                 owner: q.owner,
                 spender: q.spender,
-                previous_raw: before.to_string(),
-                next_raw: after.to_string(),
+                previous_raw: format_u256_decimal(before),
+                next_raw: format_u256_decimal(after),
             });
             next_values.push(after);
         }
@@ -761,6 +844,67 @@ fn reconcile_approval_deltas(
     }
 }
 
+fn build_reconciliations_inline(
+    chain: Chain,
+    pre_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
+    post_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
+    transfers: &[DecodedErc20Transfer],
+) -> Vec<BalanceReconciliationEntry> {
+    const EMPTY_QUERY: TrackedBalanceQuery = TrackedBalanceQuery {
+        account: Address::ZERO,
+        token: Address::ZERO,
+    };
+    let tracked_len = pre_erc20.len();
+    let mut keys = [EMPTY_QUERY; 8];
+    let mut pres = [U256::ZERO; 8];
+    let mut totals = [(U256::ZERO, U256::ZERO); 8];
+    for ((k_slot, p_slot), (&q, &pre)) in keys.iter_mut().zip(pres.iter_mut()).zip(pre_erc20.iter())
+    {
+        *k_slot = q;
+        *p_slot = pre;
+    }
+    for xfer in transfers {
+        for (key, (l_in, l_out)) in keys.iter().zip(totals.iter_mut()).take(tracked_len) {
+            if key.token == xfer.token {
+                if key.account == xfer.to {
+                    *l_in = l_in.saturating_add(xfer.amount);
+                }
+                if key.account == xfer.from {
+                    *l_out = l_out.saturating_add(xfer.amount);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut post_it = post_erc20.iter().peekable();
+    for ((key, &pre), &(l_in, l_out)) in keys
+        .iter()
+        .zip(pres.iter())
+        .zip(totals.iter())
+        .take(tracked_len)
+    {
+        if l_in > l_out {
+            while post_it.peek().is_some_and(|&(pk, _)| pk < key) {
+                let _ = post_it.next();
+            }
+            let post = match post_it.peek() {
+                Some(&(&pk, &pv)) if pk == *key => {
+                    let _ = post_it.next();
+                    pv
+                }
+                _ => U256::ZERO,
+            };
+            out.push(BalanceReconciliationEntry {
+                account: key.account,
+                asset: AssetId::erc20(chain, key.token),
+                logged_net_in: l_in.saturating_sub(l_out),
+                actual_net_in: post.saturating_sub(pre),
+            });
+        }
+    }
+    out
+}
+
 fn build_reconciliations(
     chain: Chain,
     pre_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
@@ -770,17 +914,23 @@ fn build_reconciliations(
     if pre_erc20.is_empty() || transfers.is_empty() {
         return Vec::new();
     }
+
+    let tracked_len = pre_erc20.len();
+    if tracked_len <= 8 {
+        return build_reconciliations_inline(chain, pre_erc20, post_erc20, transfers);
+    }
+
     let mut logged_totals: HashMap<TrackedBalanceQuery, (U256, U256)> =
-        HashMap::with_capacity(pre_erc20.len());
+        HashMap::with_capacity(tracked_len);
+    for &q in pre_erc20.keys() {
+        logged_totals.insert(q, (U256::ZERO, U256::ZERO));
+    }
     for xfer in transfers {
         let to_key = TrackedBalanceQuery {
             account: xfer.to,
             token: xfer.token,
         };
-        if pre_erc20.contains_key(&to_key) {
-            let entry = logged_totals
-                .entry(to_key)
-                .or_insert((U256::ZERO, U256::ZERO));
+        if let Some(entry) = logged_totals.get_mut(&to_key) {
             entry.0 = entry.0.saturating_add(xfer.amount);
         }
 
@@ -788,28 +938,33 @@ fn build_reconciliations(
             account: xfer.from,
             token: xfer.token,
         };
-        if pre_erc20.contains_key(&from_key) {
-            let entry = logged_totals
-                .entry(from_key)
-                .or_insert((U256::ZERO, U256::ZERO));
+        if let Some(entry) = logged_totals.get_mut(&from_key) {
             entry.1 = entry.1.saturating_add(xfer.amount);
         }
     }
 
     let mut out = Vec::new();
+    let mut post_it = post_erc20.iter().peekable();
     for (&q, &pre) in pre_erc20 {
         let Some(&(l_in, l_out)) = logged_totals.get(&q) else {
             continue;
         };
         if l_in > l_out {
-            let post = post_erc20.get(&q).copied().unwrap_or(U256::ZERO);
-            let logged_net_in = l_in.saturating_sub(l_out);
-            let actual_net_in = post.saturating_sub(pre);
+            while post_it.peek().is_some_and(|&(pk, _)| *pk < q) {
+                let _ = post_it.next();
+            }
+            let post = match post_it.peek() {
+                Some(&(&pk, &pv)) if pk == q => {
+                    let _ = post_it.next();
+                    pv
+                }
+                _ => U256::ZERO,
+            };
             out.push(BalanceReconciliationEntry {
                 account: q.account,
                 asset: AssetId::erc20(chain, q.token),
-                logged_net_in,
-                actual_net_in,
+                logged_net_in: l_in.saturating_sub(l_out),
+                actual_net_in: post.saturating_sub(pre),
             });
         }
     }
@@ -851,14 +1006,14 @@ fn build_gas_breakdown(
             chain: bundle.chain,
             tx_gas_used: executed.total_gas_used,
             gas_limit: bundle.gas_limit,
-            base_fee_wei: base_fee.to_string(),
-            priority_fee_wei: priority_fee.to_string(),
-            effective_gas_price_wei: effective_gas_price.to_string(),
-            execution_fee_wei: execution_fee.to_string(),
-            l1_data_fee_wei: executed.total_l1_data_fee.to_string(),
-            operator_fee_wei: executed.total_operator_fee.to_string(),
-            total_native_fee_wei: total_native_fee.to_string(),
-            total_fee_base_raw: total_fee_base.to_string(),
+            base_fee_wei: format_u128_decimal(base_fee),
+            priority_fee_wei: format_u128_decimal(priority_fee),
+            effective_gas_price_wei: format_u128_decimal(effective_gas_price),
+            execution_fee_wei: format_u256_decimal(execution_fee),
+            l1_data_fee_wei: format_u256_decimal(executed.total_l1_data_fee),
+            operator_fee_wei: format_u256_decimal(executed.total_operator_fee),
+            total_native_fee_wei: format_u256_decimal(total_native_fee),
+            total_fee_base_raw: format_u256_decimal(total_fee_base),
         },
         total_fee_base,
     ))
@@ -873,46 +1028,58 @@ fn compute_portfolio_base_u128(
     prices: &BTreeMap<AssetId, AssetBasePrice>,
     unpriced_assets: &mut BTreeSet<AssetId>,
 ) -> Result<u128, SimError> {
+    if custody_accounts.is_empty() {
+        return Ok(0);
+    }
     let mut total = U256::ZERO;
 
-    let native_asset = AssetId::native(chain);
-    let native_price = if native_asset == base_currency {
-        Some(AssetBasePrice::one())
-    } else {
-        prices.get(&native_asset).copied()
-    };
-    for &acct in custody_accounts {
-        if let Some(&bal) = eth_bals.get(&acct)
-            && !bal.is_zero()
-        {
-            if let Some(price) = native_price {
+    if !eth_bals.is_empty() {
+        let native_asset = AssetId::native(chain);
+        let native_is_base = native_asset == base_currency;
+        let native_price = if native_is_base {
+            None
+        } else {
+            prices.get(&native_asset).copied()
+        };
+        for &acct in custody_accounts {
+            if let Some(&bal) = eth_bals.get(&acct)
+                && !bal.is_zero()
+            {
+                if native_is_base {
+                    total = total
+                        .checked_add(bal)
+                        .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+                } else if let Some(price) = native_price {
+                    let converted = price.convert(bal, Rounding::Down)?;
+                    total = total
+                        .checked_add(converted)
+                        .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+                } else {
+                    unpriced_assets.insert(native_asset);
+                }
+            }
+        }
+    }
+
+    if !erc20_bals.is_empty() {
+        let custody = FastAddressSet::from_btree(custody_accounts);
+        for (&q, &bal) in erc20_bals {
+            if bal.is_zero() || !custody.contains(q.account) {
+                continue;
+            }
+            let asset = AssetId::erc20(chain, q.token);
+            if asset == base_currency {
+                total = total
+                    .checked_add(bal)
+                    .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
+            } else if let Some(price) = prices.get(&asset) {
                 let converted = price.convert(bal, Rounding::Down)?;
                 total = total
                     .checked_add(converted)
                     .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
             } else {
-                unpriced_assets.insert(native_asset);
+                unpriced_assets.insert(asset);
             }
-        }
-    }
-
-    for (&q, &bal) in erc20_bals {
-        if !custody_accounts.contains(&q.account) || bal.is_zero() {
-            continue;
-        }
-        let asset = AssetId::erc20(chain, q.token);
-        let token_price = if asset == base_currency {
-            Some(AssetBasePrice::one())
-        } else {
-            prices.get(&asset).copied()
-        };
-        if let Some(price) = token_price {
-            let converted = price.convert(bal, Rounding::Down)?;
-            total = total
-                .checked_add(converted)
-                .ok_or(SimError::Math(hpm_kernel::KernelMathError::Overflow))?;
-        } else {
-            unpriced_assets.insert(asset);
         }
     }
 
@@ -935,11 +1102,12 @@ fn build_sim_dual_valuation(
     max_drain_bps: u32,
 ) -> Result<DualValuation, SimError> {
     if outcome == EffectiveOutcome::Failed {
+        let post_str = format_u128_decimal(post_mark_base);
         return Ok(DualValuation {
             base_currency,
             mark_outcome: ValuationOutcome::Valued,
             unwind_outcome: ValuationOutcome::NoExecutableRoute,
-            onchain_mark_base: Some(post_mark_base.to_string()),
+            onchain_mark_base: Some(String::from(post_str.as_str())),
             swap_realizable_base: None,
             joint_realizable_base: None,
             inefficiency_gap_base: None,
@@ -948,7 +1116,7 @@ fn build_sim_dual_valuation(
                 slippage_base: String::from("0"),
                 protocol_exit_fees_base: String::from("0"),
                 gas_cost_base: String::from(gas.total_fee_base_raw.as_str()),
-                unexplained_leak_base: post_mark_base.to_string(),
+                unexplained_leak_base: post_str,
             },
             status: InefficiencyStatus::CriticalAnomalyOrTrap,
             completeness: ValuationCompleteness::Partial,
@@ -963,7 +1131,7 @@ fn build_sim_dual_valuation(
             base_currency,
             mark_outcome: ValuationOutcome::Valued,
             unwind_outcome: ValuationOutcome::Incomplete,
-            onchain_mark_base: Some(post_mark_base.to_string()),
+            onchain_mark_base: Some(format_u128_decimal(post_mark_base)),
             swap_realizable_base: None,
             joint_realizable_base: None,
             inefficiency_gap_base: None,
@@ -995,32 +1163,200 @@ fn build_sim_dual_valuation(
         InefficiencyStatus::Nominal
     };
 
+    let realizable_str = format_u128_decimal(realizable);
     Ok(DualValuation {
         base_currency,
         mark_outcome: ValuationOutcome::Valued,
         unwind_outcome: ValuationOutcome::Valued,
-        onchain_mark_base: Some(post_mark_base.to_string()),
-        swap_realizable_base: Some(realizable.to_string()),
-        joint_realizable_base: Some(realizable.to_string()),
+        onchain_mark_base: Some(format_u128_decimal(post_mark_base)),
+        swap_realizable_base: Some(String::from(realizable_str.as_str())),
+        joint_realizable_base: Some(realizable_str),
         inefficiency_gap_base: Some(gap_signed),
         inefficiency_gap_bps: Some(gap_bps),
         friction_breakdown: FrictionBreakdown {
             slippage_base: String::from("0"),
             protocol_exit_fees_base: String::from("0"),
             gas_cost_base: String::from(gas.total_fee_base_raw.as_str()),
-            unexplained_leak_base: unexplained.to_string(),
+            unexplained_leak_base: format_u128_decimal(unexplained),
         },
         status,
         completeness: ValuationCompleteness::Complete,
     })
 }
 
-fn format_u256_diff(pre: U256, post: U256) -> String {
-    if post >= pre {
-        post.saturating_sub(pre).to_string()
-    } else {
-        format!("-{}", pre.saturating_sub(post))
+/// Two-digit ASCII decimal lookup table (`"00"`..`"99"`).
+const DEC_DIGITS_LUT: [u8; 200] = *b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+#[inline]
+fn write_u64_digits_backwards(mut val: u64, buf: &mut [u8], mut pos: usize) -> usize {
+    while val >= 100 {
+        let rem = usize::try_from(val.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        val = val.checked_div(100).unwrap_or(0);
+        let lut_idx = rem.saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
     }
+    if val >= 10 {
+        let lut_idx = usize::try_from(val).unwrap_or(0).saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        let digit = u8::try_from(val).unwrap_or(0);
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0'.saturating_add(digit);
+        }
+    }
+    pos
+}
+
+#[inline]
+fn write_u64_fixed_19_backwards(mut val: u64, buf: &mut [u8], mut pos: usize) -> usize {
+    for _ in 0..9 {
+        let rem = usize::try_from(val.checked_rem(100).unwrap_or(0)).unwrap_or(0);
+        val = val.checked_div(100).unwrap_or(0);
+        let lut_idx = rem.saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(pos..pos.saturating_add(2)),
+            DEC_DIGITS_LUT.get(lut_idx..lut_idx.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    let digit = u8::try_from(val).unwrap_or(0);
+    pos = pos.saturating_sub(1);
+    if let Some(slot) = buf.get_mut(pos) {
+        *slot = b'0'.saturating_add(digit);
+    }
+    pos
+}
+
+#[inline]
+fn format_u128_digits_stack(mut val: u128, buf: &mut [u8; 39]) -> usize {
+    const CHUNK_U128: u128 = 10_000_000_000_000_000_000; // 10^19
+
+    let mut pos: usize = 39;
+    while val >= CHUNK_U128 {
+        let chunk = u64::try_from(val.checked_rem(CHUNK_U128).unwrap_or(0)).unwrap_or(0);
+        val = val.checked_div(CHUNK_U128).unwrap_or(0);
+        pos = write_u64_fixed_19_backwards(chunk, buf, pos);
+    }
+    let last_lo = u64::try_from(val).unwrap_or(0);
+    write_u64_digits_backwards(last_lo, buf, pos)
+}
+
+#[inline]
+fn format_u256_digits_stack(magnitude: U256, buf: &mut [u8; 78]) -> usize {
+    const CHUNK_DIVISOR: u64 = 10_000_000_000_000_000_000; // 10^19
+    const CHUNK_U128: u128 = 10_000_000_000_000_000_000;
+    const CHUNK_U256: U256 = U256::from_limbs([CHUNK_DIVISOR, 0, 0, 0]);
+
+    if let [lo, 0, 0, 0] = *magnitude.as_limbs() {
+        return write_u64_digits_backwards(lo, buf, 78);
+    }
+
+    let mut pos: usize = 78;
+    let mut rem = magnitude;
+    while !matches!(*rem.as_limbs(), [_, _, 0, 0]) {
+        let (q, r) = rem.div_rem(CHUNK_U256);
+        let [chunk, _, _, _] = *r.as_limbs();
+        rem = q;
+        pos = write_u64_fixed_19_backwards(chunk, buf, pos);
+    }
+    let [lo, hi, _, _] = *rem.as_limbs();
+    let mut v128 = u128::from(lo) | u128::from(hi).wrapping_shl(64);
+    while v128 >= CHUNK_U128 {
+        let chunk = u64::try_from(v128.checked_rem(CHUNK_U128).unwrap_or(0)).unwrap_or(0);
+        v128 = v128.checked_div(CHUNK_U128).unwrap_or(0);
+        pos = write_u64_fixed_19_backwards(chunk, buf, pos);
+    }
+    let last_lo = u64::try_from(v128).unwrap_or(0);
+    write_u64_digits_backwards(last_lo, buf, pos)
+}
+
+#[inline]
+fn format_u128_decimal(val: u128) -> String {
+    if val == 0 {
+        return String::from("0");
+    }
+    let mut buf = [0u8; 39];
+    let start = format_u128_digits_stack(val, &mut buf);
+    let digits = core::str::from_utf8(buf.get(start..).unwrap_or(b"0")).unwrap_or("0");
+    String::from(digits)
+}
+
+#[inline]
+fn format_u256_decimal(val: U256) -> String {
+    if val.is_zero() {
+        return String::from("0");
+    }
+    let mut buf = [0u8; 78];
+    let start = format_u256_digits_stack(val, &mut buf);
+    let digits = core::str::from_utf8(buf.get(start..).unwrap_or(b"0")).unwrap_or("0");
+    String::from(digits)
+}
+
+#[inline]
+fn format_signed_digits(sign: Sign, digits: &str) -> String {
+    match sign {
+        Sign::Positive => String::from(digits),
+        Sign::Negative => {
+            let mut out = String::with_capacity(1usize.saturating_add(digits.len()));
+            out.push('-');
+            out.push_str(digits);
+            out
+        }
+    }
+}
+
+#[inline]
+fn format_u256_diff_with_suffix(pre: U256, post: U256, suffix: &str) -> (String, String) {
+    if pre == post {
+        let mut display = String::with_capacity(1usize.saturating_add(suffix.len()));
+        display.push('0');
+        display.push_str(suffix);
+        return (String::from("0"), display);
+    }
+    let (sign, mag) = if post >= pre {
+        (Sign::Positive, post.saturating_sub(pre))
+    } else {
+        (Sign::Negative, pre.saturating_sub(post))
+    };
+    let mut buf = [0u8; 78];
+    let start = format_u256_digits_stack(mag, &mut buf);
+    let digits = core::str::from_utf8(buf.get(start..).unwrap_or(b"0")).unwrap_or("0");
+    let raw_signed = format_signed_digits(sign, digits);
+    let mut display = String::with_capacity(raw_signed.len().saturating_add(suffix.len()));
+    display.push_str(&raw_signed);
+    display.push_str(suffix);
+    (raw_signed, display)
+}
+
+#[inline]
+fn format_u256_diff(pre: U256, post: U256) -> String {
+    if pre == post {
+        return String::from("0");
+    }
+    let (sign, mag) = if post >= pre {
+        (Sign::Positive, post.saturating_sub(pre))
+    } else {
+        (Sign::Negative, pre.saturating_sub(post))
+    };
+    let mut buf = [0u8; 78];
+    let start = format_u256_digits_stack(mag, &mut buf);
+    let digits = core::str::from_utf8(buf.get(start..).unwrap_or(b"0")).unwrap_or("0");
+    format_signed_digits(sign, digits)
 }
 
 #[cfg(test)]
@@ -1104,5 +1440,415 @@ mod dual_valuation_honesty_tests {
         assert_eq!(dv.inefficiency_gap_bps, Some(30));
         assert_eq!(dv.status, InefficiencyStatus::Nominal);
         assert_eq!(dv.completeness, ValuationCompleteness::Complete);
+    }
+}
+
+#[cfg(test)]
+mod report_fast_path_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use alloy_primitives::{Address, U256};
+    use hpm_domain::{AssetId, Chain, TokenDeltaDto};
+
+    use super::{
+        AssetBasePrice, BalanceReconciliationEntry, TrackedBalanceQuery, build_reconciliations,
+        build_token_deltas, compute_portfolio_base_u128, format_u128_decimal, format_u256_decimal,
+        format_u256_diff, format_u256_diff_with_suffix,
+    };
+    use crate::decode::DecodedErc20Transfer;
+    use crate::error::SimError;
+
+    fn addr(n: u16) -> Address {
+        let mut b = [0u8; 20];
+        let be = n.to_be_bytes();
+        if let Some(tail) = b.get_mut(18..20) {
+            tail.copy_from_slice(&be);
+        }
+        Address::from(b)
+    }
+
+    #[test]
+    fn stack_decimal_formatters_match_std_to_string_across_boundaries() {
+        let u128_cases = [
+            0u128,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            999,
+            1_000,
+            9_999_999_999_999_999_999,
+            10_000_000_000_000_000_000,
+            10_000_000_000_000_000_001,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX).saturating_add(1),
+            99_999_999_999_999_999_999_999_999_999_999_999_999,
+            100_000_000_000_000_000_000_000_000_000_000_000_000,
+            u128::MAX.saturating_sub(1),
+            u128::MAX,
+        ];
+        for v in u128_cases {
+            assert_eq!(
+                format_u128_decimal(v),
+                v.to_string(),
+                "u128 mismatch for {v}"
+            );
+            let u = U256::from(v);
+            assert_eq!(
+                format_u256_decimal(u),
+                u.to_string(),
+                "U256(u128) mismatch for {v}"
+            );
+        }
+
+        let u256_cases = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(u128::MAX),
+            U256::from_limbs([0, 0, 1, 0]),
+            U256::from_limbs([1, 0, 1, 0]),
+            U256::from_limbs([999_999_999_999_999_999, 0, 42, 7]),
+            U256::MAX.saturating_sub(U256::from(1u64)),
+            U256::MAX,
+        ];
+        for &a in &u256_cases {
+            assert_eq!(
+                format_u256_decimal(a),
+                a.to_string(),
+                "U256 mismatch for {a}"
+            );
+            for &b in &u256_cases {
+                let expected = if b >= a {
+                    b.saturating_sub(a).to_string()
+                } else {
+                    format!("-{}", a.saturating_sub(b))
+                };
+                assert_eq!(
+                    format_u256_diff(a, b),
+                    expected,
+                    "format_u256_diff mismatch for pre={a}, post={b}"
+                );
+                let (raw, disp) = format_u256_diff_with_suffix(a, b, " wei");
+                assert_eq!(raw, expected, "raw diff mismatch for pre={a}, post={b}");
+                assert_eq!(
+                    disp,
+                    format!("{expected} wei"),
+                    "display diff mismatch for pre={a}, post={b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_token_deltas_lockstep_merge_matches_reference_on_asymmetric_maps() {
+        let mut custody = BTreeSet::new();
+        custody.insert(addr(2));
+        custody.insert(addr(4));
+
+        let mut pre_eth = BTreeMap::new();
+        pre_eth.insert(addr(1), U256::from(100u64)); // only in pre
+        pre_eth.insert(addr(2), U256::from(500u64)); // custody, pre == post -> must emit 0 wei
+        pre_eth.insert(addr(3), U256::from(700u64)); // non-custody, pre == post -> skipped
+        pre_eth.insert(addr(4), U256::from(900u64)); // custody, decreased
+        pre_eth.insert(addr(6), U256::from(10u64)); // non-custody, increased
+
+        let mut post_eth = BTreeMap::new();
+        post_eth.insert(addr(2), U256::from(500u64));
+        post_eth.insert(addr(3), U256::from(700u64));
+        post_eth.insert(addr(4), U256::from(400u64));
+        post_eth.insert(addr(5), U256::from(123u64)); // only in post
+        post_eth.insert(addr(6), U256::from(35u64));
+
+        let q1 = TrackedBalanceQuery {
+            account: addr(1),
+            token: addr(10),
+        };
+        let q2 = TrackedBalanceQuery {
+            account: addr(2),
+            token: addr(10),
+        };
+        let q3 = TrackedBalanceQuery {
+            account: addr(2),
+            token: addr(11),
+        };
+        let q4 = TrackedBalanceQuery {
+            account: addr(3),
+            token: addr(12),
+        };
+
+        let mut pre_erc20 = BTreeMap::new();
+        pre_erc20.insert(q1, U256::from(50u64)); // only in pre
+        pre_erc20.insert(q2, U256::from(1000u64)); // pre == post -> still emitted
+        pre_erc20.insert(q3, U256::from(200u64)); // decreased
+
+        let mut post_erc20 = BTreeMap::new();
+        post_erc20.insert(q2, U256::from(1000u64));
+        post_erc20.insert(q3, U256::from(50u64));
+        post_erc20.insert(q4, U256::from(999u64)); // only in post
+
+        let actual = build_token_deltas(
+            Chain::Base,
+            &custody,
+            &pre_eth,
+            &post_eth,
+            &pre_erc20,
+            &post_erc20,
+        );
+
+        let expected = vec![
+            TokenDeltaDto {
+                account: addr(2),
+                asset: AssetId::native(Chain::Base),
+                delta_raw_signed: "0".to_owned(),
+                display: "0 wei".to_owned(),
+            },
+            TokenDeltaDto {
+                account: addr(4),
+                asset: AssetId::native(Chain::Base),
+                delta_raw_signed: "-500".to_owned(),
+                display: "-500 wei".to_owned(),
+            },
+            TokenDeltaDto {
+                account: addr(6),
+                asset: AssetId::native(Chain::Base),
+                delta_raw_signed: "25".to_owned(),
+                display: "25 wei".to_owned(),
+            },
+            TokenDeltaDto {
+                account: addr(2),
+                asset: AssetId::erc20(Chain::Base, addr(10)),
+                delta_raw_signed: "0".to_owned(),
+                display: "0 raw".to_owned(),
+            },
+            TokenDeltaDto {
+                account: addr(2),
+                asset: AssetId::erc20(Chain::Base, addr(11)),
+                delta_raw_signed: "-150".to_owned(),
+                display: "-150 raw".to_owned(),
+            },
+        ];
+        assert_eq!(actual, expected, "lockstep token delta merge mismatch");
+    }
+
+    #[test]
+    fn build_reconciliations_inline_and_hashmap_paths_match_reference() {
+        for tracked_count in [0u16, 1, 5, 8, 9, 20] {
+            let mut pre = BTreeMap::new();
+            let mut post = BTreeMap::new();
+            for i in 1..=tracked_count {
+                let q = TrackedBalanceQuery {
+                    account: addr(i),
+                    token: addr(100 + (i % 4)),
+                };
+                pre.insert(q, U256::from(1_000u64));
+                // Omit every 5th key from post to test missing-post fallback to 0
+                if i % 5 != 0 {
+                    post.insert(q, U256::from(1_000u64 + u64::from(i) * 80));
+                }
+            }
+            // Also insert extra post keys not in pre to stress lockstep skipping
+            post.insert(
+                TrackedBalanceQuery {
+                    account: addr(0),
+                    token: addr(99),
+                },
+                U256::from(777u64),
+            );
+            post.insert(
+                TrackedBalanceQuery {
+                    account: addr(500),
+                    token: addr(500),
+                },
+                U256::from(888u64),
+            );
+
+            let mut transfers = Vec::new();
+            for i in 1..=tracked_count {
+                let tok = addr(100 + (i % 4));
+                // Inbound transfer
+                transfers.push(DecodedErc20Transfer {
+                    token: tok,
+                    from: addr(900),
+                    to: addr(i),
+                    amount: U256::from(u64::from(i) * 100),
+                });
+                // Self-transfer (net 0)
+                transfers.push(DecodedErc20Transfer {
+                    token: tok,
+                    from: addr(i),
+                    to: addr(i),
+                    amount: U256::from(55u64),
+                });
+                // Partial outbound on even indices (some become net outflow -> excluded)
+                if i % 2 == 0 {
+                    transfers.push(DecodedErc20Transfer {
+                        token: tok,
+                        from: addr(i),
+                        to: addr(901),
+                        amount: U256::from(u64::from(i) * 100),
+                    });
+                }
+            }
+            // Untracked transfer noise
+            transfers.push(DecodedErc20Transfer {
+                token: addr(777),
+                from: addr(800),
+                to: addr(801),
+                amount: U256::from(9_999u64),
+            });
+
+            let actual = build_reconciliations(Chain::EthereumMainnet, &pre, &post, &transfers);
+
+            // Simple BTreeMap reference implementation
+            let mut ref_totals: BTreeMap<TrackedBalanceQuery, (U256, U256)> = BTreeMap::new();
+            for x in &transfers {
+                let to_q = TrackedBalanceQuery {
+                    account: x.to,
+                    token: x.token,
+                };
+                if pre.contains_key(&to_q) {
+                    let e = ref_totals.entry(to_q).or_insert((U256::ZERO, U256::ZERO));
+                    e.0 = e.0.saturating_add(x.amount);
+                }
+                let from_q = TrackedBalanceQuery {
+                    account: x.from,
+                    token: x.token,
+                };
+                if pre.contains_key(&from_q) {
+                    let e = ref_totals.entry(from_q).or_insert((U256::ZERO, U256::ZERO));
+                    e.1 = e.1.saturating_add(x.amount);
+                }
+            }
+            let mut expected = Vec::new();
+            for (&q, &pre_v) in &pre {
+                if let Some(&(l_in, l_out)) = ref_totals.get(&q)
+                    && l_in > l_out
+                {
+                    let post_v = post.get(&q).copied().unwrap_or(U256::ZERO);
+                    expected.push(BalanceReconciliationEntry {
+                        account: q.account,
+                        asset: AssetId::erc20(Chain::EthereumMainnet, q.token),
+                        logged_net_in: l_in.saturating_sub(l_out),
+                        actual_net_in: post_v.saturating_sub(pre_v),
+                    });
+                }
+            }
+            assert_eq!(
+                actual, expected,
+                "reconciliation mismatch for tracked_count={tracked_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_portfolio_base_u128_short_circuits_base_currency_and_handles_custody_sizes() {
+        let base_token = addr(10);
+        let priced_token = addr(11);
+        let unpriced_token = addr(12);
+        let base_asset = AssetId::erc20(Chain::Base, base_token);
+
+        for custody_count in [1u16, 10] {
+            let mut custody = BTreeSet::new();
+            for i in 1..=custody_count {
+                custody.insert(addr(i));
+            }
+            let mut eth = BTreeMap::new();
+            eth.insert(addr(1), U256::from(2_000_000_000_000_000_000u128)); // 2 ETH
+            eth.insert(addr(999), U256::from(999_999u64)); // non-custody ignored
+
+            let mut erc20 = BTreeMap::new();
+            erc20.insert(
+                TrackedBalanceQuery {
+                    account: addr(1),
+                    token: base_token,
+                },
+                U256::from(500_000_000u64),
+            );
+            erc20.insert(
+                TrackedBalanceQuery {
+                    account: addr(1),
+                    token: priced_token,
+                },
+                U256::from(400u64),
+            );
+            erc20.insert(
+                TrackedBalanceQuery {
+                    account: addr(1),
+                    token: unpriced_token,
+                },
+                U256::from(1u64),
+            );
+            erc20.insert(
+                TrackedBalanceQuery {
+                    account: addr(1),
+                    token: addr(13),
+                },
+                U256::ZERO, // zero balance must NOT be marked unpriced
+            );
+
+            let mut prices = BTreeMap::new();
+            prices.insert(
+                AssetId::native(Chain::Base),
+                AssetBasePrice {
+                    num: U256::from(3_000_000_000u64),
+                    den: U256::from(1_000_000_000_000_000_000u128),
+                },
+            );
+            prices.insert(
+                AssetId::erc20(Chain::Base, priced_token),
+                AssetBasePrice {
+                    num: U256::from(5u64),
+                    den: U256::from(2u64),
+                },
+            );
+
+            let mut unpriced = BTreeSet::new();
+            let total = compute_portfolio_base_u128(
+                Chain::Base,
+                base_asset,
+                &custody,
+                &eth,
+                &erc20,
+                &prices,
+                &mut unpriced,
+            )
+            .expect("portfolio valuation");
+            // 2 ETH * 3_000_000_000 + 500_000_000 base + 400 * 5 / 2 = 6_500_001_000
+            assert_eq!(total, 6_500_001_000, "portfolio base total mismatch");
+            assert_eq!(
+                unpriced.len(),
+                1,
+                "only non-zero unpriced token should be recorded"
+            );
+            assert!(
+                unpriced.contains(&AssetId::erc20(Chain::Base, unpriced_token)),
+                "unpriced token must be recorded"
+            );
+        }
+
+        // Overflow into > u128::MAX fails closed
+        let mut custody = BTreeSet::new();
+        custody.insert(addr(1));
+        let mut eth = BTreeMap::new();
+        eth.insert(addr(1), U256::from_limbs([0, 0, 1, 0]));
+        let mut unpriced = BTreeSet::new();
+        let err = compute_portfolio_base_u128(
+            Chain::Base,
+            AssetId::native(Chain::Base),
+            &custody,
+            &eth,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut unpriced,
+        );
+        assert!(
+            matches!(
+                err,
+                Err(SimError::Math(hpm_kernel::KernelMathError::Overflow))
+            ),
+            "total > u128::MAX must fail with Overflow"
+        );
     }
 }
