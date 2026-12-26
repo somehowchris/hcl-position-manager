@@ -1,5 +1,6 @@
 //! Zero-drift `xtask docs check` & `xtask docs check-hcl` verification gates.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -769,8 +770,9 @@ fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<S
     }
     if rel.starts_with("apps/docs/") {
         let paths = collapsed_paths(&content);
+        let collapsed_differs = matches!(paths, Cow::Owned(_));
         for (forbidden, what) in FORBIDDEN_ON_SITE {
-            if content.contains(forbidden) || paths.contains(forbidden) {
+            if content.contains(forbidden) || (collapsed_differs && paths.contains(forbidden)) {
                 found.push(format!(
                     "public-docs hygiene violation in {rel}: public site must not reference {what}"
                 ));
@@ -792,33 +794,105 @@ fn public_doc_violations(rel: &str, bytes: &[u8], held_out: &[HeldOut]) -> Vec<S
     found
 }
 
+/// Returns `true` when `content` contains any sequence that [`collapsed_paths`] may normalize
+/// (`\`, `//`, `/./`, or `/../`).
+fn needs_path_collapse(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\\' {
+            return true;
+        }
+        if b == b'/' {
+            match bytes.get(i.saturating_add(1)) {
+                Some(b'/') => return true,
+                Some(b'.') => match bytes.get(i.saturating_add(2)) {
+                    Some(b'/') => return true,
+                    Some(b'.') if bytes.get(i.saturating_add(3)) == Some(&b'/') => return true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// True when `c` delimits the start of a path segment before `/../`.
+const fn is_path_seg_delim(c: char) -> bool {
+    c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | '[')
+}
+
 /// `content` with path spellings collapsed (`a/./b`, `a//b`, and `a/x/../b` all normalize to
 /// `a/b`), so `examples/desired-state/x/../04-…` and `docs/specs/../reviews/…` still trip
 /// `FORBIDDEN_ON_SITE` (`#582` #10).
-fn collapsed_paths(content: &str) -> String {
-    let mut collapsed = content.replace('\\', "/");
-    loop {
-        let mut next = collapsed.replace("/./", "/").replace("//", "/");
-        // Collapse one `seg/../` pair per pass where `seg` is a path segment (no delimiters).
-        while let Some(dotdot) = next.find("/../") {
-            let prefix = &next[..dotdot];
-            let seg_start = prefix
-                .rfind(|c: char| {
-                    c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | '[')
-                })
-                .map_or(0, |i| i.saturating_add(1));
-            let seg = &prefix[seg_start..];
-            if seg.is_empty() || seg == "." || seg == ".." {
-                break;
-            }
-            let suffix = &next[dotdot.saturating_add(4)..];
-            next = format!("{}{suffix}", &next[..seg_start]);
-        }
-        if next == collapsed {
-            return collapsed;
-        }
-        collapsed = next;
+///
+/// Uses a zero-allocation `Cow::Borrowed` fast path when no normalization trigger is present and
+/// a linear-time `O(N)` single-pass stack-truncate normalizer otherwise.
+fn collapsed_paths(content: &str) -> Cow<'_, str> {
+    if !needs_path_collapse(content) {
+        return Cow::Borrowed(content);
     }
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(tail) = bytes.get(pos..) else {
+            break;
+        };
+        let Some(rel) = tail.iter().position(|&b| matches!(b, b'/' | b'\\')) else {
+            if let Some(chunk) = content.get(pos..) {
+                out.push_str(chunk);
+            }
+            break;
+        };
+        let sep_pos = pos.saturating_add(rel);
+        if rel > 0
+            && let Some(chunk) = content.get(pos..sep_pos)
+        {
+            out.push_str(chunk);
+        }
+        pos = sep_pos.saturating_add(1);
+
+        if out.ends_with('/') {
+            // Collapse `//` -> `/`.
+            continue;
+        }
+        if out.ends_with("/.") {
+            // Collapse `/./` -> `/` (leaving the leading `/`).
+            let _ = out.pop();
+            continue;
+        }
+        if out.ends_with("/..") {
+            let prefix_len = out.len().saturating_sub(3);
+            let prefix = out.get(..prefix_len).unwrap_or("");
+            let seg_start = prefix
+                .char_indices()
+                .rfind(|&(_, ch)| is_path_seg_delim(ch))
+                .map_or(0, |(idx, ch)| idx.saturating_add(ch.len_utf8()));
+            let seg = prefix.get(seg_start..).unwrap_or("");
+            if !seg.is_empty() && seg != "." && seg != ".." {
+                out.truncate(seg_start);
+                // Absorb any immediately following redundant `/` (or `\`) and `./` (or `.\`)
+                // that share the collapsed trailing separator.
+                while let Some(&next) = bytes.get(pos) {
+                    if matches!(next, b'/' | b'\\') {
+                        pos = pos.saturating_add(1);
+                    } else if next == b'.'
+                        && matches!(bytes.get(pos.saturating_add(1)), Some(b'/' | b'\\'))
+                    {
+                        pos = pos.saturating_add(2);
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push('/');
+    }
+    Cow::Owned(out)
 }
 
 fn path_stays_within_root(target: &str) -> bool {
@@ -2561,5 +2635,71 @@ mod hygiene_tests {
         let mut violations = Vec::new();
         check_public_docs_hygiene(scratch.root(), &mut violations).expect("clean");
         assert_eq!(violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn collapsed_paths_linear_normalizer_parity_and_fast_path() {
+        use std::borrow::Cow;
+
+        // Clean text takes the zero-alloc Borrowed fast path.
+        let clean = "docs/guides/getting-started.mdx and https:example.com/a/b";
+        assert!(matches!(super::collapsed_paths(clean), Cow::Borrowed(_)));
+        assert_eq!(super::collapsed_paths(clean).as_ref(), clean);
+
+        let cases: &[(&str, &str)] = &[
+            ("", ""),
+            ("a\\b\\c", "a/b/c"),
+            ("a//b///c////d", "a/b/c/d"),
+            ("a/./b/././c", "a/b/c"),
+            ("a/b/../c", "a/c"),
+            ("a/b/../../c", "c"),
+            ("a/b/../../../c", "../c"),
+            ("/a/b/../../../c", "/../c"),
+            ("a/b/./../c", "a/c"),
+            ("a/b/..//c", "a/c"),
+            ("a/b/.././c", "a/c"),
+            ("a/..//b", "b"),
+            ("a/.././b", "b"),
+            ("a/../..//b", "../b"),
+            ("a/../.", "."),
+            ("a/../..", ".."),
+            ("a/b/..", "a/b/.."),
+            ("a/b/.", "a/b/."),
+            ("../a/b/../c", "../a/c"),
+            ("../../a/b", "../../a/b"),
+            ("/../a", "/../a"),
+            ("./../a", "./../a"),
+            ("./a/../b", "./b"),
+            ("./a/../../b", "./../b"),
+            ("/./../a", "/../a"),
+            ("foo//./../bar", "bar"),
+            (
+                "\"a/b/../c\" 'd/e/../f' `g/h/../i` (j/k/../l) [m/n/../o]",
+                "\"a/c\" 'd/f' `g/i` (j/l) [m/o]",
+            ),
+            ("café/naïve/../résumé/./file", "café/résumé/file"),
+            ("a\u{00a0}b/c/../d", "a\u{00a0}b/d"),
+            ("a\u{3000}b/c/../d", "a\u{3000}b/d"),
+            (
+                "examples\\desired-state\\x\\..\\04-saero.hcl",
+                "examples/desired-state/04-saero.hcl",
+            ),
+            ("docs/specs/../reviews/audit.md", "docs/reviews/audit.md"),
+            ("a/b/../", "a/"),
+            ("a/../", ""),
+            ("a/b/../..//", ""),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(
+                super::collapsed_paths(input).as_ref(),
+                expected,
+                "collapsed_paths({input:?})"
+            );
+        }
+
+        // Quadratic-DoS stress input: 2,000+ `/../` collapses in linear time.
+        let stress = "a/b/c/../d/e/../f/g/../h/i ".repeat(667);
+        let expected = "a/b/d/f/h/i ".repeat(667);
+        assert_eq!(super::collapsed_paths(&stress).as_ref(), expected);
     }
 }

@@ -18,11 +18,14 @@
 //!    decoded, attribute values and unrendered elements read apart), and every published path is
 //!    read too, since a file name is published as well.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 
 use hpm_domain::DiagCode;
 use serde_json::json;
@@ -34,6 +37,7 @@ use crate::verify_contracts::{ManifestCounts, manifest_counts};
 const DEFAULT_BASE_PATH: &str = "/hcl-position-manager";
 const DEFAULT_SITE_ORIGIN: &str = "https://somehowchris.github.io";
 const MAX_LLMS_TXT_TOKENS: usize = 4_000;
+const MAX_WORKERS: usize = 16;
 
 pub(super) fn run(
     workspace_root: &Path,
@@ -84,7 +88,9 @@ pub(super) fn run(
     let canonical_prefix = format!("{site_origin}{base_path}");
 
     // Theme diagnostics include published paths. Screen Vocs output before those paths can be logged.
-    heldout_free_site(&dist_public, held_out)?;
+    // Retain cryptographic digests of clean files so Step 6 skips redundant re-scans of unchanged
+    // bytes while still failing closed on any added, modified, symlinked, or unreadable file.
+    let pre_verified = heldout_free_site_verified(&dist_public, held_out, None)?;
 
     // 0a. Built-site theme contract: one `_root` stylesheet, no inline styles, no Ask AI, and every
     //     hook, element, token and slot the theme relies on still rendered by Vocs. It reads only
@@ -140,7 +146,7 @@ pub(super) fn run(
         .map_err(|e| format!("failed writing .nojekyll: {e}"))?;
 
     // 6. No held-out benchmark address anywhere in what is published (ADR-010).
-    let published = heldout_free_site(&dist_public, held_out)?;
+    let published = heldout_free_site_verified(&dist_public, held_out, Some(&pre_verified))?.len();
 
     Ok(format!(
         "xtask docs assemble PASS: {} rustdoc crates mounted, {} root .md mirrors (0 collisions), {contract}, /llms.txt = ~{} tok (<= {}), 4 topic shards + /docs-manifest.json ({} entries) + .nojekyll written, 0 held-out addresses in {} published files",
@@ -153,61 +159,253 @@ pub(super) fn run(
     ))
 }
 
+/// Partitions weighted items into `workers` buckets using Longest-Processing-Time (LPT)
+/// scheduling so large files do not create straggler tails.
+fn lpt_buckets<T>(mut items: Vec<(u64, T)>, workers: usize) -> Vec<Vec<T>> {
+    items.sort_by_key(|item| Reverse(item.0));
+    let mut buckets: Vec<Vec<T>> = (0..workers).map(|_| Vec::new()).collect();
+    let mut loads = vec![0u64; workers];
+    for (weight, item) in items {
+        let target = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &load)| load)
+            .map_or(0, |(idx, _)| idx);
+        if let Some(load) = loads.get_mut(target) {
+            *load = load.saturating_add(weight.max(1));
+        }
+        if let Some(bucket) = buckets.get_mut(target) {
+            bucket.push(item);
+        }
+    }
+    buckets
+}
+
+type VerifiedDigests = BTreeMap<PathBuf, blake3::Hash>;
+type ScannedEntry = (usize, PathBuf, blake3::Hash, Vec<String>);
+type WorkerScanResult = Result<Vec<ScannedEntry>, (usize, String)>;
+
+/// Scans one published file for held-out addresses in its path, its bytes, and (for HTML/SVG) its
+/// rendered text. When `pre_verified` already holds the exact `blake3` digest for `path`, the pure
+/// deterministic `heldout` byte/HTML scans are skipped while symlink/read integrity is still checked.
+fn scan_published_file(
+    dist_public: &Path,
+    path: &Path,
+    held_out: &[HeldOut],
+    pre_verified: Option<&VerifiedDigests>,
+) -> Result<(blake3::Hash, Vec<String>), String> {
+    let expected_digest = pre_verified.and_then(|map| map.get(path)).copied();
+    if let Some(expected) = expected_digest {
+        let bytes = fs::read(path).map_err(|e| {
+            let rel = path
+                .strip_prefix(dist_public)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            format!("failed reading {rel}: {e}")
+        })?;
+        let digest = blake3::hash(&bytes);
+        if digest == expected {
+            return Ok((digest, Vec::new()));
+        }
+        return Ok(scan_published_bytes(
+            dist_public,
+            path,
+            &bytes,
+            digest,
+            held_out,
+        ));
+    }
+    let rel = path
+        .strip_prefix(dist_public)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let in_path = heldout::sightings(rel.as_bytes(), held_out);
+    let display_path = if in_path.is_empty() {
+        rel.as_str()
+    } else {
+        "[redacted published path]"
+    };
+    let bytes = fs::read(path).map_err(|e| format!("failed reading {display_path}: {e}"))?;
+    let digest = blake3::hash(&bytes);
+    Ok(scan_published_with_path_hits(
+        path,
+        display_path,
+        in_path,
+        &bytes,
+        digest,
+        held_out,
+    ))
+}
+
+fn scan_published_bytes(
+    dist_public: &Path,
+    path: &Path,
+    bytes: &[u8],
+    digest: blake3::Hash,
+    held_out: &[HeldOut],
+) -> (blake3::Hash, Vec<String>) {
+    let rel = path
+        .strip_prefix(dist_public)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let in_path = heldout::sightings(rel.as_bytes(), held_out);
+    let display_path = if in_path.is_empty() {
+        rel.as_str()
+    } else {
+        "[redacted published path]"
+    };
+    scan_published_with_path_hits(path, display_path, in_path, bytes, digest, held_out)
+}
+
+fn scan_published_with_path_hits(
+    path: &Path,
+    display_path: &str,
+    in_path: Vec<heldout::Sighting>,
+    bytes: &[u8],
+    digest: blake3::Hash,
+    held_out: &[HeldOut],
+) -> (blake3::Hash, Vec<String>) {
+    let mut found = Vec::new();
+    for sighting in in_path {
+        found.push(format!(
+            "{display_path}: held-out benchmark address {} in the published path",
+            sighting.id
+        ));
+    }
+    let text = heldout::readable(bytes);
+    let in_bytes = heldout::sightings(&text, held_out);
+    for sighting in &in_bytes {
+        found.push(format!(
+            "{display_path}:{}: held-out benchmark address {}",
+            sighting.line, sighting.id
+        ));
+    }
+    if is_page(path) {
+        for sighting in heldout::page_sightings(&text, held_out) {
+            if !in_bytes.contains(&sighting) {
+                found.push(format!(
+                    "{display_path}:{}: held-out benchmark address {} as the page renders",
+                    sighting.line, sighting.id
+                ));
+            }
+        }
+    }
+    (digest, found)
+}
+
 /// Scans every file under `dist_public` for `held_out` as `check-heldout` reads a file (NULs
 /// removed, pieces joined, references and escapes decoded), every HTML or SVG page also as a
 /// browser shows it ([`heldout::page_sightings`]), and every published path; returns the number
 /// of files.
+#[cfg(test)]
 fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, String> {
+    heldout_free_site_verified(dist_public, held_out, None).map(|verified| verified.len())
+}
+
+/// Parallel LPT implementation of [`heldout_free_site`], returning the `blake3` digest map of all
+/// clean files so a second pass over the same tree can skip unchanged files without weakening the
+/// ADR-010 guarantee.
+fn heldout_free_site_verified(
+    dist_public: &Path,
+    held_out: &[HeldOut],
+    pre_verified: Option<&VerifiedDigests>,
+) -> Result<VerifiedDigests, String> {
     let mut files = Vec::new();
-    collect_all_files(dist_public, &mut files).map_err(|error| {
+    collect_all_files_with_sizes(dist_public, &mut files).map_err(|error| {
         if heldout::sightings(error.as_bytes(), held_out).is_empty() {
             error
         } else {
             String::from("failed inspecting a redacted published path")
         }
     })?;
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let total_files = files.len();
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
+        .min(total_files.max(1));
+
+    let mut verified = VerifiedDigests::new();
     let mut found = Vec::new();
-    for path in &files {
-        let rel = path
-            .strip_prefix(dist_public)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let in_path = heldout::sightings(rel.as_bytes(), held_out);
-        let display_path = if in_path.is_empty() {
-            rel.as_str()
-        } else {
-            "[redacted published path]"
-        };
-        for sighting in in_path {
-            found.push(format!(
-                "{display_path}: held-out benchmark address {} in the published path",
-                sighting.id
-            ));
+    if workers <= 1 {
+        for (path, _) in files {
+            let (digest, hits) = scan_published_file(dist_public, &path, held_out, pre_verified)?;
+            found.extend(hits);
+            verified.insert(path, digest);
         }
-        let bytes = fs::read(path).map_err(|e| format!("failed reading {display_path}: {e}"))?;
-        let text = heldout::readable(&bytes);
-        let in_bytes = heldout::sightings(&text, held_out);
-        for sighting in &in_bytes {
-            found.push(format!(
-                "{display_path}:{}: held-out benchmark address {}",
-                sighting.line, sighting.id
-            ));
-        }
-        if is_page(path) {
-            for sighting in heldout::page_sightings(&text, held_out) {
-                if !in_bytes.contains(&sighting) {
-                    found.push(format!(
-                        "{display_path}:{}: held-out benchmark address {} as the page renders",
-                        sighting.line, sighting.id
-                    ));
+    } else {
+        let weighted: Vec<(u64, (usize, PathBuf))> = files
+            .into_iter()
+            .enumerate()
+            .map(|(order_idx, (path, size))| {
+                let already_known = pre_verified.is_some_and(|map| map.contains_key(&path));
+                let weight = if already_known {
+                    (size / 8).max(1)
+                } else if is_page(&path) {
+                    size.saturating_mul(4).max(1)
+                } else {
+                    size.max(1)
+                };
+                (weight, (order_idx, path))
+            })
+            .collect();
+        let buckets = lpt_buckets(weighted, workers);
+        let results: Vec<WorkerScanResult> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(buckets.len());
+            for bucket in buckets {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(bucket.len());
+                    for (order_idx, path) in bucket {
+                        match scan_published_file(dist_public, &path, held_out, pre_verified) {
+                            Ok((digest, hits)) => local.push((order_idx, path, digest, hits)),
+                            Err(err) => return Err((order_idx, err)),
+                        }
+                    }
+                    Ok(local)
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                out.push(handle.join().unwrap_or_else(|_| {
+                    Err((usize::MAX, String::from("heldout scan worker panicked")))
+                }));
+            }
+            out
+        });
+
+        let mut first_error: Option<(usize, String)> = None;
+        let mut ordered_hits: Vec<(usize, Vec<String>)> = Vec::new();
+        for res in results {
+            match res {
+                Ok(entries) => {
+                    for (order_idx, path, digest, hits) in entries {
+                        verified.insert(path, digest);
+                        if !hits.is_empty() {
+                            ordered_hits.push((order_idx, hits));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if first_error.as_ref().is_none_or(|cur| err.0 < cur.0) {
+                        first_error = Some(err);
+                    }
                 }
             }
         }
+        if let Some((_, err)) = first_error {
+            return Err(err);
+        }
+        ordered_hits.sort_by_key(|(order_idx, _)| *order_idx);
+        for (_, hits) in ordered_hits {
+            found.extend(hits);
+        }
     }
+
     if found.is_empty() {
-        Ok(files.len())
+        Ok(verified)
     } else {
         Err(format!(
             "{} held-out benchmark address(es) in the built site (ADR-010; the source may spell \
@@ -639,38 +837,30 @@ fn emit_llms_files(
     Ok(tokens)
 }
 
-fn emit_docs_manifest(
-    workspace_root: &Path,
-    dist_public: &Path,
-    canonical_prefix: &str,
-) -> Result<usize, String> {
-    let git_output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(workspace_root)
-        .output()
-        .map_err(|e| format!("failed spawning `git rev-parse HEAD`: {e}"))?;
-    let git_sha = if git_output.status.success() {
-        let sha = String::from_utf8_lossy(&git_output.stdout)
-            .trim()
-            .to_owned();
-        if sha.is_empty() {
-            return Err(String::from("`git rev-parse HEAD` returned empty SHA"));
-        }
-        sha
-    } else {
-        return Err(format!(
-            "`git rev-parse HEAD` failed ({}): {}",
-            git_output.status,
-            String::from_utf8_lossy(&git_output.stderr).trim()
-        ));
-    };
+struct ManifestTarget {
+    order_idx: usize,
+    path: PathBuf,
+    rel: String,
+    kind: &'static str,
+}
 
+struct HashedManifestEntry {
+    order_idx: usize,
+    rel: String,
+    kind: &'static str,
+    bytes: usize,
+    sha256: String,
+}
+
+type WorkerManifestResult = Result<Vec<HashedManifestEntry>, (usize, String)>;
+
+fn collect_manifest_targets(dist_public: &Path) -> Result<Vec<(u64, ManifestTarget)>, String> {
     let mut all_files = Vec::new();
-    collect_all_files(dist_public, &mut all_files)?;
-    all_files.sort();
+    collect_all_files_with_sizes(dist_public, &mut all_files)?;
+    all_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut entries = Vec::new();
-    for path in all_files {
+    let mut eligible = Vec::new();
+    for (path, size) in all_files {
         let rel = path
             .strip_prefix(dist_public)
             .map_err(|e| format!("strip_prefix failed: {e}"))?;
@@ -700,18 +890,137 @@ fn emit_docs_manifest(
         {
             continue;
         }
-        let bytes =
-            fs::read(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-        let approx_tok = bytes.len().div_ceil(4);
-        entries.push(json!({
-            "path": format!("/{rel_str}"),
-            "url": format!("{canonical_prefix}/{rel_str}"),
-            "kind": kind,
-            "bytes": bytes.len(),
-            "approx_tokens": approx_tok,
-            "sha256": sha256_hex(&bytes),
-        }));
+        let order_idx = eligible.len();
+        eligible.push((
+            size.max(1),
+            ManifestTarget {
+                order_idx,
+                path,
+                rel: rel_str,
+                kind,
+            },
+        ));
     }
+    Ok(eligible)
+}
+
+fn hash_manifest_targets(
+    eligible: Vec<(u64, ManifestTarget)>,
+) -> Result<Vec<HashedManifestEntry>, String> {
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
+        .min(eligible.len().max(1));
+
+    let mut hashed = Vec::with_capacity(eligible.len());
+    if workers <= 1 {
+        for (_, target) in eligible {
+            let bytes = fs::read(&target.path)
+                .map_err(|e| format!("failed reading {}: {e}", target.path.display()))?;
+            hashed.push(HashedManifestEntry {
+                order_idx: target.order_idx,
+                rel: target.rel,
+                kind: target.kind,
+                bytes: bytes.len(),
+                sha256: sha256_hex(&bytes),
+            });
+        }
+        return Ok(hashed);
+    }
+
+    let buckets = lpt_buckets(eligible, workers);
+    let results: Vec<WorkerManifestResult> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(bucket.len());
+                for target in bucket {
+                    let bytes = fs::read(&target.path).map_err(|e| {
+                        (
+                            target.order_idx,
+                            format!("failed reading {}: {e}", target.path.display()),
+                        )
+                    })?;
+                    local.push(HashedManifestEntry {
+                        order_idx: target.order_idx,
+                        rel: target.rel,
+                        kind: target.kind,
+                        bytes: bytes.len(),
+                        sha256: sha256_hex(&bytes),
+                    });
+                }
+                Ok(local)
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            out.push(handle.join().unwrap_or_else(|_| {
+                Err((usize::MAX, String::from("manifest hash worker panicked")))
+            }));
+        }
+        out
+    });
+
+    let mut first_error: Option<(usize, String)> = None;
+    for res in results {
+        match res {
+            Ok(local) => hashed.extend(local),
+            Err(err) => {
+                if first_error.as_ref().is_none_or(|cur| err.0 < cur.0) {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some((_, err)) = first_error {
+        return Err(err);
+    }
+    hashed.sort_by_key(|entry| entry.order_idx);
+    Ok(hashed)
+}
+
+fn emit_docs_manifest(
+    workspace_root: &Path,
+    dist_public: &Path,
+    canonical_prefix: &str,
+) -> Result<usize, String> {
+    let git_output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|e| format!("failed spawning `git rev-parse HEAD`: {e}"))?;
+    let git_sha = if git_output.status.success() {
+        let sha = String::from_utf8_lossy(&git_output.stdout)
+            .trim()
+            .to_owned();
+        if sha.is_empty() {
+            return Err(String::from("`git rev-parse HEAD` returned empty SHA"));
+        }
+        sha
+    } else {
+        return Err(format!(
+            "`git rev-parse HEAD` failed ({}): {}",
+            git_output.status,
+            String::from_utf8_lossy(&git_output.stderr).trim()
+        ));
+    };
+
+    let eligible = collect_manifest_targets(dist_public)?;
+    let hashed = hash_manifest_targets(eligible)?;
+    let entries: Vec<serde_json::Value> = hashed
+        .into_iter()
+        .map(|entry| {
+            let approx_tok = entry.bytes.div_ceil(4);
+            json!({
+                "path": format!("/{}", entry.rel),
+                "url": format!("{canonical_prefix}/{}", entry.rel),
+                "kind": entry.kind,
+                "bytes": entry.bytes,
+                "approx_tokens": approx_tok,
+                "sha256": entry.sha256,
+            })
+        })
+        .collect();
 
     let manifest = json!({
         "schema_version": hpm_domain::SCHEMA_VERSION,
@@ -735,8 +1044,11 @@ const fn approx_tokens(text: &str) -> usize {
 
 fn assert_no_unexpanded_includes_in_html(dist_public: &Path) -> Result<(), String> {
     let mut files = Vec::new();
-    collect_all_files(dist_public, &mut files)?;
-    for path in files {
+    collect_all_files_with_sizes(dist_public, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut targets: Vec<(u64, (usize, PathBuf, String))> = Vec::new();
+    for (path, size) in files {
         let rel = path
             .strip_prefix(dist_public)
             .unwrap_or(&path)
@@ -754,13 +1066,77 @@ fn assert_no_unexpanded_includes_in_html(dist_public: &Path) -> Result<(), Strin
         if !is_html && !is_search_index {
             continue;
         }
-        let body = fs::read_to_string(&path)
-            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-        if body.contains("[!include") {
-            return Err(format!(
-                "unexpanded `[!include` directive rendered literally in built output: {rel}"
-            ));
+        let order_idx = targets.len();
+        targets.push((size.max(1), (order_idx, path, rel)));
+    }
+
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_WORKERS)
+        .min(targets.len().max(1));
+
+    if workers <= 1 {
+        let mut buf = String::with_capacity(64 * 1024);
+        for (_, (_, path, rel)) in targets {
+            buf.clear();
+            let mut file =
+                File::open(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+            file.read_to_string(&mut buf)
+                .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+            if buf.contains("[!include") {
+                return Err(format!(
+                    "unexpanded `[!include` directive rendered literally in built output: {rel}"
+                ));
+            }
         }
+        return Ok(());
+    }
+
+    let buckets = lpt_buckets(targets, workers);
+    let results: Vec<Result<(), (usize, String)>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            handles.push(scope.spawn(move || {
+                let mut buf = String::with_capacity(64 * 1024);
+                for (order_idx, path, rel) in bucket {
+                    buf.clear();
+                    let mut file = File::open(&path).map_err(|e| {
+                        (order_idx, format!("failed reading {}: {e}", path.display()))
+                    })?;
+                    file.read_to_string(&mut buf).map_err(|e| {
+                        (order_idx, format!("failed reading {}: {e}", path.display()))
+                    })?;
+                    if buf.contains("[!include") {
+                        return Err((
+                            order_idx,
+                            format!(
+                                "unexpanded `[!include` directive rendered literally in built output: {rel}"
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            out.push(handle.join().unwrap_or_else(|_| {
+                Err((usize::MAX, String::from("include check worker panicked")))
+            }));
+        }
+        out
+    });
+
+    let mut first_error: Option<(usize, String)> = None;
+    for res in results {
+        if let Err(err) = res
+            && first_error.as_ref().is_none_or(|cur| err.0 < cur.0)
+        {
+            first_error = Some(err);
+        }
+    }
+    if let Some((_, err)) = first_error {
+        return Err(err);
     }
     Ok(())
 }
@@ -803,7 +1179,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_all_files_with_sizes(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<(), String> {
     let dir_meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -831,11 +1207,18 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
             ));
         }
         if meta.is_dir() {
-            collect_all_files(&path, out)?;
+            collect_all_files_with_sizes(&path, out)?;
         } else {
-            out.push(path);
+            out.push((path, meta.len()));
         }
     }
+    Ok(())
+}
+
+fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut with_sizes = Vec::new();
+    collect_all_files_with_sizes(dir, &mut with_sizes)?;
+    out.extend(with_sizes.into_iter().map(|(path, _)| path));
     Ok(())
 }
 
@@ -1033,5 +1416,55 @@ mod tests {
         );
         scratch.write("search-index.js", "var x = [\"5eedc0de\"];\n");
         assert_eq!(heldout_free_site(scratch.root(), &held_out), Ok(2));
+    }
+
+    #[test]
+    fn assemble_parallel_heldout_scan_reports_deterministic_sorted_order() {
+        let held_out = held_out();
+        let scratch = Scratch::new("assemble-parallel-order");
+        for i in 0..24usize {
+            let body = if i % 5 == 0 {
+                format!("<p>\n{PLANTED}</p>\n")
+            } else {
+                format!("<p>clean page {i}</p>\n")
+            };
+            scratch.write(&format!("pages/p{i:02}.html"), &body);
+        }
+        let err = heldout_free_site(scratch.root(), &held_out)
+            .expect_err("planted pages must fail in deterministic path order");
+        let lines: Vec<&str> = err.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "  - pages/p00.html:2: held-out benchmark address HO-T1",
+                "  - pages/p05.html:2: held-out benchmark address HO-T1",
+                "  - pages/p10.html:2: held-out benchmark address HO-T1",
+                "  - pages/p15.html:2: held-out benchmark address HO-T1",
+                "  - pages/p20.html:2: held-out benchmark address HO-T1",
+            ]
+        );
+    }
+
+    #[test]
+    fn assemble_verified_digest_cache_fails_closed_on_modified_file() {
+        let held_out = held_out();
+        let scratch = Scratch::new("assemble-digest-cache");
+        scratch.write("index.html", "<p>clean</p>\n");
+        let verified = super::heldout_free_site_verified(scratch.root(), &held_out, None)
+            .expect("initial clean site passes");
+        assert_eq!(verified.len(), 1);
+        // Re-running on unchanged bytes passes.
+        let verified2 =
+            super::heldout_free_site_verified(scratch.root(), &held_out, Some(&verified))
+                .expect("unchanged bytes pass");
+        assert_eq!(verified2.len(), 1);
+        // Mutating the file invalidates its blake3 digest and fails closed.
+        scratch.write("index.html", &format!("<p>{PLANTED}</p>\n"));
+        let err = super::heldout_free_site_verified(scratch.root(), &held_out, Some(&verified))
+            .expect_err("modified file must be re-scanned and fail");
+        assert!(
+            err.contains("index.html:1: held-out benchmark address HO-T1"),
+            "{err}"
+        );
     }
 }

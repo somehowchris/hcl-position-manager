@@ -45,11 +45,116 @@ pub(crate) struct PageText {
     pub(crate) apart: Vec<(usize, Vec<u8>)>,
 }
 
-/// Elements whose content is raw text (no tags, no references) that a browser does not render.
-const UNRENDERED_RAW_TEXT: [&[u8]; 5] = [b"script", b"style", b"iframe", b"noembed", b"noframes"];
+/// Special HTML/foreign elements whose content or nesting changes tokenizer state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpecialTag {
+    Svg,
+    Math,
+    Template,
+    Script,
+    Style,
+    Iframe,
+    Noembed,
+    Noframes,
+    Noscript,
+    Xmp,
+    Title,
+    Textarea,
+    Plaintext,
+    Other,
+}
 
-/// Elements whose content is text with character references but no tags.
-const ESCAPABLE_RAW_TEXT: [&[u8]; 2] = [b"title", b"textarea"];
+impl SpecialTag {
+    const fn from_bytes(name: &[u8]) -> Self {
+        match name.len() {
+            3 => {
+                if name.eq_ignore_ascii_case(b"svg") {
+                    Self::Svg
+                } else if name.eq_ignore_ascii_case(b"xmp") {
+                    Self::Xmp
+                } else {
+                    Self::Other
+                }
+            }
+            4 => {
+                if name.eq_ignore_ascii_case(b"math") {
+                    Self::Math
+                } else {
+                    Self::Other
+                }
+            }
+            5 => {
+                if name.eq_ignore_ascii_case(b"style") {
+                    Self::Style
+                } else if name.eq_ignore_ascii_case(b"title") {
+                    Self::Title
+                } else {
+                    Self::Other
+                }
+            }
+            6 => {
+                if name.eq_ignore_ascii_case(b"script") {
+                    Self::Script
+                } else if name.eq_ignore_ascii_case(b"iframe") {
+                    Self::Iframe
+                } else {
+                    Self::Other
+                }
+            }
+            7 => {
+                if name.eq_ignore_ascii_case(b"noembed") {
+                    Self::Noembed
+                } else {
+                    Self::Other
+                }
+            }
+            8 => {
+                if name.eq_ignore_ascii_case(b"template") {
+                    Self::Template
+                } else if name.eq_ignore_ascii_case(b"noscript") {
+                    Self::Noscript
+                } else if name.eq_ignore_ascii_case(b"textarea") {
+                    Self::Textarea
+                } else if name.eq_ignore_ascii_case(b"noframes") {
+                    Self::Noframes
+                } else {
+                    Self::Other
+                }
+            }
+            9 => {
+                if name.eq_ignore_ascii_case(b"plaintext") {
+                    Self::Plaintext
+                } else {
+                    Self::Other
+                }
+            }
+            _ => Self::Other,
+        }
+    }
+
+    const fn is_foreign_root(self) -> bool {
+        matches!(self, Self::Svg | Self::Math)
+    }
+
+    const fn unrendered_raw_name(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Script => Some(b"script"),
+            Self::Style => Some(b"style"),
+            Self::Iframe => Some(b"iframe"),
+            Self::Noembed => Some(b"noembed"),
+            Self::Noframes => Some(b"noframes"),
+            _ => None,
+        }
+    }
+
+    const fn escapable_raw_name(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Title => Some(b"title"),
+            Self::Textarea => Some(b"textarea"),
+            _ => None,
+        }
+    }
+}
 
 /// HTML's white space between a tag name and its attributes.
 const fn is_space(byte: u8) -> bool {
@@ -70,24 +175,71 @@ enum Context {
     Attribute,
 }
 
+/// Stack-allocated UTF-8 payload for a decoded HTML character reference (1 or 2 scalars <= 8 bytes).
+#[derive(Clone, Copy)]
+struct DecodedRef {
+    buf: [u8; 8],
+    len: u8,
+}
+
+impl DecodedRef {
+    fn from_char(ch: char) -> Self {
+        if matches!(ch, '\n' | '\r') {
+            return Self {
+                buf: [b' ', 0, 0, 0, 0, 0, 0, 0],
+                len: 1,
+            };
+        }
+        let mut buf = [0u8; 8];
+        let len = ch.encode_utf8(&mut buf).len();
+        Self {
+            buf,
+            len: u8::try_from(len).unwrap_or(0),
+        }
+    }
+
+    fn from_str(text: &str) -> Self {
+        let mut buf = [0u8; 8];
+        let mut len = 0usize;
+        for &byte in text.as_bytes() {
+            if let Some(slot) = buf.get_mut(len) {
+                *slot = if matches!(byte, b'\n' | b'\r') {
+                    b' '
+                } else {
+                    byte
+                };
+                len = len.saturating_add(1);
+            }
+        }
+        Self {
+            buf,
+            len: u8::try_from(len).unwrap_or(0),
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.buf.get(..usize::from(self.len)).unwrap_or_default()
+    }
+}
+
 /// Reads `html` as a browser shows it; see the module documentation.
 pub(crate) fn page_text(html: &[u8]) -> PageText {
     let mut tokenizer = Tokenizer {
         html,
         pos: 0,
         line: 1,
-        out: PageText::default(),
+        out: PageText {
+            visible: Vec::with_capacity((html.len() / 16).min(65_536)),
+            apart: Vec::new(),
+        },
         template_depth: 0,
         inert: None,
         foreign_depth: 0,
+        tag_values: Vec::with_capacity(8),
     };
     tokenizer.run();
     let mut page = tokenizer.out;
-    page.visible = rendered(&page.visible);
-    for (_, text) in &mut page.apart {
-        *text = rendered(text);
-    }
-    page.apart.retain(|(_, text)| !text.is_empty());
+    render_in_place(&mut page.visible);
     page
 }
 
@@ -103,6 +255,8 @@ struct Tokenizer<'a> {
     foreign_depth: usize,
     /// The text of the outermost open `template`, with the line it starts on.
     inert: Option<(usize, Vec<u8>)>,
+    /// Reusable per-tag attribute value range buffer.
+    tag_values: Vec<(usize, usize)>,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -110,19 +264,26 @@ impl<'a> Tokenizer<'a> {
         self.html.get(self.pos..).unwrap_or_default()
     }
 
+    /// Advances `pos` by `len` bytes that are not text, pushing `breaks` pre-counted line breaks.
+    fn advance_skipped(&mut self, len: usize, breaks: usize) {
+        self.pos = self.pos.saturating_add(len);
+        if breaks > 0 {
+            self.line = self.line.saturating_add(breaks);
+            self.out
+                .visible
+                .resize(self.out.visible.len().saturating_add(breaks), b'\n');
+            if let Some((_, text)) = self.inert.as_mut() {
+                text.resize(text.len().saturating_add(breaks), b'\n');
+            }
+        }
+    }
+
     /// Moves past `len` bytes that are not text, keeping their line breaks.
     fn skip(&mut self, len: usize) {
         let rest = self.rest();
         let skipped = rest.get(..len).unwrap_or(rest);
         let breaks = newlines(skipped);
-        self.pos = self.pos.saturating_add(skipped.len());
-        for _ in 0..breaks {
-            self.line = self.line.saturating_add(1);
-            self.out.visible.push(b'\n');
-            if let Some((_, text)) = self.inert.as_mut() {
-                text.push(b'\n');
-            }
-        }
+        self.advance_skipped(skipped.len(), breaks);
     }
 
     /// Text of the page, rendered unless it sits in a `template`. A line break always reaches the
@@ -131,7 +292,11 @@ impl<'a> Tokenizer<'a> {
         if let Some((_, inert)) = self.inert.as_mut() {
             inert.extend_from_slice(text);
             let breaks = newlines(text);
-            self.out.visible.extend(std::iter::repeat_n(b'\n', breaks));
+            if breaks > 0 {
+                self.out
+                    .visible
+                    .resize(self.out.visible.len().saturating_add(breaks), b'\n');
+            }
         } else {
             self.out.visible.extend_from_slice(text);
         }
@@ -147,6 +312,13 @@ impl<'a> Tokenizer<'a> {
         self.pos = self.pos.saturating_add(text.len());
     }
 
+    fn push_rendered_apart(&mut self, line: usize, mut text: Vec<u8>) {
+        render_in_place(&mut text);
+        if !text.is_empty() {
+            self.out.apart.push((line, text));
+        }
+    }
+
     fn run(&mut self) {
         while let Some(&byte) = self.html.get(self.pos) {
             match byte {
@@ -154,7 +326,7 @@ impl<'a> Tokenizer<'a> {
                 b'&' => {
                     let rest = self.rest();
                     if let Some((decoded, len)) = reference(rest, Context::Text) {
-                        self.emit(&decoded);
+                        self.emit(decoded.as_bytes());
                         self.pos = self.pos.saturating_add(len);
                     } else {
                         self.take_text(1);
@@ -170,8 +342,8 @@ impl<'a> Tokenizer<'a> {
                 }
             }
         }
-        if let Some(inert) = self.inert.take() {
-            self.out.apart.push(inert);
+        if let Some((line, inert)) = self.inert.take() {
+            self.push_rendered_apart(line, inert);
         }
     }
 
@@ -227,29 +399,45 @@ impl<'a> Tokenizer<'a> {
     /// for an element whose content is not markup, that content.
     fn tag(&mut self, kind: TagKind) {
         let rest = self.rest();
-        let parsed = parse_tag(rest, kind);
-        for (start, stop) in &parsed.values {
-            let value = rest.get(*start..*stop).unwrap_or_default();
-            let line = self
-                .line
-                .saturating_add(newlines(rest.get(..*start).unwrap_or_default()));
-            self.out
-                .apart
-                .push((line, decode(value, Context::Attribute)));
+        self.tag_values.clear();
+        let parsed = parse_tag(rest, kind, &mut self.tag_values);
+        let tag_bytes = rest.get(..parsed.len).unwrap_or(rest);
+        let tag_breaks = newlines(tag_bytes);
+        if !self.tag_values.is_empty() {
+            let mut attr_line = self.line;
+            let mut prev_off = 0usize;
+            for idx in 0..self.tag_values.len() {
+                let Some(&(start, stop)) = self.tag_values.get(idx) else {
+                    break;
+                };
+                if tag_breaks > 0 {
+                    attr_line = attr_line
+                        .saturating_add(newlines(rest.get(prev_off..start).unwrap_or_default()));
+                    prev_off = start;
+                }
+                if start >= stop {
+                    continue;
+                }
+                let value = rest.get(start..stop).unwrap_or_default();
+                let rendered = decode_and_render_attr(value);
+                if !rendered.is_empty() {
+                    self.out.apart.push((attr_line, rendered));
+                }
+            }
         }
-        self.skip(parsed.len);
-        let name = parsed.name.as_slice();
-        let foreign_root = name == b"svg" || name == b"math";
+        self.advance_skipped(tag_bytes.len(), tag_breaks);
+        let tag = parsed.tag;
+        let foreign_root = tag.is_foreign_root();
         if kind == TagKind::End {
             if foreign_root {
                 self.foreign_depth = self.foreign_depth.saturating_sub(1);
             }
-            if name == b"template" && self.template_depth > 0 {
+            if tag == SpecialTag::Template && self.template_depth > 0 {
                 self.template_depth = self.template_depth.saturating_sub(1);
                 if self.template_depth == 0
-                    && let Some(inert) = self.inert.take()
+                    && let Some((line, inert)) = self.inert.take()
                 {
-                    self.out.apart.push(inert);
+                    self.push_rendered_apart(line, inert);
                 }
             }
             return;
@@ -264,13 +452,13 @@ impl<'a> Tokenizer<'a> {
             self.foreign_depth = self.foreign_depth.saturating_add(1);
             return;
         }
-        if UNRENDERED_RAW_TEXT.contains(&name) {
-            let content = self.content_until_end_tag(name);
+        if let Some(raw_name) = tag.unrendered_raw_name() {
+            let content = self.content_until_end_tag(raw_name);
             self.skip(content);
         } else if foreign {
             // Foreign elements have no special content.
-        } else if name == b"noscript" {
-            let content = self.content_until_end_tag(name);
+        } else if tag == SpecialTag::Noscript {
+            let content = self.content_until_end_tag(b"noscript");
             let raw = self.rest().get(..content).unwrap_or_default();
             // When scripting is disabled a browser parses `<noscript>` content as HTML, so
             // tokenize and decode it recursively rather than pushing raw un-decoded bytes.
@@ -284,21 +472,21 @@ impl<'a> Tokenizer<'a> {
                 self.out.apart.push((shifted, nested_text));
             }
             self.skip(content);
-        } else if name == b"xmp" {
-            let content = self.content_until_end_tag(name);
+        } else if tag == SpecialTag::Xmp {
+            let content = self.content_until_end_tag(b"xmp");
             self.take_text(content);
-        } else if ESCAPABLE_RAW_TEXT.contains(&name) {
-            let content = self.content_until_end_tag(name);
+        } else if let Some(raw_name) = tag.escapable_raw_name() {
+            let content = self.content_until_end_tag(raw_name);
             let text = self.rest().get(..content).unwrap_or_default();
             let decoded = decode(text, Context::Text);
             self.emit(&decoded);
             let breaks = newlines(text);
             self.line = self.line.saturating_add(breaks);
             self.pos = self.pos.saturating_add(text.len());
-        } else if name == b"plaintext" {
+        } else if tag == SpecialTag::Plaintext {
             let len = self.rest().len();
             self.take_text(len);
-        } else if name == b"template" {
+        } else if tag == SpecialTag::Template {
             self.template_depth = self.template_depth.saturating_add(1);
             if self.inert.is_none() {
                 self.inert = Some((self.line, Vec::new()));
@@ -326,40 +514,40 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
-/// A tag as the tokenizer reads it.
-#[derive(Debug)]
+/// A tag as the tokenizer reads it (stack-only; attribute value ranges live in the caller's
+/// reusable buffer).
+#[derive(Clone, Copy, Debug)]
 struct ParsedTag {
-    /// The tag name in lower case.
-    name: Vec<u8>,
-    /// Byte ranges of the attribute values, relative to the tag's `<`.
-    values: Vec<(usize, usize)>,
+    tag: SpecialTag,
     self_closing: bool,
     /// Bytes from `<` through `>` (or to the end of the page).
     len: usize,
 }
 
 /// Parses the tag at the start of `rest` (which starts with `<` or `</` and a letter) through its
-/// `>`, as HTML's tag, attribute name and attribute value states do.
-fn parse_tag(rest: &[u8], kind: TagKind) -> ParsedTag {
-    let at = |index: usize| rest.get(index).copied();
+/// `>`, appending attribute value byte ranges to `values`.
+fn parse_tag(rest: &[u8], kind: TagKind, values: &mut Vec<(usize, usize)>) -> ParsedTag {
     let mut index: usize = if kind == TagKind::End { 2 } else { 1 };
     let name_start = index;
-    while at(index).is_some_and(|byte| !is_space(byte) && !matches!(byte, b'/' | b'>')) {
-        index = index.saturating_add(1);
+    if let Some(tail) = rest.get(name_start..) {
+        let rel = tail
+            .iter()
+            .position(|&byte| is_space(byte) || matches!(byte, b'/' | b'>'))
+            .unwrap_or(tail.len());
+        index = name_start.saturating_add(rel);
     }
-    let name = rest
-        .get(name_start..index)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mut values = Vec::new();
+    let tag = SpecialTag::from_bytes(rest.get(name_start..index).unwrap_or_default());
     let mut self_closing = false;
     loop {
         // Before an attribute name.
-        while let Some(byte) = at(index).filter(|&byte| is_space(byte) || byte == b'/') {
-            self_closing = byte == b'/' && at(index.saturating_add(1)) == Some(b'>');
+        while let Some(&byte) = rest.get(index) {
+            if !is_space(byte) && byte != b'/' {
+                break;
+            }
+            self_closing = byte == b'/' && rest.get(index.saturating_add(1)) == Some(&b'>');
             index = index.saturating_add(1);
         }
-        match at(index) {
+        match rest.get(index) {
             None => break,
             Some(b'>') => {
                 index = index.saturating_add(1);
@@ -370,20 +558,24 @@ fn parse_tag(rest: &[u8], kind: TagKind) -> ParsedTag {
         self_closing = false;
         // An attribute name; its first character may be `=`.
         index = index.saturating_add(1);
-        while at(index).is_some_and(|byte| !is_space(byte) && !matches!(byte, b'/' | b'>' | b'=')) {
+        if let Some(tail) = rest.get(index..) {
+            let rel = tail
+                .iter()
+                .position(|&byte| is_space(byte) || matches!(byte, b'/' | b'>' | b'='))
+                .unwrap_or(tail.len());
+            index = index.saturating_add(rel);
+        }
+        while rest.get(index).is_some_and(|&byte| is_space(byte)) {
             index = index.saturating_add(1);
         }
-        while at(index).is_some_and(is_space) {
-            index = index.saturating_add(1);
-        }
-        if at(index) != Some(b'=') {
+        if rest.get(index) != Some(&b'=') {
             continue;
         }
         index = index.saturating_add(1);
-        while at(index).is_some_and(is_space) {
+        while rest.get(index).is_some_and(|&byte| is_space(byte)) {
             index = index.saturating_add(1);
         }
-        match at(index) {
+        match rest.get(index).copied() {
             Some(quote @ (b'"' | b'\'')) => {
                 let start = index.saturating_add(1);
                 let stop = rest
@@ -400,34 +592,65 @@ fn parse_tag(rest: &[u8], kind: TagKind) -> ParsedTag {
             None => break,
             Some(_) => {
                 let start = index;
-                while at(index).is_some_and(|byte| !is_space(byte) && byte != b'>') {
-                    index = index.saturating_add(1);
+                if let Some(tail) = rest.get(start..) {
+                    let rel = tail
+                        .iter()
+                        .position(|&byte| is_space(byte) || byte == b'>')
+                        .unwrap_or(tail.len());
+                    index = start.saturating_add(rel);
                 }
                 values.push((start, index));
             }
         }
     }
     ParsedTag {
-        name,
-        values,
+        tag,
         self_closing,
         len: index.min(rest.len()),
     }
 }
 
+/// Decodes and normalises an attribute value in a single fast pass for common plain-ASCII values.
+fn decode_and_render_attr(value: &[u8]) -> Vec<u8> {
+    let has_special = value
+        .iter()
+        .any(|&b| b == b'&' || b >= 0x80 || matches!(b, b'\t' | 0x0b | 0x0c | b'\r'));
+    if !has_special {
+        return value.to_vec();
+    }
+    let mut out = if value.contains(&b'&') {
+        decode(value, Context::Attribute)
+    } else {
+        value.to_vec()
+    };
+    render_in_place(&mut out);
+    out
+}
+
 /// `text` with every character reference decoded, as HTML decodes it in `context`.
 fn decode(text: &[u8], context: Context) -> Vec<u8> {
+    if !text.contains(&b'&') {
+        return text.to_vec();
+    }
     let mut out = Vec::with_capacity(text.len());
     let mut index = 0usize;
     while let Some(rest) = text.get(index..).filter(|rest| !rest.is_empty()) {
-        if rest.first() == Some(&b'&')
-            && let Some((decoded, len)) = reference(rest, context)
-        {
-            out.extend_from_slice(&decoded);
-            index = index.saturating_add(len);
+        if let Some(amp_rel) = rest.iter().position(|&b| b == b'&') {
+            if amp_rel > 0 {
+                out.extend_from_slice(rest.get(..amp_rel).unwrap_or_default());
+                index = index.saturating_add(amp_rel);
+                continue;
+            }
+            if let Some((decoded, len)) = reference(rest, context) {
+                out.extend_from_slice(decoded.as_bytes());
+                index = index.saturating_add(len);
+            } else {
+                out.push(b'&');
+                index = index.saturating_add(1);
+            }
         } else {
-            out.extend(rest.first());
-            index = index.saturating_add(1);
+            out.extend_from_slice(rest);
+            break;
         }
     }
     out
@@ -436,15 +659,15 @@ fn decode(text: &[u8], context: Context) -> Vec<u8> {
 /// The text the character reference at the start of `rest` (which starts with `&`) stands for,
 /// in UTF-8, and its length; `None` when the `&` starts no reference. A reference never yields a
 /// line break (a decoded one becomes a space), so the lines of the page hold.
-fn reference(rest: &[u8], context: Context) -> Option<(Vec<u8>, usize)> {
+fn reference(rest: &[u8], context: Context) -> Option<(DecodedRef, usize)> {
     let body = rest.strip_prefix(b"&")?;
-    let (decoded, len) = if let Some(number) = body.strip_prefix(b"#") {
-        numeric(number).map(|(character, len)| (String::from(character), len.saturating_add(2)))?
+    if let Some(number) = body.strip_prefix(b"#") {
+        let (character, len) = numeric(number)?;
+        Some((DecodedRef::from_char(character), len.saturating_add(2)))
     } else {
-        named(body, context).map(|(text, len)| (String::from(text), len.saturating_add(1)))?
-    };
-    let decoded = decoded.replace(['\n', '\r'], " ");
-    Some((decoded.into_bytes(), len))
+        let (text, len) = named(body, context)?;
+        Some((DecodedRef::from_str(text), len.saturating_add(1)))
+    }
 }
 
 /// A numeric reference after `&#`: `x` or `X` and hex digits, or decimal digits, and an optional
@@ -500,6 +723,28 @@ fn numeric_character(value: u32) -> char {
 
 /// The longest named reference at the start of `body` (after `&`): its text and length.
 fn named(body: &[u8], context: Context) -> Option<(&'static str, usize)> {
+    if !body.first().is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    // Fast path for the most frequent semicolon-terminated HTML5 named references.
+    if body.starts_with(b"amp;") {
+        return Some(("&", 4));
+    }
+    if body.starts_with(b"lt;") {
+        return Some(("<", 3));
+    }
+    if body.starts_with(b"gt;") {
+        return Some((">", 3));
+    }
+    if body.starts_with(b"quot;") {
+        return Some(("\"", 5));
+    }
+    if body.starts_with(b"apos;") {
+        return Some(("'", 5));
+    }
+    if body.starts_with(b"nbsp;") {
+        return Some(("\u{a0}", 5));
+    }
     let word = body
         .iter()
         .take(entities::LONGEST)
@@ -543,11 +788,25 @@ const fn invisible(character: char) -> bool {
     )
 }
 
-/// Text as it is drawn: invisible characters dropped, every white space but a line break a plain
-/// space, line breaks kept.
-fn rendered(text: &[u8]) -> Vec<u8> {
-    let mut out = String::with_capacity(text.len());
-    for character in String::from_utf8_lossy(text).chars() {
+/// Normalises `buf` in place as a browser draws it: invisible characters dropped, every white
+/// space but a line break a plain space, line breaks kept. Pure-ASCII buffers perform zero
+/// allocations.
+fn render_in_place(buf: &mut Vec<u8>) {
+    let mut non_ascii = false;
+    for byte in buf.iter_mut() {
+        if *byte >= 0x80 {
+            non_ascii = true;
+            break;
+        }
+        if matches!(*byte, b'\t' | 0x0b | 0x0c | b'\r') {
+            *byte = b' ';
+        }
+    }
+    if !non_ascii {
+        return;
+    }
+    let mut out = String::with_capacity(buf.len());
+    for character in String::from_utf8_lossy(buf).chars() {
         if invisible(character) {
             continue;
         }
@@ -557,21 +816,53 @@ fn rendered(text: &[u8]) -> Vec<u8> {
             character
         });
     }
-    out.into_bytes()
+    *buf = out.into_bytes();
 }
 
-/// The line breaks in `text`.
+/// The line breaks in `text`, counted 8 bytes at a time via borrow-free SWAR.
 fn newlines(text: &[u8]) -> usize {
-    text.iter().fold(0usize, |count, &byte| {
-        count.saturating_add(usize::from(byte == b'\n'))
-    })
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    const MASK7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+    let mut count = 0usize;
+    let (chunks, rem) = text.as_chunks::<8>();
+    for &arr in chunks {
+        let x = u64::from_ne_bytes(arr) ^ NL;
+        let eq = ((!x & MASK7).wrapping_add(LO) & !x) & HI;
+        count = count.saturating_add(usize::try_from(eq.count_ones()).unwrap_or(0));
+    }
+    for &byte in rem {
+        if byte == b'\n' {
+            count = count.saturating_add(1);
+        }
+    }
+    count
 }
 
 /// The offset of the first `needle` in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    let (&first, rest_needle) = needle.split_first()?;
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    let last_start = haystack.len().saturating_sub(needle.len());
+    let mut offset = 0usize;
+    while offset <= last_start {
+        let tail = haystack.get(offset..=last_start)?;
+        let rel = tail.iter().position(|&b| b == first)?;
+        let candidate = offset.saturating_add(rel);
+        let after_first = candidate.saturating_add(1);
+        if haystack
+            .get(after_first..after_first.saturating_add(rest_needle.len()))
+            .is_some_and(|slice| slice == rest_needle)
+        {
+            return Some(candidate);
+        }
+        offset = after_first;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -721,5 +1012,43 @@ mod tests {
                 .as_bytes(),
         );
         assert_eq!(text(&page), "abcdefgh\ni j k \nl");
+    }
+
+    #[test]
+    fn html_text_swar_newlines_and_stack_entities_have_exact_parity() {
+        // Every WHATWG named entity must fit in DecodedRef's 8-byte stack buffer.
+        for &(name, value) in &entities::NAMED {
+            assert!(
+                value.len() <= 8,
+                "entity {name} UTF-8 len {} exceeds 8-byte DecodedRef",
+                value.len()
+            );
+        }
+        // Exhaustive SWAR borrow-free newline parity across tricky byte adjacency patterns.
+        let patterns: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\n\x0b\n\x0b\n\x0b\n\x0b",
+            b"\x0b\n\x09\n\x00\n\x8a\n",
+            b"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+            b"\x01\x0a\x0b\x0c\x7f\x80\x8a\xff\x0a\x0b\x0a",
+        ];
+        for pat in patterns {
+            let expected = pat
+                .iter()
+                .fold(0usize, |acc, &b| acc + usize::from(b == b'\n'));
+            assert_eq!(super::newlines(pat), expected, "pattern {pat:?}");
+        }
+        // Multi-line tags, empty/invisible-only attributes, and ASCII vertical tab normalization.
+        let page = page_text(
+            b"<div data-v=\"\" title=\"&ZeroWidthSpace;\" alt=\"a\tb\x0bc\x0cd\re\"\n\
+              data-line=\"two\">x&amp;y&lt;z&gt;&quot;&apos;&nbsp;</div>",
+        );
+        assert_eq!(text(&page), "\nx&y<z>\"' ");
+        assert_eq!(
+            apart(&page),
+            [(1, String::from("a b c d e")), (2, String::from("two")),],
+            "empty and invisible-only attributes dropped; multi-line attribute line tracked"
+        );
     }
 }
