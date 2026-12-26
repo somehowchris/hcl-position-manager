@@ -5,29 +5,210 @@ usage: collect_b20_txs.py --rpc URL[,URL...] --out txs.json [--blocks 1500] [--t
 Several endpoints may be given; they are rotated on failure, because public endpoints differ in
 log-range and rate limits. Output feeds replay_diff.py. Read-only.
 """
-import argparse, collections, json, time, urllib.request
+import argparse, base64, collections, concurrent.futures as cf, http.client, json, ssl, threading, time, urllib.parse
 
 MAG7 = ["0xb200000000000000000000C2e324d24d7eEcd1fb", "0xb200000000000000000000d9192b6B456483C2E8",
         "0xb2000000000000000000002D0BA3164cc74f58B7", "0xb2000000000000000000008bC8786B856E61707C",
         "0xB200000000000000000000Ab99cFa739E253872B", "0xb20000000000000000000078ee7ce2fE4908108C",
         "0xb2000000000000000000001e800a7f5189430cD0"]
 
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+)
 
-def rpc(urls, method, params):
-    urls = urls.split(",")
+
+class _KeepAlivePool:
+    """Thread-local persistent HTTP/HTTPS keep-alive connection pool (stdlib only)."""
+
+    def __init__(self, timeout=60):
+        self._timeout = timeout
+        self._ssl_ctx = ssl.create_default_context()
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all_conns = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self):
+        with self._lock:
+            conns = self._all_conns
+            self._all_conns = []
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 - best-effort socket teardown
+                pass
+
+    def _get_thread_conns(self):
+        conns = getattr(self._local, "conns", None)
+        if conns is None:
+            conns = {}
+            self._local.conns = conns
+        return conns
+
+    def _open_conn(self, scheme, host, port):
+        if scheme == "http":
+            conn = http.client.HTTPConnection(host, port, timeout=self._timeout)
+        elif scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=self._timeout, context=self._ssl_ctx)
+        else:
+            raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
+        with self._lock:
+            self._all_conns.append(conn)
+        return conn
+
+    def post_json(self, url, body, headers):
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"missing hostname in RPC URL: {url!r}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        req_headers = dict(headers)
+        req_headers.setdefault("connection", "keep-alive")
+        if parsed.username is not None or parsed.password is not None:
+            creds = f"{parsed.username or ''}:{parsed.password or ''}".encode()
+            req_headers.setdefault("authorization", "Basic " + base64.b64encode(creds).decode("ascii"))
+
+        key = (scheme, host, port)
+        conns = self._get_thread_conns()
+        for retry in range(2):
+            conn = conns.get(key)
+            reused = conn is not None
+            if conn is None:
+                conn = self._open_conn(scheme, host, port)
+                conns[key] = conn
+            try:
+                conn.request("POST", target, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.will_close:
+                    conns.pop(key, None)
+                    conn.close()
+                if resp.status < 200 or resp.status >= 300:
+                    raise RuntimeError(f"HTTP {resp.status} {resp.reason}")
+                return json.loads(raw)
+            except _STALE_CONN_ERRORS:
+                conns.pop(key, None)
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup before reconnect
+                    pass
+                if reused and retry == 0:
+                    continue
+                raise
+            except Exception:
+                conns.pop(key, None)
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup after transport error
+                    pass
+                raise
+        raise RuntimeError("unreachable keep-alive retry state")
+
+
+def _normalize_urls(urls):
+    raw = urls.split(",") if isinstance(urls, str) else list(urls)
+    cleaned = [u.strip() for u in raw if u.strip()]
+    if not cleaned:
+        raise SystemExit("RPC failed: no RPC URLs provided")
+    return cleaned
+
+
+def _rpc_single(pool, urls, method, params, headers):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     for attempt in range(8):
         url = urls[attempt % len(urls)]
         try:
-            req = urllib.request.Request(url, data=body, headers={"content-type": "application/json", "user-agent": "b20-replay-diff"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                out = json.loads(r.read())
-            if "result" in out:
+            out = pool.post_json(url, body, headers)
+            if isinstance(out, dict) and "result" in out:
                 return out["result"]
         except Exception:                             # noqa: BLE001 - retry on any transport error
             pass
         time.sleep(1.5 * (attempt + 1))
-    raise SystemExit(f"{method} failed after retries")
+    raise RuntimeError(f"{method} failed after retries")
+
+
+def rpc(urls, method, params, pool=None):
+    urls = _normalize_urls(urls)
+    headers = {"content-type": "application/json", "user-agent": "b20-replay-diff"}
+    try:
+        if pool is not None:
+            return _rpc_single(pool, urls, method, params, headers)
+        with _KeepAlivePool(timeout=60) as owned_pool:
+            return _rpc_single(owned_pool, urls, method, params, headers)
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from None
+
+
+def rpc_batch(urls, calls, chunk=10, max_workers=6, pool=None):
+    """JSON-RPC over bounded parallel keep-alive batches, rotating through `urls` with backoff.
+    Preserves exact call order. When `chunk == 1`, sends single JSON-RPC objects so endpoints that
+    disallow batched `eth_getLogs` still succeed."""
+    urls = _normalize_urls(urls)
+    if chunk <= 0:
+        raise ValueError(f"chunk must be positive (got {chunk})")
+    if not calls:
+        return []
+    chunks = [calls[i:i + chunk] for i in range(0, len(calls), chunk)]
+    headers = {"content-type": "application/json", "user-agent": "b20-replay-diff"}
+
+    def fetch_chunk(active_pool, part):
+        if chunk == 1 and len(part) == 1:
+            m, p = part[0]
+            return [_rpc_single(active_pool, urls, m, p, headers)]
+        body = json.dumps([{"jsonrpc": "2.0", "id": n, "method": m, "params": p} for n, (m, p) in enumerate(part)]).encode()
+        last = None
+        for attempt in range(8):
+            url = urls[attempt % len(urls)]
+            try:
+                out = active_pool.post_json(url, body, headers)
+                if isinstance(out, list) and len(out) == len(part) and all(
+                    isinstance(o, dict) and "result" in o and "id" in o for o in out
+                ):
+                    return [o["result"] for o in sorted(out, key=lambda x: x["id"])]
+                last = str(out)[:120]
+            except Exception as e:                    # noqa: BLE001 - any transport error means "try the next endpoint"
+                last = str(e)[:120]
+            time.sleep(1.5 * (attempt + 1))
+        raise RuntimeError(f"batch RPC failed after retries: {last}")
+
+    def run_with_pool(active_pool):
+        results = []
+        workers = max(1, min(max_workers, len(chunks)))
+        if workers == 1:
+            for part in chunks:
+                results.extend(fetch_chunk(active_pool, part))
+            return results
+        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = [ex.submit(fetch_chunk, active_pool, part) for part in chunks]
+            try:
+                for fut in futures:
+                    results.extend(fut.result())
+            except Exception:
+                for fut in futures:
+                    fut.cancel()
+                raise
+        return results
+
+    try:
+        if pool is not None:
+            return run_with_pool(pool)
+        with _KeepAlivePool(timeout=60) as owned_pool:
+            return run_with_pool(owned_pool)
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from None
 
 
 def main():
@@ -36,14 +217,21 @@ def main():
     ap.add_argument("--blocks", type=int, default=1500); ap.add_argument("--token", action="append")
     a = ap.parse_args()
     tokens = a.token or MAG7
-    head = int(rpc(a.rpc, "eth_blockNumber", []), 16)
+    with _KeepAlivePool(timeout=60) as pool:
+        head = int(rpc(a.rpc, "eth_blockNumber", [], pool=pool), 16)
+        log_calls = [
+            ("eth_getLogs", [{"fromBlock": hex(lo), "toBlock": hex(min(lo + 499, head)), "address": tokens}])
+            for lo in range(head - a.blocks, head, 500)
+        ]
+        log_pages = rpc_batch(a.rpc, log_calls, chunk=1, pool=pool)
     txs = collections.OrderedDict()
-    for lo in range(head - a.blocks, head, 500):
-        for log in rpc(a.rpc, "eth_getLogs", [{"fromBlock": hex(lo), "toBlock": hex(min(lo + 499, head)), "address": tokens}]):
+    for logs in log_pages:
+        for log in logs:
             txs.setdefault(log["transactionHash"], []).append(
                 {"address": log["address"], "topics": log["topics"], "data": log["data"],
                  "blockNumber": log["blockNumber"], "transactionIndex": log["transactionIndex"]})
-    json.dump({"head": head, "txs": txs}, open(a.out, "w"))
+    with open(a.out, "w", encoding="utf-8") as fh:
+        json.dump({"head": head, "txs": txs}, fh)
     print(f"{len(txs)} transactions over the last {a.blocks} blocks (head {head})")
 
 
