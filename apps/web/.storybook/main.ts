@@ -4,6 +4,7 @@ import { mergeConfig } from "vite";
 
 const config: StorybookConfig = {
   framework: "@storybook/nextjs-vite",
+  typescript: { reactDocgen: false },
   stories: ["../stories/*.stories.tsx", "../stories/studio/**/*.stories.@(ts|tsx)"],
   addons: ["@storybook/addon-a11y"],
   staticDirs: ["../public"],
