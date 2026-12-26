@@ -143,17 +143,21 @@ else
   fi
 fi
 
-# 2. Ensure required Rust targets are installed and compile staticlibs without CLI deps.
+# 2. Ensure required Rust targets are installed and compile staticlibs without CLI deps
+#    in a single multi-target Cargo invocation (all Apple targets share identical flags/env,
+#    so host proc-macros and build scripts compile once instead of once per target).
+run_cmd rustup target add "${TARGETS[@]}"
+CARGO_TARGET_ARGS=()
 for target in "${TARGETS[@]}"; do
-  run_cmd rustup target add "${target}"
-  run_cmd cargo build \
-    --manifest-path "${MANIFEST_PATH}" \
-    --locked \
-    --lib \
-    --no-default-features \
-    --target "${target}" \
-    "${CARGO_PROFILE_ARGS[@]}"
+  CARGO_TARGET_ARGS+=(--target "${target}")
 done
+run_cmd cargo build \
+  --manifest-path "${MANIFEST_PATH}" \
+  --locked \
+  --lib \
+  --no-default-features \
+  "${CARGO_TARGET_ARGS[@]}" \
+  ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 
 # 3. Generate Swift bindings + C header + modulemap from compiled library.
 BINDGEN_LIB="${CRATE_DIR}/target/aarch64-apple-darwin/${PROFILE}/${LIB_NAME}"
