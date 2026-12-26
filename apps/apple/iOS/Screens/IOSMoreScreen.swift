@@ -198,13 +198,9 @@ struct IOSSearchHubScreen: View {
     @State private var query: String = ""
 
     private var matchingRows: [FleetPositionRow] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = GlacierUtf8Query(query)
         guard !q.isEmpty else { return store.fleet.rows }
-        return store.fleet.rows.filter {
-            $0.name.lowercased().contains(q)
-                || $0.protocolName.lowercased().contains(q)
-                || $0.chainName.lowercased().contains(q)
-        }
+        return store.fleet.rows.filter { q.matchesFleetSearchRow($0) }
     }
 
     var body: some View {
