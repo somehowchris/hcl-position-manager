@@ -8145,6 +8145,7 @@ fn splice_clmm_page_into_snapshot(
             snapshot.bitmaps.active_pools.remove(pid.0);
         }
     }
+    snapshot.bump_state_revision();
     Ok(())
 }
 
@@ -8177,6 +8178,7 @@ fn splice_bin_page_into_snapshot(
     if let Some(r_slot) = snapshot.discrete_bin.bin_page_range.get_mut(row) {
         *r_slot = range;
     }
+    snapshot.bump_state_revision();
     Ok(())
 }
 
