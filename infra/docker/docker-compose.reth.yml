@@ -156,7 +156,7 @@ services:
         condition: service_completed_successfully
       erpc-fork-lab:
         condition: service_healthy
-    entrypoint: ["/bin/sh", "/etc/reth/anvil-fork-entrypoint.sh"]
+    entrypoint: ["/usr/bin/bash", "/etc/reth/anvil-fork-entrypoint.sh"]
     environment:
       HOME: /cache
       FORK_NAME: mainnet
@@ -181,7 +181,34 @@ services:
     tmpfs:
       - "/tmp:size=256m,mode=1777"
     healthcheck:
-      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      test:
+        - "CMD"
+        - "/usr/bin/bash"
+        - "-euo"
+        - "pipefail"
+        - "-c"
+        - >-
+          BODY='{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}';
+          { exec 3<>/dev/tcp/127.0.0.1/8545; } 2>/dev/null;
+          printf 'POST / HTTP/1.1\r\nHost: 127.0.0.1:8545\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "$${#BODY}" "$$BODY" >&3;
+          IFS= read -r -t 2 STATUS <&3;
+          STATUS=$${STATUS%$$'\r'};
+          RESP="";
+          while :; do
+            LINE="";
+            if IFS= read -r -t 2 LINE <&3; then
+              RESP+="$$LINE";
+            else
+              RC=$$?;
+              if (( RC > 128 )); then exec 3<&- 3>&- 2>/dev/null || true; exit 1; fi;
+              RESP+="$$LINE";
+              break;
+            fi;
+          done;
+          exec 3<&- 3>&- 2>/dev/null || true;
+          STATUS_RE='^HTTP/[0-9.]+[[:space:]]+200([[:space:]]|$$)';
+          RESULT_RE='"result"[[:space:]]*:[[:space:]]*"0x[0-9a-fA-F]+"';
+          [[ "$$STATUS" =~ $$STATUS_RE ]] && [[ "$$RESP" =~ $$RESULT_RE ]]
       interval: 5s
       timeout: 5s
       retries: 18
@@ -211,7 +238,7 @@ services:
         condition: service_completed_successfully
       erpc-fork-lab:
         condition: service_healthy
-    entrypoint: ["/bin/sh", "/etc/reth/anvil-fork-entrypoint.sh"]
+    entrypoint: ["/usr/bin/bash", "/etc/reth/anvil-fork-entrypoint.sh"]
     environment:
       HOME: /cache
       FORK_NAME: base
@@ -237,7 +264,34 @@ services:
     tmpfs:
       - "/tmp:size=256m,mode=1777"
     healthcheck:
-      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      test:
+        - "CMD"
+        - "/usr/bin/bash"
+        - "-euo"
+        - "pipefail"
+        - "-c"
+        - >-
+          BODY='{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}';
+          { exec 3<>/dev/tcp/127.0.0.1/8545; } 2>/dev/null;
+          printf 'POST / HTTP/1.1\r\nHost: 127.0.0.1:8545\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "$${#BODY}" "$$BODY" >&3;
+          IFS= read -r -t 2 STATUS <&3;
+          STATUS=$${STATUS%$$'\r'};
+          RESP="";
+          while :; do
+            LINE="";
+            if IFS= read -r -t 2 LINE <&3; then
+              RESP+="$$LINE";
+            else
+              RC=$$?;
+              if (( RC > 128 )); then exec 3<&- 3>&- 2>/dev/null || true; exit 1; fi;
+              RESP+="$$LINE";
+              break;
+            fi;
+          done;
+          exec 3<&- 3>&- 2>/dev/null || true;
+          STATUS_RE='^HTTP/[0-9.]+[[:space:]]+200([[:space:]]|$$)';
+          RESULT_RE='"result"[[:space:]]*:[[:space:]]*"0x[0-9a-fA-F]+"';
+          [[ "$$STATUS" =~ $$STATUS_RE ]] && [[ "$$RESP" =~ $$RESULT_RE ]]
       interval: 5s
       timeout: 5s
       retries: 18
