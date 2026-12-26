@@ -213,14 +213,15 @@ pub async fn run(
     global_format: OutputFormat,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
-    let regs = WorkspaceRegistries::load(workspace_root)?;
     let source_text =
         fs::read_to_string(&args.file).map_err(|e| CliError::io("read HCL strategy file", e))?;
     let file_display = format!("{}", args.file.display());
     let source = SourceFile::new(FileId(0), file_display.as_str(), source_text.as_str())?;
+    let input_bindings = parse_var_bindings(&args.vars)?;
 
+    let regs = WorkspaceRegistries::load(workspace_root)?;
     let mut opts = regs.protocols.build_compile_options(CompileMode::Plan);
-    opts.input_bindings = parse_var_bindings(&args.vars)?;
+    opts.input_bindings = input_bindings;
     if args.compare_1inch {
         opts.external_quotes = hpm_hcl::ExternalQuotePolicy::Allowed;
     }
@@ -1633,6 +1634,109 @@ mod tests {
             .map_err(|e| format!("loopback mock URL should succeed: {e}"))?;
         validate_external_quote_url("https://api.1inch.dev/swap/v6.0/8453/swap")
             .map_err(|e| format!("https 1inch URL should succeed: {e}"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_fails_fast_on_missing_file_and_bad_var_without_touching_workspace()
+    -> Result<(), String> {
+        use super::{PlanArgs, run};
+        use crate::lowering_bridge::ExecutionOptions;
+        use crate::output::{CliTheme, ColorMode, OutputFormat, TerminalStyle};
+
+        let broken_workspace = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let contracts_dir = broken_workspace.path().join("contracts");
+        fs::create_dir_all(&contracts_dir).map_err(|e| format!("mkdir contracts: {e}"))?;
+        fs::write(contracts_dir.join("manifest.toml"), "not valid toml {{{")
+            .map_err(|e| format!("write corrupt manifest: {e}"))?;
+        let data_dir = broken_workspace.path().join(".hpm");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        let default_exec = || ExecutionOptions {
+            finalists: 5,
+            executor: None,
+            makina_context: None,
+            delta_math: None,
+        };
+
+        // Missing file fails with CliError::Io (exit 7) before workspace loading (even with bad --var).
+        let missing_args = PlanArgs {
+            file: broken_workspace.path().join("does-not-exist.hcl"),
+            backend: None,
+            execution: default_exec(),
+            async_mode: None,
+            vars: vec![String::from("BAD")],
+            compare_1inch: false,
+            one_inch_url: None,
+            one_inch_api_key_file: None,
+            swap_in: None,
+            swap_out: None,
+            swap_amount: None,
+            rpc_url: None,
+            guard_address: None,
+            json: false,
+        };
+        let Err(missing_err) = Box::pin(run(
+            &missing_args,
+            Some(broken_workspace.path()),
+            data_dir.as_path(),
+            "http://127.0.0.1:4000",
+            "USDC",
+            OutputFormat::Human,
+            style,
+        ))
+        .await
+        else {
+            return Err(String::from("missing file must fail fast"));
+        };
+        if !matches!(missing_err, CliError::Io { .. }) || missing_err.exit_code_u8() != 7 {
+            return Err(format!(
+                "expected CliError::Io (exit 7), got {missing_err:?} (exit {})",
+                missing_err.exit_code_u8()
+            ));
+        }
+
+        // Invalid --var fails with CliError::Usage (exit 7) before workspace loading.
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").map_err(|e| format!("write minimal.hcl: {e}"))?;
+        let bad_var_args = PlanArgs {
+            file: existing_file,
+            backend: None,
+            execution: default_exec(),
+            async_mode: None,
+            vars: vec![String::from("BAD")],
+            compare_1inch: false,
+            one_inch_url: None,
+            one_inch_api_key_file: None,
+            swap_in: None,
+            swap_out: None,
+            swap_amount: None,
+            rpc_url: None,
+            guard_address: None,
+            json: false,
+        };
+        let Err(bad_var_err) = Box::pin(run(
+            &bad_var_args,
+            Some(broken_workspace.path()),
+            data_dir.as_path(),
+            "http://127.0.0.1:4000",
+            "USDC",
+            OutputFormat::Human,
+            style,
+        ))
+        .await
+        else {
+            return Err(String::from("invalid --var must fail fast"));
+        };
+        if !matches!(
+            bad_var_err,
+            CliError::Usage { ref detail } if detail.contains("invalid --var 'BAD'")
+        ) || bad_var_err.exit_code_u8() != 7
+        {
+            return Err(format!(
+                "expected CliError::Usage for BAD (exit 7), got {bad_var_err:?} (exit {})",
+                bad_var_err.exit_code_u8()
+            ));
+        }
         Ok(())
     }
 

@@ -143,14 +143,15 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
         ));
     }
 
-    let regs = WorkspaceRegistries::load(ctx.workspace_root)?;
     let source_text =
         fs::read_to_string(&args.file).map_err(|e| CliError::io("read HCL strategy file", e))?;
     let file_display = format!("{}", args.file.display());
     let source = SourceFile::new(FileId(0), file_display.as_str(), source_text.as_str())?;
+    let input_bindings = parse_var_bindings(&args.vars)?;
 
+    let regs = WorkspaceRegistries::load(ctx.workspace_root)?;
     let mut opts = regs.protocols.build_compile_options(CompileMode::Plan);
-    opts.input_bindings = parse_var_bindings(&args.vars)?;
+    opts.input_bindings = input_bindings;
 
     let outcome = compile_source(&source, Some(regs.contracts.as_ref()), &opts);
     if outcome.diagnostics.has_errors() {
@@ -577,5 +578,97 @@ mod tests {
                 "past deadline must fail closed with PolicyBlocked, got {other:?}"
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn execute_fails_fast_on_missing_file_and_bad_var_without_touching_workspace()
+    -> Result<(), String> {
+        use std::fs;
+
+        use super::{ExecuteArgs, run};
+        use crate::ExecuteContext;
+        use crate::lowering_bridge::ExecutionOptions;
+        use crate::output::{CliTheme, ColorMode, OutputFormat, TerminalStyle};
+        use crate::tty::InteractivePolicy;
+
+        let broken_workspace = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let contracts_dir = broken_workspace.path().join("contracts");
+        fs::create_dir_all(&contracts_dir).map_err(|e| format!("mkdir contracts: {e}"))?;
+        fs::write(contracts_dir.join("manifest.toml"), "not valid toml {{{")
+            .map_err(|e| format!("write corrupt manifest: {e}"))?;
+        let data_dir = broken_workspace.path().join(".hpm");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        let ctx = ExecuteContext {
+            workspace_root: Some(broken_workspace.path()),
+            data_dir: data_dir.as_path(),
+            erpc_base_url: "http://127.0.0.1:4000",
+            base_currency_raw: "USDC",
+            interactive: InteractivePolicy::NonInteractive,
+            global_format: OutputFormat::Human,
+            style,
+        };
+        let default_exec = || ExecutionOptions {
+            finalists: 5,
+            executor: None,
+            makina_context: None,
+            delta_math: None,
+        };
+
+        // Missing file fails with CliError::Io (exit 7) before workspace loading (even with bad --var).
+        let missing_args = ExecuteArgs {
+            file: broken_workspace.path().join("does-not-exist.hcl"),
+            keystore: None,
+            passphrase_file: None,
+            unsigned_out: Some(broken_workspace.path().join("unsigned.json")),
+            approve_digest: None,
+            backend: None,
+            execution: default_exec(),
+            sender: None,
+            guard_address: None,
+            rpc_url: None,
+            vars: vec![String::from("BAD")],
+            json: false,
+        };
+        let Err(missing_err) = Box::pin(run(&missing_args, ctx)).await else {
+            return Err(String::from("missing file must fail fast"));
+        };
+        if !matches!(missing_err, CliError::Io { .. }) || missing_err.exit_code_u8() != 7 {
+            return Err(format!(
+                "expected CliError::Io (exit 7), got {missing_err:?} (exit {})",
+                missing_err.exit_code_u8()
+            ));
+        }
+
+        // Invalid --var fails with CliError::Usage (exit 7) before workspace loading.
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").map_err(|e| format!("write minimal.hcl: {e}"))?;
+        let bad_var_args = ExecuteArgs {
+            file: existing_file,
+            keystore: None,
+            passphrase_file: None,
+            unsigned_out: Some(broken_workspace.path().join("unsigned.json")),
+            approve_digest: None,
+            backend: None,
+            execution: default_exec(),
+            sender: None,
+            guard_address: None,
+            rpc_url: None,
+            vars: vec![String::from("BAD")],
+            json: false,
+        };
+        let Err(bad_var_err) = Box::pin(run(&bad_var_args, ctx)).await else {
+            return Err(String::from("invalid --var must fail fast"));
+        };
+        if !matches!(
+            bad_var_err,
+            CliError::Usage { ref detail } if detail.contains("invalid --var 'BAD'")
+        ) || bad_var_err.exit_code_u8() != 7
+        {
+            return Err(format!(
+                "expected CliError::Usage for BAD (exit 7), got {bad_var_err:?} (exit {})",
+                bad_var_err.exit_code_u8()
+            ));
+        }
+        Ok(())
     }
 }
