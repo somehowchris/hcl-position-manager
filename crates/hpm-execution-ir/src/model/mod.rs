@@ -420,6 +420,10 @@ pub fn write_map<K: CanonicalKey, V: WriteCanonical>(
     }
 }
 
+/// Maximum number of unsorted items sorted in-place on the stack before falling back to a heap
+/// `Vec` (covers all supported `Chain` variants and small unsorted sets with zero allocations).
+const SMALL_STACK_SORT_CAP: usize = 8;
+
 /// Writes a `u32` count, then each entry ordered by `order`, which must be injective on the
 /// map's keys.
 ///
@@ -448,6 +452,51 @@ where
     V: WriteCanonical,
     O: Ord,
 {
+    let mut iter = map.iter();
+    let already_sorted = if let Some((first_key, _)) = iter.next() {
+        let mut prev = order(first_key);
+        let mut sorted = true;
+        for (key, _) in iter {
+            let cur = order(key);
+            if cur < prev {
+                sorted = false;
+                break;
+            }
+            prev = cur;
+        }
+        sorted
+    } else {
+        true
+    };
+    if already_sorted {
+        w.write_len(map.len());
+        for (key, value) in map {
+            key.write_canonical(w);
+            value.write_canonical(w);
+        }
+        return;
+    }
+
+    if map.len() <= SMALL_STACK_SORT_CAP
+        && let Some(first) = map.iter().next()
+    {
+        let mut stack = [first; SMALL_STACK_SORT_CAP];
+        let mut len = 0_usize;
+        for (slot, entry) in stack.iter_mut().zip(map.iter()) {
+            *slot = entry;
+            len = len.saturating_add(1);
+        }
+        if let Some(entries) = stack.get_mut(..len) {
+            entries.sort_by_key(|&(key, _)| order(key));
+            w.write_len(entries.len());
+            for &(key, value) in entries.iter() {
+                key.write_canonical(w);
+                value.write_canonical(w);
+            }
+            return;
+        }
+    }
+
     let mut entries: Vec<(&K, &V)> = map.iter().collect();
     entries.sort_by_key(|&(key, _)| order(key));
     w.write_len(entries.len());
@@ -460,6 +509,33 @@ where
 /// Writes a `u32` count, then the elements in ascending order: the canonical form of a set held
 /// in a `Vec`, so the order a producer collected it in never reaches a digest.
 pub fn write_sorted<T: CanonicalKey>(w: &mut CanonicalWriter, items: &[T]) {
+    if items.is_sorted() {
+        w.write_len(items.len());
+        for item in items {
+            item.write_canonical(w);
+        }
+        return;
+    }
+
+    if items.len() <= SMALL_STACK_SORT_CAP
+        && let Some(first) = items.first()
+    {
+        let mut stack = [first; SMALL_STACK_SORT_CAP];
+        let mut len = 0_usize;
+        for (slot, item) in stack.iter_mut().zip(items.iter()) {
+            *slot = item;
+            len = len.saturating_add(1);
+        }
+        if let Some(sorted) = stack.get_mut(..len) {
+            sorted.sort_unstable();
+            w.write_len(sorted.len());
+            for item in sorted.iter() {
+                item.write_canonical(w);
+            }
+            return;
+        }
+    }
+
     let mut sorted: Vec<&T> = items.iter().collect();
     sorted.sort_unstable();
     w.write_len(sorted.len());
@@ -470,6 +546,23 @@ pub fn write_sorted<T: CanonicalKey>(w: &mut CanonicalWriter, items: &[T]) {
 
 /// Writes a `u32` count, then the chain ids in ascending numeric order.
 pub fn write_chain_set(w: &mut CanonicalWriter, chains: &BTreeSet<Chain>) {
+    if chains.len() <= SMALL_STACK_SORT_CAP {
+        let mut stack = [0_u64; SMALL_STACK_SORT_CAP];
+        let mut len = 0_usize;
+        for (slot, chain) in stack.iter_mut().zip(chains.iter()) {
+            *slot = chain.chain_id().0;
+            len = len.saturating_add(1);
+        }
+        if let Some(ids) = stack.get_mut(..len) {
+            ids.sort_unstable();
+            w.write_len(ids.len());
+            for &id in ids.iter() {
+                w.write_u64(id);
+            }
+            return;
+        }
+    }
+
     let mut ids: Vec<u64> = chains.iter().map(|chain| chain.chain_id().0).collect();
     ids.sort_unstable();
     w.write_len(ids.len());
@@ -652,5 +745,245 @@ mod json {
     /// Whether `text` is refused as a `T`.
     pub(super) fn refuses<T: DeserializeOwned>(text: &str) -> bool {
         serde_json::from_str::<T>(text).is_err()
+    }
+}
+
+#[cfg(test)]
+mod canonical_stream_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use alloy_primitives::{Address, B256, U256};
+    use hpm_domain::{AssetId, CanonicalWriter, Chain};
+    use proptest::prelude::*;
+
+    use super::{
+        CanonicalKey, SMALL_STACK_SORT_CAP, WriteCanonical, asset_order, write_chain_set,
+        write_map_by, write_sorted,
+    };
+
+    fn digest_map_by_ref<K, V, O>(map: &BTreeMap<K, V>, order: impl Fn(&K) -> O) -> B256
+    where
+        K: WriteCanonical,
+        V: WriteCanonical,
+        O: Ord,
+    {
+        let mut w = CanonicalWriter::new("test/map_by");
+        let mut entries: Vec<(&K, &V)> = map.iter().collect();
+        entries.sort_by_key(|&(key, _)| order(key));
+        w.write_len(entries.len());
+        for (key, value) in entries {
+            key.write_canonical(&mut w);
+            value.write_canonical(&mut w);
+        }
+        w.finalize()
+    }
+
+    fn digest_map_by_fast<K, V, O>(map: &BTreeMap<K, V>, order: impl Fn(&K) -> O) -> B256
+    where
+        K: WriteCanonical,
+        V: WriteCanonical,
+        O: Ord,
+    {
+        let mut w = CanonicalWriter::new("test/map_by");
+        write_map_by(&mut w, map, order);
+        w.finalize()
+    }
+
+    fn digest_sorted_ref<T: CanonicalKey>(items: &[T]) -> B256 {
+        let mut w = CanonicalWriter::new("test/sorted");
+        let mut sorted: Vec<&T> = items.iter().collect();
+        sorted.sort_unstable();
+        w.write_len(sorted.len());
+        for item in sorted {
+            item.write_canonical(&mut w);
+        }
+        w.finalize()
+    }
+
+    fn digest_sorted_fast<T: CanonicalKey>(items: &[T]) -> B256 {
+        let mut w = CanonicalWriter::new("test/sorted");
+        write_sorted(&mut w, items);
+        w.finalize()
+    }
+
+    fn digest_chain_set_ref(chains: &BTreeSet<Chain>) -> B256 {
+        let mut w = CanonicalWriter::new("test/chains");
+        let mut ids: Vec<u64> = chains.iter().map(|chain| chain.chain_id().0).collect();
+        ids.sort_unstable();
+        w.write_len(ids.len());
+        for id in ids {
+            w.write_u64(id);
+        }
+        w.finalize()
+    }
+
+    fn digest_chain_set_fast(chains: &BTreeSet<Chain>) -> B256 {
+        let mut w = CanonicalWriter::new("test/chains");
+        write_chain_set(&mut w, chains);
+        w.finalize()
+    }
+
+    fn addr(seed: u64) -> Address {
+        let mut bytes = [0_u8; 20];
+        if let Some(tail) = bytes.get_mut(12..20) {
+            tail.copy_from_slice(&seed.to_be_bytes());
+        }
+        Address::from(bytes)
+    }
+
+    #[test]
+    fn write_map_by_matches_reference_across_sorted_small_unsorted_and_large_unsorted() {
+        // 1. Empty, singleton, and multi-entry already-sorted maps (0-alloc fast path).
+        for count in [0_usize, 1, 2, SMALL_STACK_SORT_CAP, 32] {
+            let mut map = BTreeMap::new();
+            for i in 0..count {
+                let idx = u64::try_from(i).expect("small index");
+                let asset = if i == 0 {
+                    AssetId::native(Chain::Base)
+                } else {
+                    AssetId::erc20(Chain::Base, addr(idx))
+                };
+                map.insert(asset, U256::from(idx));
+            }
+            assert_eq!(
+                digest_map_by_fast(&map, asset_order),
+                digest_map_by_ref(&map, asset_order),
+                "already-sorted map len={count} must match reference"
+            );
+        }
+
+        // 2. Unsorted small maps (`<= SMALL_STACK_SORT_CAP`, stack-sort path) AND unsorted large
+        //    maps (`> SMALL_STACK_SORT_CAP`, heap fallback path).
+        let reverse_order = |k: &u64| u64::MAX.saturating_sub(*k);
+        for count in [
+            2_usize,
+            3,
+            4,
+            SMALL_STACK_SORT_CAP,
+            SMALL_STACK_SORT_CAP.saturating_add(1),
+            16,
+            64,
+        ] {
+            let mut map = BTreeMap::new();
+            for i in 0..count {
+                let idx = u64::try_from(i).expect("small index");
+                map.insert(idx, U256::from(idx.saturating_mul(17)));
+            }
+            assert_eq!(
+                digest_map_by_fast(&map, reverse_order),
+                digest_map_by_ref(&map, reverse_order),
+                "reverse-ordered map len={count} must match reference"
+            );
+        }
+
+        // 3. Multi-chain `Chain` and `AssetId` maps (covers `ObservedState::chains` & cross-chain
+        //    maps where `BTreeMap` order differs from numeric `chain_id` order).
+        let mut by_chain = BTreeMap::new();
+        for (i, chain) in Chain::ALL.into_iter().enumerate() {
+            by_chain.insert(chain, U256::from(u64::try_from(i).expect("idx")));
+        }
+        assert_eq!(
+            digest_map_by_fast(&by_chain, |c| c.chain_id().0),
+            digest_map_by_ref(&by_chain, |c| c.chain_id().0)
+        );
+
+        let mut multi_chain_assets = BTreeMap::new();
+        for i in 0_u64..20 {
+            let chain_idx = usize::try_from(i).expect("idx") % Chain::ALL.len();
+            let chain = Chain::ALL.get(chain_idx).copied().expect("chain");
+            let asset = if i < 4 {
+                AssetId::native(chain)
+            } else {
+                AssetId::erc20(chain, addr(100_u64.saturating_add(i)))
+            };
+            multi_chain_assets.insert(asset, U256::from(i));
+        }
+        assert_eq!(
+            digest_map_by_fast(&multi_chain_assets, asset_order),
+            digest_map_by_ref(&multi_chain_assets, asset_order)
+        );
+    }
+
+    #[test]
+    fn write_sorted_matches_reference_across_sorted_small_unsorted_and_large_unsorted() {
+        // Already-sorted slices (including empty, singleton, duplicates, and >8).
+        for items in [
+            vec![],
+            vec![addr(1)],
+            vec![addr(1), addr(2), addr(2), addr(9)],
+            (0_u64..32).map(addr).collect(),
+        ] {
+            assert_eq!(digest_sorted_fast(&items), digest_sorted_ref(&items));
+        }
+
+        // Unsorted slices spanning `<= 8` (stack sort) and `> 8` (Vec fallback), plus exact
+        // order-independence vs the pre-sorted slice.
+        for count in [
+            2_usize,
+            4,
+            SMALL_STACK_SORT_CAP,
+            SMALL_STACK_SORT_CAP.saturating_add(1),
+            16,
+            40,
+        ] {
+            let descending: Vec<Address> = (0..count)
+                .rev()
+                .map(|i| addr(u64::try_from(i).expect("idx")))
+                .collect();
+            let mut ascending = descending.clone();
+            ascending.sort_unstable();
+            let fast_desc = digest_sorted_fast(&descending);
+            let fast_asc = digest_sorted_fast(&ascending);
+            let ref_desc = digest_sorted_ref(&descending);
+            assert_eq!(
+                fast_desc, ref_desc,
+                "descending len={count} matches reference"
+            );
+            assert_eq!(fast_desc, fast_asc, "len={count} is order-independent");
+        }
+    }
+
+    #[test]
+    fn write_chain_set_matches_reference_for_all_subsets() {
+        let total_subsets = 1_usize << Chain::ALL.len();
+        for mask in 0..total_subsets {
+            let mut set = BTreeSet::new();
+            for (bit, chain) in Chain::ALL.into_iter().enumerate() {
+                if (mask & (1_usize << bit)) != 0 {
+                    set.insert(chain);
+                }
+            }
+            assert_eq!(
+                digest_chain_set_fast(&set),
+                digest_chain_set_ref(&set),
+                "subset mask={mask:#b} must match reference"
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn canonical_stream_helpers_are_order_independent_and_match_reference(
+            raw in prop::collection::vec(any::<u64>(), 0..=24)
+        ) {
+            let mut sorted_vec = raw.clone();
+            sorted_vec.sort_unstable();
+            prop_assert_eq!(digest_sorted_fast(&raw), digest_sorted_ref(&raw));
+            prop_assert_eq!(digest_sorted_fast(&raw), digest_sorted_fast(&sorted_vec));
+
+            let mut forward_map = BTreeMap::new();
+            let mut reverse_map = BTreeMap::new();
+            for (idx, val) in raw.iter().copied().enumerate() {
+                let k = u64::try_from(idx).expect("idx");
+                forward_map.insert(k, U256::from(val));
+                reverse_map.insert(k, U256::from(val));
+            }
+            // Non-monotonic injective permutation key `(k ^ 0x5555)` exercises unsorted paths.
+            let perm = |k: &u64| *k ^ 0x5555_u64;
+            prop_assert_eq!(
+                digest_map_by_fast(&forward_map, perm),
+                digest_map_by_ref(&reverse_map, perm)
+            );
+        }
     }
 }
