@@ -45,12 +45,35 @@ impl AuthenticatedSession {
     /// Derives a non-reversible BLAKE3 session key from a validated `X-HPM-Session` token.
     #[must_use]
     pub fn from_token(token: &str) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        let _ = hasher.update(b"hpm.api.session.slot.v1:");
-        let _ = hasher.update(token.as_bytes());
-        Self {
-            session_key: hex::encode(hasher.finalize().as_bytes()),
-        }
+        const PREFIX: &[u8] = b"hpm.api.session.slot.v1:";
+        const STACK_CAP: usize = 160;
+        let token_bytes = token.as_bytes();
+        let digest = if let Some(total_len) = PREFIX.len().checked_add(token_bytes.len())
+            && total_len <= STACK_CAP
+        {
+            let mut input = [0u8; STACK_CAP];
+            if let Some(dst) = input.get_mut(..PREFIX.len()) {
+                dst.copy_from_slice(PREFIX);
+            }
+            if let Some(dst) = input.get_mut(PREFIX.len()..total_len) {
+                dst.copy_from_slice(token_bytes);
+            }
+            blake3::hash(input.get(..total_len).unwrap_or(PREFIX))
+        } else {
+            let mut hasher = blake3::Hasher::new();
+            let _ = hasher.update(PREFIX);
+            let _ = hasher.update(token_bytes);
+            hasher.finalize()
+        };
+        let mut hex_buf = [0u8; 64];
+        let session_key = if hex::encode_to_slice(digest.as_bytes(), &mut hex_buf).is_ok()
+            && let Ok(s) = std::str::from_utf8(&hex_buf)
+        {
+            String::from(s)
+        } else {
+            hex::encode(digest.as_bytes())
+        };
+        Self { session_key }
     }
 
     /// Returns the fixed session key used when `SessionAuthMode::ExplicitLoopbackOptOut` is active.
@@ -143,10 +166,16 @@ impl TraceContext {
         format!("00-{}-{}-{}", self.trace_id, self.span_id, self.trace_flags)
     }
 
-    /// Formats this context directly into a [`HeaderValue`] using a stack buffer (zero heap
-    /// `String` allocation on standard W3C lengths).
+    /// Formats `traceparent`, `x-trace-id`, and `x-request-id` response headers sharing a single
+    /// 55-byte `Bytes` buffer via `HeaderValue::from_maybe_shared`.
     #[must_use]
-    fn to_traceparent_header(&self) -> Option<HeaderValue> {
+    fn to_response_headers(
+        &self,
+    ) -> (
+        Option<HeaderValue>,
+        Option<HeaderValue>,
+        Option<HeaderValue>,
+    ) {
         let tid = self.trace_id.as_bytes();
         let sid = self.span_id.as_bytes();
         let flg = self.trace_flags.as_bytes();
@@ -164,9 +193,28 @@ impl TraceContext {
             if let Some(s) = buf.get_mut(53..55) {
                 s.copy_from_slice(flg);
             }
-            return HeaderValue::from_bytes(&buf).ok();
+            let shared = bytes::Bytes::copy_from_slice(&buf);
+            let tid_bytes = shared.slice(3..35);
+            let req_id_bytes = shared.slice(3..35);
+            return (
+                HeaderValue::from_maybe_shared(shared).ok(),
+                HeaderValue::from_maybe_shared(tid_bytes).ok(),
+                HeaderValue::from_maybe_shared(req_id_bytes).ok(),
+            );
         }
-        HeaderValue::from_str(&self.to_traceparent()).ok()
+        (
+            HeaderValue::from_str(&self.to_traceparent()).ok(),
+            HeaderValue::from_str(self.trace_id.as_ref()).ok(),
+            HeaderValue::from_str(self.trace_id.as_ref()).ok(),
+        )
+    }
+
+    /// Formats this context directly into a [`HeaderValue`] using a stack buffer (zero heap
+    /// `String` allocation on standard W3C lengths).
+    #[cfg(test)]
+    #[must_use]
+    fn to_traceparent_header(&self) -> Option<HeaderValue> {
+        self.to_response_headers().0
     }
 
     /// Parses an inbound W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) or generates a
@@ -516,9 +564,9 @@ pub async fn trace_and_metrics_middleware(
     let start_instant = Instant::now();
     let start_nanos = if otlp_enabled { now_unix_nanos() } else { 0 };
 
-    let resp_traceparent = trace_ctx.to_traceparent_header();
+    let (resp_traceparent, resp_trace_id, resp_request_id) = trace_ctx.to_response_headers();
     let trace_id = Arc::clone(&trace_ctx.trace_id);
-    let span_id = Arc::clone(&trace_ctx.span_id);
+    let span_id = otlp_enabled.then(|| Arc::clone(&trace_ctx.span_id));
     let parent_span_id = if otlp_enabled {
         trace_ctx.parent_span_id.as_ref().map(Arc::clone)
     } else {
@@ -530,16 +578,6 @@ pub async fn trace_and_metrics_middleware(
     let _in_flight_guard = InFlightRequestGuard {
         state: state.share(),
     };
-
-    let span = tracing::info_span!(
-        "http_request",
-        http.method = %method.as_str(),
-        http.path = %route.as_str(),
-        trace_id = %trace_id.as_ref(),
-        span_id = %span_id.as_ref(),
-    );
-    let entered = span.enter();
-    drop(entered);
 
     let mut response = next.run(req).await;
     let status = response.status().as_u16();
@@ -555,7 +593,7 @@ pub async fn trace_and_metrics_middleware(
         "http_request_completed"
     );
 
-    if otlp_enabled {
+    if let Some(span_id) = span_id {
         let end_nanos = now_unix_nanos();
         state.otlp().record_span(CompletedHttpSpan {
             trace_id: String::from(trace_id.as_ref()),
@@ -569,14 +607,15 @@ pub async fn trace_and_metrics_middleware(
         });
     }
 
+    let resp_headers = response.headers_mut();
     if let Some(val) = resp_traceparent {
-        response.headers_mut().insert(TRACEPARENT_HEADER, val);
+        resp_headers.insert(TRACEPARENT_HEADER, val);
     }
-    if let Ok(val) = HeaderValue::from_str(trace_id.as_ref()) {
-        response.headers_mut().insert(TRACE_ID_HEADER, val);
+    if let Some(val) = resp_trace_id {
+        resp_headers.insert(TRACE_ID_HEADER, val);
     }
-    if let Ok(val) = HeaderValue::from_str(trace_id.as_ref()) {
-        response.headers_mut().insert(REQUEST_ID_HEADER, val);
+    if let Some(val) = resp_request_id {
+        resp_headers.insert(REQUEST_ID_HEADER, val);
     }
     response
 }
