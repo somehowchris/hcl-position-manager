@@ -826,6 +826,12 @@ impl FlowDagArena {
         }
     }
 
+    /// Reserves capacity for at least `additional_nodes` vertices and `additional_edges` edges.
+    pub fn reserve(&mut self, additional_nodes: usize, additional_edges: usize) {
+        self.vertices.reserve(additional_nodes);
+        self.edges.reserve(additional_edges);
+    }
+
     /// Optional source [`ProgramId`] attached when lifted from a compiled [`ProgramIr`].
     #[must_use]
     pub const fn program_id(&self) -> Option<ProgramId> {
