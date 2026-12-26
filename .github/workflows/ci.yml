@@ -194,8 +194,8 @@ jobs:
       - name: Verify OKLCH/WCAG/CVD Palette Math (SPEC-10 & tokens.css)
         run: ./scripts/verify-palette.sh
 
-  web-ci:
-    name: Glacier Ledger Next.js Web CI (Node 22)
+  web-next:
+    name: Next.js checks, production build and user journeys
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -221,9 +221,42 @@ jobs:
         run: npm run build
       - name: Install Chromium for Web UI Tests
         run: npx playwright install --with-deps chromium
-      - name: Build and Exercise Storybook
-        run: npm run test:storybook
       - name: Exercise Critical User Journeys on Next.js
         env:
           E2E_START_SERVER: "1"
         run: npm run test:cuj
+
+  web-storybook:
+    name: Storybook (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build-storybook
+      - name: Run Storybook browser tests
+        run: bash .storybook/run-shard.sh "${{ matrix.shard }}" "${{ strategy.job-total }}"
+
+  # Keep the original check name. A failed or skipped prerequisite must fail it.
+  web-ci:
+    name: Glacier Ledger Next.js Web CI (Node 22)
+    needs: [web-next, web-storybook]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require Next.js and every Storybook shard
+        run: |
+          test "${{ needs.web-next.result }}" = success
+          test "${{ needs.web-storybook.result }}" = success
