@@ -141,7 +141,7 @@ pub async fn post_compile(
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
     let permit = state
-        .acquire_cpu_permit()
+        .acquire_cpu_permit(req.source.len())
         .await
         .ok_or_else(|| ApiError::Internal {
             diag_code: DiagCode::E8001,
@@ -240,7 +240,7 @@ pub async fn post_plan(
     }
 
     let permit = state
-        .acquire_cpu_permit()
+        .acquire_cpu_permit(req.source.len())
         .await
         .ok_or_else(|| ApiError::Internal {
             diag_code: DiagCode::E8001,
@@ -1587,7 +1587,7 @@ pub async fn post_diff(
     }
 
     let permit = state
-        .acquire_cpu_permit()
+        .acquire_cpu_permit(req.source.len())
         .await
         .ok_or_else(|| ApiError::Internal {
             diag_code: DiagCode::E8001,
@@ -3981,6 +3981,59 @@ call "wrap_eth" {
   value = 100000000000000000
 }
 "#;
+
+    #[tokio::test]
+    async fn one_cpu_small_sources_overtake_a_large_job_and_large_sources_wait_for_it() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let token = "unit-cpu-permit-token-0123456789abcdef0123456789abcdef";
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        let state = ApiState::from_workspace(&root, cfg, rt_cfg)
+            .expect("ApiState")
+            .with_cpu_parallelism(1);
+        let app = crate::build_router(state.share());
+        let small = TEST_CACHED_PLAN_WETH_HCL;
+        let large = format!("{small}\n# {}\n", "x".repeat(256 * 1024));
+
+        let running_large = state
+            .acquire_cpu_permit(large.len())
+            .await
+            .expect("large permit");
+        let mut queued = Vec::new();
+        for path in ["/v1/compile", "/v1/plan", "/v1/diff"] {
+            let small_job = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                post_authed_json::<serde_json::Value>(
+                    app.clone(),
+                    token,
+                    path,
+                    serde_json::json!({ "source": small }),
+                ),
+            )
+            .await;
+            assert!(small_job.is_ok(), "small {path} waited for the large job");
+            queued.push(tokio::spawn(post_authed_json::<serde_json::Value>(
+                app.clone(),
+                token,
+                path,
+                serde_json::json!({ "source": large }),
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(queued.iter().all(|job| !job.is_finished()));
+        drop(running_large);
+        for job in queued {
+            tokio::time::timeout(std::time::Duration::from_secs(60), job)
+                .await
+                .expect("large request must run after the large job")
+                .expect("large request succeeds");
+        }
+    }
 
     #[tokio::test]
     async fn cached_plan_program_reused_on_simulate_plan_id_with_identical_digest_and_zero_recompile()

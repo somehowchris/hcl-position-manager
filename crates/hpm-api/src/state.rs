@@ -1,6 +1,7 @@
 //! Shared zero-`dyn`, zero-clone (`Arc`-backed) Axum application state (`SPEC-09 §4.1`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -18,9 +19,10 @@ use hpm_protocols::{ProtocolError, ProtocolModuleKind, ProtocolModuleRegistry};
 use hpm_registry::{ContractRegistry, RegistryError};
 use hpm_runtime::{HpmRuntime, RuntimeConfig};
 use parking_lot::RwLock;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit};
 
 use crate::config::ApiConfig;
+use crate::cpu_permits::CpuWorkPermits;
 use crate::dto::{
     ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto,
     ProtocolCatalogResponse, ProtocolModuleDto, SimulateResponse, UnsignedEip1559TxDto,
@@ -351,8 +353,8 @@ struct ApiStateInner {
     started_at: Instant,
     /// Optional server-side clock override (`0` = real wall clock; NEVER controllable over HTTP!).
     clock_override_unix_secs: AtomicU64,
-    /// Bounded concurrency semaphore guarding CPU-bound `spawn_blocking` HCL compilation/planning.
-    cpu_work_permits: Arc<Semaphore>,
+    /// Bounded concurrency permits guarding CPU-bound `spawn_blocking` HCL compilation/planning.
+    cpu_work_permits: CpuWorkPermits,
     /// Write-epoch-keyed cache for `GET /readyz` `CrossChainSagaStore::verify_store_invariants()`.
     saga_readiness_cache: RwLock<Option<CachedSagaReadiness>>,
     /// Single-flight lock coalescing cold/post-write `GET /readyz` invariant verifications.
@@ -426,7 +428,11 @@ impl ApiState {
             now_unix_ms(),
         ));
         let default_observed_index = Arc::new(ObservedPositionIndex::default());
-        let cpu_permits = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        let cpu_work_permits = CpuWorkPermits::for_parallelism(
+            std::thread::available_parallelism()
+                .ok()
+                .map(NonZeroUsize::get),
+        );
         Self {
             inner: Arc::new(ApiStateInner {
                 config,
@@ -441,7 +447,7 @@ impl ApiState {
                 otlp,
                 started_at: Instant::now(),
                 clock_override_unix_secs: AtomicU64::new(0),
-                cpu_work_permits: Arc::new(Semaphore::new(cpu_permits)),
+                cpu_work_permits,
                 saga_readiness_cache: RwLock::new(None),
                 saga_readiness_flight: Arc::new(AsyncMutex::new(())),
                 sagas_list_cache: RwLock::new(None),
@@ -665,12 +671,21 @@ impl ApiState {
     }
 
     /// Acquires a bounded permit before offloading CPU-heavy HCL compilation or DAG planning onto
-    /// Tokio's blocking thread pool.
-    pub(crate) async fn acquire_cpu_permit(&self) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(&self.inner.cpu_work_permits)
-            .acquire_owned()
-            .await
-            .ok()
+    /// Tokio's blocking thread pool. `source_bytes` is the length of the HCL source to compile.
+    pub(crate) async fn acquire_cpu_permit(
+        &self,
+        source_bytes: usize,
+    ) -> Option<OwnedSemaphorePermit> {
+        self.inner.cpu_work_permits.acquire(source_bytes).await
+    }
+
+    /// Replaces the CPU-work permits with those of a host that has `cpus` CPUs.
+    #[cfg(test)]
+    pub(crate) fn with_cpu_parallelism(mut self, cpus: usize) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("state must not be shared yet")
+            .cpu_work_permits = CpuWorkPermits::for_parallelism(Some(cpus));
+        self
     }
 
     /// Borrows the server [`ApiConfig`].

@@ -568,7 +568,7 @@ async fn handle_ws_command(
             .await
         }
         Ok(WsClientCommand::CheckHcl { path, source }) => {
-            let Some(permit) = state.acquire_cpu_permit().await else {
+            let Some(permit) = state.acquire_cpu_permit(source.len()).await else {
                 return send_ws_json(
                     sender,
                     &WsServerMessageRef::Error {

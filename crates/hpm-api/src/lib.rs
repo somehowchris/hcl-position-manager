@@ -14,6 +14,7 @@
 //!   OTLP/HTTP JSON span emission.
 
 pub mod config;
+mod cpu_permits;
 pub mod dto;
 pub mod error;
 pub mod events;
