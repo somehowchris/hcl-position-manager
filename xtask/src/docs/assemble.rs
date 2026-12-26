@@ -31,6 +31,8 @@ use super::sha256_hex;
 use crate::heldout::{self, HeldOut};
 use crate::verify_contracts::{ManifestCounts, manifest_counts};
 
+mod cache;
+
 const DEFAULT_BASE_PATH: &str = "/hcl-position-manager";
 const DEFAULT_SITE_ORIGIN: &str = "https://somehowchris.github.io";
 const MAX_LLMS_TXT_TOKENS: usize = 4_000;
@@ -43,6 +45,7 @@ pub(super) fn run(
     let mut base_path = String::from(DEFAULT_BASE_PATH);
     let mut site_origin = String::from(DEFAULT_SITE_ORIGIN);
     let mut skip_rustdoc = false;
+    let mut cache_deps = cache::Mode::Clean;
 
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
@@ -61,13 +64,17 @@ pub(super) fn run(
                 val.trim_end_matches('/').clone_into(&mut site_origin);
                 i = i.saturating_add(2);
             }
+            "--cache-rustdoc-deps" => {
+                cache_deps = cache::Mode::Reuse;
+                i = i.saturating_add(1);
+            }
             "--skip-rustdoc" => {
                 skip_rustdoc = true;
                 i = i.saturating_add(1);
             }
             other => {
                 return Err(format!(
-                    "unknown `xtask docs assemble` flag '{other}'; expected --base-path, --site-origin, or --skip-rustdoc"
+                    "unknown `xtask docs assemble` flag '{other}'; expected --base-path, --site-origin, --cache-rustdoc-deps, or --skip-rustdoc"
                 ));
             }
         }
@@ -80,6 +87,10 @@ pub(super) fn run(
             dist_public.display()
         ));
     }
+
+    // Keep the shared stage and Vocs output exclusive through the final audit.
+    #[cfg(target_os = "linux")]
+    let _assembly = cache::lock_output(&dist_public)?;
 
     let canonical_prefix = format!("{site_origin}{base_path}");
 
@@ -105,7 +116,7 @@ pub(super) fn run(
     let rustdoc_crates = if skip_rustdoc {
         Vec::new()
     } else {
-        build_and_mount_rustdoc(workspace_root, &dist_public, &base_path)?
+        build_and_mount_rustdoc(workspace_root, &dist_public, &base_path, cache_deps)?
     };
 
     // 2. Mirror assets/md/**/*.md -> root *.md (0 collisions & 0 unexpanded [!include)
@@ -263,34 +274,11 @@ fn encode_rustdocflags(temp_head: &Path, temp_before: &Path) -> Result<String, S
     .join("\x1f"))
 }
 
-/// Keep third-party dependencies outside the disposable publication stage.
-fn prepare_rustdoc_build_dir(workspace_root: &Path) -> Result<PathBuf, String> {
-    // Rustdoc resolves cross-crate links by checking for local documentation
-    // directories. Reusing workspace metadata can start dependent jobs before
-    // those directories exist. Rebuild local crates in the usual dependency order.
-    let build_dir = workspace_root.join("target/docs-rustdoc-build");
-    if build_dir.exists() {
-        let status = Command::new("cargo")
-            .args(["clean", "--workspace", "--locked", "--target-dir"])
-            .arg(&build_dir)
-            .env("CARGO_BUILD_BUILD_DIR", &build_dir)
-            .current_dir(workspace_root)
-            .status()
-            .map_err(|e| format!("failed cleaning rustdoc workspace artifacts: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "rustdoc workspace cleanup failed with status {status}"
-            ));
-        }
-    }
-    Ok(build_dir)
-}
-
-fn build_and_mount_rustdoc(
+fn stage_rustdoc(
     workspace_root: &Path,
-    dist_public: &Path,
     base_path: &str,
-) -> Result<Vec<String>, String> {
+    build_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     let staging_target = workspace_root.join("target/docs-rustdoc-stage");
     if staging_target.exists() {
         fs::remove_dir_all(&staging_target)
@@ -330,8 +318,11 @@ fn build_and_mount_rustdoc(
 
     let encoded_rustdocflags = encode_rustdocflags(&temp_head, &temp_before)?;
 
-    let build_dir = prepare_rustdoc_build_dir(workspace_root)?;
-    let status = Command::new("cargo")
+    let mut cargo = Command::new("cargo");
+    if let Some(dir) = build_dir {
+        cargo.env("CARGO_BUILD_BUILD_DIR", dir);
+    }
+    let status = cargo
         .args([
             "doc",
             "--workspace",
@@ -347,7 +338,6 @@ fn build_and_mount_rustdoc(
             "--target-dir",
         ])
         .arg(&staging_target)
-        .env("CARGO_BUILD_BUILD_DIR", &build_dir)
         .env_remove("RUSTDOCFLAGS")
         .env("CARGO_ENCODED_RUSTDOCFLAGS", encoded_rustdocflags)
         .current_dir(workspace_root)
@@ -357,7 +347,22 @@ fn build_and_mount_rustdoc(
         return Err(format!("cargo doc failed with status {status}"));
     }
 
-    let staged_doc = staging_target.join("doc");
+    let doc = staging_target.join("doc");
+    if build_dir.is_some() && !doc.join("hpm_kernel/index.html").is_file() {
+        return Err(String::from("cargo doc did not produce the kernel index"));
+    }
+    Ok(doc)
+}
+
+fn build_and_mount_rustdoc(
+    workspace_root: &Path,
+    dist_public: &Path,
+    base_path: &str,
+    cache_deps: cache::Mode,
+) -> Result<Vec<String>, String> {
+    let staged_doc = cache::build(workspace_root, cache_deps, |dir| {
+        stage_rustdoc(workspace_root, base_path, dir)
+    })?;
     let dest_rustdoc = dist_public.join("rustdoc");
     if dest_rustdoc.exists() {
         fs::remove_dir_all(&dest_rustdoc)
@@ -870,6 +875,46 @@ mod tests {
     use crate::docs::theme::hex_colours;
     use crate::heldout::{self, HeldOut, digest_of};
     use crate::scratch::Scratch;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cached_rustdoc_renders_fresh_pages_like_a_clean_build() {
+        let scratch = Scratch::new("docs-parity");
+        let root = scratch.root();
+        scratch.write(
+            "Cargo.toml",
+            r#"
+[workspace]
+[package]
+name = "hpm-kernel"
+version = "0.1.0"
+edition = "2024"
+"#,
+        );
+        scratch.write(
+            "Cargo.lock",
+            r#"
+version = 4
+[[package]]
+name = "hpm-kernel"
+version = "0.1.0"
+"#,
+        );
+        scratch.write(".cargo/config.toml", "");
+        scratch.write("src/lib.rs", "//! Sample\npub struct Item;");
+        scratch.write("apps/docs/rustdoc/head.html", "<!-- __DOCS_BASE_PATH__ -->");
+        scratch.write("apps/docs/rustdoc/before-content.html", "");
+        let render = |base, dir| {
+            let doc = super::stage_rustdoc(root, base, dir).expect("stage documentation");
+            assert!(!doc.join("stale.html").exists());
+            std::fs::read_to_string(doc.join("hpm_kernel/index.html")).expect("crate index")
+        };
+        let clean = render("/current", None);
+        let private = root.join("private");
+        assert!(render("/earlier", Some(&private)).contains("<!-- /earlier -->"));
+        scratch.write("target/docs-rustdoc-stage/doc/stale.html", "obsolete");
+        assert_eq!(render("/current", Some(&private)), clean);
+    }
 
     #[test]
     fn rustdoc_index_takes_colours_from_the_palette() {

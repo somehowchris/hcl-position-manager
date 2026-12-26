@@ -7671,6 +7671,7 @@ dependencies = [
  "http",
  "proc-macro2",
  "quote",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

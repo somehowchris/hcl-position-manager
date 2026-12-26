@@ -61,6 +61,15 @@ cargo run --locked -p xtask -- docs assemble --base-path /hcl-position-manager
 npm --prefix apps/web run typecheck && npm --prefix apps/web run lint && npm --prefix apps/web run build
 ```
 
+For repeated local documentation builds on Linux with Cargo and rustc 1.100,
+you can append `--cache-rustdoc-deps` to the assembly command. Start each
+assembly with fresh Vocs output. This reuses third-party artifacts under
+`target/docs-rustdoc-build` and still regenerates the workspace documentation.
+The cache requires 4 GiB free and yields to an existing Cargo build directory
+override. If the toolchain, lockfile or build flags change, assembly falls
+back to an ordinary build. Move the old private cache aside before opting in
+with the new inputs. The default command does not use this cache.
+
 ## 4. Code search in a fresh worktree
 
 Use `colgrep` for discovery and semantic ranking. Scope it to the relevant

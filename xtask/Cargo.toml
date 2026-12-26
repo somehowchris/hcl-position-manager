@@ -27,6 +27,7 @@ full = [
     "dep:hpm-registry",
     "dep:http",
     "dep:quote",
+    "dep:rustix",
     "dep:url",
 ]
 
@@ -55,6 +56,9 @@ sha2.workspace = true
 syn.workspace = true
 toml.workspace = true
 url = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, optional = true }
 
 [lints]
 workspace = true
