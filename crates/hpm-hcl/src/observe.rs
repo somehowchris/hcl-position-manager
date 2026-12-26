@@ -17,7 +17,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256, Bytes, U256, b256, keccak256};
 use hpm_domain::{
@@ -40,6 +41,7 @@ use hpm_registry::{
     verify::{NATIVE_PRECOMPILE_CODE, PrecompileClass as RegistryPrecompileClass},
     verify_beacon_runtime_bytecode, verify_live_contract,
 };
+use smallvec::SmallVec;
 
 use crate::abi_shape::decode_outputs;
 use crate::contracts::{CompiledContract, ContractSource};
@@ -47,6 +49,7 @@ use crate::provider::{
     CallNamespace, CompiledAbsorbs, CompiledProvider, CompiledResource, ProviderCall,
     ProviderObservation, ProviderPin, ProviderReadKind,
 };
+use crate::recipe::eval::ReadMapRef;
 use crate::recipe::{
     self, MAX_COLLECTION, MapKey, Node, PlanValues, RecipeError, RecipeValue, Scope, Slot,
     TypedExpr, eval,
@@ -280,8 +283,7 @@ struct InstanceState<'a> {
     bound_id: Option<U256>,
     binding_operators: Option<&'a OperatorScan>,
     attrs: BTreeMap<String, RecipeValue>,
-    contracts: BTreeMap<String, Address>,
-    deployments: BTreeMap<String, Address>,
+    contract_maps: Arc<ContractMaps>,
     resolved_reads: BTreeMap<String, ReadEntry>,
     resolved_vars: BTreeMap<String, RecipeValue>,
     var_failures: BTreeMap<String, UnavailableReason>,
@@ -354,6 +356,7 @@ impl<'a> ObservationSession<'a> {
 
         let mut chain_set: BTreeSet<Chain> = owned_blocks.keys().copied().collect();
         let mut instances = Vec::with_capacity(strategy.desired.resources.len());
+        let mut contract_maps_cache: HashMap<(&'a str, Chain), Arc<ContractMaps>> = HashMap::new();
 
         for (addr, desired) in &strategy.desired.resources {
             if !owned_blocks.contains_key(&desired.chain) {
@@ -362,7 +365,13 @@ impl<'a> ObservationSession<'a> {
                 });
             }
             chain_set.insert(desired.chain);
-            instances.push(build_instance_state(strategy, records, addr, desired)?);
+            instances.push(build_instance_state(
+                strategy,
+                records,
+                addr,
+                desired,
+                &mut contract_maps_cache,
+            )?);
         }
 
         let mut ordered_chains: Vec<Chain> = chain_set.into_iter().collect();
@@ -459,7 +468,7 @@ impl<'a> ObservationSession<'a> {
 
         match batch {
             InFlightBatch::Reads { chain, entries, .. } => {
-                self.apply_read_entries(chain, &entries);
+                self.apply_read_entries(chain, entries);
             }
             InFlightBatch::CustodyScan { indices, .. } => {
                 self.apply_custody_scan_results(&indices);
@@ -565,7 +574,7 @@ impl<'a> ObservationSession<'a> {
 
             if !entries.is_empty() {
                 // Every call in this layer was already cached in `self.answered`.
-                self.apply_read_entries(chain, &entries);
+                self.apply_read_entries(chain, entries);
                 resolved_inline = true;
             }
 
@@ -720,12 +729,12 @@ impl<'a> ObservationSession<'a> {
                 *resolved_inline = true;
                 return;
             }
-            let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
+            let read_values = ReadMapRef::Map(&inst.resolved_reads);
             let base_scope = make_observe_scope(
                 inst,
                 block,
                 self.max_slippage_bps,
-                &read_values,
+                read_values,
                 Some(&inst.resolved_vars),
             );
             let fe_val = match eval(fe_expr, &base_scope) {
@@ -733,7 +742,7 @@ impl<'a> ObservationSession<'a> {
                 Err(err) => {
                     let reason = recipe_error_to_unavailable(
                         &err,
-                        &read_values,
+                        read_values,
                         None,
                         Some(&inst.var_failures),
                     );
@@ -769,21 +778,21 @@ impl<'a> ObservationSession<'a> {
             let mut pending_items = Vec::with_capacity(pairs.len());
             let mut failed_pin = false;
             let mut eval_err_reason: Option<UnavailableReason> = None;
-            for (k_str, v_val) in &pairs {
+            for (k_str, v_val) in pairs {
                 let each_scope = make_observe_scope(
                     inst,
                     block,
                     self.max_slippage_bps,
-                    &read_values,
+                    read_values,
                     Some(&inst.resolved_vars),
                 )
-                .with_each(k_str.as_str(), v_val);
+                .with_each(k_str.as_str(), &v_val);
                 let (target, eth_call) = match prepare_provider_eth_call(
                     call_spec,
                     inst.provider,
                     chain,
                     &each_scope,
-                    &read_values,
+                    read_values,
                     Some(&inst.var_failures),
                 ) {
                     Ok(pair) => pair,
@@ -829,7 +838,7 @@ impl<'a> ObservationSession<'a> {
                     batch_calls.entry(eth_call_id).or_insert(eth_call);
                 }
                 pending_items.push(PendingKeyedItem {
-                    key: String::from(k_str.as_str()),
+                    key: k_str,
                     target,
                     requirement,
                     eth_call_id,
@@ -872,12 +881,12 @@ impl<'a> ObservationSession<'a> {
             return;
         }
 
-        let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
+        let read_values = ReadMapRef::Map(&inst.resolved_reads);
         let scope = make_observe_scope(
             inst,
             block,
             self.max_slippage_bps,
-            &read_values,
+            read_values,
             Some(&inst.resolved_vars),
         );
 
@@ -886,7 +895,7 @@ impl<'a> ObservationSession<'a> {
             inst.provider,
             chain,
             &scope,
-            &read_values,
+            read_values,
             Some(&inst.var_failures),
         ) {
             Ok(pair) => pair,
@@ -962,7 +971,7 @@ impl<'a> ObservationSession<'a> {
         clippy::too_many_lines,
         reason = "applies single, keyed for_each, and two-stage owned_ids read results"
     )]
-    fn apply_read_entries(&mut self, chain: Chain, entries: &[PendingReadEntry]) {
+    fn apply_read_entries(&mut self, chain: Chain, entries: Vec<PendingReadEntry>) {
         let Some(&block) = self.blocks.get(&chain) else {
             return;
         };
@@ -975,29 +984,29 @@ impl<'a> ObservationSession<'a> {
                     requirement,
                     eth_call_id,
                 } => {
-                    let Some(inst) = self.instances.get_mut(*instance_idx) else {
+                    let Some(inst) = self.instances.get_mut(instance_idx) else {
                         continue;
                     };
-                    let Some(read_spec) = inst.obs_recipe.reads.get(*read_idx) else {
+                    let Some(read_spec) = inst.obs_recipe.reads.get(read_idx) else {
                         continue;
                     };
                     let Some(call_spec) = read_spec.call() else {
                         continue;
                     };
                     let pin_key =
-                        VerifiedPinKey::new(&block, *target, copy_pin_requirement(requirement));
+                        VerifiedPinKey::new(&block, target, copy_pin_requirement(&requirement));
                     if !self.verified_pins.contains_key(&pin_key) {
                         match evaluate_pin_step(
-                            requirement,
+                            &requirement,
                             inst.provider,
                             chain,
-                            *target,
+                            target,
                             &self.answered,
                             self.metamorphic,
                         ) {
                             PinStepOutcome::NeedReads(_) => continue,
                             PinStepOutcome::Failed => {
-                                inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                                inst.remaining_reads.retain(|&idx| idx != read_idx);
                                 inst.resolved_reads.insert(
                                     String::from(read_spec.name.as_str()),
                                     ReadEntry::Single(Observed::Unavailable(
@@ -1009,8 +1018,8 @@ impl<'a> ObservationSession<'a> {
                             PinStepOutcome::Verified(verified) => {
                                 record_verified_pin(
                                     &block,
-                                    *target,
-                                    requirement,
+                                    target,
+                                    &requirement,
                                     *verified,
                                     &mut self.verified_pins,
                                     Some(&mut self.code),
@@ -1018,11 +1027,11 @@ impl<'a> ObservationSession<'a> {
                             }
                         }
                     }
-                    inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                    inst.remaining_reads.retain(|&idx| idx != read_idx);
                     inst.read_call_ids
-                        .insert(String::from(read_spec.name.as_str()), *eth_call_id);
+                        .insert(String::from(read_spec.name.as_str()), eth_call_id);
                     let decoded =
-                        decode_call_outcome(self.answered.get(eth_call_id), &call_spec.call);
+                        decode_call_outcome(self.answered.get(&eth_call_id), &call_spec.call);
                     inst.resolved_reads.insert(
                         String::from(read_spec.name.as_str()),
                         ReadEntry::Single(decoded),
@@ -1033,10 +1042,10 @@ impl<'a> ObservationSession<'a> {
                     read_idx,
                     items,
                 } => {
-                    let Some(inst) = self.instances.get_mut(*instance_idx) else {
+                    let Some(inst) = self.instances.get_mut(instance_idx) else {
                         continue;
                     };
-                    let Some(read_spec) = inst.obs_recipe.reads.get(*read_idx) else {
+                    let Some(read_spec) = inst.obs_recipe.reads.get(read_idx) else {
                         continue;
                     };
                     let Some(call_spec) = read_spec.call() else {
@@ -1065,7 +1074,7 @@ impl<'a> ObservationSession<'a> {
                                 }
                                 PinStepOutcome::Failed => {
                                     results.insert(
-                                        String::from(item.key.as_str()),
+                                        item.key,
                                         Observed::Unavailable(UnavailableReason::CodePin),
                                     );
                                     continue;
@@ -1086,10 +1095,10 @@ impl<'a> ObservationSession<'a> {
                             self.answered.get(&item.eth_call_id),
                             &call_spec.call,
                         );
-                        results.insert(String::from(item.key.as_str()), decoded);
+                        results.insert(item.key, decoded);
                     }
                     if !awaiting_followup {
-                        inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                        inst.remaining_reads.retain(|&idx| idx != read_idx);
                         inst.resolved_reads.insert(
                             String::from(read_spec.name.as_str()),
                             ReadEntry::Keyed(results),
@@ -1103,26 +1112,26 @@ impl<'a> ObservationSession<'a> {
                     requirement,
                     logs_call_id,
                 } => {
-                    let Some(inst) = self.instances.get_mut(*instance_idx) else {
+                    let Some(inst) = self.instances.get_mut(instance_idx) else {
                         continue;
                     };
-                    let Some(read_spec) = inst.obs_recipe.reads.get(*read_idx) else {
+                    let Some(read_spec) = inst.obs_recipe.reads.get(read_idx) else {
                         continue;
                     };
                     let pin_key =
-                        VerifiedPinKey::new(&block, *collection, copy_pin_requirement(requirement));
+                        VerifiedPinKey::new(&block, collection, copy_pin_requirement(&requirement));
                     if !self.verified_pins.contains_key(&pin_key) {
                         match evaluate_pin_step(
-                            requirement,
+                            &requirement,
                             inst.provider,
                             chain,
-                            *collection,
+                            collection,
                             &self.answered,
                             self.metamorphic,
                         ) {
                             PinStepOutcome::NeedReads(_) => continue,
                             PinStepOutcome::Failed => {
-                                inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                                inst.remaining_reads.retain(|&idx| idx != read_idx);
                                 inst.resolved_reads.insert(
                                     String::from(read_spec.name.as_str()),
                                     ReadEntry::Single(Observed::Unavailable(
@@ -1134,8 +1143,8 @@ impl<'a> ObservationSession<'a> {
                             PinStepOutcome::Verified(verified) => {
                                 record_verified_pin(
                                     &block,
-                                    *collection,
-                                    requirement,
+                                    collection,
+                                    &requirement,
                                     *verified,
                                     &mut self.verified_pins,
                                     Some(&mut self.code),
@@ -1143,7 +1152,7 @@ impl<'a> ObservationSession<'a> {
                             }
                         }
                     }
-                    match self.answered.get(logs_call_id) {
+                    match self.answered.get(&logs_call_id) {
                         Some(ReadOutcome::Returned(bytes)) => {
                             let cands = if bytes.is_empty() {
                                 Vec::new()
@@ -1165,7 +1174,7 @@ impl<'a> ObservationSession<'a> {
                                     }
                                     set.into_iter().collect()
                                 } else {
-                                    inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                                    inst.remaining_reads.retain(|&idx| idx != read_idx);
                                     inst.resolved_reads.insert(
                                         String::from(read_spec.name.as_str()),
                                         ReadEntry::Single(Observed::Unavailable(
@@ -1176,17 +1185,17 @@ impl<'a> ObservationSession<'a> {
                                 }
                             };
                             if cands.is_empty() {
-                                inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                                inst.remaining_reads.retain(|&idx| idx != read_idx);
                                 inst.resolved_reads.insert(
                                     String::from(read_spec.name.as_str()),
                                     ReadEntry::Single(Observed::Known(AbiValue::Array(Vec::new()))),
                                 );
                             } else {
-                                inst.owned_ids_candidates.insert(*read_idx, cands);
+                                inst.owned_ids_candidates.insert(read_idx, cands);
                             }
                         }
                         Some(ReadOutcome::Reverted(_)) => {
-                            inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                            inst.remaining_reads.retain(|&idx| idx != read_idx);
                             inst.resolved_reads.insert(
                                 String::from(read_spec.name.as_str()),
                                 ReadEntry::Single(Observed::Unavailable(
@@ -1195,7 +1204,7 @@ impl<'a> ObservationSession<'a> {
                             );
                         }
                         Some(ReadOutcome::Unavailable(r)) => {
-                            inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                            inst.remaining_reads.retain(|&idx| idx != read_idx);
                             inst.resolved_reads.insert(
                                 String::from(read_spec.name.as_str()),
                                 ReadEntry::Single(Observed::Unavailable(copy_unavailable_reason(
@@ -1204,7 +1213,7 @@ impl<'a> ObservationSession<'a> {
                             );
                         }
                         None => {
-                            inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                            inst.remaining_reads.retain(|&idx| idx != read_idx);
                             inst.resolved_reads.insert(
                                 String::from(read_spec.name.as_str()),
                                 ReadEntry::Single(Observed::Unavailable(
@@ -1219,14 +1228,14 @@ impl<'a> ObservationSession<'a> {
                     read_idx,
                     candidates,
                 } => {
-                    let Some(inst) = self.instances.get_mut(*instance_idx) else {
+                    let Some(inst) = self.instances.get_mut(instance_idx) else {
                         continue;
                     };
-                    let Some(read_spec) = inst.obs_recipe.reads.get(*read_idx) else {
+                    let Some(read_spec) = inst.obs_recipe.reads.get(read_idx) else {
                         continue;
                     };
                     let mut owned = Vec::new();
-                    for &(tid, call_id) in candidates {
+                    for (tid, call_id) in candidates {
                         if let Observed::Known(owner) =
                             decode_address_outcome(self.answered.get(&call_id))
                             && owner == inst.holder
@@ -1234,7 +1243,7 @@ impl<'a> ObservationSession<'a> {
                             owned.push(AbiValue::Uint(tid, 256));
                         }
                     }
-                    inst.remaining_reads.retain(|&idx| idx != *read_idx);
+                    inst.remaining_reads.retain(|&idx| idx != read_idx);
                     inst.resolved_reads.insert(
                         String::from(read_spec.name.as_str()),
                         ReadEntry::Single(Observed::Known(AbiValue::Array(owned))),
@@ -1245,7 +1254,7 @@ impl<'a> ObservationSession<'a> {
     }
 
     fn finalize_read_phase(&mut self) {
-        for inst in &self.instances {
+        for inst in &mut self.instances {
             let Some(&block) = self.blocks.get(&inst.desired.chain) else {
                 continue;
             };
@@ -1665,20 +1674,18 @@ impl<'a> ObservationSession<'a> {
             let Some(&block) = self.blocks.get(&chain) else {
                 continue;
             };
-            let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
-            let (vars, _) = eval_vars_block(
-                &inst.obs_recipe.vars,
-                inst,
-                &block,
-                self.max_slippage_bps,
-                &read_values,
-            );
+            let reads_ref = self
+                .finalized_resources
+                .get(inst.address)
+                .map_or(ReadMapRef::Map(&inst.resolved_reads), |res_obs| {
+                    ReadMapRef::Values(&res_obs.reads)
+                });
             let scope = make_observe_scope(
                 inst,
                 &block,
                 self.max_slippage_bps,
-                &read_values,
-                Some(&vars),
+                reads_ref,
+                Some(&inst.resolved_vars),
             );
             collect_action_tail_keys(inst, &scope, balance_keys, allowance_keys, nft_keys);
         }
@@ -1819,13 +1826,33 @@ impl VerifiedPinKey {
             requirement,
         }
     }
+}
 
-    pub(crate) fn matches_block_and_address(&self, block: &BlockRef, address: Address) -> bool {
-        self.chain == block.chain
-            && self.number == block.number
-            && self.hash == block.hash
-            && self.address == address
+/// Shared contract and deployment address maps for one `(provider, chain)` pair.
+#[derive(Debug)]
+pub(crate) struct ContractMaps {
+    pub contracts: BTreeMap<String, Address>,
+    pub deployments: BTreeMap<String, Address>,
+}
+
+/// Returns shared contract/deployment maps for `(module_source, chain)`, building them at most
+/// once per unique provider/chain pair within a session.
+pub(crate) fn cached_contract_maps<'a>(
+    cache: &mut HashMap<(&'a str, Chain), Arc<ContractMaps>>,
+    module_source: &'a str,
+    provider: &CompiledProvider,
+    chain: Chain,
+) -> Arc<ContractMaps> {
+    if let Some(existing) = cache.get(&(module_source, chain)) {
+        return Arc::clone(existing);
     }
+    let (contracts, deployments) = build_contract_maps(provider, chain);
+    let shared = Arc::new(ContractMaps {
+        contracts,
+        deployments,
+    });
+    cache.insert((module_source, chain), Arc::clone(&shared));
+    shared
 }
 
 /// Verified code identity produced by [`evaluate_pin_step`].
@@ -1856,6 +1883,7 @@ fn build_instance_state<'a>(
     records: &'a StateSnapshot,
     addr: &'a ResourceAddress,
     desired: &'a DesiredResource,
+    contract_maps_cache: &mut HashMap<(&'a str, Chain), Arc<ContractMaps>>,
 ) -> Result<InstanceState<'a>, ObserveError> {
     let Some(provider) = strategy
         .providers
@@ -1896,7 +1924,12 @@ fn build_instance_state<'a>(
     let binding_operators = binding.and_then(|b| b.operators.as_ref());
 
     let attrs = desired_attrs_to_recipe(&desired.attrs);
-    let (contracts, deployments) = build_contract_maps(provider, desired.chain);
+    let contract_maps = cached_contract_maps(
+        contract_maps_cache,
+        desired.type_ref.module_source.as_str(),
+        provider,
+        desired.chain,
+    );
     let remaining_reads = (0..obs_recipe.reads.len()).collect();
 
     Ok(InstanceState {
@@ -1909,8 +1942,7 @@ fn build_instance_state<'a>(
         bound_id,
         binding_operators,
         attrs,
-        contracts,
-        deployments,
+        contract_maps,
         resolved_reads: BTreeMap::new(),
         resolved_vars: BTreeMap::new(),
         var_failures: BTreeMap::new(),
@@ -2023,7 +2055,7 @@ pub(crate) fn resolve_call_target_address(
     provider: &CompiledProvider,
     chain: Chain,
     scope: &Scope<'_>,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
     var_failures: Option<&BTreeMap<String, UnavailableReason>>,
 ) -> Result<Address, UnavailableReason> {
     if let Some(target_expr) = &call.target {
@@ -2052,7 +2084,7 @@ pub(crate) fn prepare_provider_eth_call(
     provider: &CompiledProvider,
     chain: Chain,
     scope: &Scope<'_>,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
     var_failures: Option<&BTreeMap<String, UnavailableReason>>,
 ) -> Result<(Address, ReadCall), UnavailableReason> {
     let target = resolve_call_target_address(call, provider, chain, scope, reads, var_failures)?;
@@ -2070,7 +2102,7 @@ pub(crate) fn prepare_call_and_pin(
     provider: &CompiledProvider,
     chain: Chain,
     scope: &Scope<'_>,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
     read_call_ids: &BTreeMap<String, ReadCallId>,
 ) -> Result<(Address, ReadCall, PinRequirement), UnavailableReason> {
     let (target, eth_call) = prepare_provider_eth_call(call, provider, chain, scope, reads, None)?;
@@ -3149,7 +3181,7 @@ pub(crate) fn record_verified_pin(
     }
 }
 
-const fn code_identity_rank(id: &CodeIdentity) -> u8 {
+pub(crate) const fn code_identity_rank(id: &CodeIdentity) -> u8 {
     match id {
         CodeIdentity::Observed(_) => 0,
         CodeIdentity::Attested { .. } => 1,
@@ -3369,10 +3401,10 @@ pub(crate) fn strongest_verified_code(
         .get(&block.chain)
         .filter(|co| co.block == *block)
         .and_then(|co| co.code.get(&address));
-    for (key, id) in verified_pins {
-        if key.matches_block_and_address(block, address)
-            && best.is_none_or(|cur| code_identity_rank(id) > code_identity_rank(cur))
-        {
+    let low = VerifiedPinKey::new(block, address, PinRequirement::Manifest(String::new()));
+    let high = VerifiedPinKey::new(block, address, PinRequirement::Observed);
+    for (_, id) in verified_pins.range(low..=high) {
+        if best.is_none_or(|cur| code_identity_rank(id) > code_identity_rank(cur)) {
             best = Some(id);
         }
     }
@@ -3571,52 +3603,27 @@ fn collect_ready_reads(inst: &InstanceState<'_>) -> Vec<usize> {
         let Some(read_spec) = inst.obs_recipe.reads.get(read_idx) else {
             continue;
         };
-        let mut read_deps = BTreeSet::new();
-        let mut var_deps = BTreeSet::new();
-        if let Some(call) = read_spec.call() {
-            collect_provider_call_read_deps(call, &mut read_deps);
-            collect_provider_call_var_deps(call, &mut var_deps);
-        }
-        if let Some(fe) = &read_spec.for_each {
-            collect_expr_read_deps(fe, &mut read_deps);
-            collect_expr_var_deps(fe, &mut var_deps);
-        }
-        let reads_ok = read_deps
-            .iter()
-            .all(|dep| inst.resolved_reads.contains_key(*dep));
-        let vars_ok = var_deps.iter().all(|dep| {
-            inst.resolved_vars.contains_key(*dep) || inst.var_failures.contains_key(*dep)
-        });
-        if reads_ok && vars_ok {
+        let mut dep_ready = |node: &Node| match node {
+            Node::Slot(Slot::Read(dep)) => inst.resolved_reads.contains_key(dep.as_str()),
+            Node::Slot(Slot::Var(dep)) => {
+                inst.resolved_vars.contains_key(dep.as_str())
+                    || inst.var_failures.contains_key(dep.as_str())
+            }
+            _ => true,
+        };
+        let call_ok = read_spec
+            .call()
+            .is_none_or(|call| provider_call_all_nodes(call, &mut dep_ready));
+        let fe_ok = call_ok
+            && read_spec
+                .for_each
+                .as_ref()
+                .is_none_or(|fe| expr_all_nodes(fe, &mut dep_ready));
+        if fe_ok {
             ready.push(read_idx);
         }
     }
     ready
-}
-
-fn collect_provider_call_var_deps<'a>(call: &'a ProviderCall, out: &mut BTreeSet<&'a str>) {
-    collect_expr_var_deps(&call.call, out);
-    if let Some(target) = &call.target {
-        collect_expr_var_deps(target, out);
-    }
-    match &call.pin {
-        ProviderPin::AttestedBy(expr) => collect_expr_var_deps(expr, out),
-        ProviderPin::ManifestExpr(expr) | ProviderPin::CloneOfExpr(expr) => {
-            collect_expr_var_deps(expr, out);
-        }
-        ProviderPin::Manifest(_)
-        | ProviderPin::CloneOf(_)
-        | ProviderPin::B20
-        | ProviderPin::Observed => {}
-    }
-}
-
-fn collect_expr_var_deps<'a>(expr: &'a TypedExpr, out: &mut BTreeSet<&'a str>) {
-    visit_typed_expr(expr, &mut |node| {
-        if let Node::Slot(Slot::Var(name)) = node {
-            out.insert(name.as_str());
-        }
-    });
 }
 
 fn refresh_ready_observe_vars(
@@ -3624,7 +3631,16 @@ fn refresh_ready_observe_vars(
     block: &BlockRef,
     max_slippage_bps: Bps,
 ) {
-    let read_values = ReadValues::from(copy_read_map(&inst.resolved_reads));
+    let total_vars = inst.obs_recipe.vars.len();
+    if total_vars == 0
+        || inst
+            .resolved_vars
+            .len()
+            .saturating_add(inst.var_failures.len())
+            >= total_vars
+    {
+        return;
+    }
     for (name, expr) in &inst.obs_recipe.vars {
         if inst.resolved_vars.contains_key(name.as_str())
             || inst.var_failures.contains_key(name.as_str())
@@ -3641,24 +3657,23 @@ fn refresh_ready_observe_vars(
             );
             continue;
         }
-        let mut r_deps = BTreeSet::new();
-        let mut v_deps = BTreeSet::new();
-        collect_expr_read_deps(expr, &mut r_deps);
-        collect_expr_var_deps(expr, &mut v_deps);
-        if !r_deps.iter().all(|d| inst.resolved_reads.contains_key(*d)) {
+        let deps_ready = expr_all_nodes(expr, &mut |node| match node {
+            Node::Slot(Slot::Read(dep)) => inst.resolved_reads.contains_key(dep.as_str()),
+            Node::Slot(Slot::Var(dep)) => {
+                inst.resolved_vars.contains_key(dep.as_str())
+                    || inst.var_failures.contains_key(dep.as_str())
+            }
+            _ => true,
+        });
+        if !deps_ready {
             continue;
         }
-        if !v_deps
-            .iter()
-            .all(|d| inst.resolved_vars.contains_key(*d) || inst.var_failures.contains_key(*d))
-        {
-            continue;
-        }
+        let read_values = ReadMapRef::Map(&inst.resolved_reads);
         let scope = make_observe_scope(
             inst,
             block,
             max_slippage_bps,
-            &read_values,
+            read_values,
             Some(&inst.resolved_vars),
         );
         match eval(expr, &scope) {
@@ -3667,7 +3682,7 @@ fn refresh_ready_observe_vars(
             }
             Err(err) => {
                 let reason =
-                    recipe_error_to_unavailable(&err, &read_values, None, Some(&inst.var_failures));
+                    recipe_error_to_unavailable(&err, read_values, None, Some(&inst.var_failures));
                 inst.var_failures
                     .insert(String::from(name.as_str()), reason);
             }
@@ -3680,34 +3695,46 @@ fn unavailable_expr_dependency(
     resolved: &BTreeMap<String, ReadEntry>,
     var_failures: &BTreeMap<String, UnavailableReason>,
 ) -> Option<UnavailableReason> {
-    let mut r_deps = BTreeSet::new();
-    let mut v_deps = BTreeSet::new();
-    collect_expr_read_deps(expr, &mut r_deps);
-    collect_expr_var_deps(expr, &mut v_deps);
-    let mut fallback: Option<UnavailableReason> = None;
-    for dep in r_deps {
-        if let Some(entry) = resolved.get(dep)
-            && let Some(reason) = read_entry_unavailable_reason(entry)
-        {
-            if reason == UnavailableReason::CodePin {
-                return Some(UnavailableReason::CodePin);
+    let mut code_pin = false;
+    let mut best_read: Option<(&str, UnavailableReason)> = None;
+    let mut best_var: Option<(&str, UnavailableReason)> = None;
+    expr_all_nodes(expr, &mut |node| {
+        match node {
+            Node::Slot(Slot::Read(dep)) => {
+                if let Some(entry) = resolved.get(dep.as_str())
+                    && let Some(reason) = read_entry_unavailable_reason(entry)
+                {
+                    if reason == UnavailableReason::CodePin {
+                        code_pin = true;
+                        return false;
+                    }
+                    if best_read
+                        .as_ref()
+                        .is_none_or(|(cur, _)| dep.as_str() < *cur)
+                    {
+                        best_read = Some((dep.as_str(), reason));
+                    }
+                }
             }
-            if fallback.is_none() {
-                fallback = Some(reason);
+            Node::Slot(Slot::Var(dep)) => {
+                if let Some(reason) = var_failures.get(dep.as_str()) {
+                    if *reason == UnavailableReason::CodePin {
+                        code_pin = true;
+                        return false;
+                    }
+                    if best_var.as_ref().is_none_or(|(cur, _)| dep.as_str() < *cur) {
+                        best_var = Some((dep.as_str(), copy_unavailable_reason(reason)));
+                    }
+                }
             }
+            _ => {}
         }
+        true
+    });
+    if code_pin {
+        return Some(UnavailableReason::CodePin);
     }
-    for dep in v_deps {
-        if let Some(reason) = var_failures.get(dep) {
-            if *reason == UnavailableReason::CodePin {
-                return Some(UnavailableReason::CodePin);
-            }
-            if fallback.is_none() {
-                fallback = Some(copy_unavailable_reason(reason));
-            }
-        }
-    }
-    fallback
+    best_read.or(best_var).map(|(_, reason)| reason)
 }
 
 fn extract_for_each_entries(val: RecipeValue) -> Vec<(String, RecipeValue)> {
@@ -3717,8 +3744,36 @@ fn extract_for_each_entries(val: RecipeValue) -> Vec<(String, RecipeValue)> {
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
         RecipeValue::List(items) => {
-            let mut seen = BTreeSet::new();
             let mut out = Vec::with_capacity(items.len());
+            if items
+                .iter()
+                .all(|item| matches!(item, RecipeValue::Uint(_)))
+            {
+                let mut seen = HashSet::with_capacity(items.len());
+                for item in items {
+                    if let RecipeValue::Uint(u) = item
+                        && seen.insert(u)
+                    {
+                        out.push((u.to_string(), RecipeValue::Uint(u)));
+                    }
+                }
+                return out;
+            }
+            if items
+                .iter()
+                .all(|item| matches!(item, RecipeValue::Address(_)))
+            {
+                let mut seen = HashSet::with_capacity(items.len());
+                for item in items {
+                    if let RecipeValue::Address(a) = item
+                        && seen.insert(a)
+                    {
+                        out.push((a.to_checksum(None), RecipeValue::Address(a)));
+                    }
+                }
+                return out;
+            }
+            let mut seen = HashSet::with_capacity(items.len());
             for (idx, item) in items.into_iter().enumerate() {
                 let key = match &item {
                     RecipeValue::Uint(u) => u.to_string(),
@@ -3739,7 +3794,7 @@ fn extract_for_each_entries(val: RecipeValue) -> Vec<(String, RecipeValue)> {
 fn eval_discover_observed(
     expr: &TypedExpr,
     scope: &Scope<'_>,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
     var_failures: &BTreeMap<String, UnavailableReason>,
 ) -> Observed<Vec<U256>> {
     match eval(expr, scope) {
@@ -3826,22 +3881,54 @@ fn unavailable_read_dependency(
     call: &ProviderCall,
     resolved: &BTreeMap<String, ReadEntry>,
 ) -> Option<UnavailableReason> {
-    let mut deps = BTreeSet::new();
-    collect_provider_call_read_deps(call, &mut deps);
-    let mut fallback: Option<UnavailableReason> = None;
-    for dep in deps {
-        if let Some(entry) = resolved.get(dep)
+    let mut code_pin = false;
+    let mut best: Option<(&str, UnavailableReason)> = None;
+    provider_call_all_nodes(call, &mut |node| {
+        if let Node::Slot(Slot::Read(dep)) = node
+            && let Some(entry) = resolved.get(dep.as_str())
             && let Some(reason) = read_entry_unavailable_reason(entry)
         {
             if reason == UnavailableReason::CodePin {
-                return Some(UnavailableReason::CodePin);
+                code_pin = true;
+                return false;
             }
-            if fallback.is_none() {
-                fallback = Some(reason);
+            if best.as_ref().is_none_or(|(cur, _)| dep.as_str() < *cur) {
+                best = Some((dep.as_str(), reason));
             }
         }
+        true
+    });
+    if code_pin {
+        return Some(UnavailableReason::CodePin);
     }
-    fallback
+    best.map(|(_, reason)| reason)
+}
+
+pub(crate) fn unavailable_provider_call_quote_dep(
+    call: &ProviderCall,
+    resolved: &BTreeMap<String, ReadEntry>,
+) -> Option<UnavailableReason> {
+    let mut code_pin = false;
+    let mut best: Option<(&str, UnavailableReason)> = None;
+    provider_call_all_nodes(call, &mut |node| {
+        if let Node::Slot(Slot::Quote(dep)) = node
+            && let Some(entry) = resolved.get(dep.as_str())
+            && let Some(reason) = read_entry_unavailable_reason(entry)
+        {
+            if reason == UnavailableReason::CodePin {
+                code_pin = true;
+                return false;
+            }
+            if best.as_ref().is_none_or(|(cur, _)| dep.as_str() < *cur) {
+                best = Some((dep.as_str(), reason));
+            }
+        }
+        true
+    });
+    if code_pin {
+        return Some(UnavailableReason::CodePin);
+    }
+    best.map(|(_, reason)| reason)
 }
 
 pub(crate) fn read_entry_unavailable_reason(entry: &ReadEntry) -> Option<UnavailableReason> {
@@ -3865,89 +3952,56 @@ pub(crate) fn read_entry_unavailable_reason(entry: &ReadEntry) -> Option<Unavail
     }
 }
 
-pub(crate) fn collect_provider_call_read_deps<'a>(
+pub(crate) fn provider_call_all_nodes<'a, F: FnMut(&'a Node) -> bool>(
     call: &'a ProviderCall,
-    out: &mut BTreeSet<&'a str>,
-) {
-    collect_expr_read_deps(&call.call, out);
-    if let Some(target) = &call.target {
-        collect_expr_read_deps(target, out);
+    pred: &mut F,
+) -> bool {
+    if !expr_all_nodes(&call.call, pred) {
+        return false;
+    }
+    if let Some(target) = &call.target
+        && !expr_all_nodes(target, pred)
+    {
+        return false;
     }
     match &call.pin {
-        ProviderPin::AttestedBy(expr) => collect_expr_read_deps(expr, out),
+        ProviderPin::AttestedBy(expr) => expr_all_nodes(expr, pred),
         ProviderPin::ManifestExpr(expr) | ProviderPin::CloneOfExpr(expr) => {
-            collect_expr_read_deps(expr, out);
+            expr_all_nodes(expr, pred)
         }
         ProviderPin::Manifest(_)
         | ProviderPin::CloneOf(_)
         | ProviderPin::B20
-        | ProviderPin::Observed => {}
+        | ProviderPin::Observed => true,
     }
-}
-
-pub(crate) fn collect_expr_read_deps<'a>(expr: &'a TypedExpr, out: &mut BTreeSet<&'a str>) {
-    visit_typed_expr(expr, &mut |node| {
-        if let Node::Slot(Slot::Read(name)) = node {
-            out.insert(name.as_str());
-        }
-    });
-}
-
-pub(crate) fn collect_provider_call_quote_deps<'a>(
-    call: &'a ProviderCall,
-    out: &mut BTreeSet<&'a str>,
-) {
-    collect_expr_quote_deps(&call.call, out);
-    if let Some(target) = &call.target {
-        collect_expr_quote_deps(target, out);
-    }
-    match &call.pin {
-        ProviderPin::AttestedBy(expr) => collect_expr_quote_deps(expr, out),
-        ProviderPin::ManifestExpr(expr) | ProviderPin::CloneOfExpr(expr) => {
-            collect_expr_quote_deps(expr, out);
-        }
-        ProviderPin::Manifest(_)
-        | ProviderPin::CloneOf(_)
-        | ProviderPin::B20
-        | ProviderPin::Observed => {}
-    }
-}
-
-pub(crate) fn collect_expr_quote_deps<'a>(expr: &'a TypedExpr, out: &mut BTreeSet<&'a str>) {
-    visit_typed_expr(expr, &mut |node| {
-        if let Node::Slot(Slot::Quote(name)) = node {
-            out.insert(name.as_str());
-        }
-    });
 }
 
 pub(crate) fn expr_uses_plan_or_quote(expr: &TypedExpr) -> bool {
-    let mut uses = false;
-    visit_typed_expr(expr, &mut |node| {
-        if matches!(
+    !expr_all_nodes(expr, &mut |node| {
+        !matches!(
             node,
             Node::Slot(Slot::Plan(_) | Slot::Quote(_) | Slot::Var(_))
-        ) {
-            uses = true;
-        }
-    });
-    uses
+        )
+    })
 }
 
 pub(crate) fn expr_uses_plan_var(expr: &TypedExpr, target: recipe::PlanVar) -> bool {
-    let mut uses = false;
-    visit_typed_expr(expr, &mut |node| {
-        if matches!(node, Node::Slot(Slot::Plan(v)) if *v == target) {
-            uses = true;
-        }
-    });
-    uses
+    !expr_all_nodes(
+        expr,
+        &mut |node| !matches!(node, Node::Slot(Slot::Plan(v)) if *v == target),
+    )
 }
 
-pub(crate) fn visit_typed_expr<'a, F: FnMut(&'a Node)>(expr: &'a TypedExpr, f: &mut F) {
-    let mut stack = vec![expr];
+pub(crate) fn expr_all_nodes<'a, F: FnMut(&'a Node) -> bool>(
+    expr: &'a TypedExpr,
+    pred: &mut F,
+) -> bool {
+    let mut stack: SmallVec<[&'a TypedExpr; 16]> = SmallVec::new();
+    stack.push(expr);
     while let Some(current) = stack.pop() {
-        f(&current.node);
+        if !pred(&current.node) {
+            return false;
+        }
         match &current.node {
             Node::Literal(_) | Node::Slot(_) | Node::Local(_) => {}
             Node::Field { base, .. } | Node::Not(base) | Node::Coerce { inner: base, .. } => {
@@ -3994,20 +4048,21 @@ pub(crate) fn visit_typed_expr<'a, F: FnMut(&'a Node)>(expr: &'a TypedExpr, f: &
             }
         }
     }
+    true
 }
 
-const fn make_observe_scope<'a>(
+fn make_observe_scope<'a>(
     inst: &'a InstanceState<'a>,
     block: &'a BlockRef,
     max_slippage_bps: Bps,
-    reads: &'a ReadValues,
+    reads: ReadMapRef<'a>,
     vars: Option<&'a BTreeMap<String, RecipeValue>>,
 ) -> Scope<'a> {
     let mut scope = Scope::new(inst.holder, block, max_slippage_bps)
         .with_attrs(&inst.attrs)
-        .with_reads(reads)
-        .with_contracts(&inst.contracts)
-        .with_deployments(&inst.deployments);
+        .with_reads_ref(reads)
+        .with_contracts(&inst.contract_maps.contracts)
+        .with_deployments(&inst.contract_maps.deployments);
     if let Some(id) = inst.bound_id {
         scope = scope.with_id(id);
     }
@@ -4021,11 +4076,11 @@ const fn make_observe_scope<'a>(
 }
 
 fn finalize_one_resource(
-    inst: &InstanceState<'_>,
+    inst: &mut InstanceState<'_>,
     block: &BlockRef,
     max_slippage_bps: Bps,
 ) -> ResourceObservation {
-    let mut read_map = copy_read_map(&inst.resolved_reads);
+    let mut read_map = std::mem::take(&mut inst.resolved_reads);
     if let Some(id) = inst.bound_id {
         read_map.insert(
             String::from(BOUND_ID_READ_KEY),
@@ -4033,26 +4088,26 @@ fn finalize_one_resource(
         );
     }
     let read_values = ReadValues::from(read_map);
-    let (vars, var_failures) = eval_vars_block(
-        &inst.obs_recipe.vars,
-        inst,
-        block,
-        max_slippage_bps,
-        &read_values,
-    );
-    let scope = make_observe_scope(inst, block, max_slippage_bps, &read_values, Some(&vars));
+    let reads_ref = ReadMapRef::Values(&read_values);
+    let (vars, var_failures) = if inst.obs_recipe.vars.is_empty() {
+        (BTreeMap::new(), BTreeMap::new())
+    } else {
+        eval_vars_block(
+            &inst.obs_recipe.vars,
+            inst,
+            block,
+            max_slippage_bps,
+            reads_ref,
+        )
+    };
+    let scope = make_observe_scope(inst, block, max_slippage_bps, reads_ref, Some(&vars));
 
     // Bound resource without a binding has present = Known(false) (design §5.1 step 1).
     let present =
         if inst.resource.header.spec.identity == IdentityKind::Bound && inst.bound_id.is_none() {
             Observed::Known(false)
         } else {
-            eval_bool_observed(
-                &inst.obs_recipe.present,
-                &scope,
-                &read_values,
-                &var_failures,
-            )
+            eval_bool_observed(&inst.obs_recipe.present, &scope, reads_ref, &var_failures)
         };
 
     let mut attrs = BTreeMap::new();
@@ -4067,7 +4122,7 @@ fn finalize_one_resource(
             .attrs
             .get(&attr_name)
             .map(|spec| &spec.kind);
-        let obs_attr = eval_state_attr(expr, kind, &scope, &read_values, &var_failures);
+        let obs_attr = eval_state_attr(expr, kind, &scope, reads_ref, &var_failures);
         attrs.insert(attr_name, obs_attr);
     }
 
@@ -4075,13 +4130,13 @@ fn finalize_one_resource(
         .resource
         .absorbs
         .get(&inst.desired.chain)
-        .map(|compiled| eval_absorbs_observed(compiled, &scope, &read_values, &var_failures));
+        .map(|compiled| eval_absorbs_observed(compiled, &scope, reads_ref, &var_failures));
 
     let discovered = inst
         .obs_recipe
         .discover
         .as_ref()
-        .map(|disc| eval_discover_observed(&disc.ids, &scope, &read_values, &var_failures));
+        .map(|disc| eval_discover_observed(&disc.ids, &scope, reads_ref, &var_failures));
 
     let mut origin_assets: BTreeMap<Address, Vec<AssetId>> = BTreeMap::new();
     for ((act_chain, _), action) in &inst.resource.actions {
@@ -4106,6 +4161,8 @@ fn finalize_one_resource(
         }
     }
 
+    inst.resolved_vars = vars;
+
     ResourceObservation {
         present,
         attrs,
@@ -4121,7 +4178,7 @@ fn finalize_one_resource(
 fn eval_absorbs_observed(
     compiled: &CompiledAbsorbs,
     scope: &Scope<'_>,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
     var_failures: &BTreeMap<String, UnavailableReason>,
 ) -> Observed<AbsorbTarget> {
     match compiled {
@@ -4151,7 +4208,7 @@ fn eval_vars_block(
     inst: &InstanceState<'_>,
     block: &BlockRef,
     max_slippage_bps: Bps,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
 ) -> (
     BTreeMap<String, RecipeValue>,
     BTreeMap<String, UnavailableReason>,
@@ -4175,8 +4232,8 @@ fn eval_vars_block(
 
 pub(crate) fn recipe_error_to_unavailable(
     err: &RecipeError,
-    reads: &ReadValues,
-    quotes: Option<&ReadValues>,
+    reads: ReadMapRef<'_>,
+    quotes: Option<ReadMapRef<'_>>,
     var_failures: Option<&BTreeMap<String, UnavailableReason>>,
 ) -> UnavailableReason {
     match err {
@@ -4210,7 +4267,7 @@ pub(crate) fn recipe_error_to_unavailable(
 fn eval_bool_observed(
     expr: &TypedExpr,
     scope: &Scope<'_>,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
     var_failures: &BTreeMap<String, UnavailableReason>,
 ) -> Observed<bool> {
     match eval(expr, scope) {
@@ -4228,7 +4285,7 @@ fn eval_bool_observed(
 fn eval_asset_observed(
     expr: &TypedExpr,
     scope: &Scope<'_>,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
     var_failures: &BTreeMap<String, UnavailableReason>,
 ) -> Observed<AssetId> {
     match eval(expr, scope) {
@@ -4247,7 +4304,7 @@ fn eval_state_attr(
     expr: &TypedExpr,
     kind: Option<&AttrKind>,
     scope: &Scope<'_>,
-    reads: &ReadValues,
+    reads: ReadMapRef<'_>,
     var_failures: &BTreeMap<String, UnavailableReason>,
 ) -> Observed<ObservedAttr> {
     match eval(expr, scope) {
@@ -4363,10 +4420,10 @@ fn pad_address_topic(addr: Address) -> B256 {
 fn decode_u256_outcome(outcome: Option<&ReadOutcome>) -> Observed<U256> {
     match outcome {
         Some(ReadOutcome::Returned(bytes)) => {
-            let shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Uint(256)))]);
-            match decode_outputs(bytes.as_ref(), &shape) {
-                Ok(AbiValue::Uint(v, _)) => Observed::Known(v),
-                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            if bytes.len() == 32 {
+                Observed::Known(U256::from_be_slice(bytes.as_ref()))
+            } else {
+                Observed::Unavailable(UnavailableReason::ViewCallReverted)
             }
         }
         Some(ReadOutcome::Reverted(_)) => {
@@ -4380,10 +4437,14 @@ fn decode_u256_outcome(outcome: Option<&ReadOutcome>) -> Observed<U256> {
 fn decode_address_outcome(outcome: Option<&ReadOutcome>) -> Observed<Address> {
     match outcome {
         Some(ReadOutcome::Returned(bytes)) => {
-            let shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Address))]);
-            match decode_outputs(bytes.as_ref(), &shape) {
-                Ok(AbiValue::Address(addr)) => Observed::Known(addr),
-                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            let raw = bytes.as_ref();
+            if raw.len() == 32
+                && let (Some(pad), Some(addr)) = (raw.get(..12), raw.get(12..32))
+                && pad.iter().all(|&b| b == 0)
+            {
+                Observed::Known(Address::from_slice(addr))
+            } else {
+                Observed::Unavailable(UnavailableReason::ViewCallReverted)
             }
         }
         Some(ReadOutcome::Reverted(_)) => {
@@ -4397,10 +4458,15 @@ fn decode_address_outcome(outcome: Option<&ReadOutcome>) -> Observed<Address> {
 fn decode_bool_outcome(outcome: Option<&ReadOutcome>) -> Observed<bool> {
     match outcome {
         Some(ReadOutcome::Returned(bytes)) => {
-            let shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Bool))]);
-            match decode_outputs(bytes.as_ref(), &shape) {
-                Ok(AbiValue::Bool(flag)) => Observed::Known(flag),
-                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            let raw = bytes.as_ref();
+            if raw.len() == 32
+                && let (Some(pad), Some(&last)) = (raw.get(..31), raw.get(31))
+                && pad.iter().all(|&b| b == 0)
+                && last <= 1
+            {
+                Observed::Known(last == 1)
+            } else {
+                Observed::Unavailable(UnavailableReason::ViewCallReverted)
             }
         }
         Some(ReadOutcome::Reverted(_)) => {
@@ -4505,49 +4571,6 @@ pub(crate) fn copy_transition_key(key: &TransitionKey) -> TransitionKey {
     }
 }
 
-pub(crate) fn copy_abi_value(val: &AbiValue) -> AbiValue {
-    match val {
-        AbiValue::Bool(b) => AbiValue::Bool(*b),
-        AbiValue::Uint(v, bits) => AbiValue::Uint(*v, *bits),
-        AbiValue::Int(v, bits) => AbiValue::Int(*v, *bits),
-        AbiValue::Address(a) => AbiValue::Address(*a),
-        AbiValue::FixedBytes(b, len) => AbiValue::FixedBytes(*b, *len),
-        AbiValue::Bytes(b) => AbiValue::Bytes(Bytes::copy_from_slice(b.as_ref())),
-        AbiValue::Text(t) => AbiValue::Text(String::from(t.as_str())),
-        AbiValue::Array(items) => AbiValue::Array(items.iter().map(copy_abi_value).collect()),
-        AbiValue::Tuple(fields) => AbiValue::Tuple(
-            fields
-                .iter()
-                .map(|(n, v)| (n.as_deref().map(String::from), copy_abi_value(v)))
-                .collect(),
-        ),
-    }
-}
-
-pub(crate) fn copy_observed_abi(obs: &Observed<AbiValue>) -> Observed<AbiValue> {
-    match obs {
-        Observed::Known(v) => Observed::Known(copy_abi_value(v)),
-        Observed::Unavailable(r) => Observed::Unavailable(copy_unavailable_reason(r)),
-    }
-}
-
-pub(crate) fn copy_read_entry(entry: &ReadEntry) -> ReadEntry {
-    match entry {
-        ReadEntry::Single(obs) => ReadEntry::Single(copy_observed_abi(obs)),
-        ReadEntry::Keyed(map) => ReadEntry::Keyed(
-            map.iter()
-                .map(|(k, v)| (String::from(k.as_str()), copy_observed_abi(v)))
-                .collect(),
-        ),
-    }
-}
-
-pub(crate) fn copy_read_map(map: &BTreeMap<String, ReadEntry>) -> BTreeMap<String, ReadEntry> {
-    map.iter()
-        .map(|(k, v)| (String::from(k.as_str()), copy_read_entry(v)))
-        .collect()
-}
-
 pub(crate) fn primary_observed_quantity(
     resource: &CompiledResource,
     obs: &ResourceObservation,
@@ -4571,8 +4594,8 @@ pub(crate) struct ActionScopeCtx<'a> {
     pub attrs: &'a BTreeMap<String, RecipeValue>,
     pub contracts: &'a BTreeMap<String, Address>,
     pub deployments: &'a BTreeMap<String, Address>,
-    pub reads: &'a ReadValues,
-    pub quotes: Option<&'a ReadValues>,
+    pub reads: ReadMapRef<'a>,
+    pub quotes: Option<ReadMapRef<'a>>,
     pub vars: Option<&'a BTreeMap<String, RecipeValue>>,
     pub plan: PlanValues,
 }
@@ -4581,7 +4604,7 @@ impl<'a> ActionScopeCtx<'a> {
     pub(crate) fn to_scope(&self) -> Scope<'a> {
         let mut scope = Scope::new(self.holder, self.block, self.max_slippage_bps)
             .with_attrs(self.attrs)
-            .with_reads(self.reads)
+            .with_reads_ref(self.reads)
             .with_contracts(self.contracts)
             .with_deployments(self.deployments)
             .with_plan(self.plan);
@@ -4594,11 +4617,251 @@ impl<'a> ActionScopeCtx<'a> {
             scope = scope.with_initial(initial);
         }
         if let Some(q) = self.quotes {
-            scope = scope.with_quotes(q);
+            scope = scope.with_quotes_ref(q);
         }
         if let Some(v) = self.vars {
             scope = scope.with_vars(v);
         }
         scope
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::address;
+    use hpm_execution_ir::model::{ChainObservation, ChainRulesProbe};
+
+    use super::*;
+
+    fn test_block(chain: Chain, number: u64, hash_byte: u8) -> BlockRef {
+        BlockRef {
+            chain,
+            number,
+            hash: B256::repeat_byte(hash_byte),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_750_000_000,
+        }
+    }
+
+    fn linear_strongest_verified_code(
+        obs: &ObservedState,
+        verified_pins: &BTreeMap<VerifiedPinKey, CodeIdentity>,
+        block: &BlockRef,
+        address: Address,
+    ) -> Option<CodeIdentity> {
+        let mut best: Option<&CodeIdentity> = obs
+            .chains
+            .get(&block.chain)
+            .filter(|co| co.block == *block)
+            .and_then(|co| co.code.get(&address));
+        for (key, id) in verified_pins {
+            if key.chain == block.chain
+                && key.number == block.number
+                && key.hash == block.hash
+                && key.address == address
+                && best.is_none_or(|cur| code_identity_rank(id) > code_identity_rank(cur))
+            {
+                best = Some(id);
+            }
+        }
+        best.map(copy_code_identity)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parity test populates all five PinRequirement variants across chains and blocks"
+    )]
+    fn strongest_verified_code_range_matches_linear_across_all_pin_variants() {
+        let base_blk = test_block(Chain::Base, 100, 0xaa);
+        let other_blk = test_block(Chain::Base, 101, 0xbb);
+        let eth_blk = test_block(Chain::EthereumMainnet, 100, 0xaa);
+        let addr_a = address!("0x1111111111111111111111111111111111111111");
+        let addr_b = address!("0x2222222222222222222222222222222222222222");
+        let addr_c = address!("0x3333333333333333333333333333333333333333");
+
+        let mut verified_pins = BTreeMap::new();
+        // Insert all 5 PinRequirement variants on addr_a at base_blk
+        verified_pins.insert(
+            VerifiedPinKey::new(&base_blk, addr_a, PinRequirement::Observed),
+            CodeIdentity::Observed(B256::repeat_byte(0x01)),
+        );
+        verified_pins.insert(
+            VerifiedPinKey::new(&base_blk, addr_a, PinRequirement::B20),
+            CodeIdentity::NativePrecompile {
+                class: PrecompileClass::B20,
+                upgrade: String::from("b20"),
+            },
+        );
+        verified_pins.insert(
+            VerifiedPinKey::new(
+                &base_blk,
+                addr_a,
+                PinRequirement::AttestedBy {
+                    by: ReadCallId(B256::repeat_byte(0x02)),
+                },
+            ),
+            CodeIdentity::Attested {
+                by: ReadCallId(B256::repeat_byte(0x02)),
+            },
+        );
+        verified_pins.insert(
+            VerifiedPinKey::new(
+                &base_blk,
+                addr_a,
+                PinRequirement::CloneOf {
+                    impl_address: addr_c,
+                    impl_id: String::from("impl"),
+                },
+            ),
+            CodeIdentity::Clone {
+                implementation: addr_c,
+            },
+        );
+        verified_pins.insert(
+            VerifiedPinKey::new(
+                &base_blk,
+                addr_a,
+                PinRequirement::Manifest(String::from("pool_base")),
+            ),
+            CodeIdentity::Manifest {
+                id: String::from("pool_base"),
+                codehash: B256::repeat_byte(0x05),
+                proxy: None,
+            },
+        );
+        // Stronger pin on another block must not leak into base_blk.
+        verified_pins.insert(
+            VerifiedPinKey::new(
+                &other_blk,
+                addr_b,
+                PinRequirement::Manifest(String::from("other")),
+            ),
+            CodeIdentity::Manifest {
+                id: String::from("other"),
+                codehash: B256::repeat_byte(0x09),
+                proxy: None,
+            },
+        );
+        verified_pins.insert(
+            VerifiedPinKey::new(&base_blk, addr_b, PinRequirement::Observed),
+            CodeIdentity::Observed(B256::repeat_byte(0x03)),
+        );
+        // Same address on a different chain must not collide.
+        verified_pins.insert(
+            VerifiedPinKey::new(
+                &eth_blk,
+                addr_b,
+                PinRequirement::Manifest(String::from("eth")),
+            ),
+            CodeIdentity::Manifest {
+                id: String::from("eth"),
+                codehash: B256::repeat_byte(0x07),
+                proxy: None,
+            },
+        );
+
+        let mut obs_code = BTreeMap::new();
+        obs_code.insert(
+            addr_c,
+            CodeIdentity::Manifest {
+                id: String::from("obs_only"),
+                codehash: B256::repeat_byte(0x08),
+                proxy: None,
+            },
+        );
+        let obs = ObservedState {
+            chains: BTreeMap::from([(
+                Chain::Base,
+                ChainObservation {
+                    block: base_blk,
+                    base_fee_per_gas: 1,
+                    priority_fee_per_gas: 1,
+                    accounts: BTreeMap::new(),
+                    balances: BTreeMap::new(),
+                    allowances: BTreeMap::new(),
+                    nft_approvals: BTreeMap::new(),
+                    code: obs_code,
+                    resources: BTreeMap::new(),
+                    prices: BTreeMap::new(),
+                    nft_custody: BTreeMap::new(),
+                    outflows: BTreeMap::new(),
+                    chain_rules: ChainRulesProbe::default(),
+                },
+            )]),
+        };
+
+        for blk in [&base_blk, &other_blk, &eth_blk] {
+            for addr in [addr_a, addr_b, addr_c, Address::ZERO] {
+                assert_eq!(
+                    strongest_verified_code(&obs, &verified_pins, blk, addr),
+                    linear_strongest_verified_code(&obs, &verified_pins, blk, addr),
+                    "parity for chain={:?} num={} addr={addr}",
+                    blk.chain,
+                    blk.number
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_scalar_outcome_decoders_match_abi_decode_outputs() {
+        let u256_shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Uint(256)))]);
+        let addr_shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Address))]);
+        let bool_shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Bool))]);
+
+        let valid_u256 = Bytes::copy_from_slice(&U256::from(123_456_u64).to_be_bytes::<32>());
+        let mut valid_addr = [0_u8; 32];
+        if let Some(tail) = valid_addr.get_mut(12..32) {
+            tail.copy_from_slice(address!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").as_slice());
+        }
+        let mut dirty_addr = valid_addr;
+        if let Some(b) = dirty_addr.get_mut(0) {
+            *b = 1;
+        }
+        let mut bool_true = [0_u8; 32];
+        if let Some(b) = bool_true.get_mut(31) {
+            *b = 1;
+        }
+        let mut bool_two = [0_u8; 32];
+        if let Some(b) = bool_two.get_mut(31) {
+            *b = 2;
+        }
+        let mut bool_dirty = bool_true;
+        if let Some(b) = bool_dirty.get_mut(0) {
+            *b = 1;
+        }
+
+        for payload in [
+            valid_u256,
+            Bytes::copy_from_slice(&valid_addr),
+            Bytes::copy_from_slice(&dirty_addr),
+            Bytes::copy_from_slice(&bool_true),
+            Bytes::copy_from_slice(&bool_two),
+            Bytes::copy_from_slice(&bool_dirty),
+            Bytes::from_static(&[0_u8; 31]),
+            Bytes::from_static(&[0_u8; 33]),
+            Bytes::new(),
+        ] {
+            let outcome = ReadOutcome::Returned(Bytes::clone(&payload));
+            let ref_u256 = match decode_outputs(payload.as_ref(), &u256_shape) {
+                Ok(AbiValue::Uint(v, _)) => Observed::Known(v),
+                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            };
+            assert_eq!(decode_u256_outcome(Some(&outcome)), ref_u256);
+
+            let ref_addr = match decode_outputs(payload.as_ref(), &addr_shape) {
+                Ok(AbiValue::Address(a)) => Observed::Known(a),
+                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            };
+            assert_eq!(decode_address_outcome(Some(&outcome)), ref_addr);
+
+            let ref_bool = match decode_outputs(payload.as_ref(), &bool_shape) {
+                Ok(AbiValue::Bool(f)) => Observed::Known(f),
+                _ => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+            };
+            assert_eq!(decode_bool_outcome(Some(&outcome)), ref_bool);
+        }
     }
 }

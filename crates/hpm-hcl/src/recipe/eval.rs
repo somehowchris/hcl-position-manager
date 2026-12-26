@@ -17,6 +17,7 @@ use hpm_domain::{AssetId, AssetKind, BlockRef, Bps, Chain, DiagCode};
 use hpm_execution_ir::model::{
     AbiValue, InitialFunding, Observed, ReadEntry, ReadValues, Reversibility,
 };
+use smallvec::SmallVec;
 
 use super::{
     BinaryOp, COLLECTION_CODE, Coercion, Literal, MAX_COLLECTION, MAX_WORK, Node, PlanVar, Slot,
@@ -366,6 +367,24 @@ pub struct PoolValues {
 static NO_VALUES: BTreeMap<String, RecipeValue> = BTreeMap::new();
 static NO_ADDRESSES: BTreeMap<String, Address> = BTreeMap::new();
 
+/// Borrowed view over either an opaque [`ReadValues`] or a live session's
+/// `BTreeMap<String, ReadEntry>`, allowing recipe evaluation with zero map cloning.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReadMapRef<'a> {
+    Values(&'a ReadValues),
+    Map(&'a BTreeMap<String, ReadEntry>),
+}
+
+impl<'a> ReadMapRef<'a> {
+    #[must_use]
+    pub(crate) fn get(self, name: &str) -> Option<&'a ReadEntry> {
+        match self {
+            Self::Values(values) => values.get(name),
+            Self::Map(map) => map.get(name),
+        }
+    }
+}
+
 /// The concrete values of a recipe's roots for one resource instance.
 ///
 /// Built with [`Scope::new`] and the `with_*` methods; a root the scope was not given has no
@@ -378,11 +397,11 @@ pub struct Scope<'a> {
     id: Option<U256>,
     initial: Option<InitialFunding>,
     attrs: &'a BTreeMap<String, RecipeValue>,
-    reads: Option<&'a ReadValues>,
+    reads: Option<ReadMapRef<'a>>,
     contracts: &'a BTreeMap<String, Address>,
     deployments: &'a BTreeMap<String, Address>,
     each: Option<(&'a str, &'a RecipeValue)>,
-    quotes: Option<&'a ReadValues>,
+    quotes: Option<ReadMapRef<'a>>,
     plan: PlanValues,
     vars: &'a BTreeMap<String, RecipeValue>,
     pending: Option<PendingValues>,
@@ -446,6 +465,13 @@ impl<'a> Scope<'a> {
     /// With `read.<name>` values.
     #[must_use]
     pub const fn with_reads(mut self, reads: &'a ReadValues) -> Self {
+        self.reads = Some(ReadMapRef::Values(reads));
+        self
+    }
+
+    /// With borrowed `read.<name>` values from a [`ReadMapRef`].
+    #[must_use]
+    pub(crate) const fn with_reads_ref(mut self, reads: ReadMapRef<'a>) -> Self {
         self.reads = Some(reads);
         self
     }
@@ -474,6 +500,13 @@ impl<'a> Scope<'a> {
     /// With `quote.<name>` values.
     #[must_use]
     pub const fn with_quotes(mut self, quotes: &'a ReadValues) -> Self {
+        self.quotes = Some(ReadMapRef::Values(quotes));
+        self
+    }
+
+    /// With borrowed `quote.<name>` values from a [`ReadMapRef`].
+    #[must_use]
+    pub(crate) const fn with_quotes_ref(mut self, quotes: ReadMapRef<'a>) -> Self {
         self.quotes = Some(quotes);
         self
     }
@@ -548,11 +581,51 @@ struct Evaluator<'e, 's> {
 }
 
 impl<'e> Evaluator<'e, '_> {
+    fn borrow_value<'r>(
+        &'r self,
+        expr: &TypedExpr,
+    ) -> Option<Result<&'r RecipeValue, RecipeError>> {
+        match &expr.node {
+            Node::Local(name) => Some(
+                self.locals
+                    .iter()
+                    .rev()
+                    .find(|(local, _)| *local == name)
+                    .map(|(_, value)| value)
+                    .ok_or_else(|| unbound(name)),
+            ),
+            Node::Slot(Slot::Attr(name)) => Some(fetch_ref(self.scope.attrs, name, "self")),
+            Node::Slot(Slot::Var(name)) => Some(fetch_ref(self.scope.vars, name, "vars")),
+            Node::Slot(Slot::EachValue) => Some(
+                self.scope
+                    .each
+                    .map(|(_, value)| value)
+                    .ok_or_else(|| unbound("each")),
+            ),
+            Node::Slot(Slot::LogField(name)) => Some(
+                self.scope
+                    .log
+                    .ok_or_else(|| unbound("log"))
+                    .and_then(|log| fetch_ref(&log.fields, name, "log")),
+            ),
+            Node::Field {
+                base,
+                position,
+                name,
+            } => self
+                .borrow_value(base)
+                .map(|res| res.and_then(|val| field_ref(val, *position, name.as_deref()))),
+            _ => None,
+        }
+    }
+
     fn value(&mut self, expr: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+        if let Some(borrowed) = self.borrow_value(expr) {
+            return borrowed.cloned();
+        }
         match &expr.node {
             Node::Literal(literal) => Ok(literal_value(literal)),
             Node::Slot(slot) => self.slot(slot),
-            Node::Local(name) => self.local(name),
             Node::Field {
                 base,
                 position,
@@ -586,20 +659,20 @@ impl<'e> Evaluator<'e, '_> {
                 Ok(value)
             }
             Node::Call { function, args } => {
-                let args = self
-                    .values(args)?
-                    .into_iter()
-                    .map(RecipeValue::into_abi)
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut abi_args: SmallVec<[AbiValue; 8]> = SmallVec::with_capacity(args.len());
+                for arg in args {
+                    abi_args.push(self.value(arg)?.into_abi()?);
+                }
                 Ok(RecipeValue::Call(encode_call(
                     function.selector,
-                    &args,
+                    &abi_args,
                     &function.inputs,
                 )?))
             }
             Node::Coerce { coercion, inner } => {
                 coerce(*coercion, self.value(inner)?, self.scope.chain())
             }
+            Node::Local(name) => Err(unbound(name)),
         }
     }
 
@@ -618,6 +691,12 @@ impl<'e> Evaluator<'e, '_> {
     }
 
     fn bool(&mut self, expr: &'e TypedExpr) -> Result<bool, RecipeError> {
+        if let Some(borrowed) = self.borrow_value(expr) {
+            return match borrowed? {
+                RecipeValue::Bool(flag) => Ok(*flag),
+                _ => Err(RecipeError::Kind { expected: "a bool" }),
+            };
+        }
         match self.value(expr)? {
             RecipeValue::Bool(flag) => Ok(flag),
             _ => Err(RecipeError::Kind { expected: "a bool" }),
@@ -625,21 +704,16 @@ impl<'e> Evaluator<'e, '_> {
     }
 
     fn uint(&mut self, expr: &'e TypedExpr) -> Result<U256, RecipeError> {
+        if let Some(borrowed) = self.borrow_value(expr) {
+            return match borrowed? {
+                RecipeValue::Uint(number) => Ok(*number),
+                _ => Err(RecipeError::Kind { expected: "a uint" }),
+            };
+        }
         match self.value(expr)? {
             RecipeValue::Uint(number) => Ok(number),
             _ => Err(RecipeError::Kind { expected: "a uint" }),
         }
-    }
-
-    fn local(&self, name: &str) -> Result<RecipeValue, RecipeError> {
-        self.locals
-            .iter()
-            .rev()
-            .find(|(local, _)| *local == name)
-            .map(|(_, value)| value.clone())
-            .ok_or_else(|| RecipeError::Unbound {
-                name: String::from(name),
-            })
     }
 
     fn slot(&self, slot: &Slot) -> Result<RecipeValue, RecipeError> {
@@ -661,7 +735,6 @@ impl<'e> Evaluator<'e, '_> {
                     ),
                 ])
             }
-            Slot::Attr(name) => fetch(scope.attrs, name, "self")?,
             Slot::Read(name) => read_value(scope.reads, name, "read")?,
             Slot::Timestamp => RecipeValue::Uint(U256::from(scope.block.timestamp)),
             Slot::Number => RecipeValue::Uint(U256::from(scope.block.number)),
@@ -675,10 +748,6 @@ impl<'e> Evaluator<'e, '_> {
                 let (key, _) = scope.each.ok_or_else(|| unbound("each"))?;
                 RecipeValue::Text(String::from(key))
             }
-            Slot::EachValue => {
-                let (_, value) = scope.each.ok_or_else(|| unbound("each"))?;
-                value.clone()
-            }
             Slot::Quote(name) => read_value(scope.quotes, name, "quote")?,
             Slot::Plan(var) => RecipeValue::Uint(
                 scope
@@ -686,18 +755,12 @@ impl<'e> Evaluator<'e, '_> {
                     .get(*var)
                     .ok_or_else(|| unbound("a plan variable"))?,
             ),
-            Slot::Var(name) => fetch(scope.vars, name, "vars")?,
             Slot::PendingId => {
                 RecipeValue::Uint(scope.pending.ok_or_else(|| unbound("pending"))?.id)
             }
             Slot::PendingIncludedAt => RecipeValue::Uint(U256::from(
                 scope.pending.ok_or_else(|| unbound("pending"))?.included_at,
             )),
-            Slot::LogField(name) => fetch(
-                &scope.log.ok_or_else(|| unbound("log"))?.fields,
-                name,
-                "log",
-            )?,
             Slot::LogEmitter => {
                 RecipeValue::Address(scope.log.ok_or_else(|| unbound("log"))?.emitter)
             }
@@ -710,6 +773,10 @@ impl<'e> Evaluator<'e, '_> {
             Slot::PoolFamily => RecipeValue::Text(String::from(
                 scope.pool.ok_or_else(|| unbound("pool"))?.family.as_str(),
             )),
+            Slot::Attr(name) => return Err(unbound(&format!("self.{name}"))),
+            Slot::Var(name) => return Err(unbound(&format!("vars.{name}"))),
+            Slot::EachValue => return Err(unbound("each")),
+            Slot::LogField(name) => return Err(unbound(&format!("log.{name}"))),
         })
     }
 
@@ -718,20 +785,40 @@ impl<'e> Evaluator<'e, '_> {
         base: &'e TypedExpr,
         key: &'e TypedExpr,
     ) -> Result<RecipeValue, RecipeError> {
-        let key = self.value(key)?;
-        let (reads, root, name) = match &base.node {
-            Node::Slot(Slot::Read(name)) => (self.scope.reads, "read", name),
-            Node::Slot(Slot::Quote(name)) => (self.scope.quotes, "quote", name),
-            _ => return index_value(self.value(base)?, key),
+        let keyed_reads = match &base.node {
+            Node::Slot(Slot::Read(name)) => Some((self.scope.reads, "read", name)),
+            Node::Slot(Slot::Quote(name)) => Some((self.scope.quotes, "quote", name)),
+            _ => None,
         };
-        // A keyed (`for_each`) read is indexed one entry at a time, so other keys may be
-        // unavailable without failing this one.
-        if let Some(ReadEntry::Keyed(entries)) = reads.and_then(|reads| reads.get(name)) {
-            let key = MapKey::from_value(key)?.to_string();
-            let entry = entries.get(&key).ok_or(RecipeError::MissingKey { key })?;
+        if let Some((reads, root, name)) = keyed_reads
+            && let Some(ReadEntry::Keyed(entries)) = reads.and_then(|reads| reads.get(name))
+        {
+            // Fast path: `read.<x>[each.key]` borrows `&str` directly with zero String allocation.
+            if matches!(&key.node, Node::Slot(Slot::EachKey)) {
+                let (each_key, _) = self.scope.each.ok_or_else(|| unbound("each"))?;
+                let entry = entries
+                    .get(each_key)
+                    .ok_or_else(|| RecipeError::MissingKey {
+                        key: String::from(each_key),
+                    })?;
+                return known(entry, root, name).map(RecipeValue::from_abi);
+            }
+            let key_val = self.value(key)?;
+            let entry = match key_val {
+                RecipeValue::Text(text) => entries
+                    .get(text.as_str())
+                    .ok_or(RecipeError::MissingKey { key: text })?,
+                other => {
+                    let key_str = MapKey::from_value(other)?.to_string();
+                    entries
+                        .get(key_str.as_str())
+                        .ok_or(RecipeError::MissingKey { key: key_str })?
+                }
+            };
             return known(entry, root, name).map(RecipeValue::from_abi);
         }
-        index_value(self.value(base)?, key)
+        let key_val = self.value(key)?;
+        index_value(self.value(base)?, key_val)
     }
 
     fn binary(
@@ -854,14 +941,13 @@ fn unbound(name: &str) -> RecipeError {
     }
 }
 
-fn fetch(
-    values: &BTreeMap<String, RecipeValue>,
+fn fetch_ref<'v>(
+    values: &'v BTreeMap<String, RecipeValue>,
     name: &str,
     root: &str,
-) -> Result<RecipeValue, RecipeError> {
+) -> Result<&'v RecipeValue, RecipeError> {
     values
         .get(name)
-        .cloned()
         .ok_or_else(|| unbound(&format!("{root}.{name}")))
 }
 
@@ -888,7 +974,7 @@ fn known<'v>(
 
 /// The value of a read or quote: a single value, or a `for_each` read's map keyed by text.
 fn read_value(
-    reads: Option<&ReadValues>,
+    reads: Option<ReadMapRef<'_>>,
     name: &str,
     root: &str,
 ) -> Result<RecipeValue, RecipeError> {
@@ -905,6 +991,25 @@ fn read_value(
             .collect::<Result<_, RecipeError>>()
             .map(RecipeValue::Map),
         None => Err(unbound(&format!("{root}.{name}"))),
+    }
+}
+
+/// Borrowed field projection mirroring [`field`].
+fn field_ref<'v>(
+    base: &'v RecipeValue,
+    position: usize,
+    name: Option<&str>,
+) -> Result<&'v RecipeValue, RecipeError> {
+    let RecipeValue::Tuple(fields) = base else {
+        return Err(RecipeError::Kind {
+            expected: "a tuple",
+        });
+    };
+    match fields.get(position) {
+        Some((found, value)) if name.is_none() || found.as_deref() == name => Ok(value),
+        _ => Err(RecipeError::Kind {
+            expected: "a tuple with that component at that position",
+        }),
     }
 }
 
@@ -1436,5 +1541,87 @@ mod tests {
             "allocator::allocate(1, [{ chainId = 1, recipient = self.account, data = bytes(\"\") }], 256)",
         );
         assert_eq!(err.diag_code(), DiagCode::E3101);
+    }
+
+    #[test]
+    fn borrowed_read_map_ref_matches_owned_read_values() {
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 100,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_750_000_000,
+        };
+        let mut raw_reads = BTreeMap::new();
+        raw_reads.insert(
+            String::from("shares"),
+            ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(500_u64), 256))),
+        );
+        raw_reads.insert(
+            String::from("reserve"),
+            ReadEntry::Single(Observed::Known(AbiValue::Tuple(vec![
+                (Some(String::from("aToken")), AbiValue::Address(TOKEN)),
+                (
+                    Some(String::from("liquidityIndex")),
+                    AbiValue::Uint(U256::from(1_000_u64), 128),
+                ),
+            ]))),
+        );
+        raw_reads.insert(
+            String::from("per_id"),
+            ReadEntry::Keyed(BTreeMap::from([
+                (
+                    String::from("0"),
+                    Observed::Known(AbiValue::Uint(U256::from(11_u64), 256)),
+                ),
+                (
+                    String::from("1"),
+                    Observed::Unavailable(hpm_domain::UnavailableReason::CodePin),
+                ),
+            ])),
+        );
+        let owned_reads = ReadValues::from(raw_reads.clone());
+
+        let mut env = observe();
+        env.reads.insert(String::from("shares"), RecipeType::Uint);
+        env.reads.insert(
+            String::from("reserve"),
+            RecipeType::Tuple(vec![
+                (
+                    Some(String::from("aToken")),
+                    RecipeType::Address(crate::recipe::Provenance::PinnedRead),
+                ),
+                (Some(String::from("liquidityIndex")), RecipeType::Uint),
+            ]),
+        );
+        env.reads.insert(
+            String::from("per_id"),
+            RecipeType::Map(Box::new(RecipeType::Text), Box::new(RecipeType::Uint)),
+        );
+        env.each = Some(RecipeType::Uint);
+        let each_val = RecipeValue::Uint(U256::from(7_u64));
+
+        for expr in [
+            "read.shares + each.value",
+            "read.reserve.aToken",
+            "read.per_id[each.key] + 1",
+            "read.per_id[\"0\"] * 2",
+            "read.per_id[\"1\"]",
+            "read.per_id[\"missing\"]",
+        ] {
+            let typed = checked(expr, &env).expect(expr);
+            let scope_owned = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+                .with_reads(&owned_reads)
+                .with_each("0", &each_val);
+            let scope_borrowed = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+                .with_reads_ref(ReadMapRef::Map(&raw_reads))
+                .with_each("0", &each_val);
+            assert_eq!(
+                eval(&typed, &scope_borrowed),
+                eval(&typed, &scope_owned),
+                "parity for `{expr}`"
+            );
+        }
     }
 }

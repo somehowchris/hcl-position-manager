@@ -18,13 +18,14 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_json_abi::{Function, Param, StateMutability};
-use alloy_primitives::{B256, Bytes, I256, U256};
+use alloy_primitives::{Address, B256, Bytes, I256, U256};
 use hpm_domain::DiagCode;
 use hpm_execution_ir::model::{AbiScalar, AbiShape, AbiValue};
+use smallvec::SmallVec;
 
 /// Most bits of an ABI integer.
 const MAX_INT_BITS: u16 = 256;
@@ -382,14 +383,13 @@ pub const fn output_value_shape(outputs: &AbiShape) -> &AbiShape {
 /// Decodes return data against the output tuple `outputs` (a function's whole output
 /// sequence, as [`shape_of_params`] builds it).
 ///
-/// The data's layout is checked first in one linear pass (`canonical_length`): every dynamic
-/// offset must point exactly where the previous encoding ends. A decoder follows offsets
-/// wherever they point, so data whose heads all alias one tail would otherwise be decoded once
-/// per head, quadratic in the data's size. The data is then decoded as a sequence with
-/// `DynSolType::abi_decode_sequence` and must re-encode to exactly the same bytes, so dirty high
-/// bits, a non-boolean `bool` and trailing bytes are refused rather than truncated. The value carries the shape's
-/// component names. It has the shape [`output_value_shape`] gives: the only output itself when
-/// there is one, else the tuple of all outputs.
+/// Decodes and validates the payload in a single linear pass: every dynamic offset must point
+/// exactly where the previous encoding ends (preventing head-aliasing expansion), every scalar
+/// word must have canonical zero/sign-extension padding, every dynamic `bytes`/`string` tail
+/// must be zero-padded and valid UTF-8 for `string`, and trailing bytes past the canonical end
+/// are refused. The returned value carries the shape's component names and has the shape
+/// [`output_value_shape`] gives: the only output itself when there is one, else the tuple of all
+/// outputs.
 ///
 /// # Errors
 ///
@@ -401,88 +401,267 @@ pub fn decode_outputs(data: &[u8], outputs: &AbiShape) -> Result<AbiValue, AbiSh
     let undecodable = || AbiShapeError::Decode {
         ty: type_name(outputs),
     };
-    let shapes = || components.iter().map(|(_, component)| component);
-    if canonical_length(shapes, data, 0) != Some(data.len()) {
-        return Err(undecodable());
+    if let [(_, only)] = components {
+        let (value, consumed) = if is_dynamic(only) {
+            if word_at(data, 0) != Some(WORD) {
+                return Err(undecodable());
+            }
+            let (value, tail_len) = decode_dynamic(only, data, WORD).ok_or_else(undecodable)?;
+            let total = WORD.checked_add(tail_len).ok_or_else(undecodable)?;
+            (value, total)
+        } else {
+            decode_static(only, data, 0).ok_or_else(undecodable)?
+        };
+        if consumed != data.len() {
+            return Err(undecodable());
+        }
+        return Ok(value);
     }
-    let decoded = to_dyn_sol_type(outputs)
-        .abi_decode_sequence(data)
-        .map_err(|_| undecodable())?;
-    if decoded.abi_encode_sequence().as_deref() != Some(data) {
+    let (values, consumed) = decode_tuple_sequence(components, data, 0).ok_or_else(undecodable)?;
+    if consumed != data.len() {
         return Err(undecodable());
-    }
-    let AbiValue::Tuple(mut values) = abi_value(decoded, outputs).ok_or_else(undecodable)? else {
-        return Err(undecodable());
-    };
-    if values.len() == 1
-        && let Some((_, only)) = values.pop()
-    {
-        return Ok(only);
     }
     Ok(AbiValue::Tuple(values))
 }
 
-/// Length of the canonical encoding of the sequence `items()` yields, starting at `start` in
-/// `data` (heads, then tails), or `None` if the data does not lay it out canonically.
-///
-/// Every dynamic item's head must be the offset at which the previous tail ends, so each byte
-/// of `data` belongs to at most one item and the pass is linear in `data.len()`. Element
-/// contents are not checked here; the re-encode comparison of [`decode_outputs`] does that.
-fn canonical_length<'s, I: Iterator<Item = &'s AbiShape>>(
-    items: impl Fn() -> I,
+/// Decoded named ABI tuple fields.
+type NamedAbiValues = Vec<(Option<String>, AbiValue)>;
+
+/// Decodes a canonical head/tail tuple sequence starting at `start` in `data`, returning the
+/// named field values and the total canonical byte length consumed.
+fn decode_tuple_sequence(
+    components: &[(Option<String>, AbiShape)],
     data: &[u8],
     start: usize,
-) -> Option<usize> {
-    let heads = items().try_fold(0_usize, |total, item| total.checked_add(head_size(item)?))?;
+) -> Option<(NamedAbiValues, usize)> {
+    let mut heads = 0_usize;
+    let mut any_dynamic = false;
+    for (_, component) in components {
+        if is_dynamic(component) {
+            any_dynamic = true;
+            heads = heads.checked_add(WORD)?;
+        } else {
+            heads = heads.checked_add(static_size(component)?)?;
+        }
+    }
+    if start.checked_add(heads)? > data.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(components.len());
+    if !any_dynamic {
+        let mut cursor = start;
+        for (name, component) in components {
+            let (value, consumed) = decode_static(component, data, cursor)?;
+            cursor = cursor.checked_add(consumed)?;
+            values.push((name.as_deref().map(String::from), value));
+        }
+        return Some((values, heads));
+    }
     let mut tail = heads;
     let mut head = start;
-    for item in items() {
-        if is_dynamic(item) {
+    for (name, component) in components {
+        let value = if is_dynamic(component) {
             if word_at(data, head)? != tail {
                 return None;
             }
             let at = start.checked_add(tail)?;
-            tail = tail.checked_add(tail_length(item, data, at)?)?;
+            let (value, consumed) = decode_dynamic(component, data, at)?;
+            tail = tail.checked_add(consumed)?;
             head = head.checked_add(WORD)?;
+            value
         } else {
-            head = head.checked_add(static_size(item)?)?;
-        }
+            let (value, consumed) = decode_static(component, data, head)?;
+            head = head.checked_add(consumed)?;
+            value
+        };
+        values.push((name.as_deref().map(String::from), value));
     }
-    (start.checked_add(tail)? <= data.len()).then_some(tail)
+    (start.checked_add(tail)? <= data.len()).then_some((values, tail))
 }
 
-/// Length of the canonical encoding of the dynamic `shape` at `at` in `data`.
-fn tail_length(shape: &AbiShape, data: &[u8], at: usize) -> Option<usize> {
+/// Decodes a canonical static value at `at` in `data`, returning `(value, bytes_consumed)`.
+fn decode_static(shape: &AbiShape, data: &[u8], at: usize) -> Option<(AbiValue, usize)> {
     match shape {
-        AbiShape::Scalar(AbiScalar::Bytes | AbiScalar::String) => {
-            let padded = word_at(data, at)?.div_ceil(WORD).checked_mul(WORD)?;
-            let len = WORD.checked_add(padded)?;
-            (at.checked_add(len)? <= data.len()).then_some(len)
+        AbiShape::Scalar(scalar) => decode_static_scalar(*scalar, data, at).map(|val| (val, WORD)),
+        AbiShape::FixedArray(element, len) => {
+            let count = usize::from(*len);
+            let elem_size = static_size(element)?;
+            let total = count.checked_mul(elem_size)?;
+            if at.checked_add(total)? > data.len() {
+                return None;
+            }
+            let mut items = Vec::with_capacity(count);
+            let mut cursor = at;
+            for _ in 0..count {
+                let (item, consumed) = decode_static(element, data, cursor)?;
+                cursor = cursor.checked_add(consumed)?;
+                items.push(item);
+            }
+            Some((AbiValue::Array(items), total))
+        }
+        AbiShape::Tuple(components) => {
+            let total = static_size(shape)?;
+            if at.checked_add(total)? > data.len() {
+                return None;
+            }
+            let mut values = Vec::with_capacity(components.len());
+            let mut cursor = at;
+            for (name, component) in components {
+                let (val, consumed) = decode_static(component, data, cursor)?;
+                cursor = cursor.checked_add(consumed)?;
+                values.push((name.as_deref().map(String::from), val));
+            }
+            Some((AbiValue::Tuple(values), total))
+        }
+        AbiShape::Array(_) => None,
+    }
+}
+
+/// Decodes one canonical 32-byte static scalar word at `at` in `data`.
+fn decode_static_scalar(scalar: AbiScalar, data: &[u8], at: usize) -> Option<AbiValue> {
+    let word = data.get(at..at.checked_add(WORD)?)?;
+    match scalar {
+        AbiScalar::Bool => {
+            let pad = word.get(..31)?;
+            let &last = word.get(31)?;
+            if pad != [0_u8; 31] || last > 1 {
+                return None;
+            }
+            Some(AbiValue::Bool(last == 1))
+        }
+        AbiScalar::Address => {
+            let pad = word.get(..12)?;
+            let raw = word.get(12..WORD)?;
+            if pad != [0_u8; 12] {
+                return None;
+            }
+            Some(AbiValue::Address(Address::from_slice(raw)))
+        }
+        AbiScalar::Uint(bits) => {
+            if bits < MAX_INT_BITS {
+                let byte_width = usize::from(bits).checked_div(8)?;
+                let pad_len = WORD.checked_sub(byte_width)?;
+                if !word.get(..pad_len)?.iter().all(|&b| b == 0) {
+                    return None;
+                }
+            }
+            Some(AbiValue::Uint(U256::from_be_slice(word), bits))
+        }
+        AbiScalar::Int(bits) => {
+            if bits < MAX_INT_BITS {
+                let byte_width = usize::from(bits).checked_div(8)?;
+                let pad_len = WORD.checked_sub(byte_width)?;
+                let &sign_byte = word.get(pad_len)?;
+                let expected_pad = if sign_byte & 0x80 != 0 {
+                    0xff_u8
+                } else {
+                    0x00_u8
+                };
+                if !word.get(..pad_len)?.iter().all(|&b| b == expected_pad) {
+                    return None;
+                }
+            }
+            Some(AbiValue::Int(
+                I256::from_raw(U256::from_be_slice(word)),
+                bits,
+            ))
+        }
+        AbiScalar::FixedBytes(len) => {
+            if len < MAX_FIXED_BYTES && !word.get(usize::from(len)..)?.iter().all(|&b| b == 0) {
+                return None;
+            }
+            Some(AbiValue::FixedBytes(B256::from_slice(word), len))
+        }
+        AbiScalar::Bytes | AbiScalar::String => None,
+    }
+}
+
+/// Decodes a canonical dynamic value at `at` in `data`, returning `(value, bytes_consumed)`.
+fn decode_dynamic(shape: &AbiShape, data: &[u8], at: usize) -> Option<(AbiValue, usize)> {
+    match shape {
+        AbiShape::Scalar(AbiScalar::Bytes) => {
+            let (payload, total) = decode_dynamic_bytes_slice(data, at)?;
+            Some((AbiValue::Bytes(Bytes::copy_from_slice(payload)), total))
+        }
+        AbiShape::Scalar(AbiScalar::String) => {
+            let (payload, total) = decode_dynamic_bytes_slice(data, at)?;
+            let text = std::str::from_utf8(payload).ok()?;
+            Some((AbiValue::Text(String::from(text)), total))
         }
         AbiShape::Array(element) => {
             let count = word_at(data, at)?;
             let body = at.checked_add(WORD)?;
-            // Each element takes at least its head; an element with no bytes at all cannot
-            // be bounded by the data, so such an array is refused unless empty.
-            let least = count.checked_mul(head_size(element)?)?;
-            if least > data.len().checked_sub(body)? || (least == 0 && count > 0) {
-                return None;
-            }
-            let items = || std::iter::repeat_n(&**element, count);
-            WORD.checked_add(canonical_length(items, data, body)?)
+            let (items, consumed) = decode_array_body(element, count, data, body)?;
+            Some((AbiValue::Array(items), WORD.checked_add(consumed)?))
         }
-        AbiShape::FixedArray(element, len) => canonical_length(
-            || std::iter::repeat_n(&**element, usize::from(*len)),
-            data,
-            at,
-        ),
-        AbiShape::Tuple(components) => canonical_length(
-            || components.iter().map(|(_, component)| component),
-            data,
-            at,
-        ),
-        AbiShape::Scalar(_) => static_size(shape),
+        AbiShape::FixedArray(element, len) => {
+            let (items, consumed) = decode_array_body(element, usize::from(*len), data, at)?;
+            Some((AbiValue::Array(items), consumed))
+        }
+        AbiShape::Tuple(components) => {
+            let (values, consumed) = decode_tuple_sequence(components, data, at)?;
+            Some((AbiValue::Tuple(values), consumed))
+        }
+        AbiShape::Scalar(_) => decode_static(shape, data, at),
     }
+}
+
+/// Decodes the length-prefixed, zero-padded payload slice of a canonical `bytes` or `string`.
+fn decode_dynamic_bytes_slice(data: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let len = word_at(data, at)?;
+    let padded = len.div_ceil(WORD).checked_mul(WORD)?;
+    let total = WORD.checked_add(padded)?;
+    let payload_start = at.checked_add(WORD)?;
+    let payload_end = payload_start.checked_add(len)?;
+    let padded_end = at.checked_add(total)?;
+    let payload = data.get(payload_start..payload_end)?;
+    let padding = data.get(payload_end..padded_end)?;
+    if !padding.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some((payload, total))
+}
+
+/// Decodes `count` elements of `element` starting at `start` (without any leading length word).
+fn decode_array_body(
+    element: &AbiShape,
+    count: usize,
+    data: &[u8],
+    start: usize,
+) -> Option<(Vec<AbiValue>, usize)> {
+    let elem_dynamic = is_dynamic(element);
+    let elem_head = if elem_dynamic {
+        WORD
+    } else {
+        static_size(element)?
+    };
+    let least = count.checked_mul(elem_head)?;
+    if least > data.len().checked_sub(start)? || (least == 0 && count > 0) {
+        return None;
+    }
+    let mut items = Vec::with_capacity(count);
+    if !elem_dynamic {
+        let mut cursor = start;
+        for _ in 0..count {
+            let (item, consumed) = decode_static(element, data, cursor)?;
+            cursor = cursor.checked_add(consumed)?;
+            items.push(item);
+        }
+        return Some((items, least));
+    }
+    let mut tail = least;
+    let mut head = start;
+    for _ in 0..count {
+        if word_at(data, head)? != tail {
+            return None;
+        }
+        let at = start.checked_add(tail)?;
+        let (item, consumed) = decode_dynamic(element, data, at)?;
+        tail = tail.checked_add(consumed)?;
+        head = head.checked_add(WORD)?;
+        items.push(item);
+    }
+    (start.checked_add(tail)? <= data.len()).then_some((items, tail))
 }
 
 /// Whether `shape` is encoded out of line (behind an offset).
@@ -523,63 +702,11 @@ fn head_size(shape: &AbiShape) -> Option<usize> {
 /// The word at `at` in `data` as a `usize`, if it is in range and fits.
 fn word_at(data: &[u8], at: usize) -> Option<usize> {
     let word = data.get(at..at.checked_add(WORD)?)?;
-    usize::try_from(U256::from_be_slice(word)).ok()
-}
-
-/// Pairs a decoded dynamic value with its shape, attaching component names and widths.
-///
-/// `alloy-dyn-abi` keeps a whole word for every integer and fixed byte string, and re-encodes
-/// it unchanged, so a value wider than its declared type is refused here.
-fn abi_value(value: DynSolValue, shape: &AbiShape) -> Option<AbiValue> {
-    Some(match (shape, value) {
-        (AbiShape::Scalar(AbiScalar::Bool), DynSolValue::Bool(flag)) => AbiValue::Bool(flag),
-        (AbiShape::Scalar(AbiScalar::Uint(bits)), DynSolValue::Uint(word, _))
-            if word.bit_len() <= usize::from(*bits) =>
-        {
-            AbiValue::Uint(word, *bits)
-        }
-        (AbiShape::Scalar(AbiScalar::Int(bits)), DynSolValue::Int(word, _))
-            if fits_signed(word, *bits) =>
-        {
-            AbiValue::Int(word, *bits)
-        }
-        (AbiShape::Scalar(AbiScalar::Address), DynSolValue::Address(address)) => {
-            AbiValue::Address(address)
-        }
-        (AbiShape::Scalar(AbiScalar::FixedBytes(len)), DynSolValue::FixedBytes(word, _))
-            if tail_is_zero(&word, *len) =>
-        {
-            AbiValue::FixedBytes(word, *len)
-        }
-        (AbiShape::Scalar(AbiScalar::Bytes), DynSolValue::Bytes(raw)) => {
-            AbiValue::Bytes(Bytes::from(raw))
-        }
-        (AbiShape::Scalar(AbiScalar::String), DynSolValue::String(text)) => AbiValue::Text(text),
-        (AbiShape::Array(element), DynSolValue::Array(items))
-        | (AbiShape::FixedArray(element, _), DynSolValue::FixedArray(items)) => AbiValue::Array(
-            items
-                .into_iter()
-                .map(|item| abi_value(item, element))
-                .collect::<Option<_>>()?,
-        ),
-        (AbiShape::Tuple(components), DynSolValue::Tuple(items))
-            if components.len() == items.len() =>
-        {
-            AbiValue::Tuple(
-                components
-                    .iter()
-                    .zip(items)
-                    .map(|((name, component), item)| {
-                        Some((
-                            name.as_deref().map(String::from),
-                            abi_value(item, component)?,
-                        ))
-                    })
-                    .collect::<Option<_>>()?,
-            )
-        }
-        _ => return None,
-    })
+    if word.get(..24)? != [0_u8; 24] {
+        return None;
+    }
+    let tail: [u8; 8] = word.get(24..WORD)?.try_into().ok()?;
+    usize::try_from(u64::from_be_bytes(tail)).ok()
 }
 
 /// One step of a projection path.
@@ -754,6 +881,9 @@ pub fn encode_value(value: &AbiValue, shape: &AbiShape) -> Result<DynSolValue, A
 /// Encodes a call: the selector, then `args` encoded as the parameter tuple `inputs` (by
 /// position, each argument with [`encode_value`]'s rules).
 ///
+/// Validates all arguments and precomputes the exact encoded size in one zero-copy pass, then
+/// allocates a single output buffer starting with `selector` and writes ABI words directly.
+///
 /// # Errors
 ///
 /// As [`encode_value`]; `inputs` must be a tuple (possibly empty), and a wrong argument count
@@ -771,45 +901,49 @@ pub fn encode_call(
             found: args.len(),
         }));
     }
-    let values = params
-        .iter()
-        .zip(args)
-        .enumerate()
-        .map(|(position, ((name, param), arg))| {
-            encoder.enter(name.as_deref(), position, |encoder| {
-                encoder.value(arg, param)
-            })
+    let (body_size, any_dynamic) = encoder.measure_sequence(params, args)?;
+    let total_len = 4_usize.checked_add(body_size).ok_or_else(|| {
+        encoder.mismatch(Mismatch::OutOfRange {
+            expected: String::from("ABI call size"),
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut calldata = selector.to_vec();
-    calldata.extend(DynSolValue::Tuple(values).abi_encode_params());
+    })?;
+    let mut calldata = Vec::with_capacity(total_len);
+    calldata.extend_from_slice(&selector);
+    if any_dynamic {
+        write_tuple_args(&mut calldata, params, args);
+    } else {
+        calldata.resize(total_len, 0);
+        let mut cursor = 4_usize;
+        for ((_, param), arg) in params.iter().zip(args) {
+            let written = write_static_value(&mut calldata, cursor, arg, param);
+            cursor = cursor.saturating_add(written);
+        }
+    }
     Ok(Bytes::from(calldata))
 }
 
-/// Encodes values against shapes, tracking the argument path for diagnostics.
+/// Encodes values against shapes, tracking the argument path for diagnostics with borrowed steps.
 #[derive(Debug, Default)]
-struct Encoder {
-    path: Vec<PathStep>,
+struct Encoder<'a> {
+    path: SmallVec<[PathStep<'a>; 4]>,
 }
 
 /// One step of an argument path in a diagnostic.
-#[derive(Debug)]
-enum PathStep {
-    Field(String),
+#[derive(Clone, Copy, Debug)]
+enum PathStep<'a> {
+    Field(&'a str),
     Index(usize),
 }
 
-impl Encoder {
+impl<'a> Encoder<'a> {
     fn enter<T>(
         &mut self,
-        name: Option<&str>,
+        name: Option<&'a str>,
         position: usize,
         f: impl FnOnce(&mut Self) -> Result<T, AbiShapeError>,
     ) -> Result<T, AbiShapeError> {
         self.path
-            .push(name.map_or(PathStep::Index(position), |name| {
-                PathStep::Field(String::from(name))
-            }));
+            .push(name.map_or(PathStep::Index(position), PathStep::Field));
         let result = f(self);
         self.path.pop();
         result
@@ -825,9 +959,7 @@ impl Encoder {
                     out.push_str(name);
                 }
                 PathStep::Index(index) => {
-                    out.push('[');
-                    out.push_str(&index.to_string());
-                    out.push(']');
+                    let _ = write!(out, "[{index}]");
                 }
             }
         }
@@ -854,7 +986,198 @@ impl Encoder {
         })
     }
 
-    fn value(&mut self, value: &AbiValue, shape: &AbiShape) -> Result<DynSolValue, AbiShapeError> {
+    fn measure_sequence(
+        &mut self,
+        params: &'a [(Option<String>, AbiShape)],
+        args: &[AbiValue],
+    ) -> Result<(usize, bool), AbiShapeError> {
+        let mut total = 0_usize;
+        let mut any_dynamic = false;
+        for (position, ((name, param), arg)) in params.iter().zip(args).enumerate() {
+            let item_bytes = self.enter(name.as_deref(), position, |encoder| {
+                encoder.measure_value(arg, param)
+            })?;
+            let slot_bytes = if is_dynamic(param) {
+                any_dynamic = true;
+                WORD.checked_add(item_bytes)
+            } else {
+                Some(item_bytes)
+            };
+            total = slot_bytes
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| self.out_of_range(param))?;
+        }
+        Ok((total, any_dynamic))
+    }
+
+    fn measure_value(
+        &mut self,
+        value: &AbiValue,
+        shape: &'a AbiShape,
+    ) -> Result<usize, AbiShapeError> {
+        match shape {
+            AbiShape::Scalar(scalar) => self.measure_scalar(value, *scalar, shape),
+            AbiShape::Array(element) => {
+                let AbiValue::Array(items) = value else {
+                    return Err(self.kind(value, shape));
+                };
+                let body = self.measure_array_items(items, element)?;
+                WORD.checked_add(body)
+                    .ok_or_else(|| self.out_of_range(shape))
+            }
+            AbiShape::FixedArray(element, len) => {
+                let AbiValue::Array(items) = value else {
+                    return Err(self.kind(value, shape));
+                };
+                if items.len() != usize::from(*len) {
+                    return Err(self.mismatch(Mismatch::Length {
+                        expected: usize::from(*len),
+                        found: items.len(),
+                    }));
+                }
+                self.measure_array_items(items, element)
+            }
+            AbiShape::Tuple(components) => {
+                let AbiValue::Tuple(fields) = value else {
+                    return Err(self.kind(value, shape));
+                };
+                self.measure_tuple(fields, components, shape)
+            }
+        }
+    }
+
+    fn measure_array_items(
+        &mut self,
+        items: &[AbiValue],
+        element: &'a AbiShape,
+    ) -> Result<usize, AbiShapeError> {
+        let elem_dynamic = is_dynamic(element);
+        let mut total = 0_usize;
+        for (index, item) in items.iter().enumerate() {
+            let item_bytes =
+                self.enter(None, index, |encoder| encoder.measure_value(item, element))?;
+            let slot_bytes = if elem_dynamic {
+                WORD.checked_add(item_bytes)
+            } else {
+                Some(item_bytes)
+            };
+            total = slot_bytes
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| self.out_of_range(element))?;
+        }
+        Ok(total)
+    }
+
+    fn measure_tuple(
+        &mut self,
+        fields: &[(Option<String>, AbiValue)],
+        components: &'a [(Option<String>, AbiShape)],
+        tuple_shape: &AbiShape,
+    ) -> Result<usize, AbiShapeError> {
+        let positional = is_positional_tuple(fields, components);
+        if positional {
+            if fields.len() != components.len() {
+                return Err(self.mismatch(Mismatch::Length {
+                    expected: components.len(),
+                    found: fields.len(),
+                }));
+            }
+            let mut total = 0_usize;
+            for (position, ((name, component), (_, field))) in
+                components.iter().zip(fields).enumerate()
+            {
+                let item_bytes = self.enter(name.as_deref(), position, |encoder| {
+                    encoder.measure_value(field, component)
+                })?;
+                let slot_bytes = if is_dynamic(component) {
+                    WORD.checked_add(item_bytes)
+                } else {
+                    Some(item_bytes)
+                };
+                total = slot_bytes
+                    .and_then(|bytes| total.checked_add(bytes))
+                    .ok_or_else(|| self.out_of_range(tuple_shape))?;
+            }
+            return Ok(total);
+        }
+        let mut by_name = BTreeMap::new();
+        for (name, field) in fields {
+            let Some(name) = name.as_deref() else {
+                return Err(self.mismatch(Mismatch::MixedFields));
+            };
+            if by_name.insert(name, field).is_some() {
+                return Err(self.mismatch(Mismatch::MixedFields));
+            }
+        }
+        let mut total = 0_usize;
+        for (position, (name, component)) in components.iter().enumerate() {
+            let Some(name) = name.as_deref() else {
+                return Err(self.mismatch(Mismatch::UnnamedComponent(position)));
+            };
+            let field = by_name
+                .remove(name)
+                .ok_or_else(|| self.mismatch(Mismatch::MissingField(String::from(name))))?;
+            let item_bytes = self.enter(Some(name), position, |encoder| {
+                encoder.measure_value(field, component)
+            })?;
+            let slot_bytes = if is_dynamic(component) {
+                WORD.checked_add(item_bytes)
+            } else {
+                Some(item_bytes)
+            };
+            total = slot_bytes
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| self.out_of_range(tuple_shape))?;
+        }
+        if let Some(extra) = by_name.into_keys().next() {
+            return Err(self.mismatch(Mismatch::ExtraField(String::from(extra))));
+        }
+        Ok(total)
+    }
+
+    fn measure_scalar(
+        &self,
+        value: &AbiValue,
+        scalar: AbiScalar,
+        shape: &AbiShape,
+    ) -> Result<usize, AbiShapeError> {
+        match (scalar, value) {
+            (AbiScalar::Bool, AbiValue::Bool(_)) | (AbiScalar::Address, AbiValue::Address(_)) => {
+                Ok(WORD)
+            }
+            (AbiScalar::Uint(bits), AbiValue::Uint(word, _)) => {
+                if word.bit_len() > usize::from(bits) {
+                    return Err(self.out_of_range(shape));
+                }
+                Ok(WORD)
+            }
+            (AbiScalar::Int(bits), AbiValue::Int(word, _)) => {
+                if !fits_signed(*word, bits) {
+                    return Err(self.out_of_range(shape));
+                }
+                Ok(WORD)
+            }
+            (AbiScalar::FixedBytes(len), AbiValue::FixedBytes(word, value_len)) => {
+                if *value_len != len || !tail_is_zero(word, len) {
+                    return Err(self.out_of_range(shape));
+                }
+                Ok(WORD)
+            }
+            (AbiScalar::Bytes, AbiValue::Bytes(raw)) => {
+                padded_bytes_size(raw.len()).ok_or_else(|| self.out_of_range(shape))
+            }
+            (AbiScalar::String, AbiValue::Text(text)) => {
+                padded_bytes_size(text.len()).ok_or_else(|| self.out_of_range(shape))
+            }
+            _ => Err(self.kind(value, shape)),
+        }
+    }
+
+    fn value(
+        &mut self,
+        value: &AbiValue,
+        shape: &'a AbiShape,
+    ) -> Result<DynSolValue, AbiShapeError> {
         match shape {
             AbiShape::Scalar(scalar) => self.scalar(value, *scalar, shape),
             AbiShape::Array(element) => {
@@ -887,7 +1210,7 @@ impl Encoder {
     fn items(
         &mut self,
         items: &[AbiValue],
-        element: &AbiShape,
+        element: &'a AbiShape,
     ) -> Result<Vec<DynSolValue>, AbiShapeError> {
         items
             .iter()
@@ -899,13 +1222,9 @@ impl Encoder {
     fn tuple(
         &mut self,
         fields: &[(Option<String>, AbiValue)],
-        components: &[(Option<String>, AbiShape)],
+        components: &'a [(Option<String>, AbiShape)],
     ) -> Result<Vec<DynSolValue>, AbiShapeError> {
-        let positional = fields.iter().all(|(name, _)| name.is_none())
-            || fields
-                .iter()
-                .map(|(name, _)| name)
-                .eq(components.iter().map(|(name, _)| name));
+        let positional = is_positional_tuple(fields, components);
         if positional {
             if fields.len() != components.len() {
                 return Err(self.mismatch(Mismatch::Length {
@@ -984,6 +1303,245 @@ impl Encoder {
             }
             _ => Err(self.kind(value, shape)),
         }
+    }
+}
+
+fn is_positional_tuple(
+    fields: &[(Option<String>, AbiValue)],
+    components: &[(Option<String>, AbiShape)],
+) -> bool {
+    fields.iter().all(|(name, _)| name.is_none())
+        || fields
+            .iter()
+            .map(|(name, _)| name)
+            .eq(components.iter().map(|(name, _)| name))
+}
+
+fn padded_bytes_size(len: usize) -> Option<usize> {
+    WORD.checked_add(len.div_ceil(WORD).checked_mul(WORD)?)
+}
+
+fn write_word_at(out: &mut [u8], pos: usize, bytes: &[u8; WORD]) {
+    if let Some(slot) = out.get_mut(pos..pos.saturating_add(WORD)) {
+        slot.copy_from_slice(bytes);
+    }
+}
+
+fn write_usize_word_at(out: &mut [u8], pos: usize, value: usize) {
+    write_word_at(out, pos, &U256::from(value).to_be_bytes::<WORD>());
+}
+
+fn write_dynamic_bytes(out: &mut Vec<u8>, raw: &[u8]) {
+    out.extend_from_slice(&U256::from(raw.len()).to_be_bytes::<WORD>());
+    out.extend_from_slice(raw);
+    let rem = raw.len().checked_rem(WORD).unwrap_or(0);
+    if rem != 0 {
+        let pad = WORD.saturating_sub(rem);
+        let zeros = [0_u8; WORD];
+        if let Some(slice) = zeros.get(..pad) {
+            out.extend_from_slice(slice);
+        }
+    }
+}
+
+fn write_tuple_args(out: &mut Vec<u8>, params: &[(Option<String>, AbiShape)], args: &[AbiValue]) {
+    let base = out.len();
+    let heads_len = params
+        .iter()
+        .map(|(_, param)| head_size(param).unwrap_or(0))
+        .fold(0_usize, usize::saturating_add);
+    out.resize(base.saturating_add(heads_len), 0);
+    let mut head_cursor = base;
+    for ((_, param), arg) in params.iter().zip(args) {
+        if is_dynamic(param) {
+            let rel_offset = out.len().saturating_sub(base);
+            write_usize_word_at(out, head_cursor, rel_offset);
+            head_cursor = head_cursor.saturating_add(WORD);
+            write_dynamic_value(out, arg, param);
+        } else {
+            let written = write_static_value(out, head_cursor, arg, param);
+            head_cursor = head_cursor.saturating_add(written);
+        }
+    }
+}
+
+fn lookup_named_field<'v>(
+    fields: &'v [(Option<String>, AbiValue)],
+    named_map: Option<&BTreeMap<&str, &'v AbiValue>>,
+    name: &str,
+) -> Option<&'v AbiValue> {
+    named_map.map_or_else(
+        || {
+            fields
+                .iter()
+                .find(|(field_name, _)| field_name.as_deref() == Some(name))
+                .map(|(_, field)| field)
+        },
+        |map| map.get(name).copied(),
+    )
+}
+
+fn write_tuple_fields(
+    out: &mut Vec<u8>,
+    fields: &[(Option<String>, AbiValue)],
+    components: &[(Option<String>, AbiShape)],
+) {
+    let base = out.len();
+    let heads_len = components
+        .iter()
+        .map(|(_, component)| head_size(component).unwrap_or(0))
+        .fold(0_usize, usize::saturating_add);
+    out.resize(base.saturating_add(heads_len), 0);
+    let mut head_cursor = base;
+    if is_positional_tuple(fields, components) {
+        for ((_, component), (_, field)) in components.iter().zip(fields) {
+            if is_dynamic(component) {
+                let rel_offset = out.len().saturating_sub(base);
+                write_usize_word_at(out, head_cursor, rel_offset);
+                head_cursor = head_cursor.saturating_add(WORD);
+                write_dynamic_value(out, field, component);
+            } else {
+                let written = write_static_value(out, head_cursor, field, component);
+                head_cursor = head_cursor.saturating_add(written);
+            }
+        }
+        return;
+    }
+    let named_map: Option<BTreeMap<&str, &AbiValue>> = (fields.len() > 16).then(|| {
+        fields
+            .iter()
+            .filter_map(|(name, field)| name.as_deref().map(|n| (n, field)))
+            .collect()
+    });
+    for (name, component) in components {
+        let Some(name) = name.as_deref() else {
+            continue;
+        };
+        let Some(field) = lookup_named_field(fields, named_map.as_ref(), name) else {
+            continue;
+        };
+        if is_dynamic(component) {
+            let rel_offset = out.len().saturating_sub(base);
+            write_usize_word_at(out, head_cursor, rel_offset);
+            head_cursor = head_cursor.saturating_add(WORD);
+            write_dynamic_value(out, field, component);
+        } else {
+            let written = write_static_value(out, head_cursor, field, component);
+            head_cursor = head_cursor.saturating_add(written);
+        }
+    }
+}
+
+fn write_array_body(out: &mut Vec<u8>, items: &[AbiValue], element: &AbiShape) {
+    if items.is_empty() {
+        return;
+    }
+    let base = out.len();
+    if is_dynamic(element) {
+        let heads_len = items.len().saturating_mul(WORD);
+        out.resize(base.saturating_add(heads_len), 0);
+        let mut head_cursor = base;
+        for item in items {
+            let rel_offset = out.len().saturating_sub(base);
+            write_usize_word_at(out, head_cursor, rel_offset);
+            head_cursor = head_cursor.saturating_add(WORD);
+            write_dynamic_value(out, item, element);
+        }
+    } else {
+        let elem_size = static_size(element).unwrap_or(0);
+        let total = items.len().saturating_mul(elem_size);
+        out.resize(base.saturating_add(total), 0);
+        let mut cursor = base;
+        for item in items {
+            let written = write_static_value(out, cursor, item, element);
+            cursor = cursor.saturating_add(written);
+        }
+    }
+}
+
+fn write_dynamic_value(out: &mut Vec<u8>, value: &AbiValue, shape: &AbiShape) {
+    match (shape, value) {
+        (AbiShape::Scalar(AbiScalar::Bytes), AbiValue::Bytes(raw)) => {
+            write_dynamic_bytes(out, raw.as_ref());
+        }
+        (AbiShape::Scalar(AbiScalar::String), AbiValue::Text(text)) => {
+            write_dynamic_bytes(out, text.as_bytes());
+        }
+        (AbiShape::Array(element), AbiValue::Array(items)) => {
+            out.extend_from_slice(&U256::from(items.len()).to_be_bytes::<WORD>());
+            write_array_body(out, items, element);
+        }
+        (AbiShape::FixedArray(element, _), AbiValue::Array(items)) => {
+            write_array_body(out, items, element);
+        }
+        (AbiShape::Tuple(components), AbiValue::Tuple(fields)) => {
+            write_tuple_fields(out, fields, components);
+        }
+        _ => {}
+    }
+}
+
+fn write_static_value(out: &mut [u8], pos: usize, value: &AbiValue, shape: &AbiShape) -> usize {
+    match (shape, value) {
+        (AbiShape::Scalar(AbiScalar::Bool), AbiValue::Bool(flag)) => {
+            if let Some(slot) = out.get_mut(pos.saturating_add(31)) {
+                *slot = u8::from(*flag);
+            }
+            WORD
+        }
+        (AbiShape::Scalar(AbiScalar::Uint(_)), AbiValue::Uint(word, _)) => {
+            write_word_at(out, pos, &word.to_be_bytes::<WORD>());
+            WORD
+        }
+        (AbiShape::Scalar(AbiScalar::Int(_)), AbiValue::Int(word, _)) => {
+            write_word_at(out, pos, &word.into_raw().to_be_bytes::<WORD>());
+            WORD
+        }
+        (AbiShape::Scalar(AbiScalar::Address), AbiValue::Address(addr)) => {
+            if let Some(slot) = out.get_mut(pos.saturating_add(12)..pos.saturating_add(WORD)) {
+                slot.copy_from_slice(addr.as_slice());
+            }
+            WORD
+        }
+        (AbiShape::Scalar(AbiScalar::FixedBytes(_)), AbiValue::FixedBytes(word, _)) => {
+            write_word_at(out, pos, &word.0);
+            WORD
+        }
+        (AbiShape::FixedArray(element, _), AbiValue::Array(items)) => {
+            let mut cursor = pos;
+            for item in items {
+                let written = write_static_value(out, cursor, item, element);
+                cursor = cursor.saturating_add(written);
+            }
+            cursor.saturating_sub(pos)
+        }
+        (AbiShape::Tuple(components), AbiValue::Tuple(fields)) => {
+            let mut cursor = pos;
+            if is_positional_tuple(fields, components) {
+                for ((_, component), (_, field)) in components.iter().zip(fields) {
+                    let written = write_static_value(out, cursor, field, component);
+                    cursor = cursor.saturating_add(written);
+                }
+            } else {
+                let named_map: Option<BTreeMap<&str, &AbiValue>> = (fields.len() > 16).then(|| {
+                    fields
+                        .iter()
+                        .filter_map(|(name, field)| name.as_deref().map(|n| (n, field)))
+                        .collect()
+                });
+                for (name, component) in components {
+                    let Some(name) = name.as_deref() else {
+                        continue;
+                    };
+                    if let Some(field) = lookup_named_field(fields, named_map.as_ref(), name) {
+                        let written = write_static_value(out, cursor, field, component);
+                        cursor = cursor.saturating_add(written);
+                    }
+                }
+            }
+            cursor.saturating_sub(pos)
+        }
+        _ => 0,
     }
 }
 
@@ -1326,15 +1884,9 @@ mod tests {
         gapped.extend(word(0));
         gapped.extend(word(1));
         gapped.extend(word(3));
-        // The layout pass itself refuses them, before the decoder could follow the offsets
-        // (the re-encode comparison alone would refuse them too, but only after decoding).
-        let layout = |data: &[u8]| {
-            canonical_length(
-                || components(&outputs).iter().map(|(_, shape)| shape),
-                data,
-                0,
-            )
-        };
+        // The single-pass decoder itself refuses them before expanding aliased offsets.
+        let layout =
+            |data: &[u8]| decode_tuple_sequence(components(&outputs), data, 0).map(|(_, len)| len);
         assert_eq!(layout(&canonical), Some(canonical.len()));
         for data in [aliased, backward, gapped] {
             assert_eq!(layout(&data), None);
@@ -1702,6 +2254,556 @@ mod tests {
         })
     }
 
+    /// Independent `alloy-dyn-abi` reference decoder replicating the canonical round-trip check
+    /// (`abi_decode_sequence` + `abi_encode_sequence == data` + strict width checks).
+    fn reference_decode_outputs(
+        data: &[u8],
+        outputs: &AbiShape,
+    ) -> Result<AbiValue, AbiShapeError> {
+        let _components = validate_sequence(outputs)?;
+        let undecodable = || AbiShapeError::Decode {
+            ty: type_name(outputs),
+        };
+        let decoded = to_dyn_sol_type(outputs)
+            .abi_decode_sequence(data)
+            .map_err(|_| undecodable())?;
+        if decoded.abi_encode_sequence().as_deref() != Some(data) {
+            return Err(undecodable());
+        }
+        let AbiValue::Tuple(mut values) =
+            reference_abi_value(decoded, outputs).ok_or_else(undecodable)?
+        else {
+            return Err(undecodable());
+        };
+        if values.len() == 1
+            && let Some((_, only)) = values.pop()
+        {
+            return Ok(only);
+        }
+        Ok(AbiValue::Tuple(values))
+    }
+
+    fn reference_abi_value(value: DynSolValue, shape: &AbiShape) -> Option<AbiValue> {
+        Some(match (shape, value) {
+            (AbiShape::Scalar(AbiScalar::Bool), DynSolValue::Bool(flag)) => AbiValue::Bool(flag),
+            (AbiShape::Scalar(AbiScalar::Uint(bits)), DynSolValue::Uint(word, _))
+                if word.bit_len() <= usize::from(*bits) =>
+            {
+                AbiValue::Uint(word, *bits)
+            }
+            (AbiShape::Scalar(AbiScalar::Int(bits)), DynSolValue::Int(word, _))
+                if fits_signed(word, *bits) =>
+            {
+                AbiValue::Int(word, *bits)
+            }
+            (AbiShape::Scalar(AbiScalar::Address), DynSolValue::Address(address)) => {
+                AbiValue::Address(address)
+            }
+            (AbiShape::Scalar(AbiScalar::FixedBytes(len)), DynSolValue::FixedBytes(word, _))
+                if tail_is_zero(&word, *len) =>
+            {
+                AbiValue::FixedBytes(word, *len)
+            }
+            (AbiShape::Scalar(AbiScalar::Bytes), DynSolValue::Bytes(raw)) => {
+                AbiValue::Bytes(Bytes::from(raw))
+            }
+            (AbiShape::Scalar(AbiScalar::String), DynSolValue::String(text)) => {
+                AbiValue::Text(text)
+            }
+            (AbiShape::Array(element), DynSolValue::Array(items))
+            | (AbiShape::FixedArray(element, _), DynSolValue::FixedArray(items)) => {
+                AbiValue::Array(
+                    items
+                        .into_iter()
+                        .map(|item| reference_abi_value(item, element))
+                        .collect::<Option<_>>()?,
+                )
+            }
+            (AbiShape::Tuple(components), DynSolValue::Tuple(items))
+                if components.len() == items.len() =>
+            {
+                AbiValue::Tuple(
+                    components
+                        .iter()
+                        .zip(items)
+                        .map(|((name, component), item)| {
+                            Some((
+                                name.as_deref().map(String::from),
+                                reference_abi_value(item, component)?,
+                            ))
+                        })
+                        .collect::<Option<_>>()?,
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    /// Independent `alloy-dyn-abi` reference call encoder via `encode_value`.
+    fn reference_encode_call(
+        selector: [u8; 4],
+        args: &[AbiValue],
+        inputs: &AbiShape,
+    ) -> Result<Bytes, AbiShapeError> {
+        let params = validate_sequence(inputs)?;
+        let mut encoder = Encoder::default();
+        if params.len() != args.len() {
+            return Err(encoder.mismatch(Mismatch::Length {
+                expected: params.len(),
+                found: args.len(),
+            }));
+        }
+        let values = params
+            .iter()
+            .zip(args)
+            .enumerate()
+            .map(|(position, ((name, param), arg))| {
+                encoder.enter(name.as_deref(), position, |enc| enc.value(arg, param))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut calldata = selector.to_vec();
+        calldata.extend(DynSolValue::Tuple(values).abi_encode_params());
+        Ok(Bytes::from(calldata))
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential test exercises all Solidity scalar, array, and named-tuple cases"
+    )]
+    fn abi_shape_differential_decode_and_encode_match_alloy_reference() {
+        let sel = [0x12, 0x34, 0x56, 0x78];
+
+        // 1. All scalar widths + boundary values (int8/int24/int256 min/max, bytes1/bytes4/bytes32,
+        //    bytes 0/1/31/32/33/65, UTF-8 string).
+        let scalars_shape = AbiShape::Tuple(vec![
+            (Some(String::from("b")), AbiShape::Scalar(AbiScalar::Bool)),
+            (
+                Some(String::from("a")),
+                AbiShape::Scalar(AbiScalar::Address),
+            ),
+            (
+                Some(String::from("u8")),
+                AbiShape::Scalar(AbiScalar::Uint(8)),
+            ),
+            (
+                Some(String::from("u128")),
+                AbiShape::Scalar(AbiScalar::Uint(128)),
+            ),
+            (
+                Some(String::from("u256")),
+                AbiShape::Scalar(AbiScalar::Uint(256)),
+            ),
+            (
+                Some(String::from("i8_min")),
+                AbiShape::Scalar(AbiScalar::Int(8)),
+            ),
+            (
+                Some(String::from("i8_max")),
+                AbiShape::Scalar(AbiScalar::Int(8)),
+            ),
+            (
+                Some(String::from("i24_neg")),
+                AbiShape::Scalar(AbiScalar::Int(24)),
+            ),
+            (
+                Some(String::from("i24_pos")),
+                AbiShape::Scalar(AbiScalar::Int(24)),
+            ),
+            (
+                Some(String::from("i256_min")),
+                AbiShape::Scalar(AbiScalar::Int(256)),
+            ),
+            (
+                Some(String::from("fb1")),
+                AbiShape::Scalar(AbiScalar::FixedBytes(1)),
+            ),
+            (
+                Some(String::from("fb4")),
+                AbiShape::Scalar(AbiScalar::FixedBytes(4)),
+            ),
+            (
+                Some(String::from("fb32")),
+                AbiShape::Scalar(AbiScalar::FixedBytes(32)),
+            ),
+            (
+                Some(String::from("raw0")),
+                AbiShape::Scalar(AbiScalar::Bytes),
+            ),
+            (
+                Some(String::from("raw33")),
+                AbiShape::Scalar(AbiScalar::Bytes),
+            ),
+            (
+                Some(String::from("txt")),
+                AbiShape::Scalar(AbiScalar::String),
+            ),
+        ]);
+        let scalars_args = vec![
+            AbiValue::Bool(true),
+            AbiValue::Address(HOLDER),
+            AbiValue::Uint(U256::from(255_u64), 8),
+            AbiValue::Uint(U256::from(u128::MAX), 128),
+            AbiValue::Uint(U256::MAX, 256),
+            AbiValue::Int(I256::try_from(-128_i64).expect("i8 min"), 8),
+            AbiValue::Int(I256::try_from(127_i64).expect("i8 max"), 8),
+            AbiValue::Int(I256::try_from(-8_388_608_i64).expect("i24 min"), 24),
+            AbiValue::Int(I256::try_from(8_388_607_i64).expect("i24 max"), 24),
+            AbiValue::Int(I256::MIN, 256),
+            AbiValue::FixedBytes(B256::right_padding_from(&[0xfe]), 1),
+            AbiValue::FixedBytes(B256::right_padding_from(&[0xde, 0xad, 0xbe, 0xef]), 4),
+            AbiValue::FixedBytes(B256::repeat_byte(0xa5), 32),
+            AbiValue::Bytes(Bytes::new()),
+            AbiValue::Bytes(Bytes::from(vec![0x5a; 33])),
+            AbiValue::Text(String::from("glacier-ledger-€-🚀")),
+        ];
+        let fast_call = encode_call(sel, &scalars_args, &scalars_shape).expect("fast encode");
+        let ref_call =
+            reference_encode_call(sel, &scalars_args, &scalars_shape).expect("ref encode");
+        assert_eq!(fast_call, ref_call, "scalar call encoding parity");
+        let body = fast_call.get(4..).expect("selector prefix");
+        assert_eq!(
+            decode_outputs(body, &scalars_shape),
+            reference_decode_outputs(body, &scalars_shape),
+            "scalar output decoding parity"
+        );
+
+        // 2. Fixed array of dynamic elements (`bytes[2]`, `tuple(address, bytes)[2]`) + dynamic
+        //    array of dynamic structs + nested static/dynamic tuples.
+        let dyn_struct = AbiShape::Tuple(vec![
+            (
+                Some(String::from("who")),
+                AbiShape::Scalar(AbiScalar::Address),
+            ),
+            (
+                Some(String::from("payload")),
+                AbiShape::Scalar(AbiScalar::Bytes),
+            ),
+        ]);
+        let complex_shape = AbiShape::Tuple(vec![
+            (
+                Some(String::from("fixed_bytes_arr")),
+                AbiShape::FixedArray(Box::new(AbiShape::Scalar(AbiScalar::Bytes)), 2),
+            ),
+            (
+                Some(String::from("fixed_struct_arr")),
+                AbiShape::FixedArray(Box::new(dyn_struct.clone()), 2),
+            ),
+            (
+                Some(String::from("dyn_struct_arr")),
+                AbiShape::Array(Box::new(dyn_struct)),
+            ),
+            (
+                Some(String::from("empty_arr")),
+                AbiShape::Array(Box::new(AbiShape::Scalar(AbiScalar::String))),
+            ),
+        ]);
+        let make_struct = |addr: Address, raw: &'static [u8]| {
+            named(vec![
+                ("who", AbiValue::Address(addr)),
+                ("payload", AbiValue::Bytes(Bytes::from_static(raw))),
+            ])
+        };
+        let complex_args = vec![
+            AbiValue::Array(vec![
+                AbiValue::Bytes(Bytes::from_static(b"a")),
+                AbiValue::Bytes(Bytes::from_static(b"01234567890123456789012345678901")),
+            ]),
+            AbiValue::Array(vec![
+                make_struct(HOLDER, b"\x01\x02"),
+                make_struct(TOKEN, b""),
+            ]),
+            AbiValue::Array(vec![
+                make_struct(TOKEN, b"\xff\xee\xdd"),
+                make_struct(HOLDER, b"hello world"),
+            ]),
+            AbiValue::Array(Vec::new()),
+        ];
+        let fast_complex = encode_call(sel, &complex_args, &complex_shape).expect("fast complex");
+        let ref_complex =
+            reference_encode_call(sel, &complex_args, &complex_shape).expect("ref complex");
+        assert_eq!(fast_complex, ref_complex, "complex call encoding parity");
+        let complex_body = fast_complex.get(4..).expect("selector prefix");
+        assert_eq!(
+            decode_outputs(complex_body, &complex_shape),
+            reference_decode_outputs(complex_body, &complex_shape),
+            "complex output decoding parity"
+        );
+
+        // 3. Large (>16 fields) shuffled named tuple exercising the BTreeMap lookup branch.
+        let large_components: Vec<(Option<String>, AbiShape)> = (0..20_usize)
+            .map(|idx| {
+                let shape = if idx.is_multiple_of(5) {
+                    AbiShape::Scalar(AbiScalar::Bytes)
+                } else {
+                    AbiShape::Scalar(AbiScalar::Uint(256))
+                };
+                (Some(format!("field_{idx:02}")), shape)
+            })
+            .collect();
+        let large_tuple_shape = AbiShape::Tuple(vec![(
+            Some(String::from("big")),
+            AbiShape::Tuple(large_components),
+        )]);
+        let large_fields: Vec<(Option<String>, AbiValue)> = (0..20_usize)
+            .rev()
+            .map(|idx| {
+                let val = if idx.is_multiple_of(5) {
+                    AbiValue::Bytes(Bytes::from(vec![u8::try_from(idx).expect("small"); 3]))
+                } else {
+                    AbiValue::Uint(U256::from(idx), 256)
+                };
+                (Some(format!("field_{idx:02}")), val)
+            })
+            .collect();
+        let large_args = vec![AbiValue::Tuple(large_fields)];
+        let fast_large = encode_call(sel, &large_args, &large_tuple_shape).expect("fast large");
+        let ref_large =
+            reference_encode_call(sel, &large_args, &large_tuple_shape).expect("ref large");
+        assert_eq!(
+            fast_large, ref_large,
+            "large shuffled tuple encoding parity"
+        );
+        let large_body = fast_large.get(4..).expect("selector prefix");
+        assert_eq!(
+            decode_outputs(large_body, &large_tuple_shape),
+            reference_decode_outputs(large_body, &large_tuple_shape),
+            "large tuple decoding parity"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "adversarial test exercises all non-canonical ABI rejection categories"
+    )]
+    fn abi_shape_adversarial_non_canonical_payloads_match_reference_reject() {
+        // A. Dirty upper bits on uint8, bool, address, int24, bytes4.
+        let int24_shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Int(24)))]);
+        let neg_60_canonical = encode_call(
+            [0; 4],
+            &[AbiValue::Int(I256::try_from(-60_i64).expect("fits"), 24)],
+            &int24_shape,
+        )
+        .expect("encode")
+        .slice(4..);
+        assert_eq!(
+            decode_outputs(&neg_60_canonical, &int24_shape),
+            reference_decode_outputs(&neg_60_canonical, &int24_shape)
+        );
+        // Corrupt sign-extension padding on negative int24 (`0xfe` instead of `0xff`) and on
+        // positive int24 (`0x01` in byte 0).
+        let mut neg_60_bad_sign = neg_60_canonical.to_vec();
+        if let Some(b) = neg_60_bad_sign.get_mut(0) {
+            *b = 0xfe;
+        }
+        let mut neg_60_zero_pad = neg_60_canonical.to_vec();
+        if let Some(pad) = neg_60_zero_pad.get_mut(..29) {
+            pad.fill(0x00);
+        }
+        let mut pos_60_dirty = [0_u8; 32];
+        if let Some(b) = pos_60_dirty.get_mut(31) {
+            *b = 60;
+        }
+        if let Some(b) = pos_60_dirty.get_mut(28) {
+            *b = 0xff;
+        }
+        for bad in [
+            &neg_60_bad_sign[..],
+            &neg_60_zero_pad[..],
+            &pos_60_dirty[..],
+        ] {
+            assert_eq!(
+                decode_outputs(bad, &int24_shape).map_err(|e| e.diag_code()),
+                Err(DiagCode::E3004),
+                "int24 bad padding rejected"
+            );
+            assert_eq!(
+                reference_decode_outputs(bad, &int24_shape).map_err(|e| e.diag_code()),
+                Err(DiagCode::E3004),
+                "reference agrees on int24 reject"
+            );
+        }
+
+        // B. Dirty trailing zero-padding on fixed `bytes4`, dynamic `bytes`, and `string`,
+        //    plus invalid UTF-8 in `string`.
+        let fb4_shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::FixedBytes(4)))]);
+        let mut fb4_dirty = [0_u8; 32];
+        if let Some(b) = fb4_dirty.get_mut(0) {
+            *b = 0xaa;
+        }
+        if let Some(b) = fb4_dirty.get_mut(4) {
+            *b = 0x01;
+        }
+        assert_eq!(
+            decode_outputs(&fb4_dirty, &fb4_shape).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+        assert_eq!(
+            reference_decode_outputs(&fb4_dirty, &fb4_shape).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+
+        let bytes_shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::Bytes))]);
+        let mut dyn_bytes = encode_call(
+            [0; 4],
+            &[AbiValue::Bytes(Bytes::from_static(b"abc"))],
+            &bytes_shape,
+        )
+        .expect("encode")
+        .slice(4..)
+        .to_vec();
+        // Payload is at offset 64..67; padding is 67..96. Set byte 67 = 1.
+        if let Some(b) = dyn_bytes.get_mut(67) {
+            *b = 1;
+        }
+        assert_eq!(
+            decode_outputs(&dyn_bytes, &bytes_shape).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+        assert_eq!(
+            reference_decode_outputs(&dyn_bytes, &bytes_shape).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+
+        let string_shape = AbiShape::Tuple(vec![(None, AbiShape::Scalar(AbiScalar::String))]);
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend(word(32));
+        bad_utf8.extend(word(2));
+        let mut w = [0_u8; 32];
+        if let Some(head) = w.get_mut(..2) {
+            head.copy_from_slice(&[0xff, 0xfe]);
+        }
+        bad_utf8.extend(w);
+        assert_eq!(
+            decode_outputs(&bad_utf8, &string_shape).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+        assert_eq!(
+            reference_decode_outputs(&bad_utf8, &string_shape).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+
+        // C. Truncated dynamic array, swapped dynamic offsets, trailing bytes, non-empty empty-tuple.
+        let two_bytes_shape = AbiShape::Tuple(vec![
+            (Some(String::from("a")), AbiShape::Scalar(AbiScalar::Bytes)),
+            (Some(String::from("b")), AbiShape::Scalar(AbiScalar::Bytes)),
+        ]);
+        let valid_two = encode_call(
+            [0; 4],
+            &[
+                AbiValue::Bytes(Bytes::from_static(b"first")),
+                AbiValue::Bytes(Bytes::from_static(b"second")),
+            ],
+            &two_bytes_shape,
+        )
+        .expect("encode")
+        .slice(4..)
+        .to_vec();
+        // Swap the two head offsets (128, 64 instead of 64, 128).
+        let mut swapped = valid_two.clone();
+        if let Some(h0) = swapped.get_mut(..32) {
+            h0.copy_from_slice(&word(128));
+        }
+        if let Some(h1) = swapped.get_mut(32..64) {
+            h1.copy_from_slice(&word(64));
+        }
+        assert_eq!(
+            decode_outputs(&swapped, &two_bytes_shape).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+        assert_eq!(
+            reference_decode_outputs(&swapped, &two_bytes_shape).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+
+        // Truncate at every prefix length.
+        for cut in 0..valid_two.len() {
+            let prefix = valid_two.get(..cut).expect("prefix");
+            assert_eq!(
+                decode_outputs(prefix, &two_bytes_shape).map_err(|e| e.diag_code()),
+                Err(DiagCode::E3004),
+                "cut {cut}"
+            );
+            assert_eq!(
+                reference_decode_outputs(prefix, &two_bytes_shape).map_err(|e| e.diag_code()),
+                Err(DiagCode::E3004),
+                "ref cut {cut}"
+            );
+        }
+
+        // Trailing byte on empty output tuple.
+        let empty_tuple = AbiShape::Tuple(Vec::new());
+        assert_eq!(
+            decode_outputs(&[0], &empty_tuple).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+        assert_eq!(
+            reference_decode_outputs(&[0], &empty_tuple).map_err(|e| e.diag_code()),
+            Err(DiagCode::E3004)
+        );
+    }
+
+    #[test]
+    fn abi_shape_encode_call_errors_match_reference() {
+        let allocate = function(ALLOCATE);
+        let cases: Vec<Vec<AbiValue>> = vec![
+            // Wrong top-level arity
+            vec![uint(1, 256)],
+            // Wrong scalar kind
+            vec![
+                AbiValue::Bool(true),
+                AbiValue::Array(Vec::new()),
+                uint(1, 256),
+            ],
+            // Out of range uint8
+            vec![uint(1, 256), AbiValue::Array(Vec::new()), uint(256, 256)],
+            // Missing named field
+            vec![
+                uint(1, 256),
+                AbiValue::Array(vec![named(vec![("chainId", uint(8453, 256))])]),
+                uint(1, 256),
+            ],
+            // Extra named field
+            vec![
+                uint(1, 256),
+                AbiValue::Array(vec![named(vec![
+                    ("chainId", uint(8453, 256)),
+                    ("recipient", AbiValue::Address(HOLDER)),
+                    ("data", AbiValue::Bytes(Bytes::new())),
+                    ("z_extra", uint(0, 256)),
+                    ("a_extra", uint(0, 256)),
+                ])]),
+                uint(1, 256),
+            ],
+            // Mixed named and positional fields
+            vec![
+                uint(1, 256),
+                AbiValue::Array(vec![AbiValue::Tuple(vec![
+                    (Some(String::from("chainId")), uint(8453, 256)),
+                    (None, AbiValue::Address(HOLDER)),
+                ])]),
+                uint(1, 256),
+            ],
+            // Duplicate named field
+            vec![
+                uint(1, 256),
+                AbiValue::Array(vec![named(vec![
+                    ("chainId", uint(8453, 256)),
+                    ("chainId", uint(1, 256)),
+                ])]),
+                uint(1, 256),
+            ],
+        ];
+        for args in cases {
+            assert_eq!(
+                encode_call(allocate.selector, &args, &allocate.inputs),
+                reference_encode_call(allocate.selector, &args, &allocate.inputs),
+                "error parity for args {args:?}"
+            );
+        }
+    }
+
     proptest! {
         #[test]
         fn abi_shape_encode_then_decode_round_trips(cases in vec(case(), 1..4)) {
@@ -1714,18 +2816,54 @@ mod tests {
                 })
                 .unzip();
             let outputs = AbiShape::Tuple(shapes);
-            let sequence = AbiValue::Tuple(values);
-            let data = encode_value(&sequence, &outputs)
-                .expect("encodes")
-                .abi_encode_sequence()
-                .expect("a tuple is a sequence");
-            let expected = match sequence {
+            let args: Vec<AbiValue> = values.iter().map(|(_, v)| v.clone()).collect();
+            let sel = [0xaa, 0xbb, 0xcc, 0xdd];
+            let fast_call = encode_call(sel, &args, &outputs).expect("fast encode");
+            let ref_call = reference_encode_call(sel, &args, &outputs).expect("ref encode");
+            prop_assert_eq!(&fast_call, &ref_call);
+
+            let data = fast_call.get(4..).expect("selector");
+            let expected = match AbiValue::Tuple(values) {
                 AbiValue::Tuple(mut fields) if fields.len() == 1 => {
                     fields.pop().map(|(_, only)| only).expect("one field")
                 }
                 other => other,
             };
-            prop_assert_eq!(decode_outputs(&data, &outputs), Ok(expected));
+            let fast_dec = decode_outputs(data, &outputs);
+            let ref_dec = reference_decode_outputs(data, &outputs);
+            prop_assert_eq!(&fast_dec, &Ok(expected));
+            prop_assert_eq!(fast_dec, ref_dec);
+        }
+
+        #[test]
+        fn abi_shape_mutated_payload_matches_reference(
+            cases in vec(case(), 1..3),
+            flip_idx in any::<usize>(),
+            flip_mask in 1_u8..=255_u8,
+        ) {
+            let (shapes, values): (Vec<_>, Vec<_>) = cases
+                .into_iter()
+                .enumerate()
+                .map(|(index, (shape, value))| {
+                    let name = format!("out{index}");
+                    ((Some(name.clone()), shape), (Some(name), value))
+                })
+                .unzip();
+            let outputs = AbiShape::Tuple(shapes);
+            let args: Vec<AbiValue> = values.into_iter().map(|(_, v)| v).collect();
+            let mut mutated = encode_call([0; 4], &args, &outputs)
+                .expect("encodes")
+                .slice(4..)
+                .to_vec();
+            if !mutated.is_empty() {
+                let pos = flip_idx.checked_rem(mutated.len()).unwrap_or(0);
+                if let Some(slot) = mutated.get_mut(pos) {
+                    *slot ^= flip_mask;
+                }
+            }
+            let fast = decode_outputs(&mutated, &outputs);
+            let reference = reference_decode_outputs(&mutated, &outputs);
+            prop_assert_eq!(fast, reference);
         }
     }
 }
