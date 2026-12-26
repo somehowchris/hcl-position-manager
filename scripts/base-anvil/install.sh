@@ -34,7 +34,28 @@ esac
 
 HOME_DIR=${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}
 DEST=$HOME_DIR/$VERSION
-TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+TMP=$(mktemp -d)
+ATTEST_PIDS=()
+CLEANED=0
+
+cleanup() {
+  if [ "$CLEANED" -eq 1 ]; then
+    return
+  fi
+  CLEANED=1
+  local pid
+  for pid in "${ATTEST_PIDS[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  for pid in "${ATTEST_PIDS[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  ATTEST_PIDS=()
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "downloading $ASSET"
 curl -fsSL -o "$TMP/$ASSET" "https://github.com/$REPO/releases/download/$VERSION/$ASSET"
@@ -52,11 +73,25 @@ if [ "${BASE_ANVIL_SKIP_ATTESTATION:-0}" = "1" ]; then
   echo "WARNING: build provenance NOT verified (BASE_ANVIL_SKIP_ATTESTATION=1)" >&2
 else
   command -v gh >/dev/null 2>&1 || { echo "gh is required to verify build provenance (or set BASE_ANVIL_SKIP_ATTESTATION=1)" >&2; exit 1; }
-  for b in anvil cast forge chisel; do
+  ATTEST_BINS=(anvil cast forge chisel)
+  for b in "${ATTEST_BINS[@]}"; do
     echo "verifying provenance of $b"
     gh attestation verify "$TMP/x/$b" --repo "$REPO" --source-ref "refs/tags/$VERSION" \
-      --source-digest "$SOURCE_COMMIT" --signer-workflow "$WORKFLOW" >/dev/null
+      --source-digest "$SOURCE_COMMIT" --signer-workflow "$WORKFLOW" >/dev/null 2>"$TMP/attest-$b.err" &
+    ATTEST_PIDS+=("$!")
   done
+  ATTEST_RC=0
+  for i in "${!ATTEST_BINS[@]}"; do
+    b="${ATTEST_BINS[$i]}"
+    pid="${ATTEST_PIDS[$i]}"
+    if ! wait "$pid"; then
+      echo "provenance verification failed for $b" >&2
+      cat "$TMP/attest-$b.err" >&2 || true
+      ATTEST_RC=1
+    fi
+  done
+  ATTEST_PIDS=()
+  [ "$ATTEST_RC" -eq 0 ] || exit "$ATTEST_RC"
 fi
 
 mkdir -p "$DEST"
@@ -65,7 +100,11 @@ for b in anvil cast forge chisel; do install -m 0755 "$TMP/x/$b" "$DEST/$b"; don
 # `anvil --base` enables the Base precompiles; this wrapper makes that the default.
 printf '#!/usr/bin/env bash\nexec "%s/anvil" --base "$@"\n' "$DEST" > "$DEST/base-anvil"; chmod 0755 "$DEST/base-anvil"
 # Checksums of what was just verified and installed, in `sha256sum -c` format, written atomically.
-for b in anvil cast forge chisel base-anvil; do printf '%s  %s\n' "$(sha256 "$DEST/$b")" "$b"; done > "$DEST/SHA256SUMS.tmp"
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$DEST" && sha256sum anvil cast forge chisel base-anvil) > "$DEST/SHA256SUMS.tmp"
+else
+  (cd "$DEST" && shasum -a 256 anvil cast forge chisel base-anvil) > "$DEST/SHA256SUMS.tmp"
+fi
 mv "$DEST/SHA256SUMS.tmp" "$DEST/SHA256SUMS"
 
 echo

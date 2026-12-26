@@ -45,41 +45,351 @@ CHAIN=8453; COOLDOWN_MARGIN=60
 ALLOCATE='allocate(uint256,(uint256,uint128,uint256,uint256)[],(uint256,uint256,uint256,(address,uint128,bytes)[])[],address)'
 CLAIM='claimRewards(uint256,(uint256,uint256,uint256,address,(address,uint256)[],(address,uint256,uint256)[])[],address)'
 SWAP_IN='f((address[],address,(uint8,uint256),bool,uint256,address))'   # SwapExactInParams
+# Precomputed 4-byte error selectors and ClaimFees event topic (matching `cast sig` / `cast keccak`).
+ERR_PERIOD_TOO_LONG=0xb0f8f3e6          # StakingPeriodTooLong()
+ERR_PERIOD_NOT_FUTURE=0x478b3940        # StakingPeriodNotInFuture()
+ERR_COOLDOWN_ACTIVE=0xaa9a98df          # CooldownActive()
+ERR_CHAIN_ALLOC_MISMATCH=0x77c522ea     # ChainAllocationMismatch(uint256)
+ERR_GAUGES_UNSORTED=0xd8af40c5          # GaugesNotStrictlyAscending()
+ERR_NOT_AUTHORIZED=0xea8e4eb5           # NotAuthorized()
+ERR_INSUFFICIENT_BAL=0x897f6c58         # InsufficientBalance(address)
+TOPIC_CLAIM_FEES=0x03b031f5c39fe0dd2d6857f1cfe1a48d30aeddd78cea5fcf92a8f792c77cdc53
+
 WORK=$(mktemp -d)
+APID=""
+RPC_HELPER_PID=""
+RPC_IN=""
+RPC_OUT=""
+CLEANED=0
+
+cleanup() {
+  if [ "$CLEANED" -eq 1 ]; then
+    return
+  fi
+  CLEANED=1
+  if [ -n "${RPC_IN:-}" ]; then
+    exec {RPC_IN}>&- 2>/dev/null || true
+    RPC_IN=""
+  fi
+  if [ -n "${RPC_OUT:-}" ]; then
+    exec {RPC_OUT}<&- 2>/dev/null || true
+    RPC_OUT=""
+  fi
+  if [ -n "${RPC_HELPER_PID:-}" ]; then
+    kill "$RPC_HELPER_PID" 2>/dev/null || true
+    wait "$RPC_HELPER_PID" 2>/dev/null || true
+    RPC_HELPER_PID=""
+  fi
+  if [ -n "${APID:-}" ]; then
+    kill "$APID" 2>/dev/null || true
+    wait "$APID" 2>/dev/null || true
+    APID=""
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+probe_node_ready() {
+  local body='{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
+  local status_line="" line="" resp="" rc=0
+  { exec 3<>"/dev/tcp/127.0.0.1/$PORT"; } 2>/dev/null || return 1
+  if ! printf 'POST / HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' \
+    "$PORT" "${#body}" "$body" >&3 2>/dev/null; then
+    exec 3<&- 3>&- 2>/dev/null || true
+    return 1
+  fi
+  if ! IFS= read -r -t 2 status_line <&3 2>/dev/null; then
+    exec 3<&- 3>&- 2>/dev/null || true
+    return 1
+  fi
+  status_line=${status_line%$'\r'}
+  while :; do
+    line=""
+    if IFS= read -r -t 2 line <&3 2>/dev/null; then
+      resp+="$line"
+    else
+      rc=$?
+      if (( rc > 128 )); then
+        exec 3<&- 3>&- 2>/dev/null || true
+        return 1
+      fi
+      resp+="$line"
+      break
+    fi
+  done
+  exec 3<&- 3>&- 2>/dev/null || true
+  [[ "$status_line" =~ ^HTTP/[0-9.]+[[:space:]]+200([[:space:]]|$) ]] || return 1
+  [[ "$resp" =~ \"result\"[[:space:]]*:[[:space:]]*\"0x[0-9a-fA-F]+\" ]] || return 1
+}
 
 "$ANVIL" --base --fork-url "$RPC" --port "$PORT" --silent &
-APID=$!; trap 'kill $APID 2>/dev/null || true; rm -rf "$WORK"' EXIT
-for _ in $(seq 1 60); do "$CAST" block-number --rpc-url $L >/dev/null 2>&1 && break; sleep 0.5; done
+APID=$!
 
-one()  { "$CAST" call "$@" --rpc-url $L | head -1 | awk '{print $1}'; }
-many() { "$CAST" call "$@" --rpc-url $L | sed -E 's/ \[[^]]*\]//g' | tr -d '(),[]' | tr '\n' ' '; }
-now()  { "$CAST" block latest -f timestamp --rpc-url $L | awk '{print $1}'; }
-calc() { python3 -I -c "print($1)"; }
+ready=0
+for (( i = 0; i < 1500; i++ )); do
+  if ! kill -0 "$APID" 2>/dev/null; then
+    echo "   FAIL: local fork node exited before becoming ready" >&2
+    exit 1
+  fi
+  if probe_node_ready; then
+    ready=1
+    break
+  fi
+  sleep 0.02
+done
+[ "$ready" -eq 1 ] || { echo "   FAIL: local fork node timed out on 127.0.0.1:$PORT" >&2; exit 1; }
+
+# Persistent HTTP/1.1 keep-alive JSON-RPC + 256-bit arithmetic + receipt helper (stdlib only).
+coproc RPCH {
+  exec python3 -I -u -c '
+import http.client
+import json
+import sys
+
+PORT = int(sys.argv[1])
+CONN = None
+REQ_ID = 0
+
+SELECTORS = {
+    "allocationCooldown()(uint48)": ("0x6f5aa6ab", (), ("uint",)),
+    "maxGauges()(uint256)": ("0x9fc2592d", (), ("uint",)),
+    "balanceOf(address)(uint256)": ("0x70a08231", ("addr",), ("uint",)),
+    "allowance(address,address)(uint256)": ("0xdd62ed3e", ("addr", "addr"), ("uint",)),
+    "allocationChainAmounts(uint256,uint256)(uint128)": ("0x785a2a0c", ("uint", "uint"), ("uint",)),
+    "allocations(uint256,address)(uint128)": ("0x1c3a964f", ("uint", "addr"), ("uint",)),
+    "votingRewardsManager()(address)": ("0x5fa5425b", (), ("addr",)),
+    "tokenSnapshot(uint256)(uint128,uint48,bool)": ("0xcc0e7aeb", ("uint",), ("uint", "uint", "bool")),
+    "staked(uint256)((uint128,uint48,bool))": ("0x5e1bef32", ("uint",), ("uint", "uint", "bool")),
+    "tokenStates(uint256)(address,uint48,bool,uint128)": ("0xaa9f3eca", ("uint",), ("addr", "uint", "bool", "uint")),
+    "earnedFees(uint256,uint256)(uint256,uint256)": ("0x2dd842e6", ("uint", "uint"), ("uint", "uint")),
+}
+
+def get_conn():
+    global CONN
+    if CONN is None:
+        CONN = http.client.HTTPConnection("127.0.0.1", PORT, timeout=15)
+    return CONN
+
+def reset_conn():
+    global CONN
+    if CONN is not None:
+        try:
+            CONN.close()
+        except Exception:
+            pass
+        CONN = None
+
+def post_rpc(payload, retry_once):
+    global REQ_ID
+    REQ_ID += 1
+    payload["id"] = REQ_ID
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+    attempts = 2 if retry_once else 1
+    last_err = None
+    for attempt in range(attempts):
+        try:
+            conn = get_conn()
+            conn.request("POST", "/", body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                reset_conn()
+                raise RuntimeError("HTTP %d from local node" % resp.status)
+            data = json.loads(raw.decode("utf-8"))
+            if "error" in data and data["error"] is not None:
+                raise RuntimeError("JSON-RPC error: %s" % data["error"])
+            if "result" not in data:
+                raise RuntimeError("missing JSON-RPC result")
+            return data["result"]
+        except (http.client.HTTPException, OSError) as exc:
+            reset_conn()
+            last_err = exc
+            if attempt + 1 >= attempts:
+                raise
+    raise RuntimeError(str(last_err))
+
+def encode_word(kind, val):
+    if kind == "addr":
+        h = val[2:] if val.startswith(("0x", "0X")) else val
+        if len(h) != 40:
+            raise ValueError("invalid address: %s" % val)
+        int(h, 16)
+        return h.lower().rjust(64, "0")
+    if kind == "uint":
+        n = int(val, 0)
+        if n < 0 or n >= (1 << 256):
+            raise ValueError("uint256 out of range: %s" % val)
+        return "%064x" % n
+    raise ValueError("unsupported arg kind: %s" % kind)
+
+def decode_words(hex_result, out_types):
+    h = hex_result[2:] if isinstance(hex_result, str) and hex_result.startswith(("0x", "0X")) else ""
+    need = 64 * len(out_types)
+    if len(h) < need:
+        raise RuntimeError("eth_call returned %d hex chars, expected >= %d" % (len(h), need))
+    vals = []
+    for i, kind in enumerate(out_types):
+        word = h[i * 64 : (i + 1) * 64]
+        if kind == "uint":
+            vals.append(str(int(word, 16)))
+        elif kind == "addr":
+            vals.append("0x" + word[24:].lower())
+        elif kind == "bool":
+            vals.append("true" if int(word, 16) != 0 else "false")
+        else:
+            raise ValueError("unsupported return kind: %s" % kind)
+    return vals
+
+def respond_ok(payload):
+    clean = str(payload).replace("\r", " ").replace("\n", " ")
+    if clean:
+        sys.stdout.write("OK " + clean + "\n")
+    else:
+        sys.stdout.write("OK\n")
+    sys.stdout.flush()
+
+def respond_err(msg):
+    clean = str(msg).replace("\r", " ").replace("\n", " ")
+    sys.stdout.write("ERR " + clean + "\n")
+    sys.stdout.flush()
+
+for raw_line in sys.stdin:
+    line = raw_line.rstrip("\r\n")
+    if not line:
+        continue
+    parts = line.split("\t")
+    cmd = parts[0]
+    try:
+        if cmd == "BLOCK_NUM":
+            res = post_rpc({"jsonrpc": "2.0", "method": "eth_blockNumber", "params": []}, True)
+            respond_ok(int(res, 16))
+        elif cmd == "BLOCK_TS":
+            blk = post_rpc({"jsonrpc": "2.0", "method": "eth_getBlockByNumber", "params": ["latest", False]}, True)
+            respond_ok(int(blk["timestamp"], 16))
+        elif cmd == "CALL_ONE" or cmd == "CALL_MANY":
+            target, sig = parts[1], parts[2]
+            args = parts[3:]
+            if sig not in SELECTORS:
+                respond_ok("__FALLBACK__")
+                continue
+            sel, in_types, out_types = SELECTORS[sig]
+            if len(args) != len(in_types):
+                raise ValueError("signature %s expects %d args, got %d" % (sig, len(in_types), len(args)))
+            calldata = sel + "".join(encode_word(k, v) for k, v in zip(in_types, args))
+            res = post_rpc({"jsonrpc": "2.0", "method": "eth_call", "params": [{"to": target, "data": calldata}, "latest"]}, True)
+            decoded = decode_words(res, out_types)
+            respond_ok(decoded[0] if cmd == "CALL_ONE" else " ".join(decoded))
+        elif cmd == "WARP":
+            secs = int(parts[1])
+            if secs <= 0:
+                raise ValueError("clock advances must be forward (C2), got %d s" % secs)
+            before = post_rpc({"jsonrpc": "2.0", "method": "eth_getBlockByNumber", "params": ["latest", False]}, True)
+            post_rpc({"jsonrpc": "2.0", "method": "evm_increaseTime", "params": [secs]}, False)
+            post_rpc({"jsonrpc": "2.0", "method": "evm_mine", "params": []}, False)
+            after = post_rpc({"jsonrpc": "2.0", "method": "eth_getBlockByNumber", "params": ["latest", False]}, True)
+            respond_ok(
+                "block %d at %d -> block %d at %d"
+                % (int(before["number"], 16), int(before["timestamp"], 16), int(after["number"], 16), int(after["timestamp"], 16))
+            )
+        elif cmd == "CALC":
+            val = eval(parts[1], {"__builtins__": {"round": round, "int": int, "abs": abs, "min": min, "max": max}}, {})
+            respond_ok(val)
+        elif cmd == "RECEIPT":
+            path, label = parts[1], parts[2]
+            with open(path, "r", encoding="utf-8") as fh:
+                r = json.load(fh)
+            summary = "   %-34s status %s  gas %d" % (label, r["status"], int(r["gasUsed"], 16))
+            if r["status"] == "0x1":
+                respond_ok(summary)
+            else:
+                respond_err(summary)
+        elif cmd == "MINT_ID":
+            path, escrow = parts[1], parts[2].lower()
+            with open(path, "r", encoding="utf-8") as fh:
+                r = json.load(fh)
+            token_id = next(
+                int(lg["topics"][3], 16)
+                for lg in r["logs"]
+                if lg["address"].lower() == escrow and len(lg["topics"]) == 4 and int(lg["topics"][1], 16) == 0
+            )
+            respond_ok(token_id)
+        else:
+            respond_err("unknown helper command: %s" % cmd)
+    except Exception as exc:
+        respond_err(exc)
+reset_conn()
+' "$PORT"
+}
+RPC_HELPER_PID=$RPCH_PID
+exec {RPC_IN}>&"${RPCH[1]}" {RPC_OUT}<&"${RPCH[0]}"
+exec {RPCH[1]}>&- {RPCH[0]}<&-
+
+rpc_req() {
+  local IFS=$'\t' reply=""
+  if [ -z "${RPC_HELPER_PID:-}" ] || ! kill -0 "$RPC_HELPER_PID" 2>/dev/null; then
+    echo "   FAIL: RPC helper process is not running" >&2
+    return 1
+  fi
+  printf '%s\n' "$*" >&"$RPC_IN" 2>/dev/null || { echo "   FAIL: RPC helper pipe write failed" >&2; return 1; }
+  if ! IFS= read -r -t 15 reply <&"$RPC_OUT" 2>/dev/null; then
+    echo "   FAIL: RPC helper closed pipe or timed out" >&2
+    return 1
+  fi
+  case "$reply" in
+    OK) return 0 ;;
+    "OK "*) printf '%s\n' "${reply#OK }" ;;
+    "ERR "*) echo "${reply#ERR }" >&2; return 1 ;;
+    *) echo "   FAIL: unexpected RPC helper response: $reply" >&2; return 1 ;;
+  esac
+}
+
+one() {
+  local out
+  out=$(rpc_req "CALL_ONE" "$@") || return 1
+  if [ "$out" = "__FALLBACK__" ]; then
+    "$CAST" call "$@" --rpc-url "$L" | head -1 | awk '{print $1}'
+  else
+    printf '%s\n' "$out"
+  fi
+}
+many() {
+  local out
+  out=$(rpc_req "CALL_MANY" "$@") || return 1
+  if [ "$out" = "__FALLBACK__" ]; then
+    "$CAST" call "$@" --rpc-url "$L" | sed -E 's/ \[[^]]*\]//g' | tr -d '(),[]' | tr '\n' ' '
+  else
+    printf '%s\n' "$out"
+  fi
+}
+now()  { rpc_req "BLOCK_TS"; }
+calc() { rpc_req "CALC" "$1"; }
 step() { echo; echo "== $*"; }
 fail() { echo "   FAIL: $*" >&2; exit 1; }
 same() { [ "$1" = "$2" ] || fail "$3: got $1, want $2"; echo "   ok   $3"; }
 # send <key> <label> <cast send args...>: every transaction gets an explicit gas limit, because the
 # node's estimate for router swaps came out too low (the first attempt ran out of gas).
 send() { local key=$1 label=$2; shift 2
-  "$CAST" send "$@" --gas-limit 5000000 --private-key "$key" --rpc-url $L --json >"$WORK/last.json"
-  python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print("   %-34s status %s  gas %d" % (sys.argv[2], r["status"], int(r["gasUsed"],16))); sys.exit(0 if r["status"]=="0x1" else 1)' "$WORK/last.json" "$label"; }
+  "$CAST" send "$@" --gas-limit 5000000 --private-key "$key" --rpc-url "$L" --json >"$WORK/last.json"
+  rpc_req "RECEIPT" "$WORK/last.json" "$label"; }
 # reverts_with <4-byte selector> <cast call args...>: simulation must revert with that custom error.
 # The call is made as the test key, or as $AS when set.
 reverts_with() { local sel=$1 out; shift
-  out=$("$CAST" call "$@" --from "${AS:-$ME}" --rpc-url $L 2>&1) && fail "expected a revert with $sel, call succeeded"
+  out=$("$CAST" call "$@" --from "${AS:-$ME}" --rpc-url "$L" 2>&1) && fail "expected a revert with $sel, call succeeded"
   echo "$out" | grep -q "$sel" || fail "expected $sel, got: $(echo "$out" | tr '\n' ' ' | cut -c1-160)"; }
 swap_input() { "$CAST" abi-encode "$SWAP_IN" "([$1],$2,(0,$3),true,1,$4)"; }   # pool, tokenIn, exact amount, recipient
-tip()  { "$CAST" block latest -f number --rpc-url $L | awk '{print $1}'; }
+tip()  { rpc_req "BLOCK_NUM"; }
 # warp <gate> <seconds>: the only clock move ADR-003 C1 allows (evm_increaseTime, then evm_mine),
 # forward only (C2), logged as C5 asks: the gate it crosses, the seconds, and the head before and after.
-warp() { local gate=$1 secs=$2 before
+warp() { local gate=$1 secs=$2 span
   [ "$secs" -gt 0 ] || fail "clock advances must be forward (C2), got $secs s"
-  before="block $(tip) at $(now)"
-  "$CAST" rpc evm_increaseTime "$secs" --rpc-url $L >/dev/null; "$CAST" rpc evm_mine --rpc-url $L >/dev/null
-  echo "   clock  +$secs s across the protocol time gate '$gate': $before -> block $(tip) at $(now)"; }
-max_weeks() { for w in 209 208; do "$CAST" call "$@" $w ${EXTRA:-} --from $ME --rpc-url $L >/dev/null 2>&1 && { echo $w; return; }; done; fail "no accepted term"; }
+  span=$(rpc_req "WARP" "$secs") || fail "clock advance failed across '$gate'"
+  echo "   clock  +$secs s across the protocol time gate '$gate': $span"; }
+max_weeks() { for w in 209 208; do "$CAST" call "$@" $w ${EXTRA:-} --from $ME --rpc-url "$L" >/dev/null 2>&1 && { echo $w; return; }; done; fail "no accepted term"; }
 
-echo "fork block $("$CAST" block-number --rpc-url $L), cooldown $(one $LEAF 'allocationCooldown()(uint48)') s, max gauges $(one $LEAF 'maxGauges()(uint256)')"
+echo "fork block $(tip), cooldown $(one $LEAF 'allocationCooldown()(uint48)') s, max gauges $(one $LEAF 'maxGauges()(uint256)')"
 
 step "1. fund the test key: USDC (Uniswap v3), then AERO (aero.xyz router)"
 send $PK "buy USDC" $UNI_ROUTER "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))" "($WETH,$USDC,500,$ME,1000000000000000000,0,0)" --value 1ether
@@ -92,15 +402,15 @@ STAKE=$(calc "$BAL // 2"); ADD=$(calc "$BAL // 8")
 step "2. create a stake at the longest accepted term"
 send $PK "approve AERO to sAERO" $AERO "approve(address,uint256)" $ESCROW $(calc "$STAKE + $ADD")
 EXTRA=false; WEEKS=$(max_weeks $ESCROW 'createStake(uint128,uint48,bool)(uint256)' $STAKE); unset EXTRA
-reverts_with "$("$CAST" sig 'StakingPeriodTooLong()')" $ESCROW 'createStake(uint128,uint48,bool)' $STAKE 210 false; echo "   ok   210 weeks is rejected (StakingPeriodTooLong); accepted: $WEEKS"
+reverts_with "$ERR_PERIOD_TOO_LONG" $ESCROW 'createStake(uint128,uint48,bool)' $STAKE 210 false; echo "   ok   210 weeks is rejected (StakingPeriodTooLong); accepted: $WEEKS"
 send $PK "createStake" $ESCROW 'createStake(uint128,uint48,bool)' $STAKE $WEEKS false
-ID=$(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); e=sys.argv[2].lower(); print(next(int(l["topics"][3],16) for l in r["logs"] if l["address"].lower()==e and len(l["topics"])==4 and int(l["topics"][1],16)==0))' "$WORK/last.json" $ESCROW)
+ID=$(rpc_req "MINT_ID" "$WORK/last.json" "$ESCROW")
 read -r AMT END PERM <<<"$(many $ESCROW 'staked(uint256)((uint128,uint48,bool))' $ID)"
 echo "   stake #$ID: amount $AMT, end $END ($(calc "round(($END - $(now)) / 86400, 1)") days), permanent $PERM"
 same "$(calc "$END % 604800")" 0 "the end is aligned to a week"
 same "$(one $VOTER 'allocationChainAmounts(uint256,uint256)(uint128)' $ID 0)" "$STAKE" "new stake is parked on the voter's holding ledger (chain 0)"
 same "$(many $LEAF 'tokenStates(uint256)(address,uint48,bool,uint128)' $ID | awk '{print $4}')" 0 "nothing is booked on Base yet"
-reverts_with "$("$CAST" sig 'StakingPeriodNotInFuture()')" $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $WEEKS
+reverts_with "$ERR_PERIOD_NOT_FUTURE" $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $WEEKS
 echo "   ok   extending a stake that is already at the longest term reverts (StakingPeriodNotInFuture)"
 
 step "3. allocate: move the stake to Base and split it 50 / 50 across two gauges, in one call"
@@ -111,11 +421,11 @@ same "$(one $LEAF 'allocations(uint256,address)(uint128)' $ID $G_NVDA)" "$Y" "ga
 same "$(one $VOTER 'allocationChainAmounts(uint256,uint256)(uint128)' $ID 0)" 0 "the holding ledger is empty"
 
 step "4. what the voter rejects"
-reverts_with "$("$CAST" sig 'CooldownActive()')" $VOTER "$ALLOCATE" $ID "[]" "[($CHAIN,0,0,[($G_AERO_USDC,$STAKE,0x)])]" $ME
+reverts_with "$ERR_COOLDOWN_ACTIVE" $VOTER "$ALLOCATE" $ID "[]" "[($CHAIN,0,0,[($G_AERO_USDC,$STAKE,0x)])]" $ME
 echo "   ok   a second allocation inside the cooldown reverts (CooldownActive)"
-reverts_with "$("$CAST" sig 'ChainAllocationMismatch(uint256)')" $VOTER "$ALLOCATE" $ID "[]" "[($CHAIN,0,0,[($G_AERO_USDC,$(calc "$STAKE - 1"),0x)])]" $ME
+reverts_with "$ERR_CHAIN_ALLOC_MISMATCH" $VOTER "$ALLOCATE" $ID "[]" "[($CHAIN,0,0,[($G_AERO_USDC,$(calc "$STAKE - 1"),0x)])]" $ME
 echo "   ok   a gauge list one unit short reverts (ChainAllocationMismatch)"
-reverts_with "$("$CAST" sig 'GaugesNotStrictlyAscending()')" $VOTER "$ALLOCATE" $ID "[]" "[($CHAIN,0,0,[($G_NVDA,$Y,0x),($G_USDC_USDT,$X,0x)])]" $ME
+reverts_with "$ERR_GAUGES_UNSORTED" $VOTER "$ALLOCATE" $ID "[]" "[($CHAIN,0,0,[($G_NVDA,$Y,0x),($G_USDC_USDT,$X,0x)])]" $ME
 echo "   ok   an unsorted gauge list reverts (GaugesNotStrictlyAscending)"
 
 step "5. add to the stake while the cooldown runs"
@@ -125,7 +435,7 @@ same "$(one $VOTER 'allocationChainAmounts(uint256,uint256)(uint128)' $ID 0)" "$
 same "$(one $LEAF 'tokenSnapshot(uint256)(uint128,uint48,bool)' $ID)" "$STAKE" "Base still books the old amount"
 A=$(calc "$TOTAL * 4000 // 10000"); B_=$(calc "$TOTAL * 3000 // 10000"); C=$(calc "$TOTAL - $A - $B_")   # 40 / 30 / 30, remainder on the last
 GAUGES="[($G_USDC_USDT,$A,0x),($G_AERO_USDC,$B_,0x),($G_NVDA,$C,0x)]"
-reverts_with "$("$CAST" sig 'CooldownActive()')" $VOTER "$ALLOCATE" $ID "[($CHAIN,$ADD,0,0)]" "[($CHAIN,0,0,$GAUGES)]" $ME
+reverts_with "$ERR_COOLDOWN_ACTIVE" $VOTER "$ALLOCATE" $ID "[($CHAIN,$ADD,0,0)]" "[($CHAIN,0,0,$GAUGES)]" $ME
 echo "   ok   putting it to work inside the cooldown reverts (CooldownActive)"
 
 step "6. after the cooldown: book the addition and re-weight to 40 / 30 / 30, in one call"
@@ -146,18 +456,18 @@ for _ in 1 2; do
   send $PK2 "trader AERO to USDC" $ROUTER "execute(bytes,bytes[],uint256)" 0x00 "[$(swap_input $P_AERO_USDC $AERO "$(one $AERO 'balanceOf(address)(uint256)' $TRADER)" $TRADER)]" $(( $(now) + 3600 ))
 done
 MGR_AU=$(one $G_AERO_USDC 'votingRewardsManager()(address)'); MGR_UU=$(one $G_USDC_USDT 'votingRewardsManager()(address)'); MGR_NV=$(one $G_NVDA 'votingRewardsManager()(address)')
-read -r EST0 EST1 <<<"$("$CAST" call $MGR_AU 'earnedFees(uint256,uint256)(uint256,uint256)' $ID 50 --rpc-url $L | awk '{print $1}' | tr '\n' ' ')"
+read -r EST0 EST1 <<<"$(many $MGR_AU 'earnedFees(uint256,uint256)(uint256,uint256)' $ID 50)"
 echo "   estimate for AERO / USDC: $EST0 AERO units, $EST1 USDC units"; [ "$EST0" != "0" ] || fail "no fees accrued"
 
 step "8. claim: one call for all three reward managers; the receipt says what arrived, per pool and token"
-"$CAST" call $VOTER "$CLAIM" $ID "[($CHAIN,0,0,$TRADER,[($MGR_AU,50)],[])]" $ME --from $ME --rpc-url $L >/dev/null
+"$CAST" call $VOTER "$CLAIM" $ID "[($CHAIN,0,0,$TRADER,[($MGR_AU,50)],[])]" $ME --from $ME --rpc-url "$L" >/dev/null
 echo "   ok   a claim that pays another address is accepted by the contract: the provider must pin the recipient"
-AS=$TRADER reverts_with "$("$CAST" sig 'NotAuthorized()')" $VOTER "$CLAIM" $ID "[($CHAIN,0,0,$TRADER,[($MGR_AU,50)],[])]" $TRADER
+AS=$TRADER reverts_with "$ERR_NOT_AUTHORIZED" $VOTER "$CLAIM" $ID "[($CHAIN,0,0,$TRADER,[($MGR_AU,50)],[])]" $TRADER
 echo "   ok   a key that does not own the stake cannot claim"
 A0=$(one $AERO "balanceOf(address)(uint256)" $ME); U0=$(one $USDC "balanceOf(address)(uint256)" $ME)
 send $PK "claimRewards (3 managers)" $VOTER "$CLAIM" $ID "[($CHAIN,0,0,$ME,[($MGR_UU,50),($MGR_AU,50),($MGR_NV,50)],[])]" $ME
 A1=$(one $AERO "balanceOf(address)(uint256)" $ME); U1=$(one $USDC "balanceOf(address)(uint256)" $ME)
-python3 -I - "$WORK/last.json" "$("$CAST" keccak 'ClaimFees(uint256,address,address,uint256)')" $ID $ME $AERO $USDC "$(calc "$A1 - $A0")" "$(calc "$U1 - $U0")" "$EST0" <<'EOF'
+python3 -I - "$WORK/last.json" "$TOPIC_CLAIM_FEES" $ID $ME $AERO $USDC "$(calc "$A1 - $A0")" "$(calc "$U1 - $U0")" "$EST0" <<'EOF'
 import json, sys
 r = json.load(open(sys.argv[1])); topic, token_id, me, aero, usdc = sys.argv[2], int(sys.argv[3]), sys.argv[4].lower(), sys.argv[5].lower(), sys.argv[6].lower()
 got = {}
@@ -179,18 +489,18 @@ send $PK "2 swaps + 2 balance checks" $ROUTER "execute(bytes,bytes[],uint256)" 0
 same "$(one $USDC 'allowance(address,address)(uint256)' $ME $ROUTER)" 0 "the exact allowance is used up"
 send $PK "approve 10 USDC" $USDC "approve(address,uint256)" $ROUTER 10000000
 TOO_MUCH=$("$CAST" abi-encode "f(address,address,uint256)" $AERO $ME "$(calc "$(one $AERO 'balanceOf(address)(uint256)' $ME) + 10**24")")
-reverts_with "$("$CAST" sig 'InsufficientBalance(address)')" $ROUTER "execute(bytes,bytes[],uint256)" 0x000e "[$(swap_input $P_AERO_USDC $USDC 10000000 $ME),$TOO_MUCH]" $(( $(now) + 3600 ))
+reverts_with "$ERR_INSUFFICIENT_BAL" $ROUTER "execute(bytes,bytes[],uint256)" 0x000e "[$(swap_input $P_AERO_USDC $USDC 10000000 $ME),$TOO_MUCH]" $(( $(now) + 3600 ))
 echo "   ok   a balance check that fails reverts the whole transaction (InsufficientBalance)"
 send $PK "revoke the allowance" $USDC "approve(address,uint256)" $ROUTER 0
 
 step "10. extend the term"
 # The gate: until a week has passed, no candidate term moves the end of the stake (the same week
 # boundary, StakingPeriodNotInFuture, or past the longest allowed period, StakingPeriodTooLong).
-TERM_CLOSED="$("$CAST" sig 'StakingPeriodNotInFuture()')\|$("$CAST" sig 'StakingPeriodTooLong()')"
+TERM_CLOSED="${ERR_PERIOD_NOT_FUTURE}\|${ERR_PERIOD_TOO_LONG}"
 # The fork starts at the live head, so the 47-hour cooldown advance in step 6 can cross a week
 # boundary and open the gate already. Close it from the actual state: if a candidate extends the
 # stake now, take it first, so the assertion below always tests a closed gate.
-if W_OPEN=$(for w in 209 208; do "$CAST" call $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $w --from $ME --rpc-url $L >/dev/null 2>&1 && { echo $w; break; }; done) && [ -n "$W_OPEN" ]; then
+if W_OPEN=$(for w in 209 208; do "$CAST" call $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $w --from $ME --rpc-url "$L" >/dev/null 2>&1 && { echo $w; break; }; done) && [ -n "$W_OPEN" ]; then
   send $PK "increaseStakingPeriod (week already open)" $ESCROW 'increaseStakingPeriod(uint256,uint48)' $ID $W_OPEN
   read -r _ END _ <<<"$(many $ESCROW 'staked(uint256)((uint128,uint48,bool))' $ID)"
   echo "   note the cooldown advance crossed a week boundary; extended to $END first, which closes the gate"
