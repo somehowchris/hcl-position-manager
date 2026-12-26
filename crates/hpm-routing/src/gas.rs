@@ -9,14 +9,41 @@
 //! How much optional work a solve may do is decided by a [`BudgetGate`] built from the request's
 //! [`SolveBudget`] (design §5.5).
 
-use alloy_primitives::{Address, U256, address};
+use alloy_primitives::{Address, U256, U512, address};
 use hashbrown::HashMap;
 use hpm_domain::{AssetId, AssetKind, Chain, SwapWireAbi};
-use hpm_pool_state::{CustodyKind, PoolFlags, PoolId, PoolSnapshot, PoolVenueMeta, TokenId};
+use hpm_kernel::Rounding;
+use hpm_pool_state::{
+    BalancerFlavor, ClmmFlavor, CurveStableFlavor, CustodyKind, HookPolicy, PmmFlavor, PoolFlags,
+    PoolId, PoolKindTag, PoolSnapshot, PoolVenueMeta, ShiftedFlavor, SingletonVariant,
+    SolidlyCurveKind, TokenId, UniV2Flavor, VaultPauseState, WrapperMode,
+};
 use hpm_protocols::amm_registry::{
     gas_profile_for_wire_abi, router_for_protocol_wire_indexed, router_for_venue_wire_indexed,
     swap_calldata_bytes,
 };
+use hpm_protocols::math::balancer::BALANCER_SWAP_GAS;
+use hpm_protocols::math::clmm::{
+    AMBIENT_BASE_SWAP_GAS, CLMM_BASE_SWAP_GAS, EKUBO_BASE_SWAP_GAS, MAX_SQRT_RATIO, MIN_SQRT_RATIO,
+    SwapDirection,
+};
+use hpm_protocols::math::curve_crypto::CURVE_CRYPTO_SWAP_GAS;
+use hpm_protocols::math::curve_ng::{
+    CURVE_NG_SWAP_GAS, FEE_DENOM as CURVE_FEE_DENOM, compute_d_with_precision, ramped_a,
+};
+use hpm_protocols::math::discrete_bin::DISCRETE_BIN_BASE_GAS;
+use hpm_protocols::math::erc4626::ERC4626_EDGE_GAS;
+use hpm_protocols::math::fixed::{
+    BPS_DENOM, PPM_DENOM, WAD as WAD_U256, div_ceil_u512, mul_div_down, mul_div_u512, mul_shr_u512,
+    u256_to_u512, u512_to_u256,
+};
+use hpm_protocols::math::gyro::GYRO_SWAP_GAS;
+use hpm_protocols::math::pendle::PENDLE_SWAP_GAS;
+use hpm_protocols::math::pmm::{DODO_PMM_SWAP_GAS, WOOFI_SPMM_SWAP_GAS};
+use hpm_protocols::math::shifted_cp::gas_for_shifted_flavor;
+use hpm_protocols::math::solidly::{SOLIDLY_STABLE_SWAP_GAS, SOLIDLY_VOLATILE_SWAP_GAS};
+use hpm_protocols::math::univ2::{UNIV2_SWAP_GAS, apply_twamm_virtual_offset};
+use hpm_protocols::math::univ4::PANCAKE_INFINITY_CL_BASE_GAS;
 use smallvec::SmallVec;
 
 use crate::convex::{ContinuousSplitCandidate, SPLIT_WEIGHT_SCALE, Stage3PathModelCache};
@@ -24,15 +51,16 @@ use crate::error::RoutingError;
 use crate::math::WAD;
 use crate::num::{pow10_u256, u256_mul_div_ceil};
 use crate::replay::{
-    PreparedHopQuoteCache, SplitReplayOutcome, SplitShape,
+    PreparedHopQuoteCache, SplitReplayOutcome, SplitShape, pool_address_in_snapshot,
     replay_weighted_split_at_guaranteed_inputs,
     replay_weighted_split_at_guaranteed_inputs_with_cache, widen,
 };
 use crate::subgraph::{
-    CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, fast_pool_depth_score,
+    CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, PathHop, fast_pool_depth_score,
 };
 use crate::types::{
     ConvexBackendUsed, FinalistLimit, MonotonicClock, SolveBudget, SolveClock, SwapLeg,
+    resolved_protocol_id,
 };
 
 /// Intrinsic gas per actual transaction, excluding calldata.
@@ -1390,46 +1418,42 @@ pub(crate) fn search_active_sets(
     )
 }
 
+/// Pre-evaluated `k = 1` single-path incumbents shared between the concavity optimality
+/// certificate and Stage-3 multi-split search (zero duplicate replays).
+pub(crate) struct SinglePathIncumbentEval {
+    pub(crate) evaluated: Vec<EvaluatedActiveSet>,
+    pub(crate) single_path_scores: SmallVec<[(usize, U256, usize); MAX_CANDIDATE_PATHS]>,
+    pub(crate) evaluations: u32,
+    pub(crate) replay_us: u64,
+}
+
+/// Evaluates all `k = 1` single-path incumbents after running pre-flight dimensional gas validation.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Stage-3 active-set orchestrator sharing per-trade pricer, concave relaxation cache, and prepared hop cache"
+    reason = "Stage-3 k=1 incumbent evaluator sharing per-trade pricer and prepared hop cache"
 )]
-pub(crate) fn search_active_sets_with_caches<'s>(
+pub(crate) fn evaluate_single_path_incumbents<'s>(
     snapshot: &'s PoolSnapshot,
     pricer: &mut ResolvedGasPricer<'_>,
-    model_cache: &mut Stage3PathModelCache,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
     subgraph: &CandidateSubgraph,
-    continuous_seeds: &[ContinuousSplitCandidate],
     amount_in: U256,
-    max_splits: u8,
     max_slippage_bps: u16,
-    top_m: u8,
     gas_ctx: GasContext,
     gate: &BudgetGate<'_>,
-) -> Result<ActiveSetSearchOutput, RoutingError> {
-    let max_splits_us = usize::from(max_splits.clamp(1, 6));
-    let top_m_us = if top_m == u8::MAX {
-        usize::MAX
-    } else {
-        usize::from(FinalistLimit::new(top_m)?.get())
-    };
-
+) -> Result<SinglePathIncumbentEval, RoutingError> {
     // Pre-flight dimensional gas validation so missing native/base/output price hints fail closed
     // immediately (`InvalidSnapshot` / `InvalidRequest` / `GasUnpriced`) instead of collapsing
     // into `Infeasible`. Also primes `pricer` for `base_currency` and `output_token_id`.
     pricer.preflight(gas_ctx)?;
 
-    let mut evaluated: Vec<EvaluatedActiveSet> = Vec::with_capacity(32);
+    let mut evaluated: Vec<EvaluatedActiveSet> = Vec::with_capacity(subgraph.paths.len().max(32));
     let mut evaluations: u32 = 0;
-    let mut pruned_dust_splits: u32 = 0;
     let mut replay_us: u64 = 0;
-
-    // 1. Evaluate all k = 1 single-path incumbents first (immediate executable fallback!).
     let mut single_path_scores: SmallVec<[(usize, U256, usize); MAX_CANDIDATE_PATHS]> =
         SmallVec::new();
+
     for (idx, path) in subgraph.paths.iter().enumerate() {
         let t0 = gate.now_us();
         let res = evaluate_active_set_with_pricer_and_cache(
@@ -1452,6 +1476,139 @@ pub(crate) fn search_active_sets_with_caches<'s>(
             evaluated.push(eval);
         }
     }
+
+    Ok(SinglePathIncumbentEval {
+        evaluated,
+        single_path_scores,
+        evaluations,
+        replay_us,
+    })
+}
+
+/// Finalizes pre-evaluated `k = 1` single-path incumbents into canonical ranked output when
+/// certified globally optimal (skipping Stage 2 and multi-split Stage 3).
+pub(crate) fn finalize_single_path_incumbents(
+    singles: SinglePathIncumbentEval,
+    top_m: u8,
+) -> Result<ActiveSetSearchOutput, RoutingError> {
+    let top_m_us = if top_m == u8::MAX {
+        usize::MAX
+    } else {
+        usize::from(FinalistLimit::new(top_m)?.get())
+    };
+    let SinglePathIncumbentEval {
+        mut evaluated,
+        evaluations,
+        replay_us,
+        ..
+    } = singles;
+
+    evaluated.sort_by(cmp_candidates);
+    let mut ranked: SmallVec<[EvaluatedActiveSet; 8]> = SmallVec::new();
+    for cand in evaluated {
+        if ranked.len() >= top_m_us {
+            break;
+        }
+        if top_m == u8::MAX
+            || !ranked
+                .iter()
+                .any(|existing| same_leg_signature(existing, &cand))
+        {
+            ranked.push(cand);
+        }
+    }
+
+    Ok(ActiveSetSearchOutput {
+        ranked_candidates: ranked,
+        evaluations,
+        pruned_dust_splits: 0,
+        replay_us,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stage-3 active-set orchestrator sharing per-trade pricer, concave relaxation cache, and prepared hop cache"
+)]
+pub(crate) fn search_active_sets_with_caches<'s>(
+    snapshot: &'s PoolSnapshot,
+    pricer: &mut ResolvedGasPricer<'_>,
+    model_cache: &mut Stage3PathModelCache,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
+    chain: Chain,
+    subgraph: &CandidateSubgraph,
+    continuous_seeds: &[ContinuousSplitCandidate],
+    amount_in: U256,
+    max_splits: u8,
+    max_slippage_bps: u16,
+    top_m: u8,
+    gas_ctx: GasContext,
+    gate: &BudgetGate<'_>,
+) -> Result<ActiveSetSearchOutput, RoutingError> {
+    let singles = evaluate_single_path_incumbents(
+        snapshot,
+        pricer,
+        hop_cache,
+        chain,
+        subgraph,
+        amount_in,
+        max_slippage_bps,
+        gas_ctx,
+        gate,
+    )?;
+    search_active_sets_with_precomputed_singles(
+        snapshot,
+        pricer,
+        model_cache,
+        hop_cache,
+        chain,
+        subgraph,
+        continuous_seeds,
+        amount_in,
+        max_splits,
+        max_slippage_bps,
+        top_m,
+        gas_ctx,
+        gate,
+        singles,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Stage-3 active-set orchestrator consuming pre-evaluated k=1 incumbents without duplicate replays"
+)]
+pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
+    snapshot: &'s PoolSnapshot,
+    pricer: &mut ResolvedGasPricer<'_>,
+    model_cache: &mut Stage3PathModelCache,
+    hop_cache: &mut PreparedHopQuoteCache<'s>,
+    chain: Chain,
+    subgraph: &CandidateSubgraph,
+    continuous_seeds: &[ContinuousSplitCandidate],
+    amount_in: U256,
+    max_splits: u8,
+    max_slippage_bps: u16,
+    top_m: u8,
+    gas_ctx: GasContext,
+    gate: &BudgetGate<'_>,
+    singles: SinglePathIncumbentEval,
+) -> Result<ActiveSetSearchOutput, RoutingError> {
+    let max_splits_us = usize::from(max_splits.clamp(1, 6));
+    let top_m_us = if top_m == u8::MAX {
+        usize::MAX
+    } else {
+        usize::from(FinalistLimit::new(top_m)?.get())
+    };
+
+    let SinglePathIncumbentEval {
+        mut evaluated,
+        mut single_path_scores,
+        mut evaluations,
+        mut replay_us,
+    } = singles;
+    let mut pruned_dust_splits: u32 = 0;
 
     // 2. Evaluate and backward-prune each Stage-2 continuous split candidate.
     if max_splits_us >= 2 {
@@ -1868,6 +2025,1024 @@ pub(crate) fn cmp_leg_order(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> c
 /// Whether `a` and `b` execute the same directed pool sequence and split boundaries.
 pub(crate) fn same_leg_signature(a: &EvaluatedActiveSet, b: &EvaluatedActiveSet) -> bool {
     same_topology(&a.replay.legs, &b.replay.legs)
+}
+
+fn token_id_to_asset(snapshot: &PoolSnapshot, chain: Chain, token_id: TokenId) -> Option<AssetId> {
+    let meta = snapshot.token_meta(token_id)?;
+    let addr = meta.address.to_address();
+    let kind = if addr == Address::ZERO {
+        AssetKind::Native
+    } else {
+        AssetKind::Erc20(addr)
+    };
+    Some(AssetId { chain, kind })
+}
+
+/// Exact zero-tick base execution gas units for one hop on `pool_id` (always `<=` replayed
+/// `SwapQuote::estimated_gas`, since crossed ticks/bins only add non-negative step gas).
+fn min_hop_gas_units(snapshot: &PoolSnapshot, pool_id: PoolId) -> Option<u64> {
+    if let Some(meta) = snapshot.venue_meta(pool_id) {
+        return Some(if meta.base_gas_units > 0 {
+            u64::from(meta.base_gas_units)
+        } else {
+            u64::from(gas_profile_for_wire_abi(meta.wire_abi).base_gas_units)
+        });
+    }
+    let loc = snapshot.csr.locator(pool_id)?;
+    let row = usize::try_from(loc.row_index).ok()?;
+    let gas = match loc.protocol_tag {
+        PoolKindTag::UniV2 => {
+            let row_gas = u64::from(snapshot.uni_v2.gas_overhead.get(row).copied().unwrap_or(0));
+            if row_gas > 0 { row_gas } else { UNIV2_SWAP_GAS }
+        }
+        PoolKindTag::AeroV2 => match snapshot.aero_v2.curve_kind.get(row).copied()? {
+            SolidlyCurveKind::Volatile => SOLIDLY_VOLATILE_SWAP_GAS,
+            SolidlyCurveKind::Stable => SOLIDLY_STABLE_SWAP_GAS,
+        },
+        PoolKindTag::UniV3 => match snapshot.uni_v3.flavor_at(row)? {
+            ClmmFlavor::EkuboQ128 => EKUBO_BASE_SWAP_GAS,
+            ClmmFlavor::AmbientL => AMBIENT_BASE_SWAP_GAS,
+            ClmmFlavor::UniV3Q96 | ClmmFlavor::AlgebraDynFee => CLMM_BASE_SWAP_GAS,
+        },
+        PoolKindTag::AeroCl => match snapshot.aero_cl.flavor_at(row)? {
+            ClmmFlavor::EkuboQ128 => EKUBO_BASE_SWAP_GAS,
+            ClmmFlavor::AmbientL => AMBIENT_BASE_SWAP_GAS,
+            ClmmFlavor::UniV3Q96 | ClmmFlavor::AlgebraDynFee => CLMM_BASE_SWAP_GAS,
+        },
+        PoolKindTag::UniV4 => match snapshot.uni_v4.singleton_variant_at(row)? {
+            SingletonVariant::PancakeInfinityCl => PANCAKE_INFINITY_CL_BASE_GAS,
+            SingletonVariant::UniV4 => CLMM_BASE_SWAP_GAS,
+        },
+        PoolKindTag::CurveNg => CURVE_NG_SWAP_GAS,
+        PoolKindTag::Balancer => BALANCER_SWAP_GAS,
+        PoolKindTag::Pendle => PENDLE_SWAP_GAS,
+        PoolKindTag::Erc4626 => ERC4626_EDGE_GAS,
+        PoolKindTag::CurveCrypto => CURVE_CRYPTO_SWAP_GAS,
+        PoolKindTag::GyroElliptic => GYRO_SWAP_GAS,
+        PoolKindTag::DiscreteBin => DISCRETE_BIN_BASE_GAS,
+        PoolKindTag::ProactivePmm => match snapshot.proactive_pmm.flavor.get(row).copied()? {
+            PmmFlavor::Dodo => DODO_PMM_SWAP_GAS,
+            PmmFlavor::WooFiSpmm => WOOFI_SPMM_SWAP_GAS,
+        },
+        PoolKindTag::ShiftedCp => {
+            gas_for_shifted_flavor(snapshot.shifted_cp.flavor.get(row).copied()?)
+        }
+    };
+    Some(gas)
+}
+
+/// Minimum warm-singleton-aware base gas and calldata bytes for one hop.
+fn min_warm_hop_gas_and_bytes(
+    snapshot: &PoolSnapshot,
+    hop: PathHop,
+    batching: TransactionBatching,
+) -> Option<(u64, u64, bool)> {
+    let cold_gas = min_hop_gas_units(snapshot, hop.pool_id)?;
+    let Some(meta) = snapshot.venue_meta(hop.pool_id) else {
+        return Some((cold_gas, PER_LEG_CALLDATA_BYTES, false));
+    };
+    let profile = gas_profile_for_wire_abi(meta.wire_abi);
+    let has_singleton = meta.singleton_group != 0 && !meta.venue_anchor.to_address().is_zero();
+    let warm_gas = if matches!(batching, TransactionBatching::Atomic) && has_singleton {
+        u64::from(profile.warm_singleton_gas_units).min(cold_gas)
+    } else {
+        cold_gas
+    };
+    let asset_to_share = match meta.wire_abi {
+        SwapWireAbi::PendleV4 => snapshot
+            .csr
+            .tokens_for_pool(hop.pool_id)
+            .and_then(|tokens| tokens.get(1))
+            .is_some_and(|&sy| sy == hop.token_in),
+        SwapWireAbi::Erc4626Vault | SwapWireAbi::ConvexBooster => snapshot
+            .csr
+            .locator(hop.pool_id)
+            .and_then(|loc| usize::try_from(loc.row_index).ok())
+            .and_then(|row| snapshot.erc4626.asset_token.get(row))
+            .is_some_and(|&asset| asset == hop.token_in),
+        _ => false,
+    };
+    let da_bytes = u64::from(swap_calldata_bytes(
+        meta.wire_abi,
+        meta.protocol_id,
+        asset_to_share,
+    ));
+    Some((warm_gas, da_bytes, has_singleton))
+}
+
+fn append_zero_tick_path_legs<const N: usize>(
+    snapshot: &PoolSnapshot,
+    chain: Chain,
+    path: &CandidatePath,
+    split_index: u8,
+    out: &mut SmallVec<[SwapLeg; N]>,
+) -> Option<()> {
+    for &hop in &path.hops {
+        let loc = snapshot.csr.locator(hop.pool_id)?;
+        let pool_address = pool_address_in_snapshot(snapshot, hop.pool_id).ok()?;
+        let token_in = token_id_to_asset(snapshot, chain, hop.token_in)?;
+        let token_out = token_id_to_asset(snapshot, chain, hop.token_out)?;
+        let estimated_gas = min_hop_gas_units(snapshot, hop.pool_id)?;
+        out.push(SwapLeg {
+            pool_id: hop.pool_id,
+            pool_address,
+            protocol_tag: loc.protocol_tag,
+            protocol_id: resolved_protocol_id(snapshot, hop.pool_id, loc.protocol_tag),
+            token_in,
+            token_out,
+            amount_in: U256::ONE,
+            expected_amount_out: U256::ONE,
+            min_amount_out: U256::ONE,
+            estimated_gas,
+            crossed_ticks: 0,
+            split_index,
+        });
+    }
+    Some(())
+}
+
+/// Computes the exact zero-tick execution fee in native wei for executing `path` alone.
+///
+/// Always satisfies `min_single_path_fee_wei <= actual_fee_wei` for every feasible swap size on
+/// `path`, because crossed ticks only add non-negative step gas and every other term in
+/// [`price_execution_layout`] depends only on path topology and pinned `GasContext`.
+pub(crate) fn min_single_path_fee_wei(
+    snapshot: &PoolSnapshot,
+    chain: Chain,
+    gas_ctx: GasContext,
+    path: &CandidatePath,
+) -> Option<U256> {
+    if path.hops.is_empty() {
+        return None;
+    }
+    let mut legs: SmallVec<[SwapLeg; 4]> = SmallVec::new();
+    append_zero_tick_path_legs(snapshot, chain, path, 0, &mut legs)?;
+    price_execution_layout(snapshot, gas_ctx, &legs)
+        .ok()
+        .map(|(_, fee)| fee)
+}
+
+#[derive(Clone, Copy)]
+struct PathGasFloorMeta {
+    index: usize,
+    warm_gas: u64,
+    da_bytes: u64,
+    hop_count: u64,
+    has_singleton: bool,
+}
+
+/// Computes an exact, mathematically sound lower bound `G_min_2` (in `gas_ctx.output_token_id`
+/// units) on the discontinuous gas + L1 DA cost of ANY multi-leg split (`|S| >= 2` distinct
+/// candidate paths from `paths`, zero crossed ticks).
+///
+/// Fails closed (`None`) when gas is not actively priced, when `paths.len() < 2`, when the
+/// execution backend uses non-monotone `pipes_outputs` dynamic allowance stripping (`WeirollVm` /
+/// `MakinaMachine`), or when any hop lacks exact zero-tick gas metadata.
+pub(crate) fn compute_min_two_leg_gas_out_token(
+    snapshot: &PoolSnapshot,
+    pricer: &mut ResolvedGasPricer<'_>,
+    chain: Chain,
+    gas_ctx: GasContext,
+    paths: &[CandidatePath],
+) -> Option<U256> {
+    if paths.len() < 2 || gas_ctx.pricing_mode != GasPricingMode::Priced {
+        return None;
+    }
+    let backend = gas_ctx.execution_backend();
+    if backend.pipes_outputs() {
+        return None;
+    }
+    let atomic = !matches!(backend, ExecutionBackendKind::DirectHolderSequence);
+    let batching = TransactionBatching::from(atomic);
+
+    let mut meta: SmallVec<[PathGasFloorMeta; MAX_CANDIDATE_PATHS]> = SmallVec::new();
+    for (index, path) in paths.iter().enumerate() {
+        if path.hops.is_empty() {
+            return None;
+        }
+        let mut warm_gas = 0u64;
+        let mut da_bytes = 0u64;
+        let mut has_singleton = false;
+        for &hop in &path.hops {
+            let (hg, hb, hs) = min_warm_hop_gas_and_bytes(snapshot, hop, batching)?;
+            warm_gas = warm_gas.saturating_add(hg);
+            da_bytes = da_bytes.saturating_add(hb);
+            has_singleton |= hs;
+        }
+        let hop_count = u64::try_from(path.hops.len()).ok()?;
+        meta.push(PathGasFloorMeta {
+            index,
+            warm_gas,
+            da_bytes,
+            hop_count,
+            has_singleton,
+        });
+    }
+    meta.sort_unstable_by_key(|m| (m.warm_gas, m.da_bytes, m.hop_count, m.index));
+
+    let dispatch_gas = backend.dispatch_gas();
+    let mut best_fee: Option<U256> = None;
+    let mut pair_legs: SmallVec<[SwapLeg; 8]> = SmallVec::new();
+
+    for i in 0..meta.len() {
+        let Some(&mi) = meta.get(i) else {
+            break;
+        };
+        let Some(pi) = paths.get(mi.index) else {
+            continue;
+        };
+        for j in i.saturating_add(1)..meta.len() {
+            let Some(&mj) = meta.get(j) else {
+                break;
+            };
+            // O(1) optimistic branch-and-bound lower bound ignoring all approvals/funding/cold-premium:
+            // safe to `break` because `meta` is sorted ascending by `(warm_gas, da_bytes)`.
+            if let Some(best) = best_fee {
+                let opt_calls_gas = dispatch_gas
+                    .saturating_add(mi.warm_gas)
+                    .saturating_add(mj.warm_gas);
+                let opt_fee = if atomic {
+                    let opt_bytes = mi.da_bytes.saturating_add(mj.da_bytes).saturating_add(
+                        mi.hop_count.saturating_add(mj.hop_count).saturating_mul(96),
+                    );
+                    price_transactions(snapshot, gas_ctx, opt_calls_gas, &[opt_bytes])
+                        .ok()
+                        .map(|(_, f)| f)
+                } else {
+                    let total_hops = usize::try_from(mi.hop_count.saturating_add(mj.hop_count))
+                        .unwrap_or(usize::MAX);
+                    if total_hops <= 8 {
+                        let zeros: SmallVec<[u64; 8]> =
+                            core::iter::repeat_n(0u64, total_hops).collect();
+                        price_transactions(snapshot, gas_ctx, opt_calls_gas, &zeros)
+                            .ok()
+                            .map(|(_, f)| f)
+                    } else {
+                        None
+                    }
+                };
+                if opt_fee.is_some_and(|lb| lb >= best) {
+                    break;
+                }
+            }
+
+            let Some(pj) = paths.get(mj.index) else {
+                continue;
+            };
+            pair_legs.clear();
+            append_zero_tick_path_legs(snapshot, chain, pi, 0, &mut pair_legs)?;
+            append_zero_tick_path_legs(snapshot, chain, pj, 1, &mut pair_legs)?;
+            let (_, fee_ij) = price_execution_layout(snapshot, gas_ctx, &pair_legs).ok()?;
+            best_fee = Some(best_fee.map_or(fee_ij, |prev| prev.min(fee_ij)));
+
+            // If both paths touch a singleton group, check reverse order in case cold/warm
+            // `base_gas_units` differ across the two legs.
+            if atomic && mi.has_singleton && mj.has_singleton {
+                pair_legs.clear();
+                append_zero_tick_path_legs(snapshot, chain, pj, 0, &mut pair_legs)?;
+                append_zero_tick_path_legs(snapshot, chain, pi, 1, &mut pair_legs)?;
+                let (_, fee_ji) = price_execution_layout(snapshot, gas_ctx, &pair_legs).ok()?;
+                best_fee = Some(best_fee.map_or(fee_ji, |prev| prev.min(fee_ji)));
+            }
+        }
+    }
+
+    let min_fee_wei = best_fee?;
+    if min_fee_wei.is_zero() {
+        return Some(U256::ZERO);
+    }
+    pricer
+        .convert_wei_to_token_units_ceil(min_fee_wei, gas_ctx.output_token_id)
+        .ok()
+}
+
+/// Computes `ceil(val * num / den)` over `U512`, returning `None` on division by zero or
+/// 256-bit overflow.
+fn u256_scale_u512_ceil(val: U256, num: U512, den: U512) -> Option<U256> {
+    if val.is_zero() || num.is_zero() {
+        return Some(U256::ZERO);
+    }
+    let out_512 = mul_div_u512(u256_to_u512(val), num, den, Rounding::Up).ok()?;
+    u512_to_u256(out_512).ok()
+}
+
+/// Applies an exact, mathematically sound concave affine upper bound
+/// `out(x) <= rate_ub * x + slack` for one directed hop `(pool_id, token_in -> token_out)`
+/// across `(val_ub, slack_ub)` in pure checked `U256`/`U512` arithmetic (zero floats!).
+///
+/// Fails closed (`None`) for any pool kind, flavor, hook policy, metapool, zero reserve, or
+/// arithmetic overflow where a strict concave upper tangent is not mathematically guaranteed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "closed exhaustive dispatch over proven-concave pool kinds with exact U512 upper tangents"
+)]
+fn apply_concave_hop_upper_bound(
+    snapshot: &PoolSnapshot,
+    hop: PathHop,
+    val_ub: U256,
+    slack_ub: U256,
+) -> Option<(U256, U256)> {
+    let loc = snapshot.csr.locator(hop.pool_id)?;
+    if loc.flags.contains(PoolFlags::PAUSED) {
+        return None;
+    }
+    let tokens = snapshot.csr.tokens_for_pool(hop.pool_id)?;
+    let idx_in = tokens.iter().position(|&t| t == hop.token_in)?;
+    let idx_out = tokens.iter().position(|&t| t == hop.token_out)?;
+    if idx_in == idx_out {
+        return None;
+    }
+    let row = usize::try_from(loc.row_index).ok()?;
+    let ppm_u512 = u256_to_u512(PPM_DENOM);
+
+    match loc.protocol_tag {
+        PoolKindTag::UniV2 => {
+            if tokens.len() != 2 {
+                return None;
+            }
+            let r0 = U256::from(*snapshot.uni_v2.reserve0.get(row)?);
+            let r1 = U256::from(*snapshot.uni_v2.reserve1.get(row)?);
+            let flavor = snapshot.uni_v2.flavor_at(row)?;
+            let (eff_r0, eff_r1) = match flavor {
+                UniV2Flavor::Standard | UniV2Flavor::AsymmetricFee => (r0, r1),
+                UniV2Flavor::FraxswapTwamm => {
+                    let (off0, off1) = snapshot.uni_v2.twamm_offsets_at(row);
+                    (
+                        apply_twamm_virtual_offset(r0, off0).ok()?,
+                        apply_twamm_virtual_offset(r1, off1).ok()?,
+                    )
+                }
+            };
+            let (res_in, res_out, fee_ppm) = if idx_in == 0 {
+                (eff_r0, eff_r1, snapshot.uni_v2.fee_ppm_01_at(row)?)
+            } else {
+                (eff_r1, eff_r0, snapshot.uni_v2.fee_ppm_10_at(row)?)
+            };
+            if res_in.is_zero() || res_out.is_zero() || fee_ppm >= 1_000_000 {
+                return None;
+            }
+            let fee_factor = U512::from(1_000_000u32.checked_sub(fee_ppm)?);
+            let num = u256_to_u512(res_out).checked_mul(fee_factor)?;
+            let den = u256_to_u512(res_in).checked_mul(ppm_u512)?;
+            Some((
+                u256_scale_u512_ceil(val_ub, num, den)?,
+                u256_scale_u512_ceil(slack_ub, num, den)?,
+            ))
+        }
+        PoolKindTag::AeroV2 => {
+            if tokens.len() != 2 {
+                return None;
+            }
+            let curve_kind = snapshot.aero_v2.curve_kind.get(row).copied()?;
+            let r0 = snapshot.aero_v2.reserve0.get(row)?.to_u256();
+            let r1 = snapshot.aero_v2.reserve1.get(row)?.to_u256();
+            let dec0 = snapshot.aero_v2.dec0_scale.get(row)?.to_u256();
+            let dec1 = snapshot.aero_v2.dec1_scale.get(row)?.to_u256();
+            let fee_ppm = snapshot.aero_v2.replay_fee_ppm(row)?;
+            let (res_in, res_out, dec_in, dec_out) = if idx_in == 0 {
+                (r0, r1, dec0, dec1)
+            } else {
+                (r1, r0, dec1, dec0)
+            };
+            if res_in.is_zero()
+                || res_out.is_zero()
+                || dec_in.is_zero()
+                || dec_out.is_zero()
+                || fee_ppm >= 1_000_000
+            {
+                return None;
+            }
+            let fee_factor = U512::from(1_000_000u32.checked_sub(fee_ppm)?);
+            match curve_kind {
+                SolidlyCurveKind::Volatile => {
+                    let num = u256_to_u512(res_out).checked_mul(fee_factor)?;
+                    let den = u256_to_u512(res_in).checked_mul(ppm_u512)?;
+                    // Solidly floors `fee_paid`, so `dx_net = ceil(dx * (1 - f)) <= dx*(1-f) + 1`.
+                    let hop_slack = u256_scale_u512_ceil(
+                        U256::ONE,
+                        u256_to_u512(res_out),
+                        u256_to_u512(res_in),
+                    )?;
+                    let next_val = u256_scale_u512_ceil(val_ub, num, den)?;
+                    let next_slack =
+                        u256_scale_u512_ceil(slack_ub, num, den)?.checked_add(hop_slack)?;
+                    Some((next_val, next_slack))
+                }
+                SolidlyCurveKind::Stable => {
+                    // Fail closed on sub-1.0 normalized reserves where WAD Newton loses precision.
+                    let x_norm = mul_div_down(res_in, WAD_U256, dec_in).ok()?;
+                    let y_norm = mul_div_down(res_out, WAD_U256, dec_out).ok()?;
+                    if x_norm < WAD_U256 || y_norm < WAD_U256 {
+                        return None;
+                    }
+                    // Exact derivative of `x^3*y + y^3*x = k`: M(x, y) = (3*x^2*y + y^3)/(x^3 + 3*x*y^2).
+                    let x512 = u256_to_u512(x_norm);
+                    let y512 = u256_to_u512(y_norm);
+                    let x2 = x512.checked_mul(x512)?;
+                    let y2 = y512.checked_mul(y512)?;
+                    let three = U512::from(3u64);
+                    let m_num = x2.checked_mul(three)?.checked_add(y2)?.checked_mul(y512)?;
+                    let m_den = y2.checked_mul(three)?.checked_add(x2)?.checked_mul(x512)?;
+                    if m_den.is_zero() {
+                        return None;
+                    }
+                    let apply_stable = |v: U256| -> Option<U256> {
+                        let after_fee = u256_scale_u512_ceil(v, fee_factor, ppm_u512)?;
+                        let after_slope = u256_scale_u512_ceil(after_fee, m_num, m_den)?;
+                        u256_scale_u512_ceil(
+                            after_slope,
+                            u256_to_u512(dec_out),
+                            u256_to_u512(dec_in),
+                        )
+                    };
+                    // Slack absorbs 1 input wei of floored fee + 4 WAD units of `stable_k_wad` truncation.
+                    let one_in_out_norm = u256_scale_u512_ceil(
+                        WAD_U256,
+                        m_num,
+                        m_den.checked_mul(u256_to_u512(dec_in))?,
+                    )
+                    .or_else(|| {
+                        let norm_1 = u256_scale_u512_ceil(
+                            U256::ONE,
+                            u256_to_u512(WAD_U256),
+                            u256_to_u512(dec_in),
+                        )?;
+                        u256_scale_u512_ceil(norm_1, m_num, m_den)
+                    })?;
+                    let hop_slack = u256_scale_u512_ceil(
+                        one_in_out_norm.checked_add(U256::from(4u64))?,
+                        u256_to_u512(dec_out),
+                        u256_to_u512(WAD_U256),
+                    )?;
+                    let next_val = apply_stable(val_ub)?;
+                    let next_slack = apply_stable(slack_ub)?.checked_add(hop_slack)?;
+                    Some((next_val, next_slack))
+                }
+            }
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl | PoolKindTag::UniV4 => {
+            if tokens.len() != 2 {
+                return None;
+            }
+            let direction = if idx_in == 0 {
+                SwapDirection::ZeroForOne
+            } else {
+                SwapDirection::OneForZero
+            };
+            let (clmm, fee_ppm) = match loc.protocol_tag {
+                PoolKindTag::UniV3 => {
+                    let clmm = &snapshot.uni_v3;
+                    let fee = clmm_concave_fee_ppm(clmm, row, direction)?;
+                    (clmm, fee)
+                }
+                PoolKindTag::AeroCl => {
+                    let clmm = &snapshot.aero_cl;
+                    let fee = clmm_concave_fee_ppm(clmm, row, direction)?;
+                    (clmm, fee)
+                }
+                PoolKindTag::UniV4 => {
+                    let policy = snapshot.uni_v4.hook_policy.get(row).copied()?;
+                    if policy != HookPolicy::Hookless {
+                        return None;
+                    }
+                    let lp_fee = snapshot.uni_v4.live_lp_fee_ppm_at(row)?;
+                    let proto_fee = if idx_in == 0 {
+                        snapshot
+                            .uni_v4
+                            .protocol_fee_01_ppm
+                            .get(row)
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        snapshot
+                            .uni_v4
+                            .protocol_fee_10_ppm
+                            .get(row)
+                            .copied()
+                            .unwrap_or(0)
+                    };
+                    let fee = composite_fee_lower_bound_ppm(proto_fee, lp_fee)?;
+                    (&snapshot.uni_v4.clmm, fee)
+                }
+                _ => return None,
+            };
+            if fee_ppm >= 1_000_000 {
+                return None;
+            }
+            let sqrt_p = clmm.sqrt_price_x96.get(row)?.to_u256();
+            if sqrt_p < MIN_SQRT_RATIO || sqrt_p > MAX_SQRT_RATIO {
+                return None;
+            }
+            let fee_factor = U512::from(1_000_000u32.checked_sub(fee_ppm)?);
+            let sp512 = u256_to_u512(sqrt_p);
+            let p_x192 = sp512.checked_mul(sp512)?;
+            let apply_clmm = |v: U256| -> Option<U256> {
+                if v.is_zero() {
+                    return Some(U256::ZERO);
+                }
+                let after_fee = u256_scale_u512_ceil(v, fee_factor, ppm_u512)?;
+                if idx_in == 0 {
+                    // ZeroForOne: out <= after_fee * sqrt_p^2 / 2^192
+                    let shifted =
+                        mul_shr_u512(u256_to_u512(after_fee), p_x192, 192, Rounding::Up).ok()?;
+                    u512_to_u256(shifted).ok()
+                } else {
+                    // OneForZero: out <= after_fee * 2^192 / sqrt_p^2
+                    let q192 = U512::from(1u64).checked_shl(192)?;
+                    u256_scale_u512_ceil(after_fee, q192, p_x192)
+                }
+            };
+            Some((apply_clmm(val_ub)?, apply_clmm(slack_ub)?))
+        }
+        PoolKindTag::Balancer => {
+            let flavor = snapshot.balancer.flavor_at(row)?;
+            let range = snapshot.balancer.token_range.get(row).copied()?;
+            let start = usize::try_from(range.start).ok()?;
+            let len = usize::try_from(range.len).ok()?;
+            let end = start.checked_add(len)?;
+            let balances = snapshot.balancer.balances.get(start..end)?;
+            let scales = snapshot.balancer.scaling_factors.get(start..end)?;
+            let fee_wad = *snapshot.balancer.swap_fee_wad.get(row)?;
+            if U256::from(fee_wad) >= WAD_U256 {
+                return None;
+            }
+            let fee_keep = u256_to_u512(WAD_U256.checked_sub(U256::from(fee_wad))?);
+            let wad_512 = u256_to_u512(WAD_U256);
+
+            match flavor {
+                BalancerFlavor::Weighted => {
+                    let weights = snapshot.balancer.weights_wad.get(start..end)?;
+                    let bal_in = balances.get(idx_in)?.to_u256();
+                    let bal_out = balances.get(idx_out)?.to_u256();
+                    let w_in = weights.get(idx_in)?.to_u256();
+                    let w_out = weights.get(idx_out)?.to_u256();
+                    let scale_in = scales.get(idx_in)?.to_u256();
+                    let scale_out = scales.get(idx_out)?.to_u256();
+                    if bal_in.is_zero()
+                        || bal_out.is_zero()
+                        || w_in.is_zero()
+                        || w_out.is_zero()
+                        || scale_in.is_zero()
+                        || scale_out.is_zero()
+                    {
+                        return None;
+                    }
+                    let b_in = mul_div_down(bal_in, scale_in, WAD_U256).ok()?;
+                    let b_out = mul_div_down(bal_out, scale_out, WAD_U256).ok()?;
+                    if b_in.is_zero() || b_out.is_zero() {
+                        return None;
+                    }
+                    let ratio_num = u256_to_u512(b_out).checked_mul(u256_to_u512(w_in))?;
+                    let ratio_den = u256_to_u512(b_in).checked_mul(u256_to_u512(w_out))?;
+                    let apply_bal = |v: U256| -> Option<U256> {
+                        if v.is_zero() {
+                            return Some(U256::ZERO);
+                        }
+                        let net = u256_scale_u512_ceil(v, fee_keep, wad_512)?;
+                        let dx_s = u256_scale_u512_ceil(net, u256_to_u512(scale_in), wad_512)?;
+                        let out_s = u256_scale_u512_ceil(dx_s, ratio_num, ratio_den)?;
+                        u256_scale_u512_ceil(out_s, wad_512, u256_to_u512(scale_out))
+                    };
+                    Some((apply_bal(val_ub)?, apply_bal(slack_ub)?))
+                }
+                BalancerFlavor::ReClamm => {
+                    if balances.len() != 2 || idx_in >= 2 || idx_out >= 2 {
+                        return None;
+                    }
+                    let bal0 = balances.first()?.to_u256();
+                    let bal1 = balances.get(1)?.to_u256();
+                    let v0 = snapshot
+                        .balancer
+                        .virtual_balance_0
+                        .get(row)
+                        .map_or(U256::ZERO, |v| v.to_u256());
+                    let v1 = snapshot
+                        .balancer
+                        .virtual_balance_1
+                        .get(row)
+                        .map_or(U256::ZERO, |v| v.to_u256());
+                    let (eff_in, eff_out) = if idx_in == 0 {
+                        (
+                            u256_to_u512(bal0).checked_add(u256_to_u512(v0))?,
+                            u256_to_u512(bal1).checked_add(u256_to_u512(v1))?,
+                        )
+                    } else {
+                        (
+                            u256_to_u512(bal1).checked_add(u256_to_u512(v1))?,
+                            u256_to_u512(bal0).checked_add(u256_to_u512(v0))?,
+                        )
+                    };
+                    if eff_in.is_zero() || eff_out.is_zero() {
+                        return None;
+                    }
+                    let apply_rc = |v: U256| -> Option<U256> {
+                        let net = u256_scale_u512_ceil(v, fee_keep, wad_512)?;
+                        u256_scale_u512_ceil(net, eff_out, eff_in)
+                    };
+                    Some((apply_rc(val_ub)?, apply_rc(slack_ub)?))
+                }
+                BalancerFlavor::Stable | BalancerFlavor::StableSurge | BalancerFlavor::CowBPool => {
+                    None
+                }
+            }
+        }
+        PoolKindTag::CurveNg => {
+            // Exact 2-coin homogeneous concave upper tangent for V1Plain / StableNg (non-metapool).
+            let flavor = snapshot.curve_ng.flavor_at(row)?;
+            if !matches!(
+                flavor,
+                CurveStableFlavor::V1Plain | CurveStableFlavor::StableNg
+            ) || snapshot.curve_ng.base_pool_id_at(row).is_some()
+            {
+                return None;
+            }
+            let range = snapshot.curve_ng.coin_range.get(row).copied()?;
+            if range.len != 2 || idx_in >= 2 || idx_out >= 2 {
+                return None;
+            }
+            let start = usize::try_from(range.start).ok()?;
+            let end = start.checked_add(2)?;
+            let balances = snapshot.curve_ng.balances.get(start..end)?;
+            let rates = snapshot.curve_ng.stored_rates.get(start..end)?;
+            let bal_in = balances.get(idx_in)?.to_u256();
+            let bal_out = balances.get(idx_out)?.to_u256();
+            let rate_in = rates.get(idx_in)?.to_u256();
+            let rate_out = rates.get(idx_out)?.to_u256();
+            let base_fee = *snapshot.curve_ng.fee.get(row)?;
+            if bal_in.is_zero()
+                || bal_out.is_zero()
+                || rate_in.is_zero()
+                || rate_out.is_zero()
+                || U256::from(base_fee) >= CURVE_FEE_DENOM
+            {
+                return None;
+            }
+            let xp_in = mul_div_down(bal_in, rate_in, WAD_U256).ok()?;
+            let xp_out = mul_div_down(bal_out, rate_out, WAD_U256).ok()?;
+            if xp_in.is_zero() || xp_out.is_zero() {
+                return None;
+            }
+
+            // For any 2-coin Curve StableSwap invariant `D(x_0, x_1)`, marginal rate `M(x_i, x_j)`
+            // depends strictly monotonically on `x_j / x_i`:
+            // - When `xp_in >= xp_out`: `M <= 1` unconditionally in O(1) (zero Newton solves!).
+            // - When `xp_in < xp_out`: `M = (ann + a_prec * d_p / xp_in) / (ann + a_prec * d_p / xp_out)`.
+            let (m_num, m_den) = if xp_in >= xp_out {
+                (U512::ONE, U512::ONE)
+            } else {
+                let amp = ramped_a(
+                    *snapshot.curve_ng.initial_a.get(row)?,
+                    *snapshot.curve_ng.future_a.get(row)?,
+                    *snapshot.curve_ng.initial_a_time.get(row)?,
+                    *snapshot.curve_ng.future_a_time.get(row)?,
+                    snapshot.header.timestamp,
+                );
+                let a_prec = snapshot.curve_ng.a_precision_at(row)?;
+                let xp_pair = [xp_in, xp_out];
+                let d_est = compute_d_with_precision(&xp_pair, amp, a_prec).ok()?;
+                if d_est.is_zero() {
+                    return None;
+                }
+                let d_ub = u256_to_u512(d_est.checked_add(U256::from(2u64))?);
+                let two = U512::from(2u64);
+                let ann = u256_to_u512(amp).checked_mul(two)?;
+                let a_prec_512 = U512::from(a_prec);
+                let step1 = mul_div_u512(
+                    d_ub,
+                    d_ub,
+                    u256_to_u512(xp_in).checked_mul(two)?,
+                    Rounding::Up,
+                )
+                .ok()?;
+                let d_p_ub = mul_div_u512(
+                    step1,
+                    d_ub,
+                    u256_to_u512(xp_out).checked_mul(two)?,
+                    Rounding::Up,
+                )
+                .ok()?;
+                let p_ub = d_p_ub.checked_mul(a_prec_512)?;
+                let p_over_in_ub = div_ceil_u512(p_ub, u256_to_u512(xp_in)).ok()?;
+                let p_over_out_lb = p_ub.checked_div(u256_to_u512(xp_out))?;
+                (
+                    ann.checked_add(p_over_in_ub)?,
+                    ann.checked_add(p_over_out_lb)?,
+                )
+            };
+
+            let fee_keep = u256_to_u512(CURVE_FEE_DENOM.checked_sub(U256::from(base_fee))?);
+            let fee_den = u256_to_u512(CURVE_FEE_DENOM);
+            let apply_curve = |v: U256| -> Option<U256> {
+                if v.is_zero() {
+                    return Some(U256::ZERO);
+                }
+                let in_s = u256_scale_u512_ceil(v, u256_to_u512(rate_in), u256_to_u512(WAD_U256))?;
+                let gross_s = if m_num == m_den {
+                    in_s
+                } else {
+                    u256_scale_u512_ceil(in_s, m_num, m_den)?
+                };
+                let net_s = u256_scale_u512_ceil(gross_s, fee_keep, fee_den)?;
+                u256_scale_u512_ceil(net_s, u256_to_u512(WAD_U256), u256_to_u512(rate_out))
+            };
+            // Absorb up to 2 scaled units of Newton tolerance in `solve_curve_y`.
+            let hop_slack = u256_scale_u512_ceil(
+                U256::from(2u64),
+                u256_to_u512(WAD_U256),
+                u256_to_u512(rate_out),
+            )?;
+            let next_val = apply_curve(val_ub)?;
+            let next_slack = apply_curve(slack_ub)?.checked_add(hop_slack)?;
+            Some((next_val, next_slack))
+        }
+        PoolKindTag::ShiftedCp => {
+            if tokens.len() != 2 {
+                return None;
+            }
+            let flavor = snapshot.shifted_cp.flavor.get(row).copied()?;
+            if !matches!(
+                flavor,
+                ShiftedFlavor::KyberDmm
+                    | ShiftedFlavor::SmardexFictitious
+                    | ShiftedFlavor::BancorV3
+            ) {
+                return None;
+            }
+            let real_r0 = snapshot.shifted_cp.real_r0.get(row)?.to_u256();
+            let real_r1 = snapshot.shifted_cp.real_r1.get(row)?.to_u256();
+            let (eff0, eff1) = if flavor == ShiftedFlavor::SmardexFictitious {
+                let [f0, f1] = snapshot.shifted_cp.smardex_fictitious.get(row)?.as_ref()?;
+                (u256_to_u512(f0.to_u256()), u256_to_u512(f1.to_u256()))
+            } else {
+                let v0 = snapshot.shifted_cp.virtual_r0.get(row)?.to_u256();
+                let v1 = snapshot.shifted_cp.virtual_r1.get(row)?.to_u256();
+                (
+                    u256_to_u512(real_r0).checked_add(u256_to_u512(v0))?,
+                    u256_to_u512(real_r1).checked_add(u256_to_u512(v1))?,
+                )
+            };
+            let (eff_in, eff_out, real_out, fee_ppm) = if idx_in == 0 {
+                (
+                    eff0,
+                    eff1,
+                    real_r1,
+                    *snapshot.shifted_cp.fee_ppm_01.get(row)?,
+                )
+            } else {
+                (
+                    eff1,
+                    eff0,
+                    real_r0,
+                    *snapshot.shifted_cp.fee_ppm_10.get(row)?,
+                )
+            };
+            if eff_in.is_zero() || eff_out.is_zero() || real_out.is_zero() || fee_ppm >= 1_000_000 {
+                return None;
+            }
+            let fee_factor = U512::from(1_000_000u32.checked_sub(fee_ppm)?);
+            let apply_shifted = |v: U256| -> Option<U256> {
+                let after_fee = u256_scale_u512_ceil(v, fee_factor, ppm_u512)?;
+                u256_scale_u512_ceil(after_fee, eff_out, eff_in)
+            };
+            Some((apply_shifted(val_ub)?, apply_shifted(slack_ub)?))
+        }
+        PoolKindTag::Erc4626 => {
+            let mode = snapshot.erc4626.mode_at(row)?;
+            if !matches!(
+                mode,
+                WrapperMode::Standard4626 | WrapperMode::OneWayMintOnly | WrapperMode::LinearRate
+            ) {
+                return None;
+            }
+            let asset_tok = *snapshot.erc4626.asset_token.get(row)?;
+            let share_tok = *snapshot.erc4626.share_token.get(row)?;
+            let pause = snapshot
+                .erc4626
+                .pause_state
+                .get(row)
+                .copied()
+                .unwrap_or(VaultPauseState::Active);
+            let total_assets = snapshot.erc4626.total_assets.get(row)?.to_u256();
+            let total_supply = snapshot.erc4626.total_supply.get(row)?.to_u256();
+
+            let (rate_num, rate_den, fee_bps) =
+                if hop.token_in == asset_tok && hop.token_out == share_tok {
+                    if matches!(
+                        pause,
+                        VaultPauseState::FullyPaused | VaultPauseState::DepositsPaused
+                    ) {
+                        return None;
+                    }
+                    let fee_bps = *snapshot.erc4626.entry_fee_bps.get(row)?;
+                    if total_supply.is_zero() && total_assets.is_zero() {
+                        (U512::ONE, U512::ONE, fee_bps)
+                    } else if total_supply.is_zero() {
+                        (
+                            U512::ONE,
+                            u256_to_u512(total_assets).checked_add(U512::ONE)?,
+                            fee_bps,
+                        )
+                    } else if total_assets.is_zero() {
+                        return None;
+                    } else {
+                        (
+                            u256_to_u512(total_supply),
+                            u256_to_u512(total_assets),
+                            fee_bps,
+                        )
+                    }
+                } else if hop.token_in == share_tok && hop.token_out == asset_tok {
+                    if matches!(
+                        pause,
+                        VaultPauseState::FullyPaused | VaultPauseState::RedemptionsPaused
+                    ) {
+                        return None;
+                    }
+                    // Only linear/1:1 redeem is guaranteed non-increasing across repeated redemptions.
+                    if mode != WrapperMode::LinearRate && total_assets != total_supply {
+                        return None;
+                    }
+                    let fee_bps = *snapshot.erc4626.exit_fee_bps.get(row)?;
+                    if total_supply.is_zero() && total_assets.is_zero() {
+                        (U512::ONE, U512::ONE, fee_bps)
+                    } else if total_supply.is_zero() || total_assets.is_zero() {
+                        return None;
+                    } else {
+                        (
+                            u256_to_u512(total_assets),
+                            u256_to_u512(total_supply),
+                            fee_bps,
+                        )
+                    }
+                } else {
+                    return None;
+                };
+            if u32::from(fee_bps) >= 10_000 {
+                return None;
+            }
+            let keep_bps = U512::from(10_000u32.checked_sub(u32::from(fee_bps))?);
+            let bps_den = u256_to_u512(BPS_DENOM);
+            let apply_vault = |v: U256| -> Option<U256> {
+                let after_fee = u256_scale_u512_ceil(v, keep_bps, bps_den)?;
+                u256_scale_u512_ceil(after_fee, rate_num, rate_den)
+            };
+            Some((apply_vault(val_ub)?, apply_vault(slack_ub)?))
+        }
+        PoolKindTag::Pendle
+        | PoolKindTag::CurveCrypto
+        | PoolKindTag::GyroElliptic
+        | PoolKindTag::DiscreteBin
+        | PoolKindTag::ProactivePmm => None,
+    }
+}
+
+fn clmm_concave_fee_ppm(
+    clmm: &hpm_pool_state::ClmmSoA,
+    row: usize,
+    direction: SwapDirection,
+) -> Option<u32> {
+    match clmm.flavor_at(row)? {
+        ClmmFlavor::UniV3Q96 | ClmmFlavor::AmbientL => clmm.replay_fee_ppm(row),
+        ClmmFlavor::AlgebraDynFee => {
+            let (lp_fee, proto_fee) = match direction {
+                SwapDirection::ZeroForOne => (
+                    clmm.replay_fee_ppm(row)?,
+                    clmm.protocol_fee_01_ppm.get(row).copied().unwrap_or(0),
+                ),
+                SwapDirection::OneForZero => (
+                    clmm.replay_fee_otz_ppm(row)?,
+                    clmm.protocol_fee_10_ppm.get(row).copied().unwrap_or(0),
+                ),
+            };
+            composite_fee_lower_bound_ppm(proto_fee, lp_fee)
+        }
+        ClmmFlavor::EkuboQ128 => None,
+    }
+}
+
+/// Conservative lower bound on composite `(protocol_ppm, lp_ppm)` fee so `(1 - fee_lb/1e6)` is
+/// guaranteed `>= (1 - protocol_ppm/1e6) * (1 - lp_ppm/1e6)`.
+fn composite_fee_lower_bound_ppm(protocol_ppm: u32, lp_ppm: u32) -> Option<u32> {
+    if protocol_ppm >= 1_000_000 || lp_ppm >= 1_000_000 {
+        return None;
+    }
+    let overlap_ceil = u64::from(protocol_ppm)
+        .checked_mul(u64::from(lp_ppm))?
+        .div_ceil(1_000_000);
+    let overlap_u32 = u32::try_from(overlap_ceil).ok()?;
+    protocol_ppm.checked_add(lp_ppm)?.checked_sub(overlap_u32)
+}
+
+/// Computes an exact integer concave upper bound `U_gross` on the total gross output achievable
+/// by ANY multi-leg split of `amount_in` (up to `max_splits` legs) over `paths`.
+///
+/// Fails closed (`None`) if any pool is traversed in conflicting directions across `paths` or if
+/// any hop belongs to a pool kind/flavor without a proven closed-form concave upper tangent.
+pub(crate) fn compute_concave_gross_upper_bound(
+    snapshot: &PoolSnapshot,
+    paths: &[CandidatePath],
+    amount_in: U256,
+    max_splits: u8,
+) -> Option<U256> {
+    if paths.len() < 2 || amount_in.is_zero() || max_splits < 2 {
+        return None;
+    }
+    // Require unidirectional pool usage across all candidate paths so sequential execution on any
+    // shared pool only shifts price adversely (preserving concave spot upper tangents).
+    let mut pool_dirs: SmallVec<[(PoolId, TokenId, TokenId); 64]> = SmallVec::new();
+    for path in paths {
+        if path.hops.is_empty() {
+            return None;
+        }
+        for &hop in &path.hops {
+            if let Some(&(_, prev_in, prev_out)) =
+                pool_dirs.iter().find(|&&(pid, _, _)| pid == hop.pool_id)
+            {
+                if prev_in != hop.token_in || prev_out != hop.token_out {
+                    return None;
+                }
+            } else {
+                pool_dirs.push((hop.pool_id, hop.token_in, hop.token_out));
+            }
+        }
+    }
+
+    let mut max_val = U256::ZERO;
+    let mut max_slack = U256::ZERO;
+    for path in paths {
+        let mut val_ub = amount_in;
+        let mut slack_ub = U256::ZERO;
+        for &hop in &path.hops {
+            (val_ub, slack_ub) = apply_concave_hop_upper_bound(snapshot, hop, val_ub, slack_ub)?;
+        }
+        max_val = max_val.max(val_ub);
+        max_slack = max_slack.max(slack_ub);
+    }
+
+    let split_cap = U256::from(max_splits.clamp(1, 6));
+    max_val.checked_add(max_slack.checked_mul(split_cap)?)
+}
+
+/// Returns `true` iff the top `required_finalists` distinct floor-satisfying `k = 1` single-path
+/// incumbents in `singles` are mathematically guaranteed to strictly beat EVERY possible
+/// multi-leg split (`|S| >= 2`) in [`cmp_candidates`].
+pub(crate) fn certify_single_path_optimality(
+    singles: &SinglePathIncumbentEval,
+    required_finalists: usize,
+    min_enforceable_floor: U256,
+    u_gross: U256,
+    g_min_2: U256,
+) -> bool {
+    if required_finalists == 0 || singles.evaluated.len() < required_finalists {
+        return false;
+    }
+    let mut order: SmallVec<[usize; MAX_CANDIDATE_PATHS]> = (0..singles.evaluated.len()).collect();
+    order.sort_by(
+        |&a, &b| match (singles.evaluated.get(a), singles.evaluated.get(b)) {
+            (Some(ea), Some(eb)) => cmp_candidates(ea, eb),
+            _ => core::cmp::Ordering::Equal,
+        },
+    );
+
+    let mut accepted: SmallVec<[usize; 8]> = SmallVec::new();
+    for idx in order {
+        let Some(cand) = singles.evaluated.get(idx) else {
+            continue;
+        };
+        if cand.replay.total_min_amount_out < min_enforceable_floor {
+            continue;
+        }
+        if accepted.iter().any(|&prev_idx| {
+            singles
+                .evaluated
+                .get(prev_idx)
+                .is_some_and(|prev| same_leg_signature(prev, cand))
+        }) {
+            continue;
+        }
+        accepted.push(idx);
+        if accepted.len() >= required_finalists {
+            break;
+        }
+    }
+
+    if accepted.len() < required_finalists {
+        return false;
+    }
+    let Some(&threshold_idx) = accepted.get(required_finalists.saturating_sub(1)) else {
+        return false;
+    };
+    let Some(threshold) = singles.evaluated.get(threshold_idx) else {
+        return false;
+    };
+
+    // Exact signed net-output dominance matching `cmp_candidates`:
+    //   threshold.out - threshold.gas > U_gross - G_min_2
+    //   <=> threshold.out + G_min_2 > U_gross + threshold.gas
+    widen(threshold.replay.total_amount_out)
+        .checked_add(widen(g_min_2))
+        .zip(widen(u_gross).checked_add(widen(threshold.gas_cost_out_token)))
+        .is_some_and(|(lhs, rhs)| lhs > rhs)
 }
 
 pub(crate) fn same_topology(a: &[SwapLeg], b: &[SwapLeg]) -> bool {
@@ -2730,5 +3905,391 @@ mod tests {
             full_both.evaluations, full_with_dup.evaluations,
             "exact same-order duplicate seed must still be deduplicated"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies concave upper tangent soundness and fail-closed guards across pool kinds and backends"
+    )]
+    fn concave_upper_tangent_and_min_two_leg_gas_fail_closed_and_bound_exact_replays() {
+        use alloy_primitives::{Address, B256};
+        use hpm_domain::{AssetId, BlockRef};
+        use hpm_pool_state::{
+            AddressBytes, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolKindTag,
+            PoolLocator, PoolSnapshotHeader, RangeU32, SolidlyCurveKind, TickWordCoverage,
+            TokenFlags, TokenMeta, U256Bytes, UniV4PoolKey,
+        };
+        use smallvec::smallvec;
+
+        use crate::math::clmm_sqrt_ratio_at_tick;
+        use crate::replay::replay_split_sequential;
+        use crate::subgraph::PathHop;
+
+        const WAD_18: u128 = 1_000_000_000_000_000_000;
+        const USDC_6: u128 = 1_000_000;
+        let make_addr = |b: u8| AddressBytes::from(Address::repeat_byte(b));
+        let tokens = vec![
+            TokenMeta {
+                address: make_addr(0x01),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 3_000u128 * WAD_18,
+            },
+            TokenMeta {
+                address: make_addr(0x02),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: WAD_18,
+            },
+            TokenMeta {
+                address: make_addr(0x03),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: WAD_18,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::ZERO),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::Native,
+                base_price_hint_e18: 3_000u128 * WAD_18,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let pairs: [&[TokenId]; 7] = [
+            &[TokenId(0), TokenId(1)], // 0: UniV2
+            &[TokenId(0), TokenId(1)], // 1: AeroV2 Volatile
+            &[TokenId(0), TokenId(1)], // 2: UniV3
+            &[TokenId(0), TokenId(1)], // 3: UniV4 (Hookless)
+            &[TokenId(0), TokenId(1)], // 4: Balancer Weighted
+            &[TokenId(1), TokenId(2)], // 5: CurveNg 2-coin (imbalanced)
+            &[TokenId(0), TokenId(2)], // 6: CurveCrypto (non-concave -> must fail closed!)
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::AeroV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV4,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveCrypto,
+                flags,
+                row_index: 0,
+            },
+        ];
+        let csr = PoolGraphCsr::build(4, &pairs, locators).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 1,
+            hash: B256::repeat_byte(0x22),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_000_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+
+        // Pool 0: UniV2 WETH/USDC
+        snap.uni_v2.pool_ids.push(PoolId(0));
+        snap.uni_v2.addresses.push(make_addr(0x10));
+        snap.uni_v2.reserve0.push(500 * WAD_18);
+        snap.uni_v2.reserve1.push(1_500_000 * USDC_6);
+        snap.uni_v2.fee_bps.push(30);
+        snap.uni_v2.gas_overhead.push(95_000);
+
+        // Pool 1: AeroV2 Volatile WETH/USDC
+        snap.aero_v2.pool_ids.push(PoolId(1));
+        snap.aero_v2.addresses.push(make_addr(0x11));
+        snap.aero_v2.curve_kind.push(SolidlyCurveKind::Volatile);
+        snap.aero_v2
+            .reserve0
+            .push(U256Bytes::from(U256::from(500 * WAD_18)));
+        snap.aero_v2
+            .reserve1
+            .push(U256Bytes::from(U256::from(1_500_000 * USDC_6)));
+        snap.aero_v2
+            .dec0_scale
+            .push(U256Bytes::from(U256::from(WAD_18)));
+        snap.aero_v2
+            .dec1_scale
+            .push(U256Bytes::from(U256::from(USDC_6)));
+        snap.aero_v2.fee_ppm.push(2_000);
+
+        // Pool 2: UniV3 WETH/USDC
+        let active_tick = -196_255;
+        let sqrt_p = clmm_sqrt_ratio_at_tick(active_tick).unwrap();
+        let word_bounds = TickWordCoverage::inclusive(-90, -65);
+        let ticks = [
+            (-206_260, 100_000_000_000_000_000i128),
+            (-186_260, -100_000_000_000_000_000i128),
+        ];
+        let r_v3 = snap.uni_v3.ticks.push_page(&ticks).unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(2));
+        snap.uni_v3.addresses.push(make_addr(0x12));
+        snap.uni_v3.sqrt_price_x96.push(U256Bytes::from(sqrt_p));
+        snap.uni_v3.tick.push(active_tick);
+        snap.uni_v3.liquidity.push(100_000_000_000_000_000u128);
+        snap.uni_v3.fee_ppm.push(500);
+        snap.uni_v3.tick_spacing.push(10);
+        snap.uni_v3.tick_page_range.push(r_v3);
+        snap.uni_v3.hydrated_word_bounds.push(word_bounds);
+
+        // Pool 3: UniV4 Hookless WETH/USDC
+        let r_v4 = snap.uni_v4.clmm.ticks.push_page(&ticks).unwrap();
+        snap.uni_v4.pool_keys.push(UniV4PoolKey {
+            currency0: make_addr(0x01),
+            currency1: make_addr(0x02),
+            fee: 500,
+            tick_spacing: 10,
+            hooks: AddressBytes::from(Address::ZERO),
+        });
+        snap.uni_v4.hook_policy.push(HookPolicy::Hookless);
+        snap.uni_v4.clmm.pool_ids.push(PoolId(3));
+        snap.uni_v4.clmm.addresses.push(make_addr(0x13));
+        snap.uni_v4
+            .clmm
+            .sqrt_price_x96
+            .push(U256Bytes::from(sqrt_p));
+        snap.uni_v4.clmm.tick.push(active_tick);
+        snap.uni_v4.clmm.liquidity.push(100_000_000_000_000_000u128);
+        snap.uni_v4.clmm.fee_ppm.push(500);
+        snap.uni_v4.clmm.tick_spacing.push(10);
+        snap.uni_v4.clmm.tick_page_range.push(r_v4);
+        snap.uni_v4.clmm.hydrated_word_bounds.push(word_bounds);
+
+        // Pool 4: Balancer Weighted WETH/USDC
+        let usdc_scale = U256::from(1_000_000_000_000u128) * U256::from(WAD_18);
+        snap.balancer.pool_ids.push(PoolId(4));
+        snap.balancer.addresses.push(make_addr(0x14));
+        snap.balancer
+            .token_range
+            .push(RangeU32 { start: 0, len: 2 });
+        snap.balancer
+            .balances
+            .push(U256Bytes::from(U256::from(500 * WAD_18)));
+        snap.balancer
+            .balances
+            .push(U256Bytes::from(U256::from(1_500_000 * USDC_6)));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+        snap.balancer
+            .weights_wad
+            .push(U256Bytes::from(U256::from(500_000_000_000_000_000u128)));
+        snap.balancer
+            .scaling_factors
+            .push(U256Bytes::from(U256::from(WAD_18)));
+        snap.balancer
+            .scaling_factors
+            .push(U256Bytes::from(usdc_scale));
+        snap.balancer.swap_fee_wad.push(1_500_000_000_000_000u64);
+        snap.balancer.amplification.push(0);
+
+        // Pool 5: Imbalanced 2-coin CurveNg USDC/USDT (xp_in < xp_out exercises Newton branch)
+        snap.curve_ng.pool_ids.push(PoolId(5));
+        snap.curve_ng.addresses.push(make_addr(0x15));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(3_000_000 * USDC_6)));
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(6_000_000 * USDC_6)));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(usdc_scale));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(usdc_scale));
+        snap.curve_ng.initial_a.push(20_000);
+        snap.curve_ng.future_a.push(20_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(1_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(20_000_000_000);
+        snap.curve_ng.admin_fee.push(5_000_000_000);
+
+        // Pool 6: CurveCrypto (non-concave -> must fail closed!)
+        snap.curve_crypto.pool_ids.push(PoolId(6));
+        snap.curve_crypto.addresses.push(make_addr(0x16));
+        snap.curve_crypto
+            .coin_range
+            .push(RangeU32 { start: 0, len: 2 });
+        snap.curve_crypto
+            .balances
+            .push(U256Bytes::from(U256::from(500 * WAD_18)));
+        snap.curve_crypto
+            .balances
+            .push(U256Bytes::from(U256::from(1_500_000 * USDC_6)));
+
+        let mk_path = |pid: u32| CandidatePath {
+            hops: smallvec![PathHop {
+                pool_id: PoolId(pid),
+                token_in: TokenId(1),
+                token_out: TokenId(0),
+            }],
+            heuristic_score: 100,
+        };
+        let concave_paths = [mk_path(0), mk_path(1), mk_path(2), mk_path(3), mk_path(4)];
+        let amt = U256::from(5_000 * USDC_6);
+        let u_gross = compute_concave_gross_upper_bound(&snap, &concave_paths, amt, 5)
+            .expect("proven-concave pools must yield an exact U_gross upper bound");
+        let split_refs: Vec<&CandidatePath> = concave_paths.iter().collect();
+        let each = amt / U256::from(5u64);
+        let replay =
+            replay_split_sequential(&snap, Chain::Base, &split_refs, &[each; 5], 0).unwrap();
+        assert!(
+            u_gross >= replay.total_amount_out,
+            "U_gross ({u_gross}) must strictly bound multi-leg replay ({})",
+            replay.total_amount_out
+        );
+
+        // Imbalanced 2-coin CurveNg bound must also dominate exact CurveNg swap output.
+        let curve_p1 = CandidatePath {
+            hops: smallvec![PathHop {
+                pool_id: PoolId(5),
+                token_in: TokenId(1),
+                token_out: TokenId(2),
+            }],
+            heuristic_score: 100,
+        };
+        let curve_u =
+            compute_concave_gross_upper_bound(&snap, &[curve_p1.clone(), curve_p1.clone()], amt, 2)
+                .expect("imbalanced 2-coin CurveNg must yield a valid upper bound");
+        let curve_replay =
+            replay_split_sequential(&snap, Chain::Base, &[&curve_p1], &[amt], 0).unwrap();
+        assert!(
+            curve_u >= curve_replay.total_amount_out,
+            "CurveNg U_gross ({curve_u}) must bound exact CurveNg output ({})",
+            curve_replay.total_amount_out
+        );
+
+        // Fail-closed 1: CurveCrypto path returns None.
+        let crypto_path = CandidatePath {
+            hops: smallvec![
+                PathHop {
+                    pool_id: PoolId(5),
+                    token_in: TokenId(1),
+                    token_out: TokenId(2),
+                },
+                PathHop {
+                    pool_id: PoolId(6),
+                    token_in: TokenId(2),
+                    token_out: TokenId(0),
+                },
+            ],
+            heuristic_score: 100,
+        };
+        assert_eq!(
+            compute_concave_gross_upper_bound(&snap, &[mk_path(0), crypto_path], amt, 2),
+            None,
+            "CurveCrypto must fail closed to None"
+        );
+
+        // Fail-closed 2: opposing pool directions across paths returns None.
+        let rev_path = CandidatePath {
+            hops: smallvec![PathHop {
+                pool_id: PoolId(0),
+                token_in: TokenId(0),
+                token_out: TokenId(1),
+            }],
+            heuristic_score: 100,
+        };
+        assert_eq!(
+            compute_concave_gross_upper_bound(&snap, &[mk_path(0), rev_path], amt, 2),
+            None,
+            "conflicting pool traversal directions must fail closed to None"
+        );
+
+        // Fail-closed 3: ExplicitZero gas and WeirollVm (`pipes_outputs`) return None for G_min_2.
+        let mut pricer = ResolvedGasPricer::new(&snap);
+        let usdc_asset = AssetId::erc20(Chain::Base, Address::repeat_byte(0x02));
+        let zero_ctx = GasContext::new(0, None, usdc_asset, TokenId(0));
+        assert_eq!(
+            compute_min_two_leg_gas_out_token(
+                &snap,
+                &mut pricer,
+                Chain::Base,
+                zero_ctx,
+                &concave_paths
+            ),
+            None,
+            "ExplicitZero pricing must fail closed"
+        );
+        let weiroll_ctx = GasContext::new(30_000_000_000, None, usdc_asset, TokenId(0))
+            .with_backend(ExecutionBackendKind::WeirollVm);
+        assert_eq!(
+            compute_min_two_leg_gas_out_token(
+                &snap,
+                &mut pricer,
+                Chain::Base,
+                weiroll_ctx,
+                &concave_paths
+            ),
+            None,
+            "WeirollVm pipes_outputs backend must fail closed"
+        );
+
+        // Soundness check: G_min_2 <= actual gas_cost_out_token for EVERY distinct pair (i, j).
+        let priced_ctx = GasContext::new(30_000_000_000, None, usdc_asset, TokenId(0));
+        let g_min_2 = compute_min_two_leg_gas_out_token(
+            &snap,
+            &mut pricer,
+            Chain::Base,
+            priced_ctx,
+            &concave_paths,
+        )
+        .expect("priced 2-leg gas floor");
+        assert!(g_min_2 > U256::ZERO);
+        for (i, path_i) in concave_paths.iter().enumerate() {
+            for (j, path_j) in concave_paths.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let eval = evaluate_active_set_with_pricer(
+                    &snap,
+                    &mut pricer,
+                    Chain::Base,
+                    &[path_i, path_j],
+                    &[500_000_000u64, 500_000_000u64],
+                    amt,
+                    100,
+                    priced_ctx,
+                    ConvexBackendUsed::BracketedKkt,
+                )
+                .unwrap();
+                assert!(
+                    g_min_2 <= eval.gas_cost_out_token,
+                    "G_min_2 ({g_min_2}) exceeded actual pair ({i},{j}) gas ({})",
+                    eval.gas_cost_out_token
+                );
+            }
+        }
     }
 }
