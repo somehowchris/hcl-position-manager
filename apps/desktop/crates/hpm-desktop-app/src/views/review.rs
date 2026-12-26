@@ -21,10 +21,13 @@
 //!   rows, visual emphasis on `"Unexplained value leak"` when it represents `>= 50%` of the gap
 //!   (integer math only, zero monetary floats), and proper singular/plural guard copy.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+
 use hpm_app_core::signing_journal::SigningIntentStatus;
 use hpm_app_core::{
-    ConnectivityState, FormattedAmount, PrivacyMode, ReviewOrigin, SignGateState, VerdictKind,
-    abbreviate_hex_id,
+    ConnectivityState, FormattedAmount, HazardItem, PrivacyMode, ReviewOrigin, SignGateState,
+    VerdictKind, abbreviate_hex_id, format_grouped_u128,
 };
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, HOLD_TO_ARM_MS, radius};
 use hpm_desktop_ui::firn_ice_bar::firn_ice_bar_with_staleness;
@@ -44,11 +47,162 @@ use hpm_desktop_ui::{
 };
 use iced::widget::{button, column, container, row, stack, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use parking_lot::Mutex;
 
 use crate::store::{DesktopMessage, HpmDesktopApp};
 use crate::views::{ghost_chip_button, ghost_chip_button_opt, section_rule};
 
 const FOCAL_CARD_WIDTH_PX: f32 = 384.0;
+
+/// Maximum `GuardV2` verification rows rendered per frame before viewport windowing activates
+/// (`120 Hz` budget). All demo fixtures hold `<= 4` guard checks and render identically.
+const REVIEW_GUARDS_WINDOW_SIZE: usize = 12;
+
+/// Maximum per-instance entries retained in the process-local window table.
+const MAX_TRACKED_APP_WINDOWS: usize = 64;
+
+static REVIEW_GUARD_WINDOWS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+
+fn review_guard_window_store() -> &'static Mutex<HashMap<usize, usize>> {
+    REVIEW_GUARD_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn app_window_key(app: &HpmDesktopApp) -> usize {
+    Arc::as_ptr(&app.core).addr()
+}
+
+/// Clamp and resolve `[start, end)` page bounds for a list of `total` guard rows.
+const fn resolve_guards_window(start: usize, total: usize, window_size: usize) -> (usize, usize) {
+    let page = if window_size == 0 { 1 } else { window_size };
+    if total <= page {
+        return (0, total);
+    }
+    let max_start = (total.saturating_sub(1) / page).saturating_mul(page);
+    let clamped = if start > max_start { max_start } else { start };
+    let end_raw = clamped.saturating_add(page);
+    let end = if end_raw > total { total } else { end_raw };
+    (clamped, end)
+}
+
+fn set_guards_window_start(app_key: usize, new_start: usize, total: usize) {
+    let (clamped, _) = resolve_guards_window(new_start, total, REVIEW_GUARDS_WINDOW_SIZE);
+    let mut map = review_guard_window_store().lock();
+    if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
+        map.clear();
+    }
+    map.insert(app_key, clamped);
+}
+
+/// Collect deduplicated caution reasons in O(N) using a `HashSet`, preserving exact insertion order.
+fn collect_caution_reasons(
+    hazards: &[HazardItem],
+    verdict_detail: &str,
+    recovery_hint: Option<&str>,
+) -> Vec<String> {
+    if hazards.is_empty() {
+        let mut out = Vec::new();
+        if let Some(hint) = recovery_hint {
+            let trimmed = hint.trim();
+            if !trimmed.is_empty() && trimmed != verdict_detail.trim() {
+                out.push(hint.to_owned());
+            }
+        }
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(hazards.len().min(32).saturating_add(1));
+    // Zero-allocation borrowed pre-filter skips repeated `(title, detail)` hazards without
+    // formatting intermediate `String`s.
+    let mut seen_pairs: HashSet<(&str, &str)> = HashSet::with_capacity(hazards.len().min(64));
+    let mut seen_formatted: HashSet<String> = HashSet::with_capacity(hazards.len().min(32));
+    for h in hazards {
+        if !seen_pairs.insert((h.title.as_str(), h.detail.as_str())) {
+            continue;
+        }
+        let formatted = format!("{} \u{2014} {}", h.title, h.detail);
+        let trimmed = formatted.trim();
+        if !trimmed.is_empty() && !seen_formatted.contains(trimmed) {
+            seen_formatted.insert(trimmed.to_owned());
+            out.push(formatted);
+        }
+    }
+    if let Some(hint) = recovery_hint {
+        let trimmed = hint.trim();
+        if !trimmed.is_empty()
+            && trimmed != verdict_detail.trim()
+            && !seen_formatted.contains(trimmed)
+        {
+            out.push(hint.to_owned());
+        }
+    }
+    out
+}
+
+fn pager_chip_button<'a>(
+    label: impl Into<String>,
+    active: bool,
+    on_press: Option<impl Fn() -> DesktopMessage + 'a>,
+    theme: &DesktopTheme,
+) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let enabled = on_press.is_some();
+    let bg = if !enabled {
+        to_iced(p.well).scale_alpha(0.55)
+    } else if active {
+        to_iced(p.signal_wash)
+    } else {
+        to_iced(p.well)
+    };
+    let fg = if !enabled {
+        to_iced(p.ink_3)
+    } else if active {
+        to_iced(p.ink)
+    } else {
+        to_iced(p.ink_2)
+    };
+    let hover_bg = to_iced(p.surface);
+    let border_c = if active && enabled {
+        to_iced(p.signal_ink)
+    } else {
+        Color::TRANSPARENT
+    };
+    let bw = if active && enabled { 1.0 } else { 0.0 };
+
+    let btn = button(
+        text(label.into())
+            .size(12.0)
+            .font(if active && enabled {
+                font_sans_medium()
+            } else {
+                font_sans()
+            })
+            .color(fg),
+    )
+    .padding([5, 10])
+    .style(move |_t, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered && !active && enabled {
+                hover_bg
+            } else {
+                bg
+            })),
+            text_color: fg,
+            border: Border {
+                color: border_c,
+                width: bw,
+                radius: 4.0.into(),
+            },
+            ..button::Style::default()
+        }
+    });
+
+    if let Some(handler) = on_press {
+        btn.on_press_with(handler).into()
+    } else {
+        btn.into()
+    }
+}
 
 /// Select singular or plural noun form cleanly (`1 HF check` vs `2 HF checks`).
 #[must_use]
@@ -757,18 +911,11 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     VerdictKind::Caution | VerdictKind::Stale => VerdictBandKind::Caution,
                     _ => VerdictBandKind::Pending,
                 };
-                let mut caution_reasons: Vec<String> = rev
-                    .hazards
-                    .iter()
-                    .map(|h| format!("{} \u{2014} {}", h.title, h.detail))
-                    .collect();
-                if let Some(hint) = rev.sign_gate.recovery_hint()
-                    && !hint.trim().is_empty()
-                    && hint.trim() != rev.verdict_detail.trim()
-                    && !caution_reasons.iter().any(|r| r.trim() == hint.trim())
-                {
-                    caution_reasons.push(hint.to_owned());
-                }
+                let caution_reasons = collect_caution_reasons(
+                    &rev.hazards,
+                    &rev.verdict_detail,
+                    rev.sign_gate.recovery_hint(),
+                );
                 let latch_seal = if app.hold_to_arm_active || app.hold_to_arm_confirm_step {
                     f32::from(app.hold_to_arm_progress_bps.min(10_000)) / 10_000.0
                 } else {
@@ -1060,6 +1207,27 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     }
 
     // HpmPostConditionGuardV2 verification receipts (`e0` hairline rows)
+    let total_guards = rev.guard_checks.len();
+    let guards_windowed = total_guards > REVIEW_GUARDS_WINDOW_SIZE;
+    let app_key = if guards_windowed {
+        app_window_key(app)
+    } else {
+        0
+    };
+    let (guard_start, guard_end) = if guards_windowed {
+        let mut map = review_guard_window_store().lock();
+        if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
+            map.clear();
+        }
+        let slot = map.entry(app_key).or_insert(0);
+        let (start, end) = resolve_guards_window(*slot, total_guards, REVIEW_GUARDS_WINDOW_SIZE);
+        *slot = start;
+        (start, end)
+    } else {
+        (0, total_guards)
+    };
+    let visible_guards = rev.guard_checks.get(guard_start..guard_end).unwrap_or(&[]);
+
     let mut guards = column![
         container(
             text("GuardV2 Pre/Post-Condition Checks")
@@ -1073,7 +1241,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .spacing(6)
     .width(Length::Fill);
 
-    for g in &rev.guard_checks {
+    for g in visible_guards {
         guards = guards.push(
             column![
                 row![
@@ -1110,6 +1278,79 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             ]
             .spacing(8),
         );
+    }
+
+    if guards_windowed {
+        let locale = sh.locale;
+        let page_num = guard_start / REVIEW_GUARDS_WINDOW_SIZE + 1;
+        let total_pages = total_guards.div_ceil(REVIEW_GUARDS_WINDOW_SIZE);
+        let max_start = total_pages
+            .saturating_sub(1)
+            .saturating_mul(REVIEW_GUARDS_WINDOW_SIZE);
+        let can_prev = guard_start > 0;
+        let can_next = guard_end < total_guards;
+        let prev_start = guard_start.saturating_sub(REVIEW_GUARDS_WINDOW_SIZE);
+        let next_start = guard_start
+            .saturating_add(REVIEW_GUARDS_WINDOW_SIZE)
+            .min(max_start);
+
+        let guard_pager = row![
+            text(format!(
+                "Showing guard checks {}\u{2013}{} of {} \u{00b7} page {}/{}",
+                format_grouped_u128(
+                    u128::try_from(guard_start.saturating_add(1)).unwrap_or(1),
+                    locale
+                ),
+                format_grouped_u128(u128::try_from(guard_end).unwrap_or(0), locale),
+                format_grouped_u128(u128::try_from(total_guards).unwrap_or(0), locale),
+                page_num,
+                total_pages,
+            ))
+            .size(11.4)
+            .font(font_mono())
+            .color(ink3_c),
+            container(text("")).width(Length::Fill),
+            pager_chip_button(
+                "First",
+                false,
+                can_prev.then_some(move || {
+                    set_guards_window_start(app_key, 0, total_guards);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ),
+            pager_chip_button(
+                "Prev",
+                false,
+                can_prev.then_some(move || {
+                    set_guards_window_start(app_key, prev_start, total_guards);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ),
+            pager_chip_button(
+                "Next",
+                false,
+                can_next.then_some(move || {
+                    set_guards_window_start(app_key, next_start, total_guards);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ),
+            pager_chip_button(
+                "Last",
+                false,
+                can_next.then_some(move || {
+                    set_guards_window_start(app_key, max_start, total_guards);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        guards = guards.push(container(guard_pager).width(Length::Fill).padding([4, 0]));
     }
     below = below.push(guards);
 
@@ -1469,5 +1710,83 @@ fn format_review_origin_strip(origin: &ReviewOrigin) -> Option<(&'static str, St
             "OP Stack Withdrawal",
             format!("Saga {saga_id} · {} · chain {chain_id}", phase.label()),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_app_core::HazardItem;
+
+    use super::{REVIEW_GUARDS_WINDOW_SIZE, collect_caution_reasons, resolve_guards_window};
+
+    fn hazard(title: &str, detail: &str) -> HazardItem {
+        HazardItem {
+            diag_code: "HPM-CAUT-001".to_owned(),
+            title: title.to_owned(),
+            detail: detail.to_owned(),
+            blocks_approval: false,
+        }
+    }
+
+    #[test]
+    fn caution_reasons_dedup_preserves_insertion_order_and_recovery_hint_rules() {
+        let hazards = vec![
+            hazard("Slippage", "41 bps spread"),
+            hazard("TTL warning", "18s left"),
+            hazard("Slippage", "41 bps spread"),
+            hazard("Gas spike", "L1 DA elevated"),
+        ];
+
+        // Distinct recovery hint is appended last.
+        let with_hint = collect_caution_reasons(&hazards, "Review cautions", Some("Re-simulate."));
+        assert_eq!(
+            with_hint,
+            vec![
+                "Slippage \u{2014} 41 bps spread",
+                "TTL warning \u{2014} 18s left",
+                "Gas spike \u{2014} L1 DA elevated",
+                "Re-simulate.",
+            ]
+        );
+
+        // Recovery hint duplicating verdict_detail or an existing reason is omitted.
+        let dup_detail =
+            collect_caution_reasons(&hazards, "  Review cautions  ", Some("Review cautions"));
+        assert_eq!(dup_detail.len(), 3);
+
+        let dup_reason = collect_caution_reasons(
+            &hazards,
+            "Other detail",
+            Some("  TTL warning \u{2014} 18s left  "),
+        );
+        assert_eq!(dup_reason.len(), 3);
+
+        // Blank hint is omitted.
+        let blank_hint = collect_caution_reasons(&hazards, "Other", Some("   "));
+        assert_eq!(blank_hint.len(), 3);
+    }
+
+    #[test]
+    fn review_guards_window_preserves_small_lists_and_pages_large_lists() {
+        assert_eq!(
+            resolve_guards_window(0, 1, REVIEW_GUARDS_WINDOW_SIZE),
+            (0, 1)
+        );
+        assert_eq!(
+            resolve_guards_window(24, 4, REVIEW_GUARDS_WINDOW_SIZE),
+            (0, 4)
+        );
+        assert_eq!(
+            resolve_guards_window(0, 500, REVIEW_GUARDS_WINDOW_SIZE),
+            (0, 12)
+        );
+        assert_eq!(
+            resolve_guards_window(492, 500, REVIEW_GUARDS_WINDOW_SIZE),
+            (492, 500)
+        );
+        assert_eq!(
+            resolve_guards_window(999, 500, REVIEW_GUARDS_WINDOW_SIZE),
+            (492, 500)
+        );
     }
 }

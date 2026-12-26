@@ -7,6 +7,9 @@
 //! - OP Stack 3-step withdrawal phase badge (`Initiate -> Prove -> Finalize`) when present
 //! - RPC-only `ArrivalVerifier` depth (`k/N`), destination reorg rollback, and mandatory Wave-1 gate.
 
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
 use hpm_app_core::{
     AmountFormatSpec, BridgeSagaRecord, BridgeSagaState, LiveActivityHorizon,
     OP_STACK_CHALLENGE_WINDOW_SECS, OpStackWithdrawalPhase, OperatingMode, Route, SignDisplay,
@@ -18,14 +21,155 @@ use hpm_desktop_ui::{
     BadgeTone, PearlStage, font_mono, font_sans, font_sans_medium, pearl_chain_canvas,
     status_badge, to_iced,
 };
-use iced::widget::{column, container, row, text};
+use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length};
+use parking_lot::Mutex;
 
 use crate::store::{DesktopMessage, HpmDesktopApp};
 use crate::views::{
     dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, hairline_kv_row, operate_hero_band,
     page_body, primary_action_button,
 };
+
+/// Maximum saga cards rendered per frame before viewport windowing activates (`120 Hz` budget).
+/// All demo fixtures hold `<= 2` sagas and render identically without a pager bar.
+const SAGA_WINDOW_SIZE: usize = 10;
+
+/// Maximum per-instance entries retained in the process-local window table.
+const MAX_TRACKED_APP_WINDOWS: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SagaWindowState {
+    window_start: usize,
+    last_selected_id: Option<String>,
+}
+
+static SAGA_WINDOWS: OnceLock<Mutex<HashMap<usize, SagaWindowState>>> = OnceLock::new();
+
+fn saga_window_store() -> &'static Mutex<HashMap<usize, SagaWindowState>> {
+    SAGA_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn app_window_key(app: &HpmDesktopApp) -> usize {
+    Arc::as_ptr(&app.core).addr()
+}
+
+/// Compute the active `[start, end)` page window for `total` sagas, snapping to the page holding
+/// `selected_idx` whenever the selected saga changes (e.g. via keyboard `Up`/`Down` stepping)
+/// while honoring explicit manual paging when selection has not changed.
+fn resolve_saga_window(
+    state: &mut SagaWindowState,
+    total: usize,
+    selected_idx: Option<usize>,
+    selected_id: Option<&str>,
+    window_size: usize,
+) -> (usize, usize) {
+    let page = window_size.max(1);
+    if total <= page {
+        state.window_start = 0;
+        if state.last_selected_id.as_deref() != selected_id {
+            state.last_selected_id = selected_id.map(str::to_owned);
+        }
+        return (0, total);
+    }
+
+    let max_start = (total.saturating_sub(1) / page).saturating_mul(page);
+    if state.last_selected_id.as_deref() != selected_id {
+        state.last_selected_id = selected_id.map(str::to_owned);
+        if let Some(idx) = selected_idx {
+            let win_end = state.window_start.saturating_add(page);
+            if idx < state.window_start || idx >= win_end {
+                state.window_start = (idx / page).saturating_mul(page);
+            }
+        }
+    }
+
+    state.window_start = state.window_start.min(max_start);
+    let start = state.window_start;
+    let end = start.saturating_add(page).min(total);
+    (start, end)
+}
+
+fn set_saga_window_start(app_key: usize, new_start: usize, total: usize) {
+    let page = SAGA_WINDOW_SIZE.max(1);
+    let max_start = if total == 0 {
+        0
+    } else {
+        (total.saturating_sub(1) / page).saturating_mul(page)
+    };
+    let clamped = new_start.min(max_start);
+    let mut map = saga_window_store().lock();
+    if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
+        map.clear();
+    }
+    map.entry(app_key).or_default().window_start = clamped;
+}
+
+fn pager_chip_button<'a>(
+    label: impl Into<String>,
+    active: bool,
+    on_press: Option<impl Fn() -> DesktopMessage + 'a>,
+    theme: &DesktopTheme,
+) -> Element<'a, DesktopMessage> {
+    let p = &theme.palette;
+    let enabled = on_press.is_some();
+    let bg = if !enabled {
+        to_iced(p.well).scale_alpha(0.55)
+    } else if active {
+        to_iced(p.signal_wash)
+    } else {
+        to_iced(p.well)
+    };
+    let fg = if !enabled {
+        to_iced(p.ink_3)
+    } else if active {
+        to_iced(p.ink)
+    } else {
+        to_iced(p.ink_2)
+    };
+    let hover_bg = to_iced(p.surface);
+    let border_c = if active && enabled {
+        to_iced(p.signal_ink)
+    } else {
+        iced::Color::TRANSPARENT
+    };
+    let bw = if active && enabled { 1.0 } else { 0.0 };
+
+    let btn = button(
+        text(label.into())
+            .size(12.0)
+            .font(if active && enabled {
+                font_sans_medium()
+            } else {
+                font_sans()
+            })
+            .color(fg),
+    )
+    .padding([5, 10])
+    .style(move |_t, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered && !active && enabled {
+                hover_bg
+            } else {
+                bg
+            })),
+            text_color: fg,
+            border: Border {
+                color: border_c,
+                width: bw,
+                radius: 4.0.into(),
+            },
+            ..button::Style::default()
+        }
+    });
+
+    if let Some(handler) = on_press {
+        btn.on_press_with(handler).into()
+    } else {
+        btn.into()
+    }
+}
 
 /// Render the Cross-Chain Saga tracker route.
 #[must_use]
@@ -134,7 +278,35 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             }),
         );
     }
-    for saga in &sg.sagas {
+    let total_sagas = sg.sagas.len();
+    let windowed = total_sagas > SAGA_WINDOW_SIZE;
+    let selected_idx = if windowed {
+        sg.selected_saga_id
+            .as_deref()
+            .and_then(|id| sg.sagas.iter().position(|s| s.saga_id == id))
+    } else {
+        None
+    };
+    let app_key = if windowed { app_window_key(app) } else { 0 };
+    let (win_start, win_end) = if windowed {
+        let mut map = saga_window_store().lock();
+        if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
+            map.clear();
+        }
+        let state = map.entry(app_key).or_default();
+        resolve_saga_window(
+            state,
+            total_sagas,
+            selected_idx,
+            sg.selected_saga_id.as_deref(),
+            SAGA_WINDOW_SIZE,
+        )
+    } else {
+        (0, total_sagas)
+    };
+    let visible_sagas = sg.sagas.get(win_start..win_end).unwrap_or(&[]);
+
+    for saga in visible_sagas {
         let phase = saga.state.phase_index();
         let reorged =
             saga.reorg_rollback_count > 0 && matches!(saga.state, BridgeSagaState::SourceConfirmed);
@@ -482,6 +654,106 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         cards = cards.push(card);
     }
 
+    if windowed {
+        let page_num = win_start / SAGA_WINDOW_SIZE + 1;
+        let total_pages = total_sagas.div_ceil(SAGA_WINDOW_SIZE);
+        let max_start = total_pages
+            .saturating_sub(1)
+            .saturating_mul(SAGA_WINDOW_SIZE);
+        let can_prev = win_start > 0;
+        let can_next = win_end < total_sagas;
+        let prev_start = win_start.saturating_sub(SAGA_WINDOW_SIZE);
+        let next_start = win_start.saturating_add(SAGA_WINDOW_SIZE).min(max_start);
+
+        let mut pager = row![
+            text(format!(
+                "Showing sagas {}\u{2013}{} of {} \u{00b7} page {}/{}",
+                format_grouped_u128(
+                    u128::try_from(win_start.saturating_add(1)).unwrap_or(1),
+                    locale
+                ),
+                format_grouped_u128(u128::try_from(win_end).unwrap_or(0), locale),
+                format_grouped_u128(u128::try_from(total_sagas).unwrap_or(0), locale),
+                page_num,
+                total_pages,
+            ))
+            .size(11.4)
+            .font(font_mono())
+            .color(ink3_c),
+            container(text("")).width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if let Some(sel_idx) = selected_idx
+            && (sel_idx < win_start || sel_idx >= win_end)
+        {
+            let sel_page_start = (sel_idx / SAGA_WINDOW_SIZE).saturating_mul(SAGA_WINDOW_SIZE);
+            pager = pager.push(pager_chip_button(
+                format!("Jump to selected (#{})", sel_idx.saturating_add(1)),
+                true,
+                Some(move || {
+                    set_saga_window_start(app_key, sel_page_start, total_sagas);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ));
+        }
+
+        pager = pager
+            .push(pager_chip_button(
+                "First",
+                false,
+                can_prev.then_some(move || {
+                    set_saga_window_start(app_key, 0, total_sagas);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ))
+            .push(pager_chip_button(
+                "Prev",
+                false,
+                can_prev.then_some(move || {
+                    set_saga_window_start(app_key, prev_start, total_sagas);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ))
+            .push(pager_chip_button(
+                "Next",
+                false,
+                can_next.then_some(move || {
+                    set_saga_window_start(app_key, next_start, total_sagas);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ))
+            .push(pager_chip_button(
+                "Last",
+                false,
+                can_next.then_some(move || {
+                    set_saga_window_start(app_key, max_start, total_sagas);
+                    DesktopMessage::Noop
+                }),
+                theme,
+            ));
+
+        cards = cards.push(
+            container(pager)
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(surface)),
+                    border: Border {
+                        color: rule,
+                        width: bw,
+                        radius: radius::INPUT.into(),
+                    },
+                    ..container::Style::default()
+                }),
+        );
+    }
+
     column![
         sub_bar,
         header,
@@ -733,7 +1005,10 @@ fn op_stack_withdrawal_tracker<'a>(
 mod tests {
     use hpm_app_core::{LiveActivityHorizon, abbreviate_hex_id};
 
-    use super::{format_duration_human, format_horizon_label};
+    use super::{
+        SAGA_WINDOW_SIZE, SagaWindowState, format_duration_human, format_horizon_label,
+        resolve_saga_window,
+    };
 
     #[test]
     fn truncates_64_hex_hash_and_uses_plain_horizon_copy() {
@@ -745,5 +1020,57 @@ mod tests {
         );
         assert_eq!(format_duration_human(45), "45s");
         assert_eq!(format_duration_human(604_800), "7d");
+    }
+
+    #[test]
+    fn saga_window_preserves_small_lists_and_follows_selection_changes() {
+        let mut st = SagaWindowState::default();
+
+        // Small list (<= SAGA_WINDOW_SIZE): always full slice starting at 0.
+        assert_eq!(
+            resolve_saga_window(&mut st, 1, Some(0), Some("saga_0"), SAGA_WINDOW_SIZE),
+            (0, 1)
+        );
+        assert_eq!(
+            resolve_saga_window(
+                &mut st,
+                SAGA_WINDOW_SIZE,
+                Some(0),
+                Some("saga_0"),
+                SAGA_WINDOW_SIZE
+            ),
+            (0, SAGA_WINDOW_SIZE)
+        );
+
+        // Large list (500 sagas): starts at page 0.
+        assert_eq!(
+            resolve_saga_window(&mut st, 500, Some(0), Some("saga_0"), SAGA_WINDOW_SIZE),
+            (0, 10)
+        );
+
+        // Manual paging while selection stays unchanged is preserved (not snapped back).
+        st.window_start = 40;
+        assert_eq!(
+            resolve_saga_window(&mut st, 500, Some(0), Some("saga_0"), SAGA_WINDOW_SIZE),
+            (40, 50)
+        );
+
+        // Keyboard stepping to saga #347 snaps window directly to page containing #347.
+        assert_eq!(
+            resolve_saga_window(&mut st, 500, Some(347), Some("saga_347"), SAGA_WINDOW_SIZE),
+            (340, 350)
+        );
+
+        // Wrapping to the last saga (#499) snaps to the final page (490..500).
+        assert_eq!(
+            resolve_saga_window(&mut st, 500, Some(499), Some("saga_499"), SAGA_WINDOW_SIZE),
+            (490, 500)
+        );
+
+        // Shrinking total list clamps window cleanly without panic or empty slice.
+        assert_eq!(
+            resolve_saga_window(&mut st, 23, None, None, SAGA_WINDOW_SIZE),
+            (20, 23)
+        );
     }
 }
