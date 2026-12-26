@@ -702,6 +702,45 @@ pub fn select_optimal_bid_tier_u128(
     }
     let c_fixed = checked_sum_fixed_costs_u128(base_inputs)?;
 
+    let delta_loss = base_inputs
+        .v_pre_base
+        .saturating_sub(base_inputs.v_post_unprotected_base);
+    let p_material = u128::from(base_inputs.p_material_bps);
+    let m_scaled = u128::from(base_inputs.m_tier_bps).wrapping_mul(u128::from(BPS_DENOMINATOR));
+    let has_positive_ev = delta_loss > 0 && p_material > 0;
+    let std_max_i2 = if has_positive_ev {
+        checked_mul_div_u128(
+            base_inputs.v_pre_base,
+            u128::from(base_inputs.max_exit_cost_bps),
+            u128::from(BPS_DENOMINATOR),
+            Rounding::Down,
+        )?
+    } else {
+        0
+    };
+    let cat_active = has_positive_ev
+        && base_inputs.allow_catastrophic_override
+        && u256_pair_le(
+            mul_u128_wide(
+                base_inputs.v_pre_base,
+                u128::from(base_inputs.catastrophic_loss_bps),
+            ),
+            mul_u128_wide(delta_loss, u128::from(BPS_DENOMINATOR)),
+        );
+    let c_max_i2 = if cat_active {
+        delta_loss.saturating_sub(1)
+    } else {
+        std_max_i2
+    };
+    let policy_fee_ceiling = base_inputs.policy_fee_ceiling_base;
+    let can_fire = has_positive_ev && c_fixed <= c_max_i2;
+    let max_bribe_i2 = c_max_i2.saturating_sub(c_fixed);
+    let max_bribe_cap = if policy_fee_ceiling < max_bribe_i2 {
+        policy_fee_ceiling
+    } else {
+        max_bribe_i2
+    };
+
     let mut best: Option<SelectedBidTierU128> = None;
     let mut best_p_incl: u16 = 0;
     let mut cur_index: usize = 0;
@@ -710,51 +749,42 @@ pub fn select_optimal_bid_tier_u128(
         if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
             return Err(KernelMathError::InvalidBps);
         }
-        if c_fixed.checked_add(tier.c_bribe_base).is_some() {
-            let candidate = ProtectionCostInputsU128 {
-                v_pre_base: base_inputs.v_pre_base,
-                v_post_unprotected_base: base_inputs.v_post_unprotected_base,
-                c_slippage_base: base_inputs.c_slippage_base,
-                c_exec_gas_base: base_inputs.c_exec_gas_base,
-                c_l1_da_base: base_inputs.c_l1_da_base,
-                c_operator_base: base_inputs.c_operator_base,
-                c_bribe_base: tier.c_bribe_base,
-                c_reentry_buf_base: base_inputs.c_reentry_buf_base,
-                p_material_bps: base_inputs.p_material_bps,
-                p_incl_bps: tier.p_incl_bps,
-                m_tier_bps: base_inputs.m_tier_bps,
-                max_exit_cost_bps: base_inputs.max_exit_cost_bps,
-                allow_catastrophic_override: base_inputs.allow_catastrophic_override,
-                catastrophic_loss_bps: base_inputs.catastrophic_loss_bps,
-                policy_fee_ceiling_base: base_inputs.policy_fee_ceiling_base,
+        if can_fire && tier.p_incl_bps > 0 && tier.c_bribe_base <= max_bribe_cap {
+            let improves = match best {
+                Some(prev) if tier.c_bribe_base < prev.c_bribe_base => true,
+                Some(prev) if tier.c_bribe_base == prev.c_bribe_base => {
+                    tier.p_incl_bps > best_p_incl
+                }
+                Some(_) => false,
+                None => true,
             };
-            if let ProtectionDecisionU128::Fire {
-                c_total_base,
-                c_bribe_max_base,
-                used_catastrophic_override,
-                ..
-            } = evaluate_protection_trigger_u128(&candidate)?
-            {
-                let next_sel = SelectedBidTierU128 {
-                    tier_index: cur_index,
-                    c_bribe_base: tier.c_bribe_base,
-                    c_total_base,
-                    c_bribe_max_base,
-                    used_catastrophic_override,
-                };
-                match best {
-                    None => {
-                        best = Some(next_sel);
+            if improves && let Some(c_total_base) = c_fixed.checked_add(tier.c_bribe_base) {
+                let p_prod = p_material.wrapping_mul(u128::from(tier.p_incl_bps));
+                let lhs_i1 = mul_u128_wide(delta_loss, p_prod);
+                let rhs_i1 = mul_u128_wide(c_total_base, m_scaled);
+                if u256_pair_gt(lhs_i1, rhs_i1) {
+                    let ceil_i1 = checked_mul_div_u128(delta_loss, p_prod, m_scaled, Rounding::Up)?;
+                    let c_max_i1 = ceil_i1.saturating_sub(1);
+                    let c_max_joint = if c_max_i1 < c_max_i2 {
+                        c_max_i1
+                    } else {
+                        c_max_i2
+                    };
+                    let room = c_max_joint.saturating_sub(c_fixed);
+                    let c_bribe_max_base = if policy_fee_ceiling < room {
+                        policy_fee_ceiling
+                    } else {
+                        room
+                    };
+                    if tier.c_bribe_base <= c_bribe_max_base {
+                        best = Some(SelectedBidTierU128 {
+                            tier_index: cur_index,
+                            c_bribe_base: tier.c_bribe_base,
+                            c_total_base,
+                            c_bribe_max_base,
+                            used_catastrophic_override: c_total_base > std_max_i2,
+                        });
                         best_p_incl = tier.p_incl_bps;
-                    }
-                    Some(prev) => {
-                        if tier.c_bribe_base < prev.c_bribe_base
-                            || (tier.c_bribe_base == prev.c_bribe_base
-                                && tier.p_incl_bps > best_p_incl)
-                        {
-                            best = Some(next_sel);
-                            best_p_incl = tier.p_incl_bps;
-                        }
                     }
                 }
             }
@@ -2131,6 +2161,390 @@ mod tests {
             Err(KernelMathError::InvalidBps),
             "U256 reentry slippage > 10_000 fails closed"
         );
+    }
+
+    fn reference_select_optimal_bid_tier_u128(
+        base_inputs: &ProtectionCostInputsU128,
+        tiers: &[BidTierCandidateU128],
+    ) -> Result<Option<SelectedBidTierU128>, KernelMathError> {
+        if u32::from(base_inputs.p_material_bps) > BPS_DENOMINATOR
+            || u32::from(base_inputs.p_incl_bps) > BPS_DENOMINATOR
+            || u32::from(base_inputs.max_exit_cost_bps) > BPS_DENOMINATOR
+            || u32::from(base_inputs.catastrophic_loss_bps) > BPS_DENOMINATOR
+        {
+            return Err(KernelMathError::InvalidBps);
+        }
+        if base_inputs.m_tier_bps < BPS_DENOMINATOR {
+            return Err(KernelMathError::InvalidInput);
+        }
+        let c_fixed = super::checked_sum_fixed_costs_u128(base_inputs)?;
+
+        let mut best: Option<SelectedBidTierU128> = None;
+        let mut best_p_incl: u16 = 0;
+
+        for (cur_index, &tier) in tiers.iter().enumerate() {
+            if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
+                return Err(KernelMathError::InvalidBps);
+            }
+            if c_fixed.checked_add(tier.c_bribe_base).is_some() {
+                let mut candidate = *base_inputs;
+                candidate.c_bribe_base = tier.c_bribe_base;
+                candidate.p_incl_bps = tier.p_incl_bps;
+                if let ProtectionDecisionU128::Fire {
+                    c_total_base,
+                    c_bribe_max_base,
+                    used_catastrophic_override,
+                    ..
+                } = evaluate_protection_trigger_u128(&candidate)?
+                {
+                    let next_sel = SelectedBidTierU128 {
+                        tier_index: cur_index,
+                        c_bribe_base: tier.c_bribe_base,
+                        c_total_base,
+                        c_bribe_max_base,
+                        used_catastrophic_override,
+                    };
+                    let improves = best.is_none_or(|prev| {
+                        tier.c_bribe_base < prev.c_bribe_base
+                            || (tier.c_bribe_base == prev.c_bribe_base
+                                && tier.p_incl_bps > best_p_incl)
+                    });
+                    if improves {
+                        best = Some(next_sel);
+                        best_p_incl = tier.p_incl_bps;
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    fn base_bid_tier_test_inputs() -> ProtectionCostInputsU128 {
+        ProtectionCostInputsU128 {
+            v_pre_base: 100_000,
+            v_post_unprotected_base: 40_000,
+            c_slippage_base: 1_000,
+            c_exec_gas_base: 200,
+            c_l1_da_base: 100,
+            c_operator_base: 50,
+            c_bribe_base: 0,
+            c_reentry_buf_base: 150,
+            p_material_bps: 9_000,
+            p_incl_bps: 0,
+            m_tier_bps: 15_000,
+            max_exit_cost_bps: 500, // std_max_i2 = 5_000
+            allow_catastrophic_override: true,
+            catastrophic_loss_bps: 5_000, // delta_loss = 60_000 >= 50_000 -> cat_active
+            policy_fee_ceiling_base: 10_000,
+        }
+    }
+
+    #[test]
+    fn bid_tier_selector_u128_hoisted_matches_reference_error_priority_and_override() {
+        let base = base_bid_tier_test_inputs();
+
+        // 1. Error priority: invalid tier p_incl_bps MUST fail closed even when delta_loss == 0,
+        //    p_material_bps == 0, c_fixed > c_max_i2, or after a cheaper feasible tier.
+        let bad_tail_tiers = [
+            BidTierCandidateU128 {
+                c_bribe_base: 100,
+                p_incl_bps: 9_000,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: u128::MAX,
+                p_incl_bps: 10_001,
+            },
+        ];
+        let mut zero_loss = base;
+        zero_loss.v_post_unprotected_base = zero_loss.v_pre_base;
+        assert_eq!(
+            select_optimal_bid_tier_u128(&zero_loss, &bad_tail_tiers),
+            Err(KernelMathError::InvalidBps),
+            "invalid tier p_incl_bps must fail closed when delta_loss == 0"
+        );
+        assert_eq!(
+            select_optimal_bid_tier_u128(&base, &bad_tail_tiers),
+            Err(KernelMathError::InvalidBps),
+            "invalid tier p_incl_bps after feasible tier must fail closed"
+        );
+
+        let mut zero_p_mat = base;
+        zero_p_mat.p_material_bps = 0;
+        assert_eq!(
+            select_optimal_bid_tier_u128(&zero_p_mat, &bad_tail_tiers),
+            Err(KernelMathError::InvalidBps),
+            "invalid tier p_incl_bps must fail closed when p_material_bps == 0"
+        );
+
+        let mut fixed_over_i2 = base;
+        fixed_over_i2.allow_catastrophic_override = false;
+        fixed_over_i2.c_slippage_base = 6_000;
+        assert_eq!(
+            select_optimal_bid_tier_u128(&fixed_over_i2, &bad_tail_tiers),
+            Err(KernelMathError::InvalidBps),
+            "invalid tier p_incl_bps must fail closed when c_fixed > c_max_i2"
+        );
+
+        // 2. Overflowing c_fixed + c_bribe is skipped without aborting feasible tiers.
+        let overflow_and_valid = [
+            BidTierCandidateU128 {
+                c_bribe_base: u128::MAX,
+                p_incl_bps: 10_000,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 4_500, // c_total = 6_000 > std_max_i2 (5_000) -> catastrophic
+                p_incl_bps: 9_000,
+            },
+        ];
+        assert_eq!(
+            select_optimal_bid_tier_u128(&base, &overflow_and_valid),
+            reference_select_optimal_bid_tier_u128(&base, &overflow_and_valid),
+            "overflowing bribe skipped and catastrophic override flag matches reference"
+        );
+        let cat_sel = select_optimal_bid_tier_u128(&base, &overflow_and_valid)
+            .unwrap()
+            .unwrap();
+        assert!(
+            cat_sel.used_catastrophic_override,
+            "c_total > std_max_i2 must report used_catastrophic_override = true"
+        );
+
+        // 3. Catastrophic override active, but winning tier stays within standard ceiling:
+        //    used_catastrophic_override MUST be false while c_bribe_max uses catastrophic c_max_i2.
+        let within_std = [BidTierCandidateU128 {
+            c_bribe_base: 500,
+            p_incl_bps: 9_000,
+        }];
+        let std_sel = select_optimal_bid_tier_u128(&base, &within_std)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Some(std_sel),
+            reference_select_optimal_bid_tier_u128(&base, &within_std).unwrap(),
+            "cat_active with c_total <= std_max_i2 matches reference"
+        );
+        assert!(
+            !std_sel.used_catastrophic_override,
+            "c_total <= std_max_i2 must report used_catastrophic_override = false"
+        );
+    }
+
+    #[test]
+    fn bid_tier_selector_u128_hoisted_matches_reference_ties_and_ceilings() {
+        let base = base_bid_tier_test_inputs();
+
+        // 1. Catastrophic override active where std_max_i2 > delta_loss - 1.
+        let mut high_std_cap = base;
+        high_std_cap.max_exit_cost_bps = 9_000; // std_max_i2 = 90_000 > delta_loss = 60_000
+        let high_std_tiers = [
+            BidTierCandidateU128 {
+                c_bribe_base: 60_000,
+                p_incl_bps: 10_000,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 2_000,
+                p_incl_bps: 8_000,
+            },
+        ];
+        assert_eq!(
+            select_optimal_bid_tier_u128(&high_std_cap, &high_std_tiers),
+            reference_select_optimal_bid_tier_u128(&high_std_cap, &high_std_tiers),
+            "cat_active with std_max_i2 > delta_loss matches reference"
+        );
+
+        // 2. Tie breaking: equal bribe prefers strictly higher p_incl_bps, then earliest index.
+        let ties = [
+            BidTierCandidateU128 {
+                c_bribe_base: 1_000,
+                p_incl_bps: 7_000,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 1_000,
+                p_incl_bps: 8_500,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 1_000,
+                p_incl_bps: 8_500,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 1_000,
+                p_incl_bps: 8_000,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 1_500,
+                p_incl_bps: 10_000,
+            },
+        ];
+        let tie_sel = select_optimal_bid_tier_u128(&base, &ties).unwrap().unwrap();
+        assert_eq!(
+            Some(tie_sel),
+            reference_select_optimal_bid_tier_u128(&base, &ties).unwrap(),
+            "tie-breaking matches reference"
+        );
+        assert_eq!(
+            tie_sel.tier_index, 1,
+            "equal bribe picks highest p_incl_bps and earliest slice index"
+        );
+
+        // 3. Descending bribes and policy_fee_ceiling clamping.
+        let mut tight_cap = base;
+        tight_cap.policy_fee_ceiling_base = 800;
+        let descending = [
+            BidTierCandidateU128 {
+                c_bribe_base: 1_200,
+                p_incl_bps: 9_900,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 801,
+                p_incl_bps: 9_500,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 800,
+                p_incl_bps: 9_000,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 400,
+                p_incl_bps: 8_000,
+            },
+            BidTierCandidateU128 {
+                c_bribe_base: 100,
+                p_incl_bps: 0,
+            },
+        ];
+        assert_eq!(
+            select_optimal_bid_tier_u128(&tight_cap, &descending),
+            reference_select_optimal_bid_tier_u128(&tight_cap, &descending),
+            "descending bribes with policy_fee_ceiling clamp match reference"
+        );
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn gen_differential_case(
+        state: &mut u64,
+        case: u32,
+    ) -> (
+        ProtectionCostInputsU128,
+        std::vec::Vec<BidTierCandidateU128>,
+    ) {
+        let (r0, r1, r2, r3) = (
+            splitmix64(state),
+            splitmix64(state),
+            splitmix64(state),
+            splitmix64(state),
+        );
+        let v_pre = match case % 10 {
+            0 => 0,
+            1 => 1,
+            2 => u128::MAX,
+            3 => u128::MAX.saturating_sub(u128::from(r0 & 0xff)),
+            _ => (u128::from(r0) << 32) ^ u128::from(r1),
+        };
+        let v_post = match case % 7 {
+            0 => v_pre,
+            1 => v_pre.saturating_add(1),
+            2 => 0,
+            3 => v_pre.saturating_sub(1),
+            _ => {
+                let div = u128::from(r2 % 20).saturating_add(1);
+                v_pre.saturating_sub(v_pre.checked_div(div).unwrap_or(0))
+            }
+        };
+        let c_fixed_budget = if case.is_multiple_of(19) {
+            u128::MAX
+        } else {
+            let bound = v_pre.saturating_add(1).min(1_000_000_000_000);
+            u128::from(r1).checked_rem(bound).unwrap_or(0)
+        };
+        let bps = |raw: u64, bad: bool| -> u16 {
+            if bad {
+                10_001
+            } else {
+                u16::try_from(raw % 10_001).unwrap()
+            }
+        };
+        let inputs = ProtectionCostInputsU128 {
+            v_pre_base: v_pre,
+            v_post_unprotected_base: v_post,
+            c_slippage_base: c_fixed_budget / 2,
+            c_exec_gas_base: c_fixed_budget / 4,
+            c_l1_da_base: c_fixed_budget / 8,
+            c_operator_base: if case.is_multiple_of(19) {
+                u128::MAX
+            } else {
+                0
+            },
+            c_bribe_base: 0,
+            c_reentry_buf_base: c_fixed_budget % 97,
+            p_material_bps: if case.is_multiple_of(13) {
+                0
+            } else {
+                bps(r2, case.is_multiple_of(41))
+            },
+            p_incl_bps: if case.is_multiple_of(43) { 10_001 } else { 0 },
+            m_tier_bps: if case.is_multiple_of(47) {
+                9_999
+            } else {
+                10_000u32.saturating_add(u32::try_from(r3 % 40_000).unwrap())
+            },
+            max_exit_cost_bps: bps(r2 >> 16, case.is_multiple_of(53)),
+            allow_catastrophic_override: (r3 & 1) == 1,
+            catastrophic_loss_bps: bps(r2 >> 32, case.is_multiple_of(59)),
+            policy_fee_ceiling_base: match case % 11 {
+                0 => u128::MAX,
+                1 => 0,
+                _ => (u128::from(r3) << 16) ^ u128::from(r0),
+            },
+        };
+
+        let n_tiers = usize::try_from((r3 >> 48) % 24).unwrap();
+        let mut tiers = std::vec::Vec::with_capacity(n_tiers);
+        for t in 0..n_tiers {
+            let rt = splitmix64(state);
+            let bribe = match t % 7 {
+                0 => 0,
+                1 => u128::MAX,
+                2 => u128::MAX.saturating_sub(c_fixed_budget),
+                3 => tiers
+                    .last()
+                    .map_or(100, |prev: &BidTierCandidateU128| prev.c_bribe_base),
+                _ => {
+                    let bound = v_pre.saturating_add(10).min(500_000_000_000);
+                    u128::from(rt).checked_rem(bound).unwrap_or(0)
+                }
+            };
+            let p_incl = if case.is_multiple_of(31) && t.saturating_add(1) == n_tiers {
+                10_001
+            } else if t.is_multiple_of(5) {
+                0
+            } else {
+                u16::try_from((rt >> 32) % 10_001).unwrap()
+            };
+            tiers.push(BidTierCandidateU128 {
+                c_bribe_base: bribe,
+                p_incl_bps: p_incl,
+            });
+        }
+        (inputs, tiers)
+    }
+
+    #[test]
+    fn bid_tier_selector_u128_hoisted_matches_reference_differential_matrix() {
+        let mut state: u64 = 0x10_cafe_babe_d00d;
+        for case in 0u32..2_000 {
+            let (inputs, tiers) = gen_differential_case(&mut state, case);
+            assert_eq!(
+                select_optimal_bid_tier_u128(&inputs, &tiers),
+                reference_select_optimal_bid_tier_u128(&inputs, &tiers),
+                "differential mismatch on case {case}: inputs={inputs:?}, tiers={tiers:?}"
+            );
+        }
     }
 
     // ------------------------------------------------------------------------
