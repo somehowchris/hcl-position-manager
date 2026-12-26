@@ -478,12 +478,28 @@ impl SwapLeg {
     }
 
     /// Every pinned contract the swap touches, checked live before it runs.
-    fn pins(self) -> Vec<&'static PinnedContract> {
-        let mut pins = vec![self.router(), self.token_in(), self.token_out()];
-        if let Self::Metarouter { pool, .. } = self {
-            pins.push(pool);
+    const fn pins(self) -> SwapPins {
+        match self {
+            Self::Uniswap {
+                router,
+                token_in,
+                token_out,
+                ..
+            } => SwapPins {
+                entries: [router, token_in, token_out, router],
+                len: 3,
+            },
+            Self::Metarouter {
+                router,
+                pool,
+                token_in,
+                token_out,
+                ..
+            } => SwapPins {
+                entries: [router, token_in, token_out, pool],
+                len: 4,
+            },
         }
-        pins
     }
 
     /// How the holder pays out of its `balance_in` of the input token: a WETH9 input of
@@ -533,6 +549,30 @@ impl SwapLeg {
     }
 }
 
+/// Stack-allocated slice of pinned contracts checked live before a [`SwapLeg`] runs.
+#[derive(Clone, Copy, Debug)]
+struct SwapPins {
+    entries: [&'static PinnedContract; 4],
+    len: usize,
+}
+
+impl SwapPins {
+    const fn as_slice(&self) -> &[&'static PinnedContract] {
+        match self.entries.split_at_checked(self.len) {
+            Some((used, _)) => used,
+            None => &self.entries,
+        }
+    }
+}
+
+impl std::ops::Deref for SwapPins {
+    type Target = [&'static PinnedContract];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 /// Runs one swap leg: pins checked, exact approval when the holder pays in tokens, the swap, the
 /// output and the allowance read back.
 async fn swap_leg(
@@ -540,12 +580,10 @@ async fn swap_leg(
     holder: &FreshKey,
     swap: SwapLeg,
 ) -> Result<LegReceipt, ForkProofError> {
-    for pinned in swap.pins() {
-        pinned.check_live(harness).await?;
-    }
+    let head = harness.latest_header().await?;
+    PinnedContract::check_all_live_at(&swap.pins(), harness, &head).await?;
     let (router, token_in, token_out) = (swap.router(), swap.token_in(), swap.token_out());
     let me = holder.address();
-    let head = harness.latest_header().await?;
     let out_before = harness
         .query_erc20_balance(&head, token_out.address, me)
         .await?;
@@ -863,11 +901,20 @@ mod tests {
         );
         assert_eq!(Payment::Native(amount).value(), amount);
         assert_eq!(Payment::Approval(amount).value(), U256::ZERO);
-        assert!(
-            wrap(metarouter(Spend::Share(bps(1))))
-                .pins()
-                .contains(&&base::AERO_USDC_CL_POOL),
-            "a Metarouter leg checks its pool"
+        assert_eq!(
+            wrap(uniswap(500, amount)).pins().as_slice(),
+            [&base::SWAP_ROUTER02, &base::WETH9, &base::USDC],
+            "a Uniswap leg checks router, input and output"
+        );
+        assert_eq!(
+            wrap(metarouter(Spend::Share(bps(1)))).pins().as_slice(),
+            [
+                &base::METAROUTER,
+                &base::USDC,
+                &base::AERO,
+                &base::AERO_USDC_CL_POOL,
+            ],
+            "a Metarouter leg checks router, input, output and pool"
         );
     }
 
