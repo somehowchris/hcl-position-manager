@@ -1451,6 +1451,22 @@ impl OfflineWitnessDb {
         }
     }
 
+    /// Returns `true` iff `self` and `other` share the exact same underlying witness snapshot,
+    /// index, and miss policy (`Arc::ptr_eq`, O(1)).
+    #[must_use]
+    #[inline]
+    pub fn same_backing(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot)
+            && Arc::ptr_eq(&self.index, &other.index)
+            && self.miss_policy == other.miss_policy
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn snapshot_strong_count(&self) -> usize {
+        Arc::strong_count(&self.snapshot)
+    }
+
     /// Creates an [`OfflineWitnessDb`] wrapping `snapshot` with explicit [`WitnessMissPolicy`].
     #[must_use]
     pub fn new(snapshot: OfflineWitnessSnapshot, miss_policy: WitnessMissPolicy) -> Self {
@@ -2130,6 +2146,14 @@ impl ErpcForkDb {
         }
     }
 
+    /// Returns `true` iff `self` and `other` share the exact same underlying fork DB cache and
+    /// RPC bridge (`Arc::ptr_eq`, O(1)).
+    #[must_use]
+    #[inline]
+    pub fn same_backing(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Creates a new EIP-1898 block-hash-pinned [`ErpcForkDb`].
     ///
     /// `known_nonces` optionally records caller-supplied nonce hints (flagged by
@@ -2436,6 +2460,27 @@ pub enum SimBackendDb {
 }
 
 impl SimBackendDb {
+    /// Cheap `O(1)` shared handle (`Arc::clone` over the underlying witness or fork storage).
+    #[must_use]
+    #[inline]
+    pub fn share(&self) -> Self {
+        match self {
+            Self::OfflineWitness(db) => Self::OfflineWitness(db.share()),
+            Self::ErpcFork(db) => Self::ErpcFork(db.share()),
+        }
+    }
+
+    /// Returns `true` iff `self` and `other` point to the exact same underlying backing store.
+    #[must_use]
+    #[inline]
+    pub fn same_backing(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::OfflineWitness(a), Self::OfflineWitness(b)) => a.same_backing(b),
+            (Self::ErpcFork(a), Self::ErpcFork(b)) => a.same_backing(b),
+            _ => false,
+        }
+    }
+
     /// Returns the pinned [`SnapshotHeader`] bound to this state backend, if set (`FC-08`).
     ///
     /// Always `Some` for [`Self::ErpcFork`] and `Some` for [`Self::OfflineWitness`] whenever the
