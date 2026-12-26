@@ -256,7 +256,9 @@ fn run_argv(command_line: &[String]) -> HarnessResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MacOsDriver, run_argv_parallel};
+    use super::MacOsDriver;
+    #[cfg(unix)]
+    use super::run_argv_parallel;
     use crate::scenario::{DeterministicEnv, ThemeMode};
 
     #[test]

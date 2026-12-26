@@ -259,7 +259,9 @@ fn run_argv(command_line: &[String]) -> HarnessResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{WindowsDriver, run_argv_parallel};
+    use super::WindowsDriver;
+    #[cfg(unix)]
+    use super::run_argv_parallel;
     use crate::scenario::{DeterministicEnv, ThemeMode};
 
     #[test]

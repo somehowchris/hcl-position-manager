@@ -519,10 +519,9 @@ fn run_argv(command_line: &[String]) -> HarnessResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AppleSimFamily, IosSimulatorDriver, parse_simctl_devices_json, run_argv_parallel,
-        run_simctl_plan,
-    };
+    use super::{AppleSimFamily, IosSimulatorDriver, parse_simctl_devices_json};
+    #[cfg(unix)]
+    use super::{run_argv_parallel, run_simctl_plan};
     use crate::scenario::{DeterministicEnv, ThemeMode};
 
     #[test]
