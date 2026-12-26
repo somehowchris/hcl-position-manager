@@ -9,6 +9,20 @@ use crate::error::ProtocolError;
 use crate::math::clmm::SwapDirection;
 use crate::math::fixed::{BPS_DENOM, PPM_DENOM, mul_div_down, mul_div_up};
 
+/// Parts-per-million denominator in `u128` (`1_000_000 = 100%`).
+const PPM_DENOM_U128: u128 = 1_000_000;
+
+/// Extracts a `u128` from a [`U256`] when the upper 128 bits are zero (zero `as` casts).
+#[inline]
+pub(super) fn u256_to_u128(v: U256) -> Option<u128> {
+    let [l0, l1, l2, l3] = *v.as_limbs();
+    if (l2 | l3) == 0 {
+        Some(u128::from(l0) | (u128::from(l1) << 64))
+    } else {
+        None
+    }
+}
+
 /// Estimated gas for a single constant-product AMM swap leg.
 pub const UNIV2_SWAP_GAS: u64 = 105_000;
 
@@ -53,6 +67,70 @@ pub fn quote_exact_in_bps(
     quote_exact_in_ppm(reserve_in, reserve_out, amount_in, fee_ppm)
 }
 
+/// Fast overflow-checked `u128` quote path for [`quote_exact_in_ppm`], returning `None`
+/// when reserves/scaled intermediates exceed `u128::MAX` so the caller falls back identically
+/// to exact `U256` arithmetic.
+#[inline]
+fn quote_exact_in_ppm_u128(
+    reserve_in: U256,
+    reserve_out: U256,
+    amount_in: U256,
+    fee_ppm: u32,
+    fee_paid: U256,
+) -> Option<Result<ConstantProductQuote, ProtocolError>> {
+    let res_in_u128 = u256_to_u128(reserve_in)?;
+    let res_out_u128 = u256_to_u128(reserve_out)?;
+    let amt_in_u128 = u256_to_u128(amount_in)?;
+
+    let (num_lhs, denom_u128) = if fee_ppm == 0 {
+        (amt_in_u128, res_in_u128.checked_add(amt_in_u128)?)
+    } else {
+        let fee_factor_u128 = u128::from(1_000_000u32.saturating_sub(fee_ppm));
+        let amt_with_fee = amt_in_u128.checked_mul(fee_factor_u128)?;
+        let res_in_scaled = res_in_u128.checked_mul(PPM_DENOM_U128)?;
+        let denom = res_in_scaled.checked_add(amt_with_fee)?;
+        (amt_with_fee, denom)
+    };
+
+    // Pure `u128` division when `num_lhs * res_out` fits in `u128`; otherwise reuse the
+    // already-computed `(num_lhs, denom_u128)` directly in `mul_div_down` (which hits
+    // `hpm-kernel`'s fast 256-by-128 path without recomputing scaled intermediates).
+    let amount_out = if let Some(prod) = num_lhs.checked_mul(res_out_u128) {
+        U256::from(prod / denom_u128)
+    } else {
+        match mul_div_down(U256::from(num_lhs), reserve_out, U256::from(denom_u128)) {
+            Ok(out) => out,
+            Err(err) => return Some(Err(err)),
+        }
+    };
+
+    if amount_out >= reserve_out {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "constant-product swap cannot drain entire reserve",
+        }));
+    }
+    let new_reserve_in = if let Some(sum) = res_in_u128.checked_add(amt_in_u128) {
+        U256::from(sum)
+    } else {
+        let Some(sum) = reserve_in.checked_add(amount_in) else {
+            return Some(Err(ProtocolError::Math(KernelMathError::Overflow)));
+        };
+        sum
+    };
+    let Some(new_reserve_out) = reserve_out.checked_sub(amount_out) else {
+        return Some(Err(ProtocolError::Math(KernelMathError::Underflow)));
+    };
+    let _ = BPS_DENOM;
+    Some(Ok(ConstantProductQuote {
+        amount_in,
+        amount_out,
+        fee_paid,
+        new_reserve_in,
+        new_reserve_out,
+    }))
+}
+
 /// Quotes an exact-input constant-product swap parameterized by fee in parts-per-million
 /// (`3_000` = 0.30%, `1_000_000` = 100%).
 ///
@@ -84,8 +162,23 @@ pub fn quote_exact_in_ppm(
         ));
     }
 
+    let fee_paid = if fee_ppm == 0 {
+        U256::ZERO
+    } else if let Some(amt_u128) = u256_to_u128(amount_in)
+        && let Some(prod) = amt_u128.checked_mul(u128::from(fee_ppm))
+    {
+        U256::from(prod.div_ceil(PPM_DENOM_U128))
+    } else {
+        mul_div_up(amount_in, U256::from(fee_ppm), PPM_DENOM)?
+    };
+
+    if let Some(fast_res) =
+        quote_exact_in_ppm_u128(reserve_in, reserve_out, amount_in, fee_ppm, fee_paid)
+    {
+        return fast_res;
+    }
+
     let fee_factor = U256::from(1_000_000u32.saturating_sub(fee_ppm));
-    let fee_paid = mul_div_up(amount_in, U256::from(fee_ppm), PPM_DENOM)?;
 
     // Prefer exact unrounded Uniswap v2 formula when scaled intermediates fit in U256; fall back
     // to conservative post-fee reserve math if `reserve_in` or `amount_in` is near U256::MAX.
@@ -208,4 +301,126 @@ pub fn quote_univ2_with_flavor(
         SwapDirection::OneForZero => (eff_r1, eff_r0, fee_ppm_10),
     };
     quote_exact_in_ppm(res_in, res_out, amount_in, fee_ppm)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::U256;
+    use hpm_kernel::KernelMathError;
+
+    use super::{ConstantProductQuote, quote_exact_in_ppm};
+    use crate::error::ProtocolError;
+    use crate::math::fixed::{PPM_DENOM, mul_div_down, mul_div_up};
+
+    fn quote_exact_in_ppm_reference(
+        reserve_in: U256,
+        reserve_out: U256,
+        amount_in: U256,
+        fee_ppm: u32,
+    ) -> Result<ConstantProductQuote, ProtocolError> {
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
+        }
+        if reserve_in.is_zero() || reserve_out.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "zero reserve in constant-product pool",
+            });
+        }
+        if fee_ppm >= 1_000_000 {
+            return Err(ProtocolError::InvalidParameters(
+                "constant-product fee_ppm must be < 1_000_000",
+            ));
+        }
+
+        let fee_factor = U256::from(1_000_000u32.saturating_sub(fee_ppm));
+        let fee_paid = mul_div_up(amount_in, U256::from(fee_ppm), PPM_DENOM)?;
+        let amount_out = if let (Some(amount_in_with_fee), Some(res_in_scaled)) = (
+            amount_in.checked_mul(fee_factor),
+            reserve_in.checked_mul(PPM_DENOM),
+        ) && let Some(denom) = res_in_scaled.checked_add(amount_in_with_fee)
+        {
+            mul_div_down(amount_in_with_fee, reserve_out, denom)?
+        } else {
+            let dx_net = amount_in
+                .checked_sub(fee_paid)
+                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+            let denom = reserve_in
+                .checked_add(dx_net)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            mul_div_down(dx_net, reserve_out, denom)?
+        };
+        if amount_out >= reserve_out {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "constant-product swap cannot drain entire reserve",
+            });
+        }
+        let new_reserve_in = reserve_in
+            .checked_add(amount_in)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let new_reserve_out = reserve_out
+            .checked_sub(amount_out)
+            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+        Ok(ConstantProductQuote {
+            amount_in,
+            amount_out,
+            fee_paid,
+            new_reserve_in,
+            new_reserve_out,
+        })
+    }
+
+    #[test]
+    fn univ2_fast_path_matches_u256_reference_across_boundaries() {
+        let u112_max = (1u128 << 112) - 1;
+        let u128_ppm_edge = u128::MAX / 1_000_000;
+        let values = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(2u64),
+            U256::from(999u64),
+            U256::from(1_000_000u64),
+            U256::from(1_000_000_000_000_000_000u128),
+            U256::from(u64::MAX),
+            U256::from(u128::from(u64::MAX) + 1),
+            U256::from(100_000_000_000_000_000_000_000_000u128),
+            U256::from(u128_ppm_edge),
+            U256::from(u128_ppm_edge + 1),
+            U256::from(u112_max),
+            U256::from(u128::MAX - 1),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + U256::from(1u64),
+            U256::MAX / U256::from(2u64),
+            U256::MAX - U256::from(1u64),
+            U256::MAX,
+        ];
+        let fees = [0u32, 1, 100, 3_000, 10_000, 999_999, 1_000_000];
+
+        for &fee in &fees {
+            for &r_in in &values {
+                for &r_out in &values {
+                    for &amt in &[
+                        U256::ZERO,
+                        U256::from(1u64),
+                        U256::from(1_000_001u64),
+                        U256::from(10_000_000_000_000_000_000u128),
+                        U256::from(u128_ppm_edge),
+                        U256::from(u112_max),
+                        U256::from(u128::MAX),
+                        U256::MAX / U256::from(4u64),
+                    ] {
+                        let actual =
+                            quote_exact_in_ppm(r_in, r_out, amt, fee).map_err(|e| format!("{e:?}"));
+                        let expected = quote_exact_in_ppm_reference(r_in, r_out, amt, fee)
+                            .map_err(|e| format!("{e:?}"));
+                        assert_eq!(
+                            actual, expected,
+                            "UniV2 parity mismatch for r_in={r_in}, r_out={r_out}, amt={amt}, fee={fee}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

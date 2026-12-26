@@ -12,6 +12,25 @@ use hpm_pool_state::{VaultPauseState, WrapperMode};
 
 use crate::error::ProtocolError;
 use crate::math::fixed::{BPS_DENOM, mul_div, mul_div_up};
+use crate::math::univ2::u256_to_u128;
+
+/// Basis-point denominator in `u128` (`10_000 = 100%`).
+const BPS_DENOM_U128: u128 = 10_000;
+
+/// Computes `ceil(amount * fee_bps / 10_000)` using a zero-fee / `u128` fast path with exact
+/// `U256` fallback on overflow.
+#[inline]
+fn compute_bps_fee_up(amount: U256, fee_bps: u16) -> Result<U256, ProtocolError> {
+    if fee_bps == 0 || amount.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    if let Some(amt_u128) = u256_to_u128(amount)
+        && let Some(prod) = amt_u128.checked_mul(u128::from(fee_bps))
+    {
+        return Ok(U256::from(prod.div_ceil(BPS_DENOM_U128)));
+    }
+    mul_div_up(amount, U256::from(fee_bps), BPS_DENOM)
+}
 
 /// Estimated gas for a standard ERC-4626 `deposit` / `redeem` edge.
 pub const ERC4626_EDGE_GAS: u64 = 95_000;
@@ -123,6 +142,16 @@ pub fn convert_to_shares(
         if total_assets.is_zero() {
             return Ok(assets);
         }
+        if let (Some(assets_u128), Some(ta_u128)) =
+            (u256_to_u128(assets), u256_to_u128(total_assets))
+            && let Some(denom) = ta_u128.checked_add(1)
+        {
+            let q = match rounding {
+                Rounding::Down => assets_u128 / denom,
+                Rounding::Up => assets_u128.div_ceil(denom),
+            };
+            return Ok(U256::from(q));
+        }
         let denom = total_assets
             .checked_add(U256::from(1u64))
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -133,6 +162,24 @@ pub fn convert_to_shares(
             pool_id: None,
             detail: "ERC-4626 vault is insolvent (totalAssets == 0 with non-zero totalSupply)",
         });
+    }
+    if assets.is_zero() {
+        return Ok(U256::ZERO);
+    }
+    if total_supply == total_assets {
+        return Ok(assets);
+    }
+    if let (Some(assets_u128), Some(ts_u128), Some(ta_u128)) = (
+        u256_to_u128(assets),
+        u256_to_u128(total_supply),
+        u256_to_u128(total_assets),
+    ) && let Some(prod) = assets_u128.checked_mul(ts_u128)
+    {
+        let shares_u128 = match rounding {
+            Rounding::Down => prod / ta_u128,
+            Rounding::Up => prod.div_ceil(ta_u128),
+        };
+        return Ok(U256::from(shares_u128));
     }
     mul_div(assets, total_supply, total_assets, rounding)
 }
@@ -160,8 +207,23 @@ pub fn convert_to_assets(
             Ok(U256::ZERO)
         };
     }
-    if total_assets.is_zero() {
+    if total_assets.is_zero() || shares.is_zero() {
         return Ok(U256::ZERO);
+    }
+    if total_assets == total_supply {
+        return Ok(shares);
+    }
+    if let (Some(shares_u128), Some(ta_u128), Some(ts_u128)) = (
+        u256_to_u128(shares),
+        u256_to_u128(total_assets),
+        u256_to_u128(total_supply),
+    ) && let Some(prod) = shares_u128.checked_mul(ta_u128)
+    {
+        let assets_u128 = match rounding {
+            Rounding::Down => prod / ts_u128,
+            Rounding::Up => prod.div_ceil(ts_u128),
+        };
+        return Ok(U256::from(assets_u128));
     }
     mul_div(shares, total_assets, total_supply, rounding)
 }
@@ -209,10 +271,14 @@ pub fn quote_erc4626_edge(
                     max_allowed: state.max_deposit,
                 });
             }
-            let fee_paid = mul_div_up(amount_in, U256::from(state.entry_fee_bps), BPS_DENOM)?;
-            let net_assets = amount_in
-                .checked_sub(fee_paid)
-                .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+            let fee_paid = compute_bps_fee_up(amount_in, state.entry_fee_bps)?;
+            let net_assets = if fee_paid.is_zero() {
+                amount_in
+            } else {
+                amount_in
+                    .checked_sub(fee_paid)
+                    .ok_or(ProtocolError::Math(KernelMathError::Underflow))?
+            };
             let shares_out = convert_to_shares(
                 net_assets,
                 state.total_assets,
@@ -262,8 +328,12 @@ pub fn quote_erc4626_edge(
                 state.total_supply,
                 Rounding::Down,
             )?;
-            let fee_paid = mul_div_up(gross_assets, U256::from(state.exit_fee_bps), BPS_DENOM)?;
-            let net_assets = gross_assets.saturating_sub(fee_paid);
+            let fee_paid = compute_bps_fee_up(gross_assets, state.exit_fee_bps)?;
+            let net_assets = if fee_paid.is_zero() {
+                gross_assets
+            } else {
+                gross_assets.saturating_sub(fee_paid)
+            };
             if gross_assets > state.total_assets {
                 return Err(ProtocolError::InsufficientLiquidity {
                     pool_id: None,
@@ -361,5 +431,253 @@ mod tests {
         let redeem = quote_erc4626_edge(&state, VaultDirection::Redeem, input).unwrap();
         assert_eq!(redeem.fee_paid, U256::from(40u8));
         assert_eq!(redeem.amount_out, U256::from(1_960u16));
+    }
+
+    fn convert_to_shares_reference(
+        assets: U256,
+        total_assets: U256,
+        total_supply: U256,
+        rounding: Rounding,
+    ) -> Result<U256, ProtocolError> {
+        if total_supply.is_zero() {
+            if total_assets.is_zero() {
+                return Ok(assets);
+            }
+            let denom = total_assets
+                .checked_add(U256::from(1u64))
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            return mul_div(assets, U256::from(1u64), denom, rounding);
+        }
+        if total_assets.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "ERC-4626 vault is insolvent (totalAssets == 0 with non-zero totalSupply)",
+            });
+        }
+        mul_div(assets, total_supply, total_assets, rounding)
+    }
+
+    fn convert_to_assets_reference(
+        shares: U256,
+        total_assets: U256,
+        total_supply: U256,
+        rounding: Rounding,
+    ) -> Result<U256, ProtocolError> {
+        if total_supply.is_zero() {
+            return if total_assets.is_zero() {
+                Ok(shares)
+            } else {
+                Ok(U256::ZERO)
+            };
+        }
+        if total_assets.is_zero() {
+            return Ok(U256::ZERO);
+        }
+        mul_div(shares, total_assets, total_supply, rounding)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exact mirror of Deposit/Redeem ERC-4626 reference specification for differential testing"
+    )]
+    fn quote_erc4626_edge_reference(
+        state: &Erc4626EdgeState,
+        direction: VaultDirection,
+        amount_in: U256,
+    ) -> Result<Erc4626Quote, ProtocolError> {
+        if amount_in.is_zero() {
+            return Err(ProtocolError::ZeroInputAmount);
+        }
+        match (state.pause_state, direction) {
+            (VaultPauseState::FullyPaused, _)
+            | (VaultPauseState::DepositsPaused, VaultDirection::Deposit)
+            | (VaultPauseState::RedemptionsPaused, VaultDirection::Redeem) => {
+                return Err(ProtocolError::PoolPaused { pool_id: None });
+            }
+            _ => {}
+        }
+        match direction {
+            VaultDirection::Deposit => {
+                if u32::from(state.entry_fee_bps) >= 10_000 {
+                    return Err(ProtocolError::InvalidParameters(
+                        "ERC-4626 entry_fee_bps must be < 10_000",
+                    ));
+                }
+                if amount_in > state.max_deposit {
+                    return Err(ProtocolError::CapacityCapExceeded {
+                        requested: amount_in,
+                        max_allowed: state.max_deposit,
+                    });
+                }
+                let fee_paid = mul_div_up(amount_in, U256::from(state.entry_fee_bps), BPS_DENOM)?;
+                let net_assets = amount_in
+                    .checked_sub(fee_paid)
+                    .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+                let shares_out = convert_to_shares_reference(
+                    net_assets,
+                    state.total_assets,
+                    state.total_supply,
+                    Rounding::Down,
+                )?;
+                let mut post = *state;
+                post.total_assets = post
+                    .total_assets
+                    .checked_add(net_assets)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+                post.total_supply = post
+                    .total_supply
+                    .checked_add(shares_out)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+                post.max_deposit = post.max_deposit.saturating_sub(amount_in);
+                Ok(Erc4626Quote {
+                    amount_in,
+                    amount_out: shares_out,
+                    fee_paid,
+                    post_state: post,
+                })
+            }
+            VaultDirection::Redeem => {
+                if u32::from(state.exit_fee_bps) >= 10_000 {
+                    return Err(ProtocolError::InvalidParameters(
+                        "ERC-4626 exit_fee_bps must be < 10_000",
+                    ));
+                }
+                if amount_in > state.max_redeem {
+                    return Err(ProtocolError::CapacityCapExceeded {
+                        requested: amount_in,
+                        max_allowed: state.max_redeem,
+                    });
+                }
+                if amount_in > state.total_supply {
+                    return Err(ProtocolError::InsufficientLiquidity {
+                        pool_id: None,
+                        detail: "redeem shares exceed ERC-4626 totalSupply",
+                    });
+                }
+                let gross_assets = convert_to_assets_reference(
+                    amount_in,
+                    state.total_assets,
+                    state.total_supply,
+                    Rounding::Down,
+                )?;
+                let fee_paid = mul_div_up(gross_assets, U256::from(state.exit_fee_bps), BPS_DENOM)?;
+                let net_assets = gross_assets.saturating_sub(fee_paid);
+                if gross_assets > state.total_assets {
+                    return Err(ProtocolError::InsufficientLiquidity {
+                        pool_id: None,
+                        detail: "redeem assets exceed ERC-4626 totalAssets",
+                    });
+                }
+                let mut post = *state;
+                post.total_assets = post
+                    .total_assets
+                    .checked_sub(net_assets)
+                    .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+                post.total_supply = post
+                    .total_supply
+                    .checked_sub(amount_in)
+                    .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
+                post.max_redeem = post.max_redeem.saturating_sub(amount_in);
+                Ok(Erc4626Quote {
+                    amount_in,
+                    amount_out: net_assets,
+                    fee_paid,
+                    post_state: post,
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn erc4626_conversions_and_quotes_match_u256_reference_across_boundaries() {
+        let vals = [
+            U256::ZERO,
+            U256::from(1u64),
+            U256::from(999u64),
+            U256::from(10_000u64),
+            U256::from(1_000_000_000_000_000_000u128),
+            U256::from(u64::MAX),
+            U256::from(u128::from(u64::MAX) + 1),
+            U256::from(123_456_789_012_345_678_901_234_567u128),
+            U256::from(u128::MAX - 1),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + U256::from(1u64),
+            U256::MAX / U256::from(2u64),
+            U256::MAX,
+        ];
+
+        // Exhaustive virtual-offset, 1:1, u128 boundary, and U256 fallback conversion parity.
+        for &amt in &vals {
+            for &ta in &vals {
+                for &ts in &vals {
+                    for rounding in [Rounding::Down, Rounding::Up] {
+                        assert_eq!(
+                            convert_to_shares(amt, ta, ts, rounding).map_err(|e| format!("{e:?}")),
+                            convert_to_shares_reference(amt, ta, ts, rounding)
+                                .map_err(|e| format!("{e:?}")),
+                            "convert_to_shares parity mismatch for amt={amt}, ta={ta}, ts={ts}, rounding={rounding:?}"
+                        );
+                        assert_eq!(
+                            convert_to_assets(amt, ta, ts, rounding).map_err(|e| format!("{e:?}")),
+                            convert_to_assets_reference(amt, ta, ts, rounding)
+                                .map_err(|e| format!("{e:?}")),
+                            "convert_to_assets parity mismatch for amt={amt}, ta={ta}, ts={ts}, rounding={rounding:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Quote parity across 0-fee vs non-zero-fee, virtual offset, and U256 overflow boundaries.
+        let fees = [0u16, 1, 30, 250, 9_999, 10_000];
+        let vault_pairs = [
+            (U256::ZERO, U256::ZERO),
+            (U256::from(1_000u64), U256::ZERO),
+            (U256::from(u128::MAX), U256::ZERO),
+            (U256::MAX, U256::ZERO),
+            (
+                U256::from(1_500_000_000_000_000_000_000_000u128),
+                U256::from(1_200_000_000_000_000_000_000_000u128),
+            ),
+            (U256::from(u128::MAX), U256::from(u128::MAX - 1_000_000)),
+            (
+                U256::from(u128::MAX) + U256::from(10_000u64),
+                U256::from(u128::MAX) + U256::from(5_000u64),
+            ),
+            (U256::MAX / U256::from(2u64), U256::MAX / U256::from(3u64)),
+        ];
+        for &(ta, ts) in &vault_pairs {
+            for &entry_fee in &fees {
+                for &exit_fee in &[0u16, 15, 9_999] {
+                    let state = Erc4626EdgeState {
+                        total_assets: ta,
+                        total_supply: ts,
+                        max_deposit: U256::MAX,
+                        max_redeem: U256::MAX,
+                        entry_fee_bps: entry_fee,
+                        exit_fee_bps: exit_fee,
+                        pause_state: VaultPauseState::Active,
+                    };
+                    for &amt in &[
+                        U256::ZERO,
+                        U256::from(1u64),
+                        U256::from(10_001u64),
+                        U256::from(1_000_000_000_000_000_000u128),
+                        U256::from(u128::MAX / 10_000 + 1),
+                        U256::from(u128::MAX),
+                        U256::from(u128::MAX) + U256::from(7u64),
+                    ] {
+                        for dir in [VaultDirection::Deposit, VaultDirection::Redeem] {
+                            assert_eq!(
+                                quote_erc4626_edge(&state, dir, amt).map_err(|e| format!("{e:?}")),
+                                quote_erc4626_edge_reference(&state, dir, amt)
+                                    .map_err(|e| format!("{e:?}")),
+                                "quote_erc4626_edge parity mismatch for ta={ta}, ts={ts}, entry={entry_fee}, exit={exit_fee}, dir={dir:?}, amt={amt}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
