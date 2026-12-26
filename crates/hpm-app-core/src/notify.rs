@@ -382,63 +382,109 @@ pub fn contains_evm_address(text: &str) -> bool {
 /// `12.5 ETH`, `CHF 1’200`).
 #[must_use]
 pub fn contains_currency_amount(text: &str) -> bool {
-    // 1. Fiat symbol followed by optional space and ASCII digit.
-    let chars: Vec<char> = text.chars().collect();
-    for (idx, &ch) in chars.iter().enumerate() {
+    // Fast-path O(N) byte scan: both fiat-prefixed amounts and currency-adjacent numeric tokens
+    // strictly require at least one ASCII digit (`0..=9`).
+    if !text.as_bytes().iter().any(u8::is_ascii_digit) {
+        return false;
+    }
+
+    // 1. Streaming zero-alloc scan: fiat symbol followed by optional whitespace and ASCII digit.
+    let mut saw_fiat = false;
+    for ch in text.chars() {
         if matches!(ch, '$' | '\u{20AC}' | '\u{00A3}' | '\u{00A5}') {
-            let mut look = idx.saturating_add(1);
-            while chars.get(look).is_some_and(|c| c.is_whitespace()) {
-                look = look.saturating_add(1);
-            }
-            if chars.get(look).is_some_and(char::is_ascii_digit) {
+            saw_fiat = true;
+        } else if saw_fiat {
+            if ch.is_ascii_digit() {
                 return true;
+            }
+            if !ch.is_whitespace() {
+                saw_fiat = false;
             }
         }
     }
 
-    // 2. Token words adjacent to numeric tokens (either `"50,000 USDC"` or `"USDC 50,000"` or `"500USDC"`).
-    let tokens: Vec<String> = text
-        .split(|c: char| {
-            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ':' | ';' | '/' | '|')
-        })
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'))
-                .to_ascii_lowercase()
-        })
-        .filter(|s| !s.is_empty())
-        .collect();
+    // 2. Streaming zero-alloc token scan: currency words adjacent to numeric tokens
+    //    (`"50,000 USDC"`, `"USDC 50,000"`) or inline forms (`"500USDC"`, `"ETH1.5"`).
+    let mut prev_is_num = false;
+    let mut prev_is_curr = false;
 
-    for (idx, tok) in tokens.iter().enumerate() {
-        // Inline form like `"500usdc"` or `"1.5eth"`.
-        for sym in CURRENCY_TOKENS {
-            if let Some(prefix) = tok.strip_suffix(sym)
-                && !prefix.is_empty()
-                && looks_like_amount(prefix)
-            {
-                return true;
-            }
-            if let Some(suffix) = tok.strip_prefix(sym)
-                && !suffix.is_empty()
-                && looks_like_amount(suffix)
-            {
-                return true;
-            }
+    for raw in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ':' | ';' | '/' | '|')
+    }) {
+        let tok = raw.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'));
+        if tok.is_empty() {
+            continue;
         }
-        if CURRENCY_TOKENS.contains(&tok.as_str()) {
-            let prev_is_num = idx
-                .checked_sub(1)
-                .and_then(|p| tokens.get(p))
-                .is_some_and(|t| looks_like_amount(t));
-            let next_is_num = tokens
-                .get(idx.saturating_add(1))
-                .is_some_and(|t| looks_like_amount(t));
-            if prev_is_num || next_is_num {
+
+        if looks_like_amount(tok) {
+            if prev_is_curr {
                 return true;
             }
+            prev_is_num = true;
+            prev_is_curr = false;
+            continue;
+        }
+
+        if tok.as_bytes().iter().any(u8::is_ascii_digit) {
+            // Contains at least one digit yet is not purely numeric: only inline `<num><sym>` or
+            // `<sym><num>` forms can match (none of `CURRENCY_TOKENS` contain digits).
+            if tok.len() >= 4 && matches_inline_currency_amount(tok) {
+                return true;
+            }
+            prev_is_num = false;
+            prev_is_curr = false;
+            continue;
+        }
+
+        let is_curr = (3..=6).contains(&tok.len())
+            && CURRENCY_TOKENS
+                .iter()
+                .any(|sym| tok.eq_ignore_ascii_case(sym));
+        if is_curr && prev_is_num {
+            return true;
+        }
+        prev_is_num = false;
+        prev_is_curr = is_curr;
+    }
+
+    false
+}
+
+fn matches_inline_currency_amount(tok: &str) -> bool {
+    for sym in CURRENCY_TOKENS {
+        if let Some(prefix) = strip_ascii_suffix_ignore_case(tok, sym)
+            && !prefix.is_empty()
+            && looks_like_amount(prefix)
+        {
+            return true;
+        }
+        if let Some(suffix) = strip_ascii_prefix_ignore_case(tok, sym)
+            && !suffix.is_empty()
+            && looks_like_amount(suffix)
+        {
+            return true;
         }
     }
     false
+}
+
+fn strip_ascii_suffix_ignore_case<'a>(tok: &'a str, sym: &str) -> Option<&'a str> {
+    let split = tok.len().checked_sub(sym.len())?;
+    let tail = tok.get(split..)?;
+    if tail.eq_ignore_ascii_case(sym) {
+        tok.get(..split)
+    } else {
+        None
+    }
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(tok: &'a str, sym: &str) -> Option<&'a str> {
+    let head = tok.get(..sym.len())?;
+    if head.eq_ignore_ascii_case(sym) {
+        tok.get(sym.len()..)
+    } else {
+        None
+    }
 }
 
 fn looks_like_amount(token: &str) -> bool {
