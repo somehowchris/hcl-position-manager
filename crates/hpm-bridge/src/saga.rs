@@ -4700,33 +4700,44 @@ async fn verify_bound_claim_failed_or_superseded(
 ) -> Result<(), BridgeError> {
     let mut any_reverted = false;
     let mut all_missing = true;
-    for &tx_hash in pre.bound_tx_hashes.iter().chain(
-        pre.bound_replacement_tx_hashes
-            .iter()
-            .flat_map(|alts| alts.iter()),
-    ) {
-        let maybe_canonical = erpc.get_receipt_canonical(pre.dst_chain, tx_hash).await?;
-        if let Some(canonical) = maybe_canonical {
-            all_missing = false;
-            if canonical.receipt.from != pre.expected_sender {
-                return Err(BridgeError::ApprovalInvalid {
-                    saga_id,
-                    detail: Cow::Borrowed(
-                        "destination receipt sender disagrees with REVM-attested expected_sender",
-                    ),
-                });
+    let total_hashes = pre
+        .bound_replacement_tx_hashes
+        .iter()
+        .fold(pre.bound_tx_hashes.len(), |acc, alts| {
+            acc.saturating_add(alts.len())
+        });
+    if total_hashes > 0 {
+        let mut all_hashes = Vec::with_capacity(total_hashes);
+        all_hashes.extend(pre.bound_tx_hashes.iter().copied());
+        for alts in &pre.bound_replacement_tx_hashes {
+            all_hashes.extend(alts.iter().copied());
+        }
+        let receipts = erpc
+            .get_receipts_canonical_batch(pre.dst_chain, &all_hashes)
+            .await?;
+        for tx_hash in all_hashes {
+            if let Some(canonical) = receipts.get(&tx_hash).and_then(Option::as_ref) {
+                all_missing = false;
+                if canonical.receipt.from != pre.expected_sender {
+                    return Err(BridgeError::ApprovalInvalid {
+                        saga_id,
+                        detail: Cow::Borrowed(
+                            "destination receipt sender disagrees with REVM-attested expected_sender",
+                        ),
+                    });
+                }
+                if canonical.receipt.status() {
+                    return Err(BridgeError::IllegalSagaTransition {
+                        saga_id,
+                        from: SagaState::PostAsyncApproved,
+                        attempted: "reconcile_failed_bound_claim_to_hold",
+                        detail: Cow::Borrowed(
+                            "bound destination transaction succeeded onchain; settle or audit instead of releasing to hold",
+                        ),
+                    });
+                }
+                any_reverted = true;
             }
-            if canonical.receipt.status() {
-                return Err(BridgeError::IllegalSagaTransition {
-                    saga_id,
-                    from: SagaState::PostAsyncApproved,
-                    attempted: "reconcile_failed_bound_claim_to_hold",
-                    detail: Cow::Borrowed(
-                        "bound destination transaction succeeded onchain; settle or audit instead of releasing to hold",
-                    ),
-                });
-            }
-            any_reverted = true;
         }
     }
     if any_reverted {
@@ -4767,6 +4778,565 @@ async fn verify_bound_claim_failed_or_superseded(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod verify_bound_claim_receipt_batch_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use alloy_primitives::{Address, B256, address};
+    use hpm_domain::Chain;
+    use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex as AsyncMutex;
+    use url::Url;
+
+    use super::{SettlementPrecheck, verify_bound_claim_failed_or_superseded};
+    use crate::error::BridgeError;
+
+    const EXPECTED_SENDER: Address = address!("0x1111111111111111111111111111111111111111");
+    const WRONG_SENDER: Address = address!("0x9999999999999999999999999999999999999999");
+    const RECIPIENT: Address = address!("0x2222222222222222222222222222222222222222");
+
+    struct MockBatchRpcState {
+        finalized_number: u64,
+        finalized_nonce: u64,
+        block_hashes: BTreeMap<u64, B256>,
+        receipts: BTreeMap<B256, Value>,
+        http_requests: AtomicUsize,
+        receipt_rpc_calls: AtomicUsize,
+    }
+
+    impl MockBatchRpcState {
+        fn new(finalized_number: u64, finalized_hash: B256, finalized_nonce: u64) -> Self {
+            let mut block_hashes = BTreeMap::new();
+            block_hashes.insert(finalized_number, finalized_hash);
+            Self {
+                finalized_number,
+                finalized_nonce,
+                block_hashes,
+                receipts: BTreeMap::new(),
+                http_requests: AtomicUsize::new(0),
+                receipt_rpc_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    fn mock_block_json(number: u64, hash: B256) -> Value {
+        json!({
+            "number": format!("0x{number:x}"),
+            "hash": format!("{hash:#x}"),
+            "parentHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+            "nonce": "0x0000000000000000",
+            "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "stateRoot": "0x3333333333333333333333333333333333333333333333333333333333333333",
+            "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+            "miner": "0x0000000000000000000000000000000000000000",
+            "difficulty": "0x0",
+            "extraData": "0x",
+            "size": "0x100",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x5208",
+            "timestamp": "0x692a0000",
+            "baseFeePerGas": "0x3b9aca00",
+            "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+            "transactions": [],
+            "uncles": []
+        })
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReceiptOutcome {
+        Succeeded,
+        Reverted,
+    }
+
+    fn mock_receipt_json(
+        tx_hash: B256,
+        blk_hash: B256,
+        blk_num: u64,
+        sender: Address,
+        outcome: ReceiptOutcome,
+    ) -> Value {
+        let status = match outcome {
+            ReceiptOutcome::Succeeded => "0x1",
+            ReceiptOutcome::Reverted => "0x0",
+        };
+        json!({
+            "transactionHash": format!("{tx_hash:#x}"),
+            "transactionIndex": "0x0",
+            "blockHash": format!("{blk_hash:#x}"),
+            "blockNumber": format!("0x{blk_num:x}"),
+            "from": format!("{sender:#x}"),
+            "to": format!("{RECIPIENT:#x}"),
+            "cumulativeGasUsed": "0x5208",
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x3b9aca00",
+            "contractAddress": Value::Null,
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "type": "0x2",
+            "status": status
+        })
+    }
+
+    fn handle_single_rpc(req: &Value, state: &MockBatchRpcState) -> Value {
+        let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req
+            .get("params")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        match method {
+            "eth_getTransactionReceipt" => {
+                state.receipt_rpc_calls.fetch_add(1, Ordering::Relaxed);
+                let result = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<B256>().ok())
+                    .and_then(|hash| state.receipts.get(&hash).cloned())
+                    .unwrap_or(Value::Null);
+                json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            }
+            "eth_getBlockByHash" => {
+                let target = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<B256>().ok());
+                let result = target
+                    .and_then(|hash| {
+                        state
+                            .block_hashes
+                            .iter()
+                            .find_map(|(&num, &h)| (h == hash).then_some((num, h)))
+                    })
+                    .map_or(Value::Null, |(num, hash)| mock_block_json(num, hash));
+                json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            }
+            "eth_getBlockByNumber" => {
+                let tag = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("finalized");
+                let num = match tag {
+                    "finalized" | "safe" | "latest" => state.finalized_number,
+                    hex_num => u64::from_str_radix(hex_num.trim_start_matches("0x"), 16)
+                        .unwrap_or(state.finalized_number),
+                };
+                let result = state
+                    .block_hashes
+                    .get(&num)
+                    .copied()
+                    .map_or(Value::Null, |hash| mock_block_json(num, hash));
+                json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            }
+            "eth_getTransactionCount" => {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": format!("0x{:x}", state.finalized_nonce)
+                })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unsupported method {method}") }
+            }),
+        }
+    }
+
+    async fn read_http_body(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            let n = socket.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(tmp.get(..n)?);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos.saturating_add(4);
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(buf.get(..pos)?);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                let body_end = end.saturating_add(content_length);
+                if buf.len() >= body_end {
+                    return Some(buf.get(end..body_end)?.to_vec());
+                }
+            }
+        }
+        None
+    }
+
+    async fn spawn_mock_rpc(state: Arc<AsyncMutex<MockBatchRpcState>>) -> ErpcClient {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("local_addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    while let Some(body) = read_http_body(&mut socket).await {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let resp = {
+                            let guard = st.lock().await;
+                            guard.http_requests.fetch_add(1, Ordering::Relaxed);
+                            match &parsed {
+                                Value::Array(items) => Value::Array(
+                                    items
+                                        .iter()
+                                        .map(|item| handle_single_rpc(item, &guard))
+                                        .collect(),
+                                ),
+                                _ => handle_single_rpc(&parsed, &guard),
+                            }
+                        };
+                        let payload = resp.to_string();
+                        let http_resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        if socket.write_all(http_resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid url");
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("erpc config");
+        ErpcClient::new(cfg).expect("erpc client")
+    }
+
+    fn make_tx_hash(tag: u8, idx: u8) -> B256 {
+        let mut raw = [0u8; 32];
+        raw[0] = tag;
+        raw[31] = idx;
+        B256::from(raw)
+    }
+
+    fn make_10x2_precheck() -> SettlementPrecheck {
+        let bound_tx_hashes: Vec<B256> = (1u8..=10).map(|i| make_tx_hash(0xA0, i)).collect();
+        let bound_replacement_tx_hashes: Vec<Vec<B256>> = (1u8..=10)
+            .map(|i| vec![make_tx_hash(0xB1, i), make_tx_hash(0xB2, i)])
+            .collect();
+        let bound_nonces: Vec<u64> = (10u64..20).collect();
+        SettlementPrecheck {
+            dst_chain: Chain::Base,
+            arrival_blk: 1_000,
+            expected_sender: EXPECTED_SENDER,
+            bound_tx_hashes,
+            bound_replacement_tx_hashes,
+            bound_nonces,
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_10tx_x_2rep_reverted_collapses_32_to_2_http_requests() {
+        let blk_num = 1_005u64;
+        let blk_hash = B256::repeat_byte(0xD1);
+        let state = Arc::new(AsyncMutex::new(MockBatchRpcState::new(
+            blk_num, blk_hash, 15,
+        )));
+        let pre = make_10x2_precheck();
+        let reverted_hash = pre
+            .bound_replacement_tx_hashes
+            .get(9)
+            .and_then(|alts| alts.get(1))
+            .copied()
+            .expect("10th slot has 2nd replacement");
+        state.lock().await.receipts.insert(
+            reverted_hash,
+            mock_receipt_json(
+                reverted_hash,
+                blk_hash,
+                blk_num,
+                EXPECTED_SENDER,
+                ReceiptOutcome::Reverted,
+            ),
+        );
+
+        let erpc = spawn_mock_rpc(Arc::clone(&state)).await;
+        verify_bound_claim_failed_or_superseded(B256::repeat_byte(0x55), &pre, &erpc)
+            .await
+            .expect("reverted replacement receipt allows recovery");
+
+        let guard = state.lock().await;
+        assert_eq!(
+            guard.http_requests.load(Ordering::Relaxed),
+            2,
+            "10 primary + 20 replacement hashes must collapse to 2 HTTP requests (receipt batch + canonicality batch)"
+        );
+        assert_eq!(
+            guard.receipt_rpc_calls.load(Ordering::Relaxed),
+            30,
+            "all 30 unique hashes must be queried inside the batch"
+        );
+    }
+
+    async fn run_precedence_case(
+        pre: &SettlementPrecheck,
+        entries: &[(B256, Address, ReceiptOutcome)],
+    ) -> BridgeError {
+        let blk_num = 2_000u64;
+        let blk_hash = B256::repeat_byte(0xD2);
+        let state = Arc::new(AsyncMutex::new(MockBatchRpcState::new(
+            blk_num, blk_hash, 10,
+        )));
+        {
+            let mut guard = state.lock().await;
+            for &(tx_hash, sender, outcome) in entries {
+                guard.receipts.insert(
+                    tx_hash,
+                    mock_receipt_json(tx_hash, blk_hash, blk_num, sender, outcome),
+                );
+            }
+        }
+        let erpc = spawn_mock_rpc(state).await;
+        verify_bound_claim_failed_or_superseded(B256::repeat_byte(0x56), pre, &erpc)
+            .await
+            .expect_err("precedence case must fail")
+    }
+
+    #[tokio::test]
+    async fn preserves_exact_primary_then_replacement_error_precedence() {
+        let p0 = make_tx_hash(0x10, 1);
+        let p1 = make_tx_hash(0x10, 2);
+        let r0 = make_tx_hash(0x20, 1);
+        let r1 = make_tx_hash(0x20, 2);
+        let pre = SettlementPrecheck {
+            dst_chain: Chain::Base,
+            arrival_blk: 1_990,
+            expected_sender: EXPECTED_SENDER,
+            bound_tx_hashes: vec![p0, p1],
+            bound_replacement_tx_hashes: vec![vec![r0], vec![r1]],
+            bound_nonces: vec![5, 6],
+        };
+
+        // Case 1: primary[0] wrong sender precedes primary[1] succeeded.
+        let err1 = run_precedence_case(
+            &pre,
+            &[
+                (p0, WRONG_SENDER, ReceiptOutcome::Succeeded),
+                (p1, EXPECTED_SENDER, ReceiptOutcome::Succeeded),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(err1, BridgeError::ApprovalInvalid { .. }),
+            "expected ApprovalInvalid sender mismatch, got {err1:?}"
+        );
+
+        // Case 2: primary[0] succeeded precedes replacement[0] wrong sender (primary-before-replacement order!).
+        let err2 = run_precedence_case(
+            &pre,
+            &[
+                (p0, EXPECTED_SENDER, ReceiptOutcome::Succeeded),
+                (r0, WRONG_SENDER, ReceiptOutcome::Reverted),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(err2, BridgeError::IllegalSagaTransition { .. }),
+            "expected primary succeeded IllegalSagaTransition ahead of replacement sender mismatch, got {err2:?}"
+        );
+
+        // Case 3: primary[0] reverted, replacement[0] wrong sender precedes replacement[1] succeeded.
+        let err3 = run_precedence_case(
+            &pre,
+            &[
+                (p0, EXPECTED_SENDER, ReceiptOutcome::Reverted),
+                (r0, WRONG_SENDER, ReceiptOutcome::Reverted),
+                (r1, EXPECTED_SENDER, ReceiptOutcome::Succeeded),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(err3, BridgeError::ApprovalInvalid { .. }),
+            "expected replacement ApprovalInvalid ahead of later succeeded replacement, got {err3:?}"
+        );
+
+        // Case 4: primary[0] reverted, replacement[0] succeeded -> IllegalSagaTransition.
+        let err4 = run_precedence_case(
+            &pre,
+            &[
+                (p0, EXPECTED_SENDER, ReceiptOutcome::Reverted),
+                (r0, EXPECTED_SENDER, ReceiptOutcome::Succeeded),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(err4, BridgeError::IllegalSagaTransition { .. }),
+            "expected replacement succeeded IllegalSagaTransition, got {err4:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn maps_zero_tx_hash_to_rpc_invalid_receipt_error() {
+        let blk_num = 2_000u64;
+        let blk_hash = B256::repeat_byte(0xD2);
+        let saga_id = B256::repeat_byte(0x56);
+        let state = Arc::new(AsyncMutex::new(MockBatchRpcState::new(
+            blk_num, blk_hash, 10,
+        )));
+        let erpc = spawn_mock_rpc(Arc::clone(&state)).await;
+        let pre_zero = SettlementPrecheck {
+            dst_chain: Chain::Base,
+            arrival_blk: 1_990,
+            expected_sender: EXPECTED_SENDER,
+            bound_tx_hashes: vec![B256::ZERO],
+            bound_replacement_tx_hashes: Vec::new(),
+            bound_nonces: vec![5],
+        };
+        let err_zero = verify_bound_claim_failed_or_superseded(saga_id, &pre_zero, &erpc)
+            .await
+            .expect_err("zero hash must fail");
+        assert!(
+            matches!(
+                err_zero,
+                BridgeError::Rpc(RpcError::InvalidReceipt {
+                    tx_hash,
+                    ..
+                }) if tx_hash.is_zero()
+            ),
+            "expected BridgeError::Rpc(InvalidReceipt), got {err_zero:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_batch_path_uses_three_http_requests_and_rejects_pending() {
+        let blk_num = 3_000u64;
+        let blk_hash = B256::repeat_byte(0xD3);
+        let saga_id = B256::repeat_byte(0x57);
+        let pre = make_10x2_precheck(); // max_nonce = 19
+
+        // Finalized nonce 20 > 19 -> superseded succeeds in 3 HTTP requests (1 batch + header + nonce).
+        let state_sup = Arc::new(AsyncMutex::new(MockBatchRpcState::new(
+            blk_num, blk_hash, 20,
+        )));
+        let erpc_sup = spawn_mock_rpc(Arc::clone(&state_sup)).await;
+        verify_bound_claim_failed_or_superseded(saga_id, &pre, &erpc_sup)
+            .await
+            .expect("superseded nonce allows recovery");
+        assert_eq!(
+            state_sup.lock().await.http_requests.load(Ordering::Relaxed),
+            3,
+            "superseded 30-hash batch must issue exactly 3 HTTP requests (batch receipts + finalized header + pinned nonce)"
+        );
+
+        // Finalized nonce 19 <= 19 -> still pending fails closed.
+        let state_pend = Arc::new(AsyncMutex::new(MockBatchRpcState::new(
+            blk_num, blk_hash, 19,
+        )));
+        let erpc_pend = spawn_mock_rpc(Arc::clone(&state_pend)).await;
+        let err = verify_bound_claim_failed_or_superseded(saga_id, &pre, &erpc_pend)
+            .await
+            .expect_err("unsuperseded pending bundle must fail");
+        assert!(
+            matches!(err, BridgeError::IllegalSagaTransition { .. }),
+            "expected IllegalSagaTransition when pending, got {err:?}"
+        );
+        assert_eq!(
+            state_pend
+                .lock()
+                .await
+                .http_requests
+                .load(Ordering::Relaxed),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_hashes_fast_path_skips_receipt_http_calls() {
+        let blk_num = 4_000u64;
+        let blk_hash = B256::repeat_byte(0xD4);
+        let saga_id = B256::repeat_byte(0x58);
+
+        // No hashes and no bound_nonces -> fails before ANY HTTP request!
+        let state_no_bounds = Arc::new(AsyncMutex::new(MockBatchRpcState::new(
+            blk_num, blk_hash, 10,
+        )));
+        let erpc_no_bounds = spawn_mock_rpc(Arc::clone(&state_no_bounds)).await;
+        let pre_empty_no_nonce = SettlementPrecheck {
+            dst_chain: Chain::Base,
+            arrival_blk: 3_990,
+            expected_sender: EXPECTED_SENDER,
+            bound_tx_hashes: Vec::new(),
+            bound_replacement_tx_hashes: Vec::new(),
+            bound_nonces: Vec::new(),
+        };
+        let err =
+            verify_bound_claim_failed_or_superseded(saga_id, &pre_empty_no_nonce, &erpc_no_bounds)
+                .await
+                .expect_err("missing hashes and nonces must fail");
+        assert!(matches!(err, BridgeError::IllegalSagaTransition { .. }));
+        assert_eq!(
+            state_no_bounds
+                .lock()
+                .await
+                .http_requests
+                .load(Ordering::Relaxed),
+            0,
+            "empty hashes with no bound_nonces must issue 0 HTTP requests"
+        );
+
+        // No hashes with superseded nonce -> skips receipt RPC completely (0 receipt calls, 2 HTTP reqs).
+        let state_superseded = Arc::new(AsyncMutex::new(MockBatchRpcState::new(
+            blk_num, blk_hash, 10,
+        )));
+        let erpc_superseded = spawn_mock_rpc(Arc::clone(&state_superseded)).await;
+        let pre_empty_with_nonce = SettlementPrecheck {
+            dst_chain: Chain::Base,
+            arrival_blk: 3_990,
+            expected_sender: EXPECTED_SENDER,
+            bound_tx_hashes: Vec::new(),
+            bound_replacement_tx_hashes: Vec::new(),
+            bound_nonces: vec![9],
+        };
+        verify_bound_claim_failed_or_superseded(saga_id, &pre_empty_with_nonce, &erpc_superseded)
+            .await
+            .expect("empty hashes with superseded nonce passes");
+        let guard = state_superseded.lock().await;
+        assert_eq!(
+            guard.receipt_rpc_calls.load(Ordering::Relaxed),
+            0,
+            "empty hashes must issue 0 receipt RPC calls"
+        );
+        assert_eq!(
+            guard.http_requests.load(Ordering::Relaxed),
+            2,
+            "empty hashes superseded check issues only finalized header + pinned nonce"
+        );
+    }
 }
 
 struct AuthenticatedBundleEnvelopes {
