@@ -1652,6 +1652,7 @@ impl<'a> DeltaSyncEngine<'a> {
 
         // Mark EVERY factory with an unhydrated creation in this block so its discovery watermark
         // is NEVER advanced past a pool that failed probing or FailClosed hydration.
+        let mut working_seed_index = SnapshotSeedIndex::with_query_hint(factory_creations.len());
         for ev in factory_creations {
             let factory = ev.factory.to_address();
             let hydrated_ok = if ev.pool_kind == PoolKindTag::CurveNg {
@@ -1661,7 +1662,7 @@ impl<'a> DeltaSyncEngine<'a> {
                     .map_or(0, BTreeSet::len);
                 expected > 0 && hydrated_distinct >= expected
             } else {
-                is_creation_already_indexed(working, ev)?
+                is_creation_already_indexed(working, ev, &mut working_seed_index)?
             };
             if !hydrated_ok {
                 out.unhydrated_factories.insert(factory);
@@ -1721,6 +1722,7 @@ impl<'a> DeltaSyncEngine<'a> {
                 .push(ev);
         }
 
+        let mut working_seed_index = SnapshotSeedIndex::with_query_hint(persisted_creations.len());
         let mut updates: Vec<(Address, u64)> = Vec::with_capacity(eligible.len());
         for factory in eligible {
             let wm_floor = watermarks.get(&factory).copied().unwrap_or(0);
@@ -1735,7 +1737,7 @@ impl<'a> DeltaSyncEngine<'a> {
                             has_pending_unhydrated = true;
                             break;
                         }
-                    } else if !is_creation_already_indexed(working, ev)? {
+                    } else if !is_creation_already_indexed(working, ev, &mut working_seed_index)? {
                         has_pending_unhydrated = true;
                         break;
                     }
@@ -5651,45 +5653,100 @@ fn first_known_pendle_router(
 fn is_creation_already_indexed(
     working: &PoolSnapshot,
     ev: &PersistedFactoryCreation,
+    seed_index: &mut SnapshotSeedIndex,
 ) -> Result<bool, IndexerError> {
+    let m = seed_index.mode;
     if let Some(id) = ev.pool_id
         && ev.pool_address == ev.factory
     {
         match ev.pool_kind {
-            PoolKindTag::UniV3 => return Ok(working.uni_v3.pool_key_id.contains(&id)),
-            PoolKindTag::DiscreteBin => return Ok(working.discrete_bin.pool_key_id.contains(&id)),
+            PoolKindTag::UniV3 => {
+                return Ok(seed_index.uni_v3_pool_key_id.contains_slice(
+                    m,
+                    &working.uni_v3.pool_key_id,
+                    id,
+                ));
+            }
+            PoolKindTag::DiscreteBin => {
+                return Ok(seed_index.discrete_bin_pool_key_id.contains_slice(
+                    m,
+                    &working.discrete_bin.pool_key_id,
+                    id,
+                ));
+            }
             _ => {}
         }
     }
     let found = match ev.pool_kind {
-        PoolKindTag::UniV2 => working.uni_v2.addresses.contains(&ev.pool_address),
-        PoolKindTag::AeroV2 => working.aero_v2.addresses.contains(&ev.pool_address),
-        PoolKindTag::UniV3 => working.uni_v3.addresses.contains(&ev.pool_address),
-        PoolKindTag::AeroCl => working.aero_cl.addresses.contains(&ev.pool_address),
-        PoolKindTag::UniV4 => {
-            if let Some(target_id) = ev.pool_id {
-                let target = target_id.to_b256();
-                let mut matched = false;
-                for key in &working.uni_v4.pool_keys {
-                    if compute_univ4_pool_id(key)? == target {
-                        matched = true;
-                        break;
-                    }
-                }
-                matched
-            } else {
-                false
-            }
+        PoolKindTag::UniV2 => {
+            seed_index
+                .uni_v2
+                .contains_slice(m, &working.uni_v2.addresses, ev.pool_address)
         }
-        PoolKindTag::CurveNg => working.curve_ng.addresses.contains(&ev.pool_address),
-        PoolKindTag::Balancer => working.balancer.addresses.contains(&ev.pool_address),
-        PoolKindTag::Pendle => working.pendle.addresses.contains(&ev.pool_address),
-        PoolKindTag::Erc4626 => working.erc4626.vault_addresses.contains(&ev.pool_address),
-        PoolKindTag::CurveCrypto => working.curve_crypto.addresses.contains(&ev.pool_address),
-        PoolKindTag::GyroElliptic => working.gyro.addresses.contains(&ev.pool_address),
-        PoolKindTag::DiscreteBin => working.discrete_bin.addresses.contains(&ev.pool_address),
-        PoolKindTag::ProactivePmm => working.proactive_pmm.addresses.contains(&ev.pool_address),
-        PoolKindTag::ShiftedCp => working.shifted_cp.addresses.contains(&ev.pool_address),
+        PoolKindTag::AeroV2 => {
+            seed_index
+                .aero_v2
+                .contains_slice(m, &working.aero_v2.addresses, ev.pool_address)
+        }
+        PoolKindTag::UniV3 => {
+            seed_index
+                .uni_v3
+                .contains_slice(m, &working.uni_v3.addresses, ev.pool_address)
+        }
+        PoolKindTag::AeroCl => {
+            seed_index
+                .aero_cl
+                .contains_slice(m, &working.aero_cl.addresses, ev.pool_address)
+        }
+        PoolKindTag::UniV4 => match ev.pool_id {
+            Some(target_id) => seed_index.contains_univ4(working, target_id.to_b256())?,
+            None => false,
+        },
+        PoolKindTag::CurveNg => {
+            seed_index
+                .curve_ng
+                .contains_slice(m, &working.curve_ng.addresses, ev.pool_address)
+        }
+        PoolKindTag::Balancer => {
+            seed_index
+                .balancer
+                .contains_slice(m, &working.balancer.addresses, ev.pool_address)
+        }
+        PoolKindTag::Pendle => {
+            seed_index
+                .pendle
+                .contains_slice(m, &working.pendle.addresses, ev.pool_address)
+        }
+        PoolKindTag::Erc4626 => {
+            seed_index
+                .erc4626
+                .contains_slice(m, &working.erc4626.vault_addresses, ev.pool_address)
+        }
+        PoolKindTag::CurveCrypto => seed_index.curve_crypto.contains_slice(
+            m,
+            &working.curve_crypto.addresses,
+            ev.pool_address,
+        ),
+        PoolKindTag::GyroElliptic => {
+            seed_index
+                .gyro
+                .contains_slice(m, &working.gyro.addresses, ev.pool_address)
+        }
+        PoolKindTag::DiscreteBin => seed_index.discrete_bin.contains_slice(
+            m,
+            &working.discrete_bin.addresses,
+            ev.pool_address,
+        ),
+        PoolKindTag::ProactivePmm => seed_index.proactive_pmm.contains_slice(
+            m,
+            &working.proactive_pmm.addresses,
+            ev.pool_address,
+        ),
+        PoolKindTag::ShiftedCp => {
+            seed_index
+                .shifted_cp
+                .contains_slice(m, &working.shifted_cp.addresses, ev.pool_address)
+        }
     };
     Ok(found)
 }
@@ -7687,6 +7744,322 @@ mod seed_index_tests {
                 assert!(hash_idx.uni_v4_ids.is_none());
                 assert!(hash_idx.convex_booster.is_none());
             }
+        }
+    }
+
+    fn reference_linear_is_creation_already_indexed(
+        working: &PoolSnapshot,
+        ev: &PersistedFactoryCreation,
+    ) -> Result<bool, IndexerError> {
+        if let Some(id) = ev.pool_id
+            && ev.pool_address == ev.factory
+        {
+            match ev.pool_kind {
+                PoolKindTag::UniV3 => return Ok(working.uni_v3.pool_key_id.contains(&id)),
+                PoolKindTag::DiscreteBin => {
+                    return Ok(working.discrete_bin.pool_key_id.contains(&id));
+                }
+                _ => {}
+            }
+        }
+        let found = match ev.pool_kind {
+            PoolKindTag::UniV2 => working.uni_v2.addresses.contains(&ev.pool_address),
+            PoolKindTag::AeroV2 => working.aero_v2.addresses.contains(&ev.pool_address),
+            PoolKindTag::UniV3 => working.uni_v3.addresses.contains(&ev.pool_address),
+            PoolKindTag::AeroCl => working.aero_cl.addresses.contains(&ev.pool_address),
+            PoolKindTag::UniV4 => {
+                if let Some(target_id) = ev.pool_id {
+                    let target = target_id.to_b256();
+                    let mut matched = false;
+                    for key in &working.uni_v4.pool_keys {
+                        if compute_univ4_pool_id(key)? == target {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched
+                } else {
+                    false
+                }
+            }
+            PoolKindTag::CurveNg => working.curve_ng.addresses.contains(&ev.pool_address),
+            PoolKindTag::Balancer => working.balancer.addresses.contains(&ev.pool_address),
+            PoolKindTag::Pendle => working.pendle.addresses.contains(&ev.pool_address),
+            PoolKindTag::Erc4626 => working.erc4626.vault_addresses.contains(&ev.pool_address),
+            PoolKindTag::CurveCrypto => working.curve_crypto.addresses.contains(&ev.pool_address),
+            PoolKindTag::GyroElliptic => working.gyro.addresses.contains(&ev.pool_address),
+            PoolKindTag::DiscreteBin => working.discrete_bin.addresses.contains(&ev.pool_address),
+            PoolKindTag::ProactivePmm => working.proactive_pmm.addresses.contains(&ev.pool_address),
+            PoolKindTag::ShiftedCp => working.shifted_cp.addresses.contains(&ev.pool_address),
+        };
+        Ok(found)
+    }
+
+    fn make_creation_record(
+        block_number: u64,
+        log_index: u64,
+        factory: Address,
+        pool_kind: PoolKindTag,
+        pool_address: Address,
+        pool_id: Option<B256>,
+    ) -> PersistedFactoryCreation {
+        PersistedFactoryCreation {
+            block_number,
+            block_hash: B256::repeat_byte(0xbb).into(),
+            log_index,
+            factory: AddressBytes::from(factory),
+            pool_kind,
+            pool_address: AddressBytes::from(pool_address),
+            pool_id: pool_id.map(B256Bytes::from),
+            tokens: Vec::new(),
+            fee_param: None,
+            tick_spacing: None,
+            hooks: None,
+        }
+    }
+
+    fn creation_from_seed(
+        factory: Address,
+        log_idx: u64,
+        seed: &PoolSeed,
+    ) -> Option<PersistedFactoryCreation> {
+        let (kind, pool_addr, pool_id) = match seed {
+            PoolSeed::UniV2 { address, .. } => (PoolKindTag::UniV2, *address, None),
+            PoolSeed::AeroV2 { address, .. } => (PoolKindTag::AeroV2, *address, None),
+            PoolSeed::UniV3 { address, .. } => (PoolKindTag::UniV3, *address, None),
+            PoolSeed::AeroCl { address, .. } => (PoolKindTag::AeroCl, *address, None),
+            PoolSeed::UniV4 { pool_key, .. } => (
+                PoolKindTag::UniV4,
+                factory,
+                Some(compute_univ4_pool_id(pool_key).expect("univ4 id")),
+            ),
+            PoolSeed::CurveNg { address, .. } => (PoolKindTag::CurveNg, *address, None),
+            PoolSeed::Balancer { address, .. } | PoolSeed::CowBPool { address, .. } => {
+                (PoolKindTag::Balancer, *address, None)
+            }
+            PoolSeed::Pendle { market, .. } => (PoolKindTag::Pendle, *market, None),
+            PoolSeed::Erc4626 { vault, .. } => (PoolKindTag::Erc4626, *vault, None),
+            PoolSeed::CurveCrypto { address, .. } => (PoolKindTag::CurveCrypto, *address, None),
+            PoolSeed::GyroElliptic { address, .. } => (PoolKindTag::GyroElliptic, *address, None),
+            PoolSeed::DiscreteBin { address, .. } => (PoolKindTag::DiscreteBin, *address, None),
+            PoolSeed::ProactivePmm { address, .. } => (PoolKindTag::ProactivePmm, *address, None),
+            PoolSeed::ShiftedCp { address, .. } => (PoolKindTag::ShiftedCp, *address, None),
+            PoolSeed::Ambient { .. }
+            | PoolSeed::Ekubo { .. }
+            | PoolSeed::PancakeInfinityCl { .. } => {
+                let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() else {
+                    return None;
+                };
+                (PoolKindTag::UniV3, factory, Some(id))
+            }
+            PoolSeed::PancakeInfinityBin { .. } => {
+                let Ok(PoolFeeCapKey::UniV4PoolId(id)) = seed.fee_cap_key() else {
+                    return None;
+                };
+                (PoolKindTag::DiscreteBin, factory, Some(id))
+            }
+            PoolSeed::ConvexBooster { .. } | PoolSeed::WooFi { .. } => return None,
+        };
+        Some(make_creation_record(
+            1_001, log_idx, factory, kind, pool_addr, pool_id,
+        ))
+    }
+
+    fn make_all_family_creations(idx: u32) -> Vec<PersistedFactoryCreation> {
+        let factory = synthetic_addr(0xf0, idx);
+        make_all_family_seeds(idx)
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, seed)| {
+                creation_from_seed(factory, u64::try_from(offset).expect("small offset"), seed)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn creation_already_indexed_matches_linear_reference_across_all_pool_kinds_and_modes() {
+        for rows_per_family in [6_u32, 48_u32] {
+            let mut snapshot = empty_snapshot();
+            for i in 0..rows_per_family {
+                for seed in &make_all_family_seeds(i) {
+                    insert_seed_into_snapshot(&mut snapshot, seed);
+                }
+            }
+
+            let mut queries = Vec::new();
+            for i in [
+                0_u32,
+                rows_per_family - 1,
+                rows_per_family,
+                rows_per_family + 3,
+            ] {
+                queries.extend(make_all_family_creations(i));
+            }
+            // UniV4 creation missing pool_id must always return false in both modes.
+            queries.push(make_creation_record(
+                1_001,
+                9_999,
+                synthetic_addr(0xf4, 0),
+                PoolKindTag::UniV4,
+                synthetic_addr(0xf4, 0),
+                None,
+            ));
+
+            let mut linear_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::Linear);
+            let mut hash_idx = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
+            let mut hinted_idx = SnapshotSeedIndex::with_query_hint(queries.len());
+            let mut tiny_idx = SnapshotSeedIndex::with_query_hint(SEED_INDEX_MIN_QUERIES - 1);
+
+            for ev in &queries {
+                let expected = reference_linear_is_creation_already_indexed(&snapshot, ev)
+                    .expect("reference ok");
+                assert_eq!(
+                    is_creation_already_indexed(&snapshot, ev, &mut linear_idx).expect("linear ok"),
+                    expected,
+                    "Linear parity mismatch for {ev:?}"
+                );
+                assert_eq!(
+                    is_creation_already_indexed(&snapshot, ev, &mut hash_idx).expect("hash ok"),
+                    expected,
+                    "LazyHash parity mismatch for {ev:?}"
+                );
+                assert_eq!(
+                    is_creation_already_indexed(&snapshot, ev, &mut hinted_idx).expect("hint ok"),
+                    expected,
+                    "Hinted parity mismatch for {ev:?}"
+                );
+                assert_eq!(
+                    is_creation_already_indexed(&snapshot, ev, &mut tiny_idx).expect("tiny ok"),
+                    expected,
+                    "Tiny hint parity mismatch for {ev:?}"
+                );
+            }
+
+            assert!(tiny_idx.uni_v4_ids.is_none());
+            if rows_per_family >= 32 {
+                assert!(hash_idx.uni_v4_ids.is_some());
+                assert!(hinted_idx.uni_v4_ids.is_some());
+            } else {
+                assert!(hash_idx.uni_v4_ids.is_none());
+                assert!(hinted_idx.uni_v4_ids.is_none());
+            }
+        }
+    }
+
+    fn assert_safe_watermark_regime(client: &ErpcClient, pool_count: u32, v4_creations: u32) {
+        let mut snapshot = empty_snapshot();
+        for i in 0..pool_count {
+            for seed in &make_all_family_seeds(i) {
+                insert_seed_into_snapshot(&mut snapshot, seed);
+            }
+        }
+        let (fac_v4_ok, fac_v4_missing) = (synthetic_addr(0xf4, 1), synthetic_addr(0xf4, 2));
+        let (fac_v3_ok, fac_bin_ok) = (synthetic_addr(0xf3, 1), synthetic_addr(0xf5, 1));
+        let fac_v2_unhyd_block = synthetic_addr(0xf2, 9);
+
+        let mut creations = Vec::new();
+        let mut log_idx = 0_u64;
+        for i in 0..v4_creations {
+            let target_i = i % pool_count;
+            let key = UniV4PoolKey {
+                currency0: AddressBytes::from(synthetic_addr(0xe0, target_i)),
+                currency1: AddressBytes::from(synthetic_addr(0xe1, target_i)),
+                fee: 3_000,
+                tick_spacing: if target_i.is_multiple_of(2) { 60 } else { -60 },
+                hooks: AddressBytes::from(synthetic_addr(0xe2, target_i)),
+            };
+            let pid = compute_univ4_pool_id(&key).expect("v4 id");
+            creations.push(make_creation_record(
+                1_002,
+                log_idx,
+                fac_v4_ok,
+                PoolKindTag::UniV4,
+                fac_v4_ok,
+                Some(pid),
+            ));
+            log_idx += 1;
+        }
+        creations.push(make_creation_record(
+            1_002,
+            log_idx,
+            fac_v4_missing,
+            PoolKindTag::UniV4,
+            fac_v4_missing,
+            Some(B256::repeat_byte(0xdd)),
+        ));
+        creations.push(make_creation_record(
+            1_002,
+            log_idx + 1,
+            fac_v3_ok,
+            PoolKindTag::UniV3,
+            synthetic_addr(0x03, pool_count - 1),
+            None,
+        ));
+        let bin_id = snapshot
+            .discrete_bin
+            .pool_key_id
+            .first()
+            .copied()
+            .expect("bin id");
+        creations.push(make_creation_record(
+            1_002,
+            log_idx + 2,
+            fac_bin_ok,
+            PoolKindTag::DiscreteBin,
+            fac_bin_ok,
+            Some(bin_id.to_b256()),
+        ));
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = IndexerStore::open(dir.path()).expect("open store");
+        store
+            .record_factory_creations(Chain::EthereumMainnet, &creations)
+            .expect("record creations");
+
+        let watched = [
+            (fac_v4_ok, PoolKindTag::UniV4),
+            (fac_v4_missing, PoolKindTag::UniV4),
+            (fac_v3_ok, PoolKindTag::UniV3),
+            (fac_bin_ok, PoolKindTag::DiscreteBin),
+            (fac_v2_unhyd_block, PoolKindTag::UniV2),
+        ]
+        .into_iter()
+        .map(|(address, pool_kind)| WatchedFactory { address, pool_kind })
+        .collect::<Vec<_>>();
+        let unhydrated_in_block = BTreeSet::from([fac_v2_unhyd_block]);
+        let engine = DeltaSyncEngine::new(client, &store, DeltaSyncConfig::default());
+        let updates = engine
+            .compute_safe_factory_watermark_updates(
+                Chain::EthereumMainnet,
+                &snapshot,
+                1_005,
+                &unhydrated_in_block,
+                &watched,
+            )
+            .expect("watermark updates");
+
+        assert_eq!(
+            updates,
+            vec![(fac_v4_ok, 1_005), (fac_v3_ok, 1_005), (fac_bin_ok, 1_005)],
+            "unexpected safe watermark updates for pool_count={pool_count}, v4_creations={v4_creations}"
+        );
+    }
+
+    #[test]
+    fn compute_safe_factory_watermark_updates_parity_across_tiny_and_indexed_regimes() {
+        use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+
+        let url = url::Url::parse("http://127.0.0.1:4000/main/evm/1").expect("valid url");
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::EthereumMainnet, url)]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .expect("valid erpc config");
+        let client = ErpcClient::new(cfg).expect("erpc client");
+
+        for (pool_count, v4_creations) in [(6_u32, 2_u32), (48_u32, 12_u32)] {
+            assert_safe_watermark_regime(&client, pool_count, v4_creations);
         }
     }
 
