@@ -13,9 +13,190 @@ use hpm_pool_state::{CarbonOrder, FluidDualCurve, ShiftedFlavor, U256Bytes};
 use crate::error::ProtocolError;
 use crate::math::clmm::SwapDirection;
 use crate::math::fixed::{
-    PPM_DENOM, WAD, WAD_U512, div_ceil_u512, isqrt_u512, mul_div_down, mul_div_u512, mul_div_up,
-    mul_wad_up, u256_to_u512, u512_to_u256,
+    PPM_DENOM, WAD, WAD_U512, div_ceil_u512, mul_div_down, mul_div_u512, mul_div_up, mul_wad_up,
+    u256_to_u512, u512_to_u256,
 };
+
+const POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
+#[inline]
+fn join_u128(lo: u64, hi: u64) -> u128 {
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+#[inline]
+const fn split_u128(value: u128) -> (u64, u64) {
+    let bytes = value.to_le_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    (lo, hi)
+}
+
+/// Exact integer `floor(sqrt(n))` over `U256` using `core::u128::isqrt` + 1 single division.
+#[inline]
+fn isqrt_u256_fast(n: U256) -> U256 {
+    let [l0, l1, l2, l3] = *n.as_limbs();
+    if (l2 | l3) == 0 {
+        if l1 == 0 {
+            return U256::from(l0.isqrt());
+        }
+        return U256::from(join_u128(l0, l1).isqrt());
+    }
+    let bits = n.bit_len();
+    let shift = bits.saturating_sub(127) / 2;
+    let hi = n >> (shift * 2);
+    let hl = hi.as_limbs();
+    let seed = join_u128(hl[0], hl[1]).isqrt();
+    let x0 = U256::from(seed.wrapping_add(1)) << shift;
+    let q = n.checked_div(x0).unwrap_or(U256::ZERO);
+    let mut x1: U256 = x0.wrapping_add(q) >> 1usize;
+    if x1.checked_mul(x1).is_none_or(|sq| sq > n) {
+        x1 = x1.wrapping_sub(U256::ONE);
+    }
+    x1
+}
+
+/// Exact integer `floor(sqrt(n))` over `U512` using `isqrt_u256_fast` + at most 1 `U512` division.
+#[inline]
+fn isqrt_u512_fast(n: U512) -> U512 {
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = *n.as_limbs();
+    if (l4 | l5 | l6 | l7) == 0 {
+        return u256_to_u512(isqrt_u256_fast(U256::from_limbs([l0, l1, l2, l3])));
+    }
+    let bits = n.bit_len();
+    let shift = bits.saturating_sub(255) / 2;
+    let hi = n >> (shift * 2);
+    let hl = hi.as_limbs();
+    let seed = isqrt_u256_fast(U256::from_limbs([hl[0], hl[1], hl[2], hl[3]]));
+    let x0 = u256_to_u512(seed).wrapping_add(U512::ONE) << shift;
+    let q = n.checked_div(x0).unwrap_or(U512::ZERO);
+    let mut x1: U512 = x0.wrapping_add(q) >> 1usize;
+    if x1.checked_mul(x1).is_none_or(|sq| sq > n) {
+        x1 = x1.wrapping_sub(U512::ONE);
+    }
+    x1
+}
+
+#[inline]
+fn div_u256_by_u64(n: U256, d: u64) -> U256 {
+    if d == 1 {
+        return n;
+    }
+    let [l0, l1, l2, l3] = *n.as_limbs();
+    let d128 = u128::from(d);
+    if (l2 | l3) == 0 {
+        if l1 == 0 {
+            return U256::from(l0.checked_div(d).unwrap_or(0));
+        }
+        return U256::from(join_u128(l0, l1).checked_div(d128).unwrap_or(0));
+    }
+    let (q3, r3) = if l3 == 0 {
+        (0, 0)
+    } else {
+        let q = l3.checked_div(d).unwrap_or(0);
+        (q, l3.wrapping_sub(q.wrapping_mul(d)))
+    };
+    let (q2, r2) = if r3 == 0 {
+        let q = l2.checked_div(d).unwrap_or(0);
+        (q, l2.wrapping_sub(q.wrapping_mul(d)))
+    } else {
+        let u2 = join_u128(l2, r3);
+        let q = split_u128(u2.checked_div(d128).unwrap_or(0)).0;
+        let r = split_u128(u2.wrapping_sub(u128::from(q).wrapping_mul(d128))).0;
+        (q, r)
+    };
+    let u1 = join_u128(l1, r2);
+    let q1 = split_u128(u1.checked_div(d128).unwrap_or(0)).0;
+    let r1 = split_u128(u1.wrapping_sub(u128::from(q1).wrapping_mul(d128))).0;
+    let u0 = join_u128(l0, r1);
+    let q0 = split_u128(u0.checked_div(d128).unwrap_or(0)).0;
+    U256::from_limbs([q0, q1, q2, q3])
+}
+
+#[inline]
+fn mul_div_down_u256_fast(a: U256, b: U256, d: U256) -> Result<U256, ProtocolError> {
+    let [a0, a1, a2, a3] = *a.as_limbs();
+    let [b0, b1, b2, b3] = *b.as_limbs();
+    let [d0, d1, d2, d3] = *d.as_limbs();
+    if (a2 | a3 | b2 | b3 | d2 | d3) == 0 && (d0 | d1) != 0 {
+        if let Some(prod) = join_u128(a0, a1).checked_mul(join_u128(b0, b1)) {
+            return Ok(U256::from(prod.checked_div(join_u128(d0, d1)).unwrap_or(0)));
+        }
+        if d1 == 0
+            && let Some(prod) = a.checked_mul(b)
+        {
+            return Ok(div_u256_by_u64(prod, d0));
+        }
+    }
+    mul_div_down(a, b, d)
+}
+
+#[inline]
+fn shifted_cp_amount_out(
+    amount_in: U256,
+    fee_ppm: u32,
+    fee_factor: U512,
+    fee_paid: U256,
+    eff_in: U512,
+    eff_out: U512,
+) -> Result<U256, ProtocolError> {
+    let fee_factor_u64 = 1_000_000u64.saturating_sub(u64::from(fee_ppm));
+    let el_in = eff_in.as_limbs();
+    let el_out = eff_out.as_limbs();
+    if (el_in[4] | el_in[5] | el_in[6] | el_in[7] | el_out[4] | el_out[5] | el_out[6] | el_out[7])
+        == 0
+    {
+        let eff_in_256 = U256::from_limbs([el_in[0], el_in[1], el_in[2], el_in[3]]);
+        let eff_out_256 = U256::from_limbs([el_out[0], el_out[1], el_out[2], el_out[3]]);
+        if let Some(dx_f) = amount_in.checked_mul(U256::from(fee_factor_u64))
+            && let Some(in_s) = eff_in_256.checked_mul(PPM_DENOM)
+            && let Some(den_256) = in_s.checked_add(dx_f)
+        {
+            return mul_div_down_u256_fast(dx_f, eff_out_256, den_256);
+        }
+    }
+    let ppm_512 = u256_to_u512(PPM_DENOM);
+    let dx_with_fee = u256_to_u512(amount_in)
+        .checked_mul(fee_factor)
+        .ok_or(OVERFLOW)?;
+    let eff_in_scaled = eff_in.checked_mul(ppm_512).ok_or(OVERFLOW)?;
+    let denom = eff_in_scaled.checked_add(dx_with_fee).ok_or(OVERFLOW)?;
+    if let Ok(out_512) = mul_div_u512(dx_with_fee, eff_out, denom, Rounding::Down) {
+        u512_to_u256(out_512)
+    } else {
+        // Fallback when `dx_with_fee * eff_out` exceeds 512 bits: conservatively deduct fee first.
+        let dx_net = amount_in.checked_sub(fee_paid).ok_or(UNDERFLOW)?;
+        let eff_in_u256 = u512_to_u256(eff_in)?;
+        let eff_out_u256 = u512_to_u256(eff_out)?;
+        let denom_u256 = eff_in_u256.checked_add(dx_net).ok_or(OVERFLOW)?;
+        mul_div_down(dx_net, eff_out_u256, denom_u256)
+    }
+}
 
 /// Estimated gas for a shifted/virtual constant-product swap leg.
 pub const SHIFTED_CP_SWAP_GAS: u64 = 125_000;
@@ -178,36 +359,21 @@ fn quote_shifted_cp(
         });
     }
 
-    let fee_paid = mul_div_up(amount_in, U256::from(fee_ppm), PPM_DENOM)?;
-    let ppm_512 = u256_to_u512(PPM_DENOM);
+    let fee_paid = {
+        let [a0, a1, a2, a3] = *amount_in.as_limbs();
+        if (a2 | a3) == 0
+            && let Some(prod) = join_u128(a0, a1).checked_mul(u128::from(fee_ppm))
+        {
+            U256::from(prod.div_ceil(1_000_000u128))
+        } else {
+            mul_div_up(amount_in, U256::from(fee_ppm), PPM_DENOM)?
+        }
+    };
 
     // Exact 512-bit shifted constant-product formula:
     // amount_out = floor((amount_in * (1_000_000 - fee_ppm) * eff_out) / (eff_in * 1_000_000 + amount_in * (1_000_000 - fee_ppm)))
-    let dx_with_fee = u256_to_u512(amount_in)
-        .checked_mul(fee_factor)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let eff_in_scaled = eff_in
-        .checked_mul(ppm_512)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    let denom = eff_in_scaled
-        .checked_add(dx_with_fee)
-        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-
-    let amount_out = if let Ok(out_512) = mul_div_u512(dx_with_fee, eff_out, denom, Rounding::Down)
-    {
-        u512_to_u256(out_512)?
-    } else {
-        // Fallback when `dx_with_fee * eff_out` exceeds 512 bits: conservatively deduct fee first.
-        let dx_net = amount_in
-            .checked_sub(fee_paid)
-            .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-        let eff_in_u256 = u512_to_u256(eff_in)?;
-        let eff_out_u256 = u512_to_u256(eff_out)?;
-        let denom_u256 = eff_in_u256
-            .checked_add(dx_net)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        mul_div_down(dx_net, eff_out_u256, denom_u256)?
-    };
+    let amount_out =
+        shifted_cp_amount_out(amount_in, fee_ppm, fee_factor, fee_paid, eff_in, eff_out)?;
 
     if amount_out >= real_out || (!max_out.is_zero() && amount_out > max_out) {
         return Err(ProtocolError::InsufficientLiquidity {
@@ -290,16 +456,27 @@ pub fn carbon_trade_by_source_amount(
         let scaled_capacity = capacity * CARBON_ONE;
         let rate = inventory * a + capacity * b;
         let weighted_input = rate.checked_mul(input).ok_or(OVERFLOW)?;
-        let capacity_sq = u256_to_u512(scaled_capacity) * u256_to_u512(scaled_capacity);
-        let variable = u256_to_u512(weighted_input) * u256_to_u512(a);
-        let factor = carbon_min_factor(capacity_sq.max(variable))?;
-        let fixed = mul_div_up(scaled_capacity, scaled_capacity, factor)?;
-        let variable = mul_div_up(weighted_input, a, factor)?;
-        if let Some(denominator) = fixed.checked_add(variable) {
-            mul_div_down(rate, weighted_input / factor, denominator)?
+        if let Some(fixed_256) = scaled_capacity.checked_mul(scaled_capacity)
+            && let Some(var_256) = weighted_input.checked_mul(a)
+        {
+            if let Some(denominator) = fixed_256.checked_add(var_256) {
+                mul_div_down_u256_fast(rate, weighted_input, denominator)?
+            } else {
+                let scale = mul_div_up(scaled_capacity, scaled_capacity, weighted_input)?;
+                rate / a.checked_add(scale).ok_or(OVERFLOW)?
+            }
         } else {
-            let scale = mul_div_up(scaled_capacity, scaled_capacity, weighted_input)?;
-            rate / a.checked_add(scale).ok_or(OVERFLOW)?
+            let capacity_sq = u256_to_u512(scaled_capacity) * u256_to_u512(scaled_capacity);
+            let variable = u256_to_u512(weighted_input) * u256_to_u512(a);
+            let factor = carbon_min_factor(capacity_sq.max(variable))?;
+            let fixed = mul_div_up(scaled_capacity, scaled_capacity, factor)?;
+            let variable = mul_div_up(weighted_input, a, factor)?;
+            if let Some(denominator) = fixed.checked_add(variable) {
+                mul_div_down(rate, weighted_input / factor, denominator)?
+            } else {
+                let scale = mul_div_up(scaled_capacity, scaled_capacity, weighted_input)?;
+                rate / a.checked_add(scale).ok_or(OVERFLOW)?
+            }
         }
     };
     if output > U256::from(order.y) {
@@ -398,18 +575,15 @@ impl FluidCurve {
         if net.is_zero() {
             return Ok(U256::ZERO);
         }
-        mul_div_down(
-            net,
-            self.reserve_out,
-            self.reserve_in.checked_add(net).ok_or(OVERFLOW)?,
-        )
+        let denom = self.reserve_in.checked_add(net).ok_or(OVERFLOW)?;
+        mul_div_down_u256_fast(net, self.reserve_out, denom)
     }
 
     fn max_input(self, amount: U256, fee_factor: U256) -> Result<U256, ProtocolError> {
         if !self.enabled || self.cap.is_zero() {
             return Ok(U256::ZERO);
         }
-        let net = mul_div_down(amount, fee_factor, PPM_DENOM)?;
+        let net = mul_div_down_u256_fast(amount, fee_factor, PPM_DENOM)?;
         if self.amount_out(net)? <= self.cap {
             return Ok(amount);
         }
@@ -424,8 +598,15 @@ impl FluidCurve {
     }
 
     fn root(self) -> Result<U512, ProtocolError> {
+        if let Some(prod_256) = self.reserve_in.checked_mul(self.reserve_out)
+            && let Some(scaled_256) = prod_256.checked_mul(WAD)
+        {
+            return Ok(u256_to_u512(isqrt_u256_fast(scaled_256)));
+        }
         let product = u256_to_u512(self.reserve_in) * u256_to_u512(self.reserve_out);
-        Ok(isqrt_u512(product.checked_mul(WAD_U512).ok_or(OVERFLOW)?))
+        Ok(isqrt_u512_fast(
+            product.checked_mul(WAD_U512).ok_or(OVERFLOW)?,
+        ))
     }
 
     fn swap(
@@ -434,9 +615,9 @@ impl FluidCurve {
         fee_factor: U256,
         retained_factor: U256,
     ) -> Result<(Self, U256, U256), ProtocolError> {
-        let net = mul_div_down(input, fee_factor, PPM_DENOM)?;
+        let net = mul_div_down_u256_fast(input, fee_factor, PPM_DENOM)?;
         let output = self.amount_out(net)?;
-        let retained = mul_div_down(input, retained_factor, U256::from(100_000_000))?;
+        let retained = mul_div_down_u256_fast(input, retained_factor, U256::from(100_000_000))?;
         Ok((
             Self {
                 reserve_in: self.reserve_in.checked_add(retained).ok_or(OVERFLOW)?,
@@ -503,6 +684,22 @@ fn fluid_routing_in(
 ) -> Result<U256, ProtocolError> {
     let col_root = collateral.root()?;
     let debt_root = debt.root()?;
+    let cl = col_root.as_limbs();
+    let dl = debt_root.as_limbs();
+    if (cl[4] | cl[5] | cl[6] | cl[7] | dl[4] | dl[5] | dl[6] | dl[7]) == 0 {
+        let col_256 = U256::from_limbs([cl[0], cl[1], cl[2], cl[3]]);
+        let debt_256 = U256::from_limbs([dl[0], dl[1], dl[2], dl[3]]);
+        if let Some(sum_in) = debt.reserve_in.checked_add(amount)
+            && let Some(left) = sum_in.checked_mul(col_256)
+            && let Some(right) = collateral.reserve_in.checked_mul(debt_256)
+            && let Some(den) = col_256.checked_add(debt_256)
+            && !den.is_zero()
+        {
+            let diff = left.saturating_sub(right);
+            let ideal = diff.checked_div(den).unwrap_or(U256::ZERO);
+            return Ok(ideal.min(amount));
+        }
+    }
     let left = (u256_to_u512(debt.reserve_in) + u256_to_u512(amount))
         .checked_mul(col_root)
         .ok_or(OVERFLOW)?;
@@ -680,8 +877,19 @@ fn rescale_fluid_t1(
     to_decimals: u8,
     from_decimals: u8,
 ) -> Result<U256, ProtocolError> {
-    let factor = U256::from(10)
-        .checked_pow(U256::from(to_decimals.abs_diff(from_decimals)))
+    let diff = to_decimals.abs_diff(from_decimals);
+    if diff == 0 {
+        return Ok(amount);
+    }
+    if let Some(&factor_u64) = POW10_U64.get(usize::from(diff)) {
+        return if to_decimals < from_decimals {
+            Ok(div_u256_by_u64(amount, factor_u64))
+        } else {
+            amount.checked_mul(U256::from(factor_u64)).ok_or(OVERFLOW)
+        };
+    }
+    let factor = U256::from(10u64)
+        .checked_pow(U256::from(diff))
         .ok_or(OVERFLOW)?;
     if to_decimals < from_decimals {
         Ok(amount / factor)
@@ -835,5 +1043,112 @@ mod smardex_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn isqrt_and_rescale_fluid_t1_match_reference_across_boundaries() {
+        use crate::math::fixed::{isqrt_u256, isqrt_u512};
+
+        let mut u512_samples = vec![
+            U512::ZERO,
+            U512::ONE,
+            U512::from(u64::MAX),
+            U512::from(u128::MAX),
+            u256_to_u512(U256::MAX),
+            U512::MAX,
+        ];
+        for shift in [63usize, 127, 192, 255] {
+            let k = (U512::ONE << shift) + U512::from(7u64);
+            let sq = k * k;
+            u512_samples.push(sq - U512::ONE);
+            u512_samples.push(sq);
+            u512_samples.push(sq + U512::ONE);
+        }
+        for n in u512_samples {
+            assert_eq!(isqrt_u512_fast(n), isqrt_u512(n), "isqrt_u512 mismatch");
+        }
+        for n256 in [U256::ZERO, U256::ONE, U256::from(u128::MAX), U256::MAX] {
+            assert_eq!(isqrt_u256_fast(n256), isqrt_u256(n256));
+        }
+
+        // Cover diff == 0 (12), diff <= 19 LUT (0, 6, 8, 18, 24), and diff > 19 fallback (32).
+        let amt = U256::from(123_456_789_012_345_678_901_234_567u128);
+        for dec in [0u8, 6, 8, 12, 18, 24, 32] {
+            let factor = U256::from(10u64).pow(U256::from(12u8.abs_diff(dec)));
+            let expected_adj = if 12 < dec { amt / factor } else { amt * factor };
+            assert_eq!(adjust_fluid_t1_reserve(amt, dec).unwrap(), expected_adj);
+            let expected_norm = if dec < 12 { amt / factor } else { amt * factor };
+            assert_eq!(normalize_fluid_t1_reserve(amt, dec).unwrap(), expected_norm);
+        }
+    }
+
+    #[test]
+    fn fluid_t1_u128_u256_and_u512_overflow_boundaries_and_carbon_kyber_parity() {
+        // Fluid T1 normal (<= 128-bit) and stress 150-bit reserves hitting U512 isqrt + routing.
+        let big_r = (U256::ONE << 120usize) * U256::from(1_000_000u64);
+        let half_r = big_r >> 1usize;
+        let qtr_r = big_r >> 2usize;
+        let fluid_huge = FluidDualCurve {
+            col_r0: big_r.into(),
+            col_r1: big_r.into(),
+            debt_r0: half_r.into(),
+            debt_r1: half_r.into(),
+            col_max_out_0: qtr_r.into(),
+            col_max_out_1: qtr_r.into(),
+            debt_max_out_0: qtr_r.into(),
+            debt_max_out_1: qtr_r.into(),
+            flags: FluidDualCurve::COLLATERAL_ENABLED | FluidDualCurve::DEBT_ENABLED,
+            revenue_cut_percent: 10,
+        };
+        let dx_huge = big_r >> 6usize;
+        let (q_huge, post_huge) =
+            quote_fluid_t1_exact_in(fluid_huge, [18, 6], 100, SwapDirection::ZeroForOne, dx_huge)
+                .unwrap();
+        assert!(q_huge.amount_out > U256::ZERO);
+        assert!(post_huge.col_r1.to_u256() < big_r);
+        assert!(post_huge.debt_r1.to_u256() < half_r);
+
+        // Carbon normal U256 fast path and huge U512 scaling fallback path.
+        let normal_order = CarbonOrder {
+            y: 50_000_000_000_000_000_000_000u128,
+            z: 100_000_000_000_000_000_000_000u128,
+            a: 1u128 << 46,
+            b: 1u128 << 48,
+        };
+        let out_norm =
+            carbon_trade_by_source_amount(normal_order, 10_000_000_000_000_000_000u128).unwrap();
+        assert!(out_norm > 0 && out_norm <= normal_order.y);
+
+        // Forces `scaled_capacity^2 > U256::MAX` (triggering the `U512` `carbon_min_factor`
+        // fallback path) while keeping `rate * input <= U256::MAX`.
+        let huge_order = CarbonOrder {
+            y: 1u128 << 85,
+            z: 1u128 << 86,
+            a: 1u128 << 50,
+            b: 1u128 << 50,
+        };
+        let out_huge = carbon_trade_by_source_amount(huge_order, 1u128 << 60).unwrap();
+        assert!(out_huge > 0 && out_huge <= huge_order.y);
+
+        // KyberDMM normal U256 path and huge reserve U512 fallback path.
+        let huge_kyber = ShiftedCpPoolView {
+            flavor: ShiftedFlavor::KyberDmm,
+            real_r0: U256::ONE << 140usize,
+            real_r1: U256::ONE << 140usize,
+            virtual_r0: U256::ONE << 142usize,
+            virtual_r1: U256::ONE << 142usize,
+            fee_ppm_01: 400,
+            fee_ppm_10: 400,
+            strategy_id: U256::ZERO,
+            max_out_0: U256::ZERO,
+            max_out_1: U256::ZERO,
+        };
+        let kq = quote_shifted_cp_exact_in(
+            &huge_kyber,
+            SwapDirection::ZeroForOne,
+            U256::ONE << 130usize,
+        )
+        .unwrap();
+        assert!(kq.amount_out > U256::ZERO && kq.amount_out < huge_kyber.real_r1);
     }
 }

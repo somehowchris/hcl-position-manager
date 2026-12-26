@@ -17,6 +17,210 @@ pub const SOLIDLY_VOLATILE_SWAP_GAS: u64 = 110_000;
 pub const SOLIDLY_STABLE_SWAP_GAS: u64 = 135_000;
 /// Maximum Newton-Raphson iterations for `_get_y` matching `Pool.sol`.
 const MAX_SOLIDLY_ITERS: u16 = 255;
+const WAD_U64: u64 = 1_000_000_000_000_000_000;
+
+#[derive(Clone, Copy)]
+struct Recip64 {
+    shift: u32,
+    d_norm: u64,
+    v: u64,
+}
+
+const RECIP_PPM: Recip64 = Recip64 {
+    shift: 44,
+    d_norm: 0xf424_0000_0000_0000,
+    v: 0x0c6f_7a0b_5ed8_d36b,
+};
+const RECIP_WAD: Recip64 = Recip64 {
+    shift: 4,
+    d_norm: 0xde0b_6b3a_7640_0000,
+    v: 0x2725_dd1d_243a_ba0e,
+};
+
+#[inline]
+const fn split_u128(value: u128) -> (u64, u64) {
+    let bytes = value.to_le_bytes();
+    let lo = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    (lo, hi)
+}
+
+#[inline]
+fn join_u128(lo: u64, hi: u64) -> u128 {
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+#[inline]
+fn udiv_2by1_norm(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let (p_lo, p_hi) = split_u128(u128::from(u1).wrapping_mul(u128::from(v)));
+    let (q0, carry) = p_lo.overflowing_add(u0);
+    let mut q1 = p_hi
+        .wrapping_add(u1)
+        .wrapping_add(u64::from(carry))
+        .wrapping_add(1);
+    let mut rem = u0.wrapping_sub(q1.wrapping_mul(d));
+    if rem > q0 {
+        q1 = q1.wrapping_sub(1);
+        rem = rem.wrapping_add(d);
+    }
+    if rem >= d {
+        q1 = q1.wrapping_add(1);
+        rem = rem.wrapping_sub(d);
+    }
+    (q1, rem)
+}
+
+#[inline]
+const fn shl_limbs_4([l0, l1, l2, l3]: [u64; 4], shift: u32) -> [u64; 5] {
+    if shift == 0 {
+        return [l0, l1, l2, l3, 0];
+    }
+    let inv = 64u32.wrapping_sub(shift);
+    [
+        l0.wrapping_shl(shift),
+        l1.wrapping_shl(shift) | l0.wrapping_shr(inv),
+        l2.wrapping_shl(shift) | l1.wrapping_shr(inv),
+        l3.wrapping_shl(shift) | l2.wrapping_shr(inv),
+        l3.wrapping_shr(inv),
+    ]
+}
+
+#[inline]
+fn mul_u128_wide(lhs: u128, rhs: u128) -> [u64; 4] {
+    let (a0, a1) = split_u128(lhs);
+    let (b0, b1) = split_u128(rhs);
+    let (p00_lo, p00_hi) = split_u128(u128::from(a0).wrapping_mul(u128::from(b0)));
+    let p01 = u128::from(a0).wrapping_mul(u128::from(b1));
+    let p10 = u128::from(a1).wrapping_mul(u128::from(b0));
+    let (p11_lo, p11_hi) = split_u128(u128::from(a1).wrapping_mul(u128::from(b1)));
+    let (mid1, c1) = p01.overflowing_add(p10);
+    let (mid2, c2) = mid1.overflowing_add(u128::from(p00_hi));
+    let (r1, mid_hi) = split_u128(mid2);
+    let (r2, c3) = p11_lo.overflowing_add(mid_hi);
+    let r3 = p11_hi
+        .wrapping_add(u64::from(c1))
+        .wrapping_add(u64::from(c2))
+        .wrapping_add(u64::from(c3));
+    [p00_lo, r1, r2, r3]
+}
+
+impl Recip64 {
+    #[inline]
+    fn div_u256_limbs(self, limbs: [u64; 4]) -> U256 {
+        let [l0, l1, l2, l3] = limbs;
+        if (l2 | l3) == 0 {
+            let [u0, u1, u2, _, _] = shl_limbs_4([l0, l1, 0, 0], self.shift);
+            let (q1, r1) = if u2 == 0 && u1 < self.d_norm {
+                (0, u1)
+            } else {
+                udiv_2by1_norm(u2, u1, self.d_norm, self.v)
+            };
+            let (q0, _) = udiv_2by1_norm(r1, u0, self.d_norm, self.v);
+            return U256::from_limbs([q0, q1, 0, 0]);
+        }
+        let [u0, u1, u2, u3, u4] = shl_limbs_4(limbs, self.shift);
+        let (q3, r3) = if u4 == 0 && u3 < self.d_norm {
+            (0, u3)
+        } else {
+            udiv_2by1_norm(u4, u3, self.d_norm, self.v)
+        };
+        let (q2, r2) = if r3 == 0 && u2 < self.d_norm {
+            (0, u2)
+        } else {
+            udiv_2by1_norm(r3, u2, self.d_norm, self.v)
+        };
+        let (q1, r1) = udiv_2by1_norm(r2, u1, self.d_norm, self.v);
+        let (q0, _) = udiv_2by1_norm(r1, u0, self.d_norm, self.v);
+        U256::from_limbs([q0, q1, q2, q3])
+    }
+}
+
+/// Exact `floor(lhs * rhs / WAD)` using compile-time `RECIP_WAD` (zero hardware `div`s).
+#[inline]
+fn mul_wad_down_fast(lhs: U256, rhs: U256) -> Result<U256, ProtocolError> {
+    let [a0, a1, a2, a3] = *lhs.as_limbs();
+    let [b0, b1, b2, b3] = *rhs.as_limbs();
+    if (a2 | a3 | b2 | b3) == 0 {
+        if (a1 | b1) == 0 {
+            let prod = u128::from(a0).wrapping_mul(u128::from(b0));
+            let (p0, p1) = split_u128(prod);
+            return Ok(RECIP_WAD.div_u256_limbs([p0, p1, 0, 0]));
+        }
+        let prod = mul_u128_wide(join_u128(a0, a1), join_u128(b0, b1));
+        return Ok(RECIP_WAD.div_u256_limbs(prod));
+    }
+    mul_wad_down(lhs, rhs)
+}
+
+#[inline]
+fn mul_ppm_down_fast(amount: U256, fee_ppm: u32) -> Result<U256, ProtocolError> {
+    if fee_ppm == 0 {
+        return Ok(U256::ZERO);
+    }
+    let [a0, a1, a2, a3] = *amount.as_limbs();
+    if (a2 | a3) == 0 {
+        let prod = mul_u128_wide(join_u128(a0, a1), u128::from(fee_ppm));
+        return Ok(RECIP_PPM.div_u256_limbs(prod));
+    }
+    mul_div_down(amount, U256::from(fee_ppm), PPM_DENOM)
+}
+
+#[inline]
+fn mul_wad_div_down_fast(diff: U256, deriv: U256) -> Result<U256, ProtocolError> {
+    let [a0, a1, a2, a3] = *diff.as_limbs();
+    let [d0, d1, d2, d3] = *deriv.as_limbs();
+    if (a2 | a3 | d2 | d3) == 0 && (d0 | d1) != 0 {
+        if let Some(num) = join_u128(a0, a1).checked_mul(u128::from(WAD_U64)) {
+            let den = join_u128(d0, d1);
+            return Ok(U256::from(num.checked_div(den).unwrap_or(0)));
+        }
+        if let Some(num) = diff.checked_mul(WAD) {
+            return Ok(num.checked_div(deriv).unwrap_or(U256::ZERO));
+        }
+    }
+    mul_div_down(diff, WAD, deriv)
+}
+
+#[inline]
+fn mul_wad_div_up_fast(diff: U256, deriv: U256) -> Result<U256, ProtocolError> {
+    let [a0, a1, a2, a3] = *diff.as_limbs();
+    let [d0, d1, d2, d3] = *deriv.as_limbs();
+    if (a2 | a3 | d2 | d3) == 0 && (d0 | d1) != 0 {
+        if let Some(num) = join_u128(a0, a1).checked_mul(u128::from(WAD_U64)) {
+            let den = join_u128(d0, d1);
+            return Ok(U256::from(num.div_ceil(den)));
+        }
+        if let Some(num) = diff.checked_mul(WAD) {
+            let (q, r) = num.div_rem(deriv);
+            return if r.is_zero() {
+                Ok(q)
+            } else {
+                q.checked_add(U256::ONE)
+                    .ok_or(ProtocolError::Math(KernelMathError::Overflow))
+            };
+        }
+    }
+    mul_div_up(diff, WAD, deriv)
+}
+
+#[inline]
+fn scale_to_wad_fast(val: U256, dec_scale: U256) -> Result<U256, ProtocolError> {
+    if dec_scale == WAD {
+        return Ok(val);
+    }
+    let [s0, s1, s2, s3] = *dec_scale.as_limbs();
+    if (s1 | s2 | s3) == 0 && s0 != 0 && WAD_U64.wrapping_rem(s0) == 0 {
+        let factor = WAD_U64.checked_div(s0).unwrap_or(1);
+        if let Some(scaled) = val.checked_mul(U256::from(factor)) {
+            return Ok(scaled);
+        }
+    }
+    mul_div_down(val, WAD, dec_scale)
+}
 
 /// Computes the Solidly stable invariant `k(x, y) = (x*y/1e18) * ((x^2 + y^2)/1e18) / 1e18`
 /// where `x` and `y` are already normalized to 18-decimal WAD units.
@@ -25,19 +229,19 @@ const MAX_SOLIDLY_ITERS: u16 = 255;
 ///
 /// Returns [`ProtocolError::Math`] on 256-bit overflow.
 pub fn stable_k_wad(x_wad: U256, y_wad: U256) -> Result<U256, ProtocolError> {
-    let x2 = mul_wad_down(x_wad, x_wad)?;
+    let x2 = mul_wad_down_fast(x_wad, x_wad)?;
     stable_k_wad_with_x2(x_wad, x2, y_wad)
 }
 
 /// Computes `k(x0, y)` reusing precomputed `x2 = mul_wad_down(x0, x0)`.
 #[inline]
 fn stable_k_wad_with_x2(x0: U256, x2: U256, y: U256) -> Result<U256, ProtocolError> {
-    let a = mul_wad_down(x0, y)?;
-    let y2 = mul_wad_down(y, y)?;
+    let a = mul_wad_down_fast(x0, y)?;
+    let y2 = mul_wad_down_fast(y, y)?;
     let b = x2
         .checked_add(y2)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    mul_wad_down(a, b)
+    mul_wad_down_fast(a, b)
 }
 
 /// Solves for the smallest `y >= 1` (in 18-decimal WAD units) satisfying `k(x0, y) >= xy` using
@@ -60,8 +264,8 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
 
     // Hoist loop-invariant `x0^2` and `x0^3` in WAD once before the Newton loop (bit-identical to
     // evaluating `stable_k_wad` and `stable_d_wad` separately on each iteration).
-    let x2 = mul_wad_down(x0, x0)?;
-    let x3 = mul_wad_down(x0, x2)?;
+    let x2 = mul_wad_down_fast(x0, x0)?;
+    let x3 = mul_wad_down_fast(x0, x2)?;
 
     let mut y = y_init;
     let one = U256::from(1u64);
@@ -69,13 +273,13 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
     let mut converged = false;
 
     for _ in 0..MAX_SOLIDLY_ITERS {
-        let xy_wad = mul_wad_down(x0, y)?;
-        let y2 = mul_wad_down(y, y)?;
+        let xy_wad = mul_wad_down_fast(x0, y)?;
+        let y2 = mul_wad_down_fast(y, y)?;
         let sq_sum = x2
             .checked_add(y2)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let k = mul_wad_down(xy_wad, sq_sum)?;
-        let deriv = mul_wad_down(x0, y2)?
+        let k = mul_wad_down_fast(xy_wad, sq_sum)?;
+        let deriv = mul_wad_down_fast(x0, y2)?
             .checked_mul(three)
             .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
             .checked_add(x3)
@@ -92,7 +296,7 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
             let diff = xy
                 .checked_sub(k)
                 .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-            let step = mul_div_up(diff, WAD, deriv)?.max(one);
+            let step = mul_wad_div_up_fast(diff, deriv)?.max(one);
             y = y
                 .checked_add(step)
                 .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -100,7 +304,7 @@ pub fn solve_stable_y(x0: U256, xy: U256, y_init: U256) -> Result<U256, Protocol
             let diff = k
                 .checked_sub(xy)
                 .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
-            let step = mul_div_down(diff, WAD, deriv)?;
+            let step = mul_wad_div_down_fast(diff, deriv)?;
             y = y.saturating_sub(step).max(one);
         }
 
@@ -208,7 +412,7 @@ pub fn quote_volatile_exact_in(
     }
 
     // Match Aerodrome `Pool.sol:339-352`: fee is floored and transferred out to `PoolFees`.
-    let fee_paid = mul_div_down(amount_in, U256::from(fee_ppm), PPM_DENOM)?;
+    let fee_paid = mul_ppm_down_fast(amount_in, fee_ppm)?;
     let amount_in_net = amount_in
         .checked_sub(fee_paid)
         .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
@@ -276,14 +480,14 @@ pub fn quote_stable_exact_in(
     }
 
     // Match Aerodrome `Pool.sol:339-352`: fee is floored and transferred out to `PoolFees`.
-    let fee_paid = mul_div_down(amount_in, U256::from(fee_ppm), PPM_DENOM)?;
+    let fee_paid = mul_ppm_down_fast(amount_in, fee_ppm)?;
     let amount_in_net = amount_in
         .checked_sub(fee_paid)
         .ok_or(ProtocolError::Math(KernelMathError::Underflow))?;
 
-    let x_norm = mul_div_down(reserve_in, WAD, dec_in_scale)?;
-    let y_norm = mul_div_down(reserve_out, WAD, dec_out_scale)?;
-    let dx_norm = mul_div_down(amount_in_net, WAD, dec_in_scale)?;
+    let x_norm = scale_to_wad_fast(reserve_in, dec_in_scale)?;
+    let y_norm = scale_to_wad_fast(reserve_out, dec_out_scale)?;
+    let dx_norm = scale_to_wad_fast(amount_in_net, dec_in_scale)?;
 
     if dx_norm.is_zero() {
         let new_reserve_in = reserve_in
@@ -305,7 +509,11 @@ pub fn quote_stable_exact_in(
     let y_new = solve_stable_y(x_new, xy, y_norm)?;
 
     let out_norm = y_norm.saturating_sub(y_new);
-    let amount_out = mul_div_down(out_norm, dec_out_scale, WAD)?;
+    let amount_out = if dec_out_scale == WAD {
+        out_norm
+    } else {
+        mul_wad_down_fast(out_norm, dec_out_scale)?
+    };
     if amount_out >= reserve_out {
         return Err(ProtocolError::InsufficientLiquidity {
             pool_id: None,
@@ -439,5 +647,48 @@ mod tests {
             let reference = ref_solve_stable_y(x_new, xy, y_old).unwrap();
             prop_assert_eq!(fast, reference);
         }
+    }
+
+    #[test]
+    fn solidly_scale_to_wad_non_standard_decimals_and_extreme_drain_match_reference() {
+        let val = U256::from(987_654_321_012_345_678u64);
+        // Test 10^0, 10^6, 10^8, 10^18, 10^24 (> WAD), and non-power-of-10 scale 3*10^6.
+        for scale in [
+            U256::from(1u64),
+            U256::from(1_000_000u64),
+            U256::from(100_000_000u64),
+            WAD,
+            U256::from(10u64).pow(U256::from(24u64)),
+            U256::from(3_000_000u64),
+        ] {
+            assert_eq!(
+                super::scale_to_wad_fast(val, scale).unwrap(),
+                mul_div_down(val, WAD, scale).unwrap(),
+                "scale_to_wad mismatch for scale={scale}"
+            );
+        }
+
+        // Extreme 50:1 imbalance and 95% drain parity across mixed decimal scales.
+        let r0 = U256::from(50_000_000u64) * U256::from(1_000_000u64); // 6 dec
+        let r1 = U256::from(1_000_000u64) * WAD; // 18 dec
+        let dx = U256::from(80_000_000u64) * U256::from(1_000_000u64);
+        let q = quote_solidly_exact_in(
+            SolidlyCurveKind::Stable,
+            r0,
+            r1,
+            U256::from(1_000_000u64),
+            WAD,
+            dx,
+            500,
+        )
+        .unwrap();
+        let fee_ref = mul_div_down(dx, U256::from(500u64), super::PPM_DENOM).unwrap();
+        let x0 = mul_div_down(r0, WAD, U256::from(1_000_000u64)).unwrap();
+        let y0 = r1;
+        let dx_norm = mul_div_down(dx - fee_ref, WAD, U256::from(1_000_000u64)).unwrap();
+        let xy = stable_k_wad(x0, y0).unwrap();
+        let y_ref = ref_solve_stable_y(x0 + dx_norm, xy, y0).unwrap();
+        assert_eq!(q.fee_paid, fee_ref);
+        assert_eq!(q.amount_out, y0 - y_ref);
     }
 }
