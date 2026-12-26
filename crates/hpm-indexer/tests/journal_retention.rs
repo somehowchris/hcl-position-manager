@@ -1,0 +1,694 @@
+//! `IndexerStore` keeps the block journal bounded without losing what reorg recovery or a crash
+//! needs, and a reorg past the retained rows fails closed.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Barrier;
+
+use alloy_primitives::{Address, B256, keccak256};
+use hpm_domain::{BlockRef, Chain, DiagCode, ProtocolId, ProtocolVersion, SwapWireAbi};
+use hpm_indexer::{
+    DeltaSyncConfig, DeltaSyncEngine, IndexerError, IndexerStore, ReversibleAuxiliaryDelta,
+};
+use hpm_pool_state::{
+    AddressBytes, B256Bytes, BlockHeaderRecord, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr,
+    PoolId, PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader, PoolStateError,
+    PoolVenueMeta, ReversibleBlockDelta, TokenFlags, TokenId, TokenMeta, UniV2Delta,
+};
+use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
+
+const CHAIN: Chain = Chain::Base;
+const OTHER_CHAIN: Chain = Chain::ArbitrumOne;
+const START: u64 = 1_000;
+/// Twice the default reorg search depth.
+const WINDOW: u64 = 256;
+const CRASH_DIR: &str = "HPM_TEST_RETENTION_CRASH_DIR";
+
+/// Canonical hash of `block` on a chain that leaves the journaled one after `fork_after`.
+fn hash(block: u64, fork_after: u64) -> B256 {
+    if block <= fork_after {
+        keccak256(block.to_be_bytes())
+    } else {
+        keccak256(keccak256(block.to_be_bytes()))
+    }
+}
+
+const fn time(block: u64) -> u64 {
+    1_795_000_000 + block * 2
+}
+
+fn snapshot_at(block: u64) -> Result<PoolSnapshot, PoolStateError> {
+    snapshot_on(CHAIN, block)
+}
+
+fn snapshot_on(chain: Chain, block: u64) -> Result<PoolSnapshot, PoolStateError> {
+    let token = |byte| TokenMeta {
+        address: AddressBytes::from(Address::repeat_byte(byte)),
+        decimals: 18,
+        flags: TokenFlags::NONE,
+        custody_kind: CustodyKind::FungibleErc20,
+        base_price_hint_e18: 1,
+    };
+    let locator = PoolLocator {
+        protocol_tag: PoolKindTag::UniV2,
+        flags: PoolFlags::new(
+            PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+        ),
+        row_index: 0,
+    };
+    let csr = PoolGraphCsr::build(2, &[&[TokenId(0), TokenId(1)]], vec![locator])?;
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    let pin = PoolSnapshotHeader::from_block_ref(BlockRef {
+        chain,
+        number: block,
+        hash: hash(block, u64::MAX),
+        parent_hash: hash(block - 1, u64::MAX),
+        state_root: B256::ZERO,
+        timestamp: time(block),
+    });
+    let mut snapshot = PoolSnapshot::new(pin, vec![token(1), token(2)], csr, bitmaps);
+    snapshot.uni_v2.pool_ids.push(PoolId(0));
+    snapshot
+        .uni_v2
+        .addresses
+        .push(AddressBytes::from(Address::repeat_byte(3)));
+    snapshot.uni_v2.reserve0.push(u128::from(block));
+    snapshot.uni_v2.reserve1.push(7);
+    snapshot.uni_v2.fee_bps.push(30);
+    snapshot.uni_v2.gas_overhead.push(95_000);
+    snapshot.set_venue_meta(vec![PoolVenueMeta {
+        protocol_id: ProtocolId::UniswapV2,
+        version: ProtocolVersion::V2,
+        wire_abi: SwapWireAbi::UniV2,
+        venue_anchor: AddressBytes::from(Address::repeat_byte(4)),
+        base_gas_units: 100_000,
+        per_step_gas_units: 0,
+        singleton_group: 0,
+    }])?;
+    Ok(snapshot)
+}
+
+/// Appends canonical blocks; each moves the pool's `reserve0` from `block - 1` to `block`.
+fn append(store: &IndexerStore, from: u64, to: u64) -> Result<(), IndexerError> {
+    append_on(store, CHAIN, from, to)
+}
+
+fn append_on(store: &IndexerStore, chain: Chain, from: u64, to: u64) -> Result<(), IndexerError> {
+    let rows: Vec<_> = (from..=to)
+        .map(|block| {
+            let own = B256Bytes::from(hash(block, u64::MAX));
+            let parent = B256Bytes::from(hash(block - 1, u64::MAX));
+            (
+                BlockHeaderRecord {
+                    block_number: block,
+                    block_hash: own,
+                    parent_hash: parent,
+                    state_root: B256Bytes::from(B256::ZERO),
+                    timestamp: time(block),
+                    base_fee_per_gas: 1,
+                },
+                ReversibleBlockDelta {
+                    block_number: block,
+                    block_hash: own,
+                    parent_hash: parent,
+                    uni_v2_deltas: vec![UniV2Delta {
+                        row_index: 0,
+                        prev_reserve0: u128::from(block - 1),
+                        prev_reserve1: 7,
+                        next_reserve0: u128::from(block),
+                        next_reserve1: 7,
+                    }],
+                    clmm_deltas: Vec::new(),
+                },
+                ReversibleAuxiliaryDelta {
+                    block_number: block,
+                    block_hash: own,
+                    aero_v2_deltas: Vec::new(),
+                    erc4626_deltas: Vec::new(),
+                    clmm_tick_net_deltas: Vec::new(),
+                    curve_ng_deltas: Vec::new(),
+                    balancer_deltas: Vec::new(),
+                    pendle_deltas: Vec::new(),
+                    extended_pool_deltas: Vec::new(),
+                    structural_swap: None,
+                },
+            )
+        })
+        .collect();
+    store.append_block_deltas_batch_atomic(chain, &rows)
+}
+
+fn oldest(store: &IndexerStore, tip: u64) -> Result<Option<u64>, PoolStateError> {
+    oldest_on(store, CHAIN, tip)
+}
+
+fn oldest_on(store: &IndexerStore, chain: Chain, tip: u64) -> Result<Option<u64>, PoolStateError> {
+    for block in START..=tip {
+        if store.journal().block_header(chain, block)?.is_some() {
+            return Ok(Some(block));
+        }
+    }
+    Ok(None)
+}
+
+/// Opens a store whose journal keeps [`WINDOW`] blocks, as a sync at the default depth would.
+fn open(dir: &Path) -> Result<IndexerStore, IndexerError> {
+    let store = IndexerStore::open(dir)?;
+    store.retain_journal_for_reorg_depth(CHAIN, WINDOW / 2);
+    Ok(store)
+}
+
+/// A store at `tip` whose journal was pruned to [`WINDOW`].
+fn pruned_store(dir: &Path, tip: u64) -> Result<IndexerStore, IndexerError> {
+    let store = open(dir)?;
+    let _ = store.publish_snapshot(CHAIN, snapshot_at(START)?)?;
+    append(&store, START, tip - 1)?;
+    let _ = store.publish_snapshot(CHAIN, snapshot_at(tip - 1)?)?;
+    append(&store, tip, tip)?;
+    let _ = store.publish_snapshot(CHAIN, snapshot_at(tip)?)?;
+    if oldest(&store, tip)? == Some(tip - WINDOW) {
+        return Ok(store);
+    }
+    Err(IndexerError::InvalidInput("the window did not bind".into()))
+}
+
+fn block_json(block: u64, fork_after: u64) -> Value {
+    json!({
+        "number": format!("{block:#x}"),
+        "hash": hash(block, fork_after),
+        "parentHash": hash(block - 1, fork_after),
+        "nonce": "0x0000000000000000",
+        "sha3Uncles": B256::ZERO,
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "transactionsRoot": B256::ZERO,
+        "stateRoot": B256::ZERO,
+        "receiptsRoot": B256::ZERO,
+        "miner": Address::ZERO,
+        "mixHash": B256::ZERO,
+        "difficulty": "0x0",
+        "extraData": "0x",
+        "gasLimit": "0x1c9c380",
+        "gasUsed": "0x0",
+        "timestamp": format!("{:#x}", time(block)),
+        "baseFeePerGas": "0x1",
+        "transactions": [],
+        "uncles": []
+    })
+}
+
+fn respond(request: &Value, head: u64, fork_after: u64) -> Value {
+    let result = match request.get("method").and_then(Value::as_str) {
+        Some("eth_getBlockByNumber") => {
+            let tag = request.pointer("/params/0").and_then(Value::as_str);
+            let block = tag
+                .and_then(|t| u64::from_str_radix(t.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(head);
+            if block <= head {
+                block_json(block, fork_after)
+            } else {
+                Value::Null
+            }
+        }
+        Some("eth_getLogs") => json!([]),
+        _ => Value::Null,
+    };
+    json!({ "jsonrpc": "2.0", "id": request.get("id"), "result": result })
+}
+
+/// A node at `head` whose chain left the journaled one after `fork_after`; no block has logs.
+async fn forked_node(head: u64, fork_after: u64) -> Result<ErpcClient, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let body = loop {
+                    if stream.read_buf(&mut raw).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let start = raw.windows(4).position(|w| w == b"\r\n\r\n");
+                    let body = start.and_then(|at| raw.get(at + 4..));
+                    if let Some(json) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
+                        break json;
+                    }
+                };
+                let answer = body.as_array().map_or_else(
+                    || respond(&body, head, fork_after),
+                    |batch| batch.iter().map(|r| respond(r, head, fork_after)).collect(),
+                );
+                let answer = answer.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = stream.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+    let url = Url::parse(&format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+    let config = ErpcConfig::from_endpoints(
+        BTreeMap::from([(CHAIN, url.clone()), (OTHER_CHAIN, url)]),
+        ErpcEndpointPolicy::LoopbackOrClusterInternal,
+        PathValidationMode::AllowLocalForkPath,
+    )
+    .map_err(|e| e.to_string())?;
+    ErpcClient::new(config).map_err(|e| e.to_string())
+}
+
+fn config(max_reorg_depth: u64) -> DeltaSyncConfig {
+    DeltaSyncConfig {
+        max_reorg_depth,
+        ..DeltaSyncConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn reorgs_recover_up_to_the_limit_and_fail_closed_past_it() {
+    let tip = START + 400;
+    let default_depth = DeltaSyncConfig::default().max_reorg_depth;
+    // The first three hit the engine's own search limit. The last three search deeper than the
+    // rows a default-depth run left behind, so the retained window is the limit.
+    for (max_depth, reorg, recovers) in [
+        (default_depth, default_depth - 1, true),
+        (default_depth, default_depth, true),
+        (default_depth, default_depth + 1, false),
+        (350, WINDOW - 1, true),
+        (350, WINDOW, true),
+        (350, WINDOW + 1, false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let store = pruned_store(dir.path(), tip).unwrap();
+        let ancestor = tip - reorg;
+        let node = forked_node(tip, ancestor).await.unwrap();
+        let engine = DeltaSyncEngine::new(&node, &store, config(max_depth));
+        let result = engine.sync_to_head(CHAIN).await;
+        if recovers {
+            let report = result.unwrap();
+            let recovery = report.reorg_recovery.unwrap();
+            assert_eq!(recovery.common_ancestor_block, ancestor);
+            // The new fork has no swaps, so the pool stays at the ancestor's reserve.
+            let snapshot = report.snapshot;
+            assert_eq!(
+                snapshot.uni_v2.reserve0.first(),
+                Some(&u128::from(ancestor))
+            );
+            assert_eq!(snapshot.header.block_number, tip);
+            assert_eq!(snapshot.header.block_hash.to_b256(), hash(tip, ancestor));
+            continue;
+        }
+
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, IndexerError::DeepReorgBeyondJournal { .. }),
+            "{error}"
+        );
+        assert_eq!(error.diag_code(), DiagCode::E7003);
+        let latest = store.journal().latest_block(CHAIN).unwrap().unwrap();
+        assert_eq!(latest.block_hash.to_b256(), hash(tip, u64::MAX));
+        // `hpm index` answers this error by resetting the chain and hydrating it again.
+        store.reset_chain_state_for_rehydrate(CHAIN).unwrap();
+        assert_eq!(oldest(&store, tip).unwrap(), None);
+        let _ = store
+            .publish_snapshot(CHAIN, snapshot_at(ancestor).unwrap())
+            .unwrap();
+        let report = engine.sync_to_head(CHAIN).await.unwrap();
+        assert_eq!(
+            report.snapshot.header.block_hash.to_b256(),
+            hash(tip, ancestor)
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_deepest_reorgs_back_to_back_recover() {
+    let depth = DeltaSyncConfig::default().max_reorg_depth;
+    let tip = START + 400;
+    let dir = TempDir::new().unwrap();
+    let store = pruned_store(dir.path(), tip).unwrap();
+    for ancestor in [tip - depth, tip - 2 * depth] {
+        // The node's head is the ancestor itself, so the chain does not regrow in between.
+        let node = forked_node(ancestor, ancestor).await.unwrap();
+        let engine = DeltaSyncEngine::new(&node, &store, config(depth));
+        let report = engine.sync_to_head(CHAIN).await.unwrap();
+        assert_eq!(report.snapshot.header.block_number, ancestor);
+        assert_eq!(
+            report.snapshot.uni_v2.reserve0.first(),
+            Some(&u128::from(ancestor))
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_engine_with_a_deeper_search_widens_the_window() {
+    let tip = START + 300;
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).unwrap();
+    let _ = store
+        .publish_snapshot(CHAIN, snapshot_at(START).unwrap())
+        .unwrap();
+    append(&store, START, tip).unwrap();
+    let node = forked_node(tip, u64::MAX).await.unwrap();
+    for depth in [200, DeltaSyncConfig::default().max_reorg_depth] {
+        let engine = DeltaSyncEngine::new(&node, &store, config(depth));
+        let _ = engine.sync_to_head(CHAIN).await.unwrap();
+    }
+    append(&store, tip + 1, tip + 500).unwrap();
+    let _ = store
+        .publish_snapshot(CHAIN, snapshot_at(tip + 500).unwrap())
+        .unwrap();
+    append(&store, tip + 501, tip + 501).unwrap();
+    assert_eq!(oldest(&store, tip + 501).unwrap(), Some(tip + 501 - 400));
+}
+
+#[test]
+fn recovery_replays_only_onto_a_snapshot_the_journal_still_reaches() {
+    let tip = START + 400;
+    let dir = TempDir::new().unwrap();
+    drop(pruned_store(dir.path(), tip).unwrap());
+
+    // A reopened store knows its on-disk snapshot, so pruning goes on without a new one.
+    let store = open(dir.path()).unwrap();
+    append(&store, tip + 1, tip + 20).unwrap();
+    assert_eq!(oldest(&store, tip + 20).unwrap(), Some(tip + 20 - WINDOW));
+    drop(store);
+    let store = open(dir.path()).unwrap();
+    let active = store.active_snapshot(CHAIN).unwrap();
+    assert_eq!(active.header.block_number, tip + 20);
+    assert_eq!(
+        active.uni_v2.reserve0.first(),
+        Some(&u128::from(tip + 20)),
+        "the 20 blocks ahead of the snapshot are replayed"
+    );
+    drop(store);
+
+    // Someone restores a snapshot file from before the window: opening refuses it.
+    let latest = dir.path().join(format!(
+        "snapshots/latest-chain-{}.rkyv",
+        CHAIN.chain_id().0
+    ));
+    snapshot_at(START + 10)
+        .unwrap()
+        .write_rkyv_file(&latest)
+        .unwrap();
+    assert!(matches!(
+        IndexerStore::open(dir.path()),
+        Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(_)))
+    ));
+    let store = IndexerStore::open_resetting_chain(dir.path(), CHAIN).unwrap();
+    assert!(store.active_snapshot(CHAIN).is_none());
+}
+
+/// A sync writes disk checkpoints as it goes but moves the in-memory snapshot only when it ends.
+/// If it fails after more than a window of blocks, the same process still holds a snapshot whose
+/// row is gone.
+#[test]
+fn a_retry_after_a_long_failed_sync_continues_from_the_disk_checkpoint() {
+    let tip = START + 400;
+    let dir = TempDir::new().unwrap();
+    let store = pruned_store(dir.path(), tip).unwrap();
+    append(&store, tip + 1, tip + 5).unwrap();
+    let stale = || {
+        store
+            .set_active_snapshot_in_memory(CHAIN, snapshot_at(START).unwrap())
+            .unwrap()
+    };
+    let _ = stale();
+    let caught_up = store
+        .reconcile_snapshot_with_journal(CHAIN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(caught_up.header.block_number, tip + 5);
+    assert_eq!(
+        caught_up.uni_v2.reserve0.first(),
+        Some(&u128::from(tip + 5))
+    );
+
+    // A checkpoint file that is not on the journaled chain is no way out.
+    let _ = stale();
+    let mut orphan = snapshot_at(tip + 5).unwrap();
+    orphan.header.block_hash = B256Bytes::from(hash(tip + 5, START));
+    let latest = format!("snapshots/latest-chain-{}.rkyv", CHAIN.chain_id().0);
+    orphan.write_rkyv_file(&dir.path().join(latest)).unwrap();
+    assert!(matches!(
+        store.reconcile_snapshot_with_journal(CHAIN),
+        Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(_)))
+    ));
+}
+
+const fn refused<T>(result: &Result<T, IndexerError>) -> bool {
+    matches!(
+        result,
+        Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(_)))
+    )
+}
+
+#[test]
+fn publishing_a_snapshot_the_journal_cannot_reach_is_refused() {
+    let tip = START + 400;
+    let dir = TempDir::new().unwrap();
+    let store = pruned_store(dir.path(), tip).unwrap();
+    let mut orphan = snapshot_at(tip).unwrap();
+    orphan.header.block_hash = B256Bytes::from(hash(tip, START));
+    assert!(refused(&store.publish_snapshot(CHAIN, orphan)));
+    for block in [tip - WINDOW - 1, tip + 1] {
+        assert!(refused(
+            &store.publish_snapshot(CHAIN, snapshot_at(block).unwrap())
+        ));
+    }
+    // The oldest kept row is still a valid base, and publishing it holds that row.
+    let base = tip - WINDOW;
+    let _ = store
+        .publish_snapshot(CHAIN, snapshot_at(base).unwrap())
+        .unwrap();
+    append(&store, tip + 1, tip + 40).unwrap();
+    assert_eq!(oldest(&store, tip + 40).unwrap(), Some(base));
+    drop(store);
+    let store = open(dir.path()).unwrap();
+    let active = store.active_snapshot(CHAIN).unwrap();
+    assert_eq!(active.header.block_number, tip + 40);
+}
+
+/// Every round races the append that expires a row against publishing a snapshot at that row.
+/// Whichever wins, an accepted snapshot keeps its row.
+#[test]
+fn a_snapshot_published_during_an_append_keeps_its_row() {
+    let first = START + 400;
+    let dir = TempDir::new().unwrap();
+    let store = pruned_store(dir.path(), first).unwrap();
+    let mut accepted = 0;
+    for tip in first..first + 60 {
+        let base = tip - WINDOW;
+        let snapshot = snapshot_at(base).unwrap();
+        // Both sides take milliseconds of file syncs; vary which one gets there first.
+        let delay = |micros| std::thread::sleep(std::time::Duration::from_micros(micros));
+        let late = (tip % 10) * 400;
+        let gate = Barrier::new(3);
+        let published = std::thread::scope(|scope| {
+            let append = scope.spawn(|| {
+                gate.wait();
+                delay(late);
+                append(&store, tip + 1, tip + 1)
+            });
+            let publish = scope.spawn(|| {
+                gate.wait();
+                delay(2_000);
+                store.publish_snapshot(CHAIN, snapshot)
+            });
+            // Readers and in-memory publication take the same locks; none of this may deadlock.
+            let _ = scope.spawn(|| {
+                gate.wait();
+                store.set_active_snapshot_in_memory(CHAIN, snapshot_at(tip)?)
+            });
+            append.join().unwrap().unwrap();
+            publish.join().unwrap()
+        });
+        let kept = store.journal().block_header(CHAIN, base).unwrap().is_some();
+        if published.is_ok() {
+            assert!(kept, "row {base} is gone but its snapshot was accepted");
+            accepted += 1;
+        } else {
+            assert!(refused(&published) && !kept);
+        }
+        // Release the row for the next round.
+        let _ = store
+            .publish_snapshot(CHAIN, snapshot_at(tip + 1).unwrap())
+            .unwrap();
+    }
+    println!("{accepted} of 60 snapshots won the race");
+    drop(store);
+    assert!(IndexerStore::open(dir.path()).is_ok());
+}
+
+/// A directory that can be searched and written but not opened cannot be synced either, so this
+/// is a real sync failure. Root ignores the mode: callers skip if the directory still opens.
+#[cfg(unix)]
+const NO_SYNC: u32 = 0o300;
+
+#[cfg(unix)]
+fn set_mode(dir: &Path, mode: u32) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
+}
+
+/// The rename may have happened although the publish failed, so either file can be on disk.
+#[cfg(unix)]
+#[test]
+fn a_publish_whose_directory_sync_failed_keeps_the_rows_of_both_snapshots() {
+    let tip = START + 400;
+    let base = tip - WINDOW;
+    let dir = TempDir::new().unwrap();
+    let store = pruned_store(dir.path(), tip).unwrap();
+    let snapshots = dir.path().join("snapshots");
+    set_mode(&snapshots, NO_SYNC).unwrap();
+    if std::fs::File::open(&snapshots).is_ok() {
+        return;
+    }
+    let result = store.publish_snapshot(CHAIN, snapshot_at(base).unwrap());
+    set_mode(&snapshots, 0o700).unwrap();
+    assert!(matches!(result, Err(IndexerError::Io(_))));
+    append(&store, tip + 1, tip + 40).unwrap();
+    drop(store);
+    let store = open(dir.path()).unwrap();
+    let active = store.active_snapshot(CHAIN).unwrap();
+    assert_eq!(active.header.block_number, tip + 40);
+}
+
+/// An earlier process may have died between renaming the snapshot and syncing its directory.
+#[cfg(unix)]
+#[test]
+fn opening_syncs_the_snapshot_directory_before_trusting_the_file() {
+    let tip = START + 400;
+    let dir = TempDir::new().unwrap();
+    drop(pruned_store(dir.path(), tip).unwrap());
+    let snapshots = dir.path().join("snapshots");
+    set_mode(&snapshots, NO_SYNC).unwrap();
+    if std::fs::File::open(&snapshots).is_ok() {
+        return;
+    }
+    let opened = IndexerStore::open(dir.path());
+    set_mode(&snapshots, 0o700).unwrap();
+    assert!(matches!(opened, Err(IndexerError::Io(_))));
+}
+
+#[test]
+fn a_hole_inside_the_kept_rows_is_not_mistaken_for_pruning() {
+    let tip = START + 400;
+    let hole = tip - 100;
+    let dir = TempDir::new().unwrap();
+    let store = pruned_store(dir.path(), tip).unwrap();
+    append(&store, tip + 1, tip + 5).unwrap();
+    drop(store);
+    {
+        let table = redb::TableDefinition::<(u64, u64), &[u8]>::new("blocks");
+        let db = redb::Database::open(dir.path().join("index.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        let key = (CHAIN.chain_id().0, hole);
+        let removed = txn
+            .open_table(table)
+            .unwrap()
+            .remove(key)
+            .unwrap()
+            .is_some();
+        assert!(removed);
+        txn.commit().unwrap();
+    }
+    // Leaves the checkpoint at `tip`, above the hole, so opening does not read past it.
+    let store = open(dir.path()).unwrap();
+    append(&store, tip + 6, tip + 7).unwrap();
+    let _ = store
+        .set_active_snapshot_in_memory(CHAIN, snapshot_at(hole).unwrap())
+        .unwrap();
+    assert!(refused(&store.reconcile_snapshot_with_journal(CHAIN)));
+}
+
+#[tokio::test]
+async fn each_chain_prunes_to_its_own_configured_depth_and_not_before_it_is_known() {
+    let tip = START + 400;
+    let dir = TempDir::new().unwrap();
+    let store = IndexerStore::open(dir.path()).unwrap();
+    let chains = [CHAIN, OTHER_CHAIN];
+    for chain in chains {
+        let publish = |block| store.publish_snapshot(chain, snapshot_on(chain, block).unwrap());
+        let _ = publish(START).unwrap();
+        append_on(&store, chain, START, tip - 1).unwrap();
+        let _ = publish(tip - 1).unwrap();
+        append_on(&store, chain, tip, tip).unwrap();
+        let _ = publish(tip).unwrap();
+        // No engine has named a depth yet.
+        assert_eq!(oldest_on(&store, chain, tip).unwrap(), Some(START));
+    }
+    let node = forked_node(tip, u64::MAX).await.unwrap();
+    for (chain, depth) in [(CHAIN, 8), (OTHER_CHAIN, 150)] {
+        let engine = DeltaSyncEngine::new(&node, &store, config(depth));
+        let _ = engine.sync_to_head(chain).await.unwrap();
+    }
+    for (chain, kept) in [(CHAIN, 16), (OTHER_CHAIN, 300)] {
+        append_on(&store, chain, tip + 1, tip + 1).unwrap();
+        let first = oldest_on(&store, chain, tip + 1).unwrap();
+        assert_eq!(first, Some((tip + 1 - kept).min(tip)));
+    }
+}
+
+/// The process killed by [`kill_9_with_the_snapshot_far_behind_replays_every_block`]; a no-op in
+/// the suite itself.
+#[test]
+fn store_crash_child() {
+    let Some(dir) = std::env::var_os(CRASH_DIR) else {
+        return;
+    };
+    let store = open(Path::new(&dir)).unwrap();
+    let mut tip = START;
+    loop {
+        append(&store, tip + 1, tip + 16).unwrap();
+        tip += 16;
+        println!("tip {tip}");
+    }
+}
+
+#[test]
+fn kill_9_with_the_snapshot_far_behind_replays_every_block() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = open(dir.path()).unwrap();
+        let _ = store
+            .publish_snapshot(CHAIN, snapshot_at(START).unwrap())
+            .unwrap();
+        append(&store, START, START).unwrap();
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "store_crash_child", "--nocapture"])
+        .env(CRASH_DIR, dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Well past the window, with no snapshot written since `START`.
+    let acknowledged = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| line.rsplit_once("tip ")?.1.parse::<u64>().ok())
+        .find(|tip| *tip > START + 2 * WINDOW)
+        .unwrap();
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success(), "the child must be killed");
+
+    let store = open(dir.path()).unwrap();
+    let active = store.active_snapshot(CHAIN).unwrap();
+    let tip = active.header.block_number;
+    assert!(tip >= acknowledged, "a committed append is lost");
+    assert_eq!(active.uni_v2.reserve0.first(), Some(&u128::from(tip)));
+    assert_eq!(oldest(&store, tip).unwrap(), Some(START));
+
+    // Opening published a fresh snapshot, so the next append may prune.
+    append(&store, tip + 1, tip + 1).unwrap();
+    assert_eq!(oldest(&store, tip + 1).unwrap(), Some(tip + 1 - WINDOW));
+}

@@ -418,6 +418,8 @@ impl<'a> DeltaSyncEngine<'a> {
         // Strictly serialize reconciliation, reorg rollback, and per-block commits per chain (`R2-M3`).
         let chain_lock = self.store.chain_sync_lock(chain);
         let _chain_guard = chain_lock.lock().await;
+        self.store
+            .retain_journal_for_reorg_depth(chain, self.config.max_reorg_depth);
 
         // Reconcile any ahead-of-snapshot committed journal deltas first (`M8` / `R2-M3`).
         let active = self
