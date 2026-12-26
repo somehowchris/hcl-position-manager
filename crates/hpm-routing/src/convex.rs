@@ -3075,7 +3075,10 @@ impl Stage3PathModelCache {
             return None; // Cyclic hop dependency across paths -> fall back to PoolStateOverlay.
         }
 
-        // Pre-index each hop's user `(path_idx, leg_idx)` list for fast zero-alloc sweeps.
+        // Pre-index each hop's user `(path_idx, leg_idx)` list in canonical sequential replay
+        // order (`p_0 < p_1 < ...`) for fast zero-alloc sweeps, and flag shared nonterminal hops
+        // (where `replay_split_sequential` updates pool reserves between paths feeding diverging
+        // downstream legs).
         let mut hop_users: SmallVec<[HopUserList; 64]> = SmallVec::with_capacity(num_hops);
         for _ in 0..num_hops {
             hop_users.push(SmallVec::new());
@@ -3085,6 +3088,25 @@ impl Stage3PathModelCache {
                 if let Some(users) = hop_users.get_mut(h) {
                     users.push((p_idx, leg));
                 }
+            }
+        }
+        let mut hop_is_nonterminal_shared: SmallVec<[bool; 64]> = SmallVec::with_capacity(num_hops);
+        let mut hop_user_offsets: SmallVec<[usize; 64]> = SmallVec::with_capacity(num_hops);
+        let mut total_shared_nonterminal_users = 0usize;
+        let mut has_shared_nonterminal = false;
+        for users in &hop_users {
+            let is_nonterminal_shared = users.len() > 1
+                && users.iter().any(|&(p_idx, leg)| {
+                    path_hop_ids
+                        .get(p_idx)
+                        .is_some_and(|ids| leg.saturating_add(1) < ids.len())
+                });
+            hop_is_nonterminal_shared.push(is_nonterminal_shared);
+            hop_user_offsets.push(total_shared_nonterminal_users);
+            if is_nonterminal_shared {
+                has_shared_nonterminal = true;
+                total_shared_nonterminal_users =
+                    total_shared_nonterminal_users.saturating_add(users.len());
             }
         }
 
@@ -3180,50 +3202,117 @@ impl Stage3PathModelCache {
                     row[0] = a * total_f;
                 }
             }
-            let mut hop_x: SmallVec<[f64; 64]> = SmallVec::from_elem(0.0, num_hops);
-            let mut hop_avg: SmallVec<[f64; 64]> = SmallVec::from_elem(0.0, num_hops);
             let mut hop_deriv: SmallVec<[f64; 64]> = SmallVec::from_elem(0.0, num_hops);
+            let mut user_g_pairs: SmallVec<[(f64, f64); 128]> = if need_grad {
+                SmallVec::from_elem((0.0, 0.0), total_shared_nonterminal_users)
+            } else {
+                SmallVec::new()
+            };
 
             for &h in &topo {
                 let Some(cidx) = curve_idx_buf.get(h).copied().flatten() else {
                     continue;
                 };
-                let users = hop_users.get(h).map_or(&[][..], SmallVec::as_slice);
-                let mut total_x = 0.0_f64;
-                for &(p_idx, leg) in users {
-                    if let Some(v) = leg_flow.get(p_idx).and_then(|r| r.get(leg)) {
-                        total_x += *v;
-                    }
-                }
-                if total_x <= 1e-18 && !need_grad {
+                let Some((_, curve)) = hop_curves.get(cidx) else {
                     continue;
-                }
-                let (y, g) = hop_curves
-                    .get(cidx)
-                    .map_or((0.0, 0.0), |(_, c)| c.eval_out_and_deriv(total_x));
-                let avg = if total_x > 1e-18 { y / total_x } else { g };
-                if let Some(sx) = hop_x.get_mut(h) {
-                    *sx = total_x;
-                }
-                if let Some(sa) = hop_avg.get_mut(h) {
-                    *sa = avg;
-                }
-                if let Some(sg) = hop_deriv.get_mut(h) {
-                    *sg = g;
-                }
-                if total_x > 1e-18 {
+                };
+                let users = hop_users.get(h).map_or(&[][..], SmallVec::as_slice);
+                if users.len() == 1 {
+                    let Some(&(p_idx, leg)) = users.first() else {
+                        continue;
+                    };
+                    let fin = leg_flow
+                        .get(p_idx)
+                        .and_then(|r| r.get(leg))
+                        .copied()
+                        .unwrap_or(0.0);
+                    if fin <= 0.0 && !(need_grad && ready_buf.get(p_idx).copied().unwrap_or(false))
+                    {
+                        continue;
+                    }
+                    let (y, g) = curve.eval_out_and_deriv(fin);
+                    if let Some(sg) = hop_deriv.get_mut(h) {
+                        *sg = g;
+                    }
+                    if fin > 0.0
+                        && let Some(dst_slot) = leg_flow
+                            .get_mut(p_idx)
+                            .and_then(|r| r.get_mut(leg.saturating_add(1)))
+                    {
+                        *dst_slot = y;
+                    }
+                } else if !hop_is_nonterminal_shared.get(h).copied().unwrap_or(false) {
+                    // Shared terminal hop: sequential incremental outputs telescope to exact
+                    // `F_h(sum_j x_j)` with identical marginal derivative `F'_h(sum_j x_j)`.
+                    let mut total_x = 0.0_f64;
                     for &(p_idx, leg) in users {
+                        if let Some(v) = leg_flow.get(p_idx).and_then(|r| r.get(leg)) {
+                            total_x += *v;
+                        }
+                    }
+                    if total_x <= 0.0 && !need_grad {
+                        continue;
+                    }
+                    let (y, g) = curve.eval_out_and_deriv(total_x);
+                    if let Some(sg) = hop_deriv.get_mut(h) {
+                        *sg = g;
+                    }
+                    if total_x > 0.0 {
+                        let avg = y / total_x;
+                        for &(p_idx, leg) in users {
+                            let fin = leg_flow
+                                .get(p_idx)
+                                .and_then(|r| r.get(leg))
+                                .copied()
+                                .unwrap_or(0.0);
+                            if fin > 0.0
+                                && let Some(dst_slot) = leg_flow
+                                    .get_mut(p_idx)
+                                    .and_then(|r| r.get_mut(leg.saturating_add(1)))
+                            {
+                                *dst_slot = fin * avg;
+                            }
+                        }
+                    }
+                } else {
+                    // Shared nonterminal hop: exact sequential replay pricing `y_j = F_h(C_{j+1})
+                    // - F_h(C_j)` in canonical path order `p_0 < p_1 < ...`, matching
+                    // `replay_split_sequential` verbatim.
+                    let base_off = hop_user_offsets.get(h).copied().unwrap_or(0);
+                    let mut cum_x = 0.0_f64;
+                    let mut prev_y = 0.0_f64;
+                    let mut prev_g = if need_grad {
+                        curve.eval_out_and_deriv(0.0).1
+                    } else {
+                        0.0
+                    };
+                    for (u_pos, &(p_idx, leg)) in users.iter().enumerate() {
                         let fin = leg_flow
                             .get(p_idx)
                             .and_then(|r| r.get(leg))
                             .copied()
                             .unwrap_or(0.0);
-                        if fin > 0.0
-                            && let Some(dst_slot) = leg_flow
+                        if fin > 0.0 {
+                            cum_x += fin;
+                            let (y_cum, g_cum) = curve.eval_out_and_deriv(cum_x);
+                            if let Some(dst_slot) = leg_flow
                                 .get_mut(p_idx)
                                 .and_then(|r| r.get_mut(leg.saturating_add(1)))
+                            {
+                                *dst_slot = (y_cum - prev_y).max(0.0);
+                            }
+                            if need_grad
+                                && let Some(slot) =
+                                    user_g_pairs.get_mut(base_off.saturating_add(u_pos))
+                            {
+                                *slot = (prev_g, g_cum);
+                            }
+                            prev_y = y_cum;
+                            prev_g = g_cum;
+                        } else if need_grad
+                            && let Some(slot) = user_g_pairs.get_mut(base_off.saturating_add(u_pos))
                         {
-                            *dst_slot = fin * avg;
+                            *slot = (prev_g, prev_g);
                         }
                     }
                 }
@@ -3241,6 +3330,8 @@ impl Stage3PathModelCache {
             if let Some(grad) = grad_out {
                 let mut leg_adj: SmallVec<[[f64; 5]; MAX_CANDIDATE_PATHS]> =
                     SmallVec::from_elem([0.0; 5], k);
+                let mut force_realize: SmallVec<[bool; MAX_CANDIDATE_PATHS]> =
+                    SmallVec::from_elem(false, k);
                 for (p_idx, p_ids) in path_hop_ids.iter().enumerate() {
                     if ready_buf.get(p_idx).copied().unwrap_or(false)
                         && let Some(slot) =
@@ -3254,47 +3345,57 @@ impl Stage3PathModelCache {
                         continue;
                     }
                     let users = hop_users.get(h).map_or(&[][..], SmallVec::as_slice);
-                    let total_x = hop_x.get(h).copied().unwrap_or(0.0);
-                    let avg = hop_avg.get(h).copied().unwrap_or(0.0);
-                    let g = hop_deriv.get(h).copied().unwrap_or(0.0);
-                    let bar_adj = if total_x > 1e-18 {
-                        let mut weighted = 0.0_f64;
-                        for &(p_idx, leg) in users {
-                            let fin = leg_flow
+                    if hop_is_nonterminal_shared.get(h).copied().unwrap_or(false) {
+                        // Exact reverse-mode adjoint of sequential incremental pricing:
+                        // `dJ/dx_j = a_out[j] * g_{j+1} + sum_{i > j} a_out[i] * (g_{i+1} - g_i)`.
+                        let base_off = hop_user_offsets.get(h).copied().unwrap_or(0);
+                        let mut suffix_shift = 0.0_f64;
+                        let mut saw_neg_adj = false;
+                        for (u_pos, &(p_idx, leg)) in users.iter().enumerate().rev() {
+                            let (g_before, g_after) = user_g_pairs
+                                .get(base_off.saturating_add(u_pos))
+                                .copied()
+                                .unwrap_or((0.0, 0.0));
+                            let a_out = leg_adj
                                 .get(p_idx)
-                                .and_then(|r| r.get(leg))
+                                .and_then(|r| r.get(leg.saturating_add(1)))
                                 .copied()
                                 .unwrap_or(0.0);
-                            if fin > 0.0 {
-                                let a_out = leg_adj
-                                    .get(p_idx)
-                                    .and_then(|r| r.get(leg.saturating_add(1)))
-                                    .copied()
-                                    .unwrap_or(0.0);
-                                weighted = fin.mul_add(a_out, weighted);
+                            if a_out < 0.0 {
+                                saw_neg_adj = true;
+                            }
+                            if ready_buf.get(p_idx).copied().unwrap_or(false)
+                                && let Some(slot) =
+                                    leg_adj.get_mut(p_idx).and_then(|r| r.get_mut(leg))
+                            {
+                                *slot = a_out.mul_add(g_after, suffix_shift);
+                            }
+                            suffix_shift = a_out.mul_add(g_after - g_before, suffix_shift);
+                        }
+                        if saw_neg_adj {
+                            for &(p_idx, _) in users {
+                                if !ready_buf.get(p_idx).copied().unwrap_or(false)
+                                    && let Some(slot) = force_realize.get_mut(p_idx)
+                                {
+                                    *slot = true;
+                                }
                             }
                         }
-                        weighted / total_x
                     } else {
-                        0.0
-                    };
-                    let coupled_term = bar_adj * (g - avg);
-                    for &(p_idx, leg) in users {
-                        if !ready_buf.get(p_idx).copied().unwrap_or(false) {
-                            continue;
-                        }
-                        let a_out = leg_adj
-                            .get(p_idx)
-                            .and_then(|r| r.get(leg.saturating_add(1)))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let a_in = if total_x > 1e-18 {
-                            a_out.mul_add(avg, coupled_term)
-                        } else {
-                            a_out * g
-                        };
-                        if let Some(slot) = leg_adj.get_mut(p_idx).and_then(|r| r.get_mut(leg)) {
-                            *slot = a_in;
+                        let g = hop_deriv.get(h).copied().unwrap_or(0.0);
+                        for &(p_idx, leg) in users {
+                            if !ready_buf.get(p_idx).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let a_out = leg_adj
+                                .get(p_idx)
+                                .and_then(|r| r.get(leg.saturating_add(1)))
+                                .copied()
+                                .unwrap_or(0.0);
+                            if let Some(slot) = leg_adj.get_mut(p_idx).and_then(|r| r.get_mut(leg))
+                            {
+                                *slot = a_out * g;
+                            }
                         }
                     }
                 }
@@ -3305,10 +3406,13 @@ impl Stage3PathModelCache {
                             .and_then(|r| r.first())
                             .copied()
                             .unwrap_or(0.0)
+                    } else if force_realize.get(p_idx).copied().unwrap_or(false) {
+                        f64::INFINITY
                     } else {
-                        // Exact upper bound (`grad_true[p] <= spot_rate[p]`) with 0.5% cushion for
-                        // secant-vs-tangent discretization at `eps_in`; triggers lazy realization
-                        // ONLY if this path can beat the active simplex!
+                        // Exact upper bound (`grad_true[p] <= spot_rate[p]`) when downstream
+                        // adjoints are nonnegative, with 0.5% cushion for discretization at
+                        // `eps_in`; triggers lazy realization ONLY if this path can beat the
+                        // active simplex!
                         spot_rates.get(p_idx).copied().unwrap_or(0.0) * 1.005
                     };
                 }
@@ -3460,7 +3564,12 @@ impl Stage3PathModelCache {
         }
 
         let iters = fw_steps.max(1);
-        quantize_ranked_allocs(&alpha, 1e-4).map(|out| (out, iters))
+        let order = if has_shared_nonterminal {
+            AllocOrder::PreservePathIndex
+        } else {
+            AllocOrder::ByWeightDesc
+        };
+        quantize_ranked_allocs_ordered(&alpha, 1e-4, order).map(|out| (out, iters))
     }
 }
 
@@ -3583,7 +3692,21 @@ fn fw_line_search_in_place(
     (best_gamma, best_cand_obj)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllocOrder {
+    ByWeightDesc,
+    PreservePathIndex,
+}
+
 fn quantize_ranked_allocs(allocs: &[f64], rel_threshold: f64) -> Option<IndexedWeights> {
+    quantize_ranked_allocs_ordered(allocs, rel_threshold, AllocOrder::ByWeightDesc)
+}
+
+fn quantize_ranked_allocs_ordered(
+    allocs: &[f64],
+    rel_threshold: f64,
+    order: AllocOrder,
+) -> Option<IndexedWeights> {
     let alloc_sum: f64 = allocs.iter().copied().sum();
     if alloc_sum <= 0.0 {
         return None;
@@ -3596,13 +3719,19 @@ fn quantize_ranked_allocs(allocs: &[f64], rel_threshold: f64) -> Option<IndexedW
         .filter(|(_, a)| *a > cutoff)
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(8);
+    if order == AllocOrder::PreservePathIndex {
+        // Shared nonterminal hops are priced in canonical sequential replay order (`p_0 < p_1`),
+        // so preserve that exact path order after keeping the top-8 weights.
+        ranked.sort_unstable_by_key(|&(idx, _)| idx);
+    }
 
-    let kept_sum: f64 = ranked.iter().take(8).map(|(_, a)| *a).sum();
+    let kept_sum: f64 = ranked.iter().map(|(_, a)| *a).sum();
     if kept_sum <= 0.0 {
         return None;
     }
     let mut out: IndexedWeights = SmallVec::new();
-    for (idx, a) in ranked.into_iter().take(8) {
+    for (idx, a) in ranked {
         let w = f64_fraction_to_weight(a / kept_sum, SPLIT_WEIGHT_SCALE);
         if w > 0 {
             out.push((idx, w));
@@ -4940,7 +5069,12 @@ impl Direct1dEdge {
             }
             Direct1dEdgeKind::PiecewiseLinear { segs, max_in } => {
                 let upper = max_budget.min(*max_in);
-                let tol = lambda.abs().max(self.spot_rate) * 1e-12;
+                if lambda <= 0.0 {
+                    let total_w: f64 = segs.iter().map(|s| s.width).sum();
+                    let w = total_w.min(upper);
+                    return (w, w);
+                }
+                let tol = lambda.abs() * 1e-12;
                 let mut x_lo = 0.0_f64;
                 let mut x_hi = 0.0_f64;
                 for seg in segs {
@@ -5065,7 +5199,12 @@ fn build_hypograph_envelope_segments(
     max_in: f64,
     max_out: f64,
 ) -> Option<(SmallVec<[DirectLinearSeg; 10]>, f64)> {
-    if cuts.is_empty() || max_in <= 0.0 || max_out <= 0.0 {
+    if cuts.is_empty()
+        || !max_in.is_finite()
+        || !max_out.is_finite()
+        || max_in <= 0.0
+        || max_out <= 0.0
+    {
         return None;
     }
     // Collect normalized lines `(slope, intercept)` including horizontal cap `y <= max_out`,
@@ -5084,10 +5223,19 @@ fn build_hypograph_envelope_segments(
     // maintain stack of `(x_start, a, b)` with strictly increasing `x_start`.
     let mut env: SmallVec<[(f64, f64, f64); 12]> = SmallVec::new();
     for (a, b) in lines {
-        if let Some(&(_, prev_a, _)) = env.last()
-            && (prev_a - a).abs() <= 1e-15 * prev_a.abs().max(1.0)
-        {
-            continue;
+        if let Some(&(_, prev_a, prev_b)) = env.last() {
+            // Never merge a horizontal cap (`slope == 0.0`) with a positive slope (`slope > 0.0`),
+            // and compare positive slopes strictly scale-relative so small unit ratios (e.g.
+            // 18-decimal -> 6-decimal pairs at `1e-18` vs `5e-19`) remain distinct. Only skip a
+            // duplicate-slope line when its intercept is >= `prev_b` (strictly dominated).
+            let duplicate_dominated = if prev_a == 0.0 || a == 0.0 {
+                prev_a == 0.0 && a == 0.0
+            } else {
+                (prev_a - a).abs() <= 1e-12 * prev_a.abs().max(a.abs()) && b >= prev_b
+            };
+            if duplicate_dominated {
+                continue;
+            }
         }
         loop {
             let Some(&(x_prev, a_prev, b_prev)) = env.last() else {
@@ -5095,10 +5243,17 @@ fn build_hypograph_envelope_segments(
                 break;
             };
             let denom = a_prev - a;
-            if denom <= 1e-30 {
+            if denom <= 0.0 {
                 break;
             }
             let x_inter = (b - b_prev) / denom;
+            if !x_inter.is_finite() {
+                if b < b_prev {
+                    env.pop();
+                    continue;
+                }
+                break;
+            }
             if x_inter <= x_prev {
                 env.pop();
             } else {
@@ -5109,7 +5264,13 @@ fn build_hypograph_envelope_segments(
             }
         }
     }
-    // Ensure y(0) == 0 (the first active line may have small positive intercept; ignore negative x).
+    // `Direct1dEdgeKind::PiecewiseLinear::eval_out` integrates segment slopes from `y(0) = 0`;
+    // fall back to Clarabel if the active envelope has a nonzero positive intercept at `x = 0`.
+    let first_b = env.first().map_or(0.0, |&(_, _, b0)| b0);
+    if first_b > max_out * 1e-12 {
+        return None;
+    }
+    let width_eps = max_in * 1e-12;
     let mut segs: SmallVec<[DirectLinearSeg; 10]> = SmallVec::new();
     for idx in 0..env.len() {
         let Some(&(x0, slope, _)) = env.get(idx) else {
@@ -5120,7 +5281,7 @@ fn build_hypograph_envelope_segments(
             .map_or(max_in, |&(nx, _, _)| nx.min(max_in));
         let start = x0.max(0.0);
         let width = x1 - start;
-        if width > 1e-18 && slope > 0.0 {
+        if width > width_eps && slope > 0.0 {
             segs.push(DirectLinearSeg { width, slope });
         }
     }
@@ -5189,7 +5350,11 @@ fn extract_direct_1d_edges(
                     } else {
                         f64::INFINITY
                     };
-                    let spot_rate = (*gamma0 * *r1) / (*r0).max(1e-18);
+                    let spot_rate = if *r0 > 0.0 {
+                        (*gamma0 * *r1) / *r0
+                    } else {
+                        0.0
+                    };
                     if spot_rate.is_finite() && spot_rate > 0.0 {
                         edges.push(Direct1dEdge {
                             col_in,
@@ -5227,7 +5392,11 @@ fn extract_direct_1d_edges(
                     } else {
                         f64::INFINITY
                     };
-                    let spot_rate = (*gamma1 * *r0) / (*r1).max(1e-18);
+                    let spot_rate = if *r1 > 0.0 {
+                        (*gamma1 * *r0) / *r1
+                    } else {
+                        0.0
+                    };
                     if spot_rate.is_finite() && spot_rate > 0.0 {
                         edges.push(Direct1dEdge {
                             col_in,
@@ -5280,7 +5449,11 @@ fn extract_direct_1d_edges(
                         ),
                         SocpDirection::OneForZeroOnly => continue,
                     };
-                    let spot_rate = (*gamma * r1 * w0) / (r0 * w1).max(1e-18);
+                    let spot_rate = if r0 > 0.0 && w1 > 0.0 {
+                        (*gamma * r1 * w0) / (r0 * w1)
+                    } else {
+                        0.0
+                    };
                     if spot_rate.is_finite() && spot_rate > 0.0 {
                         edges.push(Direct1dEdge {
                             col_in,
@@ -5309,7 +5482,11 @@ fn extract_direct_1d_edges(
                         ),
                         SocpDirection::ZeroForOneOnly => continue,
                     };
-                    let spot_rate = (*gamma * r0 * w1) / (r1 * w0).max(1e-18);
+                    let spot_rate = if r1 > 0.0 && w0 > 0.0 {
+                        (*gamma * r0 * w1) / (r1 * w0)
+                    } else {
+                        0.0
+                    };
                     if spot_rate.is_finite() && spot_rate > 0.0 {
                         edges.push(Direct1dEdge {
                             col_in,
@@ -5414,7 +5591,7 @@ fn solve_1d_kkt_allocations(
             hi = mid;
             break;
         }
-        if (hi - lo) <= hi.abs().max(1e-30) * 1e-12 {
+        if (hi - lo) <= hi.abs() * 1e-12 {
             break;
         }
     }
@@ -5429,7 +5606,7 @@ fn solve_1d_kkt_allocations(
         ranges.push(r);
     }
     let span = sum_hi - sum_lo;
-    let t = if span > 1e-18 {
+    let t = if span > amount_in * 1e-15 && span > 0.0 {
         ((amount_in - sum_lo) / span).clamp(0.0, 1.0)
     } else {
         0.0
@@ -5467,17 +5644,13 @@ fn solve_1d_kkt_conic(
         return None;
     }
     let (_, allocs, total_out, iters) = solve_1d_kkt_allocations(&edges, amount_in)?;
-    let s_src = token_scales
-        .get(src_local)
-        .copied()
-        .unwrap_or(1.0)
-        .max(1e-18);
-    let s_dst = token_scales
-        .get(dst_local)
-        .copied()
-        .unwrap_or(1.0)
-        .max(1e-18);
+    let s_src = token_scales.get(src_local).copied().unwrap_or(1.0);
+    let s_dst = token_scales.get(dst_local).copied().unwrap_or(1.0);
+    if !s_src.is_finite() || s_src <= 0.0 || !s_dst.is_finite() || s_dst <= 0.0 {
+        return None;
+    }
     let mut sol_x = vec![0.0_f64; total_vars];
+    let mut used_in = 0.0_f64;
     for (e, &x_native) in edges.iter().zip(allocs.iter()) {
         if x_native <= 0.0 {
             continue;
@@ -5486,6 +5659,7 @@ fn solve_1d_kkt_conic(
         if y_native <= 0.0 {
             continue;
         }
+        used_in += x_native;
         if let Some(slot) = sol_x.get_mut(e.col_in) {
             *slot = x_native / s_src;
         }
@@ -5496,7 +5670,7 @@ fn solve_1d_kkt_conic(
     let psi_src_col = total_vars.saturating_sub(2);
     let psi_dst_col = total_vars.saturating_sub(1);
     if let Some(slot) = sol_x.get_mut(psi_src_col) {
-        *slot = -(amount_in / s_src);
+        *slot = -(used_in / s_src);
     }
     let obj_out_scaled = total_out / s_dst;
     if let Some(slot) = sol_x.get_mut(psi_dst_col) {
@@ -8148,5 +8322,227 @@ mod tests {
             replayed.total_amount_out,
             direct_quote
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs 3-pool shared-nonterminal CP fixture and verifies exact 312e6 sequential replay parity in both path orderings"
+    )]
+    fn coupled_fw_preserves_exact_sequential_pricing_for_shared_nonterminal_prefix() {
+        // Codex P2 #1 counterexample (scaled by 1e6 to eliminate integer truncation):
+        //   input = 100e6
+        //   Pool 0 (shared nonterminal prefix, 0-fee CP): (100e6, 100e6)  [T0 -> T1]
+        //   Pool 1 (downstream leg A, 0-fee CP):          (10e6, 324e6)   [T1 -> T2]
+        //   Pool 2 (downstream leg B, 0-fee CP):          (10e6, 100e6)   [T1 -> T2]
+        // Proportional prefix pricing picks ~70/30 -> replays to ~307.565e6.
+        // Exact sequential pricing picks ~53.846/46.154 (or ~17.647/82.353 when reversed) ->
+        // replays to the global sequential optimum 312.0e6!
+        let scale = 1_000_000u128;
+        let tokens = vec![
+            make_token_meta(1, 6, scale),
+            make_token_meta(2, 6, scale),
+            make_token_meta(3, 6, scale),
+        ];
+        let flags = PoolFlags::default();
+        let csr = PoolGraphCsr::build(
+            3,
+            &[
+                &[TokenId(0), TokenId(1)],
+                &[TokenId(1), TokenId(2)],
+                &[TokenId(1), TokenId(2)],
+            ],
+            vec![
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 2,
+                },
+            ],
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(make_test_block()),
+            tokens,
+            csr,
+            bitmaps,
+        );
+        snap.uni_v2
+            .pool_ids
+            .extend_from_slice(&[PoolId(0), PoolId(1), PoolId(2)]);
+        snap.uni_v2.addresses.extend_from_slice(&[
+            AddressBytes::from(Address::repeat_byte(70)),
+            AddressBytes::from(Address::repeat_byte(71)),
+            AddressBytes::from(Address::repeat_byte(72)),
+        ]);
+        snap.uni_v2
+            .reserve0
+            .extend_from_slice(&[100 * scale, 10 * scale, 10 * scale]);
+        snap.uni_v2
+            .reserve1
+            .extend_from_slice(&[100 * scale, 324 * scale, 100 * scale]);
+        snap.uni_v2.fee_bps.extend_from_slice(&[0, 0, 0]);
+        snap.uni_v2
+            .gas_overhead
+            .extend_from_slice(&[90_000, 90_000, 90_000]);
+        snap.validate_invariants().unwrap();
+
+        let shared_prefix = PathHop {
+            pool_id: PoolId(0),
+            token_in: TokenId(0),
+            token_out: TokenId(1),
+        };
+        let path_big = CandidatePath {
+            hops: smallvec![
+                shared_prefix,
+                PathHop {
+                    pool_id: PoolId(1),
+                    token_in: TokenId(1),
+                    token_out: TokenId(2),
+                },
+            ],
+            heuristic_score: 100,
+        };
+        let path_small = CandidatePath {
+            hops: smallvec![
+                shared_prefix,
+                PathHop {
+                    pool_id: PoolId(2),
+                    token_in: TokenId(1),
+                    token_out: TokenId(2),
+                },
+            ],
+            heuristic_score: 80,
+        };
+        let amount_in = U256::from(100 * scale);
+
+        // Verify BOTH canonical orderings `[path_big, path_small]` AND `[path_small, path_big]`
+        // hit the exact `312e6` sequential optimum (strictly beating the `307.565e6` proportional
+        // split!).
+        for (label, paths) in [
+            ("big_then_small", [&path_big, &path_small]),
+            ("small_then_big", [&path_small, &path_big]),
+        ] {
+            let mut cache = Stage3PathModelCache::new(amount_in);
+            let mut hop_cache = PreparedHopQuoteCache::new(&snap);
+            let model_ids: Vec<usize> = paths
+                .iter()
+                .map(|p| usize::try_from(cache.intern_path_id(p)).unwrap())
+                .collect();
+            let (iw, iters) = cache
+                .solve_fw_coupled_f64(&snap, &paths, &model_ids, &mut hop_cache)
+                .expect("coupled f64 FW must solve shared-nonterminal CP prefix cleanly");
+            assert!(iters > 0);
+            let cand = materialize_split_candidate(
+                &paths,
+                &iw,
+                ConvexBackendUsed::DualDecompositionFrankWolfe,
+                iters,
+                0.0,
+            )
+            .unwrap();
+            let cand_refs: Vec<&CandidatePath> = cand.paths.iter().collect();
+            let amts =
+                crate::replay::quantize_split_amounts_u256(amount_in, &cand.weights, 0).unwrap();
+            let replayed =
+                crate::replay::replay_split_sequential(&snap, Chain::Base, &cand_refs, &amts, 50)
+                    .unwrap();
+            assert!(
+                replayed.total_amount_out >= U256::from(311_990_000u128),
+                "{label}: expected sequential optimum ~312_000_000, got {} (weights={:?})",
+                replayed.total_amount_out,
+                cand.weights
+            );
+            assert!(
+                replayed.total_amount_out <= U256::from(312_000_000u128),
+                "{label}: output {} cannot exceed exact analytical optimum 312_000_000",
+                replayed.total_amount_out
+            );
+        }
+    }
+
+    #[test]
+    fn direct_1d_kkt_hypograph_uses_scale_relative_slopes_and_preserves_small_slope_cap() {
+        // Codex P2 #2 counterexample: 18-decimal -> 6-decimal style tiny slopes (`1e-18` vs
+        // `5e-19`) with horizontal output cap `max_out = 550.0` at `max_in = 1e21`.
+        // An absolute `1e-15` slope tolerance merged `5e-19` and `0.0` into `1e-18`, reporting
+        // `1000.0` instead of `550.0`!
+        let cuts = vec![(1e-18_f64, 0.0_f64), (5e-19_f64, 50.0_f64)];
+        let max_in = 1e21_f64;
+
+        // Case 1: exact boundary cap `max_out = 550.0` (both positive-slope cuts active)
+        let (segs_550, spot_550) = build_hypograph_envelope_segments(&cuts, max_in, 550.0)
+            .expect("small-slope hypograph must build cleanly");
+        assert_eq!(segs_550.len(), 2, "must keep both 1e-18 and 5e-19 segments");
+        assert!((spot_550 - 1e-18).abs() <= 1e-30);
+
+        let build_model = |max_out: f64| -> Vec<ConicPoolModel> {
+            vec![ConicPoolModel {
+                pool_id: PoolId(0),
+                local_tokens: smallvec![0, 1],
+                token_ids: smallvec![TokenId(0), TokenId(1)],
+                col_offset: 0,
+                cone: PoolConeSpec::DirectedHypograph {
+                    edges: vec![HypographEdge {
+                        slot_in: 0,
+                        slot_out: 1,
+                        max_in,
+                        max_out,
+                        cuts: cuts.clone(),
+                    }],
+                },
+                series_hops: SmallVec::new(),
+            }]
+        };
+
+        // Compare 1D KKT direct solver directly against Clarabel on BOTH `max_out = 550.0`
+        // (second cut binds) and `max_out = 400.0` (horizontal cap `slope == 0.0` binds strictly
+        // before `max_in`)!
+        for (max_out, expected_out) in [(550.0_f64, 550.0_f64), (400.0_f64, 400.0_f64)] {
+            let models = build_model(max_out);
+            let token_scales = [max_in, expected_out];
+            let total_vars = 4usize; // 2 edge cols (in, out) + 2 psi cols (psi_src, psi_dst)
+            let (_, _, kkt_scaled_out) =
+                solve_1d_kkt_conic(&models, &token_scales, 0, 1, total_vars, max_in)
+                    .expect("1D KKT fast path must solve small-slope hypograph");
+            let kkt_native_out = kkt_scaled_out * token_scales[1];
+            assert!(
+                kkt_native_out <= max_out + 1e-9,
+                "1D KKT output {kkt_native_out} exceeded max_out {max_out}"
+            );
+            assert!(
+                (kkt_native_out - expected_out).abs() <= 1e-6 * expected_out,
+                "1D KKT output {kkt_native_out} diverged from exact optimum {expected_out}"
+            );
+
+            let (_, _, clarabel_scaled_out) = solve_conic_instance(
+                &models,
+                &token_scales,
+                2,
+                0,
+                1,
+                2,
+                total_vars,
+                SolveBudget::DETERMINISTIC,
+                &mut RoutingScratchpad::new(),
+            )
+            .expect("Clarabel reference solve must succeed");
+            let clarabel_native_out = clarabel_scaled_out * token_scales[1];
+            assert!(
+                (kkt_native_out - clarabel_native_out).abs() <= 1e-4 * expected_out,
+                "1D KKT ({kkt_native_out}) must match Clarabel ({clarabel_native_out}) for max_out={max_out}"
+            );
+        }
     }
 }
