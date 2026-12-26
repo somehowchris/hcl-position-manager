@@ -659,8 +659,16 @@ impl ExExIndexerEngine {
             )));
         }
 
+        let mut plan = BatchReceiptLogPlan::new(blocks, &diff.receipt_logs);
+        let mut scoped = BundleDiffView {
+            first_block: 0,
+            account_diffs: Vec::new(),
+            storage_diffs: Vec::new(),
+            deployed_codes: Vec::new(),
+            receipt_logs: Vec::new(),
+        };
         for frame in blocks {
-            let scoped = slice_receipt_logs_for_block(diff, frame.header.number);
+            plan.fill_for_block(frame.header.number, &mut scoped);
             let step = self.apply_committed_block_with_overlay(frame, &scoped, None)?;
             accumulate_step_outcome(&mut combined, step);
         }
@@ -1849,27 +1857,207 @@ fn push_unique_risk(out: &mut Vec<ProtocolRiskSignal>, signal: ProtocolRiskSigna
     }
 }
 
-fn slice_receipt_logs_for_block(diff: &BundleDiffView, block_number: u64) -> BundleDiffView {
-    let receipt_logs = diff
-        .receipt_logs
-        .iter()
-        .filter(|log| log.block_number == block_number)
-        .map(|log| CommittedReceiptLog {
-            block_number: log.block_number,
-            tx_index: log.tx_index,
-            tx_hash: log.tx_hash,
-            log_index: log.log_index,
-            address: log.address,
-            topics: log.topics.iter().copied().collect(),
-            data: Bytes::clone(&log.data),
-        })
-        .collect();
-    BundleDiffView {
-        first_block: block_number,
-        account_diffs: Vec::new(),
-        storage_diffs: Vec::new(),
-        deployed_codes: Vec::new(),
-        receipt_logs,
+#[inline]
+fn clone_receipt_log(log: &CommittedReceiptLog) -> CommittedReceiptLog {
+    CommittedReceiptLog {
+        block_number: log.block_number,
+        tx_index: log.tx_index,
+        tx_hash: log.tx_hash,
+        log_index: log.log_index,
+        address: log.address,
+        topics: smallvec::SmallVec::from_slice(&log.topics),
+        data: Bytes::clone(&log.data),
+    }
+}
+
+enum BucketLookup {
+    /// Strictly ascending contiguous block heights `[first_block, first_block + len)`.
+    Contiguous { first_block: u64, len: usize },
+    /// Arbitrary block heights (gapped, out-of-order, or containing duplicate heights).
+    Mapped(HashMap<u64, usize>),
+}
+
+impl BucketLookup {
+    #[inline]
+    fn slot(&self, block_number: u64) -> Option<usize> {
+        match self {
+            Self::Contiguous { first_block, len } => {
+                let offset = block_number.checked_sub(*first_block)?;
+                let slot = usize::try_from(offset).ok()?;
+                (slot < *len).then_some(slot)
+            }
+            Self::Mapped(map) => map.get(&block_number).copied(),
+        }
+    }
+}
+
+/// `O(L + B)` per-block receipt log partitioner with single-buffer reuse across a committed batch.
+enum BatchReceiptLogPlan<'a> {
+    /// No receipt logs match any block in the batch (`0` scans, `0` allocations).
+    Empty,
+    /// Strictly ascending `blocks` and non-decreasing `logs` by `block_number`: single forward
+    /// cursor with zero partition allocations.
+    SortedMonotonic {
+        logs: &'a [CommittedReceiptLog],
+        cursor: usize,
+    },
+    /// Compressed sparse row (CSR) bucket fallback for unsorted logs or non-monotonic / duplicate
+    /// block heights. Preserves exact original log ordering and replays full buckets for duplicate
+    /// block heights without consuming them.
+    Bucketed {
+        logs: &'a [CommittedReceiptLog],
+        lookup: BucketLookup,
+        offsets: Vec<usize>,
+        indices: Vec<usize>,
+    },
+}
+
+impl<'a> BatchReceiptLogPlan<'a> {
+    fn new(blocks: &[CanonicalBlockFrame], logs: &'a [CommittedReceiptLog]) -> Self {
+        if logs.is_empty() || blocks.is_empty() {
+            return Self::Empty;
+        }
+
+        let mut blocks_strictly_ascending = true;
+        let mut blocks_contiguous = true;
+        let mut prev_blk: Option<u64> = None;
+        for frame in blocks {
+            let blk = frame.header.number;
+            if let Some(prev) = prev_blk {
+                if blk <= prev {
+                    blocks_strictly_ascending = false;
+                    blocks_contiguous = false;
+                } else if prev.checked_add(1) != Some(blk) {
+                    blocks_contiguous = false;
+                }
+            }
+            prev_blk = Some(blk);
+        }
+
+        if blocks_strictly_ascending {
+            let mut logs_sorted = true;
+            let mut prev_log_blk = 0u64;
+            for log in logs {
+                if log.block_number < prev_log_blk {
+                    logs_sorted = false;
+                    break;
+                }
+                prev_log_blk = log.block_number;
+            }
+            if logs_sorted {
+                return Self::SortedMonotonic { logs, cursor: 0 };
+            }
+        }
+
+        let (lookup, num_buckets) = if blocks_contiguous {
+            let first_block = blocks.first().map_or(0, |f| f.header.number);
+            let len = blocks.len();
+            (BucketLookup::Contiguous { first_block, len }, len)
+        } else {
+            let mut map: HashMap<u64, usize> = HashMap::with_capacity(blocks.len());
+            let mut next_slot = 0usize;
+            for frame in blocks {
+                map.entry(frame.header.number).or_insert_with(|| {
+                    let slot = next_slot;
+                    next_slot = next_slot.saturating_add(1);
+                    slot
+                });
+            }
+            (BucketLookup::Mapped(map), next_slot)
+        };
+
+        let mut counts = vec![0usize; num_buckets];
+        let mut total_matched = 0usize;
+        for log in logs {
+            if let Some(slot) = lookup.slot(log.block_number)
+                && let Some(cnt) = counts.get_mut(slot)
+            {
+                *cnt = cnt.saturating_add(1);
+                total_matched = total_matched.saturating_add(1);
+            }
+        }
+        if total_matched == 0 {
+            return Self::Empty;
+        }
+
+        let mut offsets = Vec::with_capacity(num_buckets.saturating_add(1));
+        let mut acc = 0usize;
+        offsets.push(0);
+        for &cnt in &counts {
+            acc = acc.saturating_add(cnt);
+            offsets.push(acc);
+        }
+        if let Some(starts) = offsets.get(..num_buckets) {
+            counts.copy_from_slice(starts);
+        }
+        let mut indices = vec![0usize; total_matched];
+        for (log_idx, log) in logs.iter().enumerate() {
+            if let Some(slot) = lookup.slot(log.block_number)
+                && let Some(cursor) = counts.get_mut(slot)
+                && let Some(dst) = indices.get_mut(*cursor)
+            {
+                *dst = log_idx;
+                *cursor = cursor.saturating_add(1);
+            }
+        }
+
+        Self::Bucketed {
+            logs,
+            lookup,
+            offsets,
+            indices,
+        }
+    }
+
+    fn fill_for_block(&mut self, block_number: u64, out: &mut BundleDiffView) {
+        out.first_block = block_number;
+        out.receipt_logs.clear();
+        match self {
+            Self::Empty => {}
+            Self::SortedMonotonic { logs, cursor } => {
+                while let Some(log) = logs.get(*cursor) {
+                    if log.block_number < block_number {
+                        *cursor = cursor.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                let start = *cursor;
+                while let Some(log) = logs.get(*cursor) {
+                    if log.block_number == block_number {
+                        *cursor = cursor.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(slice) = logs.get(start..*cursor)
+                    && !slice.is_empty()
+                {
+                    out.receipt_logs.reserve(slice.len());
+                    out.receipt_logs.extend(slice.iter().map(clone_receipt_log));
+                }
+            }
+            Self::Bucketed {
+                logs,
+                lookup,
+                offsets,
+                indices,
+            } => {
+                if let Some(slot) = lookup.slot(block_number)
+                    && let (Some(&start), Some(&end)) =
+                        (offsets.get(slot), offsets.get(slot.saturating_add(1)))
+                    && let Some(bucket) = indices.get(start..end)
+                    && !bucket.is_empty()
+                {
+                    out.receipt_logs.reserve(bucket.len());
+                    for &log_idx in bucket {
+                        if let Some(log) = logs.get(log_idx) {
+                            out.receipt_logs.push(clone_receipt_log(log));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3581,6 +3769,321 @@ mod tests {
                 .any(|s| matches!(s.kind, ProtocolRiskKind::OracleAnomaly { .. })),
             "restored oracle baseline & watch_sets must detect OracleAnomaly after restart"
         );
+    }
+
+    fn mk_synthetic_receipt_log(block_number: u64, idx: u32) -> CommittedReceiptLog {
+        let mut addr_bytes = [0u8; 20];
+        addr_bytes[0] = 0x77;
+        let idx_be = idx.to_be_bytes();
+        addr_bytes[16] = idx_be[0];
+        addr_bytes[17] = idx_be[1];
+        addr_bytes[18] = idx_be[2];
+        addr_bytes[19] = idx_be[3];
+        let mut sig_word = [0u8; 32];
+        sig_word[0..8].copy_from_slice(&block_number.to_le_bytes());
+        sig_word[8..12].copy_from_slice(&idx.to_le_bytes());
+        let mut arg_word = [0u8; 32];
+        arg_word[0] = 0xAA;
+        arg_word[28..32].copy_from_slice(&idx_be);
+        let mut topics = smallvec::SmallVec::new();
+        topics.push(B256::from(sig_word));
+        topics.push(B256::from(arg_word));
+        CommittedReceiptLog {
+            block_number,
+            tx_index: idx / 4,
+            tx_hash: B256::from(sig_word),
+            log_index: idx,
+            address: Address::new(addr_bytes),
+            topics,
+            data: Bytes::from_static(b"exex_log_payload_0123456789abcdef"),
+        }
+    }
+
+    fn mk_bench_frames(chain: Chain, start_block: u64, count: usize) -> Vec<CanonicalBlockFrame> {
+        let mut frames = Vec::with_capacity(count);
+        let mut prev_hash = B256::repeat_byte(0x01);
+        for i in 0..count {
+            let blk = start_block.saturating_add(u64::try_from(i).unwrap_or(0));
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[0..8].copy_from_slice(&blk.to_le_bytes());
+            hash_bytes[31] = 0x55;
+            let hash = B256::from(hash_bytes);
+            frames.push(mk_frame(
+                chain,
+                blk,
+                prev_hash,
+                hash,
+                1_750_000_000u64.saturating_add(u64::try_from(i).unwrap_or(0)),
+            ));
+            prev_hash = hash;
+        }
+        frames
+    }
+
+    fn hash_scoped_diff(h: &mut blake3::Hasher, scoped: &BundleDiffView) {
+        h.update(&scoped.first_block.to_le_bytes());
+        h.update(
+            &u64::try_from(scoped.receipt_logs.len())
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        for log in &scoped.receipt_logs {
+            h.update(&log.block_number.to_le_bytes());
+            h.update(&log.tx_index.to_le_bytes());
+            h.update(&log.log_index.to_le_bytes());
+            h.update(log.address.as_slice());
+            for t in &log.topics {
+                h.update(t.as_slice());
+            }
+            h.update(&log.data);
+        }
+    }
+
+    fn naive_slice_receipt_logs_for_block(
+        diff: &BundleDiffView,
+        block_number: u64,
+    ) -> BundleDiffView {
+        let receipt_logs = diff
+            .receipt_logs
+            .iter()
+            .filter(|log| log.block_number == block_number)
+            .map(clone_receipt_log)
+            .collect();
+        BundleDiffView {
+            first_block: block_number,
+            account_diffs: Vec::new(),
+            storage_diffs: Vec::new(),
+            deployed_codes: Vec::new(),
+            receipt_logs,
+        }
+    }
+
+    fn assert_plan_matches_naive<'a>(
+        frames: &[CanonicalBlockFrame],
+        logs: &'a [CommittedReceiptLog],
+    ) -> BatchReceiptLogPlan<'a> {
+        let diff = BundleDiffView {
+            first_block: frames.first().map_or(0, |f| f.header.number),
+            receipt_logs: logs.iter().map(clone_receipt_log).collect(),
+            ..BundleDiffView::default()
+        };
+        let mut plan = BatchReceiptLogPlan::new(frames, logs);
+        let mut scoped = BundleDiffView::default();
+        let mut actual_hasher = blake3::Hasher::new();
+        let mut expected_hasher = blake3::Hasher::new();
+        for frame in frames {
+            let expected = naive_slice_receipt_logs_for_block(&diff, frame.header.number);
+            plan.fill_for_block(frame.header.number, &mut scoped);
+            assert_eq!(scoped.first_block, expected.first_block);
+            assert_eq!(scoped.receipt_logs, expected.receipt_logs);
+            hash_scoped_diff(&mut actual_hasher, &scoped);
+            hash_scoped_diff(&mut expected_hasher, &expected);
+        }
+        assert_eq!(actual_hasher.finalize(), expected_hasher.finalize());
+        plan
+    }
+
+    #[test]
+    fn batch_receipt_log_plan_empty_and_sorted_monotonic_skip_unmatched_and_empty_blocks() {
+        let chain = Chain::Base;
+        let frames = mk_bench_frames(chain, 100, 5); // 100, 101, 102, 103, 104
+
+        // Empty logs -> Empty variant
+        let empty_plan = assert_plan_matches_naive(&frames, &[]);
+        assert!(matches!(empty_plan, BatchReceiptLogPlan::Empty));
+
+        // Non-empty logs, none matching `frames` (with unsorted logs -> Bucketed collapses to Empty)
+        let unmatched_only = vec![
+            mk_synthetic_receipt_log(200, 1),
+            mk_synthetic_receipt_log(50, 2),
+        ];
+        let collapsed_plan = assert_plan_matches_naive(&frames, &unmatched_only);
+        assert!(matches!(collapsed_plan, BatchReceiptLogPlan::Empty));
+
+        // Sorted logs with unmatched logs before (98, 99), interleaved empty blocks (101, 103),
+        // heavy blocks (100, 102, 104), and trailing unmatched logs (105, 110).
+        let sorted_logs = vec![
+            mk_synthetic_receipt_log(98, 0),
+            mk_synthetic_receipt_log(99, 1),
+            mk_synthetic_receipt_log(100, 2),
+            mk_synthetic_receipt_log(100, 3),
+            mk_synthetic_receipt_log(102, 4),
+            mk_synthetic_receipt_log(102, 5),
+            mk_synthetic_receipt_log(102, 6),
+            mk_synthetic_receipt_log(104, 7),
+            mk_synthetic_receipt_log(105, 8),
+            mk_synthetic_receipt_log(110, 9),
+        ];
+        let sorted_plan = assert_plan_matches_naive(&frames, &sorted_logs);
+        assert!(matches!(
+            sorted_plan,
+            BatchReceiptLogPlan::SortedMonotonic { .. }
+        ));
+
+        // Strictly ascending gapped blocks [100, 102, 105] with logs in gaps (101, 103, 104)
+        let gapped_frames = vec![
+            mk_frame(chain, 100, B256::ZERO, B256::repeat_byte(1), 100),
+            mk_frame(chain, 102, B256::repeat_byte(1), B256::repeat_byte(2), 102),
+            mk_frame(chain, 105, B256::repeat_byte(2), B256::repeat_byte(3), 105),
+        ];
+        let gapped_logs = vec![
+            mk_synthetic_receipt_log(99, 0),
+            mk_synthetic_receipt_log(100, 1),
+            mk_synthetic_receipt_log(101, 2),
+            mk_synthetic_receipt_log(103, 3),
+            mk_synthetic_receipt_log(104, 4),
+            mk_synthetic_receipt_log(105, 5),
+            mk_synthetic_receipt_log(105, 6),
+        ];
+        let gapped_plan = assert_plan_matches_naive(&gapped_frames, &gapped_logs);
+        assert!(matches!(
+            gapped_plan,
+            BatchReceiptLogPlan::SortedMonotonic { .. }
+        ));
+    }
+
+    #[test]
+    fn batch_receipt_log_plan_bucketed_handles_duplicates_unsorted_and_non_monotonic_blocks() {
+        let chain = Chain::Base;
+
+        // 1) Contiguous strictly ascending blocks + unsorted logs -> Contiguous CSR bucket lookup.
+        let contiguous_frames = mk_bench_frames(chain, 200, 6);
+        let unsorted_logs = vec![
+            mk_synthetic_receipt_log(204, 1),
+            mk_synthetic_receipt_log(199, 2), // unmatched below
+            mk_synthetic_receipt_log(200, 3),
+            mk_synthetic_receipt_log(204, 4),
+            mk_synthetic_receipt_log(202, 5),
+            mk_synthetic_receipt_log(200, 6),
+            mk_synthetic_receipt_log(299, 7), // unmatched above
+            mk_synthetic_receipt_log(204, 8),
+        ];
+        let contig_plan = assert_plan_matches_naive(&contiguous_frames, &unsorted_logs);
+        assert!(matches!(
+            contig_plan,
+            BatchReceiptLogPlan::Bucketed {
+                lookup: BucketLookup::Contiguous { .. },
+                ..
+            }
+        ));
+
+        // 2) Duplicate block numbers in `blocks` MUST route to Bucketed::Mapped (NEVER SortedMonotonic)
+        //    and MUST deliver the full bucket in original order to EVERY duplicate frame!
+        let dup_frames = vec![
+            mk_frame(chain, 300, B256::ZERO, B256::repeat_byte(1), 300),
+            mk_frame(chain, 300, B256::repeat_byte(1), B256::repeat_byte(2), 301),
+            mk_frame(chain, 301, B256::repeat_byte(2), B256::repeat_byte(3), 302),
+            mk_frame(chain, 300, B256::repeat_byte(3), B256::repeat_byte(4), 303),
+            mk_frame(chain, 302, B256::repeat_byte(4), B256::repeat_byte(5), 304),
+        ];
+        // Even when logs themselves are sorted, duplicate block heights must still route to Bucketed!
+        let dup_sorted_logs = vec![
+            mk_synthetic_receipt_log(299, 10),
+            mk_synthetic_receipt_log(300, 11),
+            mk_synthetic_receipt_log(300, 12),
+            mk_synthetic_receipt_log(300, 13),
+            mk_synthetic_receipt_log(302, 14),
+            mk_synthetic_receipt_log(303, 15),
+        ];
+        let dup_plan = assert_plan_matches_naive(&dup_frames, &dup_sorted_logs);
+        assert!(matches!(
+            dup_plan,
+            BatchReceiptLogPlan::Bucketed {
+                lookup: BucketLookup::Mapped(_),
+                ..
+            }
+        ));
+
+        // 3) Reversed / non-monotonic blocks + unsorted logs preserve exact original relative order.
+        let reversed_frames = vec![
+            mk_frame(chain, 505, B256::ZERO, B256::repeat_byte(1), 505),
+            mk_frame(chain, 501, B256::repeat_byte(1), B256::repeat_byte(2), 501),
+            mk_frame(chain, 503, B256::repeat_byte(2), B256::repeat_byte(3), 503),
+            mk_frame(chain, 501, B256::repeat_byte(3), B256::repeat_byte(4), 501),
+        ];
+        let mixed_logs = vec![
+            mk_synthetic_receipt_log(501, 20),
+            mk_synthetic_receipt_log(505, 21),
+            mk_synthetic_receipt_log(502, 22),
+            mk_synthetic_receipt_log(501, 23),
+            mk_synthetic_receipt_log(505, 24),
+        ];
+        let rev_plan = assert_plan_matches_naive(&reversed_frames, &mixed_logs);
+        assert!(matches!(
+            rev_plan,
+            BatchReceiptLogPlan::Bucketed {
+                lookup: BucketLookup::Mapped(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn process_committed_batch_matches_single_block_replay_with_unsorted_and_empty_blocks() {
+        let chain = Chain::Base;
+        let frames = mk_bench_frames(chain, 101, 8);
+        let unsorted_logs = vec![
+            mk_synthetic_receipt_log(108, 1),
+            mk_synthetic_receipt_log(999, 2),
+            mk_synthetic_receipt_log(101, 3),
+            mk_synthetic_receipt_log(105, 4),
+            mk_synthetic_receipt_log(101, 5),
+            mk_synthetic_receipt_log(108, 6),
+        ];
+
+        // Engine A: single multi-block CanonicalCommitted batch
+        let dir_a = tempdir().expect("tempdir a");
+        let mut cfg_a = ExExIndexerConfig::new(chain, dir_a.path());
+        cfg_a.cross_verify_interval_blocks = 0;
+        let mut engine_a = ExExIndexerEngine::open(
+            cfg_a,
+            build_baseline_snapshot(chain, 100, B256::repeat_byte(0x01)),
+            None,
+        )
+        .expect("open a");
+        let batch_out = engine_a
+            .process_event(ChainFeedEvent::CanonicalCommitted {
+                chain,
+                blocks: frames.clone(),
+                diff: Arc::new(BundleDiffView {
+                    first_block: 101,
+                    receipt_logs: unsorted_logs.clone(),
+                    ..BundleDiffView::default()
+                }),
+            })
+            .expect("batch commit");
+
+        // Engine B: block-by-block replay using naive per-block filtering
+        let dir_b = tempdir().expect("tempdir b");
+        let mut cfg_b = ExExIndexerConfig::new(chain, dir_b.path());
+        cfg_b.cross_verify_interval_blocks = 0;
+        let mut engine_b = ExExIndexerEngine::open(
+            cfg_b,
+            build_baseline_snapshot(chain, 100, B256::repeat_byte(0x01)),
+            None,
+        )
+        .expect("open b");
+        let full_diff = BundleDiffView {
+            first_block: 101,
+            receipt_logs: unsorted_logs,
+            ..BundleDiffView::default()
+        };
+        let mut last_b_checkpoint = None;
+        for frame in frames {
+            let scoped = naive_slice_receipt_logs_for_block(&full_diff, frame.header.number);
+            let step = engine_b
+                .process_event(ChainFeedEvent::CanonicalCommitted {
+                    chain,
+                    blocks: vec![frame],
+                    diff: Arc::new(scoped),
+                })
+                .expect("single commit");
+            last_b_checkpoint = Some(step.checkpoint);
+        }
+        let cp_b = last_b_checkpoint.expect("checkpoint b");
+        assert_eq!(batch_out.checkpoint.block_number, cp_b.block_number);
+        assert_eq!(batch_out.checkpoint.block_hash, cp_b.block_hash);
+        assert_eq!(batch_out.checkpoint.block_number, 108);
     }
 
     #[test]
