@@ -34,7 +34,11 @@ import {
   groupDiagnosticsByCode,
   sliceSourceLineWindow,
 } from "@/components/studio/execution/Diagnostics";
-import { findNearestOptionIndex } from "@/components/affectui/segmented-control-clean";
+import {
+  findNearestOptionInSnapshot,
+  findNearestOptionIndex,
+  type OptionBoundsSnapshot,
+} from "@/components/affectui/segmented-control-clean";
 import { STATUS_GLYPH_META, type StatusGlyphState } from "@/lib/domain/glyphForState";
 
 const LIGHT_PREFS: PreferenceState = {
@@ -555,4 +559,62 @@ test("findNearestOptionIndex matches linear scan across 201 X-coordinates for LT
       `RTL mismatch at x=${x}`,
     );
   }
+});
+
+test("findNearestOptionInSnapshot tracks horizontal overflow scrollLeft and windowScrollX displacement during drag", () => {
+  // Initial viewport rects at scrollLeft = 0, windowScrollX = 0 (5 overflowing segments).
+  const initialBounds = new Float64Array([
+    10, 90,
+    98, 178,
+    186, 266,
+    274, 354,
+    362, 442,
+  ]);
+  const snapshot: OptionBoundsSnapshot = {
+    bounds: initialBounds,
+    count: 5,
+    scrollLeft: 0,
+    windowScrollX: 0,
+    isLtr: true,
+  };
+
+  // Simulate reveal() scrolling scroller.scrollLeft from 0 -> 120 (and also backward from 120 -> 40)
+  // plus window horizontal scroll displacement: live viewport bounds shift left by -(dScroll + dWin).
+  for (const [scrollLeft, windowScrollX] of [
+    [0, 0],
+    [40, 0],
+    [120, 0],
+    [220, 0],
+    [120, 30],
+    [0, 60],
+  ] as const) {
+    const shift = scrollLeft + windowScrollX;
+    const liveViewportBounds = new Float64Array(initialBounds.length);
+    for (let i = 0; i < initialBounds.length; i += 1) {
+      liveViewportBounds[i] = initialBounds[i]! - shift;
+    }
+    for (let i = 0; i < 201; i += 1) {
+      const clientX = -50 + i * 2;
+      const got = findNearestOptionInSnapshot(snapshot, clientX, scrollLeft, windowScrollX);
+      const expected = referenceNearestOption(liveViewportBounds, 5, clientX);
+      assert.equal(
+        got,
+        expected,
+        `scroll mismatch at scrollLeft=${scrollLeft} windowScrollX=${windowScrollX} clientX=${clientX}`,
+      );
+    }
+  }
+
+  // Concrete regression scenario: at scrollLeft=120, clientX=200 sits over option 3 ([154, 234]),
+  // NOT option 2 (which occupied [186, 266] before reveal() scrolled).
+  assert.equal(findNearestOptionInSnapshot(snapshot, 200, 120, 0), 3);
+  // Scrolling back left from a non-zero start snapshot (scrollLeft 120 -> 20) translates cleanly too.
+  const midDragSnapshot: OptionBoundsSnapshot = {
+    bounds: new Float64Array([-110, -30, -22, 58, 66, 146, 154, 234, 242, 322]),
+    count: 5,
+    scrollLeft: 120,
+    windowScrollX: 0,
+    isLtr: true,
+  };
+  assert.equal(findNearestOptionInSnapshot(midDragSnapshot, 200, 20, 0), 2);
 });

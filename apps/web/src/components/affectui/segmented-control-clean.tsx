@@ -110,6 +110,32 @@ export function findNearestOptionIndex(
   return distLo < distPrev ? lo : lo - 1;
 }
 
+export interface OptionBoundsSnapshot {
+  readonly bounds: Float64Array;
+  readonly count: number;
+  readonly scrollLeft: number;
+  readonly windowScrollX: number;
+  readonly isLtr: boolean;
+}
+
+/**
+ * Resolves the nearest option index from a gesture-start viewport bounds snapshot, translating
+ * `clientX` by any horizontal scroll displacement (`scroller.scrollLeft` / `window.scrollX`) that
+ * occurred after `pointerdown` (for example, when `reveal()` centers a newly selected option).
+ */
+export function findNearestOptionInSnapshot(
+  snapshot: OptionBoundsSnapshot,
+  clientX: number,
+  currentScrollLeft: number,
+  currentWindowScrollX = 0,
+): number {
+  const adjustedX =
+    clientX +
+    (currentScrollLeft - snapshot.scrollLeft) +
+    (currentWindowScrollX - snapshot.windowScrollX);
+  return findNearestOptionIndex(snapshot.bounds, snapshot.count, adjustedX);
+}
+
 export function SegmentedControl<T extends string = string>({
   options: rawOptions,
   value,
@@ -150,7 +176,7 @@ export function SegmentedControl<T extends string = string>({
   const glideTimer = useRef(0);
   const placed = useRef<T | undefined>(undefined);
   const press = useRef<{ id: number; touch: boolean; drag: boolean; x: number; moved: boolean } | null>(null);
-  const pressBounds = useRef<{ readonly bounds: Float64Array; readonly count: number } | null>(null);
+  const pressBounds = useRef<OptionBoundsSnapshot | null>(null);
 
   const buttons = () => Array.from(track.current?.querySelectorAll<HTMLElement>(":scope > .ui-segc__opt") ?? []);
   const activeIndex = options.findIndex((o) => o.value === current);
@@ -234,6 +260,7 @@ export function SegmentedControl<T extends string = string>({
     const s = scroller.current;
     if (!t || !s) return;
     const sync = () => {
+      pressBounds.current = null;
       const els = buttons();
       const first = els[0];
       const p = pill.current;
@@ -413,7 +440,7 @@ export function SegmentedControl<T extends string = string>({
   /* ---------- Pointer: press feedback and dragging across options ---------- */
 
   /** Captures horizontal bounding boxes once per drag gesture into a compact Float64Array. */
-  const captureOptionBounds = () => {
+  const captureOptionBounds = (): OptionBoundsSnapshot => {
     const els = buttons();
     const count = els.length;
     const bounds = new Float64Array(count * 2);
@@ -422,13 +449,34 @@ export function SegmentedControl<T extends string = string>({
       bounds[i * 2] = r.left;
       bounds[i * 2 + 1] = r.right;
     }
-    return { bounds, count };
+    const scrollLeft = scroller.current?.scrollLeft ?? 0;
+    const windowScrollX = typeof window !== "undefined" ? window.scrollX : 0;
+    const isLtr = count < 2 || bounds[0]! < bounds[2]!;
+    return { bounds, count, scrollLeft, windowScrollX, isLtr };
   };
 
   /** The option under (or nearest to) a horizontal pointer position via O(log N) binary search. */
   const optionAt = (clientX: number) => {
-    const snapshot = pressBounds.current ?? captureOptionBounds();
-    const idx = findNearestOptionIndex(snapshot.bounds, snapshot.count, clientX);
+    const currentScrollLeft = scroller.current?.scrollLeft ?? 0;
+    const currentWindowScrollX = typeof window !== "undefined" ? window.scrollX : 0;
+    let snapshot = pressBounds.current;
+    if (!snapshot) {
+      snapshot = captureOptionBounds();
+      if (press.current) pressBounds.current = snapshot;
+    } else if (
+      !snapshot.isLtr &&
+      (currentScrollLeft !== snapshot.scrollLeft || currentWindowScrollX !== snapshot.windowScrollX)
+    ) {
+      // RTL scrollLeft conventions can differ across engines; re-snapshot when scrolled.
+      snapshot = captureOptionBounds();
+      pressBounds.current = snapshot;
+    }
+    const idx = findNearestOptionInSnapshot(
+      snapshot,
+      clientX,
+      currentScrollLeft,
+      currentWindowScrollX,
+    );
     return idx >= 0 ? options[idx] : undefined;
   };
 
