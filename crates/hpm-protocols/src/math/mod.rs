@@ -56,7 +56,8 @@ use crate::math::curve_ng::{
     quote_curve_metapool_underlying, quote_curve_with_flavor,
 };
 use crate::math::discrete_bin::{
-    DiscreteBinOverlayState, DiscreteBinPoolView, LiquidityBookTiming, quote_discrete_bin_with_fees,
+    DiscreteBinOverlayState, DiscreteBinPoolView, DiscreteBinPostState, LiquidityBookTiming,
+    quote_discrete_bin_with_fees_mode,
 };
 use crate::math::erc4626::{
     ERC4626_EDGE_GAS, Erc4626EdgeState, VaultDirection, quote_erc4626_with_mode,
@@ -164,6 +165,13 @@ impl PostStateMode {
         match self {
             Self::Capture => ComputePostTick::Compute,
             Self::Discard => ComputePostTick::Skip,
+        }
+    }
+
+    const fn discrete_bin_post_state(self) -> DiscreteBinPostState {
+        match self {
+            Self::Capture => DiscreteBinPostState::Capture,
+            Self::Discard => DiscreteBinPostState::Discard,
         }
     }
 }
@@ -2532,7 +2540,7 @@ fn eval_pool_swap(
             } else {
                 None
             };
-            let q = quote_discrete_bin_with_fees(
+            let q = quote_discrete_bin_with_fees_mode(
                 &view,
                 bin_overlay,
                 direction,
@@ -2558,6 +2566,7 @@ fn eval_pool_swap(
                         .copied()
                         .unwrap_or_default(),
                 },
+                options.post_state.discrete_bin_post_state(),
             )?;
             Ok((
                 SwapQuote {

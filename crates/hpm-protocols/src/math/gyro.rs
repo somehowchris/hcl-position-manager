@@ -676,6 +676,220 @@ fn solve_gyro3_newton(
     Some((lo_out, l))
 }
 
+/// Sign-magnitude 512-bit integer preserving the full `[0, 2^512 - 1]` magnitude range
+/// (twice `I512`'s headroom) for exact overflow-checked Gyro3 cancelled-cubic arithmetic.
+#[derive(Clone, Copy)]
+struct SignedU512 {
+    neg: bool,
+    mag: U512,
+}
+
+impl SignedU512 {
+    #[inline]
+    const fn from_u512(mag: U512) -> Self {
+        Self { neg: false, mag }
+    }
+
+    #[inline]
+    fn from_diff(lhs: U512, rhs: U512) -> Self {
+        if lhs >= rhs {
+            Self {
+                neg: false,
+                mag: lhs.saturating_sub(rhs),
+            }
+        } else {
+            Self {
+                neg: true,
+                mag: rhs.saturating_sub(lhs),
+            }
+        }
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self {
+            neg: !self.neg && !self.mag.is_zero(),
+            mag: self.mag,
+        }
+    }
+
+    #[inline]
+    fn is_nonneg(self) -> bool {
+        !self.neg || self.mag.is_zero()
+    }
+
+    #[inline]
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        if self.neg == rhs.neg {
+            let mag = self.mag.checked_add(rhs.mag)?;
+            Some(Self {
+                neg: self.neg && !mag.is_zero(),
+                mag,
+            })
+        } else if self.mag >= rhs.mag {
+            let mag = self.mag.saturating_sub(rhs.mag);
+            Some(Self {
+                neg: self.neg && !mag.is_zero(),
+                mag,
+            })
+        } else {
+            let mag = rhs.mag.saturating_sub(self.mag);
+            Some(Self {
+                neg: rhs.neg && !mag.is_zero(),
+                mag,
+            })
+        }
+    }
+
+    /// Exact 3-term sum `a + b + c`, combining an opposite-sign pair first whenever one exists
+    /// so intermediate cancellation never causes spurious `U512` overflow.
+    #[inline]
+    fn checked_sum3(a: Self, b: Self, c: Self) -> Option<Self> {
+        if a.neg != b.neg {
+            a.checked_add(b)?.checked_add(c)
+        } else if a.neg != c.neg {
+            a.checked_add(c)?.checked_add(b)
+        } else {
+            a.checked_add(b)?.checked_add(c)
+        }
+    }
+
+    #[inline]
+    fn checked_mul(self, rhs: Self) -> Option<Self> {
+        let mag = self.mag.checked_mul(rhs.mag)?;
+        Some(Self {
+            neg: (self.neg ^ rhs.neg) && !mag.is_zero(),
+            mag,
+        })
+    }
+
+    #[inline]
+    fn checked_mul_u512(self, rhs: U512) -> Option<Self> {
+        let mag = self.mag.checked_mul(rhs)?;
+        Some(Self {
+            neg: self.neg && !mag.is_zero(),
+            mag,
+        })
+    }
+}
+
+/// Evaluates the exact cancelled-cubic Gyro3 polynomial `F(L)` using `p_i = WAD*L - d_i`,
+/// `d_i = (WAD - a)*L - WAD*b_i`, eliminating the leading `(WAD*L)^3` term identically:
+/// `F(L) = (WAD*L)^2*(d0 + d1 + d2) - (WAD*L)*(d0*d1 + d0*d2 + d1*d2) + d0*d1*d2`.
+///
+/// Returns `(F(L), wl, wl_sq, s1, s2)` or `None` on intermediate 512-bit overflow.
+#[inline]
+fn gyro3_cancelled_cubic_terms(
+    l: U512,
+    one_minus_a: U512,
+    [wb0, wb1, wb2]: [U512; 3],
+) -> Option<(SignedU512, U512, U512, SignedU512, SignedU512)> {
+    let oma_l = one_minus_a.checked_mul(l)?;
+    let d0 = SignedU512::from_diff(oma_l, wb0);
+    let d1 = SignedU512::from_diff(oma_l, wb1);
+    let d2 = SignedU512::from_diff(oma_l, wb2);
+
+    let s1 = SignedU512::checked_sum3(d0, d1, d2)?;
+    let d01 = d0.checked_mul(d1)?;
+    let d02 = d0.checked_mul(d2)?;
+    let d12 = d1.checked_mul(d2)?;
+    let s2 = SignedU512::checked_sum3(d01, d02, d12)?;
+    let s3 = d01.checked_mul(d2)?;
+
+    let wl = WAD_U512.checked_mul(l)?;
+    let wl_sq = wl.checked_mul(wl)?;
+    let term1 = s1.checked_mul_u512(wl_sq)?;
+    let term2 = s2.checked_mul_u512(wl)?.neg();
+    let f_val = SignedU512::checked_sum3(term1, term2, s3)?;
+    Some((f_val, wl, wl_sq, s1, s2))
+}
+
+#[inline]
+fn gyro3_cancelled_exact_nonneg(l: U512, one_minus_a: U512, wb: [U512; 3]) -> Option<bool> {
+    let (f_val, _, _, _, _) = gyro3_cancelled_cubic_terms(l, one_minus_a, wb)?;
+    Some(f_val.is_nonneg())
+}
+
+/// Stage-2 cancelled-cubic Newton-Raphson solver for the exact Gyro3 cubic `F(L) = 0` when
+/// Stage 1 overflows `U512` (`(WAD * L)^3 >= 2^512`, e.g. tight-peg `$5B` or `1e14` supply pools).
+///
+/// Uses `p_i = WAD*L - d_i` with `d_i = (WAD - a)*L - WAD*b_i` so `(WAD*L)^3` cancels identically,
+/// starts from the AM-GM upper bound `L_mean = ceil(WAD*(b0+b1+b2) / (3*(WAD-a))) >= L*` (keeping
+/// `|d0+d1+d2|` small), and verifies the exact 1-wei bracket `(lo, hi)` before returning.
+fn solve_gyro3_cancelled_cubic_newton(
+    a: U512,
+    [b0, b1, b2]: [U512; 3],
+    lo_bound: U512,
+    hi_bound: U512,
+) -> Option<(U512, U512)> {
+    let one = U512::from(1u64);
+    let one_minus_a = WAD_U512.checked_sub(a)?;
+    if one_minus_a.is_zero() {
+        return None;
+    }
+    let three_oma = one_minus_a.checked_mul(U512::from(3u64))?;
+    let two_a = a.checked_mul(U512::from(2u64))?;
+    let wb0 = WAD_U512.checked_mul(b0)?;
+    let wb1 = WAD_U512.checked_mul(b1)?;
+    let wb2 = WAD_U512.checked_mul(b2)?;
+    let wb = [wb0, wb1, wb2];
+
+    let b_sum = b0.checked_add(b1)?.checked_add(b2)?;
+    let hi_mean = mul_div_u512(b_sum, WAD_U512, three_oma, Rounding::Up).ok()?;
+    let mut l = hi_mean.min(hi_bound).max(lo_bound);
+
+    for _ in 0..64u8 {
+        let (f_val, wl, wl_sq, s1, s2) = gyro3_cancelled_cubic_terms(l, one_minus_a, wb)?;
+        if f_val.neg || f_val.mag.is_zero() {
+            break;
+        }
+        // F'(L) = 3*(WAD - a)*(WAD*L)^2 + 2*a*(WAD*L)*S1 - a*S2 > 0 for all L >= L*.
+        let d_term1 = SignedU512::from_u512(three_oma.checked_mul(wl_sq)?);
+        let d_term2 = s1.checked_mul_u512(two_a.checked_mul(wl)?)?;
+        let d_term3 = s2.checked_mul_u512(a)?.neg();
+        let deriv = SignedU512::checked_sum3(d_term1, d_term2, d_term3)?;
+        if deriv.neg || deriv.mag.is_zero() {
+            return None;
+        }
+        let step = f_val.mag.checked_div(deriv.mag)?;
+        if step.is_zero() {
+            break;
+        }
+        let next = l.saturating_sub(step).max(lo_bound);
+        if next >= l {
+            break;
+        }
+        l = next;
+    }
+
+    // Exact integer bracket verification guaranteeing smallest `l >= lo_bound` with `F(l) >= 0`.
+    for _ in 0..8u8 {
+        if l >= hi_bound || gyro3_cancelled_exact_nonneg(l, one_minus_a, wb)? {
+            break;
+        }
+        l = l.checked_add(one)?;
+    }
+    for _ in 0..8u8 {
+        if l <= lo_bound {
+            break;
+        }
+        let prev = l.checked_sub(one)?;
+        if !gyro3_cancelled_exact_nonneg(prev, one_minus_a, wb)? {
+            break;
+        }
+        l = prev;
+    }
+
+    if !gyro3_cancelled_exact_nonneg(l, one_minus_a, wb)? {
+        return None;
+    }
+    if l > lo_bound && gyro3_cancelled_exact_nonneg(l.checked_sub(one)?, one_minus_a, wb)? {
+        return None;
+    }
+    let lo_out = l.saturating_sub(one).max(lo_bound);
+    Some((lo_out, l))
+}
+
 fn solve_gyro3_invariant(
     a: U512,
     b: [U512; 3],
@@ -689,9 +903,12 @@ fn solve_gyro3_invariant(
     if let Some(bracket) = solve_gyro3_newton(a, b, lo_bound, hi_bound) {
         return Ok(bracket);
     }
+    if let Some(bracket) = solve_gyro3_cancelled_cubic_newton(a, b, lo_bound, hi_bound) {
+        return Ok(bracket);
+    }
 
-    // Fallback: WAD-scaled 160-iteration binary search for ultra-large balances where (WAD*L)^3
-    // exceeds 512 bits.
+    // Stage 3 fallback: WAD-scaled 160-iteration binary search for extreme balances where even
+    // the cancelled-cubic intermediate terms exceed 512 bits.
     let [b0, b1, b2] = b;
     let mut lo = lo_bound;
     let mut hi = hi_bound;
@@ -1120,13 +1337,78 @@ fn i512_to_i256(val: I512) -> Result<I256, ProtocolError> {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::U512;
+    use alloy_primitives::{I256, U256, U512, Uint};
     use hpm_kernel::Rounding;
-    use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+    use hpm_pool_state::GyroFlavor;
+    use proptest::prelude::{ProptestConfig, prop_assert, prop_assert_eq, proptest};
 
     use super::{
-        WAD_U512, gyro3_exact_nonneg, mul_div_u512, solve_gyro3_invariant, solve_gyro3_newton,
+        GyroEParams, GyroPoolView, WAD, WAD_U512, gyro3_exact_nonneg, mul_div_u512,
+        quote_gyro_exact_in, solve_gyro3_cancelled_cubic_newton, solve_gyro3_invariant,
+        solve_gyro3_newton,
     };
+
+    type U1024 = Uint<1024, 16>;
+
+    fn u512_to_u1024(v: U512) -> U1024 {
+        let [l0, l1, l2, l3, l4, l5, l6, l7] = *v.as_limbs();
+        U1024::from_limbs([l0, l1, l2, l3, l4, l5, l6, l7, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    /// Exact 1024-bit evaluation of `(WAD * L)^3 >= (WAD*b0 + a*L)(WAD*b1 + a*L)(WAD*b2 + a*L)`
+    /// (zero overflow across all realistic and Stage-1-overflowing balances).
+    fn gyro3_u1024_exact_nonneg(l: U512, a: U512, [b0, b1, b2]: [U512; 3]) -> bool {
+        let w = u512_to_u1024(WAD_U512);
+        let l_1024 = u512_to_u1024(l);
+        let a_1024 = u512_to_u1024(a);
+        let al = a_1024 * l_1024;
+        let p0 = w * u512_to_u1024(b0) + al;
+        let p1 = w * u512_to_u1024(b1) + al;
+        let p2 = w * u512_to_u1024(b2) + al;
+        let wl = w * l_1024;
+        wl * wl * wl >= p0 * p1 * p2
+    }
+
+    /// Exact 1024-bit binary search reference for the unique 1-wei Gyro3 cubic bracket.
+    fn ref_gyro3_u1024_exact_bsearch(
+        a: U512,
+        b: [U512; 3],
+        lo_bound: U512,
+        hi_bound: U512,
+    ) -> (U512, U512) {
+        let one = U512::from(1u64);
+        let mut lo = lo_bound;
+        let mut hi = hi_bound;
+        for _ in 0..256u16 {
+            if hi.saturating_sub(lo) <= one {
+                break;
+            }
+            let mid = (lo + hi) >> 1;
+            if gyro3_u1024_exact_nonneg(mid, a, b) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        if gyro3_u1024_exact_nonneg(lo, a, b) {
+            (lo, lo)
+        } else {
+            (lo, hi)
+        }
+    }
+
+    fn gyro3_bounds(a: U512, [b0, b1, b2]: [U512; 3]) -> (U512, U512) {
+        let one_minus_a = WAD_U512 - a;
+        let b_min = b0.min(b1).min(b2);
+        let b_max = b0.max(b1).max(b2);
+        let lo_bound = mul_div_u512(b_min, WAD_U512, one_minus_a, Rounding::Down)
+            .unwrap()
+            .max(U512::ONE);
+        let hi_bound = mul_div_u512(b_max, WAD_U512, one_minus_a, Rounding::Up)
+            .unwrap()
+            .max(lo_bound);
+        (lo_bound, hi_bound)
+    }
 
     /// Exact 160-iteration binary search reference over the exact Gyro3 cubic `F(L) >= 0`.
     fn ref_gyro3_exact_bsearch(
@@ -1158,10 +1440,194 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Stage1Expect {
+        FitsU512,
+        OverflowsU512,
+    }
+
+    fn assert_gyro3_stage2_case(label: &str, b: [U512; 3], a: U512, expect_stage1: Stage1Expect) {
+        let (lo_bound, hi_bound) = gyro3_bounds(a, b);
+        let reference = ref_gyro3_u1024_exact_bsearch(a, b, lo_bound, hi_bound);
+        let s1 = solve_gyro3_newton(a, b, lo_bound, hi_bound);
+        assert_eq!(
+            s1.is_some(),
+            matches!(expect_stage1, Stage1Expect::FitsU512),
+            "{label}: Stage 1 overflow expectation mismatch"
+        );
+        let s2 = solve_gyro3_cancelled_cubic_newton(a, b, lo_bound, hi_bound);
+        assert!(
+            s2.is_some(),
+            "{label}: Stage 2 should converge without U512 overflow"
+        );
+        assert_eq!(
+            s2.unwrap(),
+            reference,
+            "{label}: Stage 2 mismatch vs exact U1024"
+        );
+        let solved = solve_gyro3_invariant(a, b, lo_bound, hi_bound).unwrap();
+        assert_eq!(solved, reference, "{label}: solve_gyro3_invariant mismatch");
+        assert!(
+            gyro3_u1024_exact_nonneg(solved.1, a, b),
+            "{label}: F(hi) must be >= 0"
+        );
+        if solved.1 > lo_bound {
+            assert!(
+                !gyro3_u1024_exact_nonneg(solved.0, a, b),
+                "{label}: F(lo) must be < 0"
+            );
+            assert_eq!(solved.1 - solved.0, U512::ONE, "{label}: 1-wei bracket");
+        }
+    }
+
+    #[test]
+    fn gyro3_cancelled_cubic_stage2_eliminates_overflow_cliff_and_matches_u1024_zero_wei() {
+        let b5 = U512::from(5_000_000_000u128) * WAD_U512;
+        let b14 = U512::from(100_000_000_000_000u128) * WAD_U512;
+        let a_95 = U512::from(950_000_000_000_000_000u64);
+        let a_99 = U512::from(990_000_000_000_000_000u64);
+        let a_tight = U512::from(999_999_900_000_000_000u64);
+        let cases: [(&str, [U512; 3], U512, Stage1Expect); 9] = [
+            (
+                "$100k a=0.95",
+                [
+                    U512::from(100_000u128) * WAD_U512,
+                    U512::from(105_000u128) * WAD_U512,
+                    U512::from(95_000u128) * WAD_U512,
+                ],
+                a_95,
+                Stage1Expect::FitsU512,
+            ),
+            (
+                "$5B a=0.9999999",
+                [
+                    b5,
+                    U512::from(5_100_000_000u128) * WAD_U512,
+                    U512::from(4_900_000_000u128) * WAD_U512,
+                ],
+                a_tight,
+                Stage1Expect::OverflowsU512,
+            ),
+            (
+                "1e14 a=0.99",
+                [
+                    b14,
+                    U512::from(105_000_000_000_000u128) * WAD_U512,
+                    U512::from(95_000_000_000_000u128) * WAD_U512,
+                ],
+                a_99,
+                Stage1Expect::OverflowsU512,
+            ),
+            (
+                "two-zero $5B a=0.9999999",
+                [U512::ZERO, U512::ZERO, b5],
+                a_tight,
+                Stage1Expect::OverflowsU512,
+            ),
+            (
+                "one-zero $5B a=0.9999999",
+                [U512::ZERO, b5, b5],
+                a_tight,
+                Stage1Expect::OverflowsU512,
+            ),
+            (
+                "two-zero 1e14 a=0.99",
+                [U512::ZERO, U512::ZERO, b14],
+                a_99,
+                Stage1Expect::OverflowsU512,
+            ),
+            (
+                "extreme-imbalance 1e14 a=0.99",
+                [U512::from(1u64), b14, b14],
+                a_99,
+                Stage1Expect::OverflowsU512,
+            ),
+            (
+                "tiny two-zero 1 wei",
+                [U512::ZERO, U512::ZERO, U512::from(1u64)],
+                a_95,
+                Stage1Expect::FitsU512,
+            ),
+            (
+                "balanced $5B a=0.9999999",
+                [b5, b5, b5],
+                a_tight,
+                Stage1Expect::OverflowsU512,
+            ),
+        ];
+
+        for (label, b, a, expect_stage1) in cases {
+            assert_gyro3_stage2_case(label, b, a, expect_stage1);
+        }
+    }
+
+    #[test]
+    fn gyro3_stage3_fallback_and_tight_peg_quote_sanity() {
+        // Ultra-large balances where even Stage 2 overflows U512 must fall back cleanly to Stage 3.
+        let huge_scale = WAD_U512 * WAD_U512 * U512::from(10u64);
+        let huge_b = [
+            U512::from(100u64) * huge_scale,
+            U512::from(110u64) * huge_scale,
+            U512::from(90u64) * huge_scale,
+        ];
+        let huge_a = U512::from(999_999_900_000_000_000u64);
+        let (lo_h, hi_h) = gyro3_bounds(huge_a, huge_b);
+        assert!(
+            solve_gyro3_newton(huge_a, huge_b, lo_h, hi_h).is_none(),
+            "Stage 1 must overflow on 1e39 balances"
+        );
+        assert!(
+            solve_gyro3_cancelled_cubic_newton(huge_a, huge_b, lo_h, hi_h).is_none(),
+            "Stage 2 must overflow cleanly on 1e39 balances"
+        );
+        let (lo_s3, hi_s3) = solve_gyro3_invariant(huge_a, huge_b, lo_h, hi_h).unwrap();
+        assert!(
+            lo_s3 >= lo_h && lo_s3 <= hi_s3 && hi_s3 <= hi_h && hi_s3 - lo_s3 <= U512::ONE,
+            "Stage 3 fallback must return a valid 1-wei bracket"
+        );
+
+        // End-to-end quote_gyro_exact_in sanity on $5B tight peg.
+        let scales = [WAD, WAD, WAD];
+        let bals_5b = [
+            U256::from(5_000_000_000u128) * WAD,
+            U256::from(5_100_000_000u128) * WAD,
+            U256::from(4_900_000_000u128) * WAD,
+        ];
+        let view_5b = GyroPoolView {
+            flavor: GyroFlavor::Gyro3,
+            balances: &bals_5b,
+            scaling_factors: &scales,
+            swap_fee_wad: 1_000_000_000_000_000,
+            params: GyroEParams {
+                alpha: I256::try_from(999_999_900_000_000_000i128).unwrap(),
+                beta: I256::ZERO,
+                c: I256::ZERO,
+                s: I256::ZERO,
+                lambda: I256::ZERO,
+                tau_alpha_x: I256::ZERO,
+                tau_alpha_y: I256::ZERO,
+                tau_beta_x: I256::ZERO,
+                tau_beta_y: I256::ZERO,
+                u: I256::ZERO,
+                v: I256::ZERO,
+                w: I256::ZERO,
+                z: I256::ZERO,
+                d_sq: I256::ZERO,
+            },
+        };
+        let q = quote_gyro_exact_in(&view_5b, 0, 1, U256::from(10_000_000u128) * WAD).unwrap();
+        assert!(
+            q.amount_out > U256::from(9_980_000u128) * WAD
+                && q.amount_out < U256::from(10_000_000u128) * WAD,
+            "$5B tight-peg quote must be near 1:1 minus fee"
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
-        /// Checked integer Newton-Raphson for Gyro3 matches exact 160-iter binary search to 0 wei.
+        /// Checked integer Newton-Raphson (Stage 1 & Stage 2) for Gyro3 matches exact 160-iter
+        /// binary search to 0 wei.
         #[test]
         fn gyro3_newton_matches_exact_binary_search_zero_wei(
             b0_u in 1_000u128..10_000_000_000u128,
@@ -1174,22 +1640,46 @@ mod tests {
             let b1 = U512::from(b1_u) * scale;
             let b2 = U512::from(b2_u) * scale;
             let a = U512::from(alpha_bps) * (WAD_U512 / U512::from(10_000u64));
-            let one_minus_a = WAD_U512 - a;
-            let b_min = b0.min(b1).min(b2);
-            let b_max = b0.max(b1).max(b2);
-            let lo_bound =
-                mul_div_u512(b_min, WAD_U512, one_minus_a, Rounding::Down).unwrap().max(U512::ONE);
-            let hi_bound = mul_div_u512(b_max, WAD_U512, one_minus_a, Rounding::Up)
-                .unwrap()
-                .max(lo_bound);
+            let (lo_bound, hi_bound) = gyro3_bounds(a, [b0, b1, b2]);
 
             let newton = solve_gyro3_newton(a, [b0, b1, b2], lo_bound, hi_bound).unwrap();
+            let cancelled =
+                solve_gyro3_cancelled_cubic_newton(a, [b0, b1, b2], lo_bound, hi_bound).unwrap();
             let reference = ref_gyro3_exact_bsearch(a, [b0, b1, b2], lo_bound, hi_bound);
             prop_assert_eq!(newton, reference);
+            prop_assert_eq!(cancelled, reference);
             prop_assert_eq!(
                 solve_gyro3_invariant(a, [b0, b1, b2], lo_bound, hi_bound).unwrap(),
                 reference
             );
+        }
+
+        /// Stage-2 cancelled-cubic Newton matches exact 1024-bit cubic root to 0 wei across
+        /// large Stage-1-overflowing tight-peg and high-supply pools.
+        #[test]
+        fn gyro3_stage2_matches_u1024_exact_on_overflow_pools(
+            b0_m in 1_000u128..100_000_000u128,
+            b1_m in 1_000u128..100_000_000u128,
+            b2_m in 1_000u128..100_000_000u128,
+            oma_exp in 11u32..17u32,
+        ) {
+            let scale = U512::from(1_000_000u64) * WAD_U512;
+            let b = [
+                U512::from(b0_m) * scale,
+                U512::from(b1_m) * scale,
+                U512::from(b2_m) * scale,
+            ];
+            let oma = U512::from(10u64).pow(U512::from(oma_exp));
+            let a = WAD_U512 - oma;
+            let (lo_bound, hi_bound) = gyro3_bounds(a, b);
+            if let Some(stage2) = solve_gyro3_cancelled_cubic_newton(a, b, lo_bound, hi_bound) {
+                let reference = ref_gyro3_u1024_exact_bsearch(a, b, lo_bound, hi_bound);
+                prop_assert_eq!(stage2, reference);
+                prop_assert!(gyro3_u1024_exact_nonneg(stage2.1, a, b));
+                if stage2.1 > lo_bound {
+                    prop_assert!(!gyro3_u1024_exact_nonneg(stage2.0, a, b));
+                }
+            }
         }
     }
 }
