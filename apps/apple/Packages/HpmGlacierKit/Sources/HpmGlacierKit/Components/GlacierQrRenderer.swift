@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 #if canImport(CoreGraphics)
 import CoreGraphics
@@ -11,8 +12,107 @@ import UIKit
 import AppKit
 #endif
 
+#if canImport(CoreImage)
+private final class CachedQrImageBox {
+    let image: CGImage
+
+    init(_ image: CGImage) {
+        self.image = image
+    }
+}
+
+/// Thread-safe shared `CIContext` + bounded `NSCache` backing `GlacierQrCodeView` so 1 Hz TTL
+/// countdown re-renders hit memory in O(1) instead of allocating a fresh Metal `CIContext` and
+/// rasterizing a new `CGImage` on every SwiftUI `body` evaluation.
+final class GlacierQrImageCache: @unchecked Sendable {
+    static let shared = GlacierQrImageCache()
+
+    private let context: CIContext
+    private let cache: NSCache<NSString, CachedQrImageBox>
+    private let lock = NSLock()
+    private var hitCount: Int = 0
+    private var missCount: Int = 0
+
+    init(countLimit: Int = 64, totalCostLimit: Int = 8 * 1024 * 1024) {
+        self.context = CIContext(options: [.useSoftwareRenderer: false])
+        let boundedCache = NSCache<NSString, CachedQrImageBox>()
+        boundedCache.countLimit = countLimit
+        boundedCache.totalCostLimit = totalCostLimit
+        self.cache = boundedCache
+    }
+
+    func image(
+        for payload: String,
+        scale: CGFloat = 10,
+        correctionLevel: String = "M"
+    ) -> CGImage? {
+        guard !payload.isEmpty, scale > 0 else {
+            return nil
+        }
+        let key = GlacierQrCodeView.cacheKey(
+            payload: payload,
+            scale: scale,
+            correctionLevel: correctionLevel
+        ) as NSString
+        if let cached = cache.object(forKey: key) {
+            lock.lock()
+            hitCount += 1
+            lock.unlock()
+            return cached.image
+        }
+        guard let cgImage = generateUncached(
+            from: payload,
+            scale: scale,
+            correctionLevel: correctionLevel
+        ) else {
+            return nil
+        }
+        let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+        cache.setObject(CachedQrImageBox(cgImage), forKey: key, cost: cost)
+        lock.lock()
+        missCount += 1
+        lock.unlock()
+        return cgImage
+    }
+
+    func generateUncached(
+        from payload: String,
+        scale: CGFloat = 10,
+        correctionLevel: String = "M"
+    ) -> CGImage? {
+        guard !payload.isEmpty, scale > 0, let data = payload.data(using: .utf8) else {
+            return nil
+        }
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            return nil
+        }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue(correctionLevel, forKey: "inputCorrectionLevel")
+        guard let outputImage = filter.outputImage else {
+            return nil
+        }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return context.createCGImage(scaled, from: scaled.extent)
+    }
+
+    func stats() -> (hits: Int, misses: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (hitCount, missCount)
+    }
+
+    func reset() {
+        cache.removeAllObjects()
+        lock.lock()
+        hitCount = 0
+        missCount = 0
+        lock.unlock()
+    }
+}
+#endif
+
 /// Real ISO/IEC 18004 QR code generator powered by `CoreImage` (`CIQRCodeGenerator`) with
-/// crisp nearest-neighbor pixel scaling (`P0-09`).
+/// crisp nearest-neighbor pixel scaling (`P0-09`) backed by a shared `CIContext` and bounded `NSCache`.
 /// Renders a fail-closed lock plate whenever `isAuthorized == false` or `payload.isEmpty`.
 public struct GlacierQrCodeView: View {
     public let payload: String
@@ -72,26 +172,38 @@ public struct GlacierQrCodeView: View {
         }
     }
 
-    /// Generates an exact scannable `CGImage` using `CIQRCodeGenerator` (error-correction level `M`).
-    public static func generateCGImage(from payload: String) -> CGImage? {
+    /// Deterministic cache key incorporating error-correction level, quantized scale, UTF-8 byte length,
+    /// and exact payload to eliminate any key collision across distinct payloads or render scales.
+    public nonisolated static func cacheKey(
+        payload: String,
+        scale: CGFloat = 10,
+        correctionLevel: String = "M"
+    ) -> String {
+        let quantizedScale = Int((scale * 100).rounded())
+        return "\(correctionLevel)|\(quantizedScale)|\(payload.utf8.count)|\(payload)"
+    }
+
+    /// Generates (or retrieves from the bounded `NSCache`) an exact scannable `CGImage` using
+    /// `CIQRCodeGenerator` (error-correction level `M`, `10x` pixel scale).
+    public nonisolated static func generateCGImage(from payload: String) -> CGImage? {
+        generateCGImage(from: payload, scale: 10, correctionLevel: "M")
+    }
+
+    /// Generates (or retrieves from the bounded `NSCache`) an exact scannable `CGImage` using
+    /// `CIQRCodeGenerator` with explicit pixel scale and ISO/IEC 18004 error-correction level.
+    public nonisolated static func generateCGImage(
+        from payload: String,
+        scale: CGFloat,
+        correctionLevel: String = "M"
+    ) -> CGImage? {
         #if canImport(CoreImage)
-        guard !payload.isEmpty, let data = payload.data(using: .utf8) else {
-            return nil
-        }
-        guard let filter = CIFilter(name: "CIQRCodeGenerator") else {
-            return nil
-        }
-        filter.setValue(data, forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
-        guard let outputImage = filter.outputImage else {
-            return nil
-        }
-        let scale: CGFloat = 10
-        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let context = CIContext(options: [.useSoftwareRenderer: false])
-        return context.createCGImage(scaled, from: scaled.extent)
+        return GlacierQrImageCache.shared.image(
+            for: payload,
+            scale: scale,
+            correctionLevel: correctionLevel
+        )
         #else
-        let _ = payload
+        let _ = (payload, scale, correctionLevel)
         return nil
         #endif
     }

@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 /// SwiftUI shader extensions wiring `Metal/GlacierShaders.metal` via `ShaderLibrary.bundle(.module)`.
@@ -64,13 +65,22 @@ public enum GlacierShaders {
     #endif
 }
 
-/// Calm 120Hz glacier-shimmer modifier for Tier-2 bounded loading skeletons (disabled under Reduce Motion).
+/// Calm 30Hz glacier-shimmer modifier for Tier-2 bounded loading skeletons (disabled under Reduce Motion,
+/// `HPM_TEST_DISABLE_MOTION=1`, or inactive/backgrounded scenes).
 /// Applies a mandatory `>= 250ms` activation delay so fast local simulations never flash a skeleton.
 public struct GlacierShimmerModifier: ViewModifier {
+    /// Target calm shimmer cadence (`30 Hz` — 4× fewer GPU shader passes than `120 Hz`
+    /// while keeping the 1.2s loading sweep fluid).
+    public nonisolated static let shimmerFrameInterval: TimeInterval = 1.0 / 30.0
+
+    /// Full shimmer sweep cycle duration in seconds.
+    public nonisolated static let shimmerCycleSeconds: TimeInterval = 1.2
+
     @Environment(\.glacierTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.glacierDisableMotion) private var disableMotion
     @Environment(\.glacierMotionPhase) private var forcedPhase
+    @Environment(\.scenePhase) private var scenePhase
 
     public let active: Bool
     public let delayMs: Int
@@ -82,13 +92,42 @@ public struct GlacierShimmerModifier: ViewModifier {
         self.delayMs = max(250, delayMs)
     }
 
+    /// Pure cadence/pause decision for live `TimelineView` animation (false whenever inactive,
+    /// unarmed, pinned via `forcedPhase`, Reduce Motion / disable-motion enabled, or scene inactive).
+    public nonisolated static func shouldAnimateTimeline(
+        active: Bool,
+        shimmerArmed: Bool,
+        forcedPhase: Double?,
+        reduceMotion: Bool,
+        disableMotion: Bool,
+        scenePhaseIsActive: Bool
+    ) -> Bool {
+        guard active, shimmerArmed, forcedPhase == nil else { return false }
+        guard !reduceMotion, !disableMotion, scenePhaseIsActive else { return false }
+        return true
+    }
+
+    /// Computes deterministic normalized `[0, 1)` shimmer phase from reference-date seconds.
+    public nonisolated static func phase(forReferenceSeconds seconds: TimeInterval) -> Float {
+        let raw = seconds.truncatingRemainder(dividingBy: shimmerCycleSeconds) / shimmerCycleSeconds
+        return Float(raw < 0 ? raw + 1.0 : raw)
+    }
+
     public func body(content: Content) -> some View {
         let shouldShow = active && (forcedPhase != nil || shimmerArmed)
-        let highlightColor = theme.surface
         Group {
             #if os(watchOS)
             content.opacity(shouldShow ? 0.72 : 1.0)
             #else
+            let highlightColor = theme.surface
+            let animateLive = Self.shouldAnimateTimeline(
+                active: active,
+                shimmerArmed: shimmerArmed,
+                forcedPhase: forcedPhase,
+                reduceMotion: reduceMotion,
+                disableMotion: disableMotion,
+                scenePhaseIsActive: scenePhase == .active
+            )
             if !shouldShow || reduceMotion || disableMotion {
                 content
             } else if let forcedPhase {
@@ -103,9 +142,15 @@ public struct GlacierShimmerModifier: ViewModifier {
                     )
                 }
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { timeline in
-                    let seconds = timeline.date.timeIntervalSinceReferenceDate
-                    let phase = Float(seconds.truncatingRemainder(dividingBy: 1.2) / 1.2)
+                TimelineView(
+                    .animation(
+                        minimumInterval: Self.shimmerFrameInterval,
+                        paused: !animateLive
+                    )
+                ) { timeline in
+                    let phase = Self.phase(
+                        forReferenceSeconds: timeline.date.timeIntervalSinceReferenceDate
+                    )
                     content.visualEffect { effect, proxy in
                         effect.colorEffect(
                             GlacierShaders.shimmerSweep(

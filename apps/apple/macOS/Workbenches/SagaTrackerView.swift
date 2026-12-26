@@ -16,7 +16,7 @@ struct SagaTrackerView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: GlacierSpacing.lg) {
+            LazyVStack(alignment: .leading, spacing: GlacierSpacing.lg) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Cross-chain sagas")
