@@ -5362,6 +5362,9 @@ fn try_prepare_distinct_updates_plan(
     direction: TickDeltaDirection,
 ) -> Result<Option<Vec<FlatTickUpdate>>, IndexerError> {
     let mut heap: Vec<FlatTickUpdate> = Vec::with_capacity(total_for_slot);
+    let mut seen_flat_indices: Option<HashSet<usize>> = (total_for_slot
+        > INLINE_ATOMIC_UPDATES_CAP)
+        .then(|| HashSet::with_capacity(total_for_slot));
 
     let mut check_and_push =
         |d: ClmmTickNetAuxDelta| -> Result<bool, IndexerError> {
@@ -5405,7 +5408,11 @@ fn try_prepare_distinct_updates_plan(
                 block_number,
             };
             let flat_idx = find_clmm_tick_flat_idx(table, range, d.tick_idx, row, d.protocol, ctx)?;
-            if heap.iter().any(|u| u.flat_idx == flat_idx) {
+            let is_duplicate = seen_flat_indices.as_mut().map_or_else(
+                || heap.iter().any(|u| u.flat_idx == flat_idx),
+                |seen| !seen.insert(flat_idx),
+            );
+            if is_duplicate {
                 return Ok(false);
             }
             let cur_net = table.ticks.liquidity_net.get(flat_idx).copied().ok_or(
@@ -6675,6 +6682,198 @@ fn clmm_tick_batch_same_pool_chained_lifecycle_and_multi_table_parity() {
         batched.to_rkyv_bytes().ok().as_deref(),
         base.to_rkyv_bytes().ok().as_deref(),
         "multi-table chained reverse roundtrip must restore exact base snapshot"
+    );
+}
+
+#[cfg(test)]
+fn make_100_tick_updates_fixture() -> (PoolSnapshot, Vec<ClmmTickNetAuxDelta>) {
+    let row_storage: Vec<Vec<(i32, i128, u128)>> = (0..10u32)
+        .map(|row| {
+            (0..10i32)
+                .map(|t| {
+                    let base_liq =
+                        1_000u128 + u128::from(row) * 100 + u128::try_from(t).unwrap_or(0);
+                    let base_net = i128::try_from(base_liq).unwrap_or(0);
+                    (t * 60, base_net, base_liq)
+                })
+                .collect()
+        })
+        .collect();
+    let row_slices: Vec<&[(i32, i128, u128)]> = row_storage.iter().map(Vec::as_slice).collect();
+    let base = make_clmm_tick_batch_test_snapshot(&row_slices, &[], &[]);
+    let mut unique_deltas = Vec::with_capacity(100);
+    for row in 0..10u32 {
+        for t in 0..10i32 {
+            let prev_gross = 1_000u128 + u128::from(row) * 100 + u128::try_from(t).unwrap_or(0);
+            let prev_net = i128::try_from(prev_gross).unwrap_or(0);
+            unique_deltas.push(mk_tick_delta(
+                PoolKindTag::UniV3,
+                row,
+                t * 60,
+                (prev_net, prev_gross),
+                (prev_net - 125, prev_gross + 250),
+            ));
+        }
+    }
+    (base, unique_deltas)
+}
+
+#[test]
+fn clmm_tick_batch_large_updates_only_unique_parity() {
+    let (base, unique_deltas) = make_100_tick_updates_fixture();
+    let planned = try_prepare_distinct_updates_plan(
+        &base.uni_v3,
+        &unique_deltas,
+        ClmmTableSlot::UniV3,
+        unique_deltas.len(),
+        1_234,
+        TickDeltaDirection::Forward,
+    );
+    assert!(
+        matches!(planned, Ok(Some(ref updates)) if updates.len() == 100),
+        "100 unique updates-only deltas must take the O(K) distinct-updates fast plan"
+    );
+
+    let mut batched = base.clone();
+    let mut sequential = base.clone();
+    assert!(
+        apply_clmm_tick_deltas_batch(
+            &mut batched,
+            &unique_deltas,
+            1_234,
+            TickDeltaDirection::Forward
+        )
+        .is_ok()
+    );
+    assert!(
+        apply_clmm_tick_deltas_sequential(
+            &mut sequential,
+            &unique_deltas,
+            1_234,
+            TickDeltaDirection::Forward
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        batched.to_rkyv_bytes().ok().as_deref(),
+        sequential.to_rkyv_bytes().ok().as_deref(),
+        "K=100 unique updates-only forward must match sequential bit-for-bit"
+    );
+    assert!(
+        apply_clmm_tick_deltas_batch(
+            &mut batched,
+            &unique_deltas,
+            1_234,
+            TickDeltaDirection::Reverse
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        batched.to_rkyv_bytes().ok().as_deref(),
+        base.to_rkyv_bytes().ok().as_deref(),
+        "K=100 unique updates-only reverse roundtrip must restore exact base snapshot"
+    );
+}
+
+#[test]
+fn clmm_tick_batch_large_updates_only_duplicate_and_mismatch_parity() {
+    let (base, unique_deltas) = make_100_tick_updates_fixture();
+
+    let mut dup_deltas = unique_deltas.clone();
+    dup_deltas.pop();
+    if let Some(first) = unique_deltas.first().copied() {
+        dup_deltas.push(mk_tick_delta(
+            PoolKindTag::UniV3,
+            first.pool_row_index,
+            first.tick_idx,
+            (first.next_liquidity_net, first.next_liquidity_gross),
+            (
+                first.next_liquidity_net + 77,
+                first.next_liquidity_gross + 77,
+            ),
+        ));
+    }
+    assert_eq!(dup_deltas.len(), 100);
+    let dup_plan = try_prepare_distinct_updates_plan(
+        &base.uni_v3,
+        &dup_deltas,
+        ClmmTableSlot::UniV3,
+        dup_deltas.len(),
+        1_235,
+        TickDeltaDirection::Forward,
+    );
+    assert!(
+        matches!(dup_plan, Ok(None)),
+        "K=100 batch containing a chained duplicate tick must return Ok(None) to route to staged path"
+    );
+
+    let mut dup_batched = base.clone();
+    let mut dup_seq = base.clone();
+    assert!(
+        apply_clmm_tick_deltas_batch(
+            &mut dup_batched,
+            &dup_deltas,
+            1_235,
+            TickDeltaDirection::Forward
+        )
+        .is_ok()
+    );
+    assert!(
+        apply_clmm_tick_deltas_sequential(
+            &mut dup_seq,
+            &dup_deltas,
+            1_235,
+            TickDeltaDirection::Forward
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        dup_batched.to_rkyv_bytes().ok().as_deref(),
+        dup_seq.to_rkyv_bytes().ok().as_deref(),
+        "K=100 duplicate updates-only forward must match sequential bit-for-bit"
+    );
+    assert!(
+        apply_clmm_tick_deltas_batch(
+            &mut dup_batched,
+            &dup_deltas,
+            1_235,
+            TickDeltaDirection::Reverse
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        dup_batched.to_rkyv_bytes().ok().as_deref(),
+        base.to_rkyv_bytes().ok().as_deref(),
+        "K=100 duplicate updates-only reverse roundtrip must restore exact base snapshot"
+    );
+
+    let mut bad_deltas = unique_deltas;
+    if let Some(slot) = bad_deltas.get_mut(80) {
+        slot.prev_liquidity_gross = slot.prev_liquidity_gross.saturating_add(999);
+    }
+    let mut bad_batched = base.clone();
+    let mut bad_seq = base.clone();
+    let err_b = apply_clmm_tick_deltas_batch(
+        &mut bad_batched,
+        &bad_deltas,
+        1_236,
+        TickDeltaDirection::Forward,
+    );
+    let err_s = apply_clmm_tick_deltas_sequential(
+        &mut bad_seq,
+        &bad_deltas,
+        1_236,
+        TickDeltaDirection::Forward,
+    );
+    assert_eq!(
+        err_b.err().map(|e| e.to_string()),
+        err_s.err().map(|e| e.to_string()),
+        "K=100 pre-value mismatch must match sequential error verbatim"
+    );
+    assert_eq!(
+        bad_batched.to_rkyv_bytes().ok().as_deref(),
+        base.to_rkyv_bytes().ok().as_deref(),
+        "K=100 failed batch must leave snapshot completely unchanged"
     );
 }
 
