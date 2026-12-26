@@ -13,6 +13,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.nio.charset.StandardCharsets
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -145,9 +146,60 @@ class PushFatigueLimiter(
     private val maxTier2PerHour: Int = 2,
     private val coalesceWindowMs: Long = 90_000L,
     private val hourWindowMs: Long = 3_600_000L,
+    private val maxTrackedCollapseIds: Int = DEFAULT_MAX_TRACKED_COLLAPSE_IDS,
 ) {
+    init {
+        require(maxTrackedCollapseIds > 0) { "maxTrackedCollapseIds must be positive" }
+    }
+
     private val tier2Timestamps = ArrayDeque<Long>()
-    private val lastByCollapseId = HashMap<String, Long>()
+    // Insertion-ordered map; keys are re-inserted on accepted emission so monotonic clocks keep oldest at head.
+    private val lastByCollapseId = LinkedHashMap<String, Long>(32, 0.75f, false)
+    private var maxSeenNowUnixMs: Long = Long.MIN_VALUE
+    private var insertionOrderMonotonic: Boolean = true
+
+    @Synchronized
+    fun trackedCollapseIdCount(): Int = lastByCollapseId.size
+
+    private fun pruneExpiredLocked(nowUnixMs: Long) {
+        if (lastByCollapseId.isEmpty()) {
+            insertionOrderMonotonic = true
+            return
+        }
+        if (nowUnixMs < maxSeenNowUnixMs) {
+            insertionOrderMonotonic = false
+        } else {
+            maxSeenNowUnixMs = nowUnixMs
+        }
+        val it = lastByCollapseId.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if ((nowUnixMs - entry.value) >= coalesceWindowMs) {
+                it.remove()
+            } else if (insertionOrderMonotonic) {
+                break
+            }
+        }
+        if (lastByCollapseId.isEmpty()) {
+            insertionOrderMonotonic = true
+        }
+    }
+
+    private fun recordCollapseLocked(collapseId: String, nowUnixMs: Long) {
+        if (nowUnixMs < maxSeenNowUnixMs) {
+            insertionOrderMonotonic = false
+        } else {
+            maxSeenNowUnixMs = nowUnixMs
+        }
+        lastByCollapseId.remove(collapseId)
+        while (lastByCollapseId.size >= maxTrackedCollapseIds) {
+            val oldest = lastByCollapseId.entries.iterator()
+            if (!oldest.hasNext()) break
+            oldest.next()
+            oldest.remove()
+        }
+        lastByCollapseId[collapseId] = nowUnixMs
+    }
 
     @Synchronized
     fun shouldEmit(
@@ -160,6 +212,8 @@ class PushFatigueLimiter(
         if (tier == 0) return false // Silent background sync only
         if (tier == 4) return criticalShieldOptIn
         if (quietHoursActive && tier <= 2) return false
+
+        pruneExpiredLocked(nowUnixMs)
 
         val prevCollapse = lastByCollapseId[collapseId]
         if (prevCollapse != null && (nowUnixMs - prevCollapse) < coalesceWindowMs) {
@@ -176,8 +230,12 @@ class PushFatigueLimiter(
             tier2Timestamps.addLast(nowUnixMs)
         }
 
-        lastByCollapseId[collapseId] = nowUnixMs
+        recordCollapseLocked(collapseId, nowUnixMs)
         return true
+    }
+
+    companion object {
+        const val DEFAULT_MAX_TRACKED_COLLAPSE_IDS: Int = 2_048
     }
 }
 
@@ -196,7 +254,11 @@ object AndroidKeystorePushDecryptor : PushAeadDecryptor {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val TAG_LENGTH_BITS = 128
 
-    private fun getOrCreateKey(): SecretKey {
+    @Volatile
+    private var cachedKey: SecretKey? = null
+    private val keyLock = Any()
+
+    private fun loadOrCreateKeyLocked(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
@@ -213,9 +275,31 @@ object AndroidKeystorePushDecryptor : PushAeadDecryptor {
         return generator.generateKey()
     }
 
+    private fun getOrCreateKey(): SecretKey {
+        cachedKey?.let { return it }
+        return synchronized(keyLock) {
+            cachedKey ?: loadOrCreateKeyLocked().also { cachedKey = it }
+        }
+    }
+
+    private fun invalidateAndReloadKey(failedKey: SecretKey): SecretKey = synchronized(keyLock) {
+        if (cachedKey === failedKey) {
+            cachedKey = null
+        }
+        loadOrCreateKeyLocked().also { cachedKey = it }
+    }
+
     override fun decrypt(iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray {
+        val spec = GCMParameterSpec(TAG_LENGTH_BITS, iv)
+        val key = getOrCreateKey()
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(TAG_LENGTH_BITS, iv))
+        try {
+            cipher.init(Cipher.DECRYPT_MODE, key, spec)
+        } catch (_: InvalidKeyException) {
+            // Handle AndroidKeyStore key invalidation/rotation cleanly by reloading once.
+            val reloaded = invalidateAndReloadKey(key)
+            cipher.init(Cipher.DECRYPT_MODE, reloaded, spec)
+        }
         cipher.updateAAD(aad)
         return cipher.doFinal(ciphertextWithTag)
     }
@@ -231,7 +315,6 @@ object AndroidKeystorePushDecryptor : PushAeadDecryptor {
  * - Redacts BOTH title and body when monetary content is flagged or detected.
  */
 class ZeroPiiPushReceiver : BroadcastReceiver() {
-    private val payloadJson = Json { ignoreUnknownKeys = true }
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
@@ -320,6 +403,7 @@ class ZeroPiiPushReceiver : BroadcastReceiver() {
         const val PREFS_NAME = "glacier_push_prefs"
         const val KEY_CRITICAL_SHIELD_OPT_IN = "critical_shield_opt_in"
         const val KEY_PRIVACY_REDACTED = "privacy_redacted"
+        private val payloadJson = Json { ignoreUnknownKeys = true }
         private val sharedLimiter = PushFatigueLimiter()
     }
 }
