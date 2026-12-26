@@ -1,7 +1,7 @@
 //! Top-level [`FlowPlanner`] orchestrating DAG validation, branch failure isolation, all 5
 //! deterministic optimization passes, and canonical `hpm_domain::PlanResponse` assembly.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use alloy_primitives::B256;
 use hpm_domain::{
@@ -10,6 +10,7 @@ use hpm_domain::{
     PlanId, PlanResponse, ProgramId, SCHEMA_VERSION, SimulationCertificate,
 };
 use hpm_execution_ir::LoweredBundle;
+use smallvec::SmallVec;
 
 use crate::dag::{AmountResolution, BorrowCapEnforcement, FlowDagArena, FlowNodePayload};
 use crate::error::FlowGraphError;
@@ -308,137 +309,228 @@ pub struct VerifiedBundleAttestation<'a> {
     pub certificate: &'a SimulationCertificate,
 }
 
-fn boundaries_match(lhs: &[BoundaryId], rhs: &[BoundaryId]) -> bool {
-    let mut a: Vec<BoundaryId> = lhs.to_vec();
-    a.sort_unstable();
-    a.dedup();
-    let mut b: Vec<BoundaryId> = rhs.to_vec();
-    b.sort_unstable();
-    b.dedup();
-    a == b
+const LINEAR_SCAN_THRESHOLD: usize = 8;
+
+fn is_strictly_sorted_boundaries(items: &[BoundaryId]) -> bool {
+    let Some((mut prev, rest)) = items.split_first() else {
+        return true;
+    };
+    for item in rest {
+        if prev >= item {
+            return false;
+        }
+        prev = item;
+    }
+    true
 }
 
-fn verify_single_bundle_attestation(
-    bundle: &hpm_domain::AtomicBundle,
-    expected_program_id: ProgramId,
-    known_boundaries: &BTreeSet<u32>,
-    required_guards: &[BundleGuardRequirement],
-    simulations: &[hpm_domain::BundleSimulationRef],
-    attestations: &[VerifiedBundleAttestation<'_>],
-    now_secs: u64,
-) -> bool {
-    let pre_lowering_digest = compute_pre_lowering_bundle_digest(
-        expected_program_id,
-        bundle.bundle_id,
-        bundle.wave,
-        bundle.chain,
-        bundle.target,
-        bundle.sender,
-        bundle.executor,
-        &bundle.node_indices,
-        &bundle.required_boundaries,
-    );
-    if expected_program_id.0.is_zero()
-        || bundle.execution_id.is_zero()
-        || bundle.calldata_hash.is_zero()
-        || bundle.execution_id == pre_lowering_digest
-    {
+fn boundaries_match(lhs: &[BoundaryId], rhs: &[BoundaryId]) -> bool {
+    if lhs == rhs {
+        return true;
+    }
+    if lhs.is_empty() || rhs.is_empty() {
         return false;
     }
-    if bundle.wave >= 1
-        && (bundle.required_boundaries.is_empty()
-            || bundle
-                .required_boundaries
-                .iter()
-                .any(|req| !known_boundaries.contains(&req.0)))
-    {
-        return false;
-    }
-
-    let mut matched_att: Option<&VerifiedBundleAttestation<'_>> = None;
-    for att in attestations {
-        if att.lowered_bundle.bundle_id == bundle.bundle_id {
-            if matched_att.is_some() {
-                return false;
-            }
-            matched_att = Some(att);
+    let lhs_strict = is_strictly_sorted_boundaries(lhs);
+    let rhs_strict = is_strictly_sorted_boundaries(rhs);
+    match (lhs_strict, rhs_strict) {
+        (true, true) => false,
+        (true, false) => {
+            let mut b: SmallVec<[BoundaryId; 8]> = SmallVec::with_capacity(rhs.len());
+            b.extend_from_slice(rhs);
+            b.sort_unstable();
+            b.dedup();
+            lhs == b.as_slice()
+        }
+        (false, true) => {
+            let mut a: SmallVec<[BoundaryId; 8]> = SmallVec::with_capacity(lhs.len());
+            a.extend_from_slice(lhs);
+            a.sort_unstable();
+            a.dedup();
+            a.as_slice() == rhs
+        }
+        (false, false) => {
+            let mut a: SmallVec<[BoundaryId; 8]> = SmallVec::with_capacity(lhs.len());
+            a.extend_from_slice(lhs);
+            a.sort_unstable();
+            a.dedup();
+            let mut b: SmallVec<[BoundaryId; 8]> = SmallVec::with_capacity(rhs.len());
+            b.extend_from_slice(rhs);
+            b.sort_unstable();
+            b.dedup();
+            a == b
         }
     }
-    let Some(att) = matched_att else {
-        return false;
-    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttestationSlot {
+    UnmatchedUnique(usize),
+    MatchedUnique(usize),
+    Duplicate,
+}
+
+struct LazyApprovalIndices<'a, 'b> {
+    bundles: &'a [hpm_domain::AtomicBundle],
+    boundaries: &'a [hpm_domain::AsyncBoundary],
+    simulations: &'a [hpm_domain::BundleSimulationRef],
+    attestations: &'a [VerifiedBundleAttestation<'b>],
+    att_map: Option<HashMap<u32, AttestationSlot>>,
+    boundary_set: Option<HashSet<u32>>,
+    passing_sim_set: Option<HashSet<(u32, B256)>>,
+}
+
+impl<'a, 'b> LazyApprovalIndices<'a, 'b> {
+    const fn new(
+        bundles: &'a [hpm_domain::AtomicBundle],
+        boundaries: &'a [hpm_domain::AsyncBoundary],
+        simulations: &'a [hpm_domain::BundleSimulationRef],
+        attestations: &'a [VerifiedBundleAttestation<'b>],
+    ) -> Self {
+        Self {
+            bundles,
+            boundaries,
+            simulations,
+            attestations,
+            att_map: None,
+            boundary_set: None,
+            passing_sim_set: None,
+        }
+    }
+
+    const fn should_index_attestations(&self) -> bool {
+        self.attestations.len() > LINEAR_SCAN_THRESHOLD
+            || self.bundles.len() > LINEAR_SCAN_THRESHOLD
+    }
+
+    fn ensure_att_map(&mut self) -> Option<&mut HashMap<u32, AttestationSlot>> {
+        if !self.should_index_attestations() {
+            return None;
+        }
+        let map = self.att_map.get_or_insert_with(|| {
+            let mut m = HashMap::with_capacity(self.attestations.len());
+            for (idx, att) in self.attestations.iter().enumerate() {
+                m.entry(att.lowered_bundle.bundle_id)
+                    .and_modify(|slot| *slot = AttestationSlot::Duplicate)
+                    .or_insert(AttestationSlot::UnmatchedUnique(idx));
+            }
+            m
+        });
+        Some(map)
+    }
+
+    fn match_bundle_attestation(
+        &mut self,
+        bundle_id: u32,
+    ) -> Option<&'a VerifiedBundleAttestation<'b>> {
+        if let Some(map) = self.ensure_att_map() {
+            let slot = map.get_mut(&bundle_id)?;
+            return match *slot {
+                AttestationSlot::UnmatchedUnique(idx) => {
+                    *slot = AttestationSlot::MatchedUnique(idx);
+                    self.attestations.get(idx)
+                }
+                AttestationSlot::MatchedUnique(idx) => self.attestations.get(idx),
+                AttestationSlot::Duplicate => None,
+            };
+        }
+        let mut matched: Option<&'a VerifiedBundleAttestation<'b>> = None;
+        for att in self.attestations {
+            if att.lowered_bundle.bundle_id == bundle_id {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(att);
+            }
+        }
+        matched
+    }
+
+    fn matched_bundle_attestation(
+        &self,
+        bundle_id: u32,
+    ) -> Option<&'a VerifiedBundleAttestation<'b>> {
+        if let Some(map) = &self.att_map {
+            return match map.get(&bundle_id).copied() {
+                Some(AttestationSlot::MatchedUnique(idx)) => self.attestations.get(idx),
+                _ => None,
+            };
+        }
+        if !self.bundles.iter().any(|b| b.bundle_id == bundle_id) {
+            return None;
+        }
+        let mut matched: Option<&'a VerifiedBundleAttestation<'b>> = None;
+        for att in self.attestations {
+            if att.lowered_bundle.bundle_id == bundle_id {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(att);
+            }
+        }
+        matched
+    }
+
+    fn has_known_boundary(&mut self, boundary_id: u32) -> bool {
+        if self.boundaries.len() <= LINEAR_SCAN_THRESHOLD {
+            return self.boundaries.iter().any(|b| b.boundary_id == boundary_id);
+        }
+        let set = self.boundary_set.get_or_insert_with(|| {
+            let mut s = HashSet::with_capacity(self.boundaries.len());
+            for b in self.boundaries {
+                s.insert(b.boundary_id);
+            }
+            s
+        });
+        set.contains(&boundary_id)
+    }
+
+    fn has_passing_simulation(&mut self, bundle_id: u32, execution_id: B256) -> bool {
+        if self.simulations.len() <= LINEAR_SCAN_THRESHOLD {
+            return self.simulations.iter().any(|sim| {
+                sim.bundle_id == bundle_id && sim.execution_id == execution_id && sim.passed
+            });
+        }
+        let set = self.passing_sim_set.get_or_insert_with(|| {
+            let mut s = HashSet::with_capacity(self.simulations.len());
+            for sim in self.simulations {
+                if sim.passed {
+                    s.insert((sim.bundle_id, sim.execution_id));
+                }
+            }
+            s
+        });
+        set.contains(&(bundle_id, execution_id))
+    }
+}
+
+fn bundle_matches_attestation_cheap(
+    bundle: &hpm_domain::AtomicBundle,
+    att: &VerifiedBundleAttestation<'_>,
+    expected_program_id: ProgramId,
+    now_secs: u64,
+) -> bool {
     let lb = att.lowered_bundle;
-    if lb.program_id != expected_program_id || lb.validate_sealed_invariants().is_err() {
-        return false;
-    }
-    let exec_id = lb.compute_execution_id();
-    let calldata_hash = lb.calldata_hash();
-    if exec_id.0.is_zero()
-        || calldata_hash.is_zero()
-        || exec_id.0 == pre_lowering_digest
-        || bundle.execution_id != exec_id.0
-        || bundle.calldata_hash != calldata_hash
-    {
-        return false;
-    }
-    if lb.wave != bundle.wave
+    if lb.program_id != expected_program_id
+        || now_secs > lb.expires_at_unix_secs
+        || lb.wave != bundle.wave
         || lb.chain != bundle.chain
         || lb.target != bundle.target
         || lb.sender != bundle.sender
         || lb.executor != bundle.executor
         || lb.block_ref.chain != bundle.chain
         || lb.mandate_hash.is_zero()
-        || now_secs > lb.expires_at_unix_secs
-        || !boundaries_match(&bundle.required_boundaries, &lb.required_boundaries)
+        || att.expected_approval_digest.is_zero()
     {
         return false;
     }
-
-    // M7: Every verified borrow-cap guard requirement propagated onto this bundle MUST match the
-    // actual executing `lowered_bundle.postcondition_commitment` `(guard_address, checks_digest)`!
-    for req_guard in required_guards
-        .iter()
-        .filter(|g| g.bundle_id == bundle.bundle_id)
-    {
-        let Some(pc) = &lb.postcondition_commitment else {
-            return false;
-        };
-        if pc.guard_address != req_guard.guard_address
-            || pc.checks_digest != req_guard.checks_digest
-            || pc.health_check_count == 0
-        {
-            return false;
-        }
-    }
-
-    let expected_exec_id = exec_id.0;
-    let has_passing_sim = simulations.iter().any(|sim| {
-        sim.bundle_id == bundle.bundle_id && sim.execution_id == expected_exec_id && sim.passed
-    });
-    if !has_passing_sim || att.expected_approval_digest.is_zero() {
-        return false;
-    }
-
-    att.certificate.verify_against_metadata(
-        exec_id.0,
-        att.expected_approval_digest,
-        lb.block_ref,
-        lb.mandate_hash,
-        lb.expires_at_unix_secs,
-    )
+    boundaries_match(&bundle.required_boundaries, &lb.required_boundaries)
 }
 
-/// Internal fail-closed approval recomputation helper invoked exclusively by
-/// [`recompute_plan_output_approval_eligibility`] (`B2` / `M7` / `FC-01` / `FC-07`).
-///
-/// Kept `pub(crate)` so external callers can NEVER bypass `output.required_bundle_guards`,
-/// `output.arena` borrow-cap assertions, or `output.program_id` binding by passing empty slices.
-pub(crate) fn recompute_plan_approval_eligibility(
-    response: &mut PlanResponse,
+fn check_global_approval_preconditions(
+    response: &PlanResponse,
     expected_program_id: ProgramId,
-    required_guards: &[BundleGuardRequirement],
     attestations: &[VerifiedBundleAttestation<'_>],
-    now_secs: u64,
 ) -> bool {
     if expected_program_id.0.is_zero()
         || response.diagnostics.has_errors()
@@ -448,43 +540,194 @@ pub(crate) fn recompute_plan_approval_eligibility(
             .iter()
             .any(|n| matches!(n.state, NodeStateDto::Failed | NodeStateDto::Blocked))
     {
-        response.can_approve = false;
         return false;
     }
-    let known_bundles: BTreeSet<u32> = response
-        .dag
-        .atomic_bundles
-        .iter()
-        .map(|b| b.bundle_id)
-        .collect();
-    if required_guards
-        .iter()
-        .any(|g| !known_bundles.contains(&g.bundle_id))
+    if !response.dag.atomic_bundles.is_empty()
+        && (attestations.is_empty() || response.simulations.is_empty())
     {
-        response.can_approve = false;
         return false;
     }
-    let known_boundaries: BTreeSet<u32> = response
-        .dag
-        .async_boundaries
-        .iter()
-        .map(|b| b.boundary_id)
-        .collect();
-    for bundle in &response.dag.atomic_bundles {
-        if !verify_single_bundle_attestation(
-            bundle,
-            expected_program_id,
-            &known_boundaries,
-            required_guards,
-            &response.simulations,
-            attestations,
-            now_secs,
-        ) {
-            response.can_approve = false;
+    true
+}
+
+fn probe_first_bundle_cheap(
+    indices: &LazyApprovalIndices<'_, '_>,
+    first: &hpm_domain::AtomicBundle,
+    expected_program_id: ProgramId,
+    now_secs: u64,
+) -> bool {
+    if first.execution_id.is_zero() || first.calldata_hash.is_zero() {
+        return false;
+    }
+    let first_match = indices
+        .attestations
+        .first()
+        .filter(|att| att.lowered_bundle.bundle_id == first.bundle_id)
+        .or_else(|| {
+            indices
+                .attestations
+                .iter()
+                .find(|att| att.lowered_bundle.bundle_id == first.bundle_id)
+        });
+    first_match.is_some_and(|att| {
+        bundle_matches_attestation_cheap(first, att, expected_program_id, now_secs)
+    })
+}
+
+fn verify_bundles_cheap_gate(
+    indices: &mut LazyApprovalIndices<'_, '_>,
+    expected_program_id: ProgramId,
+    now_secs: u64,
+) -> bool {
+    // Zero-alloc first-bundle probe for larger plans: catches expired, mismatched, or
+    // unattested bundles before allocating any HashMap/HashSet index.
+    let probed_first = indices.should_index_attestations() && !indices.bundles.is_empty();
+    if probed_first
+        && let Some(first) = indices.bundles.first()
+        && !probe_first_bundle_cheap(indices, first, expected_program_id, now_secs)
+    {
+        return false;
+    }
+
+    for (idx, bundle) in indices.bundles.iter().enumerate() {
+        if bundle.execution_id.is_zero() || bundle.calldata_hash.is_zero() {
+            return false;
+        }
+        if bundle.wave >= 1 {
+            if bundle.required_boundaries.is_empty() {
+                return false;
+            }
+            for req in &bundle.required_boundaries {
+                if !indices.has_known_boundary(req.0) {
+                    return false;
+                }
+            }
+        }
+        let Some(att) = indices.match_bundle_attestation(bundle.bundle_id) else {
+            return false;
+        };
+        if (!probed_first || idx > 0)
+            && !bundle_matches_attestation_cheap(bundle, att, expected_program_id, now_secs)
+        {
             return false;
         }
     }
-    response.can_approve = true;
+    true
+}
+
+fn verify_guard_binding(
+    indices: &LazyApprovalIndices<'_, '_>,
+    bundle_id: u32,
+    guard_address: alloy_primitives::Address,
+    checks_digest: B256,
+) -> bool {
+    let Some(att) = indices.matched_bundle_attestation(bundle_id) else {
+        return false;
+    };
+    let Some(pc) = &att.lowered_bundle.postcondition_commitment else {
+        return false;
+    };
+    pc.guard_address == guard_address
+        && pc.checks_digest == checks_digest
+        && pc.health_check_count != 0
+}
+
+fn verify_output_arena_and_guards(
+    output: &FlowPlanOutput,
+    indices: &LazyApprovalIndices<'_, '_>,
+) -> bool {
+    for v in output.arena.vertices() {
+        if !v.is_active() {
+            continue;
+        }
+        match v.payload {
+            FlowNodePayload::BorrowCapAssertion {
+                enforcement: BorrowCapEnforcement::PendingOnchainGuard,
+                ..
+            } => return false,
+            FlowNodePayload::BorrowCapAssertion {
+                enforcement:
+                    BorrowCapEnforcement::EnforcedByGuard {
+                        guard_address,
+                        checks_digest,
+                        ..
+                    },
+                ..
+            } => {
+                let Some(bundle_id) = v.bundle_id else {
+                    return false;
+                };
+                if !verify_guard_binding(indices, bundle_id, guard_address, checks_digest) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    for g in &output.required_bundle_guards {
+        if !verify_guard_binding(indices, g.bundle_id, g.guard_address, g.checks_digest) {
+            return false;
+        }
+    }
+    for pb in &output.planned_bundles {
+        for g in &pb.required_guards {
+            if !verify_guard_binding(indices, g.bundle_id, g.guard_address, g.checks_digest) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn verify_bundles_crypto_and_certs(
+    indices: &mut LazyApprovalIndices<'_, '_>,
+    expected_program_id: ProgramId,
+) -> bool {
+    for bundle in indices.bundles {
+        let Some(att) = indices.matched_bundle_attestation(bundle.bundle_id) else {
+            return false;
+        };
+        let lb = att.lowered_bundle;
+        if lb.validate_sealed_invariants().is_err() {
+            return false;
+        }
+        let pre_lowering_digest = compute_pre_lowering_bundle_digest(
+            expected_program_id,
+            bundle.bundle_id,
+            bundle.wave,
+            bundle.chain,
+            bundle.target,
+            bundle.sender,
+            bundle.executor,
+            &bundle.node_indices,
+            &bundle.required_boundaries,
+        );
+        if bundle.execution_id == pre_lowering_digest {
+            return false;
+        }
+        let exec_id = lb.compute_execution_id();
+        let calldata_hash = lb.calldata_hash();
+        if exec_id.0.is_zero()
+            || calldata_hash.is_zero()
+            || exec_id.0 == pre_lowering_digest
+            || bundle.execution_id != exec_id.0
+            || bundle.calldata_hash != calldata_hash
+        {
+            return false;
+        }
+        if !indices.has_passing_simulation(bundle.bundle_id, exec_id.0) {
+            return false;
+        }
+        if !att.certificate.verify_against_metadata(
+            exec_id.0,
+            att.expected_approval_digest,
+            lb.block_ref,
+            lb.mandate_hash,
+            lb.expires_at_unix_secs,
+        ) {
+            return false;
+        }
+    }
     true
 }
 
@@ -497,60 +740,20 @@ pub fn recompute_plan_output_approval_eligibility(
     attestations: &[VerifiedBundleAttestation<'_>],
     now_secs: u64,
 ) -> bool {
-    let mut merged_guards: BTreeSet<BundleGuardRequirement> =
-        output.required_bundle_guards.iter().copied().collect();
-    for pb in &output.planned_bundles {
-        for &g in &pb.required_guards {
-            merged_guards.insert(g);
-        }
-    }
-    for v in output.arena.vertices() {
-        if !v.is_active() {
-            continue;
-        }
-        match v.payload {
-            FlowNodePayload::BorrowCapAssertion {
-                enforcement: BorrowCapEnforcement::PendingOnchainGuard,
-                ..
-            } => {
-                output.response.can_approve = false;
-                return false;
-            }
-            FlowNodePayload::BorrowCapAssertion {
-                enforcement:
-                    BorrowCapEnforcement::EnforcedByGuard {
-                        guard_address,
-                        checks_digest,
-                        debt_token,
-                        account,
-                        max_debt_raw,
-                    },
-                ..
-            } => {
-                let Some(bundle_id) = v.bundle_id else {
-                    output.response.can_approve = false;
-                    return false;
-                };
-                merged_guards.insert(BundleGuardRequirement {
-                    bundle_id,
-                    guard_address,
-                    checks_digest,
-                    debt_token,
-                    account,
-                    max_debt_raw,
-                });
-            }
-            _ => {}
-        }
-    }
-    let guards: Vec<BundleGuardRequirement> = merged_guards.into_iter().collect();
-    recompute_plan_approval_eligibility(
-        &mut output.response,
-        output.program_id,
-        &guards,
-        attestations,
-        now_secs,
-    )
+    let eligible =
+        check_global_approval_preconditions(&output.response, output.program_id, attestations) && {
+            let mut indices = LazyApprovalIndices::new(
+                &output.response.dag.atomic_bundles,
+                &output.response.dag.async_boundaries,
+                &output.response.simulations,
+                attestations,
+            );
+            verify_bundles_cheap_gate(&mut indices, output.program_id, now_secs)
+                && verify_output_arena_and_guards(output, &indices)
+                && verify_bundles_crypto_and_certs(&mut indices, output.program_id)
+        };
+    output.response.can_approve = eligible;
+    eligible
 }
 
 fn compute_arena_program_id(arena: &FlowDagArena) -> ProgramId {
@@ -742,5 +945,518 @@ const fn dep_kind_tag(kind: DependencyKind) -> u8 {
         DependencyKind::ResourceOrder => 2,
         DependencyKind::AsyncBridgeArrival => 3,
         DependencyKind::SnapshotGuard => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::{U256, address};
+    use bytes::Bytes;
+    use hpm_domain::{
+        AssetId, AsyncBoundary, AsyncBoundaryStatus, AtomicBundle, BlockRef, BundleSimulationRef,
+        Chain, ExecutionTarget, OptimizationSummary,
+    };
+    use hpm_execution_ir::{
+        LoweredPayload, Multicall3Call, PostConditionCommitment, SealedTxEnvelope,
+    };
+
+    use super::*;
+
+    struct ApprovalWitnesses {
+        lowered: Vec<LoweredBundle>,
+        certs: Vec<SimulationCertificate>,
+        expected_digests: Vec<B256>,
+        now_valid: u64,
+        now_expired: u64,
+    }
+
+    impl ApprovalWitnesses {
+        fn attestations(&self) -> Vec<VerifiedBundleAttestation<'_>> {
+            self.lowered
+                .iter()
+                .zip(self.expected_digests.iter())
+                .zip(self.certs.iter())
+                .map(
+                    |((lowered_bundle, &expected_approval_digest), certificate)| {
+                        VerifiedBundleAttestation {
+                            lowered_bundle,
+                            expected_approval_digest,
+                            certificate,
+                        }
+                    },
+                )
+                .collect()
+        }
+    }
+
+    struct FixtureSpec {
+        program_id: ProgramId,
+        sender: alloy_primitives::Address,
+        executor: alloy_primitives::Address,
+        guard_addr: alloy_primitives::Address,
+        debt_token: alloy_primitives::Address,
+        mandate_hash: B256,
+        block_ref: BlockRef,
+        expires_at: u64,
+    }
+
+    struct BundleFixture {
+        atomic: AtomicBundle,
+        planned: PlannedBundle,
+        guard: BundleGuardRequirement,
+        sim: BundleSimulationRef,
+        lowered: LoweredBundle,
+        cert: SimulationCertificate,
+        expected_digest: B256,
+    }
+
+    fn default_fixture_spec(expires_at: u64) -> FixtureSpec {
+        FixtureSpec {
+            program_id: ProgramId(B256::repeat_byte(0x11)),
+            sender: address!("0x1000000000000000000000000000000000000001"),
+            executor: address!("0x2000000000000000000000000000000000000002"),
+            guard_addr: address!("0x9999999999999999999999999999999999999999"),
+            debt_token: address!("0x4444444444444444444444444444444444444444"),
+            mandate_hash: B256::repeat_byte(0x22),
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 47_000_000,
+                hash: B256::repeat_byte(0xAA),
+                parent_hash: B256::repeat_byte(0xA9),
+                state_root: B256::repeat_byte(0xAB),
+                timestamp: 1_800_000_000,
+            },
+            expires_at,
+        }
+    }
+
+    fn build_lowered_bundle(
+        spec: &FixtureSpec,
+        b: u32,
+        wave: u16,
+        lb_bounds: Vec<BoundaryId>,
+    ) -> (LoweredBundle, B256) {
+        let lo = u8::try_from(b & 0xFF).unwrap_or(0);
+        let hi = u8::try_from((b >> 8) & 0xFF).unwrap_or(0);
+        let guard_calldata = Bytes::from(vec![0xDE, 0xAD, lo, hi]);
+        let checks_digest = PostConditionCommitment::compute_checks_digest(&guard_calldata);
+        let pc = PostConditionCommitment {
+            guard_address: spec.guard_addr,
+            mandatory_guard_call_index: 0,
+            checks_digest,
+            min_output_check_count: 1,
+            health_check_count: 1,
+            codehash_pin_count: 0,
+        };
+        let payload = LoweredPayload::Multicall3 {
+            calls: vec![Multicall3Call {
+                target: spec.guard_addr,
+                allow_failure: false,
+                value: U256::ZERO,
+                call_data: Bytes::clone(&guard_calldata),
+            }],
+        };
+        let lowered = LoweredBundle {
+            bundle_id: b,
+            program_id: spec.program_id,
+            wave,
+            chain: Chain::Base,
+            target: ExecutionTarget::Multicall3,
+            sender: spec.sender,
+            executor: spec.executor,
+            target_address: spec.executor,
+            native_value: U256::ZERO,
+            nonce: u64::from(b),
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            gas_limit: 500_000,
+            block_ref: spec.block_ref,
+            verified_codehashes: BTreeMap::new(),
+            verified_impl_codehashes: BTreeMap::new(),
+            mandate_hash: spec.mandate_hash,
+            expires_at_unix_secs: spec.expires_at,
+            transactions: vec![SealedTxEnvelope {
+                to: spec.executor,
+                value: U256::ZERO,
+                nonce: u64::from(b),
+                data: guard_calldata,
+            }],
+            required_boundaries: lb_bounds,
+            sealed_code_pins: Vec::new(),
+            postcondition_commitment: Some(pc),
+            payload,
+        };
+        (lowered, checks_digest)
+    }
+
+    fn build_single_bundle(spec: &FixtureSpec, b: u32, num_boundaries: u32) -> BundleFixture {
+        let wave = u16::from(num_boundaries > 0 && b % 2 == 1);
+        let req_bounds = if wave >= 1 {
+            let b1 = (b % num_boundaries).saturating_add(1);
+            let b2 = (b.saturating_add(1) % num_boundaries).saturating_add(1);
+            if b1 == b2 {
+                vec![BoundaryId(b1)]
+            } else {
+                vec![BoundaryId(b1), BoundaryId(b2)]
+            }
+        } else {
+            Vec::new()
+        };
+        let lb_bounds: Vec<BoundaryId> = req_bounds.iter().copied().rev().collect();
+        let (lowered, checks_digest) = build_lowered_bundle(spec, b, wave, lb_bounds);
+        let exec_id = lowered.compute_execution_id();
+        let calldata_hash = lowered.calldata_hash();
+        let outcome_byte = u8::try_from((b % 250).saturating_add(1)).unwrap_or(1);
+        let cert = SimulationCertificate::new_authenticated(
+            exec_id.0,
+            spec.block_ref,
+            spec.mandate_hash,
+            spec.expires_at,
+            B256::repeat_byte(outcome_byte),
+        );
+        let expected_digest = cert.approval_digest;
+        let guard = BundleGuardRequirement {
+            bundle_id: b,
+            guard_address: spec.guard_addr,
+            checks_digest,
+            debt_token: spec.debt_token,
+            account: spec.sender,
+            max_debt_raw: 1_000_000,
+        };
+        BundleFixture {
+            atomic: AtomicBundle {
+                bundle_id: b,
+                execution_id: exec_id.0,
+                wave,
+                chain: Chain::Base,
+                target: ExecutionTarget::Multicall3,
+                sender: spec.sender,
+                executor: spec.executor,
+                node_indices: vec![GraphIdx(b)],
+                required_boundaries: req_bounds.clone(),
+                calldata_hash,
+                approval_digest: expected_digest,
+                simulation: None,
+            },
+            planned: PlannedBundle {
+                bundle_id: b,
+                wave,
+                chain: Chain::Base,
+                target: ExecutionTarget::Multicall3,
+                sender: spec.sender,
+                executor: spec.executor,
+                required_boundaries: req_bounds,
+                required_guards: vec![guard],
+            },
+            guard,
+            sim: BundleSimulationRef {
+                bundle_id: b,
+                execution_id: exec_id.0,
+                passed: true,
+            },
+            lowered,
+            cert,
+            expected_digest,
+        }
+    }
+
+    fn build_case(num_bundles: u32, num_boundaries: u32) -> (FlowPlanOutput, ApprovalWitnesses) {
+        let now_valid = 1_800_000_100u64;
+        let expires_at = 1_800_001_000u64;
+        let now_expired = expires_at.saturating_add(10);
+        let spec = default_fixture_spec(expires_at);
+        let async_boundaries: Vec<AsyncBoundary> = (1..=num_boundaries)
+            .map(|id| AsyncBoundary {
+                boundary_id: id,
+                from_wave: 0,
+                to_wave: 1,
+                source_chain: Chain::EthereumMainnet,
+                dest_chain: Chain::Base,
+                bridge_protocol: "across".to_owned(),
+                source_bundle_id: 0,
+                dependent_bundle_ids: Vec::new(),
+                expected_arrival_p50_secs: 30,
+                expected_arrival_p95_secs: 60,
+                requires_fresh_resimulation: true,
+                requires_explicit_approval: true,
+                status: AsyncBoundaryStatus::Pending,
+            })
+            .collect();
+
+        let cap = usize::try_from(num_bundles).unwrap_or(0);
+        let mut atomic_bundles = Vec::with_capacity(cap);
+        let mut planned_bundles = Vec::with_capacity(cap);
+        let mut required_bundle_guards = Vec::with_capacity(cap);
+        let mut simulations = Vec::with_capacity(cap);
+        let mut lowered = Vec::with_capacity(cap);
+        let mut certs = Vec::with_capacity(cap);
+        let mut expected_digests = Vec::with_capacity(cap);
+
+        for b in 0..num_bundles {
+            let item = build_single_bundle(&spec, b, num_boundaries);
+            atomic_bundles.push(item.atomic);
+            planned_bundles.push(item.planned);
+            required_bundle_guards.push(item.guard);
+            simulations.push(item.sim);
+            lowered.push(item.lowered);
+            certs.push(item.cert);
+            expected_digests.push(item.expected_digest);
+        }
+
+        let response = PlanResponse {
+            schema_version: SCHEMA_VERSION.to_owned(),
+            plan_id: PlanId(B256::repeat_byte(0x33)),
+            async_strategy: AsyncExecutionStrategy::ParallelPreAsync,
+            base_currency: AssetId::native(Chain::Base),
+            dag: ExecutionDag {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                atomic_bundles,
+                async_boundaries,
+            },
+            optimization_summary: OptimizationSummary {
+                pooled_reads_count: 0,
+                coalesced_approvals_count: 0,
+                netted_flows: Vec::new(),
+                merged_swap_groups: 0,
+                eliminated_bridges_count: 0,
+                estimated_gas_saved_units: 0,
+                estimated_slippage_saved_base_raw: "0".to_owned(),
+            },
+            simulations,
+            diagnostics: DiagnosticEnvelope::new(),
+            can_approve: false,
+        };
+        let output = FlowPlanOutput {
+            response,
+            program_id: spec.program_id,
+            ready_for_simulation: true,
+            arena: FlowDagArena::new(),
+            topo_order: Vec::new(),
+            planned_bundles,
+            required_bundle_guards,
+            rewrite_witnesses: Vec::new(),
+            swap_consolidations: Vec::new(),
+            pre_async_decisions: Vec::new(),
+            zero_reset_approvals: Vec::new(),
+            pooled_claims_count: 0,
+        };
+        (
+            output,
+            ApprovalWitnesses {
+                lowered,
+                certs,
+                expected_digests,
+                now_valid,
+                now_expired,
+            },
+        )
+    }
+
+    #[test]
+    fn boundaries_match_covers_equal_unsorted_duplicate_and_mismatch_cases() {
+        let b = BoundaryId;
+        assert!(boundaries_match(&[], &[]), "empty equals empty");
+        assert!(
+            boundaries_match(&[b(1), b(2), b(3)], &[b(1), b(2), b(3)]),
+            "identical strictly sorted slices match"
+        );
+        assert!(
+            boundaries_match(&[b(1), b(2), b(3)], &[b(3), b(1), b(2), b(1)]),
+            "strictly sorted lhs matches unsorted/duplicate rhs"
+        );
+        assert!(
+            boundaries_match(&[b(3), b(2), b(2), b(1)], &[b(1), b(2), b(3)]),
+            "unsorted/duplicate lhs matches strictly sorted rhs"
+        );
+        assert!(
+            boundaries_match(&[b(5), b(1), b(5)], &[b(1), b(5), b(1)]),
+            "unsorted/duplicate lhs matches unsorted/duplicate rhs"
+        );
+        assert!(
+            !boundaries_match(&[b(1)], &[]),
+            "non-empty does not match empty"
+        );
+        assert!(
+            !boundaries_match(&[], &[b(1)]),
+            "empty does not match non-empty"
+        );
+        assert!(
+            !boundaries_match(&[b(1), b(2)], &[b(1), b(3)]),
+            "distinct strictly sorted slices mismatch"
+        );
+        assert!(
+            !boundaries_match(&[b(1), b(2)], &[b(3), b(1), b(1)]),
+            "strict lhs vs mismatched unsorted rhs"
+        );
+        assert!(
+            !boundaries_match(&[b(3), b(1), b(1)], &[b(1), b(2)]),
+            "unsorted lhs vs mismatched strict rhs"
+        );
+        assert!(
+            !boundaries_match(&[b(3), b(1), b(3)], &[b(2), b(1), b(2)]),
+            "mismatched unsorted slices"
+        );
+    }
+
+    #[test]
+    fn approval_eligibility_valid_expired_and_attestation_mismatches() {
+        for (bundle_count, boundary_count) in [(4u32, 3u32), (16u32, 12u32)] {
+            let (mut out, w) = build_case(bundle_count, boundary_count);
+            let atts = w.attestations();
+            assert!(
+                recompute_plan_output_approval_eligibility(&mut out, &atts, w.now_valid),
+                "valid {bundle_count}-bundle plan must approve"
+            );
+            assert!(out.response.can_approve, "can_approve flag set");
+
+            assert!(
+                !recompute_plan_output_approval_eligibility(&mut out, &atts, w.now_expired),
+                "all-expired {bundle_count}-bundle plan must reject"
+            );
+            assert!(!out.response.can_approve, "can_approve cleared");
+
+            let (mut last_out, mut last_w) = build_case(bundle_count, boundary_count);
+            if let Some(last_lb) = last_w.lowered.last_mut() {
+                last_lb.expires_at_unix_secs = last_w.now_valid.saturating_sub(1);
+            }
+            let last_atts = last_w.attestations();
+            assert!(
+                !recompute_plan_output_approval_eligibility(
+                    &mut last_out,
+                    &last_atts,
+                    last_w.now_valid
+                ),
+                "single expired tail bundle must reject"
+            );
+
+            let mut dup_atts = atts.clone();
+            if let Some(&first_att) = atts.first() {
+                dup_atts.push(first_att);
+            }
+            assert!(
+                !recompute_plan_output_approval_eligibility(&mut out, &dup_atts, w.now_valid),
+                "duplicate attestation must reject"
+            );
+
+            let short_atts = atts.get(1..).unwrap_or(&[]);
+            assert!(
+                !recompute_plan_output_approval_eligibility(&mut out, short_atts, w.now_valid),
+                "missing attestation must reject"
+            );
+
+            let mut bad_digest_atts = atts.clone();
+            if let Some(last_att) = bad_digest_atts.last_mut() {
+                last_att.expected_approval_digest = B256::repeat_byte(0xEE);
+            }
+            assert!(
+                !recompute_plan_output_approval_eligibility(
+                    &mut out,
+                    &bad_digest_atts,
+                    w.now_valid
+                ),
+                "mismatched approval digest must reject"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_eligibility_guard_simulation_boundary_and_empty_plan_edge_cases() {
+        for (bundle_count, boundary_count) in [(4u32, 3u32), (16u32, 12u32)] {
+            // 1. Guard for unknown bundle_id (even with matching extra attestation) -> rejected.
+            let (mut extra_out, extra_w) = build_case(bundle_count, boundary_count);
+            let mut extra_lb = extra_w.lowered.first().expect("bundle 0").clone();
+            extra_lb.bundle_id = 777;
+            let extra_exec_id = extra_lb.compute_execution_id();
+            let extra_cert = SimulationCertificate::new_authenticated(
+                extra_exec_id.0,
+                extra_lb.block_ref,
+                extra_lb.mandate_hash,
+                extra_lb.expires_at_unix_secs,
+                B256::repeat_byte(0x77),
+            );
+            let extra_digest = extra_cert.approval_digest;
+            if let Some(first_guard) = extra_out.required_bundle_guards.first().copied() {
+                let mut orphan = first_guard;
+                orphan.bundle_id = 777;
+                extra_out.required_bundle_guards.push(orphan);
+            }
+            let mut extra_atts = extra_w.attestations();
+            extra_atts.push(VerifiedBundleAttestation {
+                lowered_bundle: &extra_lb,
+                expected_approval_digest: extra_digest,
+                certificate: &extra_cert,
+            });
+            assert!(
+                !recompute_plan_output_approval_eligibility(
+                    &mut extra_out,
+                    &extra_atts,
+                    extra_w.now_valid
+                ),
+                "guard for bundle_id absent from atomic_bundles must reject even with extra attestation"
+            );
+
+            // 2. Guard checks_digest mismatch -> rejected.
+            let (mut bad_guard_out, bg_w) = build_case(bundle_count, boundary_count);
+            if let Some(last_guard) = bad_guard_out.required_bundle_guards.last_mut() {
+                last_guard.checks_digest = B256::repeat_byte(0xFF);
+            }
+            let bg_atts = bg_w.attestations();
+            assert!(
+                !recompute_plan_output_approval_eligibility(
+                    &mut bad_guard_out,
+                    &bg_atts,
+                    bg_w.now_valid
+                ),
+                "mismatched guard checks_digest must reject"
+            );
+
+            // 3. Non-passing simulation -> rejected.
+            let (mut sim_out, sim_w) = build_case(bundle_count, boundary_count);
+            if let Some(last_sim) = sim_out.response.simulations.last_mut() {
+                last_sim.passed = false;
+            }
+            let sim_atts = sim_w.attestations();
+            assert!(
+                !recompute_plan_output_approval_eligibility(
+                    &mut sim_out,
+                    &sim_atts,
+                    sim_w.now_valid
+                ),
+                "non-passing simulation must reject"
+            );
+
+            // 4. Missing AsyncBoundary for post-async wave -> rejected.
+            let (mut mb_out, mb_w) = build_case(bundle_count, boundary_count);
+            mb_out.response.dag.async_boundaries.pop();
+            let mb_atts = mb_w.attestations();
+            assert!(
+                !recompute_plan_output_approval_eligibility(&mut mb_out, &mb_atts, mb_w.now_valid),
+                "missing AsyncBoundary for post-async wave must reject"
+            );
+        }
+
+        // 5. Read-only plan (0 atomic_bundles): approves with 0 guards, rejects with any guard.
+        let (mut empty_out, empty_w) = build_case(0, 0);
+        assert!(
+            recompute_plan_output_approval_eligibility(&mut empty_out, &[], empty_w.now_valid),
+            "empty read-only plan with valid program_id and 0 guards must approve"
+        );
+        empty_out
+            .required_bundle_guards
+            .push(BundleGuardRequirement {
+                bundle_id: 0,
+                guard_address: address!("0x9999999999999999999999999999999999999999"),
+                checks_digest: B256::repeat_byte(0x55),
+                debt_token: address!("0x4444444444444444444444444444444444444444"),
+                account: address!("0x1000000000000000000000000000000000000001"),
+                max_debt_raw: 1_000,
+            });
+        assert!(
+            !recompute_plan_output_approval_eligibility(&mut empty_out, &[], empty_w.now_valid),
+            "empty read-only plan with dangling required guard must reject"
+        );
     }
 }
