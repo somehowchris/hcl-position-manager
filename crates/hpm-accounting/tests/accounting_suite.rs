@@ -14,7 +14,7 @@
 )]
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, U256, address};
@@ -35,7 +35,7 @@ use hpm_domain::{
     PositionId, ProtocolId, Ratio, ReceiptStandard, UnknownReason, ValuationCompleteness,
     ValuationOutcome, YieldComponentKind,
 };
-use hpm_kernel::{CustodyNodeMode, pro_rata_allocate_u128};
+use hpm_kernel::{CustodyNodeMode, KernelMathError, pro_rata_allocate_u128};
 use proptest::collection::vec as vec_of;
 use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_oneof, proptest};
 use proptest::test_runner::TestRunner;
@@ -4761,4 +4761,1177 @@ fn signed_u256_to_i128_handles_i128_min_and_overflow() {
 
     let below_min = SignedU256::negative(U256::from(i128::MIN.unsigned_abs()) + U256::from(1u64));
     assert_eq!(below_min.to_i128(), None);
+}
+
+// =================================================================================================
+// Permanent Differential Equivalence Tests:
+// 1. Lazy epoch-tagged `WeightedAverage` & indexed `LotStorage` vs Eager `VecDeque` Reference
+// 2. Incremental warm-started `compute_prefix_mwr_series` vs Cold Reference `compute_mwr_outcome_wide`
+// =================================================================================================
+
+/// Consumed slice returned by [`EagerRefLedger`].
+struct RefSlice {
+    lot_id: String,
+    acquisition_seq: u64,
+    acquired_unix_secs: u64,
+    original_quantity: U256,
+    quantity: U256,
+    cost_base: U256,
+}
+
+/// Independent eager `VecDeque` reference ledger mirroring the pre-optimization `e892d2d`
+/// specification (zero shared internals with `LotLedger`'s lazy spread or slot/tree storage).
+#[derive(Clone)]
+struct EagerRefLedger {
+    method: CostBasisMethod,
+    next_seq: u64,
+    queues: BTreeMap<(PositionId, AssetId), std::collections::VecDeque<TaxLot>>,
+}
+
+impl EagerRefLedger {
+    const fn new(method: CostBasisMethod) -> Self {
+        Self {
+            method,
+            next_seq: 0,
+            queues: BTreeMap::new(),
+        }
+    }
+
+    fn spread_eager(lots: &mut [(U256, &mut U256)], total_qty: U256, total_cost: U256) {
+        let mut cum = U256::ZERO;
+        let mut spread = U256::ZERO;
+        for (q, basis) in lots.iter_mut() {
+            cum += *q;
+            let through = hpm_accounting::checked_mul_div_u256_val(
+                total_cost,
+                cum,
+                total_qty,
+                hpm_kernel::Rounding::Down,
+            )
+            .expect("ref spread");
+            **basis = through - spread;
+            spread = through;
+        }
+    }
+
+    fn acquire(&mut self, req: &AcquisitionRequest) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let lot = TaxLot {
+            lot_id: req.lot_id.clone(),
+            position_id: req.position_id.clone(),
+            asset: req.asset,
+            acquisition_seq: AcquisitionSeq::deserialize_from_u64_test(seq),
+            acquired_unix_secs: req.timestamp_unix_secs,
+            original_quantity: req.quantity,
+            remaining_quantity: req.quantity,
+            remaining_cost_base: req.cost_base,
+        };
+        let q = self
+            .queues
+            .entry((req.position_id.clone(), req.asset))
+            .or_default();
+        let place = q.partition_point(|open| {
+            (open.acquired_unix_secs, open.acquisition_seq)
+                < (lot.acquired_unix_secs, lot.acquisition_seq)
+        });
+        q.insert(place, lot);
+    }
+
+    fn relieve_fifo(
+        q: &mut std::collections::VecDeque<TaxLot>,
+        quantity: U256,
+    ) -> (U256, Vec<RefSlice>) {
+        let mut out = Vec::new();
+        let mut rem = quantity;
+        let mut total_cost = U256::ZERO;
+        while !rem.is_zero() {
+            let front = q.front_mut().expect("ref front");
+            if front.remaining_quantity <= rem {
+                let popped = q.pop_front().expect("pop");
+                rem -= popped.remaining_quantity;
+                total_cost += popped.remaining_cost_base;
+                out.push(RefSlice {
+                    lot_id: popped.lot_id,
+                    acquisition_seq: popped.acquisition_seq.get(),
+                    acquired_unix_secs: popped.acquired_unix_secs,
+                    original_quantity: popped.original_quantity,
+                    quantity: popped.remaining_quantity,
+                    cost_base: popped.remaining_cost_base,
+                });
+            } else {
+                let cost = hpm_accounting::checked_mul_div_u256_val(
+                    front.remaining_cost_base,
+                    rem,
+                    front.remaining_quantity,
+                    hpm_kernel::Rounding::Down,
+                )
+                .expect("pro rata");
+                front.remaining_quantity -= rem;
+                front.remaining_cost_base -= cost;
+                total_cost += cost;
+                out.push(RefSlice {
+                    lot_id: front.lot_id.clone(),
+                    acquisition_seq: front.acquisition_seq.get(),
+                    acquired_unix_secs: front.acquired_unix_secs,
+                    original_quantity: front.original_quantity,
+                    quantity: rem,
+                    cost_base: cost,
+                });
+                rem = U256::ZERO;
+            }
+        }
+        (total_cost, out)
+    }
+
+    fn relieve_weighted_average(
+        q: &mut std::collections::VecDeque<TaxLot>,
+        quantity: U256,
+    ) -> (U256, Vec<RefSlice>) {
+        let pool_qty: U256 = q.iter().fold(U256::ZERO, |a, l| a + l.remaining_quantity);
+        let pool_cost: U256 = q.iter().fold(U256::ZERO, |a, l| a + l.remaining_cost_base);
+        let relieved_cost = hpm_accounting::checked_mul_div_u256_val(
+            pool_cost,
+            quantity,
+            pool_qty,
+            hpm_kernel::Rounding::Down,
+        )
+        .expect("wavg relief");
+        let rem_pool_qty = pool_qty - quantity;
+        let rem_pool_cost = pool_cost - relieved_cost;
+        let mut out = Vec::new();
+        let mut rem = quantity;
+        while !rem.is_zero() {
+            let front = q.front_mut().expect("ref front");
+            if front.remaining_quantity <= rem {
+                let popped = q.pop_front().expect("pop");
+                rem -= popped.remaining_quantity;
+                out.push(RefSlice {
+                    lot_id: popped.lot_id,
+                    acquisition_seq: popped.acquisition_seq.get(),
+                    acquired_unix_secs: popped.acquired_unix_secs,
+                    original_quantity: popped.original_quantity,
+                    quantity: popped.remaining_quantity,
+                    cost_base: U256::ZERO,
+                });
+            } else {
+                front.remaining_quantity -= rem;
+                out.push(RefSlice {
+                    lot_id: front.lot_id.clone(),
+                    acquisition_seq: front.acquisition_seq.get(),
+                    acquired_unix_secs: front.acquired_unix_secs,
+                    original_quantity: front.original_quantity,
+                    quantity: rem,
+                    cost_base: U256::ZERO,
+                });
+                rem = U256::ZERO;
+            }
+        }
+        let mut slice_pairs: Vec<(U256, &mut U256)> = out
+            .iter_mut()
+            .map(|s| (s.quantity, &mut s.cost_base))
+            .collect();
+        Self::spread_eager(&mut slice_pairs, quantity, relieved_cost);
+        if !rem_pool_qty.is_zero() {
+            let mut rem_pairs: Vec<(U256, &mut U256)> = q
+                .iter_mut()
+                .map(|l| (l.remaining_quantity, &mut l.remaining_cost_base))
+                .collect();
+            Self::spread_eager(&mut rem_pairs, rem_pool_qty, rem_pool_cost);
+        }
+        (relieved_cost, out)
+    }
+
+    fn relieve_specific_id(
+        q: &mut std::collections::VecDeque<TaxLot>,
+        quantity: U256,
+        target_id: &str,
+    ) -> (U256, Vec<RefSlice>) {
+        let idx = q
+            .iter()
+            .position(|l| l.lot_id == target_id)
+            .expect("lot present");
+        let lot = q.get_mut(idx).expect("lot");
+        if lot.remaining_quantity == quantity {
+            let popped = q.remove(idx).expect("remove");
+            (
+                popped.remaining_cost_base,
+                vec![RefSlice {
+                    lot_id: popped.lot_id,
+                    acquisition_seq: popped.acquisition_seq.get(),
+                    acquired_unix_secs: popped.acquired_unix_secs,
+                    original_quantity: popped.original_quantity,
+                    quantity: popped.remaining_quantity,
+                    cost_base: popped.remaining_cost_base,
+                }],
+            )
+        } else {
+            let cost = hpm_accounting::checked_mul_div_u256_val(
+                lot.remaining_cost_base,
+                quantity,
+                lot.remaining_quantity,
+                hpm_kernel::Rounding::Down,
+            )
+            .expect("pro rata");
+            lot.remaining_quantity -= quantity;
+            lot.remaining_cost_base -= cost;
+            (
+                cost,
+                vec![RefSlice {
+                    lot_id: lot.lot_id.clone(),
+                    acquisition_seq: lot.acquisition_seq.get(),
+                    acquired_unix_secs: lot.acquired_unix_secs,
+                    original_quantity: lot.original_quantity,
+                    quantity,
+                    cost_base: cost,
+                }],
+            )
+        }
+    }
+
+    fn relieve(
+        &mut self,
+        pos: &PositionId,
+        asset: AssetId,
+        quantity: U256,
+        specific_lot_id: Option<&str>,
+    ) -> (U256, Vec<RefSlice>) {
+        let q = self
+            .queues
+            .get_mut(&(pos.clone(), asset))
+            .expect("ref queue");
+        match self.method {
+            CostBasisMethod::Fifo => Self::relieve_fifo(q, quantity),
+            CostBasisMethod::WeightedAverage => Self::relieve_weighted_average(q, quantity),
+            CostBasisMethod::SpecificId => {
+                Self::relieve_specific_id(q, quantity, specific_lot_id.expect("specific id"))
+            }
+        }
+    }
+
+    fn transfer(
+        &mut self,
+        transfer_id: &str,
+        from: &PositionId,
+        to: &PositionId,
+        asset: AssetId,
+        quantity: U256,
+        specific_lot_id: Option<&str>,
+    ) -> (U256, Vec<RefSlice>) {
+        let (moved, slices) = self.relieve(from, asset, quantity, specific_lot_id);
+        let dst = self.queues.entry((to.clone(), asset)).or_default();
+        for s in &slices {
+            let seq_val = AcquisitionSeq::deserialize_from_u64_test(s.acquisition_seq);
+            let place = dst.partition_point(|open| {
+                (open.acquired_unix_secs, open.acquisition_seq) < (s.acquired_unix_secs, seq_val)
+            });
+            if let Some(existing) = dst.get_mut(place).filter(|l| l.acquisition_seq == seq_val) {
+                existing.remaining_quantity += s.quantity;
+                existing.remaining_cost_base += s.cost_base;
+            } else {
+                dst.insert(
+                    place,
+                    TaxLot {
+                        lot_id: format!("{transfer_id}/{}", s.lot_id),
+                        position_id: to.clone(),
+                        asset,
+                        acquisition_seq: seq_val,
+                        acquired_unix_secs: s.acquired_unix_secs,
+                        original_quantity: s.original_quantity,
+                        remaining_quantity: s.quantity,
+                        remaining_cost_base: s.cost_base,
+                    },
+                );
+            }
+        }
+        (moved, slices)
+    }
+
+    fn open_lots_sorted(&self) -> Vec<TaxLot> {
+        let mut all: Vec<TaxLot> = self
+            .queues
+            .values()
+            .flat_map(|q| q.iter().cloned())
+            .collect();
+        all.sort_by(|a, b| {
+            (
+                a.acquired_unix_secs,
+                &a.position_id,
+                a.asset,
+                a.acquisition_seq,
+            )
+                .cmp(&(
+                    b.acquired_unix_secs,
+                    &b.position_id,
+                    b.asset,
+                    b.acquisition_seq,
+                ))
+        });
+        all
+    }
+}
+
+trait AcquisitionSeqTestExt {
+    fn deserialize_from_u64_test(seq: u64) -> Self;
+}
+
+impl AcquisitionSeqTestExt for AcquisitionSeq {
+    fn deserialize_from_u64_test(seq: u64) -> Self {
+        serde_json::from_str(&seq.to_string()).expect("AcquisitionSeq serde transparent")
+    }
+}
+
+fn assert_ledger_matches_eager_ref(actual: &LotLedger, expected: &EagerRefLedger, context: &str) {
+    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
+    let expected_lots = expected.open_lots_sorted();
+    assert_eq!(
+        actual_lots, expected_lots,
+        "{context}: open_lots() diverged from eager reference"
+    );
+    for lot in &expected_lots {
+        let found = actual.open_lot_of(&lot.position_id, lot.asset, lot.acquisition_seq);
+        assert_eq!(
+            found,
+            Some(lot),
+            "{context}: open_lot_of({:?}, {:?}) diverged from eager reference",
+            lot.position_id,
+            lot.acquisition_seq
+        );
+    }
+    let cloned = actual.clone();
+    let cloned_lots: Vec<TaxLot> = cloned.open_lots().into_iter().cloned().collect();
+    assert_eq!(
+        cloned_lots, expected_lots,
+        "{context}: cloned ledger open_lots() diverged"
+    );
+}
+
+const fn xorshift64(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn pick_relief_qty_and_lot(
+    method: CostBasisMethod,
+    q: &std::collections::VecDeque<TaxLot>,
+    rng: &mut u64,
+) -> (U256, Option<String>) {
+    if method == CostBasisMethod::SpecificId {
+        let pick =
+            usize::try_from(xorshift64(rng) % u64::try_from(q.len()).expect("u64")).expect("usize");
+        let target = q.get(pick).expect("lot");
+        let take = if xorshift64(rng).is_multiple_of(3) {
+            target.remaining_quantity
+        } else {
+            U256::from(1u64) + (U256::from(xorshift64(rng)) % target.remaining_quantity)
+        };
+        (take, Some(target.lot_id.clone()))
+    } else {
+        let avail: U256 = q.iter().fold(U256::ZERO, |a, l| a + l.remaining_quantity);
+        let take = if xorshift64(rng).is_multiple_of(8) {
+            avail
+        } else {
+            U256::from(1u64) + (U256::from(xorshift64(rng)) % avail)
+        };
+        (take, None)
+    }
+}
+
+fn assert_slices_match_ref(
+    consumed: &[hpm_accounting::ConsumedLot],
+    expected: &[RefSlice],
+    context: &str,
+) {
+    let act: Vec<_> = consumed
+        .iter()
+        .map(|c| {
+            (
+                c.lot_id.as_str(),
+                c.acquisition_seq.get(),
+                c.acquired_unix_secs,
+                c.quantity,
+                c.cost_basis_relieved_base,
+            )
+        })
+        .collect();
+    let exp: Vec<_> = expected
+        .iter()
+        .map(|s| {
+            (
+                s.lot_id.as_str(),
+                s.acquisition_seq,
+                s.acquired_unix_secs,
+                s.quantity,
+                s.cost_base,
+            )
+        })
+        .collect();
+    assert_eq!(act, exp, "{context}: consumed_lots mismatch");
+}
+
+fn run_differential_ledger_fuzz(method: CostBasisMethod, seed: u64, positions: &[&PositionId; 3]) {
+    let mut actual = LotLedger::new(BASE_CURRENCY, method);
+    let mut expected = EagerRefLedger::new(method);
+    let mut rng = seed;
+
+    for step in 0u64..180u64 {
+        let op = xorshift64(&mut rng) % 10;
+        let p_idx = usize::try_from(xorshift64(&mut rng) % 3).expect("idx");
+        let pos = *positions.get(p_idx).expect("pos");
+
+        if op < 4 {
+            let ts = match xorshift64(&mut rng) % 3 {
+                0 => 1_700_000_000u64 + step * 100,
+                1 => 1_700_000_000u64.saturating_sub((xorshift64(&mut rng) % 50) * 100),
+                _ => 1_700_000_000u64 + (xorshift64(&mut rng) % 40) * 100,
+            };
+            let req = AcquisitionRequest {
+                lot_id: format!("lot-{step}"),
+                position_id: pos.clone(),
+                asset: REWARD,
+                timestamp_unix_secs: ts,
+                quantity: U256::from(1u64 + (xorshift64(&mut rng) % 500)),
+                cost_base: U256::from(1u64 + (xorshift64(&mut rng) % 10_000)),
+                cash_flow_kind: CashFlowKind::ExternalDeposit,
+            };
+            expected.acquire(&req);
+            actual.record_acquisition(req).expect("acquire");
+        } else if op < 7 {
+            let Some(q) = expected.queues.get(&(pos.clone(), REWARD)) else {
+                continue;
+            };
+            if q.is_empty() {
+                continue;
+            }
+            let (qty, spec_id) = pick_relief_qty_and_lot(method, q, &mut rng);
+            let (exp_cost, exp_slices) = expected.relieve(pos, REWARD, qty, spec_id.as_deref());
+            let res = actual
+                .record_disposal(&DisposalRequest {
+                    position_id: pos.clone(),
+                    asset: REWARD,
+                    timestamp_unix_secs: 1_800_000_000 + step,
+                    quantity: qty,
+                    proceeds_base: qty * U256::from(7u64),
+                    specific_lot_id: spec_id,
+                    cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+                })
+                .expect("dispose");
+            assert_eq!(
+                res.relieved_cost_base, exp_cost,
+                "{method:?} step {step}: relieved_cost_base mismatch"
+            );
+            assert_slices_match_ref(
+                &res.consumed_lots,
+                &exp_slices,
+                &format!("{method:?} dispose step {step}"),
+            );
+        } else {
+            let dst_idx = (p_idx + 1 + usize::try_from(xorshift64(&mut rng) % 2).expect("d")) % 3;
+            let dst = *positions.get(dst_idx).expect("dst");
+            let Some(q) = expected.queues.get(&(pos.clone(), REWARD)) else {
+                continue;
+            };
+            if q.is_empty() {
+                continue;
+            }
+            let (qty, spec_id) = pick_relief_qty_and_lot(method, q, &mut rng);
+            let tid = format!("tx-{step}");
+            let (exp_moved, exp_slices) =
+                expected.transfer(&tid, pos, dst, REWARD, qty, spec_id.as_deref());
+            let moved = actual
+                .record_internal_transfer(TransferRequest {
+                    transfer_id: tid,
+                    from_position_id: pos.clone(),
+                    to_position_id: dst.clone(),
+                    asset: REWARD,
+                    timestamp_unix_secs: 1_800_000_000 + step,
+                    quantity: qty,
+                    specific_lot_id: spec_id,
+                })
+                .expect("transfer");
+            assert_eq!(
+                moved.moved_cost_base, exp_moved,
+                "{method:?} step {step}: moved_cost_base mismatch"
+            );
+            assert_slices_match_ref(
+                &moved.consumed_lots,
+                &exp_slices,
+                &format!("{method:?} transfer step {step}"),
+            );
+        }
+
+        if step.is_multiple_of(3) || step == 179 {
+            assert_ledger_matches_eager_ref(&actual, &expected, &format!("{method:?} step {step}"));
+        }
+    }
+}
+
+/// Differential test exercising every tricky lazy-`WeightedAverage` & indexed-storage interaction:
+/// - sequential reliefs without intermediate reads,
+/// - post-relief acquisitions (including backdated front & middle acquisitions) keeping acquired basis,
+/// - transfer-in rejoins into dirty participating lots (single AND multiple rejoins before relief),
+/// - subsequent relief superseding prior pending spreads & rejoin deltas,
+/// - full drains, clones, and `open_lot_of` / `open_lots` inspections across all 3 methods.
+#[test]
+fn differential_lazy_weighted_average_and_indexed_storage_match_eager_reference_bit_for_bit() {
+    let pos_a = PositionId::new("diff_pos_a").expect("id");
+    let pos_b = PositionId::new("diff_pos_b").expect("id");
+    let pos_c = PositionId::new("diff_pos_c").expect("id");
+    let positions = [&pos_a, &pos_b, &pos_c];
+    for (method, seed) in [
+        (CostBasisMethod::WeightedAverage, 0x51a7_9921_c0de_cafe),
+        (CostBasisMethod::Fifo, 0x7711_3344_5566_7788),
+        (CostBasisMethod::SpecificId, 0x99ab_cdef_1020_3040),
+    ] {
+        run_differential_ledger_fuzz(method, seed, &positions);
+    }
+}
+
+fn verify_dirty_rejoin_within_u256_max_succeeds(pos_a: &PositionId, pos_b: &PositionId) {
+    // `pool_cost(pos_b) + incoming > U256::MAX` (triggers conservative flush), while
+    // `true_share(seq 0) + incoming < U256::MAX` -> MUST SUCCEED bit-exactly.
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::WeightedAverage);
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot0".to_owned(),
+            position_id: pos_a.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 100,
+            quantity: U256::from(4u64),
+            cost_base: U256::from(400u64),
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        })
+        .expect("acq 0");
+    ledger
+        .record_internal_transfer(TransferRequest {
+            transfer_id: "t0".to_owned(),
+            from_position_id: pos_a.clone(),
+            to_position_id: pos_b.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 110,
+            quantity: U256::from(3u64),
+            specific_lot_id: None,
+        })
+        .expect("t0");
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot1".to_owned(),
+            position_id: pos_b.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 200,
+            quantity: U256::from(3u64),
+            cost_base: U256::MAX - U256::from(400u64),
+            cash_flow_kind: CashFlowKind::ExternalDeposit,
+        })
+        .expect("acq 1");
+    ledger
+        .record_disposal(&DisposalRequest {
+            position_id: pos_b.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 210,
+            quantity: U256::from(1u64),
+            proceeds_base: U256::ZERO,
+            specific_lot_id: None,
+            cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+        })
+        .expect("dispose 1 from pos_b");
+    let add_a = (U256::MAX / U256::from(5u64)) * U256::from(2u64);
+    ledger
+        .record_acquisition(AcquisitionRequest {
+            lot_id: "lot_a_big".to_owned(),
+            position_id: pos_a.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 300,
+            quantity: U256::from(1u64),
+            cost_base: add_a,
+            cash_flow_kind: CashFlowKind::YieldOrIncentiveClaim,
+        })
+        .expect("acq a big");
+    let moved = ledger
+        .record_internal_transfer(TransferRequest {
+            transfer_id: "t_rejoin_ok".to_owned(),
+            from_position_id: pos_a.clone(),
+            to_position_id: pos_b.clone(),
+            asset: REWARD,
+            timestamp_unix_secs: 310,
+            quantity: U256::from(1u64),
+            specific_lot_id: None,
+        })
+        .expect("rejoin whose true per-lot sum fits U256 must succeed");
+    assert!(!moved.moved_cost_base.is_zero(), "moved non-zero basis");
+}
+
+fn verify_dirty_rejoin_exceeding_u256_max_fails_atomically(pos_a: &PositionId, pos_b: &PositionId) {
+    let seventy_pct = (U256::MAX / U256::from(10u64)) * U256::from(7u64);
+    let thirty_five_pct = (U256::MAX / U256::from(100u64)) * U256::from(35u64);
+    let sixty_pct = (U256::MAX / U256::from(10u64)) * U256::from(6u64);
+    let mut ovf = LotLedger::new(BASE_CURRENCY, CostBasisMethod::WeightedAverage);
+    ovf.record_acquisition(AcquisitionRequest {
+        lot_id: "s0".to_owned(),
+        position_id: pos_a.clone(),
+        asset: REWARD,
+        timestamp_unix_secs: 100,
+        quantity: U256::from(10u64),
+        cost_base: seventy_pct,
+        cash_flow_kind: CashFlowKind::ExternalDeposit,
+    })
+    .expect("acq s0");
+    ovf.record_internal_transfer(TransferRequest {
+        transfer_id: "t_move9".to_owned(),
+        from_position_id: pos_a.clone(),
+        to_position_id: pos_b.clone(),
+        asset: REWARD,
+        timestamp_unix_secs: 110,
+        quantity: U256::from(9u64),
+        specific_lot_id: None,
+    })
+    .expect("move 9");
+    ovf.record_acquisition(AcquisitionRequest {
+        lot_id: "b_pad".to_owned(),
+        position_id: pos_b.clone(),
+        asset: REWARD,
+        timestamp_unix_secs: 200,
+        quantity: U256::from(1u64),
+        cost_base: thirty_five_pct,
+        cash_flow_kind: CashFlowKind::YieldOrIncentiveClaim,
+    })
+    .expect("b_pad");
+    ovf.record_disposal(&DisposalRequest {
+        position_id: pos_b.clone(),
+        asset: REWARD,
+        timestamp_unix_secs: 210,
+        quantity: U256::from(1u64),
+        proceeds_base: U256::ZERO,
+        specific_lot_id: None,
+        cash_flow_kind: CashFlowKind::ExternalWithdrawal,
+    })
+    .expect("dispose 1");
+    ovf.record_acquisition(AcquisitionRequest {
+        lot_id: "a_pad".to_owned(),
+        position_id: pos_a.clone(),
+        asset: REWARD,
+        timestamp_unix_secs: 220,
+        quantity: U256::from(1u64),
+        cost_base: sixty_pct,
+        cash_flow_kind: CashFlowKind::YieldOrIncentiveClaim,
+    })
+    .expect("a_pad");
+    let before_open: Vec<TaxLot> = ovf.clone().open_lots().into_iter().cloned().collect();
+    let before_journal_len = ovf.journal().len();
+    let err = ovf.record_internal_transfer(TransferRequest {
+        transfer_id: "t_overflow".to_owned(),
+        from_position_id: pos_a.clone(),
+        to_position_id: pos_b.clone(),
+        asset: REWARD,
+        timestamp_unix_secs: 230,
+        quantity: U256::from(1u64),
+        specific_lot_id: None,
+    });
+    assert!(
+        matches!(err, Err(AccountingError::Math(KernelMathError::Overflow))),
+        "rejoin exceeding U256::MAX must fail with Overflow, got {err:?}"
+    );
+    let after_open: Vec<TaxLot> = ovf.open_lots().into_iter().cloned().collect();
+    assert_eq!(
+        after_open, before_open,
+        "failed dirty rejoin must leave open_lots() completely unchanged"
+    );
+    assert_eq!(
+        ovf.journal().len(),
+        before_journal_len,
+        "failed dirty rejoin must append no journal entries"
+    );
+}
+
+/// Verifies that a transfer-in rejoin into a dirty `WeightedAverage` lot near `U256::MAX`
+/// materializes the destination spread before checking `checked_add`, so both fit and overflow
+/// cases behave atomically and bit-exactly.
+#[test]
+fn weighted_average_dirty_rejoin_near_u256_max_checks_exact_overflow_atomically() {
+    let pos_a = PositionId::new("u256_wavg_a").expect("id");
+    let pos_b = PositionId::new("u256_wavg_b").expect("id");
+    verify_dirty_rejoin_within_u256_max_succeeds(&pos_a, &pos_b);
+    verify_dirty_rejoin_exceeding_u256_max_fails_atomically(&pos_a, &pos_b);
+}
+
+/// Reference cold prefix MWR implementation matching the pre-optimization naive loop verbatim.
+fn reference_cold_prefix_mwr_series(
+    checkpoints: &[HistoricalCheckpointInput],
+    horizon: MwrHorizon,
+) -> Vec<MwrOutcome> {
+    let mut outcomes = Vec::with_capacity(checkpoints.len());
+    let mut flows: Vec<WideTimedCashFlow> = Vec::with_capacity(checkpoints.len());
+    let mut has_start_nav = false;
+    for (idx, cp) in checkpoints.iter().enumerate() {
+        let nav_opt = cp.onchain_mark_base.or(cp.swap_realizable_base);
+        if idx == 0 {
+            if let Some(start_nav) = nav_opt {
+                has_start_nav = true;
+                if !start_nav.is_zero() {
+                    flows.push(WideTimedCashFlow {
+                        timestamp_unix_secs: cp.block_ref.timestamp,
+                        amount_base: SignedU256::negative(start_nav),
+                    });
+                }
+            }
+            outcomes.push(MwrOutcome::InsufficientData);
+            continue;
+        }
+        if !cp.external_cashflow_base.is_zero() {
+            flows.push(WideTimedCashFlow {
+                timestamp_unix_secs: cp.block_ref.timestamp,
+                amount_base: cp.external_cashflow_base.negate(),
+            });
+        }
+        if has_start_nav && let Some(cur_nav) = nav_opt {
+            flows.push(WideTimedCashFlow {
+                timestamp_unix_secs: cp.block_ref.timestamp,
+                amount_base: SignedU256::positive(cur_nav),
+            });
+            outcomes.push(compute_mwr_outcome_wide(&flows, horizon));
+            let _ = flows.pop();
+        } else {
+            outcomes.push(MwrOutcome::InsufficientData);
+        }
+    }
+    outcomes
+}
+
+fn make_mwr_cp(ts: u64, num: u64, nav: Option<U256>, cf: SignedU256) -> HistoricalCheckpointInput {
+    HistoricalCheckpointInput {
+        block_ref: sample_block(Chain::Base, num, ts),
+        onchain_mark_base: nav,
+        swap_realizable_base: nav,
+        external_cashflow_base: cf,
+        principal_base: SignedU256::ZERO,
+        native_yield_base: SignedU256::ZERO,
+        swap_fees_base: SignedU256::ZERO,
+        incentives_base: SignedU256::ZERO,
+        protocol_fees_base: SignedU256::ZERO,
+        gas_fees_base: SignedU256::ZERO,
+        realized_pnl_base: SignedU256::ZERO,
+        unrealized_pnl_base: SignedU256::ZERO,
+        completeness: ValuationCompleteness::Complete,
+        position_layers: Vec::new(),
+    }
+}
+
+fn build_cp1000_cf_every_50(t0: u64, day: u64) -> Vec<HistoricalCheckpointInput> {
+    let mut series = Vec::with_capacity(1_000);
+    let mut nav = 100_000_000u64;
+    let mut cf_idx = 0u64;
+    for d in 0u64..1_000u64 {
+        let cf = if d > 0 && d.is_multiple_of(50) {
+            cf_idx += 1;
+            if cf_idx.is_multiple_of(2) {
+                nav = nav.saturating_sub(8_000_000);
+                SignedU256::negative(U256::from(8_000_000u64))
+            } else {
+                nav = nav.saturating_add(12_000_000);
+                SignedU256::positive(U256::from(12_000_000u64))
+            }
+        } else {
+            SignedU256::ZERO
+        };
+        nav = nav.saturating_add(35_000).saturating_add((d % 11) * 1_000);
+        series.push(make_mwr_cp(
+            t0 + d * day,
+            100 + d,
+            Some(U256::from(nav)),
+            cf,
+        ));
+    }
+    series
+}
+
+fn build_edge_and_multi_root_suites(
+    t0: u64,
+    day: u64,
+) -> (
+    Vec<HistoricalCheckpointInput>,
+    Vec<HistoricalCheckpointInput>,
+) {
+    let year = 365 * day;
+    let multi_root_series = vec![
+        make_mwr_cp(t0, 1, Some(U256::from(100u64)), SignedU256::ZERO),
+        make_mwr_cp(
+            t0 + year,
+            2,
+            Some(U256::from(10u64)),
+            SignedU256::negative(U256::from(230u64)),
+        ),
+        make_mwr_cp(
+            t0 + 2 * year,
+            3,
+            Some(U256::ZERO),
+            SignedU256::positive(U256::from(132u64)),
+        ),
+        make_mwr_cp(t0 + 3 * year, 4, Some(U256::from(200u64)), SignedU256::ZERO),
+        make_mwr_cp(
+            t0 + 4 * year,
+            5,
+            Some(U256::from(1u64)),
+            SignedU256::positive(U256::from(50u64)),
+        ),
+    ];
+    let edge_and_jump_series = vec![
+        make_mwr_cp(t0, 1, Some(U256::from(1_000_000u64)), SignedU256::ZERO),
+        make_mwr_cp(t0, 2, Some(U256::from(1_050_000u64)), SignedU256::ZERO),
+        make_mwr_cp(t0 + day, 3, None, SignedU256::ZERO),
+        make_mwr_cp(
+            t0 + 2 * day,
+            4,
+            Some(U256::from(5_000_000u64)),
+            SignedU256::ZERO,
+        ),
+        make_mwr_cp(
+            t0 + 30 * day,
+            5,
+            Some(U256::from(20_000u64)),
+            SignedU256::ZERO,
+        ),
+        make_mwr_cp(
+            t0 + 60 * day,
+            6,
+            Some(U256::from(50_000u64)),
+            SignedU256::positive(U256::from(50_000u64)),
+        ),
+        make_mwr_cp(
+            t0 + 180 * day,
+            7,
+            Some(U256::from(2_200_000u64)),
+            SignedU256::ZERO,
+        ),
+        make_mwr_cp(
+            t0 + 200 * day,
+            8,
+            Some(U256::ZERO),
+            SignedU256::negative(U256::from(2_200_000u64)),
+        ),
+        make_mwr_cp(
+            t0 + 250 * day,
+            9,
+            Some(U256::from(600_000u64)),
+            SignedU256::positive(U256::from(500_000u64)),
+        ),
+    ];
+    (multi_root_series, edge_and_jump_series)
+}
+
+/// Bit-for-bit differential proof that incremental warm-started [`compute_prefix_mwr_series`]
+/// matches the cold [`compute_mwr_outcome_wide`] reference at EVERY single checkpoint across:
+/// - `cp1000_cfEvery50` (alternating deposits & withdrawals up to & past `MAX_ROLLE_DEPTH`),
+/// - multi-root `AmbiguousMultipleRoots` sign-flip transitions,
+/// - zero/unpriced NAV, same-timestamp cancellations, and duplicate timestamps,
+/// - pathological jumps across `u = 0`, `NoRootInRange`, and recovery back into range,
+/// - permanent `SignedU256` cashflow overflow propagation.
+#[test]
+fn differential_prefix_mwr_series_matches_cold_reference_bit_for_bit() {
+    let t0 = 1_700_000_000u64;
+    let day = 86_400u64;
+    let cp1000_cf50 = build_cp1000_cf_every_50(t0, day);
+    let (multi_root_series, edge_and_jump_series) = build_edge_and_multi_root_suites(t0, day);
+    let missing_start = vec![
+        make_mwr_cp(t0, 1, None, SignedU256::ZERO),
+        make_mwr_cp(t0 + day, 2, Some(U256::from(1_000u64)), SignedU256::ZERO),
+    ];
+    let zero_start = vec![
+        make_mwr_cp(t0, 1, Some(U256::ZERO), SignedU256::ZERO),
+        make_mwr_cp(
+            t0 + day,
+            2,
+            Some(U256::from(1_000u64)),
+            SignedU256::positive(U256::from(1_000u64)),
+        ),
+        make_mwr_cp(
+            t0 + 10 * day,
+            3,
+            Some(U256::from(1_200u64)),
+            SignedU256::ZERO,
+        ),
+    ];
+    let overflow_series = vec![
+        make_mwr_cp(t0, 1, Some(U256::MAX), SignedU256::ZERO),
+        make_mwr_cp(
+            t0,
+            2,
+            Some(U256::from(100u64)),
+            SignedU256::positive(U256::from(10u64)),
+        ),
+        make_mwr_cp(t0 + day, 3, Some(U256::from(200u64)), SignedU256::ZERO),
+    ];
+
+    let suites: [(&str, &[HistoricalCheckpointInput]); 6] = [
+        ("cp1000_cfEvery50", &cp1000_cf50),
+        ("multi_root_series", &multi_root_series),
+        ("edge_and_jump_series", &edge_and_jump_series),
+        ("missing_start", &missing_start),
+        ("zero_start", &zero_start),
+        ("overflow_series", &overflow_series),
+    ];
+
+    for (name, series) in suites {
+        for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+            let actual = compute_prefix_mwr_series(series, horizon);
+            let expected = reference_cold_prefix_mwr_series(series, horizon);
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "{name} ({horizon:?}): length mismatch"
+            );
+            for (idx, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    got, want,
+                    "{name} ({horizon:?}) checkpoint {idx}: incremental warm MWR diverged from cold reference"
+                );
+            }
+        }
+    }
+
+    let multi_ann = compute_prefix_mwr_series(&multi_root_series, MwrHorizon::Annualized365Days);
+    assert!(
+        matches!(
+            multi_ann.get(2),
+            Some(MwrOutcome::AmbiguousMultipleRoots { roots_bps }) if roots_bps == &[1_000, 2_000]
+        ),
+        "multi-root checkpoint must return AmbiguousMultipleRoots([1000, 2000]), got {:?}",
+        multi_ann.get(2)
+    );
+}
+
+fn assert_prefix_matches_cold(
+    series: &[HistoricalCheckpointInput],
+    horizon: MwrHorizon,
+    label: &str,
+) -> Vec<MwrOutcome> {
+    let warm = compute_prefix_mwr_series(series, horizon);
+    let cold = reference_cold_prefix_mwr_series(series, horizon);
+    assert_eq!(warm.len(), cold.len(), "{label} ({horizon:?}): len");
+    for (idx, (got, want)) in warm.iter().zip(cold.iter()).enumerate() {
+        assert_eq!(
+            got, want,
+            "{label} ({horizon:?}) checkpoint {idx}: warm prefix MWR diverged from cold solver"
+        );
+    }
+    warm
+}
+
+/// Regression test for half-basis-point rounding boundaries (Codex P2 counterexample + sweep):
+/// certifies exact parity between warm-started `compute_prefix_mwr_series`, cold
+/// `compute_mwr_outcome_wide`, and exact integer half-away-from-zero basis-point rounding across
+/// `-1`, `0`, and `+1` wei perturbations on positive/negative returns, cumulative/annualized
+/// horizons, and cashflow-bearing (single & multi sign-change) sequences.
+#[test]
+fn differential_prefix_mwr_certifies_half_basis_point_boundaries() {
+    let e18 = U256::from(1_000_000_000_000_000_000u128);
+    let nav0 = U256::from(20_000u64) * e18;
+
+    // 1. Exact Codex counterexample: timestamps 0, 1, 2; zero external flows;
+    //    NAVs 20_000e18, 20_030e18, 20_031e18 + 1 -> exact 15.5 bps + 5e-19 bps => Solved(16)!
+    let codex_cps = vec![
+        make_mwr_cp(0, 1, Some(nav0), SignedU256::ZERO),
+        make_mwr_cp(1, 2, Some(U256::from(20_030u64) * e18), SignedU256::ZERO),
+        make_mwr_cp(
+            2,
+            3,
+            Some(U256::from(20_031u64) * e18 + U256::from(1u64)),
+            SignedU256::ZERO,
+        ),
+    ];
+    let codex_res =
+        assert_prefix_matches_cold(&codex_cps, MwrHorizon::CumulativeWindow, "codex_repro");
+    assert_eq!(
+        codex_res.get(2),
+        Some(&MwrOutcome::Solved(16)),
+        "Codex counterexample (20_031e18 + 1 over 20_000e18) must round to Solved(16)"
+    );
+
+    // 2. Cumulative & 1-year Annualized sweep over positive and negative half-bps thresholds:
+    //    For nav0 = 20_000e18, 0.5 bps = 1e18 wei, so `(20_000 + 2*k +- 1) * 1e18` sits EXACTLY on
+    //    the `(k +- 0.5) bps` half-basis-point rounding boundary.
+    let year = 365 * 86_400u64;
+    for k in [-500i64, -50, -15, -1, 0, 1, 15, 50, 500, 5_000, 99_000] {
+        let nav1_units = u64::try_from(20_000i64 + 2 * k).expect("positive nav1");
+        let nav1 = U256::from(nav1_units) * e18;
+        let half_units = if k >= 0 {
+            u64::try_from(20_000i64 + 2 * k + 1).expect("pos")
+        } else {
+            u64::try_from(20_000i64 + 2 * k - 1).expect("pos")
+        };
+        let half_base = U256::from(half_units) * e18;
+        for delta in [-1i64, 0, 1] {
+            let nav2 = if delta < 0 {
+                half_base - U256::from(delta.unsigned_abs())
+            } else {
+                half_base + U256::from(delta.unsigned_abs())
+            };
+            let exact_bps = if k >= 0 {
+                if delta < 0 { k } else { k + 1 }
+            } else if delta > 0 {
+                k
+            } else {
+                k - 1
+            };
+            let cum_cps = vec![
+                make_mwr_cp(0, 1, Some(nav0), SignedU256::ZERO),
+                make_mwr_cp(1, 2, Some(nav1), SignedU256::ZERO),
+                make_mwr_cp(2, 3, Some(nav2), SignedU256::ZERO),
+            ];
+            let got_cum = assert_prefix_matches_cold(
+                &cum_cps,
+                MwrHorizon::CumulativeWindow,
+                &format!("half_bps_cum_k{k}_d{delta}"),
+            );
+            if delta != 0 {
+                assert_eq!(
+                    got_cum.get(2),
+                    Some(&MwrOutcome::Solved(exact_bps)),
+                    "cumulative half-bps exact rounding mismatch for k={k}, delta={delta}"
+                );
+            }
+
+            let ann_cps = vec![
+                make_mwr_cp(0, 1, Some(nav0), SignedU256::ZERO),
+                make_mwr_cp(180 * 86_400, 2, Some(nav1), SignedU256::ZERO),
+                make_mwr_cp(year, 3, Some(nav2), SignedU256::ZERO),
+            ];
+            let got_ann = assert_prefix_matches_cold(
+                &ann_cps,
+                MwrHorizon::Annualized365Days,
+                &format!("half_bps_ann1y_k{k}_d{delta}"),
+            );
+            if delta != 0 {
+                assert_eq!(
+                    got_ann.get(2),
+                    Some(&MwrOutcome::Solved(exact_bps)),
+                    "annualized 1y half-bps exact rounding mismatch for k={k}, delta={delta}"
+                );
+            }
+        }
+    }
+}
+
+/// Differential half-bps boundary check for multi-year annualized horizons and cashflow-bearing
+/// series (both single sign-change and multi-sign-change Rolle recursion).
+#[test]
+fn differential_prefix_mwr_half_bps_with_cashflows_and_multi_year() {
+    let e18 = U256::from(1_000_000_000_000_000_000u128);
+    let year = 365 * 86_400u64;
+
+    // 1. 2-year annualized boundary: `nav0 = 400_000_000 * e18`, `(1 + 15.5/10_000)^2 =
+    //    (20_031 / 20_000)^2 = 401_240_961 / 400_000_000` -> exact 15.5 bps annualized over 2y!
+    let nav0_2y = U256::from(400_000_000u64) * e18;
+    let nav1_2y = U256::from(400_600_000u64) * e18;
+    let half_2y = U256::from(401_240_961u64) * e18;
+    for delta in [-1i64, 0, 1] {
+        let nav2 = if delta < 0 {
+            half_2y - U256::from(delta.unsigned_abs())
+        } else {
+            half_2y + U256::from(delta.unsigned_abs())
+        };
+        let expected_bps = if delta < 0 { 15 } else { 16 };
+        let cps = vec![
+            make_mwr_cp(0, 1, Some(nav0_2y), SignedU256::ZERO),
+            make_mwr_cp(year, 2, Some(nav1_2y), SignedU256::ZERO),
+            make_mwr_cp(2 * year, 3, Some(nav2), SignedU256::ZERO),
+        ];
+        let got = assert_prefix_matches_cold(
+            &cps,
+            MwrHorizon::Annualized365Days,
+            &format!("half_bps_ann2y_d{delta}"),
+        );
+        if delta != 0 {
+            assert_eq!(
+                got.get(2),
+                Some(&MwrOutcome::Solved(expected_bps)),
+                "2-year annualized half-bps mismatch for delta={delta}"
+            );
+        }
+    }
+
+    // 2. Cashflow-bearing series hitting exact `r = 15.5 bps` (`1 + r = 20_031 / 20_000`):
+    //    t=0: start NAV = 400_000_000e18 (-CF_0)
+    //    t=1y: external deposit +20_000_000e18 (-CF_1) -> grows 1y at 15.5 bps to 20_031_000e18
+    //    t=1.5y: external withdrawal -10_000_000e18 (+CF_2, creates multi-sign-change Rolle!)
+    //    t=2y: terminal NAV near exact 15.5 bps balance (sweeping delta in {-1, 0, +1} wei).
+    //    Exact 1-deposit (single sign change) at t=0, 1y, 2y:
+    //    `400_000_000 * (20_031/20_000)^2 + 20_000_000 * (20_031/20_000) = 421_271_961`.
+    let cf_dep = SignedU256::positive(U256::from(20_000_000u64) * e18);
+    let exact_dep_nav2 = U256::from(421_271_961u64) * e18;
+    //    Multi-sign-change (deposit at 1y, withdrawal at 2y, terminal at 3y):
+    //    At `1 + r = 20_031 / 20_000`:
+    //    Start `8_000_000_000_000` (`20_000^3`) -> grows 3y to `20_031^3 = 8_037_257_689_791`,
+    //    Deposit `400_000_000` at 1y -> grows 2y to `401_240_961`,
+    //    Withdraw `200_000_000` at 2y -> costs `200_310_000` at 3y,
+    //    Terminal NAV = `8_037_257_689_791 + 401_240_961 - 200_310_000 = 8_037_458_620_752`.
+    let scale3 = U256::from(1_000_000u64);
+    let base3 = U256::from(8_000_000_000_000u64) * scale3;
+    let dep3 = SignedU256::positive(U256::from(400_000_000u64) * scale3);
+    let wdr3 = SignedU256::negative(U256::from(200_000_000u64) * scale3);
+    let r_num = U256::from(20_031u64);
+    let exact_multi_nav3 =
+        (r_num * r_num * r_num + r_num * r_num - U256::from(10_000u64) * r_num) * scale3;
+
+    for delta in [-1i64, 0, 1] {
+        let nav2 = if delta < 0 {
+            exact_dep_nav2 - U256::from(delta.unsigned_abs())
+        } else {
+            exact_dep_nav2 + U256::from(delta.unsigned_abs())
+        };
+        let expected_bps = if delta < 0 { 15 } else { 16 };
+        let dep_cps = vec![
+            make_mwr_cp(0, 1, Some(nav0_2y), SignedU256::ZERO),
+            make_mwr_cp(year, 2, Some(U256::from(420_600_000u64) * e18), cf_dep),
+            make_mwr_cp(2 * year, 3, Some(nav2), SignedU256::ZERO),
+        ];
+        for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+            let got =
+                assert_prefix_matches_cold(&dep_cps, horizon, &format!("half_bps_dep_d{delta}"));
+            if horizon == MwrHorizon::Annualized365Days && delta != 0 {
+                assert_eq!(
+                    got.get(2),
+                    Some(&MwrOutcome::Solved(expected_bps)),
+                    "deposit half-bps annualized mismatch for delta={delta}"
+                );
+            }
+        }
+
+        let nav3 = if delta < 0 {
+            exact_multi_nav3 - U256::from(delta.unsigned_abs())
+        } else {
+            exact_multi_nav3 + U256::from(delta.unsigned_abs())
+        };
+        let multi_cps = vec![
+            make_mwr_cp(0, 1, Some(base3), SignedU256::ZERO),
+            make_mwr_cp(
+                year,
+                2,
+                Some(U256::from(8_012_400_000_000u64) * U256::from(1_000_000u64)),
+                dep3,
+            ),
+            make_mwr_cp(
+                2 * year,
+                3,
+                Some(U256::from(8_024_600_000_000u64) * U256::from(1_000_000u64)),
+                wdr3,
+            ),
+            make_mwr_cp(3 * year, 4, Some(nav3), SignedU256::ZERO),
+        ];
+        for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+            let got = assert_prefix_matches_cold(
+                &multi_cps,
+                horizon,
+                &format!("half_bps_multiflip_d{delta}"),
+            );
+            if horizon == MwrHorizon::Annualized365Days && delta != 0 {
+                assert_eq!(
+                    got.get(3),
+                    Some(&MwrOutcome::Solved(expected_bps)),
+                    "multi-sign-change half-bps annualized mismatch for delta={delta}"
+                );
+            }
+        }
+    }
 }
