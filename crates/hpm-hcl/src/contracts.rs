@@ -367,7 +367,7 @@ fn resolve_mode_a(
         }
     }
 
-    let abi: JsonAbi = match serde_json::from_slice(&raw_bytes) {
+    let abi = match parse_mode_a_json_abi_cached(actual_sha, &raw_bytes) {
         Ok(parsed) => parsed,
         Err(err) => {
             diagnostics.push(
@@ -407,7 +407,350 @@ fn resolve_mode_a(
         expected_codehash,
         proxy_mode: proxy_mode.clone(),
     };
-    Some((source, Arc::new(abi), proxy_mode))
+    Some((source, abi, proxy_mode))
+}
+
+const MODE_A_ABI_CACHE_CAPACITY: usize = 128;
+
+struct ModeAAbiCache {
+    entries: std::collections::BTreeMap<B256, Arc<JsonAbi>>,
+    order: std::collections::VecDeque<B256>,
+}
+
+impl ModeAAbiCache {
+    const fn new() -> Self {
+        Self {
+            entries: std::collections::BTreeMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, sha: &B256) -> Option<Arc<JsonAbi>> {
+        self.entries.get(sha).map(Arc::clone)
+    }
+
+    fn insert(&mut self, sha: B256, abi: Arc<JsonAbi>) {
+        if self.entries.contains_key(&sha) {
+            return;
+        }
+        while self.entries.len() >= MODE_A_ABI_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                let _ = self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let _ = self.entries.insert(sha, abi);
+        self.order.push_back(sha);
+    }
+}
+
+thread_local! {
+    static MODE_A_ABI_CACHE: std::cell::RefCell<ModeAAbiCache> =
+        const { std::cell::RefCell::new(ModeAAbiCache::new()) };
+}
+
+/// Parses a Mode A JSON ABI payload with a bounded thread-local FIFO cache keyed strictly by the
+/// cryptographic SHA-256 digest of `raw_bytes`. Only the immutable, content-addressed
+/// `Arc<JsonAbi>` is cached; contract-specific metadata (`alias`, `chain`, `address`, `span`,
+/// `proxy_mode`, `expected_codehash`, `commitment_digest`) is always built per declaration.
+fn parse_mode_a_json_abi_cached(
+    actual_sha: B256,
+    raw_bytes: &[u8],
+) -> Result<Arc<JsonAbi>, serde_json::Error> {
+    if let Some(hit) =
+        MODE_A_ABI_CACHE.with(|cache| cache.try_borrow().ok().and_then(|c| c.get(&actual_sha)))
+    {
+        return Ok(hit);
+    }
+    let parsed: JsonAbi = serde_json::from_slice(raw_bytes)?;
+    let abi = Arc::new(parsed);
+    MODE_A_ABI_CACHE.with(|cache| {
+        if let Ok(mut guard) = cache.try_borrow_mut() {
+            guard.insert(actual_sha, Arc::clone(&abi));
+        }
+    });
+    Ok(abi)
+}
+
+#[cfg(test)]
+#[test]
+fn mode_a_abi_cache_shares_abi_across_distinct_contracts_without_metadata_cross_contamination()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let abi_path = dir.path().join("shared.json");
+    let abi_raw = br#"[{"type":"function","name":"totalSupply","inputs":[],"outputs":[{"name":"","type":"uint256"}],"stateMutability":"view"}]"#;
+    std::fs::write(&abi_path, abi_raw).map_err(|e| format!("write abi: {e}"))?;
+    let sha_hex = format!("0x{}", hex::encode(Sha256::digest(abi_raw)));
+
+    let hcl = format!(
+        r#"workspace "shared_mode_a_check" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}}
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+contract "pool_alpha" {{
+  chain      = "base"
+  address    = "0x1111111111111111111111111111111111111111"
+  abi_file   = "shared.json"
+  abi_sha256 = "{sha_hex}"
+}}
+contract "pool_beta" {{
+  chain      = "mainnet"
+  address    = "0x2222222222222222222222222222222222222222"
+  abi_file   = "shared.json"
+  abi_sha256 = "{sha_hex}"
+}}
+"#
+    );
+
+    let opts = crate::CompileOptions {
+        mode: crate::CompileMode::Check,
+        contracts_dir: Some(dir.path().to_path_buf()),
+        ..crate::CompileOptions::default()
+    };
+    let outcome = crate::compile_str("shared.hcl", hcl, None, &opts);
+    if outcome.diagnostics.has_errors() {
+        return Err(format!(
+            "compile errors: {:?}",
+            outcome.diagnostics.diagnostics
+        ));
+    }
+    let program = outcome
+        .program
+        .ok_or_else(|| String::from("missing compiled program"))?;
+    let alpha = program
+        .contracts
+        .get("pool_alpha")
+        .ok_or_else(|| String::from("missing pool_alpha"))?;
+    let beta = program
+        .contracts
+        .get("pool_beta")
+        .ok_or_else(|| String::from("missing pool_beta"))?;
+
+    if !Arc::ptr_eq(&alpha.abi, &beta.abi) {
+        return Err(String::from(
+            "two Mode A contracts with identical ABI SHA-256 must share cached Arc<JsonAbi>",
+        ));
+    }
+    if alpha.alias == beta.alias
+        || alpha.chain == beta.chain
+        || alpha.address == beta.address
+        || alpha.span == beta.span
+        || alpha.commitment_digest == beta.commitment_digest
+    {
+        return Err(String::from(
+            "contract-specific metadata cross-contaminated between Mode A contracts",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mode_a_abi_cache_misses_immediately_when_abi_content_changes() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let abi_path = dir.path().join("mutable.json");
+    let abi_v1 = br#"[{"type":"function","name":"alphaView","inputs":[],"outputs":[{"name":"","type":"uint256"}],"stateMutability":"view"}]"#;
+    let abi_v2 = br#"[{"type":"function","name":"betaView","inputs":[],"outputs":[{"name":"","type":"uint256"}],"stateMutability":"view"}]"#;
+
+    let hcl = r#"workspace "mutable_mode_a" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "mutable_target" {
+  chain    = "base"
+  address  = "0x1111111111111111111111111111111111111111"
+  abi_file = "mutable.json"
+}
+"#;
+    let opts = crate::CompileOptions {
+        mode: crate::CompileMode::Check,
+        contracts_dir: Some(dir.path().to_path_buf()),
+        ..crate::CompileOptions::default()
+    };
+
+    std::fs::write(&abi_path, abi_v1).map_err(|e| format!("write v1: {e}"))?;
+    let p1 = crate::compile_str("mutable.hcl", hcl, None, &opts)
+        .program
+        .ok_or_else(|| String::from("compile v1 failed"))?;
+    let c1 = p1
+        .contracts
+        .get("mutable_target")
+        .ok_or_else(|| String::from("missing c1"))?;
+    if !c1.abi.functions.contains_key("alphaView") || c1.abi.functions.contains_key("betaView") {
+        return Err(String::from("v1 ABI should expose only alphaView"));
+    }
+
+    std::fs::write(&abi_path, abi_v2).map_err(|e| format!("write v2: {e}"))?;
+    let p2 = crate::compile_str("mutable.hcl", hcl, None, &opts)
+        .program
+        .ok_or_else(|| String::from("compile v2 failed"))?;
+    let c2 = p2
+        .contracts
+        .get("mutable_target")
+        .ok_or_else(|| String::from("missing c2"))?;
+    if !c2.abi.functions.contains_key("betaView") || c2.abi.functions.contains_key("alphaView") {
+        return Err(String::from(
+            "v2 ABI change must miss SHA-256 cache and expose only betaView",
+        ));
+    }
+    if Arc::ptr_eq(&c1.abi, &c2.abi) {
+        return Err(String::from("distinct ABI content must not share Arc"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mode_a_abi_cache_fifo_eviction_bounds_capacity_at_128() -> Result<(), String> {
+    MODE_A_ABI_CACHE.with(|cache| {
+        if let Ok(mut guard) = cache.try_borrow_mut() {
+            guard.entries.clear();
+            guard.order.clear();
+        }
+    });
+
+    let total = MODE_A_ABI_CACHE_CAPACITY.saturating_add(16);
+    let mut keys = Vec::with_capacity(total);
+    let mut arcs = Vec::with_capacity(total);
+
+    for idx in 0..total {
+        let raw = format!(
+            r#"[{{"type":"function","name":"fn_{idx}","inputs":[],"outputs":[],"stateMutability":"view"}}]"#
+        );
+        let sha = B256::from_slice(&Sha256::digest(raw.as_bytes()));
+        let abi = parse_mode_a_json_abi_cached(sha, raw.as_bytes())
+            .map_err(|e| format!("parse abi {idx}: {e}"))?;
+        keys.push(sha);
+        arcs.push(abi);
+    }
+
+    let (len, order_len) = MODE_A_ABI_CACHE.with(|cache| {
+        let guard = cache.borrow();
+        (guard.entries.len(), guard.order.len())
+    });
+    if len != MODE_A_ABI_CACHE_CAPACITY || order_len != MODE_A_ABI_CACHE_CAPACITY {
+        return Err(format!(
+            "cache size must stay bounded at {MODE_A_ABI_CACHE_CAPACITY}, got entries={len}, order={order_len}"
+        ));
+    }
+
+    for (idx, sha) in keys.iter().enumerate() {
+        let cached = MODE_A_ABI_CACHE.with(|cache| cache.borrow().get(sha));
+        if idx < 16 {
+            if cached.is_some() {
+                return Err(format!("oldest entry {idx} should have been FIFO-evicted"));
+            }
+        } else {
+            let Some(hit) = cached else {
+                return Err(format!("recent entry {idx} should remain cached"));
+            };
+            let orig = arcs
+                .get(idx)
+                .ok_or_else(|| format!("missing original arc {idx}"))?;
+            if !Arc::ptr_eq(&hit, orig) {
+                return Err(format!("cached entry {idx} pointer mismatch"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mode_a_abi_cache_matches_uncached_compilation_blake3_parity() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    let abi_raw = br#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"},{"type":"function","name":"balanceOf","inputs":[{"name":"owner","type":"address"}],"outputs":[{"name":"","type":"uint256"}],"stateMutability":"view"}]"#;
+    std::fs::write(dir.path().join("weth_mini.json"), abi_raw)
+        .map_err(|e| format!("write abi: {e}"))?;
+    let sha_hex = format!("0x{}", hex::encode(Sha256::digest(abi_raw)));
+    let hcl = format!(
+        r#"workspace "parity_mode_a" {{
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  base_currency   = asset.usdc_base
+}}
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}}
+contract "weth_a" {{
+  chain      = "base"
+  address    = "0x4200000000000000000000000000000000000006"
+  abi_file   = "weth_mini.json"
+  abi_sha256 = "{sha_hex}"
+}}
+"#
+    );
+    let opts = crate::CompileOptions {
+        mode: crate::CompileMode::Check,
+        contracts_dir: Some(dir.path().to_path_buf()),
+        ..crate::CompileOptions::default()
+    };
+
+    let digest_of = |prog: &crate::CompiledProgram| -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(prog.program_id.0.as_slice());
+        for (alias, c) in &prog.contracts {
+            hasher.update(alias.as_bytes());
+            hasher.update(c.address.as_slice());
+            hasher.update(c.commitment_digest.as_slice());
+            for (fname, fns) in &c.abi.functions {
+                hasher.update(fname.as_bytes());
+                for f in fns {
+                    hasher.update(&f.selector().0);
+                }
+            }
+        }
+        hasher.finalize()
+    };
+
+    MODE_A_ABI_CACHE.with(|cache| {
+        if let Ok(mut guard) = cache.try_borrow_mut() {
+            guard.entries.clear();
+            guard.order.clear();
+        }
+    });
+    let cold = crate::compile_str("parity.hcl", hcl.as_str(), None, &opts)
+        .program
+        .ok_or_else(|| String::from("cold compile failed"))?;
+    let warm = crate::compile_str("parity.hcl", hcl.as_str(), None, &opts)
+        .program
+        .ok_or_else(|| String::from("warm compile failed"))?;
+
+    if digest_of(&cold) != digest_of(&warm) {
+        return Err(String::from("cold vs warm BLAKE3 digest mismatch"));
+    }
+    let cold_c = cold
+        .contracts
+        .get("weth_a")
+        .ok_or_else(|| String::from("missing cold contract"))?;
+    let warm_c = warm
+        .contracts
+        .get("weth_a")
+        .ok_or_else(|| String::from("missing warm contract"))?;
+    if !Arc::ptr_eq(&cold_c.abi, &warm_c.abi) {
+        return Err(String::from("warm compile must reuse cached Arc<JsonAbi>"));
+    }
+    let uncached_abi: JsonAbi =
+        serde_json::from_slice(abi_raw).map_err(|e| format!("uncached parse: {e}"))?;
+    if *warm_c.abi != uncached_abi {
+        return Err(String::from("cached JsonAbi differs from uncached parse"));
+    }
+    Ok(())
 }
 
 enum OptionalHashParse {
