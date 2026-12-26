@@ -114,6 +114,7 @@ object RustWireAdapter {
         val arr = parsed as? JsonArray
             ?: throw SerializationException("Expected JSON array for AppEffect list, got ${parsed::class.simpleName}")
         val out = ArrayList<AppEffect>(arr.size)
+        val lookupCache = EffectLookupCache(snapshot, buildIndexes = arr.size > 1)
         for (index in arr.indices) {
             val obj = arr[index] as? JsonObject
                 ?: throw SerializationException("Expected JSON object at effects[$index]")
@@ -164,8 +165,7 @@ object RustWireAdapter {
                     val expiresAt = obj.reqLong("expires_at_unix_ms")
                     val wallet = mapWalletKind(walletName, transport)
                     val exec = snapshot.review.unsignedExecution
-                    val matched = snapshot.handoff.activeIntent?.takeIf { it.intentId == intentId }
-                        ?: snapshot.handoff.journalHistory.firstOrNull { it.intentId == intentId }
+                    val matched = lookupCache.findIntent(intentId)
                         ?: SigningIntent(
                             intentId = intentId,
                             executionId = exec?.executionId ?: snapshot.review.executionId,
@@ -204,7 +204,7 @@ object RustWireAdapter {
                     nonce = obj.reqLong("nonce"),
                     safeTxHash = obj.optStrOrNull("safe_tx_hash"),
                 )
-                "update_live_activity" -> decodeLiveActivityEffect(obj, snapshot)
+                "update_live_activity" -> decodeLiveActivityEffect(obj, snapshot, lookupCache)
                 "request_wave1_resimulation" -> AppEffect.RequestWave1Resimulation(
                     sagaId = obj.reqStr("saga_id"),
                     dstChainId = obj.reqLong("dst_chain_id"),
@@ -1356,72 +1356,108 @@ object RustWireAdapter {
     }
 
     private fun decodeRailMapSlice(obj: JsonObject): RailMapSlice {
-        val chains = obj.reqArr("chains").map { (it as JsonPrimitive).content }
-        val nodeColMap = HashMap<String, Int>()
-        val occupiedLaneCols = HashSet<Pair<Int, Int>>()
-        val steps = obj.reqArr("nodes").mapIndexed { idx, el ->
-            val n = el as? JsonObject
+        val chainsArr = obj.reqArr("chains")
+        val chains = ArrayList<String>(chainsArr.size)
+        val chainIndexMap = HashMap<String, Int>(chainsArr.size * 2 + 2)
+        for (idx in chainsArr.indices) {
+            val chainName = (chainsArr[idx] as JsonPrimitive).content
+            chains.add(chainName)
+            chainIndexMap.putIfAbsent(chainName, idx)
+        }
+        val nodesArr = obj.reqArr("nodes")
+        val nodeColMap = HashMap<String, Int>((nodesArr.size * 4) / 3 + 4)
+        val occupiedLaneCols = IntIntNextFreeTable(nodesArr.size)
+        val boundaryIds = HashSet<String>()
+        val steps = ArrayList<RailMapStep>(nodesArr.size)
+        for (idx in nodesArr.indices) {
+            val n = nodesArr[idx] as? JsonObject
                 ?: throw SerializationException("Expected object at rail_map.nodes[$idx]")
             val id = n.reqStr("id")
             val chain = n.reqStr("chain")
-            val laneIndex = chains.indexOf(chain).coerceAtLeast(0)
-            var col = n.optInt("wave", idx)
-            while (!occupiedLaneCols.add(laneIndex to col)) {
-                col += 1
-            }
+            val laneIndex = chainIndexMap[chain] ?: 0
+            val col = occupiedLaneCols.claimNextFree(laneIndex, n.optInt("wave", idx))
             nodeColMap[id] = col
+            val isAsyncBoundary = n.optBool("is_async_boundary", false)
+            if (isAsyncBoundary) {
+                boundaryIds.add(id)
+            }
             val abi = n.optStr("abi_summary", "")
             val kind = n.optStr("kind", "call")
             val status = n.optStr("status", "ready")
             val glyph = when {
-                n.optBool("is_async_boundary", false) || kind == "bridge" -> "hpm.status.bridge-attested"
+                isAsyncBoundary || kind == "bridge" -> "hpm.status.bridge-attested"
                 kind == "guard" -> "hpm.status.simulated"
                 status == "blocked" -> "hpm.status.caution"
                 status == "settled" -> "hpm.status.succeeded"
                 status == "pending" -> "hpm.status.awaiting-approval"
                 else -> "hpm.status.live"
             }
-            RailMapStep(
-                stepId = id,
-                label = n.reqStr("label"),
-                chainLabel = chain,
-                protocol = n.optStr("protocol", ""),
-                laneIndex = laneIndex,
-                columnIndex = col,
-                glyphId = glyph,
-                isBridgeBoundary = n.optBool("is_async_boundary", false),
-                bundleId = n.optStrOrNull("bundle_id"),
-                loweredSelector = abi.substringBefore('(').ifBlank { kind },
-                gasEstimate = 0L,
-                summary = status,
-                abiPreview = abi,
+            steps.add(
+                RailMapStep(
+                    stepId = id,
+                    label = n.reqStr("label"),
+                    chainLabel = chain,
+                    protocol = n.optStr("protocol", ""),
+                    laneIndex = laneIndex,
+                    columnIndex = col,
+                    glyphId = glyph,
+                    isBridgeBoundary = isAsyncBoundary,
+                    bundleId = n.optStrOrNull("bundle_id"),
+                    loweredSelector = abi.substringBefore('(').ifBlank { kind },
+                    gasEstimate = 0L,
+                    summary = status,
+                    abiPreview = abi,
+                ),
             )
         }
-        val boundaryIds = steps.filter { it.isBridgeBoundary }.map { it.stepId }.toSet()
-        val edges = obj.reqArr("edges").mapIndexed { idx, el ->
-            val e = el as? JsonObject
+        val edgesArr = obj.reqArr("edges")
+        val edges = ArrayList<RailMapEdge>(edgesArr.size)
+        for (idx in edgesArr.indices) {
+            val e = edgesArr[idx] as? JsonObject
                 ?: throw SerializationException("Expected object at rail_map.edges[$idx]")
             val from = e.reqStr("from_id")
             val to = e.reqStr("to_id")
-            RailMapEdge(
-                fromStepId = from,
-                toStepId = to,
-                isAsyncBridge = from in boundaryIds || to in boundaryIds,
+            edges.add(
+                RailMapEdge(
+                    fromStepId = from,
+                    toStepId = to,
+                    isAsyncBridge = from in boundaryIds || to in boundaryIds,
+                ),
             )
         }
-        val bundles = obj.reqArr("bundles").mapIndexed { idx, el ->
-            val b = el as? JsonObject
+        val bundlesArr = obj.reqArr("bundles")
+        val bundles = ArrayList<RailMapBundle>(bundlesArr.size)
+        for (idx in bundlesArr.indices) {
+            val b = bundlesArr[idx] as? JsonObject
                 ?: throw SerializationException("Expected object at rail_map.bundles[$idx]")
             val chain = b.reqStr("chain")
-            val memberIds = b.optArr("node_ids").map { (it as JsonPrimitive).content }
-            val cols = memberIds.mapNotNull { nodeColMap[it] }
+            val nodeIdsArr = b.optArr("node_ids")
+            var minCol = Int.MAX_VALUE
+            var maxCol = Int.MIN_VALUE
+            var hasCol = false
+            for (j in nodeIdsArr.indices) {
+                val memberId = (nodeIdsArr[j] as JsonPrimitive).content
+                val memberCol = nodeColMap[memberId]
+                if (memberCol != null) {
+                    if (!hasCol) {
+                        minCol = memberCol
+                        maxCol = memberCol
+                        hasCol = true
+                    } else {
+                        if (memberCol < minCol) minCol = memberCol
+                        if (memberCol > maxCol) maxCol = memberCol
+                    }
+                }
+            }
             val wave = b.optInt("wave", 0)
-            RailMapBundle(
-                bundleId = b.reqStr("id"),
-                label = b.reqStr("label"),
-                laneIndex = chains.indexOf(chain).coerceAtLeast(0),
-                startColumn = cols.minOrNull() ?: wave,
-                endColumn = cols.maxOrNull() ?: wave,
+            bundles.add(
+                RailMapBundle(
+                    bundleId = b.reqStr("id"),
+                    label = b.reqStr("label"),
+                    laneIndex = chainIndexMap[chain] ?: 0,
+                    startColumn = if (hasCol) minCol else wave,
+                    endColumn = if (hasCol) maxCol else wave,
+                ),
             )
         }
         val selected = obj.optStrOrNull("selected_node_id") ?: steps.firstOrNull()?.stepId.orEmpty()
@@ -1437,29 +1473,35 @@ object RustWireAdapter {
     }
 
     private fun decodeStrataSlice(obj: JsonObject): StrataSlice {
-        val rawNodes = obj.reqArr("nodes").mapIndexed { idx, el ->
-            el as? JsonObject
+        val nodesArr = obj.reqArr("nodes")
+        val parentIds = HashSet<String>()
+        for (idx in nodesArr.indices) {
+            val n = nodesArr[idx] as? JsonObject
                 ?: throw SerializationException("Expected object at strata.nodes[$idx]")
+            n.optStrOrNull("parent_id")?.let(parentIds::add)
         }
-        val parentIds = rawNodes.mapNotNull { it.optStrOrNull("parent_id") }.toSet()
-        val nodes = rawNodes.map { n ->
+        val nodes = ArrayList<StrataNode>(nodesArr.size)
+        for (idx in nodesArr.indices) {
+            val n = nodesArr[idx] as JsonObject
             val id = n.reqStr("id")
-            StrataNode(
-                positionId = id,
-                parentId = n.optStrOrNull("parent_id"),
-                label = n.reqStr("label"),
-                protocol = n.reqStr("protocol"),
-                chainLabel = n.reqStr("chain"),
-                depth = n.reqInt("depth"),
-                isLookThroughOnly = n.optBool("is_look_through_only", false),
-                realizableDisplay = formatAmountDisplay(n.reqObj("ice_realizable")),
-                markDisplay = formatAmountDisplay(n.reqObj("firn_mark")),
-                principalBps = n.optInt("share_bps", 0),
-                yieldBps = n.optInt("earned_yield_bps", 0),
-                incentivesBps = n.optInt("incentive_bps", 0),
-                debtBps = n.optInt("exit_gap_bps", 0),
-                expanded = n.optBool("expanded", true),
-                hasChildren = id in parentIds,
+            nodes.add(
+                StrataNode(
+                    positionId = id,
+                    parentId = n.optStrOrNull("parent_id"),
+                    label = n.reqStr("label"),
+                    protocol = n.reqStr("protocol"),
+                    chainLabel = n.reqStr("chain"),
+                    depth = n.reqInt("depth"),
+                    isLookThroughOnly = n.optBool("is_look_through_only", false),
+                    realizableDisplay = formatAmountDisplay(n.reqObj("ice_realizable")),
+                    markDisplay = formatAmountDisplay(n.reqObj("firn_mark")),
+                    principalBps = n.optInt("share_bps", 0),
+                    yieldBps = n.optInt("earned_yield_bps", 0),
+                    incentivesBps = n.optInt("incentive_bps", 0),
+                    debtBps = n.optInt("exit_gap_bps", 0),
+                    expanded = n.optBool("expanded", true),
+                    hasChildren = id in parentIds,
+                ),
             )
         }
         val excludedCount = obj.optInt("excluded_look_through_count", 0)
@@ -1477,27 +1519,40 @@ object RustWireAdapter {
     }
 
     private fun decodeFleetSlice(obj: JsonObject): FleetSlice {
-        val pinnedIds = obj.optArr("pinned_ids").mapNotNull { (it as? JsonPrimitive)?.content }.toSet()
-        val rows = obj.reqArr("rows").mapIndexed { idx, el ->
-            val r = el as? JsonObject
+        val pinnedArr = obj.optArr("pinned_ids")
+        val pinnedIds: Set<String> = if (pinnedArr.isEmpty()) {
+            emptySet()
+        } else {
+            HashSet<String>(pinnedArr.size * 2 + 2).also { set ->
+                for (i in pinnedArr.indices) {
+                    (pinnedArr[i] as? JsonPrimitive)?.content?.let(set::add)
+                }
+            }
+        }
+        val rowsArr = obj.reqArr("rows")
+        val rows = ArrayList<FleetPositionRow>(rowsArr.size)
+        for (idx in rowsArr.indices) {
+            val r = rowsArr[idx] as? JsonObject
                 ?: throw SerializationException("Expected object at fleet.rows[$idx]")
             val id = r.reqStr("id")
             val attention = r.optBool("needs_attention", false)
-            FleetPositionRow(
-                positionId = id,
-                label = r.reqStr("label"),
-                protocol = r.reqStr("protocol"),
-                chainLabel = r.reqStr("chain"),
-                holderShort = "",
-                realizableDisplay = formatAmountDisplay(r.reqObj("ice_realizable")),
-                realizableMinor = r.reqBigIntClampedLong("realizable_raw"),
-                markDisplay = formatAmountDisplay(r.reqObj("firn_mark")),
-                delta24hDisplay = r.optStr("delta_24h_display", "+0.00"),
-                exitGapBps = r.reqInt("exit_gap_bps"),
-                healthFactorBps = r.optIntOrNull("health_factor_bps"),
-                glyphId = if (attention) "hpm.status.caution" else "hpm.status.succeeded",
-                needsAttentionReason = if (attention) r.optStrOrNull("attention_reason") else null,
-                pinned = id in pinnedIds,
+            rows.add(
+                FleetPositionRow(
+                    positionId = id,
+                    label = r.reqStr("label"),
+                    protocol = r.reqStr("protocol"),
+                    chainLabel = r.reqStr("chain"),
+                    holderShort = "",
+                    realizableDisplay = formatAmountDisplay(r.reqObj("ice_realizable")),
+                    realizableMinor = r.reqBigIntClampedLong("realizable_raw"),
+                    markDisplay = formatAmountDisplay(r.reqObj("firn_mark")),
+                    delta24hDisplay = r.optStr("delta_24h_display", "+0.00"),
+                    exitGapBps = r.reqInt("exit_gap_bps"),
+                    healthFactorBps = r.optIntOrNull("health_factor_bps"),
+                    glyphId = if (attention) "hpm.status.caution" else "hpm.status.succeeded",
+                    needsAttentionReason = if (attention) r.optStrOrNull("attention_reason") else null,
+                    pinned = id in pinnedIds,
+                ),
             )
         }
         val sortKey = when (obj.optStr("sort_by", "realizable_desc")) {
@@ -1523,32 +1578,39 @@ object RustWireAdapter {
     }
 
     private fun decodeHistorySlice(obj: JsonObject): HistorySlice {
-        val points = obj.reqArr("points").mapIndexed { idx, el ->
-            val p = el as? JsonObject
+        val pointsArr = obj.reqArr("points")
+        val points = ArrayList<HistoryPoint>(pointsArr.size)
+        var unpricedCount = 0
+        for (idx in pointsArr.indices) {
+            val p = pointsArr[idx] as? JsonObject
                 ?: throw SerializationException("Expected object at history.points[$idx]")
             val mark = p.optBigIntClampedLongOrNull("mark_raw")
             val real = p.optBigIntClampedLongOrNull("realizable_raw")
-            HistoryPoint(
-                label = p.reqStr("date_label"),
-                timestampUnixMs = p.reqLong("timestamp_unix_ms"),
-                markMinor = mark,
-                realizableMinor = real,
-                markDisplay = p.optStrOrNull("mark_display"),
-                realizableDisplay = p.optStrOrNull("realizable_display"),
-                exitGapBps = p.optIntOrNull("exit_gap_bps"),
-                isUnpricedGap = mark == null || real == null,
+            val isUnpriced = mark == null || real == null
+            if (isUnpriced) unpricedCount += 1
+            points.add(
+                HistoryPoint(
+                    label = p.reqStr("date_label"),
+                    timestampUnixMs = p.reqLong("timestamp_unix_ms"),
+                    markMinor = mark,
+                    realizableMinor = real,
+                    markDisplay = p.optStrOrNull("mark_display"),
+                    realizableDisplay = p.optStrOrNull("realizable_display"),
+                    exitGapBps = p.optIntOrNull("exit_gap_bps"),
+                    isUnpricedGap = isUnpriced,
+                ),
             )
         }
         val windowDays = obj.optInt("window_days", 90)
         val completed = obj.optInt("backfill_completed", 0)
         val total = obj.optInt("backfill_total", 0)
         val pinLabel = obj.optStr("snapshot_pin_label", "")
-        val checkpoints = if (pinLabel.contains('#')) {
-            val parts = pinLabel.split('#', limit = 2)
+        val hashIdx = pinLabel.indexOf('#')
+        val checkpoints = if (hashIdx >= 0) {
             listOf(
                 PinnedChainCheckpoint(
-                    chainLabel = parts[0],
-                    blockNumber = parts[1].filter { it.isDigit() }.toLongOrNull() ?: 0L,
+                    chainLabel = pinLabel.substring(0, hashIdx),
+                    blockNumber = parseDigitsLongOrZero(pinLabel, hashIdx + 1),
                     blockHashShort = pinLabel,
                 ),
             )
@@ -1577,7 +1639,7 @@ object RustWireAdapter {
             backfillEtaText = if (total > 0 && completed >= total) "Complete" else "$completed/$total",
             twrDisplay = obj.optStr("twr_display", "+0.00%"),
             mwrDisplay = obj.optStr("mwr_display", "+0.00%"),
-            unpricedCount = points.count { it.isUnpricedGap },
+            unpricedCount = unpricedCount,
             points = points,
             selectedPointIndex = selectedIdx,
             pinnedCheckpoints = checkpoints,
@@ -1634,28 +1696,53 @@ object RustWireAdapter {
     }
 
     private fun decodeSentinelSlice(obj: JsonObject, nowUnixMs: Long, json: Json): SentinelSlice {
-        val feeds = obj.reqArr("feeds").mapIndexed { idx, el ->
-            val f = el as? JsonObject
+        val feedsArr = obj.reqArr("feeds")
+        val feeds = ArrayList<ExExChainFeed>(feedsArr.size)
+        for (idx in feedsArr.indices) {
+            val f = feedsArr[idx] as? JsonObject
                 ?: throw SerializationException("Expected object at sentinel.feeds[$idx]")
             val tone = f.optStr("tone", "neutral")
-            ExExChainFeed(
-                chainLabel = f.reqStr("chain_label"),
-                cadenceLabel = f.optStr("cadence_label", "12s"),
-                latestBlock = f.reqLong("head_block"),
-                latencyMs = f.optInt("lag_ms", 0),
-                healthy = tone != "garnet",
+            feeds.add(
+                ExExChainFeed(
+                    chainLabel = f.reqStr("chain_label"),
+                    cadenceLabel = f.optStr("cadence_label", "12s"),
+                    latestBlock = f.reqLong("head_block"),
+                    latencyMs = f.optInt("lag_ms", 0),
+                    healthy = tone != "garnet",
+                ),
             )
         }
-        val policiesById = obj.optArr("policies").mapNotNull { it as? JsonObject }
-            .associateBy { it.reqStr("policy_id") }
-        val alerts = obj.reqArr("alerts").mapIndexed { idx, el ->
-            val a = el as? JsonObject
+        val policiesArr = obj.optArr("policies")
+        val policiesById: Map<String, JsonObject> = if (policiesArr.isEmpty()) {
+            emptyMap()
+        } else {
+            HashMap<String, JsonObject>(policiesArr.size * 2 + 2).also { map ->
+                for (i in policiesArr.indices) {
+                    val policyObj = policiesArr[i] as? JsonObject ?: continue
+                    map[policyObj.reqStr("policy_id")] = policyObj
+                }
+            }
+        }
+        val alertsArr = obj.reqArr("alerts")
+        val alerts = ArrayList<SentinelAlert>(alertsArr.size)
+        var unresolvedFallbackCount = 0
+        for (idx in alertsArr.indices) {
+            val a = alertsArr[idx] as? JsonObject
                 ?: throw SerializationException("Expected object at sentinel.alerts[$idx]")
             val policyId = a.reqStr("policy_id")
             val policy = policiesById[policyId]
             val whoMustAct = decodeWhoMustAct(a.optStr("who_must_act", "user_action_required"))
             val silencedUntil = a.optLongOrNull("silenced_until_unix_ms")
-            val topFrames = a.optArr("top_frame_indices").map { (it as JsonPrimitive).content.toInt() }
+            val framesArr = a.optArr("top_frame_indices")
+            val topFrames: List<Int> = if (framesArr.isEmpty()) {
+                emptyList()
+            } else {
+                ArrayList<Int>(framesArr.size).also { list ->
+                    for (j in framesArr.indices) {
+                        list.add((framesArr[j] as JsonPrimitive).content.toInt())
+                    }
+                }
+            }
             val guardSelector = a.optStr("guard_selector", "")
             val pauseStateObj = policy?.optObjOrNull("pause_state")
             val pauseState = when (pauseStateObj?.optStr("state", "active")) {
@@ -1668,43 +1755,44 @@ object RustWireAdapter {
                     PolicyPauseState.Active
                 }
             }
-            SentinelAlert(
-                alertId = a.reqStr("event_id"),
-                policyId = policyId,
-                positionId = policy?.optStrOrNull("position_id") ?: policyId,
-                policyName = policyId,
-                chainLabel = a.reqStr("chain_label"),
-                chainId = a.optLong("chain_id", 8453L),
-                blockNumber = a.reqLong("block_number"),
-                triggerKind = a.reqStr("trigger_kind"),
-                severity = decodeSentinelSeverity(a.reqStr("severity")),
-                stageLabel = a.optStr("trigger_kind", "Alert"),
-                plainVerdict = a.optStr("plain_verdict", ""),
-                atRiskDisplay = a.optStr("at_risk_display", ""),
-                whoMustAct = whoMustAct,
-                outcomeLabel = a.optStr("outcome_label", "").ifBlank { whoMustAct.defaultOutcomeLabel },
-                deltaLossBps = a.optInt("avoided_loss_bps", 0),
-                totalCostBps = a.optInt("exit_cost_bps", 0),
-                guardV2ContractShort = "HpmPostConditionGuardV2",
-                guardV2Selector = guardSelector.ifBlank { "0x00000000" },
-                guardV2Verified = guardSelector.isNotBlank() && guardSelector != "0x00000000",
-                custodyModeLabel = if (whoMustAct == WhoMustAct.GUARDIAN_HANDLED || whoMustAct == WhoMustAct.GUARDIAN_IN_FLIGHT) {
-                    "Isolated Guardian"
-                } else {
-                    "External wallet"
-                },
-                isAutonomousGuardian = whoMustAct == WhoMustAct.GUARDIAN_HANDLED || whoMustAct == WhoMustAct.GUARDIAN_IN_FLIGHT,
-                onnxUncertaintyBps = 0,
-                onnxTopFrames = topFrames,
-                onnxScores = emptyList(),
-                summary = a.reqStr("summary"),
-                acknowledged = a.optBool("acknowledged", false),
-                resolved = a.optBool("resolved", false),
-                policyPaused = pauseState == PolicyPauseState.PausedConfirmed,
-                pauseState = pauseState,
-                pausedUntilUnixMs = policy?.optLongOrNull("paused_until_unix_ms"),
-                silencedUntilUnixMs = silencedUntil,
-                silencedLabel = silencedUntil?.let { "Silenced" },
+            val isGuardian = whoMustAct == WhoMustAct.GUARDIAN_HANDLED || whoMustAct == WhoMustAct.GUARDIAN_IN_FLIGHT
+            val resolved = a.optBool("resolved", false)
+            if (!resolved) unresolvedFallbackCount += 1
+            alerts.add(
+                SentinelAlert(
+                    alertId = a.reqStr("event_id"),
+                    policyId = policyId,
+                    positionId = policy?.optStrOrNull("position_id") ?: policyId,
+                    policyName = policyId,
+                    chainLabel = a.reqStr("chain_label"),
+                    chainId = a.optLong("chain_id", 8453L),
+                    blockNumber = a.reqLong("block_number"),
+                    triggerKind = a.reqStr("trigger_kind"),
+                    severity = decodeSentinelSeverity(a.reqStr("severity")),
+                    stageLabel = a.optStr("trigger_kind", "Alert"),
+                    plainVerdict = a.optStr("plain_verdict", ""),
+                    atRiskDisplay = a.optStr("at_risk_display", ""),
+                    whoMustAct = whoMustAct,
+                    outcomeLabel = a.optStr("outcome_label", "").ifBlank { whoMustAct.defaultOutcomeLabel },
+                    deltaLossBps = a.optInt("avoided_loss_bps", 0),
+                    totalCostBps = a.optInt("exit_cost_bps", 0),
+                    guardV2ContractShort = "HpmPostConditionGuardV2",
+                    guardV2Selector = guardSelector.ifBlank { "0x00000000" },
+                    guardV2Verified = guardSelector.isNotBlank() && guardSelector != "0x00000000",
+                    custodyModeLabel = if (isGuardian) "Isolated Guardian" else "External wallet",
+                    isAutonomousGuardian = isGuardian,
+                    onnxUncertaintyBps = 0,
+                    onnxTopFrames = topFrames,
+                    onnxScores = emptyList(),
+                    summary = a.reqStr("summary"),
+                    acknowledged = a.optBool("acknowledged", false),
+                    resolved = resolved,
+                    policyPaused = pauseState == PolicyPauseState.PausedConfirmed,
+                    pauseState = pauseState,
+                    pausedUntilUnixMs = policy?.optLongOrNull("paused_until_unix_ms"),
+                    silencedUntilUnixMs = silencedUntil,
+                    silencedLabel = silencedUntil?.let { "Silenced" },
+                ),
             )
         }
         val capBps = obj.optInt("griefing_budget_cap_bps", 100)
@@ -1722,7 +1810,7 @@ object RustWireAdapter {
             summaryText = obj.reqStr("summary"),
             griefingBudgetUsedBps = obj.optInt("griefing_budget_used_bps", 0),
             griefingBudgetCapDisplay = "$capBps bps / 24h",
-            unresolvedCount = obj.optInt("unresolved_count", alerts.count { !it.resolved }),
+            unresolvedCount = obj.optInt("unresolved_count", unresolvedFallbackCount),
             suppressedOverCapCount = obj.optInt("suppressed_over_cap_count", 0),
             wakeOnHandledGuardian = obj.optBool("wake_on_handled_guardian", false),
             pipelineHeartbeat = PipelineHeartbeat(lastHeartbeatUnixMs = lastHeartbeat),
@@ -1919,15 +2007,18 @@ object RustWireAdapter {
         )
     }
 
-    private fun decodeLiveActivityEffect(obj: JsonObject, snapshot: ViewModelSnapshot): AppEffect {
+    private fun decodeLiveActivityEffect(
+        obj: JsonObject,
+        snapshot: ViewModelSnapshot,
+        lookupCache: EffectLookupCache,
+    ): AppEffect {
         val kind = obj.reqStr("kind")
         val entityId = obj.reqStr("entity_id")
         val statusLabel = obj.reqStr("status_label")
         val tone = obj.optStr("tone", "neutral")
         return when (kind) {
             "signing_handoff" -> {
-                val intent = snapshot.handoff.activeIntent?.takeIf { it.intentId == entityId }
-                    ?: snapshot.handoff.journalHistory.firstOrNull { it.intentId == entityId }
+                val intent = lookupCache.findIntent(entityId)
                 if (intent != null) {
                     val remaining = ((intent.expiresAtUnixMs - snapshot.shell.nowUnixMs).coerceAtLeast(0L) + 999L) / 1_000L
                     val ttlBand = when {
@@ -1945,8 +2036,7 @@ object RustWireAdapter {
                 }
             }
             "bridge_saga" -> {
-                val saga = (snapshot.sagas.activeSagas + snapshot.sagas.completedSagas)
-                    .firstOrNull { it.sagaId == entityId }
+                val saga = lookupCache.findSaga(entityId)
                 if (saga != null) {
                     AppEffect.UpdateLiveSagaChip(saga = saga)
                 } else {
@@ -1954,7 +2044,7 @@ object RustWireAdapter {
                 }
             }
             "sentinel_threat" -> {
-                val alert = snapshot.sentinel.alerts.firstOrNull { it.alertId == entityId }
+                val alert = lookupCache.findAlert(entityId)
                 if (alert != null) {
                     AppEffect.UpdateLiveSentinelChip(alert = alert)
                 } else {
@@ -2301,18 +2391,37 @@ object RustWireAdapter {
         return p.content.toLongOrNull()
     }
 
-    private fun JsonObject.reqBigIntClampedLong(key: String): Long {
-        val raw = reqRawStr(key)
+    private fun JsonObject.reqBigIntClampedLong(key: String): Long =
+        parseBigIntClampedLong(reqRawStr(key), key)
+
+    private fun JsonObject.optBigIntClampedLongOrNull(key: String): Long? {
+        val raw = optRawStrOrNull(key) ?: return null
+        return parseBigIntClampedLong(raw, key)
+    }
+
+    internal fun parseBigIntClampedLong(raw: String, key: String = "value"): Long {
+        if (raw.isNotEmpty() && raw[0] != '+') {
+            raw.toLongOrNull()?.let { return it }
+        }
         val bi = raw.toBigIntegerOrNull()
             ?: throw SerializationException("Invalid integer for '$key': '$raw'")
         return bi.coerceIn(MIN_LONG_BI, MAX_LONG_BI).toLong()
     }
 
-    private fun JsonObject.optBigIntClampedLongOrNull(key: String): Long? {
-        val raw = optRawStrOrNull(key) ?: return null
-        val bi = raw.toBigIntegerOrNull()
-            ?: throw SerializationException("Invalid integer for '$key': '$raw'")
-        return bi.coerceIn(MIN_LONG_BI, MAX_LONG_BI).toLong()
+    private fun parseDigitsLongOrZero(text: String, startIndex: Int): Long {
+        if (startIndex >= text.length) return 0L
+        var value = 0L
+        var hasDigit = false
+        for (i in startIndex until text.length) {
+            val ch = text[i]
+            if (!ch.isDigit()) continue
+            val digit = Character.digit(ch, 10)
+            if (digit !in 0..9) return 0L
+            if (value > (Long.MAX_VALUE - digit) / 10L) return 0L
+            value = value * 10L + digit
+            hasDigit = true
+        }
+        return if (hasDigit) value else 0L
     }
 
     private fun JsonObject.reqInt(key: String): Int {
@@ -2341,5 +2450,210 @@ object RustWireAdapter {
         if (v is JsonNull) return default
         val p = v as? JsonPrimitive ?: throw SerializationException("Expected boolean for '$key'")
         return p.content.toBooleanStrictOrNull() ?: default
+    }
+
+    /**
+     * Batch-scoped lazy index for [decodeEffects] / [decodeLiveActivityEffect].
+     * Preserves exact first-match precedence (active sagas before completed sagas, active intent
+     * before journal history) while eliminating per-effect `activeSagas + completedSagas` list copies.
+     */
+    private class EffectLookupCache(
+        private val snapshot: ViewModelSnapshot,
+        private val buildIndexes: Boolean,
+    ) {
+        private var sagasById: HashMap<String, BridgeSaga>? = null
+        private var alertsById: HashMap<String, SentinelAlert>? = null
+        private var journalIntentsById: HashMap<String, SigningIntent>? = null
+
+        fun findIntent(intentId: String): SigningIntent? {
+            val active = snapshot.handoff.activeIntent
+            if (active != null && active.intentId == intentId) return active
+            val history = snapshot.handoff.journalHistory
+            if (history.isEmpty()) return null
+            if (!buildIndexes) {
+                for (i in history.indices) {
+                    val item = history[i]
+                    if (item.intentId == intentId) return item
+                }
+                return null
+            }
+            val cached = journalIntentsById ?: HashMap<String, SigningIntent>(history.size * 2 + 2).also { map ->
+                for (i in history.indices) {
+                    val item = history[i]
+                    map.putIfAbsent(item.intentId, item)
+                }
+                journalIntentsById = map
+            }
+            return cached[intentId]
+        }
+
+        fun findSaga(sagaId: String): BridgeSaga? {
+            val active = snapshot.sagas.activeSagas
+            val completed = snapshot.sagas.completedSagas
+            if (!buildIndexes) {
+                for (i in active.indices) {
+                    val s = active[i]
+                    if (s.sagaId == sagaId) return s
+                }
+                for (i in completed.indices) {
+                    val s = completed[i]
+                    if (s.sagaId == sagaId) return s
+                }
+                return null
+            }
+            val cached = sagasById ?: HashMap<String, BridgeSaga>((active.size + completed.size) * 2 + 2).also { map ->
+                for (i in active.indices) {
+                    val s = active[i]
+                    map.putIfAbsent(s.sagaId, s)
+                }
+                for (i in completed.indices) {
+                    val s = completed[i]
+                    map.putIfAbsent(s.sagaId, s)
+                }
+                sagasById = map
+            }
+            return cached[sagaId]
+        }
+
+        fun findAlert(alertId: String): SentinelAlert? {
+            val alerts = snapshot.sentinel.alerts
+            if (alerts.isEmpty()) return null
+            if (!buildIndexes) {
+                for (i in alerts.indices) {
+                    val a = alerts[i]
+                    if (a.alertId == alertId) return a
+                }
+                return null
+            }
+            val cached = alertsById ?: HashMap<String, SentinelAlert>(alerts.size * 2 + 2).also { map ->
+                for (i in alerts.indices) {
+                    val a = alerts[i]
+                    map.putIfAbsent(a.alertId, a)
+                }
+                alertsById = map
+            }
+            return cached[alertId]
+        }
+    }
+
+    /**
+     * Open-addressed primitive path-compressing DSU table mapping `(laneIndex, col)` to the next
+     * candidate free column in `O(N * alpha(N))` amortized time with zero `Pair` / `Int` boxing.
+     *
+     * Uses an explicit `used: BooleanArray` occupancy mask so NO valid `(laneIndex, col)` pair
+     * (including `(0, 0)`, negative wave columns, or `(Int.MIN_VALUE, 0)`) can ever collide with
+     * an empty sentinel.
+     */
+    internal class IntIntNextFreeTable(expectedEntries: Int = 16) {
+        private var keys: LongArray
+        private var nextCols: IntArray
+        private var used: BooleanArray
+        private var mask: Int
+        private var threshold: Int
+        private var size: Int = 0
+        private var trail: IntArray = IntArray(16)
+
+        init {
+            val cap = capacityFor(expectedEntries)
+            keys = LongArray(cap)
+            nextCols = IntArray(cap)
+            used = BooleanArray(cap)
+            mask = cap - 1
+            threshold = cap ushr 1
+        }
+
+        fun claimNextFree(laneIndex: Int, startCol: Int): Int {
+            var col = startCol
+            var trailLen = 0
+            while (true) {
+                val key = packKey(laneIndex, col)
+                val slot = findSlot(key)
+                if (!used[slot]) {
+                    val nextCol = col + 1
+                    for (i in 0 until trailLen) {
+                        nextCols[trail[i]] = nextCol
+                    }
+                    insertAt(slot, key, nextCol)
+                    return col
+                }
+                if (trailLen == trail.size) {
+                    trail = trail.copyOf(trail.size shl 1)
+                }
+                trail[trailLen++] = slot
+                col = nextCols[slot]
+            }
+        }
+
+        private fun insertAt(slot: Int, key: Long, nextCol: Int) {
+            if (size + 1 >= threshold) {
+                rehash()
+                val newSlot = findSlot(key)
+                keys[newSlot] = key
+                nextCols[newSlot] = nextCol
+                used[newSlot] = true
+                size += 1
+                return
+            }
+            keys[slot] = key
+            nextCols[slot] = nextCol
+            used[slot] = true
+            size += 1
+        }
+
+        private fun findSlot(key: Long): Int {
+            var idx = hashSlot(key, mask)
+            while (used[idx] && keys[idx] != key) {
+                idx = (idx + 1) and mask
+            }
+            return idx
+        }
+
+        private fun rehash() {
+            val oldKeys = keys
+            val oldNext = nextCols
+            val oldUsed = used
+            val newCap = oldKeys.size shl 1
+            val newMask = newCap - 1
+            val newKeys = LongArray(newCap)
+            val newNext = IntArray(newCap)
+            val newUsed = BooleanArray(newCap)
+            for (i in oldKeys.indices) {
+                if (!oldUsed[i]) continue
+                val key = oldKeys[i]
+                var idx = hashSlot(key, newMask)
+                while (newUsed[idx]) {
+                    idx = (idx + 1) and newMask
+                }
+                newKeys[idx] = key
+                newNext[idx] = oldNext[i]
+                newUsed[idx] = true
+            }
+            keys = newKeys
+            nextCols = newNext
+            used = newUsed
+            mask = newMask
+            threshold = newCap ushr 1
+        }
+
+        private companion object {
+            fun packKey(laneIndex: Int, col: Int): Long =
+                (laneIndex.toLong() shl 32) or (col.toLong() and 0xFFFF_FFFFL)
+
+            fun hashSlot(key: Long, mask: Int): Int {
+                var z = key xor (key ushr 33)
+                z *= -49064778989728563L // SplitMix64 mixer 0xff51afd7ed558ccd
+                z = z xor (z ushr 33)
+                return z.toInt() and mask
+            }
+
+            fun capacityFor(expectedEntries: Int): Int {
+                val minCap = (expectedEntries.coerceAtLeast(0).toLong() * 2L + 2L).coerceAtLeast(16L)
+                var cap = 16L
+                while (cap < minCap && cap < (1L shl 28)) {
+                    cap = cap shl 1
+                }
+                return cap.toInt()
+            }
+        }
     }
 }
