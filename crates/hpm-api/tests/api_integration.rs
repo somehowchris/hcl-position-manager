@@ -843,6 +843,54 @@ async fn zero_custody_inv_cli_06_rejects_secrets_across_all_post_routes_and_bloc
     state.set_clock_override_for_testing(None);
 }
 
+/// The workbench refetches the review on `simulation.completed`, so the event must not overtake it.
+#[tokio::test]
+async fn simulation_completed_is_published_after_the_review_is_stored() {
+    let state = build_test_state(test_api_config());
+    let hcl = valid_zero_balance_weth_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+    let session_key = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN).session_key;
+
+    // The handler publishes and stores without yielding, so only another thread can look between.
+    for round in 0..20_u64 {
+        let watcher_state = state.share();
+        let watcher_key = session_key.clone();
+        let mut events = state.events().subscribe();
+        let watcher = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                let Ok(event) = events.try_recv() else {
+                    std::hint::spin_loop();
+                    continue;
+                };
+                if event.event == "simulation.completed" {
+                    let stored = watcher_state
+                        .latest_review(&watcher_key)
+                        .map(|review| review.simulation.approval_digest.clone());
+                    let announced = event.data["approval_digest"].as_str().map(String::from);
+                    return (announced, stored);
+                }
+            }
+            (None, None)
+        });
+        let response = app
+            .clone()
+            .oneshot(authed_post(
+                "/v1/simulate",
+                serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": 180 + round }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (announced, stored) = watcher.join().unwrap();
+        assert!(announced.is_some(), "round {round}: no event");
+        assert_eq!(
+            stored, announced,
+            "round {round}: event overtook the review"
+        );
+    }
+}
+
 #[tokio::test]
 async fn review_latest_endpoint_tracks_empty_preview_offline_expired_and_blocked_states() {
     let state = build_test_state(test_api_config());
