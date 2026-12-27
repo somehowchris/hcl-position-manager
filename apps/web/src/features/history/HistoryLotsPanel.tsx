@@ -16,7 +16,10 @@ import { Amount } from "@/components/glacier/FinancialPrimitives";
 import type { CostBasisLotRow } from "@/lib/api/types";
 
 export const HISTORY_VIRTUALIZE_THRESHOLD = 60;
-const COMPACT_CONTAINER_PX = 672; // matches `@container history (max-width: 42rem)`
+/** Matches `@container history (max-width: 42rem)` in `history.css`. */
+const COMPACT_LOTS_REM = 42;
+const DESKTOP_LOT_ROW_ESTIMATE_PX = 44;
+const COMPACT_LOT_ROW_ESTIMATE_PX = 184;
 
 function LotNotReported() {
   const { t } = usePreferences();
@@ -106,35 +109,53 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
   readonly ariaLabel: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [isCompact, setIsCompact] = useState(false);
+  const [containerLayout, setContainerLayout] = useState<{
+    readonly width: number;
+    readonly isCompact: boolean;
+  }>({ width: 0, isCompact: false });
+
+  useEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+    const containerEl = scrollEl.closest<HTMLElement>(".history-body") ?? scrollEl;
+    const updateWidth = (rawWidth: number) => {
+      const width = Math.round(rawWidth);
+      if (width <= 0) return;
+      const rootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const isCompact = width <= COMPACT_LOTS_REM * rootFontPx;
+      setContainerLayout((prev) =>
+        prev.width === width && prev.isCompact === isCompact ? prev : { width, isCompact },
+      );
+    };
+    updateWidth(containerEl.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(containerEl);
+    return () => ro.disconnect();
+  }, []);
 
   const virtualizer = useVirtualizer({
     count: lots.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => (isCompact ? 136 : 44),
+    getItemKey: (i) => `${lots[i]?.lotId ?? "lot"}-${i}`,
+    estimateSize: () =>
+      containerLayout.isCompact ? COMPACT_LOT_ROW_ESTIMATE_PX : DESKTOP_LOT_ROW_ESTIMATE_PX,
     overscan: 10,
   });
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const syncWidth = () => {
-      const nextCompact = el.clientWidth > 0 && el.clientWidth <= COMPACT_CONTAINER_PX;
-      setIsCompact((prev) => (prev === nextCompact ? prev : nextCompact));
-      virtualizer.measure();
-    };
-    syncWidth();
-    if (typeof ResizeObserver === "undefined") return;
-    let lastWidth = el.clientWidth;
-    const ro = new ResizeObserver(() => {
-      if (Math.abs(el.clientWidth - lastWidth) >= 16) {
-        lastWidth = el.clientWidth;
-        syncWidth();
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [virtualizer]);
+    if (containerLayout.width <= 0) return;
+    virtualizer.measure();
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+    for (const rowEl of scrollEl.querySelectorAll<HTMLElement>("tbody tr[data-index]")) {
+      virtualizer.measureElement(rowEl);
+    }
+  }, [containerLayout, virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const totalSize = virtualizer.getTotalSize();
@@ -170,7 +191,11 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
         </thead>
         <tbody className="divide-y divide-rule">
           {paddingTop > 0 && (
-            <tr aria-hidden="true" data-virtual-spacer="true">
+            <tr
+              aria-hidden="true"
+              data-virtual-spacer="true"
+              style={{ height: `${paddingTop}px`, padding: 0, border: 0, gap: 0 }}
+            >
               <td colSpan={7} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
             </tr>
           )}
@@ -179,7 +204,7 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
             if (!lot) return null;
             return (
               <tr
-                key={lot.lotId}
+                key={`${lot.lotId}-${vItem.index}`}
                 data-index={vItem.index}
                 aria-rowindex={vItem.index + 2}
                 ref={virtualizer.measureElement}
@@ -189,7 +214,11 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
             );
           })}
           {paddingBottom > 0 && (
-            <tr aria-hidden="true" data-virtual-spacer="true">
+            <tr
+              aria-hidden="true"
+              data-virtual-spacer="true"
+              style={{ height: `${paddingBottom}px`, padding: 0, border: 0, gap: 0 }}
+            >
               <td colSpan={7} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
             </tr>
           )}
@@ -258,8 +287,8 @@ export const HistoryLotsPanel = React.memo(function HistoryLotsPanel({
               </td>
             </tr>
           ) : (
-            lots.map((lot) => (
-              <tr key={lot.lotId}>
+            lots.map((lot, idx) => (
+              <tr key={`${lot.lotId}-${idx}`}>
                 <LotRowCells lot={lot} ccy={ccy} labels={labels} />
               </tr>
             ))
