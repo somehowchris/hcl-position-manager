@@ -1,5 +1,14 @@
 "use client";
 
+import {
+  computeListItemBounds,
+  computeListVirtualWindow,
+  GraphNodeButton,
+  LIST_ROW_ESTIMATE_PX,
+  LIST_VIEWPORT_FALLBACK_PX,
+  type VirtualRowHeightMetrics,
+} from "./LiveGraphLeaves";
+
 /**
  * Live Solved Dependency Graph for `/score` (ADR-026 / Glacier Ledger Flat Swiss Schematic).
  *
@@ -281,17 +290,251 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     }
   }, [layout, viewMode, fitBounds, reset, viewport.containerRef]);
 
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const lastListWidthRef = useRef<number>(0);
+  const pendingKeyboardFocusRef = useRef<number | null>(null);
+  const [pendingFocusIndex, setPendingFocusIndex] = useState<number | null>(null);
+  const [listScrollTop, setListScrollTop] = useState(0);
+  const [listViewportHeight, setListViewportHeight] = useState(LIST_VIEWPORT_FALLBACK_PX);
+  const [rowMetrics, setRowMetrics] = useState<VirtualRowHeightMetrics>(() => ({
+    heights: new Map<number, number>(),
+    fallbackPx: LIST_ROW_ESTIMATE_PX,
+  }));
+
+  const rowMetricsRef = useRef(rowMetrics);
+  rowMetricsRef.current = rowMetrics;
+
+  // Reset per-row measured heights when graph identity changes
   useEffect(() => {
-    if (!layout || !effectiveSelectedId || viewMode !== "graph") return;
-    const pn = layout.nodes.find((n) => n.node.id === effectiveSelectedId);
+    setRowMetrics((prev) =>
+      prev.heights.size === 0 && prev.fallbackPx === LIST_ROW_ESTIMATE_PX
+        ? prev
+        : { heights: new Map<number, number>(), fallbackPx: LIST_ROW_ESTIMATE_PX },
+    );
+    pendingKeyboardFocusRef.current = null;
+    setPendingFocusIndex(null);
+  }, [graph]);
+
+  const nodeIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!layout) return map;
+    for (let i = 0; i < layout.nodes.length; i += 1) {
+      map.set(layout.nodes[i]!.node.id, i);
+    }
+    return map;
+  }, [layout]);
+
+  const bundleIdsByNodeId = useMemo(() => {
+    const map = new Map<string, number[]>();
+    if (!layout) return map;
+    for (const pb of layout.bundles) {
+      for (const nid of pb.bundle.node_ids) {
+        let list = map.get(nid);
+        if (!list) {
+          list = [];
+          map.set(nid, list);
+        }
+        list.push(pb.bundle.bundle_id);
+      }
+    }
+    return map;
+  }, [layout]);
+
+  const selectedBundleIds = useMemo(() => {
+    if (!effectiveSelectedId) return null;
+    const ids = bundleIdsByNodeId.get(effectiveSelectedId);
+    return ids && ids.length > 0 ? new Set(ids) : null;
+  }, [bundleIdsByNodeId, effectiveSelectedId]);
+
+  const listWindow = useMemo(
+    () =>
+      layout
+        ? computeListVirtualWindow(
+            layout.nodes,
+            listScrollTop,
+            listViewportHeight,
+            focusedIndex,
+            rowMetrics,
+            pendingFocusIndex,
+          )
+        : null,
+    [layout, listScrollTop, listViewportHeight, focusedIndex, rowMetrics, pendingFocusIndex],
+  );
+
+  const handleListScroll = useCallback((ev: React.UIEvent<HTMLDivElement>) => {
+    setListScrollTop(ev.currentTarget.scrollTop);
+  }, []);
+
+  // Track list container height & reset measured wrapped heights on container width changes
+  useEffect(() => {
+    if (viewMode !== "list" || !listWindow?.virtualized) return undefined;
+    const el = listScrollRef.current;
+    if (!el) return undefined;
+    const syncDimensions = () => {
+      if (el.clientHeight > 0 && el.clientHeight !== listViewportHeight) {
+        setListViewportHeight(el.clientHeight);
+      }
+      if (el.clientWidth > 0) {
+        if (lastListWidthRef.current > 0 && Math.abs(el.clientWidth - lastListWidthRef.current) >= 4) {
+          setRowMetrics({ heights: new Map<number, number>(), fallbackPx: LIST_ROW_ESTIMATE_PX });
+        }
+        lastListWidthRef.current = el.clientWidth;
+      }
+    };
+    syncDimensions();
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(syncDimensions);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [listViewportHeight, listWindow?.virtualized, viewMode]);
+
+  // Measure actual rendered row heights so wrapped/variable rows stay aligned without overshooting
+  useEffect(() => {
+    if (viewMode !== "list" || !listWindow?.virtualized) return;
+    const el = listScrollRef.current;
+    if (!el) return;
+    const rowNodes = el.querySelectorAll<HTMLLIElement>("li.score-graph-list-item[data-list-index]");
+    if (rowNodes.length === 0) return;
+
+    const prev = rowMetricsRef.current;
+    let changed = false;
+    const measuredVisible: Array<{ readonly index: number; readonly height: number }> = [];
+    for (const li of rowNodes) {
+      const idx = Number(li.dataset.listIndex);
+      if (!Number.isInteger(idx) || idx < 0) continue;
+      const h = Math.round(li.getBoundingClientRect().height);
+      if (h < 24) continue;
+      measuredVisible.push({ index: idx, height: h });
+      const known = prev.heights.get(idx);
+      const baseline = known ?? prev.fallbackPx;
+      if (Math.abs(h - baseline) >= 2) {
+        changed = true;
+      }
+    }
+    if (!changed || measuredVisible.length === 0) return;
+
+    const nextHeights = new Map(prev.heights);
+    for (const item of measuredVisible) {
+      nextHeights.set(item.index, item.height);
+    }
+    // Only adapt fallbackPx for unmeasured rows on initial/top measurement (topPad === 0)
+    // so mid-list scrolling never shifts topPad underneath the user's scroll position.
+    let nextFallback = prev.fallbackPx;
+    if (prev.heights.size === 0 || listWindow.topPad === 0) {
+      let sum = 0;
+      for (const h of nextHeights.values()) sum += h;
+      nextFallback = Math.max(24, Math.round(sum / nextHeights.size));
+    }
+    setRowMetrics({ heights: nextHeights, fallbackPx: nextFallback });
+  }, [listWindow, viewMode]);
+
+  // Keep focused row scrolled into view when focusedIndex changes (without snapping during manual scroll)
+  useEffect(() => {
+    if (viewMode !== "list" || !listWindow?.virtualized) return;
+    const el = listScrollRef.current;
+    const curLayout = layoutRef.current;
+    if (!el || !curLayout || curLayout.nodes.length === 0) return;
+    const btn = nodeRefs.current[focusedIndex];
+    const elRect = el.getBoundingClientRect();
+    if (btn && elRect.height > 0) {
+      const btnRect = btn.getBoundingClientRect();
+      if (btnRect.height > 0) {
+        const relTop = btnRect.top - elRect.top + el.scrollTop;
+        const relBottom = btnRect.bottom - elRect.top + el.scrollTop;
+        const viewH = el.clientHeight || listViewportHeight;
+        if (relTop < el.scrollTop) {
+          const nextTop = Math.max(0, Math.floor(relTop));
+          el.scrollTop = nextTop;
+          setListScrollTop(nextTop);
+        } else if (relBottom > el.scrollTop + viewH) {
+          const nextTop = Math.max(0, Math.ceil(relBottom - viewH));
+          el.scrollTop = nextTop;
+          setListScrollTop(nextTop);
+        }
+        return;
+      }
+    }
+    const bounds = computeListItemBounds(curLayout.nodes.length, focusedIndex, rowMetricsRef.current);
+    const viewH = el.clientHeight || listViewportHeight;
+    if (bounds.top < el.scrollTop) {
+      const nextTop = Math.max(0, Math.floor(bounds.top));
+      el.scrollTop = nextTop;
+      setListScrollTop(nextTop);
+    } else if (bounds.top + bounds.height > el.scrollTop + viewH) {
+      const nextTop = Math.max(0, Math.ceil(bounds.top + bounds.height - viewH));
+      el.scrollTop = nextTop;
+      setListScrollTop(nextTop);
+    }
+  }, [focusedIndex, listViewportHeight, listWindow?.virtualized, viewMode]);
+
+  // Complete deferred keyboard focus as soon as the virtualized target row mounts
+  useEffect(() => {
+    const targetIdx = pendingFocusIndex ?? pendingKeyboardFocusRef.current;
+    if (targetIdx === null) return;
+    if (viewMode !== "list") {
+      const graphBtn = nodeRefs.current[targetIdx];
+      if (graphBtn) {
+        pendingKeyboardFocusRef.current = null;
+        setPendingFocusIndex(null);
+        graphBtn.focus();
+      }
+      return;
+    }
+    const btn = nodeRefs.current[targetIdx];
+    if (!btn) return;
+    const el = listScrollRef.current;
+    if (el) {
+      const elRect = el.getBoundingClientRect();
+      const btnRect = btn.getBoundingClientRect();
+      const viewH = el.clientHeight || listViewportHeight;
+      if (elRect.height > 0 && btnRect.height > 0) {
+        const relTop = btnRect.top - elRect.top + el.scrollTop;
+        const relBottom = btnRect.bottom - elRect.top + el.scrollTop;
+        if (relTop < el.scrollTop) {
+          el.scrollTop = Math.max(0, Math.floor(relTop));
+        } else if (relBottom > el.scrollTop + viewH) {
+          el.scrollTop = Math.max(0, Math.ceil(relBottom - viewH));
+        }
+        btn.focus({ preventScroll: true });
+      } else {
+        const curLayout = layoutRef.current;
+        if (curLayout) {
+          const bounds = computeListItemBounds(curLayout.nodes.length, targetIdx, rowMetricsRef.current);
+          if (bounds.top < el.scrollTop) {
+            el.scrollTop = Math.max(0, Math.floor(bounds.top));
+          } else if (bounds.top + bounds.height > el.scrollTop + viewH) {
+            el.scrollTop = Math.max(0, Math.ceil(bounds.top + bounds.height - viewH));
+          }
+        }
+        btn.focus();
+      }
+      setListScrollTop(el.scrollTop);
+    } else {
+      btn.focus();
+    }
+    pendingKeyboardFocusRef.current = null;
+    setPendingFocusIndex(null);
+  }, [focusedIndex, listViewportHeight, listWindow, pendingFocusIndex, viewMode]);
+
+  useEffect(() => {
+    if (!layout || !effectiveSelectedId) return;
+    const idx = nodeIndexById.get(effectiveSelectedId);
+    if (idx === undefined) return;
+    setFocusedIndex(idx);
+    if (viewMode !== "graph") return;
+    const pn = layout.nodes[idx];
     if (!pn) return;
-    const idx = layout.nodes.indexOf(pn);
-    if (idx >= 0) setFocusedIndex(idx);
     revealBounds(
       { minX: pn.x - 16, minY: pn.y - 16, maxX: pn.x + pn.width + 16, maxY: pn.y + pn.height + 16 },
       24,
     );
-  }, [effectiveSelectedId, layout, viewMode, revealBounds]);
+  }, [effectiveSelectedId, layout, nodeIndexById, viewMode, revealBounds]);
+
+  const handleRegisterNodeRef = useCallback((index: number, el: HTMLButtonElement | null) => {
+    nodeRefs.current[index] = el;
+  }, []);
 
   const handleFit = useCallback(() => {
     if (!layout || layout.nodes.length === 0) return;
@@ -319,8 +562,9 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
   const handleNodeKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-      if (!layout || layout.nodes.length === 0) return;
-      const total = layout.nodes.length;
+      const curLayout = layoutRef.current;
+      if (!curLayout || curLayout.nodes.length === 0) return;
+      const total = curLayout.nodes.length;
       let nextIdx: number | null = null;
 
       switch (event.key) {
@@ -344,13 +588,21 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
       event.preventDefault();
       setFocusedIndex(nextIdx);
-      const nextNode = layout.nodes[nextIdx];
+      const nextNode = curLayout.nodes[nextIdx];
       if (nextNode) {
         setSelectedId(nextNode.node.id);
       }
-      nodeRefs.current[nextIdx]?.focus();
+      const targetBtn = nodeRefs.current[nextIdx];
+      if (targetBtn) {
+        pendingKeyboardFocusRef.current = null;
+        setPendingFocusIndex(null);
+        targetBtn.focus();
+      } else {
+        pendingKeyboardFocusRef.current = nextIdx;
+        setPendingFocusIndex(nextIdx);
+      }
     },
-    [layout],
+    [],
   );
 
   const nodeCount = graph?.summary.node_count ?? 0;
@@ -528,15 +780,26 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
         </div>
       ) : viewMode === "list" ? (
         <div
+          ref={listWindow?.virtualized ? listScrollRef : undefined}
+          onScroll={listWindow?.virtualized ? handleListScroll : undefined}
           data-testid="score-graph-list"
           data-stale-graph={isStale ? "true" : "false"}
           className="score-graph-list-wrap"
+          style={listWindow?.virtualized ? { maxHeight: "26rem", overflowY: "auto" } : undefined}
         >
           <ul
             aria-label={t("score.graph.listAria")}
             className="score-graph-list divide-y divide-rule"
           >
-            {layout.nodes.map((pn, index) => {
+            {listWindow?.virtualized && listWindow.topPad > 0 && (
+              <li
+                aria-hidden="true"
+                role="presentation"
+                data-virtual-spacer="top"
+                style={{ height: `${listWindow.topPad}px`, borderTopWidth: 0 }}
+              />
+            )}
+            {(listWindow?.items ?? []).map(({ pn, index }) => {
               const { node } = pn;
               const relation = relations?.nodeRelations.get(node.id) ?? "remote";
               const isSelected = relation === "selected";
@@ -544,11 +807,17 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
               const flowDetail = node.inputs[0] ?? node.outputs[0] ?? null;
               const listSubtitle = [callDetail, flowDetail].filter(Boolean).join(" · ");
               return (
-                <li key={node.id} className="score-graph-list-item">
+                <li
+                  key={node.id}
+                  data-list-index={index}
+                  className="score-graph-list-item"
+                  aria-setsize={listWindow?.virtualized ? layout.nodes.length : undefined}
+                  aria-posinset={listWindow?.virtualized ? index + 1 : undefined}
+                >
                   <button
                     type="button"
                     ref={(el) => {
-                      nodeRefs.current[index] = el;
+                      handleRegisterNodeRef(index, el);
                     }}
                     data-testid={`score-graph-node-${node.id}`}
                     data-node-id={node.id}
@@ -608,6 +877,14 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
                 </li>
               );
             })}
+            {listWindow?.virtualized && listWindow.bottomPad > 0 && (
+              <li
+                aria-hidden="true"
+                role="presentation"
+                data-virtual-spacer="bottom"
+                style={{ height: `${listWindow.bottomPad}px`, borderTopWidth: 0 }}
+              />
+            )}
           </ul>
         </div>
       ) : (
@@ -750,8 +1027,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
                 const x2 = pb.x + pb.width;
                 const y2 = pb.y + pb.height;
                 const isBundleSelected =
-                  effectiveSelectedId !== null &&
-                  pb.bundle.node_ids.includes(effectiveSelectedId);
+                  selectedBundleIds !== null && selectedBundleIds.has(pb.bundle.bundle_id);
                 return (
                   <g
                     key={pb.bundle.bundle_id}
@@ -827,80 +1103,21 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
             ))}
 
             {/* 5. Interactive Roving-Tabindex Graph Nodes */}
-            {layout.nodes.map((pn, index) => {
-              const { node } = pn;
-              const relation = relations?.nodeRelations.get(node.id) ?? "remote";
-              const isSelected = relation === "selected";
-              const { title, callDetail } = splitNodeLabel(node.label);
-              const flowPart = node.inputs[0] ?? node.outputs[0] ?? null;
-              const flowSummary =
-                [callDetail, flowPart].filter(Boolean).join(" · ") ||
-                node.protocol ||
-                node.stage;
-
-              return (
-                <button
-                  key={node.id}
-                  type="button"
-                  ref={(el) => {
-                    nodeRefs.current[index] = el;
-                  }}
-                  data-testid={`score-graph-node-${node.id}`}
-                  data-node-id={node.id}
-                  data-relation={relation}
-                  data-category={node.category}
-                  data-diag={node.diagnostic_severity ?? undefined}
-                  aria-current={isSelected ? "true" : undefined}
-                  tabIndex={index === focusedIndex ? 0 : -1}
-                  onKeyDown={(ev) => handleNodeKeyDown(ev, index)}
-                  onClick={() => handleActivateNode(node, index)}
-                  className="score-graph-node"
-                  style={{
-                    left: `${pn.x}px`,
-                    top: `${pn.y}px`,
-                    width: `${pn.width}px`,
-                    height: `${pn.height}px`,
-                  }}
-                >
-                  <span className="score-graph-node-top">
-                    <span className="score-graph-node-kind">
-                      <StatusGlyph state={glyphForNode(node)} size={14} decorative />
-                      <span className="score-graph-cat-tag type-hash">
-                        {formatCategoryCode(node.category)}
-                      </span>
-                    </span>
-                    <span className="score-graph-node-badges">
-                      {node.diagnostic_count > 0 && (
-                        <span
-                          className={`score-graph-diag-pill type-hash ${
-                            node.diagnostic_severity === "error"
-                              ? "score-graph-diag-pill-error"
-                              : "score-graph-diag-pill-warn"
-                          }`}
-                          data-ui-number="true"
-                        >
-                          {formatInteger(node.diagnostic_count, locale)}{" "}
-                          {node.diagnostic_severity === "error"
-                            ? t("score.graph.errShort")
-                            : t("score.graph.warnShort")}
-                        </span>
-                      )}
-                      {node.span && (
-                        <span className="score-graph-line-tag type-hash" data-ui-number="true">
-                          L{node.span.line}
-                        </span>
-                      )}
-                    </span>
-                  </span>
-                  <span className="score-graph-node-label type-body-sm" title={node.label}>
-                    {title}
-                  </span>
-                  <span className="score-graph-node-sub type-caption" title={flowSummary}>
-                    {flowSummary}
-                  </span>
-                </button>
-              );
-            })}
+            {layout.nodes.map((pn, index) => (
+              <GraphNodeButton
+                key={pn.node.id}
+                pn={pn}
+                index={index}
+                relation={relations?.nodeRelations.get(pn.node.id) ?? "remote"}
+                isFocused={index === focusedIndex}
+                locale={locale}
+                errShort={t("score.graph.errShort")}
+                warnShort={t("score.graph.warnShort")}
+                onActivate={handleActivateNode}
+                onKeyDown={handleNodeKeyDown}
+                onRegisterRef={handleRegisterNodeRef}
+              />
+            ))}
           </div>
         </div>
       )}
