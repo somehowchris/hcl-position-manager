@@ -843,6 +843,23 @@ async fn zero_custody_inv_cli_06_rejects_secrets_across_all_post_routes_and_bloc
     state.set_clock_override_for_testing(None);
 }
 
+/// Reads the stored review at the moment an event is published: the event bus wakes its waiting
+/// subscribers inside the publish call, on the publisher's own thread.
+struct ReviewAtPublication {
+    state: ApiState,
+    session_key: String,
+    stored: std::sync::Mutex<Option<String>>,
+}
+
+impl std::task::Wake for ReviewAtPublication {
+    fn wake(self: Arc<Self>) {
+        *self.stored.lock().unwrap() = self
+            .state
+            .latest_review(&self.session_key)
+            .map(|review| review.simulation.approval_digest.clone());
+    }
+}
+
 /// The workbench refetches the review on `simulation.completed`, so the event must not overtake it.
 #[tokio::test]
 async fn simulation_completed_is_published_after_the_review_is_stored() {
@@ -851,43 +868,34 @@ async fn simulation_completed_is_published_after_the_review_is_stored() {
     let app = build_router(state.share());
     let session_key = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN).session_key;
 
-    // The handler publishes and stores without yielding, so only another thread can look between.
-    for round in 0..20_u64 {
-        let watcher_state = state.share();
-        let watcher_key = session_key.clone();
-        let mut events = state.events().subscribe();
-        let watcher = thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while std::time::Instant::now() < deadline {
-                let Ok(event) = events.try_recv() else {
-                    std::hint::spin_loop();
-                    continue;
-                };
-                if event.event == "simulation.completed" {
-                    let stored = watcher_state
-                        .latest_review(&watcher_key)
-                        .map(|review| review.simulation.approval_digest.clone());
-                    let announced = event.data["approval_digest"].as_str().map(String::from);
-                    return (announced, stored);
-                }
-            }
-            (None, None)
+    // The second round would otherwise find the review of the first.
+    for validity_secs in [180, 181] {
+        let probe = Arc::new(ReviewAtPublication {
+            state: state.share(),
+            session_key: session_key.clone(),
+            stored: std::sync::Mutex::new(None),
         });
+        let waker = std::task::Waker::from(Arc::clone(&probe));
+        let mut events = state.events().subscribe();
+        let mut next_event = std::pin::pin!(events.recv());
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(next_event.as_mut().poll(&mut cx).is_pending());
+
         let response = app
             .clone()
             .oneshot(authed_post(
                 "/v1/simulate",
-                serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": 180 + round }),
+                serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": validity_secs }),
             ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let (announced, stored) = watcher.join().unwrap();
-        assert!(announced.is_some(), "round {round}: no event");
-        assert_eq!(
-            stored, announced,
-            "round {round}: event overtook the review"
-        );
+
+        let event = next_event.await.unwrap();
+        assert_eq!(event.event, "simulation.completed");
+        let announced = event.data["approval_digest"].as_str().map(String::from);
+        assert!(announced.is_some());
+        assert_eq!(*probe.stored.lock().unwrap(), announced);
     }
 }
 
