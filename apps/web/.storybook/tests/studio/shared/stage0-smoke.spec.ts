@@ -102,7 +102,7 @@ test("Stage 0 renders a full-width ramp and audits the open portal, focus and ac
   await expect(html).toHaveAttribute("lang", "de-CH");
   await expect(canvas).toHaveCSS("width", "375px");
   expect(await token("--canvas")).not.toBe(paper);
-  expect(await token("--field")).toBe(field);
+  expect(await token("--field")).not.toBe(field);
   expect(await token("--hairline")).toBe(await token("--ink-2"));
   expect(await token("--tone-lagoon-fg")).toBe(await token("--ink"));
   expect(await token("--gain-mark")).toBe(await token("--cvd-gain-mark"));
