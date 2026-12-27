@@ -95,6 +95,10 @@ impl LogScanRequest {
 /// (which should back off and retry rather than halving the `eth_getLogs` block range).
 #[must_use]
 pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
+    // Checked first: eRPC adds the requested range to this error, whose digits can contain "429".
+    if names_erpc_range_cap(err_msg) {
+        return false;
+    }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("rate-limit")
         || lower.contains("rate limit")
@@ -104,12 +108,30 @@ pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
         || lower.contains("429")
 }
 
+/// Returns `true` for eRPC's refusal of a range above its own `getLogsMaxAllowedRange` (30,000
+/// blocks unless configured), worded alike in 0.5.0 and 0.7.0.
+fn names_erpc_range_cap(err_msg: &str) -> bool {
+    err_msg.contains("ErrGetLogsExceededMaxAllowedRange")
+        || err_msg.contains("getLogs request exceeded max allowed range")
+}
+
+/// Returns `true` for eRPC's "query too large" code. eRPC also sends it for too many addresses or
+/// topics, which a smaller range would not cure.
+fn is_erpc_large_range_error(err_msg: &str) -> bool {
+    err_msg.contains("error code -32012")
+        && !err_msg.contains("exceeded max allowed addresses")
+        && !err_msg.contains("exceeded max allowed topics")
+}
+
 /// Returns `true` if an upstream JSON-RPC error string indicates a log range or response-size
 /// limit that should trigger deterministic chunk halving.
 #[must_use]
 pub fn is_log_limit_error(err_msg: &str) -> bool {
     if is_log_rate_limit_error(err_msg) {
         return false;
+    }
+    if names_erpc_range_cap(err_msg) || is_erpc_large_range_error(err_msg) {
+        return true;
     }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("-32005")
@@ -132,6 +154,9 @@ pub fn is_log_limit_error(err_msg: &str) -> bool {
 pub(crate) fn is_block_range_hard_cap_error(err_msg: &str) -> bool {
     if !is_log_limit_error(err_msg) {
         return false;
+    }
+    if names_erpc_range_cap(err_msg) {
+        return true;
     }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("block range")
@@ -1395,8 +1420,39 @@ fn build_downward_probe_partition(from: u64, to: u64, max_steps: u32) -> Vec<Blo
 mod tests {
     use super::{
         AdaptiveRangeCursor, BatchSupport, LogScanScheduler, UnitErrorFlag,
-        build_downward_probe_partition,
+        build_downward_probe_partition, is_block_range_hard_cap_error, is_log_limit_error,
+        is_log_rate_limit_error, is_log_transient_timeout_error,
     };
+
+    #[test]
+    fn erpc_range_refusal_is_a_hard_cap_whatever_digits_it_carries() {
+        let refusal = |message: &str, details: &str| {
+            format!(
+                "server returned an error response: error code -32012: {message}, data: \
+                 {{\"message\":\"{message}\",\"details\":{{{details}}}}}"
+            )
+        };
+        // 42900 contains "429", which elsewhere means throttling.
+        for span in [40_000, 42_900, 50_000] {
+            let detail = refusal(
+                "getLogs request exceeded max allowed range",
+                &format!("\"requestRange\":{span},\"maxAllowedRange\":30000"),
+            );
+            assert!(is_log_limit_error(&detail), "{detail}");
+            assert!(is_block_range_hard_cap_error(&detail), "{detail}");
+            assert!(!is_log_rate_limit_error(&detail), "{detail}");
+            assert!(!is_log_transient_timeout_error(&detail), "{detail}");
+        }
+        for unsplittable in ["addresses", "topics"] {
+            let detail = refusal(
+                &format!("getLogs request exceeded max allowed {unsplittable}"),
+                "",
+            );
+            assert!(!is_log_limit_error(&detail), "{detail}");
+        }
+        let upstream = refusal("query spans too much", "");
+        assert!(is_log_limit_error(&upstream) && !is_block_range_hard_cap_error(&upstream));
+    }
 
     #[test]
     fn downward_probe_partition_covers_range_exactly_once() {

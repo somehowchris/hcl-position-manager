@@ -261,6 +261,73 @@ async fn dense_start_recovers_aimd_cuts_rpcs_and_matches_exact_sorted_logs() {
     );
 }
 
+/// eRPC's reply, as captured from 0.5.0 and 0.7.0, to a range above its 30,000-block default.
+fn erpc_range_cap_err(id: &Value, span: u64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": -32012,
+        "message": "getLogs request exceeded max allowed range",
+        "data": {
+            "code": "ErrGetLogsExceededMaxAllowedRange",
+            "message": "getLogs request exceeded max allowed range",
+            "details": {"requestRange": span, "maxAllowedRange": 30_000}
+        }
+    }})
+}
+
+#[tokio::test]
+async fn erpc_range_cap_shrinks_windows_once_and_keeps_them_below_the_cap() {
+    // 30 days of mainnet, then a span long enough to show that the cap is remembered.
+    for (blocks, most_refusals) in [(216_000_u64, 2), (3_000_000, 6)] {
+        let chain = Chain::EthereumMainnet;
+        let base = 18_000_000_u64;
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let url = spawn_batch_capable_mock(chain, {
+            let refusals = Arc::clone(&refusals);
+            move |req| {
+                let refusals = Arc::clone(&refusals);
+                async move {
+                    let eval_one = |item: &Value| -> Value {
+                        let id = item.get("id").cloned().unwrap_or(Value::Null);
+                        let (from, to) = extract_filter_range(item);
+                        let span = to.saturating_sub(from).saturating_add(1);
+                        if span > 30_000 {
+                            refusals.fetch_add(1, Ordering::SeqCst);
+                            return erpc_range_cap_err(&id, span);
+                        }
+                        let logs = (from.next_multiple_of(5_000)..=to)
+                            .step_by(5_000)
+                            .map(|block| synthetic_log(block, 0))
+                            .collect();
+                        rpc_ok(&id, &Value::Array(logs))
+                    };
+                    req.as_array().map_or_else(
+                        || eval_one(&req),
+                        |arr| Value::Array(arr.iter().map(eval_one).collect()),
+                    )
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let client = test_client(chain, url).unwrap();
+        let mut scan = LogScanRequest::new(chain, base, base + blocks - 1);
+        scan.initial_chunk_size = DEFAULT_LOCAL_RETH_LOG_CHUNK_BLOCKS;
+        let logs = client.get_logs_adaptive(&scan).await.unwrap();
+
+        let expected: Vec<(u64, u64)> = (base..base + blocks)
+            .step_by(5_000)
+            .map(|block| (block, 0))
+            .collect();
+        assert_exact_log_pairs(&logs, &expected);
+        let refused = refusals.load(Ordering::SeqCst);
+        assert!(
+            (1..=most_refusals).contains(&refused),
+            "{blocks} blocks: {refused} windows above the cap"
+        );
+    }
+}
+
 #[tokio::test]
 async fn hard_cap_2000_converges_without_thrashing_on_explicit_and_generic_32005() {
     for (label, generic_msg, init_chunk) in [
