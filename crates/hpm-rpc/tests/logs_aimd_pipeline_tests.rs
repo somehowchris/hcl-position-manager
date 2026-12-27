@@ -851,3 +851,200 @@ async fn sparse_prefix_then_dense_upward_probe_pocket_recovers_to_50k_over_1_3m_
         .await
         .unwrap();
 }
+
+/// Spawns a keep-alive HTTP/1.1 mock JSON-RPC server that can return arbitrary HTTP status codes
+/// (such as HTTP 429 Too Many Requests on oversized JSON-RPC batches).
+async fn spawn_status_capable_mock<F, Fut>(chain: Chain, handler: F) -> Result<Url, String>
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = (u16, &'static str, Value)> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if line == "\r\n" || line == "\n" {
+                                    break;
+                                }
+                                if let Some((name, val)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = val.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req_json) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+                    let (status_code, reason, resp_val) = handler(req_json).await;
+                    let resp_str = resp_val.to_string();
+                    let wire = format!(
+                        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_str}",
+                        resp_str.len()
+                    );
+                    let sock = reader.get_mut();
+                    if sock.write_all(wire.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    Url::parse(&format!(
+        "http://127.0.0.1:{port}/main/evm/{}",
+        chain.chain_id().0
+    ))
+    .map_err(|e| e.to_string())
+}
+
+fn build_stride_15_reply(item: &Value) -> Value {
+    let id = item.get("id").cloned().unwrap_or(Value::Null);
+    let (from, to) = extract_filter_range(item);
+    let out: Vec<Value> = (from..=to)
+        .filter(|b| b.is_multiple_of(15))
+        .map(|b| synthetic_log(b, 0))
+        .collect();
+    rpc_ok(&id, &Value::Array(out))
+}
+
+#[derive(Clone, Copy)]
+enum RateLimitMode {
+    JsonRpc429,
+    Http429,
+}
+
+impl RateLimitMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::JsonRpc429 => "jsonrpc_429",
+            Self::Http429 => "http_429",
+        }
+    }
+}
+
+async fn verify_cu_limited_429_batch_halving(mode: RateLimitMode) -> Result<(), String> {
+    let label = mode.label();
+    let chain = Chain::Base;
+    let base = 20_000_u64;
+    let end_block = 22_999_u64; // 3,000 blocks @ chunk=10 => 300 disjoint windows
+    let rejected_oversized = Arc::new(AtomicUsize::new(0));
+    let max_rejected_batch = Arc::new(AtomicUsize::new(0));
+    let succeeded_small_batches = Arc::new(AtomicUsize::new(0));
+
+    let url = spawn_status_capable_mock(chain, {
+        let rejected_oversized = Arc::clone(&rejected_oversized);
+        let max_rejected_batch = Arc::clone(&max_rejected_batch);
+        let succeeded_small_batches = Arc::clone(&succeeded_small_batches);
+        move |req| {
+            let rejected_oversized = Arc::clone(&rejected_oversized);
+            let max_rejected_batch = Arc::clone(&max_rejected_batch);
+            let succeeded_small_batches = Arc::clone(&succeeded_small_batches);
+            async move {
+                if let Some(arr) = req.as_array() {
+                    if arr.len() > 4 {
+                        rejected_oversized.fetch_add(1, Ordering::SeqCst);
+                        max_rejected_batch.fetch_max(arr.len(), Ordering::SeqCst);
+                        if matches!(mode, RateLimitMode::Http429) {
+                            return (
+                                429,
+                                "Too Many Requests",
+                                json!({
+                                    "code": 429,
+                                    "message": "Your app has exceeded its compute units per second capacity"
+                                }),
+                            );
+                        }
+                        let errs: Vec<Value> = arr
+                            .iter()
+                            .map(|item| {
+                                let id = item.get("id").cloned().unwrap_or(Value::Null);
+                                rpc_err(
+                                    &id,
+                                    -32005,
+                                    "429 Too Many Requests: compute units per second limit exceeded",
+                                )
+                            })
+                            .collect();
+                        return (200, "OK", Value::Array(errs));
+                    }
+                    if arr.len() >= 2 {
+                        succeeded_small_batches.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let replies: Vec<Value> = arr.iter().map(build_stride_15_reply).collect();
+                    return (200, "OK", Value::Array(replies));
+                }
+
+                (200, "OK", build_stride_15_reply(&req))
+            }
+        }
+    })
+    .await?;
+
+    let client = test_client(chain, url).map_err(|err| err.to_string())?;
+    let mut scan = LogScanRequest::new(chain, base, end_block).with_max_chunk_size(10);
+    scan.initial_chunk_size = 10;
+    let logs = client
+        .get_logs_adaptive(&scan)
+        .await
+        .map_err(|err| format!("{label}: CU-limited 429 scan failed: {err}"))?;
+
+    let expected: Vec<(u64, u64)> = (base..=end_block)
+        .filter(|b| b.is_multiple_of(15))
+        .map(|b| (b, 0))
+        .collect();
+    assert_exact_log_pairs(&logs, &expected);
+    assert!(
+        rejected_oversized.load(Ordering::SeqCst) >= 1,
+        "{label}: expected oversized batches > 4 to be rejected with 429"
+    );
+    assert!(
+        max_rejected_batch.load(Ordering::SeqCst) > 4,
+        "{label}: expected initial batch size > 4 before halving"
+    );
+    assert!(
+        succeeded_small_batches.load(Ordering::SeqCst) >= 1,
+        "{label}: expected active_batch_size to recover into 2..=4 small batches"
+    );
+    assert!(
+        client.is_json_rpc_batch_supported(chain),
+        "{label}: 429 batch halving must NOT permanently disable chain batching"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cu_limited_upstream_429_on_batches_over_4_halves_batch_size_and_recovers_all_logs() {
+    // Tests both JSON-RPC per-item 429 and transport-level HTTP 429 against a CU/s-throttled
+    // upstream that rejects every batch > 4 windows while succeeding on <= 4-window batches.
+    verify_cu_limited_429_batch_halving(RateLimitMode::JsonRpc429)
+        .await
+        .unwrap();
+    verify_cu_limited_429_batch_halving(RateLimitMode::Http429)
+        .await
+        .unwrap();
+}
