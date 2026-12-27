@@ -7644,6 +7644,8 @@ mod wave3_batch_broadcast_tests {
         FailIndex(usize),
         MismatchHashAtIndex(usize),
         Http503AmbiguousOnSend,
+        /// What the CLI's relay answers when the reply to a broadcast was cut off.
+        RelayedLostReplyOnSend,
         RejectArraysHttp400,
         RejectArraysJsonRpc32600,
     }
@@ -7754,6 +7756,20 @@ mod wave3_batch_broadcast_tests {
                 "503 Service Unavailable",
                 r#"{"error":"upstream gateway timeout"}"#.to_owned(),
             );
+        }
+
+        if is_send && matches!(mode, BatchSendMode::RelayedLostReplyOnSend) {
+            let lost = |call: &Value| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": call.get("id"),
+                    "error": { "code": -32000, "message": "broadcast outcome unknown: reply lost" }
+                })
+            };
+            let reply = parsed
+                .as_array()
+                .map_or_else(|| lost(parsed), |calls| calls.iter().map(lost).collect());
+            return ("502 Bad Gateway", reply.to_string());
         }
 
         if parsed.is_array() {
@@ -8066,6 +8082,65 @@ mod wave3_batch_broadcast_tests {
                 "unacknowledged tx #{} must remain ReservedPendingBroadcast",
                 entry.tx_index
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_broadcast_reply_is_reported_and_keeps_rows_and_nonces_without_a_resend() {
+        for tx_count in [1_usize, 3] {
+            let dir = TempDir::new().expect("tempdir");
+            let mock_state = Arc::new(BatchBroadcastMockState::default());
+            *mock_state.mode.lock().await = BatchSendMode::RelayedLostReplyOnSend;
+            let url = spawn_batch_broadcast_mock(Arc::clone(&mock_state))
+                .await
+                .expect("spawn batch mock");
+            let signer = deterministic_signer(73).expect("signer");
+            let now = 1_764_370_500;
+            let bundle = sample_n_tx_bundle(Chain::Base, signer.address(), 30, tx_count, now + 120);
+            let cert = issue_valid_certificate(&bundle);
+            let broadcaster = Broadcaster::with_clock(
+                build_test_erpc(Chain::Base, url).expect("erpc"),
+                ExecutionJournal::open(dir.path().join("lost_reply.redb")).expect("journal"),
+                BroadcastClock::Deterministic(Arc::new(AtomicU64::new(now))),
+            )
+            .expect("broadcaster");
+            let auth = BroadcastAuthorization {
+                bundle: &bundle,
+                certificate: Some(&cert),
+                expected_approval_digest: cert.approval_digest,
+                now_unix_secs: now,
+                saga_store: None,
+                boundary_claims: &[],
+                mode: ExecutionMode::LiveBroadcast,
+            };
+
+            let err = broadcaster
+                .broadcast_bundle(&auth, &signer)
+                .await
+                .expect_err("a lost reply is not a success");
+            assert!(
+                matches!(&err, ExecError::BroadcastFailed { detail, .. }
+                    if detail.contains("broadcast outcome unknown")),
+                "{err:?}"
+            );
+            assert_eq!(
+                mock_state.send_http_posts.load(Ordering::SeqCst),
+                1,
+                "a broadcast whose outcome is unknown must not be sent again"
+            );
+            let entries = broadcaster
+                .journal()
+                .load_entries_for_execution(bundle.compute_execution_id())
+                .expect("load entries");
+            assert_eq!(entries.len(), tx_count);
+            for entry in &entries {
+                assert_eq!(entry.state, TxJournalState::ReservedPendingBroadcast);
+                let lease = broadcaster
+                    .journal()
+                    .load_nonce_lease(entry.chain, entry.sender, entry.nonce)
+                    .expect("load lease");
+                assert!(lease.is_some(), "nonce {} must stay leased", entry.nonce);
+            }
         }
     }
 
