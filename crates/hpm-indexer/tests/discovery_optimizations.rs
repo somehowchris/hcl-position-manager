@@ -483,15 +483,22 @@ async fn spawn_mock(rpc: Arc<DiscoveryOptMockRpc>) -> ErpcClient {
                     };
 
                     let call: Value = serde_json::from_slice(&body).unwrap();
-                    let method = call.get("method").and_then(Value::as_str).unwrap();
-                    let params = call
-                        .get("params")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let id = call.get("id").cloned().unwrap_or_else(|| json!(1));
-
-                    let reply = rpc.respond(method, &params, &id).to_string();
+                    let eval_one = |item: &Value| -> Value {
+                        let method = item.get("method").and_then(Value::as_str).unwrap();
+                        let params = item
+                            .get("params")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+                        rpc.respond(method, &params, &id)
+                    };
+                    let reply = match &call {
+                        Value::Array(items) => {
+                            Value::Array(items.iter().map(eval_one).collect()).to_string()
+                        }
+                        _ => eval_one(&call).to_string(),
+                    };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{}",
                         reply.len(),
@@ -709,23 +716,28 @@ async fn merged_three_scan_wallet_footprint_is_bit_identical_and_cuts_log_rpcs_b
         .await
         .unwrap();
 
-    // 10 chunks * 3 merged topic scans = 30 RPCs (40% reduction vs legacy 5 * 10 = 50 RPCs!).
-    assert_eq!(rpc.wallet_get_logs_calls.load(Ordering::SeqCst), 30);
+    // Dynamic AIMD upward ladder covers 10_000 sparse blocks in 4 windows (1k, 2k, 4k, 3k) per
+    // topic scan: 4 windows * 3 merged owner-slot scans = 12 eth_getLogs RPCs (exact 40% reduction
+    // vs legacy 5 * 4 = 20 AIMD scans, and 76% fewer than pre-AIMD 5 * 10 = 50 fixed-1k scans).
+    assert_eq!(rpc.wallet_get_logs_calls.load(Ordering::SeqCst), 12);
     // Distinct filter shapes issued (ignoring wire order of topics[0] OR-list) must be exactly 3
-    // (owner in slot 1, slot 2, and slot 3).
-    let unique_filters: BTreeSet<[Option<BTreeSet<B256>>; 4]> = rpc
-        .recorded_wallet_filters
-        .read()
-        .iter()
-        .map(|f| {
-            [
-                f[0].as_ref().map(|v| v.iter().copied().collect()),
-                f[1].as_ref().map(|v| v.iter().copied().collect()),
-                f[2].as_ref().map(|v| v.iter().copied().collect()),
-                f[3].as_ref().map(|v| v.iter().copied().collect()),
-            ]
-        })
-        .collect();
+    // (owner in slot 1, slot 2, and slot 3), each issued identically across the 4 AIMD windows.
+    let mut filter_counts: BTreeMap<[Option<BTreeSet<B256>>; 4], usize> = BTreeMap::new();
+    for f in rpc.recorded_wallet_filters.read().iter() {
+        let key = [
+            f[0].as_ref().map(|v| v.iter().copied().collect()),
+            f[1].as_ref().map(|v| v.iter().copied().collect()),
+            f[2].as_ref().map(|v| v.iter().copied().collect()),
+            f[3].as_ref().map(|v| v.iter().copied().collect()),
+        ];
+        *filter_counts.entry(key).or_insert(0) += 1;
+    }
+    assert_eq!(filter_counts.len(), 3);
+    assert!(
+        filter_counts.values().all(|&count| count == 4),
+        "expected each of the 3 merged owner-slot scans to execute 4 AIMD windows, got {filter_counts:?}"
+    );
+    let unique_filters: BTreeSet<[Option<BTreeSet<B256>>; 4]> = filter_counts.into_keys().collect();
     assert_eq!(unique_filters.len(), 3);
 
     // Every single one of the 10 wallet-scoped events (deduplicated on self-transfer & swaps)
@@ -741,6 +753,37 @@ async fn merged_three_scan_wallet_footprint_is_bit_identical_and_cuts_log_rpcs_b
     assert_eq!(rep.interactions[2].event_name, "ERC20.Transfer");
     assert_eq!(rep.interactions[9].event_name, "ERC721.Transfer");
     assert_eq!(rep.interactions[9].token_id, Some(U256::from(42_u64)));
+
+    // Under a 1_000-block upstream hard cap (-32005 + AIMD convergence + JSON-RPC batching),
+    // the 3 merged owner-slot scans must remain 100% bit-identical to the unbounded AIMD run.
+    let mut capped_mock = DiscoveryOptMockRpc::new();
+    capped_mock.blocks.clone_from(&rpc.blocks);
+    capped_mock.balances.clone_from(&rpc.balances);
+    capped_mock.calls.clone_from(&rpc.calls);
+    capped_mock.logs.clone_from(&rpc.logs);
+    capped_mock.max_log_span = Some(1_000);
+    let capped_rpc = Arc::new(capped_mock);
+    let capped_client = spawn_mock(Arc::clone(&capped_rpc)).await;
+    let capped_rep = discover_wallet_positions(&capped_client, &registry, None, &req)
+        .await
+        .unwrap();
+    assert_eq!(capped_rep.interactions, rep.interactions);
+    assert_eq!(capped_rep.positions, rep.positions);
+    assert_eq!(capped_rep.native_balance, rep.native_balance);
+    let capped_filters: BTreeSet<[Option<BTreeSet<B256>>; 4]> = capped_rpc
+        .recorded_wallet_filters
+        .read()
+        .iter()
+        .map(|f| {
+            [
+                f[0].as_ref().map(|v| v.iter().copied().collect()),
+                f[1].as_ref().map(|v| v.iter().copied().collect()),
+                f[2].as_ref().map(|v| v.iter().copied().collect()),
+                f[3].as_ref().map(|v| v.iter().copied().collect()),
+            ]
+        })
+        .collect();
+    assert_eq!(capped_filters, unique_filters);
 }
 
 fn add_balancer_swap_tx(
