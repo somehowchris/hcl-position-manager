@@ -499,8 +499,9 @@ impl<'a> DeltaSyncEngine<'a> {
             // Only prefetch across a window when `window_headers.len() > 1` so single-block tip
             // sync incurs zero extra task overhead. Each slot holds its own `Result` so an RPC
             // failure on block `k > 0` never aborts earlier valid blocks `0..k`.
+            let did_prefetch = window_headers.len() > 1 && has_any_pinned_refresh_pools(&working);
             let mut prefetched_window: Vec<Option<Result<PrefetchedBlockRefresh, IndexerError>>> =
-                if window_headers.len() > 1 && has_any_pinned_refresh_pools(&working) {
+                if did_prefetch {
                     self.prefetch_block_window(
                         &working,
                         window_headers,
@@ -514,6 +515,23 @@ impl<'a> DeltaSyncEngine<'a> {
                 } else {
                     (0..window_headers.len()).map(|_| None).collect()
                 };
+
+            // Fail-closed post-prefetch canonicality barrier: even if an archive node still serves
+            // state for orphaned EIP-1898 `blockHash` pins during a mid-window reorg, verifying
+            // `win_tip` live proves every ancestor in this cryptographically linked window is
+            // still canonical BEFORE applying a single prefetched block!
+            if did_prefetch
+                && let Some(win_tip) = window_headers.last()
+                && let Err(err) = self.client.verify_header_canonical(win_tip).await
+            {
+                let _ = self.flush_pending_sync_batch(
+                    chain,
+                    &working,
+                    &factory_watch.factories,
+                    &mut pending_batch,
+                );
+                return Err(IndexerError::Rpc(err));
+            }
 
             let mut next_win_start = win_end;
             for (offset, hdr) in window_headers.iter().enumerate() {

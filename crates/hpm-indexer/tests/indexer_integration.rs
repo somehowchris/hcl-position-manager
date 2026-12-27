@@ -169,6 +169,15 @@ struct MidHistoryReorgTrigger {
     fired: bool,
 }
 
+#[derive(Clone, Debug)]
+struct MidPrefetchReorgTrigger {
+    trigger_block_hash: B256,
+    replacement_blocks: Vec<MockBlock>,
+    replacement_logs_from_block: u64,
+    replacement_logs: Vec<MockLogEntry>,
+    fired: bool,
+}
+
 #[derive(Default)]
 struct MockRpcState {
     latest_block: u64,
@@ -189,6 +198,8 @@ struct MockRpcState {
     mid_sync_reorg: Option<MidSyncReorgTrigger>,
     /// Optional deterministic mid-checkpoint history reorg trigger (`R2-M6` regression test).
     mid_history_reorg: Option<MidHistoryReorgTrigger>,
+    /// Optional deterministic mid-prefetch reorg trigger on pinned `eth_call` during pipelined `delta_sync`.
+    mid_prefetch_reorg: Option<MidPrefetchReorgTrigger>,
     /// Counters for telemetry verification.
     block_header_calls: AtomicUsize,
     multicall_calls: AtomicUsize,
@@ -644,6 +655,24 @@ async fn spawn_mock_erpc(
                         guard.logs.retain(|l| l.block_number < cut);
                         guard.logs.extend(trig.replacement_logs.clone());
                         guard.mid_history_reorg = Some(trig);
+                    }
+                    handle_mock_rpc(&guard, &id, method, &params)
+                } else if method == "eth_call" && st.read().mid_prefetch_reorg.is_some() {
+                    let mut guard = st.write();
+                    let pinned_hash = parse_eip1898_hash(params.get(1));
+                    let should_fire = guard
+                        .mid_prefetch_reorg
+                        .as_ref()
+                        .is_some_and(|t| !t.fired && pinned_hash == Some(t.trigger_block_hash));
+                    if should_fire && let Some(mut trig) = guard.mid_prefetch_reorg.take() {
+                        trig.fired = true;
+                        for blk in &trig.replacement_blocks {
+                            guard.put_block(blk.clone());
+                        }
+                        let cut = trig.replacement_logs_from_block;
+                        guard.logs.retain(|l| l.block_number < cut);
+                        guard.logs.extend(trig.replacement_logs.clone());
+                        guard.mid_prefetch_reorg = Some(trig);
                     }
                     handle_mock_rpc(&guard, &id, method, &params)
                 } else {
@@ -13122,5 +13151,721 @@ async fn history_deep_reorg_beyond_128_blocks_during_schedule_resolution_reancho
             .checkpoints
             .iter()
             .all(|cp| cp.origin == CacheOrigin::RedbCache)
+    );
+}
+
+#[tokio::test]
+async fn history_mid_run_parent_hash_reorg_invalidates_run_cache_and_matches_fresh_uncached_scan_bit_for_bit()
+ {
+    // Hardening regression test:
+    // 1. Seed redb on Fork A for blocks 3_000..=3_003.
+    // 2. On Run 2, trigger a mid-schedule reorg right when fetching block 3_001 AFTER block 3_000
+    //    was already verified on Fork A in `RunHeaderCache`. Because `3_001_b.parent_hash !=
+    //    3_000_a.block_hash`, `RunHeaderCache::insert_checked` immediately detects the parent-hash
+    //    reorg, atomically clears the per-run cache, invalidates stale `redb` rows, and retries
+    //    cleanly onto canonical Fork B.
+    // 3. Compare the recovered `WalletHistoryReport` against a completely fresh uncached
+    //    `IndexerStore` scan on Fork B and assert bit-for-bit equality!
+    let registry = load_workspace_registry().unwrap();
+    let wallet = address!("8888888888888888888888888888888888887777");
+    let eoa = address!("8888888888888888888888888888888888889999");
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth_base = address!("4200000000000000000000000000000000000006");
+    let base_asset = AssetId::erc20(Chain::Base, usdc);
+    let base_ts: u64 = 1_860_000_000;
+
+    let mut mock = MockRpcState::default();
+    let mut prev = B256::repeat_byte(0x11);
+    let mut hashes_a = BTreeMap::new();
+    for b in 3_000u64..=3_005u64 {
+        let h = keccak256((b + 810_000).to_be_bytes());
+        hashes_a.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 820_000).to_be_bytes()),
+            timestamp: base_ts + (b - 3_000) * 60,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+    }
+
+    let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
+    let eth_bal_call = hpm_rpc::multicall::getEthBalanceCall { addr: wallet }.abi_encode();
+    for blk in 3_000u64..=3_005u64 {
+        let bh = *hashes_a.get(&blk).unwrap();
+        mock.set_call_ok(
+            bh,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(2_000_000_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            MULTICALL3_ADDRESS,
+            eth_bal_call.clone(),
+            U256::from(1_000_000_000_000_000_000u128).abi_encode(),
+        );
+    }
+    mock.logs.push(MockLogEntry {
+        block_number: 3_002,
+        block_hash: *hashes_a.get(&3_002).unwrap(),
+        tx_hash: B256::repeat_byte(0xD1),
+        tx_index: 0,
+        log_index: 0,
+        address: usdc,
+        topics: vec![
+            erc20_abi::Transfer::SIGNATURE_HASH,
+            B256::left_padding_from(eoa.as_slice()),
+            B256::left_padding_from(wallet.as_slice()),
+        ],
+        data: U256::from(2_000_000_000u64).to_be_bytes::<32>().to_vec(),
+    });
+
+    // Build Fork B replacing 3_000..=3_005 with distinct hashes, parent chain, and 6,500 USDC / 3 ETH.
+    let mut prev_b = B256::repeat_byte(0x22);
+    let mut repl_blocks = Vec::new();
+    let mut hashes_b = BTreeMap::new();
+    for b in 3_000u64..=3_005u64 {
+        let hb = keccak256((b + 930_000).to_be_bytes());
+        hashes_b.insert(b, hb);
+        repl_blocks.push(MockBlock {
+            number: b,
+            hash: hb,
+            parent_hash: prev_b,
+            state_root: keccak256((b + 940_000).to_be_bytes()),
+            timestamp: base_ts + (b - 3_000) * 60,
+            base_fee: 1_000_000,
+        });
+        prev_b = hb;
+    }
+    for blk in 3_000u64..=3_005u64 {
+        let bh = *hashes_b.get(&blk).unwrap();
+        mock.set_call_ok(
+            bh,
+            weth_base,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::ZERO),
+        );
+        mock.set_call_ok(
+            bh,
+            usdc,
+            bal_call.clone(),
+            erc20_abi::balanceOfCall::abi_encode_returns(&U256::from(6_500_000_000u64)),
+        );
+        mock.set_call_ok(
+            bh,
+            MULTICALL3_ADDRESS,
+            eth_bal_call.clone(),
+            U256::from(3_000_000_000_000_000_000u128).abi_encode(),
+        );
+    }
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    let store = IndexerStore::open(tmp.path()).unwrap();
+
+    let mut pricing = HistoricalPricingTable::default();
+    pricing.default_by_token.insert(
+        usdc,
+        Known::Known(
+            AssetBasePrice::from_base_units_per_token(6, U256::from(1_000_000u64)).unwrap(),
+        ),
+    );
+    pricing.default_by_token.insert(
+        Address::ZERO,
+        Known::Known(
+            AssetBasePrice::from_base_units_per_token(18, U256::from(2_000_000_000u64)).unwrap(),
+        ),
+    );
+
+    // Seed block 3_000 on Fork A in redb (`ts_to_block(base_ts) = 3_000`, verified with 3_001).
+    let mut seed_req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts,
+        CheckpointCadence::CustomIntervalSecs(60),
+        3_000..=3_001,
+        base_asset,
+    );
+    seed_req.protocols = vec![ProtocolId::Weth];
+    seed_req.extra_tokens = vec![usdc];
+    seed_req.pricing = pricing.clone();
+    let seed_report = reconstruct_wallet_history(&client, &registry, &store, &seed_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        seed_report.checkpoints.first().unwrap().block_ref.hash,
+        *hashes_a.get(&3_000).unwrap()
+    );
+
+    // Arm mid-run reorg firing right when `3_001` is queried on Run 2 (AFTER `3_000` was already
+    // verified on Fork A in Step 1.1 or endpoint fetch, creating an immediate parent-hash conflict
+    // `3_001_b.parent_hash != 3_000_a.block_hash` in `RunHeaderCache`!).
+    state.write().mid_history_reorg = Some(MidHistoryReorgTrigger {
+        min_log_calls: 0,
+        target_block: 3_001,
+        trigger_on_match_num: 1,
+        matches_seen: 0,
+        replacement_blocks: repl_blocks,
+        replacement_logs_from_block: 3_000,
+        replacement_logs: vec![MockLogEntry {
+            block_number: 3_002,
+            block_hash: *hashes_b.get(&3_002).unwrap(),
+            tx_hash: B256::repeat_byte(0xD2),
+            tx_index: 0,
+            log_index: 0,
+            address: usdc,
+            topics: vec![
+                erc20_abi::Transfer::SIGNATURE_HASH,
+                B256::left_padding_from(eoa.as_slice()),
+                B256::left_padding_from(wallet.as_slice()),
+            ],
+            data: U256::from(6_500_000_000u64).to_be_bytes::<32>().to_vec(),
+        }],
+        fired: false,
+    });
+
+    let mut req = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + 4 * 60,
+        CheckpointCadence::CustomIntervalSecs(60),
+        3_000..=3_005,
+        base_asset,
+    );
+    req.protocols = vec![ProtocolId::Weth];
+    req.extra_tokens = vec![usdc];
+    req.pricing = pricing;
+
+    let recovered = reconstruct_wallet_history(&client, &registry, &store, &req)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .read()
+            .mid_history_reorg
+            .as_ref()
+            .is_some_and(|t| t.fired),
+        "mid-run parent-hash reorg trigger must have fired"
+    );
+
+    // Run a completely fresh uncached scan on canonical Fork B using a brand-new IndexerStore
+    // and assert BIT-FOR-BIT parity with the recovered report!
+    let fresh_tmp = TempDir::new().unwrap();
+    let fresh_store = IndexerStore::open(fresh_tmp.path()).unwrap();
+    let mut fresh_req = req.clone();
+    fresh_req.cache_mode = hpm_indexer::CheckpointCacheMode::ForceRecompute;
+    let fresh = reconstruct_wallet_history(&client, &registry, &fresh_store, &fresh_req)
+        .await
+        .unwrap();
+
+    let mut recovered_norm = recovered;
+    let mut fresh_norm = fresh;
+    for cp in &mut recovered_norm.checkpoints {
+        cp.origin = CacheOrigin::RpcArchive;
+    }
+    for cp in &mut fresh_norm.checkpoints {
+        cp.origin = CacheOrigin::RpcArchive;
+    }
+    recovered_norm.rpc_timestamp_resolutions = 0;
+    recovered_norm.cached_timestamp_resolutions = 0;
+    fresh_norm.rpc_timestamp_resolutions = 0;
+    fresh_norm.cached_timestamp_resolutions = 0;
+
+    assert_eq!(
+        recovered_norm, fresh_norm,
+        "mid-run reorg recovery MUST match a fresh uncached scan on canonical Fork B bit-for-bit"
+    );
+    assert_eq!(
+        recovered_norm.checkpoints.first().unwrap().block_ref.hash,
+        *hashes_b.get(&3_000).unwrap()
+    );
+    assert_eq!(
+        recovered_norm.checkpoints.last().unwrap().block_ref.hash,
+        *hashes_b.get(&3_004).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn delta_sync_mid_pipelined_prefetch_reorg_fails_closed_and_matches_fresh_uncached_scan_bit_for_bit()
+ {
+    // Hardening regression test for pipelined `DeltaSyncEngine::prefetch_block_window`:
+    // Proves BOTH:
+    //  (A) Single-window mid-prefetch reorg (even when archive node still serves orphaned blockHash
+    //      state!): post-prefetch canonicality barrier fails closed with `RpcError::ReorgDetected`
+    //      before applying a single orphaned block, and the recovery sync matches a fresh uncached
+    //      sync on canonical Fork B bit-for-bit (`PoolSnapshot::to_rkyv_bytes()`).
+    //  (B) Multi-window catch-up (`6_001..=6_020`, Window 1 = 16 blocks + Window 2 = 4 blocks)
+    //      where a deep reorg into Window 1 (`6_012..=6_020`) fires mid-Window-2 prefetch: Window 2
+    //      fails closed without applying any orphaned Window 2 block, and the recovery sync
+    //      reconciles Window 1, unwinds `6_016..=6_012` back to common ancestor `6_011`, applies
+    //      Fork B `6_012..=6_020`, and matches a fresh uncached sync on Fork B bit-for-bit!
+    let usdc = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth = address!("4200000000000000000000000000000000000006");
+    let pair = address!("000000000000000000000000000000000000A601");
+    let vault = address!("000000000000000000000000000000000000E601");
+    let base_ts: u64 = 1_870_000_000;
+
+    let setup_vault_block = |mock: &mut MockRpcState, h: B256, assets: U256| {
+        mock.set_call_ok(
+            h,
+            vault,
+            erc4626_abi::totalAssetsCall {}.abi_encode(),
+            assets.abi_encode(),
+        );
+        mock.set_call_ok(
+            h,
+            vault,
+            erc20_abi::totalSupplyCall {}.abi_encode(),
+            U256::from(1_000_000_000u64).abi_encode(),
+        );
+        mock.set_call_ok(
+            h,
+            vault,
+            erc4626_abi::maxDepositCall {
+                receiver: Address::ZERO,
+            }
+            .abi_encode(),
+            assets.abi_encode(),
+        );
+        mock.set_call_ok(
+            h,
+            usdc,
+            erc20_abi::balanceOfCall { account: vault }.abi_encode(),
+            assets.abi_encode(),
+        );
+        for (cd, ret) in support::vault_previews(6, 6, [0, 0]) {
+            mock.set_call_ok(h, vault, cd, ret);
+        }
+    };
+
+    let mut mock = MockRpcState::default();
+    mock.code_by_addr.insert(vault, vec![0x60, 0x00, 0x55]);
+    mock.code_by_addr.insert(pair, vec![0x60, 0x00, 0x55]);
+    mock.code_by_addr.insert(usdc, vec![0x60, 0x00, 0x55]);
+    mock.code_by_addr.insert(weth, vec![0x60, 0x00, 0x55]);
+
+    let mut prev = B256::ZERO;
+    let mut hashes_a = BTreeMap::new();
+    for b in 6_000u64..=6_020u64 {
+        let h = keccak256((b + 1_100_000).to_be_bytes());
+        hashes_a.insert(b, h);
+        mock.put_block(MockBlock {
+            number: b,
+            hash: h,
+            parent_hash: prev,
+            state_root: keccak256((b + 1_110_000).to_be_bytes()),
+            timestamp: base_ts + (b - 6_000) * 2,
+            base_fee: 1_000_000,
+        });
+        prev = h;
+
+        let step = b - 6_000;
+        let assets = U256::from(1_000_000_000u64 + step * 250_000);
+        setup_vault_block(&mut mock, h, assets);
+        if b == 6_000 {
+            mock.set_call_ok(
+                h,
+                pair,
+                uni_v2_abi::getReservesCall {}.abi_encode(),
+                uni_v2_abi::getReservesCall::abi_encode_returns(&uni_v2_abi::getReservesReturn {
+                    reserve0: Uint::<112, 2>::from(50_000u128),
+                    reserve1: Uint::<112, 2>::from(100_000u128),
+                    blockTimestampLast: u32::try_from(base_ts).unwrap(),
+                }),
+            );
+        } else {
+            mock.logs.push(MockLogEntry {
+                block_number: b,
+                block_hash: h,
+                tx_hash: keccak256((b + 1_120_000).to_be_bytes()),
+                tx_index: 0,
+                log_index: 0,
+                address: pair,
+                topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+                data: uni_v2_abi::Sync {
+                    reserve0: Uint::<112, 2>::from(50_000u128 + u128::from(step) * 10),
+                    reserve1: Uint::<112, 2>::from(100_000u128 + u128::from(step) * 20),
+                }
+                .encode_data(),
+            });
+        }
+    }
+
+    // Prepare Fork B1 (replacing 6_004..=6_008) for Subtest A!
+    let mut prev_b1 = *hashes_a.get(&6_003).unwrap();
+    let mut repl_blocks_b1 = Vec::new();
+    let mut repl_logs_b1 = Vec::new();
+    let mut hashes_b1 = BTreeMap::new();
+    for b in 6_004u64..=6_008u64 {
+        let hb = keccak256((b + 1_200_000).to_be_bytes());
+        hashes_b1.insert(b, hb);
+        repl_blocks_b1.push(MockBlock {
+            number: b,
+            hash: hb,
+            parent_hash: prev_b1,
+            state_root: keccak256((b + 1_210_000).to_be_bytes()),
+            timestamp: base_ts + (b - 6_000) * 2,
+            base_fee: 1_000_000,
+        });
+        prev_b1 = hb;
+        let step = b - 6_000;
+        setup_vault_block(&mut mock, hb, U256::from(3_000_000_000u64 + step * 777_000));
+        repl_logs_b1.push(MockLogEntry {
+            block_number: b,
+            block_hash: hb,
+            tx_hash: keccak256((b + 1_220_000).to_be_bytes()),
+            tx_index: 0,
+            log_index: 0,
+            address: pair,
+            topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+            data: uni_v2_abi::Sync {
+                reserve0: Uint::<112, 2>::from(88_000u128 + u128::from(step) * 33),
+                reserve1: Uint::<112, 2>::from(177_000u128 + u128::from(step) * 44),
+            }
+            .encode_data(),
+        });
+    }
+
+    let state = Arc::new(RwLock::new(mock));
+    let client = spawn_mock_erpc(Chain::Base, Arc::clone(&state))
+        .await
+        .unwrap();
+
+    let hdr6000 = SnapshotHeader {
+        chain: Chain::Base,
+        block_number: 6_000,
+        block_hash: *hashes_a.get(&6_000).unwrap(),
+        parent_hash: B256::ZERO,
+        state_root: keccak256((6_000u64 + 1_110_000).to_be_bytes()),
+        timestamp: base_ts,
+        base_fee_per_gas: 1_000_000,
+        excess_blob_gas: None,
+        prevrandao: None,
+    };
+    let tokens = vec![
+        TokenSeed {
+            address: weth,
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 3_000_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: usdc,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Hub,
+        },
+        TokenSeed {
+            address: vault,
+            decimals: 6,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+            hub_class: HubTokenClass::Standard,
+        },
+    ];
+    let seeds = vec![
+        PoolSeed::UniV2 {
+            address: pair,
+            token0: weth,
+            token1: usdc,
+            fee_bps: 30,
+            gas_overhead: 90_000,
+            expected_codehash: None,
+        },
+        PoolSeed::Erc4626 {
+            vault,
+            asset: usdc,
+            share: vault,
+            entry_fee_bps: 0,
+            exit_fee_bps: 0,
+            pause_state: VaultPauseState::Active,
+            expected_codehash: None,
+        },
+    ];
+    let fee_caps = BTreeMap::new();
+    let hyd_req = hpm_indexer::HydrationRequest {
+        config: HydrationConfig::new(Chain::Base),
+        strictness: hpm_indexer::HydrationStrictness::SeedFallback,
+        tokens: &tokens,
+        pools: &seeds,
+        fee_caps: &fee_caps,
+        registry: None,
+    };
+
+    // ---- Subtest A: Single-window mid-prefetch reorg (6_001..=6_008) ----
+    let tmp_a = TempDir::new().unwrap();
+    let store_a = IndexerStore::open(tmp_a.path()).unwrap();
+    let hyd_a = hpm_indexer::hydrate_pool_snapshot_with_store(
+        &client,
+        &hdr6000,
+        &hyd_req,
+        Some(&store_a),
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = store_a
+        .publish_snapshot(Chain::Base, PoolSnapshot::clone(hyd_a.snapshot.as_ref()))
+        .unwrap();
+
+    // Arm reorg firing right during `prefetch_block_window` when pinned `eth_call` hits `6_005_a`
+    // (archive mock STILL answers orphaned `6_004_a..=6_008_a` hashes!).
+    state.write().mid_prefetch_reorg = Some(MidPrefetchReorgTrigger {
+        trigger_block_hash: *hashes_a.get(&6_005).unwrap(),
+        replacement_blocks: repl_blocks_b1,
+        replacement_logs_from_block: 6_004,
+        replacement_logs: repl_logs_b1,
+        fired: false,
+    });
+
+    let engine_a = DeltaSyncEngine::new(&client, &store_a, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::EveryBlock);
+    let err_a = engine_a
+        .sync_to_block(Chain::Base, 6_008)
+        .await
+        .expect_err("mid-prefetch reorg MUST fail closed before committing orphaned window");
+    assert!(
+        matches!(err_a, IndexerError::Rpc(RpcError::ReorgDetected { .. })),
+        "expected ReorgDetected on mid-prefetch reorg, got {err_a:?}"
+    );
+    assert!(
+        state
+            .read()
+            .mid_prefetch_reorg
+            .as_ref()
+            .is_some_and(|t| t.fired),
+        "mid-prefetch reorg trigger must have fired during prefetch_block_window"
+    );
+    assert_eq!(
+        store_a
+            .active_snapshot(Chain::Base)
+            .unwrap()
+            .header
+            .block_number,
+        6_000,
+        "reorged prefetch window must NOT publish any orphaned block"
+    );
+    assert_eq!(
+        store_a
+            .journal()
+            .latest_block(Chain::Base)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(6_000),
+        "reorged prefetch window must NOT journal any orphaned block"
+    );
+
+    // Retry sync on canonical Fork B1 and compare bit-for-bit against a fresh uncached store!
+    let rep_a = engine_a.sync_to_block(Chain::Base, 6_008).await.unwrap();
+    let tmp_fresh_a = TempDir::new().unwrap();
+    let store_fresh_a = IndexerStore::open(tmp_fresh_a.path()).unwrap();
+    let hyd_fresh_a = hpm_indexer::hydrate_pool_snapshot_with_store(
+        &client,
+        &hdr6000,
+        &hyd_req,
+        Some(&store_fresh_a),
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = store_fresh_a
+        .publish_snapshot(
+            Chain::Base,
+            PoolSnapshot::clone(hyd_fresh_a.snapshot.as_ref()),
+        )
+        .unwrap();
+    let engine_fresh_a = DeltaSyncEngine::new(&client, &store_fresh_a, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::EveryBlock);
+    let rep_fresh_a = engine_fresh_a
+        .sync_to_block(Chain::Base, 6_008)
+        .await
+        .unwrap();
+    assert_eq!(
+        rep_a.snapshot.to_rkyv_bytes().unwrap().as_slice(),
+        rep_fresh_a.snapshot.to_rkyv_bytes().unwrap().as_slice(),
+        "recovered single-window pipelined snapshot must match fresh uncached Fork B1 scan bit-for-bit"
+    );
+
+    // ---- Subtest B: Multi-window catch-up (6_001..=6_020: Window 1=16, Window 2=4) with deep
+    //      reorg back into Window 1 (`6_012..=6_020`) firing mid-Window-2 prefetch! ----
+    // First extend canonical chain seamlessly from `6_008_b1` to `6_020_a2` so Window 1 covers
+    // `6_001..=6_016` and Window 2 covers `6_017..=6_020`.
+    let mut ext_hashes = BTreeMap::new();
+    let mut repl_blocks_b2 = Vec::new();
+    let mut repl_logs_b2 = Vec::new();
+    {
+        let mut w = state.write();
+        w.logs.retain(|l| l.block_number <= 6_008);
+        let mut ext_prev = *hashes_b1.get(&6_008).unwrap();
+        for b in 6_009u64..=6_020u64 {
+            let h = keccak256((b + 1_300_000).to_be_bytes());
+            ext_hashes.insert(b, h);
+            w.put_block(MockBlock {
+                number: b,
+                hash: h,
+                parent_hash: ext_prev,
+                state_root: keccak256((b + 1_310_000).to_be_bytes()),
+                timestamp: base_ts + (b - 6_000) * 2,
+                base_fee: 1_000_000,
+            });
+            ext_prev = h;
+            let step = b - 6_000;
+            setup_vault_block(&mut w, h, U256::from(4_000_000_000u64 + step * 111_000));
+            w.logs.push(MockLogEntry {
+                block_number: b,
+                block_hash: h,
+                tx_hash: keccak256((b + 1_320_000).to_be_bytes()),
+                tx_index: 0,
+                log_index: 0,
+                address: pair,
+                topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+                data: uni_v2_abi::Sync {
+                    reserve0: Uint::<112, 2>::from(91_000u128 + u128::from(step) * 15),
+                    reserve1: Uint::<112, 2>::from(182_000u128 + u128::from(step) * 25),
+                }
+                .encode_data(),
+            });
+        }
+
+        // Build Fork B2 replacing `6_012..=6_020` (common ancestor = 6_011 inside Window 1!).
+        let mut prev_b2 = *ext_hashes.get(&6_011).unwrap();
+        for b in 6_012u64..=6_020u64 {
+            let hb = keccak256((b + 1_400_000).to_be_bytes());
+            repl_blocks_b2.push(MockBlock {
+                number: b,
+                hash: hb,
+                parent_hash: prev_b2,
+                state_root: keccak256((b + 1_410_000).to_be_bytes()),
+                timestamp: base_ts + (b - 6_000) * 2,
+                base_fee: 1_000_000,
+            });
+            prev_b2 = hb;
+            let step = b - 6_000;
+            setup_vault_block(&mut w, hb, U256::from(5_500_000_000u64 + step * 333_000));
+            repl_logs_b2.push(MockLogEntry {
+                block_number: b,
+                block_hash: hb,
+                tx_hash: keccak256((b + 1_420_000).to_be_bytes()),
+                tx_index: 0,
+                log_index: 0,
+                address: pair,
+                topics: vec![uni_v2_abi::Sync::SIGNATURE_HASH],
+                data: uni_v2_abi::Sync {
+                    reserve0: Uint::<112, 2>::from(120_000u128 + u128::from(step) * 51),
+                    reserve1: Uint::<112, 2>::from(240_000u128 + u128::from(step) * 62),
+                }
+                .encode_data(),
+            });
+        }
+        // Trigger deep reorg mid-Window-2 prefetch on block `6_018_a2`!
+        w.mid_prefetch_reorg = Some(MidPrefetchReorgTrigger {
+            trigger_block_hash: *ext_hashes.get(&6_018).unwrap(),
+            replacement_blocks: repl_blocks_b2,
+            replacement_logs_from_block: 6_012,
+            replacement_logs: repl_logs_b2,
+            fired: false,
+        });
+    }
+
+    let tmp_b = TempDir::new().unwrap();
+    let store_b = IndexerStore::open(tmp_b.path()).unwrap();
+    let hyd_b = hpm_indexer::hydrate_pool_snapshot_with_store(
+        &client,
+        &hdr6000,
+        &hyd_req,
+        Some(&store_b),
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = store_b
+        .publish_snapshot(Chain::Base, PoolSnapshot::clone(hyd_b.snapshot.as_ref()))
+        .unwrap();
+    let engine_b = DeltaSyncEngine::new(&client, &store_b, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::EveryBlock);
+
+    let err_b = engine_b
+        .sync_to_block(Chain::Base, 6_020)
+        .await
+        .expect_err("mid-Window-2 prefetch reorg must fail closed");
+    assert!(matches!(
+        err_b,
+        IndexerError::Rpc(RpcError::ReorgDetected { .. })
+    ));
+    assert!(
+        state
+            .read()
+            .mid_prefetch_reorg
+            .as_ref()
+            .is_some_and(|t| t.fired),
+        "mid-Window-2 reorg trigger must have fired"
+    );
+    // Window 1 (`6_001..=6_016`) flushed cleanly; ZERO Window 2 blocks (`6_017..=6_020`) were journaled.
+    assert_eq!(
+        store_b
+            .journal()
+            .latest_block(Chain::Base)
+            .unwrap()
+            .map(|h| h.block_number),
+        Some(6_016)
+    );
+
+    // Recovery sync MUST reconcile Window 1 (`6_016`), unwind `6_016..=6_012` back to `6_011`,
+    // replay canonical Fork B2 (`6_012..=6_020`), and match a fresh uncached sync bit-for-bit!
+    let rep_b = engine_b.sync_to_block(Chain::Base, 6_020).await.unwrap();
+    let recovery_b = rep_b
+        .reorg_recovery
+        .as_ref()
+        .expect("recovery sync must unwind Window 1 orphaned tail back to 6_011");
+    assert_eq!(recovery_b.common_ancestor_block, 6_011);
+    assert_eq!(recovery_b.unwound_blocks, 5);
+
+    let tmp_fresh_b = TempDir::new().unwrap();
+    let store_fresh_b = IndexerStore::open(tmp_fresh_b.path()).unwrap();
+    let hyd_fresh_b = hpm_indexer::hydrate_pool_snapshot_with_store(
+        &client,
+        &hdr6000,
+        &hyd_req,
+        Some(&store_fresh_b),
+        None,
+    )
+    .await
+    .unwrap();
+    let _ = store_fresh_b
+        .publish_snapshot(
+            Chain::Base,
+            PoolSnapshot::clone(hyd_fresh_b.snapshot.as_ref()),
+        )
+        .unwrap();
+    let engine_fresh_b = DeltaSyncEngine::new(&client, &store_fresh_b, DeltaSyncConfig::default())
+        .with_non_log_refresh_mode(NonLogRefreshMode::EveryBlock);
+    let rep_fresh_b = engine_fresh_b
+        .sync_to_block(Chain::Base, 6_020)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rep_b.snapshot.to_rkyv_bytes().unwrap().as_slice(),
+        rep_fresh_b.snapshot.to_rkyv_bytes().unwrap().as_slice(),
+        "multi-window mid-prefetch reorg recovery MUST match fresh uncached Fork B2 scan bit-for-bit"
     );
 }

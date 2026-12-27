@@ -86,11 +86,49 @@ impl RunHeaderCache {
             .map(|entry| (entry.header, entry.origin))
     }
 
-    fn insert(&self, header: SnapshotHeader, origin: CacheOrigin) {
-        let _ = self
-            .verified
-            .write()
-            .insert(header.block_number, VerifiedHeaderEntry { header, origin });
+    fn insert_checked(&self, header: SnapshotHeader, origin: CacheOrigin) -> Result<(), RpcError> {
+        let mut guard = self.verified.write();
+        if let Some(existing) = guard.get(&header.block_number)
+            && (existing.header.chain != header.chain
+                || existing.header.block_hash != header.block_hash
+                || existing.header.parent_hash != header.parent_hash
+                || existing.header.state_root != header.state_root
+                || existing.header.timestamp != header.timestamp)
+        {
+            let expected = existing.header.block_hash;
+            guard.clear();
+            return Err(RpcError::ReorgDetected {
+                chain: header.chain,
+                expected,
+                observed: header.block_hash,
+            });
+        }
+        if let Some(prev_num) = header.block_number.checked_sub(1)
+            && let Some(prev) = guard.get(&prev_num)
+            && (prev.header.chain != header.chain || prev.header.block_hash != header.parent_hash)
+        {
+            let expected = prev.header.block_hash;
+            guard.clear();
+            return Err(RpcError::ReorgDetected {
+                chain: header.chain,
+                expected,
+                observed: header.parent_hash,
+            });
+        }
+        if let Some(next_num) = header.block_number.checked_add(1)
+            && let Some(next) = guard.get(&next_num)
+            && (next.header.chain != header.chain || next.header.parent_hash != header.block_hash)
+        {
+            let expected = next.header.parent_hash;
+            guard.clear();
+            return Err(RpcError::ReorgDetected {
+                chain: header.chain,
+                expected,
+                observed: header.block_hash,
+            });
+        }
+        let _ = guard.insert(header.block_number, VerifiedHeaderEntry { header, origin });
+        Ok(())
     }
 
     fn is_verified(&self, header: &SnapshotHeader) -> bool {
@@ -98,7 +136,11 @@ impl RunHeaderCache {
             .read()
             .get(&header.block_number)
             .is_some_and(|entry| {
-                entry.header.block_hash == header.block_hash && entry.header.chain == header.chain
+                entry.header.chain == header.chain
+                    && entry.header.block_hash == header.block_hash
+                    && entry.header.parent_hash == header.parent_hash
+                    && entry.header.state_root == header.state_root
+                    && entry.header.timestamp == header.timestamp
             })
     }
 
@@ -1986,16 +2028,19 @@ async fn reconstruct_wallet_history_core(
     let spec = build_chain_discovery_spec(registry, req.chain, req.owner, &req.protocols)?;
     let probe_fingerprint = compute_history_probe_fingerprint(&req.protocols, &req.extra_tokens);
 
-    // Branch-atomic retry loop (`R2-M6` / `M12`): if ANY post-scan or mid-checkpoint reorg is
-    // detected, invalidate `redb` history caches from `scan_from`, discard partial results, and
-    // restart `(schedule, footprint, all_cashflows, checkpoints)` TOGETHER on the new canonical
-    // branch! NEVER pair a replacement checkpoint header with an old branch's footprint/cashflows.
+    let explicit_disc_pin = shared_disc_req.is_some_and(|d| d.snapshot_header.is_some());
+
+    // Branch-atomic retry loop (`R2-M6` / `M12`): if ANY mid-schedule, post-scan, or
+    // mid-checkpoint reorg is detected, clear `run_cache`, invalidate `redb` history caches from
+    // the search window floor, discard partial results, and restart `(schedule, footprint,
+    // all_cashflows, checkpoints)` TOGETHER on the new canonical branch! NEVER pair a replacement
+    // checkpoint header with an old branch's footprint/cashflows.
     'attempt: for attempt in 0u8..2u8 {
         let run_cache = RunHeaderCache::default();
 
         // 1. Resolve deterministic ascending checkpoint schedule concurrently via secant + `redb`
         //    cache (every cached header verified live ONCE and recorded in `run_cache`).
-        let schedule = resolve_checkpoint_schedule_with_cache(
+        let schedule = match resolve_checkpoint_schedule_with_cache(
             client,
             store,
             req.chain,
@@ -2006,7 +2051,19 @@ async fn reconstruct_wallet_history_core(
             req.search_high_block,
             &run_cache,
         )
-        .await?;
+        .await
+        {
+            Ok(sched) => sched,
+            Err(IndexerError::Rpc(err @ RpcError::ReorgDetected { .. })) => {
+                run_cache.clear();
+                store.invalidate_history_caches_from_block(req.chain, req.search_low_block)?;
+                if attempt == 0 && !explicit_disc_pin {
+                    continue 'attempt;
+                }
+                return Err(IndexerError::Rpc(err));
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut rpc_timestamp_resolutions: usize = 0;
         let mut cached_timestamp_resolutions: usize = 0;
@@ -2040,6 +2097,7 @@ async fn reconstruct_wallet_history_core(
 
         let scan_from = first_res.header.block_number;
         let scan_to = last_res.header.block_number;
+        let invalidation_floor = req.search_low_block.min(scan_from);
 
         // 2. Scan wallet event footprint & external cashflows ONCE. When invoked via
         //    `reconstruct_wallet_discovery_and_history` with overlapping block ranges, scan the
@@ -2051,17 +2109,31 @@ async fn reconstruct_wallet_history_core(
             let disc_header = match dreq.snapshot_header {
                 Some(hdr) => hdr,
                 None if dreq.to_block == scan_to => last_res.header,
-                None => {
-                    let (hdr, _, _) = fetch_or_cached_header_with_cache(
-                        client,
-                        store,
-                        req.chain,
-                        dreq.to_block,
-                        run_cache.share(),
-                    )
-                    .await?;
-                    hdr
-                }
+                None => match fetch_or_cached_header_with_cache(
+                    client,
+                    store,
+                    req.chain,
+                    dreq.to_block,
+                    run_cache.share(),
+                )
+                .await
+                {
+                    Ok((hdr, _, _)) => hdr,
+                    Err(IndexerError::Rpc(
+                        err @ (RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }),
+                    )) => {
+                        run_cache.clear();
+                        store.invalidate_history_caches_from_block(
+                            req.chain,
+                            invalidation_floor.min(dreq.from_block),
+                        )?;
+                        if attempt == 0 && !explicit_disc_pin {
+                            continue 'attempt;
+                        }
+                        return Err(IndexerError::Rpc(err));
+                    }
+                    Err(err) => return Err(err),
+                },
             };
             let union_from = dreq.from_block.min(scan_from);
             let union_to = dreq.to_block.max(scan_to);
@@ -2075,7 +2147,6 @@ async fn reconstruct_wallet_history_core(
             None
         };
 
-        let explicit_disc_pin = shared_disc_req.is_some_and(|d| d.snapshot_header.is_some());
         let scan_res =
             if let Some((dreq, disc_header, union_from, union_to, union_pin)) = shared_disc_ctx {
                 match scan_wallet_log_footprint(
@@ -2125,7 +2196,8 @@ async fn reconstruct_wallet_history_core(
             Err(IndexerError::Rpc(
                 err @ (RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }),
             )) => {
-                store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                run_cache.clear();
+                store.invalidate_history_caches_from_block(req.chain, invalidation_floor)?;
                 if attempt == 0 && !explicit_disc_pin {
                     continue 'attempt;
                 }
@@ -2152,7 +2224,7 @@ async fn reconstruct_wallet_history_core(
             }
         }
         if !missing_cf_blocks.is_empty() {
-            let cf_headers = run_bounded_indexed(
+            let cf_headers = match run_bounded_indexed(
                 HISTORY_RPC_CONCURRENCY,
                 missing_cf_blocks.into_iter().map(|blk| {
                     let rc = run_cache.share();
@@ -2164,7 +2236,21 @@ async fn reconstruct_wallet_history_core(
                     }
                 }),
             )
-            .await?;
+            .await
+            {
+                Ok(headers) => headers,
+                Err(IndexerError::Rpc(
+                    err @ (RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }),
+                )) => {
+                    run_cache.clear();
+                    store.invalidate_history_caches_from_block(req.chain, invalidation_floor)?;
+                    if attempt == 0 && !explicit_disc_pin {
+                        continue 'attempt;
+                    }
+                    return Err(IndexerError::Rpc(err));
+                }
+                Err(err) => return Err(err),
+            };
             for hdr in cf_headers {
                 let _ = block_hdr_map.insert(hdr.block_number, hdr);
             }
@@ -2210,8 +2296,9 @@ async fn reconstruct_wallet_history_core(
                 if canonical_ok {
                     cached_hit = Some(cached.into_runtime());
                 } else {
-                    store.invalidate_history_caches_from_block(req.chain, scan_from)?;
-                    if attempt == 0 {
+                    run_cache.clear();
+                    store.invalidate_history_caches_from_block(req.chain, invalidation_floor)?;
+                    if attempt == 0 && !explicit_disc_pin {
                         continue 'attempt;
                     }
                     return Err(IndexerError::Rpc(RpcError::ReorgDetected {
@@ -2265,7 +2352,8 @@ async fn reconstruct_wallet_history_core(
         ) {
             Ok(all_three) => all_three,
             Err(IndexerError::Rpc(err @ RpcError::ReorgDetected { .. })) => {
-                store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                run_cache.clear();
+                store.invalidate_history_caches_from_block(req.chain, invalidation_floor)?;
                 if attempt == 0 && !explicit_disc_pin {
                     continue 'attempt;
                 }
@@ -2437,7 +2525,8 @@ async fn reconstruct_wallet_history_core(
                 err,
                 IndexerError::Rpc(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. })
             ) {
-                store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                run_cache.clear();
+                store.invalidate_history_caches_from_block(req.chain, invalidation_floor)?;
                 if attempt == 0 && !explicit_disc_pin {
                     continue 'attempt;
                 }
@@ -3176,7 +3265,13 @@ async fn verify_cached_header_with_cache(
     }
     match client.verify_header_canonical(&header).await {
         Ok(()) => {
-            run_cache.insert(header, CacheOrigin::RedbCache);
+            if let Err(reorg_err) = run_cache.insert_checked(header, CacheOrigin::RedbCache) {
+                store.invalidate_history_caches_from_block(
+                    chain,
+                    header.block_number.saturating_sub(1),
+                )?;
+                return Err(IndexerError::Rpc(reorg_err));
+            }
             Ok((true, 1))
         }
         Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => {
@@ -3214,8 +3309,11 @@ async fn fetch_or_cached_header_with_cache(
     let hdr = client
         .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block_number))
         .await?;
+    if let Err(reorg_err) = run_cache.insert_checked(hdr, CacheOrigin::RpcArchive) {
+        store.invalidate_history_caches_from_block(chain, block_number.saturating_sub(1))?;
+        return Err(IndexerError::Rpc(reorg_err));
+    }
     store.cache_block_header(&hdr)?;
-    run_cache.insert(hdr, CacheOrigin::RpcArchive);
     Ok((hdr, rpc_calls_used, true))
 }
 
@@ -5050,6 +5148,68 @@ mod tests {
             compute_position_value_base(&aave_v4, bogus_pool_price, Some(usdc_usd_e8_price)),
             Known::Unsupported(UnsupportedReason::ProtocolUnsupported)
         );
+    }
+
+    #[test]
+    fn run_header_cache_rejects_same_height_and_parent_hash_mismatches_and_clears_atomically() {
+        let mk = |num: u64, hash_b: u8, parent_b: u8, sr_b: u8, ts: u64| SnapshotHeader {
+            chain: Chain::Base,
+            block_number: num,
+            block_hash: B256::repeat_byte(hash_b),
+            parent_hash: B256::repeat_byte(parent_b),
+            state_root: B256::repeat_byte(sr_b),
+            timestamp: ts,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        };
+
+        let h99 = mk(99, 0x10, 0x01, 0xA0, 1_000);
+        let h100 = mk(100, 0x20, 0x10, 0xA1, 1_002);
+        let h101 = mk(101, 0x30, 0x20, 0xA2, 1_004);
+
+        // 1. Contiguous valid headers insert cleanly; identical re-insert succeeds;
+        //    `is_verified` rejects any tampered identity field.
+        let cache = RunHeaderCache::default();
+        assert!(cache.insert_checked(h99, CacheOrigin::RedbCache).is_ok());
+        assert!(cache.insert_checked(h100, CacheOrigin::RpcArchive).is_ok());
+        assert!(cache.insert_checked(h101, CacheOrigin::RpcArchive).is_ok());
+        assert!(cache.insert_checked(h100, CacheOrigin::RedbCache).is_ok());
+        assert!(cache.is_verified(&h100));
+        assert!(!cache.is_verified(&mk(100, 0x20, 0xFF, 0xA1, 1_002)));
+        assert!(!cache.is_verified(&mk(100, 0x20, 0x10, 0xFF, 1_002)));
+        assert!(!cache.is_verified(&mk(100, 0x20, 0x10, 0xA1, 9_999)));
+
+        // 2. Same-height conflicting hash clears the ENTIRE cache and returns ReorgDetected.
+        let err = cache
+            .insert_checked(mk(100, 0x29, 0x10, 0xA1, 1_002), CacheOrigin::RpcArchive)
+            .expect_err("same-height hash conflict must fail closed");
+        assert!(matches!(err, RpcError::ReorgDetected { .. }));
+        assert!(cache.get(99).is_none());
+        assert!(cache.get(100).is_none());
+        assert!(cache.get(101).is_none());
+
+        // 3. Predecessor parent-hash mismatch (block N inserted whose parent_hash != N-1.block_hash)
+        //    clears the entire cache atomically and returns ReorgDetected.
+        assert!(cache.insert_checked(h99, CacheOrigin::RedbCache).is_ok());
+        let bad_100 = mk(100, 0x22, 0xEE, 0xA1, 1_002);
+        let err = cache
+            .insert_checked(bad_100, CacheOrigin::RpcArchive)
+            .expect_err("predecessor parent-hash mismatch must fail closed");
+        assert!(matches!(err, RpcError::ReorgDetected { .. }));
+        assert!(cache.get(99).is_none());
+        assert!(cache.get(100).is_none());
+
+        // 4. Successor parent-hash mismatch (block N inserted whose block_hash != N+1.parent_hash)
+        //    clears the entire cache atomically and returns ReorgDetected.
+        assert!(cache.insert_checked(h101, CacheOrigin::RpcArchive).is_ok());
+        let bad_pred_100 = mk(100, 0x99, 0x10, 0xA1, 1_002);
+        let err = cache
+            .insert_checked(bad_pred_100, CacheOrigin::RpcArchive)
+            .expect_err("successor parent-hash mismatch must fail closed");
+        assert!(matches!(err, RpcError::ReorgDetected { .. }));
+        assert!(cache.get(100).is_none());
+        assert!(cache.get(101).is_none());
     }
 
     #[test]

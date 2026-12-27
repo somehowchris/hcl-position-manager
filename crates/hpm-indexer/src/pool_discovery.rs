@@ -9187,9 +9187,14 @@ mod tests {
             observed_peak >= 2,
             "expected concurrent factory RPCs, peak in-flight was {observed_peak}"
         );
+        // `probe_curve_ng_pools` overlaps `probe_curve_pool_rows` and `get_base_pool` via
+        // `tokio::try_join!` (2 concurrent RPCs per active CurveNG factory), so with 2 CurveNG
+        // factories inside the `FACTORY_CREATION_PROBE_CONCURRENCY` (12) worker pool, peak HTTP
+        // requests stay strictly bounded by `FACTORY_CREATION_PROBE_CONCURRENCY + 2` (14 < 18).
+        let max_expected_rpc_in_flight = super::FACTORY_CREATION_PROBE_CONCURRENCY + 2;
         assert!(
-            observed_peak <= super::FACTORY_CREATION_PROBE_CONCURRENCY,
-            "exceeded FACTORY_CREATION_PROBE_CONCURRENCY: {observed_peak}"
+            observed_peak <= max_expected_rpc_in_flight,
+            "exceeded bounded factory RPC concurrency ({max_expected_rpc_in_flight}): {observed_peak}"
         );
 
         let observed_factories: Vec<Address> = first_run
