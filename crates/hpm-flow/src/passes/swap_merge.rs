@@ -669,6 +669,75 @@ struct ConsolidatedSwapSpec<'a> {
     members: &'a [GraphIdx],
 }
 
+fn merge_consolidated_member_metadata(
+    arena: &FlowDagArena,
+    members: &[GraphIdx],
+    consolidated_vertex: &mut FlowVertex,
+) {
+    const LINEAR_DEDUP_THRESHOLD: usize = 64;
+
+    let mut total_resources = 0usize;
+    let mut total_boundaries = 0usize;
+    for &m_idx in members {
+        if let Some(m) = arena.get(m_idx) {
+            total_resources = total_resources.saturating_add(m.resources.len());
+            total_boundaries = total_boundaries.saturating_add(m.required_boundaries.len());
+        }
+    }
+
+    let mut seen_resources: Option<std::collections::HashSet<hpm_execution_ir::ResourceAccess>> =
+        (total_resources > LINEAR_DEDUP_THRESHOLD).then(|| {
+            let mut set = std::collections::HashSet::with_capacity(
+                total_resources.saturating_add(consolidated_vertex.resources.len()),
+            );
+            set.extend(consolidated_vertex.resources.iter().copied());
+            set
+        });
+    let mut seen_boundaries: Option<std::collections::HashSet<hpm_domain::BoundaryId>> =
+        (total_boundaries > LINEAR_DEDUP_THRESHOLD).then(|| {
+            let mut set = std::collections::HashSet::with_capacity(
+                total_boundaries.saturating_add(consolidated_vertex.required_boundaries.len()),
+            );
+            set.extend(consolidated_vertex.required_boundaries.iter().copied());
+            set
+        });
+    if total_resources > LINEAR_DEDUP_THRESHOLD {
+        consolidated_vertex.resources.reserve(total_resources);
+    }
+    if total_boundaries > LINEAR_DEDUP_THRESHOLD {
+        consolidated_vertex
+            .required_boundaries
+            .reserve(total_boundaries);
+    }
+
+    for &m_idx in members {
+        if let Some(m) = arena.get(m_idx) {
+            let intersected =
+                consolidated_vertex.pre_async_safety.bits() & m.pre_async_safety.bits();
+            consolidated_vertex.pre_async_safety =
+                crate::dag::PreAsyncSafetyFlags::new(intersected);
+            for &res in &m.resources {
+                let is_new = match seen_resources.as_mut() {
+                    Some(seen) => seen.insert(res),
+                    None => !consolidated_vertex.resources.contains(&res),
+                };
+                if is_new {
+                    consolidated_vertex.resources.push(res);
+                }
+            }
+            for &b in &m.required_boundaries {
+                let is_new = match seen_boundaries.as_mut() {
+                    Some(seen) => seen.insert(b),
+                    None => !consolidated_vertex.required_boundaries.contains(&b),
+                };
+                if is_new {
+                    consolidated_vertex.required_boundaries.push(b);
+                }
+            }
+        }
+    }
+}
+
 fn build_consolidated_swap_vertex(
     arena: &FlowDagArena,
     rep: &FlowVertex,
@@ -727,24 +796,7 @@ fn build_consolidated_swap_vertex(
         source_span: rep.source_span,
     };
 
-    for &m_idx in spec.members {
-        if let Some(m) = arena.get(m_idx) {
-            let intersected =
-                consolidated_vertex.pre_async_safety.bits() & m.pre_async_safety.bits();
-            consolidated_vertex.pre_async_safety =
-                crate::dag::PreAsyncSafetyFlags::new(intersected);
-            for &res in &m.resources {
-                if !consolidated_vertex.resources.contains(&res) {
-                    consolidated_vertex.resources.push(res);
-                }
-            }
-            for &b in &m.required_boundaries {
-                if !consolidated_vertex.required_boundaries.contains(&b) {
-                    consolidated_vertex.required_boundaries.push(b);
-                }
-            }
-        }
-    }
+    merge_consolidated_member_metadata(arena, spec.members, &mut consolidated_vertex);
     consolidated_vertex
 }
 
@@ -926,5 +978,278 @@ mod tests {
             .is_none(),
             "an extra spender plus DA costs more than the merged dispatch saves"
         );
+    }
+}
+
+#[cfg(test)]
+mod vertex_dedup_parity_tests {
+    use super::*;
+    use crate::dag::{FlowGraphEdge, PreAsyncSafetyFlags};
+    use crate::passes::{FlowPlannerConfig, SwapMergePolicy, SwapQuoteProvenance};
+    use alloy_primitives::{Address, B256};
+    use hpm_domain::{
+        AssetId, Availability, BatchId, BoundaryId, Chain, DependencyKind, ExecutionTarget,
+        ProtocolId, Stage,
+    };
+    use hpm_execution_ir::{AccessMode, CustodyDomain, ResourceAccess, ResourceKey};
+
+    fn linear_reference_dedup(
+        arena: &FlowDagArena,
+        members: &[GraphIdx],
+        initial_flags: PreAsyncSafetyFlags,
+    ) -> (
+        PreAsyncSafetyFlags,
+        SmallVec<[ResourceAccess; 0]>,
+        SmallVec<[BoundaryId; 2]>,
+    ) {
+        let mut flags = initial_flags;
+        let mut resources: SmallVec<[ResourceAccess; 0]> = SmallVec::new();
+        let mut boundaries: SmallVec<[BoundaryId; 2]> = SmallVec::new();
+        for &m_idx in members {
+            if let Some(m) = arena.get(m_idx) {
+                flags = PreAsyncSafetyFlags::new(flags.bits() & m.pre_async_safety.bits());
+                for &res in &m.resources {
+                    if !resources.contains(&res) {
+                        resources.push(res);
+                    }
+                }
+                for &b in &m.required_boundaries {
+                    if !boundaries.contains(&b) {
+                        boundaries.push(b);
+                    }
+                }
+            }
+        }
+        (flags, resources, boundaries)
+    }
+
+    fn make_market_b256(val: usize) -> B256 {
+        let mut bytes = [0u8; 32];
+        let v = u64::try_from(val).expect("fits u64");
+        if let Some(tail) = bytes.get_mut(24..) {
+            tail.copy_from_slice(&v.to_be_bytes());
+        }
+        B256::from(bytes)
+    }
+
+    fn make_test_vertex(
+        label: String,
+        kind: FlowNodeKind,
+        chain: Chain,
+        sender: Address,
+        payload: FlowNodePayload,
+    ) -> FlowVertex {
+        FlowVertex {
+            idx: GraphIdx(0),
+            label,
+            kind,
+            chain,
+            position_id: None,
+            pool_id: None,
+            target: ExecutionTarget::Weiroll,
+            sender,
+            executor: sender,
+            wave: 0,
+            batch_id: None,
+            bundle_id: None,
+            produced_boundary: None,
+            required_boundaries: SmallVec::new(),
+            stage: Stage::Transaction,
+            availability: Availability::InTx(BatchId(0)),
+            state: NodeStateDto::Ready,
+            custody: Some(CustodyDomain {
+                chain,
+                owner: sender,
+                scope_tag: "treasury".to_owned(),
+            }),
+            resources: SmallVec::new(),
+            entitlements: SmallVec::new(),
+            token_in: SmallVec::new(),
+            token_out: SmallVec::new(),
+            min_amount_out: None,
+            makina_lock: MakinaLockStatus::Unlocked,
+            pre_async_safety: PreAsyncSafetyFlags::default(),
+            payload,
+            source_span: None,
+        }
+    }
+
+    fn build_swap_arena_for_parity(member_count: usize) -> (FlowDagArena, Vec<GraphIdx>) {
+        let chain = Chain::Base;
+        let asset_in = AssetId::erc20(chain, Address::repeat_byte(0x11));
+        let asset_out = AssetId::erc20(chain, Address::repeat_byte(0x22));
+        let sender = Address::repeat_byte(0xaa);
+
+        let mut arena = FlowDagArena::new();
+        let mut members = Vec::with_capacity(member_count);
+
+        for i in 0..member_count {
+            let mut v = make_test_vertex(
+                format!("swap_{i}"),
+                FlowNodeKind::ConvexSwap,
+                chain,
+                sender,
+                FlowNodePayload::SwapLeg {
+                    asset_in,
+                    asset_out,
+                    amount_in: 100,
+                    expected_out: 95,
+                    min_amount_out: 90,
+                    exact_min_amount_out: Some(U256::from(90u64)),
+                    max_slippage_bps: 100,
+                    isolated_gas_units: 120_000,
+                },
+            );
+            v.required_boundaries
+                .push(BoundaryId(u32::try_from(i % 13).expect("mod fits u32")));
+            v.required_boundaries.push(BoundaryId(
+                u32::try_from(100usize.saturating_add(i)).expect("bid fits u32"),
+            ));
+            v.resources.push(ResourceAccess {
+                key: ResourceKey::ProtocolRiskAccount {
+                    chain,
+                    owner: sender,
+                    protocol: ProtocolId::AaveV3,
+                    market: make_market_b256(i % 7),
+                },
+                mode: AccessMode::Read,
+            });
+            v.resources.push(ResourceAccess {
+                key: ResourceKey::ProtocolRiskAccount {
+                    chain,
+                    owner: sender,
+                    protocol: ProtocolId::AaveV3,
+                    market: make_market_b256(i),
+                },
+                mode: AccessMode::Write,
+            });
+            if i % 3 == 0
+                && let Some(dup) = v.resources.first().copied()
+            {
+                v.resources.push(dup);
+            }
+            v.pre_async_safety = PreAsyncSafetyFlags::new(if i % 2 == 0 { 0b1111 } else { 0b1011 });
+            members.push(arena.push_vertex(v).expect("push swap vertex"));
+        }
+
+        let sink = make_test_vertex(
+            "downstream_sink".to_owned(),
+            FlowNodeKind::Deposit,
+            chain,
+            sender,
+            FlowNodePayload::Generic,
+        );
+        let sink_idx = arena.push_vertex(sink).expect("push sink");
+        if let Some(&first_m) = members.first() {
+            arena
+                .push_edge(FlowGraphEdge {
+                    from: first_m,
+                    to: sink_idx,
+                    kind: DependencyKind::TokenFlow,
+                    asset: Some(asset_out),
+                    amount_raw: Some(95),
+                    base_value_raw: None,
+                })
+                .expect("push first edge");
+        }
+        if let Some(&last_m) = members.last()
+            && Some(&last_m) != members.first()
+        {
+            arena
+                .push_edge(FlowGraphEdge {
+                    from: last_m,
+                    to: sink_idx,
+                    kind: DependencyKind::ResourceOrder,
+                    asset: None,
+                    amount_raw: None,
+                    base_value_raw: None,
+                })
+                .expect("push last edge");
+        }
+
+        (arena, members)
+    }
+
+    #[test]
+    fn consolidated_vertex_dedup_matches_linear_reference_small_boundary_and_large() {
+        for member_count in [10usize, 32, 33, 64, 65, 1_000] {
+            let (arena, members) = build_swap_arena_for_parity(member_count);
+            let rep_idx = members.first().copied().expect("non-empty members");
+            let rep = arena.get(rep_idx).expect("rep vertex");
+            let chain = rep.chain;
+            let asset_in = AssetId::erc20(chain, Address::repeat_byte(0x11));
+            let asset_out = AssetId::erc20(chain, Address::repeat_byte(0x22));
+            let count_u128 = u128::try_from(member_count).expect("fits u128");
+            let spec = ConsolidatedSwapSpec {
+                chain,
+                asset_in,
+                asset_out,
+                max_slippage_bps: 100,
+                total_in: 100u128.saturating_mul(count_u128),
+                quote: SwapGroupQuote {
+                    merged_expected_out: 96u128.saturating_mul(count_u128),
+                    merged_gas_units: 120_000,
+                    gas_price_out_num: 1,
+                    gas_price_out_den: 10_000,
+                },
+                quote_provenance: SwapQuoteProvenance::PinnedJointQuote,
+                sealed_aggregate_floor: 90u128.saturating_mul(count_u128),
+                allocations: vec![96u128; member_count],
+                remainder: 0,
+                gas_saved: 50_000,
+                members: &members,
+            };
+
+            let consolidated = build_consolidated_swap_vertex(&arena, rep, 1, &spec);
+            let (expected_flags, expected_resources, expected_boundaries) =
+                linear_reference_dedup(&arena, &members, rep.pre_async_safety);
+
+            assert_eq!(consolidated.pre_async_safety, expected_flags);
+            assert_eq!(consolidated.resources, expected_resources);
+            assert_eq!(consolidated.required_boundaries, expected_boundaries);
+        }
+    }
+
+    #[test]
+    fn run_pass3_swap_merge_preserves_ordering_and_edges_at_small_and_large_scale() {
+        let base_currency = AssetId::erc20(Chain::Base, Address::repeat_byte(0x22));
+        for member_count in [10usize, 1_000] {
+            let (mut arena, members) = build_swap_arena_for_parity(member_count);
+            let rep_idx = members.first().copied().expect("non-empty members");
+            let init_flags = arena.get(rep_idx).expect("rep").pre_async_safety;
+            let (expected_flags, expected_resources, expected_boundaries) =
+                linear_reference_dedup(&arena, &members, init_flags);
+
+            let mut config = FlowPlannerConfig::new(base_currency);
+            config.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+
+            let mut acc = OptimizationAccumulator::default();
+            run_pass3_swap_merge(&mut arena, &config, &mut acc)
+                .expect("pass 3 swap merge must succeed");
+            assert_eq!(acc.merged_swap_groups, 1);
+
+            let consolidated = arena
+                .vertices()
+                .iter()
+                .find(|v| v.label.starts_with("swap_consolidation_"))
+                .expect("consolidated vertex must exist");
+            assert_eq!(consolidated.pre_async_safety, expected_flags);
+            assert_eq!(consolidated.resources, expected_resources);
+            assert_eq!(consolidated.required_boundaries, expected_boundaries);
+
+            // Downstream edges to sink must remain preserved from the consolidated vertex.
+            let sink_idx = arena
+                .vertices()
+                .iter()
+                .find(|v| v.label == "downstream_sink")
+                .expect("sink must survive")
+                .idx;
+            let outgoing_to_sink: Vec<_> = arena
+                .edges()
+                .iter()
+                .filter(|e| e.from == consolidated.idx && e.to == sink_idx)
+                .collect();
+            assert_ne!(outgoing_to_sink.len(), 0);
+        }
     }
 }
