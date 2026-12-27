@@ -27,8 +27,8 @@ use url::Url;
 const CHAIN: Chain = Chain::Base;
 const OTHER_CHAIN: Chain = Chain::ArbitrumOne;
 const START: u64 = 1_000;
-/// Twice the default reorg search depth.
-const WINDOW: u64 = 256;
+/// Two reorgs of the default 128 blocks, each unwinding up to 63 more: `2 * (128 + 64 - 1)`.
+const WINDOW: u64 = 382;
 const CRASH_DIR: &str = "HPM_TEST_RETENTION_CRASH_DIR";
 
 /// Canonical hash of `block` on a chain that leaves the journaled one after `fork_after`.
@@ -161,7 +161,7 @@ fn oldest_on(store: &IndexerStore, chain: Chain, tip: u64) -> Result<Option<u64>
 /// Opens a store whose journal keeps [`WINDOW`] blocks, as a sync at the default depth would.
 fn open(dir: &Path) -> Result<IndexerStore, IndexerError> {
     let store = IndexerStore::open(dir)?;
-    store.retain_journal_for_reorg_depth(CHAIN, WINDOW / 2);
+    store.retain_journal_for_reorg_depth(CHAIN, DeltaSyncConfig::default().max_reorg_depth);
     Ok(store)
 }
 
@@ -282,9 +282,9 @@ async fn reorgs_recover_up_to_the_limit_and_fail_closed_past_it() {
         (default_depth, default_depth - 1, true),
         (default_depth, default_depth, true),
         (default_depth, default_depth + 1, false),
-        (350, WINDOW - 1, true),
-        (350, WINDOW, true),
-        (350, WINDOW + 1, false),
+        (390, WINDOW - 1, true),
+        (390, WINDOW, true),
+        (390, WINDOW + 1, false),
     ] {
         let dir = TempDir::new().unwrap();
         let store = pruned_store(dir.path(), tip).unwrap();
@@ -367,7 +367,10 @@ async fn an_engine_with_a_deeper_search_widens_the_window() {
         .publish_snapshot(CHAIN, snapshot_at(tip + 500).unwrap())
         .unwrap();
     append(&store, tip + 501, tip + 501).unwrap();
-    assert_eq!(oldest(&store, tip + 501).unwrap(), Some(tip + 501 - 400));
+    assert_eq!(
+        oldest(&store, tip + 501).unwrap(),
+        Some(tip + 501 - 2 * (200 + 63))
+    );
 }
 
 #[test]
@@ -613,7 +616,7 @@ fn a_hole_inside_the_kept_rows_is_not_mistaken_for_pruning() {
 
 #[tokio::test]
 async fn each_chain_prunes_to_its_own_configured_depth_and_not_before_it_is_known() {
-    let tip = START + 400;
+    let tip = START + 600;
     let dir = TempDir::new().unwrap();
     let store = IndexerStore::open(dir.path()).unwrap();
     let chains = [CHAIN, OTHER_CHAIN];
@@ -632,10 +635,10 @@ async fn each_chain_prunes_to_its_own_configured_depth_and_not_before_it_is_know
         let engine = DeltaSyncEngine::new(&node, &store, config(depth));
         let _ = engine.sync_to_head(chain).await.unwrap();
     }
-    for (chain, kept) in [(CHAIN, 16), (OTHER_CHAIN, 300)] {
+    for (chain, kept) in [(CHAIN, 142), (OTHER_CHAIN, 426)] {
         append_on(&store, chain, tip + 1, tip + 1).unwrap();
         let first = oldest_on(&store, chain, tip + 1).unwrap();
-        assert_eq!(first, Some((tip + 1 - kept).min(tip)));
+        assert_eq!(first, Some(tip + 1 - kept));
     }
 }
 

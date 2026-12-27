@@ -10,12 +10,17 @@ use super::{
 use crate::ids::{B256Bytes, PoolStateError};
 use hpm_domain::Chain;
 
-/// Retained blocks per block of maximum reorg search depth.
+/// Deepest reorgs in a row that the retained rows cover.
 ///
-/// A rollback moves the tip down but cannot bring deleted rows back, so a window of exactly one
-/// search depth would leave a second reorg, arriving before the chain regrows, without ancestors.
-/// Two depths cover two maximum-depth reorgs back to back; a third needs the chain to regrow.
-const RETAINED_BLOCKS_PER_REORG_DEPTH: u64 = 2;
+/// A rollback moves the tip down but cannot bring deleted rows back, so a second reorg, arriving
+/// before the chain regrows, needs ancestors of its own. A third needs the chain to regrow.
+const RETAINED_REORGS: u64 = 2;
+
+/// Most blocks a sync may apply from one read of pool state.
+///
+/// Such a sync knows exact state only at the last block of each window, so a rollback stops there:
+/// up to one block less than this below the common ancestor.
+const MAX_BLOCKS_PER_STATE_READ: u64 = 64;
 
 /// Expired blocks one append may delete beyond the number it appends. An append always deletes
 /// at least as many expired blocks as it adds, so the journal never grows while a backlog drains.
@@ -52,10 +57,13 @@ impl JournalRetention {
         }
     }
 
-    /// Smallest window that is safe for callers searching up to `max_reorg_depth` blocks back.
+    /// Smallest window that is safe for callers searching up to `max_reorg_depth` blocks back:
+    /// two such reorgs in a row, each stopping up to 63 blocks below its common ancestor.
     #[must_use]
     pub const fn window_for_reorg_depth(max_reorg_depth: u64) -> u64 {
-        max_reorg_depth.saturating_mul(RETAINED_BLOCKS_PER_REORG_DEPTH)
+        max_reorg_depth
+            .saturating_add(MAX_BLOCKS_PER_STATE_READ - 1)
+            .saturating_mul(RETAINED_REORGS)
     }
 }
 

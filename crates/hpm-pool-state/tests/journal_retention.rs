@@ -243,6 +243,40 @@ fn reorg_depth_boundary_restores_state_inside_the_window_and_fails_closed_past_i
     }
 }
 
+/// A sync that reads pool state only every 64 blocks can stop a rollback only at such a block, up
+/// to 63 below the common ancestor. Two deepest reorgs in a row must still find their rows.
+#[test]
+fn two_deepest_reorgs_recover_when_each_stops_at_a_window_end_below_the_common_ancestor() {
+    let (tip, chain) = (530, Chain::Base);
+    let dir = tempdir().unwrap();
+    let journal = RedbJournal::open(&dir.path().join("j.redb")).unwrap();
+    let window = JournalRetention::window_for_reorg_depth(128);
+    append(&journal, chain, &rows(1, tip - 1), None).unwrap();
+    append(&journal, chain, &rows(tip, tip), keep(window, 512)).unwrap();
+    assert_eq!(oldest(&journal, chain, 1).unwrap(), tip - 2 * (128 + 63));
+
+    let tip_header = journal.latest_block(chain).unwrap().unwrap();
+    let mut snapshot = snapshot_at(&tip_header).unwrap();
+    // Common ancestors 402 and 275; state was read at 256, 320, 384, 448 and 512.
+    for window_end in [384, 256] {
+        let (generation, _) = journal
+            .rollback_snapshot_to_block_per_block_with_aux(
+                chain,
+                &mut snapshot,
+                window_end,
+                hash(0, window_end),
+                dir.path(),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(generation.tip_block_number, window_end);
+        assert_eq!(
+            snapshot.uni_v2.reserve0.first(),
+            Some(&u128::from(window_end))
+        );
+    }
+}
+
 #[test]
 fn rows_the_disk_snapshot_needs_outlive_the_window() {
     let dir = tempdir().unwrap();
