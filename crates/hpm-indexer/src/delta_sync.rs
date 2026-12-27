@@ -428,6 +428,7 @@ impl<'a> DeltaSyncEngine<'a> {
 
         // Seed baseline header into RedbJournal if this is the very first sync after hydration.
         self.ensure_baseline_journaled(chain, &working)?;
+        self.store.discard_unjournaled_records(chain)?;
 
         // Check whether current local tip is still on the canonical chain; if diverged, unwind!
         let mut reorg_recovery = self.detect_and_recover_reorg(chain, &mut working).await?;
@@ -950,6 +951,9 @@ impl<'a> DeltaSyncEngine<'a> {
             "L1/L2 chain reorg detected — executing single-txn crash-atomic redb/rkyv rollback"
         );
 
+        // Cutting the journal and purging the records of the cut blocks are two transactions. The
+        // marker makes the next sync or the next open finish the purge if this one stops between.
+        self.store.mark_unjournaled_records(chain)?;
         let (generation, unwound) = self
             .store
             .journal()
@@ -984,8 +988,7 @@ impl<'a> DeltaSyncEngine<'a> {
         // Update `latest-chain-{cid}.rkyv` immediately after rollback AND purge reorged
         // history/timestamp/checkpoint/watermark caches from `ancestor_block + 1`!
         let _ = self.store.write_snapshot_files(chain, working)?;
-        self.store
-            .invalidate_history_caches_from_block(chain, ancestor_block.saturating_add(1))?;
+        self.store.discard_unjournaled_records(chain)?;
 
         Ok(ReorgRecoveryReport {
             rolled_back_from_block: local_tip,
