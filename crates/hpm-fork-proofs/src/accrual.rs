@@ -192,12 +192,13 @@ pub fn quote_value(
     U256::checked_from_limbs_slice(converted.as_limbs())?.checked_add(own)
 }
 
-/// The pool's fees owed to its gauge at the head (`gaugeFees()`).
-async fn gauge_fees(
+/// The pool's fees owed to its gauge at block `at` (`gaugeFees()`).
+async fn gauge_fees_at(
     harness: &EphemeralAnvilHarness,
     pool: Address,
+    at: BlockStamp,
 ) -> Result<GaugeFees, ForkProofError> {
-    let fees = harness.read(pool, &gaugeFeesCall {}).await?;
+    let fees = harness.read_at(pool, &gaugeFeesCall {}, at).await?;
     Ok(GaugeFees {
         token0: fees.token0,
         token1: fees.token1,
@@ -227,18 +228,24 @@ pub async fn trade(
     rounds: u16,
 ) -> Result<AccrualReport, ForkProofError> {
     admit_account(trader.address(), ProofRole::Trader)?;
-    for pinned in [route.router, route.pool, route.token_a, route.token_b] {
-        pinned.check_live(harness).await?;
-    }
+    let head = harness.latest_header().await?;
+    PinnedContract::check_all_live_at(
+        &[route.router, route.pool, route.token_a, route.token_b],
+        harness,
+        &head,
+    )
+    .await?;
     let swaps =
         u32::from(rounds)
             .checked_mul(2)
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: format!("{rounds} round trips overflow the swap count"),
             })?;
-    let token0 = harness.read(route.pool.address, &token0Call {}).await?;
-    let first = stamp(&harness.latest_header().await?);
-    let gauge_fees_before = gauge_fees(harness, route.pool.address).await?;
+    let first = stamp(&head);
+    let token0 = harness
+        .read_at(route.pool.address, &token0Call {}, first)
+        .await?;
+    let gauge_fees_before = gauge_fees_at(harness, route.pool.address, first).await?;
     let mut sold = (U256::ZERO, U256::ZERO);
     for _ in 0..rounds {
         let a = swap_all(harness, trader, route, route.token_a).await?;
@@ -246,7 +253,7 @@ pub async fn trade(
         sold = (checked_sum(sold.0, a)?, checked_sum(sold.1, b)?);
     }
     let last = stamp(&harness.latest_header().await?);
-    let gauge_fees_after = gauge_fees(harness, route.pool.address).await?;
+    let gauge_fees_after = gauge_fees_at(harness, route.pool.address, last).await?;
     let report = AccrualReport {
         swaps,
         sold_a: sold.0,

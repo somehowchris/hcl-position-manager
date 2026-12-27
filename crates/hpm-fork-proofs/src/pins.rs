@@ -24,6 +24,7 @@
 //! from them. The workflow keys its RPC cache by this file's hash, so a new or changed pin starts
 //! from a cold cache.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions, Permissions};
@@ -35,6 +36,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, b256, keccak256};
+use hpm_rpc::SnapshotHeader;
 use sha2::{Digest, Sha256};
 
 use crate::error::ForkProofError;
@@ -259,9 +261,27 @@ impl PinnedContract {
     /// [`ForkProofError::Rpc`] when the head or the code cannot be read.
     pub async fn check_live(&self, harness: &EphemeralAnvilHarness) -> Result<(), ForkProofError> {
         let head = harness.latest_header().await?;
+        self.check_live_at(harness, &head).await
+    }
+
+    /// Reads the contract's code pinned to `head` (strictly live via `get_code_pinned_uncached`)
+    /// and checks that it hashes to [`Self::codehash`].
+    ///
+    /// Callers checking several pins before a write should fetch one [`SnapshotHeader`] and reuse
+    /// it across the wave with [`Self::check_live_at`] or [`Self::check_all_live_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] when the code differs from the pin, and
+    /// [`ForkProofError::Rpc`] when the code cannot be read.
+    pub async fn check_live_at(
+        &self,
+        harness: &EphemeralAnvilHarness,
+        head: &SnapshotHeader,
+    ) -> Result<(), ForkProofError> {
         let code = harness
             .erpc()
-            .get_code_pinned_uncached(&head, self.address)
+            .get_code_pinned_uncached(head, self.address)
             .await?;
         let found = keccak256(code.as_ref());
         if found == self.codehash {
@@ -274,6 +294,74 @@ impl PinnedContract {
                 ),
             })
         }
+    }
+
+    /// Verifies every pin in `pins` live against a single [`SnapshotHeader`] read from `harness`.
+    ///
+    /// Identical `(address, codehash)` pairs are verified once per immutable `head.block_hash`;
+    /// conflicting codehashes for the same address are never deduplicated and are checked live in
+    /// input order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] on the first pin whose live code differs from
+    /// its pinned codehash, and [`ForkProofError::Rpc`] when the head or any code cannot be read.
+    pub async fn check_all_live(
+        pins: &[&Self],
+        harness: &EphemeralAnvilHarness,
+    ) -> Result<(), ForkProofError> {
+        if pins.is_empty() {
+            return Ok(());
+        }
+        let head = harness.latest_header().await?;
+        Self::check_all_live_at(pins, harness, &head).await
+    }
+
+    /// Verifies every pin in `pins` live at the already-fetched `head` over the warm keep-alive
+    /// RPC connection, deduplicating identical `(address, codehash)` checks at `head.block_hash`.
+    ///
+    /// Every unique `(address, codehash)` entry executes a live uncached `eth_getCode` pinned to
+    /// `head`; conflicting codehashes for the same address are always checked independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] on the first pin whose live code differs from
+    /// its pinned codehash, and [`ForkProofError::Rpc`] when any code cannot be read.
+    pub async fn check_all_live_at(
+        pins: &[&Self],
+        harness: &EphemeralAnvilHarness,
+        head: &SnapshotHeader,
+    ) -> Result<(), ForkProofError> {
+        if pins.is_empty() {
+            return Ok(());
+        }
+        // Small waves (<= 32 pins, e.g. swap_leg, accrual::trade, multi-leg suites) avoid any
+        // heap allocation by scanning the already-verified prefix of `pins`.
+        if pins.len() <= 32 {
+            for (idx, pin) in pins.iter().enumerate() {
+                let already_verified = pins.get(..idx).is_some_and(|prior| {
+                    prior
+                        .iter()
+                        .any(|seen| seen.address == pin.address && seen.codehash == pin.codehash)
+                });
+                if already_verified {
+                    continue;
+                }
+                pin.check_live_at(harness, head).await?;
+            }
+            return Ok(());
+        }
+
+        let mut verified: HashSet<(Address, B256)> = HashSet::with_capacity(pins.len());
+        for pin in pins {
+            let key = (pin.address, pin.codehash);
+            if verified.contains(&key) {
+                continue;
+            }
+            pin.check_live_at(harness, head).await?;
+            verified.insert(key);
+        }
+        Ok(())
     }
 }
 
@@ -3043,5 +3131,86 @@ mod tests {
                 "spawn never ran a build that is not the pin"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn check_all_live_dedups_identical_pins_and_rejects_conflicting_codehashes() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_base())
+            .await
+            .unwrap();
+        let suite = harness
+            .deploy_proof_suite(&crate::harness::workspace_root_dir())
+            .await
+            .unwrap();
+
+        let p_guard = PinnedContract::new("guard", suite.guard, suite.guard_codehash);
+        let p_guard_alias = PinnedContract::new("guard-alias", suite.guard, suite.guard_codehash);
+        let p_mc3 = PinnedContract::new("multicall3", suite.multicall3, suite.multicall3_codehash);
+        let p_weth = PinnedContract::new("weth", suite.weth, suite.weth_codehash);
+        let p_vault = PinnedContract::new("vault", suite.vault, suite.vault_codehash);
+        let p_conflict = PinnedContract::new("guard-wrong", suite.guard, B256::repeat_byte(0xAA));
+
+        let head = harness.latest_header().await.unwrap();
+
+        // Empty slice succeeds with zero RPCs.
+        PinnedContract::check_all_live(&[], &harness).await.unwrap();
+        PinnedContract::check_all_live_at(&[], &harness, &head)
+            .await
+            .unwrap();
+
+        // Unique pins and duplicate (address, codehash) entries succeed in both small-slice
+        // (<= 32) and HashSet (> 32) paths.
+        let wave4 = [&p_guard, &p_mc3, &p_weth, &p_vault];
+        PinnedContract::check_all_live(&wave4, &harness)
+            .await
+            .unwrap();
+        PinnedContract::check_all_live_at(&[&p_guard, &p_guard_alias, &p_mc3], &harness, &head)
+            .await
+            .unwrap();
+
+        let mut large_ok: Vec<&PinnedContract> = Vec::with_capacity(40);
+        for _ in 0..10 {
+            large_ok.extend_from_slice(&wave4);
+        }
+        PinnedContract::check_all_live_at(&large_ok, &harness, &head)
+            .await
+            .unwrap();
+
+        // Conflicting codehash for the same address MUST NOT be deduplicated away, in either
+        // order and on both small-slice (<= 32) and HashSet (> 32) paths.
+        let expected_err = p_conflict.check_live_at(&harness, &head).await.unwrap_err();
+        let small_conflict_after =
+            PinnedContract::check_all_live_at(&[&p_guard, &p_conflict], &harness, &head)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            small_conflict_after.to_string(),
+            expected_err.to_string(),
+            "conflicting codehash after a valid pin must fail with exact live mismatch"
+        );
+
+        let small_conflict_before =
+            PinnedContract::check_all_live_at(&[&p_conflict, &p_guard], &harness, &head)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            small_conflict_before.to_string(),
+            expected_err.to_string(),
+            "conflicting codehash before a valid pin must fail immediately"
+        );
+
+        let mut large_conflict = large_ok;
+        large_conflict.push(&p_conflict);
+        let large_conflict_err =
+            PinnedContract::check_all_live_at(&large_conflict, &harness, &head)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            large_conflict_err.to_string(),
+            expected_err.to_string(),
+            "conflicting codehash in >32 wave must fail with exact live mismatch"
+        );
+
+        harness.finish().await.unwrap();
     }
 }
