@@ -4191,7 +4191,7 @@ fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaultScript {
     None,
     DropSocketOnce,
@@ -4829,28 +4829,37 @@ async fn idempotent_reads_recover_from_eof_and_transient_http_faults_while_write
         assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
     }
 
-    // Safety invariant 1: eth_sendRawTransaction over build_strict_erpc_http_client NEVER retries!
+    // Safety invariant 1: write methods (eth_sendRawTransaction, eth_sendBundle, eth_cancelBundle)
+    // over build_strict_erpc_http_client NEVER retry across EOF / 502 / 503 / 504 / 429!
     let raw_http = build_strict_erpc_http_client().unwrap();
     let tx_client = alloy_rpc_client::RpcClient::new_http_with_client(raw_http, url);
-    for fault in [
-        FaultScript::DropSocketOnce,
-        FaultScript::Http502Once,
-        FaultScript::Http429Once,
+    for write_method in [
+        "eth_sendRawTransaction",
+        "eth_sendBundle",
+        "eth_cancelBundle",
     ] {
-        state.reset_counters();
-        state.set_fault(fault, 1);
-        let res: Result<B256, _> = tx_client
-            .request(
-                "eth_sendRawTransaction",
-                (alloy_primitives::Bytes::from_static(&[0x02, 0xc0]),),
-            )
-            .await;
-        assert!(res.is_err(), "eth_sendRawTransaction must fail on fault");
-        assert_eq!(
-            state.http_posts.load(Ordering::SeqCst),
-            1,
-            "eth_sendRawTransaction MUST NEVER be retried"
-        );
+        for fault in [
+            FaultScript::DropSocketOnce,
+            FaultScript::Http502Once,
+            FaultScript::Http503Once,
+            FaultScript::Http504Once,
+            FaultScript::Http429Once,
+        ] {
+            state.reset_counters();
+            state.set_fault(fault, 1);
+            let res: Result<B256, _> = tx_client
+                .request(
+                    write_method,
+                    (alloy_primitives::Bytes::from_static(&[0x02, 0xc0]),),
+                )
+                .await;
+            assert!(res.is_err(), "{write_method} must fail on fault {fault:?}");
+            assert_eq!(
+                state.http_posts.load(Ordering::SeqCst),
+                1,
+                "{write_method} MUST NEVER be retried on fault {fault:?}"
+            );
+        }
     }
 
     // Safety invariant 2: canonicality mismatch fails closed immediately with 1 attempt!
@@ -5262,5 +5271,109 @@ async fn get_codes_pinned_batch_shares_concurrency_budget_across_all_fallback_ch
     assert!(
         observed_peak <= 4,
         "shared fallback budget MUST bound peak in-flight HTTP calls <= 4 across 400 addresses, observed {observed_peak}"
+    );
+}
+
+#[tokio::test]
+async fn multicall3_bfs_split_preserves_exact_order_and_allow_failure_semantics() {
+    let chain = Chain::Base;
+    let revert_marker: u16 = 55;
+
+    let (url, _) = spawn_async_scripted_erpc(chain, move |id, method, params| async move {
+        assert_eq!(method, "eth_call");
+        let data_hex = params
+            .first()
+            .and_then(|tx| tx.get("input").or_else(|| tx.get("data")))
+            .and_then(Value::as_str)
+            .unwrap();
+        let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap();
+        let batch = aggregate3Call::abi_decode(&raw).unwrap();
+        if batch.calls.len() > 32 {
+            return rpc_error(&id, -32005, "gas required exceeds allowance");
+        }
+        let mut results = Vec::with_capacity(batch.calls.len());
+        for c in &batch.calls {
+            let hi = *c.callData.first().unwrap_or(&0);
+            let lo = *c.callData.get(1).unwrap_or(&0);
+            let slot = u16::from_be_bytes([hi, lo]);
+            if slot == revert_marker && !c.allowFailure {
+                return rpc_error(&id, 3, "execution reverted: strict multicall slot reverted");
+            }
+            if c.allowFailure && slot.is_multiple_of(5) {
+                results.push(Result3 {
+                    success: false,
+                    returnData: alloy_primitives::Bytes::from(vec![0xde, 0xad, hi, lo]),
+                });
+            } else {
+                results.push(Result3 {
+                    success: true,
+                    returnData: alloy_primitives::Bytes::from(vec![
+                        u8::from(c.allowFailure),
+                        hi,
+                        lo,
+                    ]),
+                });
+            }
+        }
+        let encoded = hex::encode(aggregate3Call::abi_encode_returns(&results));
+        rpc_result(&id, json!(format!("0x{encoded}")))
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = gas_quote_header(chain);
+
+    // 1. Mixed allowFailure=true (with soft failures) & allowFailure=false across <=32 BFS waves.
+    let mixed_calls: Vec<MulticallRequest> = (0_u16..180)
+        .map(|slot| {
+            let data = Bytes::copy_from_slice(&slot.to_be_bytes());
+            if slot.is_multiple_of(3) {
+                MulticallRequest::revert_on_failure(Address::repeat_byte(0x42), data)
+            } else {
+                MulticallRequest::allow_failure(Address::repeat_byte(0x42), data)
+            }
+        })
+        .collect();
+    let out = client
+        .multicall3_pinned(&header, &mixed_calls)
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 180);
+    for (slot_usize, res) in out.iter().enumerate() {
+        let slot = u16::try_from(slot_usize).unwrap();
+        let allow_failure = !slot.is_multiple_of(3);
+        let [hi, lo] = slot.to_be_bytes();
+        if allow_failure && slot.is_multiple_of(5) {
+            assert!(!res.succeeded, "slot {slot} expected soft failure");
+            assert_eq!(res.return_data.as_ref(), &[0xde, 0xad, hi, lo]);
+        } else {
+            assert!(res.succeeded, "slot {slot} expected success");
+            assert_eq!(
+                res.return_data.as_ref(),
+                &[u8::from(allow_failure), hi, lo],
+                "slot {slot} order or allowFailure flag corrupted across BFS split"
+            );
+        }
+    }
+
+    // 2. Strict allowFailure=false call reverting inside a split wave MUST fail closed.
+    let strict_calls: Vec<MulticallRequest> = (0_u16..80)
+        .map(|slot| {
+            let data = Bytes::copy_from_slice(&slot.to_be_bytes());
+            if slot == revert_marker {
+                MulticallRequest::revert_on_failure(Address::repeat_byte(0x42), data)
+            } else {
+                MulticallRequest::allow_failure(Address::repeat_byte(0x42), data)
+            }
+        })
+        .collect();
+    let err = client
+        .multicall3_pinned(&header, &strict_calls)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RpcError::RpcCallFailed { ref detail, .. } if detail.contains("strict multicall slot reverted")),
+        "strict allowFailure=false revert across BFS split must fail closed, got: {err:?}"
     );
 }

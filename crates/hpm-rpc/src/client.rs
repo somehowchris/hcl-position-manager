@@ -624,31 +624,34 @@ impl ErpcClient {
         tier: PermitTier,
     ) -> Result<R, RpcError> {
         let allow_retry = is_idempotent_read_method(method);
-        for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
-            let log_permit = if matches!(tier, PermitTier::LogScan) {
-                Some(self.log_scan_semaphore.acquire().await.map_err(|err| {
-                    RpcError::RpcCallFailed {
-                        chain,
-                        method,
-                        detail: format!("log scan semaphore closed: {err}"),
-                    }
-                })?)
-            } else {
-                None
-            };
-            let rpc_permit =
-                self.rpc_semaphore
-                    .acquire()
-                    .await
-                    .map_err(|e| RpcError::RpcCallFailed {
-                        chain,
-                        method,
-                        detail: format!("rpc concurrency semaphore closed: {e}"),
+        let mut attempt = 0_u32;
+        loop {
+            let result =
+                {
+                    let log_permit = if matches!(tier, PermitTier::LogScan) {
+                        Some(self.log_scan_semaphore.acquire().await.map_err(|err| {
+                            RpcError::RpcCallFailed {
+                                chain,
+                                method,
+                                detail: format!("log scan semaphore closed: {err}"),
+                            }
+                        })?)
+                    } else {
+                        None
+                    };
+                    let rpc_permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                        RpcError::RpcCallFailed {
+                            chain,
+                            method,
+                            detail: format!("rpc concurrency semaphore closed: {e}"),
+                        }
                     })?;
-            let result = client.request::<_, R>(method, &params).await;
-            drop(rpc_permit);
-            drop(log_permit);
-            match result {
+                    let res = client.request::<_, R>(method, &params).await;
+                    drop(rpc_permit);
+                    drop(log_permit);
+                    res
+                };
+            let retry_delay = match result {
                 Ok(val) => return Ok(val),
                 Err(error) => {
                     let detail = format_error_chain(&error);
@@ -669,24 +672,21 @@ impl ErpcClient {
                             reason = %detail,
                             "retrying idempotent read-only RPC after transient transport fault"
                         );
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                        continue;
+                        delay
+                    } else {
+                        return Err(RpcError::RpcCallFailed {
+                            chain,
+                            method,
+                            detail,
+                        });
                     }
-                    return Err(RpcError::RpcCallFailed {
-                        chain,
-                        method,
-                        detail,
-                    });
                 }
+            };
+            if !retry_delay.is_zero() {
+                tokio::time::sleep(retry_delay).await;
             }
+            attempt = attempt.saturating_add(1);
         }
-        Err(RpcError::RpcCallFailed {
-            chain,
-            method,
-            detail: String::from("transient RPC retry loop exhausted"),
-        })
     }
 
     async fn request_with_permit<P: RpcSend, R: RpcRecv>(
@@ -5028,29 +5028,34 @@ impl ErpcClient {
         chain: Chain,
         filter: &Filter,
     ) -> Result<Vec<Log>, RpcError> {
-        self.request_with_permit::<_, Vec<Log>>(chain, "eth_getLogs", (filter,), PermitTier::LogScan)
-            .await
+        self.request_with_permit::<_, Vec<Log>>(
+            chain,
+            "eth_getLogs",
+            (filter,),
+            PermitTier::LogScan,
+        )
+        .await
     }
 
     async fn request_eth_logs(&self, chain: Chain, filter: &Filter) -> Result<Vec<Log>, RpcError> {
-        for attempt in 0_u32..4 {
-            match self.request_eth_logs_once(chain, filter).await {
+        let mut attempt = 0_u32;
+        loop {
+            let backoff_ms = match self.request_eth_logs_once(chain, filter).await {
                 Err(RpcError::RpcCallFailed { ref detail, .. })
                     if is_log_rate_limit_error(detail) && attempt < 3 =>
                 {
-                    let backoff_ms = 200_u64.saturating_mul(1_u64 << attempt);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    200_u64.saturating_mul(1_u64 << attempt)
                 }
                 Err(RpcError::RpcCallFailed { ref detail, .. })
                     if is_log_transient_timeout_error(detail) && attempt < 3 =>
                 {
-                    let backoff_ms = 150_u64.saturating_mul(u64::from(attempt.saturating_add(1)));
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    150_u64.saturating_mul(u64::from(attempt.saturating_add(1)))
                 }
                 other => return other,
-            }
+            };
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            attempt = attempt.saturating_add(1);
         }
-        self.request_eth_logs_once(chain, filter).await
     }
 
     async fn get_logs_with_filter(
@@ -7406,50 +7411,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_request_never_retries_eth_send_raw_transaction_on_http_502() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+    async fn internal_request_never_retries_non_idempotent_writes_on_5xx_429_or_eof() {
+        let faults: &[(&str, Option<&'static str>)] = &[
+            (
+                "http_502",
+                Some(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 15\r\nConnection: close\r\n\r\n502 Bad Gateway",
+                ),
+            ),
+            (
+                "http_503",
+                Some(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable",
+                ),
+            ),
+            (
+                "http_504",
+                Some(
+                    "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout",
+                ),
+            ),
+            (
+                "http_429",
+                Some(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrate limit",
+                ),
+            ),
+            ("tcp_eof", None),
+        ];
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_srv = Arc::clone(&attempts);
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let counter = Arc::clone(&attempts_srv);
-                tokio::spawn(async move {
-                    let mut buf = vec![0_u8; 4_096];
-                    let _ = stream.read(&mut buf).await;
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 15\r\nConnection: close\r\n\r\n502 Bad Gateway";
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
+        for &(fault_name, wire_resp) in faults {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_srv = Arc::clone(&attempts);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let counter = Arc::clone(&attempts_srv);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0_u8; 4_096];
+                        let _ = stream.read(&mut buf).await;
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        if let Some(resp) = wire_resp {
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
 
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
-        let config = ErpcConfig::from_endpoints(
-            BTreeMap::from([(Chain::EthereumMainnet, url)]),
-            ErpcEndpointPolicy::LoopbackOrClusterInternal,
-            PathValidationMode::RequireErpcChainPath,
-        )
-        .unwrap();
-        let client = ErpcClient::new(config).unwrap();
-        let res = client
-            .request::<_, B256>(
-                Chain::EthereumMainnet,
-                "eth_sendRawTransaction",
-                (alloy_primitives::Bytes::from_static(&[0x02, 0xc0]),),
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
+            let config = ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::EthereumMainnet, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::RequireErpcChainPath,
             )
-            .await;
-        assert!(res.is_err());
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            1,
-            "eth_sendRawTransaction MUST NEVER be retried inside ErpcClient::request"
-        );
+            .unwrap();
+            let client = ErpcClient::new(config).unwrap();
+
+            for write_method in [
+                "eth_sendRawTransaction",
+                "eth_sendBundle",
+                "eth_cancelBundle",
+                "mev_sendBundle",
+            ] {
+                attempts.store(0, Ordering::SeqCst);
+                let res = client
+                    .request::<_, B256>(
+                        Chain::EthereumMainnet,
+                        write_method,
+                        (alloy_primitives::Bytes::from_static(&[0x02, 0xc0]),),
+                    )
+                    .await;
+                assert!(
+                    res.is_err(),
+                    "{write_method} under {fault_name} must fail closed"
+                );
+                assert_eq!(
+                    attempts.load(Ordering::SeqCst),
+                    1,
+                    "{write_method} under {fault_name} MUST NEVER be retried inside ErpcClient::request"
+                );
+            }
+        }
     }
 
     #[test]
