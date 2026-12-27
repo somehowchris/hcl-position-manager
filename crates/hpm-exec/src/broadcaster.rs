@@ -3068,6 +3068,143 @@ struct RecoveryClaimBatch<'a> {
     has_unbound_replacement: bool,
 }
 
+enum OrderedRecoveryClaimRefs<'a> {
+    Aligned(&'a [crate::journal::PersistedBoundaryClaimRef]),
+    Reordered(Vec<&'a crate::journal::PersistedBoundaryClaimRef>),
+}
+
+impl<'a> OrderedRecoveryClaimRefs<'a> {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Aligned(slice) => slice.len(),
+            Self::Reordered(vec) => vec.len(),
+        }
+    }
+
+    fn get(&self, idx: usize) -> Option<&'a crate::journal::PersistedBoundaryClaimRef> {
+        match self {
+            Self::Aligned(slice) => slice.get(idx),
+            Self::Reordered(vec) => vec.get(idx).copied(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryClaimBindingState {
+    BoundCurrent,
+    Unbound,
+    UnboundReplacement,
+}
+
+fn verify_and_classify_live_recovery_claim(
+    entry: &JournalEntry,
+    claim_ref: &crate::journal::PersistedBoundaryClaimRef,
+    live: &hpm_bridge::ActiveSubmissionClaimRecord,
+) -> Result<RecoveryClaimBindingState, ExecError> {
+    let req_b = claim_ref.boundary_id;
+    if live.approved_spend_amount != claim_ref.approved_spend_amount
+        || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
+    {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: req_b,
+            detail: Cow::Borrowed(
+                "live CrossChainSagaStore claim disagrees with persisted journal metadata",
+            ),
+        });
+    }
+    if live.bound_tx_hashes.is_empty() {
+        return Ok(RecoveryClaimBindingState::Unbound);
+    }
+    if live.is_tx_hash_bound_at(entry.tx_index, entry.raw_tx_digest) {
+        return Ok(RecoveryClaimBindingState::BoundCurrent);
+    }
+    if entry
+        .superseded_attempts
+        .iter()
+        .any(|prev| live.is_tx_hash_bound_at(entry.tx_index, prev.tx_hash))
+    {
+        return Ok(RecoveryClaimBindingState::UnboundReplacement);
+    }
+    Err(ExecError::InvalidBoundaryReservation {
+        boundary_id: req_b,
+        detail: Cow::Borrowed(
+            "live CrossChainSagaStore claim is bound to an unrelated transaction hash",
+        ),
+    })
+}
+
+fn build_recovery_claim_queries<'a>(
+    required_boundaries: &[BoundaryId],
+    claim_refs: &'a [crate::journal::PersistedBoundaryClaimRef],
+    now_unix_secs: u64,
+) -> Result<
+    (
+        OrderedRecoveryClaimRefs<'a>,
+        Vec<hpm_bridge::SubmissionClaimVerificationQuery>,
+    ),
+    ExecError,
+> {
+    // Fast path: `claim_refs` is persisted in the exact order of `required_boundaries`, avoiding
+    // both `BTreeMap` and `ordered_refs` allocations; fall back to `O(B log B)` `BTreeMap` lookup
+    // when reordered while preserving first-match semantics.
+    let aligned = required_boundaries
+        .iter()
+        .zip(claim_refs.iter())
+        .all(|(&req_b, claim_ref)| claim_ref.boundary_id == req_b);
+    let mut queries: Vec<hpm_bridge::SubmissionClaimVerificationQuery> =
+        Vec::with_capacity(required_boundaries.len());
+
+    if aligned {
+        for (&req_b, claim_ref) in required_boundaries.iter().zip(claim_refs.iter()) {
+            if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
+                return Err(ExecError::InvalidBoundaryReservation {
+                    boundary_id: req_b,
+                    detail: Cow::Borrowed(
+                        "persisted boundary approval expired prior to recovery binding",
+                    ),
+                });
+            }
+            queries.push(hpm_bridge::SubmissionClaimVerificationQuery {
+                claim_id: claim_ref.claim_id,
+                saga_id: claim_ref.saga_id,
+                expected_boundary: req_b,
+            });
+        }
+        return Ok((OrderedRecoveryClaimRefs::Aligned(claim_refs), queries));
+    }
+
+    let mut by_boundary: BTreeMap<BoundaryId, &crate::journal::PersistedBoundaryClaimRef> =
+        BTreeMap::new();
+    for claim_ref in claim_refs {
+        let _ = by_boundary
+            .entry(claim_ref.boundary_id)
+            .or_insert(claim_ref);
+    }
+
+    let mut ordered_refs: Vec<&crate::journal::PersistedBoundaryClaimRef> =
+        Vec::with_capacity(required_boundaries.len());
+    for &req_b in required_boundaries {
+        let Some(&claim_ref) = by_boundary.get(&req_b) else {
+            return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
+        };
+        if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "persisted boundary approval expired prior to recovery binding",
+                ),
+            });
+        }
+        ordered_refs.push(claim_ref);
+        queries.push(hpm_bridge::SubmissionClaimVerificationQuery {
+            claim_id: claim_ref.claim_id,
+            saga_id: claim_ref.saga_id,
+            expected_boundary: req_b,
+        });
+    }
+    Ok((OrderedRecoveryClaimRefs::Reordered(ordered_refs), queries))
+}
+
 fn collect_recovery_claim_batch<'a>(
     execution_id: ExecutionId,
     entry: &JournalEntry,
@@ -3097,67 +3234,51 @@ fn collect_recovery_claim_batch<'a>(
                 .unwrap_or(BoundaryId(0)),
         });
     };
+
+    let (ordered_refs, queries) = build_recovery_claim_queries(
+        &entry.required_boundaries,
+        &entry.boundary_claim_refs,
+        now_unix_secs,
+    )?;
+    let live_claims = store
+        .verify_active_submission_claims_batch(&queries, execution_id, now_unix_secs)
+        .map_err(|err| ExecError::InvalidBoundaryReservation {
+            boundary_id: err.boundary_id,
+            detail: Cow::Borrowed("live CrossChainSagaStore submission claim verification failed"),
+        })?;
+    if live_claims.len() != ordered_refs.len() {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: entry
+                .required_boundaries
+                .first()
+                .copied()
+                .unwrap_or(BoundaryId(0)),
+            detail: Cow::Borrowed("live CrossChainSagaStore submission claim verification failed"),
+        });
+    }
+
     let mut all_claims: Vec<RecoveryClaimTarget> =
         Vec::with_capacity(entry.required_boundaries.len());
     let mut has_unbound = false;
     let mut has_unbound_replacement = false;
-    for &req_b in &entry.required_boundaries {
-        let Some(claim_ref) = entry
-            .boundary_claim_refs
-            .iter()
-            .find(|r| r.boundary_id == req_b)
-        else {
-            return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
+    for (idx, live) in live_claims.iter().enumerate() {
+        let Some(claim_ref) = ordered_refs.get(idx) else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: entry
+                    .required_boundaries
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(BoundaryId(0)),
+                detail: Cow::Borrowed(
+                    "persisted boundary claim refs missing or disagree with required_boundaries",
+                ),
+            });
         };
-        if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "persisted boundary approval expired prior to recovery binding",
-                ),
-            });
-        }
-        let live = store
-            .verify_active_submission_claim(
-                claim_ref.claim_id,
-                claim_ref.saga_id,
-                req_b,
-                execution_id,
-                now_unix_secs,
-            )
-            .map_err(|_| ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "live CrossChainSagaStore submission claim verification failed",
-                ),
-            })?;
-        if live.approved_spend_amount != claim_ref.approved_spend_amount
-            || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
-        {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "live CrossChainSagaStore claim disagrees with persisted journal metadata",
-                ),
-            });
-        }
-        if live.bound_tx_hashes.is_empty() {
-            has_unbound = true;
-        } else if !live.is_tx_hash_bound_at(entry.tx_index, entry.raw_tx_digest) {
-            if entry
-                .superseded_attempts
-                .iter()
-                .any(|prev| live.is_tx_hash_bound_at(entry.tx_index, prev.tx_hash))
-            {
-                has_unbound_replacement = true;
-            } else {
-                return Err(ExecError::InvalidBoundaryReservation {
-                    boundary_id: req_b,
-                    detail: Cow::Borrowed(
-                        "live CrossChainSagaStore claim is bound to an unrelated transaction hash",
-                    ),
-                });
-            }
+        let req_b = claim_ref.boundary_id;
+        match verify_and_classify_live_recovery_claim(entry, claim_ref, live)? {
+            RecoveryClaimBindingState::BoundCurrent => {}
+            RecoveryClaimBindingState::Unbound => has_unbound = true,
+            RecoveryClaimBindingState::UnboundReplacement => has_unbound_replacement = true,
         }
         all_claims.push(RecoveryClaimTarget {
             boundary: req_b,
@@ -3171,6 +3292,448 @@ fn collect_recovery_claim_batch<'a>(
         has_unbound,
         has_unbound_replacement,
     })
+}
+
+#[cfg(test)]
+fn make_test_saga_record(
+    idx: u32,
+    saga_id: B256,
+    receipt_key: B256,
+    execution_id: ExecutionId,
+    now: u64,
+    expires_at: u64,
+) -> SagaRecord {
+    let sender = Address::repeat_byte(0x22);
+    let emitter = Address::repeat_byte(0x33);
+    let dst_asset = hpm_domain::AssetId::native(Chain::Base);
+    let amount = alloy_primitives::U256::from(1_000_000_000_000_000u64);
+    let dst_block_hash = B256::repeat_byte(0x77);
+    let dst_block_number = 26_515_168u64;
+    SagaRecord {
+        schema_version: hpm_bridge::CURRENT_SAGA_SCHEMA_VERSION,
+        saga_id,
+        boundary_id: BoundaryId(idx.saturating_add(1)),
+        protocol: hpm_bridge::BridgeProtocol::AcrossV3,
+        strategy: hpm_domain::AsyncExecutionStrategy::ParallelPreAsync,
+        pre_async_executed: false,
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        sender,
+        recipient: sender,
+        expected_src_emitter: emitter,
+        expected_dst_asset: dst_asset,
+        expected_dst_emitter: emitter,
+        expected_source_bridge_id: Some(hpm_bridge::SourceBridgeCorrelationId::AcrossDepositId(
+            alloy_primitives::U256::from(idx.saturating_add(1)),
+        )),
+        source_receipt_verified: true,
+        amount_in: amount,
+        min_amount_out: amount,
+        fill_deadline_unix_secs: now.saturating_add(3_600),
+        sla_timeout_unix_secs: now.saturating_add(1_800),
+        state: hpm_bridge::SagaState::PostAsyncApproved,
+        source_exec_id: Some(ExecutionId(B256::repeat_byte(0xAA))),
+        source_nonce_lease_digest: Some(B256::repeat_byte(0xBB)),
+        source_tx_hash: Some(B256::repeat_byte(0xCC)),
+        source_block_hash: Some(B256::repeat_byte(0xDD)),
+        source_block_number: Some(21_000_000),
+        observed_receipt_key: Some(receipt_key),
+        observed_dst_block_hash: Some(dst_block_hash),
+        observed_dst_block_number: Some(dst_block_number),
+        reserved_receipt_key: Some(receipt_key),
+        reserve_count: 1,
+        verified_delivered_amount: amount,
+        dst_block_hash: Some(dst_block_hash),
+        dst_block_number: Some(dst_block_number),
+        superseded_by: None,
+        post_async_approval: Some(hpm_bridge::PostAsyncApprovalRecord {
+            version: 1,
+            exec_id: execution_id,
+            spend_amt: amount,
+            expires_at_unix_secs: expires_at,
+            approved_at_unix_secs: now.saturating_sub(2),
+        }),
+        post_async_approval_version: 1,
+        post_async_spent: alloy_primitives::U256::ZERO,
+        post_async_tx_hash: None,
+        post_async_block_hash: None,
+        post_async_block_number: None,
+        refund_tx_hash: None,
+        status_note: None,
+        created_at_unix_secs: now.saturating_sub(20),
+        updated_at_unix_secs: now.saturating_sub(2),
+    }
+}
+
+#[cfg(test)]
+fn make_test_saga_and_claim(
+    idx: u32,
+    execution_id: ExecutionId,
+    bound_tx_hashes: Vec<B256>,
+    now: u64,
+    expires_at: u64,
+) -> (
+    SagaRecord,
+    hpm_bridge::ReceiptReservationRecord,
+    hpm_bridge::ActiveSubmissionClaimRecord,
+) {
+    let sender = Address::repeat_byte(0x22);
+    let dst_asset = hpm_domain::AssetId::native(Chain::Base);
+    let amount = alloy_primitives::U256::from(1_000_000_000_000_000u64);
+    let b_id = BoundaryId(idx.saturating_add(1));
+
+    let mut saga_bytes = [0u8; 32];
+    saga_bytes[0] = 0x51;
+    saga_bytes[28..32].copy_from_slice(&idx.to_be_bytes());
+    let saga_id = B256::from(saga_bytes);
+
+    let mut rcpt_bytes = [0u8; 32];
+    rcpt_bytes[0] = 0x61;
+    rcpt_bytes[28..32].copy_from_slice(&idx.to_be_bytes());
+    let receipt_key = B256::from(rcpt_bytes);
+
+    let dst_block_hash = B256::repeat_byte(0x77);
+    let dst_block_number = 26_515_168u64;
+    let envelopes_authenticated = !bound_tx_hashes.is_empty();
+    let saga = make_test_saga_record(idx, saga_id, receipt_key, execution_id, now, expires_at);
+    let receipt_rec = hpm_bridge::ReceiptReservationRecord {
+        receipt_key,
+        owner_saga_id: saga_id,
+        claim_count: 1,
+        protocol: hpm_bridge::BridgeProtocol::AcrossV3,
+        dst_block_hash,
+        dst_block_number,
+        verified_delivered_amount: amount,
+        reserved_at_unix_secs: now.saturating_sub(5),
+    };
+    let mut claim_rec = hpm_bridge::ActiveSubmissionClaimRecord {
+        claim_id: B256::ZERO,
+        saga_id,
+        boundary_id: b_id,
+        receipt_key,
+        exec_id: execution_id,
+        expected_sender: sender,
+        total_bundle_txs: 1,
+        sealed_bundle_digest: B256::repeat_byte(0x44),
+        bound_tx_hashes,
+        bound_nonces: if envelopes_authenticated {
+            vec![7]
+        } else {
+            Vec::new()
+        },
+        bound_replacement_tx_hashes: if envelopes_authenticated {
+            vec![Vec::new()]
+        } else {
+            Vec::new()
+        },
+        envelopes_authenticated,
+        dst_asset,
+        recipient: sender,
+        verified_delivered_amount: amount,
+        approved_spend_amount: amount,
+        certified_debit_amount: amount,
+        simulation_outcome_digest: B256::repeat_byte(0x55),
+        approval_version: 1,
+        approval_expires_at_unix_secs: expires_at,
+        claimed_at_unix_secs: now.saturating_sub(1),
+        dst_block_hash,
+        dst_block_number,
+    };
+    claim_rec.claim_id = claim_rec.compute_claim_id();
+    (saga, receipt_rec, claim_rec)
+}
+
+#[cfg(test)]
+type SeededRecoveryFixture = (
+    CrossChainSagaStore,
+    Vec<BoundaryId>,
+    Vec<crate::journal::PersistedBoundaryClaimRef>,
+);
+
+#[cfg(test)]
+fn seed_recovery_claim_fixture(
+    db_path: &std::path::Path,
+    count: u32,
+    execution_id: ExecutionId,
+    bound_tx_hash: Option<B256>,
+    now: u64,
+    expires_at: u64,
+) -> Result<SeededRecoveryFixture, String> {
+    let db = redb::Database::create(db_path).map_err(|e| format!("create redb: {e}"))?;
+    let sagas_tbl: redb::TableDefinition<'_, &[u8; 32], &[u8]> =
+        redb::TableDefinition::new("bridge_sagas");
+    let receipt_tbl: redb::TableDefinition<'_, &[u8; 32], &[u8]> =
+        redb::TableDefinition::new("receipt_res");
+    let claims_tbl: redb::TableDefinition<'_, &[u8; 32], &[u8]> =
+        redb::TableDefinition::new("submission_claims");
+    let cap = usize::try_from(count).unwrap_or(0);
+    let mut boundaries = Vec::with_capacity(cap);
+    let mut claim_refs = Vec::with_capacity(cap);
+    let wtxn = db.begin_write().map_err(|e| format!("begin_write: {e}"))?;
+    {
+        let mut sagas = wtxn
+            .open_table(sagas_tbl)
+            .map_err(|e| format!("open sagas: {e}"))?;
+        let mut receipts = wtxn
+            .open_table(receipt_tbl)
+            .map_err(|e| format!("open receipts: {e}"))?;
+        let mut claims = wtxn
+            .open_table(claims_tbl)
+            .map_err(|e| format!("open claims: {e}"))?;
+
+        for i in 0..count {
+            let bound = bound_tx_hash.map_or_else(Vec::new, |h| vec![h]);
+            let (saga, rcpt, claim_rec) =
+                make_test_saga_and_claim(i, execution_id, bound, now, expires_at);
+            let saga_json = serde_json::to_vec(&saga).map_err(|e| format!("enc saga: {e}"))?;
+            let rcpt_json = serde_json::to_vec(&rcpt).map_err(|e| format!("enc rcpt: {e}"))?;
+            let claim_json =
+                serde_json::to_vec(&claim_rec).map_err(|e| format!("enc claim: {e}"))?;
+            let _ = sagas
+                .insert(&saga.saga_id.0, saga_json.as_slice())
+                .map_err(|e| format!("ins saga: {e}"))?;
+            let _ = receipts
+                .insert(&rcpt.receipt_key.0, rcpt_json.as_slice())
+                .map_err(|e| format!("ins rcpt: {e}"))?;
+            let _ = claims
+                .insert(&saga.saga_id.0, claim_json.as_slice())
+                .map_err(|e| format!("ins claim: {e}"))?;
+            boundaries.push(saga.boundary_id);
+            claim_refs.push(crate::journal::PersistedBoundaryClaimRef {
+                boundary_id: saga.boundary_id,
+                saga_id: saga.saga_id,
+                claim_id: claim_rec.claim_id,
+                approval_expires_at_unix_secs: expires_at,
+                approved_spend_amount: claim_rec.approved_spend_amount,
+            });
+        }
+    }
+    wtxn.commit().map_err(|e| format!("commit: {e}"))?;
+    drop(db);
+    let store = CrossChainSagaStore::open(db_path).map_err(|e| format!("open store: {e}"))?;
+    store
+        .verify_store_invariants()
+        .map_err(|e| format!("invariants: {e}"))?;
+    Ok((store, boundaries, claim_refs))
+}
+
+#[cfg(test)]
+fn make_recovery_entry(
+    execution_id: ExecutionId,
+    raw_tx_digest: B256,
+    required_boundaries: Vec<BoundaryId>,
+    boundary_claim_refs: Vec<crate::journal::PersistedBoundaryClaimRef>,
+    now: u64,
+    expires_at: u64,
+) -> JournalEntry {
+    JournalEntry {
+        schema_version: CURRENT_JOURNAL_SCHEMA_VERSION,
+        execution_id,
+        tx_index: 0,
+        total_bundle_txs: 1,
+        chain: Chain::Base,
+        sender: Address::repeat_byte(0x22),
+        nonce: 7,
+        tx_envelope_hash: B256::repeat_byte(0x88),
+        raw_tx_digest,
+        raw_eip2718: vec![0x02, 0xc0],
+        bundle_expires_at_unix_secs: expires_at,
+        approval_expires_at_unix_secs: expires_at,
+        wave: 1,
+        required_boundaries,
+        boundary_claim_refs,
+        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: 100_000_000,
+        approved_fee_ceiling: None,
+        created_at_unix_secs: now,
+        updated_at_unix_secs: now,
+        state: TxJournalState::ReservedPendingBroadcast,
+        executable: None,
+        superseded_attempts: Vec::new(),
+        submission_rail: SubmissionRail::PublicRpc,
+    }
+}
+
+#[cfg(test)]
+fn digest_recovery_batch(batch: &RecoveryClaimBatch<'_>) -> B256 {
+    let mut buf = Vec::with_capacity(batch.all_claims.len().saturating_mul(68).saturating_add(2));
+    buf.push(u8::from(batch.has_unbound));
+    buf.push(u8::from(batch.has_unbound_replacement));
+    for c in &batch.all_claims {
+        buf.extend_from_slice(&c.boundary.0.to_be_bytes());
+        buf.extend_from_slice(c.saga.as_slice());
+        buf.extend_from_slice(c.claim.as_slice());
+    }
+    keccak256(&buf)
+}
+
+#[cfg(test)]
+#[test]
+fn collect_recovery_claim_batch_matches_aligned_and_reversed_multi_boundary_claims()
+-> Result<(), String> {
+    let now = 1_764_370_500u64;
+    let expires_at = now.saturating_add(600);
+    let exec_id = ExecutionId(B256::repeat_byte(0x11));
+    let tx_digest = B256::repeat_byte(0x99);
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+
+    let (store, boundaries, claim_refs) = seed_recovery_claim_fixture(
+        &dir.path().join("multi64.redb"),
+        64,
+        exec_id,
+        Some(tx_digest),
+        now,
+        expires_at,
+    )?;
+    let mut reversed_refs = claim_refs.clone();
+    reversed_refs.reverse();
+
+    let aligned_entry = make_recovery_entry(
+        exec_id,
+        tx_digest,
+        boundaries.clone(),
+        claim_refs,
+        now,
+        expires_at,
+    );
+    let reversed_entry = make_recovery_entry(
+        exec_id,
+        tx_digest,
+        boundaries.clone(),
+        reversed_refs,
+        now,
+        expires_at,
+    );
+
+    let aligned_batch = collect_recovery_claim_batch(exec_id, &aligned_entry, Some(&store), now)
+        .map_err(|e| format!("aligned batch: {e}"))?;
+    let reversed_batch = collect_recovery_claim_batch(exec_id, &reversed_entry, Some(&store), now)
+        .map_err(|e| format!("reversed batch: {e}"))?;
+
+    if aligned_batch.all_claims.len() != 64 || reversed_batch.all_claims.len() != 64 {
+        return Err(String::from("expected 64 recovery claims"));
+    }
+    if digest_recovery_batch(&aligned_batch) != digest_recovery_batch(&reversed_batch) {
+        return Err(String::from(
+            "aligned and reversed recovery claim batches must produce identical digests",
+        ));
+    }
+    for (idx, target) in aligned_batch.all_claims.iter().enumerate() {
+        if Some(&target.boundary) != boundaries.get(idx) {
+            return Err(format!("boundary order mismatch at {idx}"));
+        }
+    }
+    if aligned_batch.has_unbound || aligned_batch.has_unbound_replacement {
+        return Err(String::from("bound claims must not flag unbound state"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn collect_recovery_claim_batch_handles_missing_expired_and_binding_states() -> Result<(), String> {
+    let now = 1_764_370_500u64;
+    let expires_at = now.saturating_add(600);
+    let exec_id = ExecutionId(B256::repeat_byte(0x11));
+    let tx_digest = B256::repeat_byte(0x99);
+    let prior_digest = B256::repeat_byte(0x88);
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+
+    // 1. Missing store, missing boundary, expired approval, and unrelated tx hash fail closed.
+    let (store, boundaries, claim_refs) = seed_recovery_claim_fixture(
+        &dir.path().join("errors.redb"),
+        4,
+        exec_id,
+        Some(prior_digest),
+        now,
+        expires_at,
+    )?;
+    let entry_ok = make_recovery_entry(
+        exec_id,
+        prior_digest,
+        boundaries.clone(),
+        claim_refs.clone(),
+        now,
+        expires_at,
+    );
+    if !matches!(
+        collect_recovery_claim_batch(exec_id, &entry_ok, None, now),
+        Err(ExecError::MissingBoundaryReservation { boundary_id }) if boundary_id == BoundaryId(1)
+    ) {
+        return Err(String::from(
+            "missing store must return MissingBoundaryReservation",
+        ));
+    }
+
+    let mut missing_refs = claim_refs.clone();
+    if let (Some(first), Some(last)) = (missing_refs.first().copied(), missing_refs.last_mut()) {
+        *last = first;
+    }
+    let entry_missing = make_recovery_entry(
+        exec_id,
+        prior_digest,
+        boundaries.clone(),
+        missing_refs,
+        now,
+        expires_at,
+    );
+    if !matches!(
+        collect_recovery_claim_batch(exec_id, &entry_missing, Some(&store), now),
+        Err(ExecError::MissingBoundaryReservation { boundary_id }) if boundary_id == BoundaryId(4)
+    ) {
+        return Err(String::from(
+            "missing boundary ref must return MissingBoundaryReservation(4)",
+        ));
+    }
+
+    if !matches!(
+        collect_recovery_claim_batch(exec_id, &entry_ok, Some(&store), expires_at),
+        Err(ExecError::InvalidBoundaryReservation { boundary_id, .. }) if boundary_id == BoundaryId(1)
+    ) {
+        return Err(String::from("expired boundary must fail closed"));
+    }
+
+    // 2. Replacement binding via `superseded_attempts` sets `has_unbound_replacement`.
+    let mut entry_repl =
+        make_recovery_entry(exec_id, tx_digest, boundaries, claim_refs, now, expires_at);
+    if !matches!(
+        collect_recovery_claim_batch(exec_id, &entry_repl, Some(&store), now),
+        Err(ExecError::InvalidBoundaryReservation { boundary_id, .. }) if boundary_id == BoundaryId(1)
+    ) {
+        return Err(String::from("unrelated bound tx hash must fail closed"));
+    }
+    entry_repl
+        .superseded_attempts
+        .push(crate::journal::SupersededAttempt {
+            tx_hash: prior_digest,
+            kind: AttemptKind::Submit,
+            max_fee_per_gas: 900_000_000,
+            max_priority_fee_per_gas: 90_000_000,
+        });
+    let repl_batch = collect_recovery_claim_batch(exec_id, &entry_repl, Some(&store), now)
+        .map_err(|e| format!("replacement batch: {e}"))?;
+    if repl_batch.has_unbound || !repl_batch.has_unbound_replacement {
+        return Err(String::from(
+            "superseded attempt must set has_unbound_replacement",
+        ));
+    }
+
+    // 3. Unbound claims set `has_unbound`.
+    let (unbound_store, ub_bounds, ub_refs) = seed_recovery_claim_fixture(
+        &dir.path().join("unbound.redb"),
+        4,
+        exec_id,
+        None,
+        now,
+        expires_at,
+    )?;
+    let entry_ub = make_recovery_entry(exec_id, tx_digest, ub_bounds, ub_refs, now, expires_at);
+    let ub_batch = collect_recovery_claim_batch(exec_id, &entry_ub, Some(&unbound_store), now)
+        .map_err(|e| format!("unbound batch: {e}"))?;
+    if !ub_batch.has_unbound || ub_batch.has_unbound_replacement {
+        return Err(String::from("unbound claims must set has_unbound"));
+    }
+    Ok(())
 }
 
 fn collect_recovery_bundle_raw_txs(
