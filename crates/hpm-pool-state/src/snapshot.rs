@@ -135,25 +135,95 @@ const ALL_PROTOCOLS_MASK: u16 = (1u16 << PoolKindTag::COUNT) - 1;
 
 impl PoolBitmaps {
     /// Rebuilds base `active_pools`, `by_protocol`, and `hook_safe_pools` directly from a
-    /// [`PoolGraphCsr`]'s locators.
+    /// [`PoolGraphCsr`]'s locators using packed LSB0 bitplanes (`RoaringBitmap::from_lsb0_bytes`),
+    /// eliminating per-pool binary searches and incremental `ArrayContainer` reallocations.
+    ///
+    /// Because `csr.pool_locator` is dense and indexed strictly monotonically by `PoolId(idx)`
+    /// (`0..count`), every bitplane index is unique and in-order across both `hi16 == 0`
+    /// (stack-resident up to `65_536` pools) and `hi16 > 0` (heap-promoted beyond `65_536`),
+    /// falling back to direct `.insert(pid)` if `count > MAX_BITPLANE_POOLS`.
     #[must_use]
     pub fn from_csr(csr: &PoolGraphCsr) -> Self {
-        let mut out = Self::default();
+        const MAX_BITPLANE_POOLS: usize = 1usize << 30;
+        const STACK_BYTES: usize = 8_192;
+
+        let count = csr.pool_locator.len();
+        if count == 0 {
+            return Self::default();
+        }
+        if count > MAX_BITPLANE_POOLS {
+            let mut out = Self::default();
+            for (idx, locator) in csr.pool_locator.iter().enumerate() {
+                let Ok(pid) = u32::try_from(idx) else {
+                    break;
+                };
+                if let Some(proto_bm) = out.by_protocol.get_mut(locator.protocol_tag.index()) {
+                    proto_bm.insert(pid);
+                }
+                if locator.flags.contains(PoolFlags::ACTIVE)
+                    && locator.flags.contains(PoolFlags::VERIFIED_CODEHASH)
+                    && !locator.flags.contains(PoolFlags::PAUSED)
+                {
+                    out.active_pools.insert(pid);
+                }
+                if locator.flags.contains(PoolFlags::HOOK_SAFE) {
+                    out.hook_safe_pools.insert(pid);
+                }
+            }
+            return out;
+        }
+
+        let byte_len = count.saturating_add(7) >> 3;
+        let mut active_stack = [0u8; STACK_BYTES];
+        let mut hook_stack = [0u8; STACK_BYTES];
+        let mut active_heap = Vec::new();
+        let mut hook_heap = Vec::new();
+        let active_bits: &mut [u8] = if byte_len <= STACK_BYTES {
+            active_stack.get_mut(..byte_len).unwrap_or(&mut [])
+        } else {
+            active_heap.resize(byte_len, 0u8);
+            active_heap.as_mut_slice()
+        };
+        let hook_bits: &mut [u8] = if byte_len <= STACK_BYTES {
+            hook_stack.get_mut(..byte_len).unwrap_or(&mut [])
+        } else {
+            hook_heap.resize(byte_len, 0u8);
+            hook_heap.as_mut_slice()
+        };
+        let mut proto_bits: [Option<Vec<u8>>; PoolKindTag::COUNT] = core::array::from_fn(|_| None);
+
         for (idx, locator) in csr.pool_locator.iter().enumerate() {
-            let Ok(pid) = u32::try_from(idx) else {
-                break;
-            };
-            if let Some(proto_bm) = out.by_protocol.get_mut(locator.protocol_tag.index()) {
-                proto_bm.insert(pid);
+            let byte_idx = idx >> 3;
+            let bit_mask = 1u8 << (idx & 7);
+            let tag_idx = locator.protocol_tag.index();
+            if let Some(slot) = proto_bits.get_mut(tag_idx) {
+                let buf = slot.get_or_insert_with(|| vec![0u8; byte_len]);
+                if let Some(b) = buf.get_mut(byte_idx) {
+                    *b |= bit_mask;
+                }
             }
             if locator.flags.contains(PoolFlags::ACTIVE)
                 && locator.flags.contains(PoolFlags::VERIFIED_CODEHASH)
                 && !locator.flags.contains(PoolFlags::PAUSED)
+                && let Some(b) = active_bits.get_mut(byte_idx)
             {
-                out.active_pools.insert(pid);
+                *b |= bit_mask;
             }
-            if locator.flags.contains(PoolFlags::HOOK_SAFE) {
-                out.hook_safe_pools.insert(pid);
+            if locator.flags.contains(PoolFlags::HOOK_SAFE)
+                && let Some(b) = hook_bits.get_mut(byte_idx)
+            {
+                *b |= bit_mask;
+            }
+        }
+
+        let mut out = Self {
+            active_pools: RoaringBitmap::from_lsb0_bytes(0, active_bits),
+            hook_safe_pools: RoaringBitmap::from_lsb0_bytes(0, hook_bits),
+            ..Self::default()
+        };
+        for (dst, src) in out.by_protocol.iter_mut().zip(proto_bits.iter()) {
+            if let Some(buf) = src {
+                *dst = RoaringBitmap::from_lsb0_bytes(0, buf.as_slice());
             }
         }
         out
@@ -271,6 +341,125 @@ impl PoolBitmaps {
             acc &= bm;
         }
         acc
+    }
+}
+
+#[cfg(test)]
+mod pool_bitmaps_from_csr_tests {
+    use super::*;
+    use crate::ids::PoolLocator;
+    use alloy_primitives::{B256, keccak256};
+
+    fn reference_from_csr(csr: &PoolGraphCsr) -> PoolBitmaps {
+        let mut out = PoolBitmaps::default();
+        for (idx, locator) in csr.pool_locator.iter().enumerate() {
+            let Ok(pid) = u32::try_from(idx) else {
+                break;
+            };
+            if let Some(proto_bm) = out.by_protocol.get_mut(locator.protocol_tag.index()) {
+                proto_bm.insert(pid);
+            }
+            if locator.flags.contains(PoolFlags::ACTIVE)
+                && locator.flags.contains(PoolFlags::VERIFIED_CODEHASH)
+                && !locator.flags.contains(PoolFlags::PAUSED)
+            {
+                out.active_pools.insert(pid);
+            }
+            if locator.flags.contains(PoolFlags::HOOK_SAFE) {
+                out.hook_safe_pools.insert(pid);
+            }
+        }
+        out
+    }
+
+    fn roaring_keccak(bm: &RoaringBitmap) -> B256 {
+        let mut bytes = Vec::with_capacity(bm.serialized_size());
+        bm.serialize_into(&mut bytes)
+            .expect("roaring serialize_into must succeed");
+        keccak256(&bytes)
+    }
+
+    fn assert_bitmaps_exact_keccak_parity(actual: &PoolBitmaps, expected: &PoolBitmaps) {
+        assert_eq!(actual.active_pools, expected.active_pools);
+        assert_eq!(
+            roaring_keccak(&actual.active_pools),
+            roaring_keccak(&expected.active_pools)
+        );
+        assert_eq!(actual.hook_safe_pools, expected.hook_safe_pools);
+        assert_eq!(
+            roaring_keccak(&actual.hook_safe_pools),
+            roaring_keccak(&expected.hook_safe_pools)
+        );
+        for (a_proto, e_proto) in actual.by_protocol.iter().zip(expected.by_protocol.iter()) {
+            assert_eq!(a_proto, e_proto);
+            assert_eq!(roaring_keccak(a_proto), roaring_keccak(e_proto));
+        }
+    }
+
+    fn build_csr_with_pattern(count: usize, sparse_stride: Option<usize>) -> PoolGraphCsr {
+        let mut pool_locator = Vec::with_capacity(count);
+        for idx in 0..count {
+            let tag = PoolKindTag::ALL
+                .get(idx % PoolKindTag::COUNT)
+                .copied()
+                .unwrap_or(PoolKindTag::UniV2);
+            let flags = sparse_stride.map_or_else(
+                || {
+                    let mut bits = 0u8;
+                    if idx % 3 != 0 {
+                        bits |= PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH;
+                    }
+                    if idx % 11 == 0 {
+                        bits |= PoolFlags::PAUSED;
+                    }
+                    if idx % 5 == 0 {
+                        bits |= PoolFlags::HOOK_SAFE;
+                    }
+                    PoolFlags::new(bits)
+                },
+                |stride| {
+                    if idx % stride == 0 || idx == 65_535 || idx == 65_536 {
+                        PoolFlags::new(
+                            PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+                        )
+                    } else {
+                        PoolFlags::new(PoolFlags::PAUSED)
+                    }
+                },
+            );
+            pool_locator.push(PoolLocator {
+                protocol_tag: tag,
+                flags,
+                row_index: u32::try_from(idx).expect("idx fits u32"),
+            });
+        }
+        PoolGraphCsr {
+            num_pools: u32::try_from(count).expect("count fits u32"),
+            pool_locator,
+            ..PoolGraphCsr::default()
+        }
+    }
+
+    #[test]
+    fn from_csr_bitplane_keccak_parity_across_scales_and_hi16_boundaries() {
+        for count in [0usize, 1, 7, 8, 9, 2_000, 50_000, 65_536, 65_537, 70_000] {
+            let csr = build_csr_with_pattern(count, None);
+            let actual = PoolBitmaps::from_csr(&csr);
+            let expected = reference_from_csr(&csr);
+            assert_bitmaps_exact_keccak_parity(&actual, &expected);
+        }
+    }
+
+    #[test]
+    fn from_csr_bitplane_sparse_non_contiguous_across_hi16_boundary() {
+        // Sparse active & hook-safe entries straddling container boundary 65_535 / 65_536.
+        let csr = build_csr_with_pattern(70_123, Some(1_009));
+        let actual = PoolBitmaps::from_csr(&csr);
+        let expected = reference_from_csr(&csr);
+        assert_bitmaps_exact_keccak_parity(&actual, &expected);
+        assert!(actual.active_pools.contains(65_535));
+        assert!(actual.active_pools.contains(65_536));
+        assert!(actual.hook_safe_pools.contains(65_536));
     }
 }
 
