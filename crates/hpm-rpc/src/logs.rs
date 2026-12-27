@@ -95,17 +95,17 @@ impl LogScanRequest {
 /// (which should back off and retry rather than halving the `eth_getLogs` block range).
 #[must_use]
 pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
-    // Checked first: eRPC adds the requested range to this error, whose digits can contain "429".
-    if names_erpc_range_cap(err_msg) {
-        return false;
-    }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("rate-limit")
         || lower.contains("rate limit")
         || lower.contains("ratelimit")
         || lower.contains("too many requests")
         || lower.contains("compute units per second")
-        || lower.contains("429")
+        || lower.contains("http error 429")
+        // eRPC's own refusals carry the size of the query, whose digits say nothing.
+        || (lower.contains("429")
+            && !names_erpc_range_cap(err_msg)
+            && !names_erpc_filter_cap(err_msg))
 }
 
 /// Returns `true` for eRPC's refusal of a range above its own `getLogsMaxAllowedRange` (30,000
@@ -115,22 +115,22 @@ fn names_erpc_range_cap(err_msg: &str) -> bool {
         || err_msg.contains("getLogs request exceeded max allowed range")
 }
 
-/// Returns `true` for eRPC's "query too large" code. eRPC also sends it for too many addresses or
-/// topics, which a smaller range would not cure.
-fn is_erpc_large_range_error(err_msg: &str) -> bool {
-    err_msg.contains("error code -32012")
-        && !err_msg.contains("exceeded max allowed addresses")
-        && !err_msg.contains("exceeded max allowed topics")
+/// Returns `true` for eRPC's refusal of too many addresses or topics, which neither waiting nor a
+/// smaller range would cure.
+fn names_erpc_filter_cap(err_msg: &str) -> bool {
+    err_msg.contains("getLogs request exceeded max allowed addresses")
+        || err_msg.contains("getLogs request exceeded max allowed topics")
 }
 
 /// Returns `true` if an upstream JSON-RPC error string indicates a log range or response-size
 /// limit that should trigger deterministic chunk halving.
 #[must_use]
 pub fn is_log_limit_error(err_msg: &str) -> bool {
-    if is_log_rate_limit_error(err_msg) {
+    if is_log_rate_limit_error(err_msg) || names_erpc_filter_cap(err_msg) {
         return false;
     }
-    if names_erpc_range_cap(err_msg) || is_erpc_large_range_error(err_msg) {
+    // -32012 is eRPC's "query too large" code, also for limits that an upstream reported.
+    if names_erpc_range_cap(err_msg) || err_msg.contains("error code -32012") {
         return true;
     }
     let lower = err_msg.to_ascii_lowercase();
@@ -1443,12 +1443,23 @@ mod tests {
             assert!(!is_log_rate_limit_error(&detail), "{detail}");
             assert!(!is_log_transient_timeout_error(&detail), "{detail}");
         }
-        for unsplittable in ["addresses", "topics"] {
+        // Neither a retry nor a smaller range cures these, whatever number they carry.
+        for (unsplittable, count) in [("addresses", 413), ("addresses", 429), ("topics", 429)] {
             let detail = refusal(
                 &format!("getLogs request exceeded max allowed {unsplittable}"),
-                "",
+                &format!("\"requested\":{count}"),
             );
             assert!(!is_log_limit_error(&detail), "{detail}");
+            assert!(!is_log_rate_limit_error(&detail), "{detail}");
+        }
+        // Throttling wins when a gateway wraps both reasons in one error.
+        let range_cap = refusal("getLogs request exceeded max allowed range", "");
+        for throttled in [
+            format!("error code -32005: rate-limit exceeded, data: {range_cap}"),
+            format!("HTTP error 429 with body: {range_cap}"),
+        ] {
+            assert!(is_log_rate_limit_error(&throttled), "{throttled}");
+            assert!(!is_log_limit_error(&throttled), "{throttled}");
         }
         let upstream = refusal("query spans too much", "");
         assert!(is_log_limit_error(&upstream) && !is_block_range_hard_cap_error(&upstream));
