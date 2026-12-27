@@ -22,6 +22,21 @@
 #     so eRPC automatically routes historical analytics queries to them AND
 #     caches finalized historical responses permanently (ttl: 0).
 #
+# Who votes (2 of 3 consensus, fail closed; CI enforces both rules):
+#   Log reads: archives alone vote on eth_getLogs. eRPC can pick a recent-only
+#   upstream as a voter for an old range, reject it locally, and cancel the
+#   archive requests in flight.
+#   Every other quorum method: at most one recent-only upstream per chain. Two
+#   of them can both answer "missing trie node", or null for an old receipt,
+#   agree with each other and outvote the one archive picked with them.
+#   Arbitrum has no archive upstream and is exempt: its old reads fail.
+#   Cost: a log read needs two healthy archives, also at the tip, and Optimism
+#   has exactly two. A read that ends above a lagging archive's head can fail
+#   until that archive catches up. Other quorum reads on Ethereum have four voters.
+#   Checked on eRPC 0.7.0, the version docker-compose.erpc.yml pins. The older
+#   build that infra/docker/reth pins still picks an upstream that does not
+#   allow the method, so its configs keep the default lists.
+#
 # Swapping to self-hosted Reth / Base-Reth nodes:
 #   Uncomment the `local-reth-*` upstream blocks below. eRPC's rolling latency
 #   and error scorer promotes local nodes automatically with public fallback.
@@ -181,7 +196,7 @@ projects:
         - "eth_sendRawTransaction"
         - "net_version"
         - "web3_clientVersion"
-      ignoreMethods:
+      ignoreMethods: &blocked-methods
         - "*"
         - "eth_sendTransaction"
         - "eth_sign*"
@@ -411,6 +426,29 @@ projects:
         type: evm
         endpoint: https://ethereum-rpc.publicnode.com
         rateLimitBudget: publicnode-budget
+        # Defaults minus eth_getLogs: see "Who votes" in the header.
+        allowMethods: &recent-only-methods
+          - "eth_blockNumber"
+          - "eth_call"
+          - "eth_chainId"
+          - "eth_estimateGas"
+          - "eth_feeHistory"
+          - "eth_gasPrice"
+          - "eth_getBalance"
+          - "eth_getBlockByHash"
+          - "eth_getBlockByNumber"
+          - "eth_getBlockReceipts"
+          - "eth_getCode"
+          - "eth_getProof"
+          - "eth_getStorageAt"
+          - "eth_getTransactionByHash"
+          - "eth_getTransactionCount"
+          - "eth_getTransactionReceipt"
+          - "eth_maxPriorityFeePerGas"
+          - "eth_sendRawTransaction"
+          - "net_version"
+          - "web3_clientVersion"
+        ignoreMethods: *blocked-methods
         evm:
           chainId: 1
           statePollerInterval: 6s
@@ -427,6 +465,23 @@ projects:
         type: evm
         endpoint: https://eth.rpc.blxrbdn.com
         rateLimitBudget: fallback-public-budget
+        # Second recent-only upstream on this chain: no quorum methods, see "Who votes".
+        allowMethods:
+          - "eth_blockNumber"
+          - "eth_chainId"
+          - "eth_estimateGas"
+          - "eth_feeHistory"
+          - "eth_gasPrice"
+          - "eth_getBalance"
+          - "eth_getBlockByNumber"
+          - "eth_getBlockReceipts"
+          - "eth_getProof"
+          - "eth_getTransactionByHash"
+          - "eth_maxPriorityFeePerGas"
+          - "eth_sendRawTransaction"
+          - "net_version"
+          - "web3_clientVersion"
+        ignoreMethods: *blocked-methods
         evm:
           chainId: 1
           statePollerInterval: 6s
@@ -484,6 +539,8 @@ projects:
         type: evm
         endpoint: https://base-rpc.publicnode.com
         rateLimitBudget: publicnode-budget
+        allowMethods: *recent-only-methods
+        ignoreMethods: *blocked-methods
         evm:
           chainId: 8453
           maxAvailableRecentBlocks: 128
@@ -524,6 +581,8 @@ projects:
         type: evm
         endpoint: https://optimism-rpc.publicnode.com
         rateLimitBudget: publicnode-budget
+        allowMethods: *recent-only-methods
+        ignoreMethods: *blocked-methods
         evm:
           chainId: 10
           maxAvailableRecentBlocks: 128

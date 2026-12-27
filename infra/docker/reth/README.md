@@ -31,6 +31,8 @@ Runs four healthy services + one-shot `reth-init`:
 | `anvil-base` | `hpm-anvil-base` | `http://127.0.0.1:18548` | Clean Base Mainnet fork (`chainId=8453`, `--network base`) auto-pinned to live `latest - 10` via `erpc /sim/evm/8453` (zero state-cheat flags) |
 
 > Override `ERPC_FORK_LAB_CONFIG=../erpc/erpc.yaml` to mount the canonical repo `infra/erpc/erpc.yaml` directly without the `sim` project.
+>
+> Most Ethereum quorum reads (`eth_call`, `eth_getLogs` and others) and most Base and Optimism log reads fail in that mode, also at the tip. `erpc.yaml` keeps some upstreams out of some votes with their own `allowMethods`, which the eRPC build pinned in `Dockerfile.erpc` does not take into account when it picks voters.
 
 ### Profile B: `minimal-l1` (Alias: `mainnet-minimal`, Opt-In Production L1)
 

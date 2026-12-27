@@ -544,48 +544,48 @@ jobs:
                   return h1 == h2 and (ns1 is None or ns2 is None or ns1 == ns2)
               return False
 
-          # Chains with too few archives for a log quorum: old eth_getLogs fails there whoever votes.
+          # Chains with too few archives for a quorum: old reads fail there whoever votes.
           NO_ARCHIVE_CHAINS = {42161}
+          QUORUM_READS = (
+              "eth_call", "eth_getCode", "eth_getStorageAt", "eth_getTransactionCount",
+              "eth_getTransactionReceipt", "eth_getBlockByHash",
+          )
 
-          def validate_log_voters(label, proj):
-              """Archives alone vote on eth_getLogs: a recent-only voter (maxAvailableRecentBlocks) rejects old
-              ranges locally and makes eRPC cancel the archive requests in flight."""
+          def validate_recent_voters(label, proj):
+              """Limit recent-only voters (maxAvailableRecentBlocks) so that archives decide old reads.
+              eth_getLogs: none, because eRPC rejects one locally and cancels the archive requests in flight.
+              Other quorum reads: too few to agree among themselves or to leave the archives without a quorum."""
               pid = proj.get("id")
               default_allowed = (proj.get("upstreamDefaults") or {}).get("allowMethods") or []
               for net in proj.get("networks") or []:
                   nid = (net.get("evm") or {}).get("chainId")
                   scope = f"{label} ({pid} chain={nid})"
+                  ups = [up for up in proj.get("upstreams") or [] if (up.get("evm") or {}).get("chainId") == nid]
+                  recents = [up for up in ups if up["evm"].get("maxAvailableRecentBlocks")]
+                  archives = [up for up in ups if up not in recents]
                   raw_fs = net.get("failsafe") or (proj.get("networkDefaults") or {}).get("failsafe")
-                  thresholds = [
-                      fs["consensus"]["agreementThreshold"]
-                      for fs in normalize_failsafes(raw_fs, scope)
-                      if fs.get("consensus") and parse_match_method(fs.get("matchMethod"), scope)("eth_getLogs")
-                  ]
-                  if not thresholds:
-                      continue
-                  archives, recents = [], []
-                  for up in proj.get("upstreams") or []:
-                      if (up.get("evm") or {}).get("chainId") != nid:
-                          continue
-                      votes = "eth_getLogs" in up.get("allowMethods", default_allowed)
-                      tier = recents if up["evm"].get("maxAvailableRecentBlocks") else archives
-                      tier.append((up.get("id"), votes))
-                  archive_voters = [uid for uid, votes in archives if votes]
-                  recent_voters = [uid for uid, votes in recents if votes]
-                  if nid in NO_ARCHIVE_CHAINS:
-                      assert len(archives) < max(thresholds), (
-                          f"{scope}: archives {[uid for uid, _ in archives]} can now form a log quorum; "
-                          f"remove the chain from NO_ARCHIVE_CHAINS"
-                      )
-                      continue
-                  assert len(archive_voters) >= max(thresholds), (
-                      f"{scope}: only {len(archive_voters)} archive upstreams serve eth_getLogs, "
-                      f"need >= {max(thresholds)} for consensus agreementThreshold"
-                  )
-                  assert not recent_voters, (
-                      f"{scope}: recent-only upstreams {recent_voters} must not allow eth_getLogs "
-                      f"(set excludeMethods in infra/helm/hpm-stack/values.yaml)"
-                  )
+                  for method in ("eth_getLogs", *QUORUM_READS):
+                      voters = lambda tier: [up.get("id") for up in tier if method in up.get("allowMethods", default_allowed)]
+                      for fs in normalize_failsafes(raw_fs, scope):
+                          cons = fs.get("consensus")
+                          if not cons or not parse_match_method(fs.get("matchMethod"), scope)(method):
+                              continue
+                          need, picked = cons["agreementThreshold"], cons["maxParticipants"]
+                          if nid in NO_ARCHIVE_CHAINS:
+                              assert len(archives) < need, (
+                                  f"{scope}: archives {[up.get('id') for up in archives]} can now form a quorum; "
+                                  f"remove the chain from NO_ARCHIVE_CHAINS"
+                              )
+                              continue
+                          assert len(voters(archives)) >= need, (
+                              f"{scope}: only {len(voters(archives))} archive upstreams serve {method}, "
+                              f"need >= {need} for consensus agreementThreshold"
+                          )
+                          limit = 0 if method == "eth_getLogs" else max(0, min(need - 1, picked - need))
+                          assert len(voters(recents)) <= limit, (
+                              f"{scope}: recent-only upstreams {voters(recents)} allow {method}, at most {limit} may "
+                              f"(set allowMethods without it, or excludeMethods in the Helm values)"
+                          )
 
           def validate_erpc(label, cfg, default_ns=None):
               assert isinstance(cfg, dict) and cfg.get("projects"), f"{label}: invalid erpc.yaml root"
@@ -696,10 +696,8 @@ jobs:
           assert len(configs) == 4, f"Expected 4 eRPC configs, found {len(configs)}"
           for label, cfg, default_ns in configs:
               validate_erpc(label, cfg, default_ns)
-              # infra/erpc/erpc.yaml still lets its recent-only upstreams vote on eth_getLogs.
-              if label != "infra/erpc/erpc.yaml":
-                  for proj in cfg["projects"]:
-                      validate_log_voters(label, proj)
+              for proj in cfg["projects"]:
+                  validate_recent_voters(label, proj)
           PY
       - name: Validate Static Kubernetes Manifests via kubeconform
         if: hashFiles('infra/k8s/**/*.yaml', 'infra/k8s/**/*.yml') != ''
