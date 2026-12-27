@@ -1399,7 +1399,7 @@ pub(crate) fn search_active_sets(
     gate: &BudgetGate<'_>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
     let mut pricer = ResolvedGasPricer::new(pricing_snapshot);
-    let mut model_cache = Stage3PathModelCache::new(amount_in);
+    let mut model_cache = Stage3PathModelCache::with_slippage(amount_in, max_slippage_bps);
     let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
     search_active_sets_with_caches(
         snapshot,
