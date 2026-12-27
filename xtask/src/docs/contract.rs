@@ -1217,7 +1217,7 @@ fn scan_markdown_jsx_parallel(
     dist_public: &Path,
     files: &[PathBuf],
 ) -> Result<Vec<String>, String> {
-    let workers = std::thread::available_parallelism()
+    let workers = thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(16)
         .min(files.len());
@@ -1237,7 +1237,7 @@ fn scan_markdown_jsx_parallel(
     }
 
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let per_worker: Vec<Vec<IndexedJsxCheck>> = std::thread::scope(|scope| {
+    let per_worker: Vec<Vec<IndexedJsxCheck>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(|| {

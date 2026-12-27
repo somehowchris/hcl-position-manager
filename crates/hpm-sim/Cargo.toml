@@ -38,6 +38,7 @@ hpm-routing.workspace = true
 hpm-rpc.workspace = true
 parking_lot.workspace = true
 revm.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
@@ -45,7 +46,6 @@ tokio.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
-smallvec.workspace = true
 
 [[bench]]
 name = "revm_sim_bench"

@@ -1309,12 +1309,12 @@ enum PinSlot<'a> {
 /// Single-allocation `O(P)` index over `BoundCall::pins` preserving exact linear conflict and
 /// deduplication semantics.
 struct PinIndex<'a> {
-    by_address: std::collections::HashMap<Address, PinSlot<'a>>,
+    by_address: HashMap<Address, PinSlot<'a>>,
 }
 
 impl<'a> PinIndex<'a> {
     fn build(pins: &'a [(Address, CodeIdentity)]) -> Self {
-        let mut by_address = std::collections::HashMap::with_capacity(pins.len());
+        let mut by_address = HashMap::with_capacity(pins.len());
         for (address, pin) in pins {
             match by_address.entry(*address) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
