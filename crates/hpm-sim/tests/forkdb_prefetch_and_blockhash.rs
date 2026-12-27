@@ -145,6 +145,13 @@ struct MockRpcBehavior {
     /// When non-zero, `eth_getBlockByNumber(n)` returns a forked block for heights in
     /// `[reorg_fork_floor, head.number - 1]`.
     reorg_fork_floor: AtomicU64,
+    /// When non-zero, `eth_getBlockByNumber(tamper_parent_height)` preserves the canonical
+    /// `block_hash` and `block_number` while tampering `parent_hash` according to
+    /// `tamper_parent_mode` (`1` = arbitrary forged hash, `2` = zero hash, `3` = self hash).
+    tamper_parent_height: AtomicU64,
+    tamper_parent_mode: AtomicUsize,
+    /// When non-zero, `eth_getBlockByNumber(drop_block_height)` returns `null`.
+    drop_block_height: AtomicU64,
 }
 
 impl Default for MockRpcBehavior {
@@ -155,6 +162,9 @@ impl Default for MockRpcBehavior {
             non_canonical_reads: AtomicBool::new(false),
             fault_every_n: AtomicUsize::new(0),
             reorg_fork_floor: AtomicU64::new(0),
+            tamper_parent_height: AtomicU64::new(0),
+            tamper_parent_mode: AtomicUsize::new(0),
+            drop_block_height: AtomicU64::new(0),
         }
     }
 }
@@ -485,17 +495,36 @@ fn handle_single_rpc(state: &MockRpcState, item: &Value) -> Value {
                 u64::from_str_radix(num_str.trim_start_matches("0x"), 16).unwrap_or(0)
             };
             let fork_floor = state.behavior.reorg_fork_floor.load(Ordering::Acquire);
-            state.blocks_by_number.get(&num).map_or(Value::Null, |blk| {
-                if fork_floor > 0 && num >= fork_floor && num < state.head.number {
-                    let mut forked = blk.clone();
-                    forked.hash = keccak256([b"orphaned".as_slice(), blk.hash.as_slice()].concat());
-                    forked.parent_hash =
-                        keccak256([b"orphaned-p".as_slice(), blk.parent_hash.as_slice()].concat());
-                    block_to_json(&forked)
-                } else {
-                    block_to_json(blk)
-                }
-            })
+            let tamper_height = state.behavior.tamper_parent_height.load(Ordering::Acquire);
+            let tamper_mode = state.behavior.tamper_parent_mode.load(Ordering::Acquire);
+            let drop_height = state.behavior.drop_block_height.load(Ordering::Acquire);
+            if drop_height > 0 && num == drop_height {
+                Value::Null
+            } else {
+                state.blocks_by_number.get(&num).map_or(Value::Null, |blk| {
+                    if fork_floor > 0 && num >= fork_floor && num < state.head.number {
+                        let mut forked = blk.clone();
+                        forked.hash =
+                            keccak256([b"orphaned".as_slice(), blk.hash.as_slice()].concat());
+                        forked.parent_hash = keccak256(
+                            [b"orphaned-p".as_slice(), blk.parent_hash.as_slice()].concat(),
+                        );
+                        block_to_json(&forked)
+                    } else if tamper_height > 0 && num == tamper_height && tamper_mode > 0 {
+                        let mut tampered = blk.clone();
+                        tampered.parent_hash = match tamper_mode {
+                            2 => B256::ZERO,
+                            3 => blk.hash,
+                            _ => keccak256(
+                                [b"forged-parent".as_slice(), blk.parent_hash.as_slice()].concat(),
+                            ),
+                        };
+                        block_to_json(&tampered)
+                    } else {
+                        block_to_json(blk)
+                    }
+                })
+            }
         }
         "eth_getBlockByHash" => {
             state.by_hash_calls.fetch_add(1, Ordering::Relaxed);
@@ -1196,4 +1225,95 @@ fn block_hash_h_minus_64_speculative_batch_and_fc08_reorg_fallback() {
         !client_nb.is_json_rpc_batch_supported(Chain::EthereumMainnet),
         "batch rejection must disable JSON-RPC batching on client"
     );
+}
+
+#[test]
+fn block_hash_tampered_speculative_parent_hash_is_hard_rejected_and_never_cached() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (_, header_ref, _) = build_fixture_state();
+    let target_64 = header_ref.block_number - 64;
+
+    // Test tampering at start (H-1), middle (H-32), and terminal (target+1 = H-63), across
+    // forged parent hash, zero parent hash, self-referential parent hash, and forged parent hash
+    // paired with a missing `target_64` header in the speculative batch.
+    let cases: &[(u64, usize, u64, &str)] = &[
+        (header_ref.block_number - 1, 1, 0, "start forged parent"),
+        (header_ref.block_number - 32, 1, 0, "middle forged parent"),
+        (target_64 + 1, 1, 0, "terminal target+1 forged parent"),
+        (
+            target_64 + 1,
+            1,
+            target_64,
+            "terminal target+1 forged parent with dropped target header",
+        ),
+        (target_64 + 1, 2, 0, "terminal target+1 zero parent"),
+        (
+            header_ref.block_number - 16,
+            3,
+            0,
+            "middle self-referential parent",
+        ),
+    ];
+
+    for &(tamper_height, tamper_mode, drop_height, label) in cases {
+        let (state, header, _) = build_fixture_state();
+        let expected_64 = state
+            .blocks_by_number
+            .get(&target_64)
+            .expect("canonical target H-64")
+            .hash;
+        state
+            .behavior
+            .tamper_parent_height
+            .store(tamper_height, Ordering::Release);
+        state
+            .behavior
+            .tamper_parent_mode
+            .store(tamper_mode, Ordering::Release);
+        state
+            .behavior
+            .drop_block_height
+            .store(drop_height, Ordering::Release);
+
+        let port = rt.block_on(spawn_mock_rpc(Arc::clone(&state)));
+        let fork_db =
+            ErpcForkDb::new(new_fork_client(port), header, BTreeMap::new()).expect("fork db");
+
+        let err = fork_db.block_hash(target_64).expect_err(&format!(
+            "FC-08 ({label}): tampered parent must fail closed"
+        ));
+        assert!(
+            matches!(err, SimError::ReorgDetected { .. }),
+            "FC-08 ({label}): expected SimError::ReorgDetected, got {err:?}"
+        );
+
+        // Disable tampering and confirm nothing from the rejected batch was cached into `fork_db`:
+        // the clean retry must issue a fresh upstream batch and return the exact canonical hash!
+        state
+            .behavior
+            .tamper_parent_height
+            .store(0, Ordering::Release);
+        state
+            .behavior
+            .tamper_parent_mode
+            .store(0, Ordering::Release);
+        state.behavior.drop_block_height.store(0, Ordering::Release);
+        let reqs_before_clean = state.http_requests.load(Ordering::Relaxed);
+
+        let clean_hash = fork_db
+            .block_hash(target_64)
+            .expect("clean retry after rejected batch must succeed");
+        assert_eq!(
+            clean_hash, expected_64,
+            "FC-08 ({label}): clean retry must yield exact canonical hash"
+        );
+        assert!(
+            state.http_requests.load(Ordering::Relaxed) > reqs_before_clean,
+            "FC-08 ({label}): rejected tampered batch must not have poisoned block_hash cache"
+        );
+    }
 }

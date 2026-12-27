@@ -3643,6 +3643,7 @@ dependencies = [
  "alloy-evm",
  "alloy-hardforks",
  "alloy-primitives",
+ "alloy-rpc-types-eth",
  "alloy-sol-types",
  "base-common-chains",
  "base-common-consensus",

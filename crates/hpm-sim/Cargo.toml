@@ -16,6 +16,7 @@ alloy-eips.workspace = true
 alloy-evm.workspace = true
 alloy-hardforks.workspace = true
 alloy-primitives.workspace = true
+alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
 base-common-chains.workspace = true
 base-common-consensus.workspace = true

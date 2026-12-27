@@ -511,14 +511,8 @@ impl Simulator {
                     .then_some((bundle, req))
             })
             .collect();
-        if let Err(err) = db.prefetch_for_bundles(&valid_pairs) {
-            if matches!(err, SimError::ReorgDetected { .. }) {
-                return Err(err);
-            }
-            tracing::debug!(
-                error = %err,
-                "best-effort ErpcForkDb batch prefetch degraded; continuing with on-demand reads"
-            );
+        if let Err(err @ SimError::ReorgDetected { .. }) = db.prefetch_for_bundles(&valid_pairs) {
+            return Err(err);
         }
         Ok(())
     }
@@ -722,15 +716,9 @@ impl Simulator {
         let execution_id = validate_bundle_context(bundle, req, &self.backend)?;
         if caches.is_none()
             && let SimBackendDb::ErpcFork(db) = &self.backend
-            && let Err(err) = db.prefetch_for_bundle(bundle, req)
+            && let Err(err @ SimError::ReorgDetected { .. }) = db.prefetch_for_bundle(bundle, req)
         {
-            if matches!(err, SimError::ReorgDetected { .. }) {
-                return Err(err);
-            }
-            tracing::debug!(
-                error = %err,
-                "best-effort ErpcForkDb bundle prefetch degraded; continuing with on-demand reads"
-            );
+            return Err(err);
         }
         let witness_pinning = if self.backend.pinned_header().is_some() {
             WitnessPinningStatus::Pinned

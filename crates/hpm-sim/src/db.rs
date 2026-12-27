@@ -2207,35 +2207,66 @@ async fn fetch_ancestor_block_hashes(
         return Ok(chain_links);
     }
 
-    // Speculatively batch-fetch `(target_number + 1)..=cur_number` in 1 JSON-RPC array batch
-    // (at most 255 headers). Any error degrades gracefully to the exact parent-hash walk below.
+    // Speculatively batch-fetch `target_number..=cur_number` in 1 JSON-RPC array batch
+    // (at most 256 headers) so every `parent_hash` link including the terminal link to
+    // `target_number` is cross-checked locally against the next header in the batch.
     let speculative = client
-        .fetch_headers_by_range_batch(header.chain, target_number.saturating_add(1)..=cur_number)
+        .fetch_headers_by_range_batch(header.chain, target_number..=cur_number)
         .await
         .unwrap_or_default();
 
     while cur_number > target_number {
-        if let Some(blk) = speculative.get(&cur_number)
+        let prev_num = cur_number.saturating_sub(1);
+        let speculative_claimed_parent = if let Some(blk) = speculative.get(&cur_number)
             && blk.block_number == cur_number
             && blk.block_hash == cur_hash
         {
-            cur_number = cur_number.saturating_sub(1);
-            cur_hash = blk.parent_hash;
-            chain_links.push((cur_number, cur_hash));
-            continue;
-        }
+            if blk.parent_hash == cur_hash || (prev_num > 0 && blk.parent_hash.is_zero()) {
+                return Err(SimError::ReorgDetected {
+                    expected: cur_hash,
+                    observed: blk.parent_hash,
+                });
+            }
+            if let Some(prev_blk) = speculative.get(&prev_num)
+                && prev_blk.block_number == prev_num
+                && prev_blk.block_hash == blk.parent_hash
+            {
+                cur_number = prev_num;
+                cur_hash = blk.parent_hash;
+                chain_links.push((cur_number, cur_hash));
+                continue;
+            }
+            // The speculative header matched `cur_hash` but its `parent_hash` could not be
+            // corroborated by `speculative[prev_num]`. Verify `cur_hash` via `eth_getBlockByHash`
+            // and hard-reject if `parent_hash` was tampered.
+            Some(blk.parent_hash)
+        } else {
+            None
+        };
 
         let blk = client
             .fetch_block_by_hash(header.chain, cur_hash)
             .await
             .map_err(|e| map_erpc_error(header, e))?;
-        if blk.block_number != cur_number {
+        if blk.block_number != cur_number
+            || blk.block_hash != cur_hash
+            || blk.parent_hash == cur_hash
+            || (prev_num > 0 && blk.parent_hash.is_zero())
+        {
             return Err(SimError::ReorgDetected {
                 expected: cur_hash,
                 observed: blk.block_hash,
             });
         }
-        cur_number = cur_number.saturating_sub(1);
+        if let Some(claimed_parent) = speculative_claimed_parent
+            && claimed_parent != blk.parent_hash
+        {
+            return Err(SimError::ReorgDetected {
+                expected: blk.parent_hash,
+                observed: claimed_parent,
+            });
+        }
+        cur_number = prev_num;
         cur_hash = blk.parent_hash;
         chain_links.push((cur_number, cur_hash));
     }
