@@ -60,7 +60,10 @@ use crate::handlers::{
     canonical_usdc_for_chain, extract_trace_id, parse_b256_hex, parse_base_currency,
     parse_evm_address,
 };
-use crate::state::{ApiState, PortfolioClaimGraph, build_conditional_json_response};
+use crate::state::{
+    AUTHENTICATED_VARY_VALUE, ApiState, PRIVATE_NO_CACHE_DIRECTIVE, PortfolioClaimGraph,
+    build_conditional_json_response,
+};
 use crate::telemetry::{AuthenticatedSession, TraceContext};
 
 /// Optional query parameters for `GET /v1/positions`.
@@ -146,7 +149,7 @@ pub async fn get_positions(
     let (current, claim_graph, encoded) = state.portfolio_with_claim_graph_state();
     let protocol_filter = query.protocol.as_deref();
     if let Some(body) = state.active_filtered_portfolio(&current, chain_filter, protocol_filter) {
-        return Ok(json_bytes_response(body));
+        return Ok(private_json_bytes_response(body));
     }
 
     let src = current.as_ref();
@@ -223,12 +226,26 @@ pub async fn get_positions(
     };
 
     let body = serialize_filtered_positions_view(&view, ext.as_ref())?;
-    Ok(json_bytes_response(state.share_filtered_portfolio(
+    Ok(private_json_bytes_response(state.share_filtered_portfolio(
         &current,
         chain_filter,
         query.protocol,
         body,
     )))
+}
+
+fn private_json_bytes_response(body: Bytes) -> Response {
+    let mut resp = json_bytes_response(body);
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(PRIVATE_NO_CACHE_DIRECTIVE),
+    );
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(AUTHENTICATED_VARY_VALUE),
+    );
+    resp
 }
 
 fn serialize_filtered_positions_view(
@@ -839,7 +856,7 @@ pub async fn post_analyze(
         Some(Box::pin(work).await)
     };
     match outcome {
-        Some(AnalyzeOutcome::Body(body, _)) => Ok(json_bytes_response(body)),
+        Some(AnalyzeOutcome::Body(body, _)) => Ok(private_json_bytes_response(body)),
         Some(AnalyzeOutcome::Problem(status, problem)) => {
             let mut problem = Arc::unwrap_or_clone(problem);
             problem.trace_id = trace_id;

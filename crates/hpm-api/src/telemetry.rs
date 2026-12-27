@@ -7,7 +7,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{MatchedPath, State};
-use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request};
+use axum::http::{
+    Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header,
+};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use hpm_domain::DiagCode;
@@ -20,7 +22,7 @@ use crate::error::{
     scan_json_bytes_for_forbidden_custody_field,
 };
 use crate::metrics::ApiMetrics;
-use crate::state::ApiState;
+use crate::state::{AUTHENTICATED_VARY_VALUE, ApiState, PRIVATE_NO_CACHE_DIRECTIVE};
 
 /// Canonical W3C Trace Context header name.
 pub const TRACEPARENT_HEADER: HeaderName = HeaderName::from_static("traceparent");
@@ -980,11 +982,44 @@ pub async fn unary_timeout_middleware(
         })
 }
 
+fn harden_authenticated_cache_headers(mut resp: Response) -> Response {
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return resp;
+    }
+    let headers = resp.headers_mut();
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(PRIVATE_NO_CACHE_DIRECTIVE),
+        );
+    }
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(AUTHENTICATED_VARY_VALUE),
+    );
+    resp
+}
+
+fn harden_unauthorized_cache_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(AUTHENTICATED_VARY_VALUE),
+    );
+    resp
+}
+
 /// Axum middleware enforcing `X-HPM-Session` authorization on all mutating `/v1/*` routes and
 /// `GET /v1/review/latest` (`SPEC-09`, `Major 1`).
 ///
 /// Attaches [`AuthenticatedSession`] (a non-reversible BLAKE3 slot key) into request extensions so
-/// review state is strictly isolated per session.
+/// review state is strictly isolated per session, and stamps proxy-safe `Cache-Control` and `Vary`
+/// headers on all authenticated and unauthorized responses so shared caches never coalesce bodies
+/// across sessions.
 pub async fn session_auth_middleware(
     State(state): State<ApiState>,
     mut req: Request<Body>,
@@ -993,49 +1028,57 @@ pub async fn session_auth_middleware(
     if let Some(raw_header) = req.headers().get(&SESSION_HEADER) {
         let Ok(token) = raw_header.to_str() else {
             let (instance, trace_id) = extensions_error_context(req.extensions());
-            return ApiError::Unauthorized {
-                diag_code: DiagCode::E5005,
-                title: "Invalid X-HPM-Session Header",
-                detail: String::from("X-HPM-Session header must contain valid ASCII characters"),
-                instance,
-                trace_id,
-            }
-            .into_response();
+            return harden_unauthorized_cache_headers(
+                ApiError::Unauthorized {
+                    diag_code: DiagCode::E5005,
+                    title: "Invalid X-HPM-Session Header",
+                    detail: String::from(
+                        "X-HPM-Session header must contain valid ASCII characters",
+                    ),
+                    instance,
+                    trace_id,
+                }
+                .into_response(),
+            );
         };
         let trimmed = token.trim();
         if state.config().is_valid_session_token(trimmed) {
             let session = AuthenticatedSession::from_token(trimmed);
             req.extensions_mut().insert(session);
-            return next.run(req).await;
+            return harden_authenticated_cache_headers(next.run(req).await);
         }
         let (instance, trace_id) = extensions_error_context(req.extensions());
-        return ApiError::Unauthorized {
-            diag_code: DiagCode::E5005,
-            title: "Unauthorized Session",
-            detail: String::from("supplied X-HPM-Session token is invalid"),
-            instance,
-            trace_id,
-        }
-        .into_response();
+        return harden_unauthorized_cache_headers(
+            ApiError::Unauthorized {
+                diag_code: DiagCode::E5005,
+                title: "Unauthorized Session",
+                detail: String::from("supplied X-HPM-Session token is invalid"),
+                instance,
+                trace_id,
+            }
+            .into_response(),
+        );
     }
 
     if state.config().allows_unauthenticated_loopback() {
         req.extensions_mut()
             .insert(AuthenticatedSession::loopback_opt_out());
-        return next.run(req).await;
+        return harden_authenticated_cache_headers(next.run(req).await);
     }
 
     let (instance, trace_id) = extensions_error_context(req.extensions());
-    ApiError::Unauthorized {
-        diag_code: DiagCode::E5005,
-        title: "Missing X-HPM-Session Authentication",
-        detail: String::from(
-            "this endpoint requires a valid `X-HPM-Session` header matching the server session token (`HPM_SESSION_TOKEN`)",
-        ),
-        instance,
-        trace_id,
-    }
-    .into_response()
+    harden_unauthorized_cache_headers(
+        ApiError::Unauthorized {
+            diag_code: DiagCode::E5005,
+            title: "Missing X-HPM-Session Authentication",
+            detail: String::from(
+                "this endpoint requires a valid `X-HPM-Session` header matching the server session token (`HPM_SESSION_TOKEN`)",
+            ),
+            instance,
+            trace_id,
+        }
+        .into_response(),
+    )
 }
 
 /// Axum middleware enforcing `INV-CLI-06` recursive zero-custody rejection across ALL JSON `POST`

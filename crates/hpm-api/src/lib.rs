@@ -30,9 +30,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderName, HeaderValue, Method, header};
+use axum::http::{
+    Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header,
+};
 use axum::routing::{MethodRouter, get, post};
 use axum::{Router, middleware};
+use tower_http::compression::predicate::{DefaultPredicate, Predicate as _};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -134,12 +137,10 @@ fn router_with_streams(
 
     // Apply HTTP `br`/`gzip` compression strictly to unary routes (NEVER to SSE `/v1/events` or
     // WebSocket `/v1/ws`) using dynamic-API quality 4 (high ratio without archival quality-11 CPU
-    // stalls). `CompressionLayer` automatically adds `Vary: accept-encoding` and skips empty
-    // `304 Not Modified` / `< 32 B` bodies.
-    let compression = CompressionLayer::new()
-        .br(true)
-        .gzip(true)
-        .quality(CompressionLevel::Precise(4));
+    // stalls). Defense-in-depth `breach_safe_should_compress` predicate also refuses compression
+    // for any response emitting `Set-Cookie`, `X-HPM-Session`, `X-CSRF-Token`,
+    // `Cache-Control: no-transform`, or empty `204`/`304` responses.
+    let compression = build_unary_compression_layer();
 
     let unary_routes = protected_routes
         .merge(public_unary_routes)
@@ -169,6 +170,49 @@ fn router_with_streams(
         .layer(DefaultBodyLimit::max(max_body))
         .layer(cors)
         .with_state(state)
+}
+
+fn breach_safe_should_compress(
+    status: StatusCode,
+    _version: Version,
+    headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+        return false;
+    }
+    if headers.contains_key(header::SET_COOKIE)
+        || headers.contains_key(&SESSION_HEADER)
+        || headers.contains_key("x-csrf-token")
+    {
+        return false;
+    }
+    for value in headers.get_all(header::CACHE_CONTROL) {
+        if let Ok(raw) = value.to_str()
+            && raw
+                .split(',')
+                .any(|directive| directive.trim().eq_ignore_ascii_case("no-transform"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+type UnaryCompressionPredicate = tower_http::compression::predicate::And<
+    DefaultPredicate,
+    fn(StatusCode, Version, &HeaderMap, &Extensions) -> bool,
+>;
+
+fn build_unary_compression_layer() -> CompressionLayer<UnaryCompressionPredicate> {
+    let breach_guard: fn(StatusCode, Version, &HeaderMap, &Extensions) -> bool =
+        breach_safe_should_compress;
+    let predicate = DefaultPredicate::new().and(breach_guard);
+    CompressionLayer::new()
+        .br(true)
+        .gzip(true)
+        .quality(CompressionLevel::Precise(4))
+        .compress_when(predicate)
 }
 
 fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
@@ -297,4 +341,341 @@ pub async fn spawn_ephemeral_server(
         let _ = rx.await;
     }));
     Ok((addr, tx))
+}
+
+#[cfg(test)]
+mod compression_and_cache_hardening_tests {
+    use axum::body::Body;
+    use axum::extract::{Extension, State};
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
+    use axum::response::{IntoResponse as _, Response};
+    use axum::{Router, middleware, routing::get};
+    use bytes::Bytes;
+    use tower::ServiceExt as _;
+
+    use super::{
+        ApiConfig, ApiState, AuthenticatedSession, EncodedJsonResponse, SESSION_HEADER,
+        SessionAuthMode, build_conditional_json_response, build_unary_compression_layer,
+        default_base_usdc, telemetry::session_auth_middleware,
+    };
+
+    fn test_state_with_two_sessions() -> ApiState {
+        let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let cfg = ApiConfig {
+            session_auth_mode: SessionAuthMode::Required,
+            session_token: String::from("hpm-session-alpha-0123456789abcdef"),
+            additional_session_tokens: vec![String::from("hpm-session-beta-fedcba9876543210")],
+            ..ApiConfig::default()
+        };
+        let runtime_cfg = hpm_runtime::RuntimeConfig::strict_defaults(default_base_usdc())
+            .expect("strict runtime defaults");
+        ApiState::from_workspace(&workspace_root, cfg, runtime_cfg).expect("load workspace state")
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end test covering Set-Cookie, X-HPM-Session, X-CSRF-Token, no-transform, and plain compression"
+    )]
+    async fn breach_safe_compression_excludes_cookies_tokens_csrf_and_no_transform() {
+        let big_payload = "x".repeat(2048);
+        let p_cookie = big_payload.clone();
+        let p_session = big_payload.clone();
+        let p_csrf = big_payload.clone();
+        let p_notrans = big_payload.clone();
+        let p_plain = big_payload;
+
+        let app = Router::new()
+            .route(
+                "/cookie",
+                get(move || {
+                    let body = p_cookie.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            header::SET_COOKIE,
+                            HeaderValue::from_static("sid=secret; HttpOnly; SameSite=Strict"),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/session-echo",
+                get(move || {
+                    let body = p_session.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut()
+                            .insert(SESSION_HEADER, HeaderValue::from_static("secret-session"));
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/csrf",
+                get(move || {
+                    let body = p_csrf.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            HeaderName::from_static("x-csrf-token"),
+                            HeaderValue::from_static("csrf-secret-value"),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/no-transform",
+                get(move || {
+                    let body = p_notrans.clone();
+                    async move {
+                        let mut resp = (StatusCode::OK, body).into_response();
+                        resp.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("private, no-cache, no-transform"),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/plain",
+                get(move || {
+                    let body = p_plain.clone();
+                    async move { (StatusCode::OK, body).into_response() }
+                }),
+            )
+            .route_layer(build_unary_compression_layer());
+
+        for path in ["/cookie", "/session-echo", "/csrf", "/no-transform"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(path)
+                        .header(header::ACCEPT_ENCODING, "br, gzip")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(
+                resp.headers().get(header::CONTENT_ENCODING).is_none(),
+                "BREACH-sensitive or no-transform route {path} must NEVER be compressed"
+            );
+        }
+
+        let plain = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/plain")
+                    .header(header::ACCEPT_ENCODING, "br, gzip")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert_eq!(
+            plain
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("br"),
+            "ordinary non-secret response must still compress with br"
+        );
+    }
+
+    async fn session_scoped_etag_handler(
+        State(_state): State<ApiState>,
+        Extension(session): Extension<AuthenticatedSession>,
+        headers: HeaderMap,
+    ) -> Response {
+        let payload = format!(
+            "{{\"session_slot\":\"{}\",\"padding\":\"{}\"}}",
+            session.session_key,
+            "a".repeat(256)
+        );
+        let encoded = EncodedJsonResponse::from_bytes(Bytes::from(payload.into_bytes()));
+        build_conditional_json_response(&encoded, &headers, "application/json")
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end authenticated 200/304/cross-session/401 matrix asserting Cache-Control, Vary, and isolation"
+    )]
+    async fn authenticated_conditional_etag_304_enforces_cache_vary_and_session_isolation() {
+        let state = test_state_with_two_sessions();
+        let sess_a = "hpm-session-alpha-0123456789abcdef";
+        let sess_b = "hpm-session-beta-fedcba9876543210";
+
+        let app = Router::new()
+            .route("/v1/session-etag-probe", get(session_scoped_etag_handler))
+            .route_layer(middleware::from_fn_with_state(
+                state.share(),
+                session_auth_middleware,
+            ))
+            .route_layer(build_unary_compression_layer())
+            .with_state(state);
+
+        // 1. Session A initial GET -> 200 OK with private, no-cache + full Vary + strong ETag.
+        let a_200 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/session-etag-probe")
+                    .header(&SESSION_HEADER, sess_a)
+                    .header(header::ACCEPT_ENCODING, "br")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(a_200.status(), StatusCode::OK);
+        assert_eq!(
+            a_200
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        let vary_values: Vec<&str> = a_200
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            vary_values,
+            vec!["Accept-Encoding, Authorization, Cookie, X-HPM-Session"],
+            "authenticated ETag response must emit exact non-duplicated Vary header"
+        );
+        let etag_a = a_200
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag for session A")
+            .to_string();
+
+        // 2. Session A conditional GET with its own ETag -> 304 Not Modified with 0 bytes & same headers.
+        let a_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/session-etag-probe")
+                    .header(&SESSION_HEADER, sess_a)
+                    .header(header::IF_NONE_MATCH, etag_a.as_str())
+                    .header(header::ACCEPT_ENCODING, "br")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(a_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            a_304
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            a_304
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding, Authorization, Cookie, X-HPM-Session")
+        );
+        assert!(a_304.headers().get(header::CONTENT_ENCODING).is_none());
+        let a_304_body = axum::body::to_bytes(a_304.into_body(), 1024)
+            .await
+            .expect("body");
+        assert!(a_304_body.is_empty());
+
+        // 3. Session B presenting Session A's ETag -> MUST NOT get 304; gets 200 OK with distinct ETag.
+        let b_200 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/session-etag-probe")
+                    .header(&SESSION_HEADER, sess_b)
+                    .header(header::IF_NONE_MATCH, etag_a.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(b_200.status(), StatusCode::OK);
+        let etag_b = b_200
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag for session B")
+            .to_string();
+        assert_ne!(
+            etag_a, etag_b,
+            "distinct sessions must produce distinct ETags"
+        );
+        let b_body = axum::body::to_bytes(b_200.into_body(), 4096)
+            .await
+            .expect("body");
+        let b_text = String::from_utf8(b_body.to_vec()).expect("utf8");
+        assert!(
+            b_text.contains(
+                AuthenticatedSession::from_token(sess_b)
+                    .session_key
+                    .as_str()
+            ),
+            "Session B must receive only Session B's payload"
+        );
+        assert!(
+            !b_text.contains(
+                AuthenticatedSession::from_token(sess_a)
+                    .session_key
+                    .as_str()
+            ),
+            "Session B must never receive Session A's payload"
+        );
+
+        // 4. Unauthenticated request presenting Session A's ETag -> 401 with private, no-store!
+        let unauth = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/session-etag-probe")
+                    .header(header::IF_NONE_MATCH, etag_a.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            unauth
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding, Authorization, Cookie, X-HPM-Session")
+        );
+    }
 }

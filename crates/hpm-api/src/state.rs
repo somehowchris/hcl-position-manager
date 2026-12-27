@@ -161,9 +161,22 @@ pub fn if_none_match_matches(headers: &HeaderMap, current_strong_etag: &str) -> 
     false
 }
 
-/// Builds either `304 Not Modified` (matching `ETag`, `Vary: accept-encoding`, zero body bytes)
-/// when `If-None-Match` matches, or `200 OK` with `Content-Type`, strong `ETag`, and zero-copy
-/// pre-serialized JSON [`Bytes`].
+/// RFC 9111 private revalidation cache directive ensuring shared proxies/CDNs never cache
+/// conditional or session-scoped API responses while still permitting private client `ETag`
+/// revalidation (`304 Not Modified`).
+pub(crate) const PRIVATE_NO_CACHE_DIRECTIVE: &str = "private, no-cache";
+
+/// RFC 9111 `Vary` header value ensuring caches key representations by compression encoding and
+/// every supported authentication credential header (`Authorization`, `Cookie`, `X-HPM-Session`).
+pub(crate) const AUTHENTICATED_VARY_VALUE: &str =
+    "Accept-Encoding, Authorization, Cookie, X-HPM-Session";
+
+/// Builds a conditional JSON HTTP response (`304 Not Modified` or `200 OK`) with strong `ETag`.
+///
+/// Emits `Cache-Control: private, no-cache` and
+/// `Vary: Accept-Encoding, Authorization, Cookie, X-HPM-Session` on both `200 OK` and
+/// `304 Not Modified` responses so shared proxies never cache or coalesce bodies across sessions
+/// while private clients can still revalidate via `If-None-Match` with zero body bytes.
 #[must_use]
 pub fn build_conditional_json_response(
     encoded: &EncodedJsonResponse,
@@ -172,17 +185,30 @@ pub fn build_conditional_json_response(
 ) -> Response {
     if if_none_match_matches(req_headers, encoded.etag_str()) {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        resp.headers_mut()
-            .insert(header::ETAG, encoded.etag_header_value());
-        resp.headers_mut()
-            .insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+        let headers = resp.headers_mut();
+        headers.insert(header::ETAG, encoded.etag_header_value());
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(PRIVATE_NO_CACHE_DIRECTIVE),
+        );
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static(AUTHENTICATED_VARY_VALUE),
+        );
         return resp;
     }
     let mut resp = (StatusCode::OK, encoded.body_bytes()).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut()
-        .insert(header::ETAG, encoded.etag_header_value());
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::ETAG, encoded.etag_header_value());
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(PRIVATE_NO_CACHE_DIRECTIVE),
+    );
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static(AUTHENTICATED_VARY_VALUE),
+    );
     resp
 }
 

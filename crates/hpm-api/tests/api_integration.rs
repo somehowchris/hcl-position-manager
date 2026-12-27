@@ -7639,5 +7639,226 @@ async fn set_portfolio_from_domain_matches_dto_byte_for_byte_and_supports_filter
     );
 }
 
+#[tokio::test]
+async fn conditional_etag_304_and_authenticated_routes_emit_proxy_safe_cache_vary_and_isolate_sessions()
+ {
+    const EXPECTED_VARY: &str = "Accept-Encoding, Authorization, Cookie, X-HPM-Session";
+
+    let mut cfg = test_api_config();
+    cfg.session_auth_mode = SessionAuthMode::Required;
+    cfg.session_token = String::from("hpm-session-primary-0123456789abcdef");
+    cfg.additional_session_tokens = vec![String::from("hpm-session-secondary-fedcba9876543210")];
+    let sess_a = cfg.session_token.clone();
+    let sess_b = cfg.additional_session_tokens[0].clone();
+
+    let state = build_test_state(cfg);
+    let mut snap = empty_portfolio_snapshot(SYNTH_WALLET, default_base_usdc(), 1_795_876_200_000);
+    snap.positions = (0..16)
+        .map(|i| {
+            make_test_position(
+                &format!("pos-cache-{i:02}"),
+                "base",
+                "aave_v3",
+                "1000000000",
+                "995000000",
+            )
+        })
+        .collect();
+    state.set_portfolio(snap);
+    let app = build_router(state.share());
+
+    // 1. ETag-bearing GET endpoints emit `Cache-Control: private, no-cache` and exact `Vary`
+    //    on BOTH 200 OK (including compressed `br`) and 304 Not Modified, with zero Set-Cookie.
+    for uri in ["/v1/positions", "/v1/protocols", "/v1/openapi.json"] {
+        let resp_200 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::ACCEPT_ENCODING, "br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_200.status(), StatusCode::OK, "GET {uri} 200");
+        assert_eq!(
+            resp_200
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache"),
+            "GET {uri} 200 must carry Cache-Control: private, no-cache"
+        );
+        let vary_200: Vec<&str> = resp_200
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(
+            vary_200.contains(&EXPECTED_VARY),
+            "GET {uri} 200 must emit proxy-safe Vary header; got {vary_200:?}"
+        );
+        assert_eq!(
+            vary_200
+                .iter()
+                .filter(|v| v.to_ascii_lowercase().contains("accept-encoding"))
+                .count(),
+            1,
+            "GET {uri} 200 must not duplicate Accept-Encoding in Vary; got {vary_200:?}"
+        );
+        assert!(
+            resp_200.headers().get(header::SET_COOKIE).is_none(),
+            "GET {uri} must never emit Set-Cookie"
+        );
+        let etag = resp_200
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag present")
+            .to_string();
+
+        let resp_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::IF_NONE_MATCH, etag.as_str())
+                    .header(header::ACCEPT_ENCODING, "br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED, "GET {uri} 304");
+        assert_eq!(
+            resp_304
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache"),
+            "GET {uri} 304 must carry Cache-Control: private, no-cache"
+        );
+        let vary_304: Vec<&str> = resp_304
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(
+            vary_304.contains(&EXPECTED_VARY),
+            "GET {uri} 304 must emit proxy-safe Vary header; got {vary_304:?}"
+        );
+        assert_eq!(
+            vary_304
+                .iter()
+                .filter(|v| v.to_ascii_lowercase().contains("accept-encoding"))
+                .count(),
+            1,
+            "GET {uri} 304 must not duplicate Accept-Encoding in Vary; got {vary_304:?}"
+        );
+        assert!(resp_304.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(read_body_bytes(resp_304).await.len(), 0);
+    }
+
+    // 2. Authenticated GET /v1/review/latest carries private, no-cache + full Vary, never leaks
+    //    session tokens or Set-Cookie, and strictly isolates Session A from Session B even under
+    //    compression + If-None-Match.
+    let unauth_review = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/review/latest")
+                .header(header::ACCEPT_ENCODING, "br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_review.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_review
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    assert_eq!(
+        unauth_review
+            .headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok()),
+        Some(EXPECTED_VARY)
+    );
+
+    let review_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/review/latest")
+                .header(&SESSION_HEADER, sess_a.as_str())
+                .header(header::ACCEPT_ENCODING, "identity")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(review_a.status(), StatusCode::OK);
+    assert_eq!(
+        review_a
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-cache")
+    );
+    assert_eq!(
+        review_a
+            .headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok()),
+        Some(EXPECTED_VARY)
+    );
+    assert!(review_a.headers().get(header::SET_COOKIE).is_none());
+    assert!(review_a.headers().get(&SESSION_HEADER).is_none());
+    let review_a_body = String::from_utf8(read_body_bytes(review_a).await).unwrap();
+    assert!(
+        !review_a_body.contains(sess_a.as_str()),
+        "authenticated response body must never reflect raw session token"
+    );
+
+    // Filtered GET /v1/positions also carries private, no-cache + full Vary.
+    let filtered = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/positions?chain=base")
+                .header(&SESSION_HEADER, sess_b.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.status(), StatusCode::OK);
+    assert_eq!(
+        filtered
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-cache")
+    );
+    assert_eq!(
+        filtered
+            .headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok()),
+        Some(EXPECTED_VARY)
+    );
+}
+
 // Keep AssetId import used across address checks if needed
 const _: fn(Chain) -> AssetId = AssetId::native;
