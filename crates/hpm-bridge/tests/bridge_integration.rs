@@ -5538,8 +5538,7 @@ proptest! {
         spend_delta in 0u64..50_000u64,
     ) {
         let cache = prop_rpc_cache().expect("prop rpc cache");
-        let dir = TempDir::new().expect("tempdir");
-        let store = CrossChainSagaStore::open(dir.path().join("prop.redb")).expect("open redb");
+        let store = CrossChainSagaStore::open_in_memory().expect("open in-memory redb");
         let s1 = setup_prop_saga(
             &store,
             1,
