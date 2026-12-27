@@ -317,8 +317,8 @@ data:
             evm:
               chainId: 1
               statePollerInterval: 6s
-              {{- if .maxAvailableRecentBlocks }}
-              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- with include "hpm-stack.erpcRecentBlocks" . }}
+              maxAvailableRecentBlocks: {{ . }}
               {{- end }}
               getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
             failsafe:
@@ -335,8 +335,8 @@ data:
             {{- end }}
             evm:
               chainId: 8453
-              {{- if .maxAvailableRecentBlocks }}
-              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- with include "hpm-stack.erpcRecentBlocks" . }}
+              maxAvailableRecentBlocks: {{ . }}
               {{- end }}
               getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
             failsafe:
@@ -353,8 +353,8 @@ data:
             {{- end }}
             evm:
               chainId: 10
-              {{- if .maxAvailableRecentBlocks }}
-              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- with include "hpm-stack.erpcRecentBlocks" . }}
+              maxAvailableRecentBlocks: {{ . }}
               {{- end }}
               getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
             failsafe:
@@ -371,8 +371,8 @@ data:
             {{- end }}
             evm:
               chainId: 42161
-              {{- if .maxAvailableRecentBlocks }}
-              maxAvailableRecentBlocks: {{ .maxAvailableRecentBlocks }}
+              {{- with include "hpm-stack.erpcRecentBlocks" . }}
+              maxAvailableRecentBlocks: {{ . }}
               {{- end }}
               getLogsMaxAllowedRange: {{ .getLogsMaxAllowedRange }}
             failsafe:

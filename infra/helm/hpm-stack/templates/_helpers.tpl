@@ -47,17 +47,30 @@ hpm-session
 {{- end -}}
 
 {{/*
+An upstream's history window in blocks, or nothing when it is unset or 0 (an archive). Quoted numbers count as
+numbers, so the rendered window and the archive count below always agree.
+*/}}
+{{- define "hpm-stack.erpcRecentBlocks" -}}
+{{- $raw := .maxAvailableRecentBlocks -}}
+{{- $blocks := int64 $raw -}}
+{{- if or (lt $blocks 0) (and (kindIs "string" $raw) (ne $raw (toString $blocks))) -}}
+{{- fail (printf "erpc upstream %s: maxAvailableRecentBlocks must be a whole number of blocks, got %v" .id $raw) -}}
+{{- end -}}
+{{- if $blocks }}{{ $blocks }}{{ end -}}
+{{- end -}}
+
+{{/*
 Per-upstream method lists for eRPC, or nothing when the shared defaults apply. On a chain with two or more
 archives, an upstream with `maxAvailableRecentBlocks` gets the shared allowlist without eth_getLogs.
 */}}
 {{- define "hpm-stack.erpcUpstreamMethods" -}}
 {{- $archives := 0 -}}
 {{- range .upstreams -}}
-{{- if not .maxAvailableRecentBlocks -}}
+{{- if not (include "hpm-stack.erpcRecentBlocks" .) -}}
 {{- $archives = add1 $archives -}}
 {{- end -}}
 {{- end -}}
-{{- if and .upstream.maxAvailableRecentBlocks (ge (int $archives) 2) -}}
+{{- if and (include "hpm-stack.erpcRecentBlocks" .upstream) (ge (int $archives) 2) -}}
 allowMethods:
 {{- range without .allow "eth_getLogs" }}
   - {{ . | quote }}

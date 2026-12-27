@@ -278,6 +278,8 @@ jobs:
           REQUIRED_FINALITIES = ("realtime", "unfinalized", "finalized", "unknown")
           VALID_FINALITIES = set(REQUIRED_FINALITIES)
           KNOWN_FAILSAFE_KEYS = {"matchMethod", "matchFinality", "timeout", "retry", "hedge", "consensus", "circuitBreaker"}
+          # Other keys can change who votes or skip consensus (such as directiveDefaults.skipConsensus).
+          KNOWN_NETWORK_KEYS = {"architecture", "evm", "failsafe"}
           KNOWN_UPSTREAM_EVM_KEYS = {"chainId", "statePollerInterval", "maxAvailableRecentBlocks", "getLogsMaxAllowedRange"}
 
           def is_strict_int(val):
@@ -437,7 +439,7 @@ jobs:
 
           def normalize_failsafes(raw, scope):
               if isinstance(raw, dict):
-                  return [raw]
+                  raw = [raw]
               assert isinstance(raw, list) and raw, f"{scope}: TM-20 failsafe must be a non-empty list or object"
               for idx, fs in enumerate(raw):
                   assert isinstance(fs, dict), f"{scope}: TM-20 failsafe[{idx}] must be an object, got {type(fs).__name__}"
@@ -562,7 +564,12 @@ jobs:
                   f"{label} ({pid} upstreamDefaults): evm may only set statePollerInterval; "
                   f"set block availability on each upstream, where this check reads it"
               )
+              # Providers and provider endpoints (alchemy://...) add upstreams that this check cannot see.
+              assert not proj.get("providers"), f"{label} ({pid}): providers are not allowed; list each upstream"
               for up in proj.get("upstreams") or []:
+                  assert urllib.parse.urlparse(up["endpoint"]).scheme in ("http", "https"), (
+                      f"{label} ({pid} upstream={up.get('id')}): endpoint must be an http(s) URL"
+                  )
                   unknown = set(up["evm"]) - KNOWN_UPSTREAM_EVM_KEYS
                   assert not unknown, (
                       f"{label} ({pid} upstream={up.get('id')}): evm keys this check cannot interpret: "
@@ -574,7 +581,7 @@ jobs:
                   raw_fs = net.get("failsafe") or (proj.get("networkDefaults") or {}).get("failsafe")
                   rules = normalize_failsafes(raw_fs, scope)
                   # validate_erpc has already checked that the first match for every finality has consensus.
-                  need = max(
+                  thresholds = [
                       next(
                           fs["consensus"]["agreementThreshold"]
                           for fs in rules
@@ -582,7 +589,8 @@ jobs:
                           and finality_matches(fs.get("matchFinality"), finality, scope)
                       )
                       for finality in REQUIRED_FINALITIES
-                  )
+                  ]
+                  need = max(thresholds)
                   voters = [
                       up
                       for up in proj.get("upstreams") or []
@@ -592,7 +600,7 @@ jobs:
                   archives = [up.get("id") for up in voters if not up["evm"].get("maxAvailableRecentBlocks")]
                   assert len(voters) >= need, f"{scope}: only {len(voters)} upstreams serve eth_getLogs, need >= {need}"
                   if nid in NO_ARCHIVE_CHAINS:
-                      assert len(archives) < need, (
+                      assert len(archives) < min(thresholds), (
                           f"{scope}: archives {archives} can now form a log quorum; "
                           f"remove the chain from NO_ARCHIVE_CHAINS"
                       )
@@ -643,6 +651,9 @@ jobs:
                   assert isinstance(networks, list) and networks, f"{label} ({pid}): no networks configured"
 
                   net_defaults = proj.get("networkDefaults") or {}
+                  for scope, net in [("networkDefaults", net_defaults)] + [(f"networks[{i}]", n) for i, n in enumerate(networks)]:
+                      unknown = set(net) - KNOWN_NETWORK_KEYS
+                      assert not unknown, f"{label} ({pid} {scope}): TM-20 keys this check cannot interpret: {sorted(unknown)}"
                   net_defaults_fs = None
                   if "failsafe" in net_defaults and net_defaults["failsafe"] is not None:
                       net_defaults_fs = normalize_failsafes(
