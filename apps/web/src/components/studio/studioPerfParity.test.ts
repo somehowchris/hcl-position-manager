@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { PreferencesProvider } from "@/components/providers/PreferencesProvider";
 import type { LiveGraphDto, LiveGraphEdgeDto, LiveGraphNodeDto } from "@/features/score/lsp/types";
 import type { FleetPositionRow, ProtocolModuleEntry, StrataNodeData } from "@/lib/api/types";
-import { fleetPortfolio, strataPortfolio, studioFixtures } from "../../../stories/studio/shared/studioFixtures";
+import { strataPortfolio, studioFixtures } from "../../../stories/studio/shared/studioFixtures";
+import { fleetPortfolio } from "../../../stories/studio/shared/studioFleetFixture";
 import { buildGraphLookup, DependencyGraph, formatNodeParents, orderedNodes } from "./execution/DependencyGraph";
 import { computeLineStarts, lineNumberAtOffset } from "./execution/HclEditor";
 import {
