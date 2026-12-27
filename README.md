@@ -101,7 +101,7 @@ target/release/hpm check --strict examples/02-aerodrome-cl-autocompound.hcl --va
 target/release/hpm plan examples/03-base-stablecoin-portfolio.hcl --var total_capital_usdc=100000
 
 # Inspect the 35-module / 58-protocol declarative HCL catalog
-target/release/hpm protocols list
+target/release/hpm protocols
 ```
 
 ### 4. Start the Local eRPC Gateway, Rust API & Glacier Ledger Web UI
@@ -110,22 +110,24 @@ target/release/hpm protocols list
 # (Optional) Launch the local RPC-only eRPC proxy on 127.0.0.1:4000
 docker compose -f infra/erpc/docker-compose.erpc.yml up -d
 
-# Generate a fresh ephemeral session token in-memory (never commit or hardcode secrets)
-export HPM_SESSION_TOKEN="$(openssl rand -hex 32)"
+# Generate a fresh session token once and copy it (never commit or hardcode secrets)
+openssl rand -hex 32
 
 # Terminal 1: Start the Axum/utoipa OpenAPI 3.1 backend (127.0.0.1:8787)
+export HPM_SESSION_TOKEN="<token>"
 target/release/hpm serve \
   --bind 127.0.0.1:8787 \
   --rpc-mainnet http://127.0.0.1:4000/main/evm/1 \
   --rpc-base http://127.0.0.1:4000/main/evm/8453
 
 # Terminal 2: Install, typecheck, lint, build, and start the Glacier Ledger UI (127.0.0.1:3000)
+export HPM_SESSION_TOKEN="<token>"
 cd apps/web
 npm ci
 npm run typecheck
 npm run lint
 npm run build
-HPM_SESSION_TOKEN="${HPM_SESSION_TOKEN}" HPM_API_INTERNAL_URL="http://127.0.0.1:8787" npm run start
+HPM_API_INTERNAL_URL="http://127.0.0.1:8787" npm run start
 ```
 
 > **Note on Custody:** Both `hpm serve` and `apps/web` enforce strict zero-custody operation. Private keys, mnemonics, and keystore passphrases are rejected fail-closed (`400 HPM-CUSTODY-REJECTED`); the workbench stops at certificate-bound unsigned EIP-1559 payloads.
