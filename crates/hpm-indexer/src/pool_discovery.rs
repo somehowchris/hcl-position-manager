@@ -4854,6 +4854,12 @@ pub(crate) fn decode_curve_coins(data: &[u8]) -> Option<Vec<AddressBytes>> {
     (unique.len() == coins.len()).then(|| coins.into_iter().map(AddressBytes::from).collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurveBasePoolProbe {
+    Skip,
+    Discover,
+}
+
 async fn probe_curve_ng_pools(
     client: &ErpcClient,
     header: &SnapshotHeader,
@@ -4863,58 +4869,40 @@ async fn probe_curve_ng_pools(
     if pools.is_empty() {
         return Ok(Vec::new());
     }
-    let calls: Vec<_> = pools
-        .iter()
-        .map(|&pool| {
-            if factory.is_zero() {
-                mc_allow(pool, curve_ng_ext::base_poolCall {}.abi_encode())
-            } else {
-                mc_allow(
-                    factory,
-                    curve_ng_ext::get_base_poolCall { pool }.abi_encode(),
-                )
-            }
-        })
-        .collect();
-    let (mut records, results) = tokio::try_join!(
-        probe_curve_pool_rows(client, header, factory, pools),
-        async {
-            client
-                .multicall3_pinned_concurrent(header, &calls, DISCOVERY_MULTICALL_CONCURRENCY)
-                .await
-                .map_err(IndexerError::from)
-        },
-    )?;
-    let valid_pools: BTreeSet<Address> = records
-        .iter()
-        .filter_map(|record| match record.seed {
-            ArchivedPoolSeedPayload::CurveNg { address, .. } => Some(address.to_address()),
-            _ => None,
-        })
-        .collect();
-    let mut known: BTreeSet<_> = pools.iter().copied().collect();
-    let bases: Vec<_> = pools
-        .iter()
-        .zip(results.iter())
-        .filter(|&(pool, _)| valid_pools.contains(pool))
-        .filter_map(|(_, result)| decode_addr_result(Some(result)))
-        .filter(|base| !base.is_zero() && known.insert(*base))
-        .collect();
-    records.extend(probe_curve_pool_rows(client, header, factory, &bases).await?);
+    let (mut records, bases) =
+        probe_curve_pool_rows(client, header, factory, pools, CurveBasePoolProbe::Discover).await?;
+    if !bases.is_empty() {
+        let (base_records, _) =
+            probe_curve_pool_rows(client, header, factory, &bases, CurveBasePoolProbe::Skip)
+                .await?;
+        records.extend(base_records);
+    }
     Ok(records)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "fuses Curve gamma, coin enumeration, and optional base_pool lookup into one Multicall3 batch"
+)]
 async fn probe_curve_pool_rows(
     client: &ErpcClient,
     header: &SnapshotHeader,
     factory: Address,
     pools: &[Address],
-) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
+    base_probe: CurveBasePoolProbe,
+) -> Result<(Vec<PersistedDiscoveredPool>, Vec<Address>), IndexerError> {
     const MAX_DIRECT_COINS: usize = 8;
     if pools.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    let mut reqs = Vec::new();
+    let discover_bases = base_probe == CurveBasePoolProbe::Discover;
+    let row_width = if factory.is_zero() {
+        MAX_DIRECT_COINS * 2 + 1
+    } else {
+        2
+    };
+    let width = row_width + usize::from(discover_bases);
+    let mut reqs = Vec::with_capacity(pools.len().saturating_mul(width));
     for &pool in pools {
         reqs.push(mc_allow(pool, curve_crypto_ext::gammaCall {}.abi_encode()));
         if factory.is_zero() {
@@ -4936,18 +4924,37 @@ async fn probe_curve_pool_rows(
                 curve_ng_ext::get_coinsCall { pool }.abi_encode(),
             ));
         }
+        if discover_bases {
+            if factory.is_zero() {
+                reqs.push(mc_allow(pool, curve_ng_ext::base_poolCall {}.abi_encode()));
+            } else {
+                reqs.push(mc_allow(
+                    factory,
+                    curve_ng_ext::get_base_poolCall { pool }.abi_encode(),
+                ));
+            }
+        }
     }
     let results = client
         .multicall3_pinned_concurrent(header, &reqs, DISCOVERY_MULTICALL_CONCURRENCY)
         .await?;
-    let width = if factory.is_zero() {
-        MAX_DIRECT_COINS * 2 + 1
-    } else {
-        2
-    };
     let mut out = Vec::with_capacity(pools.len());
+    let mut known: BTreeSet<Address> = if discover_bases {
+        pools.iter().copied().collect()
+    } else {
+        BTreeSet::new()
+    };
+    let mut bases = Vec::new();
     for (&pool, batch) in pools.iter().zip(results.chunks_exact(width)) {
-        let [gamma, coin_reads @ ..] = batch else {
+        let (row_reads, base_read) = if discover_bases {
+            let Some((base, prefix)) = batch.split_last() else {
+                continue;
+            };
+            (prefix, Some(base))
+        } else {
+            (batch, None)
+        };
+        let [gamma, coin_reads @ ..] = row_reads else {
             continue;
         };
         let crypto = gamma.succeeded
@@ -4989,6 +4996,12 @@ async fn probe_curve_pool_rows(
                 expected_codehash: None,
             }
         } else {
+            if let Some(base) = decode_addr_result(base_read)
+                && !base.is_zero()
+                && known.insert(base)
+            {
+                bases.push(base);
+            }
             ArchivedPoolSeedPayload::CurveNg {
                 address,
                 coins,
@@ -5002,7 +5015,7 @@ async fn probe_curve_pool_rows(
             seed,
         });
     }
-    Ok(out)
+    Ok((out, bases))
 }
 
 async fn probe_balancer_v3_pools(
