@@ -743,7 +743,7 @@ fn dodo_general_integrate_base_term_fast(v0: U256, v1: U256, v2: U256, k: U256) 
         )
     };
 
-    let ratio_wad = crate::math::fixed::mul_div_down(k, v0_sq, prod_v1_v2).ok()?;
+    let ratio_wad = mul_div_down(k, v0_sq, prod_v1_v2).ok()?;
     let one_minus_k = WAD.saturating_sub(k);
     let factor_wad = one_minus_k.checked_add(ratio_wad)?;
     mul_wad_down(delta_v, factor_wad).ok()
