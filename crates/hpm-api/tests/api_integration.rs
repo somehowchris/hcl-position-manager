@@ -843,6 +843,62 @@ async fn zero_custody_inv_cli_06_rejects_secrets_across_all_post_routes_and_bloc
     state.set_clock_override_for_testing(None);
 }
 
+/// Reads the stored review at the moment an event is published: the event bus wakes its waiting
+/// subscribers inside the publish call, on the publisher's own thread.
+struct ReviewAtPublication {
+    state: ApiState,
+    session_key: String,
+    stored: parking_lot::Mutex<Option<String>>,
+}
+
+impl std::task::Wake for ReviewAtPublication {
+    fn wake(self: Arc<Self>) {
+        *self.stored.lock() = self
+            .state
+            .latest_review(&self.session_key)
+            .map(|review| review.simulation.approval_digest.clone());
+    }
+}
+
+/// The workbench refetches the review on `simulation.completed`, so the event must not overtake it.
+#[tokio::test]
+async fn simulation_completed_is_published_after_the_review_is_stored() {
+    let state = build_test_state(test_api_config());
+    let hcl = valid_zero_balance_weth_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+    let session_key = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN).session_key;
+
+    // The second round would otherwise find the review of the first.
+    for validity_secs in [180, 181] {
+        let probe = Arc::new(ReviewAtPublication {
+            state: state.share(),
+            session_key: session_key.clone(),
+            stored: parking_lot::Mutex::new(None),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&probe));
+        let mut events = state.events().subscribe();
+        let mut next_event = std::pin::pin!(events.recv());
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(next_event.as_mut().poll(&mut cx).is_pending());
+
+        let response = app
+            .clone()
+            .oneshot(authed_post(
+                "/v1/simulate",
+                serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": validity_secs }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let event = next_event.await.unwrap();
+        assert_eq!(event.event, "simulation.completed");
+        let announced = event.data["approval_digest"].as_str().map(String::from);
+        assert!(announced.is_some());
+        assert_eq!(*probe.stored.lock(), announced);
+    }
+}
+
 #[tokio::test]
 async fn review_latest_endpoint_tracks_empty_preview_offline_expired_and_blocked_states() {
     let state = build_test_state(test_api_config());

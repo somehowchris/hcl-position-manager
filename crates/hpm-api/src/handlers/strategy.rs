@@ -1422,22 +1422,6 @@ pub async fn post_simulate(
     state
         .metrics()
         .record_revm_sim(elapsed_us, spread_bps, guard_outcome);
-    let _ = state.publish_session_event(
-        session_key.as_str(),
-        "simulation.completed",
-        Some(format!("{:#x}", plan_id.0)),
-        Some(String::from(execution_id_hex.as_str())),
-        serde_json::json!({
-            "execution_id": execution_id_hex,
-            "approval_digest": approval_digest_hex,
-            "confirmation_tier": confirmation_tier,
-            "simulation_mode": simulation_mode,
-            "guard_verified_onchain": guard_verified_onchain,
-            "can_approve": !blocked,
-            "signable": signable,
-            "inefficiency_gap_bps": spread_bps
-        }),
-    );
 
     let plan_arc = Arc::new(PlanApiResponse::from_domain(
         &planned.plan.response,
@@ -1467,7 +1451,7 @@ pub async fn post_simulate(
 
     // Atomically record the latest session-scoped review snapshot for `GET /v1/review/latest`.
     state.set_latest_review(
-        session_key,
+        String::from(session_key.as_str()),
         LatestReviewRecord {
             plan: Arc::clone(&plan_arc),
             simulation: Arc::clone(&sim_response),
@@ -1476,6 +1460,24 @@ pub async fn post_simulate(
             passed: !blocked,
             recorded_at_unix_ms: now_unix_ms(),
         },
+    );
+
+    // Only now: a client that refetches the review on this event must not get the previous one.
+    let _ = state.publish_session_event(
+        session_key.as_str(),
+        "simulation.completed",
+        Some(String::from(sim_response.plan_id.as_str())),
+        Some(String::from(sim_response.execution_id.as_str())),
+        serde_json::json!({
+            "execution_id": sim_response.execution_id,
+            "approval_digest": sim_response.approval_digest,
+            "confirmation_tier": confirmation_tier,
+            "simulation_mode": simulation_mode,
+            "guard_verified_onchain": guard_verified_onchain,
+            "can_approve": !blocked,
+            "signable": signable,
+            "inefficiency_gap_bps": spread_bps
+        }),
     );
 
     Ok(Json(sim_response))
