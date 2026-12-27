@@ -5,8 +5,11 @@
 //! Jetpack Glance widget capture.
 
 use std::fs;
+use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
+
+use png::{ColorType, Decoder, Transformations};
 
 use crate::a11y::{A11yNode, A11yRect, A11yState, A11yTree};
 use crate::cli::DriverKind;
@@ -55,17 +58,57 @@ impl AndroidEmulatorDriver {
         serial: Option<&str>,
         env: &DeterministicEnv,
     ) -> Vec<Vec<String>> {
-        let prefix = |args: &[&str]| -> Vec<String> {
-            let mut v = vec!["adb".to_owned()];
-            if let Some(s) = serial {
-                v.push("-s".to_owned());
-                v.push(s.to_owned());
-            }
-            for a in args {
-                v.push((*a).to_owned());
-            }
-            v
-        };
+        Self::deterministic_shell_commands(env)
+            .into_iter()
+            .map(|shell_args| {
+                let mut cmd = vec!["adb".to_owned()];
+                if let Some(s) = serial {
+                    cmd.push("-s".to_owned());
+                    cmd.push(s.to_owned());
+                }
+                cmd.push("shell".to_owned());
+                cmd.extend(shell_args);
+                cmd
+            })
+            .collect()
+    }
+
+    /// Build a single fail-fast POSIX shell script combining all deterministic `adb shell`
+    /// commands in exact execution order (`&&`-chained so the first failure stops immediately
+    /// and preserves its exit status).
+    #[must_use]
+    pub fn deterministic_adb_batch_script(env: &DeterministicEnv) -> String {
+        Self::deterministic_shell_commands(env)
+            .into_iter()
+            .map(|args| {
+                args.into_iter()
+                    .map(|tok| shell_quote_token(&tok))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" && ")
+    }
+
+    /// Build a single batched `adb [-s <serial>] shell <script>` argv that applies the full
+    /// deterministic environment in one host/adbd/device shell invocation instead of 11.
+    #[must_use]
+    pub fn deterministic_adb_batch_command(
+        serial: Option<&str>,
+        env: &DeterministicEnv,
+    ) -> Vec<String> {
+        let mut cmd = vec!["adb".to_owned()];
+        if let Some(s) = serial {
+            cmd.push("-s".to_owned());
+            cmd.push(s.to_owned());
+        }
+        cmd.push("shell".to_owned());
+        cmd.push(Self::deterministic_adb_batch_script(env));
+        cmd
+    }
+
+    fn deterministic_shell_commands(env: &DeterministicEnv) -> Vec<Vec<String>> {
+        let cmd = |args: &[&str]| -> Vec<String> { args.iter().map(|a| (*a).to_owned()).collect() };
 
         let night = match env.theme {
             ThemeMode::Light => "no",
@@ -86,16 +129,8 @@ impl AndroidEmulatorDriver {
         let font_scale = format!("{:.2}", env.font_scale.clamp(0.85, 2.0));
 
         vec![
-            prefix(&[
-                "shell",
-                "settings",
-                "put",
-                "global",
-                "sysui_demo_allowed",
-                "1",
-            ]),
-            prefix(&[
-                "shell",
+            cmd(&["settings", "put", "global", "sysui_demo_allowed", "1"]),
+            cmd(&[
                 "am",
                 "broadcast",
                 "-a",
@@ -104,8 +139,7 @@ impl AndroidEmulatorDriver {
                 "command",
                 "enter",
             ]),
-            prefix(&[
-                "shell",
+            cmd(&[
                 "am",
                 "broadcast",
                 "-a",
@@ -117,8 +151,7 @@ impl AndroidEmulatorDriver {
                 "hhmm",
                 &clock_hhmm,
             ]),
-            prefix(&[
-                "shell",
+            cmd(&[
                 "am",
                 "broadcast",
                 "-a",
@@ -133,8 +166,7 @@ impl AndroidEmulatorDriver {
                 "level",
                 "100",
             ]),
-            prefix(&[
-                "shell",
+            cmd(&[
                 "am",
                 "broadcast",
                 "-a",
@@ -149,8 +181,7 @@ impl AndroidEmulatorDriver {
                 "level",
                 "4",
             ]),
-            prefix(&[
-                "shell",
+            cmd(&[
                 "am",
                 "broadcast",
                 "-a",
@@ -162,33 +193,23 @@ impl AndroidEmulatorDriver {
                 "visible",
                 "false",
             ]),
-            prefix(&["shell", "cmd", "uimode", "night", night]),
-            prefix(&[
-                "shell",
-                "settings",
-                "put",
-                "system",
-                "font_scale",
-                &font_scale,
-            ]),
-            prefix(&[
-                "shell",
+            cmd(&["cmd", "uimode", "night", night]),
+            cmd(&["settings", "put", "system", "font_scale", &font_scale]),
+            cmd(&[
                 "settings",
                 "put",
                 "global",
                 "window_animation_scale",
                 anim_scale,
             ]),
-            prefix(&[
-                "shell",
+            cmd(&[
                 "settings",
                 "put",
                 "global",
                 "transition_animation_scale",
                 anim_scale,
             ]),
-            prefix(&[
-                "shell",
+            cmd(&[
                 "settings",
                 "put",
                 "global",
@@ -206,10 +227,10 @@ impl AndroidEmulatorDriver {
     ) -> HarnessResult<Vec<String>> {
         self.last_tree = None;
         let mut trace = Vec::new();
-        for cmd in Self::deterministic_adb_plan(self.serial.as_deref(), &scenario.env) {
-            run_argv(&cmd)?;
-            trace.push(cmd.join(" "));
-        }
+        let batch_cmd =
+            Self::deterministic_adb_batch_command(self.serial.as_deref(), &scenario.env);
+        run_argv(&batch_cmd)?;
+        trace.push(batch_cmd.join(" "));
         if let Some(pkg) = &scenario.app_target {
             let cmd = self.adb_cmd(&[
                 "shell",
@@ -294,10 +315,9 @@ impl AndroidEmulatorDriver {
                 trace.push(cmd.join(" "));
             }
             StepAction::SetEnvironment { env } => {
-                for cmd in Self::deterministic_adb_plan(self.serial.as_deref(), env) {
-                    run_argv(&cmd)?;
-                    trace.push(cmd.join(" "));
-                }
+                let batch_cmd = Self::deterministic_adb_batch_command(self.serial.as_deref(), env);
+                run_argv(&batch_cmd)?;
+                trace.push(batch_cmd.join(" "));
             }
         }
 
@@ -312,7 +332,7 @@ impl AndroidEmulatorDriver {
         let png_bytes = run_argv_stdout(&self.adb_cmd(&["exec-out", "screencap", "-p"]))?;
         let shot_path = work_dir.join("android-capture.png");
         fs::write(&shot_path, &png_bytes).map_err(|err| HarnessError::io(&shot_path, err))?;
-        let screenshot = RgbaImage::load_png(&shot_path)?;
+        let screenshot = decode_png_bytes(&png_bytes, &shot_path)?;
         trace.push("adb exec-out screencap -p".to_owned());
 
         self.snapshot_counter = self.snapshot_counter.saturating_add(1);
@@ -501,6 +521,105 @@ fn simplify_android_role(class_name: &str) -> String {
     }
 }
 
+fn shell_quote_token(token: &str) -> String {
+    if !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'=' | b'+')
+        })
+    {
+        token.to_owned()
+    } else {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    }
+}
+
+/// Decode an in-memory PNG payload into an 8-bit RGBA image, matching `RgbaImage::load_png`
+/// transformations while avoiding a redundant disk re-read after writing the artifact PNG.
+fn decode_png_bytes(bytes: &[u8], artifact_path: &Path) -> HarnessResult<RgbaImage> {
+    let mut decoder = Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(
+        Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().map_err(|err| HarnessError::PngDecode {
+        path: artifact_path.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    let buf_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| HarnessError::PngDecode {
+            path: artifact_path.to_path_buf(),
+            message: "PNG output buffer size overflow".to_owned(),
+        })?;
+    let mut buf = vec![0_u8; buf_len];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|err| HarnessError::PngDecode {
+            path: artifact_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+    let frame_len = info.buffer_size();
+    if buf.len() < frame_len {
+        return Err(HarnessError::PngDecode {
+            path: artifact_path.to_path_buf(),
+            message: "truncated PNG frame buffer".to_owned(),
+        });
+    }
+
+    let pixels = match info.color_type {
+        ColorType::Rgba => {
+            buf.truncate(frame_len);
+            buf
+        }
+        ColorType::Rgb => {
+            let frame_bytes = buf
+                .get(..frame_len)
+                .ok_or_else(|| HarnessError::PngDecode {
+                    path: artifact_path.to_path_buf(),
+                    message: "truncated PNG frame buffer".to_owned(),
+                })?;
+            let mut out = Vec::with_capacity((frame_bytes.len() / 3) * 4);
+            for &[r, g, b] in frame_bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            out
+        }
+        ColorType::GrayscaleAlpha => {
+            let frame_bytes = buf
+                .get(..frame_len)
+                .ok_or_else(|| HarnessError::PngDecode {
+                    path: artifact_path.to_path_buf(),
+                    message: "truncated PNG frame buffer".to_owned(),
+                })?;
+            let mut out = Vec::with_capacity((frame_bytes.len() / 2) * 4);
+            for &[l, a] in frame_bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&[l, l, l, a]);
+            }
+            out
+        }
+        ColorType::Grayscale => {
+            let frame_bytes = buf
+                .get(..frame_len)
+                .ok_or_else(|| HarnessError::PngDecode {
+                    path: artifact_path.to_path_buf(),
+                    message: "truncated PNG frame buffer".to_owned(),
+                })?;
+            let mut out = Vec::with_capacity(frame_bytes.len() * 4);
+            for &l in frame_bytes {
+                out.extend_from_slice(&[l, l, l, 255]);
+            }
+            out
+        }
+        ColorType::Indexed => {
+            return Err(HarnessError::PngDecode {
+                path: artifact_path.to_path_buf(),
+                message: "unexpanded indexed PNG color type".to_owned(),
+            });
+        }
+    };
+
+    RgbaImage::from_raw(info.width, info.height, pixels)
+}
+
 fn run_argv(argv: &[String]) -> HarnessResult<()> {
     let _ = run_argv_stdout(argv)?;
     Ok(())
@@ -529,7 +648,11 @@ fn run_argv_stdout(command_line: &[String]) -> HarnessResult<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AndroidEmulatorDriver, parse_uiautomator_xml};
+    use std::fs;
+
+    use super::{AndroidEmulatorDriver, decode_png_bytes, parse_uiautomator_xml};
+    use crate::error::HarnessError;
+    use crate::image_io::{Rgba, RgbaImage};
     use crate::scenario::{DeterministicEnv, ThemeMode};
 
     #[test]
@@ -571,5 +694,108 @@ mod tests {
                 .any(|c| c.contains(&"animator_duration_scale".to_owned())
                     && c.contains(&"0.0".to_owned()))
         );
+    }
+
+    #[test]
+    fn batches_android_demo_mode_plan_with_exact_command_parity() {
+        let cases = [
+            (
+                Some("emulator-5554"),
+                DeterministicEnv {
+                    theme: ThemeMode::Dark,
+                    reduce_motion: true,
+                    frozen_clock: "09:41".to_owned(),
+                    font_scale: 1.35,
+                    ..DeterministicEnv::default()
+                },
+            ),
+            (
+                None,
+                DeterministicEnv {
+                    theme: ThemeMode::Light,
+                    reduce_motion: false,
+                    frozen_clock: "14:25".to_owned(),
+                    font_scale: 0.85,
+                    ..DeterministicEnv::default()
+                },
+            ),
+        ];
+
+        for (serial, env) in cases {
+            let plan = AndroidEmulatorDriver::deterministic_adb_plan(serial, &env);
+            let batch_cmd = AndroidEmulatorDriver::deterministic_adb_batch_command(serial, &env);
+            let prefix_len = if serial.is_some() { 4 } else { 2 };
+
+            assert_eq!(plan.len(), 11);
+            assert_eq!(batch_cmd.len(), prefix_len + 1);
+            assert_eq!(batch_cmd.first().map(String::as_str), Some("adb"));
+            if let Some(s) = serial {
+                assert_eq!(batch_cmd.get(1).map(String::as_str), Some("-s"));
+                assert_eq!(batch_cmd.get(2).map(String::as_str), Some(s));
+                assert_eq!(batch_cmd.get(3).map(String::as_str), Some("shell"));
+            } else {
+                assert_eq!(batch_cmd.get(1).map(String::as_str), Some("shell"));
+            }
+
+            let expected_commands: Vec<String> = plan
+                .iter()
+                .map(|argv| {
+                    argv.get(prefix_len..)
+                        .map_or_else(String::new, |rest| rest.join(" "))
+                })
+                .collect();
+            let batched_commands: Vec<&str> = batch_cmd
+                .last()
+                .map_or_else(Vec::new, |script| script.split(" && ").collect());
+
+            assert_eq!(batched_commands.len(), expected_commands.len());
+            for (actual, expected) in batched_commands.iter().zip(expected_commands.iter()) {
+                assert_eq!(*actual, expected.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_in_memory_png_bytes_identically_to_disk_load() {
+        let img_res = RgbaImage::new_filled(16, 12, Rgba::new(12, 34, 56, 255));
+        assert!(img_res.is_ok());
+        let Ok(mut img) = img_res else {
+            return;
+        };
+        img.set_pixel(0, 0, Rgba::new(255, 0, 128, 255));
+        img.set_pixel(7, 5, Rgba::new(10, 200, 90, 180));
+        img.set_pixel(15, 11, Rgba::new(0, 0, 0, 0));
+
+        let png_res = img.encode_png_bytes();
+        assert!(png_res.is_ok());
+        let Ok(png_bytes) = png_res else {
+            return;
+        };
+
+        let dir_res = tempfile::tempdir();
+        assert!(dir_res.is_ok());
+        let Ok(dir) = dir_res else {
+            return;
+        };
+        let shot_path = dir.path().join("android-capture.png");
+        let write_res = fs::write(&shot_path, &png_bytes);
+        assert!(write_res.is_ok());
+
+        let disk_res = RgbaImage::load_png(&shot_path);
+        let mem_res = decode_png_bytes(&png_bytes, &shot_path);
+        assert!(disk_res.is_ok());
+        assert!(mem_res.is_ok());
+        if let (Ok(from_disk), Ok(from_mem)) = (disk_res, mem_res) {
+            assert_eq!(from_mem.width(), from_disk.width());
+            assert_eq!(from_mem.height(), from_disk.height());
+            assert_eq!(from_mem.as_bytes(), from_disk.as_bytes());
+            assert_eq!(from_mem, img);
+        }
+
+        let err = decode_png_bytes(b"not-a-valid-png", &shot_path);
+        assert!(matches!(
+            err,
+            Err(HarnessError::PngDecode { ref path, .. }) if path == &shot_path
+        ));
     }
 }
