@@ -1428,7 +1428,14 @@ pub async fn hydrate_pool_snapshot_with_store(
                 hydrated.push(record);
                 hydrated_venue_metas.push(meta);
             }
-            Err(failure) => rejected_pools.push(failure.record(span.seed)),
+            Err(failure) => {
+                if span.slim_curve_ng
+                    && let Some(ch) = span.codehash
+                {
+                    forget_curve_stable_ng(header.chain, span.seed.verification_address(), ch);
+                }
+                rejected_pools.push(failure.record(span.seed));
+            }
         }
     }
 
@@ -3030,15 +3037,18 @@ async fn hydrate_balancer_hooks(
                 balancer_ext::getHooksConfigCall::abi_decode_returns(&result.return_data).ok()
             });
         let Some(config) = config else {
+            let _ = hints.remove_sync(&(header.chain, *vault, *address));
             hooks.insert(span.start, (true, None));
             continue;
         };
         if config.shouldCallBeforeSwap || config.shouldCallAfterSwap {
+            let _ = hints.remove_sync(&(header.chain, *vault, *address));
             hooks.insert(span.start, (true, None));
             continue;
         }
         hooks.insert(span.start, (config.shouldCallComputeDynamicSwapFee, None));
         if !config.shouldCallComputeDynamicSwapFee || config.hooksContract.is_zero() {
+            let _ = hints.remove_sync(&(header.chain, *vault, *address));
             continue;
         }
         if let Some(&(hint_hook, offset)) = hint_by_span.get(&span.start)
@@ -3051,15 +3061,12 @@ async fn hydrate_balancer_hooks(
                 && let Some((_, fees)) = hooks.get_mut(&span.start)
             {
                 *fees = Some(decoded);
+            } else {
+                let _ = hints.remove_sync(&(header.chain, *vault, *address));
             }
             continue;
         }
-        if hints.len() < MAX_BALANCER_SURGE_HOOK_HINTS
-            || hints.contains_sync(&(header.chain, *vault, *address))
-        {
-            let _ = hints.upsert_sync((header.chain, *vault, *address), config.hooksContract);
-        }
-        spans_with_hooks.push(span.start);
+        spans_with_hooks.push((span.start, *vault, *address, config.hooksContract));
         requests.extend([
             mc_allow(
                 config.hooksContract,
@@ -3081,7 +3088,7 @@ async fn hydrate_balancer_hooks(
             HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY),
         )
         .await?;
-    for (start, [fee, threshold]) in spans_with_hooks
+    for ((start, vault, address, hook_contract), [fee, threshold]) in spans_with_hooks
         .into_iter()
         .zip(responses.as_chunks::<2>().0)
     {
@@ -3089,6 +3096,13 @@ async fn hydrate_balancer_hooks(
             && let Some((_, fees)) = hooks.get_mut(&start)
         {
             *fees = Some(decoded);
+            if hints.len() < MAX_BALANCER_SURGE_HOOK_HINTS
+                || hints.contains_sync(&(header.chain, vault, address))
+            {
+                let _ = hints.upsert_sync((header.chain, vault, address), hook_contract);
+            }
+        } else {
+            let _ = hints.remove_sync(&(header.chain, vault, address));
         }
     }
     Ok(hooks)
@@ -7652,7 +7666,7 @@ pub struct PageCoverageKey {
     pub window_radius: u16,
 }
 
-type LazyPageKey = (Chain, B256, CanonicalPoolCacheKey, PageCoverageKey);
+type LazyPageKey = (Chain, u64, B256, CanonicalPoolCacheKey, PageCoverageKey);
 
 /// Cached Tier-2 page at a canonical block and coverage.
 #[derive(Debug)]
@@ -7699,7 +7713,7 @@ impl PageCacheWrite<'_> {
         let chains = self.cache.chains.lock();
         if let Some(state) = chains.get(&key.0)
             && self.generation == Some(state.generation)
-            && state.block.is_some_and(|(_, hash)| hash == key.1)
+            && state.block == Some((key.1, key.2))
         {
             let _ = self.cache.pages.upsert_sync(key, page);
         }
@@ -7734,7 +7748,7 @@ impl LazyPageCache {
         }
         state.generation = state.generation.wrapping_add(1);
         self.pages
-            .retain_sync(|&(c, bh, _, _), _| !(c == chain && bh == block_hash));
+            .retain_sync(|&(c, _, bh, _, _), _| !(c == chain && bh == block_hash));
     }
 
     /// Evicts all cached pages for `(chain, expected)` and records a bounded reorg tombstone so
@@ -7748,7 +7762,7 @@ impl LazyPageCache {
         }
         state.generation = state.generation.wrapping_add(1);
         self.pages
-            .retain_sync(|&(c, bh, _, _), _| !(c == chain && bh == expected));
+            .retain_sync(|&(c, _, bh, _, _), _| !(c == chain && bh == expected));
         if !state
             .reorged_blocks
             .iter()
@@ -7784,7 +7798,7 @@ impl LazyPageCache {
             state.block = None;
         }
         self.pages
-            .retain_sync(|&(c, bh, _, _), _| c != chain || bh == current_block_hash);
+            .retain_sync(|&(c, _, bh, _, _), _| c != chain || bh == current_block_hash);
     }
 
     /// Clears all cached pages on `chain`.
@@ -7794,7 +7808,29 @@ impl LazyPageCache {
         state.generation = state.generation.wrapping_add(1);
         state.block = None;
         state.reorged_blocks.clear();
-        self.pages.retain_sync(|&(c, _, _, _), _| c != chain);
+        self.pages.retain_sync(|&(c, _, _, _, _), _| c != chain);
+    }
+
+    /// Advances the cached head after a live canonicality check succeeds on the snapshot-resident
+    /// warm path so stale pages from an older or same-height reorged block are evicted immediately.
+    fn confirm_canonical_head(&self, header: &SnapshotHeader) {
+        let mut chains = self.chains.lock();
+        let state = chains.entry(header.chain).or_default();
+        let requested = (header.block_number, header.block_hash);
+        if state.block == Some(requested)
+            || state.block.is_some_and(|(number, _)| number > requested.0)
+            || state
+                .reorged_blocks
+                .iter()
+                .any(|&(orphaned, _)| orphaned == requested.1)
+        {
+            return;
+        }
+        state.block = Some(requested);
+        state.generation = state.generation.wrapping_add(1);
+        self.pages.retain_sync(|&(chain, num, hash, _, _), _| {
+            chain != header.chain || (num, hash) == requested
+        });
     }
 
     fn generation(&self, chain: Chain) -> u64 {
@@ -7821,8 +7857,8 @@ impl LazyPageCache {
             if state.block != Some(requested) {
                 state.block = Some(requested);
                 state.generation = state.generation.wrapping_add(1);
-                self.pages.retain_sync(|&(chain, hash, _, _), _| {
-                    chain != header.chain || hash == requested.1
+                self.pages.retain_sync(|&(chain, num, hash, _, _), _| {
+                    chain != header.chain || (num, hash) == requested
                 });
             }
             Some(state.generation)
@@ -7979,6 +8015,7 @@ pub async fn hydrate_candidate_pages(
         };
         let cache_key = (
             header.chain,
+            header.block_number,
             header.block_hash,
             identity,
             PageCoverageKey {
@@ -8227,6 +8264,7 @@ pub async fn hydrate_candidate_pages(
         && pending_bin.is_empty()
     {
         verify_header_canonical_or_invalidate(client, header, cache).await?;
+        cache.confirm_canonical_head(header);
         snapshot.validate_incremental_reserve_mutation(&existing_pids)?;
         validate_mutated_candidate_pages(snapshot, &existing_rows)?;
         return Ok(LazyPageHydrationReport::default());
@@ -8490,7 +8528,7 @@ async fn fetch_lazy_bin_pages(
                         b.address,
                         if b.flavor == BinFlavor::PancakeInfinityBin {
                             singleton_ext::getBinCall {
-                                id: b.key.2.pool_key_id,
+                                id: b.key.3.pool_key_id,
                                 binId: bid_u24,
                             }
                             .abi_encode()
@@ -8918,6 +8956,7 @@ mod tests {
         let key = |header: SnapshotHeader| {
             (
                 header.chain,
+                header.block_number,
                 header.block_hash,
                 CanonicalPoolCacheKey {
                     pool_address: Address::ZERO,
