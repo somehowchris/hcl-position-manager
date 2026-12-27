@@ -848,12 +848,12 @@ async fn zero_custody_inv_cli_06_rejects_secrets_across_all_post_routes_and_bloc
 struct ReviewAtPublication {
     state: ApiState,
     session_key: String,
-    stored: std::sync::Mutex<Option<String>>,
+    stored: parking_lot::Mutex<Option<String>>,
 }
 
 impl std::task::Wake for ReviewAtPublication {
     fn wake(self: Arc<Self>) {
-        *self.stored.lock().unwrap() = self
+        *self.stored.lock() = self
             .state
             .latest_review(&self.session_key)
             .map(|review| review.simulation.approval_digest.clone());
@@ -873,7 +873,7 @@ async fn simulation_completed_is_published_after_the_review_is_stored() {
         let probe = Arc::new(ReviewAtPublication {
             state: state.share(),
             session_key: session_key.clone(),
-            stored: std::sync::Mutex::new(None),
+            stored: parking_lot::Mutex::new(None),
         });
         let waker = std::task::Waker::from(Arc::clone(&probe));
         let mut events = state.events().subscribe();
@@ -895,7 +895,7 @@ async fn simulation_completed_is_published_after_the_review_is_stored() {
         assert_eq!(event.event, "simulation.completed");
         let announced = event.data["approval_digest"].as_str().map(String::from);
         assert!(announced.is_some());
-        assert_eq!(*probe.stored.lock().unwrap(), announced);
+        assert_eq!(*probe.stored.lock(), announced);
     }
 }
 
