@@ -1549,7 +1549,7 @@ fn search_trade_with_pricer<'s>(
     let s2_t0 = gate.now_us();
     let mut seeds: SmallVec<[ContinuousSplitCandidate; 4]> = SmallVec::new();
     let mut stats = SearchStats::default();
-    let mut model_cache = Stage3PathModelCache::new(amount_in);
+    let mut model_cache = Stage3PathModelCache::with_slippage(amount_in, request.max_slippage_bps);
     let mut fast_ran_fw = false;
     let mut fast_kkt_globally_optimal = false;
     if request.max_splits >= 2 && subgraph.paths.len() >= 2 {
