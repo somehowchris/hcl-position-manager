@@ -33,7 +33,7 @@ use crate::math::{WAD, clmm_hydrated_max_in};
 use crate::num::{
     f64_fraction_to_weight, f64_to_u128_floor, pow10_f64, u64_to_f64, u128_to_f64, u256_to_f64,
 };
-use crate::replay::{PoolStateOverlay, PreparedHopQuoteCache};
+use crate::replay::{PoolStateOverlay, PreparedHopQuoteCache, apply_slippage_floor};
 use crate::subgraph::{
     CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, MAX_CANDIDATE_POOLS, PathHop,
     RoutingScratchpad,
@@ -1747,6 +1747,64 @@ impl CpPathParams {
         Self::extract_hop(snapshot, *hop)
     }
 
+    /// Exact Möbius series composition for multi-hop uncapped constant-product paths (`len >= 2`),
+    /// incorporating the `HopInput::Guaranteed` intermediate slippage retention factor
+    /// `inter_hop_keep = (10_000 - max_slippage_bps) / 10_000` on every handoff between hops.
+    fn extract_chain(
+        snapshot: &PoolSnapshot,
+        path: &CandidatePath,
+        inter_hop_keep: f64,
+    ) -> Option<Self> {
+        if path.hops.len() < 2
+            || !inter_hop_keep.is_finite()
+            || inter_hop_keep <= 0.0
+            || !path_supports_readonly_eval(snapshot, &path.hops)
+        {
+            return None;
+        }
+        let mut hops = path.hops.iter().copied();
+        let first = Self::extract_hop(snapshot, hops.next()?)?;
+        if !first.max_in_cap.is_infinite() {
+            return None;
+        }
+        let mut r_in_acc = first.r_in;
+        let mut r_out_acc = first.r_out;
+        let gamma_acc = first.gamma;
+
+        for hop in hops {
+            let next = Self::extract_hop(snapshot, hop)?;
+            if !next.max_in_cap.is_infinite() {
+                return None;
+            }
+            let g_eff = next.gamma * inter_hop_keep;
+            let denom = g_eff.mul_add(r_out_acc, next.r_in);
+            if !denom.is_finite() || denom <= 0.0 {
+                return None;
+            }
+            r_in_acc = (r_in_acc * next.r_in) / denom;
+            r_out_acc = (g_eff * r_out_acc * next.r_out) / denom;
+            if !r_in_acc.is_finite()
+                || r_in_acc <= 0.0
+                || !r_out_acc.is_finite()
+                || r_out_acc <= 0.0
+            {
+                return None;
+            }
+        }
+
+        let spot_rate = (gamma_acc * r_out_acc) / r_in_acc;
+        if !spot_rate.is_finite() || spot_rate <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            r_in: r_in_acc,
+            r_out: r_out_acc,
+            gamma: gamma_acc,
+            max_in_cap: f64::INFINITY,
+            spot_rate,
+        })
+    }
+
     fn extract_hop(snapshot: &PoolSnapshot, hop: PathHop) -> Option<Self> {
         crate::replay::pool_address_in_snapshot(snapshot, hop.pool_id).ok()?;
         let loc = snapshot.csr.locator(hop.pool_id)?;
@@ -1912,6 +1970,7 @@ fn sample_concave_path_points<'s>(
     path: &CandidatePath,
     amount_in: U256,
     total_f: f64,
+    max_slippage_bps: u16,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> (SmallVec<[(f64, f64); 19]>, f64) {
     let mut pts: SmallVec<[(f64, f64); 19]> = SmallVec::new();
@@ -1929,7 +1988,13 @@ fn sample_concave_path_points<'s>(
         if pts.last().is_some_and(|&(px, _)| xf <= px * (1.0 + 1e-9)) {
             continue;
         }
-        let yf = evaluate_single_path_f64_with_cache(snapshot, Some(path), x_u, hop_cache);
+        let yf = evaluate_single_path_f64_with_cache_and_slippage(
+            snapshot,
+            Some(path),
+            x_u,
+            max_slippage_bps,
+            hop_cache,
+        );
         if yf > 0.0 && yf.is_finite() {
             if first_spot <= 0.0 && xf > 0.0 {
                 first_spot = yf / xf;
@@ -1947,8 +2012,13 @@ fn sample_concave_path_points<'s>(
                 if mid_u <= lo_u || mid_u >= hi_u {
                     break;
                 }
-                let mid_y =
-                    evaluate_single_path_f64_with_cache(snapshot, Some(path), mid_u, hop_cache);
+                let mid_y = evaluate_single_path_f64_with_cache_and_slippage(
+                    snapshot,
+                    Some(path),
+                    mid_u,
+                    max_slippage_bps,
+                    hop_cache,
+                );
                 if mid_y > 0.0 && mid_y.is_finite() {
                     lo_u = mid_u;
                     cap_pt = Some((u256_to_f64(mid_u), mid_y));
@@ -1966,8 +2036,13 @@ fn sample_concave_path_points<'s>(
     }
 
     if pts.len() < 2 {
-        let y_full =
-            evaluate_single_path_f64_with_cache(snapshot, Some(path), amount_in, hop_cache);
+        let y_full = evaluate_single_path_f64_with_cache_and_slippage(
+            snapshot,
+            Some(path),
+            amount_in,
+            max_slippage_bps,
+            hop_cache,
+        );
         if y_full > 0.0 && y_full.is_finite() && total_f > 0.0 {
             pts.push((total_f, y_full));
             first_spot = y_full / total_f;
@@ -2064,13 +2139,24 @@ impl PathRelaxationModel {
         path: &CandidatePath,
         amount_in: U256,
         total_f: f64,
+        max_slippage_bps: u16,
+        inter_hop_keep: f64,
         hop_cache: &mut PreparedHopQuoteCache<'s>,
     ) -> Self {
         if let Some(cp) = CpPathParams::extract(snapshot, path) {
             return Self::ConstantProduct(cp);
         }
-        let (pts, first_spot) =
-            sample_concave_path_points(snapshot, path, amount_in, total_f, hop_cache);
+        if let Some(cp) = CpPathParams::extract_chain(snapshot, path, inter_hop_keep) {
+            return Self::ConstantProduct(cp);
+        }
+        let (pts, first_spot) = sample_concave_path_points(
+            snapshot,
+            path,
+            amount_in,
+            total_f,
+            max_slippage_bps,
+            hop_cache,
+        );
         build_concave_table(pts, first_spot, total_f).map_or(Self::Infeasible, |table| {
             Self::ConcaveTable(Box::new(table))
         })
@@ -2371,6 +2457,10 @@ pub(crate) struct Stage3PathModelCache {
     total_f: f64,
     eps_in: U256,
     eps_f: f64,
+    /// Per-hop guaranteed-input slippage tolerance (`HopInput::Guaranteed` in Stage-4 replay).
+    max_slippage_bps: u16,
+    /// Continuous retention factor `(10_000 - max_slippage_bps) / 10_000` applied between hops.
+    inter_hop_keep: f64,
     /// Dense entries keyed by hop sequence; indexed by small path IDs `0..entries.len()`.
     entries: Vec<CachedPathEntry>,
     /// Per-directed-hop smooth concave curves shared across all coupled Stage-3 subsets.
@@ -2378,17 +2468,26 @@ pub(crate) struct Stage3PathModelCache {
 }
 
 impl Stage3PathModelCache {
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(amount_in: U256) -> Self {
+        Self::with_slippage(amount_in, 0)
+    }
+
+    #[must_use]
+    pub(crate) fn with_slippage(amount_in: U256, max_slippage_bps: u16) -> Self {
         let eps_in = amount_in
             .checked_div(U256::from(10_000u64))
             .unwrap_or(U256::ZERO)
             .max(U256::from(1u64));
+        let keep_bps = 10_000u32.saturating_sub(u32::from(max_slippage_bps.min(10_000)));
         Self {
             amount_in,
             total_f: u256_to_f64(amount_in),
             eps_in,
             eps_f: u256_to_f64(eps_in).max(1.0),
+            max_slippage_bps,
+            inter_hop_keep: f64::from(keep_bps) / 10_000.0,
             entries: Vec::with_capacity(16),
             hop_curves: Vec::with_capacity(16),
         }
@@ -2478,9 +2577,19 @@ impl Stage3PathModelCache {
         if let Some(rate) = entry.spot_rate {
             return rate;
         }
-        let rate =
-            evaluate_single_path_f64_with_cache(snapshot, Some(path), self.eps_in, hop_cache)
-                / self.eps_f;
+        if let Some(cp) = CpPathParams::extract_chain(snapshot, path, self.inter_hop_keep) {
+            entry.spot_rate = Some(cp.spot_rate);
+            entry.full_out = Some(cp.eval_out(self.total_f));
+            entry.model = Some(PathRelaxationModel::ConstantProduct(cp));
+            return cp.spot_rate;
+        }
+        let rate = evaluate_single_path_f64_with_cache_and_slippage(
+            snapshot,
+            Some(path),
+            self.eps_in,
+            self.max_slippage_bps,
+            hop_cache,
+        ) / self.eps_f;
         let clean = if rate.is_finite() && rate > 0.0 {
             rate
         } else {
@@ -2504,8 +2613,20 @@ impl Stage3PathModelCache {
         if let Some(out) = entry.full_out {
             return out;
         }
-        let out =
-            evaluate_single_path_f64_with_cache(snapshot, Some(path), self.amount_in, hop_cache);
+        if let Some(cp) = CpPathParams::extract_chain(snapshot, path, self.inter_hop_keep) {
+            let out = cp.eval_out(self.total_f);
+            entry.spot_rate = Some(cp.spot_rate);
+            entry.full_out = Some(out);
+            entry.model = Some(PathRelaxationModel::ConstantProduct(cp));
+            return out;
+        }
+        let out = evaluate_single_path_f64_with_cache_and_slippage(
+            snapshot,
+            Some(path),
+            self.amount_in,
+            self.max_slippage_bps,
+            hop_cache,
+        );
         let clean = if out.is_finite() && out > 0.0 {
             out
         } else {
@@ -2528,7 +2649,15 @@ impl Stage3PathModelCache {
             return 0.0;
         };
         let model = entry.model.get_or_insert_with(|| {
-            PathRelaxationModel::build(snapshot, path, self.amount_in, self.total_f, hop_cache)
+            PathRelaxationModel::build(
+                snapshot,
+                path,
+                self.amount_in,
+                self.total_f,
+                self.max_slippage_bps,
+                self.inter_hop_keep,
+                hop_cache,
+            )
         });
         model.inverse_marginal(target_lambda, self.total_f)
     }
@@ -2546,7 +2675,15 @@ impl Stage3PathModelCache {
             return 0.0;
         };
         let model = entry.model.get_or_insert_with(|| {
-            PathRelaxationModel::build(snapshot, path, self.amount_in, self.total_f, hop_cache)
+            PathRelaxationModel::build(
+                snapshot,
+                path,
+                self.amount_in,
+                self.total_f,
+                self.max_slippage_bps,
+                self.inter_hop_keep,
+                hop_cache,
+            )
         });
         model.marginal_rate(at_in)
     }
@@ -2599,10 +2736,11 @@ impl Stage3PathModelCache {
             ));
         }
         if paths.len() == 1 {
-            let obj = evaluate_single_path_f64_with_cache(
+            let obj = evaluate_single_path_f64_with_cache_and_slippage(
                 snapshot,
                 paths.first().copied(),
                 self.amount_in,
+                self.max_slippage_bps,
                 hop_cache,
             );
             return materialize_split_candidate(
@@ -2725,8 +2863,13 @@ impl Stage3PathModelCache {
         if best_val <= 0.0 {
             let quarter_u = self.amount_in.wrapping_shr(2).max(U256::from(1u64));
             for (idx, &path) in paths.iter().enumerate() {
-                let v =
-                    evaluate_single_path_f64_with_cache(snapshot, Some(path), quarter_u, hop_cache);
+                let v = evaluate_single_path_f64_with_cache_and_slippage(
+                    snapshot,
+                    Some(path),
+                    quarter_u,
+                    self.max_slippage_bps,
+                    hop_cache,
+                );
                 if v > best_val {
                     best_val = v;
                     best_idx = idx;
@@ -2747,10 +2890,13 @@ impl Stage3PathModelCache {
         if amt_f <= 0.0 {
             return 0.0;
         }
-        if let Some(entry) = self.entries.get(mid)
-            && let CachedCp::Cp(cp) = entry.cp
-        {
-            return cp.eval_out(amt_f);
+        if let Some(entry) = self.entries.get(mid) {
+            if let CachedCp::Cp(cp) = entry.cp {
+                return cp.eval_out(amt_f);
+            }
+            if let Some(PathRelaxationModel::ConstantProduct(cp)) = entry.model {
+                return cp.eval_out(amt_f);
+            }
         }
         let Some(amt_u) = f64_to_u256_approx(amt_f) else {
             return 0.0;
@@ -2758,7 +2904,13 @@ impl Stage3PathModelCache {
         if amt_u.is_zero() {
             return 0.0;
         }
-        evaluate_single_path_f64_with_cache(snapshot, Some(path), amt_u, hop_cache)
+        evaluate_single_path_f64_with_cache_and_slippage(
+            snapshot,
+            Some(path),
+            amt_u,
+            self.max_slippage_bps,
+            hop_cache,
+        )
     }
 
     fn solve_fw_from_models<'s>(
@@ -2864,6 +3016,7 @@ impl Stage3PathModelCache {
                         &mut alpha,
                         (fw_idx, away_idx),
                         (max_step, cur_obj, self.total_f),
+                        self.max_slippage_bps,
                     )
                 };
             if best_gamma <= 0.0 {
@@ -3186,6 +3339,17 @@ impl Stage3PathModelCache {
             };
 
         let total_f = self.total_f;
+        let inter_hop_keep = self.inter_hop_keep;
+        let hop_scale = |p_idx: usize, leg: usize| -> f64 {
+            if path_hop_ids
+                .get(p_idx)
+                .is_some_and(|ids| leg.saturating_add(1) < ids.len())
+            {
+                inter_hop_keep
+            } else {
+                1.0
+            }
+        };
         let eval_coupled = |hop_curves: &[(PathHop, ConcaveHopCurve)],
                             curve_idx_buf: &[Option<usize>],
                             ready_buf: &[bool],
@@ -3239,7 +3403,7 @@ impl Stage3PathModelCache {
                             .get_mut(p_idx)
                             .and_then(|r| r.get_mut(leg.saturating_add(1)))
                     {
-                        *dst_slot = y;
+                        *dst_slot = y * hop_scale(p_idx, leg);
                     }
                 } else if !hop_is_nonterminal_shared.get(h).copied().unwrap_or(false) {
                     // Shared terminal hop: sequential incremental outputs telescope to exact
@@ -3277,7 +3441,7 @@ impl Stage3PathModelCache {
                 } else {
                     // Shared nonterminal hop: exact sequential replay pricing `y_j = F_h(C_{j+1})
                     // - F_h(C_j)` in canonical path order `p_0 < p_1 < ...`, matching
-                    // `replay_split_sequential` verbatim.
+                    // `replay_split_at_guaranteed_inputs` verbatim.
                     let base_off = hop_user_offsets.get(h).copied().unwrap_or(0);
                     let mut cum_x = 0.0_f64;
                     let mut prev_y = 0.0_f64;
@@ -3299,7 +3463,7 @@ impl Stage3PathModelCache {
                                 .get_mut(p_idx)
                                 .and_then(|r| r.get_mut(leg.saturating_add(1)))
                             {
-                                *dst_slot = (y_cum - prev_y).max(0.0);
+                                *dst_slot = (y_cum - prev_y).max(0.0) * hop_scale(p_idx, leg);
                             }
                             if need_grad
                                 && let Some(slot) =
@@ -3360,7 +3524,8 @@ impl Stage3PathModelCache {
                                 .get(p_idx)
                                 .and_then(|r| r.get(leg.saturating_add(1)))
                                 .copied()
-                                .unwrap_or(0.0);
+                                .unwrap_or(0.0)
+                                * hop_scale(p_idx, leg);
                             if a_out < 0.0 {
                                 saw_neg_adj = true;
                             }
@@ -3391,7 +3556,8 @@ impl Stage3PathModelCache {
                                 .get(p_idx)
                                 .and_then(|r| r.get(leg.saturating_add(1)))
                                 .copied()
-                                .unwrap_or(0.0);
+                                .unwrap_or(0.0)
+                                * hop_scale(p_idx, leg);
                             if let Some(slot) = leg_adj.get_mut(p_idx).and_then(|r| r.get_mut(leg))
                             {
                                 *slot = a_out * g;
@@ -3661,6 +3827,7 @@ fn fw_line_search_in_place(
     alpha: &mut [f64],
     indices: (usize, usize),
     params: (f64, f64, f64),
+    max_slippage_bps: u16,
 ) -> (f64, f64) {
     let (fw_idx, away_idx) = indices;
     let (max_step, cur_obj, total_f) = params;
@@ -3675,7 +3842,13 @@ fn fw_line_search_in_place(
             if let Some(sa) = alpha.get_mut(away_idx) {
                 *sa = (a_away - step).max(0.0);
             }
-            let val = evaluate_coupled_simplex_f64_with_overlay(overlay, paths, alpha, total_f);
+            let val = evaluate_coupled_simplex_f64_with_overlay(
+                overlay,
+                paths,
+                alpha,
+                total_f,
+                max_slippage_bps,
+            );
             if val > best_cand_obj {
                 best_cand_obj = val;
                 best_gamma = step;
@@ -3957,7 +4130,7 @@ fn solve_projected_frank_wolfe(
 
     let mut overlay = PoolStateOverlay::new(snapshot);
     let mut cur_obj =
-        evaluate_coupled_simplex_f64_with_overlay(&mut overlay, paths, &alpha, total_f);
+        evaluate_coupled_simplex_f64_with_overlay(&mut overlay, paths, &alpha, total_f, 0);
     let mut iters: u32 = 0;
 
     for iter in 0u32..32 {
@@ -4007,8 +4180,13 @@ fn solve_projected_frank_wolfe(
                 if let Some(sa) = alpha.get_mut(away_idx) {
                     *sa = (a_away - step).max(0.0);
                 }
-                let val =
-                    evaluate_coupled_simplex_f64_with_overlay(&mut overlay, paths, &alpha, total_f);
+                let val = evaluate_coupled_simplex_f64_with_overlay(
+                    &mut overlay,
+                    paths,
+                    &alpha,
+                    total_f,
+                    0,
+                );
                 if val > best_cand_obj {
                     best_cand_obj = val;
                     best_gamma = step;
@@ -4083,6 +4261,7 @@ fn evaluate_coupled_simplex_f64_with_overlay(
     paths: &[&CandidatePath],
     alpha: &[f64],
     total_f: f64,
+    max_slippage_bps: u16,
 ) -> f64 {
     overlay.reset();
     let mut total_out = 0.0_f64;
@@ -4097,9 +4276,18 @@ fn evaluate_coupled_simplex_f64_with_overlay(
             continue;
         }
         let mut cur = amt_in;
-        for &hop in &path.hops {
+        for (idx, &hop) in path.hops.iter().enumerate() {
             match overlay.execute_hop(hop, cur) {
-                Ok(res) => cur = res.amount_out,
+                Ok(res) => {
+                    cur = if max_slippage_bps > 0 && idx.saturating_add(1) < path.hops.len() {
+                        match apply_slippage_floor(res.amount_out, max_slippage_bps) {
+                            Ok(v) if !v.is_zero() => v,
+                            _ => return 0.0,
+                        }
+                    } else {
+                        res.amount_out
+                    };
+                }
                 Err(_) => return 0.0,
             }
         }
@@ -4183,34 +4371,69 @@ pub(crate) fn quote_path_readonly_u256_with_cache(
     amount_in: U256,
     hop_cache: &mut PreparedHopQuoteCache<'_>,
 ) -> Option<U256> {
+    quote_path_readonly_u256_with_cache_and_slippage(hops, amount_in, 0, hop_cache)
+}
+
+#[inline]
+fn quote_path_readonly_u256_with_cache_and_slippage(
+    hops: &[PathHop],
+    amount_in: U256,
+    max_slippage_bps: u16,
+    hop_cache: &mut PreparedHopQuoteCache<'_>,
+) -> Option<U256> {
     let mut cur = amount_in;
-    for &hop in hops {
+    for (idx, &hop) in hops.iter().enumerate() {
+        if cur.is_zero() {
+            return None;
+        }
         let q = hop_cache
             .quote_swap(hop.pool_id, hop.token_in, hop.token_out, cur)
             .ok()?;
-        cur = q.amount_out;
+        cur = if max_slippage_bps > 0 && idx.saturating_add(1) < hops.len() {
+            apply_slippage_floor(q.amount_out, max_slippage_bps).ok()?
+        } else {
+            q.amount_out
+        };
     }
     Some(cur)
 }
 
-fn evaluate_single_path_f64_with_cache<'s>(
+fn evaluate_single_path_f64_with_cache_and_slippage<'s>(
     snapshot: &'s PoolSnapshot,
     path: Option<&CandidatePath>,
     amount_in: U256,
+    max_slippage_bps: u16,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
 ) -> f64 {
     let Some(p) = path else {
         return 0.0;
     };
     if path_supports_readonly_eval(snapshot, &p.hops) {
-        return quote_path_readonly_u256_with_cache(&p.hops, amount_in, hop_cache)
-            .map_or(0.0, u256_to_f64);
+        return quote_path_readonly_u256_with_cache_and_slippage(
+            &p.hops,
+            amount_in,
+            max_slippage_bps,
+            hop_cache,
+        )
+        .map_or(0.0, u256_to_f64);
     }
     let mut overlay = PoolStateOverlay::new(snapshot);
     let mut cur = amount_in;
-    for &hop in &p.hops {
+    for (idx, &hop) in p.hops.iter().enumerate() {
+        if cur.is_zero() {
+            return 0.0;
+        }
         match overlay.execute_hop(hop, cur) {
-            Ok(res) => cur = res.amount_out,
+            Ok(res) => {
+                cur = if max_slippage_bps > 0 && idx.saturating_add(1) < p.hops.len() {
+                    match apply_slippage_floor(res.amount_out, max_slippage_bps) {
+                        Ok(v) => v,
+                        Err(_) => return 0.0,
+                    }
+                } else {
+                    res.amount_out
+                };
+            }
             Err(_) => return 0.0,
         }
     }
@@ -8544,5 +8767,169 @@ mod tests {
                 "1D KKT ({kkt_native_out}) must match Clarabel ({clarabel_native_out}) for max_out={max_out}"
             );
         }
+    }
+
+    #[test]
+    fn stage3_model_cache_slippage_aware_multihop_split_beats_zero_slippage_under_guaranteed_replay()
+     {
+        // Reproduces the exact 2-hop (WETH->USDT->USDC) vs 1-hop (WETH->USDC) UniV2 topology
+        // from `dust_flooded_10k_and_50k_hubs_preserve_optimal_route_and_never_miss_executable_route`
+        // under `max_slippage_bps = 50` (`HopInput::Guaranteed`).
+        let weth_1e18 = 1_000_000_000_000_000_000u128;
+        let usdc_1e6 = 1_000_000u128;
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x01)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 3_000_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x02)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(0x03)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let p0 = [TokenId(0), TokenId(2)];
+        let p1 = [TokenId(2), TokenId(1)];
+        let p2 = [TokenId(0), TokenId(1)];
+        let csr = PoolGraphCsr::build(
+            3,
+            &[p0.as_slice(), p1.as_slice(), p2.as_slice()],
+            vec![
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 0,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 1,
+                },
+                PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index: 2,
+                },
+            ],
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(make_test_block()),
+            tokens,
+            csr,
+            bitmaps,
+        );
+        snap.uni_v2
+            .pool_ids
+            .extend_from_slice(&[PoolId(0), PoolId(1), PoolId(2)]);
+        snap.uni_v2.addresses.extend_from_slice(&[
+            AddressBytes::from(Address::repeat_byte(0x81)),
+            AddressBytes::from(Address::repeat_byte(0x82)),
+            AddressBytes::from(Address::repeat_byte(0x83)),
+        ]);
+        snap.uni_v2.reserve0.extend_from_slice(&[
+            800u128 * weth_1e18,
+            5_000_000u128 * usdc_1e6,
+            500u128 * weth_1e18,
+        ]);
+        snap.uni_v2.reserve1.extend_from_slice(&[
+            2_400_000u128 * usdc_1e6,
+            5_000_000u128 * usdc_1e6,
+            1_500_000u128 * usdc_1e6,
+        ]);
+        snap.uni_v2.fee_bps.extend_from_slice(&[10, 5, 30]);
+        snap.uni_v2
+            .gas_overhead
+            .extend_from_slice(&[95_000, 95_000, 95_000]);
+        snap.validate_invariants().unwrap();
+
+        let two_hop = CandidatePath {
+            hops: smallvec![
+                PathHop {
+                    pool_id: PoolId(0),
+                    token_in: TokenId(0),
+                    token_out: TokenId(2),
+                },
+                PathHop {
+                    pool_id: PoolId(1),
+                    token_in: TokenId(2),
+                    token_out: TokenId(1),
+                },
+            ],
+            heuristic_score: 100,
+        };
+        let direct = CandidatePath {
+            hops: smallvec![PathHop {
+                pool_id: PoolId(2),
+                token_in: TokenId(0),
+                token_out: TokenId(1),
+            }],
+            heuristic_score: 90,
+        };
+        let path_refs = [&two_hop, &direct];
+        let amount_in = U256::from(50u128 * weth_1e18);
+
+        let mut hop_cache = PreparedHopQuoteCache::new(&snap);
+        let mut zero_slip = Stage3PathModelCache::with_slippage(amount_in, 0);
+        let mut slip_50 = Stage3PathModelCache::with_slippage(amount_in, 50);
+
+        let cand_zero = zero_slip
+            .solve_fast_split_candidate(&snap, &path_refs, &mut hop_cache)
+            .unwrap();
+        let cand_50 = slip_50
+            .solve_fast_split_candidate(&snap, &path_refs, &mut hop_cache)
+            .unwrap();
+
+        // Zero-slippage parity check: `with_slippage(amount_in, 0)` matches `new(amount_in)`.
+        let mut default_cache = Stage3PathModelCache::new(amount_in);
+        let cand_default = default_cache
+            .solve_fast_split_candidate(&snap, &path_refs, &mut hop_cache)
+            .unwrap();
+        assert_eq!(cand_zero.weights, cand_default.weights);
+
+        let refs_zero: SmallVec<[&CandidatePath; 2]> = cand_zero.paths.iter().collect();
+        let refs_50: SmallVec<[&CandidatePath; 2]> = cand_50.paths.iter().collect();
+        let out_zero = crate::replay::replay_weighted_split_at_guaranteed_inputs(
+            &snap,
+            Chain::Base,
+            &refs_zero,
+            &cand_zero.weights,
+            amount_in,
+            50,
+        )
+        .unwrap()
+        .total_amount_out;
+        let out_50 = crate::replay::replay_weighted_split_at_guaranteed_inputs(
+            &snap,
+            Chain::Base,
+            &refs_50,
+            &cand_50.weights,
+            amount_in,
+            50,
+        )
+        .unwrap()
+        .total_amount_out;
+
+        // Under 50 bps intermediate guaranteed-input slippage, optimizing the real guaranteed
+        // objective shifts ~0.66 WETH from the 2-hop path to the 1-hop path and yields > $4 more!
+        assert!(
+            out_50 > out_zero + U256::from(4_000_000u64),
+            "slippage-aware Stage3PathModelCache ({out_50}) must beat zero-slippage seed ({out_zero}) by > 4 USDC"
+        );
     }
 }
