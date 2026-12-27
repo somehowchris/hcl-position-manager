@@ -1141,33 +1141,12 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
                       <span>{t("score.compileFailedNoDiag")}</span>
                     </p>
                   ) : (
-                    <ul className="divide-y divide-rule">
-                      {diagnostics.map((d) => (
-                        <li key={d.id} className="py-3 space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span
-                              className={`inline-flex items-center gap-1.5 type-hash font-medium ${
-                                d.severity === "error" ? "text-ember-ink" : "text-saffron-ink"
-                              }`}
-                            >
-                              <StatusGlyph state={d.severity === "error" ? "failed" : "caution"} size={14} decorative />
-                              {d.code}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => jumpToDiagnostic(d.line, d.col)}
-                              aria-label={`${t("score.jumpToLine")} ${d.line}:${d.col}`}
-                              className="score-diag-jump type-hash"
-                              data-ui-number="true"
-                            >
-                              {t("score.lineLabel")} {d.line}:{d.col}
-                            </button>
-                          </div>
-                          <p className="type-body-sm font-medium text-ink">{d.message}</p>
-                          <p className="type-caption text-ink-2">{d.help}</p>
-                        </li>
-                      ))}
-                    </ul>
+                    <ScoreDiagnosticsList
+                      diagnostics={diagnostics}
+                      jumpToLineLabel={t("score.jumpToLine")}
+                      lineLabel={t("score.lineLabel")}
+                      onJumpToDiagnostic={jumpToDiagnostic}
+                    />
                   )}
                 </div>
               )}
@@ -1249,122 +1228,19 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
             </div>
           </section>
 
-          <aside aria-label={t("score.catalogTitle")} className="score-catalog">
-            <details data-testid="adr025-catalog-drawer" className="group">
-              <summary className="score-catalog-summary">
-                <span>{t("score.catalogTitle")}</span>
-                <span className="flex items-center gap-2 type-caption text-ink-3" data-ui-number="true">
-                  {formatInteger(filteredModules.length, locale)} / {formatInteger(modules.length, locale)}
-                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" className="group-open:rotate-180" fill="none">
-                    <path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                </span>
-              </summary>
-              <div className="score-catalog-body">
-                <input
-                  type="search"
-                  aria-label={t("score.catalogSearch")}
-                  data-testid="catalog-search-input"
-                  value={catalogSearch}
-                  onChange={(ev) => setCatalogSearch(ev.target.value)}
-                  placeholder={t("score.catalogSearch")}
-                  className="score-catalog-search type-caption"
-                />
-
-                <div
-                  role="group"
-                  aria-label={t("score.filterLabel")}
-                  className="score-catalog-filters"
-                >
-                  {(["all", "protocol", "archetype", "catalog", "provider"] as const).map((k) => (
-                    <button
-                      key={k}
-                      type="button"
-                      aria-pressed={catalogKind === k}
-                      onClick={() => setCatalogKind(k)}
-                      className="score-tab firn-tab type-caption"
-                    >
-                      {t(KIND_LABEL[k])}
-                    </button>
-                  ))}
-                </div>
-
-                <ul
-                  tabIndex={0}
-                  aria-label={t("score.catalogListAria")}
-                  className="score-catalog-list divide-y divide-rule"
-                >
-                  {filteredModules.map((mod) => {
-                    const isProviderV2 = mod.kind === "provider";
-                    const v2HintId = `score-v2-hint-${mod.id}`;
-                    return (
-                    <li key={mod.id} className="score-module">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="min-w-0 truncate type-body-sm font-medium text-ink" title={mod.id}>
-                          {mod.id}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5">
-                          {isProviderV2 && (
-                            <span
-                              data-testid={`module-v2-badge-${mod.id}`}
-                              className="rounded bg-saffron-wash px-2 py-0.5 type-caption font-medium text-saffron-ink"
-                            >
-                              {t("score.schemaV2Badge")}
-                            </span>
-                          )}
-                          <span className="type-caption text-ink-3">{t(KIND_LABEL[mod.kind])}</span>
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span
-                          className="min-w-0 truncate type-caption text-ink-3"
-                          title={[
-                            `sha256:${mod.sha256}`,
-                            ...mod.protocols.map((p) => humanizeIdentifier(p)),
-                          ].join(" · ")}
-                        >
-                          <span className="type-hash">sha256:{mod.sha256.slice(0, 8)}…</span>
-                          {mod.protocols.length > 0 && (
-                            <span className="text-ink-2">
-                              {" · "}
-                              {mod.protocols.slice(0, 2).map((p) => humanizeIdentifier(p)).join(", ")}
-                              {mod.protocols.length > 2 ? ` +${mod.protocols.length - 2}` : ""}
-                            </span>
-                          )}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-0.5">
-                          <button
-                            type="button"
-                            data-testid={`insert-module-${mod.id}`}
-                            disabled={isProviderV2}
-                            aria-describedby={isProviderV2 ? v2HintId : undefined}
-                            title={isProviderV2 ? t("score.v2InsertDisabledHint") : undefined}
-                            onClick={() => handleInsertModule(mod)}
-                            className="firn-ghost-btn score-inline-action type-caption text-ink disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {t("score.insertModule")}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyModule(mod)}
-                            className="firn-ghost-btn score-inline-action type-caption"
-                          >
-                            {copiedId === mod.id ? t("fin.copied") : t("score.copySnippet")}
-                          </button>
-                        </span>
-                      </div>
-                      {isProviderV2 && (
-                        <p id={v2HintId} className="type-caption text-ink-2">
-                          {t("score.v2InsertDisabledHint")}
-                        </p>
-                      )}
-                    </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            </details>
-          </aside>
+          <ScoreCatalogDrawer
+            modulesCount={modules.length}
+            filteredModules={filteredModules}
+            catalogSearch={catalogSearch}
+            catalogKind={catalogKind}
+            copiedId={copiedId}
+            locale={locale}
+            t={t}
+            onSearchChange={setCatalogSearch}
+            onKindChange={setCatalogKind}
+            onInsertModule={handleInsertModule}
+            onCopyModule={handleCopyModule}
+          />
 
           <LiveDependencyGraph
             graph={displayGraph}
@@ -1382,3 +1258,371 @@ export function ScoreEditorView({ initialResult }: ScoreEditorViewProps) {
     </div>
   );
 }
+
+const SCORE_DIAG_VIRTUAL_THRESHOLD = 40;
+const SCORE_DIAG_ROW_ESTIMATE_PX = 86;
+const SCORE_DIAG_VIEWPORT_PX = 352;
+const SCORE_CATALOG_VIRTUAL_THRESHOLD = 40;
+const SCORE_CATALOG_ROW_ESTIMATE_PX = 76;
+const SCORE_CATALOG_VIEWPORT_PX = 288;
+const SCORE_LIST_OVERSCAN = 4;
+
+type ScoreLocale = Parameters<typeof formatInteger>[1];
+
+export interface ScoreDiagnosticsListProps {
+  readonly diagnostics: readonly HclDiagnosticItem[];
+  readonly jumpToLineLabel: string;
+  readonly lineLabel: string;
+  readonly onJumpToDiagnostic: (line: number, col: number) => void;
+}
+
+export const ScoreDiagnosticsList = React.memo(function ScoreDiagnosticsList({
+  diagnostics,
+  jumpToLineLabel,
+  lineLabel,
+  onJumpToDiagnostic,
+}: ScoreDiagnosticsListProps) {
+  const virtualize = diagnostics.length > SCORE_DIAG_VIRTUAL_THRESHOLD;
+  const [scrollTop, setScrollTop] = useState(0);
+
+  const handleScroll = useCallback((ev: React.UIEvent<HTMLUListElement>) => {
+    setScrollTop(ev.currentTarget.scrollTop);
+  }, []);
+
+  const slice = useMemo(() => {
+    if (!virtualize) {
+      return { start: 0, end: diagnostics.length, topPad: 0, bottomPad: 0 };
+    }
+    const visibleCount = Math.ceil(SCORE_DIAG_VIEWPORT_PX / SCORE_DIAG_ROW_ESTIMATE_PX) + 1;
+    const maxStart = Math.max(0, diagnostics.length - visibleCount);
+    const visibleStart = Math.floor(scrollTop / SCORE_DIAG_ROW_ESTIMATE_PX);
+    const start = Math.min(maxStart, Math.max(0, visibleStart - SCORE_LIST_OVERSCAN));
+    const end = Math.min(diagnostics.length, start + visibleCount + SCORE_LIST_OVERSCAN * 2);
+    return {
+      start,
+      end,
+      topPad: start * SCORE_DIAG_ROW_ESTIMATE_PX,
+      bottomPad: Math.max(0, (diagnostics.length - end) * SCORE_DIAG_ROW_ESTIMATE_PX),
+    };
+  }, [diagnostics.length, scrollTop, virtualize]);
+
+  const rendered = virtualize ? diagnostics.slice(slice.start, slice.end) : diagnostics;
+
+  return (
+    <ul
+      onScroll={virtualize ? handleScroll : undefined}
+      className="divide-y divide-rule"
+      style={
+        virtualize
+          ? {
+              maxHeight: "22rem",
+              overflowY: "auto",
+            }
+          : undefined
+      }
+    >
+      {virtualize && slice.topPad > 0 && (
+        <li
+          aria-hidden="true"
+          role="presentation"
+          data-virtual-spacer="top"
+          style={{ height: `${slice.topPad}px`, borderTopWidth: 0 }}
+        />
+      )}
+      {rendered.map((d, offset) => (
+        <li
+          key={d.id}
+          className="py-3 space-y-1"
+          aria-setsize={virtualize ? diagnostics.length : undefined}
+          aria-posinset={virtualize ? slice.start + offset + 1 : undefined}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 type-hash font-medium ${
+                d.severity === "error" ? "text-ember-ink" : "text-saffron-ink"
+              }`}
+            >
+              <StatusGlyph
+                state={d.severity === "error" ? "failed" : "caution"}
+                size={14}
+                decorative
+              />
+              {d.code}
+            </span>
+            <button
+              type="button"
+              onClick={() => onJumpToDiagnostic(d.line, d.col)}
+              aria-label={`${jumpToLineLabel} ${d.line}:${d.col}`}
+              className="score-diag-jump type-hash"
+              data-ui-number="true"
+            >
+              {lineLabel} {d.line}:{d.col}
+            </button>
+          </div>
+          <p className="type-body-sm font-medium text-ink">{d.message}</p>
+          <p className="type-caption text-ink-2">{d.help}</p>
+        </li>
+      ))}
+      {virtualize && slice.bottomPad > 0 && (
+        <li
+          aria-hidden="true"
+          role="presentation"
+          data-virtual-spacer="bottom"
+          style={{ height: `${slice.bottomPad}px`, borderTopWidth: 0 }}
+        />
+      )}
+    </ul>
+  );
+});
+
+export interface ScoreCatalogDrawerProps {
+  readonly modulesCount: number;
+  readonly filteredModules: readonly ProtocolModuleEntry[];
+  readonly catalogSearch: string;
+  readonly catalogKind: "all" | ProtocolModuleEntry["kind"];
+  readonly copiedId: string | null;
+  readonly locale: ScoreLocale;
+  readonly t: (key: MessageKey) => string;
+  readonly onSearchChange: (value: string) => void;
+  readonly onKindChange: (kind: "all" | ProtocolModuleEntry["kind"]) => void;
+  readonly onInsertModule: (mod: ProtocolModuleEntry) => void;
+  readonly onCopyModule: (mod: ProtocolModuleEntry) => Promise<void>;
+  /** Optional initial open state (defaults to `false`, matching SSR). */
+  readonly initialOpen?: boolean;
+}
+
+export const ScoreCatalogDrawer = React.memo(function ScoreCatalogDrawer({
+  modulesCount,
+  filteredModules,
+  catalogSearch,
+  catalogKind,
+  copiedId,
+  locale,
+  t,
+  onSearchChange,
+  onKindChange,
+  onInsertModule,
+  onCopyModule,
+  initialOpen = false,
+}: ScoreCatalogDrawerProps) {
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
+  const [isOpen, setIsOpen] = useState(initialOpen);
+  const [scrollTop, setScrollTop] = useState(0);
+  const virtualize = isOpen && filteredModules.length > SCORE_CATALOG_VIRTUAL_THRESHOLD;
+
+  // Sync if the native `<details>` was opened before hydration (zero SSR mismatch)
+  useEffect(() => {
+    const el = detailsRef.current;
+    if (el && el.open) {
+      setIsOpen(true);
+    }
+  }, []);
+
+  const resetListScroll = useCallback(() => {
+    setScrollTop(0);
+    if (listRef.current) {
+      listRef.current.scrollTop = 0;
+    }
+  }, []);
+
+  const handleToggle = useCallback((ev: React.SyntheticEvent<HTMLDetailsElement>) => {
+    const open = ev.currentTarget.open;
+    setIsOpen(open);
+    if (!open) resetListScroll();
+  }, [resetListScroll]);
+
+  const handleListScroll = useCallback((ev: React.UIEvent<HTMLUListElement>) => {
+    setScrollTop(ev.currentTarget.scrollTop);
+  }, []);
+
+  const slice = useMemo(() => {
+    if (!isOpen) return { start: 0, end: 0, topPad: 0, bottomPad: 0 };
+    if (!virtualize) {
+      return { start: 0, end: filteredModules.length, topPad: 0, bottomPad: 0 };
+    }
+    const visibleCount = Math.ceil(SCORE_CATALOG_VIEWPORT_PX / SCORE_CATALOG_ROW_ESTIMATE_PX) + 1;
+    const maxStart = Math.max(0, filteredModules.length - visibleCount);
+    const visibleStart = Math.floor(scrollTop / SCORE_CATALOG_ROW_ESTIMATE_PX);
+    const start = Math.min(maxStart, Math.max(0, visibleStart - SCORE_LIST_OVERSCAN));
+    const end = Math.min(filteredModules.length, start + visibleCount + SCORE_LIST_OVERSCAN * 2);
+    return {
+      start,
+      end,
+      topPad: start * SCORE_CATALOG_ROW_ESTIMATE_PX,
+      bottomPad: Math.max(0, (filteredModules.length - end) * SCORE_CATALOG_ROW_ESTIMATE_PX),
+    };
+  }, [filteredModules.length, isOpen, scrollTop, virtualize]);
+
+  const renderedModules = isOpen
+    ? virtualize
+      ? filteredModules.slice(slice.start, slice.end)
+      : filteredModules
+    : [];
+
+  return (
+    <aside aria-label={t("score.catalogTitle")} className="score-catalog">
+      <details
+        ref={detailsRef}
+        open={initialOpen || undefined}
+        data-testid="adr025-catalog-drawer"
+        className="group"
+        onToggle={handleToggle}
+      >
+        <summary className="score-catalog-summary">
+          <span>{t("score.catalogTitle")}</span>
+          <span className="flex items-center gap-2 type-caption text-ink-3" data-ui-number="true">
+            {formatInteger(filteredModules.length, locale)} / {formatInteger(modulesCount, locale)}
+            <svg
+              aria-hidden="true"
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              className="group-open:rotate-180"
+              fill="none"
+            >
+              <path
+                d="m4 6 4 4 4-4"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </span>
+        </summary>
+        <div className="score-catalog-body">
+          <input
+            type="search"
+            aria-label={t("score.catalogSearch")}
+            data-testid="catalog-search-input"
+            value={catalogSearch}
+            onChange={(ev) => {
+              onSearchChange(ev.target.value);
+              resetListScroll();
+            }}
+            placeholder={t("score.catalogSearch")}
+            className="score-catalog-search type-caption"
+          />
+
+          <div role="group" aria-label={t("score.filterLabel")} className="score-catalog-filters">
+            {(["all", "protocol", "archetype", "catalog", "provider"] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={catalogKind === k}
+                onClick={() => {
+                  onKindChange(k);
+                  resetListScroll();
+                }}
+                className="score-tab firn-tab type-caption"
+              >
+                {t(KIND_LABEL[k])}
+              </button>
+            ))}
+          </div>
+
+          <ul
+            ref={listRef}
+            tabIndex={0}
+            aria-label={t("score.catalogListAria")}
+            onScroll={virtualize ? handleListScroll : undefined}
+            className="score-catalog-list divide-y divide-rule"
+          >
+            {virtualize && slice.topPad > 0 && (
+              <li
+                aria-hidden="true"
+                role="presentation"
+                data-virtual-spacer="top"
+                style={{ height: `${slice.topPad}px`, borderTopWidth: 0 }}
+              />
+            )}
+            {renderedModules.map((mod, offset) => {
+              const isProviderV2 = mod.kind === "provider";
+              const v2HintId = `score-v2-hint-${mod.id}`;
+              return (
+                <li
+                  key={mod.id}
+                  className="score-module"
+                  aria-setsize={virtualize ? filteredModules.length : undefined}
+                  aria-posinset={virtualize ? slice.start + offset + 1 : undefined}
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="min-w-0 truncate type-body-sm font-medium text-ink" title={mod.id}>
+                      {mod.id}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      {isProviderV2 && (
+                        <span
+                          data-testid={`module-v2-badge-${mod.id}`}
+                          className="rounded bg-saffron-wash px-2 py-0.5 type-caption font-medium text-saffron-ink"
+                        >
+                          {t("score.schemaV2Badge")}
+                        </span>
+                      )}
+                      <span className="type-caption text-ink-3">{t(KIND_LABEL[mod.kind])}</span>
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="min-w-0 truncate type-caption text-ink-3"
+                      title={[
+                        `sha256:${mod.sha256}`,
+                        ...mod.protocols.map((p) => humanizeIdentifier(p)),
+                      ].join(" · ")}
+                    >
+                      <span className="type-hash">sha256:{mod.sha256.slice(0, 8)}…</span>
+                      {mod.protocols.length > 0 && (
+                        <span className="text-ink-2">
+                          {" · "}
+                          {mod.protocols
+                            .slice(0, 2)
+                            .map((p) => humanizeIdentifier(p))
+                            .join(", ")}
+                          {mod.protocols.length > 2 ? ` +${mod.protocols.length - 2}` : ""}
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        data-testid={`insert-module-${mod.id}`}
+                        disabled={isProviderV2}
+                        aria-describedby={isProviderV2 ? v2HintId : undefined}
+                        title={isProviderV2 ? t("score.v2InsertDisabledHint") : undefined}
+                        onClick={() => onInsertModule(mod)}
+                        className="firn-ghost-btn score-inline-action type-caption text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {t("score.insertModule")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onCopyModule(mod)}
+                        className="firn-ghost-btn score-inline-action type-caption"
+                      >
+                        {copiedId === mod.id ? t("fin.copied") : t("score.copySnippet")}
+                      </button>
+                    </span>
+                  </div>
+                  {isProviderV2 && (
+                    <p id={v2HintId} className="type-caption text-ink-2">
+                      {t("score.v2InsertDisabledHint")}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+            {virtualize && slice.bottomPad > 0 && (
+              <li
+                aria-hidden="true"
+                role="presentation"
+                data-virtual-spacer="bottom"
+                style={{ height: `${slice.bottomPad}px`, borderTopWidth: 0 }}
+              />
+            )}
+          </ul>
+        </div>
+      </details>
+    </aside>
+  );
+});
