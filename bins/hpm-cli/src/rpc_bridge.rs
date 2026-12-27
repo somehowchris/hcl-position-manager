@@ -565,13 +565,73 @@ fn body_looks_like_send_raw_tx(body: &[u8]) -> bool {
     text.contains("eth_sendRawTransaction") || text.contains("eth_sendTransaction")
 }
 
+/// One JSON-RPC reply. Results are skipped, never searched or copied.
+#[derive(serde::Deserialize)]
+struct ReplyOutcome {
+    result: Option<serde::de::IgnoredAny>,
+    error: Option<serde_json::Value>,
+}
+
+/// Whether the upstream throttled the request, so that sending it again later can succeed.
+///
+/// Only errors are searched: text inside a result says nothing about the upstream. A body that is
+/// not a JSON-RPC reply, such as a gateway's own page, is searched as a whole.
 fn body_looks_like_rate_limit(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body);
-    let lower = text.to_ascii_lowercase();
-    lower.contains("rate limit")
-        || lower.contains("too many requests")
-        || lower.contains("request limit reached")
-        || lower.contains("-32005")
+    let replies = if body.trim_ascii_start().first() == Some(&b'[') {
+        serde_json::from_slice::<Vec<ReplyOutcome>>(body).ok()
+    } else {
+        serde_json::from_slice::<ReplyOutcome>(body)
+            .ok()
+            .filter(|reply| reply.result.is_some() || reply.error.is_some())
+            .map(|reply| vec![reply])
+    };
+    replies.map_or_else(
+        || is_throttle_error(&String::from_utf8_lossy(body)),
+        |replies| {
+            replies
+                .iter()
+                .filter_map(|reply| reply.error.as_ref())
+                .any(|error| is_throttle_error(&error.to_string()))
+        },
+    )
+}
+
+/// Classifies the text of an error: throttled, or refused for good.
+///
+/// Providers send `-32005` ("limit exceeded" in EIP-1474) both when throttling and when a query
+/// spans too many blocks or results. The second kind fails the same way every time and needs a
+/// smaller query, which `hpm-rpc` makes once it sees the error. A `-32005` that names neither
+/// reason is taken as throttling, because giving up on a throttled request ends the command.
+fn is_throttle_error(error: &str) -> bool {
+    const THROTTLED: [&str; 5] = [
+        "rate limit",
+        "rate-limit",
+        "ratelimit",
+        "too many requests",
+        "request limit reached",
+    ];
+    const QUERY_TOO_LARGE: [&str; 17] = [
+        "block range",
+        "range too",
+        "range is too",
+        "max range",
+        "exceeds the range",
+        "range limit exceeded",
+        "blocks distance",
+        "requested blocks",
+        "eth_getlogs is limited",
+        "limit the query to",
+        "returned more than",
+        "too many results",
+        "max results",
+        "query timeout",
+        "response size",
+        "response too large",
+        "payload too large",
+    ];
+    let lower = error.to_ascii_lowercase();
+    let names_any = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
+    names_any(&THROTTLED) || (lower.contains("-32005") && !names_any(&QUERY_TOO_LARGE))
 }
 
 enum RelayReadOutcome {
@@ -801,6 +861,101 @@ mod tests {
         Ok(())
     }
 
+    fn reply_with_error(code: i64, message: &str) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "error": { "code": code, "message": message }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn throttling_is_told_from_queries_that_are_too_large() -> Result<(), String> {
+        // (code, message, throttled). Wording from provider docs unless marked.
+        for (code, message, throttled) in [
+            // Infura / MetaMask.
+            (-32005, "query returned more than 10000 results", false),
+            (-32005, "query timeout exceeded", false),
+            (-32005, "project ID request rate exceeded", true),
+            (
+                -32005,
+                "daily request count exceeded, request rate limited",
+                true,
+            ),
+            // rpc.mevblocker.io.
+            (
+                -32005,
+                "query returned more than 10000 results. Try with this block range [0x184036C, 0x184037B].",
+                false,
+            ),
+            // Chainstack.
+            (
+                -32005,
+                "You've exceeded the RPS limit available on the current plan",
+                true,
+            ),
+            // QuickNode.
+            (-32007, "50/second request limit reached", true),
+            (-32029, "Rate limit exceeded", true),
+            // Recorded in bench/results/baseline-76320b7-real-fork.json.
+            (-32005, "rate-limit exceeded", true),
+            // Phrases that eRPC recognises as a query too large.
+            (-32005, "block range exceeds the allowed maximum", false),
+            (
+                -32005,
+                "number of requested blocks is over the limit",
+                false,
+            ),
+            (-32005, "block range limit exceeded, max 500", false),
+            // hpm-rpc's own fixtures.
+            (-32005, "Log response size exceeded", false),
+            (-32005, "payload too large", false),
+            // EIP-1474's bare text names no reason, so it keeps the retry.
+            (-32005, "Limit exceeded", true),
+            (-32005, "", true),
+            // Other codes were never retried without throttle wording.
+            (-32602, "block range too large", false),
+            (3, "execution reverted", false),
+        ] {
+            let single = reply_with_error(code, message);
+            let batch = format!(r#"[{{"jsonrpc":"2.0","id":2,"result":"0x1"}}, {single}]"#);
+            for body in [single, batch] {
+                if super::body_looks_like_rate_limit(body.as_bytes()) != throttled {
+                    return Err(format!("expected throttled={throttled}: {body}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn results_are_never_searched_for_throttle_text() -> Result<(), String> {
+        for (body, throttled) in [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":"rate limit -32005"}"#,
+                false,
+            ),
+            (
+                r#"[{"id":1,"result":{"error":"too many requests"}}]"#,
+                false,
+            ),
+            (r#"{"id":1,"result":"rate limit","error":null}"#, false),
+            (r#"{"id":1,"result":null}"#, false),
+            // Not JSON-RPC: a gateway's own answer.
+            ("<html>429 Too Many Requests</html>", true),
+            (r#"{"message":"rate limit exceeded"}"#, true),
+            (r#"{"error":"Too Many Requests"}"#, true),
+            ("", false),
+            // Cut off or invalid JSON without throttle text is not throttling.
+            (r#"{"jsonrpc":"2.0","id":1,"resu"#, false),
+            (r#"{"jsonrpc":"2.0",}"#, false),
+        ] {
+            if super::body_looks_like_rate_limit(body.as_bytes()) != throttled {
+                return Err(format!("expected throttled={throttled}: {body}"));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn malformed_rpc_url_never_echoes_raw_url_or_credentials() -> Result<(), String> {
         let malformed = "http://user:TOP_SECRET_CRED@bad host:99999/v2/API_KEY_SECRET?k=VAL";
@@ -969,6 +1124,112 @@ mod tests {
             }
         });
         Ok((port, tx))
+    }
+
+    /// Relays `request` to an upstream that writes `wire` for every request and then closes the
+    /// connection. Returns the relayed body and the number of upstream requests.
+    async fn relay_to_fixed_upstream(
+        request: &'static str,
+        wire: String,
+    ) -> Result<(String, usize), String> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind upstream: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let got = super::read_http_request(
+                    &mut stream,
+                    &mut buf,
+                    std::time::Duration::from_secs(5),
+                )
+                .await;
+                if matches!(got, Ok(super::RelayReadOutcome::Request { .. })) {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+        let upstream = url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?;
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let idle = std::time::Duration::from_secs(60);
+        let (port, stop) = spawn_instrumented_relay(upstream, idle, accepts).await?;
+        let reply = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/main/evm/1"))
+            .body(request)
+            .send()
+            .await
+            .map_err(|e| format!("send: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        let _ = stop.send(());
+        Ok((reply, hits.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    #[tokio::test]
+    async fn relay_repeats_throttled_reads_only() -> Result<(), String> {
+        let read = r#"{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{}]}"#;
+        let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{}]}]"#;
+        let send = r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x"]}"#;
+        let mixed = r#"[{"id":1,"method":"eth_chainId"},{"id":2,"method":"eth_sendRawTransaction","params":["0x"]}]"#;
+        let too_large = reply_with_error(-32005, "query returned more than 10000 results");
+        let throttled = reply_with_error(-32005, "rate-limit exceeded");
+        let in_result = String::from(r#"{"jsonrpc":"2.0","id":1,"result":"rate limit -32005"}"#);
+        // A repeated request takes six attempts and 6 s, so the cases run side by side.
+        let mut cases = tokio::task::JoinSet::new();
+        for (request, reply, requests) in [
+            (read, too_large.clone(), 1),
+            (batch, format!("[{too_large}]"), 1),
+            (read, in_result, 1),
+            (read, throttled.clone(), 6),
+            (batch, format!("[{throttled}]"), 6),
+            (send, throttled.clone(), 1),
+            (mixed, format!("[{throttled}]"), 1),
+        ] {
+            cases.spawn(async move {
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let got = relay_to_fixed_upstream(request, wire).await?;
+                if got == (String::from(reply.as_str()), requests) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{request} answered {reply}: {got:?}, want {requests} requests"
+                    ))
+                }
+            });
+        }
+        // Connections lost before or inside the headers keep their retry; broadcasts have none.
+        for (request, wire, requests) in [
+            (read, "", 6),
+            (read, "HTTP/1.1 200 OK\r\nConte", 6),
+            (send, "", 1),
+            (mixed, "HTTP/1.1 200 OK\r\nConte", 1),
+        ] {
+            cases.spawn(async move {
+                let (body, seen) = relay_to_fixed_upstream(request, String::from(wire)).await?;
+                if seen == requests && body.contains("upstream RPC transport error") {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{request} after {wire:?}: {body} x{seen}, want {requests}"
+                    ))
+                }
+            });
+        }
+        while let Some(joined) = cases.join_next().await {
+            joined.map_err(|e| format!("join: {e}"))??;
+        }
+        Ok(())
     }
 
     #[tokio::test]
