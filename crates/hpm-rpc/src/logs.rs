@@ -523,6 +523,8 @@ pub(crate) struct LogScanScheduler {
     active_batch_size: usize,
     max_batch_size: usize,
     batch_clean_streak: u32,
+    batch_recovery_streak_target: u32,
+    batch_backoff_armed: bool,
 
     phase: ScanPhase,
     pending_cap_evidence: Vec<PendingCapEvidence>,
@@ -536,6 +538,8 @@ impl LogScanScheduler {
     const MAX_CAP_EVIDENCE_ENTRIES: usize = 16;
     const SPARSE_RECOVERY_STREAK: u32 = 4;
     const CAP_REFINE_CLEAN_STREAK: u32 = 4;
+    const INITIAL_BATCH_RECOVERY_STREAK: u32 = 4;
+    const MAX_BATCH_RECOVERY_STREAK: u32 = 32;
 
     pub(crate) fn new(
         from_block: u64,
@@ -585,6 +589,8 @@ impl LogScanScheduler {
             active_batch_size: batch,
             max_batch_size: batch,
             batch_clean_streak: 0,
+            batch_recovery_streak_target: Self::INITIAL_BATCH_RECOVERY_STREAK,
+            batch_backoff_armed: false,
             phase: ScanPhase::InitialProbe,
             pending_cap_evidence: Vec::new(),
         }
@@ -732,8 +738,11 @@ impl LogScanScheduler {
                 self.active_concurrency = self.active_concurrency.saturating_add(1);
                 self.concurrency_clean_streak = 0;
             }
+            self.batch_backoff_armed = true;
             self.batch_clean_streak = self.batch_clean_streak.saturating_add(1);
-            if self.active_batch_size < self.max_batch_size && self.batch_clean_streak >= 4 {
+            if self.active_batch_size < self.max_batch_size
+                && self.batch_clean_streak >= self.batch_recovery_streak_target
+            {
                 self.active_batch_size = self.active_batch_size.saturating_add(1);
                 self.batch_clean_streak = 0;
             }
@@ -1156,6 +1165,22 @@ impl LogScanScheduler {
         windows: Vec<BlockWindow>,
         detail: String,
     ) -> Result<u64, RpcError> {
+        if self.active_batch_size > 1 {
+            let effective_batch = if windows.len() >= 2 {
+                self.active_batch_size.min(windows.len())
+            } else {
+                self.active_batch_size
+            };
+            self.active_batch_size = (effective_batch / 2).max(1);
+            if self.batch_backoff_armed {
+                self.batch_recovery_streak_target = self
+                    .batch_recovery_streak_target
+                    .saturating_mul(2)
+                    .min(Self::MAX_BATCH_RECOVERY_STREAK);
+                self.batch_backoff_armed = false;
+            }
+        }
+        self.batch_clean_streak = 0;
         self.active_concurrency = (self.active_concurrency / 2).max(1);
         self.concurrency_clean_streak = 0;
         let mut max_retries = 0_u8;
@@ -1237,7 +1262,7 @@ impl LogScanScheduler {
         {
             self.probe_queue.push_front(window);
         } else {
-            self.retry_queue.push_front(window);
+            self.retry_queue.push_back(window);
         }
     }
 
@@ -1613,5 +1638,69 @@ mod tests {
                 "sparse tail after [1_000..{dense_end_exclusive}) must recover to 50k chunks (<= {max_expected_windows} windows, not ~600 stuck at ~2k); saw {post_dense_windows} windows"
             );
         }
+    }
+
+    #[test]
+    fn scheduler_rate_limit_halves_batch_size_and_recovers_without_exhausting_retries() {
+        use hpm_domain::Chain;
+
+        let mut sched = LogScanScheduler::new(0, 9_999, 10, 10, 16, 16);
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        let mut saw_oversized_429 = false;
+        let mut max_ok_batch_after_429 = 0_usize;
+        let mut max_retries_observed = 0_u8;
+
+        while !sched.is_done() {
+            let mut batch_units = Vec::new();
+            while let Some(unit) = sched.next_work_unit(BatchSupport::Enabled) {
+                batch_units.push(unit);
+            }
+            assert!(!batch_units.is_empty(), "scheduler stalled");
+            for unit in batch_units {
+                let batch_len = unit.windows.len();
+                for w in &unit.windows {
+                    max_retries_observed = max_retries_observed.max(w.retries);
+                }
+                if batch_len > 4 {
+                    saw_oversized_429 = true;
+                    sched.on_unit_finished(UnitErrorFlag::HadError);
+                    sched
+                        .on_rate_limit(
+                            Chain::Base,
+                            unit.windows,
+                            "429 Too Many Requests: compute units per second limit exceeded"
+                                .to_owned(),
+                        )
+                        .expect("429 batch halving must never exhaust MAX_WINDOW_RETRIES");
+                } else {
+                    if saw_oversized_429 {
+                        max_ok_batch_after_429 = max_ok_batch_after_429.max(batch_len);
+                    }
+                    for w in unit.windows {
+                        covered.push((w.from, w.to));
+                        sched.on_window_ok(w, 1);
+                    }
+                    sched.on_unit_finished(UnitErrorFlag::Clean);
+                }
+            }
+        }
+
+        covered.sort_unstable_by_key(|&(from, _)| from);
+        assert_eq!(covered.first().map(|&(f, _)| f), Some(0));
+        assert_eq!(covered.last().map(|&(_, t)| t), Some(9_999));
+        for pair in covered.windows(2) {
+            let a = pair.first().unwrap();
+            let b = pair.get(1).unwrap();
+            assert_eq!(a.1 + 1, b.0, "range gap or overlap after 429 recovery");
+        }
+        assert!(saw_oversized_429, "test must trigger >4 batch 429 path");
+        assert!(
+            (2..=4).contains(&max_ok_batch_after_429),
+            "active_batch_size must gently recover back up into 2..=4 on clean streaks, got {max_ok_batch_after_429}"
+        );
+        assert!(
+            max_retries_observed < LogScanScheduler::MAX_WINDOW_RETRIES,
+            "expected low retry count well below MAX_WINDOW_RETRIES, observed {max_retries_observed}"
+        );
     }
 }
