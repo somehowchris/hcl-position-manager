@@ -1,3 +1,4 @@
+{{- define "hpm-stack.erpcConfigMap" -}}
 {{- $allowMethods := list
   "eth_blockNumber"
   "eth_call"
@@ -310,8 +311,8 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
-            {{- with .excludeMethods }}
-            {{- include "hpm-stack.erpcUpstreamMethods" (dict "exclude" . "allow" $allowMethods "ignore" $ignoreMethods) | nindent 12 }}
+            {{- with include "hpm-stack.erpcUpstreamMethods" (dict "upstream" . "upstreams" $.Values.erpc.upstreams.mainnet "allow" $allowMethods "ignore" $ignoreMethods) }}
+            {{- . | nindent 12 }}
             {{- end }}
             evm:
               chainId: 1
@@ -329,8 +330,8 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
-            {{- with .excludeMethods }}
-            {{- include "hpm-stack.erpcUpstreamMethods" (dict "exclude" . "allow" $allowMethods "ignore" $ignoreMethods) | nindent 12 }}
+            {{- with include "hpm-stack.erpcUpstreamMethods" (dict "upstream" . "upstreams" $.Values.erpc.upstreams.base "allow" $allowMethods "ignore" $ignoreMethods) }}
+            {{- . | nindent 12 }}
             {{- end }}
             evm:
               chainId: 8453
@@ -347,8 +348,8 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
-            {{- with .excludeMethods }}
-            {{- include "hpm-stack.erpcUpstreamMethods" (dict "exclude" . "allow" $allowMethods "ignore" $ignoreMethods) | nindent 12 }}
+            {{- with include "hpm-stack.erpcUpstreamMethods" (dict "upstream" . "upstreams" $.Values.erpc.upstreams.optimism "allow" $allowMethods "ignore" $ignoreMethods) }}
+            {{- . | nindent 12 }}
             {{- end }}
             evm:
               chainId: 10
@@ -365,8 +366,8 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
-            {{- with .excludeMethods }}
-            {{- include "hpm-stack.erpcUpstreamMethods" (dict "exclude" . "allow" $allowMethods "ignore" $ignoreMethods) | nindent 12 }}
+            {{- with include "hpm-stack.erpcUpstreamMethods" (dict "upstream" . "upstreams" $.Values.erpc.upstreams.arbitrum "allow" $allowMethods "ignore" $ignoreMethods) }}
+            {{- . | nindent 12 }}
             {{- end }}
             evm:
               chainId: 42161
@@ -398,6 +399,8 @@ data:
               timeout:
                 duration: 10s
           {{- end }}
+{{- end -}}
+{{ include "hpm-stack.erpcConfigMap" . }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -416,7 +419,7 @@ spec:
       labels:
         {{- include "hpm-stack.componentLabels" (dict "root" . "component" "erpc") | nindent 8 }}
       annotations:
-        hpm.dev/erpc-config-sha256: {{ .Values.erpc | toJson | sha256sum | quote }}
+        hpm.dev/erpc-config-sha256: {{ include "hpm-stack.erpcConfigMap" . | sha256sum | quote }}
     spec:
       automountServiceAccountToken: false
       securityContext:

@@ -47,21 +47,26 @@ hpm-session
 {{- end -}}
 
 {{/*
-Optional per-upstream method override for eRPC. `excludeMethods` (values.yaml) only removes entries from
-the shared allowlist, so an upstream can never allow more than upstreamDefaults does.
+Per-upstream method lists for eRPC, or nothing when the shared defaults apply. On a chain with two or more
+archives, an upstream with `maxAvailableRecentBlocks` gets the shared allowlist without eth_getLogs.
 */}}
 {{- define "hpm-stack.erpcUpstreamMethods" -}}
-{{- $exclude := .exclude -}}
+{{- $archives := 0 -}}
+{{- range .upstreams -}}
+{{- if not .maxAvailableRecentBlocks -}}
+{{- $archives = add1 $archives -}}
+{{- end -}}
+{{- end -}}
+{{- if and .upstream.maxAvailableRecentBlocks (ge (int $archives) 2) -}}
 allowMethods:
-{{- range .allow }}
-{{- if not (has . $exclude) }}
+{{- range without .allow "eth_getLogs" }}
   - {{ . | quote }}
-{{- end }}
 {{- end }}
 ignoreMethods:
 {{- range .ignore }}
   - {{ . | quote }}
 {{- end }}
+{{- end -}}
 {{- end -}}
 
 {{- define "hpm-stack.podSecurityContext" -}}

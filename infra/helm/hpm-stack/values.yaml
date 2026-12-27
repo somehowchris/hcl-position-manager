@@ -61,11 +61,10 @@ erpc:
       cpu: 500m
       memory: 512Mi
   # Swappable RPC upstream endpoints (override to point at self-hosted Reth / Base-Reth nodes)
-  # Upstreams with `maxAvailableRecentBlocks` on a chain that has two or more archives also need
-  # `excludeMethods: ["eth_getLogs"]`: archives alone vote on log reads. eRPC can pick a recent-only
-  # upstream as a voter for an old range, reject it locally, and cancel the archive requests in flight.
-  # Cost: a log read needs two healthy archives, also at the tip; Optimism has exactly two.
-  # Arbitrum has no archive, so its log reads work only within the last 128 blocks.
+  # On a chain with two or more archives, upstreams with `maxAvailableRecentBlocks` do not serve eth_getLogs
+  # (the chart removes it): eRPC can pick one as a voter for an old range, reject it locally, and cancel the
+  # archive requests in flight. Cost: an uncached log read needs two healthy archives, also at the tip.
+  # Arbitrum has no archive here, so its logs older than 128 blocks cannot be read by block number.
   upstreams:
     mainnet:
       - id: drpc-eth-archive-1
@@ -84,7 +83,6 @@ erpc:
         endpoint: https://ethereum-rpc.publicnode.com
         rateLimitBudget: publicnode-budget
         maxAvailableRecentBlocks: 128
-        excludeMethods: ["eth_getLogs"]
         getLogsMaxAllowedRange: 1000
     base:
       - id: official-base-archive-8453
@@ -103,7 +101,6 @@ erpc:
         endpoint: https://base-rpc.publicnode.com
         rateLimitBudget: publicnode-budget
         maxAvailableRecentBlocks: 128
-        excludeMethods: ["eth_getLogs"]
         getLogsMaxAllowedRange: 1000
     optimism:
       - id: official-op-archive-10
@@ -118,7 +115,6 @@ erpc:
         endpoint: https://optimism-rpc.publicnode.com
         rateLimitBudget: publicnode-budget
         maxAvailableRecentBlocks: 128
-        excludeMethods: ["eth_getLogs"]
         getLogsMaxAllowedRange: 1000
     arbitrum:
       - id: official-arb-recent-42161

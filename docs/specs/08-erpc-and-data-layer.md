@@ -48,9 +48,9 @@ Live probing against both tip `eth_call` (`WETH.symbol()`) and deep historical `
   - **Base (`8453`)**: `https://base-rpc.publicnode.com`
   - **Optimism (`10`)**: `https://optimism-rpc.publicnode.com`
   - **Arbitrum (`42161`)**: `https://arb1.arbitrum.io/rpc`, `https://arbitrum-one-rpc.publicnode.com`, `https://arbitrum.drpc.org`
-- **Log reads in the Kubernetes and Helm configs: Tier A alone votes on `eth_getLogs`.** Every Tier B upstream on Ethereum, Base and Optimism carries its own `allowMethods`: the default list without `eth_getLogs`. eRPC does not skip a Tier B upstream when it picks consensus voters for an old range; it rejects it locally and cancels the archive requests in flight, so the read fails. CI enforces the rule for these configs.
-  - Cost: a log read needs two healthy archives, also at the tip. Optimism has exactly two, so its log reads fail while either one is down or rate-limiting. On eRPC 0.5.0, a read that ends above a lagging archive's head fails until that archive catches up.
-  - Arbitrum has no Tier A upstream and is exempt: `eth_getLogs` older than 128 blocks fails there.
+- **Log reads in the Kubernetes and Helm configs: Tier A alone votes on `eth_getLogs`.** Every Tier B upstream on Ethereum, Base and Optimism carries its own `allowMethods`: the default list without `eth_getLogs`. eRPC does not skip a Tier B upstream when it picks consensus voters for an old range; it rejects it locally and cancels the archive requests in flight, so the read fails. The Helm chart applies this to any chain with two or more archives, whatever the values or Terraform inputs are. CI enforces the rule for these configs.
+  - Cost: an uncached log read needs two healthy archives, also at the tip. Optimism has exactly two, so its uncached log reads fail while either one is down or rate-limiting. On eRPC 0.5.0, a read that ends above a lagging archive's head fails until that archive catches up.
+  - Arbitrum has no Tier A upstream and is exempt: an `eth_getLogs` block range older than 128 blocks fails there.
 
 ### 2.2 Finality-Aware Multi-Tier Caching, 2-of-3 Quorum Consensus & Rate-Limit Protection
 - **Finality Cache Policies (Zero Stale Unpinned Bytecode)**:
@@ -63,7 +63,7 @@ Live probing against both tip `eth_call` (`WETH.symbol()`) and deep historical `
     1. **Security-Critical Quorum Rule** (`matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"`): fans out to `maxParticipants: 3` independent upstreams requiring `agreementThreshold: 2`, with `disputeBehavior: "returnError"` and `lowParticipantsBehavior: "returnError"` (fail-closed — never silently pick a winner on codehash/receipt/proxy-slot conflict!), plus automatic misbehavior cordoning (`disputeThreshold: 5` in `10m` -> `30m` sit-out).
     2. **Default Rule** (`matchMethod: "*"`): retry + hedged failover for everything else, such as `eth_getBalance` and `eth_getBlockByNumber`.
 - **Method Allowlist / Signing Ban at Proxy Layer**: `upstreamDefaults.ignoreMethods` blocks `eth_sendTransaction`, `eth_sign*`, and `personal_*` at the proxy itself — eRPC NEVER holds keys and only forwards read methods + signed `eth_sendRawTransaction` from isolated `hpm-exec`.
-- **Per-Upstream Rate-Limit Budgets**: Conservative per-second caps (`publicnode-budget: 35 req/s, 8 getLogs/s`; `drpc/pokt: 25 req/s, 6 getLogs/s`) plus `getLogsMaxAllowedRange: 1000` prevent IP throttling or Cloudflare blocks across public endpoints.
+- **Per-Upstream Rate-Limit Budgets**: Conservative per-second caps (`publicnode-budget: 35 req/s, 8 getLogs/s`; `drpc/pokt: 25 req/s, 6 getLogs/s`) prevent IP throttling or Cloudflare blocks across public endpoints. The per-upstream `getLogsMaxAllowedRange: 1000` has no effect on eRPC 0.5.0; the network default of 30,000 blocks applies.
 
 ---
 

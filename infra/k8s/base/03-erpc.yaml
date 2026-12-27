@@ -579,7 +579,7 @@ spec:
         helm.sh/chart: hpm-stack-1.0.0
         app.kubernetes.io/version: "1.0.0"
       annotations:
-        hpm.dev/erpc-config-sha256: "b7a2a446e5f3d9b9c83175b84ce91e0ce9062900f37872d321c2700c8f7c47c4"
+        hpm.dev/erpc-config-sha256: "63a85dfed18341174c91cf5adf2787548eb5cbbb23ca6074bbccfa48c36800f7"
     spec:
       automountServiceAccountToken: false
       securityContext:
