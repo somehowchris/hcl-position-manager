@@ -317,6 +317,36 @@ data:
             type: evm
             endpoint: https://ethereum-rpc.publicnode.com
             rateLimitBudget: publicnode-budget
+            allowMethods:
+              - "eth_blockNumber"
+              - "eth_call"
+              - "eth_chainId"
+              - "eth_estimateGas"
+              - "eth_feeHistory"
+              - "eth_gasPrice"
+              - "eth_getBalance"
+              - "eth_getBlockByHash"
+              - "eth_getBlockByNumber"
+              - "eth_getBlockReceipts"
+              - "eth_getCode"
+              - "eth_getProof"
+              - "eth_getStorageAt"
+              - "eth_getTransactionByHash"
+              - "eth_getTransactionCount"
+              - "eth_getTransactionReceipt"
+              - "eth_maxPriorityFeePerGas"
+              - "eth_sendRawTransaction"
+              - "net_version"
+              - "web3_clientVersion"
+            ignoreMethods:
+              - "*"
+              - "eth_sendTransaction"
+              - "eth_sign*"
+              - "personal_*"
+              - "debug_*"
+              - "admin_*"
+              - "anvil_*"
+              - "hardhat_*"
             evm:
               chainId: 1
               statePollerInterval: 6s
@@ -359,6 +389,36 @@ data:
             type: evm
             endpoint: https://base-rpc.publicnode.com
             rateLimitBudget: publicnode-budget
+            allowMethods:
+              - "eth_blockNumber"
+              - "eth_call"
+              - "eth_chainId"
+              - "eth_estimateGas"
+              - "eth_feeHistory"
+              - "eth_gasPrice"
+              - "eth_getBalance"
+              - "eth_getBlockByHash"
+              - "eth_getBlockByNumber"
+              - "eth_getBlockReceipts"
+              - "eth_getCode"
+              - "eth_getProof"
+              - "eth_getStorageAt"
+              - "eth_getTransactionByHash"
+              - "eth_getTransactionCount"
+              - "eth_getTransactionReceipt"
+              - "eth_maxPriorityFeePerGas"
+              - "eth_sendRawTransaction"
+              - "net_version"
+              - "web3_clientVersion"
+            ignoreMethods:
+              - "*"
+              - "eth_sendTransaction"
+              - "eth_sign*"
+              - "personal_*"
+              - "debug_*"
+              - "admin_*"
+              - "anvil_*"
+              - "hardhat_*"
             evm:
               chainId: 8453
               maxAvailableRecentBlocks: 128
@@ -390,6 +450,36 @@ data:
             type: evm
             endpoint: https://optimism-rpc.publicnode.com
             rateLimitBudget: publicnode-budget
+            allowMethods:
+              - "eth_blockNumber"
+              - "eth_call"
+              - "eth_chainId"
+              - "eth_estimateGas"
+              - "eth_feeHistory"
+              - "eth_gasPrice"
+              - "eth_getBalance"
+              - "eth_getBlockByHash"
+              - "eth_getBlockByNumber"
+              - "eth_getBlockReceipts"
+              - "eth_getCode"
+              - "eth_getProof"
+              - "eth_getStorageAt"
+              - "eth_getTransactionByHash"
+              - "eth_getTransactionCount"
+              - "eth_getTransactionReceipt"
+              - "eth_maxPriorityFeePerGas"
+              - "eth_sendRawTransaction"
+              - "net_version"
+              - "web3_clientVersion"
+            ignoreMethods:
+              - "*"
+              - "eth_sendTransaction"
+              - "eth_sign*"
+              - "personal_*"
+              - "debug_*"
+              - "admin_*"
+              - "anvil_*"
+              - "hardhat_*"
             evm:
               chainId: 10
               maxAvailableRecentBlocks: 128
@@ -489,7 +579,7 @@ spec:
         helm.sh/chart: hpm-stack-1.0.0
         app.kubernetes.io/version: "1.0.0"
       annotations:
-        hpm.dev/erpc-config-sha256: "213575a2a02cf8e10b4f5e896954256246bf555956d199f3320557a4adbe1b85"
+        hpm.dev/erpc-config-sha256: "b7a2a446e5f3d9b9c83175b84ce91e0ce9062900f37872d321c2700c8f7c47c4"
     spec:
       automountServiceAccountToken: false
       securityContext:

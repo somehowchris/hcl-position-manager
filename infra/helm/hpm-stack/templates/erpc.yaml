@@ -1,3 +1,36 @@
+{{- $allowMethods := list
+  "eth_blockNumber"
+  "eth_call"
+  "eth_chainId"
+  "eth_estimateGas"
+  "eth_feeHistory"
+  "eth_gasPrice"
+  "eth_getBalance"
+  "eth_getBlockByHash"
+  "eth_getBlockByNumber"
+  "eth_getBlockReceipts"
+  "eth_getCode"
+  "eth_getLogs"
+  "eth_getProof"
+  "eth_getStorageAt"
+  "eth_getTransactionByHash"
+  "eth_getTransactionCount"
+  "eth_getTransactionReceipt"
+  "eth_maxPriorityFeePerGas"
+  "eth_sendRawTransaction"
+  "net_version"
+  "web3_clientVersion"
+-}}
+{{- $ignoreMethods := list
+  "*"
+  "eth_sendTransaction"
+  "eth_sign*"
+  "personal_*"
+  "debug_*"
+  "admin_*"
+  "anvil_*"
+  "hardhat_*"
+-}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -120,36 +153,13 @@ data:
           # Explicit read-only + signed-raw-tx allowlist (avoids `eth_*` wildcard overriding
           # `ignoreMethods` in eRPC 0.5.0) paired with TM-15 blocked signer methods.
           allowMethods:
-            - "eth_blockNumber"
-            - "eth_call"
-            - "eth_chainId"
-            - "eth_estimateGas"
-            - "eth_feeHistory"
-            - "eth_gasPrice"
-            - "eth_getBalance"
-            - "eth_getBlockByHash"
-            - "eth_getBlockByNumber"
-            - "eth_getBlockReceipts"
-            - "eth_getCode"
-            - "eth_getLogs"
-            - "eth_getProof"
-            - "eth_getStorageAt"
-            - "eth_getTransactionByHash"
-            - "eth_getTransactionCount"
-            - "eth_getTransactionReceipt"
-            - "eth_maxPriorityFeePerGas"
-            - "eth_sendRawTransaction"
-            - "net_version"
-            - "web3_clientVersion"
+            {{- range $allowMethods }}
+            - {{ . | quote }}
+            {{- end }}
           ignoreMethods:
-            - "*"
-            - "eth_sendTransaction"
-            - "eth_sign*"
-            - "personal_*"
-            - "debug_*"
-            - "admin_*"
-            - "anvil_*"
-            - "hardhat_*"
+            {{- range $ignoreMethods }}
+            - {{ . | quote }}
+            {{- end }}
           jsonRpc:
             supportsBatch: true
             batchMaxSize: 50
@@ -300,6 +310,9 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
+            {{- with .excludeMethods }}
+            {{- include "hpm-stack.erpcUpstreamMethods" (dict "exclude" . "allow" $allowMethods "ignore" $ignoreMethods) | nindent 12 }}
+            {{- end }}
             evm:
               chainId: 1
               statePollerInterval: 6s
@@ -316,6 +329,9 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
+            {{- with .excludeMethods }}
+            {{- include "hpm-stack.erpcUpstreamMethods" (dict "exclude" . "allow" $allowMethods "ignore" $ignoreMethods) | nindent 12 }}
+            {{- end }}
             evm:
               chainId: 8453
               {{- if .maxAvailableRecentBlocks }}
@@ -331,6 +347,9 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
+            {{- with .excludeMethods }}
+            {{- include "hpm-stack.erpcUpstreamMethods" (dict "exclude" . "allow" $allowMethods "ignore" $ignoreMethods) | nindent 12 }}
+            {{- end }}
             evm:
               chainId: 10
               {{- if .maxAvailableRecentBlocks }}
@@ -346,6 +365,9 @@ data:
             type: evm
             endpoint: {{ .endpoint }}
             rateLimitBudget: {{ .rateLimitBudget }}
+            {{- with .excludeMethods }}
+            {{- include "hpm-stack.erpcUpstreamMethods" (dict "exclude" . "allow" $allowMethods "ignore" $ignoreMethods) | nindent 12 }}
+            {{- end }}
             evm:
               chainId: 42161
               {{- if .maxAvailableRecentBlocks }}

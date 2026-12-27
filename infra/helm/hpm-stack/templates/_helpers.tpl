@@ -46,6 +46,24 @@ hpm-session
 {{- end -}}
 {{- end -}}
 
+{{/*
+Optional per-upstream method override for eRPC. `excludeMethods` (values.yaml) only removes entries from
+the shared allowlist, so an upstream can never allow more than upstreamDefaults does.
+*/}}
+{{- define "hpm-stack.erpcUpstreamMethods" -}}
+{{- $exclude := .exclude -}}
+allowMethods:
+{{- range .allow }}
+{{- if not (has . $exclude) }}
+  - {{ . | quote }}
+{{- end }}
+{{- end }}
+ignoreMethods:
+{{- range .ignore }}
+  - {{ . | quote }}
+{{- end }}
+{{- end -}}
+
 {{- define "hpm-stack.podSecurityContext" -}}
 runAsNonRoot: true
 runAsUser: 65532
