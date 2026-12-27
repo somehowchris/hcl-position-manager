@@ -43,7 +43,7 @@ import {
   scopedSessionHeader,
   verifySignedSessionCookie,
 } from "@/lib/api/session";
-import { gzipForBrowser } from "@/lib/api/proxy-compression";
+import { gzipResponse } from "@/lib/api/proxy-compression";
 
 export const dynamic = "force-dynamic";
 
@@ -597,11 +597,9 @@ async function handleProxy(
       ...(mayCompress ? { Vary: "Accept-Encoding" } : {}),
       ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
     });
-    const compressed = mayCompress ? await gzipForBrowser(req.headers, rawBody) : null;
-    return new Response(compressed ?? rawBody, {
-      status: upstream.status,
-      headers: responseHeaders,
-    });
+    const init = { status: upstream.status, headers: responseHeaders };
+    const gzipped = mayCompress ? await gzipResponse(req.headers, rawBody, init) : null;
+    return gzipped ?? new Response(rawBody, init);
   } catch {
     // Unreachable, aborted, or body read timed out: fall through to the fail-closed responses.
   } finally {

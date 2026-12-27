@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import http, { type IncomingMessage } from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import {
@@ -8,7 +8,7 @@ import {
   MIN_GZIP_BYTES,
   acceptsGzip,
   enableProxyCompression,
-  gzipForBrowser,
+  gzipResponse,
   isDirectLoopbackClient,
 } from "./proxy-compression";
 
@@ -40,11 +40,11 @@ async function withServer(
     beforeGzip(res);
     running += 1;
     const exact = body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer;
-    const pending = gzipForBrowser(new Headers(req.headers as Record<string, string>), exact);
+    const pending = gzipResponse(new Headers(req.headers as Record<string, string>), exact, {});
     onStarted();
-    void pending.then((compressed) => {
+    void pending.then(async (gzipped) => {
       running -= 1;
-      res.end(compressed ?? body);
+      res.end(gzipped ? Buffer.from(await gzipped.arrayBuffer()) : body);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -133,6 +133,58 @@ test("bodies above the concurrency limit go out plain, and finished ones free th
     }
     await assertAllSlotsFree(harness);
   });
+});
+
+test("exactly two of several bodies that are ready together are gzipped", async () => {
+  process.env.HPM_WEB_GZIP = "1";
+  enableProxyCompression();
+  const ready: Headers[] = [];
+  const server = http.createServer((req) => ready.push(new Headers(req.headers as Record<string, string>)));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const clients = Array.from({ length: 5 }, () =>
+    http.get({ host: "127.0.0.1", port, path: "/api/hpm/v1/positions", headers: REMOTE, agent: false })
+      .on("error", () => undefined));
+  try {
+    while (ready.length < clients.length) await new Promise((resolve) => setTimeout(resolve, 5));
+    const body = new Uint8Array(LARGE).buffer;
+    const first = await Promise.all(ready.slice(0, 3).map((headers) => gzipResponse(headers, body, {})));
+    assert.deepEqual(first.map((response) => response !== null), [true, true, false]);
+    const second = await Promise.all(ready.slice(3).map((headers) => gzipResponse(headers, body, {})));
+    assert.deepEqual(second.map((response) => response !== null), [true, true]);
+    assert.equal(await gzipResponse(ready[0]!, body, {}), null, "a ticket works once");
+  } finally {
+    for (const client of clients) client.destroy();
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("a dropped connection leaves no ticket behind, not even for a queued request", async () => {
+  process.env.HPM_WEB_GZIP = "1";
+  enableProxyCompression();
+  const { responses } = (globalThis as unknown as Record<symbol, { responses: Map<string, unknown> }>)[
+    Symbol.for("hpm.proxyCompression")
+  ]!;
+  const until = async (size: number) => {
+    for (let i = 0; i < 200 && responses.size !== size; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(responses.size, size);
+  };
+  await until(0);
+  const server = http.createServer(() => undefined);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+  try {
+    const request = "GET /api/hpm/v1/positions HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nVia: x\r\n\r\n";
+    client.write(request + request);
+    await until(2);
+    client.destroy();
+    await until(0);
+  } finally {
+    client.destroy();
+    server.closeAllConnections();
+    server.close();
+  }
 });
 
 test("a failed gzip falls back to the plain body and frees its slot", async () => {

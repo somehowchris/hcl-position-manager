@@ -1,6 +1,6 @@
 /**
  * Opt-in gzip for the `/api/hpm/*` proxy: `HPM_WEB_GZIP=1` turns it on. Even then the
- * default is deny: a body is compressed only when the route passes it to `gzipForBrowser`.
+ * default is deny: a body is compressed only when the route passes it to `gzipResponse`.
  *
  * The route cannot do this alone. Next strips `Content-Encoding` from a route handler's `Response`,
  * and its built-in gzip skips route handlers (Next 15) or would take every JSON body (16.5.3). So a
@@ -85,8 +85,15 @@ function onRequestStart(message: unknown): void {
   const ticket = randomUUID();
   request.headers[TICKET_HEADER] = ticket;
   state.responses.set(ticket, response);
-  // `close` follows a finished response, an error and a client disconnect alike.
-  response.once("close", () => state.responses.delete(ticket));
+  const { socket } = request;
+  const discard = (): void => {
+    state.responses.delete(ticket);
+    socket.off("close", discard);
+  };
+  // `close` follows a finished response, an error and a client disconnect. Node 22 does not emit it
+  // for a pipelined response that was still waiting its turn, so the socket is watched as well.
+  response.once("close", discard);
+  socket.once("close", discard);
 }
 
 /** Called once from `instrumentation.ts`, before `next start` serves its first request. */
@@ -97,14 +104,17 @@ export function enableProxyCompression(): void {
 }
 
 /**
- * Gzips `body` and marks the Node response accordingly, or returns `null` when it must go out as it
- * is. Call it last: after a non-null result the caller has to send exactly those bytes.
+ * Returns a gzipped response and marks the Node response accordingly, or `null` when `body` must go
+ * out as it is. The caller has to send a non-null result. A ticket works once.
  */
-export async function gzipForBrowser(
+export async function gzipResponse(
   requestHeaders: Headers,
   body: ArrayBuffer,
-): Promise<Uint8Array<ArrayBuffer> | null> {
-  const response = state.responses.get(requestHeaders.get(TICKET_HEADER) ?? "");
+  init: ResponseInit,
+): Promise<Response | null> {
+  const ticket = requestHeaders.get(TICKET_HEADER) ?? "";
+  const response = state.responses.get(ticket);
+  state.responses.delete(ticket);
   if (!response || body.byteLength < MIN_GZIP_BYTES || state.active >= MAX_CONCURRENT_GZIP) {
     return null;
   }
@@ -112,8 +122,10 @@ export async function gzipForBrowser(
   try {
     const compressed = await gzipAsync(body, { level: GZIP_LEVEL });
     if (response.destroyed || response.headersSent) return null;
+    const result = new Response(compressed, init);
+    // Last, so that no other response can go out with this header.
     response.setHeader("Content-Encoding", "gzip");
-    return compressed;
+    return result;
   } catch {
     return null;
   } finally {
