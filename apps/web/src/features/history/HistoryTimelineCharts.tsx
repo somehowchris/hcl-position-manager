@@ -13,6 +13,26 @@ export type { PeriodBarRow };
 const SINGLE_HIT_RECT_THRESHOLD = 64;
 /** Above this count batch gap/period bars into single SVG <path> elements instead of N <rect>s. */
 const BATCH_BARS_THRESHOLD = 120;
+/** Above this count batch dense cashflow/unpriced markers into compound SVG <path>s with de-collided labels. */
+const DENSE_MARKER_THRESHOLD = 24;
+const CASHFLOW_LABEL_MIN_SPACING_PX = 64;
+const UNPRICED_LABEL_MIN_SPACING_PX = 136;
+
+/** O(log U) check for whether any value in ascending `sorted` lies strictly within `radius` of `target`. */
+function hasNearbySorted(sorted: readonly number[], target: number, radius: number): boolean {
+  const n = sorted.length;
+  if (n === 0) return false;
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! < target) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < n && sorted[lo]! - target < radius) return true;
+  if (lo > 0 && target - sorted[lo - 1]! < radius) return true;
+  return false;
+}
 
 export interface HistoryChartGeometry {
   readonly width: number;
@@ -128,20 +148,18 @@ export function computeHistoryChartGeometry(
 
   const buildSegments = (selector: (c: HistoricalCheckpoint) => number | null) => {
     const segments: { line: string; area: string }[] = [];
-    let points: { x: number; y: number }[] = [];
+    let parts: string[] = [];
+    let firstX = 0;
+    let lastX = 0;
     const finishSegment = () => {
-      const first = points[0];
-      const last = points.at(-1);
-      if (points.length > 1 && first && last) {
-        const line = points
-          .map(({ x, y }, index) => `${index === 0 ? "M" : "L"} ${x.toFixed(2)} ${y.toFixed(2)}`)
-          .join(" ");
+      if (parts.length > 1) {
+        const line = parts.join(" ");
         segments.push({
           line,
-          area: `${line} L ${last.x.toFixed(2)} ${chartBottom} L ${first.x.toFixed(2)} ${chartBottom} Z`,
+          area: `${line} L ${lastX.toFixed(2)} ${chartBottom} L ${firstX.toFixed(2)} ${chartBottom} Z`,
         });
       }
-      points = [];
+      parts = [];
     };
 
     for (let index = 0; index < pts.length; index += 1) {
@@ -150,7 +168,11 @@ export function computeHistoryChartGeometry(
       if (value === null) {
         finishSegment();
       } else {
-        points.push({ x: xs[index]!, y: yForVal(value) });
+        const x = xs[index]!;
+        const y = yForVal(value);
+        if (parts.length === 0) firstX = x;
+        lastX = x;
+        parts.push(`${parts.length === 0 ? "M" : "L"} ${x.toFixed(2)} ${y.toFixed(2)}`);
       }
     }
     finishSegment();
@@ -165,12 +187,22 @@ export function computeHistoryChartGeometry(
 
   const unpricedIndices: number[] = [];
   const unpricedXs: number[] = [];
+  let unpricedMonotonic = true;
   for (let i = 0; i < pts.length; i += 1) {
     const c = pts[i]!;
     const val = curveMode === "value" ? c.swapRealizableBase : c.twrIndex;
     if (val === null) unpricedIndices.push(i);
-    if (c.completeness === "unpriced") unpricedXs.push(xs[i]!);
+    if (c.completeness === "unpriced") {
+      const ux = xs[i]!;
+      if (unpricedXs.length > 0 && ux < unpricedXs[unpricedXs.length - 1]!) {
+        unpricedMonotonic = false;
+      }
+      unpricedXs.push(ux);
+    }
   }
+  const sortedUnpricedXs = unpricedMonotonic
+    ? unpricedXs
+    : [...unpricedXs].sort((a, b) => a - b);
 
   const xTicks: { idx: number; label: string }[] = [];
   if (pts.length === 1) {
@@ -189,7 +221,7 @@ export function computeHistoryChartGeometry(
         if (Math.abs(xi - x0) < 75 || Math.abs(xLast - xi) < 75) continue;
         const d = Math.abs(c.timestampUnixSecs - midTs);
         if (d >= best) continue;
-        if (unpricedXs.some((ux) => Math.abs(ux - xi) < 95)) continue;
+        if (hasNearbySorted(sortedUnpricedXs, xi, 95)) continue;
         best = d;
         mid = i;
       }
@@ -291,6 +323,99 @@ const HistoryNavStaticLayer = memo(function HistoryNavStaticLayer({
 }) {
   const showStaticPointDots = checkpoints.length <= SINGLE_HIT_RECT_THRESHOLD;
 
+  const batchedCashflows = useMemo(() => {
+    const markers = geometry.cashflowMarkers;
+    if (markers.length <= DENSE_MARKER_THRESHOLD) return null;
+    const depositLines: string[] = [];
+    const withdrawLines: string[] = [];
+    const depositTris: string[] = [];
+    const withdrawTris: string[] = [];
+    const labels: {
+      readonly idx: number;
+      readonly x: number;
+      readonly y: number;
+      readonly anchor: "start" | "end";
+      readonly isDeposit: boolean;
+      readonly label: string;
+    }[] = [];
+    let lastLabelX = Number.NEGATIVE_INFINITY;
+
+    for (let i = 0; i < markers.length; i += 1) {
+      const m = markers[i]!;
+      const cxStr = m.cx.toFixed(2);
+      const triY = m.isDeposit
+        ? Math.max(20, m.cy - 6)
+        : Math.min(geometry.chartBottom - 16, m.cy + 8);
+      if (m.isDeposit) {
+        depositLines.push(`M${cxStr} 20V168`);
+        depositTris.push(
+          `M${cxStr} ${(triY - 4).toFixed(2)}L${(m.cx + 4).toFixed(2)} ${(triY + 3).toFixed(2)}L${(m.cx - 4).toFixed(2)} ${(triY + 3).toFixed(2)}Z`,
+        );
+      } else {
+        withdrawLines.push(`M${cxStr} 20V168`);
+        withdrawTris.push(
+          `M${cxStr} ${(triY + 4).toFixed(2)}L${(m.cx + 4).toFixed(2)} ${(triY - 3).toFixed(2)}L${(m.cx - 4).toFixed(2)} ${(triY - 3).toFixed(2)}Z`,
+        );
+      }
+      if (m.cx - lastLabelX >= CASHFLOW_LABEL_MIN_SPACING_PX) {
+        lastLabelX = m.cx;
+        const labelY = m.isDeposit
+          ? Math.max(14, m.cy - 10)
+          : Math.min(geometry.chartBottom - 8, m.cy + 16);
+        const nearRightEdge = m.cx > geometry.width - geometry.padR - 54;
+        labels.push({
+          idx: m.idx,
+          x: nearRightEdge ? m.cx - 8 : m.cx + 8,
+          y: labelY,
+          anchor: nearRightEdge ? "end" : "start",
+          isDeposit: m.isDeposit,
+          label: m.label,
+        });
+      }
+    }
+
+    return {
+      depositLineD: depositLines.join(" "),
+      withdrawLineD: withdrawLines.join(" "),
+      depositTriD: depositTris.join(" "),
+      withdrawTriD: withdrawTris.join(" "),
+      labels,
+    };
+  }, [geometry]);
+
+  const batchedUnpriced = useMemo(() => {
+    const indices = geometry.unpricedIndices;
+    if (indices.length <= DENSE_MARKER_THRESHOLD) return null;
+    const bandTop = geometry.chartTop - 10;
+    const bandHeight = geometry.chartBottom - geometry.chartTop + 10;
+    const cy = geometry.chartBottom;
+    const bandParts: string[] = [];
+    const circleParts: string[] = [];
+    const labels: { readonly idx: number; readonly x: number }[] = [];
+    let lastLabelX = Number.NEGATIVE_INFINITY;
+
+    for (let i = 0; i < indices.length; i += 1) {
+      const idx = indices[i]!;
+      const cx = geometry.xFor(idx);
+      bandParts.push(`M${(cx - 8).toFixed(2)} ${bandTop}h16v${bandHeight}h-16Z`);
+      circleParts.push(`M${(cx - 4.5).toFixed(2)} ${cy}a4.5 4.5 0 1 0 9 0a4.5 4.5 0 1 0 -9 0`);
+      const clampedLabelX = Math.max(
+        geometry.padL + 68,
+        Math.min(geometry.width - geometry.padR - 68, cx),
+      );
+      if (clampedLabelX - lastLabelX >= UNPRICED_LABEL_MIN_SPACING_PX) {
+        lastLabelX = clampedLabelX;
+        labels.push({ idx, x: clampedLabelX });
+      }
+    }
+
+    return {
+      bandD: bandParts.join(" "),
+      circleD: circleParts.join(" "),
+      labels,
+    };
+  }, [geometry]);
+
   return (
     <>
       {geometry.outsideUntilX !== null && (
@@ -361,40 +486,40 @@ const HistoryNavStaticLayer = memo(function HistoryNavStaticLayer({
         );
       })}
 
-      {geometry.cashflowMarkers.map((m) => {
-        const labelY = m.isDeposit
-          ? Math.max(14, m.cy - 10)
-          : Math.min(geometry.chartBottom - 8, m.cy + 16);
-        const triY = m.isDeposit
-          ? Math.max(20, m.cy - 6)
-          : Math.min(geometry.chartBottom - 16, m.cy + 8);
-        const nearRightEdge = m.cx > geometry.width - geometry.padR - 54;
-        const labelX = nearRightEdge ? m.cx - 8 : m.cx + 8;
-        const labelAnchor = nearRightEdge ? "end" : "start";
-        return (
-          <g key={`cf-${m.idx}`} data-testid={`history-cashflow-marker-${m.idx}`}>
-            <line
-              x1={m.cx}
-              y1="20"
-              x2={m.cx}
-              y2="168"
-              stroke={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
+      {batchedCashflows ? (
+        <g data-testid="history-cashflow-marker-batched" data-batched-cashflows="true">
+          {batchedCashflows.depositLineD && (
+            <path
+              d={batchedCashflows.depositLineD}
+              fill="none"
+              stroke="var(--glacier)"
               strokeWidth="1"
               strokeDasharray="2 3"
               strokeOpacity="0.65"
             />
-            <polygon
-              points={
-                m.isDeposit
-                  ? `${m.cx},${triY - 4} ${m.cx + 4},${triY + 3} ${m.cx - 4},${triY + 3}`
-                  : `${m.cx},${triY + 4} ${m.cx + 4},${triY - 3} ${m.cx - 4},${triY - 3}`
-              }
-              fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
+          )}
+          {batchedCashflows.withdrawLineD && (
+            <path
+              d={batchedCashflows.withdrawLineD}
+              fill="none"
+              stroke="var(--ember-ink)"
+              strokeWidth="1"
+              strokeDasharray="2 3"
+              strokeOpacity="0.65"
             />
+          )}
+          {batchedCashflows.depositTriD && (
+            <path d={batchedCashflows.depositTriD} fill="var(--glacier)" />
+          )}
+          {batchedCashflows.withdrawTriD && (
+            <path d={batchedCashflows.withdrawTriD} fill="var(--ember-ink)" />
+          )}
+          {batchedCashflows.labels.map((m) => (
             <text
-              x={labelX}
-              y={labelY}
-              textAnchor={labelAnchor}
+              key={`cfl-${m.idx}`}
+              x={m.x}
+              y={m.y}
+              textAnchor={m.anchor}
               fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
               stroke="var(--paper)"
               strokeWidth="4"
@@ -406,73 +531,181 @@ const HistoryNavStaticLayer = memo(function HistoryNavStaticLayer({
             >
               {m.label}
             </text>
-          </g>
-        );
-      })}
+          ))}
+        </g>
+      ) : (
+        geometry.cashflowMarkers.map((m) => {
+          const labelY = m.isDeposit
+            ? Math.max(14, m.cy - 10)
+            : Math.min(geometry.chartBottom - 8, m.cy + 16);
+          const triY = m.isDeposit
+            ? Math.max(20, m.cy - 6)
+            : Math.min(geometry.chartBottom - 16, m.cy + 8);
+          const nearRightEdge = m.cx > geometry.width - geometry.padR - 54;
+          const labelX = nearRightEdge ? m.cx - 8 : m.cx + 8;
+          const labelAnchor = nearRightEdge ? "end" : "start";
+          return (
+            <g key={`cf-${m.idx}`} data-testid={`history-cashflow-marker-${m.idx}`}>
+              <line
+                x1={m.cx}
+                y1="20"
+                x2={m.cx}
+                y2="168"
+                stroke={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
+                strokeWidth="1"
+                strokeDasharray="2 3"
+                strokeOpacity="0.65"
+              />
+              <polygon
+                points={
+                  m.isDeposit
+                    ? `${m.cx},${triY - 4} ${m.cx + 4},${triY + 3} ${m.cx - 4},${triY + 3}`
+                    : `${m.cx},${triY + 4} ${m.cx + 4},${triY - 3} ${m.cx - 4},${triY - 3}`
+                }
+                fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
+              />
+              <text
+                x={labelX}
+                y={labelY}
+                textAnchor={labelAnchor}
+                fill={m.isDeposit ? "var(--glacier)" : "var(--ember-ink)"}
+                stroke="var(--paper)"
+                strokeWidth="4"
+                strokeLinejoin="round"
+                paintOrder="stroke"
+                fontSize="10.5"
+                fontWeight="500"
+                fontFamily="var(--font-mono)"
+              >
+                {m.label}
+              </text>
+            </g>
+          );
+        })
+      )}
 
-      {geometry.exitSegments.map(({ area }, idx) => (
-        <path key={`area-${idx}`} d={area} className="viz-timeline-area" />
-      ))}
-      {geometry.markSegments.map(({ line }, idx) => (
+      {geometry.exitSegments.length > DENSE_MARKER_THRESHOLD ? (
         <path
-          key={`m-${idx}`}
-          d={line}
+          d={geometry.exitSegments.map((s) => s.area).join(" ")}
+          className="viz-timeline-area"
+        />
+      ) : (
+        geometry.exitSegments.map(({ area }, idx) => (
+          <path key={`area-${idx}`} d={area} className="viz-timeline-area" />
+        ))
+      )}
+      {geometry.markSegments.length > DENSE_MARKER_THRESHOLD ? (
+        <path
+          d={geometry.markSegments.map((s) => s.line).join(" ")}
           fill="none"
           className="viz-timeline-mark"
           strokeWidth="1.5"
           strokeDasharray="4 4"
           vectorEffect="non-scaling-stroke"
         />
-      ))}
-      {geometry.exitSegments.map(({ line }, idx) => (
+      ) : (
+        geometry.markSegments.map(({ line }, idx) => (
+          <path
+            key={`m-${idx}`}
+            d={line}
+            fill="none"
+            className="viz-timeline-mark"
+            strokeWidth="1.5"
+            strokeDasharray="4 4"
+            vectorEffect="non-scaling-stroke"
+          />
+        ))
+      )}
+      {geometry.exitSegments.length > DENSE_MARKER_THRESHOLD ? (
         <path
-          key={`e-${idx}`}
-          d={line}
+          d={geometry.exitSegments.map((s) => s.line).join(" ")}
           fill="none"
           className="viz-timeline-line"
           vectorEffect="non-scaling-stroke"
         />
-      ))}
+      ) : (
+        geometry.exitSegments.map(({ line }, idx) => (
+          <path
+            key={`e-${idx}`}
+            d={line}
+            fill="none"
+            className="viz-timeline-line"
+            vectorEffect="non-scaling-stroke"
+          />
+        ))
+      )}
 
       {/* Unpriced / unavailable breaks */}
-      {geometry.unpricedIndices.map((idx) => {
-        const c = checkpoints[idx]!;
-        const cx = geometry.xFor(idx);
-        const clampedLabelX = Math.max(
-          geometry.padL + 68,
-          Math.min(geometry.width - geometry.padR - 68, cx),
-        );
-        return (
-          <g key={`unp-${idx}`} pointerEvents="none">
-            <rect
-              x={cx - 8}
-              y={geometry.chartTop - 10}
-              width="16"
-              height={geometry.chartBottom - geometry.chartTop + 10}
-              fill="var(--well)"
-              fillOpacity="0.5"
-            />
-            <circle
-              cx={cx}
-              cy={geometry.chartBottom}
-              r="4.5"
+      {batchedUnpriced ? (
+        <g pointerEvents="none" data-batched-unpriced="true">
+          {batchedUnpriced.bandD && (
+            <path d={batchedUnpriced.bandD} fill="var(--well)" fillOpacity="0.5" />
+          )}
+          {batchedUnpriced.circleD && (
+            <path
+              d={batchedUnpriced.circleD}
               fill="var(--paper)"
               stroke="var(--ink-2)"
               strokeWidth="1.5"
             />
-            <text
-              x={clampedLabelX}
-              y={geometry.chartBottom + 22}
-              textAnchor="middle"
-              fill="var(--ink-2)"
-              fontSize="11"
-            >
-              <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
-              {` · ${t(c.completeness === "unpriced" ? "fin.unpriced" : "history.unavailablePoint")}`}
-            </text>
-          </g>
-        );
-      })}
+          )}
+          {batchedUnpriced.labels.map(({ idx, x }) => {
+            const c = checkpoints[idx]!;
+            return (
+              <text
+                key={`unpl-${idx}`}
+                x={x}
+                y={geometry.chartBottom + 22}
+                textAnchor="middle"
+                fill="var(--ink-2)"
+                fontSize="11"
+              >
+                <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
+                {` · ${t(c.completeness === "unpriced" ? "fin.unpriced" : "history.unavailablePoint")}`}
+              </text>
+            );
+          })}
+        </g>
+      ) : (
+        geometry.unpricedIndices.map((idx) => {
+          const c = checkpoints[idx]!;
+          const cx = geometry.xFor(idx);
+          const clampedLabelX = Math.max(
+            geometry.padL + 68,
+            Math.min(geometry.width - geometry.padR - 68, cx),
+          );
+          return (
+            <g key={`unp-${idx}`} pointerEvents="none">
+              <rect
+                x={cx - 8}
+                y={geometry.chartTop - 10}
+                width="16"
+                height={geometry.chartBottom - geometry.chartTop + 10}
+                fill="var(--well)"
+                fillOpacity="0.5"
+              />
+              <circle
+                cx={cx}
+                cy={geometry.chartBottom}
+                r="4.5"
+                fill="var(--paper)"
+                stroke="var(--ink-2)"
+                strokeWidth="1.5"
+              />
+              <text
+                x={clampedLabelX}
+                y={geometry.chartBottom + 22}
+                textAnchor="middle"
+                fill="var(--ink-2)"
+                fontSize="11"
+              >
+                <tspan fontFamily="var(--font-mono)">{c.dateLabel}</tspan>
+                {` · ${t(c.completeness === "unpriced" ? "fin.unpriced" : "history.unavailablePoint")}`}
+              </text>
+            </g>
+          );
+        })
+      )}
 
       {/* Small series keep idle per-point dots; dense series (>64) rely on the crisp polyline + active dot */}
       {showStaticPointDots &&
@@ -1020,27 +1253,39 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
     const costParts: string[] = [];
     const unpriced: number[] = [];
 
-    const pushRect = (out: string[], x: number, y: number, w: number, h: number) => {
+    const pushRect = (out: string[], xStr: string, y: number, wStr: string, h: number) => {
       if (h <= 0.01) return;
-      out.push(`M${x.toFixed(2)} ${y.toFixed(2)}h${w.toFixed(2)}v${h.toFixed(2)}h-${w.toFixed(2)}Z`);
+      out.push(`M${xStr} ${y.toFixed(1)}h${wStr}v${h.toFixed(1)}h-${wStr}Z`);
     };
 
-    for (const r of rows) {
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i]!;
       if (r.unpriced) {
         unpriced.push(r.idx);
         continue;
       }
       const cx = geometry.xFor(r.idx);
       const barW = geometry.barWidthAt(r.idx, 14);
-      const x = cx - barW / 2;
+      const xStr = (cx - barW / 2).toFixed(1);
+      const wStr = barW.toFixed(1);
       const yH = Math.max(0, r.dYield) * unit;
       const sH = Math.max(0, r.dSwap) * unit;
       const iH = Math.max(0, r.dInc) * unit;
       const costH = Math.abs(Math.min(0, r.dCost)) * unit;
-      pushRect(yieldParts, x, 100 - yH, barW, yH);
-      pushRect(swapParts, x, 100 - yH - sH, barW, sH);
-      pushRect(incParts, x, 100 - yH - sH - iH, barW, iH);
-      if (costH > 0) pushRect(costParts, x, 101, barW, Math.max(1, costH));
+      pushRect(yieldParts, xStr, 100 - yH, wStr, yH);
+      pushRect(swapParts, xStr, 100 - yH - sH, wStr, sH);
+      pushRect(incParts, xStr, 100 - yH - sH - iH, wStr, iH);
+      if (costH > 0) pushRect(costParts, xStr, 101, wStr, Math.max(1, costH));
+    }
+
+    let unpricedDotD: string | null = null;
+    if (unpriced.length > DENSE_MARKER_THRESHOLD) {
+      const dotParts: string[] = [];
+      for (let i = 0; i < unpriced.length; i += 1) {
+        const cx = geometry.xFor(unpriced[i]!);
+        dotParts.push(`M${(cx - 3.5).toFixed(2)} 100a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0`);
+      }
+      unpricedDotD = dotParts.join(" ");
     }
 
     return {
@@ -1049,6 +1294,7 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
       incD: incParts.join(" "),
       costD: costParts.join(" "),
       unpriced,
+      unpricedDotD,
     };
   }, [rows, safeScale, geometry]);
 
@@ -1096,17 +1342,27 @@ export const HistoryPeriodChart = memo(function HistoryPeriodChart({
             {batchedPaths.swapD && <path d={batchedPaths.swapD} fill="url(#pb-principal)" />}
             {batchedPaths.incD && <path d={batchedPaths.incD} fill="url(#pb-incentives)" />}
             {batchedPaths.costD && <path d={batchedPaths.costD} fill="url(#pb-costs)" />}
-            {batchedPaths.unpriced.map((idx) => (
-              <circle
-                key={`pb-u-${idx}`}
-                cx={geometry.xFor(idx)}
-                cy="100"
-                r="3.5"
+            {batchedPaths.unpricedDotD !== null ? (
+              <path
+                d={batchedPaths.unpricedDotD}
                 fill="var(--paper)"
                 stroke="var(--ink-2)"
                 strokeWidth="1.25"
+                data-batched-period-unpriced="true"
               />
-            ))}
+            ) : (
+              batchedPaths.unpriced.map((idx) => (
+                <circle
+                  key={`pb-u-${idx}`}
+                  cx={geometry.xFor(idx)}
+                  cy="100"
+                  r="3.5"
+                  fill="var(--paper)"
+                  stroke="var(--ink-2)"
+                  strokeWidth="1.25"
+                />
+              ))
+            )}
           </>
         ) : (
           rows.map((r) => {
