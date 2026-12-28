@@ -65,6 +65,100 @@ class NativeScopeTest(unittest.TestCase):
                 self.assertEqual(pr_scope.selection(PR), "all")
             self.assertEqual(warn.call_count, 3)
 
+    def test_non_candidate_diff_fast_rejects_without_cargo_metadata(self):
+        eligible = {"crates/hpm-indexer", "bins/hpm-cli"}
+
+        def baseline_unrelated(path: str) -> bool:
+            if path == "apps/docs/docs/public/data/crates-index.json":
+                return True
+            parts = path.split("/")
+            return (
+                len(parts) >= 4
+                and parts[0] in ("crates", "bins")
+                and "/".join(parts[:2]) in eligible
+                and parts[2] in ("src", "tests")
+                and path.endswith(".rs")
+            )
+
+        # Table-driven 1:1 parity across every edge-case path shape.
+        path_cases = (
+            ("", False, False),
+            ("apps/docs/docs/public/data/crates-index.json", True, True),
+            ("apps/web/src/app/page.tsx", False, False),
+            ("apps/apple/project.yml", False, False),
+            ("Cargo.toml", False, False),
+            ("Cargo.lock", False, False),
+            ("crates/hpm-indexer/Cargo.toml", False, False),
+            ("crates/hpm-indexer/benches/x.rs", False, False),
+            ("crates/hpm-indexer/src", False, False),
+            ("crates/hpm-indexer/src/not_rs.toml", False, False),
+            ("crates/hpm-indexer/src/.rs", True, True),
+            ("crates/hpm-indexer/src/nested/bar.rs", True, True),
+            ("crates/hpm-indexer/tests/x.rs", True, True),
+            ("crates/hpm-indexer/src/my file.rs", True, True),
+            ("crates/hpm-indexer/src/\u00fcber.rs", True, True),
+            ("crates/hpm-indexer/src/new\nname.rs", True, True),
+            ("bins/hpm-cli/src/x.rs", True, True),
+            ("bins/hpm-cli/tests/nested/y.rs", True, True),
+            ("crates/unmapped/src/lib.rs", False, True),
+            ("crates//src/lib.rs", False, True),
+            ("integrations/hpm-app-ffi/src/lib.rs", False, False),
+            ("examples/rust/src/lib.rs", False, False),
+        )
+        for path, expected_unrelated, expects_metadata in path_cases:
+            with self.subTest(path=path):
+                self.assertEqual(baseline_unrelated(path), expected_unrelated)
+                self.assertEqual(pr_scope.unrelated(path, eligible), expected_unrelated)
+                diff = path.encode("utf-8") + b"\0"
+                with (
+                    patch("pr_scope.unrelated_crates", return_value=eligible) as crates,
+                    patch("pr_scope.subprocess.check_output", side_effect=["base head", diff]),
+                ):
+                    self.assertEqual(pr_scope.linux_only("base", "head"), expected_unrelated)
+                    self.assertEqual(crates.called, expects_metadata)
+
+        # Multi-file, empty, malformed, renamed/deleted, and mixed diffs: fast-reject skips cargo metadata.
+        fast_reject_diffs = (
+            b"",
+            b"\0",
+            b"crates/hpm-indexer/src/lib.rs",
+            b"apps/apple/from\0crates/hpm-indexer/src/to.rs\0",
+            b"crates/hpm-indexer/src/from.rs\0apps/apple/to\0",
+            b"crates/hpm-indexer/src/lib.rs\0Cargo.lock\0",
+            b"crates/hpm-indexer/src/a.rs\0crates/hpm-indexer/Cargo.toml\0bins/hpm-cli/src/b.rs\0",
+        )
+        with patch("pr_scope.unrelated_crates", return_value=eligible) as crates:
+            for diff in fast_reject_diffs:
+                with (
+                    self.subTest(diff=diff),
+                    patch("pr_scope.subprocess.check_output", side_effect=["base head", diff]),
+                ):
+                    self.assertEqual(pr_scope.selection(PR), "all")
+            crates.assert_not_called()
+
+        # A crates-index-only diff still validates the workspace dependency graph before skipping,
+        # failing closed to "all" if graph verification raises.
+        with (
+            patch("pr_scope.unrelated_crates", return_value=eligible) as crates,
+            patch(
+                "pr_scope.subprocess.check_output",
+                side_effect=["base head", b"apps/docs/docs/public/data/crates-index.json\0"],
+            ),
+        ):
+            self.assertEqual(pr_scope.selection(PR), "linux-only")
+            crates.assert_called_once()
+
+        with (
+            patch("pr_scope.unrelated_crates", side_effect=ValueError("stale lock")) as crates,
+            patch(
+                "pr_scope.subprocess.check_output",
+                side_effect=["base head", b"apps/docs/docs/public/data/crates-index.json\0"],
+            ),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(pr_scope.selection(PR), "all")
+            crates.assert_called_once()
+
     def test_missing_lock_entry_or_unmapped_local_edge_cannot_shrink_the_matrix(self):
         root = {Path("/repo/shared"): {"name": "shared", "dependencies": []}}
         app = {Path("/repo/app"): {"name": "app", "dependencies": [{"path": "/repo/shared"}]}}

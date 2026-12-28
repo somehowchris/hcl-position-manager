@@ -44,15 +44,27 @@ def unrelated_crates() -> set[str]:
     return {d.relative_to(Path.cwd()).as_posix() for d in root.keys() - native}
 
 
+CRATES_INDEX_PATH = "apps/docs/docs/public/data/crates-index.json"
+
+
+def _candidate_crate(path: str) -> str | None:
+    """Return the crate dir (`crates/<pkg>` or `bins/<pkg>`) when `path` has an
+    eligible Rust source/test shape, `""` for the generated public crate index,
+    or `None` when `path` always requires full multi-platform native checks."""
+    if path == CRATES_INDEX_PATH:
+        return ""
+    parts = path.split("/")
+    if (len(parts) >= 4 and parts[0] in ("crates", "bins")
+            and parts[2] in ("src", "tests") and path.endswith(".rs")):
+        return f"{parts[0]}/{parts[1]}"
+    return None
+
+
 def unrelated(path: str, eligible: set[str]) -> bool:
     # The generated public crate index often changes alongside Rust sources.
     # Any other non-Rust input (including web assets and fixtures) runs in full.
-    if path == "apps/docs/docs/public/data/crates-index.json":
-        return True
-    parts = path.split("/")
-    return (len(parts) >= 4 and parts[0] in ("crates", "bins")
-            and "/".join(parts[:2]) in eligible and parts[2] in ("src", "tests")
-            and path.endswith(".rs"))
+    crate = _candidate_crate(path)
+    return crate == "" or crate in eligible
 
 
 def linux_only(base: str, head: str) -> bool:
@@ -65,8 +77,17 @@ def linux_only(base: str, head: str) -> bool:
                                     "HEAD^1", "HEAD", "--"])
     if not diff.endswith(b"\0"):
         return False
+    # Fast-reject any diff containing a path that cannot possibly be an unrelated
+    # Rust source/test or crates-index.json BEFORE spawning 4 `cargo metadata` calls.
+    crates_touched: set[str] = set()
+    for raw in diff[:-1].split(b"\0"):
+        crate = _candidate_crate(os.fsdecode(raw))
+        if crate is None:
+            return False
+        if crate:
+            crates_touched.add(crate)
     eligible = unrelated_crates()
-    return all(unrelated(os.fsdecode(p), eligible) for p in diff[:-1].split(b"\0"))
+    return crates_touched <= eligible
 
 
 def selection(env) -> str:
