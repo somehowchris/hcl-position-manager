@@ -10,6 +10,7 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use core::str::FromStr;
 
 use alloy_primitives::B256;
@@ -24,6 +25,44 @@ pub const MAX_INSTANCE_KEY_LEN: usize = 64;
 
 /// Text prefix of every [`ResourceAddress`].
 const ADDRESS_PREFIX: &str = "position.";
+
+/// Maximum canonical display length stored inline inside [`ResourceAddress`] with zero heap
+/// allocations while keeping `size_of::<ResourceAddress>() == 48` bytes (identical to the
+/// previous `(String, Option<String>)` representation).
+const INLINE_CAP: usize = 45;
+
+/// Pre-initialized inline buffer with `"position."` already populated in bytes `0..9`.
+const INLINE_PREFIX_INIT: [u8; INLINE_CAP] =
+    *b"position.\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+const CHAR_IDENT_START: u8 = 1 << 0;
+const CHAR_IDENT_CONT: u8 = 1 << 1;
+const CHAR_KEY: u8 = 1 << 2;
+
+/// 256-byte ASCII character-class table for single-load identifier and instance-key checks.
+const CHAR_CLASS: [u8; 256] = {
+    const N: u8 = 0;
+    const K: u8 = CHAR_KEY;
+    const D: u8 = CHAR_IDENT_CONT | CHAR_KEY;
+    const S: u8 = CHAR_IDENT_START | CHAR_IDENT_CONT | CHAR_KEY;
+    [
+        // 0x00..=0x1F: control chars
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        N, // 0x20..=0x2F: '-' is 0x2D
+        N, N, N, N, N, N, N, N, N, N, N, N, N, K, N, N, // 0x30..=0x3F: '0'..='9'
+        D, D, D, D, D, D, D, D, D, D, N, N, N, N, N, N, // 0x40..=0x4F: '@' then 'A'..='O'
+        N, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S,
+        // 0x50..=0x5F: 'P'..='Z', then '_' is 0x5F
+        S, S, S, S, S, S, S, S, S, S, S, N, N, N, N, S, // 0x60..=0x6F: '`' then 'a'..='o'
+        N, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, // 0x70..=0x7F: 'p'..='z'
+        S, S, S, S, S, S, S, S, S, S, S, N, N, N, N, N, // 0x80..=0xFF: non-ASCII
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N, N,
+        N, N, N, N, N, N, N, N,
+    ]
+};
 
 macro_rules! digest_id {
     ($(#[$meta:meta])* $name:ident) => {
@@ -113,6 +152,19 @@ impl ResourceTypeRef {
     }
 }
 
+#[derive(Clone)]
+enum ResourceAddressRepr {
+    /// Canonical display bytes (`position.<name>` or `position.<name>["<key>"]`) stored inline
+    /// when `len <= INLINE_CAP` (zero heap allocations, zero pointer chases in `BTreeMap`).
+    Inline {
+        len: u8,
+        name_end: u8,
+        bytes: [u8; INLINE_CAP],
+    },
+    /// Single heap-allocated canonical display string for addresses exceeding [`INLINE_CAP`].
+    Heap { text: Box<str>, name_end: usize },
+}
+
 /// Address of one position instance: `position.<name>` or `position.<name>["<key>"]`.
 ///
 /// Built only through [`ResourceAddress::new`] or [`FromStr`], so the name is always an
@@ -120,10 +172,9 @@ impl ResourceTypeRef {
 /// Serialises as its display text and is ordered by the bytes of that text, so a
 /// `BTreeMap<ResourceAddress, _>`, a sort of the written strings and a store keyed by the text
 /// all agree (`position.a` < `position.a0` < `position.a["k"]` < `position.a_`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct ResourceAddress {
-    name: String,
-    key: Option<String>,
+    repr: ResourceAddressRepr,
 }
 
 impl ResourceAddress {
@@ -143,152 +194,351 @@ impl ResourceAddress {
         {
             return Err(IdError::InvalidKey(key.to_owned()));
         }
+        let name_end = ADDRESS_PREFIX.len().saturating_add(name.len());
+        let total_len = key.map_or(name_end, |k| {
+            name_end.saturating_add(4).saturating_add(k.len())
+        });
+
+        if total_len <= INLINE_CAP
+            && let (Ok(len_u8), Ok(name_end_u8)) = (u8::try_from(total_len), u8::try_from(name_end))
+        {
+            let mut bytes = INLINE_PREFIX_INIT;
+            if let Some(after_prefix) = bytes.get_mut(ADDRESS_PREFIX.len()..total_len)
+                && let Some((name_dst, tail_dst)) = after_prefix.split_at_mut_checked(name.len())
+            {
+                name_dst.copy_from_slice(name.as_bytes());
+                if let Some(k) = key
+                    && let Some((open_dst, rest)) = tail_dst.split_at_mut_checked(2)
+                    && let Some((key_dst, close_dst)) = rest.split_at_mut_checked(k.len())
+                {
+                    open_dst.copy_from_slice(b"[\"");
+                    key_dst.copy_from_slice(k.as_bytes());
+                    close_dst.copy_from_slice(b"\"]");
+                }
+                return Ok(Self {
+                    repr: ResourceAddressRepr::Inline {
+                        len: len_u8,
+                        name_end: name_end_u8,
+                        bytes,
+                    },
+                });
+            }
+        }
+
+        let mut text = String::with_capacity(total_len);
+        text.push_str(ADDRESS_PREFIX);
+        text.push_str(name);
+        if let Some(k) = key {
+            text.push_str("[\"");
+            text.push_str(k);
+            text.push_str("\"]");
+        }
         Ok(Self {
-            name: name.to_owned(),
-            key: key.map(str::to_owned),
+            repr: ResourceAddressRepr::Heap {
+                text: text.into_boxed_str(),
+                name_end,
+            },
         })
+    }
+
+    #[inline]
+    fn from_validated_str(text: &str, name_end: usize) -> Self {
+        let src = text.as_bytes();
+        if src.len() <= INLINE_CAP
+            && let (Ok(len_u8), Ok(name_end_u8)) = (u8::try_from(src.len()), u8::try_from(name_end))
+        {
+            let mut bytes = [0u8; INLINE_CAP];
+            if let Some(dst) = bytes.get_mut(..src.len()) {
+                dst.copy_from_slice(src);
+                return Self {
+                    repr: ResourceAddressRepr::Inline {
+                        len: len_u8,
+                        name_end: name_end_u8,
+                        bytes,
+                    },
+                };
+            }
+        }
+        Self {
+            repr: ResourceAddressRepr::Heap {
+                text: Box::from(text),
+                name_end,
+            },
+        }
+    }
+
+    #[inline]
+    fn from_validated_string(text: String, name_end: usize) -> Self {
+        if text.len() <= INLINE_CAP {
+            return Self::from_validated_str(&text, name_end);
+        }
+        Self {
+            repr: ResourceAddressRepr::Heap {
+                text: text.into_boxed_str(),
+                name_end,
+            },
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match &self.repr {
+            ResourceAddressRepr::Inline { len, bytes, .. } => {
+                bytes.get(..usize::from(*len)).unwrap_or(&[])
+            }
+            ResourceAddressRepr::Heap { text, .. } => text.as_bytes(),
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match &self.repr {
+            ResourceAddressRepr::Inline { len, bytes, .. } => bytes
+                .get(..usize::from(*len))
+                .and_then(|slice| core::str::from_utf8(slice).ok())
+                .unwrap_or(""),
+            ResourceAddressRepr::Heap { text, .. } => text,
+        }
     }
 
     /// Position name (the block label).
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        match &self.repr {
+            ResourceAddressRepr::Inline {
+                name_end, bytes, ..
+            } => bytes
+                .get(ADDRESS_PREFIX.len()..usize::from(*name_end))
+                .and_then(|slice| core::str::from_utf8(slice).ok())
+                .unwrap_or(""),
+            ResourceAddressRepr::Heap { text, name_end } => {
+                text.get(ADDRESS_PREFIX.len()..*name_end).unwrap_or("")
+            }
+        }
     }
 
     /// `for_each` instance key, if this address names one instance of a set.
     #[must_use]
     pub fn key(&self) -> Option<&str> {
-        self.key.as_deref()
-    }
-
-    /// Writes the display text into a canonical digest.
-    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
-        w.write_display(self);
-    }
-}
-
-impl Ord for ResourceAddress {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Equivalent to lexicographical ordering of `{name}` or `{name}["{key}"]`:
-        // - `name` is validated as `[A-Za-z_][A-Za-z0-9_]*`, so it never contains `b'['` (0x5B).
-        // - `key` is validated as `[A-Za-z0-9_-]{1..=64}`, so every byte is `>= b'-'` (0x2D),
-        //   strictly greater than the closing quote `b'"'` (0x22).
-        let a = self.name.as_bytes();
-        let b = other.name.as_bytes();
-        match a.len().cmp(&b.len()) {
-            Ordering::Equal => match a.cmp(b) {
-                Ordering::Equal => match (self.key.as_deref(), other.key.as_deref()) {
-                    (None, None) => Ordering::Equal,
-                    (None, Some(_)) => Ordering::Less,
-                    (Some(_), None) => Ordering::Greater,
-                    (Some(ka), Some(kb)) => ka.as_bytes().cmp(kb.as_bytes()),
-                },
-                ord => ord,
-            },
-            Ordering::Less => {
-                if let Some((b_prefix, b_rest)) = b.split_at_checked(a.len()) {
-                    match a.cmp(b_prefix) {
-                        Ordering::Equal => {
-                            if self.key.is_some() {
-                                b_rest
-                                    .first()
-                                    .map_or(Ordering::Greater, |next_b| b'['.cmp(next_b))
-                            } else {
-                                Ordering::Less
-                            }
-                        }
-                        ord => ord,
-                    }
+        match &self.repr {
+            ResourceAddressRepr::Inline {
+                len,
+                name_end,
+                bytes,
+            } => {
+                let total = usize::from(*len);
+                let end = usize::from(*name_end);
+                if end == total {
+                    None
                 } else {
-                    a.cmp(b)
+                    bytes
+                        .get(end.saturating_add(2)..total.saturating_sub(2))
+                        .and_then(|slice| core::str::from_utf8(slice).ok())
                 }
             }
-            Ordering::Greater => {
-                if let Some((a_prefix, a_rest)) = a.split_at_checked(b.len()) {
-                    match a_prefix.cmp(b) {
-                        Ordering::Equal => {
-                            if other.key.is_some() {
-                                a_rest
-                                    .first()
-                                    .map_or(Ordering::Less, |next_a| next_a.cmp(&b'['))
-                            } else {
-                                Ordering::Greater
-                            }
-                        }
-                        ord => ord,
-                    }
+            ResourceAddressRepr::Heap { text, name_end } => {
+                if *name_end == text.len() {
+                    None
                 } else {
-                    a.cmp(b)
+                    text.get(name_end.saturating_add(2)..text.len().saturating_sub(2))
                 }
             }
         }
     }
+
+    /// Writes the display text into a canonical digest.
+    #[inline]
+    pub fn write_canonical(&self, w: &mut CanonicalWriter) {
+        w.write_bytes(self.as_bytes());
+    }
+}
+
+impl fmt::Debug for ResourceAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceAddress")
+            .field("name", &self.name())
+            .field("key", &self.key())
+            .finish()
+    }
+}
+
+impl PartialEq for ResourceAddress {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let lhs = self.as_bytes().get(ADDRESS_PREFIX.len()..).unwrap_or(&[]);
+        let rhs = other.as_bytes().get(ADDRESS_PREFIX.len()..).unwrap_or(&[]);
+        lhs == rhs
+    }
+}
+
+impl Eq for ResourceAddress {}
+
+impl Hash for ResourceAddress {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl Ord for ResourceAddress {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Every address starts with the identical `"position."` prefix, so comparing the suffix
+        // bytes matches lexicographical ordering of the full display text bit-for-bit.
+        let lhs = self.as_bytes().get(ADDRESS_PREFIX.len()..).unwrap_or(&[]);
+        let rhs = other.as_bytes().get(ADDRESS_PREFIX.len()..).unwrap_or(&[]);
+        lhs.cmp(rhs)
+    }
 }
 
 impl PartialOrd for ResourceAddress {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Cold-path error classifier preserving exact `FromStr` [`IdError`] variant & payload
+/// precedence for every malformed, invalid-name, or invalid-key input.
+#[cold]
+#[inline(never)]
+fn validate_address_text_error(text: &str) -> IdError {
+    let malformed = || IdError::MalformedAddress(text.to_owned());
+    let Some(rest) = text.strip_prefix(ADDRESS_PREFIX) else {
+        return malformed();
+    };
+    let Some((name, index)) = rest.split_once('[') else {
+        return IdError::InvalidName(rest.to_owned());
+    };
+    let Some((key, tail)) = index
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.split_once('"'))
+    else {
+        return malformed();
+    };
+    if tail != "]" {
+        return malformed();
+    }
+    if !is_identifier(name) {
+        return IdError::InvalidName(name.to_owned());
+    }
+    IdError::InvalidKey(key.to_owned())
+}
+
+/// Single-pass ASCII validator for `position.<name>` and `position.<name>["<key>"]`.
+///
+/// Returns `name_end` (byte index immediately after `<name>`, equal to `text.len()` when unkeyed)
+/// in one forward scan; any rejection delegates to [`validate_address_text_error`] so error
+/// variants and precedence match the baseline parser bit-for-bit.
+#[inline]
+fn validate_address_text(text: &str) -> Result<usize, IdError> {
+    let Some(rest) = text.as_bytes().strip_prefix(ADDRESS_PREFIX.as_bytes()) else {
+        return Err(validate_address_text_error(text));
+    };
+    let Some((&first, after_first)) = rest.split_first() else {
+        return Err(validate_address_text_error(text));
+    };
+    if (CHAR_CLASS.get(usize::from(first)).copied().unwrap_or(0) & CHAR_IDENT_START) == 0 {
+        return Err(validate_address_text_error(text));
+    }
+    let mut name_len = 1usize;
+    for &b in after_first {
+        if (CHAR_CLASS.get(usize::from(b)).copied().unwrap_or(0) & CHAR_IDENT_CONT) != 0 {
+            name_len = name_len.saturating_add(1);
+        } else if b == b'[' {
+            let Some(after_open) = rest.get(name_len..) else {
+                return Err(validate_address_text_error(text));
+            };
+            let Some(after_quote) = after_open.strip_prefix(b"[\"") else {
+                return Err(validate_address_text_error(text));
+            };
+            let Some(key_bytes) = after_quote.strip_suffix(b"\"]") else {
+                return Err(validate_address_text_error(text));
+            };
+            if (1..=MAX_INSTANCE_KEY_LEN).contains(&key_bytes.len())
+                && key_bytes.iter().all(|&kb| {
+                    (CHAR_CLASS.get(usize::from(kb)).copied().unwrap_or(0) & CHAR_KEY) != 0
+                })
+            {
+                return Ok(ADDRESS_PREFIX.len().saturating_add(name_len));
+            }
+            return Err(validate_address_text_error(text));
+        } else {
+            return Err(validate_address_text_error(text));
+        }
+    }
+    Ok(text.len())
 }
 
 impl FromStr for ResourceAddress {
     type Err = IdError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let malformed = || IdError::MalformedAddress(text.to_owned());
-        let rest = text.strip_prefix(ADDRESS_PREFIX).ok_or_else(malformed)?;
-        let Some((name, index)) = rest.split_once('[') else {
-            return Self::new(rest, None);
-        };
-        let (key, tail) = index
-            .strip_prefix('"')
-            .and_then(|quoted| quoted.split_once('"'))
-            .ok_or_else(malformed)?;
-        if tail != "]" {
-            return Err(malformed());
-        }
-        Self::new(name, Some(key))
+        let name_end = validate_address_text(text)?;
+        Ok(Self::from_validated_str(text, name_end))
     }
 }
 
 impl fmt::Display for ResourceAddress {
+    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{ADDRESS_PREFIX}{}", self.name)?;
-        if let Some(key) = &self.key {
-            write!(f, "[\"{key}\"]")?;
-        }
-        Ok(())
+        f.write_str(self.as_str())
     }
 }
 
 impl Serialize for ResourceAddress {
+    #[inline]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
+        serializer.serialize_str(self.as_str())
     }
 }
 
 impl<'de> Deserialize<'de> for ResourceAddress {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        text.parse().map_err(de::Error::custom)
+        struct ResourceAddressVisitor;
+
+        impl de::Visitor<'_> for ResourceAddressVisitor {
+            type Value = ResourceAddress;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a resource address string")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                let name_end = validate_address_text(text).map_err(de::Error::custom)?;
+                Ok(ResourceAddress::from_validated_str(text, name_end))
+            }
+
+            fn visit_string<E: de::Error>(self, text: String) -> Result<Self::Value, E> {
+                let name_end = validate_address_text(&text).map_err(de::Error::custom)?;
+                Ok(ResourceAddress::from_validated_string(text, name_end))
+            }
+        }
+
+        deserializer.deserialize_str(ResourceAddressVisitor)
     }
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`.
+#[inline]
 fn is_identifier(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    bytes
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    let Some((&first, rest)) = name.as_bytes().split_first() else {
+        return false;
+    };
+    (CHAR_CLASS.get(usize::from(first)).copied().unwrap_or(0) & CHAR_IDENT_START) != 0
+        && rest
+            .iter()
+            .all(|&b| (CHAR_CLASS.get(usize::from(b)).copied().unwrap_or(0) & CHAR_IDENT_CONT) != 0)
 }
 
 /// 1 to [`MAX_INSTANCE_KEY_LEN`] characters of `[A-Za-z0-9_-]`.
+#[inline]
 fn is_instance_key(key: &str) -> bool {
     (1..=MAX_INSTANCE_KEY_LEN).contains(&key.len())
         && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .as_bytes()
+            .iter()
+            .all(|&b| (CHAR_CLASS.get(usize::from(b)).copied().unwrap_or(0) & CHAR_KEY) != 0)
 }
 
 /// Key of one earmark: one leg part of one proceed log of a settled harvest receipt.
@@ -751,5 +1001,149 @@ mod resource_address_tests {
             prop_assert_eq!(actual, left.to_string().cmp(&right.to_string()));
             prop_assert_eq!(actual, right.cmp(&left).reverse());
         }
+    }
+
+    #[test]
+    fn resource_address_inline_heap_boundary_and_size_invariants() {
+        assert_eq!(
+            size_of::<ResourceAddress>(),
+            48,
+            "ResourceAddress must preserve exact 48-byte footprint"
+        );
+
+        // Unkeyed addresses across INLINE_CAP boundary: total len = 9 + name.len()
+        // 44 (inline), 45 (exact inline cap), 46 (heap spill), 80 (heap).
+        let unkeyed_lens = [1usize, 35, 36, 37, 71];
+        // Keyed addresses across INLINE_CAP boundary: total len = 9 + name.len() + 4 + key.len()
+        // name="vault" (len 5) => overhead 18 => key lens 26 (44B), 27 (45B), 28 (46B), 64 (82B).
+        let keyed_lens = [1usize, 26, 27, 28, MAX_INSTANCE_KEY_LEN];
+
+        let mut all = Vec::new();
+        for len in unkeyed_lens {
+            let name = "a".repeat(len);
+            let constructed = ResourceAddress::new(&name, None).expect("valid unkeyed");
+            let text = constructed.to_string();
+            assert_eq!(text, format!("position.{name}"));
+            let parsed: ResourceAddress = text.parse().expect("FromStr parses");
+            let via_json_str: ResourceAddress =
+                serde_json::from_str(&serde_json::to_string(&constructed).expect("ser"))
+                    .expect("visit_str");
+            // `from_value` exercises `Visitor::visit_string` with an owned String.
+            let via_json_val: ResourceAddress =
+                serde_json::from_value(serde_json::Value::String(text.clone()))
+                    .expect("visit_string");
+            assert_eq!(constructed, parsed);
+            assert_eq!(constructed, via_json_str);
+            assert_eq!(constructed, via_json_val);
+            assert_eq!(constructed.name(), name.as_str());
+            assert_eq!(constructed.key(), None);
+            assert_eq!(
+                format!("{constructed:?}"),
+                format!("ResourceAddress {{ name: {name:?}, key: None }}")
+            );
+            let mut w_fast = CanonicalWriter::new("boundary");
+            constructed.write_canonical(&mut w_fast);
+            let mut w_ref = CanonicalWriter::new("boundary");
+            w_ref.write_str(&text);
+            assert_eq!(w_fast.finalize(), w_ref.finalize());
+            all.push(constructed);
+        }
+
+        for klen in keyed_lens {
+            let name = "vault";
+            let key = "k".repeat(klen);
+            let constructed = ResourceAddress::new(name, Some(&key)).expect("valid keyed");
+            let text = constructed.to_string();
+            assert_eq!(text, format!("position.{name}[\"{key}\"]"));
+            let parsed: ResourceAddress = text.parse().expect("FromStr parses");
+            let via_json_str: ResourceAddress =
+                serde_json::from_str(&serde_json::to_string(&constructed).expect("ser"))
+                    .expect("visit_str");
+            let via_json_val: ResourceAddress =
+                serde_json::from_value(serde_json::Value::String(text.clone()))
+                    .expect("visit_string");
+            assert_eq!(constructed, parsed);
+            assert_eq!(constructed, via_json_str);
+            assert_eq!(constructed, via_json_val);
+            assert_eq!(constructed.name(), name);
+            assert_eq!(constructed.key(), Some(key.as_str()));
+            assert_eq!(
+                format!("{constructed:?}"),
+                format!("ResourceAddress {{ name: {name:?}, key: Some({key:?}) }}")
+            );
+            let mut w_fast = CanonicalWriter::new("boundary");
+            constructed.write_canonical(&mut w_fast);
+            let mut w_ref = CanonicalWriter::new("boundary");
+            w_ref.write_str(&text);
+            assert_eq!(w_fast.finalize(), w_ref.finalize());
+            all.push(constructed);
+        }
+
+        // Pairwise cross-variant (Inline vs Heap) Ord/Eq/Hash parity.
+        for left in &all {
+            for right in &all {
+                assert_eq!(left.cmp(right), left.to_string().cmp(&right.to_string()));
+                assert_eq!(left == right, left.to_string() == right.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn resource_address_error_precedence_and_utf8_parity() {
+        let too_long_key = "k".repeat(MAX_INSTANCE_KEY_LEN + 1);
+        let too_long_text = format!("position.set[\"{too_long_key}\"]");
+        let expected_errors = [
+            ("position.", IdError::InvalidName(String::new())),
+            ("position.9x", IdError::InvalidName("9x".to_owned())),
+            ("position.9x[\"k\"]", IdError::InvalidName("9x".to_owned())),
+            ("position.9x[\"\"]", IdError::InvalidName("9x".to_owned())),
+            (
+                "position.9x[bad",
+                IdError::MalformedAddress("position.9x[bad".to_owned()),
+            ),
+            ("position.a[\"\"]", IdError::InvalidKey(String::new())),
+            ("position.a[\"é\"]", IdError::InvalidKey("é".to_owned())),
+            ("position.é", IdError::InvalidName("é".to_owned())),
+            ("position.é[\"k\"]", IdError::InvalidName("é".to_owned())),
+            (
+                "position.a[\"b\"c\"]",
+                IdError::MalformedAddress("position.a[\"b\"c\"]".to_owned()),
+            ),
+            (
+                "position.a[\"k\"]extra",
+                IdError::MalformedAddress("position.a[\"k\"]extra".to_owned()),
+            ),
+            (too_long_text.as_str(), IdError::InvalidKey(too_long_key)),
+        ];
+        for (input, expected) in expected_errors {
+            assert_eq!(
+                input.parse::<ResourceAddress>(),
+                Err(expected),
+                "FromStr error parity for {input:?}"
+            );
+            let json = serde_json::to_string(input).expect("json string");
+            assert!(
+                serde_json::from_str::<ResourceAddress>(&json).is_err(),
+                "visit_str must reject {input:?}"
+            );
+            assert!(
+                serde_json::from_value::<ResourceAddress>(serde_json::Value::String(
+                    input.to_owned()
+                ))
+                .is_err(),
+                "visit_string must reject {input:?}"
+            );
+        }
+        // Non-string JSON values are rejected cleanly.
+        for bad_json in ["null", "123", "true", "{}", "[]"] {
+            assert!(
+                serde_json::from_str::<ResourceAddress>(bad_json).is_err(),
+                "must reject non-string JSON {bad_json}"
+            );
+        }
+        // Unicode escape sequences decode cleanly through serde_json.
+        let escaped: ResourceAddress =
+            serde_json::from_str(r#""\u0070osition.mag7[\"nvda\"]""#).expect("escaped");
+        assert_eq!(escaped, address("mag7", Some("nvda")));
     }
 }
