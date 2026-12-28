@@ -44,6 +44,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Check Rust sources for merge markers
+        run: ./scripts/check-rust-conflicts.sh
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
@@ -64,6 +66,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Check Rust sources for merge markers
+        run: ./scripts/check-rust-conflicts.sh
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -141,6 +145,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Check Rust sources for merge markers
+        run: ./scripts/check-rust-conflicts.sh
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
