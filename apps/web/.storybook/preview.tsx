@@ -1,8 +1,8 @@
 import type { Preview } from "@storybook/nextjs-vite";
-import { useLayoutEffect, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { GlowProvider } from "@/components/glacier/GlowProvider";
 import { GlyphSetProvider } from "@/components/glacier/StatusGlyph";
-import { PreferencesProvider, type PreferenceState } from "@/components/providers/PreferencesProvider";
+import { PreferencesProvider, usePreferences, type PreferenceState } from "@/components/providers/PreferencesProvider";
 import "@/styles/tokens.css";
 import "@/styles/visualizations.css";
 import "../src/styles/studio-tokens.css";
@@ -16,6 +16,49 @@ function StudioCanvas({ children }: { children: ReactNode }) {
     return () => { delete root.dataset.studioTheme; };
   }, []);
   return <div className="studio-canvas">{children}</div>;
+}
+
+let storyRenderSeq = 0;
+
+function StoryRenderMarker({ storyId }: { storyId: string }) {
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.dataset.storyId = storyId;
+    root.dataset.storyRenderSeq = String(++storyRenderSeq);
+  });
+  return null;
+}
+
+/**
+ * Syncs Storybook toolbar/channel global updates into an already-mounted
+ * PreferencesProvider for Compare stories without remounting the three child
+ * candidate iframes. Only fields that actually changed in `initial` are pushed
+ * so OS media-query effects (such as `prefers-contrast: more`) are respected.
+ */
+function PreferencesGlobalSync({ initial }: { initial: PreferenceState }) {
+  const { setScheme, setCvd, setContrast, setDensity, setLocale } = usePreferences();
+  const prevRef = useRef(initial);
+  useLayoutEffect(() => {
+    const prev = prevRef.current;
+    if (prev.scheme !== initial.scheme) setScheme(initial.scheme);
+    if (prev.cvd !== initial.cvd) setCvd(initial.cvd);
+    if (prev.contrast !== initial.contrast) setContrast(initial.contrast);
+    if (prev.density !== initial.density) setDensity(initial.density);
+    if (prev.locale !== initial.locale) setLocale(initial.locale);
+    prevRef.current = initial;
+  }, [
+    initial.scheme,
+    initial.cvd,
+    initial.contrast,
+    initial.density,
+    initial.locale,
+    setScheme,
+    setCvd,
+    setContrast,
+    setDensity,
+    setLocale,
+  ]);
+  return null;
 }
 
 const preview: Preview = {
@@ -57,8 +100,9 @@ const preview: Preview = {
     },
   },
   decorators: [
-    (Story, { globals, parameters }) => {
+    (Story, { id, globals, parameters }) => {
       const studio = parameters.studio === true;
+      const isCompare = studio && id.endsWith("--compare");
       const initial: PreferenceState = {
         scheme: globals.scheme === "dark" ? "dark" : "light",
         cvd: globals.cvd === "plus" ? "plus" : "off",
@@ -70,7 +114,9 @@ const preview: Preview = {
       const preferenceKey = [initial.scheme, initial.cvd, initial.contrast, initial.locale, initial.density].join("/");
       return (
         <div className="viz-workbench min-h-dvh bg-paper text-ink font-sans">
-          <PreferencesProvider key={preferenceKey} initial={initial}>
+          <PreferencesProvider key={isCompare ? id : preferenceKey} initial={initial}>
+            {isCompare ? <PreferencesGlobalSync initial={initial} /> : null}
+            <StoryRenderMarker storyId={id} />
             <GlowProvider>
               <GlyphSetProvider variant="outlined">
                 {studio ? (
