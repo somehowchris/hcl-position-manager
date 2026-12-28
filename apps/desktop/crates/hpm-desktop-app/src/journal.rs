@@ -97,34 +97,94 @@ fn ensure_parent_dir(path: &Path) -> Result<(), DesktopJournalError> {
 struct FileIdentity {
     dev: u64,
     ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    /// FNV-1a fingerprint of the first 512 bytes (`redb` `DB_HEADER_SIZE` = 320 bytes, covering
+    /// both primary and secondary transaction slots + root checksums). Catches same-inode,
+    /// same-size, same-coarse-tick in-place overwrites (e.g. `fs::copy`) without releasing
+    /// `redb`'s per-OFD/flock locks.
+    header_fp: u64,
 }
 
 #[cfg(not(unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity;
+struct FileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+}
+
+#[cfg(unix)]
+fn header_fingerprint(path: &Path) -> Option<u64> {
+    use std::io::Read as _;
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 512];
+    let mut filled = 0usize;
+    while let Some(dst) = buf.get_mut(filled..) {
+        if dst.is_empty() {
+            break;
+        }
+        match file.read(dst) {
+            Ok(0) => break,
+            Ok(n) => filled = filled.saturating_add(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let slice = buf.get(..filled)?;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &byte in slice {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    Some(hash)
+}
 
 #[cfg(unix)]
 fn file_identity(path: &Path) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = fs::metadata(path).ok()?;
+    let header_fp = header_fingerprint(path)?;
     Some(FileIdentity {
         dev: meta.dev(),
         ino: meta.ino(),
+        len: meta.len(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+        header_fp,
     })
 }
 
 #[cfg(not(unix))]
 fn file_identity(path: &Path) -> Option<FileIdentity> {
-    path.exists().then_some(FileIdentity)
+    let meta = fs::metadata(path).ok()?;
+    Some(FileIdentity {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+    })
 }
 
 #[derive(Debug)]
-struct CachedJournal {
+struct OpenJournal {
     identity: Option<FileIdentity>,
-    journal: Arc<SigningIntentJournal>,
+    journal: SigningIntentJournal,
 }
 
-static JOURNAL_CACHE: Mutex<BTreeMap<PathBuf, CachedJournal>> = Mutex::new(BTreeMap::new());
+#[derive(Debug)]
+struct CachedSlot {
+    slot: Mutex<Option<OpenJournal>>,
+}
+
+static JOURNAL_CACHE: Mutex<BTreeMap<PathBuf, Arc<CachedSlot>>> = Mutex::new(BTreeMap::new());
 
 fn canonical_cache_key(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
@@ -139,14 +199,44 @@ fn canonical_cache_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn open_cached_journal(
+fn evict_missing_entries(target_key: &Path) {
+    let stale_slots: Vec<Arc<CachedSlot>> = {
+        let mut cache = JOURNAL_CACHE.lock();
+        let mut removed = Vec::new();
+        if let Some(slot) = cache.remove(target_key) {
+            removed.push(slot);
+        }
+        let missing_keys: Vec<PathBuf> = cache
+            .keys()
+            .filter(|cached_path| !cached_path.exists())
+            .cloned()
+            .collect();
+        for missing in missing_keys {
+            if let Some(slot) = cache.remove(&missing) {
+                removed.push(slot);
+            }
+        }
+        removed
+    };
+    for slot_arc in stale_slots {
+        if let Some(mut guard) = slot_arc.slot.try_lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn with_cached_journal<T, F>(
     path: &Path,
     create_if_missing: bool,
-) -> Result<Option<Arc<SigningIntentJournal>>, DesktopJournalError> {
+    mutates: bool,
+    op: F,
+) -> Result<Option<T>, DesktopJournalError>
+where
+    F: FnOnce(&SigningIntentJournal) -> Result<T, JournalError>,
+{
     if !create_if_missing && !path.exists() {
         let key = canonical_cache_key(path);
-        let mut cache = JOURNAL_CACHE.lock();
-        let _ = cache.remove(&key);
+        evict_missing_entries(&key);
         return Ok(None);
     }
     if create_if_missing {
@@ -154,33 +244,65 @@ fn open_cached_journal(
     }
 
     let key = canonical_cache_key(path);
-    let current_id = file_identity(path);
-    let mut cache = JOURNAL_CACHE.lock();
-    if let Some(existing) = cache.get(&key)
-        && current_id.is_some()
-        && existing.identity == current_id
-    {
-        return Ok(Some(Arc::clone(&existing.journal)));
+    let slot_arc = {
+        let mut cache = JOURNAL_CACHE.lock();
+        Arc::clone(cache.entry(key.clone()).or_insert_with(|| {
+            Arc::new(CachedSlot {
+                slot: Mutex::new(None),
+            })
+        }))
+    };
+
+    let mut slot = slot_arc.slot.lock();
+    if !create_if_missing && !path.exists() {
+        *slot = None;
+        drop(slot);
+        evict_missing_entries(&key);
+        return Ok(None);
     }
-    // Drop any stale handle BEFORE opening the replacement file so the old redb lock releases.
-    let _ = cache.remove(&key);
-    let journal = Arc::new(SigningIntentJournal::open(path)?);
-    let opened_id = file_identity(path);
-    let _ = cache.insert(
-        key,
-        CachedJournal {
-            identity: opened_id,
-            journal: Arc::clone(&journal),
-        },
+
+    let current_id = file_identity(path);
+    let reuse_existing = matches!(
+        (&*slot, current_id),
+        (Some(existing), Some(cur)) if existing.identity == Some(cur)
     );
-    Ok(Some(journal))
+    if !reuse_existing {
+        // Drop the sole owned `SigningIntentJournal` BEFORE reopening so the old `redb` lock
+        // releases cleanly even on same-inode in-place replacement.
+        *slot = None;
+        let journal = SigningIntentJournal::open(path)?;
+        let opened_id = file_identity(path);
+        *slot = Some(OpenJournal {
+            identity: opened_id,
+            journal,
+        });
+    }
+
+    let Some(open) = slot.as_mut() else {
+        return Err(DesktopJournalError::Core(JournalError::Storage(
+            String::from("signing journal handle unavailable"),
+        )));
+    };
+    let result = op(&open.journal);
+    if mutates && result.is_ok() {
+        // Refresh cached identity while still holding the per-path lock so our own write never
+        // triggers a false stale-file reopen on the next call.
+        open.identity = file_identity(path);
+    }
+    Ok(Some(result?))
 }
 
 #[cfg(test)]
 fn evict_cached_journal(path: &Path) {
     let key = canonical_cache_key(path);
-    let mut cache = JOURNAL_CACHE.lock();
-    let _ = cache.remove(&key);
+    let removed = {
+        let mut cache = JOURNAL_CACHE.lock();
+        cache.remove(&key)
+    };
+    if let Some(slot_arc) = removed {
+        let mut guard = slot_arc.slot.lock();
+        *guard = None;
+    }
 }
 
 /// Load all unresolved signing intents from the durable `redb` journal for boot-time recovery.
@@ -188,10 +310,13 @@ fn evict_cached_journal(path: &Path) {
 /// Returns an empty list if the journal file does not yet exist. Reuses the process-wide cached
 /// [`SigningIntentJournal`] handle so repeated reads issue zero `fdatasync` calls.
 pub fn load_pending_intents(path: &Path) -> Result<Vec<SigningIntentRecord>, DesktopJournalError> {
-    let Some(journal) = open_cached_journal(path, false)? else {
-        return Ok(Vec::new());
-    };
-    Ok(journal.list_pending_intents()?)
+    Ok(with_cached_journal(
+        path,
+        false,
+        false,
+        SigningIntentJournal::list_pending_intents,
+    )?
+    .unwrap_or_default())
 }
 
 /// Atomically persist a newly prepared unsigned signing intent (`Durability::Immediate`).
@@ -201,12 +326,14 @@ pub fn persist_prepared_intent(
     path: &Path,
     record: SigningIntentRecord,
 ) -> Result<SigningIntentRecord, DesktopJournalError> {
-    let Some(journal) = open_cached_journal(path, true)? else {
+    let Some(persisted) =
+        with_cached_journal(path, true, true, |journal| journal.record_prepared(record))?
+    else {
         return Err(DesktopJournalError::Core(JournalError::Storage(
             String::from("signing journal handle unavailable"),
         )));
     };
-    Ok(journal.record_prepared(record)?)
+    Ok(persisted)
 }
 
 /// Persist transition `Prepared -> HandedOffToExternalWallet` with `Durability::Immediate`.
@@ -215,12 +342,15 @@ pub fn persist_handoff_launched(
     intent_id: &str,
     now_unix_ms: u64,
 ) -> Result<SigningIntentRecord, DesktopJournalError> {
-    let Some(journal) = open_cached_journal(path, true)? else {
+    let Some(updated) = with_cached_journal(path, true, true, |journal| {
+        journal.record_handoff(intent_id, now_unix_ms)
+    })?
+    else {
         return Err(DesktopJournalError::Core(JournalError::Storage(
             String::from("signing journal handle unavailable"),
         )));
     };
-    Ok(journal.record_handoff(intent_id, now_unix_ms)?)
+    Ok(updated)
 }
 
 /// Persist an on-chain nonce reconciliation outcome with `Durability::Immediate`.
@@ -229,12 +359,15 @@ pub fn persist_reconciliation(
     intent_id: &str,
     observation: &NonceObservation,
 ) -> Result<(SigningIntentRecord, ReconciliationOutcome), DesktopJournalError> {
-    let Some(journal) = open_cached_journal(path, true)? else {
+    let Some(reconciled) = with_cached_journal(path, true, true, |journal| {
+        journal.reconcile_nonce_observation(intent_id, observation)
+    })?
+    else {
         return Err(DesktopJournalError::Core(JournalError::Storage(
             String::from("signing journal handle unavailable"),
         )));
     };
-    Ok(journal.reconcile_nonce_observation(intent_id, observation)?)
+    Ok(reconciled)
 }
 
 #[cfg(test)]
@@ -345,6 +478,169 @@ mod tests {
                 .len(),
             0
         );
+
+        evict_cached_journal(&db_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_journal_never_serves_stale_handle_across_delete_rename_copy_symlink_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "hpm-desktop-journal-lifecycle-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        let db_path = dir.join("signing_intents.redb");
+        let replacement_path = dir.join("replacement.redb");
+        let backup_path = dir.join("backup_larger.redb");
+
+        // 1. Create and populate initial journal at `db_path` (warms process-wide cache).
+        let _ = persist_prepared_intent(&db_path, sample_record("intent_orig_1", 10))
+            .expect("persist original");
+        assert_eq!(
+            load_pending_intents(&db_path)
+                .expect("load original")
+                .iter()
+                .map(|r| r.intent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["intent_orig_1"]
+        );
+
+        // 2. Delete the file on disk: must evict stale handle and report zero pending intents.
+        fs::remove_file(&db_path).expect("remove db_path");
+        assert_eq!(
+            load_pending_intents(&db_path)
+                .expect("load after delete")
+                .len(),
+            0
+        );
+
+        // 3. Re-create at the same path via `persist_prepared_intent` (new inode).
+        let _ = persist_prepared_intent(&db_path, sample_record("intent_recreated_2", 20))
+            .expect("persist recreated");
+        assert_eq!(
+            load_pending_intents(&db_path)
+                .expect("load recreated")
+                .iter()
+                .map(|r| r.intent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["intent_recreated_2"]
+        );
+
+        // 4. Replace `db_path` atomically via `fs::rename` (new inode at exact same path).
+        {
+            let rep = SigningIntentJournal::open(&replacement_path).expect("open replacement");
+            let _ = rep
+                .record_prepared(sample_record("intent_renamed_3", 30))
+                .expect("record renamed");
+        }
+        fs::rename(&replacement_path, &db_path).expect("atomic rename over db_path");
+        let after_rename = load_pending_intents(&db_path).expect("load after rename");
+        assert_eq!(
+            after_rename
+                .iter()
+                .map(|r| r.intent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["intent_renamed_3"]
+        );
+
+        // 5. Unlink + copy backup over `db_path` (new inode, simulating restore from backup while
+        //    the prior cached handle is still held in memory).
+        {
+            let backup = SigningIntentJournal::open(&backup_path).expect("open backup");
+            for idx in 0..40u64 {
+                let _ = backup
+                    .record_prepared(sample_record(&format!("intent_backup_{idx:02}"), 100 + idx))
+                    .expect("record backup intent");
+            }
+        }
+        fs::remove_file(&db_path).expect("unlink before restore");
+        let _ = fs::copy(&backup_path, &db_path).expect("restore backup via fs::copy");
+        let after_restore = load_pending_intents(&db_path).expect("load after restore");
+        assert_eq!(after_restore.len(), 40);
+        assert_eq!(
+            after_restore.first().map(|r| r.intent_id.as_str()),
+            Some("intent_backup_00")
+        );
+
+        // Double-broadcast protection must reflect the restored database, not the evicted one!
+        assert!(persist_prepared_intent(&db_path, sample_record("dup_100", 100)).is_err());
+
+        // 6. Process restart simulation: evict cached handle and reopen from disk.
+        evict_cached_journal(&db_path);
+        let after_restart = load_pending_intents(&db_path).expect("load after restart");
+        assert_eq!(after_restart.len(), 40);
+        assert!(persist_prepared_intent(&db_path, sample_record("dup_100_restart", 100)).is_err());
+
+        // 7. Symlink retargeting on Unix must follow the new target, never serving the old target.
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("active_link.redb");
+            let target_a = dir.join("target_a.redb");
+            let target_b = dir.join("target_b.redb");
+            {
+                let ja = SigningIntentJournal::open(&target_a).expect("open target_a");
+                let _ = ja
+                    .record_prepared(sample_record("intent_sym_a", 701))
+                    .expect("record a");
+                let jb = SigningIntentJournal::open(&target_b).expect("open target_b");
+                let _ = jb
+                    .record_prepared(sample_record("intent_sym_b", 702))
+                    .expect("record b");
+            }
+            std::os::unix::fs::symlink(&target_a, &link_path).expect("symlink a");
+            assert_eq!(
+                load_pending_intents(&link_path)
+                    .expect("load link a")
+                    .iter()
+                    .map(|r| r.intent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["intent_sym_a"]
+            );
+            fs::remove_file(&link_path).expect("remove symlink a");
+            std::os::unix::fs::symlink(&target_b, &link_path).expect("symlink b");
+            assert_eq!(
+                load_pending_intents(&link_path)
+                    .expect("load link b")
+                    .iter()
+                    .map(|r| r.intent_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["intent_sym_b"]
+            );
+            evict_cached_journal(&target_a);
+            evict_cached_journal(&target_b);
+        }
+
+        evict_cached_journal(&db_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_journal_concurrent_first_open_never_races_database_already_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "hpm-desktop-journal-concurrency-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db_path = dir.join("concurrent.redb");
+
+        let handles: Vec<_> = (0..6u64)
+            .map(|idx| {
+                let path = db_path.clone();
+                std::thread::spawn(move || {
+                    let rec = sample_record(&format!("concurrent_intent_{idx}"), 500 + idx);
+                    persist_prepared_intent(&path, rec).expect("concurrent persist succeeds");
+                    let _ = load_pending_intents(&path).expect("concurrent read succeeds");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("worker panicked");
+        }
+
+        let all_pending = load_pending_intents(&db_path).expect("load all concurrent intents");
+        assert_eq!(all_pending.len(), 6);
 
         evict_cached_journal(&db_path);
         let _ = fs::remove_dir_all(&dir);
