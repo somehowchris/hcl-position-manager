@@ -220,7 +220,8 @@ jobs:
             /opt/homebrew/Cellar/xcodegen
             /opt/homebrew/opt/xcodegen
             /opt/homebrew/bin/xcodegen
-          key: macos-xcodegen-${{ runner.os }}-${{ runner.arch }}-macos15-v1
+            /opt/homebrew/share/xcodegen
+          key: macos-xcodegen-${{ runner.os }}-${{ runner.arch }}-macos15-v2
 
       - name: Restore Apple macOS SwiftPM & DerivedData Cache
         if: matrix.platform_key == 'macos'
@@ -267,8 +268,8 @@ jobs:
               swift test --package-path "${APP_DIR}/Packages/HpmGlacierKit"
             fi
             if [[ -f "${APP_DIR}/project.yml" ]]; then
-              if ! command -v xcodegen >/dev/null 2>&1 || ! xcodegen --version >/dev/null 2>&1; then
-                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
+              if ! command -v xcodegen >/dev/null 2>&1 || ! xcodegen --version >/dev/null 2>&1 || [[ ! -d /opt/homebrew/share/xcodegen/SettingPresets ]]; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew reinstall --quiet xcodegen
               fi
               (cd "${APP_DIR}" && xcodegen generate)
               git diff --exit-code "${APP_DIR}/Config"
@@ -525,7 +526,8 @@ jobs:
             /opt/homebrew/Cellar/xcodegen
             /opt/homebrew/opt/xcodegen
             /opt/homebrew/bin/xcodegen
-          key: macos-xcodegen-${{ runner.os }}-${{ runner.arch }}-macos15-v1
+            /opt/homebrew/share/xcodegen
+          key: macos-xcodegen-${{ runner.os }}-${{ runner.arch }}-macos15-v2
 
       - name: Restore Apple iOS/watchOS DerivedData Cache
         if: steps.detect-apple.outputs.apple_present == 'true'
@@ -546,8 +548,8 @@ jobs:
             echo "Detected apps/apple project; building watchOS + iOS targets (sim UDID: ${HPM_IOS_SIM_UDID:-none})."
             xcodebuild -version
             if [[ -f "apps/apple/project.yml" ]] && ! compgen -G "apps/apple/*.xcodeproj" >/dev/null; then
-              if ! command -v xcodegen >/dev/null 2>&1 || ! xcodegen --version >/dev/null 2>&1; then
-                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
+              if ! command -v xcodegen >/dev/null 2>&1 || ! xcodegen --version >/dev/null 2>&1 || [[ ! -d /opt/homebrew/share/xcodegen/SettingPresets ]]; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew reinstall --quiet xcodegen
               fi
               (cd apps/apple && xcodegen generate)
               git diff --exit-code apps/apple/Config
