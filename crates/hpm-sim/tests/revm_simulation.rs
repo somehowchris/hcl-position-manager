@@ -252,8 +252,22 @@ const fn base_header() -> SnapshotHeader {
 fn test_registry() -> &'static ContractRegistry {
     static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&contracts_dir).expect("load workspace contracts manifest")
+        // All tests using `test_registry()` target synthetic test addresses (0 of 201 workspace
+        // manifest entries match); manifest-pinned proxy tests build a dedicated inline manifest
+        // via `load_test_eip1967_manifest_registry`. Building an empty manifest avoids parsing 201
+        // ABI JSON files on every `nextest` process while keeping `RequireManifestForCertification`
+        // and `SimulationCertificate` generation 100% identical.
+        let manifest = ManifestFile {
+            schema_version: "1.0.0".to_owned(),
+            hash_algorithm: "sha256".to_owned(),
+            codehash_algorithm: "keccak256".to_owned(),
+            verification_policy: "rpc-only-codehash-plus-sourcify-abi".to_owned(),
+            verified_blocks: BTreeMap::new(),
+            standards: Vec::new(),
+            contracts: Vec::new(),
+        };
+        ContractRegistry::from_manifest(Path::new("."), &manifest)
+            .expect("build empty test contract registry")
     })
 }
 
