@@ -1914,6 +1914,7 @@ mod tests {
         OutOfOrderChaos,
         SaturationStress,
         WrapAroundChurn,
+        BoundaryAndOverflowChaos,
     }
 
     fn pos_key(idx: u8) -> B256 {
@@ -2467,6 +2468,16 @@ mod tests {
                 4 => U256_HALF_MAX.saturating_add(U256::from(1u64)),
                 _ => U256::from(prng.range(10_000)),
             },
+            FuzzRegime::BoundaryAndOverflowChaos => match prng.range(8) {
+                0 => U256::ZERO,
+                1 => U256::from(1u64),
+                2 => U256_HALF_MAX,
+                3 => U256_HALF_MAX.saturating_add(U256::from(1u64)),
+                4 => U256::MAX.saturating_sub(U256::from(1u64)),
+                5 => U256::MAX,
+                6 => U256::from(2u64),
+                _ => U256::from(prng.range(500)),
+            },
             FuzzRegime::Monotonic | FuzzRegime::OutOfOrderChaos | FuzzRegime::WrapAroundChurn => {
                 if prng.range(25) == 0 {
                     U256::ZERO
@@ -2528,7 +2539,313 @@ mod tests {
                 };
                 (blk, ts)
             }
+            FuzzRegime::BoundaryAndOverflowChaos => {
+                let blk = match prng.range(6) {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => cur_blk.saturating_sub(prng.range(15)),
+                    _ => {
+                        *cur_blk = cur_blk.saturating_add(prng.range(3));
+                        *cur_blk
+                    }
+                };
+                let ts = match prng.range(9) {
+                    0 => 0,
+                    1 => GRIEFING_BUDGET_WINDOW_SECS,
+                    2 => u64::MAX.saturating_sub(GRIEFING_BUDGET_WINDOW_SECS),
+                    3 => u64::MAX,
+                    4 => cur_ts.saturating_sub(GRIEFING_BUDGET_WINDOW_SECS),
+                    5 => cur_ts
+                        .saturating_add(GRIEFING_BUDGET_WINDOW_SECS)
+                        .saturating_sub(1),
+                    6 => cur_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS),
+                    7 => cur_ts.saturating_sub(prng.range(90_000)),
+                    _ => {
+                        *cur_ts = cur_ts.saturating_add(prng.range(30_000));
+                        *cur_ts
+                    }
+                };
+                (blk, ts)
+            }
         }
+    }
+
+    fn collect_dynamic_boundary_probes(
+        expected: &NaiveAntiGriefingLedger,
+        positions: &[B256],
+        cur_ts: u64,
+    ) -> Vec<u64> {
+        let mut probes = vec![
+            0,
+            cur_ts.saturating_sub(1),
+            cur_ts,
+            cur_ts
+                .saturating_add(GRIEFING_BUDGET_WINDOW_SECS)
+                .saturating_sub(1),
+            cur_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS),
+            u64::MAX,
+        ];
+        for pos in positions {
+            let Some(entries) = expected.charges_by_position.get(pos) else {
+                continue;
+            };
+            let len = entries.len();
+            let sample_indices = [0, len / 2, len.saturating_sub(1)];
+            for idx in sample_indices {
+                if let Some(entry) = entries.get(idx) {
+                    let ts = entry.timestamp_secs;
+                    probes.push(ts.saturating_sub(1));
+                    probes.push(ts);
+                    probes.push(
+                        ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS)
+                            .saturating_sub(1),
+                    );
+                    probes.push(ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS));
+                    probes.push(
+                        ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS)
+                            .saturating_add(1),
+                    );
+                }
+            }
+        }
+        probes.sort_unstable();
+        probes.dedup();
+        probes
+    }
+
+    fn assert_extreme_budget_and_cooldown_parity(
+        actual: &AntiGriefingLedger,
+        expected: &NaiveAntiGriefingLedger,
+        positions: &[B256],
+        probe_timestamps: &[u64],
+    ) {
+        let extreme_cooldowns = [0u64, 1, 599, 600, GRIEFING_BUDGET_WINDOW_SECS, u64::MAX];
+        let budget_cases = [
+            (U256::ZERO, U256::ZERO, 0u16),
+            (U256::from(10_000u64), U256::from(1u64), 1u16),
+            (U256::MAX, U256::from(1u64), 10_000u16),
+            (U256::from(1_000_000u64), U256::MAX, 300u16),
+            (U256::from(1_000_000u64), U256::from(1u64), 10_001u16),
+        ];
+        for &pos in positions {
+            for &ts in probe_timestamps {
+                for cd in extreme_cooldowns {
+                    let a_cd = actual.check_cooldown(pos, ts, cd);
+                    let e_cd = expected.check_cooldown(pos, ts, cd);
+                    assert_eq!(a_cd.is_ok(), e_cd.is_ok());
+                    if let (Err(ae), Err(ee)) = (a_cd, e_cd) {
+                        assert_eq!(ae.diag_code(), ee.diag_code());
+                        assert_eq!(ae.to_string(), ee.to_string());
+                    }
+                }
+                for (v_pre, next_cost, max_bps) in budget_cases {
+                    let a_bud =
+                        actual.check_24h_griefing_budget(pos, ts, v_pre, next_cost, max_bps);
+                    let e_bud =
+                        expected.check_24h_griefing_budget(pos, ts, v_pre, next_cost, max_bps);
+                    match (a_bud, e_bud) {
+                        (Ok(av), Ok(ev)) => assert_eq!(av, ev),
+                        (Err(ae), Err(ee)) => {
+                            assert_eq!(ae.diag_code(), ee.diag_code());
+                            assert_eq!(ae.to_string(), ee.to_string());
+                        }
+                        (a, e) => assert_eq!(a.is_ok(), e.is_ok()),
+                    }
+                }
+            }
+        }
+    }
+
+    fn verify_wrapped_monotonic_subpaths(saturate_prefix: U256, saturate_tail: U256) {
+        let p = pos_key(40);
+        let mut actual = AntiGriefingLedger::new();
+        let mut expected = NaiveAntiGriefingLedger::new();
+
+        // Batch 1: 40 entries spaced by 2_100s (span 81_900s < 86_400s) -> cap >= 64, head = 0.
+        let mut blk = 100u64;
+        for i in 0u64..40 {
+            blk = blk.saturating_add(1);
+            let ts = 1_000_000u64.saturating_add(i.saturating_mul(2_100));
+            let c = charge(p, blk, ts, U256::from(i.saturating_add(10)));
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+
+        // Batch 2: 32 entries spaced by 2_700s starting at 1_084_600 -> pops all 40 of batch 1
+        // incrementally (never calling clear()) so head advances past 0 and tail wraps around.
+        let batch2_anchor = 1_081_900u64;
+        for j in 0u64..32 {
+            blk = blk.saturating_add(1);
+            let c_ts = batch2_anchor.saturating_add(j.saturating_add(1).saturating_mul(2_700));
+            let cost = if j == 2 {
+                saturate_prefix
+            } else if j == 29 {
+                saturate_tail
+            } else {
+                U256::from(j.saturating_mul(17).saturating_add(5))
+            };
+            let c = charge(p, blk, c_ts, cost);
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+
+        let bucket = actual.charges_by_position.get(&p).expect("bucket present");
+        let (front, back) = bucket.entries.as_slices();
+        assert_eq!(bucket.entries.len(), 32);
+        assert!(
+            !front.is_empty() && !back.is_empty(),
+            "wrapped VecDeque must have both slices non-empty (front={}, back={})",
+            front.len(),
+            back.len()
+        );
+
+        // Probe every single entry boundary (0..32) covering small-prefix (<=8), Exact subtraction,
+        // live-tail sum across front/seam/back, and Saturated->finite live-tail transitions.
+        let mut probes = Vec::new();
+        for j in 0u64..32 {
+            let entry_ts = batch2_anchor.saturating_add(j.saturating_add(1).saturating_mul(2_700));
+            probes.push(
+                entry_ts
+                    .saturating_add(GRIEFING_BUDGET_WINDOW_SECS)
+                    .saturating_sub(1),
+            );
+            probes.push(entry_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS));
+        }
+        assert_ledgers_identical(&actual, &expected, &[p], &probes);
+    }
+
+    fn verify_prune_front_monotonic_flip_and_desaturation() {
+        let p = pos_key(41);
+        // Rehydrate persisted charges spanning >24h: monotonic_ts=true, monotonic_block=false,
+        // sum_state=Saturated.
+        let persisted = [
+            charge(p, 100, 1_000, U256::MAX),
+            charge(p, 50, 2_000, U256::from(10u64)),
+            charge(p, 80, 100_000, U256::from(20u64)),
+        ];
+        let mut actual = AntiGriefingLedger::from_charges(persisted);
+        let mut expected = NaiveAntiGriefingLedger::from_charges(persisted);
+        let bucket_before = actual.charges_by_position.get(&p).expect("bucket present");
+        assert!(bucket_before.monotonic_ts);
+        assert!(!bucket_before.monotonic_block);
+        assert_eq!(bucket_before.sum_state, SumState::Saturated);
+
+        // Exact 86_400 boundary pops e0 (block=100, cost=U256::MAX), AND 87_400 < 100_000 flips
+        // monotonic_ts from true -> false while simultaneously desaturating and recomputing max_block.
+        let flip_charge = charge(
+            p,
+            40,
+            1_000u64.saturating_add(GRIEFING_BUDGET_WINDOW_SECS),
+            U256::from(30u64),
+        );
+        actual.record_charge(flip_charge);
+        expected.record_charge(flip_charge);
+
+        let bucket_after = actual.charges_by_position.get(&p).expect("bucket present");
+        assert!(!bucket_after.monotonic_ts);
+        assert_eq!(bucket_after.sum_state, SumState::Exact);
+        assert_eq!(bucket_after.total_cost, U256::from(60u64));
+        assert_eq!(bucket_after.min_timestamp, 2_000);
+        assert_eq!(bucket_after.max_timestamp, 100_000);
+        assert_eq!(bucket_after.max_block, 80);
+
+        let probes = [
+            0,
+            2_000,
+            87_400,
+            88_399,
+            88_400,
+            100_000,
+            173_799,
+            173_800,
+            186_399,
+            186_400,
+            u64::MAX,
+        ];
+        assert_ledgers_identical(&actual, &expected, &[p], &probes);
+    }
+
+    fn verify_exact_u256_max_and_cooldown_boundaries() {
+        let p = pos_key(42);
+        let mut actual = AntiGriefingLedger::new();
+        let mut expected = NaiveAntiGriefingLedger::new();
+        let half_plus_one = U256_HALF_MAX.saturating_add(U256::from(1u64));
+
+        // Exact(U256::MAX): U256_HALF_MAX + (U256_HALF_MAX + 1) == U256::MAX without saturating.
+        for c in [
+            charge(p, 10, 1_000, U256_HALF_MAX),
+            charge(p, 11, 1_100, half_plus_one),
+        ] {
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+        let b = actual.charges_by_position.get(&p).expect("bucket present");
+        assert_eq!(b.sum_state, SumState::Exact);
+        assert_eq!(b.total_cost, U256::MAX);
+        assert_eq!(
+            actual.spent_24h_base(p, 1_000u64.saturating_add(GRIEFING_BUDGET_WINDOW_SECS)),
+            half_plus_one
+        );
+
+        // +1 transitions to Saturated; +0 followed by rollback of +0 stays Saturated; rollback of +1
+        // desaturates back to Exact(U256::MAX).
+        for c in [
+            charge(p, 12, 1_200, U256::from(1u64)),
+            charge(p, 13, 1_300, U256::ZERO),
+        ] {
+            actual.record_charge(c);
+            expected.record_charge(c);
+        }
+        assert_eq!(
+            actual.charges_by_position.get(&p).map(|x| x.sum_state),
+            Some(SumState::Saturated)
+        );
+        assert_eq!(
+            actual.rollback_orphaned_blocks(12),
+            expected.rollback_orphaned_blocks(12)
+        );
+        assert_eq!(
+            actual.charges_by_position.get(&p).map(|x| x.sum_state),
+            Some(SumState::Saturated)
+        );
+        assert_eq!(
+            actual.rollback_orphaned_blocks(11),
+            expected.rollback_orphaned_blocks(11)
+        );
+        let b_desat = actual.charges_by_position.get(&p).expect("bucket present");
+        assert_eq!(b_desat.sum_state, SumState::Exact);
+        assert_eq!(b_desat.total_cost, U256::MAX);
+
+        // Exact cooldown equality: max_ts = 1_100, cooldown = 600 => 1_699 Err(E9111), 1_700 Ok(()).
+        assert!(actual.check_cooldown(p, 1_699, 600).is_err());
+        assert!(actual.check_cooldown(p, 1_700, 600).is_ok());
+        assert!(actual.check_cooldown(p, 500, 600).is_err());
+        assert!(actual.check_cooldown(p, 500, 0).is_ok());
+
+        let probes = [
+            0,
+            500,
+            1_099,
+            1_100,
+            1_699,
+            1_700,
+            87_399,
+            87_400,
+            87_499,
+            87_500,
+            u64::MAX,
+        ];
+        assert_ledgers_identical(&actual, &expected, &[p], &probes);
+        assert_extreme_budget_and_cooldown_parity(&actual, &expected, &[p], &probes);
+    }
+
+    #[test]
+    fn ledger_exact_boundary_and_monotonic_subpath_parity() {
+        verify_wrapped_monotonic_subpaths(U256::from(33u64), U256::from(44u64));
+        verify_wrapped_monotonic_subpaths(U256::MAX, U256::from(44u64));
+        verify_wrapped_monotonic_subpaths(U256::MAX, U256::MAX);
+        verify_prune_front_monotonic_flip_and_desaturation();
+        verify_exact_u256_max_and_cooldown_boundaries();
     }
 
     fn run_differential_regime(seed: u64, regime: FuzzRegime, steps: usize) {
@@ -2558,10 +2875,11 @@ mod tests {
                 actual.record_charge(c);
                 expected.record_charge(c);
             } else if op < 17 {
-                let target_blk = match prng.range(4) {
+                let target_blk = match prng.range(5) {
                     0 => cur_blk.saturating_add(10),
                     1 => cur_blk.saturating_sub(prng.range(25)),
                     2 => cur_blk.saturating_sub(prng.range(200)),
+                    3 => u64::MAX,
                     _ => 0,
                 };
                 assert_eq!(
@@ -2584,15 +2902,11 @@ mod tests {
                 );
             }
 
-            let probes = [
-                cur_ts.saturating_sub(30_000),
-                cur_ts,
-                cur_ts.saturating_add(300),
-                cur_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS / 2),
-                cur_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS - 1),
-                cur_ts.saturating_add(GRIEFING_BUDGET_WINDOW_SECS),
-            ];
+            let probes = collect_dynamic_boundary_probes(&expected, &positions, cur_ts);
             assert_ledgers_identical(&actual, &expected, &positions, &probes);
+            if step.is_multiple_of(25) {
+                assert_extreme_budget_and_cooldown_parity(&actual, &expected, &positions, &probes);
+            }
         }
     }
 
@@ -2602,5 +2916,14 @@ mod tests {
         run_differential_regime(0x10a5_0002, FuzzRegime::OutOfOrderChaos, 220);
         run_differential_regime(0x10a5_0003, FuzzRegime::SaturationStress, 220);
         run_differential_regime(0x10a5_0004, FuzzRegime::WrapAroundChurn, 220);
+    }
+
+    #[test]
+    fn ledger_adversarial_state_machine_fuzz_2500_steps_bit_exact_parity() {
+        run_differential_regime(0x96a5_0001, FuzzRegime::Monotonic, 500);
+        run_differential_regime(0x96a5_0002, FuzzRegime::OutOfOrderChaos, 500);
+        run_differential_regime(0x96a5_0003, FuzzRegime::SaturationStress, 500);
+        run_differential_regime(0x96a5_0004, FuzzRegime::WrapAroundChurn, 500);
+        run_differential_regime(0x96a5_0005, FuzzRegime::BoundaryAndOverflowChaos, 500);
     }
 }
