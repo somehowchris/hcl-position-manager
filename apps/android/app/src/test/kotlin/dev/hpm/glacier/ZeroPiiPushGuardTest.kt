@@ -72,6 +72,38 @@ class ZeroPiiPushGuardTest {
     }
 
     @Test
+    fun rejectsUnicodeDigitAndWhitespaceCurrencyAmountsInPushMetadataAndPlaintext() {
+        val unicodeAmounts = listOf(
+            "１２３ USD",
+            "100\u00A0USDC",
+            "١٢٣ ETH",
+            "50\u2009USDC",
+            "$\u00A05",
+            "$ １２３",
+        )
+        for (amount in unicodeAmounts) {
+            assertFalse("containsNoCleartextPii must reject [$amount]", ZeroPiiPushGuard.containsNoCleartextPii(amount))
+            val raw = """
+                {
+                  "notification_id": "id-unicode",
+                  "topic_kind": "saga",
+                  "tier": 2,
+                  "collapse_id": "$amount",
+                  "iv_b64": "MDEyMzQ1Njc4OTAx",
+                  "ciphertext_b64": "b3BhcXVl"
+                }
+            """.trimIndent()
+            val result = ZeroPiiPushGuard.validateEnvelopeJson(raw)
+            assertTrue("validateEnvelopeJson must reject [$amount]", result is ZeroPiiValidationResult.Rejected)
+            assertEquals(
+                "expected ERR_AMOUNT_LEAK for [$amount]",
+                ZeroPiiPushGuard.ERR_AMOUNT_LEAK,
+                (result as ZeroPiiValidationResult.Rejected).code,
+            )
+        }
+    }
+
+    @Test
     fun rejectsUnexpectedExtraCleartextJsonFields() {
         val raw = """
             {
