@@ -16,8 +16,8 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use hashbrown::HashSet;
 use hpm_domain::Chain;
@@ -202,11 +202,13 @@ struct LastDiskSnapshot {
     pools: String,
     bridges: Option<String>,
     protocols: Option<String>,
-    /// Immutable `Arc` handles matching `bridges` / `protocols` on disk so subsequent generations
-    /// with unchanged bridge/protocol state can hard-link the immutable `.rkyv` file instead of
-    /// re-serializing, re-writing, and re-`fsync`ing identical bytes.
-    bridges_arc: Option<Arc<BridgeStateSnapshot>>,
-    protocols_arc: Option<Arc<ProtocolStateSnapshot>>,
+    /// Weak handles to the immutable `Arc` snapshots written to `bridges` / `protocols` on disk.
+    /// Using `Weak` never increments `Arc::strong_count` and never retains snapshot memory once
+    /// superseded; off-cadence publications clear these weak handles as soon as the live `Arc`
+    /// advances so `Arc::weak_count` also drops to zero for `ExExIndexerEngine`'s `Arc::get_mut`
+    /// double-buffer reuse.
+    bridges_weak: Option<Weak<BridgeStateSnapshot>>,
+    protocols_weak: Option<Weak<ProtocolStateSnapshot>>,
     /// Exact BLAKE3 digest of the `.rkyv` bytes on disk at `pools` (`D1-07`).
     file_blake3: B256Bytes,
     /// O(delta) rolling state digest updated across off-cadence blocks.
@@ -460,30 +462,46 @@ impl SnapshotPublisher {
         ) = if needs_disk_write {
             self.write_generation_files(chain, gen_id, &pools, &bridges, &protocols)?
         } else {
-            let rolling = {
-                let mut last_guard = self.last_disk.lock();
-                last_guard.as_mut().map(|prev| {
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update(ROLLING_SNAPSHOT_DIGEST_DOMAIN);
-                    hasher.update(&prev.rolling_state_digest.0);
-                    hasher.update(&pools.header.block_number.to_le_bytes());
-                    hasher.update(&pools.header.block_hash.0);
-                    hasher.update(&pools.header.parent_hash.0);
-                    if let Some(delta_bytes) = delta_digest {
-                        hasher.update(delta_bytes);
-                    }
-                    prev.rolling_state_digest = B256Bytes(*hasher.finalize().as_bytes());
-                    // D1-07: ALWAYS publish the exact BLAKE3 digest matching the `.rkyv` bytes on
-                    // disk at `prev.pools` so `verify_and_read_pool_snapshot` succeeds on every
-                    // advertised header, even between cadenced disk checkpoints.
-                    (
-                        String::from(prev.pools.as_str()),
-                        prev.file_blake3,
-                        prev.bridges.as_deref().map(String::from),
-                        prev.protocols.as_deref().map(String::from),
-                    )
-                })
-            };
+            let rolling =
+                {
+                    let mut last_guard = self.last_disk.lock();
+                    last_guard.as_mut().map(|prev| {
+                        // Release weak handles as soon as the live snapshot advances to a different
+                        // `Arc` so `Arc::weak_count` returns to 0 and `ExExIndexerEngine` can reclaim
+                        // the superseded checkpoint buffer in place via `Arc::get_mut`.
+                        if prev
+                            .bridges_weak
+                            .as_ref()
+                            .is_some_and(|weak| !std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&bridges)))
+                        {
+                            prev.bridges_weak = None;
+                        }
+                        if prev.protocols_weak.as_ref().is_some_and(|weak| {
+                            !std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&protocols))
+                        }) {
+                            prev.protocols_weak = None;
+                        }
+                        let mut hasher = blake3::Hasher::new();
+                        hasher.update(ROLLING_SNAPSHOT_DIGEST_DOMAIN);
+                        hasher.update(&prev.rolling_state_digest.0);
+                        hasher.update(&pools.header.block_number.to_le_bytes());
+                        hasher.update(&pools.header.block_hash.0);
+                        hasher.update(&pools.header.parent_hash.0);
+                        if let Some(delta_bytes) = delta_digest {
+                            hasher.update(delta_bytes);
+                        }
+                        prev.rolling_state_digest = B256Bytes(*hasher.finalize().as_bytes());
+                        // D1-07: ALWAYS publish the exact BLAKE3 digest matching the `.rkyv` bytes on
+                        // disk at `prev.pools` so `verify_and_read_pool_snapshot` succeeds on every
+                        // advertised header, even between cadenced disk checkpoints.
+                        (
+                            String::from(prev.pools.as_str()),
+                            prev.file_blake3,
+                            prev.bridges.as_deref().map(String::from),
+                            prev.protocols.as_deref().map(String::from),
+                        )
+                    })
+                };
             match rolling {
                 Some(tuple) => tuple,
                 None => self.write_generation_files(chain, gen_id, &pools, &bridges, &protocols)?,
@@ -719,65 +737,66 @@ impl SnapshotPublisher {
         let pool_bytes = pools.to_rkyv_bytes()?;
         let pool_blake3 = B256Bytes(*blake3::hash(pool_bytes.as_slice()).as_bytes());
 
-        // Snapshot previous immutable bridge/protocol Arcs + paths once so unchanged artifacts can
-        // reuse their immutable on-disk inode via `hard_link` without holding `last_disk` across I/O.
-        let (prev_bridges, prev_protocols) = if self.config.write_bridge_and_protocol_files {
-            let guard = self.last_disk.lock();
-            guard.as_ref().map_or((None, None), |prev| {
-                (
-                    prev.bridges_arc
+        // Check whether the previous on-disk bridge/protocol artifact matches the exact live
+        // immutable `Arc` via `Weak::upgrade` + `Arc::ptr_eq` without retaining any strong ref
+        // across I/O or across off-cadence blocks.
+        let (prev_bridges_path, prev_protocols_path) =
+            if self.config.write_bridge_and_protocol_files {
+                let guard = self.last_disk.lock();
+                guard.as_ref().map_or((None, None), |prev| {
+                    let b_path = prev
+                        .bridges_weak
                         .as_ref()
-                        .zip(prev.bridges.as_deref())
-                        .map(|(arc, path)| (Arc::clone(arc), PathBuf::from(path))),
-                    prev.protocols_arc
+                        .and_then(Weak::upgrade)
+                        .filter(|prev_arc| Arc::ptr_eq(prev_arc, bridges))
+                        .and_then(|_| prev.bridges.as_deref().map(PathBuf::from));
+                    let p_path = prev
+                        .protocols_weak
                         .as_ref()
-                        .zip(prev.protocols.as_deref())
-                        .map(|(arc, path)| (Arc::clone(arc), PathBuf::from(path))),
-                )
-            })
-        } else {
-            (None, None)
-        };
+                        .and_then(Weak::upgrade)
+                        .filter(|prev_arc| Arc::ptr_eq(prev_arc, protocols))
+                        .and_then(|_| prev.protocols.as_deref().map(PathBuf::from));
+                    (b_path, p_path)
+                })
+            } else {
+                (None, None)
+            };
 
         fs::create_dir_all(&self.config.snapshot_dir)?;
         write_bytes_crash_atomic_deferred_dir_sync(&pool_path, pool_bytes.as_slice())?;
 
-        let (bridge_path_buf, bridge_path_str, protocol_path_buf, protocol_path_str) = if self
-            .config
-            .write_bridge_and_protocol_files
-        {
-            let b_path = self
-                .config
-                .snapshot_dir
-                .join(format!("bridges-chain-{cid}-gen-{generation}.rkyv"));
-            let bridges_linked = prev_bridges.as_ref().is_some_and(|(prev_arc, prev_path)| {
-                Arc::ptr_eq(prev_arc, bridges) && fs::hard_link(prev_path, &b_path).is_ok()
-            });
-            if !bridges_linked {
-                let b_bytes = bridges.to_rkyv_bytes()?;
-                write_bytes_crash_atomic_deferred_dir_sync(&b_path, b_bytes.as_slice())?;
-            }
+        let (bridge_path_buf, bridge_path_str, protocol_path_buf, protocol_path_str) =
+            if self.config.write_bridge_and_protocol_files {
+                let b_path = self
+                    .config
+                    .snapshot_dir
+                    .join(format!("bridges-chain-{cid}-gen-{generation}.rkyv"));
+                let bridges_linked = prev_bridges_path
+                    .as_deref()
+                    .is_some_and(|prev_path| fs::hard_link(prev_path, &b_path).is_ok());
+                if !bridges_linked {
+                    let b_bytes = bridges.to_rkyv_bytes()?;
+                    write_bytes_crash_atomic_deferred_dir_sync(&b_path, b_bytes.as_slice())?;
+                }
 
-            let p_path = self
-                .config
-                .snapshot_dir
-                .join(format!("protocols-chain-{cid}-gen-{generation}.rkyv"));
-            let protocols_linked = prev_protocols
-                .as_ref()
-                .is_some_and(|(prev_arc, prev_path)| {
-                    Arc::ptr_eq(prev_arc, protocols) && fs::hard_link(prev_path, &p_path).is_ok()
-                });
-            if !protocols_linked {
-                let p_bytes = protocols.to_rkyv_bytes()?;
-                write_bytes_crash_atomic_deferred_dir_sync(&p_path, p_bytes.as_slice())?;
-            }
+                let p_path = self
+                    .config
+                    .snapshot_dir
+                    .join(format!("protocols-chain-{cid}-gen-{generation}.rkyv"));
+                let protocols_linked = prev_protocols_path
+                    .as_deref()
+                    .is_some_and(|prev_path| fs::hard_link(prev_path, &p_path).is_ok());
+                if !protocols_linked {
+                    let p_bytes = protocols.to_rkyv_bytes()?;
+                    write_bytes_crash_atomic_deferred_dir_sync(&p_path, p_bytes.as_slice())?;
+                }
 
-            let b_str = b_path.to_string_lossy().into_owned();
-            let p_str = p_path.to_string_lossy().into_owned();
-            (Some(b_path), Some(b_str), Some(p_path), Some(p_str))
-        } else {
-            (None, None, None, None)
-        };
+                let b_str = b_path.to_string_lossy().into_owned();
+                let p_str = p_path.to_string_lossy().into_owned();
+                (Some(b_path), Some(b_str), Some(p_path), Some(p_str))
+            } else {
+                (None, None, None, None)
+            };
 
         // Single directory `fsync` durably commits all renamed/hard-linked generation files
         // (`pools`, `bridges`, `protocols`) together instead of 3 separate directory barriers.
@@ -790,14 +809,14 @@ impl SnapshotPublisher {
                 pools: String::from(pool_path_str.as_str()),
                 bridges: bridge_path_str.as_deref().map(String::from),
                 protocols: protocol_path_str.as_deref().map(String::from),
-                bridges_arc: self
+                bridges_weak: self
                     .config
                     .write_bridge_and_protocol_files
-                    .then(|| Arc::clone(bridges)),
-                protocols_arc: self
+                    .then(|| Arc::downgrade(bridges)),
+                protocols_weak: self
                     .config
                     .write_bridge_and_protocol_files
-                    .then(|| Arc::clone(protocols)),
+                    .then(|| Arc::downgrade(protocols)),
                 file_blake3: pool_blake3,
                 rolling_state_digest: pool_blake3,
             });
@@ -1934,6 +1953,275 @@ mod tests {
                 fs::metadata(&g3_b).expect("meta g3").ino(),
                 fs::metadata(&g4_b).expect("meta g4").ino(),
                 "mutated bridge Arc must produce a fresh inode"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Arc strong/weak counts, engine buffer reuse across off-cadence blocks, and fresh-inode writes on in-place reuse"
+    )]
+    fn last_disk_cache_preserves_arc_strong_count_and_engine_buffer_reuse() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.retained_generations = 4;
+        cfg.rkyv_checkpoint_cadence_blocks = 4;
+        cfg.write_bridge_and_protocol_files = true;
+        let publisher = SnapshotPublisher::new(cfg).expect("publisher");
+
+        // Block 100 (on-cadence checkpoint): LastDiskSnapshot must NOT add a strong reference.
+        let mut b1 = Arc::new(BridgeStateSnapshot::empty(
+            Chain::Base,
+            100,
+            B256Bytes([0x10; 32]),
+        ));
+        let mut p1 = Arc::new(ProtocolStateSnapshot::empty(
+            Chain::Base,
+            100,
+            B256Bytes([0x10; 32]),
+        ));
+        let out1 = publisher
+            .publish(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(100)),
+                Arc::clone(&b1),
+                Arc::clone(&p1),
+                SnapshotDiskPolicy::OnCadence,
+            )
+            .expect("publish block 100");
+        let g1_b = PathBuf::from(
+            out1.snapshot
+                .header
+                .bridge_snapshot_path
+                .as_deref()
+                .expect("g1 b"),
+        );
+        let g1_p = PathBuf::from(
+            out1.snapshot
+                .header
+                .protocol_snapshot_path
+                .as_deref()
+                .expect("g1 p"),
+        );
+        drop(out1);
+        assert_eq!(
+            Arc::strong_count(&b1),
+            2,
+            "only caller and active PublishedSnapshot may hold strong refs to BridgeStateSnapshot"
+        );
+        assert_eq!(
+            Arc::strong_count(&p1),
+            2,
+            "only caller and active PublishedSnapshot may hold strong refs to ProtocolStateSnapshot"
+        );
+
+        // Block 101 (off-cadence, distinct Arcs as in ExExIndexerEngine): once activated, b1 & p1
+        // must drop to strong_count == 1 AND weak_count == 0 so Arc::get_mut buffer reuse works.
+        let b2 = Arc::new(BridgeStateSnapshot::empty(
+            Chain::Base,
+            101,
+            B256Bytes([0x11; 32]),
+        ));
+        let p2 = Arc::new(ProtocolStateSnapshot::empty(
+            Chain::Base,
+            101,
+            B256Bytes([0x11; 32]),
+        ));
+        let out2 = publisher
+            .publish(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(101)),
+                Arc::clone(&b2),
+                Arc::clone(&p2),
+                SnapshotDiskPolicy::OnCadence,
+            )
+            .expect("publish block 101");
+        drop(out2);
+        assert_eq!(
+            Arc::strong_count(&b1),
+            1,
+            "superseded checkpoint bridge Arc must return to strong_count == 1 on off-cadence publish"
+        );
+        assert_eq!(
+            Arc::weak_count(&b1),
+            0,
+            "superseded checkpoint bridge Arc must release Weak so Arc::get_mut succeeds"
+        );
+        assert_eq!(
+            Arc::strong_count(&p1),
+            1,
+            "superseded checkpoint protocol Arc must return to strong_count == 1 on off-cadence publish"
+        );
+        assert_eq!(
+            Arc::weak_count(&p1),
+            0,
+            "superseded checkpoint protocol Arc must release Weak so Arc::get_mut succeeds"
+        );
+
+        // Reuse b1 & p1 in place via Arc::get_mut (mirroring ExExIndexerEngine::spare_bridges /
+        // spare_protocols) and advance to the next on-cadence checkpoint at block 104.
+        let b1_mut =
+            Arc::get_mut(&mut b1).expect("bridge buffer must be reusable via Arc::get_mut");
+        b1_mut.block_number = 104;
+        b1_mut.block_hash = B256Bytes([0x14; 32]);
+        let p1_mut =
+            Arc::get_mut(&mut p1).expect("protocol buffer must be reusable via Arc::get_mut");
+        p1_mut.block_number = 104;
+        p1_mut.block_hash = B256Bytes([0x14; 32]);
+
+        let out4 = publisher
+            .publish(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(104)),
+                Arc::clone(&b1),
+                Arc::clone(&p1),
+                SnapshotDiskPolicy::OnCadence,
+            )
+            .expect("publish block 104");
+        let g4_b = PathBuf::from(
+            out4.snapshot
+                .header
+                .bridge_snapshot_path
+                .as_deref()
+                .expect("g4 b"),
+        );
+        let g4_p = PathBuf::from(
+            out4.snapshot
+                .header
+                .protocol_snapshot_path
+                .as_deref()
+                .expect("g4 p"),
+        );
+        drop(out4);
+
+        // On-disk bytes for block 104 MUST reflect the updated block_number/block_hash and must
+        // NOT hard-link stale block-100 bytes despite reusing the same Arc allocation.
+        assert_eq!(
+            fs::read(&g4_b).expect("read g4 b").as_slice(),
+            b1.to_rkyv_bytes().expect("b1 104 rkyv").as_slice()
+        );
+        assert_eq!(
+            fs::read(&g4_p).expect("read g4 p").as_slice(),
+            p1.to_rkyv_bytes().expect("p1 104 rkyv").as_slice()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_ne!(
+                fs::metadata(&g1_b).expect("meta g1 b").ino(),
+                fs::metadata(&g4_b).expect("meta g4 b").ino(),
+                "reused-in-place bridge buffer with updated block metadata must write a fresh inode"
+            );
+            assert_ne!(
+                fs::metadata(&g1_p).expect("meta g1 p").ino(),
+                fs::metadata(&g4_p).expect("meta g4 p").ino(),
+                "reused-in-place protocol buffer with updated block metadata must write a fresh inode"
+            );
+        }
+    }
+
+    #[test]
+    fn weak_cache_hardlinks_unchanged_arc_across_off_cadence_without_bumping_strong_count() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.retained_generations = 4;
+        cfg.rkyv_checkpoint_cadence_blocks = 4;
+        cfg.write_bridge_and_protocol_files = true;
+        let publisher = SnapshotPublisher::new(cfg).expect("publisher");
+
+        let shared_b = Arc::new(BridgeStateSnapshot::empty(
+            Chain::Base,
+            200,
+            B256Bytes([0x20; 32]),
+        ));
+        let shared_p = Arc::new(ProtocolStateSnapshot::empty(
+            Chain::Base,
+            200,
+            B256Bytes([0x20; 32]),
+        ));
+
+        let out1 = publisher
+            .publish(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(200)),
+                Arc::clone(&shared_b),
+                Arc::clone(&shared_p),
+                SnapshotDiskPolicy::OnCadence,
+            )
+            .expect("publish 200");
+        let g1_b = PathBuf::from(
+            out1.snapshot
+                .header
+                .bridge_snapshot_path
+                .as_deref()
+                .expect("g1 b"),
+        );
+        let g1_p = PathBuf::from(
+            out1.snapshot
+                .header
+                .protocol_snapshot_path
+                .as_deref()
+                .expect("g1 p"),
+        );
+        drop(out1);
+        assert_eq!(Arc::strong_count(&shared_b), 2);
+        assert_eq!(Arc::strong_count(&shared_p), 2);
+
+        // Off-cadence publication carrying the exact same immutable Arcs keeps hard-link dedup
+        // eligible without bumping strong_count.
+        let out2 = publisher
+            .publish(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(201)),
+                Arc::clone(&shared_b),
+                Arc::clone(&shared_p),
+                SnapshotDiskPolicy::OnCadence,
+            )
+            .expect("publish 201");
+        drop(out2);
+        assert_eq!(Arc::strong_count(&shared_b), 2);
+        assert_eq!(Arc::strong_count(&shared_p), 2);
+
+        // Next on-cadence checkpoint hard-links the immutable bridge & protocol inodes.
+        let out3 = publisher
+            .publish(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(204)),
+                Arc::clone(&shared_b),
+                Arc::clone(&shared_p),
+                SnapshotDiskPolicy::OnCadence,
+            )
+            .expect("publish 204");
+        let g3_b = PathBuf::from(
+            out3.snapshot
+                .header
+                .bridge_snapshot_path
+                .as_deref()
+                .expect("g3 b"),
+        );
+        let g3_p = PathBuf::from(
+            out3.snapshot
+                .header
+                .protocol_snapshot_path
+                .as_deref()
+                .expect("g3 p"),
+        );
+        drop(out3);
+        assert_eq!(Arc::strong_count(&shared_b), 2);
+        assert_eq!(Arc::strong_count(&shared_p), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                fs::metadata(&g1_b).expect("meta g1 b").ino(),
+                fs::metadata(&g3_b).expect("meta g3 b").ino(),
+                "unchanged bridge Arc across off-cadence must hard-link"
+            );
+            assert_eq!(
+                fs::metadata(&g1_p).expect("meta g1 p").ino(),
+                fs::metadata(&g3_p).expect("meta g3 p").ino(),
+                "unchanged protocol Arc across off-cadence must hard-link"
             );
         }
     }
