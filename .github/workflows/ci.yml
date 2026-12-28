@@ -59,11 +59,12 @@ jobs:
         with:
           path: |
             ~/.svm
+            ~/.local/share/svm
             contracts/cache
             contracts/out
-          key: foundry-solc-out-${{ runner.os }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**') }}
+          key: foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**', 'contracts/interfaces/**') }}
           restore-keys: |
-            foundry-solc-out-${{ runner.os }}-
+            foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-
       - name: Build Solidity Test Fixtures
         working-directory: contracts
         run: forge build
@@ -235,11 +236,12 @@ jobs:
         with:
           path: |
             ~/.svm
+            ~/.local/share/svm
             contracts/cache
             contracts/out
-          key: foundry-solc-out-${{ runner.os }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**') }}
+          key: foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**', 'contracts/interfaces/**') }}
           restore-keys: |
-            foundry-solc-out-${{ runner.os }}-
+            foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-
       - name: Build Contracts & Check Sizes
         working-directory: contracts
         run: forge build --sizes
