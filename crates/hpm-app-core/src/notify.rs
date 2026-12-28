@@ -10,7 +10,8 @@
 //! - Focus / Quiet Hours compliance and strictly opt-in Tier-4 `Critical-Shield` DND bypass.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -1293,6 +1294,124 @@ struct CoalesceBucket {
     merged_count: u32,
 }
 
+/// Min-heap expiry entry ordered strictly by earliest timestamp (`Reverse<u64>`), avoiding
+/// string comparisons during heap sifts and eliminating `O(M log M)` out-of-order queue rebuilds
+/// under cross-chain clock jitter or post-skew traffic.
+#[derive(Clone, Debug)]
+struct ExpiryEntry {
+    ts_unix_ms: u64,
+    key: Arc<str>,
+}
+
+impl PartialEq for ExpiryEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.ts_unix_ms == other.ts_unix_ms
+    }
+}
+
+impl Eq for ExpiryEntry {}
+
+impl PartialOrd for ExpiryEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExpiryEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.ts_unix_ms.cmp(&self.ts_unix_ms)
+    }
+}
+
+/// Adaptive expiry queue: stays an `O(1)` FIFO [`VecDeque`] on strictly monotonic streams and
+/// promotes once in `O(M)` to a min-heap ([`BinaryHeap`]) on the first out-of-order timestamp,
+/// eliminating `O(M log M)` rebuilds under cross-chain clock jitter or post-skew traffic.
+#[derive(Clone, Debug)]
+enum ExpiryQueue {
+    Monotonic(VecDeque<ExpiryEntry>),
+    Heap(BinaryHeap<ExpiryEntry>),
+}
+
+impl Default for ExpiryQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExpiryQueue {
+    const fn new() -> Self {
+        Self::Monotonic(VecDeque::new())
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Monotonic(q) => q.len(),
+            Self::Heap(h) => h.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn peek(&self) -> Option<&ExpiryEntry> {
+        match self {
+            Self::Monotonic(q) => q.front(),
+            Self::Heap(h) => h.peek(),
+        }
+    }
+
+    fn pop(&mut self) -> Option<ExpiryEntry> {
+        let popped = match self {
+            Self::Monotonic(q) => q.pop_front(),
+            Self::Heap(h) => h.pop(),
+        };
+        if matches!(self, Self::Heap(h) if h.is_empty()) {
+            *self = Self::Monotonic(VecDeque::new());
+        }
+        popped
+    }
+
+    fn push(&mut self, entry: ExpiryEntry) {
+        match self {
+            Self::Monotonic(q) => {
+                if q.back()
+                    .is_some_and(|back| entry.ts_unix_ms < back.ts_unix_ms)
+                {
+                    let mut heap = BinaryHeap::from(Vec::from(std::mem::take(q)));
+                    heap.push(entry);
+                    *self = Self::Heap(heap);
+                } else {
+                    q.push_back(entry);
+                }
+            }
+            Self::Heap(h) => h.push(entry),
+        }
+    }
+
+    fn reset_from_entries(&mut self, entries: Vec<ExpiryEntry>) {
+        // `entries` arrives in arbitrary map-key order; build a min-heap in `O(M)` (or reset to
+        // `Monotonic` when empty) without sorting.
+        if entries.is_empty() {
+            *self = Self::Monotonic(VecDeque::new());
+        } else {
+            *self = Self::Heap(BinaryHeap::from(entries));
+        }
+    }
+
+    #[cfg(test)]
+    fn min_ts_invariant_holds(&self) -> bool {
+        let Some(root) = self.peek() else {
+            return true;
+        };
+        match self {
+            Self::Monotonic(q) => q.iter().all(|e| e.ts_unix_ms >= root.ts_unix_ms),
+            Self::Heap(h) => h.iter().all(|e| e.ts_unix_ms >= root.ts_unix_ms),
+        }
+    }
+}
+
 /// Stateful, pure deterministic 27-rule notification fatigue governor (`NAT-010`, `SPEC-17 §5.5`).
 #[derive(Clone, Debug, Default)]
 pub struct NotificationRateLimiter {
@@ -1308,15 +1427,15 @@ pub struct NotificationRateLimiter {
     ts_day_history: VecDeque<u64>,
     /// Last `TimeSensitive` push timestamp (Unix ms) per `collapse_id` (30m per-incident cap).
     ts_last_by_collapse: BTreeMap<Arc<str>, u64>,
-    /// Chronological expiry queue `(ts, collapse_id)` for amortized `O(1)`/`O(log M)` pruning.
-    ts_expiry_queue: VecDeque<(u64, Arc<str>)>,
+    /// Adaptive expiry queue (`O(1)` FIFO when monotonic, `O(k log M)` min-heap under clock skew).
+    ts_expiry_queue: ExpiryQueue,
     /// Count of `CriticalShield` pushes delivered per `collapse_id` (`<= 1/incident` unless action changes).
     critical_count_by_collapse: BTreeMap<String, u32>,
     /// Per-`collapse_id` 90-second correlation windows.
     correlation_windows: BTreeMap<Arc<str>, CoalesceBucket>,
-    /// Chronological expiry queue `(window_start_ms, collapse_id)` for 90s correlation pruning.
-    correlation_expiry_queue: VecDeque<(u64, Arc<str>)>,
-    /// Latest monotonic pruning timestamp used to detect backward clock jumps cleanly.
+    /// Adaptive expiry queue for 90s correlation pruning.
+    correlation_expiry_queue: ExpiryQueue,
+    /// Latest pruning timestamp (retained for diagnostics and test observability).
     last_prune_unix_ms: u64,
     /// Open root-cause incidents keyed by [`IncidentKey`].
     open_incidents: BTreeMap<IncidentKey, OpenIncident>,
@@ -1339,10 +1458,10 @@ impl NotificationRateLimiter {
             ts_hour_history: VecDeque::new(),
             ts_day_history: VecDeque::new(),
             ts_last_by_collapse: BTreeMap::new(),
-            ts_expiry_queue: VecDeque::new(),
+            ts_expiry_queue: ExpiryQueue::new(),
             critical_count_by_collapse: BTreeMap::new(),
             correlation_windows: BTreeMap::new(),
-            correlation_expiry_queue: VecDeque::new(),
+            correlation_expiry_queue: ExpiryQueue::new(),
             last_prune_unix_ms: 0,
             open_incidents: BTreeMap::new(),
             overnight_handled: Vec::new(),
@@ -2102,65 +2221,74 @@ impl NotificationRateLimiter {
 
     fn record_ts_last(&mut self, collapse_id: &str, now_unix_ms: u64) {
         let key: Arc<str> = Arc::from(collapse_id);
-        self.ts_last_by_collapse
+        let prev = self
+            .ts_last_by_collapse
             .insert(Arc::clone(&key), now_unix_ms);
-        let out_of_order = self
-            .ts_expiry_queue
-            .back()
-            .is_some_and(|&(back_ts, _)| now_unix_ms < back_ts);
-        self.ts_expiry_queue.push_back((now_unix_ms, key));
+        if prev == Some(now_unix_ms) {
+            return;
+        }
+        self.ts_expiry_queue.push(ExpiryEntry {
+            ts_unix_ms: now_unix_ms,
+            key,
+        });
         let max_len = self
             .ts_last_by_collapse
             .len()
             .saturating_mul(2)
             .saturating_add(64);
-        if out_of_order || self.ts_expiry_queue.len() > max_len {
-            self.rebuild_ts_expiry_queue();
+        if self.ts_expiry_queue.len() > max_len {
+            self.compact_ts_expiry_queue();
         }
     }
 
     fn record_correlation(&mut self, collapse_id: &str, now_unix_ms: u64) {
         let key: Arc<str> = Arc::from(collapse_id);
-        self.correlation_windows.insert(
+        let prev = self.correlation_windows.insert(
             Arc::clone(&key),
             CoalesceBucket {
                 window_start_ms: now_unix_ms,
                 merged_count: 1,
             },
         );
-        let out_of_order = self
-            .correlation_expiry_queue
-            .back()
-            .is_some_and(|&(back_ts, _)| now_unix_ms < back_ts);
-        self.correlation_expiry_queue.push_back((now_unix_ms, key));
+        if prev.is_some_and(|b| b.window_start_ms == now_unix_ms) {
+            return;
+        }
+        self.correlation_expiry_queue.push(ExpiryEntry {
+            ts_unix_ms: now_unix_ms,
+            key,
+        });
         let max_len = self
             .correlation_windows
             .len()
             .saturating_mul(2)
             .saturating_add(64);
-        if out_of_order || self.correlation_expiry_queue.len() > max_len {
-            self.rebuild_correlation_expiry_queue();
+        if self.correlation_expiry_queue.len() > max_len {
+            self.compact_correlation_expiry_queue();
         }
     }
 
-    fn rebuild_ts_expiry_queue(&mut self) {
-        let mut entries: Vec<(u64, Arc<str>)> = self
+    fn compact_ts_expiry_queue(&mut self) {
+        let entries: Vec<ExpiryEntry> = self
             .ts_last_by_collapse
             .iter()
-            .map(|(k, &ts)| (ts, Arc::clone(k)))
+            .map(|(k, &ts_unix_ms)| ExpiryEntry {
+                ts_unix_ms,
+                key: Arc::clone(k),
+            })
             .collect();
-        entries.sort_unstable_by_key(|(ts, _)| *ts);
-        self.ts_expiry_queue = VecDeque::from(entries);
+        self.ts_expiry_queue.reset_from_entries(entries);
     }
 
-    fn rebuild_correlation_expiry_queue(&mut self) {
-        let mut entries: Vec<(u64, Arc<str>)> = self
+    fn compact_correlation_expiry_queue(&mut self) {
+        let entries: Vec<ExpiryEntry> = self
             .correlation_windows
             .iter()
-            .map(|(k, bucket)| (bucket.window_start_ms, Arc::clone(k)))
+            .map(|(k, bucket)| ExpiryEntry {
+                ts_unix_ms: bucket.window_start_ms,
+                key: Arc::clone(k),
+            })
             .collect();
-        entries.sort_unstable_by_key(|(ts, _)| *ts);
-        self.correlation_expiry_queue = VecDeque::from(entries);
+        self.correlation_expiry_queue.reset_from_entries(entries);
     }
 
     fn prune_expired(&mut self, now_unix_ms: u64) {
@@ -2174,43 +2302,34 @@ impl NotificationRateLimiter {
         if self.tier2_active_history.is_empty() {
             self.tier2_hourly_summary_count = 0;
         }
-        if now_unix_ms < self.last_prune_unix_ms {
-            self.ts_last_by_collapse.retain(|_, ts| {
-                now_unix_ms.saturating_sub(*ts) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS
-            });
-            self.correlation_windows.retain(|_, bucket| {
-                now_unix_ms.saturating_sub(bucket.window_start_ms) < CORRELATION_COALESCE_WINDOW_MS
-            });
-            self.rebuild_ts_expiry_queue();
-            self.rebuild_correlation_expiry_queue();
-            self.last_prune_unix_ms = now_unix_ms;
-            return;
-        }
         self.last_prune_unix_ms = now_unix_ms;
-        while let Some(&(ts, _)) = self.ts_expiry_queue.front() {
-            if now_unix_ms.saturating_sub(ts) >= TIME_SENSITIVE_INCIDENT_COOLDOWN_MS {
-                if let Some((expired_ts, key)) = self.ts_expiry_queue.pop_front()
+        // `now_unix_ms.saturating_sub(ts)` is monotonically non-increasing in `ts` across all
+        // `u64` (including backward clock jumps and future timestamps where `ts > now_unix_ms`),
+        // so expired keys are always a prefix popped from the min-heap root in `O(k log M)`.
+        while let Some(entry) = self.ts_expiry_queue.peek() {
+            if now_unix_ms.saturating_sub(entry.ts_unix_ms) >= TIME_SENSITIVE_INCIDENT_COOLDOWN_MS {
+                if let Some(expired) = self.ts_expiry_queue.pop()
                     && self
                         .ts_last_by_collapse
-                        .get(key.as_ref())
+                        .get(expired.key.as_ref())
                         .copied()
-                        .is_some_and(|current_ts| current_ts == expired_ts)
+                        .is_some_and(|current_ts| current_ts == expired.ts_unix_ms)
                 {
-                    let _ = self.ts_last_by_collapse.remove(key.as_ref());
+                    let _ = self.ts_last_by_collapse.remove(expired.key.as_ref());
                 }
             } else {
                 break;
             }
         }
-        while let Some(&(ts, _)) = self.correlation_expiry_queue.front() {
-            if now_unix_ms.saturating_sub(ts) >= CORRELATION_COALESCE_WINDOW_MS {
-                if let Some((expired_ts, key)) = self.correlation_expiry_queue.pop_front()
+        while let Some(entry) = self.correlation_expiry_queue.peek() {
+            if now_unix_ms.saturating_sub(entry.ts_unix_ms) >= CORRELATION_COALESCE_WINDOW_MS {
+                if let Some(expired) = self.correlation_expiry_queue.pop()
                     && self
                         .correlation_windows
-                        .get(key.as_ref())
-                        .is_some_and(|bucket| bucket.window_start_ms == expired_ts)
+                        .get(expired.key.as_ref())
+                        .is_some_and(|bucket| bucket.window_start_ms == expired.ts_unix_ms)
                 {
-                    let _ = self.correlation_windows.remove(key.as_ref());
+                    let _ = self.correlation_windows.remove(expired.key.as_ref());
                 }
             } else {
                 break;
@@ -3476,23 +3595,103 @@ mod tests {
                 "ts_last_by_collapse parity mismatch at op={idx}, ts={ts}"
             );
 
-            let mut prev_corr_ts = 0u64;
-            for &(q_ts, _) in &limiter.correlation_expiry_queue {
-                assert!(
-                    q_ts >= prev_corr_ts,
-                    "correlation_expiry_queue out of order at op={idx}"
-                );
-                prev_corr_ts = q_ts;
-            }
-            let mut prev_ts_ts = 0u64;
-            for &(q_ts, _) in &limiter.ts_expiry_queue {
-                assert!(
-                    q_ts >= prev_ts_ts,
-                    "ts_expiry_queue out of order at op={idx}"
-                );
-                prev_ts_ts = q_ts;
-            }
+            assert!(
+                limiter.correlation_expiry_queue.min_ts_invariant_holds(),
+                "correlation_expiry_queue min-ts invariant broken at op={idx}"
+            );
+            assert!(
+                limiter.ts_expiry_queue.min_ts_invariant_holds(),
+                "ts_expiry_queue min-ts invariant broken at op={idx}"
+            );
         }
+    }
+
+    #[test]
+    fn rate_limiter_jittered_and_post_outlier_stays_o_log_m_with_exact_parity() {
+        let focus = FocusPolicy::default();
+        let mut limiter = NotificationRateLimiter::new();
+        let mut ref_corr: BTreeMap<String, u64> = BTreeMap::new();
+        let mut ref_ts: BTreeMap<String, u64> = BTreeMap::new();
+
+        // Seed a high-timestamp outlier in BOTH queues (simulating cross-chain skew or an NTP step).
+        let _ = limiter.evaluate(
+            &NotificationCandidate {
+                tier: NotificationTier::Passive,
+                topic: PushTopicKind::Sentinel,
+                collapse_id: String::from("future.outlier"),
+                now_unix_ms: 10_000_000,
+            },
+            focus,
+        );
+        ref_corr.insert(String::from("future.outlier"), 10_000_000);
+        limiter.record_ts_last("future.ts.outlier", 10_000_000);
+        ref_ts.insert(String::from("future.ts.outlier"), 10_000_000);
+
+        // Add one in-window stale entry per queue; if any jittered event ever triggered a full
+        // queue rebuild, queue.len() would drop back to map.len().
+        limiter.record_correlation("stale.sentinel", 5_001_000);
+        limiter.record_correlation("stale.sentinel", 5_002_000);
+        ref_corr.insert(String::from("stale.sentinel"), 5_002_000);
+        limiter.record_ts_last("stale.ts.sentinel", 5_001_000);
+        limiter.record_ts_last("stale.ts.sentinel", 5_002_000);
+        ref_ts.insert(String::from("stale.ts.sentinel"), 5_002_000);
+
+        // Stream 120 multi-chain jittered events strictly below `10_000_000` (with +/- 2.5s skew),
+        // plus same-timestamp refreshes and u64::MAX / 0 edge cases afterward.
+        for step in 0u64..120u64 {
+            let jitter_ms = match step % 4 {
+                0 => 2_500,
+                1 => 0,
+                2 => 1_750,
+                _ => 500,
+            };
+            let ts = 5_003_000 + step * 500 + jitter_ms;
+            let key = format!("chain.{}.key.{step}", step % 4);
+            let _ = limiter.evaluate(
+                &NotificationCandidate {
+                    tier: NotificationTier::Passive,
+                    topic: PushTopicKind::Sentinel,
+                    collapse_id: key.clone(),
+                    now_unix_ms: ts,
+                },
+                focus,
+            );
+            ref_corr.retain(|_, start| t_elapsed(ts, *start) < CORRELATION_COALESCE_WINDOW_MS);
+            ref_ts.retain(|_, last| t_elapsed(ts, *last) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS);
+            ref_corr.insert(key, ts);
+
+            // Exact map parity on every jittered step.
+            let actual_corr: BTreeMap<String, u64> = limiter
+                .correlation_windows
+                .iter()
+                .map(|(k, b)| (String::from(k.as_ref()), b.window_start_ms))
+                .collect();
+            assert_eq!(
+                actual_corr, ref_corr,
+                "jitter parity mismatch at step={step}"
+            );
+            // Zero rebuilds occurred on `ts_expiry_queue` (stale entry survives until 5_001_000 + 30m).
+            assert_eq!(
+                limiter.ts_expiry_queue.len(),
+                limiter.ts_last_by_collapse.len() + 1,
+                "jittered events must never rebuild ts_expiry_queue at step={step}"
+            );
+        }
+
+        // Same-timestamp refresh must not push duplicate heap entries.
+        let before_corr_len = limiter.correlation_expiry_queue.len();
+        limiter.record_correlation("future.outlier", 10_000_000);
+        assert_eq!(limiter.correlation_expiry_queue.len(), before_corr_len);
+        let before_ts_len = limiter.ts_expiry_queue.len();
+        limiter.record_ts_last("future.ts.outlier", 10_000_000);
+        assert_eq!(limiter.ts_expiry_queue.len(), before_ts_len);
+
+        // Boundary timestamps: `0` and `u64::MAX` never overflow or panic.
+        limiter.prune_expired(0);
+        assert!(limiter.correlation_windows.contains_key("future.outlier"));
+        limiter.prune_expired(u64::MAX);
+        assert!(limiter.correlation_windows.is_empty());
+        assert!(limiter.ts_last_by_collapse.is_empty());
     }
 
     const fn t_elapsed(now_unix_ms: u64, recorded_unix_ms: u64) -> u64 {
