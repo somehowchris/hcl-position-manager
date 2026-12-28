@@ -298,48 +298,152 @@ impl PoolBitmaps {
         effective_mask: u16,
         active_filters: &[&RoaringBitmap],
     ) -> RoaringBitmap {
-        let mut first_proto: Option<&RoaringBitmap> = None;
-        let mut union_acc: Option<RoaringBitmap> = None;
+        let mut protos = [&self.active_pools; PoolKindTag::COUNT];
+        let mut proto_count: usize = 0;
+        let mut total_proto_len: u64 = 0;
         for tag in PoolKindTag::ALL {
             if (effective_mask & tag.mask_bit()) != 0
                 && let Some(bm) = self.by_protocol.get(tag.index())
                 && !bm.is_empty()
             {
-                if let Some(acc) = union_acc.as_mut() {
-                    *acc |= bm;
-                } else if let Some(prev) = first_proto {
-                    union_acc = Some(prev | bm);
-                } else {
-                    first_proto = Some(bm);
+                if let Some(slot) = protos.get_mut(proto_count) {
+                    *slot = bm;
+                    proto_count = proto_count.saturating_add(1);
                 }
+                total_proto_len = total_proto_len.saturating_add(bm.len());
             }
         }
+        let allowed = protos.get_mut(..proto_count).unwrap_or(&mut []);
 
-        let Some(mut acc) = union_acc else {
-            let Some(only) = first_proto else {
-                return RoaringBitmap::new();
-            };
-            if let Some(&f0) = active_filters.first() {
-                let mut res = only & f0;
-                for &bm in active_filters.get(1..).unwrap_or(&[]) {
-                    if res.is_empty() {
-                        return res;
-                    }
-                    res &= bm;
-                }
-                return res;
+        match allowed {
+            [] => RoaringBitmap::new(),
+            [only] => Self::intersect_single_protocol(only, active_filters),
+            _ => Self::intersect_multi_protocol(allowed, total_proto_len, active_filters),
+        }
+    }
+
+    fn union_bitmaps(bitmaps: &[&RoaringBitmap]) -> RoaringBitmap {
+        let (Some(&first), Some(&second)) = (bitmaps.first(), bitmaps.get(1)) else {
+            let mut res = RoaringBitmap::new();
+            if let Some(&only) = bitmaps.first() {
+                res |= only;
             }
+            return res;
+        };
+        let mut acc = first | second;
+        for &bm in bitmaps.get(2..).unwrap_or(&[]) {
+            acc |= bm;
+        }
+        acc
+    }
+
+    fn intersect_single_protocol(
+        only: &RoaringBitmap,
+        active_filters: &[&RoaringBitmap],
+    ) -> RoaringBitmap {
+        if active_filters.is_empty() {
             let mut res = RoaringBitmap::new();
             res |= only;
             return res;
+        }
+        let mut terms = [only; 5];
+        let mut count: usize = 1;
+        for &bm in active_filters {
+            if let Some(slot) = terms.get_mut(count) {
+                *slot = bm;
+                count = count.saturating_add(1);
+            }
+        }
+        let slice = terms.get_mut(..count).unwrap_or(&mut []);
+        slice.sort_unstable_by_key(|bm| bm.len());
+        let (Some(&first), Some(&second)) = (slice.first(), slice.get(1)) else {
+            return RoaringBitmap::new();
+        };
+        let mut res = first & second;
+        for &bm in slice.get(2..).unwrap_or(&[]) {
+            if res.is_empty() {
+                return res;
+            }
+            res &= bm;
+        }
+        res
+    }
+
+    fn intersect_multi_protocol(
+        allowed: &mut [&RoaringBitmap],
+        total_proto_len: u64,
+        active_filters: &[&RoaringBitmap],
+    ) -> RoaringBitmap {
+        let Some(&f0) = active_filters.first() else {
+            return Self::union_bitmaps(allowed);
+        };
+        let rest_filters = active_filters.get(1..).unwrap_or(&[]);
+        let f0_len = f0.len();
+
+        // When the allowed protocol subset is smaller than the smallest filter, or when only two
+        // protocols are queried with a dense filter, union-first avoids extra filter allocations.
+        if total_proto_len < f0_len
+            || (allowed.len() == 2
+                && !rest_filters.is_empty()
+                && f0_len.saturating_mul(2) > total_proto_len)
+        {
+            let mut acc = Self::union_bitmaps(allowed);
+            for &bm in active_filters {
+                if acc.is_empty() {
+                    return acc;
+                }
+                acc &= bm;
+            }
+            return acc;
+        }
+
+        // Filter-first: collapse active filters before touching protocol partitions so empty or
+        // selective intersections avoid materializing a full multi-protocol union bitmap.
+        let filter_owned = if rest_filters.is_empty() {
+            None
+        } else {
+            let Some(&f1) = rest_filters.first() else {
+                return RoaringBitmap::new();
+            };
+            let mut f_acc = f0 & f1;
+            for &bm in rest_filters.get(1..).unwrap_or(&[]) {
+                if f_acc.is_empty() {
+                    return f_acc;
+                }
+                f_acc &= bm;
+            }
+            if f_acc.is_empty() {
+                return f_acc;
+            }
+            Some(f_acc)
         };
 
-        for &bm in active_filters {
-            if acc.is_empty() {
-                return acc;
+        let f_ref = filter_owned.as_ref().unwrap_or(f0);
+        let filtered_len = f_ref.len();
+
+        // Selective filter regime: distribute `F ∩ P_i` across protocols sorted largest-first.
+        // Because `out ⊆ F`, `out.len() == filtered_len` proves every pool in `F` has been matched
+        // and preserves strict A-02 union semantics even on malformed bitmaps.
+        if filtered_len.saturating_mul(4) <= total_proto_len {
+            allowed.sort_unstable_by_key(|bm| core::cmp::Reverse(bm.len()));
+            let Some(&first_proto) = allowed.first() else {
+                return RoaringBitmap::new();
+            };
+            let mut out = f_ref & first_proto;
+            for &proto in allowed.get(1..).unwrap_or(&[]) {
+                if out.len() == filtered_len {
+                    break;
+                }
+                let hit = f_ref & proto;
+                if !hit.is_empty() {
+                    out |= hit;
+                }
             }
-            acc &= bm;
+            return out;
         }
+
+        let mut acc = Self::union_bitmaps(allowed);
+        acc &= f_ref;
         acc
     }
 }
@@ -460,6 +564,127 @@ mod pool_bitmaps_from_csr_tests {
         assert!(actual.active_pools.contains(65_535));
         assert!(actual.active_pools.contains(65_536));
         assert!(actual.hook_safe_pools.contains(65_536));
+    }
+
+    fn reference_eligible_pools(
+        bitmaps: &PoolBitmaps,
+        allowed_protocol_mask: u16,
+        filter: SubgraphFilterFlags,
+    ) -> RoaringBitmap {
+        let mut out = RoaringBitmap::new();
+        for tag in PoolKindTag::ALL {
+            if (allowed_protocol_mask & tag.mask_bit()) != 0
+                && let Some(bm) = bitmaps.by_protocol.get(tag.index())
+            {
+                out |= bm;
+            }
+        }
+        if filter.contains(SubgraphFilterFlags::REQUIRE_ACTIVE) {
+            out &= &bitmaps.active_pools;
+        }
+        if filter.contains(SubgraphFilterFlags::REQUIRE_HOOK_SAFE) {
+            out &= &bitmaps.hook_safe_pools;
+        }
+        if filter.contains(SubgraphFilterFlags::REQUIRE_LIQUID_TIER) {
+            out &= &bitmaps.liquid_tier_pools;
+        }
+        if filter.contains(SubgraphFilterFlags::REQUIRE_HUB_INCIDENT) {
+            out &= &bitmaps.touching_hubs;
+        }
+        out
+    }
+
+    #[test]
+    fn eligible_pools_filter_first_matches_reference_across_regimes_and_a02_malformed() {
+        // Build a multi-container snapshot (straddling 65_535/65_536 and 131_071/131_072)
+        // exercising skewed protocols, selective filters, empty filter intersections,
+        // single-protocol, niche-protocol, dense, overlapping-protocol, and A-02 orphan pools.
+        let mut bm = PoolBitmaps::default();
+        let n_pools = 132_000u32;
+        bm.active_pools.insert_range(0..n_pools);
+        bm.hook_safe_pools.insert_range(0..n_pools);
+        for pid in 0..n_pools {
+            let tag_idx = match pid % 100 {
+                0..=39 => 1,
+                40..=64 => 0,
+                65..=79 => 4,
+                80..=87 => 2,
+                _ => usize::try_from(pid).unwrap_or(0) % PoolKindTag::COUNT,
+            };
+            if let Some(proto) = bm.by_protocol.get_mut(tag_idx) {
+                proto.insert(pid);
+            }
+            if pid % 100 == 0 || pid == 65_535 || pid == 65_536 || pid == 131_071 || pid == 131_072
+            {
+                bm.liquid_tier_pools.insert(pid);
+            }
+            if pid % 250 == 0 || pid == 65_536 {
+                bm.touching_hubs.insert(pid);
+            }
+        }
+        // Inject A-02 malformed orphan pools: present in ALL filters, absent from ALL by_protocol.
+        for orphan in [n_pools, n_pools + 1, 200_000] {
+            bm.active_pools.insert(orphan);
+            bm.hook_safe_pools.insert(orphan);
+            bm.liquid_tier_pools.insert(orphan);
+            bm.touching_hubs.insert(orphan);
+        }
+        // Inject a niche protocol with tiny cardinality (< smallest filter) and an overlapping pid.
+        if let Some(niche) = bm.by_protocol.get_mut(PoolKindTag::ShiftedCp.index()) {
+            niche.clear();
+            niche.insert(0);
+            niche.insert(65_536);
+            niche.insert(131_072);
+        }
+
+        let masks = [
+            0u16,
+            PoolKindTag::UniV2.mask_bit(),
+            PoolKindTag::ShiftedCp.mask_bit(),
+            PoolKindTag::UniV2.mask_bit() | PoolKindTag::UniV3.mask_bit(),
+            PoolKindTag::ShiftedCp.mask_bit() | PoolKindTag::Balancer.mask_bit(),
+            PoolKindTag::UniV2.mask_bit()
+                | PoolKindTag::UniV3.mask_bit()
+                | PoolKindTag::AeroCl.mask_bit(),
+            ALL_PROTOCOLS_MASK ^ PoolKindTag::UniV3.mask_bit(),
+            ALL_PROTOCOLS_MASK,
+            u16::MAX,
+        ];
+
+        for mask in masks {
+            for flag_bits in 0u8..16 {
+                let flags = SubgraphFilterFlags::new(flag_bits);
+                let actual = bm.eligible_pools(mask, flags);
+                let expected = reference_eligible_pools(&bm, mask, flags);
+                assert_eq!(
+                    actual, expected,
+                    "eligible_pools mismatch for mask={mask:#06x} flags={flag_bits:#04x}"
+                );
+                assert_eq!(roaring_keccak(&actual), roaring_keccak(&expected));
+                for orphan in [n_pools, n_pools + 1, 200_000] {
+                    assert!(
+                        !actual.contains(orphan),
+                        "A-02 orphan pool {orphan} leaked for mask={mask:#06x} flags={flag_bits:#04x}"
+                    );
+                }
+            }
+        }
+
+        // Disjoint large filters (empty intersection) must short-circuit with exact parity.
+        let mut disjoint = bm;
+        disjoint.liquid_tier_pools.clear();
+        disjoint.touching_hubs.clear();
+        for pid in (0..60_000u32).step_by(2) {
+            disjoint.liquid_tier_pools.insert(pid);
+            disjoint.touching_hubs.insert(pid + 1);
+        }
+        let all_four = SubgraphFilterFlags::new(0x0F);
+        let empty = disjoint.eligible_pools(u16::MAX, all_four);
+        assert!(empty.is_empty());
+        assert_eq!(
+            empty,
+            reference_eligible_pools(&disjoint, u16::MAX, all_four)
+        );
     }
 }
 
