@@ -944,6 +944,47 @@ mod tests {
         );
     }
 
+    type GoldenChunk = Vec<((u8, usize), Vec<u8>)>;
+
+    fn reference_brotli_compress(envelope: &[u8], quality: u8) -> Vec<u8> {
+        let params = BrotliEncoderParams {
+            quality: i32::from(quality),
+            lgwin: 22,
+            ..Default::default()
+        };
+        let mut expected = Vec::new();
+        let mut src = envelope;
+        let expected_len = brotli::BrotliCompress(&mut src, &mut expected, &params)
+            .expect("reference brotli compression must succeed");
+        assert_eq!(expected.len(), expected_len);
+        expected
+    }
+
+    fn verify_brotli_against_reference(envelope: &[u8], quality: u8, expected: &[u8], tag: &str) {
+        let mut actual = Vec::new();
+        let actual_len = compress_nitro_envelope(envelope, &mut actual, quality)
+            .expect("persistent brotli compression must succeed");
+
+        assert_eq!(
+            actual_len,
+            expected.len(),
+            "{tag}: compressed len mismatch at q={quality} (in_len={})",
+            envelope.len()
+        );
+        assert_eq!(
+            actual,
+            expected,
+            "{tag}: compressed bitstream mismatch at q={quality} (in_len={})",
+            envelope.len()
+        );
+        assert_eq!(
+            nitro_brotli_size(envelope, quality),
+            expected.len(),
+            "{tag}: nitro_brotli_size mismatch at q={quality} (in_len={})",
+            envelope.len()
+        );
+    }
+
     #[test]
     fn persistent_brotli_encoder_is_bit_exact_across_all_qualities_and_mixed_sequences() {
         let mut envelopes = varied_tx_envelopes();
@@ -954,69 +995,97 @@ mod tests {
         envelopes.push(vec![0xaa_u8; 65_536]);
         envelopes.push(pseudo_random_bytes(104, 65_536));
 
-        let check_exact = |envelope: &[u8], quality: u8, tag: &str| {
-            let params = BrotliEncoderParams {
-                quality: i32::from(quality),
-                lgwin: 22,
-                ..Default::default()
-            };
-            let mut expected = Vec::new();
-            let mut src = envelope;
-            let expected_len = brotli::BrotliCompress(&mut src, &mut expected, &params)
-                .expect("reference brotli compression must succeed");
-
-            let mut actual = Vec::new();
-            let actual_len = compress_nitro_envelope(envelope, &mut actual, quality)
-                .expect("persistent brotli compression must succeed");
-
-            assert_eq!(
-                actual_len,
-                expected_len,
-                "{tag}: compressed len mismatch at q={quality} (in_len={})",
-                envelope.len()
-            );
-            assert_eq!(
-                actual,
-                expected,
-                "{tag}: compressed bitstream mismatch at q={quality} (in_len={})",
-                envelope.len()
-            );
-            assert_eq!(
-                nitro_brotli_size(envelope, quality),
-                expected_len,
-                "{tag}: nitro_brotli_size mismatch at q={quality} (in_len={})",
-                envelope.len()
-            );
-        };
-
-        // Sweep all 12 Brotli quality levels across empty, tiny, 256B, 4KB, and 64KB payloads.
+        // Sweep all 12 Brotli quality levels across empty, tiny, 256B, 4KB, and 64KB payloads
+        // in parallel (longest quality/size jobs first) while caching each reference bitstream
+        // for the sequential mixed-quality bleed test below.
+        let mut jobs: Vec<(u8, usize)> = Vec::new();
         for quality in 0_u8..=11 {
             for (idx, envelope) in envelopes.iter().enumerate() {
                 if quality >= 10 && envelope.len() > 4097 {
                     continue;
                 }
-                check_exact(envelope, quality, &format!("sweep[{idx}]"));
+                jobs.push((quality, idx));
+            }
+        }
+        // Schedule heaviest (highest quality, largest payload) jobs first to minimize critical path.
+        jobs.sort_by(|&(qa, ia), &(qb, ib)| {
+            let la = envelopes.get(ia).map_or(0, Vec::len);
+            let lb = envelopes.get(ib).map_or(0, Vec::len);
+            let cost_a = lb.saturating_mul(usize::from(qb).saturating_add(1));
+            let cost_b = la.saturating_mul(usize::from(qa).saturating_add(1));
+            cost_a
+                .cmp(&cost_b)
+                .then_with(|| qb.cmp(&qa))
+                .then_with(|| lb.cmp(&la))
+        });
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(12)
+            .min(jobs.len().max(1));
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let jobs_ref = jobs.as_slice();
+        let envelopes_ref = envelopes.as_slice();
+
+        let golden_chunks: Vec<GoldenChunk> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let pos = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(quality, idx)) = jobs_ref.get(pos) else {
+                            break;
+                        };
+                        let envelope = envelopes_ref.get(idx).expect("valid sweep envelope index");
+                        let expected = reference_brotli_compress(envelope, quality);
+                        verify_brotli_against_reference(
+                            envelope,
+                            quality,
+                            &expected,
+                            &format!("sweep[{idx}]"),
+                        );
+                        local.push(((quality, idx), expected));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("brotli parity worker panicked"))
+                .collect()
+        });
+
+        let mut golden = std::collections::BTreeMap::new();
+        for chunk in golden_chunks {
+            for (key, expected) in chunk {
+                golden.insert(key, expected);
             }
         }
 
-        // Back-to-back mixed-quality interleaved sequence verifying zero stale hasher bleed.
+        // Back-to-back mixed-quality interleaved sequence on one thread verifying zero stale
+        // hasher bleed across every quality transition against the exact reference bitstreams.
         let mixed_qualities = [9_u8, 4, 11, 0, 9, 6, 10, 2, 1, 9, 5, 8, 7, 3, 4, 9];
         for (step, &quality) in mixed_qualities.iter().enumerate() {
-            let env_a = envelopes
-                .get(step % envelopes.len())
-                .expect("valid mixed_a index");
-            let env_b = envelopes
-                .get((step + 7) % envelopes.len())
-                .expect("valid mixed_b index");
-            if quality >= 10 && (env_a.len() > 4097 || env_b.len() > 4097) {
-                let small_a = envelopes.get(7).expect("envelope 7");
-                let small_b = envelopes.get(13).expect("envelope 13");
-                check_exact(small_a, quality, &format!("mixed_a[{step}]"));
-                check_exact(small_b, quality, &format!("mixed_b[{step}]"));
+            let idx_a = step % envelopes.len();
+            let idx_b = (step + 7) % envelopes.len();
+            let env_a = envelopes.get(idx_a).expect("valid mixed_a index");
+            let env_b = envelopes.get(idx_b).expect("valid mixed_b index");
+            let (use_a, use_b) = if quality >= 10 && (env_a.len() > 4097 || env_b.len() > 4097) {
+                (7usize, 13usize)
             } else {
-                check_exact(env_a, quality, &format!("mixed_a[{step}]"));
-                check_exact(env_b, quality, &format!("mixed_b[{step}]"));
-            }
+                (idx_a, idx_b)
+            };
+            let slice_a = envelopes.get(use_a).expect("envelope a");
+            let slice_b = envelopes.get(use_b).expect("envelope b");
+            let exp_a = golden
+                .get(&(quality, use_a))
+                .expect("cached reference bitstream a");
+            let exp_b = golden
+                .get(&(quality, use_b))
+                .expect("cached reference bitstream b");
+            verify_brotli_against_reference(slice_a, quality, exp_a, &format!("mixed_a[{step}]"));
+            verify_brotli_against_reference(slice_b, quality, exp_b, &format!("mixed_b[{step}]"));
         }
     }
 
