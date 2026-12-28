@@ -118,6 +118,8 @@ jobs:
           echo "Docs smoke test PASS (all HTML, .md, llms*.txt, JSON, OpenAPI, and rustdoc endpoints verified)."
 
       - name: Upload GitHub Pages Artifact
+        # Only main deploys. Keep manual artifacts available for inspection.
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
         with:
           path: apps/docs/docs/dist/public
