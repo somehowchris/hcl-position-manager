@@ -3412,9 +3412,49 @@ proptest! {
     }
 }
 
+/// Executes a single proptest case or shrink evaluation inside `catch_unwind`, converting panics
+/// (such as `.expect(...)` or `assert!(...)` failures) into `Err("panicked: ...")` while
+/// resetting worker scratch state so subsequent evaluations never observe a half-mutated worker.
+fn run_case_catching_panic<W, V, Init, Check>(
+    worker: &mut W,
+    init_worker: &Init,
+    check: &Check,
+    val: &V,
+) -> Result<(), String>
+where
+    Init: Fn() -> W,
+    Check: Fn(&mut W, &V) -> Result<(), String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(worker, val))) {
+        Ok(result) => result,
+        Err(payload) => {
+            *worker = init_worker();
+            let cell = std::cell::Cell::new(Some(payload));
+            let mut extract_runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+                max_shrink_iters: 0,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            });
+            let reason = match extract_runner.run_one(Just(()), |()| {
+                if let Some(p) = cell.take() {
+                    std::panic::resume_unwind(p);
+                }
+                Ok(())
+            }) {
+                Err(
+                    proptest::test_runner::TestError::Fail(reason, ())
+                    | proptest::test_runner::TestError::Abort(reason),
+                ) => reason.to_string(),
+                Ok(_) => String::from("<unknown panic value>"),
+            };
+            Err(format!("panicked: {reason}"))
+        }
+    }
+}
+
 /// Runs `cases` deterministically generated `proptest` inputs across a bounded worker pool
 /// (one reused `W` per worker thread) and shrinks the lowest-index failing `ValueTree` if any
-/// assertion fails. Returns `Ok(())` when all cases pass, or `Err(message)` on failure.
+/// assertion fails or panics. Returns `Ok(())` when all cases pass, or `Err(message)` on failure.
 fn run_proptest_cases_parallel<S, W, Init, Check, Weight>(
     cases: u32,
     strategy: S,
@@ -3484,7 +3524,8 @@ where
                     let Some(val) = values_ref.get(case_idx) else {
                         continue;
                     };
-                    if let Err(err) = check_ref(&mut worker, val) {
+                    if let Err(err) = run_case_catching_panic(&mut worker, init_ref, check_ref, val)
+                    {
                         local_failures.push((case_idx, err));
                     }
                 }
@@ -3505,18 +3546,24 @@ where
         let mut worker = init_worker();
         if let Some(tree) = trees.get_mut(case_idx) {
             let mut best = tree.current();
-            while tree.simplify() {
-                let candidate = tree.current();
-                if let Err(shrunk_err) = check(&mut worker, &candidate) {
-                    best = candidate;
-                    err = shrunk_err;
-                } else {
-                    while tree.complicate() {
-                        let c = tree.current();
-                        if let Err(shrunk_err) = check(&mut worker, &c) {
-                            best = c;
+            let max_shrink_iters = runner.config().max_shrink_iters();
+            let mut shrink_iters = 0u32;
+            if tree.simplify() {
+                while shrink_iters < max_shrink_iters {
+                    shrink_iters = shrink_iters.saturating_add(1);
+                    let candidate = tree.current();
+                    match run_case_catching_panic(&mut worker, &init_worker, &check, &candidate) {
+                        Err(shrunk_err) => {
+                            best = candidate;
                             err = shrunk_err;
-                            break;
+                            if !tree.simplify() {
+                                break;
+                            }
+                        }
+                        Ok(()) => {
+                            if !tree.complicate() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -3528,6 +3575,140 @@ where
         return Err(format!("proptest case #{case_idx} failed: {err}"));
     }
     Ok(())
+}
+
+#[test]
+fn parallel_proptest_preserves_case_index_shrinks_and_reports_panics() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use proptest::num::u64::BinarySearch;
+    use proptest::strategy::{NewTree, Strategy, ValueTree};
+    use proptest::test_runner::TestRunner;
+
+    #[derive(Debug)]
+    struct IndexedShrinkStrategy {
+        next_idx: AtomicUsize,
+        start: u64,
+    }
+
+    struct IndexedShrinkTree {
+        idx: usize,
+        val: BinarySearch,
+    }
+
+    impl ValueTree for IndexedShrinkTree {
+        type Value = (usize, u64);
+
+        fn current(&self) -> Self::Value {
+            (self.idx, self.val.current())
+        }
+
+        fn simplify(&mut self) -> bool {
+            self.val.simplify()
+        }
+
+        fn complicate(&mut self) -> bool {
+            self.val.complicate()
+        }
+    }
+
+    impl Strategy for IndexedShrinkStrategy {
+        type Tree = IndexedShrinkTree;
+        type Value = (usize, u64);
+
+        fn new_tree(&self, _runner: &mut TestRunner) -> NewTree<Self> {
+            let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+            Ok(IndexedShrinkTree {
+                idx,
+                val: BinarySearch::new(self.start),
+            })
+        }
+    }
+
+    // Formatted `String` panic (such as `.expect(...)` / `assert!(..., "...")`) on case #3 must:
+    // - retain exact `case_idx = 3` (beating a later non-panic `Err` on case #4 despite LPT order),
+    // - reset mutated worker scratch state after unwinding,
+    // - shrink `1_000` down to the exact minimal failing input `42`, and
+    // - surface the shrunk panic message.
+    let err = run_proptest_cases_parallel(
+        16,
+        IndexedShrinkStrategy {
+            next_idx: AtomicUsize::new(0),
+            start: 1_000,
+        },
+        || 0u64,
+        |&(idx, _)| if idx == 4 { 100 } else { 1 },
+        |worker, &(idx, v)| {
+            if *worker != 0 {
+                return Err(format!(
+                    "stale worker state leaked after panic: {}",
+                    *worker
+                ));
+            }
+            if idx == 3 && v >= 42 {
+                *worker = 999;
+                assert!(v < 42, "threshold breached at v={v}");
+            }
+            if idx == 4 {
+                return Err(String::from("later non-panic failure"));
+            }
+            Ok(())
+        },
+    )
+    .expect_err("panicking case must return Err with shrunk counterexample");
+
+    assert_eq!(
+        err, "proptest case #3 failed on (3, 42): panicked: threshold breached at v=42",
+        "panicking case must preserve exact case_idx, shrink to minimal input, and report panic reason"
+    );
+
+    // Static `&'static str` panic payload (from `assert!(..., "literal")`) must also shrink
+    // cleanly and preserve its exact message.
+    let static_err = run_proptest_cases_parallel(
+        8,
+        IndexedShrinkStrategy {
+            next_idx: AtomicUsize::new(0),
+            start: 500,
+        },
+        || (),
+        |&(idx, _)| idx,
+        |(), &(idx, v)| {
+            assert!(!(idx == 2 && v >= 7), "static route failure");
+            Ok(())
+        },
+    )
+    .expect_err("static panic case must return Err");
+
+    assert_eq!(
+        static_err,
+        "proptest case #2 failed on (2, 7): panicked: static route failure"
+    );
+
+    // `.expect(...)` panic (matching `route_v2(...).expect("route")` / `single_outcome(...).expect("conserves")`)
+    // must also preserve `case_idx`, shrink to minimal input, and surface the `.expect` reason.
+    let expect_err = run_proptest_cases_parallel(
+        8,
+        IndexedShrinkStrategy {
+            next_idx: AtomicUsize::new(0),
+            start: 200,
+        },
+        || (),
+        |&(idx, _)| idx,
+        |(), &(idx, v)| {
+            let route_res: Result<u64, &str> = if idx == 1 && v >= 13 {
+                Err("insufficient liquidity")
+            } else {
+                Ok(v)
+            };
+            let _ = route_res.expect("route");
+            Ok(())
+        },
+    )
+    .expect_err("expect panic case must return Err");
+
+    assert_eq!(
+        expect_err,
+        "proptest case #1 failed on (1, 13): panicked: route: \"insufficient liquidity\""
+    );
 }
 
 #[test]
