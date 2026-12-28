@@ -110,6 +110,10 @@ jobs:
     runs-on: ${{ matrix.platform_key == 'macos' && 'macos-15' || matrix.platform_key == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
     env:
       APP_DIR: ${{ matrix.platform_key == 'macos' && 'apps/apple' || 'apps/desktop' }}
+      # Run Cargo from the repo root. Linux and Windows can reuse matching
+      # dependencies in the desktop cache while each workspace keeps its own
+      # binaries. macOS builds the desktop app with Xcode, so keep its layout.
+      CARGO_BUILD_BUILD_DIR: ${{ matrix.platform_key == 'macos' && 'tools/native-harness/target' || 'apps/desktop/target' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
