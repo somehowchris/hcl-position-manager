@@ -11,10 +11,14 @@
 //! - **Honesty Rule:** When `exit_available == false` (`Locked` / `NoExecutableRoute`), renders
 //!   `"Exit unavailable"` and NEVER substitutes the accounting mark!
 
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use hpm_app_core::format::log_exit_gap_position_bps;
 use hpm_desktop_theme::{DesktopTheme, GlacierPalette, GlacierSymbol};
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Canvas, Geometry, LineDash, Path, Stroke, Text};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Background, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
@@ -317,6 +321,27 @@ pub fn firn_ice_bar_with_staleness<'a, Message: 'a>(
     .into()
 }
 
+#[derive(Default)]
+struct CachedFirnCanvasState {
+    cache: canvas::Cache,
+    last_key: Cell<Option<u64>>,
+}
+
+fn hash_firn_palette(p: &GlacierPalette, h: &mut DefaultHasher) {
+    p.config.hash(h);
+    p.canvas.hex.hash(h);
+    p.well.hex.hash(h);
+    p.ink_2.hex.hash(h);
+    p.ink_3.hex.hash(h);
+    p.line_control.hex.hash(h);
+    p.lagoon_mark.hex.hash(h);
+    p.lagoon_ink.hex.hash(h);
+    p.saffron_mark.hex.hash(h);
+    p.saffron_ink.hex.hash(h);
+    p.garnet_mark.hex.hash(h);
+    p.garnet_ink.hex.hash(h);
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LogGapRulerProgram {
     palette: GlacierPalette,
@@ -326,152 +351,175 @@ struct LogGapRulerProgram {
     dimmed: bool,
 }
 
+impl LogGapRulerProgram {
+    fn cache_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.gap_bps.hash(&mut h);
+        self.mandate_cap_bps.hash(&mut h);
+        self.compact.hash(&mut h);
+        self.dimmed.hash(&mut h);
+        hash_firn_palette(&self.palette, &mut h);
+        h.finish()
+    }
+}
+
 impl<Message> canvas::Program<Message> for LogGapRulerProgram {
-    type State = ();
+    type State = CachedFirnCanvasState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let p = &self.palette;
-        let w = bounds.width.max(48.0);
-        let h = bounds.height.max(14.0);
-        let pad_x = if self.compact { 6.0 } else { 14.0 };
-        let span = (w - pad_x * 2.0).max(20.0);
-        let axis_y = if self.compact { h * 0.5 } else { 28.0 };
+        let key = self.cache_key();
+        if state.last_key.get() != Some(key) {
+            state.cache.clear();
+            state.last_key.set(Some(key));
+        }
 
-        // Subtle base horizontal track
-        frame.stroke(
-            &Path::line(Point::new(pad_x, axis_y), Point::new(pad_x + span, axis_y)),
-            Stroke::default()
-                .with_color(to_iced(p.line_control))
-                .with_width(if self.compact { 1.0 } else { 1.5 }),
-        );
+        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
+            let p = &self.palette;
+            let w = bounds.width.max(48.0);
+            let h = bounds.height.max(14.0);
+            let pad_x = if self.compact { 6.0 } else { 14.0 };
+            let span = (w - pad_x * 2.0).max(20.0);
+            let axis_y = if self.compact { h * 0.5 } else { 28.0 };
 
-        // 5 fixed logarithmic decade ticks: 1 bps | 10 bps | 1% | 10% | 100%
-        let decades: [(u32, &str); 5] = [
-            (1, "1 bps"),
-            (10, "10 bps"),
-            (100, "1%"),
-            (1_000, "10%"),
-            (10_000, "100%"),
-        ];
-        let tick_stroke = Stroke::default()
-            .with_color(to_iced(p.line_control))
-            .with_width(1.0);
-        for (idx, (bps, lbl)) in decades.iter().enumerate() {
-            let x = pad_x + span * log_ruler_unit_x(*bps);
-            let half_t = if self.compact { 3.0 } else { 5.0 };
+            // Subtle base horizontal track
             frame.stroke(
-                &Path::line(
-                    Point::new(x, axis_y - half_t),
-                    Point::new(x, axis_y + half_t),
-                ),
-                tick_stroke,
+                &Path::line(Point::new(pad_x, axis_y), Point::new(pad_x + span, axis_y)),
+                Stroke::default()
+                    .with_color(to_iced(p.line_control))
+                    .with_width(if self.compact { 1.0 } else { 1.5 }),
+            );
+
+            // 5 fixed logarithmic decade ticks batched into 1 Path: 1 bps | 10 bps | 1% | 10% | 100%
+            let decades: [(u32, &str); 5] = [
+                (1, "1 bps"),
+                (10, "10 bps"),
+                (100, "1%"),
+                (1_000, "10%"),
+                (10_000, "100%"),
+            ];
+            let half_t = if self.compact { 3.0 } else { 5.0 };
+            let ticks_path = Path::new(|b| {
+                for &(bps, _) in &decades {
+                    let x = pad_x + span * log_ruler_unit_x(bps);
+                    b.move_to(Point::new(x, axis_y - half_t));
+                    b.line_to(Point::new(x, axis_y + half_t));
+                }
+            });
+            frame.stroke(
+                &ticks_path,
+                Stroke::default()
+                    .with_color(to_iced(p.line_control))
+                    .with_width(1.0),
             );
             if !self.compact {
-                let lx = match idx {
-                    0 => x,
-                    1 => (x - 20.0).max(pad_x),
-                    2 => x - 7.0,
-                    3 => x - 11.0,
-                    _ => (x - 28.0).max(pad_x),
+                for (idx, &(bps, lbl)) in decades.iter().enumerate() {
+                    let x = pad_x + span * log_ruler_unit_x(bps);
+                    let lx = match idx {
+                        0 => x,
+                        1 => (x - 20.0).max(pad_x),
+                        2 => x - 7.0,
+                        3 => x - 11.0,
+                        _ => (x - 28.0).max(pad_x),
+                    };
+                    frame.fill_text(Text {
+                        content: lbl.to_owned(),
+                        position: Point::new(lx, axis_y + 10.0),
+                        color: to_iced(p.ink_3),
+                        size: 11.0.into(),
+                        font: font_mono(),
+                        ..Text::default()
+                    });
+                }
+            }
+
+            // Dashed `╎` risk_mandate cap tick via native LineDash
+            let cap_x = pad_x + span * log_ruler_unit_x(self.mandate_cap_bps.max(1));
+            let cap_color = if self.dimmed {
+                to_iced(p.ink_3)
+            } else {
+                to_iced(p.saffron_ink)
+            };
+            let cap_top = if self.compact { 1.5 } else { 16.0 };
+            let cap_bot = if self.compact { h - 1.5 } else { axis_y + 8.0 };
+            frame.stroke(
+                &Path::line(Point::new(cap_x, cap_top), Point::new(cap_x, cap_bot)),
+                Stroke {
+                    width: 1.5,
+                    line_dash: LineDash {
+                        segments: &[2.8, 2.0],
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                }
+                .with_color(cap_color),
+            );
+            if !self.compact {
+                let cap_label = format!("cap: {} bps", self.mandate_cap_bps);
+                let est_w = f32::from(u16::try_from(cap_label.len()).unwrap_or(12)) * 6.7;
+                let cap_lx = if cap_x + 6.0 + est_w <= w - pad_x {
+                    cap_x + 6.0
+                } else {
+                    (cap_x - 6.0 - est_w).max(pad_x)
                 };
                 frame.fill_text(Text {
-                    content: (*lbl).to_owned(),
-                    position: Point::new(lx, axis_y + 10.0),
-                    color: to_iced(p.ink_3),
+                    content: cap_label,
+                    position: Point::new(cap_lx, 1.0),
+                    color: cap_color,
                     size: 11.0.into(),
                     font: font_mono(),
                     ..Text::default()
                 });
             }
-        }
 
-        // Dashed `╎` risk_mandate cap tick — strictly below the top label band so the tick line
-        // can NEVER overprint its own `cap: N bps` label!
-        let cap_x = pad_x + span * log_ruler_unit_x(self.mandate_cap_bps.max(1));
-        let cap_color = if self.dimmed {
-            to_iced(p.ink_3)
-        } else {
-            to_iced(p.saffron_ink)
-        };
-        let cap_stroke = Stroke::default().with_color(cap_color).with_width(1.5);
-        let cap_top = if self.compact { 1.5 } else { 16.0 };
-        let cap_bot = if self.compact { h - 1.5 } else { axis_y + 8.0 };
-        let mut cy = cap_top;
-        while cy < cap_bot {
-            let cy_end = (cy + 2.8).min(cap_bot);
-            frame.stroke(
-                &Path::line(Point::new(cap_x, cy), Point::new(cap_x, cy_end)),
-                cap_stroke,
-            );
-            cy += 4.8;
-        }
-        if !self.compact {
-            let cap_label = format!("cap: {} bps", self.mandate_cap_bps);
-            let est_w = f32::from(u16::try_from(cap_label.len()).unwrap_or(12)) * 6.7;
-            let cap_lx = if cap_x + 6.0 + est_w <= w - pad_x {
-                cap_x + 6.0
+            // Filled active bar from 1 bps origin to gap dot
+            let gap_x = pad_x + span * log_ruler_unit_x(self.gap_bps.max(1));
+            let (dot_fill, dot_stroke) = if self.dimmed {
+                (to_iced(p.ink_3).scale_alpha(0.55), to_iced(p.ink_3))
+            } else if self.gap_bps > self.mandate_cap_bps {
+                (to_iced(p.garnet_mark), to_iced(p.garnet_ink))
+            } else if self.gap_bps >= self.mandate_cap_bps.saturating_mul(75) / 100 {
+                (to_iced(p.saffron_mark), to_iced(p.saffron_ink))
             } else {
-                (cap_x - 6.0 - est_w).max(pad_x)
+                (to_iced(p.lagoon_mark), to_iced(p.lagoon_ink))
             };
-            frame.fill_text(Text {
-                content: cap_label,
-                position: Point::new(cap_lx, 1.0),
-                color: cap_color,
-                size: 11.0.into(),
-                font: font_mono(),
-                ..Text::default()
-            });
-        }
+            if gap_x > pad_x {
+                frame.stroke(
+                    &Path::line(Point::new(pad_x, axis_y), Point::new(gap_x, axis_y)),
+                    Stroke::default()
+                        .with_color(dot_fill)
+                        .with_width(if self.compact { 2.4 } else { 3.2 }),
+                );
+            }
 
-        // Filled active bar from 1 bps origin to gap dot
-        let gap_x = pad_x + span * log_ruler_unit_x(self.gap_bps.max(1));
-        let (dot_fill, dot_stroke) = if self.dimmed {
-            (to_iced(p.ink_3).scale_alpha(0.55), to_iced(p.ink_3))
-        } else if self.gap_bps > self.mandate_cap_bps {
-            (to_iced(p.garnet_mark), to_iced(p.garnet_ink))
-        } else if self.gap_bps >= self.mandate_cap_bps.saturating_mul(75) / 100 {
-            (to_iced(p.saffron_mark), to_iced(p.saffron_ink))
-        } else {
-            (to_iced(p.lagoon_mark), to_iced(p.lagoon_ink))
-        };
-        if gap_x > pad_x {
-            frame.stroke(
-                &Path::line(Point::new(pad_x, axis_y), Point::new(gap_x, axis_y)),
-                Stroke::default()
-                    .with_color(dot_fill)
-                    .with_width(if self.compact { 2.4 } else { 3.2 }),
-            );
-        }
+            // `●` exit-gap dot (or `◆` diamond when breaching cap for color-independent shape cue!)
+            let r = if self.compact { 3.6 } else { 5.2 };
+            if self.gap_bps > self.mandate_cap_bps {
+                let d = Path::new(|b| {
+                    b.move_to(Point::new(gap_x, axis_y - r - 0.8));
+                    b.line_to(Point::new(gap_x + r + 0.8, axis_y));
+                    b.line_to(Point::new(gap_x, axis_y + r + 0.8));
+                    b.line_to(Point::new(gap_x - r - 0.8, axis_y));
+                    b.close();
+                });
+                frame.fill(&d, dot_fill);
+                frame.stroke(&d, Stroke::default().with_color(dot_stroke).with_width(1.3));
+            } else {
+                frame.fill(&Path::circle(Point::new(gap_x, axis_y), r), dot_fill);
+                frame.stroke(
+                    &Path::circle(Point::new(gap_x, axis_y), r),
+                    Stroke::default().with_color(dot_stroke).with_width(1.3),
+                );
+            }
+        });
 
-        // `●` exit-gap dot (or `◆` diamond when breaching cap for color-independent shape cue!)
-        let r = if self.compact { 3.6 } else { 5.2 };
-        if self.gap_bps > self.mandate_cap_bps {
-            let d = Path::new(|b| {
-                b.move_to(Point::new(gap_x, axis_y - r - 0.8));
-                b.line_to(Point::new(gap_x + r + 0.8, axis_y));
-                b.line_to(Point::new(gap_x, axis_y + r + 0.8));
-                b.line_to(Point::new(gap_x - r - 0.8, axis_y));
-                b.close();
-            });
-            frame.fill(&d, dot_fill);
-            frame.stroke(&d, Stroke::default().with_color(dot_stroke).with_width(1.3));
-        } else {
-            frame.fill(&Path::circle(Point::new(gap_x, axis_y), r), dot_fill);
-            frame.stroke(
-                &Path::circle(Point::new(gap_x, axis_y), r),
-                Stroke::default().with_color(dot_stroke).with_width(1.3),
-            );
-        }
-
-        vec![frame.into_geometry()]
+        vec![geometry]
     }
 }
 
@@ -484,141 +532,252 @@ struct FirnIceCanvasProgram {
     dimmed: bool,
 }
 
+impl FirnIceCanvasProgram {
+    fn cache_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.is_dark.hash(&mut h);
+        self.gap_bps.hash(&mut h);
+        self.exit_available.hash(&mut h);
+        self.dimmed.hash(&mut h);
+        hash_firn_palette(&self.palette, &mut h);
+        h.finish()
+    }
+}
+
 impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
-    type State = ();
+    type State = CachedFirnCanvasState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let p = &self.palette;
-        let w = bounds.width.max(1.0);
-
-        let firn_y = 2.0;
-        let bar_h = 20.0;
-        frame.fill_rectangle(
-            Point::new(0.0, firn_y),
-            Size::new(w, bar_h),
-            to_iced(p.canvas),
-        );
-        let dot_alpha_1 = if self.is_dark { 0.82 } else { 0.48 };
-        let dot_alpha_2 = if self.is_dark { 0.72 } else { 0.38 };
-        let dot_c1 = to_iced(p.ink_2).scale_alpha(dot_alpha_1);
-        let dot_c2 = to_iced(p.ink_3).scale_alpha(dot_alpha_2);
-
-        let mut x = 2.0_f32;
-        while x < w - 1.0 {
-            let mut y = firn_y + 2.0;
-            while y < firn_y + bar_h - 1.0 {
-                frame.fill(&Path::circle(Point::new(x, y), 1.0), dot_c1);
-                if x + 3.0 < w - 1.0 && y + 3.0 < firn_y + bar_h - 1.0 {
-                    frame.fill(&Path::circle(Point::new(x + 3.0, y + 3.0), 0.85), dot_c2);
-                }
-                y += 6.0;
-            }
-            x += 6.0;
+        let key = self.cache_key();
+        if state.last_key.get() != Some(key) {
+            state.cache.clear();
+            state.last_key.set(Some(key));
         }
-        frame.stroke(
-            &Path::rectangle(
-                Point::new(0.5, firn_y + 0.5),
-                Size::new(w - 1.0, bar_h - 1.0),
-            ),
-            Stroke::default()
-                .with_color(to_iced(p.line_control))
-                .with_width(1.0),
-        );
 
-        let ice_y = firn_y + bar_h + 7.0;
-        if self.exit_available {
-            let gap_frac =
-                f32::from(u16::try_from(self.gap_bps.min(10_000)).unwrap_or(10_000)) / 10_000.0;
-            let ice_w = (w * (1.0 - gap_frac)).clamp(0.0, w);
-            let gap_w = (w - ice_w).max(0.0);
+        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
+            let p = &self.palette;
+            let w = bounds.width.max(1.0);
 
-            let (ice_fill, ice_stroke) = if self.dimmed {
-                (to_iced(p.ink_3).scale_alpha(0.32), to_iced(p.line_control))
-            } else {
-                (to_iced(p.lagoon_mark), to_iced(p.lagoon_ink))
-            };
-            frame.fill_rectangle(Point::new(0.0, ice_y), Size::new(ice_w, bar_h), ice_fill);
-            frame.stroke(
-                &Path::rectangle(
-                    Point::new(0.5, ice_y + 0.5),
-                    Size::new((ice_w - 1.0).max(0.0), bar_h - 1.0),
-                ),
-                Stroke::default().with_color(ice_stroke).with_width(1.0),
+            let firn_y = 2.0;
+            let bar_h = 20.0;
+            frame.fill_rectangle(
+                Point::new(0.0, firn_y),
+                Size::new(w, bar_h),
+                to_iced(p.canvas),
             );
+            let dot_alpha_1 = if self.is_dark { 0.82 } else { 0.48 };
+            let dot_alpha_2 = if self.is_dark { 0.72 } else { 0.38 };
+            let dot_c1 = to_iced(p.ink_2).scale_alpha(dot_alpha_1);
+            let dot_c2 = to_iced(p.ink_3).scale_alpha(dot_alpha_2);
 
-            if gap_w >= 1.5 {
-                frame.fill_rectangle(
-                    Point::new(ice_w, ice_y),
-                    Size::new(gap_w, bar_h),
-                    to_iced(p.well),
-                );
-                let hatch_stroke = Stroke::default()
-                    .with_color(to_iced(p.ink_3))
-                    .with_width(1.25);
-                let mut hx = ice_w - bar_h;
-                while hx < w + bar_h {
-                    let x0 = hx.max(ice_w);
-                    let y0 = ice_y + (x0 - hx);
-                    let x1 = (hx + bar_h).min(w);
-                    let y1 = ice_y + (x1 - hx);
-                    if x1 > x0 && y0 <= ice_y + bar_h && y1 >= ice_y {
-                        frame.stroke(
-                            &Path::line(Point::new(x0, y0), Point::new(x1, y1)),
-                            hatch_stroke,
+            // Render crisp 1–2px Firn stipple grain with fast non-AA pixel rects (zero Bézier
+            // flattening / scanline AA overhead; cached cleanly inside `canvas::Cache`!)
+            let mut x = 2.0_f32;
+            while x < w - 1.0 {
+                let mut y = firn_y + 2.0;
+                while y < firn_y + bar_h - 1.0 {
+                    frame.fill_rectangle(
+                        Point::new(x - 0.85, y - 0.85),
+                        Size::new(1.7, 1.7),
+                        dot_c1,
+                    );
+                    if x + 3.0 < w - 1.0 && y + 3.0 < firn_y + bar_h - 1.0 {
+                        frame.fill_rectangle(
+                            Point::new(x + 2.25, y + 2.25),
+                            Size::new(1.5, 1.5),
+                            dot_c2,
                         );
                     }
-                    hx += 6.0;
+                    y += 6.0;
                 }
+                x += 6.0;
             }
-
-            let tick_y0 = ice_y + bar_h + 2.0;
-            let tick_y1 = tick_y0 + 6.0;
-            let tick_stroke = Stroke::default()
-                .with_color(to_iced(p.line_control))
-                .with_width(1.0);
-            frame.stroke(
-                &Path::line(Point::new(0.5, tick_y0), Point::new(0.5, tick_y1)),
-                tick_stroke,
-            );
-            frame.stroke(
-                &Path::line(
-                    Point::new(ice_w.max(1.0), tick_y0),
-                    Point::new(ice_w.max(1.0), tick_y1),
-                ),
-                tick_stroke,
-            );
-            frame.stroke(
-                &Path::line(Point::new(w - 0.5, tick_y0), Point::new(w - 0.5, tick_y1)),
-                tick_stroke,
-            );
-            frame.stroke(
-                &Path::line(
-                    Point::new(0.5, tick_y1 - 3.0),
-                    Point::new(w - 0.5, tick_y1 - 3.0),
-                ),
-                tick_stroke,
-            );
-        } else {
-            frame.fill_rectangle(Point::new(0.0, ice_y), Size::new(w, bar_h), to_iced(p.well));
             frame.stroke(
                 &Path::rectangle(
-                    Point::new(0.5, ice_y + 0.5),
+                    Point::new(0.5, firn_y + 0.5),
                     Size::new(w - 1.0, bar_h - 1.0),
                 ),
                 Stroke::default()
                     .with_color(to_iced(p.line_control))
                     .with_width(1.0),
             );
-        }
 
-        vec![frame.into_geometry()]
+            let ice_y = firn_y + bar_h + 7.0;
+            if self.exit_available {
+                let gap_frac =
+                    f32::from(u16::try_from(self.gap_bps.min(10_000)).unwrap_or(10_000)) / 10_000.0;
+                let ice_w = (w * (1.0 - gap_frac)).clamp(0.0, w);
+                let gap_w = (w - ice_w).max(0.0);
+
+                let (ice_fill, ice_stroke) = if self.dimmed {
+                    (to_iced(p.ink_3).scale_alpha(0.32), to_iced(p.line_control))
+                } else {
+                    (to_iced(p.lagoon_mark), to_iced(p.lagoon_ink))
+                };
+                frame.fill_rectangle(Point::new(0.0, ice_y), Size::new(ice_w, bar_h), ice_fill);
+                frame.stroke(
+                    &Path::rectangle(
+                        Point::new(0.5, ice_y + 0.5),
+                        Size::new((ice_w - 1.0).max(0.0), bar_h - 1.0),
+                    ),
+                    Stroke::default().with_color(ice_stroke).with_width(1.0),
+                );
+
+                if gap_w >= 1.5 {
+                    frame.fill_rectangle(
+                        Point::new(ice_w, ice_y),
+                        Size::new(gap_w, bar_h),
+                        to_iced(p.well),
+                    );
+                    let hatch_path = Path::new(|b| {
+                        let mut hx = ice_w - bar_h;
+                        while hx < w + bar_h {
+                            let x0 = hx.max(ice_w);
+                            let y0 = ice_y + (x0 - hx);
+                            let x1 = (hx + bar_h).min(w);
+                            let y1 = ice_y + (x1 - hx);
+                            if x1 > x0 && y0 <= ice_y + bar_h && y1 >= ice_y {
+                                b.move_to(Point::new(x0, y0));
+                                b.line_to(Point::new(x1, y1));
+                            }
+                            hx += 6.0;
+                        }
+                    });
+                    frame.stroke(
+                        &hatch_path,
+                        Stroke::default()
+                            .with_color(to_iced(p.ink_3))
+                            .with_width(1.25),
+                    );
+                }
+
+                let tick_y0 = ice_y + bar_h + 2.0;
+                let tick_y1 = tick_y0 + 6.0;
+                let ticks_path = Path::new(|b| {
+                    b.move_to(Point::new(0.5, tick_y0));
+                    b.line_to(Point::new(0.5, tick_y1));
+                    b.move_to(Point::new(ice_w.max(1.0), tick_y0));
+                    b.line_to(Point::new(ice_w.max(1.0), tick_y1));
+                    b.move_to(Point::new(w - 0.5, tick_y0));
+                    b.line_to(Point::new(w - 0.5, tick_y1));
+                    b.move_to(Point::new(0.5, tick_y1 - 3.0));
+                    b.line_to(Point::new(w - 0.5, tick_y1 - 3.0));
+                });
+                frame.stroke(
+                    &ticks_path,
+                    Stroke::default()
+                        .with_color(to_iced(p.line_control))
+                        .with_width(1.0),
+                );
+            } else {
+                frame.fill_rectangle(Point::new(0.0, ice_y), Size::new(w, bar_h), to_iced(p.well));
+                frame.stroke(
+                    &Path::rectangle(
+                        Point::new(0.5, ice_y + 0.5),
+                        Size::new(w - 1.0, bar_h - 1.0),
+                    ),
+                    Stroke::default()
+                        .with_color(to_iced(p.line_control))
+                        .with_width(1.0),
+                );
+            }
+        });
+
+        vec![geometry]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_desktop_theme::{
+        ContrastPreference, CvdPreference, GlacierAppearance, GlacierPalette, ThemeConfig,
+    };
+
+    use super::{FirnIceCanvasProgram, LogGapRulerProgram};
+
+    #[test]
+    fn firn_ice_and_log_ruler_cache_keys_invalidate_on_cvd_and_contrast_toggles() {
+        for appearance in [GlacierAppearance::Light, GlacierAppearance::Dark] {
+            let is_dark = appearance == GlacierAppearance::Dark;
+            let base_cfg = ThemeConfig {
+                appearance,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                ..ThemeConfig::LIGHT
+            };
+            let cvd_cfg = ThemeConfig {
+                cvd: CvdPreference::Plus,
+                ..base_cfg
+            };
+            let hc_cfg = ThemeConfig {
+                contrast: ContrastPreference::More,
+                ..base_cfg
+            };
+
+            let base_p = GlacierPalette::resolve(base_cfg);
+            let cvd_p = GlacierPalette::resolve(cvd_cfg);
+            let hc_p = GlacierPalette::resolve(hc_cfg);
+
+            let bar_base = FirnIceCanvasProgram {
+                palette: base_p,
+                is_dark,
+                gap_bps: 120,
+                exit_available: true,
+                dimmed: false,
+            }
+            .cache_key();
+            let bar_cvd = FirnIceCanvasProgram {
+                palette: cvd_p,
+                is_dark,
+                gap_bps: 120,
+                exit_available: true,
+                dimmed: false,
+            }
+            .cache_key();
+            let bar_hc = FirnIceCanvasProgram {
+                palette: hc_p,
+                is_dark,
+                gap_bps: 120,
+                exit_available: true,
+                dimmed: false,
+            }
+            .cache_key();
+            assert_ne!(bar_base, bar_cvd);
+            assert_ne!(bar_base, bar_hc);
+
+            let ruler_base = LogGapRulerProgram {
+                palette: base_p,
+                gap_bps: 120,
+                mandate_cap_bps: 250,
+                compact: false,
+                dimmed: false,
+            }
+            .cache_key();
+            let ruler_cvd = LogGapRulerProgram {
+                palette: cvd_p,
+                gap_bps: 120,
+                mandate_cap_bps: 250,
+                compact: false,
+                dimmed: false,
+            }
+            .cache_key();
+            let ruler_hc = LogGapRulerProgram {
+                palette: hc_p,
+                gap_bps: 120,
+                mandate_cap_bps: 250,
+                compact: false,
+                dimmed: false,
+            }
+            .cache_key();
+            assert_ne!(ruler_base, ruler_cvd);
+            assert_ne!(ruler_base, ruler_hc);
+        }
     }
 }
