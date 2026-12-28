@@ -12,6 +12,37 @@ metadata:
     helm.sh/chart: hpm-stack-1.0.0
     app.kubernetes.io/version: "1.0.0"
   annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "on"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+spec:
+  ingressClassName: "nginx"
+  rules:
+    - host: "hpm.local"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: hpm-web
+                port:
+                  number: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hpm-web-sse
+  namespace: hpm
+  labels:
+    app.kubernetes.io/name: hpm-web
+    app.kubernetes.io/component: hpm-web
+    app.kubernetes.io/instance: hpm
+    app.kubernetes.io/part-of: hpm-stack
+    app.kubernetes.io/managed-by: Helm
+    helm.sh/chart: hpm-stack-1.0.0
+    app.kubernetes.io/version: "1.0.0"
+  annotations:
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
@@ -21,7 +52,7 @@ spec:
     - host: "hpm.local"
       http:
         paths:
-          - path: /
+          - path: /api/hpm/v1/events
             pathType: Prefix
             backend:
               service:
