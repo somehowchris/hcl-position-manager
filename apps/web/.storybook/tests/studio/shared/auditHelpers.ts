@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import path from "node:path";
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, test, type Locator, type Page, type Request } from "@playwright/test";
@@ -47,12 +48,47 @@ export async function assertZeroExternalTraffic(page: Page) {
   expect([...new Set(failures)]).toEqual([]);
 }
 
+const STRICT_AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"] as const;
+const axeRequire = createRequire(path.resolve(__dirname, "auditHelpers.ts"));
+let cachedAxeSource: string | undefined;
+
+function getAxeSource(): string {
+  if (!cachedAxeSource) {
+    const axeModule = axeRequire("axe-core") as { source: string };
+    cachedAxeSource = axeModule.source;
+  }
+  return cachedAxeSource;
+}
+
 export async function runStrictAxeAudit(page: Page) {
   // No root selector. Axe traverses the document, including portals and child frames.
   for (let attempt = 0; ; attempt++) {
     try {
+      if (page.frames().length === 1) {
+        const hasAxe = await page.evaluate(
+          () => typeof (window as unknown as { axe?: { run?: unknown } }).axe?.run === "function",
+        );
+        if (!hasAxe) {
+          await page.evaluate(getAxeSource());
+        }
+        const audit = await page.evaluate(async (tags) => {
+          const axe = (
+            window as unknown as {
+              axe: {
+                run: (
+                  context: Document,
+                  options: { runOnly: { type: "tag"; values: string[] } },
+                ) => Promise<{ violations: unknown[] }>;
+              };
+            }
+          ).axe;
+          return axe.run(document, { runOnly: { type: "tag", values: tags } });
+        }, [...STRICT_AXE_TAGS]);
+        expect(audit.violations).toEqual([]);
+        return audit;
+      }
       const audit = await new AxeBuilder({ page })
-        .withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+        .withTags([...STRICT_AXE_TAGS]).analyze();
       expect(audit.violations).toEqual([]);
       return audit;
     } catch (error) {
@@ -111,9 +147,14 @@ function expectedLangForLocale(locale: string): string {
  * is not yet loaded, uses comparison sub-frames, requests identical globals
  * (full component reset), or lacks the Storybook preview channel.
  */
+export function withManualAddonA11y(globals = ""): string {
+  if (/(?:^|;)a11y\.manual:/.test(globals)) return globals;
+  return globals ? `${globals};a11y.manual:!true` : "a11y.manual:!true";
+}
+
 export async function openStudioStory(page: Page, storyId: string, globals = ""): Promise<void> {
   const encodedId = encodeURIComponent(storyId);
-  const targetUrl = `/iframe.html?id=${encodedId}&viewMode=story&globals=${globals}`;
+  const targetUrl = `/iframe.html?id=${encodedId}&viewMode=story&globals=${withManualAddonA11y(globals)}`;
   const parsed = parseStudioGlobals(globals);
   const expectedLang = expectedLangForLocale(parsed.locale ?? "en-US");
 
@@ -146,7 +187,7 @@ export async function openStudioStory(page: Page, storyId: string, globals = "")
           }
         ).__STORYBOOK_PREVIEW__;
         if (!preview?.channel?.emit) return false;
-        preview.channel.emit("updateGlobals", { globals: nextGlobals });
+        preview.channel.emit("updateGlobals", { globals: { ...nextGlobals, a11y: { manual: true } } });
         return true;
       },
       { nextGlobals: parsed, nextLang: expectedLang },
