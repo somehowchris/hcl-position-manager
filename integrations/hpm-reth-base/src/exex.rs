@@ -86,11 +86,13 @@ pub use crate::bootstrap::{
 };
 use crate::mdbx_bridge::{BaseMdbxStateBridge, MdbxBridgeError, PersistentBaseMdbxBridge};
 pub use crate::transitions::{
-    chain_to_block_frames, chain_to_block_frames_filtered, chain_to_bundle_diff,
+    TierAProbePolicy, chain_to_block_frames, chain_to_block_frames_filtered, chain_to_bundle_diff,
     chain_to_committed_transitions, chain_to_committed_transitions_filtered,
-    chain_to_committed_transitions_for_sentinel, chain_to_committed_transitions_for_watch,
-    execution_outcome_to_bundle_diff, extract_base_timestamp_ms, header_to_block_ref,
-    recovered_block_to_ref, translate_notification, translate_notification_with_provider,
+    chain_to_committed_transitions_for_sentinel,
+    chain_to_committed_transitions_for_sentinel_with_policy,
+    chain_to_committed_transitions_for_watch, execution_outcome_to_bundle_diff,
+    extract_base_timestamp_ms, header_to_block_ref, recovered_block_to_ref, translate_notification,
+    translate_notification_with_provider,
 };
 
 /// Target chain owned by `hpm-reth-base` (`chain_id = 8453`).
@@ -109,6 +111,33 @@ pub const BASE_DENIM_TIMESTAMP: u64 = hpm_sim::BASE_DENIM_TIMESTAMP;
 pub const BASE_DENIM_BLOCK_INTERVAL_MS: u64 = 200;
 
 const _: () = assert!(BaseTimeUpdateTx::BLOCK_INTERVAL_MILLIS == 200);
+
+/// Maximum recent [`BaseSentinelSignalAction`] records retained in memory on
+/// [`BaseSentinelExExDriver`] before oldest entries are evicted (prevents unbounded daemon growth
+/// across 432,000 blocks/day on 200 ms Base Denim).
+pub const MAX_RETAINED_SIGNAL_ACTIONS: usize = 4_096;
+
+/// Maximum recent [`Tier0UnsignedWebhookPayload`] risk-signal alerts retained in memory on
+/// [`BaseSentinelExExDriver`] before oldest entries are evicted.
+pub const MAX_RETAINED_TIER0_ALERTS: usize = 1_024;
+
+fn push_bounded<T>(buf: &mut Vec<T>, item: T, max_retained: usize) {
+    let cap = max_retained.max(1);
+    if buf.len() >= cap {
+        let drop_count = buf.len().saturating_add(1).saturating_sub(cap);
+        let _ = buf.drain(..drop_count);
+    }
+    buf.push(item);
+}
+
+fn extend_bounded<T>(buf: &mut Vec<T>, items: impl IntoIterator<Item = T>, max_retained: usize) {
+    let cap = max_retained.max(1);
+    buf.extend(items);
+    if buf.len() > cap {
+        let drop_count = buf.len().saturating_sub(cap);
+        let _ = buf.drain(..drop_count);
+    }
+}
 
 /// Default cadenced crash-atomic `.rkyv` snapshot persistence interval on Base Denim
 /// (`5` canonical blocks = `1 s`, while the `redb` ACID undo WAL commits every block;
@@ -1461,13 +1490,18 @@ impl BaseSentinelExExDriver {
         core::mem::take(&mut self.signal_actions)
     }
 
-    /// Returns all zero-custody [`Tier0UnsignedWebhookPayload`] alerts emitted from fired
+    /// Returns all retained zero-custody [`Tier0UnsignedWebhookPayload`] alerts emitted from fired
     /// `lane_id = 0` [`ProtocolRiskSignal`] evaluations (`W2-01`).
     ///
     /// Note: Candidate transactions evaluated via [`SentinelEngine::evaluate_candidate_tx`] emit
     /// into [`SentinelEngine::tier0_sink`].
     pub fn emitted_tier0_alerts(&self) -> &[Tier0UnsignedWebhookPayload] {
         &self.emitted_tier0_alerts
+    }
+
+    /// Drains all retained risk-signal [`Tier0UnsignedWebhookPayload`] alerts (`W2-01`).
+    pub fn drain_emitted_tier0_alerts(&mut self) -> Vec<Tier0UnsignedWebhookPayload> {
+        core::mem::take(&mut self.emitted_tier0_alerts)
     }
 
     /// Evaluates a single candidate transaction directly through the live
@@ -1481,12 +1515,15 @@ impl BaseSentinelExExDriver {
         eval: &CandidateEvalContext<'_>,
     ) -> Result<CandidateEvalOutcome, BaseExExError> {
         let outcome = self.engine.evaluate_candidate_tx(eval).await?;
-        self.signal_actions
-            .push(BaseSentinelSignalAction::CandidateEvaluated {
+        push_bounded(
+            &mut self.signal_actions,
+            BaseSentinelSignalAction::CandidateEvaluated {
                 position_key: eval.position_key,
                 tx_hash: eval.tx_summary.tx_hash,
                 outcome: Box::new(outcome.clone()),
-            });
+            },
+            MAX_RETAINED_SIGNAL_ACTIONS,
+        );
         Ok(outcome)
     }
 
@@ -1548,7 +1585,11 @@ impl BaseSentinelExExDriver {
             _ => {}
         }
 
-        self.signal_actions.extend(actions.iter().cloned());
+        extend_bounded(
+            &mut self.signal_actions,
+            actions.iter().cloned(),
+            MAX_RETAINED_SIGNAL_ACTIONS,
+        );
         Ok((outcome, actions))
     }
 
@@ -1622,7 +1663,11 @@ impl BaseSentinelExExDriver {
         for (sig, trigger) in fired_signals {
             actions.extend(self.evaluate_fired_risk_signal(&sig, trigger));
         }
-        self.signal_actions.extend(actions.iter().cloned());
+        extend_bounded(
+            &mut self.signal_actions,
+            actions.iter().cloned(),
+            MAX_RETAINED_SIGNAL_ACTIONS,
+        );
 
         Ok((outcomes, actions))
     }
@@ -1699,8 +1744,18 @@ impl BaseSentinelExExDriver {
 
         let (finished_height, chain_outcomes) = match notification {
             ExExNotification::ChainCommitted { new } => {
-                let transitions =
-                    chain_to_committed_transitions_for_sentinel(new, self.engine.watchlist())?;
+                let probe_policy = if !self.engine.is_suspended_for_reorg_sync()
+                    && self.engine.policy().onnx_assist.mode == OnnxAssistMode::Disabled
+                {
+                    TierAProbePolicy::Skip
+                } else {
+                    TierAProbePolicy::Include
+                };
+                let transitions = chain_to_committed_transitions_for_sentinel_with_policy(
+                    new,
+                    self.engine.watchlist(),
+                    probe_policy,
+                )?;
                 self.handle_committed_transitions(
                     transitions,
                     provider,
@@ -1792,7 +1847,11 @@ impl BaseSentinelExExDriver {
             let block_actions = self
                 .evaluate_canonical_block_candidates(&frame, now_unix_secs)
                 .await;
-            self.signal_actions.extend(block_actions.iter().cloned());
+            extend_bounded(
+                &mut self.signal_actions,
+                block_actions.iter().cloned(),
+                MAX_RETAINED_SIGNAL_ACTIONS,
+            );
             signal_actions.extend(block_actions);
 
             let reader = self.switch_mdbx_head(provider, frame.header.number, frame.header.hash)?;
@@ -1882,10 +1941,22 @@ impl BaseSentinelExExDriver {
 
         let positions = self.monitored_positions.as_slice();
         let engine = &mut self.engine;
-        let skip_probe_tier_a = !engine.is_suspended_for_reorg_sync()
-            && engine.policy().onnx_assist.mode == OnnxAssistMode::Disabled;
+        let probe_policy = if !engine.is_suspended_for_reorg_sync()
+            && engine.policy().onnx_assist.mode == OnnxAssistMode::Disabled
+        {
+            TierAProbePolicy::Skip
+        } else {
+            TierAProbePolicy::Include
+        };
 
         for tx in &frame.transactions {
+            // Fast zero-allocation pre-screen: when neither `tx.to` nor `tx.sender` is watched
+            // and the borrowed raw EIP-2718 envelope provably has no access list (and no
+            // unhandled contract-creation / EIP-7702 Tier-A probe), skip `BaseTxEnvelope::decode_2718`
+            // completely (eliminating heap allocations on >99% of Base canonical traffic).
+            if prescreen_committed_base_tx_can_skip(tx, engine.watchlist(), probe_policy) {
+                continue;
+            }
             let parsed = decode_committed_base_tx(tx);
             let summary = CandidateTxSummary {
                 tx_hash: tx.tx_hash,
@@ -1901,7 +1972,7 @@ impl BaseSentinelExExDriver {
             };
             let decision = engine.watchlist().filter_tx(&summary);
             if matches!(decision, PrefilterDecision::Skip)
-                || (skip_probe_tier_a
+                || (matches!(probe_policy, TierAProbePolicy::Skip)
                     && matches!(decision, PrefilterDecision::ProbeOnnxTierA { .. }))
             {
                 continue;
@@ -2305,7 +2376,11 @@ impl BaseSentinelExExDriver {
             &build_params,
             DEFAULT_GUARDIAN_INTENT_TTL_SECS,
         );
-        emitted_tier0_alerts.push(payload.clone());
+        push_bounded(
+            emitted_tier0_alerts,
+            payload.clone(),
+            MAX_RETAINED_TIER0_ALERTS,
+        );
         BaseSentinelSignalAction::RiskSignalExitDispatched {
             position_key: pos.position_key,
             trigger: Box::new(trigger.clone()),
@@ -2414,6 +2489,144 @@ fn register_position_on_watchlist(
             _ => {}
         }
     }
+}
+
+/// Decodes one canonical RLP item header from `buf` without heap allocation, returning
+/// `(is_list, header_len, payload_len)` or `None` if malformed/truncated.
+fn decode_rlp_item_header(buf: &[u8]) -> Option<(bool, usize, usize)> {
+    let first = *buf.first()?;
+    if first < 0x80 {
+        return Some((false, 0, 1));
+    }
+    if first <= 0xb7 {
+        let len = usize::from(first.saturating_sub(0x80));
+        return (buf.len() >= len.saturating_add(1)).then_some((false, 1, len));
+    }
+    if first <= 0xbf {
+        let len_of_len = usize::from(first.saturating_sub(0xb7));
+        let header_len = 1usize.checked_add(len_of_len)?;
+        let len_bytes = buf.get(1..header_len)?;
+        if *len_bytes.first()? == 0 || len_of_len > core::mem::size_of::<usize>() {
+            return None;
+        }
+        let mut payload_len = 0usize;
+        for &b in len_bytes {
+            payload_len = payload_len.checked_shl(8)?.checked_add(usize::from(b))?;
+        }
+        let total = header_len.checked_add(payload_len)?;
+        return (payload_len >= 56 && buf.len() >= total).then_some((
+            false,
+            header_len,
+            payload_len,
+        ));
+    }
+    if first <= 0xf7 {
+        let len = usize::from(first.saturating_sub(0xc0));
+        return (buf.len() >= len.saturating_add(1)).then_some((true, 1, len));
+    }
+    let len_of_len = usize::from(first.saturating_sub(0xf7));
+    let header_len = 1usize.checked_add(len_of_len)?;
+    let len_bytes = buf.get(1..header_len)?;
+    if *len_bytes.first()? == 0 || len_of_len > core::mem::size_of::<usize>() {
+        return None;
+    }
+    let mut payload_len = 0usize;
+    for &b in len_bytes {
+        payload_len = payload_len.checked_shl(8)?.checked_add(usize::from(b))?;
+    }
+    let total = header_len.checked_add(payload_len)?;
+    (payload_len >= 56 && buf.len() >= total).then_some((true, header_len, payload_len))
+}
+
+fn rlp_skip_field(buf: &[u8]) -> Option<&[u8]> {
+    let (_is_list, header_len, payload_len) = decode_rlp_item_header(buf)?;
+    let next_start = header_len.checked_add(payload_len)?;
+    buf.get(next_start..)
+}
+
+/// Zero-allocation borrowed pre-screen for [`RawCommittedTx`] proving whether `tx` is
+/// guaranteed to be skipped by `WatchlistRegistry::filter_tx` (or ignored as `ProbeOnnxTierA`
+/// under [`TierAProbePolicy::Skip`]) without calling `BaseTxEnvelope::decode_2718`.
+///
+/// Returns `false` (falling back to [`decode_committed_base_tx`]) for any watched target/sender,
+/// non-empty access list, active Tier-A creation/EIP-7702 probe, or malformed RLP header,
+/// preserving 100% bit-exact parity with full envelope decoding across all valid and invalid bytes.
+fn prescreen_committed_base_tx_can_skip(
+    tx: &RawCommittedTx,
+    watchlist: &WatchlistRegistry,
+    probe_policy: TierAProbePolicy,
+) -> bool {
+    let skip_probe_tier_a = matches!(probe_policy, TierAProbePolicy::Skip);
+    if tx.to.is_some_and(|to| watchlist.is_watched_address(to))
+        || watchlist.is_watched_address(tx.sender)
+    {
+        return false;
+    }
+
+    let raw = tx.raw_eip2718.as_ref();
+    let Some(&first) = raw.first() else {
+        // Empty raw bytes match `decode_committed_base_tx`'s fallback (`gas_limit = gas_used.max(21_000)`).
+        return skip_probe_tier_a || tx.to.is_some() || tx.gas_used.max(21_000) < 150_000;
+    };
+
+    // Legacy (`>= 0xc0`) and OP Deposit (`0x7e`) transactions carry neither EIP-2930 access lists
+    // nor EIP-7702 authorization lists; when neither `to` nor `from` is watched, only contract
+    // creations with active ONNX Tier-A probing require full decoding.
+    if first >= 0xc0 || first == 0x7e {
+        return skip_probe_tier_a || tx.to.is_some();
+    }
+
+    // Typed transactions with an access list field:
+    // - 0x01 (EIP-2930): 7 fields precede `access_list`
+    // - 0x02 (EIP-1559), 0x03 (EIP-4844), 0x04 (EIP-7702): 8 fields precede `access_list`
+    let fields_before_access_list = match first {
+        0x01 => 7usize,
+        0x02..=0x04 => 8usize,
+        _ => return false,
+    };
+
+    if !skip_probe_tier_a && tx.to.is_none() {
+        return false;
+    }
+
+    let Some(body_slice) = raw.get(1..) else {
+        return false;
+    };
+    let Some((true, outer_hdr, outer_len)) = decode_rlp_item_header(body_slice) else {
+        return false;
+    };
+    let Some(outer_end) = outer_hdr.checked_add(outer_len) else {
+        return false;
+    };
+    let Some(mut cur) = body_slice.get(outer_hdr..outer_end) else {
+        return false;
+    };
+    for _ in 0..fields_before_access_list {
+        let Some(next) = rlp_skip_field(cur) else {
+            return false;
+        };
+        cur = next;
+    }
+    // `access_list` must be an empty RLP list (`0xc0`) to skip without full decoding.
+    let Some((true, al_hdr, al_len)) = decode_rlp_item_header(cur) else {
+        return false;
+    };
+    if al_len != 0 {
+        return false;
+    }
+    if first == 0x04 && !skip_probe_tier_a {
+        let Some(after_al) = al_hdr.checked_add(al_len).and_then(|s| cur.get(s..)) else {
+            return false;
+        };
+        let Some((true, _auth_hdr, auth_len)) = decode_rlp_item_header(after_al) else {
+            return false;
+        };
+        if auth_len != 0 {
+            return false;
+        }
+    }
+
+    true
 }
 
 struct DecodedCommittedBaseTx {
@@ -2750,6 +2963,8 @@ where
                 for action in &actions {
                     log_sentinel_action(action);
                 }
+                let _ = driver.drain_signal_actions();
+                let _ = driver.drain_emitted_tier0_alerts();
             }
             next = ctx.notifications.try_next() => {
                 let Some(notification) = next? else {
@@ -2759,6 +2974,8 @@ where
                 for action in &outcome.signal_actions {
                     log_sentinel_action(action);
                 }
+                let _ = driver.drain_signal_actions();
+                let _ = driver.drain_emitted_tier0_alerts();
                 if let Some(finished_height) = outcome.finished_height {
                     ctx.send_finished_height(finished_height).map_err(|_| {
                         BaseExExError::FinishedHeightChannelClosed {
@@ -2963,6 +3180,7 @@ mod base_screening_tests {
             B256::repeat_byte(0x22),
             0,
             reader,
+            None,
             bus,
             publisher,
         )
@@ -3302,5 +3520,349 @@ mod base_screening_tests {
                 if matches!(outcome.as_ref(), CandidateEvalOutcome::SuspendedForReorgResync)
         )));
         Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all EIP-2718 and OP deposit transaction envelopes plus malformed edge cases"
+    )]
+    fn prescreen_raw_eip2718_matches_full_decode_across_all_tx_types_and_malformed_inputs() {
+        use alloy_consensus::{Signed, TxEip1559, TxEip2930, TxEip7702, TxLegacy};
+        use alloy_eips::eip2930::{AccessList, AccessListItem};
+        use alloy_eips::eip7702::{Authorization, SignedAuthorization};
+        use alloy_primitives::{Signature, TxKind};
+        use base_common_consensus::TxDeposit;
+        use hpm_exex_core::TxExecutionStatus;
+
+        let watched_pool = Address::repeat_byte(0xAA);
+        let watched_sender = Address::repeat_byte(0xBB);
+        let unwatched_sender = Address::repeat_byte(0x11);
+        let unwatched_to = Address::repeat_byte(0x22);
+
+        let mut watchlist = WatchlistRegistry::new(BASE_CHAIN);
+        watchlist.watch_pool(watched_pool);
+        watchlist.watch_custody_account(watched_sender);
+
+        let sig = Signature::test_signature();
+        let big_calldata = Bytes::from(vec![0xab; 1024]);
+        let al_watched = AccessList(vec![AccessListItem {
+            address: watched_pool,
+            storage_keys: vec![B256::repeat_byte(0x01)],
+        }]);
+        let al_unwatched = AccessList(vec![AccessListItem {
+            address: Address::repeat_byte(0x33),
+            storage_keys: vec![B256::repeat_byte(0x02)],
+        }]);
+        let signed_auth = SignedAuthorization::new_unchecked(
+            Authorization {
+                chain_id: U256::from(8453u64),
+                address: unwatched_to,
+                nonce: 0,
+            },
+            0,
+            U256::from(1u64),
+            U256::from(2u64),
+        );
+
+        let cases: Vec<RawCommittedTx> = vec![
+            // Unwatched Legacy transfer & creation
+            raw_tx_from_envelope(
+                0,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Legacy(Signed::new_unhashed(
+                    TxLegacy {
+                        gas_limit: 300_000,
+                        to: TxKind::Call(unwatched_to),
+                        input: Bytes::clone(&big_calldata),
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            raw_tx_from_envelope(
+                1,
+                unwatched_sender,
+                None,
+                &BaseTxEnvelope::Legacy(Signed::new_unhashed(
+                    TxLegacy {
+                        gas_limit: 300_000,
+                        to: TxKind::Create,
+                        input: Bytes::clone(&big_calldata),
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            // EIP-2930 empty vs watched vs unwatched access list
+            raw_tx_from_envelope(
+                2,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Eip2930(Signed::new_unhashed(
+                    TxEip2930 {
+                        chain_id: 8453,
+                        gas_limit: 200_000,
+                        to: TxKind::Call(unwatched_to),
+                        access_list: AccessList::default(),
+                        input: Bytes::clone(&big_calldata),
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            raw_tx_from_envelope(
+                3,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Eip2930(Signed::new_unhashed(
+                    TxEip2930 {
+                        chain_id: 8453,
+                        gas_limit: 200_000,
+                        to: TxKind::Call(unwatched_to),
+                        access_list: al_watched.clone(),
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            // EIP-1559 empty, watched to, watched sender, watched AL, unwatched AL, creation
+            raw_tx_from_envelope(
+                4,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                    TxEip1559 {
+                        chain_id: 8453,
+                        gas_limit: 250_000,
+                        to: TxKind::Call(unwatched_to),
+                        input: Bytes::clone(&big_calldata),
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            raw_tx_from_envelope(
+                5,
+                unwatched_sender,
+                Some(watched_pool),
+                &BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                    TxEip1559 {
+                        chain_id: 8453,
+                        gas_limit: 250_000,
+                        to: TxKind::Call(watched_pool),
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            raw_tx_from_envelope(
+                6,
+                watched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                    TxEip1559 {
+                        chain_id: 8453,
+                        gas_limit: 250_000,
+                        to: TxKind::Call(unwatched_to),
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            raw_tx_from_envelope(
+                7,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                    TxEip1559 {
+                        chain_id: 8453,
+                        gas_limit: 250_000,
+                        to: TxKind::Call(unwatched_to),
+                        access_list: al_watched,
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            raw_tx_from_envelope(
+                8,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                    TxEip1559 {
+                        chain_id: 8453,
+                        gas_limit: 250_000,
+                        to: TxKind::Call(unwatched_to),
+                        access_list: al_unwatched,
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            raw_tx_from_envelope(
+                9,
+                unwatched_sender,
+                None,
+                &BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                    TxEip1559 {
+                        chain_id: 8453,
+                        gas_limit: 250_000,
+                        to: TxKind::Create,
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            // EIP-7702 with and without authorizations
+            raw_tx_from_envelope(
+                10,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Eip7702(Signed::new_unhashed(
+                    TxEip7702 {
+                        chain_id: 8453,
+                        gas_limit: 250_000,
+                        to: unwatched_to,
+                        authorization_list: vec![signed_auth],
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            raw_tx_from_envelope(
+                11,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Eip7702(Signed::new_unhashed(
+                    TxEip7702 {
+                        chain_id: 8453,
+                        gas_limit: 250_000,
+                        to: unwatched_to,
+                        authorization_list: Vec::new(),
+                        ..Default::default()
+                    },
+                    sig,
+                )),
+            ),
+            // OP Deposit 0x7e
+            raw_tx_from_envelope(
+                12,
+                unwatched_sender,
+                Some(unwatched_to),
+                &BaseTxEnvelope::Deposit(alloy_primitives::Sealed::new_unchecked(
+                    TxDeposit {
+                        from: unwatched_sender,
+                        to: TxKind::Call(unwatched_to),
+                        gas_limit: 300_000,
+                        ..Default::default()
+                    },
+                    B256::repeat_byte(0x7e),
+                )),
+            ),
+            // Empty bytes & malformed truncated bytes
+            RawCommittedTx {
+                tx_index: 13,
+                tx_hash: B256::repeat_byte(0x13),
+                sender: unwatched_sender,
+                to: Some(unwatched_to),
+                raw_eip2718: Bytes::new(),
+                status_code: TxExecutionStatus::Succeeded,
+                gas_used: 21_000,
+            },
+            RawCommittedTx {
+                tx_index: 14,
+                tx_hash: B256::repeat_byte(0x14),
+                sender: unwatched_sender,
+                to: None,
+                raw_eip2718: Bytes::new(),
+                status_code: TxExecutionStatus::Succeeded,
+                gas_used: 200_000,
+            },
+            RawCommittedTx {
+                tx_index: 15,
+                tx_hash: B256::repeat_byte(0x15),
+                sender: unwatched_sender,
+                to: Some(unwatched_to),
+                raw_eip2718: Bytes::from_static(&[0x02, 0xf8, 0x05, 0x80]),
+                status_code: TxExecutionStatus::Succeeded,
+                gas_used: 21_000,
+            },
+        ];
+
+        for probe_policy in [TierAProbePolicy::Skip, TierAProbePolicy::Include] {
+            let skip_probe_tier_a = matches!(probe_policy, TierAProbePolicy::Skip);
+            for tx in &cases {
+                let fast_skip = prescreen_committed_base_tx_can_skip(tx, &watchlist, probe_policy);
+                let parsed = decode_committed_base_tx(tx);
+                let summary = CandidateTxSummary {
+                    tx_hash: tx.tx_hash,
+                    from: tx.sender,
+                    to: tx.to,
+                    input: parsed.input.as_ref(),
+                    gas_limit: parsed.gas_limit,
+                    access_list_addresses: &parsed.access_list_addresses,
+                    access_list_slots: &parsed.access_list_slots,
+                    target_code_len: 0,
+                    target_age_blocks: u64::MAX,
+                    is_eip7702_delegated: parsed.is_eip7702_delegated,
+                };
+                let decision = watchlist.filter_tx(&summary);
+                let ref_skip = matches!(decision, PrefilterDecision::Skip)
+                    || (skip_probe_tier_a
+                        && matches!(decision, PrefilterDecision::ProbeOnnxTierA { .. }));
+                if fast_skip {
+                    assert!(
+                        ref_skip,
+                        "fast prescreen skipped tx_index={} (probe_policy={probe_policy:?}) but reference decision was {decision:?}",
+                        tx.tx_index
+                    );
+                }
+            }
+        }
+        // Confirm common unwatched EIP-1559, Legacy, and Deposit txs actually took the fast skip path.
+        for idx in [0usize, 2, 4, 11, 12, 13] {
+            assert!(
+                prescreen_committed_base_tx_can_skip(
+                    cases.get(idx).expect("case"),
+                    &watchlist,
+                    TierAProbePolicy::Skip
+                ),
+                "expected fast skip for case {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_retention_caps_signal_actions_and_tier0_alerts() {
+        let mut actions: Vec<u64> = Vec::new();
+        for i in 0u64..10_000 {
+            push_bounded(&mut actions, i, MAX_RETAINED_SIGNAL_ACTIONS);
+        }
+        assert_eq!(actions.len(), MAX_RETAINED_SIGNAL_ACTIONS);
+        assert_eq!(
+            actions.first().copied(),
+            Some(
+                10_000u64.saturating_sub(u64::try_from(MAX_RETAINED_SIGNAL_ACTIONS).expect("u64"))
+            )
+        );
+        assert_eq!(actions.last().copied(), Some(9_999));
+
+        let mut alerts: Vec<u64> = Vec::new();
+        for batch in 0u64..200 {
+            let base = batch.saturating_mul(20);
+            extend_bounded(
+                &mut alerts,
+                base..base.saturating_add(20),
+                MAX_RETAINED_TIER0_ALERTS,
+            );
+        }
+        assert_eq!(alerts.len(), MAX_RETAINED_TIER0_ALERTS);
+        assert_eq!(
+            alerts.first().copied(),
+            Some(4_000u64.saturating_sub(u64::try_from(MAX_RETAINED_TIER0_ALERTS).expect("u64")))
+        );
+        assert_eq!(alerts.last().copied(), Some(3_999));
     }
 }

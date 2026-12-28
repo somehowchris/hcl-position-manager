@@ -2109,25 +2109,68 @@ impl Tier0UnsignedWebhookPayload {
     }
 }
 
-/// Closed zero-`dyn` sink recording unsigned Tier-0 protection notifications (`INV-CLI-06`).
-#[derive(Clone, Debug, Default)]
+/// Default bounded ring capacity for [`Tier0IntentSink`] preventing unbounded daemon heap growth
+/// when callers inspect recent alerts without polling [`Tier0IntentSink::drain`].
+pub const DEFAULT_MAX_RETAINED_TIER0_INTENTS: usize = 1_024;
+
+/// Closed zero-`dyn` bounded sink recording unsigned Tier-0 protection notifications (`INV-CLI-06`).
+#[derive(Clone, Debug)]
 pub struct Tier0IntentSink {
     emitted: Vec<Tier0UnsignedWebhookPayload>,
+    max_retained: usize,
+    evicted_count: u64,
+}
+
+impl Default for Tier0IntentSink {
+    fn default() -> Self {
+        Self::with_max_retained(DEFAULT_MAX_RETAINED_TIER0_INTENTS)
+    }
 }
 
 impl Tier0IntentSink {
-    /// Creates an empty [`Tier0IntentSink`].
+    /// Creates an empty [`Tier0IntentSink`] with [`DEFAULT_MAX_RETAINED_TIER0_INTENTS`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Records an unsigned Tier-0 webhook payload.
+    /// Creates an empty [`Tier0IntentSink`] retaining at most `max_retained.max(1)` most-recent
+    /// unsigned payloads in chronological order.
+    #[must_use]
+    pub const fn with_max_retained(max_retained: usize) -> Self {
+        Self {
+            emitted: Vec::new(),
+            max_retained: if max_retained == 0 { 1 } else { max_retained },
+            evicted_count: 0,
+        }
+    }
+
+    /// Returns the maximum number of unsigned payloads retained before oldest entries are evicted.
+    #[must_use]
+    pub const fn max_retained(&self) -> usize {
+        self.max_retained
+    }
+
+    /// Returns the cumulative number of oldest unsigned payloads evicted due to capacity bounds.
+    #[must_use]
+    pub const fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
+    /// Records an unsigned Tier-0 webhook payload, evicting the oldest retained entry if full.
     pub fn emit(&mut self, payload: Tier0UnsignedWebhookPayload) {
+        let cap = self.max_retained.max(1);
+        if self.emitted.len() >= cap {
+            let drop_count = self.emitted.len().saturating_add(1).saturating_sub(cap);
+            let _ = self.emitted.drain(..drop_count);
+            self.evicted_count = self
+                .evicted_count
+                .saturating_add(u64::try_from(drop_count).unwrap_or(u64::MAX));
+        }
         self.emitted.push(payload);
     }
 
-    /// Returns all emitted unsigned payloads in chronological order.
+    /// Returns all retained emitted unsigned payloads in chronological order.
     #[must_use]
     pub fn emitted(&self) -> &[Tier0UnsignedWebhookPayload] {
         &self.emitted
@@ -3314,5 +3357,44 @@ mod tests {
                 .len(),
             120
         );
+    }
+
+    #[test]
+    fn tier0_intent_sink_bounds_retained_payloads_and_tracks_evictions() {
+        let mut sink = Tier0IntentSink::with_max_retained(4);
+        let pin = sample_pin();
+        for seq in 1u64..=10 {
+            let params = TriggerIntentBuildParams {
+                intent_seq: seq,
+                overlay_pin: pin,
+                policy_id: B256::repeat_byte(0xaa),
+                holder: address!("0x1111111111111111111111111111111111111111"),
+                position_key: B256::repeat_byte(0xbb),
+                confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
+                custody_tier: GuardianCustodyTier::Tier0UnsignedWebhook,
+                trigger_evidence_blake3: B256::repeat_byte(0xcc),
+                threat_tx_hash: None,
+                exit_plan_digest: B256::repeat_byte(0xdd),
+                unwind_pct_bps: 10_000,
+                c_bribe_max_wei: 0,
+                bundle_conditioning: BundleConditioningMode::L2SequencerPga,
+                replacement_uuid: None,
+                now_unix_secs: 1_793_901_700u64.saturating_add(seq),
+            };
+            sink.emit(Tier0UnsignedWebhookPayload::from_params(
+                "bounded_test",
+                &params,
+                DEFAULT_GUARDIAN_INTENT_TTL_SECS,
+            ));
+        }
+
+        assert_eq!(sink.max_retained(), 4);
+        assert_eq!(sink.evicted_count(), 6);
+        let seqs: Vec<u64> = sink.emitted().iter().map(|p| p.intent_seq).collect();
+        assert_eq!(seqs, vec![7, 8, 9, 10]);
+
+        let drained = sink.drain();
+        assert_eq!(drained.len(), 4);
+        assert_eq!(sink.emitted().len(), 0);
     }
 }
