@@ -863,6 +863,13 @@ impl PreparedPendle {
                         detail: "Pendle market has no removable PT within proportion bounds",
                     });
                 }
+                if exceeds_post_fee_floor_ceiling(self.max_pt_out, self.py_index_stored, amount_in)
+                {
+                    return Err(ProtocolError::InsufficientLiquidity {
+                        pool_id: None,
+                        detail: "Pendle SY->PT swap exceeds removable PT proportion bound",
+                    });
+                }
                 let one = U256::from(1u64);
                 let mut lo = U256::ZERO;
                 let mut f_lo = U256::ZERO;
