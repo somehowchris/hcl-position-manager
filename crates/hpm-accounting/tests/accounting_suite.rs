@@ -5082,8 +5082,20 @@ impl AcquisitionSeqTestExt for AcquisitionSeq {
 }
 
 fn assert_ledger_matches_eager_ref(actual: &LotLedger, expected: &EagerRefLedger, context: &str) {
-    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     let expected_lots = expected.open_lots_sorted();
+    let mut quantities = BTreeMap::<AssetId, U256>::new();
+    for lot in &expected_lots {
+        if !lot.remaining_quantity.is_zero() {
+            let total = quantities.entry(lot.asset).or_default();
+            *total = total.saturating_add(lot.remaining_quantity);
+        }
+    }
+    assert_eq!(
+        actual.saturating_open_quantities_by_asset(),
+        quantities,
+        "{context}: open quantities diverged from eager reference"
+    );
+    let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     assert_eq!(
         actual_lots, expected_lots,
         "{context}: open_lots() diverged from eager reference"
@@ -5287,6 +5299,54 @@ fn differential_lazy_weighted_average_and_indexed_storage_match_eager_reference_
     ] {
         run_differential_ledger_fuzz(method, seed, &positions);
     }
+}
+
+#[test]
+fn open_quantities_skip_exhausted_assets_and_saturate_within_and_across_positions() {
+    let a = PositionId::new("a").expect("position");
+    let b = PositionId::new("b").expect("position");
+    let native = AssetId::native(Chain::Base);
+    let mut ledger = LotLedger::new(BASE_CURRENCY, CostBasisMethod::Fifo);
+    book_lot(
+        &mut ledger,
+        &a,
+        ("paid", REWARD),
+        1,
+        1,
+        CashFlowKind::ExternalDeposit,
+    );
+    ledger
+        .record_distribution(reward_distribution("payout", &a, 1, 1))
+        .expect("drain reward queue");
+    assert!(ledger.saturating_open_quantities_by_asset().is_empty());
+
+    for (id, position, asset, quantity) in [
+        ("native", &a, native, U256::MAX),
+        ("native-more", &a, native, U256::ONE),
+        ("base", &a, BASE_CURRENCY, U256::MAX),
+        ("base-more", &b, BASE_CURRENCY, U256::ONE),
+        ("reopened", &a, REWARD, U256::from(7u64)),
+    ] {
+        ledger
+            .record_acquisition(AcquisitionRequest {
+                lot_id: id.to_owned(),
+                position_id: position.clone(),
+                asset,
+                timestamp_unix_secs: CLAIMED_AT,
+                quantity,
+                cost_base: U256::ONE,
+                cash_flow_kind: CashFlowKind::ExternalDeposit,
+            })
+            .expect("acquire");
+    }
+    assert_eq!(
+        ledger.saturating_open_quantities_by_asset(),
+        BTreeMap::from([
+            (native, U256::MAX),
+            (BASE_CURRENCY, U256::MAX),
+            (REWARD, U256::from(7u64))
+        ])
+    );
 }
 
 fn verify_dirty_rejoin_within_u256_max_succeeds(pos_a: &PositionId, pos_b: &PositionId) {

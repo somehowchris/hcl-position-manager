@@ -2385,16 +2385,7 @@ fn reconcile_closing_checkpoint_lots(
     };
     let closing_blk = last_cp.block_ref.number;
 
-    let mut reconstructed_by_asset: BTreeMap<AssetId, U256> = BTreeMap::new();
-    for lot in ledger.open_lots() {
-        if lot.remaining_quantity.is_zero() {
-            continue;
-        }
-        reconstructed_by_asset
-            .entry(lot.asset)
-            .and_modify(|sum| *sum = sum.saturating_add(lot.remaining_quantity))
-            .or_insert(lot.remaining_quantity);
-    }
+    let reconstructed_by_asset = ledger.saturating_open_quantities_by_asset();
 
     let mut observed_by_asset: BTreeMap<AssetId, U256> = BTreeMap::new();
     let mut unavailable_assets: BTreeSet<AssetId> = BTreeSet::new();

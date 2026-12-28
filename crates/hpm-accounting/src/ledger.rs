@@ -1653,6 +1653,28 @@ impl LotLedger {
             .open_lot_by_seq(acquisition_seq)
     }
 
+    /// Returns nonzero open quantities across all positions, capped at `U256::MAX` per asset.
+    ///
+    /// For closing balance reconciliation, each queue already tracks its exact quantity.
+    /// Deferred weighted-average spreads affect only cost, so this skips both materializing
+    /// and sorting the individual lots in [`Self::open_lots`].
+    #[must_use]
+    pub fn saturating_open_quantities_by_asset(&self) -> BTreeMap<AssetId, U256> {
+        let mut totals = BTreeMap::<AssetId, U256>::new();
+        for (&asset, queue) in self.lots.values().flatten() {
+            if queue.total_remaining.is_zero() {
+                continue;
+            }
+            // Nonnegative quantities give the same capped sum per queue as per lot.
+            let quantity = U256::saturating_from(queue.total_remaining);
+            totals
+                .entry(asset)
+                .and_modify(|sum| *sum = sum.saturating_add(quantity))
+                .or_insert(quantity);
+        }
+        totals
+    }
+
     /// Returns all currently open tax lots in deterministic chronological acquisition order:
     /// acquisition time, then position, asset and acquisition sequence.
     ///
@@ -2627,7 +2649,13 @@ mod tests {
             assert_eq!(first.consumed_lots.len(), 2);
             assert_eq!(first.moved_cost_base, U256::from(150u64));
 
+            let totals = ledger.saturating_open_quantities_by_asset();
+            assert_eq!(totals.get(&asset), Some(&U256::from(160u64)));
             let src_queue = ledger.get_queue(&pos_a, asset).expect("src queue");
+            if method == CostBasisMethod::WeightedAverage {
+                assert!(src_queue.pending_spread.is_some());
+                assert!(src_queue.materialized.get().is_none());
+            }
             assert!(
                 matches!(src_queue.storage, LotStorage::Deque { .. }),
                 "{method:?}: source queue must stay on Deque after transfer"
