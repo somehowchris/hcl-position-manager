@@ -59,6 +59,7 @@ The [HTTP API reference](/api) documents every `hpm serve` endpoint, including s
 
 - **Sessions**: The web app's proxy builds `X-HPM-Session` on the server from `HPM_SESSION_TOKEN`. Each browser gets its own HttpOnly `hpm_sid` cookie.
 - **Demo mode**: Static demo fixtures load only when you set `HPM_DEMO=1`.
+- **Compression**: Off by default. Set `HPM_WEB_GZIP=1` when browsers reach the web app over a link slower than about 300 Mbit/s. The proxy then gzips large position, protocol, analysis and compile responses for browsers on other machines, two at a time. It never compresses responses that can hold an approval digest.
 - **Offline**: Outside demo mode, if `hpm serve` is unreachable, the UI shows how to start it and never falls back to demo data.
 - **Transaction checks**: Unsigned transactions returned by `hpm serve` must pass integrity checks in the browser, including the EIP-1559 signing hash.
 
