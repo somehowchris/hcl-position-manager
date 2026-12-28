@@ -462,7 +462,11 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                             pb.line_to(c);
                         }
                         if show_labels {
-                            visible_bundle_labels.push((min_x + 14.0, min_y - 2.0, bundle.bundle_id));
+                            visible_bundle_labels.push((
+                                min_x + 14.0,
+                                min_y - 2.0,
+                                bundle.bundle_id,
+                            ));
                         }
                     }
                 }

@@ -46,6 +46,10 @@ pub const SSE_RECONNECT_INITIAL_BACKOFF_MS: u64 = 250;
 /// Maximum bounded exponential backoff delay (ms) between SSE stream reconnect attempts.
 pub const SSE_RECONNECT_MAX_BACKOFF_MS: u64 = 10_000;
 
+/// Maximum silent gap permitted between server bytes on an open `GET /v1/events` SSE stream
+/// before dropping and reconnecting with `Last-Event-ID` (unbounded total lifetime while active).
+pub const SSE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Upper bound on any HTTP response body read from local `hpm serve` (`8 MiB`).
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1664,6 +1668,25 @@ pub fn spawn_sse_stream_channel(
     tokio::sync::mpsc::UnboundedReceiver<SseStreamSignal>,
     SseStreamStopHandle,
 ) {
+    spawn_sse_stream_channel_with_idle_timeout(
+        api_base_url,
+        cursor,
+        initial_backoff_ms,
+        max_backoff_ms,
+        SSE_STREAM_IDLE_TIMEOUT,
+    )
+}
+
+fn spawn_sse_stream_channel_with_idle_timeout(
+    api_base_url: String,
+    cursor: Arc<Mutex<Option<String>>>,
+    initial_backoff_ms: u64,
+    max_backoff_ms: u64,
+    idle_timeout: Duration,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<SseStreamSignal>,
+    SseStreamStopHandle,
+) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
@@ -1679,6 +1702,7 @@ pub fn spawn_sse_stream_channel(
                 &cursor,
                 init_ms,
                 max_ms,
+                idle_timeout,
                 &tx_worker,
                 &stop_worker,
             );
@@ -1710,6 +1734,7 @@ fn run_persistent_sse_loop(
     cursor: &Arc<Mutex<Option<String>>>,
     initial_backoff_ms: u64,
     max_backoff_ms: u64,
+    idle_timeout: Duration,
     tx: &tokio::sync::mpsc::UnboundedSender<SseStreamSignal>,
     stop: &AtomicBool,
 ) {
@@ -1724,7 +1749,7 @@ fn run_persistent_sse_loop(
     let mut backoff_ms = initial_backoff_ms;
     while !stop.load(Ordering::Acquire) && !tx.is_closed() {
         let last_id = cursor.lock().clone();
-        match stream_sse_once(&url, last_id.as_deref(), cursor, tx, stop) {
+        match stream_sse_once(&url, last_id.as_deref(), cursor, idle_timeout, tx, stop) {
             SseSessionEnd::Stopped => break,
             SseSessionEnd::Dropped {
                 reason,
@@ -1760,11 +1785,13 @@ fn stream_sse_once(
     url: &ParsedHttpUrl,
     last_event_id: Option<&str>,
     cursor: &Arc<Mutex<Option<String>>>,
+    idle_timeout: Duration,
     tx: &tokio::sync::mpsc::UnboundedSender<SseStreamSignal>,
     stop: &AtomicBool,
 ) -> SseSessionEnd {
     let full_path = url.full_path("/v1/events");
-    let mut stream = match connect_stream(url, SSE_STREAM_POLL_TIMEOUT) {
+    let poll_timeout = SSE_STREAM_POLL_TIMEOUT.min(idle_timeout.max(Duration::from_millis(10)));
+    let mut stream = match connect_stream(url, poll_timeout) {
         Ok(s) => s,
         Err(err) => {
             return SseSessionEnd::Dropped {
@@ -1910,14 +1937,29 @@ fn stream_sse_once(
     let mut cur_event = String::new();
     let mut cur_data = String::new();
     let mut line_decoder = SseStreamLineDecoder::new(is_chunked);
+    let mut last_activity = Instant::now();
 
     loop {
         if stop.load(Ordering::Acquire) || tx.is_closed() {
             return SseSessionEnd::Stopped;
         }
         match line_decoder.next_line(&mut reader) {
-            SseLineRead::Timeout => {}
+            SseLineRead::Progress => {
+                last_activity = Instant::now();
+            }
+            SseLineRead::Timeout => {
+                if last_activity.elapsed() >= idle_timeout {
+                    return SseSessionEnd::Dropped {
+                        reason: format!(
+                            "SSE stream idle timeout after {}ms without server activity",
+                            idle_timeout.as_millis()
+                        ),
+                        delivered_any,
+                    };
+                }
+            }
             SseLineRead::Line(raw_line) => {
+                last_activity = Instant::now();
                 let trimmed = raw_line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
                     if let Some(ev) = take_sse_frame(&mut cur_id, &mut cur_event, &mut cur_data) {
@@ -1964,6 +2006,7 @@ fn stream_sse_once(
 
 enum SseLineRead {
     Line(String),
+    Progress,
     Timeout,
     Eof(String),
 }
@@ -2002,7 +2045,7 @@ impl SseStreamLineDecoder {
                 Ok(_) if self.partial_line.ends_with('\n') => {
                     SseLineRead::Line(std::mem::take(&mut self.partial_line))
                 }
-                Ok(_) => SseLineRead::Timeout,
+                Ok(_) => SseLineRead::Progress,
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -2016,6 +2059,7 @@ impl SseStreamLineDecoder {
         }
 
         // Chunked HTTP/1.1 streaming SSE decoder
+        let mut made_progress = false;
         loop {
             if let Some(nl_pos) = self.decoded_bytes.iter().position(|&b| b == b'\n') {
                 let tail = self.decoded_bytes.split_off(nl_pos + 1);
@@ -2029,15 +2073,20 @@ impl SseStreamLineDecoder {
                     Ok(_) if self.chunk_hdr_buf.ends_with('\n') => {
                         self.chunk_hdr_buf.clear();
                         self.awaiting_chunk_crlf = false;
+                        made_progress = true;
                     }
-                    Ok(_) => return SseLineRead::Timeout,
+                    Ok(_) => return SseLineRead::Progress,
                     Err(err)
                         if matches!(
                             err.kind(),
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) =>
                     {
-                        return SseLineRead::Timeout;
+                        return if made_progress {
+                            SseLineRead::Progress
+                        } else {
+                            SseLineRead::Timeout
+                        };
                     }
                     Err(err) => return SseLineRead::Eof(err.to_string()),
                 }
@@ -2057,6 +2106,7 @@ impl SseStreamLineDecoder {
                             .to_owned();
                         let parsed = usize::from_str_radix(&hex_part, 16);
                         self.chunk_hdr_buf.clear();
+                        made_progress = true;
                         match parsed {
                             Ok(0) => {
                                 return SseLineRead::Eof(
@@ -2071,14 +2121,18 @@ impl SseStreamLineDecoder {
                             }
                         }
                     }
-                    Ok(_) => return SseLineRead::Timeout,
+                    Ok(_) => return SseLineRead::Progress,
                     Err(err)
                         if matches!(
                             err.kind(),
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) =>
                     {
-                        return SseLineRead::Timeout;
+                        return if made_progress {
+                            SseLineRead::Progress
+                        } else {
+                            SseLineRead::Timeout
+                        };
                     }
                     Err(err) => return SseLineRead::Eof(err.to_string()),
                 }
@@ -2092,6 +2146,7 @@ impl SseStreamLineDecoder {
             match reader.read(slice) {
                 Ok(0) => return SseLineRead::Eof("chunked SSE stream truncated".to_owned()),
                 Ok(n) => {
+                    made_progress = true;
                     if let Some(read_bytes) = slice.get(..n) {
                         self.decoded_bytes.extend_from_slice(read_bytes);
                     }
@@ -2106,7 +2161,11 @@ impl SseStreamLineDecoder {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
                 {
-                    return SseLineRead::Timeout;
+                    return if made_progress {
+                        SseLineRead::Progress
+                    } else {
+                        SseLineRead::Timeout
+                    };
                 }
                 Err(err) => return SseLineRead::Eof(err.to_string()),
             }
@@ -3007,6 +3066,117 @@ mod tests {
         assert_eq!(events.get(1).and_then(|e| e.id.as_deref()), Some("702"));
         assert_eq!(saw_last_event_id.lock().as_deref(), Some("701"));
         assert_eq!(cursor.lock().as_deref(), Some("702"));
+        drop(stop_handle);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn persistent_sse_enforces_per_read_idle_timeout_and_preserves_active_stream_lifetime() {
+        assert_eq!(SSE_STREAM_IDLE_TIMEOUT, Duration::from_secs(20));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind idle-timeout sse server");
+        let port = listener.local_addr().expect("addr").port();
+        let saw_last_event_id = Arc::new(Mutex::new(None::<String>));
+        let saw_cl = Arc::clone(&saw_last_event_id);
+
+        let srv = thread::spawn(move || {
+            // Connection 1: stays alive beyond 2x idle_timeout via keep-alive comments, then
+            // goes completely silent while keeping TCP open (simulating a blackholed socket).
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = read_full_http_request(&mut sock);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: 801\nevent: portfolio.updated\ndata: {\"phase\":1}\n\n",
+                );
+                let _ = sock.flush();
+                // Send 4 heartbeats spaced 60ms apart (240ms > 150ms idle timeout) so an active
+                // stream must stay connected across its unbounded lifetime.
+                for _ in 0..4 {
+                    thread::sleep(Duration::from_millis(60));
+                    let _ = sock.write_all(b": keepalive\n\n");
+                    let _ = sock.flush();
+                }
+                let _ =
+                    sock.write_all(b"id: 802\nevent: portfolio.updated\ndata: {\"phase\":2}\n\n");
+                let _ = sock.flush();
+                // Now blackhole the socket well past the 150ms idle watchdog without closing it.
+                thread::sleep(Duration::from_millis(700));
+            }
+            // Connection 2: client must have dropped connection 1 on idle timeout and reconnected
+            // carrying Last-Event-ID: 802.
+            if let Ok((mut sock, _)) = listener.accept() {
+                let req = read_full_http_request(&mut sock);
+                let header_val = req.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("last-event-id") {
+                        Some(v.trim().to_owned())
+                    } else {
+                        None
+                    }
+                });
+                *saw_cl.lock() = header_val;
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: 803\nevent: portfolio.updated\ndata: {\"phase\":3}\n\n",
+                );
+                let _ = sock.flush();
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+
+        let cursor = Arc::new(Mutex::new(None));
+        let (mut rx, stop_handle) = spawn_sse_stream_channel_with_idle_timeout(
+            format!("http://127.0.0.1:{port}"),
+            Arc::clone(&cursor),
+            20,
+            80,
+            Duration::from_millis(150),
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        let (signals, idle_drop_reason) = rt.block_on(async {
+            let mut got_ids = Vec::new();
+            let mut drop_reason = None;
+            let mut connected_before_802 = 0_usize;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while got_ids.len() < 3 {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for idle-timeout SSE recovery"
+                );
+                if let Ok(Some(sig)) = tokio::time::timeout(rem, rx.recv()).await {
+                    match sig {
+                        SseStreamSignal::Connected if got_ids.len() < 2 => {
+                            connected_before_802 += 1;
+                        }
+                        SseStreamSignal::Event(ev) => {
+                            got_ids.push(ev.id.unwrap_or_default());
+                        }
+                        SseStreamSignal::Disconnected { reason, .. } => {
+                            drop_reason = Some(reason);
+                        }
+                        SseStreamSignal::Connected => {}
+                    }
+                }
+            }
+            assert_eq!(
+                connected_before_802, 1,
+                "active keep-alive stream must stay on the initial connection past idle_timeout"
+            );
+            (got_ids, drop_reason)
+        });
+
+        assert_eq!(signals, vec!["801", "802", "803"]);
+        assert!(
+            idle_drop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("idle timeout")),
+            "blackholed stream must disconnect with idle timeout reason, got {idle_drop_reason:?}"
+        );
+        assert_eq!(saw_last_event_id.lock().as_deref(), Some("802"));
+        assert_eq!(cursor.lock().as_deref(), Some("803"));
         drop(stop_handle);
         let _ = srv.join();
     }
