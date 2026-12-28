@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { FleetPositionRow } from "@/lib/api/types";
 import { usePlotWidth } from "@/lib/usePlotWidth";
 import { type Candidate, Num, Page, Risk, Ruler, cap, explanation, fleet, focusInView, label, tag } from "./Portfolio";
@@ -6,11 +6,14 @@ import "./scatter.css";
 
 const points = fleet.filter(row => row.markBase !== null && row.markBase > 0 && row.gapBps !== null)
   .sort((a, b) => a.markBase! - b.markBase!);
-const exceptions = points.filter(row => row.gapBps! > cap);
-const initial = points.indexOf(exceptions.at(-1)!);
+const exceptionIndices = buildExceptionIndices(points, cap);
+const initial = exceptionIndices.length > 0 ? exceptionIndices[exceptionIndices.length - 1]! : -1;
 const LOG_DOMAIN_SPAN = Math.log(160000 / 2000);
 const CELL_KEY_OFFSET = 1_048_576;
 const CELL_KEY_STRIDE = 2_097_152;
+const HIT_RADIUS_PX = 22;
+const WINDOW_EPS = 1e-9;
+const DIST_SQ_GUARD_FACTOR = 1 + 1e-12;
 
 export type ScatterMark = {
   readonly row: FleetPositionRow;
@@ -23,6 +26,7 @@ export type ScatterLayout = {
   readonly right: number;
   readonly floor: number;
   readonly marks: readonly ScatterMark[];
+  readonly isXSorted: boolean;
   readonly clusters: readonly (readonly ScatterMark[])[];
   readonly alerts: readonly (readonly ScatterMark[])[];
   readonly alertGroupByMarkIndex: Int32Array;
@@ -30,6 +34,123 @@ export type ScatterLayout = {
   readonly nominal: number;
   readonly maxAlerts: number;
 };
+
+// Collect indices of above-cap outlier points in a single O(N) pass so
+// "Next outlier" navigation runs in O(log E) without scanning all points.
+export function buildExceptionIndices(
+  pts: readonly FleetPositionRow[],
+  capValue: number,
+): Int32Array {
+  let count = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const gap = pts[i]!.gapBps;
+    if (gap !== null && gap > capValue) count += 1;
+  }
+  const indices = new Int32Array(count);
+  let write = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const gap = pts[i]!.gapBps;
+    if (gap !== null && gap > capValue) {
+      indices[write++] = i;
+    }
+  }
+  return indices;
+}
+
+// Binary search the earliest outlier strictly above `currentMarkBase`,
+// wrapping to the first outlier when already at or past the highest mark.
+export function findNextOutlierMarkIndex(
+  pts: readonly FleetPositionRow[],
+  excIndices: Int32Array,
+  currentMarkBase: number,
+): number {
+  const len = excIndices.length;
+  if (len === 0) return -1;
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (pts[excIndices[mid]!]!.markBase! > currentMarkBase) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo < len ? excIndices[lo]! : excIndices[0]!;
+}
+
+// Find the closest mark within `maxRadius` pixels (preserving exact earliest-index
+// Math.hypot tie-breaking). When `isXSorted` holds, binary-search the x-window
+// [pointerX - maxRadius, pointerX + maxRadius] in O(log N + K) instead of O(N).
+export function findClosestScatterMark(
+  marks: readonly ScatterMark[],
+  pointerX: number,
+  pointerY: number,
+  maxRadius = HIT_RADIUS_PX,
+  isXSorted = true,
+): number {
+  const len = marks.length;
+  if (len === 0 || !Number.isFinite(pointerX) || !Number.isFinite(pointerY) || !(maxRadius >= 0)) {
+    return -1;
+  }
+
+  let start = 0;
+  let end = len;
+  const finiteRadius = Number.isFinite(maxRadius);
+  if (isXSorted && finiteRadius) {
+    const xPad = Math.abs(pointerX) * 1e-12 + WINDOW_EPS;
+    const minX = pointerX - maxRadius - xPad;
+    const maxX = pointerX + maxRadius + xPad;
+
+    let lo = 0;
+    let hi = len;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (marks[mid]!.x < minX) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    start = lo;
+
+    // Upper bound for maxX (first index with x > maxX)
+    hi = len;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (marks[mid]!.x <= maxX) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    end = lo;
+    if (start >= end) return -1;
+  }
+
+  let bestIdx = -1;
+  let bestDist = maxRadius;
+  let bestDistSqGuard = finiteRadius
+    ? maxRadius * maxRadius * DIST_SQ_GUARD_FACTOR + 1e-12
+    : Infinity;
+
+  for (let i = start; i < end; i++) {
+    const mark = marks[i]!;
+    const dy = mark.y - pointerY;
+    if (finiteRadius && (dy < -bestDist || dy > bestDist)) continue;
+    const dx = mark.x - pointerX;
+    if (finiteRadius && (dx < -bestDist || dx > bestDist)) continue;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > bestDistSqGuard) continue;
+    const d = Math.hypot(dx, dy);
+    if (d <= maxRadius && (bestIdx === -1 || d < bestDist)) {
+      bestIdx = i;
+      bestDist = d;
+      bestDistSqGuard = d * d * DIST_SQ_GUARD_FACTOR + 1e-12;
+    }
+  }
+  return bestIdx;
+}
 
 // Preserve all points in the hit test, slider and table. At chart resolution
 // group nominal points by screen cell and overlapping alerts by severity using
@@ -47,6 +168,8 @@ export function computeScatterLayout(
   const ySpan = floor - 40;
 
   const marks: ScatterMark[] = [];
+  let isXSorted = true;
+  let prevX = -Infinity;
   const bins = new Map<number | string, ScatterMark[]>();
   const alerts: ScatterMark[][] = [];
   const alertBuckets = new Map<string, Map<number, Map<number, number>>>();
@@ -57,6 +180,10 @@ export function computeScatterLayout(
     const p = pts[i]!;
     const mx = left + xSpan * Math.log(p.markBase! / 2000) / LOG_DOMAIN_SPAN;
     const my = floor - p.gapBps! * ySpan / 320;
+    if (!Number.isFinite(mx) || mx < prevX) {
+      isXSorted = false;
+    }
+    prevX = mx;
     const mark: ScatterMark = { row: p, x: mx, y: my };
     marks.push(mark);
 
@@ -123,6 +250,7 @@ export function computeScatterLayout(
     right,
     floor,
     marks,
+    isXSorted,
     clusters,
     alerts,
     alertGroupByMarkIndex,
@@ -131,6 +259,39 @@ export function computeScatterLayout(
     maxAlerts,
   };
 }
+
+const GRID_VALUES = [0, 100, 200, 310] as const;
+const NARROW_TICKS = [2500, 10000, 50000, 125000] as const;
+const WIDE_TICKS = [2500, 5000, 10000, 25000, 50000, 100000] as const;
+
+const StaticScatterBackdrop = memo(function StaticScatterBackdrop({
+  width,
+  height,
+  layout,
+}: {
+  width: number;
+  height: number;
+  layout: ScatterLayout;
+}) {
+  const { left, right, floor, clusters } = layout;
+  const x = (amount: number) => left + (right - left) * Math.log(amount / 2000) / LOG_DOMAIN_SPAN;
+  const y = (gap: number) => floor - gap * (floor - 40) / 320;
+  const tickValues = width < 480 ? NARROW_TICKS : WIDE_TICKS;
+  return <>
+    {GRID_VALUES.map(value => <g key={value}>
+      <line x1={left} x2={right} y1={y(value)} y2={y(value)} stroke="var(--hairline)" />
+      <text x={left - 9} y={y(value) + 4} textAnchor="end">{value}</text>
+    </g>)}
+    {tickValues.map(value => <text key={value} x={x(value)} y={height - 6} textAnchor="middle">{value / 1000}k</text>)}
+    <line x1={left} x2={right} y1={y(cap)} y2={y(cap)} stroke="var(--line-control)" strokeDasharray="4 4" />
+    <text x={left} y={y(cap) + 15}>Cap {cap}</text>
+    {clusters.map(group => {
+      const p = group[Math.floor(group.length / 2)]!;
+      return <circle key={p.row.positionId} cx={p.x} cy={p.y} data-count={group.length}
+        r={Math.min(4, 2 + Math.log2(group.length) / 2)} fill="var(--tone-slate-solid)" />;
+    })}
+  </>;
+});
 
 export function FleetScatter({ option }: Candidate) {
   const [index, setIndex] = useState(initial);
@@ -141,13 +302,10 @@ export function FleetScatter({ option }: Candidate) {
   const row = points[index]!;
   const height = option === "C" ? 225 : width < 500 ? 280 : 334;
   const layout = useMemo(() => computeScatterLayout(points, width, height, cap), [width, height]);
-  const { left, right, floor, marks, clusters, alerts, alertGroupByMarkIndex, densest, nominal, maxAlerts } = layout;
-  const x = (amount: number) => left + (right - left) * Math.log(amount / 2000) / LOG_DOMAIN_SPAN;
-  const y = (gap: number) => floor - gap * (floor - 40) / 320;
+  const { left, right, floor, marks, isXSorted, alerts, alertGroupByMarkIndex, densest, nominal, maxAlerts } = layout;
   const selected = marks[index]!;
   const selectedAlertGroup = alertGroupByMarkIndex[index] ?? -1;
   const pinX = Math.max(left + 38, Math.min(right - 38, selected.x));
-  const tickValues = width < 480 ? [2500, 10000, 50000, 125000] : [2500, 5000, 10000, 25000, 50000, 100000];
   const pageSize = option === "C" ? 11 : 5;
   const start = Math.min(points.length - pageSize, Math.max(0, index - Math.floor(pageSize / 2)));
   useLayoutEffect(() => {
@@ -177,29 +335,16 @@ export function FleetScatter({ option }: Candidate) {
         const bounds = event.currentTarget.getBoundingClientRect();
         const pointerX = (event.clientX - bounds.x) * width / bounds.width;
         const pointerY = (event.clientY - bounds.y) * height / bounds.height;
-        const distance = (point: typeof selected) => Math.hypot(point.x - pointerX, point.y - pointerY);
         // Keep the entire 44px target available for isolated marks, sharing
         // overlapping space by proximity. The pin always refers to this row.
         if (!(event.target instanceof Element && event.target.closest(".pf-pin"))) {
-          let closest = 0;
-          marks.forEach((mark, i) => { if (distance(mark) < distance(marks[closest]!)) closest = i; });
-          if (distance(marks[closest]!) <= 22) setIndex(closest);
+          const closest = findClosestScatterMark(marks, pointerX, pointerY, HIT_RADIUS_PX, isXSorted);
+          if (closest !== -1) setIndex(closest);
         }
         event.currentTarget.focus({ preventScroll: true });
       }}>
       <svg width="100%" height={height} aria-hidden="true">
-        {[0, 100, 200, 310].map(value => <g key={value}>
-          <line x1={left} x2={right} y1={y(value)} y2={y(value)} stroke="var(--hairline)" />
-          <text x={left - 9} y={y(value) + 4} textAnchor="end">{value}</text>
-        </g>)}
-        {tickValues.map(value => <text key={value} x={x(value)} y={height - 6} textAnchor="middle">{value / 1000}k</text>)}
-        <line x1={left} x2={right} y1={y(cap)} y2={y(cap)} stroke="var(--line-control)" strokeDasharray="4 4" />
-        <text x={left} y={y(cap) + 15}>Cap {cap}</text>
-        {clusters.map(group => {
-          const p = group[Math.floor(group.length / 2)]!;
-          return <circle key={p.row.positionId} cx={p.x} cy={p.y} data-count={group.length}
-            r={Math.min(4, 2 + Math.log2(group.length) / 2)} fill="var(--tone-slate-solid)" />;
-        })}
+        <StaticScatterBackdrop width={width} height={height} layout={layout} />
         {alerts.map((group, gi) => {
           const p = gi === selectedAlertGroup ? selected : group[0]!;
           return <g key={p.row.positionId} transform={"translate(" + p.x + " " + p.y + ")"}>
@@ -219,7 +364,7 @@ export function FleetScatter({ option }: Candidate) {
       </svg>
     </div>
     <div className="pf-between pf-key">
-      <span>● Nominal {nominal}</span><span>▲ Review {marks.length - nominal - exceptions.length}</span><span>◆ Above cap {exceptions.length}</span>
+      <span>● Nominal {nominal}</span><span>▲ Review {marks.length - nominal - exceptionIndices.length}</span><span>◆ Above cap {exceptionIndices.length}</span>
     </div>
     <small>Up to {densest} per dot{maxAlerts > 1 && " · up to " + maxAlerts + " per alert mark"}</small>
     <small id={hint}>Tap a point or use arrow keys to inspect adjacent positions.</small>
@@ -256,8 +401,11 @@ export function FleetScatter({ option }: Candidate) {
   </div>;
 
   return <Page section="Fleet" title="Exit friction" actions={<>
-    <span>{exceptions.length} above {cap} bp</span>
-    <button onClick={() => setIndex(points.indexOf(exceptions.find(p => p.markBase! > row.markBase!) ?? exceptions[0]!))}>Next outlier →</button>
+    <span>{exceptionIndices.length} above {cap} bp</span>
+    <button onClick={() => {
+      const next = findNextOutlierMarkIndex(points, exceptionIndices, row.markBase!);
+      if (next !== -1) setIndex(next);
+    }}>Next outlier →</button>
   </>}>
     <section className="pf-scatter pf-plane" data-option={option}>
       {option === "C" ? <>{records}<div>{chart}{evidence}</div></> : <><div className="pf-map-layout">{chart}{evidence}</div>{records}</>}
