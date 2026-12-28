@@ -8,16 +8,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
 import java.util.Random
+import java.util.regex.Pattern
 
 /**
  * Exhaustive parity and adversarial fuzz tests for [ZeroPiiFastScanner] against the original
- * regex and lowercased-substring `ZeroPiiPushGuard` rules.
+ * regex and lowercased-substring `ZeroPiiPushGuard` rules, compiling the reference amount
+ * `Pattern` with `Pattern.UNICODE_CHARACTER_CLASS` on host JVMs to match Android ART/ICU's
+ * Unicode-by-default `\d`, `\s`, and `(?i)` semantics.
  */
 class ZeroPiiFastScannerParityTest {
 
     private val refHex40Regex = Regex("0x[0-9a-fA-F]{40}")
-    private val refAmountRegex = Regex(
+    private val refAmountPattern: Pattern = Pattern.compile(
         """(?i)(\$\s*\d|(?<![a-z0-9])\d[\d,.'\u2019]*(?:\.\d+)?[\s_]*(?:usdc|usdt|eth|weth|wsteth|btc|cbbtc|dai|usd|eur|chf)(?![a-z0-9]))""",
+        Pattern.UNICODE_CHARACTER_CLASS,
     )
     private val refBannedKeys = listOf(
         "private_key",
@@ -54,29 +58,54 @@ class ZeroPiiFastScannerParityTest {
     }
 
     @Test
-    fun currencyAmountsWhitespaceAndWordBoundariesMatchRegexExactly() {
-        val cases = listOf(
+    fun currencyAmountsWhitespaceAndWordBoundariesMatchUnicodePatternExactly() {
+        val mustMatch = listOf(
             "$5",
             "$   \t\n0",
             "$ $5",
-            "\$abc",
             "100$5",
             "50000 USDC",
             "1,234.56_usdc",
             "1\u2019234.56 CHF",
             "123 45 usdc",
             "100_10usdc",
-            "a5eth",
-            "5etha",
             "a1,2eth",
             "1..usdc",
             "0_wstETH",
-            "12,345.6789_usdx_99.9_ethx",
+            // Android UNICODE_CHARACTER_CLASS digits & whitespace (P1 regression guard)
+            "１２３ USD",
+            "100\u00A0USDC",
             "100\u00A0usdc",
             "$\u00A05",
+            "$ １２３",
+            "$\u2009１２３",
+            "١٢٣ ETH",
+            "50\u2009USDC",
+            "100\u202FUSDT",
+            "१२३\u3000EUR",
+            "100 USDC café",
+            "café 100 USDC",
+            "100 u\u017Fdc",
         )
-        for (s in cases) {
-            assertEquals("amount mismatch on [$s]", refAmountRegex.containsMatchIn(s), ZeroPiiFastScanner.containsCurrencyAmount(s))
+        for (s in mustMatch) {
+            assertTrue("expected reference Unicode Pattern to match [$s]", refAmountPattern.matcher(s).find())
+            assertTrue("expected ZeroPiiFastScanner to match [$s]", ZeroPiiFastScanner.containsCurrencyAmount(s))
+        }
+
+        val mustNotMatch = listOf(
+            "\$abc",
+            "a5eth",
+            "5etha",
+            "12,345.6789_usdx_99.9_ethx",
+            "café clean metadata",
+            "notification_id_１２３_opaque",
+            "100 usdc\u017F",
+            "a\u017F100 usdc",
+            "clean\u00A0collapse\u2009id",
+        )
+        for (s in mustNotMatch) {
+            assertFalse("expected reference Unicode Pattern not to match [$s]", refAmountPattern.matcher(s).find())
+            assertFalse("expected ZeroPiiFastScanner not to match [$s]", ZeroPiiFastScanner.containsCurrencyAmount(s))
         }
     }
 
@@ -101,13 +130,14 @@ class ZeroPiiFastScannerParityTest {
     }
 
     @Test
-    fun adversarial20000FuzzCorpusMatchesOriginalRegexesBitForBit() {
+    fun adversarial20000FuzzCorpusMatchesOriginalUnicodeRegexesBitForBit() {
         val rng = Random(0x5EED_C6_2026L)
         val atoms = arrayOf(
             "0x", "0X", "deadbeef", "0123456789abcdef0123456789abcdef01234567", "0", "x",
-            "$", " ", "\t", "\n", "\u000B", "\u00A0", "_", ".", ",", "'", "\u2019",
-            "42", "1,234.56", "999", "a5eth", "5etha", "a1,2eth",
-            "usdc", "USDC", "usdt", "usd", "eth", "WETH", "wstETH", "btc", "cbBTC", "DAI", "eur", "CHF",
+            "$", " ", "\t", "\n", "\u000B", "\u00A0", "\u2009", "\u202F", "\u3000", "_", ".", ",", "'", "\u2019",
+            "42", "1,234.56", "999", "１２３", "١٢٣", "१२३", "a5eth", "5etha", "a1,2eth",
+            "usdc", "USDC", "u\u017Fdc", "\u017F", "usdt", "usd", "eth", "WETH", "wstETH",
+            "btc", "cbBTC", "DAI", "eur", "CHF", "café",
             "\"", "\\\"", "\"private_key\"", "\"PRIVATE_KEY\"", "\"private_\u212Aey\"",
             "\"mnemonic\"", "\"Seed_Phrase\"", "\"wallet_address\"", "\"BALANCE_USD\"",
             "\"private_key", "private_key\"", "ciphertext_b64", "AAAA",
@@ -127,7 +157,7 @@ class ZeroPiiFastScannerParityTest {
             val fHex = ZeroPiiFastScanner.containsEvmHex40(s)
             assertEquals("hex40 fuzz mismatch #$t on [$s]", rHex, fHex)
 
-            val rAmt = refAmountRegex.containsMatchIn(s)
+            val rAmt = refAmountPattern.matcher(s).find()
             val fAmt = ZeroPiiFastScanner.containsCurrencyAmount(s)
             assertEquals("amount fuzz mismatch #$t on [$s]", rAmt, fAmt)
 

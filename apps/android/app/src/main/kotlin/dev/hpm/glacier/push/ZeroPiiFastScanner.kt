@@ -1,13 +1,44 @@
 package dev.hpm.glacier.push
 
+import java.util.regex.Pattern
+
 /**
- * Zero-regex, zero-allocation single-pass ASCII scanner for `ZeroPiiPushGuard` (`NAT-008`).
+ * Zero-allocation single-pass ASCII scanner with exact Android/Unicode regex fallback for
+ * `ZeroPiiPushGuard` (`NAT-008`).
  *
- * Preserves exact behavioral parity with the original `Regex("0x[0-9a-fA-F]{40}")`,
- * `AMOUNT_REGEX`, and `rawEnvelopeJson.lowercase().contains("\"$banned\"")` checks while
- * eliminating regex `Matcher` allocations and multi-KB envelope lowercasing copies.
+ * Pure-ASCII payloads stay on the zero-regex, zero-allocation fast path (`0 B/op`). Whenever
+ * [containsCurrencyAmount] encounters any non-ASCII code unit (`>= 0x80`) before completing an
+ * ASCII-guaranteed match, it delegates to a lazily compiled Unicode-aware `Pattern` matching
+ * Android's native ICU regex semantics (Unicode `\d`, Unicode `\s`, and Unicode case folding).
  */
 internal object ZeroPiiFastScanner {
+
+    private const val MATCH_NONE = 0
+    private const val MATCH_FOUND = 1
+    private const val MATCH_NON_ASCII = -1
+
+    internal const val AMOUNT_PATTERN_SOURCE: String =
+        """(?i)(\$\s*\d|(?<![a-z0-9])\d[\d,.'\u2019]*(?:\.\d+)?[\s_]*(?:usdc|usdt|eth|weth|wsteth|btc|cbbtc|dai|usd|eur|chf)(?![a-z0-9]))"""
+
+    /**
+     * Lazy Unicode-aware fallback compiled only when a payload contains non-ASCII code units
+     * (`>= 0x80`). On host JVMs, `Pattern.UNICODE_CHARACTER_CLASS` enables UTS#18 Unicode `\d`,
+     * `\s`, and `UNICODE_CASE`; on Android ART/ICU, Unicode character classes are unconditionally
+     * enabled and passing `Pattern.UNICODE_CHARACTER_CLASS` throws `IllegalArgumentException`, so
+     * we fall back cleanly to `Pattern.compile(AMOUNT_PATTERN_SOURCE)`.
+     */
+    private val unicodeAmountPattern: Pattern by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        compileUnicodeAmountPattern()
+    }
+
+    internal fun compileUnicodeAmountPattern(): Pattern =
+        try {
+            Pattern.compile(AMOUNT_PATTERN_SOURCE, Pattern.UNICODE_CHARACTER_CLASS)
+        } catch (_: IllegalArgumentException) {
+            Pattern.compile(AMOUNT_PATTERN_SOURCE)
+        } catch (_: UnsupportedOperationException) {
+            Pattern.compile(AMOUNT_PATTERN_SOURCE)
+        }
 
     /** Returns true iff `text` contains a `0x` followed by 40 ASCII hexadecimal digits. */
     fun containsEvmHex40(text: String): Boolean {
@@ -33,17 +64,26 @@ internal object ZeroPiiFastScanner {
     }
 
     /**
-     * Returns true iff `text` matches:
-     * `(?i)(\$\s*\d|(?<![a-z0-9])\d[\d,.'\u2019]*(?:\.\d+)?[\s_]*(?:usdc|usdt|eth|weth|wsteth|btc|cbbtc|dai|usd|eur|chf)(?![a-z0-9]))`.
+     * Returns true iff `text` matches [AMOUNT_PATTERN_SOURCE] with Android's Unicode-aware
+     * `\d`, `\s`, and `(?i)` semantics.
      */
     fun containsCurrencyAmount(text: String): Boolean {
         val len = text.length
         var i = 0
         while (i < len) {
             val c = text[i]
+            if (c.code >= 0x80) return unicodeAmountPattern.matcher(text).find()
             if (c == '$') {
                 var j = i + 1
-                while (j < len && isRegexSpace(text[j])) j++
+                while (j < len) {
+                    val cj = text[j]
+                    if (cj.code >= 0x80) return unicodeAmountPattern.matcher(text).find()
+                    if (isAsciiRegexSpace(cj)) {
+                        j++
+                    } else {
+                        break
+                    }
+                }
                 if (j < len && text[j] in '0'..'9') return true
                 i = j
                 continue
@@ -52,7 +92,8 @@ internal object ZeroPiiFastScanner {
                 var j = i + 1
                 while (j < len) {
                     val cj = text[j]
-                    if (cj in '0'..'9' || cj == ',' || cj == '.' || cj == '\'' || cj == '\u2019') {
+                    if (cj.code >= 0x80) return unicodeAmountPattern.matcher(text).find()
+                    if (cj in '0'..'9' || cj == ',' || cj == '.' || cj == '\'') {
                         j++
                     } else {
                         break
@@ -61,13 +102,17 @@ internal object ZeroPiiFastScanner {
                 var k = j
                 while (k < len) {
                     val ck = text[k]
-                    if (isRegexSpace(ck) || ck == '_') {
+                    if (ck.code >= 0x80) return unicodeAmountPattern.matcher(text).find()
+                    if (isAsciiRegexSpace(ck) || ck == '_') {
                         k++
                     } else {
                         break
                     }
                 }
-                if (matchCurrencyTokenAt(text, k)) return true
+                when (matchCurrencyTokenAt(text, k)) {
+                    MATCH_FOUND -> return true
+                    MATCH_NON_ASCII -> return unicodeAmountPattern.matcher(text).find()
+                }
                 i = k
                 continue
             }
@@ -124,7 +169,7 @@ internal object ZeroPiiFastScanner {
     private fun isAsciiAlnum(c: Char): Boolean =
         c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z'
 
-    private fun isRegexSpace(c: Char): Boolean =
+    private fun isAsciiRegexSpace(c: Char): Boolean =
         c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\u000C' || c == '\r'
 
     private fun foldAsciiLower(c: Char): Char =
@@ -149,34 +194,49 @@ internal object ZeroPiiFastScanner {
         return true
     }
 
-    private fun matchTokenWithBoundary(s: String, pos: Int, lowerToken: String): Boolean {
+    private fun matchTokenWithBoundary(s: String, pos: Int, lowerToken: String): Int {
         val end = pos + lowerToken.length
-        if (end > s.length) return false
+        if (end > s.length) return MATCH_NONE
         for (j in 0 until lowerToken.length) {
             val sc = s[pos + j]
+            if (sc.code >= 0x80) return MATCH_NON_ASCII
             val lc = lowerToken[j]
             if (sc != lc) {
-                if (sc !in 'A'..'Z' || (sc.code + 32).toChar() != lc) return false
+                if (sc !in 'A'..'Z' || (sc.code + 32).toChar() != lc) return MATCH_NONE
             }
         }
-        return end == s.length || !isAsciiAlnum(s[end])
+        if (end == s.length) return MATCH_FOUND
+        val next = s[end]
+        if (next.code >= 0x80) return MATCH_NON_ASCII
+        return if (!isAsciiAlnum(next)) MATCH_FOUND else MATCH_NONE
     }
 
-    private fun matchCurrencyTokenAt(s: String, pos: Int): Boolean {
-        if (pos >= s.length) return false
-        return when (foldAsciiLower(s[pos])) {
-            'u' -> matchTokenWithBoundary(s, pos, "usdc") ||
-                matchTokenWithBoundary(s, pos, "usdt") ||
-                matchTokenWithBoundary(s, pos, "usd")
-            'e' -> matchTokenWithBoundary(s, pos, "eth") ||
-                matchTokenWithBoundary(s, pos, "eur")
-            'w' -> matchTokenWithBoundary(s, pos, "weth") ||
-                matchTokenWithBoundary(s, pos, "wsteth")
+    private fun matchTwoTokens(s: String, pos: Int, t1: String, t2: String): Int {
+        val r1 = matchTokenWithBoundary(s, pos, t1)
+        if (r1 != MATCH_NONE) return r1
+        return matchTokenWithBoundary(s, pos, t2)
+    }
+
+    private fun matchThreeTokens(s: String, pos: Int, t1: String, t2: String, t3: String): Int {
+        val r1 = matchTokenWithBoundary(s, pos, t1)
+        if (r1 != MATCH_NONE) return r1
+        val r2 = matchTokenWithBoundary(s, pos, t2)
+        if (r2 != MATCH_NONE) return r2
+        return matchTokenWithBoundary(s, pos, t3)
+    }
+
+    private fun matchCurrencyTokenAt(s: String, pos: Int): Int {
+        if (pos >= s.length) return MATCH_NONE
+        val first = s[pos]
+        if (first.code >= 0x80) return MATCH_NON_ASCII
+        return when (foldAsciiLower(first)) {
+            'u' -> matchThreeTokens(s, pos, "usdc", "usdt", "usd")
+            'e' -> matchTwoTokens(s, pos, "eth", "eur")
+            'w' -> matchTwoTokens(s, pos, "weth", "wsteth")
             'b' -> matchTokenWithBoundary(s, pos, "btc")
-            'c' -> matchTokenWithBoundary(s, pos, "cbbtc") ||
-                matchTokenWithBoundary(s, pos, "chf")
+            'c' -> matchTwoTokens(s, pos, "cbbtc", "chf")
             'd' -> matchTokenWithBoundary(s, pos, "dai")
-            else -> false
+            else -> MATCH_NONE
         }
     }
 }
