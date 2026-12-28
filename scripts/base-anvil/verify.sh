@@ -61,7 +61,9 @@ reads() {
   # A read counts only when both calls succeed: two identical errors are not parity.
   # Runs head lookup, anvil startup/readiness polling, and concurrent batched keep-alive
   # JSON-RPC eth_call parity in one Python process so chain queries at pinned block (head - 5)
-  # overlap with anvil boot and reuse persistent HTTP/HTTPS connections (0 cast spawns for HTTP(S)).
+  # overlap with anvil boot and reuse persistent HTTP/HTTPS connections (0 cast spawns for
+  # direct and standard http://-proxied HTTP(S); falls back to cast for https://, socks*, or
+  # other non-http proxies and non-HTTP RPC URLs).
   python3 -I - "$BIN/anvil" "$BIN/cast" "$RPC" "$port" <<'PY'
 import base64
 import concurrent.futures as cf
@@ -136,10 +138,11 @@ _STALE_CONN_ERRORS = (
 class _KeepAlivePool:
     """Thread-local persistent HTTP/HTTPS keep-alive JSON-RPC pool (stdlib only)."""
 
-    def __init__(self, timeout=60):
+    def __init__(self, timeout=60, use_proxies=True):
         self._timeout = timeout
         self._ssl_ctx = ssl.create_default_context()
-        self._proxies = urllib.request.getproxies()
+        self._use_proxies = use_proxies
+        self._proxies = urllib.request.getproxies() if use_proxies else {}
         self._local = threading.local()
         self._lock = threading.Lock()
         self._all_conns = []
@@ -174,16 +177,13 @@ class _KeepAlivePool:
         return "Basic " + base64.b64encode(f"{user}:{pwd}".encode()).decode("ascii")
 
     def _resolve_proxy(self, scheme, host, hostport):
-        if not self._proxies:
+        if not self._use_proxies or not self._proxies:
             return None
-        proxy_url = self._proxies.get(scheme)
+        raw_proxy = self._proxies.get(scheme)
+        proxy_url = raw_proxy.strip() if isinstance(raw_proxy, str) else ""
         if not proxy_url:
-            all_proxy = self._proxies.get("all")
-            if all_proxy and (
-                "://" not in all_proxy
-                or urllib.parse.urlsplit(all_proxy).scheme.lower() in ("http", "https")
-            ):
-                proxy_url = all_proxy
+            raw_all = self._proxies.get("all")
+            proxy_url = raw_all.strip() if isinstance(raw_all, str) else ""
         if not proxy_url:
             return None
         if urllib.request.proxy_bypass(hostport) or (
@@ -193,16 +193,33 @@ class _KeepAlivePool:
         normalized = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
         parsed = urllib.parse.urlsplit(normalized)
         proxy_scheme = parsed.scheme.lower()
-        if proxy_scheme not in ("http", "https"):
-            raise ValueError(f"unsupported proxy URL scheme: {proxy_scheme!r}")
+        # Only plain http:// proxies are supported by stdlib http.client tunneling.
+        # https:// (TLS-to-proxy / TLS-in-TLS) and socks* proxies must fall back to cast
+        # so CONNECT and Proxy-Authorization are never sent in plaintext to a TLS proxy.
+        if proxy_scheme != "http":
+            raise ValueError(f"unsupported proxy URL scheme for HTTP pool: {proxy_scheme!r}")
         proxy_host = parsed.hostname
         if not proxy_host:
             raise ValueError(f"missing hostname in proxy URL: {proxy_url!r}")
-        proxy_port = parsed.port or (443 if proxy_scheme == "https" else 80)
+        proxy_port = 80 if parsed.port is None else parsed.port
         proxy_auth = None
         if parsed.username is not None or parsed.password is not None:
             proxy_auth = self._basic_auth_header(parsed.username, parsed.password)
         return (proxy_scheme, proxy_host, proxy_port, proxy_auth)
+
+    def can_handle_url(self, url):
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            scheme = parsed.scheme.lower()
+            if scheme not in ("http", "https") or not parsed.hostname:
+                return False
+            _ = parsed.port
+            host = parsed.hostname
+            hostport = parsed.netloc.rsplit("@", 1)[-1]
+            self._resolve_proxy(scheme, host, hostport)
+            return True
+        except ValueError:
+            return False
 
     def _open_conn(self, scheme, host, port, proxy=None):
         if proxy is None:
@@ -214,13 +231,10 @@ class _KeepAlivePool:
                 raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
         else:
             proxy_scheme, proxy_host, proxy_port, proxy_auth = proxy
+            if proxy_scheme != "http":
+                raise ValueError(f"unsupported proxy URL scheme for HTTP pool: {proxy_scheme!r}")
             if scheme == "http":
-                if proxy_scheme == "https":
-                    conn = http.client.HTTPSConnection(
-                        proxy_host, proxy_port, timeout=self._timeout, context=self._ssl_ctx
-                    )
-                else:
-                    conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=self._timeout)
+                conn = http.client.HTTPConnection(proxy_host, proxy_port, timeout=self._timeout)
             elif scheme == "https":
                 conn = http.client.HTTPSConnection(
                     proxy_host, proxy_port, timeout=self._timeout, context=self._ssl_ctx
@@ -245,7 +259,7 @@ class _KeepAlivePool:
         if scheme not in ("http", "https"):
             raise ValueError(f"unsupported RPC URL scheme: {scheme!r}")
         hostport = parsed.netloc.rsplit("@", 1)[-1]
-        port = parsed.port or (443 if scheme == "https" else 80)
+        port = (443 if scheme == "https" else 80) if parsed.port is None else parsed.port
         path_query = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
         proxy = self._resolve_proxy(scheme, host, hostport)
 
@@ -380,10 +394,6 @@ def parse_rpc_item(item, ret_kind):
         return 1, first_line(str(exc))
 
 
-def is_http_url(url):
-    return urllib.parse.urlsplit(url).scheme.lower() in ("http", "https")
-
-
 def run_cast(cmd):
     try:
         proc = subprocess.run(
@@ -400,8 +410,8 @@ def run_cast(cmd):
         return 127, first_line(str(exc))
 
 
-def fetch_chain_head(rpc_pool):
-    if is_http_url(chain_url):
+def fetch_chain_head(rpc_pool, use_http):
+    if use_http:
         body = b'{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
         resp = rpc_pool.post_json(chain_url, body)
         if isinstance(resp, dict) and isinstance(resp.get("result"), str) and not resp.get("error"):
@@ -546,9 +556,10 @@ def _handle_signal(signum, _frame):
 signal.signal(signal.SIGINT, _handle_signal)
 signal.signal(signal.SIGTERM, _handle_signal)
 
-with _KeepAlivePool(timeout=timeout_s) as chain_pool, _KeepAlivePool(timeout=timeout_s) as fork_pool:
+with _KeepAlivePool(timeout=timeout_s) as chain_pool, _KeepAlivePool(timeout=timeout_s, use_proxies=False) as fork_pool:
+    use_chain_http = chain_pool.can_handle_url(chain_url)
     try:
-        head = fetch_chain_head(chain_pool)
+        head = fetch_chain_head(chain_pool, use_chain_http)
     except Exception:
         print("   could not read the chain head", file=sys.stderr)
         sys.exit(1)
@@ -574,7 +585,7 @@ with _KeepAlivePool(timeout=timeout_s) as chain_pool, _KeepAlivePool(timeout=tim
 
         # Overlap remote chain reads at pinned fork_block with local fork node startup.
         bg = cf.ThreadPoolExecutor(max_workers=1)
-        if is_http_url(chain_url):
+        if use_chain_http:
             chain_fut = bg.submit(run_endpoint_http, chain_url, fork_block_hex, encoded_queries, chain_pool)
         else:
             chain_fut = bg.submit(run_endpoint_cast, chain_url, ["--block", fork_block_str])
