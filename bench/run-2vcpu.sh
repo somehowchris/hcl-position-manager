@@ -308,16 +308,20 @@ fi
 THROTTLE_BEFORE="$(read_cpu_stat || true)"
 LOG_FILE="${OUTPUT_DIR}/bench-${TIMESTAMP}.log"
 
-# Isolate Criterion output per invocation via CRITERION_HOME so filtered runs (`-p` or `-- <filter>`)
-# NEVER sweep stale `estimates.json` files left over from prior benchmark runs.
+# Isolate Criterion output per invocation via an absolute CRITERION_HOME so filtered runs
+# (`-p` or `-- <filter>`) NEVER sweep stale `estimates.json` files and `cargo bench` (which runs
+# each benchmark binary with CWD set to its crate root) always writes to the exact directory the
+# report collector reads and the EXIT trap removes.
 if [[ "${USE_PREBUILT}" -eq 1 ]]; then
   CRITERION_BASE="${TMPDIR:-/tmp}"
 else
   CRITERION_BASE="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 fi
-mkdir -p "${CRITERION_BASE}"
-CRITERION_RUN_DIR="$(mktemp -d "${CRITERION_BASE}/criterion-run-${TIMESTAMP}.XXXXXX")"
-trap 'rm -rf "${CRITERION_RUN_DIR}"' EXIT
+mkdir -p -- "${CRITERION_BASE}"
+CRITERION_BASE="$(cd -- "${CRITERION_BASE}" && pwd -P)"
+CRITERION_RUN_DIR="$(mktemp -d "${CRITERION_BASE%/}/criterion-run-${TIMESTAMP}.XXXXXX")"
+CRITERION_RUN_DIR="$(cd -- "${CRITERION_RUN_DIR}" && pwd -P)"
+trap 'rm -rf -- "${CRITERION_RUN_DIR}"' EXIT
 export CRITERION_HOME="${CRITERION_RUN_DIR}"
 
 echo "==> Running 2-vCPU Criterion benchmarks (${ENVELOPE_MODE})..." >&2
