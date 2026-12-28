@@ -19,6 +19,26 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  pr-scope:
+    name: Check Storybook and ONNX inputs
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip_storybook: ${{ steps.scope.outputs.skip_storybook }}
+      skip_sidecar: ${{ steps.scope.outputs.skip_sidecar }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: python3 scripts/test_ci_scope.py
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/ci_scope.py
+
   rust-quality:
     name: Rust Format, Clippy & Rustdoc
     runs-on: ubuntu-latest
@@ -81,6 +101,10 @@ jobs:
         run: cargo nextest run --manifest-path examples/atomic-strategies/Cargo.toml --locked
 
   onnx-sidecar:
+    needs: pr-scope
+    if: >-
+      !cancelled() && (needs.pr-scope.result != 'success' ||
+      needs.pr-scope.outputs.skip_sidecar != 'true')
     name: ONNX Inference Sidecar (tract-onnx, Standalone Workspace)
     runs-on: ubuntu-latest
     defaults:
@@ -367,6 +391,10 @@ jobs:
         run: npm run test:cuj
 
   web-storybook-build:
+    needs: pr-scope
+    if: >-
+      !cancelled() && (needs.pr-scope.result != 'success' ||
+      needs.pr-scope.outputs.skip_storybook != 'true')
     name: Build Storybook static bundle (shared across shards)
     runs-on: ubuntu-latest
     defaults:
@@ -392,6 +420,7 @@ jobs:
   web-storybook:
     name: Storybook (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
     needs: [web-storybook-build]
+    if: "!cancelled() && needs.web-storybook-build.result == 'success'"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -430,15 +459,19 @@ jobs:
       - name: Run Storybook browser tests
         run: bash .storybook/run-shard.sh "${{ matrix.shard }}" "${{ strategy.job-total }}"
 
-  # Keep the original check name. A failed or skipped prerequisite must fail it.
+  # Keep the original check name. Only an explicit scope decision permits skipped Storybook jobs.
   web-ci:
     name: Glacier Ledger Next.js Web CI (Node 22)
-    needs: [web-next, web-storybook-build, web-storybook]
+    needs: [pr-scope, web-next, web-storybook-build, web-storybook]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require Next.js and every Storybook shard
+      - name: Require Next.js and every selected Storybook shard
+        env:
+          SKIP_STORYBOOK: ${{ needs.pr-scope.result == 'success' && needs.pr-scope.outputs.skip_storybook == 'true' }}
         run: |
           test "${{ needs.web-next.result }}" = success
-          test "${{ needs.web-storybook-build.result }}" = success
-          test "${{ needs.web-storybook.result }}" = success
+          expected=success
+          if [ "$SKIP_STORYBOOK" = true ]; then expected=skipped; fi
+          test "${{ needs.web-storybook-build.result }}" = "$expected"
+          test "${{ needs.web-storybook.result }}" = "$expected"
