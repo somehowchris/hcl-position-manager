@@ -172,19 +172,15 @@ class WorkbenchCacheStore {
 
   private handleSseReconnect(): void {
     if (!isBrowser()) return;
-    const hadPortfolio = this.portfolioHasSeeded;
-    const hadReview = this.reviewHasSeeded;
     this.sseDegraded = false;
     this.evictAllWithoutNotify();
-    if (hadPortfolio) {
-      for (const listener of this.portfolioInvalidationListeners) {
-        listener();
-      }
+    // Always notify every active subscriber on reconnect (even if the slot had not yet seeded
+    // before the outage) so mounted views immediately drop stale local state and refetch live.
+    for (const listener of this.portfolioInvalidationListeners) {
+      listener();
     }
-    if (hadReview) {
-      for (const listener of this.reviewInvalidationListeners) {
-        listener();
-      }
+    for (const listener of this.reviewInvalidationListeners) {
+      listener();
     }
   }
 
@@ -397,6 +393,28 @@ class WorkbenchCacheStore {
     };
   }
 
+  public evictLatestReview(): number {
+    if (!isBrowser()) return this.reviewVersion;
+    this.ensureSseWired();
+    this.reviewVersion += 1;
+    this.latestReview = null;
+    return this.reviewVersion;
+  }
+
+  /**
+   * Forces a live network fetch for the latest review, unconditionally bypassing and evicting
+   * any cached snapshot BEFORE hitting the network. Returns the post-eviction generation
+   * `version` so callers can pass it to `hydrateLatestReviewCache` without risking stale
+   * overwrites if SSE disconnects or invalidates mid-flight.
+   */
+  public async fetchLatestReviewFresh(
+    fetcher: () => Promise<ApiResult<LatestReviewPayload>>,
+  ): Promise<{ readonly result: ApiResult<LatestReviewPayload>; readonly version: number }> {
+    const version = this.evictLatestReview();
+    const result = await fetcher();
+    return { result, version };
+  }
+
   public invalidateLatestReview(): void {
     if (!isBrowser()) return;
     this.reviewVersion += 1;
@@ -560,6 +578,9 @@ export const hydrateLatestReviewCache = (
   clockAnchor: ReviewClockAnchor | null = null,
   expectedVersion?: number,
 ) => workbenchCache.hydrateLatestReview(result, clockAnchor, expectedVersion);
+export const evictLatestReviewCache = () => workbenchCache.evictLatestReview();
+export const fetchLatestReviewFresh = (fetcher: () => Promise<ApiResult<LatestReviewPayload>>) =>
+  workbenchCache.fetchLatestReviewFresh(fetcher);
 export const invalidateLatestReviewCache = () => workbenchCache.invalidateLatestReview();
 export const subscribeReviewInvalidation = (listener: () => void) =>
   workbenchCache.subscribeReviewInvalidation(listener);

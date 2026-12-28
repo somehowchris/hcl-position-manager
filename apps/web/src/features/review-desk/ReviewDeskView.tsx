@@ -50,6 +50,8 @@ import type {
 } from "@/lib/api/types";
 import { advanceClock, clockSample, hasCertificate, hasVerifiedEvidence, type ClockSample } from "@/lib/domain/certificate";
 import {
+  evictLatestReviewCache,
+  fetchLatestReviewFresh,
   getReviewCacheVersion,
   hydrateLatestReviewCache,
   reconcileInitialLatestReview,
@@ -255,9 +257,10 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
   const refreshReview = useCallback(async () => {
     const id = ++refreshId.current;
-    const version = getReviewCacheVersion();
+    generation.current++;
+    setSynced(false);
     const start = clockSample();
-    const fresh = await fetchLatestReview();
+    const { result: fresh, version } = await fetchLatestReviewFresh(fetchLatestReview);
     if (id !== refreshId.current) return;
     const next = selectReview(fresh, expectedReview);
     const key = next ? exportCacheKey(next) : null;
@@ -492,18 +495,21 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     ) {
       // A different tab can supersede the simulation while this receipt is
       // open. Re-read the authoritative evidence before reusing its JSON.
+      const version = getReviewCacheVersion();
       const started = clockSample();
       const fresh = await fetchLatestReview();
       if (!gateStillOpenFor(key, attempt)) return null;
       const latest = selectReview(fresh, expectedReview);
-      if (fresh.ok) {
+      if (fresh.ok && fresh.source === "live") {
         observeClock(
           latest ? exportCacheKey(latest) : null,
           fresh.data.serverUnixSecs,
           started,
           latest?.certificateExpiresAtUnixSecs ?? null,
         );
-        hydrateLatestReviewCache(fresh, clock.current);
+        hydrateLatestReviewCache(fresh, clock.current, version);
+      } else {
+        evictLatestReviewCache();
       }
       if (!fresh.ok || fresh.source !== "live" || fresh.data.status !== "ready" ||
           !fresh.data.passed || !fresh.data.signable || !latest || exportCacheKey(latest) !== key ||

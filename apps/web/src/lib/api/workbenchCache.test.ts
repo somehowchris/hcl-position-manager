@@ -7,6 +7,8 @@ import {
 } from "./sse-store";
 import type { ApiResult, LatestReviewPayload, PortfolioData, ProtocolModuleEntry } from "./types";
 import {
+  evictLatestReviewCache,
+  fetchLatestReviewFresh,
   fetchPortfolioCached,
   fetchProtocolCatalogCached,
   getCachedLatestReviewEntry,
@@ -382,5 +384,120 @@ test("Finding 2B: restored SSR props after invalidation (empty slot, version > 0
     invalidateProtocolCatalogCache();
     assert.deepEqual(reconcileInitialProtocolCatalog(c1), { result: null, shouldFetch: true });
     assert.equal(getCachedProtocolCatalog(), null);
+  });
+});
+
+test("Review Desk explicit force refresh and SSE reconnect always bypass nav cache so export can never unlock on stale data", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withBrowserWindow(async () => {
+    resetWorkbenchCache();
+    resetWorkbenchSseForTest();
+
+    const unsubSse = subscribeWorkbenchSse(() => {});
+    MockEventSource.instances[0]!.emitOpen();
+
+    // 1. Seed a warm, clock-anchored live review snapshot (would normally allow instant synced mount).
+    const r1: ApiResult<LatestReviewPayload> = { ok: true, source: "live", data: makeReview(1000) };
+    const anchor1 = { start: { wall: 1000, monotonic: 10 }, serverMs: 1_000_000, key: "k1" };
+    hydrateLatestReviewCache(r1, anchor1);
+    assert.equal(getCachedLatestReviewEntry()?.result, r1);
+    assert.equal(getCachedLatestReviewEntry()?.clockAnchor, anchor1);
+
+    // 2. Explicit force refresh MUST bypass the warm cached snapshot and evict it BEFORE network returns.
+    let networkCalls = 0;
+    let resolveForce!: (res: ApiResult<LatestReviewPayload>) => void;
+    const forcePromise = fetchLatestReviewFresh(() => {
+      networkCalls += 1;
+      return new Promise<ApiResult<LatestReviewPayload>>((resolve) => {
+        resolveForce = resolve;
+      });
+    });
+
+    assert.equal(networkCalls, 1, "explicit force refresh must always invoke live network fetcher");
+    assert.equal(
+      getCachedLatestReviewEntry(),
+      null,
+      "cache must be evicted immediately while explicit force refresh is in flight",
+    );
+    // Any concurrent Review Desk mount while force refresh is in flight MUST stay unsynced/locked.
+    assert.deepEqual(reconcileInitialLatestReview(r1), {
+      result: null,
+      clockAnchor: null,
+      shouldFetch: true,
+    });
+
+    // If SSE invalidates mid-flight during the explicit refresh, hydrating with the returned
+    // version MUST be rejected so stale in-flight data cannot poison the cache.
+    invalidateLatestReviewCache();
+    const staleMidFlight: ApiResult<LatestReviewPayload> = {
+      ok: true,
+      source: "live",
+      data: makeReview(1500),
+    };
+    resolveForce(staleMidFlight);
+    const { result: forcedRes, version: forcedVer } = await forcePromise;
+    assert.equal(forcedRes, staleMidFlight);
+    hydrateLatestReviewCache(forcedRes, anchor1, forcedVer);
+    assert.equal(
+      getCachedLatestReviewEntry(),
+      null,
+      "mid-flight invalidation must reject stale hydration from earlier force refresh",
+    );
+
+    // 3. A clean force refresh returning 503 offline leaves cache empty (fail-closed, never retains prior live review).
+    hydrateLatestReviewCache(r1, anchor1);
+    const offlineErr: ApiResult<LatestReviewPayload> = {
+      ok: false,
+      offline: true,
+      status: 503,
+      code: "HPM-API-OFFLINE",
+      title: "Offline",
+      detail: "Offline",
+    };
+    const offlineForce = await fetchLatestReviewFresh(async () => offlineErr);
+    assert.equal(offlineForce.result, offlineErr);
+    hydrateLatestReviewCache(offlineForce.result, null, offlineForce.version);
+    assert.equal(getCachedLatestReviewEntry(), null);
+
+    // 4. Explicit eviction drops warm snapshot immediately.
+    hydrateLatestReviewCache(r1, anchor1);
+    evictLatestReviewCache();
+    assert.equal(getCachedLatestReviewEntry(), null);
+
+    // 5. SSE disconnect + reconnect notifies Review Desk even if the view mounted while unseeded/offline
+    //    and guarantees reconcileInitialLatestReview never serves a cached snapshot before fresh refetch.
+    unsubSse();
+    resetWorkbenchCache();
+    resetWorkbenchSseForTest();
+    MockEventSource.instances = [];
+    const unsubSse2 = subscribeWorkbenchSse(() => {});
+    assert.equal(MockEventSource.instances.length, 1);
+    MockEventSource.instances[0]!.emitError();
+    assert.equal(isWorkbenchCacheSseDegraded(), true);
+
+    let reviewReconnects = 0;
+    const unsubReview = subscribeReviewInvalidation(() => {
+      reviewReconnects += 1;
+    });
+
+    // View mounted during outage (slot unseeded) -> SSE reconnects -> MUST still notify view to refetch!
+    t.mock.timers.tick(SSE_INITIAL_RECONNECT_MS);
+    assert.equal(MockEventSource.instances.length, 2);
+    MockEventSource.instances[1]!.emitOpen();
+    assert.equal(isWorkbenchCacheSseDegraded(), false);
+    assert.equal(
+      reviewReconnects,
+      1,
+      "SSE reconnect must notify mounted Review Desk even when slot was never seeded prior to disconnect",
+    );
+    assert.equal(getCachedLatestReviewEntry(), null);
+    assert.deepEqual(reconcileInitialLatestReview(r1), {
+      result: null,
+      clockAnchor: null,
+      shouldFetch: true,
+    });
+
+    unsubReview();
+    unsubSse2();
   });
 });
