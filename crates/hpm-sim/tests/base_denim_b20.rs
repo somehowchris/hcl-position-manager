@@ -25,7 +25,7 @@ use hpm_domain::{
     MetamorphicPolicy, PlanId, ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
 };
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
     AssetBasePrice, BASE_DENIM_TIMESTAMP, BASE_FEE_VAULT, BASE_L1_FEE_VAULT,
@@ -137,8 +137,21 @@ fn denim_context() -> TestResult<BaseSimContext> {
 fn test_registry() -> &'static ContractRegistry {
     static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&contracts_dir).expect("load workspace contracts manifest")
+        // `transfer_request` executes a native ETH transfer between synthetic test EOAs (`SENDER`
+        // -> `RECEIVER`); 0 workspace manifest contracts match, so an empty manifest preserves
+        // exact `RequireManifestForCertification` & `SimulationCertificate` behavior without
+        // reading and hashing 201 unrelated ABI JSON files.
+        let manifest = ManifestFile {
+            schema_version: "1.0.0".to_owned(),
+            hash_algorithm: "sha256".to_owned(),
+            codehash_algorithm: "keccak256".to_owned(),
+            verification_policy: "rpc-only-codehash-plus-sourcify-abi".to_owned(),
+            verified_blocks: BTreeMap::new(),
+            standards: Vec::new(),
+            contracts: Vec::new(),
+        };
+        ContractRegistry::from_manifest(Path::new("."), &manifest)
+            .expect("build empty test contract registry")
     })
 }
 
