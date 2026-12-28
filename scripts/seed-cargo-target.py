@@ -5,6 +5,7 @@ From a new worktree, with matching Cargo 1.100 and Rust toolchains:
     python3 scripts/seed-cargo-target.py /path/to/other/target ./target -p hpm-rpc
     cargo check --locked -p hpm-rpc --all-targets
 
+For cargo policy, seed with --profile policy from another policy build.
 Run Cargo even if no cache was available. Only Cargo decides which artifacts
 are fresh. Requires Unix and Python 3.11+ to seed.
 """
@@ -164,7 +165,7 @@ def main():
     )
     parser.add_argument("source", type=Path, help="trusted local Cargo target directory")
     parser.add_argument("destination", type=Path, help="new target directory (must not exist)")
-    parser.add_argument("--profile", choices=["debug", "release"], default="debug")
+    parser.add_argument("--profile", choices=["debug", "policy", "release"], default="debug")
     parser.add_argument(
         "-p", "--package", action="append", default=[],
         help="only seed dependencies of this package (repeatable, native default features)",

@@ -35,6 +35,8 @@ Before your first build, run
 Use the actual new target directory if you set `CARGO_TARGET_DIR`. It must
 not exist. For a custom source target, pass `--source-lockfile` with the
 original workspace's lockfile. Use `--profile release` for release builds.
+For a first `cargo policy` check, use `--profile policy` with a source that
+has already run `cargo policy`. Each profile reads only its own artifacts.
 
 For a focused build, append `-p hpm-rpc` (repeat `-p` for more packages)
 to copy only dependencies listed by `cargo tree --locked --offline` for
