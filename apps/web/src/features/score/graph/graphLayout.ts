@@ -92,6 +92,102 @@ export interface RelationGraph {
   readonly edgeRelations: ReadonlyMap<string, EdgeRelation>;
 }
 
+export const NODE_REL_REMOTE = 0;
+export const NODE_REL_SELECTED = 1;
+export const NODE_REL_INBOUND = 2;
+export const NODE_REL_OUTBOUND = 3;
+
+export const EDGE_REL_CONTEXT = 0;
+export const EDGE_REL_INBOUND = 1;
+export const EDGE_REL_OUTBOUND = 2;
+
+const NODE_REL_BY_CODE: readonly NodeRelation[] = [
+  "remote",
+  "selected",
+  "inbound",
+  "outbound",
+];
+
+const EDGE_REL_BY_CODE: readonly EdgeRelation[] = [
+  "context",
+  "inbound",
+  "outbound",
+];
+
+/**
+ * Sparse O(|component|) relation index backed by CSR typed-array traversal.
+ * Absent/zero entries implicitly map to `"remote"` / `"context"`.
+ */
+export interface SparseRelationGraph {
+  readonly selectedId: string | null;
+  readonly selectedIndex: number;
+  /** Graph-order node relation codes: 0=remote, 1=selected, 2=inbound, 3=outbound. */
+  readonly nodeRelationCodes: Uint8Array;
+  /** Graph-order edge relation codes: 0=context, 1=inbound, 2=outbound. */
+  readonly edgeRelationCodes: Uint8Array;
+  /** Distinct graph node indices with final relation `inbound` or `outbound` (plus selected). */
+  readonly activeNodeIndices: Int32Array;
+  /** Distinct graph edge indices with final relation `inbound` (not overridden by `outbound`). */
+  readonly inboundEdgeIndices: Int32Array;
+  /** Distinct graph edge indices with final relation `outbound`. */
+  readonly outboundEdgeIndices: Int32Array;
+  readonly nodeIndexById: ReadonlyMap<string, number>;
+  readonly edgeIndexById: ReadonlyMap<string, number>;
+  readonly inboundNodes: ReadonlySet<string>;
+  readonly outboundNodes: ReadonlySet<string>;
+  readonly inboundEdges: ReadonlySet<string>;
+  readonly outboundEdges: ReadonlySet<string>;
+}
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>();
+const EMPTY_STRING_NUM_MAP: ReadonlyMap<string, number> = new Map<string, number>();
+const EMPTY_U8 = new Uint8Array(0);
+const EMPTY_I32 = new Int32Array(0);
+
+const EMPTY_SPARSE_RELATIONS: SparseRelationGraph = {
+  selectedId: null,
+  selectedIndex: -1,
+  nodeRelationCodes: EMPTY_U8,
+  edgeRelationCodes: EMPTY_U8,
+  activeNodeIndices: EMPTY_I32,
+  inboundEdgeIndices: EMPTY_I32,
+  outboundEdgeIndices: EMPTY_I32,
+  nodeIndexById: EMPTY_STRING_NUM_MAP,
+  edgeIndexById: EMPTY_STRING_NUM_MAP,
+  inboundNodes: EMPTY_STRING_SET,
+  outboundNodes: EMPTY_STRING_SET,
+  inboundEdges: EMPTY_STRING_SET,
+  outboundEdges: EMPTY_STRING_SET,
+};
+
+export function nodeRelationFromCode(code: number): NodeRelation {
+  return NODE_REL_BY_CODE[code] ?? "remote";
+}
+
+export function edgeRelationFromCode(code: number): EdgeRelation {
+  return EDGE_REL_BY_CODE[code] ?? "context";
+}
+
+export function getSparseNodeRelation(
+  rel: SparseRelationGraph | null,
+  nodeId: string,
+): NodeRelation {
+  if (!rel || rel.selectedId === null) return "remote";
+  const idx = rel.nodeIndexById.get(nodeId);
+  if (idx === undefined || idx >= rel.nodeRelationCodes.length) return "remote";
+  return NODE_REL_BY_CODE[rel.nodeRelationCodes[idx]!] ?? "remote";
+}
+
+export function getSparseEdgeRelation(
+  rel: SparseRelationGraph | null,
+  edgeId: string,
+): EdgeRelation {
+  if (!rel || rel.selectedId === null) return "context";
+  const idx = rel.edgeIndexById.get(edgeId);
+  if (idx === undefined || idx >= rel.edgeRelationCodes.length) return "context";
+  return EDGE_REL_BY_CODE[rel.edgeRelationCodes[idx]!] ?? "context";
+}
+
 const CHAIN_DISPLAY: Readonly<Record<string, string>> = {
   mainnet: "Ethereum Mainnet",
   ethereum: "Ethereum Mainnet",
@@ -598,6 +694,311 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
   };
 }
 
+interface GraphAdjacencyIndex {
+  readonly knownNodeCount: number;
+  readonly totalVertexCount: number;
+  readonly nodeIds: readonly string[];
+  readonly edgeIds: readonly string[];
+  readonly nodeIndexById: ReadonlyMap<string, number>;
+  readonly edgeIndexById: ReadonlyMap<string, number>;
+  readonly edgeFromIdx: Int32Array;
+  readonly edgeToIdx: Int32Array;
+  readonly inOffsets: Int32Array;
+  readonly inEdges: Int32Array;
+  readonly outOffsets: Int32Array;
+  readonly outEdges: Int32Array;
+  readonly visitedNodeMark: Uint32Array;
+  readonly visitedEdgeMark: Uint32Array;
+  readonly bfsQueue: Int32Array;
+  markGen: number;
+}
+
+const graphAdjacencyCache = new WeakMap<LiveGraphDto, GraphAdjacencyIndex>();
+
+function getGraphAdjacencyIndex(graph: LiveGraphDto): GraphAdjacencyIndex {
+  const cached = graphAdjacencyCache.get(graph);
+  if (cached) return cached;
+
+  const knownNodeCount = graph.nodes.length;
+  const nodeIds: string[] = [];
+  const nodeIndexById = new Map<string, number>();
+  const allVertexIndexById = new Map<string, number>();
+  for (let i = 0; i < knownNodeCount; i += 1) {
+    const id = graph.nodes[i]!.id;
+    nodeIds.push(id);
+    nodeIndexById.set(id, i);
+    allVertexIndexById.set(id, i);
+  }
+
+  let totalVertexCount = knownNodeCount;
+  const edgeCount = graph.edges.length;
+  const edgeIds: string[] = [];
+  const edgeIndexById = new Map<string, number>();
+  const edgeFromIdx = new Int32Array(edgeCount);
+  const edgeToIdx = new Int32Array(edgeCount);
+
+  for (let i = 0; i < edgeCount; i += 1) {
+    const e = graph.edges[i]!;
+    edgeIds.push(e.id);
+    edgeIndexById.set(e.id, i);
+    let u = allVertexIndexById.get(e.from);
+    if (u === undefined) {
+      u = totalVertexCount++;
+      allVertexIndexById.set(e.from, u);
+      nodeIds.push(e.from);
+    }
+    let v = allVertexIndexById.get(e.to);
+    if (v === undefined) {
+      v = totalVertexCount++;
+      allVertexIndexById.set(e.to, v);
+      nodeIds.push(e.to);
+    }
+    edgeFromIdx[i] = u;
+    edgeToIdx[i] = v;
+  }
+
+  const inCounts = new Int32Array(totalVertexCount);
+  const outCounts = new Int32Array(totalVertexCount);
+  for (let i = 0; i < edgeCount; i += 1) {
+    outCounts[edgeFromIdx[i]!] = outCounts[edgeFromIdx[i]!]! + 1;
+    inCounts[edgeToIdx[i]!] = inCounts[edgeToIdx[i]!]! + 1;
+  }
+
+  const inOffsets = new Int32Array(totalVertexCount + 1);
+  const outOffsets = new Int32Array(totalVertexCount + 1);
+  for (let i = 0; i < totalVertexCount; i += 1) {
+    inOffsets[i + 1] = inOffsets[i]! + inCounts[i]!;
+    outOffsets[i + 1] = outOffsets[i]! + outCounts[i]!;
+  }
+
+  const inEdges = new Int32Array(edgeCount);
+  const outEdges = new Int32Array(edgeCount);
+  const inCursor = new Int32Array(inOffsets.subarray(0, totalVertexCount));
+  const outCursor = new Int32Array(outOffsets.subarray(0, totalVertexCount));
+  for (let i = 0; i < edgeCount; i += 1) {
+    const u = edgeFromIdx[i]!;
+    const v = edgeToIdx[i]!;
+    const outPos = outCursor[u]!;
+    outEdges[outPos] = i;
+    outCursor[u] = outPos + 1;
+
+    const inPos = inCursor[v]!;
+    inEdges[inPos] = i;
+    inCursor[v] = inPos + 1;
+  }
+
+  const index: GraphAdjacencyIndex = {
+    knownNodeCount,
+    totalVertexCount,
+    nodeIds,
+    edgeIds,
+    nodeIndexById,
+    edgeIndexById,
+    edgeFromIdx,
+    edgeToIdx,
+    inOffsets,
+    inEdges,
+    outOffsets,
+    outEdges,
+    visitedNodeMark: new Uint32Array(totalVertexCount),
+    visitedEdgeMark: new Uint32Array(edgeCount),
+    bfsQueue: new Int32Array(Math.max(1, totalVertexCount)),
+    markGen: 0,
+  };
+  graphAdjacencyCache.set(graph, index);
+  return index;
+}
+
+/** O(1) cached membership check for node existence in `graph`. */
+export function hasGraphNode(graph: LiveGraphDto, nodeId: string): boolean {
+  return getGraphAdjacencyIndex(graph).nodeIndexById.has(nodeId);
+}
+
+/**
+ * Computes sparse upstream (`inbound`), downstream (`outbound`), and `selected` relations
+ * in O(|connected component|) via zero-hash CSR typed-array BFS.
+ */
+export function computeSparseNodeRelations(
+  graph: LiveGraphDto,
+  selectedNodeId: string | null,
+): SparseRelationGraph {
+  if (!selectedNodeId) return EMPTY_SPARSE_RELATIONS;
+  const adj = getGraphAdjacencyIndex(graph);
+  const selectedIndex = adj.nodeIndexById.get(selectedNodeId);
+  if (selectedIndex === undefined) return EMPTY_SPARSE_RELATIONS;
+
+  const {
+    knownNodeCount,
+    edgeFromIdx,
+    edgeToIdx,
+    inOffsets,
+    inEdges,
+    outOffsets,
+    outEdges,
+    visitedNodeMark,
+    visitedEdgeMark,
+    bfsQueue,
+  } = adj;
+
+  if (adj.markGen >= 0xffff_fffe) {
+    visitedNodeMark.fill(0);
+    visitedEdgeMark.fill(0);
+    adj.markGen = 0;
+  }
+
+  const nodeRelationCodes = new Uint8Array(knownNodeCount);
+  const edgeRelationCodes = new Uint8Array(edgeFromIdx.length);
+  nodeRelationCodes[selectedIndex] = NODE_REL_SELECTED;
+
+  const activeNodeBuf: number[] = [selectedIndex];
+  const rawInboundEdgeBuf: number[] = [];
+  const rawInboundNodeBuf: number[] = [];
+
+  // 1. Upstream BFS (inbound)
+  const inMark = ++adj.markGen;
+  visitedNodeMark[selectedIndex] = inMark;
+  let head = 0;
+  let tail = 0;
+  bfsQueue[tail++] = selectedIndex;
+  while (head < tail) {
+    const cur = bfsQueue[head++]!;
+    const start = inOffsets[cur]!;
+    const end = inOffsets[cur + 1]!;
+    for (let p = start; p < end; p += 1) {
+      const eIdx = inEdges[p]!;
+      if (visitedEdgeMark[eIdx] !== inMark) {
+        visitedEdgeMark[eIdx] = inMark;
+        edgeRelationCodes[eIdx] = EDGE_REL_INBOUND;
+        rawInboundEdgeBuf.push(eIdx);
+      }
+      const fromIdx = edgeFromIdx[eIdx]!;
+      if (fromIdx !== selectedIndex && visitedNodeMark[fromIdx] !== inMark) {
+        visitedNodeMark[fromIdx] = inMark;
+        rawInboundNodeBuf.push(fromIdx);
+        if (fromIdx < knownNodeCount) {
+          nodeRelationCodes[fromIdx] = NODE_REL_INBOUND;
+          activeNodeBuf.push(fromIdx);
+        }
+        bfsQueue[tail++] = fromIdx;
+      }
+    }
+  }
+
+  // 2. Downstream BFS (outbound)
+  const outMark = ++adj.markGen;
+  visitedNodeMark[selectedIndex] = outMark;
+  const outboundEdgeBuf: number[] = [];
+  const rawOutboundNodeBuf: number[] = [];
+  head = 0;
+  tail = 0;
+  bfsQueue[tail++] = selectedIndex;
+  while (head < tail) {
+    const cur = bfsQueue[head++]!;
+    const start = outOffsets[cur]!;
+    const end = outOffsets[cur + 1]!;
+    for (let p = start; p < end; p += 1) {
+      const eIdx = outEdges[p]!;
+      if (visitedEdgeMark[eIdx] !== outMark) {
+        visitedEdgeMark[eIdx] = outMark;
+        edgeRelationCodes[eIdx] = EDGE_REL_OUTBOUND;
+        outboundEdgeBuf.push(eIdx);
+      }
+      const toIdx = edgeToIdx[eIdx]!;
+      if (toIdx !== selectedIndex && visitedNodeMark[toIdx] !== outMark) {
+        visitedNodeMark[toIdx] = outMark;
+        rawOutboundNodeBuf.push(toIdx);
+        if (toIdx < knownNodeCount && nodeRelationCodes[toIdx] === NODE_REL_REMOTE) {
+          nodeRelationCodes[toIdx] = NODE_REL_OUTBOUND;
+          activeNodeBuf.push(toIdx);
+        }
+        bfsQueue[tail++] = toIdx;
+      }
+    }
+  }
+
+  // Final inbound edges excluding any edge overridden by outbound precedence
+  let finalInCount = 0;
+  for (let i = 0; i < rawInboundEdgeBuf.length; i += 1) {
+    if (edgeRelationCodes[rawInboundEdgeBuf[i]!] === EDGE_REL_INBOUND) {
+      finalInCount += 1;
+    }
+  }
+  const inboundEdgeIndices = new Int32Array(finalInCount);
+  if (finalInCount === rawInboundEdgeBuf.length) {
+    for (let i = 0; i < finalInCount; i += 1) {
+      inboundEdgeIndices[i] = rawInboundEdgeBuf[i]!;
+    }
+  } else {
+    let w = 0;
+    for (let i = 0; i < rawInboundEdgeBuf.length; i += 1) {
+      const eIdx = rawInboundEdgeBuf[i]!;
+      if (edgeRelationCodes[eIdx] === EDGE_REL_INBOUND) {
+        inboundEdgeIndices[w++] = eIdx;
+      }
+    }
+  }
+
+  const outboundEdgeIndices = Int32Array.from(outboundEdgeBuf);
+  const activeNodeIndices = Int32Array.from(activeNodeBuf);
+
+  let lazyInboundNodes: ReadonlySet<string> | null = null;
+  let lazyOutboundNodes: ReadonlySet<string> | null = null;
+  let lazyInboundEdges: ReadonlySet<string> | null = null;
+  let lazyOutboundEdges: ReadonlySet<string> | null = null;
+
+  return {
+    selectedId: selectedNodeId,
+    selectedIndex,
+    nodeRelationCodes,
+    edgeRelationCodes,
+    activeNodeIndices,
+    inboundEdgeIndices,
+    outboundEdgeIndices,
+    nodeIndexById: adj.nodeIndexById,
+    edgeIndexById: adj.edgeIndexById,
+    get inboundNodes(): ReadonlySet<string> {
+      if (!lazyInboundNodes) {
+        const s = new Set<string>();
+        for (let i = 0; i < rawInboundNodeBuf.length; i += 1) {
+          s.add(adj.nodeIds[rawInboundNodeBuf[i]!]!);
+        }
+        lazyInboundNodes = s;
+      }
+      return lazyInboundNodes;
+    },
+    get outboundNodes(): ReadonlySet<string> {
+      if (!lazyOutboundNodes) {
+        const s = new Set<string>();
+        for (let i = 0; i < rawOutboundNodeBuf.length; i += 1) {
+          s.add(adj.nodeIds[rawOutboundNodeBuf[i]!]!);
+        }
+        lazyOutboundNodes = s;
+      }
+      return lazyOutboundNodes;
+    },
+    get inboundEdges(): ReadonlySet<string> {
+      if (!lazyInboundEdges) {
+        const s = new Set<string>();
+        for (let i = 0; i < rawInboundEdgeBuf.length; i += 1) {
+          s.add(adj.edgeIds[rawInboundEdgeBuf[i]!]!);
+        }
+        lazyInboundEdges = s;
+      }
+      return lazyInboundEdges;
+    },
+    get outboundEdges(): ReadonlySet<string> {
+      if (!lazyOutboundEdges) {
+        const s = new Set<string>();
+        for (let i = 0; i < outboundEdgeBuf.length; i += 1) {
+          s.add(adj.edgeIds[outboundEdgeBuf[i]!]!);
+        }
+        lazyOutboundEdges = s;
+      }
+      return lazyOutboundEdges;
+    },
+  };
+}
+
 /**
  * Computes upstream (`inbound`), downstream (`outbound`), `selected`, and `remote`
  * relations for bidirectional caret / node highlighting.
@@ -606,87 +1007,76 @@ export function computeNodeRelations(
   graph: LiveGraphDto,
   selectedNodeId: string | null,
 ): RelationGraph {
+  const sparse = computeSparseNodeRelations(graph, selectedNodeId);
   const nodeRelations = new Map<string, NodeRelation>();
   const edgeRelations = new Map<string, EdgeRelation>();
 
-  if (!selectedNodeId || !graph.nodes.some((n) => n.id === selectedNodeId)) {
-    for (const n of graph.nodes) nodeRelations.set(n.id, "remote");
-    for (const e of graph.edges) edgeRelations.set(e.id, "context");
+  if (sparse.selectedId === null) {
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+      nodeRelations.set(graph.nodes[i]!.id, "remote");
+    }
+    for (let i = 0; i < graph.edges.length; i += 1) {
+      edgeRelations.set(graph.edges[i]!.id, "context");
+    }
     return { nodeRelations, edgeRelations };
   }
 
-  const incoming = new Map<string, LiveGraphEdgeDto[]>();
-  const outgoing = new Map<string, LiveGraphEdgeDto[]>();
-  for (const e of graph.edges) {
-    const inList = incoming.get(e.to) ?? [];
-    inList.push(e);
-    incoming.set(e.to, inList);
-    const outList = outgoing.get(e.from) ?? [];
-    outList.push(e);
-    outgoing.set(e.from, outList);
+  const nCodes = sparse.nodeRelationCodes;
+  for (let i = 0; i < graph.nodes.length; i += 1) {
+    nodeRelations.set(graph.nodes[i]!.id, NODE_REL_BY_CODE[nCodes[i]!] ?? "remote");
   }
-
-  const inboundNodes = new Set<string>();
-  const inboundEdges = new Set<string>();
-  const inQueue: string[] = [selectedNodeId];
-  let inHead = 0;
-  while (inHead < inQueue.length) {
-    const cur = inQueue[inHead++];
-    if (!cur) continue;
-    const edges = incoming.get(cur);
-    if (!edges) continue;
-    for (let i = 0; i < edges.length; i++) {
-      const e = edges[i]!;
-      inboundEdges.add(e.id);
-      if (!inboundNodes.has(e.from) && e.from !== selectedNodeId) {
-        inboundNodes.add(e.from);
-        inQueue.push(e.from);
-      }
-    }
-  }
-
-  const outboundNodes = new Set<string>();
-  const outboundEdges = new Set<string>();
-  const outQueue: string[] = [selectedNodeId];
-  let outHead = 0;
-  while (outHead < outQueue.length) {
-    const cur = outQueue[outHead++];
-    if (!cur) continue;
-    const edges = outgoing.get(cur);
-    if (!edges) continue;
-    for (let i = 0; i < edges.length; i++) {
-      const e = edges[i]!;
-      outboundEdges.add(e.id);
-      if (!outboundNodes.has(e.to) && e.to !== selectedNodeId) {
-        outboundNodes.add(e.to);
-        outQueue.push(e.to);
-      }
-    }
-  }
-
-  for (const n of graph.nodes) {
-    if (n.id === selectedNodeId) {
-      nodeRelations.set(n.id, "selected");
-    } else if (inboundNodes.has(n.id)) {
-      nodeRelations.set(n.id, "inbound");
-    } else if (outboundNodes.has(n.id)) {
-      nodeRelations.set(n.id, "outbound");
-    } else {
-      nodeRelations.set(n.id, "remote");
-    }
-  }
-
-  for (const e of graph.edges) {
-    if (outboundEdges.has(e.id)) {
-      edgeRelations.set(e.id, "outbound");
-    } else if (inboundEdges.has(e.id)) {
-      edgeRelations.set(e.id, "inbound");
-    } else {
-      edgeRelations.set(e.id, "context");
-    }
+  const eCodes = sparse.edgeRelationCodes;
+  for (let i = 0; i < graph.edges.length; i += 1) {
+    edgeRelations.set(graph.edges[i]!.id, EDGE_REL_BY_CODE[eCodes[i]!] ?? "context");
   }
 
   return { nodeRelations, edgeRelations };
+}
+
+interface CursorSpanEntry {
+  readonly id: string;
+  readonly start: number;
+  readonly end: number;
+  readonly len: number;
+  readonly order: number;
+}
+
+interface CursorSpanIndex {
+  readonly entries: readonly CursorSpanEntry[];
+  readonly prefixMaxEnd: readonly number[];
+}
+
+const cursorSpanIndexCache = new WeakMap<LiveGraphDto, CursorSpanIndex>();
+
+function getCursorSpanIndex(graph: LiveGraphDto): CursorSpanIndex {
+  const cached = cursorSpanIndexCache.get(graph);
+  if (cached) return cached;
+
+  const entries: CursorSpanEntry[] = [];
+  for (let i = 0; i < graph.nodes.length; i += 1) {
+    const n = graph.nodes[i]!;
+    if (!n.span) continue;
+    entries.push({
+      id: n.id,
+      start: n.span.start_utf16,
+      end: n.span.end_utf16,
+      len: n.span.end_utf16 - n.span.start_utf16,
+      order: i,
+    });
+  }
+  entries.sort((a, b) => a.start - b.start || a.order - b.order);
+
+  const prefixMaxEnd: number[] = [];
+  let runningMax = -1;
+  for (let i = 0; i < entries.length; i += 1) {
+    const end = entries[i]!.end;
+    if (end > runningMax) runningMax = end;
+    prefixMaxEnd.push(runningMax);
+  }
+
+  const index: CursorSpanIndex = { entries, prefixMaxEnd };
+  cursorSpanIndexCache.set(graph, index);
+  return index;
 }
 
 /**
@@ -697,16 +1087,36 @@ export function findActiveNodeForCursor(
   cursorUtf16: number | null,
 ): string | null {
   if (cursorUtf16 === null || cursorUtf16 < 0) return null;
+  const { entries, prefixMaxEnd } = getCursorSpanIndex(graph);
+  const count = entries.length;
+  if (count === 0) return null;
+
+  let lo = 0;
+  let hi = count - 1;
+  let right = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entries[mid]!.start <= cursorUtf16) {
+      right = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (right < 0) return null;
+
   let bestId: string | null = null;
   let bestSpanLen = Number.POSITIVE_INFINITY;
+  let bestOrder = Number.POSITIVE_INFINITY;
 
-  for (const n of graph.nodes) {
-    if (!n.span) continue;
-    if (cursorUtf16 >= n.span.start_utf16 && cursorUtf16 <= n.span.end_utf16) {
-      const len = n.span.end_utf16 - n.span.start_utf16;
-      if (len < bestSpanLen) {
-        bestSpanLen = len;
-        bestId = n.id;
+  for (let i = right; i >= 0; i -= 1) {
+    if (prefixMaxEnd[i]! < cursorUtf16) break;
+    const entry = entries[i]!;
+    if (cursorUtf16 <= entry.end) {
+      if (entry.len < bestSpanLen || (entry.len === bestSpanLen && entry.order < bestOrder)) {
+        bestSpanLen = entry.len;
+        bestOrder = entry.order;
+        bestId = entry.id;
       }
     }
   }

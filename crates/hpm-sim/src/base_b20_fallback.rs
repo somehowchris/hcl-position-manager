@@ -17,7 +17,6 @@
 )]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
 
 use alloy_eips::eip2930::{AccessList, AccessListItem};
 use alloy_eips::eip7702::SignedAuthorization;
@@ -38,6 +37,7 @@ use base_common_evm::{
     BaseTransaction, BaseTransactionError, BaseTxTr, BerylPrecompileMetricsObserver,
     L1BlockInfo as RevmL1BlockInfo, ensure_create2_deployer,
 };
+use hashbrown::HashSet;
 use revm::context::{
     BlockEnv, CfgEnv, DBErrorMarker, Evm as RevmEvm, FrameStack, JournalInner, LocalContext, TxEnv,
 };
@@ -62,6 +62,7 @@ use revm::{
     Context as RevmContext, Database as RevmDatabase, DatabaseCommit as RevmDatabaseCommit,
     DatabaseRef as RevmDatabaseRef, Inspector, Journal,
 };
+use smallvec::SmallVec;
 
 use crate::access_list::AccessListMode;
 use crate::chain_rules::{
@@ -929,6 +930,17 @@ impl<D: SimStateRead> RevmDatabase for RevmStateReadBridge<'_, D> {
     }
 }
 
+/// Per-frame rollback checkpoint so reverted/halted call or create frames discard speculative
+/// Safe failures, selfdestructs, ERC-20 silent `false` returns, and committed descendants in
+/// O(1) amortized time (`O(F)` total across the transaction).
+#[derive(Clone, Copy)]
+struct B20FrameCheckpoint {
+    safe_failures: usize,
+    selfdestructs: usize,
+    erc20_false_returns: usize,
+    committed_indices: usize,
+}
+
 /// Private `revm::Inspector` implementation capturing the exact same call frames, Safe module
 /// failures, ERC-20 silent `false` returns, `SELFDESTRUCT` records, and touched addresses as
 /// `HpmInspector` with ZERO `revm-inspectors` dependency.
@@ -937,31 +949,58 @@ struct B20RevmInspector {
     access_list_mode: AccessListMode,
     frames: Vec<CallFrame>,
     active_stack: Vec<usize>,
-    frame_checkpoints: Vec<(usize, usize, usize)>,
+    frame_checkpoints: Vec<B20FrameCheckpoint>,
+    committed_indices: SmallVec<[usize; 64]>,
     safe_module_failures: Vec<SafeModuleFailure>,
     selfdestructs: Vec<SelfDestructRecord>,
     erc20_false_returns: Vec<Erc20SilentFalseReturn>,
-    accessed_addresses: BTreeSet<Address>,
+    accessed_addresses: HashSet<Address>,
     budget_exceeded: bool,
     untracked_depth: usize,
     max_observed_depth: usize,
 }
 
 impl B20RevmInspector {
-    const fn new(max_frames: usize, access_list_mode: AccessListMode) -> Self {
+    fn new(max_frames: usize, access_list_mode: AccessListMode) -> Self {
         Self {
             max_frames,
             access_list_mode,
             frames: Vec::new(),
             active_stack: Vec::new(),
             frame_checkpoints: Vec::new(),
+            committed_indices: SmallVec::new_const(),
             safe_module_failures: Vec::new(),
             selfdestructs: Vec::new(),
             erc20_false_returns: Vec::new(),
-            accessed_addresses: BTreeSet::new(),
+            accessed_addresses: HashSet::new(),
             budget_exceeded: false,
             untracked_depth: 0,
             max_observed_depth: 0,
+        }
+    }
+
+    #[inline]
+    fn current_checkpoint(&self) -> B20FrameCheckpoint {
+        B20FrameCheckpoint {
+            safe_failures: self.safe_module_failures.len(),
+            selfdestructs: self.selfdestructs.len(),
+            erc20_false_returns: self.erc20_false_returns.len(),
+            committed_indices: self.committed_indices.len(),
+        }
+    }
+
+    #[inline]
+    fn rollback_to(&mut self, mark: B20FrameCheckpoint) {
+        self.safe_module_failures.truncate(mark.safe_failures);
+        self.selfdestructs.truncate(mark.selfdestructs);
+        self.erc20_false_returns.truncate(mark.erc20_false_returns);
+        if let Some(tail) = self.committed_indices.get(mark.committed_indices..) {
+            for &idx in tail {
+                if let Some(frame) = self.frames.get_mut(idx) {
+                    frame.committed = false;
+                }
+            }
+            self.committed_indices.truncate(mark.committed_indices);
         }
     }
 }
@@ -1026,7 +1065,9 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
 
         if matches!(self.access_list_mode, AccessListMode::Enabled) {
             self.accessed_addresses.insert(inputs.target_address);
-            self.accessed_addresses.insert(inputs.bytecode_address);
+            if inputs.bytecode_address != inputs.target_address {
+                self.accessed_addresses.insert(inputs.bytecode_address);
+            }
         }
 
         let kind = match inputs.scheme {
@@ -1058,11 +1099,7 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
         if self.active_stack.len() > self.max_observed_depth {
             self.max_observed_depth = self.active_stack.len();
         }
-        self.frame_checkpoints.push((
-            self.safe_module_failures.len(),
-            self.selfdestructs.len(),
-            self.erc20_false_returns.len(),
-        ));
+        self.frame_checkpoints.push(self.current_checkpoint());
         None
     }
 
@@ -1075,13 +1112,7 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
             return;
         }
         let succeeded = outcome.result.result.is_ok();
-        if let Some((safe_mark, sd_mark, erc20_mark)) = self.frame_checkpoints.pop()
-            && !succeeded
-        {
-            self.safe_module_failures.truncate(safe_mark);
-            self.selfdestructs.truncate(sd_mark);
-            self.erc20_false_returns.truncate(erc20_mark);
-        }
+        let checkpoint = self.frame_checkpoints.pop();
         if let Some(frame_idx) = self.active_stack.pop() {
             if let Some(frame) = self.frames.get_mut(frame_idx) {
                 frame.gas_used = outcome.result.gas.total_gas_spent();
@@ -1100,11 +1131,12 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
                     });
                 }
             }
-            if !succeeded && let Some(descendants) = self.frames.get_mut(frame_idx..) {
-                for desc in descendants {
-                    desc.committed = false;
-                }
+            if succeeded {
+                self.committed_indices.push(frame_idx);
             }
+        }
+        if !succeeded && let Some(mark) = checkpoint {
+            self.rollback_to(mark);
         }
     }
 
@@ -1146,11 +1178,7 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
         if self.active_stack.len() > self.max_observed_depth {
             self.max_observed_depth = self.active_stack.len();
         }
-        self.frame_checkpoints.push((
-            self.safe_module_failures.len(),
-            self.selfdestructs.len(),
-            self.erc20_false_returns.len(),
-        ));
+        self.frame_checkpoints.push(self.current_checkpoint());
         None
     }
 
@@ -1168,13 +1196,7 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
             return;
         }
         let succeeded = outcome.result.result.is_ok();
-        if let Some((safe_mark, sd_mark, erc20_mark)) = self.frame_checkpoints.pop()
-            && !succeeded
-        {
-            self.safe_module_failures.truncate(safe_mark);
-            self.selfdestructs.truncate(sd_mark);
-            self.erc20_false_returns.truncate(erc20_mark);
-        }
+        let checkpoint = self.frame_checkpoints.pop();
         if let Some(frame_idx) = self.active_stack.pop() {
             if let Some(frame) = self.frames.get_mut(frame_idx) {
                 if let Some(deployed) = outcome.address {
@@ -1189,18 +1211,21 @@ impl<CTX: ContextTr> Inspector<CTX> for B20RevmInspector {
                 frame.succeeded = succeeded;
                 frame.committed = succeeded;
             }
-            if !succeeded && let Some(descendants) = self.frames.get_mut(frame_idx..) {
-                for desc in descendants {
-                    desc.committed = false;
-                }
+            if succeeded {
+                self.committed_indices.push(frame_idx);
             }
+        }
+        if !succeeded && let Some(mark) = checkpoint {
+            self.rollback_to(mark);
         }
     }
 
     fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
         if matches!(self.access_list_mode, AccessListMode::Enabled) {
             self.accessed_addresses.insert(contract);
-            self.accessed_addresses.insert(target);
+            if target != contract {
+                self.accessed_addresses.insert(target);
+            }
         }
         self.selfdestructs.push(SelfDestructRecord {
             contract,
@@ -1339,45 +1364,57 @@ fn l1_block_info_to_revm(info: &BaseL1BlockInfo) -> RevmL1BlockInfo {
 
 fn build_access_list(
     state: &EvmState,
-    inspected_addresses: &BTreeSet<Address>,
+    inspected_addresses: &HashSet<Address>,
     caller: Address,
     to: Option<Address>,
     beneficiary: Address,
 ) -> AccessList {
-    let mut map: BTreeMap<Address, BTreeSet<B256>> = BTreeMap::new();
-    for (&addr, account) in state {
-        let slots = map.entry(addr).or_default();
-        for &slot in account.storage.keys() {
-            slots.insert(B256::from(slot));
-        }
-    }
-    for &addr in inspected_addresses {
-        map.entry(addr).or_default();
-    }
-
     // Warm EIP-2929 addresses (`caller`, `to`, `beneficiary`, precompiles) only suppress
     // redundant bare-address entries; accessed storage keys on those addresses are preserved.
     let is_warm_excluded = |addr: Address| {
         addr == caller || to == Some(addr) || addr == beneficiary || is_low_eth_precompile(addr)
     };
 
-    let items = map
-        .into_iter()
-        .filter(|(addr, slots)| !slots.is_empty() || !is_warm_excluded(*addr))
-        .map(|(address, slots)| AccessListItem {
+    // `state` and `account.storage` are hash maps with strictly unique keys, and
+    // `inspected_addresses` is a deduplicated `HashSet`, so direct exact-capacity `Vec` assembly
+    // plus `sort_unstable` produces the exact canonical `(address, storage_keys)` order without
+    // intermediate `BTreeMap`/`BTreeSet` heap-node allocations.
+    let mut items = Vec::with_capacity(state.len().saturating_add(inspected_addresses.len()));
+    for (&address, account) in state {
+        if account.storage.is_empty() {
+            if !is_warm_excluded(address) {
+                items.push(AccessListItem {
+                    address,
+                    storage_keys: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let mut storage_keys = Vec::with_capacity(account.storage.len());
+        for &slot in account.storage.keys() {
+            storage_keys.push(B256::from(slot));
+        }
+        storage_keys.sort_unstable();
+        items.push(AccessListItem {
             address,
-            storage_keys: slots.into_iter().collect(),
-        })
-        .collect();
+            storage_keys,
+        });
+    }
+    for &address in inspected_addresses {
+        if !state.contains_key(&address) && !is_warm_excluded(address) {
+            items.push(AccessListItem {
+                address,
+                storage_keys: Vec::new(),
+            });
+        }
+    }
+    items.sort_unstable_by_key(|item| item.address);
     AccessList(items)
 }
 
 fn is_low_eth_precompile(address: Address) -> bool {
     let bytes = address.as_slice();
-    let prefix_zero = bytes
-        .get(0..18)
-        .is_some_and(|prefix| prefix.iter().all(|&b| b == 0));
-    if !prefix_zero {
+    if bytes.get(0..18) != Some(&[0u8; 18][..]) {
         return false;
     }
     let hi = bytes.get(18).copied().unwrap_or(0);
@@ -1390,11 +1427,12 @@ fn revm_state_to_cow_delta(state: &EvmState) -> CoWStateDelta {
     let mut delta = CoWStateDelta::new();
 
     for (&address, account) in state {
-        let has_storage_changes = account
-            .storage
-            .values()
-            .any(revm::state::EvmStorageSlot::is_changed);
-        if !account.is_touched() && !has_storage_changes {
+        if !account.is_touched()
+            && !account
+                .storage
+                .values()
+                .any(revm::state::EvmStorageSlot::is_changed)
+        {
             continue;
         }
 
@@ -3035,5 +3073,532 @@ mod tests {
         for handle in handles {
             handle.join().expect("worker thread completed cleanly");
         }
+    }
+
+    #[test]
+    fn b20_inspector_committed_rollback_parity_across_mixed_call_and_create_trees() {
+        use revm::interpreter::{CallInput, CallValue};
+
+        fn addr(id: u64) -> Address {
+            let mut b = [0u8; 20];
+            b[12..20].copy_from_slice(&id.to_be_bytes());
+            Address::from(b)
+        }
+
+        let mut ctx: revm::Context<BlockEnv, TxEnv, CfgEnv, revm::database::EmptyDB> =
+            revm::Context::new(revm::database::EmptyDB::default(), RevmSpecId::OSAKA);
+        let mut insp = B20RevmInspector::new(256, AccessListMode::Enabled);
+
+        let mk_call = |target: Address, input: Bytes| CallInputs {
+            input: CallInput::Bytes(input),
+            return_memory_offset: 0..0,
+            gas_limit: 500_000,
+            reservoir: 0,
+            bytecode_address: target,
+            known_bytecode: (KECCAK256_EMPTY, RevmBytecode::default()),
+            target_address: target,
+            caller: addr(1),
+            value: CallValue::Transfer(U256::ZERO),
+            scheme: CallScheme::Call,
+            is_static: false,
+            charged_new_account_state_gas: false,
+        };
+        let mut ok_out = CallOutcome::new(
+            InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(100)),
+            0..0,
+        );
+        let mut false_erc20_out = CallOutcome::new(
+            InterpreterResult::new(
+                InstructionResult::Return,
+                Bytes::from_static(&[0u8; 32]),
+                Gas::new(100),
+            ),
+            0..0,
+        );
+        let mut rev_out = CallOutcome::new(
+            InterpreterResult::new(InstructionResult::Revert, Bytes::new(), Gas::new(100)),
+            0..0,
+        );
+
+        // Root frame (0) succeeds at end.
+        let mut root_in = mk_call(addr(10), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut root_in).is_none());
+
+        // Child A (1): succeeds with committed ERC-20 silent false return (2).
+        let mut child_a = mk_call(addr(11), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut child_a).is_none());
+        let mut erc20_a = mk_call(addr(12), Bytes::copy_from_slice(&ERC20_TRANSFER_SELECTOR));
+        assert!(insp.call(&mut ctx, &mut erc20_a).is_none());
+        insp.call_end(&mut ctx, &erc20_a, &mut false_erc20_out);
+        insp.call_end(&mut ctx, &child_a, &mut ok_out);
+
+        // Child B (3): contains committed child (4), CREATE (5), Safe failure, selfdestruct,
+        // and ERC-20 silent false (6) — then Child B reverts, rolling back ALL of (3..=6)
+        // while keeping Child A (1, 2) committed.
+        let mut child_b = mk_call(addr(20), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut child_b).is_none());
+        let mut b_sub = mk_call(addr(21), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut b_sub).is_none());
+        insp.call_end(&mut ctx, &b_sub, &mut ok_out);
+
+        let mut create_in = CreateInputs::new(
+            addr(20),
+            CreateScheme::Create,
+            U256::ZERO,
+            Bytes::from_static(&[0x60, 0x00]),
+            100_000,
+            0,
+        );
+        assert!(insp.create(&mut ctx, &mut create_in).is_none());
+        let mut create_ok = CreateOutcome::new(
+            InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(50)),
+            Some(addr(22)),
+        );
+        insp.create_end(&mut ctx, &create_in, &mut create_ok);
+
+        <B20RevmInspector as Inspector<
+            revm::Context<BlockEnv, TxEnv, CfgEnv, revm::database::EmptyDB>,
+        >>::selfdestruct(&mut insp, addr(22), addr(23), U256::from(1u64));
+        let mut erc20_b = mk_call(addr(24), Bytes::copy_from_slice(&ERC20_APPROVE_SELECTOR));
+        assert!(insp.call(&mut ctx, &mut erc20_b).is_none());
+        insp.call_end(&mut ctx, &erc20_b, &mut false_erc20_out);
+
+        // Revert Child B!
+        insp.call_end(&mut ctx, &child_b, &mut rev_out);
+
+        // Commit Root (0).
+        insp.call_end(&mut ctx, &root_in, &mut ok_out);
+
+        let committed_flags: Vec<bool> = insp.frames.iter().map(|f| f.committed).collect();
+        let succeeded_flags: Vec<bool> = insp.frames.iter().map(|f| f.succeeded).collect();
+        assert_eq!(
+            succeeded_flags,
+            vec![true, true, true, false, true, true, true]
+        );
+        assert_eq!(
+            committed_flags,
+            vec![true, true, true, false, false, false, false]
+        );
+        assert_eq!(insp.selfdestructs.len(), 0);
+        assert_eq!(insp.erc20_false_returns.len(), 1);
+        assert_eq!(
+            insp.erc20_false_returns.first().map(|r| r.frame_index),
+            Some(2)
+        );
+        assert!(insp.accessed_addresses.contains(&addr(22)));
+        assert!(insp.accessed_addresses.contains(&addr(23)));
+    }
+
+    #[test]
+    fn b20_build_access_list_matches_btree_reference_across_warm_and_storage_entries() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use revm::state::{Account, EvmStorageSlot, TransactionId};
+
+        fn addr(id: u64) -> Address {
+            let mut b = [0u8; 20];
+            b[12..20].copy_from_slice(&id.to_be_bytes());
+            Address::from(b)
+        }
+
+        let caller = addr(100);
+        let to = addr(101);
+        let beneficiary = addr(102);
+
+        let mut state = EvmState::default();
+        let mut inspected = HashSet::new();
+
+        // Warm caller with storage keys -> must be preserved with sorted keys.
+        let mut caller_acc = Account::from(RevmAccountInfo::default());
+        caller_acc.storage.insert(
+            U256::from(99u64),
+            EvmStorageSlot::new(U256::ZERO, TransactionId::default()),
+        );
+        caller_acc.storage.insert(
+            U256::from(3u64),
+            EvmStorageSlot::new(U256::ZERO, TransactionId::default()),
+        );
+        state.insert(caller, caller_acc);
+
+        // Warm `to` without storage keys -> must be suppressed.
+        state.insert(to, Account::from(RevmAccountInfo::default()));
+        inspected.insert(to);
+
+        // Warm precompiles without storage keys -> must be suppressed.
+        inspected.insert(addr(0x01));
+        inspected.insert(addr(0x11));
+        inspected.insert(addr(0x100));
+        // Non-precompile 0x12 -> must be included.
+        inspected.insert(addr(0x12));
+        // Beneficiary without storage -> must be suppressed.
+        inspected.insert(beneficiary);
+
+        // Cold contracts with multiple scrambled storage slots + bare inspected addresses.
+        for a in 0u64..16 {
+            let address = addr(500 + (a.wrapping_mul(7) % 16));
+            let mut acc = Account::from(RevmAccountInfo::default());
+            if a % 3 != 0 {
+                for s in 0u64..12 {
+                    let slot = U256::from(s.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ a);
+                    acc.storage.insert(
+                        slot,
+                        EvmStorageSlot::new(U256::from(1u64), TransactionId::default()),
+                    );
+                }
+            }
+            state.insert(address, acc);
+            if a % 2 == 0 {
+                inspected.insert(address);
+            }
+        }
+        for extra in 0u64..8 {
+            inspected.insert(addr(900 + extra));
+        }
+
+        let fast = build_access_list(&state, &inspected, caller, Some(to), beneficiary);
+
+        // Exact BTreeMap<Address, BTreeSet<B256>> reference implementation.
+        let mut ref_map: BTreeMap<Address, BTreeSet<B256>> = BTreeMap::new();
+        for (&a, acc) in &state {
+            let slots = ref_map.entry(a).or_default();
+            for &slot in acc.storage.keys() {
+                slots.insert(B256::from(slot));
+            }
+        }
+        for &a in &inspected {
+            ref_map.entry(a).or_default();
+        }
+        let is_warm =
+            |a: Address| a == caller || a == to || a == beneficiary || is_low_eth_precompile(a);
+        let reference = AccessList(
+            ref_map
+                .into_iter()
+                .filter(|(a, slots)| !slots.is_empty() || !is_warm(*a))
+                .map(|(address, slots)| AccessListItem {
+                    address,
+                    storage_keys: slots.into_iter().collect(),
+                })
+                .collect(),
+        );
+
+        assert_eq!(fast, reference);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises multi-level nested call/create commit-and-revert rollback parity in one trace"
+    )]
+    fn b20_inspector_nested_revert_commit_revert_and_create_end_truncation() {
+        use alloy_primitives::LogData;
+        use revm::interpreter::{CallInput, CallValue};
+
+        fn test_addr(id: u64) -> Address {
+            let mut b = [0u8; 20];
+            b[12..20].copy_from_slice(&id.to_be_bytes());
+            Address::from(b)
+        }
+
+        let mut ctx: revm::Context<BlockEnv, TxEnv, CfgEnv, revm::database::EmptyDB> =
+            revm::Context::new(revm::database::EmptyDB::default(), RevmSpecId::OSAKA);
+        let mut insp = B20RevmInspector::new(256, AccessListMode::Enabled);
+
+        let mk_call = |target: Address, input: Bytes| CallInputs {
+            input: CallInput::Bytes(input),
+            return_memory_offset: 0..0,
+            gas_limit: 500_000,
+            reservoir: 0,
+            bytecode_address: target,
+            known_bytecode: (KECCAK256_EMPTY, RevmBytecode::default()),
+            target_address: target,
+            caller: test_addr(1),
+            value: CallValue::Transfer(U256::ZERO),
+            scheme: CallScheme::Call,
+            is_static: false,
+            charged_new_account_state_gas: false,
+        };
+        let mk_create = |caller: Address| {
+            CreateInputs::new(
+                caller,
+                CreateScheme::Create,
+                U256::ZERO,
+                Bytes::from_static(&[0x60, 0x00]),
+                100_000,
+                0,
+            )
+        };
+        let mut ok_call = CallOutcome::new(
+            InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(10)),
+            0..0,
+        );
+        let mut rev_call = CallOutcome::new(
+            InterpreterResult::new(InstructionResult::Revert, Bytes::new(), Gas::new(10)),
+            0..0,
+        );
+        let mut false_erc20 = CallOutcome::new(
+            InterpreterResult::new(
+                InstructionResult::Return,
+                Bytes::from_static(&[0u8; 32]),
+                Gas::new(10),
+            ),
+            0..0,
+        );
+        let safe_log = |safe: Address, module: Address| {
+            let mut topic1 = [0u8; 32];
+            topic1[12..32].copy_from_slice(module.as_slice());
+            Log {
+                address: safe,
+                data: LogData::new_unchecked(
+                    vec![SAFE_MODULE_FAILURE_TOPIC, B256::from(topic1)],
+                    Bytes::new(),
+                ),
+            }
+        };
+
+        // Frame 0 (root): commits at end.
+        let mut f0 = mk_call(test_addr(10), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f0).is_none());
+
+        // Frame 1 (commit): emits kept Safe failure; contains reverted Frame 2 -> committed leaf 3.
+        let mut f1 = mk_call(test_addr(11), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f1).is_none());
+        insp.log(&mut ctx, safe_log(test_addr(11), test_addr(90)));
+        let mut f2 = mk_call(test_addr(12), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f2).is_none());
+        let mut f3 = mk_call(test_addr(13), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f3).is_none());
+        insp.call_end(&mut ctx, &f3, &mut ok_call);
+        insp.call_end(&mut ctx, &f2, &mut rev_call);
+        insp.call_end(&mut ctx, &f1, &mut ok_call);
+
+        // Frame 4 (revert): nested revert-inside-commit-inside-revert (Frame 5 commits after
+        // inner Frame 6 reverts and inner Frame 7 commits; then outer Frame 4 reverts all!).
+        let mut f4 = mk_call(test_addr(20), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f4).is_none());
+        let mut f5 = mk_call(test_addr(21), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f5).is_none());
+        let mut f6 = mk_call(test_addr(22), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f6).is_none());
+        insp.call_end(&mut ctx, &f6, &mut rev_call);
+        let mut f7 = mk_call(test_addr(23), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f7).is_none());
+        insp.call_end(&mut ctx, &f7, &mut ok_call);
+        insp.call_end(&mut ctx, &f5, &mut ok_call);
+        insp.call_end(&mut ctx, &f4, &mut rev_call);
+
+        // Frame 8 (`CREATE` revert): constructor runs committed sub-call (9), sub-create (10),
+        // Safe log, selfdestruct, and ERC-20 false (11), then `create_end` reverts!
+        let mut f8 = mk_create(test_addr(30));
+        assert!(insp.create(&mut ctx, &mut f8).is_none());
+        let mut f9 = mk_call(test_addr(31), Bytes::new());
+        assert!(insp.call(&mut ctx, &mut f9).is_none());
+        insp.call_end(&mut ctx, &f9, &mut ok_call);
+        let mut f10 = mk_create(test_addr(31));
+        assert!(insp.create(&mut ctx, &mut f10).is_none());
+        let mut create_ok = CreateOutcome::new(
+            InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(10)),
+            Some(test_addr(32)),
+        );
+        insp.create_end(&mut ctx, &f10, &mut create_ok);
+        insp.log(&mut ctx, safe_log(test_addr(32), test_addr(91)));
+        <B20RevmInspector as Inspector<
+            revm::Context<BlockEnv, TxEnv, CfgEnv, revm::database::EmptyDB>,
+        >>::selfdestruct(&mut insp, test_addr(32), test_addr(33), U256::from(5u64));
+        let mut f11 = mk_call(
+            test_addr(34),
+            Bytes::copy_from_slice(&ERC20_TRANSFER_SELECTOR),
+        );
+        assert!(insp.call(&mut ctx, &mut f11).is_none());
+        insp.call_end(&mut ctx, &f11, &mut false_erc20);
+        let mut create_rev = CreateOutcome::new(
+            InterpreterResult::new(InstructionResult::Revert, Bytes::new(), Gas::new(10)),
+            None,
+        );
+        insp.create_end(&mut ctx, &f8, &mut create_rev);
+
+        insp.call_end(&mut ctx, &f0, &mut ok_call);
+
+        let committed: Vec<bool> = insp.frames.iter().map(|f| f.committed).collect();
+        assert_eq!(
+            committed,
+            vec![
+                true, true, false, false, false, false, false, false, false, false, false, false,
+            ]
+        );
+        assert_eq!(insp.safe_module_failures.len(), 1);
+        assert_eq!(
+            insp.safe_module_failures.first().map(|f| f.module_address),
+            Some(test_addr(90))
+        );
+        assert_eq!(insp.selfdestructs.len(), 0);
+        assert_eq!(insp.erc20_false_returns.len(), 0);
+    }
+
+    #[test]
+    fn b20_inspector_max_frames_boundary_zero_and_exact_limit() {
+        use revm::interpreter::{CallInput, CallValue};
+
+        fn test_addr(id: u64) -> Address {
+            let mut b = [0u8; 20];
+            b[12..20].copy_from_slice(&id.to_be_bytes());
+            Address::from(b)
+        }
+
+        let mut ctx: revm::Context<BlockEnv, TxEnv, CfgEnv, revm::database::EmptyDB> =
+            revm::Context::new(revm::database::EmptyDB::default(), RevmSpecId::OSAKA);
+        let mk_call = |target: Address| CallInputs {
+            input: CallInput::Bytes(Bytes::new()),
+            return_memory_offset: 0..0,
+            gas_limit: 50_000,
+            reservoir: 0,
+            bytecode_address: target,
+            known_bytecode: (KECCAK256_EMPTY, RevmBytecode::default()),
+            target_address: target,
+            caller: test_addr(1),
+            value: CallValue::Transfer(U256::ZERO),
+            scheme: CallScheme::Call,
+            is_static: false,
+            charged_new_account_state_gas: false,
+        };
+        let mut ok_out = CallOutcome::new(
+            InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(10)),
+            0..0,
+        );
+        let mut rev_out = CallOutcome::new(
+            InterpreterResult::new(InstructionResult::Revert, Bytes::new(), Gas::new(10)),
+            0..0,
+        );
+
+        // `max_frames == 0`: every call/create immediately returns OutOfGas and unwinds cleanly.
+        let mut zero_insp = B20RevmInspector::new(0, AccessListMode::Disabled);
+        let mut zero_call = mk_call(test_addr(10));
+        let mut zero_oog = zero_insp
+            .call(&mut ctx, &mut zero_call)
+            .expect("max_frames=0 must short-circuit");
+        assert_eq!(zero_oog.result.result, InstructionResult::OutOfGas);
+        assert!(zero_insp.budget_exceeded);
+        assert_eq!(zero_insp.untracked_depth, 1);
+        zero_insp.call_end(&mut ctx, &zero_call, &mut zero_oog);
+        assert_eq!(zero_insp.untracked_depth, 0);
+        assert_eq!(zero_insp.frames.len(), 0);
+
+        // `max_frames == 3`: frames 0, 1, 2 tracked; excess call & create short-circuit without
+        // corrupting `active_stack` or `committed_indices`; then frame 1 reverts frame 2!
+        let mut lim_insp = B20RevmInspector::new(3, AccessListMode::Disabled);
+        let mut c0 = mk_call(test_addr(20));
+        let mut c1 = mk_call(test_addr(21));
+        let mut c2 = mk_call(test_addr(22));
+        let mut extra_call = mk_call(test_addr(23));
+        let mut extra_create = CreateInputs::new(
+            test_addr(22),
+            CreateScheme::Create,
+            U256::ZERO,
+            Bytes::from_static(&[0x60, 0x00]),
+            50_000,
+            0,
+        );
+        assert!(lim_insp.call(&mut ctx, &mut c0).is_none());
+        assert!(lim_insp.call(&mut ctx, &mut c1).is_none());
+        assert!(lim_insp.call(&mut ctx, &mut c2).is_none());
+        assert!(!lim_insp.budget_exceeded);
+
+        let mut call_oog = lim_insp
+            .call(&mut ctx, &mut extra_call)
+            .expect("4th frame call must short-circuit");
+        let mut create_oog = lim_insp
+            .create(&mut ctx, &mut extra_create)
+            .expect("excess create must short-circuit");
+        assert!(lim_insp.budget_exceeded);
+        assert_eq!(lim_insp.untracked_depth, 2);
+        lim_insp.create_end(&mut ctx, &extra_create, &mut create_oog);
+        lim_insp.call_end(&mut ctx, &extra_call, &mut call_oog);
+        assert_eq!(lim_insp.untracked_depth, 0);
+        assert_eq!(lim_insp.frames.len(), 3);
+
+        lim_insp.call_end(&mut ctx, &c2, &mut ok_out);
+        lim_insp.call_end(&mut ctx, &c1, &mut rev_out);
+        lim_insp.call_end(&mut ctx, &c0, &mut ok_out);
+        assert_eq!(
+            lim_insp
+                .frames
+                .iter()
+                .map(|f| f.committed)
+                .collect::<Vec<_>>(),
+            vec![true, false, false]
+        );
+    }
+
+    #[test]
+    fn b20_build_access_list_create_tx_duplicates_and_precompile_edges() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use revm::state::{Account, EvmStorageSlot, TransactionId};
+
+        fn test_addr(id: u64) -> Address {
+            let mut b = [0u8; 20];
+            b[12..20].copy_from_slice(&id.to_be_bytes());
+            Address::from(b)
+        }
+
+        let caller = test_addr(1000);
+        let beneficiary = test_addr(2000);
+        let mut state = EvmState::default();
+        let mut inspected = HashSet::new();
+
+        // Warm precompile 0x100 WITH storage keys (must be preserved) and 0x09 WITHOUT (suppressed).
+        let mut p100 = Account::from(RevmAccountInfo::default());
+        p100.storage.insert(
+            U256::MAX,
+            EvmStorageSlot::new(U256::from(1u64), TransactionId::default()),
+        );
+        p100.storage.insert(
+            U256::ZERO,
+            EvmStorageSlot::new(U256::from(2u64), TransactionId::default()),
+        );
+        state.insert(test_addr(0x100), p100);
+        inspected.insert(test_addr(0x100)); // duplicate across state + inspected!
+        inspected.insert(test_addr(0x09));
+        // Boundary non-precompiles: 0x00, 0x12, 0xff, 0x101 -> all included.
+        for non_pre in [0x00u64, 0x12, 0xff, 0x101] {
+            inspected.insert(test_addr(non_pre));
+        }
+        // Beneficiary present in both state (no storage) and inspected -> suppressed.
+        state.insert(beneficiary, Account::from(RevmAccountInfo::default()));
+        inspected.insert(beneficiary);
+
+        let fast = build_access_list(&state, &inspected, caller, None, beneficiary);
+
+        let mut ref_map: BTreeMap<Address, BTreeSet<B256>> = BTreeMap::new();
+        for (&a, acc) in &state {
+            let slots = ref_map.entry(a).or_default();
+            for &slot in acc.storage.keys() {
+                slots.insert(B256::from(slot));
+            }
+        }
+        for &a in &inspected {
+            ref_map.entry(a).or_default();
+        }
+        let is_warm = |a: Address| a == caller || a == beneficiary || is_low_eth_precompile(a);
+        let reference = AccessList(
+            ref_map
+                .into_iter()
+                .filter(|(a, slots)| !slots.is_empty() || !is_warm(*a))
+                .map(|(address, slots)| AccessListItem {
+                    address,
+                    storage_keys: slots.into_iter().collect(),
+                })
+                .collect(),
+        );
+        assert_eq!(fast, reference);
+        assert!(
+            fast.0
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a.address < b.address))
+        );
+        assert!(fast.0.iter().all(|item| {
+            item.storage_keys
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a < b))
+        }));
     }
 }

@@ -1,4 +1,13 @@
 {{- if .Values.ingress.enabled }}
+{{- $rawAnnotations := .Values.ingress.annotations | default dict -}}
+{{- $sharedAnnotations := omit $rawAnnotations "nginx.ingress.kubernetes.io/proxy-buffering" "nginx.ingress.kubernetes.io/proxy-read-timeout" "nginx.ingress.kubernetes.io/proxy-send-timeout" -}}
+{{- $webDefaults := dict "nginx.ingress.kubernetes.io/proxy-buffering" "on" "nginx.ingress.kubernetes.io/proxy-read-timeout" "60" "nginx.ingress.kubernetes.io/proxy-send-timeout" "60" -}}
+{{- $webOverrides := .Values.ingress.webAnnotations | default dict -}}
+{{- $webAnnotations := merge (dict) $webOverrides $sharedAnnotations $webDefaults -}}
+{{- $sseDefaults := dict "nginx.ingress.kubernetes.io/proxy-buffering" "off" "nginx.ingress.kubernetes.io/proxy-read-timeout" "3600" "nginx.ingress.kubernetes.io/proxy-send-timeout" "3600" -}}
+{{- $sseOverrides := .Values.ingress.sseAnnotations | default dict -}}
+{{- $sseAnnotations := merge (dict) $sseOverrides $rawAnnotations $sseDefaults -}}
+{{- $ssePath := .Values.ingress.ssePath | default "/api/hpm/v1/events" -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -6,10 +15,8 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-web") | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
   annotations:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
+    {{- toYaml $webAnnotations | nindent 4 }}
 spec:
   {{- if .Values.ingress.className }}
   ingressClassName: {{ .Values.ingress.className | quote }}
@@ -19,6 +26,31 @@ spec:
       http:
         paths:
           - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: hpm-web
+                port:
+                  number: {{ .Values.web.service.port }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hpm-web-sse
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hpm-stack.componentLabels" (dict "root" . "component" "hpm-web") | nindent 4 }}
+  annotations:
+    {{- toYaml $sseAnnotations | nindent 4 }}
+spec:
+  {{- if .Values.ingress.className }}
+  ingressClassName: {{ .Values.ingress.className | quote }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: {{ $ssePath }}
             pathType: Prefix
             backend:
               service:

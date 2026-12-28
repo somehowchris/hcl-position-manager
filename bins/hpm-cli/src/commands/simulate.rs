@@ -86,14 +86,15 @@ pub async fn run(
     global_format: OutputFormat,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
-    let regs = WorkspaceRegistries::load(workspace_root)?;
     let source_text =
         fs::read_to_string(&args.file).map_err(|e| CliError::io("read HCL strategy file", e))?;
     let file_display = format!("{}", args.file.display());
     let source = SourceFile::new(FileId(0), file_display.as_str(), source_text.as_str())?;
+    let input_bindings = parse_var_bindings(&args.vars)?;
 
+    let regs = WorkspaceRegistries::load_for_strategy_source(workspace_root, source_text.as_str())?;
     let mut opts = regs.protocols.build_compile_options(CompileMode::Plan);
-    opts.input_bindings = parse_var_bindings(&args.vars)?;
+    opts.input_bindings = input_bindings;
 
     let outcome = compile_source(&source, Some(regs.contracts.as_ref()), &opts);
     if outcome.diagnostics.has_errors() {
@@ -221,4 +222,79 @@ fn emit_simulation_output(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lowering_bridge::ExecutionOptions;
+    use crate::output::{CliTheme, ColorMode};
+
+    fn test_execution_options() -> ExecutionOptions {
+        ExecutionOptions {
+            finalists: hpm_routing::FinalistLimit::DEFAULT.get(),
+            executor: None,
+            makina_context: None,
+            delta_math: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn simulate_fails_fast_on_missing_file_and_bad_var_without_touching_workspace() {
+        let broken_workspace = tempfile::tempdir().expect("tempdir");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+
+        // Missing file fails with CliError::Io (exit 7) before workspace/protocols loading.
+        let missing_args = SimulateArgs {
+            file: broken_workspace.path().join("does-not-exist.hcl"),
+            backend: None,
+            execution: test_execution_options(),
+            sender: None,
+            guard_address: None,
+            rpc_url: None,
+            vars: Vec::new(),
+            json: false,
+        };
+        let missing_err = run(
+            &missing_args,
+            Some(broken_workspace.path()),
+            hpm_rpc::DEFAULT_ERPC_BASE_URL,
+            "USDC",
+            OutputFormat::Human,
+            style,
+        )
+        .await
+        .expect_err("missing file must fail fast");
+        assert!(matches!(missing_err, CliError::Io { .. }));
+        assert_eq!(missing_err.exit_code_u8(), 7);
+
+        // Invalid --var fails with CliError::Usage (exit 7) before workspace/protocols loading.
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").expect("write minimal.hcl");
+        let bad_var_args = SimulateArgs {
+            file: existing_file,
+            backend: None,
+            execution: test_execution_options(),
+            sender: None,
+            guard_address: None,
+            rpc_url: None,
+            vars: vec![String::from("BAD")],
+            json: false,
+        };
+        let bad_var_err = run(
+            &bad_var_args,
+            Some(broken_workspace.path()),
+            hpm_rpc::DEFAULT_ERPC_BASE_URL,
+            "USDC",
+            OutputFormat::Human,
+            style,
+        )
+        .await
+        .expect_err("invalid --var must fail fast");
+        assert!(matches!(
+            bad_var_err,
+            CliError::Usage { ref detail } if detail.contains("invalid --var 'BAD'")
+        ));
+        assert_eq!(bad_var_err.exit_code_u8(), 7);
+    }
 }

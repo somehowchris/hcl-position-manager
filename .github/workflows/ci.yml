@@ -54,6 +54,17 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: "1.10.0"
+      - name: Restore Solc & Foundry Build Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.svm
+            ~/.local/share/svm
+            contracts/cache
+            contracts/out
+          key: foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**', 'contracts/interfaces/**') }}
+          restore-keys: |
+            foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-
       - name: Build Solidity Test Fixtures
         working-directory: contracts
         run: forge build
@@ -90,6 +101,11 @@ jobs:
       - name: Run Sidecar Unit & Live UDS E2E Tests
         run: cargo test --locked
       - name: Enforce Strict <2ms UDS Latency Budget (Release)
+        # Skip cross-crate ThinLTO linking for this test-only latency gate: production builds keep
+        # `[profile.release] lto = "thin"` in Cargo.toml, while avoiding ~2–3 min of tract-onnx LTO
+        # re-linking on every PR (`sidecar_e2e` p50 remains ~40–60us vs the 2,000us budget).
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: cargo test --release --locked --test sidecar_e2e live_uds_tier_a_and_tier_b_latency_under_2ms
 
   workspace-invariants:
@@ -100,14 +116,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "xtask-release"
-      - name: Build xtask Binary Once (Release, Cached)
-        run: cargo build --release --locked -p xtask
+          shared-key: "xtask-policy"
+      - name: Build xtask Binary Once (Policy Profile, Cached)
+        run: cargo build --profile policy --locked -p xtask
       - name: Run All 10 Independent Read-Only Xtask Invariant Checks in Parallel
         shell: bash
         run: |
           set -euo pipefail
-          XTASK="./target/release/xtask"
+          XTASK="./target/policy/xtask"
           LOG_DIR="$(mktemp -d)"
           trap 'rm -rf "${LOG_DIR}"' EXIT
 
@@ -160,7 +176,7 @@ jobs:
       - name: Verify Deterministic UI Fixtures & OpenAPI 3.1 Schema
         run: |
           set -euo pipefail
-          ./target/release/xtask emit-ui-fixtures
+          ./target/policy/xtask emit-ui-fixtures
           git diff --exit-code -- fixtures/ui/
           if [ -n "$(git status --porcelain -- fixtures/ui/)" ]; then
             echo "ERROR: xtask emit-ui-fixtures produced untracked or drifted files under fixtures/ui/!" >&2
@@ -207,10 +223,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Run cargo-deny check
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
         with:
-          command: check
+          tool: cargo-deny
+      - name: Restore cargo-deny Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/advisory-dbs
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: cargo-deny-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-deny-${{ runner.os }}-
+      - name: Run cargo-deny check
+        run: |
+          set -euo pipefail
+          cargo-deny --version
+          cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check
 
   solidity-foundry:
     name: Solidity Guard Build & Fuzz Tests (Foundry)
@@ -225,11 +258,12 @@ jobs:
         with:
           path: |
             ~/.svm
+            ~/.local/share/svm
             contracts/cache
             contracts/out
-          key: foundry-solc-out-${{ runner.os }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**') }}
+          key: foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**', 'contracts/interfaces/**') }}
           restore-keys: |
-            foundry-solc-out-${{ runner.os }}-
+            foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-
       - name: Build Contracts & Check Sizes
         working-directory: contracts
         run: forge build --sizes
@@ -332,8 +366,32 @@ jobs:
           E2E_START_SERVER: "1"
         run: npm run test:cuj
 
+  web-storybook-build:
+    name: Build Storybook static bundle (shared across shards)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run build-storybook
+      - name: Upload static Storybook bundle for browser shards
+        uses: actions/upload-artifact@v6
+        with:
+          name: web-storybook-static
+          path: apps/web/dist/storybook
+          retention-days: 1
+          if-no-files-found: error
+
   web-storybook:
     name: Storybook (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
+    needs: [web-storybook-build]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -350,6 +408,11 @@ jobs:
           cache: "npm"
           cache-dependency-path: apps/web/package-lock.json
       - run: npm ci
+      - name: Download prebuilt static Storybook bundle
+        uses: actions/download-artifact@v6
+        with:
+          name: web-storybook-static
+          path: apps/web/dist/storybook
       - name: Restore Playwright Chromium Cache
         id: playwright-cache
         uses: actions/cache@v6
@@ -364,18 +427,18 @@ jobs:
           else
             npx playwright install-deps chromium
           fi
-      - run: npm run build-storybook
       - name: Run Storybook browser tests
         run: bash .storybook/run-shard.sh "${{ matrix.shard }}" "${{ strategy.job-total }}"
 
   # Keep the original check name. A failed or skipped prerequisite must fail it.
   web-ci:
     name: Glacier Ledger Next.js Web CI (Node 22)
-    needs: [web-next, web-storybook]
+    needs: [web-next, web-storybook-build, web-storybook]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require Next.js and every Storybook shard
         run: |
           test "${{ needs.web-next.result }}" = success
+          test "${{ needs.web-storybook-build.result }}" = success
           test "${{ needs.web-storybook.result }}" = success

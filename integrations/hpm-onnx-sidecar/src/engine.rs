@@ -4,8 +4,8 @@
 
 use std::fmt;
 use std::io::Cursor;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use tokio::sync::Mutex as TokioMutex;
@@ -152,15 +152,49 @@ const fn tier_a_batch_bucket_index(batch_len: usize) -> usize {
     }
 }
 
+/// Lazily-initialized static-shape Tier-A batch bucket.
+///
+/// Cold startup compiles only `batch=1` (`pre_exec`) and `Tier B` (`deep_trace`) in parallel so
+/// single-request startup & golden verification never pay for 4 unused batch graph optimizations.
+/// On first batched call for a given bucket (`4, 8, 16, 32`), [`OnceLock::get_or_init`] compiles
+/// the verified static plan once without poisonable locks; every subsequent call is a single
+/// atomic load.
+struct LazyTractBucket {
+    batch_size: usize,
+    pool: OnceLock<Result<TractStatePool, String>>,
+}
+
+impl LazyTractBucket {
+    const fn new(batch_size: usize) -> Self {
+        Self {
+            batch_size,
+            pool: OnceLock::new(),
+        }
+    }
+
+    fn get_or_init(&self, pre_exec_bytes: &[u8]) -> Result<&TractStatePool, SidecarError> {
+        match self.pool.get_or_init(|| {
+            TractEngine::load_tier_a_static_plan(pre_exec_bytes, self.batch_size)
+                .map(TractStatePool::new)
+                .map_err(|err| err.to_string())
+        }) {
+            Ok(pool) => Ok(pool),
+            Err(msg) => Err(SidecarError::Engine(msg.clone())),
+        }
+    }
+}
+
 /// Pure-Rust `tract-onnx` session bundle (always compiled & verified).
 ///
 /// Uses engine-owned bounded LIFO [`TractStatePool`] instances with static-shape specialized
 /// batch buckets (`1, 4, 8, 16, 32`) to eliminate per-request `SimpleState::new` allocations,
 /// global `LIVE_SESSIONS` mutex contention, and symbolic-dim kernel overhead while preserving
-/// bit-exact `f32` inference parity.
+/// bit-exact `f32` inference parity. Startup compiles `batch=1` and `Tier B` concurrently and
+/// defers batch buckets `4, 8, 16, 32` to first use via [`LazyTractBucket`].
 struct TractEngine {
+    pre_exec_bytes: Arc<[u8]>,
     pre_exec: TractStatePool,
-    pre_exec_buckets: [TractStatePool; 4],
+    pre_exec_buckets: [LazyTractBucket; 4],
     deep_trace: TractStatePool,
 }
 
@@ -224,15 +258,9 @@ impl TractEngine {
             })
     }
 
-    fn load(pre_exec_bytes: &[u8], deep_trace_bytes: &[u8]) -> Result<Self, SidecarError> {
-        let pre_exec_plan = Self::load_tier_a_static_plan(pre_exec_bytes, 1)?;
-        let pre_exec_b4 = Self::load_tier_a_static_plan(pre_exec_bytes, TIER_A_BATCH_BUCKETS[0])?;
-        let pre_exec_b8 = Self::load_tier_a_static_plan(pre_exec_bytes, TIER_A_BATCH_BUCKETS[1])?;
-        let pre_exec_b16 = Self::load_tier_a_static_plan(pre_exec_bytes, TIER_A_BATCH_BUCKETS[2])?;
-        let pre_exec_b32 = Self::load_tier_a_static_plan(pre_exec_bytes, TIER_A_BATCH_BUCKETS[3])?;
-
+    fn load_tier_b_static_plan(deep_trace_bytes: &[u8]) -> Result<TractRunnable, SidecarError> {
         let mut cursor_deep = Cursor::new(deep_trace_bytes);
-        let deep_trace_plan = tract_onnx::onnx()
+        tract_onnx::onnx()
             .model_for_read(&mut cursor_deep)
             .map_err(|err| SidecarError::Engine(format!("tract load Tier B failed: {err}")))?
             .with_input_fact(
@@ -259,15 +287,31 @@ impl TractEngine {
             .into_optimized()
             .map_err(|err| SidecarError::Engine(format!("tract optimize Tier B failed: {err}")))?
             .into_runnable()
-            .map_err(|err| SidecarError::Engine(format!("tract runnable Tier B failed: {err}")))?;
+            .map_err(|err| SidecarError::Engine(format!("tract runnable Tier B failed: {err}")))
+    }
+
+    fn load(pre_exec_bytes: &[u8], deep_trace_bytes: &[u8]) -> Result<Self, SidecarError> {
+        let (pre_exec_res, deep_trace_res) = std::thread::scope(|scope| {
+            let deep_handle = scope.spawn(|| Self::load_tier_b_static_plan(deep_trace_bytes));
+            let pre_res = Self::load_tier_a_static_plan(pre_exec_bytes, 1);
+            let deep_res = deep_handle.join().unwrap_or_else(|_| {
+                Err(SidecarError::Engine(
+                    "tract Tier B loader thread panicked".to_owned(),
+                ))
+            });
+            (pre_res, deep_res)
+        });
+        let pre_exec_plan = pre_exec_res?;
+        let deep_trace_plan = deep_trace_res?;
 
         Ok(Self {
+            pre_exec_bytes: Arc::from(pre_exec_bytes),
             pre_exec: TractStatePool::new(pre_exec_plan),
             pre_exec_buckets: [
-                TractStatePool::new(pre_exec_b4),
-                TractStatePool::new(pre_exec_b8),
-                TractStatePool::new(pre_exec_b16),
-                TractStatePool::new(pre_exec_b32),
+                LazyTractBucket::new(TIER_A_BATCH_BUCKETS[0]),
+                LazyTractBucket::new(TIER_A_BATCH_BUCKETS[1]),
+                LazyTractBucket::new(TIER_A_BATCH_BUCKETS[2]),
+                LazyTractBucket::new(TIER_A_BATCH_BUCKETS[3]),
             ],
             deep_trace: TractStatePool::new(deep_trace_plan),
         })
@@ -320,9 +364,10 @@ impl TractEngine {
         t_tc: Tensor,
         t_meta: Tensor,
     ) -> Result<Vec<[f32; NUM_CLASSES]>, SidecarError> {
-        let pool = self.pre_exec_buckets.get(bucket_idx).ok_or_else(|| {
+        let bucket = self.pre_exec_buckets.get(bucket_idx).ok_or_else(|| {
             SidecarError::Engine(format!("invalid Tier A batch bucket index {bucket_idx}"))
         })?;
+        let pool = bucket.get_or_init(&self.pre_exec_bytes)?;
         let outputs = pool.run(
             tvec!(t_cd.into(), t_tc.into(), t_meta.into()),
             "tract Tier A batch",

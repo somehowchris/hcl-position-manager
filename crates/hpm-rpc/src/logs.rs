@@ -95,6 +95,10 @@ impl LogScanRequest {
 /// (which should back off and retry rather than halving the `eth_getLogs` block range).
 #[must_use]
 pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
+    // The refusal carries the requested range, whose digits can contain "429".
+    if is_erpc_range_cap(err_msg) {
+        return false;
+    }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("rate-limit")
         || lower.contains("rate limit")
@@ -104,12 +108,22 @@ pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
         || lower.contains("429")
 }
 
+/// Returns `true` for eRPC's own refusal of a range above its `getLogsMaxAllowedRange` (30,000 blocks
+/// unless configured), worded alike in 0.5.0 and 0.7.0. The code alone is not enough: other limits
+/// use it too, and a smaller range would not cure all of them.
+fn is_erpc_range_cap(err_msg: &str) -> bool {
+    err_msg.contains("error code -32012: getLogs request exceeded max allowed range")
+}
+
 /// Returns `true` if an upstream JSON-RPC error string indicates a log range or response-size
 /// limit that should trigger deterministic chunk halving.
 #[must_use]
 pub fn is_log_limit_error(err_msg: &str) -> bool {
     if is_log_rate_limit_error(err_msg) {
         return false;
+    }
+    if is_erpc_range_cap(err_msg) {
+        return true;
     }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("-32005")
@@ -132,6 +146,9 @@ pub fn is_log_limit_error(err_msg: &str) -> bool {
 pub(crate) fn is_block_range_hard_cap_error(err_msg: &str) -> bool {
     if !is_log_limit_error(err_msg) {
         return false;
+    }
+    if is_erpc_range_cap(err_msg) {
+        return true;
     }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("block range")
@@ -523,6 +540,8 @@ pub(crate) struct LogScanScheduler {
     active_batch_size: usize,
     max_batch_size: usize,
     batch_clean_streak: u32,
+    batch_recovery_streak_target: u32,
+    batch_backoff_armed: bool,
 
     phase: ScanPhase,
     pending_cap_evidence: Vec<PendingCapEvidence>,
@@ -536,6 +555,8 @@ impl LogScanScheduler {
     const MAX_CAP_EVIDENCE_ENTRIES: usize = 16;
     const SPARSE_RECOVERY_STREAK: u32 = 4;
     const CAP_REFINE_CLEAN_STREAK: u32 = 4;
+    const INITIAL_BATCH_RECOVERY_STREAK: u32 = 4;
+    const MAX_BATCH_RECOVERY_STREAK: u32 = 32;
 
     pub(crate) fn new(
         from_block: u64,
@@ -585,6 +606,8 @@ impl LogScanScheduler {
             active_batch_size: batch,
             max_batch_size: batch,
             batch_clean_streak: 0,
+            batch_recovery_streak_target: Self::INITIAL_BATCH_RECOVERY_STREAK,
+            batch_backoff_armed: false,
             phase: ScanPhase::InitialProbe,
             pending_cap_evidence: Vec::new(),
         }
@@ -732,8 +755,11 @@ impl LogScanScheduler {
                 self.active_concurrency = self.active_concurrency.saturating_add(1);
                 self.concurrency_clean_streak = 0;
             }
+            self.batch_backoff_armed = true;
             self.batch_clean_streak = self.batch_clean_streak.saturating_add(1);
-            if self.active_batch_size < self.max_batch_size && self.batch_clean_streak >= 4 {
+            if self.active_batch_size < self.max_batch_size
+                && self.batch_clean_streak >= self.batch_recovery_streak_target
+            {
                 self.active_batch_size = self.active_batch_size.saturating_add(1);
                 self.batch_clean_streak = 0;
             }
@@ -1156,6 +1182,22 @@ impl LogScanScheduler {
         windows: Vec<BlockWindow>,
         detail: String,
     ) -> Result<u64, RpcError> {
+        if self.active_batch_size > 1 {
+            let effective_batch = if windows.len() >= 2 {
+                self.active_batch_size.min(windows.len())
+            } else {
+                self.active_batch_size
+            };
+            self.active_batch_size = (effective_batch / 2).max(1);
+            if self.batch_backoff_armed {
+                self.batch_recovery_streak_target = self
+                    .batch_recovery_streak_target
+                    .saturating_mul(2)
+                    .min(Self::MAX_BATCH_RECOVERY_STREAK);
+                self.batch_backoff_armed = false;
+            }
+        }
+        self.batch_clean_streak = 0;
         self.active_concurrency = (self.active_concurrency / 2).max(1);
         self.concurrency_clean_streak = 0;
         let mut max_retries = 0_u8;
@@ -1237,7 +1279,7 @@ impl LogScanScheduler {
         {
             self.probe_queue.push_front(window);
         } else {
-            self.retry_queue.push_front(window);
+            self.retry_queue.push_back(window);
         }
     }
 
@@ -1395,8 +1437,49 @@ fn build_downward_probe_partition(from: u64, to: u64, max_steps: u32) -> Vec<Blo
 mod tests {
     use super::{
         AdaptiveRangeCursor, BatchSupport, LogScanScheduler, UnitErrorFlag,
-        build_downward_probe_partition,
+        build_downward_probe_partition, is_block_range_hard_cap_error, is_log_limit_error,
+        is_log_rate_limit_error, is_log_transient_timeout_error,
     };
+
+    #[test]
+    fn erpc_range_refusal_is_a_hard_cap_whatever_digits_it_carries() {
+        let refusal = |message: &str, details: &str| {
+            format!(
+                "server returned an error response: error code -32012: {message}, data: \
+                 {{\"message\":\"{message}\",\"details\":{{{details}}}}}"
+            )
+        };
+        // 42900 contains "429", which elsewhere means throttling.
+        for span in [40_000, 42_900, 50_000] {
+            let detail = refusal(
+                "getLogs request exceeded max allowed range",
+                &format!("\"requestRange\":{span},\"maxAllowedRange\":30000"),
+            );
+            assert!(is_log_limit_error(&detail), "{detail}");
+            assert!(is_block_range_hard_cap_error(&detail), "{detail}");
+            assert!(!is_log_rate_limit_error(&detail), "{detail}");
+            assert!(!is_log_transient_timeout_error(&detail), "{detail}");
+        }
+        // A throttled reply that only mentions the refusal still backs off.
+        for code in ["429: throttled", "-32005: rate-limit exceeded"] {
+            let detail = format!(
+                "error code {code}, data: {{\"code\":\"ErrGetLogsExceededMaxAllowedRange\",\
+                 \"message\":\"getLogs request exceeded max allowed range\"}}"
+            );
+            assert!(is_log_rate_limit_error(&detail), "{detail}");
+            assert!(!is_log_limit_error(&detail), "{detail}");
+        }
+        // The code alone says nothing: a smaller range cures none of these.
+        for other in [
+            "getLogs request exceeded max allowed addresses",
+            "getLogs request exceeded max allowed topics",
+            "request exceeded max allowed addresses: 5001 filters",
+            "credits limited to 6000/sec",
+        ] {
+            let detail = refusal(other, "");
+            assert!(!is_log_limit_error(&detail), "{detail}");
+        }
+    }
 
     #[test]
     fn downward_probe_partition_covers_range_exactly_once() {
@@ -1613,5 +1696,69 @@ mod tests {
                 "sparse tail after [1_000..{dense_end_exclusive}) must recover to 50k chunks (<= {max_expected_windows} windows, not ~600 stuck at ~2k); saw {post_dense_windows} windows"
             );
         }
+    }
+
+    #[test]
+    fn scheduler_rate_limit_halves_batch_size_and_recovers_without_exhausting_retries() {
+        use hpm_domain::Chain;
+
+        let mut sched = LogScanScheduler::new(0, 9_999, 10, 10, 16, 16);
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        let mut saw_oversized_429 = false;
+        let mut max_ok_batch_after_429 = 0_usize;
+        let mut max_retries_observed = 0_u8;
+
+        while !sched.is_done() {
+            let mut batch_units = Vec::new();
+            while let Some(unit) = sched.next_work_unit(BatchSupport::Enabled) {
+                batch_units.push(unit);
+            }
+            assert!(!batch_units.is_empty(), "scheduler stalled");
+            for unit in batch_units {
+                let batch_len = unit.windows.len();
+                for w in &unit.windows {
+                    max_retries_observed = max_retries_observed.max(w.retries);
+                }
+                if batch_len > 4 {
+                    saw_oversized_429 = true;
+                    sched.on_unit_finished(UnitErrorFlag::HadError);
+                    sched
+                        .on_rate_limit(
+                            Chain::Base,
+                            unit.windows,
+                            "429 Too Many Requests: compute units per second limit exceeded"
+                                .to_owned(),
+                        )
+                        .expect("429 batch halving must never exhaust MAX_WINDOW_RETRIES");
+                } else {
+                    if saw_oversized_429 {
+                        max_ok_batch_after_429 = max_ok_batch_after_429.max(batch_len);
+                    }
+                    for w in unit.windows {
+                        covered.push((w.from, w.to));
+                        sched.on_window_ok(w, 1);
+                    }
+                    sched.on_unit_finished(UnitErrorFlag::Clean);
+                }
+            }
+        }
+
+        covered.sort_unstable_by_key(|&(from, _)| from);
+        assert_eq!(covered.first().map(|&(f, _)| f), Some(0));
+        assert_eq!(covered.last().map(|&(_, t)| t), Some(9_999));
+        for pair in covered.windows(2) {
+            let a = pair.first().unwrap();
+            let b = pair.get(1).unwrap();
+            assert_eq!(a.1 + 1, b.0, "range gap or overlap after 429 recovery");
+        }
+        assert!(saw_oversized_429, "test must trigger >4 batch 429 path");
+        assert!(
+            (2..=4).contains(&max_ok_batch_after_429),
+            "active_batch_size must gently recover back up into 2..=4 on clean streaks, got {max_ok_batch_after_429}"
+        );
+        assert!(
+            max_retries_observed < LogScanScheduler::MAX_WINDOW_RETRIES,
+            "expected low retry count well below MAX_WINDOW_RETRIES, observed {max_retries_observed}"
+        );
     }
 }

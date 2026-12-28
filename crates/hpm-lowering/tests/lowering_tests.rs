@@ -1367,8 +1367,7 @@ fn fc10_mandatory_postcondition_guard_blocks_unguarded_state_changes_and_raw_cal
         })
     ));
     req_seq.atomicity = AtomicityRequirement::SequentialAllowed;
-    let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    let registry = hpm_registry::ContractRegistry::load_from_dir(&contracts_dir).unwrap();
+    let registry = load_weth_eth_test_registry().unwrap();
     assert!(pin_registry_codehashes(&mut req_seq, &registry) >= 1);
     assert!(lower_bundle(&req_seq, &seq_policy).is_ok());
 
@@ -1620,8 +1619,7 @@ fn blocker1_blocker4_seals_tx_envelope_and_postcondition_commitment() {
 
 #[test]
 fn blocker3_registry_pinning_seals_proxy_expectations_and_invoked_selectors() {
-    let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    let registry = hpm_registry::ContractRegistry::load_from_dir(&contracts_dir).unwrap();
+    let registry = load_weth_eth_test_registry().unwrap();
     let policy = LoweringPolicy::default();
 
     let mut req = base_request(
@@ -1720,11 +1718,28 @@ fn blocker3_fc10_guard_allowlist_counts_and_deadline_only_rejection() {
     ));
 }
 
+fn load_weth_eth_test_manifest() -> Result<(std::path::PathBuf, hpm_registry::ManifestFile), String>
+{
+    let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let raw_toml = std::fs::read_to_string(contracts_dir.join("manifest.toml"))
+        .map_err(|e| format!("read manifest.toml: {e}"))?;
+    let mut manifest = hpm_registry::ManifestFile::from_toml_str(&raw_toml)
+        .map_err(|e| format!("parse manifest.toml: {e}"))?;
+    // Only `weth_eth` is queried by registry-pinning tests in this suite.
+    manifest.standards.clear();
+    manifest.contracts.retain(|c| c.id == "weth_eth");
+    Ok((contracts_dir, manifest))
+}
+
+fn load_weth_eth_test_registry() -> Result<hpm_registry::ContractRegistry, String> {
+    let (contracts_dir, manifest) = load_weth_eth_test_manifest()?;
+    hpm_registry::ContractRegistry::from_manifest(&contracts_dir, &manifest)
+        .map_err(|e| format!("build weth_eth test registry: {e}"))
+}
+
 #[test]
 fn major_fc02_beacon_proxy_pin_fails_closed_without_beacon_metadata_and_seals_with_it() {
-    let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    let raw_toml = std::fs::read_to_string(contracts_dir.join("manifest.toml")).unwrap();
-    let mut manifest = hpm_registry::ManifestFile::from_toml_str(&raw_toml).unwrap();
+    let (contracts_dir, mut manifest) = load_weth_eth_test_manifest().unwrap();
     let template = manifest
         .contracts
         .iter()

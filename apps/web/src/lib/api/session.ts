@@ -26,6 +26,14 @@ export const SESSION_COOKIE_NAME = "hpm_sid";
  */
 export const INTERNAL_SID_HEADER = "x-hpm-internal-sid";
 
+/**
+ * Internal request header set exclusively by `middleware.ts` on Next.js client-side App Router
+ * RSC navigations / prefetches (`!isDocumentNavigation`). Stripped from external requests before
+ * setting so SSR document loads always render full initial data while client hops reuse the
+ * tab-scoped `workbenchCache`.
+ */
+export const INTERNAL_RSC_HEADER = "x-hpm-internal-rsc";
+
 /** Caller sid regex accepted by `hpm-api` (`is_valid_caller_sid`). */
 export const CALLER_SID_PATTERN = /^[a-fA-F0-9_-]{16,64}$/;
 

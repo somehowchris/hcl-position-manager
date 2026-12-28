@@ -24,6 +24,9 @@
  *   never used.
  * - The `AbortController` deadline stays armed through the upstream body read; it is cleared only
  *   in `finally`. SSE (`/v1/events`) streams through unbuffered once headers arrive.
+ * - With `HPM_WEB_GZIP=1`, upstream bodies of `COMPRESSIBLE_PATHS` may be gzipped, after
+ *   the whole body has arrived, so a truncated upstream still fails closed. Other upstream bodies
+ *   are sent `no-transform`.
  * - When `hpm-api` is unreachable, FAILS CLOSED with HTTP `503` problem+json
  *   (`HPM-API-OFFLINE`, `signable: false`) — including on `GET /v1/events`.
  * - ONLY when `HPM_DEMO=1` may curated `fixtures/ui/*.json` files be read from disk, always tagged
@@ -40,6 +43,7 @@ import {
   scopedSessionHeader,
   verifySignedSessionCookie,
 } from "@/lib/api/session";
+import { gzipResponse } from "@/lib/api/proxy-compression";
 
 export const dynamic = "force-dynamic";
 
@@ -51,6 +55,12 @@ const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 const BODY_READ_DEADLINE_MS = 10_000;
 /** Read-only metadata routes that may be forwarded WITHOUT credentials (GET/HEAD only). */
 const PUBLIC_READ_ONLY_PATHS = new Set(["/healthz", "/readyz", "/v1/protocols", "/v1/positions"]);
+/**
+ * Routes whose bodies may be gzipped on the way to the browser (see `lib/api/proxy-compression.ts`).
+ * Default deny: plan, simulate, execute and review bodies hold an `approval_digest` next to text
+ * taken from the request, and compressing those together can leak the digest by size (BREACH).
+ */
+const COMPRESSIBLE_PATHS = new Set(["/v1/positions", "/v1/protocols", "/v1/analyze", "/v1/compile"]);
 const FORWARDED_ERROR_HEADERS = ["retry-after", "x-request-id", "www-authenticate"] as const;
 const DEFAULT_ALLOWED_ORIGINS = [
   "http://127.0.0.1:3000",
@@ -575,15 +585,21 @@ async function handleProxy(
     const rawBody = await upstream.arrayBuffer();
     const contentType =
       upstream.headers.get("content-type") ?? "application/json; charset=utf-8";
-    return new Response(rawBody, {
-      status: upstream.status,
-      headers: {
-        "Content-Type": contentType,
-        "Cache-Control": "no-store",
-        "X-Hpm-Source": responseSource,
-        ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
-      },
+    // A redirect may have swapped in another endpoint's body, so the requested path proves nothing.
+    const mayCompress =
+      COMPRESSIBLE_PATHS.has(joinedPath) &&
+      !upstream.redirected &&
+      !/\bno-transform\b/i.test(upstream.headers.get("cache-control") ?? "");
+    const responseHeaders = new Headers({
+      "Content-Type": contentType,
+      "Cache-Control": mayCompress ? "no-store" : "no-store, no-transform",
+      "X-Hpm-Source": responseSource,
+      ...(mayCompress ? { Vary: "Accept-Encoding" } : {}),
+      ...(upstream.ok ? {} : forwardedErrorHeaders(upstream)),
     });
+    const init = { status: upstream.status, headers: responseHeaders };
+    const gzipped = mayCompress ? await gzipResponse(req.headers, rawBody, init) : null;
+    return gzipped ?? new Response(rawBody, init);
   } catch {
     // Unreachable, aborted, or body read timed out: fall through to the fail-closed responses.
   } finally {

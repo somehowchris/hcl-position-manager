@@ -7,12 +7,15 @@
 
 use std::collections::BTreeMap;
 
-use alloy_primitives::B256;
-use hpm_domain::{BlockRef, ResourceAddress};
-use hpm_execution_ir::model::{Observed, ResourceObservation};
+use alloy_primitives::{Address, B256};
+use hpm_domain::{BlockRef, Bps, ResourceAddress};
+use hpm_execution_ir::model::{DesiredResource, Observed, ReadValues, ResourceObservation};
 
-use crate::observe::{build_contract_maps, desired_attrs_to_recipe, holder_address};
-use crate::recipe::{RecipeValue, Scope, eval};
+use crate::observe::{
+    build_contract_maps, desired_attrs_to_recipe, expr_all_nodes, holder_address,
+};
+use crate::provider::{CompiledProvider, ProviderObservation};
+use crate::recipe::{Node, RecipeValue, Scope, Slot, TypedExpr, eval};
 use crate::v2::CompiledStrategy;
 
 /// Outcome of evaluating a provider's `import` block against a [`ResourceObservation`].
@@ -33,6 +36,114 @@ pub enum ImportVerdict {
         /// Human-readable refusal reason.
         reason: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SlotNeeds(u8);
+
+impl SlotNeeds {
+    const ATTRS: u8 = 1 << 0;
+    const CONTRACT_MAPS: u8 = 1 << 1;
+    const VARS: u8 = 1 << 2;
+    const ALL: u8 = Self::ATTRS | Self::CONTRACT_MAPS | Self::VARS;
+
+    const fn needs_attrs(self) -> bool {
+        (self.0 & Self::ATTRS) != 0
+    }
+
+    const fn needs_contract_maps(self) -> bool {
+        (self.0 & Self::CONTRACT_MAPS) != 0
+    }
+
+    const fn needs_vars(self) -> bool {
+        (self.0 & Self::VARS) != 0
+    }
+}
+
+fn collect_slot_needs(expr: &TypedExpr, needs: &mut SlotNeeds) {
+    let _ = expr_all_nodes(expr, &mut |node| {
+        if let Node::Slot(slot) = node {
+            match slot {
+                Slot::Attr(_) => needs.0 |= SlotNeeds::ATTRS,
+                Slot::Contract(_) | Slot::Deployment(_) => needs.0 |= SlotNeeds::CONTRACT_MAPS,
+                Slot::Var(_) => needs.0 |= SlotNeeds::VARS,
+                _ => {}
+            }
+        }
+        needs.0 != SlotNeeds::ALL
+    });
+}
+
+struct LazyImportScope<'a> {
+    holder: Address,
+    block: &'a BlockRef,
+    max_slippage_bps: Bps,
+    desired: &'a DesiredResource,
+    provider: &'a CompiledProvider,
+    obs_recipe: Option<&'a ProviderObservation>,
+    reads: &'a ReadValues,
+    attrs: Option<BTreeMap<String, RecipeValue>>,
+    contract_maps: Option<(BTreeMap<String, Address>, BTreeMap<String, Address>)>,
+    vars: Option<BTreeMap<String, RecipeValue>>,
+}
+
+impl LazyImportScope<'_> {
+    fn ensure_for_expr(&mut self, expr: &TypedExpr) {
+        let mut needs = SlotNeeds::default();
+        collect_slot_needs(expr, &mut needs);
+
+        let build_vars = needs.needs_vars() && self.vars.is_none();
+        if build_vars && let Some(obs_recipe) = self.obs_recipe {
+            for (_, var_expr) in &obs_recipe.vars {
+                collect_slot_needs(var_expr, &mut needs);
+            }
+        }
+        if needs.needs_attrs() && self.attrs.is_none() {
+            self.attrs = Some(desired_attrs_to_recipe(&self.desired.attrs));
+        }
+        if needs.needs_contract_maps() && self.contract_maps.is_none() {
+            self.contract_maps = Some(build_contract_maps(self.provider, self.desired.chain));
+        }
+        if build_vars {
+            let mut vars = BTreeMap::new();
+            if let Some(obs_recipe) = self.obs_recipe {
+                for (name, var_expr) in &obs_recipe.vars {
+                    let scope = self.scope_with_vars(Some(&vars));
+                    if let Ok(val) = eval(var_expr, &scope) {
+                        vars.insert(String::from(name.as_str()), val);
+                    }
+                }
+            }
+            self.vars = Some(vars);
+        }
+    }
+
+    const fn scope_with_vars<'s>(
+        &'s self,
+        vars: Option<&'s BTreeMap<String, RecipeValue>>,
+    ) -> Scope<'s> {
+        let mut scope =
+            Scope::new(self.holder, self.block, self.max_slippage_bps).with_reads(self.reads);
+        if let Some(attrs) = &self.attrs {
+            scope = scope.with_attrs(attrs);
+        }
+        if let Some((contracts, deployments)) = &self.contract_maps {
+            scope = scope
+                .with_contracts(contracts)
+                .with_deployments(deployments);
+        }
+        if let Some(vars_map) = vars {
+            scope = scope.with_vars(vars_map);
+        }
+        if let Some(initial) = self.desired.initial {
+            scope = scope.with_initial(initial);
+        }
+        scope
+    }
+
+    const fn scope(&self) -> Scope<'_> {
+        self.scope_with_vars(self.vars.as_ref())
+    }
 }
 
 /// Evaluates whether the observed position at `addr` may be imported into state records.
@@ -80,47 +191,32 @@ pub fn evaluate_import(
         state_root: B256::ZERO,
         timestamp: 0,
     };
-    let attrs = desired_attrs_to_recipe(&desired.attrs);
-    let (contracts, deployments) = build_contract_maps(provider, desired.chain);
+    let mut lazy = LazyImportScope {
+        holder,
+        block: &synthetic_block,
+        max_slippage_bps: mandate.max_slippage_bps(),
+        desired,
+        provider,
+        obs_recipe: resource.observation(desired.chain),
+        reads: &obs.reads,
+        attrs: None,
+        contract_maps: None,
+        vars: None,
+    };
 
-    let mut vars = BTreeMap::new();
-    if let Some(obs_recipe) = resource.observation(desired.chain) {
-        for (name, expr) in &obs_recipe.vars {
-            let mut scope = Scope::new(holder, &synthetic_block, mandate.max_slippage_bps())
-                .with_attrs(&attrs)
-                .with_reads(&obs.reads)
-                .with_contracts(&contracts)
-                .with_deployments(&deployments)
-                .with_vars(&vars);
-            if let Some(initial) = desired.initial {
-                scope = scope.with_initial(initial);
-            }
-            if let Ok(val) = eval(expr, &scope) {
-                vars.insert(String::from(name.as_str()), val);
-            }
-        }
-    }
-
-    let mut scope = Scope::new(holder, &synthetic_block, mandate.max_slippage_bps())
-        .with_attrs(&attrs)
-        .with_reads(&obs.reads)
-        .with_contracts(&contracts)
-        .with_deployments(&deployments)
-        .with_vars(&vars);
-    if let Some(initial) = desired.initial {
-        scope = scope.with_initial(initial);
-    }
-
-    match eval(&import_spec.owned, &scope) {
+    lazy.ensure_for_expr(&import_spec.owned);
+    match eval(&import_spec.owned, &lazy.scope()) {
         Ok(RecipeValue::Bool(true)) => {}
         Ok(_) | Err(_) => return ImportVerdict::NotOwned,
     }
 
     for rule in &import_spec.refuses {
-        match eval(&rule.when, &scope) {
+        lazy.ensure_for_expr(&rule.when);
+        match eval(&rule.when, &lazy.scope()) {
             Ok(RecipeValue::Bool(false)) => {}
             Ok(RecipeValue::Bool(true)) => {
-                let reason = match eval(&rule.reason, &scope) {
+                lazy.ensure_for_expr(&rule.reason);
+                let reason = match eval(&rule.reason, &lazy.scope()) {
                     Ok(RecipeValue::Text(text)) => text,
                     _ => String::from(rule.name.as_str()),
                 };
@@ -142,4 +238,77 @@ pub fn evaluate_import(
     }
 
     ImportVerdict::Owned
+}
+
+#[cfg(test)]
+mod tests {
+    use hpm_domain::{FileId, SourceSpan};
+
+    use super::*;
+    use crate::recipe::{BinaryOp, Literal, RecipeType};
+
+    fn dummy_expr(node: Node, ty: RecipeType) -> TypedExpr {
+        TypedExpr {
+            node,
+            ty,
+            span: SourceSpan::new(FileId(0), 0, 0),
+        }
+    }
+
+    #[test]
+    fn collect_slot_needs_detects_only_referenced_roots() {
+        let read_only = dummy_expr(
+            Node::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(dummy_expr(
+                    Node::Slot(Slot::Read(String::from("owner"))),
+                    RecipeType::Uint,
+                )),
+                rhs: Box::new(dummy_expr(Node::Slot(Slot::Account), RecipeType::Uint)),
+            },
+            RecipeType::Bool,
+        );
+        let mut needs = SlotNeeds::default();
+        collect_slot_needs(&read_only, &mut needs);
+        assert_eq!(needs, SlotNeeds::default());
+
+        let with_var_and_attr = dummy_expr(
+            Node::Conditional {
+                condition: Box::new(dummy_expr(
+                    Node::Slot(Slot::Var(String::from("flag"))),
+                    RecipeType::Bool,
+                )),
+                then: Box::new(dummy_expr(
+                    Node::Slot(Slot::Attr(String::from("vault"))),
+                    RecipeType::Uint,
+                )),
+                otherwise: Box::new(dummy_expr(
+                    Node::Literal(Literal::Bool(false)),
+                    RecipeType::Bool,
+                )),
+            },
+            RecipeType::Uint,
+        );
+        let mut needs2 = SlotNeeds::default();
+        collect_slot_needs(&with_var_and_attr, &mut needs2);
+        assert_eq!(needs2, SlotNeeds(SlotNeeds::ATTRS | SlotNeeds::VARS));
+
+        let with_contract_and_dep = dummy_expr(
+            Node::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(dummy_expr(
+                    Node::Slot(Slot::Contract(String::from("pool"))),
+                    RecipeType::Uint,
+                )),
+                rhs: Box::new(dummy_expr(
+                    Node::Slot(Slot::Deployment(String::from("router"))),
+                    RecipeType::Uint,
+                )),
+            },
+            RecipeType::Bool,
+        );
+        let mut needs3 = SlotNeeds::default();
+        collect_slot_needs(&with_contract_and_dep, &mut needs3);
+        assert_eq!(needs3, SlotNeeds(SlotNeeds::CONTRACT_MAPS));
+    }
 }

@@ -770,9 +770,12 @@ fn fable52_ffi_helpers_and_onboarding_round_trip() {
             r#"{"cmd":"connect_live_backend","api_base_url":"http://127.0.0.1:8080"}"#,
         ))
         .expect("connect_live_backend");
-    let live_shell: Value =
-        serde_json::from_str(&live_handle.slice_json(String::from("shell")).expect("shell"))
-            .expect("json");
+    let live_shell: Value = serde_json::from_str(
+        &live_handle
+            .slice_json(String::from("shell"))
+            .expect("shell"),
+    )
+    .expect("json");
     assert_eq!(
         live_shell.get("onboarding_stage").and_then(Value::as_str),
         Some("paired_ready")
@@ -954,10 +957,1212 @@ fn stage_a_ffi_live_provenance_formatter_journal_and_command_parity() {
     ];
     for cmd_json in parity_commands {
         let res = demo.dispatch_json(String::from(cmd_json));
-        assert!(res.is_ok(), "command `{cmd_json}` must parse cleanly: {res:?}");
+        assert!(
+            res.is_ok(),
+            "command `{cmd_json}` must parse cleanly: {res:?}"
+        );
         if let Ok(dispatch_res) = res {
-            let _: Value = serde_json::from_str(&dispatch_res.effects_json)
-                .expect("effects json array");
+            let _: Value =
+                serde_json::from_str(&dispatch_res.effects_json).expect("effects json array");
         }
     }
+}
+
+fn build_hydrate_live_snapshot_json(row_count: usize) -> String {
+    let chains = ["base", "ethereum", "optimism", "arbitrum"];
+    let mut rows = Vec::with_capacity(row_count);
+    for i in 0..row_count {
+        let chain = chains.get(i % chains.len()).copied().expect("chain slug");
+        let mark = 10_000_000_000_i64 + i64::try_from(i).expect("idx") * 123_456;
+        let real = mark - 41_000_000;
+        let delta = if i % 2 == 0 {
+            142_100_000_i64
+        } else {
+            -85_300_000_i64
+        };
+        rows.push(serde_json::json!({
+            "id": format!("pos_{chain}_aero_{i:05}"),
+            "label": format!("Aerodrome CLM Pool #{i:05}"),
+            "protocol": "Aerodrome",
+            "chain": chain,
+            "firn_mark_raw": mark,
+            "ice_realizable_raw": real,
+            "delta_24h_raw": delta,
+            "exit_gap_bps": 41,
+            "health_factor_bps": if i % 3 == 0 { Some(21_400_u32) } else { None },
+            "needs_attention": i % 20 == 0,
+            "attention_reason": if i % 20 == 0 { Some("Elevated exit friction") } else { None },
+            "tone": if i % 20 == 0 { "saffron" } else { "lagoon" }
+        }));
+    }
+    serde_json::json!({
+        "cmd": "hydrate_live_snapshot",
+        "server_now_unix_ms": 1_795_876_200_000_u64,
+        "chain_id": 8453,
+        "chain_label": "Base",
+        "block_number": 54_218_400,
+        "block_hash": "0x8f4c0000000000000000000000000000000000000000000000000000000057e3",
+        "fleet_rows": rows,
+        "sagas": []
+    })
+    .to_string()
+}
+
+#[test]
+fn dispatch_json_hydrate_live_snapshot_succeeds_for_1_and_5000_rows_and_wide_strings() {
+    // 1. Single row via dispatch_json (previously failed with "i128 is not supported")
+    let live_one = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+        .expect("new_live");
+    let res_one = live_one
+        .dispatch_json(build_hydrate_live_snapshot_json(1))
+        .expect("dispatch_json(HydrateLiveSnapshot) with 1 row must succeed");
+    assert!(res_one.dirty_slices_json.contains("fleet"));
+    let fleet_one: Value =
+        serde_json::from_str(&live_one.slice_json(String::from("fleet")).expect("fleet"))
+            .expect("valid fleet json");
+    assert_eq!(
+        fleet_one.get("total_count").and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // 2. String-encoded >64-bit i128 and negative i128 values also parse cleanly
+    let wide_json = serde_json::json!({
+        "cmd": "hydrate_live_snapshot",
+        "server_now_unix_ms": 1_795_876_201_000_u64,
+        "chain_id": 1,
+        "chain_label": "Ethereum",
+        "block_number": 21_402_881,
+        "block_hash": "0x6f7a000000000000000000000000000000000000000000000000000000004b5c",
+        "fleet_rows": [{
+            "id": "pos_eth_wide",
+            "label": "Wide 128-bit Vault",
+            "protocol": "Aave v3",
+            "chain": "ethereum",
+            "firn_mark_raw": "123456789012345678901234",
+            "ice_realizable_raw": "123456789012345678900000",
+            "delta_24h_raw": "-99999999999999999999",
+            "exit_gap_bps": 1,
+            "health_factor_bps": null,
+            "needs_attention": false,
+            "attention_reason": null,
+            "tone": "lagoon"
+        }],
+        "sagas": []
+    })
+    .to_string();
+    live_one
+        .dispatch_json(wide_json)
+        .expect("string-encoded 128-bit i128 must succeed");
+
+    // 3. 5,000 rows via dispatch_json + incremental dirty-slice sync verification
+    let live_5k = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+        .expect("new_live 5k");
+    let hydrate_res = live_5k
+        .dispatch_json(build_hydrate_live_snapshot_json(5_000))
+        .expect("dispatch_json(HydrateLiveSnapshot) with 5,000 rows must succeed");
+    assert!(hydrate_res.dirty_slices_json.contains("fleet"));
+
+    let full_snap = live_5k.snapshot_json().expect("full snapshot");
+    assert!(
+        full_snap.len() > 2_000_000,
+        "5,000-row full snapshot should exceed 2 MiB (got {} B)",
+        full_snap.len()
+    );
+}
+
+#[test]
+fn dirty_slices_incremental_sync_and_reset_recovery_on_5000_rows() {
+    let live_5k = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+        .expect("new_live 5k");
+    let _ = live_5k
+        .dispatch_json(build_hydrate_live_snapshot_json(5_000))
+        .expect("hydrate 5,000 rows");
+
+    // 1 Hz Tick marks ONLY `shell` dirty: dirty_slices_payload_json omits the 5,000-row fleet!
+    let prev_rev = live_5k.current_revision();
+    let prev_slice_revs = live_5k.slice_revisions_json().expect("slice_revs");
+    let tick_res = live_5k
+        .dispatch_json(String::from(
+            r#"{"cmd":"tick","now_unix_ms":1795876201000}"#,
+        ))
+        .expect("tick on 5,000-row live handle");
+    assert_eq!(tick_res.dirty_slices_json, r#"["shell"]"#);
+
+    let delta_json = live_5k
+        .dirty_slices_payload_json(tick_res.dirty_mask)
+        .expect("dirty_slices_payload_json");
+    assert!(
+        delta_json.len() < 4_096,
+        "incremental shell-only tick delta must stay < 4 KiB (got {} B)",
+        delta_json.len()
+    );
+    let delta: Value = serde_json::from_str(&delta_json).expect("valid delta json");
+    assert_eq!(
+        delta.get("revision").and_then(Value::as_u64),
+        Some(tick_res.revision)
+    );
+    let slices_obj = delta
+        .get("slices")
+        .and_then(Value::as_object)
+        .expect("slices object");
+    assert!(slices_obj.contains_key("shell"));
+    assert!(
+        !slices_obj.contains_key("fleet"),
+        "unchanged 5,000-row fleet MUST NOT be serialized on shell-only Tick"
+    );
+
+    // 5. dirty_slices_if_changed_json returns None when caught up, shell-only when behind, and
+    //    all 10 slices on revision regression / reset recovery!
+    assert!(
+        live_5k
+            .dirty_slices_if_changed_json(
+                tick_res.revision,
+                live_5k.slice_revisions_json().expect("curr revs"),
+            )
+            .expect("caught up poll")
+            .is_none()
+    );
+
+    let pulled = live_5k
+        .dirty_slices_if_changed_json(prev_rev, prev_slice_revs)
+        .expect("poll since prev_rev")
+        .expect("must return Some delta");
+    assert!(pulled.len() < 4_096);
+    let pulled_val: Value = serde_json::from_str(&pulled).expect("valid pulled delta");
+    let pulled_slices = pulled_val
+        .get("slices")
+        .and_then(Value::as_object)
+        .expect("slices object");
+    assert_eq!(pulled_slices.len(), 1);
+    assert!(pulled_slices.contains_key("shell"));
+
+    // Simulate client holding a higher revision (reset recovery -> returns all 10 slices).
+    let reset_recovery = live_5k
+        .dirty_slices_if_changed_json(tick_res.revision + 99, String::from("{}"))
+        .expect("reset recovery")
+        .expect("must return full 10-slice payload on revision regression");
+    let reset_val: Value = serde_json::from_str(&reset_recovery).expect("valid reset payload");
+    assert_eq!(
+        reset_val
+            .get("slices")
+            .and_then(Value::as_object)
+            .map(serde_json::Map::len),
+        Some(10),
+        "revision regression must return all 10 slices cleanly"
+    );
+
+    // Malformed since_slice_revs_json fails closed with InvalidArgument.
+    let bad_revs = live_5k.dirty_slices_if_changed_json(0, String::from("{not-valid"));
+    assert!(matches!(bad_revs, Err(HpmFfiError::InvalidArgument { .. })));
+
+    // Offline / stale backend resilience: DisconnectBackend locks signing fail-closed.
+    let disc = live_5k
+        .dispatch_json(String::from(
+            r#"{"cmd":"disconnect_backend","reason":"dropped connection"}"#,
+        ))
+        .expect("disconnect_backend");
+    assert!(disc.dirty_slices_json.contains("shell"));
+    let auth: Value = serde_json::from_str(
+        &live_5k
+            .export_authorization_json()
+            .expect("export_auth offline"),
+    )
+    .expect("json");
+    assert_eq!(
+        auth.get("can_launch_wallet").and_then(Value::as_bool),
+        Some(false)
+    );
+}
+
+struct IncrementalObserverListener {
+    handle: Arc<HpmCoreHandle>,
+    deltas: Arc<Mutex<Vec<(u64, usize, bool)>>>,
+}
+
+impl RevisionListener for IncrementalObserverListener {
+    fn on_revision(&self, event: FfiRevisionEvent) {
+        let delta_json = self
+            .handle
+            .dirty_slices_payload_json(event.dirty_mask)
+            .expect("re-entrant dirty_slices_payload_json must succeed");
+        let parsed: Value = serde_json::from_str(&delta_json).expect("valid delta json");
+        let has_fleet = parsed
+            .get("slices")
+            .and_then(Value::as_object)
+            .is_some_and(|s| s.contains_key("fleet"));
+        self.deltas
+            .lock()
+            .push((event.revision, delta_json.len(), has_fleet));
+    }
+}
+
+#[test]
+fn synchronous_revision_observer_pulls_incremental_delta_without_fleet_on_5000_rows() {
+    let live_5k = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1:8787"))
+        .expect("new_live 5k");
+    let _ = live_5k
+        .dispatch_json(build_hydrate_live_snapshot_json(5_000))
+        .expect("hydrate 5,000 rows");
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sub_id = live_5k.subscribe_revisions(Box::new(IncrementalObserverListener {
+        handle: Arc::clone(&live_5k),
+        deltas: Arc::clone(&recorded),
+    }));
+
+    let tick = live_5k
+        .dispatch_json(String::from(
+            r#"{"cmd":"tick","now_unix_ms":1795876201000}"#,
+        ))
+        .expect("tick on 5,000-row live handle");
+    assert_eq!(tick.dirty_slices_json, r#"["shell"]"#);
+
+    {
+        let deltas = recorded.lock();
+        assert_eq!(deltas.len(), 1);
+        let &(rev, byte_len, has_fleet) = deltas.first().expect("one observer delta");
+        assert_eq!(rev, tick.revision);
+        assert!(
+            byte_len < 4_096,
+            "observer incremental delta must stay < 4 KiB (got {byte_len} B)"
+        );
+        assert!(
+            !has_fleet,
+            "observer delta must not serialize 5,000-row fleet"
+        );
+    }
+
+    assert!(live_5k.unsubscribe_revisions(sub_id));
+}
+
+const fn exhaustive_ffi_app_command_tag(cmd: &hpm_app_core::AppCommand) -> &'static str {
+    use hpm_app_core::AppCommand;
+    match cmd {
+        AppCommand::Navigate { .. } => "Navigate",
+        AppCommand::SetTheme { .. } => "SetTheme",
+        AppCommand::SetCvd { .. } => "SetCvd",
+        AppCommand::SetContrast { .. } => "SetContrast",
+        AppCommand::SetDynamicType { .. } => "SetDynamicType",
+        AppCommand::SetLocale { .. } => "SetLocale",
+        AppCommand::SetPrivacyMode { .. } => "SetPrivacyMode",
+        AppCommand::TogglePrivacyMode => "TogglePrivacyMode",
+        AppCommand::SetBaseCurrency { .. } => "SetBaseCurrency",
+        AppCommand::SetCommandPalette { .. } => "SetCommandPalette",
+        AppCommand::UpdateCommandPaletteQuery { .. } => "UpdateCommandPaletteQuery",
+        AppCommand::SetInspector { .. } => "SetInspector",
+        AppCommand::LoadDemoScenario { .. } => "LoadDemoScenario",
+        AppCommand::ClearStatusBanner => "ClearStatusBanner",
+        AppCommand::SetOnboardingStage { .. } => "SetOnboardingStage",
+        AppCommand::ConnectLiveBackend { .. } => "ConnectLiveBackend",
+        AppCommand::DisconnectBackend { .. } => "DisconnectBackend",
+        AppCommand::EnterDemoMode => "EnterDemoMode",
+        AppCommand::ExitDemoMode => "ExitDemoMode",
+        AppCommand::HydrateLiveSnapshot(..) => "HydrateLiveSnapshot",
+        AppCommand::SetWatchOnlyAddress { .. } => "SetWatchOnlyAddress",
+        AppCommand::RefreshSnapshot => "RefreshSnapshot",
+        AppCommand::Tick { .. } => "Tick",
+        AppCommand::SyncClock { .. } => "SyncClock",
+        AppCommand::SetConnectivity { .. } => "SetConnectivity",
+        AppCommand::BlockHeadObserved { .. } => "BlockHeadObserved",
+        AppCommand::SseStreamResyncRequired { .. } => "SseStreamResyncRequired",
+        AppCommand::SelectRailNode { .. } => "SelectRailNode",
+        AppCommand::ToggleStrataNode { .. } => "ToggleStrataNode",
+        AppCommand::SelectStrataNode { .. } => "SelectStrataNode",
+        AppCommand::UpdateFleetFilter { .. } => "UpdateFleetFilter",
+        AppCommand::ToggleFleetPin { .. } => "ToggleFleetPin",
+        AppCommand::QueryHistoryAddress { .. } => "QueryHistoryAddress",
+        AppCommand::SelectHistoryPoint { .. } => "SelectHistoryPoint",
+        AppCommand::HistoryQueryCompleted(..) => "HistoryQueryCompleted",
+        AppCommand::HistoryQueryFailed { .. } => "HistoryQueryFailed",
+        AppCommand::EditHclBuffer { .. } => "EditHclBuffer",
+        AppCommand::MoveHclCursor { .. } => "MoveHclCursor",
+        AppCommand::FocusScoreLine { .. } => "FocusScoreLine",
+        AppCommand::UpdateDigestInput { .. } => "UpdateDigestInput",
+        AppCommand::RequestSimulation => "RequestSimulation",
+        AppCommand::SimulationCompleted(..) => "SimulationCompleted",
+        AppCommand::SimulationFailed { .. } => "SimulationFailed",
+        AppCommand::SetSigningSheetVisibility { .. } => "SetSigningSheetVisibility",
+        AppCommand::SelectSignerTransport { .. } => "SelectSignerTransport",
+        AppCommand::InitiateSigningHandoff(..) => "InitiateSigningHandoff",
+        AppCommand::SigningIntentPersisted { .. } => "SigningIntentPersisted",
+        AppCommand::SigningIntentPersistFailed { .. } => "SigningIntentPersistFailed",
+        AppCommand::WalletLaunchFailed { .. } => "WalletLaunchFailed",
+        AppCommand::RestorePendingIntents { .. } => "RestorePendingIntents",
+        AppCommand::RequestSigningReconciliation { .. } => "RequestSigningReconciliation",
+        AppCommand::RecordMultisigProgress(..) => "RecordMultisigProgress",
+        AppCommand::ReplaceAtSameNonce { .. } => "ReplaceAtSameNonce",
+        AppCommand::SigningHandoffReturned { .. } => "SigningHandoffReturned",
+        AppCommand::SigningHandoffRejected { .. } => "SigningHandoffRejected",
+        AppCommand::ReconcileSigningIntent { .. } => "ReconcileSigningIntent",
+        AppCommand::CancelSigningHandoff { .. } => "CancelSigningHandoff",
+        AppCommand::TrackBridgeSaga(..) => "TrackBridgeSaga",
+        AppCommand::SagaConfirmSource { .. } => "SagaConfirmSource",
+        AppCommand::SagaObserveDestUnfinalized { .. } => "SagaObserveDestUnfinalized",
+        AppCommand::SagaRollbackDestReorg { .. } => "SagaRollbackDestReorg",
+        AppCommand::SagaSettleReserved { .. } => "SagaSettleReserved",
+        AppCommand::SagaRecordWave1Resim { .. } => "SagaRecordWave1Resim",
+        AppCommand::SagaApproveWave1 { .. } => "SagaApproveWave1",
+        AppCommand::SagaComplete { .. } => "SagaComplete",
+        AppCommand::ResimulateSagaWave1 { .. } => "ResimulateSagaWave1",
+        AppCommand::PrepareSagaWave1Review { .. } => "PrepareSagaWave1Review",
+        AppCommand::TransitionOpStackPhase { .. } => "TransitionOpStackPhase",
+        AppCommand::AdvanceSagaDemo { .. } => "AdvanceSagaDemo",
+        AppCommand::SelectSaga { .. } => "SelectSaga",
+        AppCommand::PrepareSentinelExit { .. } => "PrepareSentinelExit",
+        AppCommand::AcknowledgeSentinelAlert { .. } => "AcknowledgeSentinelAlert",
+        AppCommand::ResolveSentinelAlert { .. } => "ResolveSentinelAlert",
+        AppCommand::SilenceSentinelAlert { .. } => "SilenceSentinelAlert",
+        AppCommand::PauseAutomationPolicy { .. } => "PauseAutomationPolicy",
+        AppCommand::PolicyPauseConfirmed { .. } => "PolicyPauseConfirmed",
+        AppCommand::PolicyPauseFailed { .. } => "PolicyPauseFailed",
+        AppCommand::RecordHeartbeat { .. } => "RecordHeartbeat",
+        AppCommand::ToggleWakeOnHandledGuardian => "ToggleWakeOnHandledGuardian",
+        AppCommand::SimulateHeartbeatSilence { .. } => "SimulateHeartbeatSilence",
+        AppCommand::DispatchWatchAction(..) => "DispatchWatchAction",
+        AppCommand::StartLinkPairing(..) => "StartLinkPairing",
+        AppCommand::RegisterHpmLinkPeer(..) => "RegisterHpmLinkPeer",
+        AppCommand::AcceptLinkPeerHandshake(..) => "AcceptLinkPeerHandshake",
+        AppCommand::ConfirmLinkSas { .. } => "ConfirmLinkSas",
+        AppCommand::RevokeLinkSession => "RevokeLinkSession",
+    }
+}
+
+fn merge_ffi_delta_into_snapshot_value(cached: &mut Value, delta_json: &str) {
+    let delta: Value = serde_json::from_str(delta_json).expect("valid delta json");
+    let cached_obj = cached.as_object_mut().expect("cached snapshot object");
+    cached_obj.insert(
+        String::from("revision"),
+        delta.get("revision").expect("revision").clone(),
+    );
+    cached_obj.insert(
+        String::from("slice_revs"),
+        delta.get("slice_revs").expect("slice_revs").clone(),
+    );
+    if let Some(slices) = delta.get("slices").and_then(Value::as_object) {
+        for (slice_name, slice_val) in slices {
+            cached_obj.insert(slice_name.clone(), slice_val.clone());
+        }
+    }
+}
+
+#[expect(
+    clippy::panic,
+    reason = "integration test helper asserting FFI dispatch and dirty-slice parity"
+)]
+fn dispatch_ffi_and_assert_dirty_slice_parity(
+    handle: &HpmCoreHandle,
+    cached_by_mask: &mut Value,
+    cached_by_pull: &mut Value,
+    covered: &mut std::collections::BTreeSet<&'static str>,
+    cmd: &hpm_app_core::AppCommand,
+) -> Value {
+    let tag = exhaustive_ffi_app_command_tag(cmd);
+    covered.insert(tag);
+    let prev_rev = handle.current_revision();
+    let prev_slice_revs = handle.slice_revisions_json().expect("prev slice_revs");
+
+    let cmd_json = serde_json::to_string(cmd).expect("serialize AppCommand");
+    let res = handle
+        .dispatch_json(cmd_json)
+        .unwrap_or_else(|e| panic!("{tag}: dispatch_json failed: {e:?}"));
+
+    if res.dirty_mask != 0 {
+        let mask_delta = handle
+            .dirty_slices_payload_json(res.dirty_mask)
+            .expect("dirty_slices_payload_json");
+        merge_ffi_delta_into_snapshot_value(cached_by_mask, &mask_delta);
+    }
+    if let Some(pull_delta) = handle
+        .dirty_slices_if_changed_json(prev_rev, prev_slice_revs)
+        .expect("dirty_slices_if_changed_json")
+    {
+        merge_ffi_delta_into_snapshot_value(cached_by_pull, &pull_delta);
+    }
+
+    let cold_json = handle.snapshot_json().expect("cold snapshot_json");
+    let cold_val: Value = serde_json::from_str(&cold_json).expect("parse cold snapshot");
+    assert_eq!(
+        cached_by_mask, &cold_val,
+        "{tag}: FFI dirty_slices_payload_json merge diverged from cold snapshot_json"
+    );
+    assert_eq!(
+        cached_by_pull, &cold_val,
+        "{tag}: FFI dirty_slices_if_changed_json merge diverged from cold snapshot_json"
+    );
+
+    serde_json::from_str(&res.effects_json).expect("effects json")
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies all 86 AppCommand variants through UniFFI dirty_slices_payload_json and dirty_slices_if_changed_json against cold snapshot_json"
+)]
+fn exhaustive_all_app_commands_ffi_dirty_slices_match_cold_snapshot() {
+    use hpm_app_core::{
+        AppCommand, BaseCurrency, BridgeSagaRecord, BridgeSagaState, ConnectivityState,
+        ContrastMode, DemoScenario, DynamicTypeSize, FleetSortBy, HistoryPointInput,
+        HistoryQueryResultPayload, InitiateHandoffParams, LinkPeerHandshakeParams,
+        LiveFleetRowInput, LiveSnapshotPayload, Locale, MultisigProgressParams, OnboardingStage,
+        OpStackWithdrawalPhase, PairingStartParams, PanelVisibility, PrivacyMode,
+        RegisterLinkPeerParams, Route, SimulationCertificateMeta, SimulationResultPayload,
+        StatusTone, WatchActionIntent, Wave1ResimReceipt,
+    };
+
+    let handle = HpmCoreHandle::new_fixture_demo(String::from("{}")).expect("fixture demo");
+    let initial_val: Value =
+        serde_json::from_str(&handle.snapshot_json().expect("initial snapshot"))
+            .expect("parse initial snapshot");
+    let mut cached_by_mask = initial_val.clone();
+    let mut cached_by_pull = initial_val;
+    let mut covered = std::collections::BTreeSet::new();
+    let mut now = cached_by_mask
+        .pointer("/shell/now_unix_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(1_795_876_200_000);
+
+    let first_rail_id = cached_by_mask
+        .pointer("/rail_map/nodes/0/id")
+        .and_then(Value::as_str)
+        .unwrap_or("node_1")
+        .to_owned();
+    let first_strata_id = cached_by_mask
+        .pointer("/strata/nodes/0/id")
+        .and_then(Value::as_str)
+        .unwrap_or("strata_1")
+        .to_owned();
+    let first_fleet_id = cached_by_mask
+        .pointer("/fleet/rows/0/id")
+        .and_then(Value::as_str)
+        .unwrap_or("pos_1")
+        .to_owned();
+    let first_alert_id = cached_by_mask
+        .pointer("/sentinel/alerts/0/event_id")
+        .and_then(Value::as_str)
+        .unwrap_or("sent_base_001")
+        .to_owned();
+    let second_alert_id = cached_by_mask
+        .pointer("/sentinel/alerts/1/event_id")
+        .and_then(Value::as_str)
+        .unwrap_or("sent_op_002")
+        .to_owned();
+    let first_policy_id = cached_by_mask
+        .pointer("/sentinel/policies/0/policy_id")
+        .and_then(Value::as_str)
+        .unwrap_or("base_clmm_shield")
+        .to_owned();
+    let first_policy_pos = cached_by_mask
+        .pointer("/sentinel/policies/0/position_id")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let first_demo_saga_id = cached_by_mask
+        .pointer("/saga/sagas/0/saga_id")
+        .and_then(Value::as_str)
+        .unwrap_or("saga_9f3a8c")
+        .to_owned();
+
+    let batch_1 = [
+        AppCommand::Navigate {
+            route: Route::Score,
+        },
+        AppCommand::SetTheme {
+            theme: ThemeMode::Dark,
+        },
+        AppCommand::SetCvd {
+            cvd: CvdMode::Plus,
+        },
+        AppCommand::SetContrast {
+            contrast: ContrastMode::More,
+        },
+        AppCommand::SetDynamicType {
+            dynamic_type: DynamicTypeSize::Ax1,
+        },
+        AppCommand::SetLocale {
+            locale: Locale::DeCh,
+        },
+        AppCommand::SetPrivacyMode {
+            privacy: PrivacyMode::Redacted,
+        },
+        AppCommand::TogglePrivacyMode,
+        AppCommand::SetBaseCurrency {
+            base_currency: BaseCurrency::Eth,
+        },
+        AppCommand::SetCommandPalette {
+            visibility: PanelVisibility::Open,
+        },
+        AppCommand::UpdateCommandPaletteQuery {
+            query: String::from("base"),
+        },
+        AppCommand::SetInspector {
+            visibility: PanelVisibility::Open,
+        },
+        AppCommand::LoadDemoScenario {
+            scenario: DemoScenario::SaffronTtlWarning,
+        },
+        AppCommand::SetOnboardingStage {
+            stage: OnboardingStage::PairedReady,
+        },
+        AppCommand::ClearStatusBanner,
+        AppCommand::SelectRailNode {
+            node_id: Some(first_rail_id),
+        },
+        AppCommand::ToggleStrataNode {
+            node_id: first_strata_id.clone(),
+        },
+        AppCommand::SelectStrataNode {
+            node_id: Some(first_strata_id),
+        },
+        AppCommand::UpdateFleetFilter {
+            search_query: String::from("usdc"),
+            chain_filter: Some(String::from("base")),
+            sort_by: FleetSortBy::ExitGapDesc,
+        },
+        AppCommand::ToggleFleetPin {
+            position_id: first_fleet_id,
+        },
+        AppCommand::EditHclBuffer {
+            buffer: String::from("strategy \"audit\" {\n  base_currency = \"USDC\"\n}\n"),
+            cursor_utf16: 8,
+        },
+        AppCommand::MoveHclCursor { cursor_utf16: 16 },
+        AppCommand::FocusScoreLine { line: 2 },
+        AppCommand::UpdateDigestInput {
+            input: String::from("39b4f2"),
+        },
+        AppCommand::AdvanceSagaDemo {
+            saga_id: first_demo_saga_id,
+        },
+        AppCommand::RecordHeartbeat {
+            observed_at_unix_ms: now.saturating_sub(1_000),
+        },
+        AppCommand::SimulateHeartbeatSilence { elapsed_secs: 5 },
+        AppCommand::ToggleWakeOnHandledGuardian,
+        AppCommand::AcknowledgeSentinelAlert {
+            event_id: first_alert_id.clone(),
+        },
+        AppCommand::SilenceSentinelAlert {
+            event_id: second_alert_id,
+            duration_secs: 600,
+        },
+        AppCommand::PauseAutomationPolicy {
+            policy_id: first_policy_id.clone(),
+            position_id: first_policy_pos.clone(),
+            pause_ttl_secs: 900,
+        },
+        AppCommand::PolicyPauseConfirmed {
+            policy_id: first_policy_id.clone(),
+            position_id: first_policy_pos.clone(),
+            paused_until_unix_ms: now.saturating_add(900_000),
+        },
+        AppCommand::PolicyPauseFailed {
+            policy_id: first_policy_id,
+            position_id: first_policy_pos,
+            reason: String::from("timeout"),
+        },
+        AppCommand::DispatchWatchAction(Box::new(WatchActionIntent::HandoffToCompanion {
+            activity_type: String::from("com.hpm.sentinel.triage"),
+            entity_id: first_alert_id.clone(),
+        })),
+        AppCommand::PrepareSentinelExit {
+            event_id: first_alert_id.clone(),
+        },
+        AppCommand::ResolveSentinelAlert {
+            event_id: first_alert_id,
+            resolution_tx_hash: Some(String::from(SYNTHETIC_TX_HASH)),
+            note: String::from("Resolved"),
+        },
+        AppCommand::ExitDemoMode,
+        AppCommand::EnterDemoMode,
+        AppCommand::ConnectLiveBackend {
+            api_base_url: String::from("http://127.0.0.1:8787"),
+        },
+        AppCommand::SetOnboardingStage {
+            stage: OnboardingStage::WatchOnlyAddress,
+        },
+        AppCommand::SetWatchOnlyAddress {
+            address: String::from(SYNTHETIC_HOLDER),
+        },
+        AppCommand::ConnectLiveBackend {
+            api_base_url: String::from("http://127.0.0.1:8787"),
+        },
+    ];
+    for cmd in &batch_1 {
+        let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+            &handle,
+            &mut cached_by_mask,
+            &mut cached_by_pull,
+            &mut covered,
+            cmd,
+        );
+    }
+
+    now = now.saturating_add(2_000);
+    let make_saga = |id: &str, op_phase: Option<OpStackWithdrawalPhase>, ts: u64| BridgeSagaRecord {
+        saga_id: String::from(id),
+        saga_id_short: String::from("s01"),
+        bridge_protocol: String::from("Across v3"),
+        src_chain_id: 1,
+        src_chain_label: String::from("ETH"),
+        dst_chain_id: 8453,
+        dst_chain_label: String::from("Base"),
+        asset_symbol: String::from("USDC"),
+        asset_decimals: 6,
+        expected_amount_raw: 50_000_000_000,
+        actual_delivered_amount_raw: None,
+        state: BridgeSagaState::Wave0Pending,
+        src_tx_hash: String::from(SYNTHETIC_TX_HASH),
+        src_confirmed_block: None,
+        dst_block_number: None,
+        dst_block_hash: None,
+        current_confirmations: 0,
+        target_confirmations: 6,
+        reorg_rollback_count: 0,
+        wave1_resim: None,
+        wave1_approved_digest: None,
+        wave1_tx_hash: None,
+        eta_p50_secs: 30,
+        eta_p95_secs: 45,
+        started_at_unix_ms: ts,
+        updated_at_unix_ms: ts,
+        status_note: String::from("pending"),
+        op_stack_phase: op_phase,
+        op_stack_proven_at_unix_ms: None,
+        op_stack_initiate_tx_hash: None,
+        op_stack_prove_tx_hash: None,
+        op_stack_finalize_tx_hash: None,
+    };
+
+    let batch_2 = [
+        AppCommand::HydrateLiveSnapshot(Box::new(LiveSnapshotPayload {
+            server_now_unix_ms: now,
+            chain_id: 8453,
+            chain_label: String::from("Base"),
+            block_number: 54_218_401,
+            block_hash: String::from(SYNTHETIC_CALLDATA_HASH),
+            fleet_rows: vec![LiveFleetRowInput {
+                id: String::from("pos_ffi_1"),
+                label: String::from("Base Vault"),
+                protocol: String::from("Aerodrome"),
+                chain: String::from("base"),
+                firn_mark_raw: 10_000_000_000,
+                ice_realizable_raw: 9_950_000_000,
+                delta_24h_raw: 10_000_000,
+                exit_gap_bps: 50,
+                health_factor_bps: Some(22_000),
+                needs_attention: false,
+                attention_reason: None,
+                tone: StatusTone::Lagoon,
+            }],
+            sagas: vec![make_saga("saga_ffi_base", None, now)],
+        })),
+        AppCommand::Tick {
+            now_unix_ms: now.saturating_add(1_000),
+        },
+        AppCommand::SyncClock {
+            server_now_unix_ms: now.saturating_add(2_000),
+            monotonic_elapsed_ms: 4_000,
+        },
+        AppCommand::BlockHeadObserved {
+            chain_id: 8453,
+            block_number: 54_218_405,
+            block_hash: String::from(SYNTHETIC_CALLDATA_HASH),
+            observed_at_unix_ms: now.saturating_add(2_000),
+            lag_ms: 250,
+        },
+        AppCommand::DisconnectBackend {
+            reason: String::from("dropped"),
+        },
+        AppCommand::SseStreamResyncRequired {
+            reason: String::from("gap"),
+        },
+        AppCommand::SetConnectivity {
+            connectivity: ConnectivityState::Online,
+        },
+    ];
+    for cmd in &batch_2 {
+        let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+            &handle,
+            &mut cached_by_mask,
+            &mut cached_by_pull,
+            &mut covered,
+            cmd,
+        );
+    }
+    now = now.saturating_add(2_000);
+
+    // History completed + point select + failed.
+    let h1_eff = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::QueryHistoryAddress {
+            address: String::from(SYNTHETIC_HOLDER),
+            window_days: 30,
+        },
+    );
+    let h1_seq = h1_eff
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(|v| v.get("request_seq")?.as_u64()))
+        .expect("history req seq");
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::HistoryQueryCompleted(Box::new(HistoryQueryResultPayload {
+            request_seq: h1_seq,
+            address: String::from(SYNTHETIC_HOLDER),
+            window_days: 30,
+            twr_bps: 250,
+            mwr_bps: 240,
+            snapshot_pin_label: String::from("base#54218405"),
+            points: vec![HistoryPointInput {
+                timestamp_unix_ms: now.saturating_sub(86_400_000),
+                date_label: String::from("2026-12-27"),
+                mark_raw: Some(10_000_000_000),
+                realizable_raw: Some(9_950_000_000),
+                exit_gap_bps: Some(50),
+            }],
+        })),
+    );
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::SelectHistoryPoint { index: Some(0) },
+    );
+    let h2_eff = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::QueryHistoryAddress {
+            address: String::from(SYNTHETIC_HOLDER),
+            window_days: 90,
+        },
+    );
+    let h2_seq = h2_eff
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(|v| v.get("request_seq")?.as_u64()))
+        .expect("history req seq 2");
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::HistoryQueryFailed {
+            request_seq: h2_seq,
+            detail: String::from("rpc timeout"),
+        },
+    );
+
+    // Simulation failed + completed + RefreshSnapshot + ready for signing handoff.
+    let s1_eff = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::RequestSimulation,
+    );
+    let s1_seq = s1_eff
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(|v| v.get("request_seq")?.as_u64()))
+        .expect("sim seq 1");
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::SimulationFailed {
+            request_seq: s1_seq,
+            detail: String::from("revert"),
+        },
+    );
+    let cert_for = |ts: u64| SimulationCertificateMeta {
+        execution_id: String::from(hpm_app_core::fixtures::DEMO_CLEAN_EXECUTION_ID),
+        approval_digest: String::from(hpm_app_core::fixtures::DEMO_CLEAN_APPROVAL_DIGEST),
+        expires_at_unix_ms: ts.saturating_add(120_000),
+        chain_id: 8453,
+        block_number: 54_218_405,
+        block_hash: String::from(hpm_app_core::fixtures::DEMO_BASE_BLOCK_HASH),
+        block_observed_at_unix_ms: ts.saturating_sub(1_000),
+        guard_verified: true,
+        source_blake3_hex: None,
+        unsigned_execution: Some(hpm_app_core::fixtures::demo_unsigned_execution()),
+    };
+    let s2_eff = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::RequestSimulation,
+    );
+    let s2_seq = s2_eff
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(|v| v.get("request_seq")?.as_u64()))
+        .expect("sim seq 2");
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::SimulationCompleted(Box::new(SimulationResultPayload {
+            request_seq: s2_seq,
+            certificate: Some(cert_for(now)),
+            guard_checks: Vec::new(),
+            hazards: Vec::new(),
+            firn_mark_raw: 10_000_000_000,
+            ice_realizable_raw: 9_950_000_000,
+            joint_realizable_raw: None,
+            gap_bps: 50,
+            gas_cost_raw: 10_000_000,
+            protocol_exit_fees_raw: 20_000_000,
+            slippage_raw: 20_000_000,
+            unexplained_leak_raw: 0,
+        })),
+    );
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::RefreshSnapshot,
+    );
+    let s3_eff = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::RequestSimulation,
+    );
+    let s3_seq = s3_eff
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(|v| v.get("request_seq")?.as_u64()))
+        .expect("sim seq 3");
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::SimulationCompleted(Box::new(SimulationResultPayload {
+            request_seq: s3_seq,
+            certificate: Some(cert_for(now)),
+            guard_checks: Vec::new(),
+            hazards: Vec::new(),
+            firn_mark_raw: 10_000_000_000,
+            ice_realizable_raw: 9_950_000_000,
+            joint_realizable_raw: None,
+            gap_bps: 50,
+            gas_cost_raw: 10_000_000,
+            protocol_exit_fees_raw: 20_000_000,
+            slippage_raw: 20_000_000,
+            unexplained_leak_raw: 0,
+        })),
+    );
+
+    // Signing handoff lifecycle.
+    let handoff_cmd = || {
+        AppCommand::InitiateSigningHandoff(Box::new(InitiateHandoffParams {
+            transport: ExternalSignerTransport::PasskeySafeCosigner,
+            wallet_name: String::from("Safe Mobile"),
+            nonce: 42,
+            safe_tx_hash: Some(String::from(hpm_app_core::fixtures::DEMO_SAFE_TX_HASH)),
+            expected_calldata_keccak: String::from(
+                "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            ),
+            max_fee_ceiling_wei: String::from("2000000000000000"),
+            gas_ceiling: 350_000,
+        }))
+    };
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::SetSigningSheetVisibility {
+            visibility: PanelVisibility::Open,
+        },
+    );
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::SelectSignerTransport {
+            transport: ExternalSignerTransport::PasskeySafeCosigner,
+        },
+    );
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &handoff_cmd(),
+    );
+    let fail_id = cached_by_mask
+        .pointer("/signing_handoff/active_intent/intent_id")
+        .and_then(Value::as_str)
+        .expect("intent id 1")
+        .to_owned();
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::SigningIntentPersistFailed {
+            intent_id: fail_id,
+            detail: String::from("disk error"),
+        },
+    );
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &handoff_cmd(),
+    );
+    let active_id = cached_by_mask
+        .pointer("/signing_handoff/active_intent/intent_id")
+        .and_then(Value::as_str)
+        .expect("intent id 2")
+        .to_owned();
+    let active_nonce = cached_by_mask
+        .pointer("/signing_handoff/active_intent/nonce")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let signing_cmds = [
+        AppCommand::SigningIntentPersisted {
+            intent_id: active_id.clone(),
+        },
+        AppCommand::RecordMultisigProgress(Box::new(MultisigProgressParams {
+            intent_id: active_id.clone(),
+            signed_count: 1,
+            threshold: 2,
+            shelf_life_unix_ms: now.saturating_add(600_000),
+            signer_chips: Vec::new(),
+            co_signer_brief: None,
+        })),
+        AppCommand::ReplaceAtSameNonce {
+            intent_id: active_id.clone(),
+            reason: String::from("bump"),
+        },
+        AppCommand::WalletLaunchFailed {
+            intent_id: active_id.clone(),
+            reason: String::from("missing"),
+        },
+        AppCommand::SigningHandoffReturned {
+            intent_id: active_id.clone(),
+            reported_tx_hash: None,
+        },
+        AppCommand::SigningHandoffRejected {
+            intent_id: active_id.clone(),
+            code: 4001,
+            reason: String::from("rejected"),
+        },
+        AppCommand::RequestSigningReconciliation {
+            intent_id: active_id.clone(),
+        },
+        AppCommand::ReconcileSigningIntent {
+            intent_id: active_id.clone(),
+            observation: Box::new(NonceObservation {
+                now_unix_ms: now.saturating_add(1_000),
+                account: AccountNonceObservation::Eoa {
+                    pending_nonce: active_nonce,
+                    tx_at_leased_nonce: None,
+                },
+                wallet_feedback: WalletFeedback::Rejected {
+                    code: 4001,
+                    reason: String::from("rejected"),
+                },
+            }),
+        },
+        AppCommand::CancelSigningHandoff {
+            intent_id: active_id,
+        },
+        AppCommand::RestorePendingIntents {
+            intents: vec![sample_intent("ffi-rec-1", 80, None)],
+        },
+        AppCommand::RestorePendingIntents {
+            intents: Vec::new(),
+        },
+    ];
+    for cmd in &signing_cmds {
+        let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+            &handle,
+            &mut cached_by_mask,
+            &mut cached_by_pull,
+            &mut covered,
+            cmd,
+        );
+    }
+
+    // Bridge Saga + OP Stack lifecycle.
+    let saga_id = String::from("saga_ffi_02");
+    let op_id = String::from("saga_ffi_op");
+    let saga_cmds = [
+        AppCommand::TrackBridgeSaga(Box::new(make_saga(&saga_id, None, now))),
+        AppCommand::TrackBridgeSaga(Box::new(make_saga(
+            &op_id,
+            Some(OpStackWithdrawalPhase::Initiate),
+            now,
+        ))),
+        AppCommand::SelectSaga {
+            saga_id: Some(saga_id.clone()),
+        },
+        AppCommand::SagaConfirmSource {
+            saga_id: saga_id.clone(),
+            src_confirmed_block: 21_402_890,
+        },
+        AppCommand::SagaObserveDestUnfinalized {
+            saga_id: saga_id.clone(),
+            dst_block_number: 54_218_410,
+            dst_block_hash: String::from(SYNTHETIC_CALLDATA_HASH),
+            actual_delivered_amount_raw: 49_950_000_000,
+            confirmations: 2,
+        },
+        AppCommand::SagaRollbackDestReorg {
+            saga_id: saga_id.clone(),
+            reason: String::from("reorg"),
+        },
+        AppCommand::SagaObserveDestUnfinalized {
+            saga_id: saga_id.clone(),
+            dst_block_number: 54_218_412,
+            dst_block_hash: String::from(SYNTHETIC_CALLDATA_HASH),
+            actual_delivered_amount_raw: 49_950_000_000,
+            confirmations: 6,
+        },
+        AppCommand::SagaSettleReserved {
+            saga_id: saga_id.clone(),
+            dst_block_hash: String::from(SYNTHETIC_CALLDATA_HASH),
+            actual_delivered_amount_raw: 49_950_000_000,
+            confirmations: 6,
+        },
+        AppCommand::ResimulateSagaWave1 {
+            saga_id: saga_id.clone(),
+        },
+        AppCommand::SagaRecordWave1Resim {
+            saga_id: saga_id.clone(),
+            receipt: Box::new(Wave1ResimReceipt {
+                dst_block_number: 54_218_415,
+                dst_block_hash: String::from(SYNTHETIC_CALLDATA_HASH),
+                simulated_input_amount_raw: 49_950_000_000,
+                execution_id: String::from("0xexec001"),
+                approval_digest: String::from(SYNTHETIC_APPROVAL_DIGEST),
+                market_drift_bps: -2,
+                expires_at_unix_ms: now.saturating_add(120_000),
+            }),
+        },
+        AppCommand::PrepareSagaWave1Review {
+            saga_id: saga_id.clone(),
+        },
+        AppCommand::SagaApproveWave1 {
+            saga_id: saga_id.clone(),
+            approval_digest: String::from(SYNTHETIC_APPROVAL_DIGEST),
+        },
+        AppCommand::SagaComplete {
+            saga_id,
+            wave1_tx_hash: String::from(SYNTHETIC_TX_HASH),
+        },
+        AppCommand::TransitionOpStackPhase {
+            saga_id: op_id,
+            next_phase: OpStackWithdrawalPhase::Initiate,
+            tx_hash: Some(String::from(SYNTHETIC_TX_HASH)),
+            evidence_block: Some(54_218_420),
+        },
+    ];
+    for cmd in &saga_cmds {
+        let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+            &handle,
+            &mut cached_by_mask,
+            &mut cached_by_pull,
+            &mut covered,
+            cmd,
+        );
+    }
+
+    // HPM-LINK/1 pairing continuity lifecycle.
+    let link_eff = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::StartLinkPairing(Box::new(PairingStartParams {
+            session_id: String::from("link_ffi_01"),
+            local_device_id: String::from("desk-ffi"),
+            local_label: String::from("Workstation"),
+            local_platform: String::from("linux"),
+            initiator_pk: [0x11; 32],
+            sas_salt: [0x22; 16],
+            self_hosted_relay_url: None,
+            now_unix_ms: now,
+            ttl_ms: 600_000,
+        })),
+    );
+    let qr_obj = link_eff
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|v| v.get("effect").and_then(Value::as_str) == Some("display_link_pairing_qr"))
+        })
+        .expect("display_link_pairing_qr effect");
+    // Strip the serde tag field `effect` so the JSON parses as PairingQrPayload.
+    let mut qr_map = qr_obj.as_object().expect("qr object").clone();
+    qr_map.remove("effect");
+    let qr_json = Value::Object(qr_map).to_string();
+
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::AcceptLinkPeerHandshake(Box::new(LinkPeerHandshakeParams {
+            peer_device_id: String::from("phone-ffi"),
+            peer_label: String::from("Pixel"),
+            peer_platform: String::from("android"),
+            responder_pk: [0x33; 32],
+        })),
+    );
+    let sas_code = cached_by_mask
+        .pointer("/signing_handoff/link_session/sas_code")
+        .and_then(Value::as_str)
+        .expect("sas_code")
+        .to_owned();
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::ConfirmLinkSas { sas_code },
+    );
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::RegisterHpmLinkPeer(Box::new(RegisterLinkPeerParams {
+            qr_json,
+            responder_device_id: String::from("phone-ffi-2"),
+            responder_label: String::from("iPhone"),
+            responder_platform: String::from("ios"),
+            responder_pk_hex: String::from(
+                "4444444444444444444444444444444444444444444444444444444444444444",
+            ),
+        })),
+    );
+    let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+        &handle,
+        &mut cached_by_mask,
+        &mut cached_by_pull,
+        &mut covered,
+        &AppCommand::RevokeLinkSession,
+    );
+
+    assert_eq!(
+        covered.len(),
+        86,
+        "every single one of the 86 AppCommand variants must be verified through FFI (got {})",
+        covered.len()
+    );
 }

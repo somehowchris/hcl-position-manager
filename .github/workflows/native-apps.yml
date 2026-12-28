@@ -212,6 +212,29 @@ jobs:
         if: matrix.platform_key == 'linux'
         run: python3 scripts/native-ci/test_pr_scope.py
 
+      - name: Restore XcodeGen Cache (macOS)
+        if: matrix.platform_key == 'macos'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (v6)
+        with:
+          path: |
+            /opt/homebrew/Cellar/xcodegen
+            /opt/homebrew/opt/xcodegen
+            /opt/homebrew/bin/xcodegen
+            /opt/homebrew/share/xcodegen
+          key: macos-xcodegen-${{ runner.os }}-${{ runner.arch }}-macos15-v2
+
+      - name: Restore Apple macOS SwiftPM & DerivedData Cache
+        if: matrix.platform_key == 'macos'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (v6)
+        with:
+          path: |
+            apps/apple/Packages/HpmGlacierKit/.build
+            apps/apple/.DerivedData-macOS
+            !apps/apple/.DerivedData-macOS/Logs
+          key: apple-macos-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/apple/project.yml', 'apps/apple/Packages/HpmGlacierKit/Package.swift', 'apps/apple/Packages/HpmGlacierKit/Package.resolved', 'apps/apple/**/*.swift', 'apps/apple/**/*.metal') }}
+          restore-keys: |
+            apple-macos-build-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Verify Committed Golden Baselines & SHA-256 Manifest
         shell: bash
         run: |
@@ -245,8 +268,8 @@ jobs:
               swift test --package-path "${APP_DIR}/Packages/HpmGlacierKit"
             fi
             if [[ -f "${APP_DIR}/project.yml" ]]; then
-              if ! command -v xcodegen >/dev/null 2>&1; then
-                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
+              if ! command -v xcodegen >/dev/null 2>&1 || ! xcodegen --version >/dev/null 2>&1 || [[ ! -d /opt/homebrew/share/xcodegen/SettingPresets ]]; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew reinstall --quiet xcodegen
               fi
               (cd "${APP_DIR}" && xcodegen generate)
               git diff --exit-code "${APP_DIR}/Config"
@@ -255,6 +278,7 @@ jobs:
                 -scheme HpmMacOS \
                 -configuration Debug \
                 -destination 'platform=macOS' \
+                -derivedDataPath "${APP_DIR}/.DerivedData-macOS" \
                 CODE_SIGNING_ALLOWED=NO \
                 build
               rm -rf "${APP_DIR}/HpmGlacier.xcodeproj"
@@ -494,6 +518,28 @@ jobs:
           "${HARNESS_BIN}" doctor --format json --platform watchos \
             | tee native-ci-artifacts/watchos-simulator/doctor.json
 
+      - name: Restore XcodeGen Cache (macOS)
+        if: steps.detect-apple.outputs.apple_present == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (v6)
+        with:
+          path: |
+            /opt/homebrew/Cellar/xcodegen
+            /opt/homebrew/opt/xcodegen
+            /opt/homebrew/bin/xcodegen
+            /opt/homebrew/share/xcodegen
+          key: macos-xcodegen-${{ runner.os }}-${{ runner.arch }}-macos15-v2
+
+      - name: Restore Apple iOS/watchOS DerivedData Cache
+        if: steps.detect-apple.outputs.apple_present == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (v6)
+        with:
+          path: |
+            apps/apple/.DerivedData-iOS
+            !apps/apple/.DerivedData-iOS/Logs
+          key: apple-ios-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/apple/project.yml', 'apps/apple/Packages/HpmGlacierKit/Package.swift', 'apps/apple/Packages/HpmGlacierKit/Package.resolved', 'apps/apple/**/*.swift', 'apps/apple/**/*.metal') }}
+          restore-keys: |
+            apple-ios-build-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build Apple iOS/watchOS Targets (if apps/apple exists)
         shell: bash
         run: |
@@ -502,33 +548,38 @@ jobs:
             echo "Detected apps/apple project; building watchOS + iOS targets (sim UDID: ${HPM_IOS_SIM_UDID:-none})."
             xcodebuild -version
             if [[ -f "apps/apple/project.yml" ]] && ! compgen -G "apps/apple/*.xcodeproj" >/dev/null; then
-              if ! command -v xcodegen >/dev/null 2>&1; then
-                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen
+              if ! command -v xcodegen >/dev/null 2>&1 || ! xcodegen --version >/dev/null 2>&1 || [[ ! -d /opt/homebrew/share/xcodegen/SettingPresets ]]; then
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew reinstall --quiet xcodegen
               fi
               (cd apps/apple && xcodegen generate)
               git diff --exit-code apps/apple/Config
             fi
-            xcodebuild \
-              -project apps/apple/HpmGlacier.xcodeproj \
-              -scheme HpmWatchApp \
-              -configuration Debug \
-              -destination 'generic/platform=watchOS Simulator' \
-              CODE_SIGNING_ALLOWED=NO \
-              build
             if [[ -n "${HPM_IOS_SIM_UDID:-}" ]]; then
+              # Scheme HpmIOS unconditionally builds and embeds HpmWatchApp + HpmWatchWidgetsExtension
+              # for watchOS Simulator alongside HpmIOS + extensions + HpmIOSUITests (apps/apple/project.yml).
               xcodebuild \
                 -project apps/apple/HpmGlacier.xcodeproj \
                 -scheme HpmIOS \
                 -configuration Debug \
                 -destination "platform=iOS Simulator,id=${HPM_IOS_SIM_UDID}" \
+                -derivedDataPath apps/apple/.DerivedData-iOS \
                 CODE_SIGNING_ALLOWED=NO \
                 test
             else
               xcodebuild \
                 -project apps/apple/HpmGlacier.xcodeproj \
+                -scheme HpmWatchApp \
+                -configuration Debug \
+                -destination 'generic/platform=watchOS Simulator' \
+                -derivedDataPath apps/apple/.DerivedData-iOS \
+                CODE_SIGNING_ALLOWED=NO \
+                build
+              xcodebuild \
+                -project apps/apple/HpmGlacier.xcodeproj \
                 -scheme HpmIOS \
                 -configuration Debug \
                 -destination 'generic/platform=iOS Simulator' \
+                -derivedDataPath apps/apple/.DerivedData-iOS \
                 CODE_SIGNING_ALLOWED=NO \
                 build
             fi
@@ -694,15 +745,18 @@ jobs:
 
           # Only boot full AVD when apps/android/ exists (keeps PRs fast & green today while probing SDK)
           if [[ "${ANDROID_PRESENT}" == "true" ]]; then
+            # Only setup-android-emulator.sh writes GITHUB_ENV (consumed by subsequent steps),
+            # so booting the AVD overlaps cleanly with the lean FFI lib + JVM Gradle build/tests.
             bash scripts/native-ci/setup-android-emulator.sh \
               --api-level 35 \
               --theme light \
               --font-scale 1.0 \
-              --require-emulator "${REQUIRE_EMU}"
-            if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
-              cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked
-            fi
+              --require-emulator "${REQUIRE_EMU}" &
+            PID_EMU=$!
             (
+              if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
+                cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked --lib --no-default-features
+              fi
               cd apps/android
               export JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}"
               if [[ -f gradlew ]]; then
@@ -710,7 +764,14 @@ jobs:
               else
                 gradle assembleDebug testDebugUnitTest --no-daemon
               fi
-            )
+            ) &
+            PID_BUILD=$!
+            rc=0
+            wait "${PID_EMU}" || rc=1
+            wait "${PID_BUILD}" || rc=1
+            if [[ "${rc}" -ne 0 ]]; then
+              exit "${rc}"
+            fi
           else
             bash scripts/native-ci/setup-android-emulator.sh --dry-run
             echo "::notice title=Android app target pending::apps/android/ is not present yet; running deterministic Android harness verification."

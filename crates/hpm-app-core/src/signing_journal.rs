@@ -10,7 +10,7 @@ use std::path::Path;
 
 use core::fmt;
 #[cfg(feature = "local-journal")]
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
@@ -343,6 +343,43 @@ impl VerifiedUnsignedExecution {
 #[cfg(feature = "local-journal")]
 const SIGNING_INTENTS_TABLE: TableDefinition<'_, &str, &[u8]> =
     TableDefinition::new("hpm_signing_intents_v1");
+
+/// `redb` metadata table storing durable schema/index version markers for `O(1)` read-only warm
+/// open (`NAT-004`).
+#[cfg(feature = "local-journal")]
+const JOURNAL_META_TABLE: TableDefinition<'_, &str, u64> =
+    TableDefinition::new("hpm_signing_journal_meta_v1");
+
+/// Key inside [`JOURNAL_META_TABLE`] storing the current initialized journal schema version.
+#[cfg(feature = "local-journal")]
+const META_SCHEMA_VERSION_KEY: &str = "schema_version";
+
+/// Key inside [`JOURNAL_META_TABLE`] storing the authoritative row count of
+/// [`SIGNING_INTENTS_TABLE`] when secondary indexes were last synchronized, so an older v1 writer
+/// inserting rows after a rollback is detected in `O(1)` on warm `open()`.
+#[cfg(feature = "local-journal")]
+const META_INDEXED_INTENT_COUNT_KEY: &str = "indexed_intent_count";
+
+/// Current durable schema version of [`SigningIntentJournal`] (v2 adds `ACTIVE_NONCE_LEASES` and
+/// `PENDING_INDEX` secondary tables with automatic one-time backfill from legacy v1 databases).
+#[cfg(feature = "local-journal")]
+const CURRENT_JOURNAL_SCHEMA_VERSION: u64 = 2;
+
+/// Secondary `redb` index storing `(chain_id, canonical_submitter_hex, nonce, intent_id)` -> `()`
+/// for every row where [`SigningIntentStatus::blocks_retry`] is `true`, enforcing single-writer
+/// nonce-lease uniqueness in `O(log N)` without lossy collisions even if a migrated v1 database
+/// contained multiple blocking rows for the same nonce.
+#[cfg(feature = "local-journal")]
+const ACTIVE_NONCE_LEASES_TABLE: TableDefinition<'_, (u64, &str, u64, &str), ()> =
+    TableDefinition::new("hpm_signing_active_nonce_leases_v2");
+
+/// Secondary `redb` index storing `intent_id` -> `row_fp64(intent_id, raw_json_bytes)` strictly
+/// for non-terminal rows where [`SigningIntentStatus::is_pending`] is `true`, enabling
+/// `O(K_pending * log N)` boot recovery and `O(K_pending)` same-cardinality rollback drift
+/// detection on warm `open()`.
+#[cfg(feature = "local-journal")]
+const PENDING_INDEX_TABLE: TableDefinition<'_, &str, u64> =
+    TableDefinition::new("hpm_signing_pending_index_v2");
 
 /// Explicit lifecycle states of an external-wallet unsigned signing intent (`NAT-004`).
 ///
@@ -1045,6 +1082,292 @@ fn validate_record(record: &SigningIntentRecord) -> Result<(), JournalError> {
     Ok(())
 }
 
+#[cfg(feature = "local-journal")]
+fn canonical_submitter_key(submitter: &str) -> String {
+    let trimmed = submitter.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint over `(intent_id, raw_json_bytes)` used to detect
+/// same-cardinality in-place mutations by a rolled-back v1 writer on warm `open()`.
+#[cfg(feature = "local-journal")]
+fn row_fp64(intent_id: &str, raw_bytes: &[u8]) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &byte in intent_id.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    for &byte in raw_bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Checks in a single read-only transaction (zero write txn, zero write `fdatasync`) whether `db`
+/// already has all primary & secondary tables initialized at [`CURRENT_JOURNAL_SCHEMA_VERSION`]
+/// with zero count or pending-row drift from an older v1 writer.
+#[cfg(feature = "local-journal")]
+fn is_schema_current(db: &Database) -> Result<bool, JournalError> {
+    let read_txn = db
+        .begin_read()
+        .map_err(|e| JournalError::Storage(format!("begin_read failed: {e}")))?;
+    let meta = match read_txn.open_table(JOURNAL_META_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => {
+            return Err(JournalError::Storage(format!(
+                "open journal meta table failed: {e}"
+            )));
+        }
+    };
+    let Some(version_guard) = meta
+        .get(META_SCHEMA_VERSION_KEY)
+        .map_err(|e| JournalError::Storage(format!("read journal schema_version failed: {e}")))?
+    else {
+        return Ok(false);
+    };
+    let stored = version_guard.value();
+    if stored > CURRENT_JOURNAL_SCHEMA_VERSION {
+        return Err(JournalError::Storage(format!(
+            "signing journal schema_version {stored} is newer than supported {CURRENT_JOURNAL_SCHEMA_VERSION}"
+        )));
+    }
+    if stored != CURRENT_JOURNAL_SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let Some(count_guard) = meta
+        .get(META_INDEXED_INTENT_COUNT_KEY)
+        .map_err(|e| JournalError::Storage(format!("read indexed_intent_count failed: {e}")))?
+    else {
+        return Ok(false);
+    };
+    let expected_count = count_guard.value();
+
+    let intents = match read_txn.open_table(SIGNING_INTENTS_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => {
+            return Err(JournalError::Storage(format!(
+                "open intents table during boot check failed: {e}"
+            )));
+        }
+    };
+    match read_txn.open_table(ACTIVE_NONCE_LEASES_TABLE) {
+        Ok(_) => {}
+        Err(TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => {
+            return Err(JournalError::Storage(format!(
+                "open active_nonce_leases during boot check failed: {e}"
+            )));
+        }
+    }
+    let pending_idx = match read_txn.open_table(PENDING_INDEX_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => {
+            return Err(JournalError::Storage(format!(
+                "open pending_index during boot check failed: {e}"
+            )));
+        }
+    };
+
+    let actual_count = redb::ReadableTableMetadata::len(&intents)
+        .map_err(|e| JournalError::Storage(format!("read intents len failed: {e}")))?;
+    if actual_count != expected_count {
+        return Ok(false);
+    }
+
+    // Verify every pending index entry against its authoritative primary row bytes in O(K_pending)
+    // so same-cardinality in-place mutations by a rolled-back v1 writer trigger atomic backfill.
+    let pending_iter = pending_idx
+        .iter()
+        .map_err(|e| JournalError::Storage(format!("pending_index boot iter failed: {e}")))?;
+    for entry in pending_iter {
+        let (id_guard, fp_guard) = entry
+            .map_err(|e| JournalError::Storage(format!("pending_index boot entry failed: {e}")))?;
+        let id = id_guard.value();
+        let Some(raw) = intents
+            .get(id)
+            .map_err(|e| JournalError::Storage(format!("intents boot lookup failed: {e}")))?
+        else {
+            return Ok(false);
+        };
+        if row_fp64(id, raw.value()) != fp_guard.value() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Finds any blocking intent (optionally excluding `exclude_intent_id`) currently holding a lease
+/// on `(chain_id, canon_submitter, nonce)` via an `O(log N)` prefix range scan.
+#[cfg(feature = "local-journal")]
+fn find_blocking_lease_owner(
+    intents: &redb::Table<'_, &str, &[u8]>,
+    active_leases: &redb::Table<'_, (u64, &str, u64, &str), ()>,
+    chain_id: u64,
+    canon_submitter: &str,
+    nonce: u64,
+    exclude_intent_id: Option<&str>,
+) -> Result<Option<(String, SigningIntentStatus)>, JournalError> {
+    let range = active_leases
+        .range((chain_id, canon_submitter, nonce, "")..)
+        .map_err(|e| JournalError::Storage(format!("active_nonce_leases range failed: {e}")))?;
+    for entry in range {
+        let (key_guard, _) = entry
+            .map_err(|e| JournalError::Storage(format!("active_nonce_leases entry failed: {e}")))?;
+        let (k_chain, k_sub, k_nonce, k_id) = key_guard.value();
+        if k_chain != chain_id || k_nonce != nonce || k_sub != canon_submitter {
+            break;
+        }
+        if exclude_intent_id == Some(k_id) {
+            continue;
+        }
+        if let Some(raw_existing) = intents
+            .get(k_id)
+            .map_err(|e| JournalError::Storage(format!("get existing lease failed: {e}")))?
+        {
+            let existing: SigningIntentRecord = serde_json::from_slice(raw_existing.value())
+                .map_err(|e| JournalError::Codec(format!("corrupt journal entry: {e}")))?;
+            if existing.status.blocks_retry() {
+                return Ok(Some((existing.intent_id, existing.status)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Atomically synchronizes [`ACTIVE_NONCE_LEASES_TABLE`] and [`PENDING_INDEX_TABLE`] for `rec`
+/// inside an active `Durability::Immediate` write transaction.
+#[cfg(feature = "local-journal")]
+fn sync_intent_indexes(
+    intents: &redb::Table<'_, &str, &[u8]>,
+    active_leases: &mut redb::Table<'_, (u64, &str, u64, &str), ()>,
+    pending_idx: &mut redb::Table<'_, &str, u64>,
+    rec: &SigningIntentRecord,
+    raw_bytes: &[u8],
+) -> Result<(), JournalError> {
+    if rec.status.is_pending() {
+        let fp = row_fp64(rec.intent_id.as_str(), raw_bytes);
+        let _ = pending_idx
+            .insert(rec.intent_id.as_str(), fp)
+            .map_err(|e| JournalError::Storage(format!("pending_index insert failed: {e}")))?;
+    } else {
+        let _ = pending_idx
+            .remove(rec.intent_id.as_str())
+            .map_err(|e| JournalError::Storage(format!("pending_index remove failed: {e}")))?;
+    }
+
+    let canon_submitter = canonical_submitter_key(&rec.submitter);
+    let self_key = (
+        rec.chain_id,
+        canon_submitter.as_str(),
+        rec.nonce,
+        rec.intent_id.as_str(),
+    );
+    let already_owned = active_leases
+        .get(self_key)
+        .map_err(|e| JournalError::Storage(format!("active_nonce_leases get failed: {e}")))?
+        .is_some();
+
+    if rec.status.blocks_retry() {
+        if !already_owned
+            && let Some((owner, owner_status)) = find_blocking_lease_owner(
+                intents,
+                active_leases,
+                rec.chain_id,
+                canon_submitter.as_str(),
+                rec.nonce,
+                Some(rec.intent_id.as_str()),
+            )?
+        {
+            return Err(JournalError::DoubleBroadcastBlocked {
+                intent_id: owner,
+                reason: format!(
+                    "chain {} submitter {} nonce #{} already locked in state {owner_status:?}; reconcile on-chain before retry",
+                    rec.chain_id, rec.submitter, rec.nonce
+                ),
+            });
+        }
+        let _ = active_leases.insert(self_key, ()).map_err(|e| {
+            JournalError::Storage(format!("active_nonce_leases insert failed: {e}"))
+        })?;
+    } else if already_owned {
+        let _ = active_leases.remove(self_key).map_err(|e| {
+            JournalError::Storage(format!("active_nonce_leases remove failed: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
+/// Rebuilds [`ACTIVE_NONCE_LEASES_TABLE`] and [`PENDING_INDEX_TABLE`] from every authoritative
+/// row in [`SIGNING_INTENTS_TABLE`]. Fails closed on any corrupt JSON row or mismatched row key so
+/// recovery never silently drops an active nonce lease.
+#[cfg(feature = "local-journal")]
+fn backfill_secondary_indexes(
+    intents: &redb::Table<'_, &str, &[u8]>,
+    active_leases: &mut redb::Table<'_, (u64, &str, u64, &str), ()>,
+    pending_idx: &mut redb::Table<'_, &str, u64>,
+) -> Result<u64, JournalError> {
+    active_leases
+        .retain(|_, ()| false)
+        .map_err(|e| JournalError::Storage(format!("clear active_nonce_leases failed: {e}")))?;
+    pending_idx
+        .retain(|_, _| false)
+        .map_err(|e| JournalError::Storage(format!("clear pending_index failed: {e}")))?;
+
+    let mut row_count = 0u64;
+    let iter = intents
+        .iter()
+        .map_err(|e| JournalError::Storage(format!("backfill iter failed: {e}")))?;
+    for entry in iter {
+        let (raw_key, raw_val) =
+            entry.map_err(|e| JournalError::Storage(format!("backfill entry failed: {e}")))?;
+        let key_id = raw_key.value();
+        let raw_bytes = raw_val.value();
+        let rec: SigningIntentRecord = serde_json::from_slice(raw_bytes).map_err(|e| {
+            JournalError::Codec(format!("corrupt journal entry during backfill: {e}"))
+        })?;
+        if rec.intent_id != key_id {
+            return Err(JournalError::Codec(format!(
+                "corrupt journal row key `{key_id}` does not match payload intent_id `{}`",
+                rec.intent_id
+            )));
+        }
+        row_count = row_count.saturating_add(1);
+        if rec.status.is_pending() {
+            let fp = row_fp64(rec.intent_id.as_str(), raw_bytes);
+            let _ = pending_idx
+                .insert(rec.intent_id.as_str(), fp)
+                .map_err(|e| {
+                    JournalError::Storage(format!("backfill pending insert failed: {e}"))
+                })?;
+        }
+        if rec.status.blocks_retry() {
+            let canon_submitter = canonical_submitter_key(&rec.submitter);
+            let lease_key = (
+                rec.chain_id,
+                canon_submitter.as_str(),
+                rec.nonce,
+                rec.intent_id.as_str(),
+            );
+            let _ = active_leases
+                .insert(lease_key, ())
+                .map_err(|e| JournalError::Storage(format!("backfill lease insert failed: {e}")))?;
+        }
+    }
+    Ok(row_count)
+}
+
 /// Durable ACID `redb` (`Durability::Immediate`) store tracking unsigned external-wallet signing
 /// intents (`NAT-004`).
 ///
@@ -1060,12 +1383,19 @@ pub struct SigningIntentJournal {
 impl SigningIntentJournal {
     /// Opens or creates a durable `redb` signing-intent journal at `path`.
     ///
+    /// Existing up-to-date journals open strictly via a single read-only schema check (zero write
+    /// transaction). Fresh databases and legacy pre-index v1 databases initialize and backfill
+    /// secondary indexes once atomically with `Durability::Immediate`.
+    ///
     /// # Errors
     ///
     /// Returns [`JournalError::Storage`] if `redb` fails to open, create, or fsync the schema table.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         let db = Database::create(path.as_ref())
             .map_err(|e| JournalError::Storage(format!("failed opening journal redb: {e}")))?;
+        if is_schema_current(&db)? {
+            return Ok(Self { db });
+        }
         let mut write_txn = db
             .begin_write()
             .map_err(|e| JournalError::Storage(format!("begin_write failed: {e}")))?;
@@ -1073,9 +1403,31 @@ impl SigningIntentJournal {
             .set_durability(Durability::Immediate)
             .map_err(|e| JournalError::Storage(format!("set_durability failed: {e}")))?;
         {
-            let _table = write_txn
+            let intents = write_txn
                 .open_table(SIGNING_INTENTS_TABLE)
                 .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+            let mut active_leases =
+                write_txn
+                    .open_table(ACTIVE_NONCE_LEASES_TABLE)
+                    .map_err(|e| {
+                        JournalError::Storage(format!("open active_nonce_leases failed: {e}"))
+                    })?;
+            let mut pending_idx = write_txn
+                .open_table(PENDING_INDEX_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open pending_index failed: {e}")))?;
+            let mut meta = write_txn
+                .open_table(JOURNAL_META_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open journal_meta failed: {e}")))?;
+            let row_count =
+                backfill_secondary_indexes(&intents, &mut active_leases, &mut pending_idx)?;
+            let _ = meta
+                .insert(META_SCHEMA_VERSION_KEY, CURRENT_JOURNAL_SCHEMA_VERSION)
+                .map_err(|e| JournalError::Storage(format!("write schema_version failed: {e}")))?;
+            let _ = meta
+                .insert(META_INDEXED_INTENT_COUNT_KEY, row_count)
+                .map_err(|e| {
+                    JournalError::Storage(format!("write indexed_intent_count failed: {e}"))
+                })?;
         }
         write_txn
             .commit()
@@ -1116,6 +1468,18 @@ impl SigningIntentJournal {
             let mut table = write_txn
                 .open_table(SIGNING_INTENTS_TABLE)
                 .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+            let mut active_leases =
+                write_txn
+                    .open_table(ACTIVE_NONCE_LEASES_TABLE)
+                    .map_err(|e| {
+                        JournalError::Storage(format!("open active_nonce_leases failed: {e}"))
+                    })?;
+            let mut pending_idx = write_txn
+                .open_table(PENDING_INDEX_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open pending_index failed: {e}")))?;
+            let mut meta = write_txn
+                .open_table(JOURNAL_META_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open journal_meta failed: {e}")))?;
 
             if table
                 .get(record.intent_id.as_str())
@@ -1127,28 +1491,24 @@ impl SigningIntentJournal {
                 });
             }
 
-            // Enforce single unverified intent per `(chain_id, submitter, nonce)` atomically.
-            let iter = table
-                .iter()
-                .map_err(|e| JournalError::Storage(format!("iter failed: {e}")))?;
-            for entry in iter {
-                let (_, raw_val) =
-                    entry.map_err(|e| JournalError::Storage(format!("iter entry failed: {e}")))?;
-                let existing: SigningIntentRecord = serde_json::from_slice(raw_val.value())
-                    .map_err(|e| JournalError::Codec(format!("corrupt journal entry: {e}")))?;
-                if existing.chain_id == record.chain_id
-                    && existing.nonce == record.nonce
-                    && normalized_hex_eq(&existing.submitter, &record.submitter)
-                    && existing.status.blocks_retry()
-                {
-                    return Err(JournalError::DoubleBroadcastBlocked {
-                        intent_id: existing.intent_id,
-                        reason: format!(
-                            "chain {} submitter {} nonce #{} already locked in state {:?}; reconcile on-chain before retry",
-                            record.chain_id, record.submitter, record.nonce, existing.status
-                        ),
-                    });
-                }
+            // Enforce single unverified intent per `(chain_id, submitter, nonce)` atomically in
+            // O(log N) via `ACTIVE_NONCE_LEASES_TABLE`.
+            let canon_submitter = canonical_submitter_key(&record.submitter);
+            if let Some((existing_id, existing_status)) = find_blocking_lease_owner(
+                &table,
+                &active_leases,
+                record.chain_id,
+                canon_submitter.as_str(),
+                record.nonce,
+                None,
+            )? {
+                return Err(JournalError::DoubleBroadcastBlocked {
+                    intent_id: existing_id,
+                    reason: format!(
+                        "chain {} submitter {} nonce #{} already locked in state {existing_status:?}; reconcile on-chain before retry",
+                        record.chain_id, record.submitter, record.nonce
+                    ),
+                });
             }
 
             let encoded = serde_json::to_vec(&record)
@@ -1156,6 +1516,26 @@ impl SigningIntentJournal {
             let _ = table
                 .insert(record.intent_id.as_str(), encoded.as_slice())
                 .map_err(|e| JournalError::Storage(format!("insert failed: {e}")))?;
+            let lease_key = (
+                record.chain_id,
+                canon_submitter.as_str(),
+                record.nonce,
+                record.intent_id.as_str(),
+            );
+            let _ = active_leases.insert(lease_key, ()).map_err(|e| {
+                JournalError::Storage(format!("active_nonce_leases insert failed: {e}"))
+            })?;
+            let fp = row_fp64(record.intent_id.as_str(), encoded.as_slice());
+            let _ = pending_idx
+                .insert(record.intent_id.as_str(), fp)
+                .map_err(|e| JournalError::Storage(format!("pending_index insert failed: {e}")))?;
+            let new_count = redb::ReadableTableMetadata::len(&table)
+                .map_err(|e| JournalError::Storage(format!("intents len failed: {e}")))?;
+            let _ = meta
+                .insert(META_INDEXED_INTENT_COUNT_KEY, new_count)
+                .map_err(|e| {
+                    JournalError::Storage(format!("write indexed_intent_count failed: {e}"))
+                })?;
         }
         write_txn
             .commit()
@@ -1271,6 +1651,15 @@ impl SigningIntentJournal {
             let mut table = write_txn
                 .open_table(SIGNING_INTENTS_TABLE)
                 .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+            let mut active_leases =
+                write_txn
+                    .open_table(ACTIVE_NONCE_LEASES_TABLE)
+                    .map_err(|e| {
+                        JournalError::Storage(format!("open active_nonce_leases failed: {e}"))
+                    })?;
+            let mut pending_idx = write_txn
+                .open_table(PENDING_INDEX_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open pending_index failed: {e}")))?;
             let raw = table
                 .get(intent_id)
                 .map_err(|e| JournalError::Storage(format!("get failed: {e}")))?
@@ -1289,6 +1678,13 @@ impl SigningIntentJournal {
             let _ = table
                 .insert(intent_id, encoded.as_slice())
                 .map_err(|e| JournalError::Storage(format!("insert failed: {e}")))?;
+            sync_intent_indexes(
+                &table,
+                &mut active_leases,
+                &mut pending_idx,
+                &rec,
+                encoded.as_slice(),
+            )?;
             (rec, outcome)
         };
         write_txn
@@ -1442,15 +1838,47 @@ impl SigningIntentJournal {
         Ok(Some(rec))
     }
 
-    /// Lists all pending (non-terminal) signing intents ordered by `created_at_unix_ms` ascending.
+    /// Lists all pending (non-terminal) signing intents ordered by `(created_at_unix_ms, intent_id)`
+    /// ascending in `O(K_pending * log N)` via `PENDING_INDEX_TABLE`.
     ///
     /// # Errors
     ///
     /// Returns [`JournalError::Storage`] or [`JournalError::Codec`] on read failure.
     pub fn list_pending_intents(&self) -> Result<Vec<SigningIntentRecord>, JournalError> {
-        let mut all = self.list_all_intents()?;
-        all.retain(|r| r.status.is_pending());
-        Ok(all)
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| JournalError::Storage(format!("begin_read failed: {e}")))?;
+        let table = read_txn
+            .open_table(SIGNING_INTENTS_TABLE)
+            .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+        let pending_idx = read_txn
+            .open_table(PENDING_INDEX_TABLE)
+            .map_err(|e| JournalError::Storage(format!("open pending_index failed: {e}")))?;
+        let iter = pending_idx
+            .iter()
+            .map_err(|e| JournalError::Storage(format!("pending_index iter failed: {e}")))?;
+        let mut out = Vec::new();
+        for entry in iter {
+            let (id_guard, _) = entry
+                .map_err(|e| JournalError::Storage(format!("pending_index entry failed: {e}")))?;
+            if let Some(raw) = table
+                .get(id_guard.value())
+                .map_err(|e| JournalError::Storage(format!("get pending intent failed: {e}")))?
+            {
+                let rec: SigningIntentRecord = serde_json::from_slice(raw.value())
+                    .map_err(|e| JournalError::Codec(format!("decode failed: {e}")))?;
+                if rec.status.is_pending() {
+                    out.push(rec);
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.created_at_unix_ms
+                .cmp(&b.created_at_unix_ms)
+                .then_with(|| a.intent_id.cmp(&b.intent_id))
+        });
+        Ok(out)
     }
 
     /// Lists every persisted signing intent ordered deterministically by `(created_at_unix_ms, intent_id)`.
@@ -1666,6 +2094,15 @@ impl SigningIntentJournal {
             let mut table = write_txn
                 .open_table(SIGNING_INTENTS_TABLE)
                 .map_err(|e| JournalError::Storage(format!("open table failed: {e}")))?;
+            let mut active_leases =
+                write_txn
+                    .open_table(ACTIVE_NONCE_LEASES_TABLE)
+                    .map_err(|e| {
+                        JournalError::Storage(format!("open active_nonce_leases failed: {e}"))
+                    })?;
+            let mut pending_idx = write_txn
+                .open_table(PENDING_INDEX_TABLE)
+                .map_err(|e| JournalError::Storage(format!("open pending_index failed: {e}")))?;
             let raw = table
                 .get(intent_id)
                 .map_err(|e| JournalError::Storage(format!("get failed: {e}")))?
@@ -1683,11 +2120,382 @@ impl SigningIntentJournal {
             let _ = table
                 .insert(intent_id, encoded.as_slice())
                 .map_err(|e| JournalError::Storage(format!("insert failed: {e}")))?;
+            sync_intent_indexes(
+                &table,
+                &mut active_leases,
+                &mut pending_idx,
+                &rec,
+                encoded.as_slice(),
+            )?;
             rec
         };
         write_txn
             .commit()
             .map_err(|e| JournalError::Storage(format!("commit failed: {e}")))?;
         Ok(rec)
+    }
+}
+
+#[cfg(all(test, feature = "local-journal"))]
+mod journal_index_tests {
+    use super::*;
+
+    fn sample_record(
+        intent_id: &str,
+        submitter: &str,
+        nonce: u64,
+        status: SigningIntentStatus,
+    ) -> SigningIntentRecord {
+        SigningIntentRecord {
+            intent_id: String::from(intent_id),
+            run_id: String::from("run_idx_test"),
+            execution_id: String::from(
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            ),
+            approval_digest: String::from(
+                "0x2222222222222222222222222222222222222222222222222222222222222222",
+            ),
+            approval_digest_short: String::from("222222"),
+            chain_id: 8453,
+            holder: String::from("0x1111111111111111111111111111111111111111"),
+            submitter: String::from(submitter),
+            nonce,
+            safe_tx_hash: None,
+            expected_calldata_keccak: String::from(
+                "0x3333333333333333333333333333333333333333333333333333333333333333",
+            ),
+            max_fee_ceiling_wei: String::from("5000000000000000"),
+            gas_ceiling: 300_000,
+            transport: ExternalSignerTransport::WalletConnectV2,
+            wallet_name: String::from("Rabby"),
+            exported_at_block: 100,
+            created_at_unix_ms: 1_700_000_000_000 + nonce,
+            updated_at_unix_ms: 1_700_000_000_000 + nonce,
+            expires_at_unix_ms: 1_700_000_900_000,
+            status,
+            observed_tx_hash: None,
+            last_note: None,
+        }
+    }
+
+    #[test]
+    fn legacy_v1_db_backfills_secondary_indexes_and_warm_reopen_is_current() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy_v1.redb");
+        let submitter_mixed = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+        let submitter_lower = "0xabcdef0123456789abcdef0123456789abcdef01";
+
+        // Create a genuine legacy v1 database with ONLY `hpm_signing_intents_v1`.
+        {
+            let db = Database::create(&path).expect("raw create");
+            let wtxn = db.begin_write().expect("begin write");
+            {
+                let mut tbl = wtxn.open_table(SIGNING_INTENTS_TABLE).expect("open table");
+                for (id, nonce, status) in [
+                    (
+                        "legacy_confirmed",
+                        1,
+                        SigningIntentStatus::BroadcastConfirmed,
+                    ),
+                    (
+                        "legacy_pending",
+                        2,
+                        SigningIntentStatus::HandedOffToExternalWallet,
+                    ),
+                    ("legacy_expired", 3, SigningIntentStatus::Expired),
+                ] {
+                    let rec = sample_record(id, submitter_mixed, nonce, status);
+                    let bytes = serde_json::to_vec(&rec).expect("encode");
+                    let _ = tbl.insert(id, bytes.as_slice()).expect("insert");
+                }
+            }
+            wtxn.commit().expect("commit");
+        }
+
+        // First open detects missing v2 schema and backfills indexes atomically.
+        {
+            let journal = SigningIntentJournal::open(&path).expect("open legacy db");
+            assert!(is_schema_current(&journal.db).expect("schema current"));
+            let pending = journal.list_pending_intents().expect("pending");
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                pending.first().map(|r| r.intent_id.as_str()),
+                Some("legacy_pending")
+            );
+
+            // Mixed-case vs lowercase submitter conflicts must both be caught in O(log N)!
+            assert!(matches!(
+                journal.record_prepared(sample_record(
+                    "dup_confirmed",
+                    submitter_lower,
+                    1,
+                    SigningIntentStatus::Prepared,
+                )),
+                Err(JournalError::DoubleBroadcastBlocked { .. })
+            ));
+            assert!(matches!(
+                journal.record_prepared(sample_record(
+                    "dup_pending",
+                    submitter_lower,
+                    2,
+                    SigningIntentStatus::Prepared,
+                )),
+                Err(JournalError::DoubleBroadcastBlocked { .. })
+            ));
+            // Expired legacy nonce #3 is NOT blocking, so a fresh intent succeeds.
+            let fresh = journal
+                .record_prepared(sample_record(
+                    "reuse_expired",
+                    submitter_lower,
+                    3,
+                    SigningIntentStatus::Prepared,
+                ))
+                .expect("reuse expired nonce");
+            assert_eq!(fresh.status, SigningIntentStatus::Prepared);
+        }
+
+        // Reopen is immediately on the current v2 schema fast path.
+        let reopened = SigningIntentJournal::open(&path).expect("warm reopen");
+        assert!(is_schema_current(&reopened.db).expect("warm schema current"));
+        assert_eq!(reopened.list_pending_intents().expect("pending").len(), 2);
+    }
+
+    #[test]
+    fn retiring_prior_intent_never_evicts_replacement_nonce_lease() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let journal = SigningIntentJournal::open(dir.path().join("lease.redb")).expect("open");
+        let submitter = "0x2222222222222222222222222222222222222222";
+
+        let _ = journal
+            .record_prepared(sample_record(
+                "intent_a",
+                submitter,
+                7,
+                SigningIntentStatus::Prepared,
+            ))
+            .expect("prepare A");
+        let _ = journal
+            .reconcile_nonce_observation(
+                "intent_a",
+                &NonceObservation {
+                    now_unix_ms: 1_700_000_010_000,
+                    account: AccountNonceObservation::Eoa {
+                        pending_nonce: 7,
+                        tx_at_leased_nonce: None,
+                    },
+                    wallet_feedback: WalletFeedback::Abandoned,
+                },
+            )
+            .expect("abandon A");
+
+        let _ = journal
+            .record_prepared(sample_record(
+                "intent_b",
+                submitter,
+                7,
+                SigningIntentStatus::Prepared,
+            ))
+            .expect("prepare B at freed nonce 7");
+
+        // Marking old intent_a Expired must NOT remove intent_b's active lease on nonce 7!
+        let _ = journal
+            .mark_expired("intent_a", 1_700_000_020_000, "cleanup old intent")
+            .expect("mark A expired");
+        assert!(matches!(
+            journal.record_prepared(sample_record(
+                "intent_c",
+                submitter,
+                7,
+                SigningIntentStatus::Prepared,
+            )),
+            Err(JournalError::DoubleBroadcastBlocked { intent_id, .. }) if intent_id == "intent_b"
+        ));
+    }
+
+    #[test]
+    fn legacy_v1_multiple_blocking_intents_same_nonce_preserve_every_lease() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy_multi_lease.redb");
+        let submitter = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+
+        // Authentic pre-v2 journal with ONLY `hpm_signing_intents_v1` containing two blocking
+        // intents for the same `(chain_id, submitter, nonce)` (possible in v1 via reconciliation
+        // or status-note updates after a prior abandon).
+        {
+            let db = Database::create(&path).expect("raw create");
+            let wtxn = db.begin_write().expect("begin write");
+            {
+                let mut tbl = wtxn.open_table(SIGNING_INTENTS_TABLE).expect("open table");
+                for (id, status) in [
+                    ("legacy_a", SigningIntentStatus::ReconcilingOnChain),
+                    ("legacy_b", SigningIntentStatus::Prepared),
+                ] {
+                    let rec = sample_record(id, submitter, 9, status);
+                    let bytes = serde_json::to_vec(&rec).expect("encode");
+                    let _ = tbl.insert(id, bytes.as_slice()).expect("insert");
+                }
+            }
+            wtxn.commit().expect("commit");
+        }
+
+        let journal = SigningIntentJournal::open(&path).expect("migrate legacy db");
+        assert!(is_schema_current(&journal.db).expect("schema current"));
+        assert_eq!(journal.list_pending_intents().expect("pending").len(), 2);
+
+        // Retiring legacy_a must NOT release legacy_b's active lease on nonce #9!
+        let _ = journal
+            .mark_expired("legacy_a", 1_700_000_050_000, "retire legacy_a")
+            .expect("expire legacy_a");
+        assert!(matches!(
+            journal.record_prepared(sample_record(
+                "new_intent_c",
+                "0xabcdef0123456789abcdef0123456789abcdef01",
+                9,
+                SigningIntentStatus::Prepared,
+            )),
+            Err(JournalError::DoubleBroadcastBlocked { intent_id, .. }) if intent_id == "legacy_b"
+        ));
+
+        // Only after legacy_b is also retired may nonce #9 be reused.
+        let _ = journal
+            .mark_expired("legacy_b", 1_700_000_060_000, "retire legacy_b")
+            .expect("expire legacy_b");
+        let reused = journal
+            .record_prepared(sample_record(
+                "new_intent_c",
+                "0xabcdef0123456789abcdef0123456789abcdef01",
+                9,
+                SigningIntentStatus::Prepared,
+            ))
+            .expect("reuse after both retired");
+        assert_eq!(reused.intent_id, "new_intent_c");
+    }
+
+    #[test]
+    fn rollback_v1_writer_insert_and_inplace_mutation_rebackfill_on_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rollback_drift.redb");
+        let submitter = "0x3333333333333333333333333333333333333333";
+
+        // 1. Initialize v2 journal with one pending intent.
+        {
+            let journal = SigningIntentJournal::open(&path).expect("open v2");
+            let _ = journal
+                .record_prepared(sample_record(
+                    "v2_intent",
+                    submitter,
+                    1,
+                    SigningIntentStatus::Prepared,
+                ))
+                .expect("prepare v2_intent");
+        }
+
+        // 2. Simulate an older v1 binary mutating `v2_intent` in-place (same row count!) to
+        //    `BroadcastConfirmed` without updating v2 secondary tables.
+        {
+            let db = Database::open(&path).expect("raw v1 open");
+            let wtxn = db.begin_write().expect("v1 write");
+            {
+                let mut tbl = wtxn.open_table(SIGNING_INTENTS_TABLE).expect("open table");
+                let mut rec = sample_record(
+                    "v2_intent",
+                    submitter,
+                    1,
+                    SigningIntentStatus::BroadcastConfirmed,
+                );
+                rec.observed_tx_hash = Some(String::from(
+                    "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ));
+                let bytes = serde_json::to_vec(&rec).expect("encode");
+                let _ = tbl.insert("v2_intent", bytes.as_slice()).expect("insert");
+            }
+            wtxn.commit().expect("commit");
+        }
+
+        // Reopening with v2 MUST detect the same-cardinality pending-row fingerprint drift!
+        {
+            let journal = SigningIntentJournal::open(&path).expect("reopen after v1 mutation");
+            assert!(is_schema_current(&journal.db).expect("current after repair"));
+            assert_eq!(
+                journal.list_pending_intents().expect("pending empty").len(),
+                0
+            );
+            assert!(matches!(
+                journal.record_prepared(sample_record(
+                    "dup_after_v1_confirm",
+                    submitter,
+                    1,
+                    SigningIntentStatus::Prepared,
+                )),
+                Err(JournalError::DoubleBroadcastBlocked { intent_id, .. }) if intent_id == "v2_intent"
+            ));
+        }
+
+        // 3. Simulate an older v1 binary inserting a brand-new pending intent at nonce #2 without
+        //    updating v2 secondary tables or metadata counts.
+        {
+            let db = Database::open(&path).expect("raw v1 open 2");
+            let wtxn = db.begin_write().expect("v1 write 2");
+            {
+                let mut tbl = wtxn.open_table(SIGNING_INTENTS_TABLE).expect("open table");
+                let rec = sample_record(
+                    "v1_inserted_after_rollback",
+                    submitter,
+                    2,
+                    SigningIntentStatus::HandedOffToExternalWallet,
+                );
+                let bytes = serde_json::to_vec(&rec).expect("encode");
+                let _ = tbl
+                    .insert("v1_inserted_after_rollback", bytes.as_slice())
+                    .expect("insert");
+            }
+            wtxn.commit().expect("commit");
+        }
+
+        // Reopening with v2 MUST detect the count drift in O(1), re-backfill, surface the pending
+        // intent, AND block double-broadcast on nonce #2!
+        let journal = SigningIntentJournal::open(&path).expect("reopen after v1 insert");
+        assert!(is_schema_current(&journal.db).expect("current after insert repair"));
+        let pending = journal.list_pending_intents().expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending.first().map(|r| r.intent_id.as_str()),
+            Some("v1_inserted_after_rollback")
+        );
+        assert!(matches!(
+            journal.record_prepared(sample_record(
+                "dup_v1_nonce_2",
+                submitter,
+                2,
+                SigningIntentStatus::Prepared,
+            )),
+            Err(JournalError::DoubleBroadcastBlocked { intent_id, .. })
+                if intent_id == "v1_inserted_after_rollback"
+        ));
+    }
+
+    #[test]
+    fn corrupt_v1_row_fails_closed_without_writing_v2_schema_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("corrupt_v1.redb");
+
+        {
+            let db = Database::create(&path).expect("raw create");
+            let wtxn = db.begin_write().expect("begin write");
+            {
+                let mut tbl = wtxn.open_table(SIGNING_INTENTS_TABLE).expect("open table");
+                let _ = tbl
+                    .insert("bad_row", b"{not valid json".as_slice())
+                    .expect("insert");
+            }
+            wtxn.commit().expect("commit");
+        }
+
+        let err = SigningIntentJournal::open(&path).expect_err("corrupt v1 row must fail closed");
+        assert!(matches!(err, JournalError::Codec(_)));
+
+        // Because the migration write transaction rolled back, schema must still NOT be marked v2.
+        let raw_db = Database::open(&path).expect("raw reopen");
+        assert!(!is_schema_current(&raw_db).expect("still not v2"));
     }
 }

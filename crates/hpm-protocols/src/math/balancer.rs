@@ -1718,21 +1718,49 @@ mod bpool_tests {
                 );
             }
         }
-        // Underflow parity when base is tiny (x = WAD - 1) and exponent is fractional.
-        assert_eq!(
-            res_key(bpool_pow(U256::ONE, U256::from(500_000_000_000_000_000u64))),
-            res_key(ref_bpool_pow(
-                U256::ONE,
-                U256::from(500_000_000_000_000_000u64)
-            )),
-            "bpool_pow fractional underflow must match reference"
+        assert_bpool_pow_u256_fallbacks();
+    }
+
+    fn assert_bpool_pow_u256_fallbacks() {
+        // Exercise the exact `bpool_pow_fractional_u128` -> U256 fallback path (`coefficient * x >
+        // u128::MAX` at step 345, 1,118 U256 iterations vs 1,996,482 iterations for `base = 1`,
+        // which does not underflow), plus tiny-base `base = 1` and `exponent > u128::MAX`
+        // fractional fallback parity.
+        let fallback_base = U256::from(10_000_000_000_000_000u64); // 0.01 * WAD
+        let half_wad = U256::from(500_000_000_000_000_000u64);
+        assert!(
+            bpool_pow_fractional_u128(10_000_000_000_000_000u128, 500_000_000_000_000_000u128)
+                .is_none(),
+            "0.01 * WAD with 0.5 exponent must exercise the u128 -> U256 fractional fallback"
         );
-        // Overflow fallback when exponent > u128::MAX.
+        assert_eq!(
+            res_key(bpool_pow(fallback_base, half_wad)),
+            res_key(ref_bpool_pow(fallback_base, half_wad)),
+            "bpool_pow u128 -> U256 fractional fallback must match reference"
+        );
+        assert_eq!(
+            res_key(bpool_pow(U256::ONE, WAD - U256::ONE)),
+            res_key(ref_bpool_pow(U256::ONE, WAD - U256::ONE)),
+            "bpool_pow tiny-base fractional boundary must match reference"
+        );
+        // Overflow fallback when exponent > u128::MAX (both integer and fractional exponents).
         let huge_exp = (U256::from(u128::MAX) + U256::ONE) * WAD;
         assert_eq!(
             res_key(bpool_pow(WAD, huge_exp)),
             res_key(ref_bpool_pow(WAD, huge_exp)),
             "bpool_pow huge exponent fallback mismatch"
+        );
+        let huge_exp_frac = huge_exp + half_wad;
+        assert_eq!(
+            res_key(bpool_pow(
+                U256::from(666_666_666_666_666_667u64),
+                huge_exp_frac
+            )),
+            res_key(ref_bpool_pow(
+                U256::from(666_666_666_666_666_667u64),
+                huge_exp_frac
+            )),
+            "bpool_pow huge fractional exponent U256 fallback mismatch"
         );
     }
 

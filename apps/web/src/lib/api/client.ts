@@ -12,6 +12,7 @@ import {
   normalizePortfolioResponse,
   type HistoryResponse,
 } from "@/lib/api/adapters";
+import { invalidateLatestReviewCache } from "@/lib/api/workbenchCache";
 import {
   MAX_UINT64,
   MAX_UINT256,
@@ -284,6 +285,7 @@ export async function planHclSource(
     const waves = typeof data.wave_count === "number" ? data.wave_count : 0;
     const bundles = data.dag?.atomic_bundles?.length ?? 0;
     const planId = data.plan_id ?? "—";
+    invalidateLatestReviewCache();
     return {
       ok: true,
       source,
@@ -347,6 +349,7 @@ export async function simulateHclSource(
       typeof data.dual_valuation?.inefficiency_gap_bps === "number"
         ? data.dual_valuation.inefficiency_gap_bps
         : null;
+    invalidateLatestReviewCache();
     return {
       ok: true,
       source,

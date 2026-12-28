@@ -56,9 +56,15 @@ use hpm_flow::{
 use hpm_hcl::{CompileOptions, CompileOutcome, CompiledProgram, compile_str};
 use hpm_indexer::{
     CashflowDirection, DEFAULT_ACTIVE_BIN_WINDOW, DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
+<<<<<<< HEAD
     DeltaSyncEngine, DeltaSyncReport, IndexerStore, LazyPageCache, WalletDiscoveryReport,
     WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest,
     hydrate_candidate_pages_for_snapshot,
+=======
+    DeltaSyncEngine, DeltaSyncReport, IndexerStore, LazyPageCache, NonLogRefreshMode,
+    WalletDiscoveryReport, WalletDiscoveryRequest, WalletHistoryReport, WalletHistoryRequest,
+    discover_wallet_positions, hydrate_candidate_pages_for_snapshot, reconstruct_wallet_history,
+>>>>>>> origin/main
 };
 use hpm_lowering::{
     CANONICAL_PERMIT2_ADDRESS, CurveLiquidityAbi, CurveSelectorKind, LoweringPolicy,
@@ -892,7 +898,9 @@ impl HpmRuntime {
             .indexer_store
             .as_deref()
             .ok_or(RuntimeError::MissingComponent("indexer_store"))?;
-        let engine = DeltaSyncEngine::new(erpc, store, self.config.delta_sync);
+        // Callers get the head snapshot and nothing else, so state is read once, at the head.
+        let engine = DeltaSyncEngine::new(erpc, store, self.config.delta_sync)
+            .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly);
         Ok(engine.sync_to_head(chain).await?)
     }
 

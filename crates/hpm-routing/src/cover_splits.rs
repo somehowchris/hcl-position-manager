@@ -6,12 +6,11 @@
 )]
 
 use alloy_primitives::U256;
-use hpm_pool_state::PoolSnapshot;
 use smallvec::SmallVec;
 
 use crate::error::RoutingError;
 use crate::num::u256_mul_div_floor;
-use crate::replay::{ProbeOutput, ShapeProbe, SplitShape};
+use crate::replay::{ProbeOutput, ShapeProbe, SnapshotView, SplitShape};
 use crate::subgraph::CandidatePath;
 
 /// At small scales, include every unit. At larger scales, cap the number of point quotes per path.
@@ -73,7 +72,7 @@ pub(super) struct GridOutcome {
 }
 
 pub(super) fn search_cover_splits(
-    snapshot: &PoolSnapshot,
+    view: SnapshotView<'_>,
     paths: &[CandidatePath],
     path_caps: &[Option<U256>],
     target: CoverTarget,
@@ -97,7 +96,8 @@ pub(super) fn search_cover_splits(
             paths: core::iter::once(path.clone()).collect(),
             weights: smallvec::smallvec![1],
         };
-        let mut probe = ShapeProbe::new(snapshot, &shape).with_hop_slippage(target.slippage_bps);
+        let mut probe =
+            ShapeProbe::new_in_view(view, &shape).with_hop_slippage(target.slippage_bps);
         let samples = if exact_grid {
             high
         } else {

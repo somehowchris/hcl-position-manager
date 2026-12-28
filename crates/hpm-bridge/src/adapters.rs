@@ -513,6 +513,14 @@ impl BridgeQuote {
         now_unix_secs: u64,
     ) -> Result<(), BridgeError> {
         req.validate()?;
+        self.validate_against_validated_req(req, now_unix_secs)
+    }
+
+    fn validate_against_validated_req(
+        &self,
+        req: &BridgeQuoteRequest,
+        now_unix_secs: u64,
+    ) -> Result<(), BridgeError> {
         if !req.allowed_bridges.contains(self.protocol) {
             return Err(BridgeError::QuoteConstraintViolated {
                 protocol: self.protocol,
@@ -601,6 +609,73 @@ impl BridgeQuote {
         }
         Ok(())
     }
+
+    #[inline]
+    fn is_valid_for_selection(
+        &self,
+        req: &BridgeQuoteRequest,
+        now_unix_secs: u64,
+        min_required_out: Option<U256>,
+    ) -> bool {
+        if !req.allowed_bridges.contains(self.protocol)
+            || self.p95_secs > req.max_latency_secs
+            || self.fill_deadline_ts <= now_unix_secs
+            || self.src_chain != req.src_chain
+            || self.dst_chain != req.dst_chain
+            || self.execution_calls.is_empty()
+            || self.amount_in != req.amount_in
+            || self.min_amount_out.is_zero()
+            || self.expected_amount_out < self.min_amount_out
+            || self.expected_amount_out > self.amount_in
+            || self.src_contract.address.is_zero()
+            || self.dst_contract.address.is_zero()
+        {
+            return false;
+        }
+        if self.protocol == BridgeProtocol::CctpV2
+            && !matches!(
+                self.refund_semantics,
+                RefundSemantics::IrreversibleBurnManualRelayOnly { .. }
+            )
+        {
+            return false;
+        }
+        if self.amount_in.checked_sub(self.expected_amount_out) != Some(self.protocol_fee_asset) {
+            return false;
+        }
+        min_required_out.map_or_else(
+            || {
+                validate_fee_bps_bound(
+                    self.protocol,
+                    self.amount_in,
+                    self.min_amount_out,
+                    req.max_fee_bps,
+                )
+                .is_ok()
+            },
+            |floor| self.min_amount_out >= floor,
+        )
+    }
+}
+
+/// Precomputes the exact minimum `min_amount_out` satisfying
+/// `(amount_in - min_amount_out) * BPS_DENOMINATOR <= amount_in * max_fee_bps` whenever
+/// `amount_in * BPS_DENOMINATOR` does not overflow `U256`.
+#[inline]
+fn precompute_min_required_out(amount_in: U256, max_fee_bps: u16) -> Option<U256> {
+    if amount_in.bit_len() <= 112
+        && let Ok(amount_u128) = u128::try_from(amount_in)
+    {
+        let max_fee = amount_u128
+            .checked_mul(u128::from(max_fee_bps))?
+            .checked_div(u128::from(BPS_DENOMINATOR))?;
+        return Some(U256::from(amount_u128.checked_sub(max_fee)?));
+    }
+    // Verify worst-case `(amount_in - min_out) * BPS_DENOMINATOR` cannot overflow `U256`.
+    let _ = amount_in.checked_mul(U256::from(BPS_DENOMINATOR))?;
+    let rhs = amount_in.checked_mul(U256::from(max_fee_bps))?;
+    let max_fee = rhs.checked_div(U256::from(BPS_DENOMINATOR))?;
+    amount_in.checked_sub(max_fee)
 }
 
 fn validate_fee_bps_bound(
@@ -609,6 +684,44 @@ fn validate_fee_bps_bound(
     min_amount_out: U256,
     max_fee_bps: u16,
 ) -> Result<(), BridgeError> {
+    if amount_in.bit_len() <= 112
+        && let (Ok(amount_u128), Ok(min_u128)) =
+            (u128::try_from(amount_in), u128::try_from(min_amount_out))
+    {
+        let worst_fee =
+            amount_u128
+                .checked_sub(min_u128)
+                .ok_or(BridgeError::QuoteConstraintViolated {
+                    protocol,
+                    detail: Cow::Borrowed("min_amount_out exceeds amount_in"),
+                })?;
+        let lhs = worst_fee.checked_mul(u128::from(BPS_DENOMINATOR)).ok_or(
+            BridgeError::QuoteConstraintViolated {
+                protocol,
+                detail: Cow::Borrowed("fee numerator overflow"),
+            },
+        )?;
+        let rhs = amount_u128.checked_mul(u128::from(max_fee_bps)).ok_or(
+            BridgeError::QuoteConstraintViolated {
+                protocol,
+                detail: Cow::Borrowed("fee denominator overflow"),
+            },
+        )?;
+        if lhs > rhs {
+            let observed_u128 = lhs
+                .checked_add(amount_u128.saturating_sub(1))
+                .and_then(|n| n.checked_div(amount_u128))
+                .unwrap_or_else(|| u128::from(u32::MAX));
+            let observed_bps = u32::try_from(observed_u128).unwrap_or(u32::MAX);
+            return Err(BridgeError::FeeExceedsMaxBps {
+                protocol,
+                observed_bps,
+                max_fee_bps,
+            });
+        }
+        return Ok(());
+    }
+
     let worst_fee =
         amount_in
             .checked_sub(min_amount_out)
@@ -735,7 +848,7 @@ impl BridgeAdapter {
             Self::SuperchainErc20 => build_superchain_erc20_quote(req, params)?,
             Self::NativeOpStack => build_native_op_stack_quote(req, params)?,
         };
-        quote.validate(req, params.now_unix_secs)?;
+        quote.validate_against_validated_req(req, params.now_unix_secs)?;
         Ok(quote)
     }
 }
@@ -784,6 +897,30 @@ pub const fn hyperlane_domain(chain: Chain) -> u32 {
     }
 }
 
+#[inline]
+fn is_better_quote(candidate: &BridgeQuote, current: &BridgeQuote) -> bool {
+    // Prefer highest min_amount_out, then lowest native_msg_fee_wei, then lowest p95_secs,
+    // then canonical protocol order.
+    match candidate.min_amount_out.cmp(&current.min_amount_out) {
+        core::cmp::Ordering::Greater => true,
+        core::cmp::Ordering::Less => false,
+        core::cmp::Ordering::Equal => {
+            match candidate
+                .native_msg_fee_wei
+                .cmp(&current.native_msg_fee_wei)
+            {
+                core::cmp::Ordering::Less => true,
+                core::cmp::Ordering::Greater => false,
+                core::cmp::Ordering::Equal => match candidate.p95_secs.cmp(&current.p95_secs) {
+                    core::cmp::Ordering::Less => true,
+                    core::cmp::Ordering::Greater => false,
+                    core::cmp::Ordering::Equal => candidate.protocol < current.protocol,
+                },
+            }
+        }
+    }
+}
+
 /// Deterministically selects the best valid [`BridgeQuote`] from `candidates` obeying `req`'s
 /// `max_fee_bps`, `max_latency_secs`, and `allowed_bridges`.
 ///
@@ -799,30 +936,19 @@ pub fn select_best_bridge_quote<'a>(
     now_unix_secs: u64,
 ) -> Result<&'a BridgeQuote, BridgeError> {
     req.validate()?;
+    let min_required_out = precompute_min_required_out(req.amount_in, req.max_fee_bps);
     let mut best: Option<&'a BridgeQuote> = None;
     for candidate in candidates {
-        if candidate.validate(req, now_unix_secs).is_err() {
+        // O(1) dominance pruning: a candidate that cannot beat the already-validated best can
+        // never win, so skip full constraint validation completely.
+        if let Some(current) = best
+            && !is_better_quote(candidate, current)
+        {
             continue;
         }
-        best = best.map_or(Some(candidate), |current| {
-            // Prefer highest min_amount_out, then lowest native_msg_fee_wei, then lowest p95_secs,
-            // then canonical protocol order.
-            let better = candidate.min_amount_out > current.min_amount_out
-                || (candidate.min_amount_out == current.min_amount_out
-                    && candidate.native_msg_fee_wei < current.native_msg_fee_wei)
-                || (candidate.min_amount_out == current.min_amount_out
-                    && candidate.native_msg_fee_wei == current.native_msg_fee_wei
-                    && candidate.p95_secs < current.p95_secs)
-                || (candidate.min_amount_out == current.min_amount_out
-                    && candidate.native_msg_fee_wei == current.native_msg_fee_wei
-                    && candidate.p95_secs == current.p95_secs
-                    && candidate.protocol < current.protocol);
-            if better {
-                Some(candidate)
-            } else {
-                Some(current)
-            }
-        });
+        if candidate.is_valid_for_selection(req, now_unix_secs, min_required_out) {
+            best = Some(candidate);
+        }
     }
     best.ok_or(BridgeError::NoFeasibleCorridor {
         src_chain: req.src_chain,
@@ -1849,4 +1975,297 @@ fn build_native_op_stack_quote(
         refund_semantics: RefundSemantics::CanonicalRollupFinality,
         execution_calls: calls,
     })
+}
+
+#[cfg(test)]
+mod selection_parity_tests {
+    use super::*;
+    use alloy_primitives::address;
+    use hpm_domain::AssetId;
+
+    fn sample_quote(
+        protocol: BridgeProtocol,
+        amount_in: U256,
+        min_amount_out: U256,
+        native_msg_fee_wei: U256,
+        p95_secs: u64,
+        fill_deadline_ts: u64,
+    ) -> BridgeQuote {
+        let refund_semantics = if protocol == BridgeProtocol::CctpV2 {
+            RefundSemantics::IrreversibleBurnManualRelayOnly {
+                sla_timeout_ts: fill_deadline_ts.saturating_add(1800),
+            }
+        } else {
+            RefundSemantics::CanonicalRollupFinality
+        };
+        BridgeQuote {
+            protocol,
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            src_contract: VerifiedBridgeContractRef {
+                chain: Chain::EthereumMainnet,
+                address: address!("1111111111111111111111111111111111111111"),
+                manifest_id: Cow::Borrowed("test_src"),
+            },
+            dst_contract: VerifiedBridgeContractRef {
+                chain: Chain::Base,
+                address: address!("2222222222222222222222222222222222222222"),
+                manifest_id: Cow::Borrowed("test_dst"),
+            },
+            amount_in,
+            expected_amount_out: min_amount_out,
+            min_amount_out,
+            protocol_fee_asset: amount_in.saturating_sub(min_amount_out),
+            native_msg_fee_wei,
+            src_gas_estimate: 150_000,
+            dst_claim_gas_estimate: 100_000,
+            latency_class: BridgeLatencyClass::InstantIntent,
+            p50_secs: p95_secs / 2,
+            p95_secs,
+            fill_deadline_ts,
+            refund_semantics,
+            execution_calls: vec![BridgeCallSpec {
+                target: address!("1111111111111111111111111111111111111111"),
+                value: U256::ZERO,
+                calldata: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                description: Cow::Borrowed("test-call"),
+            }],
+        }
+    }
+
+    #[test]
+    fn selection_matches_full_validate_across_bit_widths_and_boundaries() {
+        let now = 1_700_000_000_u64;
+        let amounts = [
+            U256::from(10_000_u64),
+            U256::from(999_999_999_999_u64),
+            (U256::from(1_u64) << 112) - U256::from(1_u64),
+            U256::from(1_u64) << 112,
+            U256::from(1_u64) << 200,
+            U256::MAX - U256::from(10_u64),
+        ];
+        for amount_in in amounts {
+            for max_fee_bps in [0_u16, 1, 37, 250, 10_000] {
+                let req = BridgeQuoteRequest {
+                    src_chain: Chain::EthereumMainnet,
+                    dst_chain: Chain::Base,
+                    src_asset: AssetId::erc20(
+                        Chain::EthereumMainnet,
+                        address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                    ),
+                    dst_asset: AssetId::erc20(
+                        Chain::Base,
+                        address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+                    ),
+                    amount_in,
+                    sender: address!("3333333333333333333333333333333333333333"),
+                    recipient: address!("4444444444444444444444444444444444444444"),
+                    max_fee_bps,
+                    max_latency_secs: 600,
+                    allowed_bridges: BridgeMask::ALL,
+                    cctp_mode: CctpRelayMode::RpcOnlyExternalRelayerObserver,
+                };
+                let floor = precompute_min_required_out(amount_in, max_fee_bps);
+                let boundary = floor.unwrap_or(amount_in);
+                let candidates = [
+                    // Invalid dominant candidate (expired) must not shadow valid runner-up.
+                    sample_quote(
+                        BridgeProtocol::AcrossV3,
+                        amount_in,
+                        amount_in,
+                        U256::ZERO,
+                        10,
+                        now,
+                    ),
+                    // Exact boundary candidate.
+                    sample_quote(
+                        BridgeProtocol::CctpV2,
+                        amount_in,
+                        boundary,
+                        U256::from(5_u64),
+                        120,
+                        now + 600,
+                    ),
+                    // Just below boundary (rejected when floor > 1).
+                    sample_quote(
+                        BridgeProtocol::StargateV2,
+                        amount_in,
+                        boundary.saturating_sub(U256::from(1_u64)),
+                        U256::ZERO,
+                        60,
+                        now + 600,
+                    ),
+                    // Same min_amount_out as boundary, better native fee & latency.
+                    sample_quote(
+                        BridgeProtocol::Hyperlane,
+                        amount_in,
+                        boundary,
+                        U256::from(1_u64),
+                        90,
+                        now + 600,
+                    ),
+                ];
+
+                for quote in &candidates {
+                    assert_eq!(
+                        quote.is_valid_for_selection(&req, now, floor),
+                        quote.validate(&req, now).is_ok(),
+                        "parity mismatch for amount_in={amount_in}, max_fee_bps={max_fee_bps}"
+                    );
+                }
+
+                let selected = select_best_bridge_quote(&candidates, &req, now).ok();
+                let reference = candidates
+                    .iter()
+                    .filter(|q| q.validate(&req, now).is_ok())
+                    .min_by(|a, b| {
+                        b.min_amount_out
+                            .cmp(&a.min_amount_out)
+                            .then_with(|| a.native_msg_fee_wei.cmp(&b.native_msg_fee_wei))
+                            .then_with(|| a.p95_secs.cmp(&b.p95_secs))
+                            .then_with(|| a.protocol.cmp(&b.protocol))
+                    });
+                assert_eq!(selected, reference);
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies all 14 single-constraint invalidation mutants plus fee error parity"
+    )]
+    fn adversarial_invalid_constraints_and_fee_error_parity_match_validate() {
+        let now = 1_700_000_000_u64;
+        let amount = U256::from(100_000_u64);
+        let req = BridgeQuoteRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            src_asset: AssetId::erc20(
+                Chain::EthereumMainnet,
+                address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+            ),
+            dst_asset: AssetId::erc20(
+                Chain::Base,
+                address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+            ),
+            amount_in: amount,
+            sender: address!("3333333333333333333333333333333333333333"),
+            recipient: address!("4444444444444444444444444444444444444444"),
+            max_fee_bps: 100,
+            max_latency_secs: 600,
+            allowed_bridges: BridgeMask(
+                BridgeMask::single(BridgeProtocol::AcrossV3).0
+                    | BridgeMask::single(BridgeProtocol::CctpV2).0,
+            ),
+            cctp_mode: CctpRelayMode::RpcOnlyExternalRelayerObserver,
+        };
+        let floor = precompute_min_required_out(req.amount_in, req.max_fee_bps);
+        let base = sample_quote(
+            BridgeProtocol::AcrossV3,
+            amount,
+            U256::from(99_500_u64),
+            U256::from(10_u64),
+            120,
+            now + 600,
+        );
+        assert!(base.is_valid_for_selection(&req, now, floor));
+        assert!(base.validate(&req, now).is_ok());
+
+        let mut mutants = Vec::new();
+        let mut m = base.clone();
+        m.protocol = BridgeProtocol::StargateV2; // disallowed by mask
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.src_chain = Chain::Optimism;
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.dst_chain = Chain::ArbitrumOne;
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.src_contract.address = Address::ZERO;
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.dst_contract.address = Address::ZERO;
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.amount_in = amount.saturating_add(U256::from(1_u64));
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.min_amount_out = U256::ZERO;
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.expected_amount_out = m.min_amount_out.saturating_sub(U256::from(1_u64));
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.expected_amount_out = amount.saturating_add(U256::from(1_u64));
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.protocol_fee_asset = m.protocol_fee_asset.saturating_add(U256::from(1_u64));
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.p95_secs = 601;
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.fill_deadline_ts = now;
+        mutants.push(m);
+
+        let mut m = base.clone();
+        m.execution_calls.clear();
+        mutants.push(m);
+
+        let mut m = base;
+        m.protocol = BridgeProtocol::CctpV2;
+        m.refund_semantics = RefundSemantics::CanonicalRollupFinality;
+        mutants.push(m);
+
+        for (idx, bad) in mutants.iter().enumerate() {
+            assert!(
+                !bad.is_valid_for_selection(&req, now, floor),
+                "mutant #{idx} must be rejected by is_valid_for_selection"
+            );
+            assert!(
+                bad.validate(&req, now).is_err(),
+                "mutant #{idx} must be rejected by validate"
+            );
+        }
+
+        // Exact error parity between u128 fast path and U256 reference math on fee violations
+        // (including min_amount_out > amount_in and > u128::MAX).
+        let err_wide_min = validate_fee_bps_bound(
+            BridgeProtocol::AcrossV3,
+            U256::from(100_u64),
+            U256::from(1_u64).wrapping_shl(130),
+            50,
+        );
+        assert!(matches!(
+            err_wide_min,
+            Err(BridgeError::QuoteConstraintViolated { .. })
+        ));
+        let err_bps = validate_fee_bps_bound(
+            BridgeProtocol::AcrossV3,
+            U256::from(10_000_u64),
+            U256::from(9_899_u64),
+            100,
+        );
+        assert!(matches!(
+            err_bps,
+            Err(BridgeError::FeeExceedsMaxBps {
+                protocol: BridgeProtocol::AcrossV3,
+                observed_bps: 101,
+                max_fee_bps: 100,
+            })
+        ));
+    }
 }

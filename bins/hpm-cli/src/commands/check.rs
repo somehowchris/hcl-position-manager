@@ -60,14 +60,15 @@ pub fn run(
     global_format: OutputFormat,
     style: TerminalStyle,
 ) -> Result<(), CliError> {
-    let regs = WorkspaceRegistries::load(workspace_root)?;
     let source_text =
         fs::read_to_string(&args.file).map_err(|e| CliError::io("read HCL strategy file", e))?;
     let file_display = format!("{}", args.file.display());
     let source = SourceFile::new(FileId(0), file_display.as_str(), source_text.as_str())?;
+    let input_bindings = parse_var_bindings(&args.vars)?;
 
+    let regs = WorkspaceRegistries::load_for_strategy_source(workspace_root, source_text.as_str())?;
     let mut opts = regs.protocols.build_compile_options(CompileMode::Check);
-    opts.input_bindings = parse_var_bindings(&args.vars)?;
+    opts.input_bindings = input_bindings;
 
     let outcome = compile_source(&source, Some(regs.contracts.as_ref()), &opts);
     let error_count = outcome
@@ -158,4 +159,128 @@ pub fn run(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::{CliTheme, ColorMode};
+
+    #[test]
+    fn check_fails_fast_on_missing_file_and_bad_var_without_touching_workspace() {
+        let broken_workspace = tempfile::tempdir().expect("tempdir");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+
+        // Missing file fails with CliError::Io (exit 7) before workspace/protocols loading.
+        let missing_args = CheckArgs {
+            file: broken_workspace.path().join("does-not-exist.hcl"),
+            vars: Vec::new(),
+            strict: false,
+            json: false,
+        };
+        let missing_err = run(
+            &missing_args,
+            Some(broken_workspace.path()),
+            OutputFormat::Human,
+            style,
+        )
+        .expect_err("missing file must fail fast");
+        assert!(matches!(missing_err, CliError::Io { .. }));
+        assert_eq!(missing_err.exit_code_u8(), 7);
+
+        // Invalid --var fails with CliError::Usage (exit 7) before workspace/protocols loading.
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").expect("write minimal.hcl");
+        let bad_var_args = CheckArgs {
+            file: existing_file,
+            vars: vec![String::from("BAD")],
+            strict: false,
+            json: false,
+        };
+        let bad_var_err = run(
+            &bad_var_args,
+            Some(broken_workspace.path()),
+            OutputFormat::Human,
+            style,
+        )
+        .expect_err("invalid --var must fail fast");
+        assert!(matches!(
+            bad_var_err,
+            CliError::Usage { ref detail } if detail.contains("invalid --var 'BAD'")
+        ));
+        assert_eq!(bad_var_err.exit_code_u8(), 7);
+    }
+
+    #[test]
+    fn check_fails_closed_on_tampered_transitive_protocol_dependency() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let contracts_dir = ws.path().join("contracts");
+        let protocols_dir = ws.path().join("protocols");
+        fs::create_dir_all(&contracts_dir).expect("mkdir contracts");
+        fs::create_dir_all(&protocols_dir).expect("mkdir protocols");
+        fs::write(
+            contracts_dir.join("manifest.toml"),
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\ncodehash_algorithm = \"keccak256\"\nverification_policy = \"strict\"\nstandards = []\ncontracts = []\n\n[verified_blocks]\n",
+        )
+        .expect("write contracts manifest");
+
+        let b_good = "# clean transitive dep\n";
+        let b_sha = hpm_protocols::hcl_modules::sha256_hex(b_good.as_bytes());
+        let a_good = format!(
+            "module \"b\" {{\n  source = \"protocols/b.hcl\"\n  sha256 = \"sha256:{b_sha}\"\n}}\n"
+        );
+        let a_sha = hpm_protocols::hcl_modules::sha256_hex(a_good.as_bytes());
+        fs::write(protocols_dir.join("a.hcl"), &a_good).expect("write a.hcl");
+        fs::write(protocols_dir.join("b.hcl"), "# tampered transitive dep\n").expect("write b.hcl");
+        fs::write(
+            protocols_dir.join("manifest.toml"),
+            format!(
+                r#"schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_a"
+kind = "protocol"
+path = "protocols/a.hcl"
+version = "1.0.0"
+sha256 = "{a_sha}"
+depends_on = ["protocols/b.hcl"]
+protocols = []
+
+[[modules]]
+id = "mod_b"
+kind = "archetype"
+path = "protocols/b.hcl"
+version = "1.0.0"
+sha256 = "{b_sha}"
+depends_on = []
+protocols = []
+"#
+            ),
+        )
+        .expect("write protocols manifest");
+
+        let strategy_file = ws.path().join("strategy.hcl");
+        fs::write(
+            &strategy_file,
+            format!(
+                "module \"a\" {{\n  source = \"protocols/a.hcl\"\n  sha256 = \"sha256:{a_sha}\"\n}}\n"
+            ),
+        )
+        .expect("write strategy.hcl");
+
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        let args = CheckArgs {
+            file: strategy_file,
+            vars: Vec::new(),
+            strict: false,
+            json: false,
+        };
+        let err = run(&args, Some(ws.path()), OutputFormat::Human, style)
+            .expect_err("tampered transitive dependency must fail closed");
+        assert!(
+            matches!(err, CliError::Compile { ref detail } if detail.contains("mod_b")),
+            "expected CliError::Compile naming tampered transitive mod_b, got: {err:?}"
+        );
+    }
 }

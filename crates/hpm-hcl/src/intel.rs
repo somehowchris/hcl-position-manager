@@ -1716,6 +1716,7 @@ pub fn build_diagnostics(
         return Vec::new();
     }
     let mut syms: Option<DocumentSymbols> = None;
+    let mut top_blocks_order: Option<TopBlocksOrder> = None;
     let mut out = Vec::with_capacity(envelope.diagnostics.len());
 
     for (idx, diag) in envelope.diagnostics.iter().enumerate() {
@@ -1771,6 +1772,7 @@ pub fn build_diagnostics(
                 mapper,
                 arena,
                 &mut syms,
+                &mut top_blocks_order,
                 diag,
                 remapped_span,
                 catalog,
@@ -1836,6 +1838,7 @@ fn append_smart_quick_fixes(
     mapper: &Utf16Mapper<'_>,
     arena: &AstArena,
     syms_slot: &mut Option<DocumentSymbols>,
+    top_blocks_order: &mut Option<TopBlocksOrder>,
     diag: &Diagnostic,
     span: SourceSpan,
     catalog: Option<&ProtocolCatalogIndex>,
@@ -1872,7 +1875,8 @@ fn append_smart_quick_fixes(
         }
         DiagCode::E1002 => {
             // Unknown attribute key inside a block -> match against enclosing block's allowed attrs.
-            if let Some(enclosing) = find_enclosing_block(arena, start) {
+            let order = *top_blocks_order.get_or_insert_with(|| TopBlocksOrder::classify(arena));
+            if let Some(enclosing) = find_enclosing_block_with_order(arena, start, order) {
                 let allowed = allowed_attrs_for_block(enclosing.kind);
                 if let Some((best, dist)) = closest_match(bad_unquoted, allowed, 2) {
                     out.push(QuickFixDto {
@@ -1892,7 +1896,8 @@ fn append_smart_quick_fixes(
         }
         DiagCode::E1003 => {
             // Missing required attribute -> insert scaffold inside enclosing block before `}`.
-            if let Some(enclosing) = find_enclosing_block(arena, start)
+            let order = *top_blocks_order.get_or_insert_with(|| TopBlocksOrder::classify(arena));
+            if let Some(enclosing) = find_enclosing_block_with_order(arena, start, order)
                 && let Some(missing_attr) = extract_backticked_after(&diag.message, "requires")
                     .or_else(|| extract_backticked_after(&diag.message, "missing"))
             {
@@ -3637,7 +3642,8 @@ fn hover_quoted_literal(
                     value: format!(
                         "{} ({} functions)",
                         contract.abi_path,
-                        contract.abi.functions.len()
+                        reg.contract_abi_ref(&cid)
+                            .map_or(0, |abi| abi.functions.len())
                     ),
                 },
                 HoverFactDto {
@@ -4228,40 +4234,323 @@ pub fn extract_ast_fallback_graph(
     extract_ast_fallback_graph_from_arena(&arena, mapper, diagnostics)
 }
 
+#[inline]
+fn summary_expr_string(arena: &AstArena, expr_id: ExprId) -> Option<&str> {
+    let expr = arena.get_expr(expr_id)?;
+    if let ExprKind::String(sym) = expr.kind {
+        arena.resolve(sym)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn summary_traversal_leaf_sym(arena: &AstArena, expr_id: ExprId) -> Option<hpm_domain::Sym> {
+    let expr = arena.get_expr(expr_id)?;
+    match expr.kind {
+        ExprKind::Traversal { ops, .. } => {
+            let last = arena.traversal_ops(ops).last()?;
+            if let TraversalOpKind::GetAttr(sym) = last.kind {
+                Some(sym)
+            } else {
+                None
+            }
+        }
+        ExprKind::String(sym) | ExprKind::Var(sym) => Some(sym),
+        _ => None,
+    }
+}
+
+struct UniqueChains<'a> {
+    items: smallvec::SmallVec<[&'a str; 8]>,
+    overflow: Option<std::collections::HashSet<&'a str>>,
+}
+
+impl<'a> UniqueChains<'a> {
+    const LINEAR_CAP: usize = 32;
+
+    fn new() -> Self {
+        Self {
+            items: smallvec::SmallVec::new(),
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, chain: &'a str) {
+        if let Some(set) = self.overflow.as_mut() {
+            if set.insert(chain) {
+                self.items.push(chain);
+            }
+            return;
+        }
+        if self.items.contains(&chain) {
+            return;
+        }
+        self.items.push(chain);
+        if self.items.len() >= Self::LINEAR_CAP {
+            let mut set =
+                std::collections::HashSet::with_capacity(self.items.len().saturating_mul(2));
+            for &existing in &self.items {
+                set.insert(existing);
+            }
+            self.overflow = Some(set);
+        }
+    }
+
+    fn into_sorted_vec(mut self) -> Vec<String> {
+        self.items.sort_unstable();
+        self.items.into_iter().map(String::from).collect()
+    }
+}
+
+fn scan_use_summary_attrs<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+) -> (Option<&'a str>, Option<hpm_domain::Sym>) {
+    let mut chain: Option<&'a str> = None;
+    let mut parent: Option<hpm_domain::Sym> = None;
+    let mut template_expr: Option<ExprId> = None;
+    let mut seen_params = false;
+    let mut seen_template = false;
+
+    for &attr_id in arena.child_attrs(block.attrs) {
+        let Some(attr) = arena.get_attr(attr_id) else {
+            continue;
+        };
+        let Some(key) = arena.resolve(attr.key) else {
+            continue;
+        };
+        if !seen_params && key == "params" {
+            seen_params = true;
+            if let Some(expr) = arena.get_expr(attr.value)
+                && let ExprKind::Object(entries) = expr.kind
+            {
+                for entry in arena.object_entries(entries) {
+                    if let ObjectKeyKind::Ident(sym) = entry.key
+                        && let Some(k) = arena.resolve(sym)
+                    {
+                        if k == "chain"
+                            && let Some(c) = summary_expr_string(arena, entry.value)
+                        {
+                            chain = Some(c);
+                        } else if k == "parent" {
+                            parent = summary_traversal_leaf_sym(arena, entry.value);
+                        }
+                    }
+                }
+            }
+            if seen_template {
+                break;
+            }
+        } else if !seen_template && key == "template" {
+            seen_template = true;
+            template_expr = Some(attr.value);
+            if seen_params {
+                break;
+            }
+        }
+    }
+
+    if chain.is_none()
+        && let Some(expr_id) = template_expr
+        && let Some(tpl) = summary_expr_string(arena, expr_id)
+    {
+        if tpl.contains("_base") {
+            chain = Some("base");
+        } else if tpl.contains("_mainnet") {
+            chain = Some("mainnet");
+        } else if tpl.contains("_arbitrum") {
+            chain = Some("arbitrum");
+        } else if tpl.contains("_optimism") {
+            chain = Some("optimism");
+        }
+    }
+    (chain, parent)
+}
+
+#[inline]
+fn sym_bitset_insert(words: &mut [u64], sym: hpm_domain::Sym) {
+    if let Ok(idx) = usize::try_from(sym.0)
+        && let Some(slot) = words.get_mut(idx >> 6)
+    {
+        *slot |= 1u64 << (sym.0 & 63);
+    }
+}
+
+#[inline]
+fn sym_bitset_contains(words: &[u64], sym: hpm_domain::Sym) -> bool {
+    usize::try_from(sym.0).is_ok_and(|idx| {
+        words
+            .get(idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (sym.0 & 63))) != 0)
+    })
+}
+
+fn position_sym_word_len(arena: &AstArena) -> usize {
+    let mut max_sym: u32 = 0;
+    let mut has_pos = false;
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind == BlockKind::Position
+            && let Some(label) = arena.labels(block.labels).first()
+            && arena.resolve(label.value).is_some()
+        {
+            max_sym = max_sym.max(label.value.0);
+            has_pos = true;
+        }
+    }
+    if has_pos {
+        usize::try_from(max_sym)
+            .map_or(0, |m| m.saturating_add(1))
+            .saturating_add(63)
+            >> 6
+    } else {
+        0
+    }
+}
+
+fn populate_position_sym_bitset(arena: &AstArena, words: &mut [u64]) {
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind == BlockKind::Position
+            && let Some(label) = arena.labels(block.labels).first()
+            && arena.resolve(label.value).is_some()
+        {
+            sym_bitset_insert(words, label.value);
+        }
+    }
+}
+
+fn scan_position_summary_attrs<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+) -> (&'a str, Option<hpm_domain::Sym>) {
+    let mut chain_expr: Option<ExprId> = None;
+    let mut parent_expr: Option<ExprId> = None;
+    for &attr_id in arena.child_attrs(block.attrs) {
+        let Some(attr) = arena.get_attr(attr_id) else {
+            continue;
+        };
+        let Some(key) = arena.resolve(attr.key) else {
+            continue;
+        };
+        if chain_expr.is_none() && key == "chain" {
+            chain_expr = Some(attr.value);
+            if parent_expr.is_some() {
+                break;
+            }
+        } else if parent_expr.is_none() && key == "parent" {
+            parent_expr = Some(attr.value);
+            if chain_expr.is_some() {
+                break;
+            }
+        }
+    }
+    let chain = chain_expr
+        .and_then(|e| summary_expr_string(arena, e))
+        .unwrap_or("unknown");
+    let parent = parent_expr.and_then(|e| summary_traversal_leaf_sym(arena, e));
+    (chain, parent)
+}
+
+fn scan_action_summary_attrs<'a>(
+    arena: &'a AstArena,
+    block: &BlockNode,
+) -> (&'a str, Option<&'a str>, Option<hpm_domain::Sym>) {
+    let mut chain_expr: Option<ExprId> = None;
+    let mut src_expr: Option<ExprId> = None;
+    let mut dst_expr: Option<ExprId> = None;
+    let mut pos_expr: Option<ExprId> = None;
+    for &attr_id in arena.child_attrs(block.attrs) {
+        let Some(attr) = arena.get_attr(attr_id) else {
+            continue;
+        };
+        let Some(key) = arena.resolve(attr.key) else {
+            continue;
+        };
+        match key {
+            "chain" if chain_expr.is_none() => chain_expr = Some(attr.value),
+            "source_chain" if src_expr.is_none() => src_expr = Some(attr.value),
+            "dest_chain" if dst_expr.is_none() => dst_expr = Some(attr.value),
+            "position" if pos_expr.is_none() => pos_expr = Some(attr.value),
+            _ => {}
+        }
+    }
+    let chain = chain_expr
+        .and_then(|e| summary_expr_string(arena, e))
+        .or_else(|| src_expr.and_then(|e| summary_expr_string(arena, e)))
+        .unwrap_or("unknown");
+    let dest = dst_expr.and_then(|e| summary_expr_string(arena, e));
+    let pos = pos_expr.and_then(|e| summary_traversal_leaf_sym(arena, e));
+    (chain, dest, pos)
+}
+
+fn collect_overflow_position_names(arena: &AstArena) -> BTreeSet<&str> {
+    let mut set = BTreeSet::new();
+    for block in arena.blocks(&arena.top_blocks) {
+        if block.kind == BlockKind::Position
+            && let Some(name) = first_block_label(arena, block)
+        {
+            set.insert(name);
+        }
+    }
+    set
+}
+
 /// Extracts [`LiveGraphSummaryDto`] metrics directly from an already-parsed [`AstArena`].
 ///
 /// Matches [`extract_ast_fallback_graph_from_arena`]'s `.summary` without allocating per-block
 /// [`LiveGraphNodeDto`], [`LiveGraphEdgeDto`], or UTF-16 spans.
 #[must_use]
 pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSummaryDto {
-    let mut chains_set: BTreeSet<&str> = BTreeSet::new();
-    let mut position_ids: BTreeSet<&str> = BTreeSet::new();
+    const STACK_WORDS: usize = 256;
+    const MAX_BITSET_WORDS: usize = 1usize << 20;
 
-    for block in arena.blocks(&arena.top_blocks) {
-        if block.kind == BlockKind::Position
-            && let Some(name) = first_block_label(arena, block)
-        {
-            position_ids.insert(name);
-        }
+    let word_len = position_sym_word_len(arena);
+    let mut stack_words = [0u64; STACK_WORDS];
+    let mut heap_words = Vec::new();
+    let mut overflow_positions: Option<BTreeSet<&str>> = None;
+    let pos_words: &mut [u64] = if word_len <= STACK_WORDS {
+        stack_words.get_mut(..word_len).unwrap_or(&mut [])
+    } else if word_len <= MAX_BITSET_WORDS {
+        heap_words.resize(word_len, 0u64);
+        heap_words.as_mut_slice()
+    } else {
+        overflow_positions = Some(collect_overflow_position_names(arena));
+        &mut []
+    };
+    if overflow_positions.is_none() && word_len > 0 {
+        populate_position_sym_bitset(arena, pos_words);
     }
+    let has_position_sym = |sym: hpm_domain::Sym| -> bool {
+        overflow_positions.as_ref().map_or_else(
+            || sym_bitset_contains(pos_words, sym),
+            |set| arena.resolve(sym).is_some_and(|name| set.contains(name)),
+        )
+    };
 
+    let mut chains_acc = UniqueChains::new();
     let mut node_count = 0usize;
     let mut edge_count = 0usize;
     let mut position_count = 0usize;
     let mut action_count = 0usize;
 
     for block in arena.blocks(&arena.top_blocks) {
-        if first_block_label(arena, block).is_none() {
+        if arena
+            .labels(block.labels)
+            .first()
+            .and_then(|l| arena.resolve(l.value))
+            .is_none()
+        {
             continue;
         }
         match block.kind {
             BlockKind::Position => {
                 node_count = node_count.saturating_add(1);
                 position_count = position_count.saturating_add(1);
-                let chain = find_string_attr(arena, block, "chain").unwrap_or("unknown");
-                chains_set.insert(chain);
-                if let Some(parent_name) = find_traversal_leaf_attr_str(arena, block, "parent")
-                    && position_ids.contains(parent_name)
+                let (chain, parent_opt) = scan_position_summary_attrs(arena, block);
+                chains_acc.insert(chain);
+                if let Some(parent_sym) = parent_opt
+                    && has_position_sym(parent_sym)
                 {
                     edge_count = edge_count.saturating_add(1);
                 }
@@ -4269,10 +4558,10 @@ pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSum
             BlockKind::Use => {
                 node_count = node_count.saturating_add(1);
                 action_count = action_count.saturating_add(1);
-                let (chain_opt, parent_opt) = extract_use_params_hints_str(arena, block);
-                chains_set.insert(chain_opt.unwrap_or("unknown"));
-                if let Some(parent_name) = parent_opt
-                    && position_ids.contains(parent_name)
+                let (chain_opt, parent_opt) = scan_use_summary_attrs(arena, block);
+                chains_acc.insert(chain_opt.unwrap_or("unknown"));
+                if let Some(parent_sym) = parent_opt
+                    && has_position_sym(parent_sym)
                 {
                     edge_count = edge_count.saturating_add(1);
                 }
@@ -4281,20 +4570,18 @@ pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSum
                 node_count = node_count.saturating_add(1);
                 action_count = action_count.saturating_add(1);
                 let chain = find_string_attr(arena, block, "chain").unwrap_or("unknown");
-                chains_set.insert(chain);
+                chains_acc.insert(chain);
             }
             BlockKind::Action(_) => {
                 node_count = node_count.saturating_add(1);
                 action_count = action_count.saturating_add(1);
-                let chain = find_string_attr(arena, block, "chain")
-                    .or_else(|| find_string_attr(arena, block, "source_chain"))
-                    .unwrap_or("unknown");
-                chains_set.insert(chain);
-                if let Some(dest) = find_string_attr(arena, block, "dest_chain") {
-                    chains_set.insert(dest);
+                let (chain, dest_opt, pos_opt) = scan_action_summary_attrs(arena, block);
+                chains_acc.insert(chain);
+                if let Some(dest) = dest_opt {
+                    chains_acc.insert(dest);
                 }
-                if let Some(p) = find_traversal_leaf_attr_str(arena, block, "position")
-                    && position_ids.contains(p)
+                if let Some(pos_sym) = pos_opt
+                    && has_position_sym(pos_sym)
                 {
                     edge_count = edge_count.saturating_add(1);
                 }
@@ -4303,7 +4590,7 @@ pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSum
         }
     }
 
-    let chains: Vec<String> = chains_set.into_iter().map(String::from).collect();
+    let chains = chains_acc.into_sorted_vec();
     LiveGraphSummaryDto {
         node_count,
         edge_count,
@@ -4318,6 +4605,163 @@ pub fn extract_ast_fallback_summary_from_arena(arena: &AstArena) -> LiveGraphSum
         netted_flows: 0,
         merged_swaps: 0,
         eliminated_bridges: 0,
+    }
+}
+
+#[cfg(test)]
+mod fallback_summary_bitset_tests {
+    use super::*;
+
+    fn assert_summary_matches_full_graph(source: &str) -> AstArena {
+        let arena = parse_best_effort(source, None);
+        let mapper = Utf16Mapper::new(source);
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        let full = extract_ast_fallback_graph_from_arena(&arena, &mapper, &[]);
+        assert_eq!(summary, full.summary);
+        arena
+    }
+
+    #[test]
+    fn fallback_summary_matches_full_graph_on_normal_unknown_and_duplicate_blocks() {
+        let source = r#"
+workspace "demo" {
+  async_strategy = "sequential_source_first"
+}
+position "root_vault" {
+  chain = "base"
+}
+position "root_vault" {
+  chain = "base"
+  parent = position.root_vault
+}
+position "child_vault" {
+  chain = "ethereum"
+  parent = position.root_vault
+}
+position "orphan_vault" {
+  parent = position.does_not_exist
+}
+use "tpl_base_hint" {
+  template = "aave_v3_supply_base"
+  params = {
+    parent = position.root_vault
+  }
+}
+use "tpl_explicit_chain" {
+  template = "ignored_mainnet"
+  params = {
+    chain = "optimism",
+    parent = position.child_vault
+  }
+}
+read "spot_price" {
+  chain = "base"
+}
+read "untyped_read" {
+}
+swap "leg_a" {
+  chain = "base"
+  position = position.child_vault
+}
+bridge "cross_leg" {
+  source_chain = "ethereum"
+  dest_chain = "arbitrum"
+  position = position.does_not_exist
+}
+"#;
+        let arena = assert_summary_matches_full_graph(source);
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        assert_eq!(summary.position_count, 4);
+        assert_eq!(summary.action_count, 6);
+        assert_eq!(summary.edge_count, 5);
+        assert_eq!(
+            summary.chains,
+            vec!["arbitrum", "base", "ethereum", "optimism", "unknown"]
+        );
+
+        // Also verify parity under best-effort recovery of duplicate/malformed blocks.
+        let malformed = r#"
+position "ok_pos" {
+  chain = "base"
+}
+swap "dup_attr_block" {
+  chain = "base"
+  chain = "ignored"
+  position = position.ok_pos
+}
+use "broken_obj" {
+  template = "vault_arbitrum"
+  params = {
+    chain = "optimism",
+    parent = position.ok_pos
+  }
+}
+"#;
+        let _ = assert_summary_matches_full_graph(malformed);
+    }
+
+    #[test]
+    fn fallback_summary_matches_full_graph_at_6000_blocks_with_heap_bitset_promotion() {
+        let mut src = String::with_capacity(512 * 1024);
+        // 3,000 positions + 3,000 actions with unique string attributes so interned symbols > 16,384,
+        // forcing `position_sym_word_len(&arena) > STACK_WORDS (256)` heap bitset promotion.
+        for i in 0..3_000usize {
+            let chain = match i % 4 {
+                0 => "base",
+                1 => "ethereum",
+                2 => "arbitrum",
+                _ => "optimism",
+            };
+            let _ = writeln!(
+                src,
+                "position \"pos_{i}\" {{\n  chain = \"{chain}\"\n  note_a = \"sym_a_{i}\"\n  note_b = \"sym_b_{i}\"\n  note_c = \"sym_c_{i}\"\n  note_d = \"sym_d_{i}\"\n  note_e = \"sym_e_{i}\"\n}}"
+            );
+        }
+        for i in 0..3_000usize {
+            if i % 3 == 0 {
+                let _ = writeln!(
+                    src,
+                    "use \"use_{i}\" {{\n  template = \"vault_base\"\n  params = {{ parent = position.pos_{i} }}\n}}"
+                );
+            } else if i % 3 == 1 {
+                let _ = writeln!(
+                    src,
+                    "swap \"swap_{i}\" {{\n  chain = \"base\"\n  position = position.pos_{i}\n}}"
+                );
+            } else {
+                let _ = writeln!(
+                    src,
+                    "bridge \"br_{i}\" {{\n  source_chain = \"ethereum\"\n  dest_chain = \"base\"\n  position = position.missing_{i}\n}}"
+                );
+            }
+        }
+
+        let arena = assert_summary_matches_full_graph(&src);
+        assert!(
+            position_sym_word_len(&arena) > 256,
+            "expected > 16,384 interned symbols to exercise heap bitset fallback"
+        );
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        assert_eq!(summary.position_count, 3_000);
+        assert_eq!(summary.action_count, 3_000);
+        assert_eq!(summary.edge_count, 2_000);
+    }
+
+    #[test]
+    fn fallback_summary_promotes_unique_chains_above_linear_cap_with_exact_sorted_parity() {
+        let mut src = String::new();
+        for i in 0..64usize {
+            let _ = writeln!(src, "position \"p_{i}\" {{\n  chain = \"chain_{i:02}\"\n}}");
+            // Duplicate chain on every second block.
+            let _ = writeln!(
+                src,
+                "read \"r_{i}\" {{\n  chain = \"chain_{:02}\"\n}}",
+                i % 32
+            );
+        }
+        let arena = assert_summary_matches_full_graph(&src);
+        let summary = extract_ast_fallback_summary_from_arena(&arena);
+        assert_eq!(summary.chains.len(), 64);
     }
 }
 
@@ -4352,6 +4796,7 @@ pub fn extract_ast_fallback_graph_from_arena(
         }
     }
 
+    let diag_index = DiagnosticSpanIndex::new(diagnostics);
     let mut edge_seq = 0usize;
     let mut position_count = 0usize;
     let mut action_count = 0usize;
@@ -4361,7 +4806,7 @@ pub fn extract_ast_fallback_graph_from_arena(
             continue;
         };
         let span_dto = mapper.span_to_dto(block.span);
-        let (diag_sev, diag_count) = diagnostics_for_span(span_dto, diagnostics);
+        let (diag_sev, diag_count) = diag_index.query(span_dto);
         let state = if diag_sev == Some(DiagnosticSeverityDto::Error) {
             GraphNodeStateDto::Failed
         } else {
@@ -4585,6 +5030,187 @@ pub fn extract_ast_fallback_graph_from_arena(
     }
 }
 
+/// Leaf bucket size for [`DiagnosticSpanIndex`]'s max-end segment tree.
+const DIAG_SPAN_BUCKET: usize = 16;
+
+fn diag_end_eff(span: SpanDto) -> usize {
+    span.end_byte.max(span.start_byte.saturating_add(1))
+}
+
+fn is_diags_start_sorted(diagnostics: &[IntelDiagnosticDto]) -> bool {
+    diagnostics.windows(2).all(|w| match (w.first(), w.get(1)) {
+        (Some(a), Some(b)) => a.span.start_byte <= b.span.start_byte,
+        _ => true,
+    })
+}
+
+fn scan_diagnostics_slice(
+    slice: &[IntelDiagnosticDto],
+    start_byte: usize,
+    span_end_eff: usize,
+    acc: &mut (Option<DiagnosticSeverityDto>, usize),
+) {
+    for d in slice {
+        let overlaps = d.span.start_byte < span_end_eff && diag_end_eff(d.span) > start_byte;
+        if overlaps {
+            acc.1 = acc.1.saturating_add(1);
+            acc.0 = Some(match acc.0 {
+                Some(prev) if prev <= d.severity => prev,
+                _ => d.severity,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SpanOverlapQuery {
+    start_byte: usize,
+    end_eff: usize,
+    upper: usize,
+    max_buckets: usize,
+}
+
+/// Precomputed `O(D)` bucketed max-end tree over start-sorted diagnostics enabling `O(log D + k)`
+/// overlap queries even in the presence of wide file-spanning (`0..file_len`) diagnostics.
+struct DiagnosticSpanIndex<'a> {
+    diagnostics: &'a [IntelDiagnosticDto],
+    max_end_tree: Vec<usize>,
+    leaf_cap: usize,
+    is_start_sorted: bool,
+}
+
+impl<'a> DiagnosticSpanIndex<'a> {
+    fn new(diagnostics: &'a [IntelDiagnosticDto]) -> Self {
+        let is_start_sorted = is_diags_start_sorted(diagnostics);
+        if !is_start_sorted || diagnostics.len() <= DIAG_SPAN_BUCKET {
+            return Self {
+                diagnostics,
+                max_end_tree: Vec::new(),
+                leaf_cap: 0,
+                is_start_sorted,
+            };
+        }
+        let num_buckets = diagnostics.len().div_ceil(DIAG_SPAN_BUCKET);
+        let Some(leaf_cap) = num_buckets.checked_next_power_of_two() else {
+            return Self {
+                diagnostics,
+                max_end_tree: Vec::new(),
+                leaf_cap: 0,
+                is_start_sorted,
+            };
+        };
+        let Some(tree_len) = leaf_cap.checked_mul(2) else {
+            return Self {
+                diagnostics,
+                max_end_tree: Vec::new(),
+                leaf_cap: 0,
+                is_start_sorted,
+            };
+        };
+        let mut max_end_tree = vec![0usize; tree_len];
+        for b in 0..num_buckets {
+            let start = b.saturating_mul(DIAG_SPAN_BUCKET);
+            let end = start
+                .saturating_add(DIAG_SPAN_BUCKET)
+                .min(diagnostics.len());
+            let bucket_max = diagnostics
+                .get(start..end)
+                .unwrap_or(&[])
+                .iter()
+                .map(|d| diag_end_eff(d.span))
+                .max()
+                .unwrap_or(0);
+            if let Some(slot) = max_end_tree.get_mut(leaf_cap.saturating_add(b)) {
+                *slot = bucket_max;
+            }
+        }
+        for i in (1..leaf_cap).rev() {
+            let left = max_end_tree.get(i.saturating_mul(2)).copied().unwrap_or(0);
+            let right = max_end_tree
+                .get(i.saturating_mul(2).saturating_add(1))
+                .copied()
+                .unwrap_or(0);
+            if let Some(slot) = max_end_tree.get_mut(i) {
+                *slot = left.max(right);
+            }
+        }
+        Self {
+            diagnostics,
+            max_end_tree,
+            leaf_cap,
+            is_start_sorted,
+        }
+    }
+
+    fn query(&self, span: SpanDto) -> (Option<DiagnosticSeverityDto>, usize) {
+        if self.diagnostics.is_empty() {
+            return (None, 0);
+        }
+        let span_end_eff = diag_end_eff(span);
+        let mut acc = (None, 0usize);
+        if !self.is_start_sorted {
+            scan_diagnostics_slice(self.diagnostics, span.start_byte, span_end_eff, &mut acc);
+            return acc;
+        }
+        let upper = self
+            .diagnostics
+            .partition_point(|d| d.span.start_byte < span_end_eff);
+        if upper == 0 {
+            return (None, 0);
+        }
+        if self.max_end_tree.is_empty() {
+            scan_diagnostics_slice(
+                self.diagnostics.get(..upper).unwrap_or(&[]),
+                span.start_byte,
+                span_end_eff,
+                &mut acc,
+            );
+            return acc;
+        }
+        let query = SpanOverlapQuery {
+            start_byte: span.start_byte,
+            end_eff: span_end_eff,
+            upper,
+            max_buckets: upper.div_ceil(DIAG_SPAN_BUCKET),
+        };
+        self.query_node(1, 0, self.leaf_cap, query, &mut acc);
+        acc
+    }
+
+    fn query_node(
+        &self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        q: SpanOverlapQuery,
+        acc: &mut (Option<DiagnosticSeverityDto>, usize),
+    ) {
+        if lo >= q.max_buckets {
+            return;
+        }
+        if self.max_end_tree.get(node).copied().unwrap_or(0) <= q.start_byte {
+            return;
+        }
+        if hi.saturating_sub(lo) <= 1 {
+            let start_idx = lo.saturating_mul(DIAG_SPAN_BUCKET);
+            let end_idx = start_idx.saturating_add(DIAG_SPAN_BUCKET).min(q.upper);
+            scan_diagnostics_slice(
+                self.diagnostics.get(start_idx..end_idx).unwrap_or(&[]),
+                q.start_byte,
+                q.end_eff,
+                acc,
+            );
+            return;
+        }
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        let left = node.saturating_mul(2);
+        self.query_node(left, lo, mid, q, acc);
+        if mid < q.max_buckets {
+            self.query_node(left.saturating_add(1), mid, hi, q, acc);
+        }
+    }
+}
+
 /// Counts diagnostics overlapping `span` and returns the most severe level (`Error > Warning > Info`).
 ///
 /// Uses `partition_point` on canonically start-sorted diagnostics so diagnostics starting at or
@@ -4598,22 +5224,16 @@ pub fn diagnostics_for_span(
     if diagnostics.is_empty() {
         return (None, 0);
     }
-    let span_end_eff = span.end_byte.max(span.start_byte.saturating_add(1));
+    let span_end_eff = diag_end_eff(span);
     let upper = diagnostics.partition_point(|d| d.span.start_byte < span_end_eff);
-    let mut best: Option<DiagnosticSeverityDto> = None;
-    let mut count = 0usize;
-    for d in diagnostics.get(..upper).unwrap_or(&[]) {
-        let overlaps = d.span.start_byte < span_end_eff
-            && d.span.end_byte.max(d.span.start_byte.saturating_add(1)) > span.start_byte;
-        if overlaps {
-            count = count.saturating_add(1);
-            best = Some(match best {
-                Some(prev) if prev <= d.severity => prev,
-                _ => d.severity,
-            });
-        }
-    }
-    (best, count)
+    let mut acc = (None, 0usize);
+    scan_diagnostics_slice(
+        diagnostics.get(..upper).unwrap_or(&[]),
+        span.start_byte,
+        span_end_eff,
+        &mut acc,
+    );
+    acc
 }
 
 // ============================================================================
@@ -4767,8 +5387,60 @@ fn extract_use_params_hints(
     (chain.map(String::from), parent.map(String::from))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopBlocksOrder {
+    SortedDisjoint,
+    UnsortedOrOverlapping,
+}
+
+impl TopBlocksOrder {
+    fn classify(arena: &AstArena) -> Self {
+        let mut prev_end: Option<u32> = None;
+        for &id in &arena.top_blocks {
+            let Some(block) = arena.get_block(id) else {
+                return Self::UnsortedOrOverlapping;
+            };
+            if block.span.start > block.span.end {
+                return Self::UnsortedOrOverlapping;
+            }
+            if let Some(pe) = prev_end
+                && pe > block.span.start
+            {
+                return Self::UnsortedOrOverlapping;
+            }
+            prev_end = Some(block.span.end);
+        }
+        Self::SortedDisjoint
+    }
+}
+
 fn find_enclosing_block(arena: &AstArena, byte_offset: usize) -> Option<&BlockNode> {
+    find_enclosing_block_with_order(arena, byte_offset, TopBlocksOrder::classify(arena))
+}
+
+fn find_enclosing_block_with_order(
+    arena: &AstArena,
+    byte_offset: usize,
+    order: TopBlocksOrder,
+) -> Option<&BlockNode> {
     let off = u32::try_from(byte_offset).unwrap_or(u32::MAX);
+    match order {
+        TopBlocksOrder::SortedDisjoint => {
+            let idx = arena
+                .top_blocks
+                .partition_point(|&id| arena.get_block(id).is_some_and(|b| b.span.start <= off));
+            let candidate_id = *arena.top_blocks.get(idx.checked_sub(1)?)?;
+            let block = arena.get_block(candidate_id)?;
+            if block.span.start <= off && off <= block.span.end {
+                return Some(find_enclosing_child(arena, block, off).unwrap_or(block));
+            }
+            None
+        }
+        TopBlocksOrder::UnsortedOrOverlapping => find_enclosing_block_linear(arena, off),
+    }
+}
+
+fn find_enclosing_block_linear(arena: &AstArena, off: u32) -> Option<&BlockNode> {
     let mut best: Option<&BlockNode> = None;
     for block in arena.blocks(&arena.top_blocks) {
         if block.span.start <= off && off <= block.span.end {
@@ -4927,9 +5599,9 @@ fn resolve_contract_abi<'a>(
     if let Some(local) = syms.contracts.get(alias)
         && let Some(rref) = local.registry_ref.as_deref()
         && let Ok(cid) = hpm_domain::ContractId::new(rref)
-        && let Some(vc) = registry.get_by_id(&cid)
+        && let Some(abi) = registry.contract_abi_ref(&cid)
     {
-        return Some(vc.abi_ref());
+        return Some(abi);
     }
     if let Some(cat) = catalog {
         for m in syms.modules.values() {
@@ -4938,16 +5610,16 @@ fn resolve_contract_abi<'a>(
                 && let Some(c) = info.contracts.iter().find(|c| c.alias == alias)
                 && let Some(rref) = c.registry_ref.as_deref()
                 && let Ok(cid) = hpm_domain::ContractId::new(rref)
-                && let Some(vc) = registry.get_by_id(&cid)
+                && let Some(abi) = registry.contract_abi_ref(&cid)
             {
-                return Some(vc.abi_ref());
+                return Some(abi);
             }
         }
     }
     if let Ok(cid) = hpm_domain::ContractId::new(alias)
-        && let Some(vc) = registry.get_by_id(&cid)
+        && let Some(abi) = registry.contract_abi_ref(&cid)
     {
-        return Some(vc.abi_ref());
+        return Some(abi);
     }
     None
 }
@@ -6697,5 +7369,201 @@ bridge "to_arb" {
         let full = extract_ast_fallback_graph_from_arena(&arena, &mapper, &[]);
         let summary = extract_ast_fallback_summary_from_arena(&arena);
         assert_eq!(summary, full.summary);
+    }
+
+    #[test]
+    fn find_enclosing_block_matches_linear_reference_across_nested_boundary_and_unsorted_arenas() {
+        let src = r#"
+# leading comment
+workspace "w" {
+  schema_version = "1.0.0"
+}
+
+risk_mandate "desk" {
+  chains = ["base"]
+  health {
+    target_bps = 15000
+  }
+}
+
+use "u0" {
+  template = "weth.wrap_base"
+  params {
+    amount = 1
+  }
+}
+
+position "p0" {
+  chain = "base"
+}
+
+position "p1" {
+  chain = "mainnet"
+}
+"#;
+        let arena = parse_best_effort(src, None);
+        assert_eq!(
+            TopBlocksOrder::classify(&arena),
+            TopBlocksOrder::SortedDisjoint,
+            "parsed arena top_blocks must classify as SortedDisjoint"
+        );
+
+        for off in 0..=src.len().saturating_add(4) {
+            let off_u32 = u32::try_from(off).unwrap_or(u32::MAX);
+            let fast = find_enclosing_block(&arena, off).map(|b| (b.kind, b.span));
+            let expected = find_enclosing_block_linear(&arena, off_u32).map(|b| (b.kind, b.span));
+            assert_eq!(
+                fast, expected,
+                "find_enclosing_block mismatch at byte offset {off}"
+            );
+        }
+
+        // Reversing `top_blocks` must be detected as UnsortedOrOverlapping and fall back cleanly
+        // with 100% parity against linear scan.
+        let mut unsorted = parse_best_effort(src, None);
+        unsorted.top_blocks.reverse();
+        assert_eq!(
+            TopBlocksOrder::classify(&unsorted),
+            TopBlocksOrder::UnsortedOrOverlapping,
+            "reversed top_blocks must classify as UnsortedOrOverlapping"
+        );
+        for off in 0..=src.len().saturating_add(4) {
+            let off_u32 = u32::try_from(off).unwrap_or(u32::MAX);
+            let got = find_enclosing_block(&unsorted, off).map(|b| (b.kind, b.span));
+            let expected =
+                find_enclosing_block_linear(&unsorted, off_u32).map(|b| (b.kind, b.span));
+            assert_eq!(
+                got, expected,
+                "unsorted fallback mismatch at byte offset {off}"
+            );
+        }
+    }
+
+    fn brute_force_span_diags(
+        span: SpanDto,
+        diags: &[IntelDiagnosticDto],
+    ) -> (Option<DiagnosticSeverityDto>, usize) {
+        let span_end_eff = span.end_byte.max(span.start_byte.saturating_add(1));
+        let mut best: Option<DiagnosticSeverityDto> = None;
+        let mut count = 0usize;
+        for d in diags {
+            let d_end_eff = d.span.end_byte.max(d.span.start_byte.saturating_add(1));
+            if d.span.start_byte < span_end_eff && d_end_eff > span.start_byte {
+                count = count.saturating_add(1);
+                best = Some(match best {
+                    Some(prev) if prev <= d.severity => prev,
+                    _ => d.severity,
+                });
+            }
+        }
+        (best, count)
+    }
+
+    #[test]
+    fn diagnostic_span_index_matches_brute_force_across_boundaries_and_wide_file_spans() {
+        let mut src = String::new();
+        for i in 0..80 {
+            let _ = core::fmt::Write::write_fmt(
+                &mut src,
+                format_args!("position \"p_{i}\" {{\n  chain = \"base\"\n}}\n"),
+            );
+        }
+        let mapper = Utf16Mapper::new(&src);
+        let mk_diag = |s: usize, e: usize, sev: DiagnosticSeverityDto| IntelDiagnosticDto {
+            id: format!("d:{s}:{e}"),
+            code: String::from("E1002"),
+            hpm_code: String::from("HPM-E1002"),
+            severity: sev,
+            span: mapper.byte_range_to_dto(s, e),
+            message: String::from("m"),
+            help: None,
+            quick_fixes: Vec::new(),
+        };
+
+        // Mix of wide file-spanning diagnostics, mid-file wide diagnostics, zero-length point
+        // diagnostics, touching boundary diagnostics, and per-block diagnostics (> 200 total).
+        let mut diags = vec![
+            mk_diag(0, src.len(), DiagnosticSeverityDto::Info),
+            mk_diag(0, 0, DiagnosticSeverityDto::Warning),
+            mk_diag(src.len() / 3, src.len(), DiagnosticSeverityDto::Warning),
+        ];
+        let arena = parse_best_effort(&src, None);
+        for (idx, block) in arena.blocks(&arena.top_blocks).enumerate() {
+            let s = usize::try_from(block.span.start).unwrap_or(0);
+            let e = usize::try_from(block.span.end).unwrap_or(s);
+            let sev = match idx % 3 {
+                0 => DiagnosticSeverityDto::Error,
+                1 => DiagnosticSeverityDto::Warning,
+                _ => DiagnosticSeverityDto::Info,
+            };
+            diags.push(mk_diag(s, s.saturating_add(4).min(e), sev));
+            diags.push(mk_diag(
+                s.saturating_add(5).min(e),
+                s.saturating_add(5).min(e),
+                DiagnosticSeverityDto::Info,
+            ));
+            diags.push(mk_diag(
+                e.saturating_sub(2).max(s),
+                e,
+                DiagnosticSeverityDto::Warning,
+            ));
+        }
+        diags.sort_by_key(|d| d.span.start_byte);
+
+        let index = DiagnosticSpanIndex::new(&diags);
+        for block in arena.blocks(&arena.top_blocks) {
+            let span = mapper.span_to_dto(block.span);
+            let expected = brute_force_span_diags(span, &diags);
+            assert_eq!(
+                index.query(span),
+                expected,
+                "DiagnosticSpanIndex mismatch for block span {span:?}"
+            );
+            assert_eq!(
+                diagnostics_for_span(span, &diags),
+                expected,
+                "diagnostics_for_span mismatch for block span {span:?}"
+            );
+        }
+
+        for &(s, e) in &[
+            (0, 0),
+            (0, 1),
+            (10, 10),
+            (src.len() / 2, src.len() / 2),
+            (src.len(), src.len()),
+            (0, src.len()),
+        ] {
+            let query = mapper.byte_range_to_dto(s, e);
+            assert_eq!(
+                index.query(query),
+                brute_force_span_diags(query, &diags),
+                "DiagnosticSpanIndex boundary mismatch for ({s}, {e})"
+            );
+        }
+
+        let graph = extract_ast_fallback_graph_from_arena(&arena, &mapper, &diags);
+        assert_eq!(graph.nodes.len(), 80, "expected all 80 position nodes");
+        for (node, block) in graph.nodes.iter().zip(arena.blocks(&arena.top_blocks)) {
+            let expected = brute_force_span_diags(mapper.span_to_dto(block.span), &diags);
+            assert_eq!(
+                (node.diagnostic_severity, node.diagnostic_count),
+                expected,
+                "fallback graph node diagnostic mismatch for {}",
+                node.id
+            );
+        }
+
+        let mut reversed_diags = diags;
+        reversed_diags.reverse();
+        let unsorted_index = DiagnosticSpanIndex::new(&reversed_diags);
+        for block in arena.blocks(&arena.top_blocks) {
+            let span = mapper.span_to_dto(block.span);
+            assert_eq!(
+                unsorted_index.query(span),
+                brute_force_span_diags(span, &reversed_diags),
+                "unsorted DiagnosticSpanIndex fallback mismatch"
+            );
+        }
     }
 }

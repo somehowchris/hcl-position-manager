@@ -218,6 +218,73 @@ impl HotExitPlan {
     }
 }
 
+/// Promotion threshold for [`PoolPlanBucket`]: stores up to 8 plans inline in a [`SmallVec`]
+/// without heap allocation, promoting to a [`HashSet`] on high-fanout hub pools (e.g. WETH/USDC)
+/// for O(1) insert and remove.
+const POOL_PLAN_BUCKET_INLINE_CAP: usize = 8;
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "inline SmallVec<[HotExitCacheKey; 8]> keeps non-hub pools allocation-free while promoting high-fanout hub pools (>8 plans) to HashSet"
+)]
+#[derive(Clone, Debug)]
+enum PoolPlanBucket {
+    Inline(SmallVec<[HotExitCacheKey; POOL_PLAN_BUCKET_INLINE_CAP]>),
+    Set(HashSet<HotExitCacheKey>),
+}
+
+impl Default for PoolPlanBucket {
+    fn default() -> Self {
+        Self::Inline(SmallVec::new())
+    }
+}
+
+impl PoolPlanBucket {
+    fn insert(&mut self, key: HotExitCacheKey) {
+        match self {
+            Self::Inline(vec) => {
+                if vec.contains(&key) {
+                    return;
+                }
+                if vec.len() < POOL_PLAN_BUCKET_INLINE_CAP {
+                    vec.push(key);
+                } else {
+                    let mut set =
+                        HashSet::with_capacity(POOL_PLAN_BUCKET_INLINE_CAP.saturating_mul(2));
+                    for existing in vec.drain(..) {
+                        set.insert(existing);
+                    }
+                    set.insert(key);
+                    *self = Self::Set(set);
+                }
+            }
+            Self::Set(set) => {
+                set.insert(key);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &HotExitCacheKey) {
+        match self {
+            Self::Inline(vec) => {
+                if let Some(pos) = vec.iter().position(|k| k == key) {
+                    let _ = vec.swap_remove(pos);
+                }
+            }
+            Self::Set(set) => {
+                let _ = set.remove(key);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline(vec) => vec.is_empty(),
+            Self::Set(set) => set.is_empty(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CachedHotExitPlan {
     plan: HotExitPlan,
@@ -239,8 +306,13 @@ pub struct HotExitCache {
     active_epoch: u64,
     delta_seq: u64,
     plans: HashMap<HotExitCacheKey, CachedHotExitPlan>,
-    pool_to_plans: HashMap<u32, SmallVec<[HotExitCacheKey; 4]>>,
+    pool_to_plans: HashMap<u32, PoolPlanBucket>,
     stale_keys: HashSet<HotExitCacheKey>,
+    /// Non-stale plans whose `inserted_at_epoch != active_epoch` (empty in steady state).
+    non_current_epoch_keys: HashSet<HotExitCacheKey>,
+    /// Non-stale current-epoch plans inserted at the current `delta_seq` whose
+    /// `pinned_block_hash != active_block_hash` (empty in steady state).
+    unpinned_tip_keys: HashSet<HotExitCacheKey>,
 }
 
 impl HotExitCache {
@@ -262,6 +334,8 @@ impl HotExitCache {
             plans: HashMap::new(),
             pool_to_plans: HashMap::new(),
             stale_keys: HashSet::new(),
+            non_current_epoch_keys: HashSet::new(),
+            unpinned_tip_keys: HashSet::new(),
         }
     }
 
@@ -344,21 +418,44 @@ impl HotExitCache {
 
         let digest = plan.refresh_digest();
         let key = plan.key;
+        let is_unpinned_at_tip = plan.pinned_block_hash != self.active_block_hash;
 
-        if let Some(prev) = self.plans.remove(&key) {
-            self.unindex_plan_pools(key, &prev.plan.touched_pool_ids);
+        if !self.stale_keys.is_empty() {
+            self.stale_keys.remove(&key);
         }
-        self.index_plan_pools(key, &plan.touched_pool_ids);
+        if !self.non_current_epoch_keys.is_empty() {
+            self.non_current_epoch_keys.remove(&key);
+        }
+        if is_unpinned_at_tip {
+            self.unpinned_tip_keys.insert(key);
+        } else if !self.unpinned_tip_keys.is_empty() {
+            self.unpinned_tip_keys.remove(&key);
+        }
 
-        self.stale_keys.remove(&key);
-        self.plans.insert(
-            key,
-            CachedHotExitPlan {
-                plan,
-                inserted_at_epoch: self.active_epoch,
-                synced_delta_seq: self.delta_seq,
-            },
-        );
+        match self.plans.entry(key) {
+            hashbrown::hash_map::Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                if entry.plan.touched_pool_ids != plan.touched_pool_ids {
+                    update_plan_pool_index(
+                        &mut self.pool_to_plans,
+                        key,
+                        &entry.plan.touched_pool_ids,
+                        &plan.touched_pool_ids,
+                    );
+                }
+                entry.plan = plan;
+                entry.inserted_at_epoch = self.active_epoch;
+                entry.synced_delta_seq = self.delta_seq;
+            }
+            hashbrown::hash_map::Entry::Vacant(vac) => {
+                index_plan_pools(&mut self.pool_to_plans, key, &plan.touched_pool_ids);
+                vac.insert(CachedHotExitPlan {
+                    plan,
+                    inserted_at_epoch: self.active_epoch,
+                    synced_delta_seq: self.delta_seq,
+                });
+            }
+        }
         Ok(digest)
     }
 
@@ -526,27 +623,64 @@ impl HotExitCache {
             return 0;
         }
         let new_hash = B256::from(delta.block_hash.0);
+        let prev_delta_seq = self.delta_seq;
         self.active_block_number = delta.block_number;
         self.active_block_hash = new_hash;
         self.active_generation = delta.generation;
         self.delta_seq = self.delta_seq.saturating_add(1);
 
         let mut invalidated: usize = 0;
+        let has_non_current = !self.non_current_epoch_keys.is_empty();
         for &pid in &delta.touched_pool_ids {
-            if let Some(keys) = self.pool_to_plans.get(&pid) {
-                for &key in keys {
-                    if self.stale_keys.insert(key) {
-                        invalidated = invalidated.saturating_add(1);
+            if let Some(bucket) = self.pool_to_plans.get(&pid) {
+                match bucket {
+                    PoolPlanBucket::Inline(vec) => {
+                        for &key in vec {
+                            if self.stale_keys.insert(key) {
+                                invalidated = invalidated.saturating_add(1);
+                            }
+                            if has_non_current {
+                                self.non_current_epoch_keys.remove(&key);
+                            }
+                        }
+                    }
+                    PoolPlanBucket::Set(set) => {
+                        for &key in set {
+                            if self.stale_keys.insert(key) {
+                                invalidated = invalidated.saturating_add(1);
+                            }
+                            if has_non_current {
+                                self.non_current_epoch_keys.remove(&key);
+                            }
+                        }
                     }
                 }
             }
         }
+
+        if self.delta_seq > prev_delta_seq {
+            if !self.unpinned_tip_keys.is_empty() {
+                self.unpinned_tip_keys.clear();
+            }
+        } else {
+            for (&key, entry) in &self.plans {
+                if !self.stale_keys.contains(&key)
+                    && entry.inserted_at_epoch == self.active_epoch
+                    && entry.plan.pinned_block_hash != new_hash
+                {
+                    self.unpinned_tip_keys.insert(key);
+                }
+            }
+        }
+
         invalidated
     }
 
     /// Synchronizes cache state with a newly published full [`PublishedSnapshotHeader`].
     ///
     /// Marks any plan pinned to a different block hash as stale so stale routes are never used.
+    /// Runs in O(1) with zero allocations on steady-state blocks whose snapshot matches the active
+    /// delta tip.
     pub fn on_snapshot_published(&mut self, header: &PublishedSnapshotHeader) {
         if header.chain_id != self.chain.chain_id().0 {
             return;
@@ -558,18 +692,46 @@ impl HotExitCache {
         self.active_generation = header.generation;
 
         if matches_active_delta_tip {
-            for (&key, entry) in &self.plans {
-                let lazily_current = entry.inserted_at_epoch == self.active_epoch
-                    && entry.synced_delta_seq < self.delta_seq;
-                if !lazily_current && entry.plan.pinned_block_hash != new_hash {
-                    self.stale_keys.insert(key);
+            if !self.non_current_epoch_keys.is_empty() {
+                let active_epoch = self.active_epoch;
+                let plans = &self.plans;
+                let stale_keys = &mut self.stale_keys;
+                self.non_current_epoch_keys.retain(|&key| {
+                    let Some(entry) = plans.get(&key) else {
+                        return false;
+                    };
+                    if entry.inserted_at_epoch == active_epoch || stale_keys.contains(&key) {
+                        return false;
+                    }
+                    if entry.plan.pinned_block_hash != new_hash {
+                        stale_keys.insert(key);
+                        return false;
+                    }
+                    true
+                });
+            }
+            if !self.unpinned_tip_keys.is_empty() {
+                for key in self.unpinned_tip_keys.drain() {
+                    if let Some(entry) = self.plans.get(&key) {
+                        let lazily_current = entry.inserted_at_epoch == self.active_epoch
+                            && entry.synced_delta_seq < self.delta_seq;
+                        if !lazily_current && entry.plan.pinned_block_hash != new_hash {
+                            self.stale_keys.insert(key);
+                        }
+                    }
                 }
             }
         } else {
             self.active_epoch = self.active_epoch.saturating_add(1);
+            self.non_current_epoch_keys.clear();
+            self.unpinned_tip_keys.clear();
             for (&key, entry) in &self.plans {
                 if entry.plan.pinned_block_hash != new_hash {
                     self.stale_keys.insert(key);
+                } else if !self.stale_keys.contains(&key)
+                    && entry.inserted_at_epoch != self.active_epoch
+                {
+                    self.non_current_epoch_keys.insert(key);
                 }
             }
         }
@@ -581,36 +743,62 @@ impl HotExitCache {
         self.plans.clear();
         self.pool_to_plans.clear();
         self.stale_keys.clear();
+        self.non_current_epoch_keys.clear();
+        self.unpinned_tip_keys.clear();
         self.active_block_number = new_block_number;
         self.active_block_hash = new_block_hash;
         self.active_epoch = self.active_epoch.saturating_add(1);
     }
 
-    fn index_plan_pools(&mut self, key: HotExitCacheKey, pools: &RoaringBitmap) {
-        for pid in pools {
-            let bucket = self.pool_to_plans.entry(pid).or_default();
-            if !bucket.contains(&key) {
-                bucket.push(key);
-            }
-        }
-    }
-
-    fn unindex_plan_pools(&mut self, key: HotExitCacheKey, pools: &RoaringBitmap) {
-        for pid in pools {
-            let remove_empty = self.pool_to_plans.get_mut(&pid).is_some_and(|bucket| {
-                bucket.retain(|k| *k != key);
-                bucket.is_empty()
-            });
-            if remove_empty {
-                self.pool_to_plans.remove(&pid);
-            }
-        }
-    }
-
-    /// Returns all currently stale [`HotExitCacheKey`]s waiting for route refresh.
+    /// Returns all currently stale [`HotExitCacheKey`]s waiting for route refresh in deterministic
+    /// `(position_key, unwind_pct_bps)` order.
     #[must_use]
     pub fn stale_keys(&self) -> Vec<HotExitCacheKey> {
-        self.stale_keys.iter().copied().collect()
+        let mut keys: Vec<HotExitCacheKey> = self.stale_keys.iter().copied().collect();
+        keys.sort_unstable_by_key(|k| (k.position_key, k.unwind_pct_bps));
+        keys
+    }
+}
+
+fn index_plan_pools(
+    pool_to_plans: &mut HashMap<u32, PoolPlanBucket>,
+    key: HotExitCacheKey,
+    pools: &RoaringBitmap,
+) {
+    for pid in pools {
+        pool_to_plans.entry(pid).or_default().insert(key);
+    }
+}
+
+fn unindex_plan_pool(
+    pool_to_plans: &mut HashMap<u32, PoolPlanBucket>,
+    key: HotExitCacheKey,
+    pid: u32,
+) {
+    let remove_empty = pool_to_plans.get_mut(&pid).is_some_and(|bucket| {
+        bucket.remove(&key);
+        bucket.is_empty()
+    });
+    if remove_empty {
+        pool_to_plans.remove(&pid);
+    }
+}
+
+fn update_plan_pool_index(
+    pool_to_plans: &mut HashMap<u32, PoolPlanBucket>,
+    key: HotExitCacheKey,
+    prev_pools: &RoaringBitmap,
+    next_pools: &RoaringBitmap,
+) {
+    for pid in prev_pools {
+        if !next_pools.contains(pid) {
+            unindex_plan_pool(pool_to_plans, key, pid);
+        }
+    }
+    for pid in next_pools {
+        if !prev_pools.contains(pid) {
+            pool_to_plans.entry(pid).or_default().insert(key);
+        }
     }
 }
 
@@ -811,5 +999,222 @@ mod tests {
             )
             .expect_err("mismatched chain must fail");
         assert_eq!(chain_err.diag_code(), DiagCode::E9110);
+    }
+
+    fn sample_delta(
+        block_number: u64,
+        block_hash: B256,
+        touched_pool_ids: Vec<u32>,
+    ) -> BlockStateDeltaHeader {
+        BlockStateDeltaHeader {
+            chain_id: Chain::Base.chain_id().0,
+            block_number,
+            block_hash: B256Bytes(block_hash.0),
+            parent_hash: B256Bytes([0; 32]),
+            generation: block_number,
+            touched_pool_ids,
+            block_delta_rkyv: Vec::new(),
+            aux_delta_rkyv: Vec::new(),
+            payload_blake3: B256Bytes([0; 32]),
+        }
+    }
+
+    fn sample_snapshot_header(block_number: u64, block_hash: B256) -> PublishedSnapshotHeader {
+        PublishedSnapshotHeader {
+            chain_id: Chain::Base.chain_id().0,
+            block_number,
+            block_hash: B256Bytes(block_hash.0),
+            parent_hash: B256Bytes([0; 32]),
+            state_root: B256Bytes([0; 32]),
+            timestamp: 1_800_000_000u64.saturating_add(block_number),
+            generation: block_number,
+            format_version: 8,
+            pool_snapshot_blake3: B256Bytes([0; 32]),
+            rkyv_snapshot_path: String::new(),
+            bridge_snapshot_path: None,
+            protocol_snapshot_path: None,
+        }
+    }
+
+    #[test]
+    fn pool_plan_bucket_promotes_above_eight_and_tracks_partial_pool_changes() {
+        let h1 = B256::repeat_byte(0x11);
+        let h2 = B256::repeat_byte(0x22);
+        let h3 = B256::repeat_byte(0x33);
+        let h4 = B256::repeat_byte(0x44);
+        let mut cache = HotExitCache::new(Chain::Base, 100, h1, 100);
+
+        for i in 1u8..=12u8 {
+            let tail = 100u32.saturating_add(u32::from(i));
+            let plan = sample_plan(
+                i,
+                h1,
+                &[0, 1, tail],
+                GuardianCustodyTier::Tier2SafePresigned,
+                NativeArgBounds::Absent,
+            );
+            cache.upsert_plan(plan).expect("insert hub plan");
+        }
+        assert!(matches!(
+            cache.pool_to_plans.get(&0),
+            Some(PoolPlanBucket::Set(set)) if set.len() == 12
+        ));
+        assert!(matches!(
+            cache.pool_to_plans.get(&101),
+            Some(PoolPlanBucket::Inline(vec)) if vec.len() == 1
+        ));
+
+        // Same-pool refresh keeps hub membership intact and clears staleness.
+        assert_eq!(cache.on_block_delta(&sample_delta(101, h2, vec![0])), 12);
+        assert_eq!(cache.stale_count(), 12);
+        let stale_sorted = cache.stale_keys();
+        assert_eq!(stale_sorted.len(), 12);
+        assert!(
+            stale_sorted.is_sorted_by_key(|k| (k.position_key, k.unwind_pct_bps)),
+            "stale_keys must be deterministically sorted"
+        );
+        for i in 1u8..=12u8 {
+            let tail = 100u32.saturating_add(u32::from(i));
+            let plan = sample_plan(
+                i,
+                h2,
+                &[0, 1, tail],
+                GuardianCustodyTier::Tier2SafePresigned,
+                NativeArgBounds::Absent,
+            );
+            cache.upsert_plan(plan).expect("refresh same pools");
+        }
+        assert_eq!(cache.stale_count(), 0);
+
+        // Changing plan 1's tail pool 101 -> 901 removes old tail bucket and indexes new tail
+        // while keeping hub pool 0 membership intact.
+        let plan_1_moved = sample_plan(
+            1,
+            h2,
+            &[0, 1, 901],
+            GuardianCustodyTier::Tier2SafePresigned,
+            NativeArgBounds::Absent,
+        );
+        cache
+            .upsert_plan(plan_1_moved)
+            .expect("refresh changed tail pool");
+        assert!(
+            !cache.pool_to_plans.contains_key(&101),
+            "empty old tail bucket must be pruned"
+        );
+        assert_eq!(
+            cache.on_block_delta(&sample_delta(102, h3, vec![101])),
+            0,
+            "removed tail pool must not invalidate plan 1"
+        );
+        assert_eq!(
+            cache.on_block_delta(&sample_delta(103, h4, vec![901])),
+            1,
+            "new tail pool must invalidate plan 1"
+        );
+        assert_eq!(
+            cache.stale_keys(),
+            vec![HotExitCacheKey::new(B256::repeat_byte(1), 10_000)]
+        );
+    }
+
+    #[test]
+    fn on_snapshot_published_matches_semantics_across_unpinned_tip_epoch_jumps_and_reorgs() {
+        let h0 = B256::repeat_byte(0x00);
+        let h1 = B256::repeat_byte(0x11);
+        let h2 = B256::repeat_byte(0x22);
+        let h3 = B256::repeat_byte(0x33);
+        let h4 = B256::repeat_byte(0x44);
+
+        // Case 1: unpinned-at-tip plan becomes stale on matching-tip snapshot before any delta.
+        let mut cache = HotExitCache::new(Chain::Base, 100, h1, 100);
+        let plan_unpinned = sample_plan(
+            0x01,
+            h0,
+            &[10],
+            GuardianCustodyTier::Tier2SafePresigned,
+            NativeArgBounds::Absent,
+        );
+        let plan_pinned = sample_plan(
+            0x02,
+            h1,
+            &[20],
+            GuardianCustodyTier::Tier2SafePresigned,
+            NativeArgBounds::Absent,
+        );
+        let key_unpinned = plan_unpinned.key;
+        let key_pinned = plan_pinned.key;
+        cache.upsert_plan(plan_unpinned).expect("insert unpinned");
+        cache.upsert_plan(plan_pinned).expect("insert pinned");
+        assert_eq!(cache.unpinned_tip_keys.len(), 1);
+        cache.on_snapshot_published(&sample_snapshot_header(100, h1));
+        assert_eq!(cache.stale_keys(), vec![key_unpinned]);
+        assert!(cache.lookup_fresh(key_pinned, h1).is_ok());
+        assert!(cache.unpinned_tip_keys.is_empty());
+
+        // Case 2: unpinned-at-tip plan followed by untouched delta fast-forwards cleanly and stays
+        // fresh on matching-tip snapshot.
+        let plan_late = sample_plan(
+            0x03,
+            h0,
+            &[30],
+            GuardianCustodyTier::Tier2SafePresigned,
+            NativeArgBounds::Absent,
+        );
+        let key_late = plan_late.key;
+        cache.upsert_plan(plan_late).expect("insert late unpinned");
+        assert_eq!(cache.on_block_delta(&sample_delta(101, h2, vec![999])), 0);
+        assert!(cache.unpinned_tip_keys.is_empty());
+        cache.on_snapshot_published(&sample_snapshot_header(101, h2));
+        assert!(
+            cache.lookup_fresh(key_late, h2).is_ok(),
+            "untouched current-epoch plan must fast-forward across delta"
+        );
+
+        // Case 3: non-matching tip jump increments epoch; pre-pinned plan matching new tip survives
+        // into non_current_epoch_keys, stays fresh on repeat tip snapshot, then becomes stale once
+        // tip advances without refreshing it.
+        let plan_prebuilt_h3 = sample_plan(
+            0x04,
+            h3,
+            &[40],
+            GuardianCustodyTier::Tier2SafePresigned,
+            NativeArgBounds::Absent,
+        );
+        let key_h3 = plan_prebuilt_h3.key;
+        cache
+            .upsert_plan(plan_prebuilt_h3)
+            .expect("insert pre-pinned h3");
+        // Tip jump h2 -> h3 (matches_active_delta_tip == false)
+        cache.on_snapshot_published(&sample_snapshot_header(102, h3));
+        assert!(
+            cache.lookup_fresh(key_h3, h3).is_ok(),
+            "plan already pinned to h3 must stay fresh across tip jump to h3"
+        );
+        assert!(
+            cache.lookup_fresh(key_pinned, h3).is_err(),
+            "plan pinned to h2 must become stale after tip jump to h3"
+        );
+        assert!(cache.non_current_epoch_keys.contains(&key_h3));
+
+        // Repeat snapshot at h3 keeps key_h3 fresh and tracked in non_current_epoch_keys.
+        cache.on_snapshot_published(&sample_snapshot_header(102, h3));
+        assert!(cache.lookup_fresh(key_h3, h3).is_ok());
+        assert!(cache.non_current_epoch_keys.contains(&key_h3));
+
+        // Delta moves tip h3 -> h4 without touching pool 40: non-current-epoch key_h3 cannot
+        // lazily fast-forward, so matching-tip snapshot at h4 MUST mark key_h3 stale.
+        assert_eq!(cache.on_block_delta(&sample_delta(103, h4, vec![999])), 0);
+        assert!(cache.lookup_fresh(key_h3, h4).is_err());
+        cache.on_snapshot_published(&sample_snapshot_header(103, h4));
+        assert!(cache.stale_keys.contains(&key_h3));
+        assert!(cache.non_current_epoch_keys.is_empty());
+
+        // Case 4: reorg flushes all auxiliary sets cleanly.
+        cache.invalidate_all_on_reorg(100, h1);
+        assert!(cache.is_empty());
+        assert!(cache.stale_keys.is_empty());
+        assert!(cache.non_current_epoch_keys.is_empty());
+        assert!(cache.unpinned_tip_keys.is_empty());
     }
 }

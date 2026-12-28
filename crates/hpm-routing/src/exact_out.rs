@@ -460,30 +460,150 @@ mod tests {
             }
         }
 
-        fn out(self, x: u64) -> Result<u64, RoutingError> {
-            if self.cap.is_some_and(|cap| x > cap) {
-                return Err(over_capacity());
+        const fn eval_opt(self, x: u64) -> Option<u64> {
+            if let Some(cap) = self.cap
+                && x > cap
+            {
+                return None;
             }
             if x < self.z {
-                return Ok(0);
+                return Some(0);
             }
-            Ok((x - self.z + self.o) * self.num / self.den)
+            Some((x - self.z + self.o) * self.num / self.den)
+        }
+
+        fn out(self, x: u64) -> Result<u64, RoutingError> {
+            self.eval_opt(x).ok_or_else(over_capacity)
         }
 
         /// Least input in `1..=c` whose output covers `t`, by enumeration.
         fn least(self, t: u64, c: u64) -> Option<u64> {
-            (1..=c).find(|&x| self.out(x).is_ok_and(|v| v >= t))
+            (1..=c).find(|&x| self.eval_opt(x).is_some_and(|v| v >= t))
         }
 
         /// Largest output of an input in `1..=c` (zero when none replays).
         fn max_out(self, c: u64) -> u64 {
-            (1..=c).filter_map(|x| self.out(x).ok()).max().unwrap_or(0)
+            (1..=c).filter_map(|x| self.eval_opt(x)).max().unwrap_or(0)
+        }
+
+        /// Largest feasible input in `1..=c` (zero when none replays).
+        fn capacity(self, c: u64) -> u64 {
+            (1..=c)
+                .rev()
+                .find(|&x| self.eval_opt(x).is_some())
+                .unwrap_or(0)
+        }
+    }
+
+    /// Precomputed brute-force oracle table over `1..=max_c` for one [`Family`].
+    ///
+    /// Evaluates `family.eval_opt(x)` once per `x in 1..=max_c` so sweeping all `(c, t, hint)`
+    /// pairs checks against the exact brute-force enumeration without redundant O(N) scans or
+    /// error-string allocations.
+    struct FamilyOracle {
+        family: Family,
+        outs: Vec<Option<u64>>,
+        prefix_max_out: Vec<u64>,
+        prefix_capacity: Vec<u64>,
+        first_cover_small: Vec<Option<u64>>,
+    }
+
+    impl FamilyOracle {
+        fn build(family: Family, max_c: u64, max_small_target: u64) -> Self {
+            let cap_len = usize::try_from(max_c).expect("small brute-force domain") + 1;
+            let mut outs = Vec::with_capacity(cap_len);
+            let mut prefix_max_out = Vec::with_capacity(cap_len);
+            let mut prefix_capacity = Vec::with_capacity(cap_len);
+            outs.push(None);
+            prefix_max_out.push(0);
+            prefix_capacity.push(0);
+            let mut cur_max = 0u64;
+            let mut cur_cap = 0u64;
+            for x in 1..=max_c {
+                let out = family.eval_opt(x);
+                if let Some(v) = out {
+                    cur_max = cur_max.max(v);
+                    cur_cap = x;
+                }
+                outs.push(out);
+                prefix_max_out.push(cur_max);
+                prefix_capacity.push(cur_cap);
+            }
+            let small_len = usize::try_from(max_small_target).expect("small target bound") + 1;
+            let mut first_cover_small = Vec::with_capacity(small_len);
+            first_cover_small.push(None);
+            for t in 1..=max_small_target {
+                let first = (1..=max_c).find(|&x| {
+                    usize::try_from(x)
+                        .ok()
+                        .and_then(|idx| outs.get(idx).copied())
+                        .flatten()
+                        .is_some_and(|v| v >= t)
+                });
+                first_cover_small.push(first);
+            }
+            Self {
+                family,
+                outs,
+                prefix_max_out,
+                prefix_capacity,
+                first_cover_small,
+            }
+        }
+
+        fn max_out(&self, c: u64) -> u64 {
+            usize::try_from(c)
+                .ok()
+                .and_then(|idx| self.prefix_max_out.get(idx).copied())
+                .unwrap_or_else(|| self.family.max_out(c))
+        }
+
+        fn capacity(&self, c: u64) -> u64 {
+            usize::try_from(c)
+                .ok()
+                .and_then(|idx| self.prefix_capacity.get(idx).copied())
+                .unwrap_or_else(|| self.family.capacity(c))
+        }
+
+        fn least(&self, t: u64, c: u64) -> Option<u64> {
+            if let Ok(t_idx) = usize::try_from(t)
+                && let Some(&first_opt) = self.first_cover_small.get(t_idx)
+            {
+                return first_opt.filter(|&x| x <= c);
+            }
+            (1..=c).find(|&x| {
+                usize::try_from(x)
+                    .ok()
+                    .and_then(|idx| self.outs.get(idx).copied())
+                    .flatten()
+                    .is_some_and(|v| v >= t)
+            })
         }
     }
 
     /// Runs the search on `family` (the public solve without a hint, the crate search with one)
     /// and checks it against the brute-force reference.
     fn check_family(family: Family, t: u64, c: u64, hint: Option<u64>) -> Result<(), String> {
+        check_family_with_reference(
+            family,
+            t,
+            c,
+            hint,
+            family.least(t, c),
+            family.max_out(c),
+            family.capacity(c),
+        )
+    }
+
+    fn check_family_with_reference(
+        family: Family,
+        t: u64,
+        c: u64,
+        hint: Option<u64>,
+        expected_least: Option<u64>,
+        expected_max_out: u64,
+        expected_capacity: u64,
+    ) -> Result<(), String> {
         let calls = Cell::new(0u32);
         let replay = |x: U256| {
             calls.set(calls.get() + 1);
@@ -495,17 +615,26 @@ mod tests {
             || solve_exact_in_for_out(target, ceiling, replay).map(CoverOutcome::Covered),
             |hint| search_least_cover(target, ceiling, Some(U256::from(hint)), replay),
         );
-        let context = format!("{family:?} t={t} c={c} hint={hint:?}: {result:?}");
+        let context = || format!("{family:?} t={t} c={c} hint={hint:?}: {result:?}");
         let bound = ceil_log2(c);
-        match (family.least(t, c), result) {
+        match (expected_least, &result) {
             (Some(least), Ok(CoverOutcome::Covered(solution))) => {
-                let out = family.out(least).map_err(|e| e.to_string())?;
+                let out = family
+                    .eval_opt(least)
+                    .ok_or_else(|| format!("expected least {least} rejected: {}", context()))?;
                 if (solution.amount_in, solution.amount_out) != (U256::from(least), U256::from(out))
                 {
-                    return Err(format!("not the least covering input {least}: {context}"));
+                    return Err(format!(
+                        "not the least covering input {least}: {}",
+                        context()
+                    ));
                 }
                 if solution.iterations > bound || calls.get() != solution.iterations + 1 {
-                    return Err(format!("{} calls over the bound: {context}", calls.get()));
+                    return Err(format!(
+                        "{} calls over the bound: {}",
+                        calls.get(),
+                        context()
+                    ));
                 }
             }
             (
@@ -515,11 +644,15 @@ mod tests {
                     max_out,
                 }),
             ) => {
-                if amount_out != target || max_out != U256::from(family.max_out(c)) {
-                    return Err(format!("wrong unreachable report: {context}"));
+                if *amount_out != target || *max_out != U256::from(expected_max_out) {
+                    return Err(format!("wrong unreachable report: {}", context()));
                 }
                 if calls.get() > 1 + bound {
-                    return Err(format!("{} calls over the bound: {context}", calls.get()));
+                    return Err(format!(
+                        "{} calls over the bound: {}",
+                        calls.get(),
+                        context()
+                    ));
                 }
             }
             (
@@ -529,17 +662,20 @@ mod tests {
                     max_out,
                 }),
             ) => {
-                let capacity = (1..=c).rev().find(|&x| family.out(x).is_ok()).unwrap_or(0);
-                if max_feasible_in != U256::from(capacity)
-                    || max_out != U256::from(family.max_out(c))
+                if *max_feasible_in != U256::from(expected_capacity)
+                    || *max_out != U256::from(expected_max_out)
                 {
-                    return Err(format!("wrong capacity {capacity}: {context}"));
+                    return Err(format!("wrong capacity {expected_capacity}: {}", context()));
                 }
                 if calls.get() > 1 + bound {
-                    return Err(format!("{} calls over the bound: {context}", calls.get()));
+                    return Err(format!(
+                        "{} calls over the bound: {}",
+                        calls.get(),
+                        context()
+                    ));
                 }
             }
-            _ => return Err(format!("disagrees with the reference: {context}")),
+            _ => return Err(format!("disagrees with the reference: {}", context())),
         }
         Ok(())
     }
@@ -862,27 +998,126 @@ mod tests {
 
     #[test]
     fn exact_out_search_matches_brute_force_on_the_named_families() {
-        let mut failures = Vec::new();
-        for family in NAMED_FAMILIES {
-            for c in 1..=N {
-                let most = family.max_out(c);
-                let targets =
-                    (1..=64u64).chain([most.saturating_sub(1).max(1), most.max(1), most + 1]);
-                for t in targets {
-                    for hint in [None, Some(c / 3)] {
-                        if let Err(failure) = check_family(family, t, c, hint) {
-                            failures.push(failure);
-                        }
-                    }
+        let oracles: Vec<FamilyOracle> = NAMED_FAMILIES
+            .iter()
+            .copied()
+            .map(|family| FamilyOracle::build(family, N, 64))
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, core::num::NonZeroUsize::get)
+            .min(16);
+        let jobs: Vec<(usize, u64, u64)> = {
+            let slices_per_family = (workers.div_ceil(NAMED_FAMILIES.len())).max(1);
+            let step = N
+                .div_ceil(u64::try_from(slices_per_family).unwrap_or(1))
+                .max(1);
+            let mut out = Vec::with_capacity(NAMED_FAMILIES.len() * slices_per_family);
+            for f_idx in 0..NAMED_FAMILIES.len() {
+                let mut start = 1u64;
+                while start <= N {
+                    let end = start.saturating_add(step - 1).min(N);
+                    out.push((f_idx, start, end));
+                    start = end.saturating_add(1);
                 }
             }
-        }
+            out
+        };
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let oracles_ref = oracles.as_slice();
+        let jobs_ref = jobs.as_slice();
+        let worker_count = workers.min(jobs.len().max(1));
+
+        let per_worker: Vec<Vec<(usize, Vec<String>)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let job_idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(f_idx, c_start, c_end)) = jobs_ref.get(job_idx) else {
+                            break;
+                        };
+                        let oracle = oracles_ref.get(f_idx).expect("valid named family oracle");
+                        let family = oracle.family;
+                        let mut job_failures = Vec::new();
+                        for c in c_start..=c_end {
+                            let most = oracle.max_out(c);
+                            let capacity = oracle.capacity(c);
+                            let targets = (1..=64u64).chain([
+                                most.saturating_sub(1).max(1),
+                                most.max(1),
+                                most + 1,
+                            ]);
+                            for t in targets {
+                                let expected_least = oracle.least(t, c);
+                                for hint in [None, Some(c / 3)] {
+                                    if let Err(failure) = check_family_with_reference(
+                                        family,
+                                        t,
+                                        c,
+                                        hint,
+                                        expected_least,
+                                        most,
+                                        capacity,
+                                    ) {
+                                        job_failures.push(failure);
+                                    }
+                                }
+                            }
+                        }
+                        if !job_failures.is_empty() {
+                            local.push((job_idx, job_failures));
+                        }
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("exact_out family worker panicked"))
+                .collect()
+        });
+
+        let mut ordered_failures: Vec<(usize, Vec<String>)> =
+            per_worker.into_iter().flatten().collect();
+        ordered_failures.sort_by_key(|(job_idx, _)| *job_idx);
+        let failures: Vec<String> = ordered_failures
+            .into_iter()
+            .flat_map(|(_, chunk)| chunk)
+            .collect();
         assert!(
             failures.is_empty(),
             "{} disagreements, first: {:?}",
             failures.len(),
             failures.first()
         );
+    }
+
+    #[test]
+    fn family_oracle_matches_direct_brute_force_enumeration() {
+        for family in NAMED_FAMILIES {
+            let oracle = FamilyOracle::build(family, N, 64);
+            for c in [1u64, 2, 17, 50, 51, 128, 200, 201, N] {
+                assert_eq!(oracle.max_out(c), family.max_out(c), "{family:?} c={c}");
+                assert_eq!(oracle.capacity(c), family.capacity(c), "{family:?} c={c}");
+                let most = family.max_out(c);
+                for t in [
+                    1u64,
+                    2,
+                    17,
+                    64,
+                    most.saturating_sub(1).max(1),
+                    most.max(1),
+                    most + 1,
+                ] {
+                    assert_eq!(
+                        oracle.least(t, c),
+                        family.least(t, c),
+                        "{family:?} c={c} t={t}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

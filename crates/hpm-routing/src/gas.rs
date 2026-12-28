@@ -51,7 +51,7 @@ use crate::error::RoutingError;
 use crate::math::WAD;
 use crate::num::{pow10_u256, u256_mul_div_ceil};
 use crate::replay::{
-    PreparedHopQuoteCache, SplitReplayOutcome, SplitShape, pool_address_in_snapshot,
+    PreparedHopQuoteCache, SnapshotView, SplitReplayOutcome, SplitShape, pool_address_in_snapshot,
     replay_weighted_split_at_guaranteed_inputs,
     replay_weighted_split_at_guaranteed_inputs_with_cache, widen,
 };
@@ -1263,7 +1263,7 @@ pub(crate) fn evaluate_active_set_with_pricer<W: Copy + Into<u128>>(
     reason = "hot active-set evaluator sharing per-trade pricer and prepared hop quote cache"
 )]
 pub(crate) fn evaluate_active_set_with_pricer_and_cache<'s, W: Copy + Into<u128>>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
@@ -1275,7 +1275,7 @@ pub(crate) fn evaluate_active_set_with_pricer_and_cache<'s, W: Copy + Into<u128>
     backend: ConvexBackendUsed,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
     let replay = replay_weighted_split_at_guaranteed_inputs_with_cache(
-        snapshot,
+        view,
         chain,
         paths,
         weights,
@@ -1283,7 +1283,15 @@ pub(crate) fn evaluate_active_set_with_pricer_and_cache<'s, W: Copy + Into<u128>
         max_slippage_bps,
         hop_cache,
     )?;
-    finalize_active_set_eval(snapshot, pricer, paths, weights, replay, gas_ctx, backend)
+    finalize_active_set_eval(
+        view.snapshot(),
+        pricer,
+        paths,
+        weights,
+        replay,
+        gas_ctx,
+        backend,
+    )
 }
 
 fn finalize_active_set_eval<W: Copy + Into<u128>>(
@@ -1398,11 +1406,12 @@ pub(crate) fn search_active_sets(
     gas_ctx: GasContext,
     gate: &BudgetGate<'_>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
+    let view = SnapshotView::base(snapshot);
     let mut pricer = ResolvedGasPricer::new(pricing_snapshot);
-    let mut model_cache = Stage3PathModelCache::new(amount_in);
-    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
+    let mut model_cache = Stage3PathModelCache::with_slippage(amount_in, max_slippage_bps);
+    let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
     search_active_sets_with_caches(
-        snapshot,
+        view,
         &mut pricer,
         &mut model_cache,
         &mut hop_cache,
@@ -1433,7 +1442,7 @@ pub(crate) struct SinglePathIncumbentEval {
     reason = "Stage-3 k=1 incumbent evaluator sharing per-trade pricer and prepared hop cache"
 )]
 pub(crate) fn evaluate_single_path_incumbents<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
@@ -1457,7 +1466,7 @@ pub(crate) fn evaluate_single_path_incumbents<'s>(
     for (idx, path) in subgraph.paths.iter().enumerate() {
         let t0 = gate.now_us();
         let res = evaluate_active_set_with_pricer_and_cache(
-            snapshot,
+            view,
             pricer,
             hop_cache,
             chain,
@@ -1531,7 +1540,7 @@ pub(crate) fn finalize_single_path_incumbents(
     reason = "Stage-3 active-set orchestrator sharing per-trade pricer, concave relaxation cache, and prepared hop cache"
 )]
 pub(crate) fn search_active_sets_with_caches<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     model_cache: &mut Stage3PathModelCache,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
@@ -1546,7 +1555,7 @@ pub(crate) fn search_active_sets_with_caches<'s>(
     gate: &BudgetGate<'_>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
     let singles = evaluate_single_path_incumbents(
-        snapshot,
+        view,
         pricer,
         hop_cache,
         chain,
@@ -1557,7 +1566,7 @@ pub(crate) fn search_active_sets_with_caches<'s>(
         gate,
     )?;
     search_active_sets_with_precomputed_singles(
-        snapshot,
+        view,
         pricer,
         model_cache,
         hop_cache,
@@ -1580,7 +1589,7 @@ pub(crate) fn search_active_sets_with_caches<'s>(
     reason = "Stage-3 active-set orchestrator consuming pre-evaluated k=1 incumbents without duplicate replays"
 )]
 pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     model_cache: &mut Stage3PathModelCache,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
@@ -1666,7 +1675,7 @@ pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
             seen_seed_sigs.push(seed_sig);
 
             let eval_cur = evaluate_ref_pairs(
-                snapshot,
+                view,
                 pricer,
                 hop_cache,
                 chain,
@@ -1725,7 +1734,7 @@ pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
                             }
                             single
                         } else if let Some((indexed, _, _)) =
-                            model_cache.solve_split_weights(snapshot, &reduced_paths, hop_cache)
+                            model_cache.solve_split_weights(view, &reduced_paths, hop_cache)
                         {
                             indexed
                                 .into_iter()
@@ -1748,7 +1757,7 @@ pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
                         };
 
                         let res = evaluate_ref_pairs(
-                            snapshot,
+                            view,
                             pricer,
                             hop_cache,
                             chain,
@@ -1841,14 +1850,14 @@ pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
                     let eval_idx_opt = if let Some(&cached) = seen_subsets.get(&subset_key) {
                         cached
                     } else if let Some((indexed, backend, _)) =
-                        model_cache.solve_split_weights(snapshot, &trial_refs, hop_cache)
+                        model_cache.solve_split_weights(view, &trial_refs, hop_cache)
                     {
                         let pairs: WeightedSplitRefList<'_> = indexed
                             .into_iter()
                             .filter_map(|(i, w)| trial_refs.get(i).map(|&p| (p, w)))
                             .collect();
                         let res = evaluate_ref_pairs(
-                            snapshot,
+                            view,
                             pricer,
                             hop_cache,
                             chain,
@@ -1966,7 +1975,7 @@ fn rebuild_pairs_from_evaluated<'a>(
     reason = "internal wrapper bridging borrowed (path, weight) pairs into evaluate_active_set_with_pricer_and_cache"
 )]
 fn evaluate_ref_pairs<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
@@ -1983,7 +1992,7 @@ fn evaluate_ref_pairs<'s>(
     let weights: SmallVec<[u64; 8]> = pairs.iter().map(|&(_, w)| w).collect();
     let t0 = gate.now_us();
     let res = evaluate_active_set_with_pricer_and_cache(
-        snapshot,
+        view,
         pricer,
         hop_cache,
         chain,

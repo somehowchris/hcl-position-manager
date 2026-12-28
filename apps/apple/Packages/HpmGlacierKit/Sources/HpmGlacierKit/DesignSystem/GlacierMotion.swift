@@ -139,7 +139,12 @@ public final class GlacierHaptics {
     private var lastLatchSealHapticAt: Date = .distantPast
 
     #if os(iOS) && canImport(CoreHaptics)
+    private let supportsHaptics: Bool = CHHapticEngine.capabilitiesForHardware().supportsHaptics
     private var engine: CHHapticEngine?
+    private var isEngineRunning: Bool = false
+    private var cachedPatterns: [GlacierHapticCue: CHHapticPattern] = [:]
+    private var cachedPlayers: [GlacierHapticCue: any CHHapticPatternPlayer] = [:]
+    private var cachedHoldRampPattern: CHHapticPattern?
     private var holdRampPlayer: (any CHHapticPatternPlayer)?
     #endif
 
@@ -196,35 +201,18 @@ public final class GlacierHaptics {
     public func startHoldToArmRamp(disabled: Bool = false) {
         guard !disabled else { return }
         #if os(iOS) && canImport(CoreHaptics)
-        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
+        guard supportsHaptics else { return }
         do {
             try ensureEngineStarted()
             try holdRampPlayer?.stop(atTime: CHHapticTimeImmediate)
-            let continuous = CHHapticEvent(
-                eventType: .hapticContinuous,
-                parameters: [
-                    CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.50),
-                    CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.45),
-                ],
-                relativeTime: 0.0,
-                duration: GlacierMotion.holdToArmDurationSeconds
-            )
-            // Control curve scales base 0.50 intensity linearly from 0.15 -> 0.50 across 720ms.
-            let curve = CHHapticParameterCurve(
-                parameterID: .hapticIntensityControl,
-                controlPoints: [
-                    CHHapticParameterCurve.ControlPoint(relativeTime: 0.00, value: 0.30), // 0.15 effective
-                    CHHapticParameterCurve.ControlPoint(relativeTime: 0.24, value: 0.54), // 0.27 effective
-                    CHHapticParameterCurve.ControlPoint(relativeTime: 0.48, value: 0.78), // 0.39 effective
-                    CHHapticParameterCurve.ControlPoint(relativeTime: 0.72, value: 1.00), // 0.50 effective
-                ],
-                relativeTime: 0.0
-            )
-            let pattern = try CHHapticPattern(events: [continuous], parameterCurves: [curve])
+            let pattern = try holdRampPattern()
             let player = try engine?.makePlayer(with: pattern)
             holdRampPlayer = player
             try player?.start(atTime: CHHapticTimeImmediate)
         } catch {
+            isEngineRunning = false
+            cachedPlayers.removeAll(keepingCapacity: true)
+            holdRampPlayer = nil
             // Silently ignore haptic unavailability.
         }
         #endif
@@ -282,22 +270,140 @@ public final class GlacierHaptics {
     }
 
     #if os(iOS) && canImport(CoreHaptics)
+    private func handleEngineStopped() {
+        isEngineRunning = false
+        cachedPlayers.removeAll(keepingCapacity: true)
+        holdRampPlayer = nil
+    }
+
+    private func handleEngineReset() {
+        isEngineRunning = false
+        cachedPlayers.removeAll(keepingCapacity: true)
+        holdRampPlayer = nil
+        guard let engine else { return }
+        do {
+            try engine.start()
+            isEngineRunning = true
+        } catch {
+            isEngineRunning = false
+        }
+    }
+
     private func ensureEngineStarted() throws {
         if engine == nil {
             let created = try CHHapticEngine()
             created.playsHapticsOnly = true
+            created.stoppedHandler = { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleEngineStopped()
+                }
+            }
             created.resetHandler = { [weak self] in
                 Task { @MainActor in
-                    try? self?.engine?.start()
+                    self?.handleEngineReset()
                 }
             }
             self.engine = created
+            self.isEngineRunning = false
         }
-        try engine?.start()
+        if !isEngineRunning {
+            try engine?.start()
+            isEngineRunning = true
+        }
+    }
+
+    private func holdRampPattern() throws -> CHHapticPattern {
+        if let existing = cachedHoldRampPattern {
+            return existing
+        }
+        let continuous = CHHapticEvent(
+            eventType: .hapticContinuous,
+            parameters: [
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.50),
+                CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.45),
+            ],
+            relativeTime: 0.0,
+            duration: GlacierMotion.holdToArmDurationSeconds
+        )
+        // Control curve scales base 0.50 intensity linearly from 0.15 -> 0.50 across 720ms.
+        let curve = CHHapticParameterCurve(
+            parameterID: .hapticIntensityControl,
+            controlPoints: [
+                CHHapticParameterCurve.ControlPoint(relativeTime: 0.00, value: 0.30), // 0.15 effective
+                CHHapticParameterCurve.ControlPoint(relativeTime: 0.24, value: 0.54), // 0.27 effective
+                CHHapticParameterCurve.ControlPoint(relativeTime: 0.48, value: 0.78), // 0.39 effective
+                CHHapticParameterCurve.ControlPoint(relativeTime: 0.72, value: 1.00), // 0.50 effective
+            ],
+            relativeTime: 0.0
+        )
+        let pattern = try CHHapticPattern(events: [continuous], parameterCurves: [curve])
+        cachedHoldRampPattern = pattern
+        return pattern
+    }
+
+    private func pattern(for cue: GlacierHapticCue) throws -> CHHapticPattern {
+        if let existing = cachedPatterns[cue] {
+            return existing
+        }
+        let events: [CHHapticEvent]
+        switch cue {
+        case .tick:
+            events = [transient(at: 0.0, intensity: 0.35, sharpness: 0.85)]
+        case .confirm:
+            events = [transient(at: 0.0, intensity: 0.72, sharpness: 0.70)]
+        case .approvalSealed:
+            // Synchronized with "The Latch" 340ms clockwise ring draw + 120ms pulse.
+            events = [
+                transient(at: 0.34, intensity: 0.85, sharpness: 0.90),
+            ]
+        case .sentinelWarning:
+            events = [
+                transient(at: 0.0, intensity: 0.65, sharpness: 0.50),
+                transient(at: 0.14, intensity: 0.65, sharpness: 0.50),
+            ]
+        case .urgentThreat:
+            // Unmistakable triple crisp emergency texture (t=0, 110, 220ms).
+            events = [
+                transient(at: 0.0, intensity: 1.0, sharpness: 0.95),
+                transient(at: 0.11, intensity: 1.0, sharpness: 0.95),
+                transient(at: 0.22, intensity: 1.0, sharpness: 0.95),
+            ]
+        case .settlementComplete:
+            events = [
+                CHHapticEvent(
+                    eventType: .hapticContinuous,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.50),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.45),
+                    ],
+                    relativeTime: 0.0,
+                    duration: 0.18
+                ),
+                transient(at: 0.20, intensity: 0.80, sharpness: 0.75),
+            ]
+        }
+        let compiled = try CHHapticPattern(events: events, parameters: [])
+        cachedPatterns[cue] = compiled
+        return compiled
+    }
+
+    private func cachedPlayer(for cue: GlacierHapticCue) throws -> (any CHHapticPatternPlayer)? {
+        if let existing = cachedPlayers[cue] {
+            return existing
+        }
+        guard let engine else { return nil }
+        let compiled = try pattern(for: cue)
+        let player = try engine.makePlayer(with: compiled)
+        cachedPlayers[cue] = player
+        return player
     }
 
     private func playCoreHapticsLatchTransient(at delay: TimeInterval) {
-        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
+        guard supportsHaptics else { return }
+        if abs(delay - 0.34) < 0.0005 {
+            playCoreHaptics(.approvalSealed)
+            return
+        }
         do {
             try ensureEngineStarted()
             let events = [transient(at: delay, intensity: 0.85, sharpness: 0.90)]
@@ -305,57 +411,30 @@ public final class GlacierHaptics {
             let player = try engine?.makePlayer(with: pattern)
             try player?.start(atTime: CHHapticTimeImmediate)
         } catch {
+            isEngineRunning = false
+            cachedPlayers.removeAll(keepingCapacity: true)
             // Silently ignore haptic unavailability.
         }
     }
 
     private func playCoreHaptics(_ cue: GlacierHapticCue) {
-        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
+        guard supportsHaptics else { return }
         do {
             try ensureEngineStarted()
-
-            let events: [CHHapticEvent]
-            switch cue {
-            case .tick:
-                events = [transient(at: 0.0, intensity: 0.35, sharpness: 0.85)]
-            case .confirm:
-                events = [transient(at: 0.0, intensity: 0.72, sharpness: 0.70)]
-            case .approvalSealed:
-                // Synchronized with "The Latch" 340ms clockwise ring draw + 120ms pulse.
-                events = [
-                    transient(at: 0.34, intensity: 0.85, sharpness: 0.90),
-                ]
-            case .sentinelWarning:
-                events = [
-                    transient(at: 0.0, intensity: 0.65, sharpness: 0.50),
-                    transient(at: 0.14, intensity: 0.65, sharpness: 0.50),
-                ]
-            case .urgentThreat:
-                // Unmistakable triple crisp emergency texture (t=0, 110, 220ms).
-                events = [
-                    transient(at: 0.0, intensity: 1.0, sharpness: 0.95),
-                    transient(at: 0.11, intensity: 1.0, sharpness: 0.95),
-                    transient(at: 0.22, intensity: 1.0, sharpness: 0.95),
-                ]
-            case .settlementComplete:
-                events = [
-                    CHHapticEvent(
-                        eventType: .hapticContinuous,
-                        parameters: [
-                            CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.50),
-                            CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.45),
-                        ],
-                        relativeTime: 0.0,
-                        duration: 0.18
-                    ),
-                    transient(at: 0.20, intensity: 0.80, sharpness: 0.75),
-                ]
+            let player = try cachedPlayer(for: cue)
+            do {
+                try player?.start(atTime: CHHapticTimeImmediate)
+            } catch {
+                // Engine may have stopped before the async stoppedHandler task ran; restart once.
+                isEngineRunning = false
+                cachedPlayers.removeAll(keepingCapacity: true)
+                try ensureEngineStarted()
+                let refreshed = try cachedPlayer(for: cue)
+                try refreshed?.start(atTime: CHHapticTimeImmediate)
             }
-
-            let pattern = try CHHapticPattern(events: events, parameters: [])
-            let player = try engine?.makePlayer(with: pattern)
-            try player?.start(atTime: CHHapticTimeImmediate)
         } catch {
+            isEngineRunning = false
+            cachedPlayers.removeAll(keepingCapacity: true)
             // Silently ignore haptic engine unavailability (e.g. Simulator or silenced state).
         }
     }

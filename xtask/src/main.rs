@@ -33,17 +33,16 @@
 //!   workflow runs tested Rust instead of `sed` and `awk` (design §5.9).
 
 mod alloc_budget;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "base-watch"))]
 mod base_rev;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "base-watch"))]
 mod base_watch;
 #[cfg(feature = "full")]
 mod docs;
 #[cfg(feature = "full")]
 mod emit_ui_fixtures;
-#[cfg(feature = "full")]
 mod heldout;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", test))]
 mod html_text;
 mod no_dyn;
 #[cfg(feature = "full")]
@@ -78,17 +77,28 @@ fn reject_extra_args(cmd: &str, rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[expect(clippy::print_stderr, reason = "xtask CLI usage reporting")]
+fn print_usage() {
+    #[cfg(all(not(feature = "full"), not(feature = "base-watch")))]
+    eprintln!(
+        "usage: cargo policy <no-dyn|check-signer-isolation|check-heldout|verify-models|alloc-budget>"
+    );
+    #[cfg(all(not(feature = "full"), feature = "base-watch"))]
+    eprintln!(
+        "usage: cargo run --locked -p xtask --no-default-features --features base-watch -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|base-watch|verify-models|alloc-budget>"
+    );
+    #[cfg(feature = "full")]
+    eprintln!(
+        "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|base-watch|verify-contracts|verify-models|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
+    );
+}
+
 #[expect(clippy::print_stdout, reason = "xtask CLI reporting output")]
 #[expect(clippy::print_stderr, reason = "xtask CLI error reporting output")]
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
-        #[cfg(not(feature = "full"))]
-        eprintln!("usage: cargo policy <no-dyn|check-signer-isolation|verify-models|alloc-budget>");
-        #[cfg(feature = "full")]
-        eprintln!(
-            "usage: cargo run -p xtask -- <no-dyn|check-signer-isolation|check-heldout|check-base-rev|base-watch|verify-contracts|verify-models|verify-protocols|protocols|alloc-budget|emit-ui-fixtures|docs>"
-        );
+        print_usage();
         return ExitCode::FAILURE;
     };
     let rest: Vec<String> = args.collect();
@@ -105,19 +115,18 @@ fn main() -> ExitCode {
             .map(|summary| {
                 println!("{summary}");
             }),
-        #[cfg(feature = "full")]
         "check-heldout" => reject_extra_args("check-heldout", &rest)
             .and_then(|()| heldout::run(&root))
             .map(|summary| {
                 println!("{summary}");
             }),
-        #[cfg(feature = "full")]
+        #[cfg(any(feature = "full", feature = "base-watch"))]
         "check-base-rev" => reject_extra_args("check-base-rev", &rest)
             .and_then(|()| base_rev::run(&root))
             .map(|summary| {
                 println!("{summary}");
             }),
-        #[cfg(feature = "full")]
+        #[cfg(any(feature = "full", feature = "base-watch"))]
         "base-watch" => base_watch::run(&root, &rest).map(|summary| {
             println!("{summary}");
         }),
@@ -156,9 +165,13 @@ fn main() -> ExitCode {
             println!("{summary}");
         }),
         other => {
-            #[cfg(not(feature = "full"))]
+            #[cfg(all(not(feature = "full"), not(feature = "base-watch")))]
             eprintln!(
                 "unsupported policy command '{other}'. Run `cargo xtask {other}` for the full command set."
+            );
+            #[cfg(all(not(feature = "full"), feature = "base-watch"))]
+            eprintln!(
+                "unsupported base-watch xtask command '{other}'. Run `cargo xtask {other}` for the full command set."
             );
             #[cfg(feature = "full")]
             eprintln!(

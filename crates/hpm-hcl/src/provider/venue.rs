@@ -3287,7 +3287,7 @@ mod tests {
     use alloy_dyn_abi::DynSolValue;
     use alloy_primitives::{I256, address};
     use hpm_domain::{FileId, SourceFile};
-    use hpm_registry::ContractRegistry;
+    use hpm_registry::{ContractRegistry, ManifestFile};
 
     use super::*;
     use crate::provider::{ProviderLibrary, compile_provider};
@@ -3728,8 +3728,7 @@ mod tests {
     #[test]
     fn aero_and_uniswap_v3_batch_memoization_clone_of_and_unique_targets() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let canonical =
-            ContractRegistry::load_from_dir(&root.join("contracts")).expect("load registry");
+        let contracts_dir = root.join("contracts");
         let runtime_code: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xf3];
         let synthetic_hash = format!("{:#x}", keccak256(runtime_code));
 
@@ -3751,29 +3750,35 @@ mod tests {
             "uniswap_v3_swap_router02_base",
             "uniswap_v3_swap_router02_eth",
         ];
+        // `protocols/uniswap_v3/provider.hcl` also references `abi = "uniswap/UniswapV3Pool"`,
+        // which is registered via `uniswap_v3_pool_sample_eth`.
+        let abi_only_ids = ["uniswap_v3_pool_sample_eth"];
 
-        let mut manifest_text =
-            std::fs::read_to_string(root.join("contracts/manifest.toml")).expect("read manifest");
+        let manifest_text =
+            std::fs::read_to_string(contracts_dir.join("manifest.toml")).expect("read manifest");
+        let mut manifest = ManifestFile::from_toml_str(&manifest_text).expect("parse manifest");
+        manifest.contracts.retain(|c| {
+            contract_ids.contains(&c.id.as_str()) || abi_only_ids.contains(&c.id.as_str())
+        });
+
         let mut aero_hcl = std::fs::read_to_string(root.join("protocols/aero/provider.hcl"))
             .expect("read aero provider");
         let mut uni_hcl = std::fs::read_to_string(root.join("protocols/uniswap_v3/provider.hcl"))
             .expect("read uniswap_v3 provider");
         for id in contract_ids {
-            let entry = canonical
-                .get_by_id(&ContractId::new(id).expect("id"))
+            let entry = manifest
+                .contracts
+                .iter_mut()
+                .find(|c| c.id == id)
                 .expect("entry");
-            let real_hash = format!("{:#x}", entry.codehash);
-            manifest_text = manifest_text.replace(&real_hash, &synthetic_hash);
+            let real_hash = entry.codehash.to_ascii_lowercase();
+            entry.codehash.clone_from(&synthetic_hash);
             aero_hcl = aero_hcl.replace(&real_hash, &synthetic_hash);
             uni_hcl = uni_hcl.replace(&real_hash, &synthetic_hash);
         }
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(tmp.path().join("manifest.toml"), manifest_text).expect("write manifest");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("contracts/abis"), tmp.path().join("abis"))
-            .expect("symlink abis");
-        let reg = ContractRegistry::load_from_dir(tmp.path()).expect("load tmp registry");
+        let reg = ContractRegistry::from_manifest(&contracts_dir, &manifest)
+            .expect("load offline registry");
 
         let aero = compile_provider(
             &SourceFile::new(FileId(1), "aero.hcl", aero_hcl).expect("sf"),

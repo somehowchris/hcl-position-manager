@@ -22,8 +22,10 @@ use hpm_kernel::{BPS_DENOMINATOR, ConfirmationTier, SuppressReason};
 use hpm_pool_state::B256Bytes;
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
-    ChainSimulator, OfflineWitnessDb, OfflineWitnessSnapshot, SimStateRead, WitnessMissPolicy,
+    ChainSimulator, CoWStateDelta, OfflineWitnessDb, OfflineWitnessSnapshot, SimStateRead,
+    WitnessMissPolicy,
 };
+use smallvec::SmallVec;
 
 use crate::antibait::{
     AntiGriefingLedger, AtomicL1Requirement, FrontrunPreservation, GriefingCostCharge,
@@ -48,12 +50,14 @@ use crate::optimizer::{
     InclusionPlan, NativePriceQuote, optimize_protection_exit,
 };
 use crate::policy::{AntiGriefingFlags, OnnxAssistConfig, OnnxAssistMode, ProtectPolicySpec};
-use crate::prefilter::{CandidateTxSummary, PrefilterDecision, WatchlistRegistry};
+use crate::prefilter::{
+    CandidateTxSummary, PrefilterDecision, WRAPPER_PROMOTION_MIN_GAS_LIMIT, WatchlistRegistry,
+};
 use crate::simulator::{
     CounterfactualSimConfig, CounterfactualSimResult, CounterfactualTxInput, FiredTrigger,
-    MultiPositionTxCache, PositionStateProbe, PreProbeCache, SimCandidate, SimCandidateQueue,
-    SimPriority, clear_warm_tls_session_for_engine, evaluate_risk_signal,
-    simulate_counterfactual_tx_warm_tls,
+    MultiPositionTxCache, OverlayStateIdentity, PositionStateProbe, PreProbeCache,
+    SharedOverlayReader, SimCandidate, SimCandidateQueue, SimPriority,
+    clear_warm_tls_session_for_engine, evaluate_risk_signal, simulate_counterfactual_tx_warm_tls,
 };
 
 static NEXT_SENTINEL_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -294,6 +298,64 @@ struct PreparedExitMeta {
     opt_outcome: ExitOptimizationOutcome,
 }
 
+const MAX_MEMPOOL_ACCOUNT_META_CACHE_ENTRIES: usize = 4_096;
+const MAX_MEMPOOL_CODE_META_CACHE_ENTRIES: usize = 4_096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreconfLayerState {
+    Absent,
+    Active,
+}
+
+impl PreconfLayerState {
+    const fn from_overlay(overlay: &StateOverlayStack) -> Self {
+        if overlay.preconf.is_some() {
+            Self::Active
+        } else {
+            Self::Absent
+        }
+    }
+}
+
+/// Bounded per-pin cache of `(code_len, is_eip7702)` for Stage-1 pending mempool screening.
+///
+/// - `accounts` is strictly scoped to `(pin, preconf_state)`, cleared on every canonical commit,
+///   reorg, revert, and preconf overlay transition, and bypassed whenever `overlay.mempool` is
+///   active.
+/// - `codes` is keyed by immutable content-addressed `code_hash` (`keccak256(runtime_bytecode)`).
+#[derive(Debug)]
+struct MempoolAccountMetaCache {
+    pin: OverlayPin,
+    preconf_state: PreconfLayerState,
+    accounts: HashMap<Address, (usize, bool)>,
+    codes: HashMap<B256, (usize, bool)>,
+}
+
+impl MempoolAccountMetaCache {
+    fn new(pin: OverlayPin, preconf_state: PreconfLayerState) -> Self {
+        Self {
+            pin,
+            preconf_state,
+            accounts: HashMap::new(),
+            codes: HashMap::new(),
+        }
+    }
+
+    fn clear_accounts(&mut self, pin: OverlayPin, preconf_state: PreconfLayerState) {
+        self.pin = pin;
+        self.preconf_state = preconf_state;
+        self.accounts.clear();
+    }
+
+    fn sync_overlay(&mut self, overlay: &StateOverlayStack) {
+        let pin = overlay.pin();
+        let preconf_state = PreconfLayerState::from_overlay(overlay);
+        if self.pin != pin || self.preconf_state != preconf_state {
+            self.clear_accounts(pin, preconf_state);
+        }
+    }
+}
+
 /// Phase-7 `ExEx` #1 Live Sentinel Engine (`SPEC-14`, `ADR-030`, zero `dyn`, zero `unsafe`,
 /// zero custody).
 #[derive(Debug)]
@@ -302,6 +364,7 @@ pub struct SentinelEngine {
     chain: Chain,
     overlay: StateOverlayStack,
     warm_canonical_arc: Arc<CanonicalStateReader>,
+    warm_overlay_reader: Arc<SharedOverlayReader>,
     state_store: SentinelStateStore,
     policy: ProtectPolicySpec,
     policy_id: B256,
@@ -322,6 +385,7 @@ pub struct SentinelEngine {
     pre_probe_cache: PreProbeCache,
     multi_pos_tx_cache: MultiPositionTxCache,
     tier_a_code_cache: TierACodeCache,
+    mempool_account_meta_cache: MempoolAccountMetaCache,
     suspended_until_snapshot_sync: bool,
     last_finished_height: u64,
     wal_generation: u64,
@@ -370,6 +434,11 @@ impl SentinelEngine {
         );
 
         let warm_canonical_arc = Arc::new(overlay.canonical.share());
+        let preconf_state = PreconfLayerState::from_overlay(&overlay);
+        let warm_overlay_reader = Arc::new(SharedOverlayReader::from_overlay_stack(
+            &overlay,
+            Arc::clone(&warm_canonical_arc),
+        ));
         let engine_id = NEXT_SENTINEL_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
@@ -377,6 +446,7 @@ impl SentinelEngine {
             chain,
             overlay,
             warm_canonical_arc,
+            warm_overlay_reader,
             state_store,
             policy,
             policy_id,
@@ -397,6 +467,7 @@ impl SentinelEngine {
             pre_probe_cache: PreProbeCache::default(),
             multi_pos_tx_cache: MultiPositionTxCache::default(),
             tier_a_code_cache: TierACodeCache::new(),
+            mempool_account_meta_cache: MempoolAccountMetaCache::new(pin, preconf_state),
             suspended_until_snapshot_sync: false,
             last_finished_height,
             wal_generation,
@@ -411,9 +482,28 @@ impl SentinelEngine {
         self.overlay.pin()
     }
 
+    /// Returns the full immutable 3-layer [`OverlayStateIdentity`] (`L0` canonical + `L1` preconf
+    /// + `L2` mempool) of the active overlay stack.
+    #[must_use]
+    pub fn overlay_identity(&self) -> OverlayStateIdentity {
+        self.warm_overlay_reader.identity()
+    }
+
+    /// Returns a shared `Arc<SharedOverlayReader>` reflecting the full active 3-layer overlay
+    /// (`L2 -> L1 -> L0`), enabling off-reactor worker threads to run
+    /// [`crate::simulator::OwnedCounterfactualSimSession::new_with_overlay`] across canonical
+    /// (`L0`), Flashblocks (`L1`, `preconf = Some`), and mempool (`L2`, `mempool = Some`) states.
+    #[must_use]
+    pub fn shared_overlay_reader(&self) -> Arc<SharedOverlayReader> {
+        Arc::clone(&self.warm_overlay_reader)
+    }
+
     /// Returns a shared `Arc<CanonicalStateReader>` for the active canonical pin when no L1/L2
     /// subblock or mempool overlay is layered on top, enabling off-reactor worker threads to run
-    /// [`crate::simulator::OwnedCounterfactualSimSession`] without borrowing `self`.
+    /// [`crate::simulator::OwnedCounterfactualSimSession::new`] without borrowing `self`.
+    ///
+    /// For full L0/L1/L2 support including Flashblocks (`preconf = Some`) and mempool
+    /// (`mempool = Some`), prefer [`Self::shared_overlay_reader`].
     #[must_use]
     pub fn shared_canonical_reader(&self) -> Option<Arc<CanonicalStateReader>> {
         if self.overlay.preconf.is_none() && self.overlay.mempool.is_none() {
@@ -421,6 +511,47 @@ impl SentinelEngine {
         } else {
             None
         }
+    }
+
+    /// Merges a pre-computed Layer-2 pending mempool [`CoWStateDelta`] onto the active overlay
+    /// stack and atomically refreshes the shared overlay reader and warm simulation caches.
+    pub fn apply_pending_mempool_delta(&mut self, tx_hash: B256, delta: CoWStateDelta) {
+        self.overlay.apply_pending_delta(tx_hash, delta);
+        self.refresh_overlay_state();
+    }
+
+    /// Evicts Layer-2 speculative pending mempool overlay state and atomically refreshes the
+    /// shared overlay reader and warm simulation caches.
+    pub fn evict_pending_mempool(&mut self) {
+        self.overlay.evict_pending_mempool();
+        self.refresh_overlay_state();
+    }
+
+    /// Clears Layer-1 preconfirmation overlay state, evicts any dependent Layer-2 pending mempool
+    /// overlay state derived atop that preconfirmation, and atomically refreshes the shared
+    /// overlay reader and warm simulation caches.
+    pub fn clear_preconf_overlay(&mut self) {
+        self.overlay.clear_preconf();
+        self.overlay.evict_pending_mempool();
+        self.refresh_overlay_state();
+    }
+
+    fn refresh_canonical_and_overlay_state(&mut self) {
+        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
+        self.refresh_overlay_state();
+    }
+
+    fn refresh_overlay_state(&mut self) {
+        self.warm_overlay_reader = Arc::new(SharedOverlayReader::from_overlay_stack(
+            &self.overlay,
+            Arc::clone(&self.warm_canonical_arc),
+        ));
+        self.pre_probe_cache.clear();
+        self.multi_pos_tx_cache.clear();
+        self.mempool_account_meta_cache.clear_accounts(
+            self.overlay.pin(),
+            PreconfLayerState::from_overlay(&self.overlay),
+        );
     }
 
     /// Returns a cheaply shared `Arc<SentinelWatchSnapshot>` capturing active manifest-pinned
@@ -782,9 +913,7 @@ impl SentinelEngine {
             pin = self.overlay.commit_canonical_block(blk, blk_reader)?;
         }
 
-        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
-        self.pre_probe_cache.clear();
-        self.multi_pos_tx_cache.clear();
+        self.refresh_canonical_and_overlay_state();
         self.sim_queue.clear();
         self.last_finished_height = pin.canonical_block_number;
         self.persist_checkpoint(pin)?;
@@ -853,9 +982,7 @@ impl SentinelEngine {
         let pin = self
             .overlay
             .handle_reorg(new_ref, base_fee, prevrandao, reader)?;
-        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
-        self.pre_probe_cache.clear();
-        self.multi_pos_tx_cache.clear();
+        self.refresh_canonical_and_overlay_state();
         self.hot_exit_cache
             .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
 
@@ -908,9 +1035,7 @@ impl SentinelEngine {
             old_pin.prevrandao,
             reader,
         )?;
-        self.warm_canonical_arc = Arc::new(self.overlay.canonical.share());
-        self.pre_probe_cache.clear();
-        self.multi_pos_tx_cache.clear();
+        self.refresh_canonical_and_overlay_state();
         self.hot_exit_cache
             .invalidate_all_on_reorg(pin.canonical_block_number, pin.canonical_block_hash);
 
@@ -943,8 +1068,7 @@ impl SentinelEngine {
             subblock,
             self.sim_config.memory_limit_bytes,
         )?;
-        self.pre_probe_cache.clear();
-        self.multi_pos_tx_cache.clear();
+        self.refresh_overlay_state();
         let warning = match &outcome {
             PreconfApplyOutcome::Applied { .. } => None,
             PreconfApplyOutcome::Discontinuity { reason, .. } => {
@@ -959,6 +1083,59 @@ impl SentinelEngine {
         Ok(ChainEventOutcome::PreconfProcessed { outcome, warning })
     }
 
+    fn inspect_account_overlay_cached(&mut self, addr: Address) -> (usize, bool) {
+        // Bypass account-level caching whenever a mempool state overlay is active so pending
+        // state mutations are always observed live.
+        if self.overlay.mempool.is_some() {
+            return inspect_target_account_overlay(&self.overlay, Some(addr));
+        }
+
+        self.mempool_account_meta_cache.sync_overlay(&self.overlay);
+
+        if let Some(&cached) = self.mempool_account_meta_cache.accounts.get(&addr) {
+            return cached;
+        }
+
+        let Ok(account_opt) = self.overlay.basic_account(addr) else {
+            return (0, false);
+        };
+        let meta = if let Some(acc) = account_opt {
+            let code_hash = acc.normalized_code_hash();
+            if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+                (0, false)
+            } else if let Some(&cached_code) = self.mempool_account_meta_cache.codes.get(&code_hash)
+            {
+                cached_code
+            } else {
+                let Ok(code) = self.overlay.code_by_hash(code_hash) else {
+                    return (0, false);
+                };
+                let raw = code.original_byte_slice();
+                let is_eip7702 = code.is_eip7702()
+                    || raw.get(..3).is_some_and(|p| p == EIP7702_DELEGATION_PREFIX);
+                let code_meta = (raw.len(), is_eip7702);
+                if self.mempool_account_meta_cache.codes.len()
+                    >= MAX_MEMPOOL_CODE_META_CACHE_ENTRIES
+                {
+                    self.mempool_account_meta_cache.codes.clear();
+                }
+                self.mempool_account_meta_cache
+                    .codes
+                    .insert(code_hash, code_meta);
+                code_meta
+            }
+        } else {
+            (0, false)
+        };
+
+        if self.mempool_account_meta_cache.accounts.len() >= MAX_MEMPOOL_ACCOUNT_META_CACHE_ENTRIES
+        {
+            self.mempool_account_meta_cache.accounts.clear();
+        }
+        self.mempool_account_meta_cache.accounts.insert(addr, meta);
+        meta
+    }
+
     fn handle_pending_mempool_tx(
         &mut self,
         tx_hash: B256,
@@ -968,30 +1145,85 @@ impl SentinelEngine {
         to: Option<Address>,
         gas_limit: u64,
     ) -> ChainEventOutcome {
-        // D2-12: Extract real calldata, access list, EIP-7702 auth, and overlay bytecode length!
-        let parsed = extract_eip2718_tx_features(raw_eip2718.as_ref());
-        let (target_code_len, target_eip7702) = inspect_target_account_overlay(&self.overlay, to);
-        let (_, from_eip7702) = inspect_target_account_overlay(&self.overlay, Some(from));
-        let is_eip7702_delegated =
-            target_eip7702 || from_eip7702 || parsed.has_eip7702_authorizations;
-        let target_age_blocks = if to.is_some_and(|t| self.fresh_contracts.contains(&t)) {
-            0
-        } else {
-            u64::MAX
-        };
-        let summary = CandidateTxSummary {
+        // Fast-path zero-alloc, zero-IPC skip for low-gas transactions whose type cannot carry an
+        // EIP-2930 access list (legacy >= 0xc0, OP deposit 0x7e, empty/unknown) when neither `to`
+        // nor `from` is watched. Strictly equivalent to full `WatchlistRegistry::filter_tx`.
+        let to_watched = to.is_some_and(|t| self.watchlist.is_watched_address(t));
+        let from_watched = self.watchlist.is_watched_address(from);
+        if !to_watched
+            && !from_watched
+            && gas_limit < WRAPPER_PROMOTION_MIN_GAS_LIMIT
+            && !raw_eip2718
+                .first()
+                .is_some_and(|&b| matches!(b, 0x01..=0x04))
+        {
+            return ChainEventOutcome::PendingMempoolScreened {
+                tx_hash,
+                decision: PrefilterDecision::Skip,
+                warning: None,
+            };
+        }
+
+        // D2-12: Extract calldata, access list, and EIP-7702 authorization presence on stack.
+        let parsed = extract_mempool_prefilter_features(raw_eip2718.as_ref());
+
+        // Phase 1: Evaluate Steps 1–4 (direct watched target/sender/access-list/slot matches)
+        // BEFORE performing any overlay/MDBX account or bytecode reads.
+        let stage1_summary = CandidateTxSummary {
             tx_hash,
             from,
             to,
             input: parsed.input,
-            gas_limit,
+            gas_limit: 0,
             access_list_addresses: &parsed.access_list_addresses,
             access_list_slots: &parsed.access_list_slots,
-            target_code_len,
-            target_age_blocks,
-            is_eip7702_delegated,
+            target_code_len: 0,
+            target_age_blocks: u64::MAX,
+            is_eip7702_delegated: false,
         };
-        let decision = self.watchlist.filter_tx(&summary);
+        let direct_decision = self.watchlist.filter_tx(&stage1_summary);
+
+        let decision = if !matches!(direct_decision, PrefilterDecision::Skip) {
+            direct_decision
+        } else if gas_limit < WRAPPER_PROMOTION_MIN_GAS_LIMIT {
+            PrefilterDecision::Skip
+        } else {
+            // Phase 2: Step 5 unknown-wrapper / EIP-7702 bypass defense (`gas_limit >= 150_000`).
+            // Skip overlay reads entirely for contract creation (`to.is_none()`) or explicit
+            // EIP-7702 authorization lists, and short-circuit `from` if `to` is already EIP-7702.
+            let (target_code_len, target_eip7702) = if parsed.has_eip7702_authorizations {
+                (0, false)
+            } else {
+                to.map_or((0, false), |addr| self.inspect_account_overlay_cached(addr))
+            };
+            let from_eip7702 =
+                if to.is_none() || parsed.has_eip7702_authorizations || target_eip7702 {
+                    false
+                } else {
+                    self.inspect_account_overlay_cached(from).1
+                };
+            let is_eip7702_delegated =
+                target_eip7702 || from_eip7702 || parsed.has_eip7702_authorizations;
+            let target_age_blocks = if to.is_some_and(|t| self.fresh_contracts.contains(&t)) {
+                0
+            } else {
+                u64::MAX
+            };
+            let summary = CandidateTxSummary {
+                tx_hash,
+                from,
+                to,
+                input: parsed.input,
+                gas_limit,
+                access_list_addresses: &parsed.access_list_addresses,
+                access_list_slots: &parsed.access_list_slots,
+                target_code_len,
+                target_age_blocks,
+                is_eip7702_delegated,
+            };
+            self.watchlist.filter_tx(&summary)
+        };
+
         let warning = match decision {
             PrefilterDecision::Skip => None,
             PrefilterDecision::AdmitDirect { .. } => self.sim_queue.enqueue(SimCandidate {
@@ -1174,9 +1406,8 @@ impl SentinelEngine {
 
         let sim_result = simulate_counterfactual_tx_warm_tls(
             self.engine_id,
-            &self.overlay,
-            &self.warm_canonical_arc,
-            eval.chain_sim.share(),
+            &self.warm_overlay_reader,
+            &eval.chain_sim,
             eval.position_key,
             &eval.tx_input,
             eval.probes,
@@ -1985,6 +2216,9 @@ const MAX_EXTRACTED_ACCESS_LIST_ADDRS: usize = 1_024;
 const MAX_EXTRACTED_ACCESS_LIST_SLOTS: usize = 4_096;
 const EIP7702_DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
 
+type SmallAccessListAddrs = SmallVec<[Address; 8]>;
+type SmallAccessListSlots = SmallVec<[(Address, B256); 8]>;
+
 #[derive(Default)]
 struct ExtractedTxFeatures<'a> {
     input: &'a [u8],
@@ -1992,8 +2226,16 @@ struct ExtractedTxFeatures<'a> {
     nonce: u64,
     max_fee_per_gas: u128,
     max_priority_fee_per_gas: u128,
-    access_list_addresses: Vec<Address>,
-    access_list_slots: Vec<(Address, B256)>,
+    access_list_addresses: SmallAccessListAddrs,
+    access_list_slots: SmallAccessListSlots,
+    has_eip7702_authorizations: bool,
+}
+
+#[derive(Default)]
+struct MempoolPrefilterFeatures<'a> {
+    input: &'a [u8],
+    access_list_addresses: SmallAccessListAddrs,
+    access_list_slots: SmallAccessListSlots,
     has_eip7702_authorizations: bool,
 }
 
@@ -2020,8 +2262,8 @@ fn extract_tx_features_from_input(tx_input: &CounterfactualTxInput) -> Extracted
             extract_eip2718_tx_features(raw_eip2718.as_ref())
         }
         CounterfactualTxInput::Structured { request, .. } => {
-            let mut addrs = Vec::new();
-            let mut slots = Vec::new();
+            let mut addrs = SmallAccessListAddrs::new();
+            let mut slots = SmallAccessListSlots::new();
             for item in request
                 .access_list
                 .0
@@ -2061,6 +2303,68 @@ enum RlpItem<'a> {
     List(&'a [u8]),
 }
 
+fn extract_mempool_prefilter_features(raw: &[u8]) -> MempoolPrefilterFeatures<'_> {
+    let Some(&first) = raw.first() else {
+        return MempoolPrefilterFeatures::default();
+    };
+    if first >= 0xc0 {
+        let Some((RlpItem::List(payload), _)) = decode_rlp_item(raw) else {
+            return MempoolPrefilterFeatures::default();
+        };
+        let items = decode_rlp_list_items(payload, 6);
+        return MempoolPrefilterFeatures {
+            input: items.get(5).and_then(rlp_item_bytes).unwrap_or(&[]),
+            ..MempoolPrefilterFeatures::default()
+        };
+    }
+
+    let Some(body) = raw.get(1..) else {
+        return MempoolPrefilterFeatures::default();
+    };
+    let Some((RlpItem::List(payload), _)) = decode_rlp_item(body) else {
+        return MempoolPrefilterFeatures::default();
+    };
+    match first {
+        0x01 => {
+            let items = decode_rlp_list_items(payload, 8);
+            let (addrs, slots) = items.get(7).map_or_else(
+                || (SmallAccessListAddrs::new(), SmallAccessListSlots::new()),
+                decode_rlp_access_list,
+            );
+            MempoolPrefilterFeatures {
+                input: items.get(6).and_then(rlp_item_bytes).unwrap_or(&[]),
+                access_list_addresses: addrs,
+                access_list_slots: slots,
+                has_eip7702_authorizations: false,
+            }
+        }
+        0x02..=0x04 => {
+            let max_items = if first == 0x04 { 10 } else { 9 };
+            let items = decode_rlp_list_items(payload, max_items);
+            let (addrs, slots) = items.get(8).map_or_else(
+                || (SmallAccessListAddrs::new(), SmallAccessListSlots::new()),
+                decode_rlp_access_list,
+            );
+            let has_eip7702_authorizations = first == 0x04
+                && matches!(items.get(9), Some(RlpItem::List(auth)) if !auth.is_empty());
+            MempoolPrefilterFeatures {
+                input: items.get(7).and_then(rlp_item_bytes).unwrap_or(&[]),
+                access_list_addresses: addrs,
+                access_list_slots: slots,
+                has_eip7702_authorizations,
+            }
+        }
+        0x7e => {
+            let items = decode_rlp_list_items(payload, 8);
+            MempoolPrefilterFeatures {
+                input: items.get(7).and_then(rlp_item_bytes).unwrap_or(&[]),
+                ..MempoolPrefilterFeatures::default()
+            }
+        }
+        _ => MempoolPrefilterFeatures::default(),
+    }
+}
+
 fn extract_eip2718_tx_features(raw: &[u8]) -> ExtractedTxFeatures<'_> {
     let Some(&first) = raw.first() else {
         return ExtractedTxFeatures::default();
@@ -2091,9 +2395,10 @@ fn extract_eip2718_tx_features(raw: &[u8]) -> ExtractedTxFeatures<'_> {
     match first {
         0x01 => {
             let gas_price = items.get(2).and_then(rlp_item_u128).unwrap_or(0);
-            let (addrs, slots) = items
-                .get(7)
-                .map_or_else(|| (Vec::new(), Vec::new()), decode_rlp_access_list);
+            let (addrs, slots) = items.get(7).map_or_else(
+                || (SmallAccessListAddrs::new(), SmallAccessListSlots::new()),
+                decode_rlp_access_list,
+            );
             ExtractedTxFeatures {
                 nonce: items.get(1).and_then(rlp_item_u64).unwrap_or(0),
                 max_fee_per_gas: gas_price,
@@ -2106,9 +2411,10 @@ fn extract_eip2718_tx_features(raw: &[u8]) -> ExtractedTxFeatures<'_> {
             }
         }
         0x02..=0x04 => {
-            let (addrs, slots) = items
-                .get(8)
-                .map_or_else(|| (Vec::new(), Vec::new()), decode_rlp_access_list);
+            let (addrs, slots) = items.get(8).map_or_else(
+                || (SmallAccessListAddrs::new(), SmallAccessListSlots::new()),
+                decode_rlp_access_list,
+            );
             let has_eip7702_authorizations = first == 0x04
                 && matches!(items.get(9), Some(RlpItem::List(auth)) if !auth.is_empty());
             ExtractedTxFeatures {
@@ -2167,8 +2473,8 @@ fn decode_rlp_len(bytes: &[u8]) -> Option<usize> {
     Some(acc)
 }
 
-fn decode_rlp_list_items(mut buf: &[u8], max_items: usize) -> Vec<RlpItem<'_>> {
-    let mut items = Vec::new();
+fn decode_rlp_list_items(mut buf: &[u8], max_items: usize) -> SmallVec<[RlpItem<'_>; 14]> {
+    let mut items = SmallVec::new();
     while !buf.is_empty() && items.len() < max_items {
         let Some((item, tail)) = decode_rlp_item(buf) else {
             break;
@@ -2179,12 +2485,12 @@ fn decode_rlp_list_items(mut buf: &[u8], max_items: usize) -> Vec<RlpItem<'_>> {
     items
 }
 
-fn decode_rlp_access_list(item: &RlpItem<'_>) -> (Vec<Address>, Vec<(Address, B256)>) {
+fn decode_rlp_access_list(item: &RlpItem<'_>) -> (SmallAccessListAddrs, SmallAccessListSlots) {
     let RlpItem::List(mut entries) = *item else {
-        return (Vec::new(), Vec::new());
+        return (SmallAccessListAddrs::new(), SmallAccessListSlots::new());
     };
-    let mut addrs = Vec::new();
-    let mut slots = Vec::new();
+    let mut addrs = SmallAccessListAddrs::new();
+    let mut slots = SmallAccessListSlots::new();
     while !entries.is_empty() && addrs.len() < MAX_EXTRACTED_ACCESS_LIST_ADDRS {
         let Some((RlpItem::List(entry_buf), tail)) = decode_rlp_item(entries) else {
             break;
@@ -4512,5 +4818,1364 @@ policy "protect" "onnx_e2e_shield" {{
                 0
             );
         }
+    }
+
+    /// Reference Stage-1 pending mempool screener matching pre-optimization behavior 1:1.
+    fn reference_screen_pending_mempool(
+        engine: &SentinelEngine,
+        tx_hash: B256,
+        raw_eip2718: &[u8],
+        from: Address,
+        to: Option<Address>,
+        gas_limit: u64,
+    ) -> PrefilterDecision {
+        let parsed = extract_eip2718_tx_features(raw_eip2718);
+        let (target_code_len, target_eip7702) = inspect_target_account_overlay(&engine.overlay, to);
+        let (_, from_eip7702) = inspect_target_account_overlay(&engine.overlay, Some(from));
+        let is_eip7702_delegated =
+            target_eip7702 || from_eip7702 || parsed.has_eip7702_authorizations;
+        let target_age_blocks = if to.is_some_and(|t| engine.fresh_contracts.contains(&t)) {
+            0
+        } else {
+            u64::MAX
+        };
+        let summary = CandidateTxSummary {
+            tx_hash,
+            from,
+            to,
+            input: parsed.input,
+            gas_limit,
+            access_list_addresses: &parsed.access_list_addresses,
+            access_list_slots: &parsed.access_list_slots,
+            target_code_len,
+            target_age_blocks,
+            is_eip7702_delegated,
+        };
+        engine.watchlist.filter_tx(&summary)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive differential parity test covering all EIP-2718/legacy/OP-deposit tx kinds and edge cases"
+    )]
+    async fn mempool_fast_prefilter_differential_parity_across_all_tx_kinds() {
+        use alloy_consensus::{Signed, TxEip1559, TxEip2930, TxEip7702, TxEnvelope, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718 as _;
+        use alloy_eips::eip2930::{AccessList, AccessListItem};
+        use alloy_eips::eip7702::{Authorization, SignedAuthorization};
+        use alloy_primitives::{Signature, TxKind};
+
+        let now_secs = 1_793_902_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 64_100_000,
+            block_hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            state_root: B256::repeat_byte(0x12),
+            timestamp: now_secs,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0x13)),
+        };
+        let pin = OverlayPin::from_block_ref(
+            header.to_block_ref(),
+            header.base_fee_per_gas,
+            B256::repeat_byte(0x13),
+            0,
+        );
+
+        let watched_pool = address!("0x1000000000000000000000000000000000000001");
+        let watched_sender = address!("0x1000000000000000000000000000000000000002");
+        let watched_slot_target = address!("0x1000000000000000000000000000000000000003");
+        let watched_slot = B256::repeat_byte(0x77);
+        let watched_proxy_router = address!("0x1000000000000000000000000000000000000004");
+        let watched_oracle = address!("0x1000000000000000000000000000000000000005");
+        let watched_bridge = address!("0x1000000000000000000000000000000000000006");
+        let watched_token = address!("0x1000000000000000000000000000000000000007");
+        let pinned_router = address!("0x2000000000000000000000000000000000000001");
+        let fresh_wrapper = address!("0x2000000000000000000000000000000000000002");
+        let eip7702_target = address!("0x2000000000000000000000000000000000000003");
+        let eip7702_sender = address!("0x2000000000000000000000000000000000000004");
+        let plain_eoa = address!("0x3000000000000000000000000000000000000001");
+        let plain_eoa_2 = address!("0x3000000000000000000000000000000000000002");
+
+        let mut witness = OfflineWitnessSnapshot::pinned_to(header);
+        witness.insert_eoa(plain_eoa, U256::from(10u64), 0);
+        witness.insert_eoa(plain_eoa_2, U256::from(10u64), 0);
+        witness.insert_eoa(watched_sender, U256::from(10u64), 0);
+        let _ = witness.insert_contract(
+            pinned_router,
+            &[0x60, 0x00, 0x60, 0x00, 0xf3],
+            U256::ZERO,
+            1,
+        );
+        let _ = witness.insert_contract(
+            fresh_wrapper,
+            &[0x60, 0x01, 0x60, 0x00, 0xf3],
+            U256::ZERO,
+            1,
+        );
+        let mut del_code = Vec::from(EIP7702_DELEGATION_PREFIX);
+        del_code.extend_from_slice(pinned_router.as_slice());
+        let _ = witness.insert_contract(eip7702_target, &del_code, U256::ZERO, 1);
+        let _ = witness.insert_contract(eip7702_sender, &del_code, U256::from(1u64), 2);
+
+        let mut watchlist = WatchlistRegistry::new(Chain::Base);
+        watchlist.watch_pool(watched_pool);
+        watchlist.watch_protocol_or_proxy(watched_proxy_router);
+        watchlist.watch_oracle(watched_oracle);
+        watchlist.watch_bridge(watched_bridge);
+        watchlist.watch_token(watched_token);
+        watchlist.watch_custody_account(watched_sender);
+        watchlist.watch_storage_slot(watched_slot_target, watched_slot);
+        watchlist.register_manifest_pinned_target(pinned_router);
+
+        let overlay = StateOverlayStack::new(
+            pin,
+            CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+                witness,
+                WitnessMissPolicy::AllowEmptyAccountLookup,
+            )),
+        );
+        let store = SentinelStateStore::open(dir.path().join("parity.redb")).expect("store");
+        let mut engine = SentinelEngine::new(
+            overlay,
+            store,
+            sample_policy("tier0_unsigned_webhook"),
+            watchlist,
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )
+        .expect("engine");
+        engine.register_fresh_contract(fresh_wrapper);
+
+        let sig = Signature::test_signature();
+        let pause_calldata = bytes!("8456cb59"); // critical selector: pause()
+        let transfer_calldata = bytes!("a9059cbb00000000");
+
+        let mk_legacy = |to: Option<Address>, gas: u64, input: Bytes| -> Bytes {
+            let tx = TxLegacy {
+                chain_id: Some(Chain::Base.chain_id().0),
+                nonce: 1,
+                gas_price: 1_000_000_000,
+                gas_limit: gas,
+                to: to.map_or(TxKind::Create, TxKind::Call),
+                value: U256::ZERO,
+                input,
+            };
+            Bytes::from(TxEnvelope::Legacy(Signed::new_unhashed(tx, sig)).encoded_2718())
+        };
+        let mk_2930 = |to: Option<Address>, gas: u64, al: AccessList| -> Bytes {
+            let tx = TxEip2930 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce: 1,
+                gas_price: 1_000_000_000,
+                gas_limit: gas,
+                to: to.map_or(TxKind::Create, TxKind::Call),
+                value: U256::ZERO,
+                access_list: al,
+                input: transfer_calldata.clone(),
+            };
+            Bytes::from(TxEnvelope::Eip2930(Signed::new_unhashed(tx, sig)).encoded_2718())
+        };
+        let mk_1559 = |to: Option<Address>, gas: u64, input: Bytes, al: AccessList| -> Bytes {
+            let tx = TxEip1559 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce: 1,
+                gas_limit: gas,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: to.map_or(TxKind::Create, TxKind::Call),
+                value: U256::ZERO,
+                access_list: al,
+                input,
+            };
+            Bytes::from(TxEnvelope::Eip1559(Signed::new_unhashed(tx, sig)).encoded_2718())
+        };
+        let mk_7702_al = |to: Address, gas: u64, al: AccessList| -> Bytes {
+            let auth = SignedAuthorization::new_unchecked(
+                Authorization {
+                    chain_id: U256::from(Chain::Base.chain_id().0),
+                    address: pinned_router,
+                    nonce: 0,
+                },
+                0,
+                U256::from(1u64),
+                U256::from(2u64),
+            );
+            let tx = TxEip7702 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce: 1,
+                gas_limit: gas,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to,
+                value: U256::ZERO,
+                access_list: al,
+                authorization_list: vec![auth],
+                input: transfer_calldata.clone(),
+            };
+            Bytes::from(TxEnvelope::Eip7702(Signed::new_unhashed(tx, sig)).encoded_2718())
+        };
+        let mk_7702 =
+            |to: Address, gas: u64| -> Bytes { mk_7702_al(to, gas, AccessList::default()) };
+        let mk_4844_al = |to: Address, gas: u64, al: AccessList| -> Bytes {
+            let tx = alloy_consensus::TxEip4844 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce: 1,
+                gas_limit: gas,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to,
+                value: U256::ZERO,
+                access_list: al,
+                blob_versioned_hashes: vec![B256::repeat_byte(0x01)],
+                max_fee_per_blob_gas: 1_000_000_000,
+                input: transfer_calldata.clone(),
+            };
+            Bytes::from(
+                TxEnvelope::Eip4844(Signed::new_unhashed(
+                    alloy_consensus::TxEip4844Variant::TxEip4844(tx),
+                    sig,
+                ))
+                .encoded_2718(),
+            )
+        };
+        // Minimal valid OP deposit tx (type 0x7e) with 8 RLP fields (input at index 7).
+        let op_deposit_raw =
+            Bytes::from_static(&[0x7e, 0xc8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80]);
+
+        // Spill SmallVec<[_; 8]> (>8 access-list entries) with watched pool at index 11.
+        let mut spilled_items = Vec::new();
+        for k in 0u8..11 {
+            spilled_items.push(AccessListItem {
+                address: Address::repeat_byte(0x40u8.saturating_add(k)),
+                storage_keys: vec![B256::repeat_byte(k)],
+            });
+        }
+        spilled_items.push(AccessListItem {
+            address: watched_pool,
+            storage_keys: vec![B256::repeat_byte(0xaa)],
+        });
+        let spilled_al = AccessList(spilled_items);
+
+        let cases: Vec<(&str, Address, Option<Address>, u64, Bytes)> = vec![
+            (
+                "legacy_lowgas_unwatched",
+                plain_eoa,
+                Some(plain_eoa_2),
+                21_000,
+                mk_legacy(Some(plain_eoa_2), 21_000, Bytes::new()),
+            ),
+            (
+                "legacy_lowgas_watched_to_crit",
+                plain_eoa,
+                Some(watched_pool),
+                65_000,
+                mk_legacy(Some(watched_pool), 65_000, pause_calldata.clone()),
+            ),
+            (
+                "legacy_lowgas_watched_from",
+                watched_sender,
+                Some(plain_eoa_2),
+                21_000,
+                mk_legacy(Some(plain_eoa_2), 21_000, Bytes::new()),
+            ),
+            (
+                "op_deposit_lowgas_unwatched",
+                plain_eoa,
+                Some(plain_eoa_2),
+                50_000,
+                op_deposit_raw.clone(),
+            ),
+            (
+                "op_deposit_lowgas_watched_to",
+                plain_eoa,
+                Some(watched_pool),
+                50_000,
+                op_deposit_raw,
+            ),
+            (
+                "eip2930_lowgas_watched_al_addr",
+                plain_eoa,
+                Some(pinned_router),
+                80_000,
+                mk_2930(
+                    Some(pinned_router),
+                    80_000,
+                    AccessList(vec![AccessListItem {
+                        address: watched_pool,
+                        storage_keys: Vec::new(),
+                    }]),
+                ),
+            ),
+            (
+                "eip1559_lowgas_unwatched_empty_al",
+                plain_eoa,
+                Some(pinned_router),
+                65_000,
+                mk_1559(
+                    Some(pinned_router),
+                    65_000,
+                    transfer_calldata.clone(),
+                    AccessList::default(),
+                ),
+            ),
+            (
+                "eip1559_lowgas_watched_slot",
+                plain_eoa,
+                Some(pinned_router),
+                65_000,
+                mk_1559(
+                    Some(pinned_router),
+                    65_000,
+                    transfer_calldata.clone(),
+                    AccessList(vec![AccessListItem {
+                        address: watched_slot_target,
+                        storage_keys: vec![watched_slot],
+                    }]),
+                ),
+            ),
+            (
+                "eip1559_lowgas_spilled_al",
+                plain_eoa,
+                Some(pinned_router),
+                90_000,
+                mk_1559(
+                    Some(pinned_router),
+                    90_000,
+                    transfer_calldata.clone(),
+                    spilled_al,
+                ),
+            ),
+            (
+                "eip1559_lowgas_create",
+                plain_eoa,
+                None,
+                80_000,
+                mk_1559(None, 80_000, Bytes::new(), AccessList::default()),
+            ),
+            (
+                "eip1559_highgas_create",
+                plain_eoa,
+                None,
+                250_000,
+                mk_1559(None, 250_000, Bytes::new(), AccessList::default()),
+            ),
+            (
+                "eip1559_lowgas_fresh_wrapper",
+                plain_eoa,
+                Some(fresh_wrapper),
+                80_000,
+                mk_1559(
+                    Some(fresh_wrapper),
+                    80_000,
+                    transfer_calldata.clone(),
+                    AccessList::default(),
+                ),
+            ),
+            (
+                "eip1559_highgas_fresh_wrapper",
+                plain_eoa,
+                Some(fresh_wrapper),
+                250_000,
+                mk_1559(
+                    Some(fresh_wrapper),
+                    250_000,
+                    transfer_calldata.clone(),
+                    AccessList::default(),
+                ),
+            ),
+            (
+                "eip1559_highgas_pinned_router",
+                plain_eoa,
+                Some(pinned_router),
+                250_000,
+                mk_1559(
+                    Some(pinned_router),
+                    250_000,
+                    transfer_calldata.clone(),
+                    AccessList::default(),
+                ),
+            ),
+            (
+                "eip1559_highgas_eip7702_target",
+                plain_eoa,
+                Some(eip7702_target),
+                250_000,
+                mk_1559(
+                    Some(eip7702_target),
+                    250_000,
+                    transfer_calldata.clone(),
+                    AccessList::default(),
+                ),
+            ),
+            (
+                "eip1559_highgas_eip7702_sender",
+                eip7702_sender,
+                Some(pinned_router),
+                250_000,
+                mk_1559(
+                    Some(pinned_router),
+                    250_000,
+                    transfer_calldata.clone(),
+                    AccessList::default(),
+                ),
+            ),
+            (
+                "eip7702_lowgas_with_auth",
+                plain_eoa,
+                Some(pinned_router),
+                80_000,
+                mk_7702(pinned_router, 80_000),
+            ),
+            (
+                "eip7702_highgas_with_auth",
+                plain_eoa,
+                Some(pinned_router),
+                250_000,
+                mk_7702(pinned_router, 250_000),
+            ),
+            (
+                "legacy_lowgas_watched_proxy_router",
+                plain_eoa,
+                Some(watched_proxy_router),
+                45_000,
+                mk_legacy(Some(watched_proxy_router), 45_000, pause_calldata.clone()),
+            ),
+            (
+                "legacy_lowgas_watched_oracle",
+                plain_eoa,
+                Some(watched_oracle),
+                45_000,
+                mk_legacy(Some(watched_oracle), 45_000, transfer_calldata.clone()),
+            ),
+            (
+                "legacy_lowgas_watched_bridge",
+                plain_eoa,
+                Some(watched_bridge),
+                45_000,
+                mk_legacy(Some(watched_bridge), 45_000, transfer_calldata.clone()),
+            ),
+            (
+                "legacy_lowgas_watched_token",
+                plain_eoa,
+                Some(watched_token),
+                45_000,
+                mk_legacy(Some(watched_token), 45_000, transfer_calldata.clone()),
+            ),
+            (
+                "legacy_exact_threshold_create",
+                plain_eoa,
+                None,
+                WRAPPER_PROMOTION_MIN_GAS_LIMIT,
+                mk_legacy(None, WRAPPER_PROMOTION_MIN_GAS_LIMIT, Bytes::new()),
+            ),
+            (
+                "legacy_below_threshold_create",
+                plain_eoa,
+                None,
+                WRAPPER_PROMOTION_MIN_GAS_LIMIT.saturating_sub(1),
+                mk_legacy(
+                    None,
+                    WRAPPER_PROMOTION_MIN_GAS_LIMIT.saturating_sub(1),
+                    Bytes::new(),
+                ),
+            ),
+            (
+                "eip4844_lowgas_watched_al_proxy",
+                plain_eoa,
+                Some(pinned_router),
+                70_000,
+                mk_4844_al(
+                    pinned_router,
+                    70_000,
+                    AccessList(vec![AccessListItem {
+                        address: watched_proxy_router,
+                        storage_keys: Vec::new(),
+                    }]),
+                ),
+            ),
+            (
+                "eip7702_lowgas_watched_al_slot",
+                plain_eoa,
+                Some(pinned_router),
+                70_000,
+                mk_7702_al(
+                    pinned_router,
+                    70_000,
+                    AccessList(vec![AccessListItem {
+                        address: watched_slot_target,
+                        storage_keys: vec![watched_slot],
+                    }]),
+                ),
+            ),
+        ];
+
+        let mut non_skip_hits = 0_usize;
+        for (idx, (label, from, to, gas_limit, raw)) in cases.into_iter().enumerate() {
+            let tx_hash = B256::repeat_byte(u8::try_from(idx.saturating_add(1)).expect("idx"));
+            let expected = reference_screen_pending_mempool(
+                &engine,
+                tx_hash,
+                raw.as_ref(),
+                from,
+                to,
+                gas_limit,
+            );
+            let outcome = engine
+                .on_chain_event(
+                    ChainFeedEvent::PendingMempoolTx {
+                        chain: Chain::Base,
+                        tx_hash,
+                        raw_eip2718: raw,
+                        seen_at_unix_ms: 1_000u64.saturating_add(u64::try_from(idx).expect("idx")),
+                        from,
+                        to,
+                        nonce: 1,
+                        max_fee_per_gas: 2_000_000_000,
+                        max_priority_fee_per_gas: 100_000_000,
+                        gas_limit,
+                    },
+                    None,
+                    None,
+                    now_secs,
+                )
+                .await
+                .expect("screen");
+            if !matches!(expected, PrefilterDecision::Skip) {
+                non_skip_hits = non_skip_hits.saturating_add(1);
+                assert!(
+                    !matches!(
+                        outcome,
+                        ChainEventOutcome::PendingMempoolScreened {
+                            decision: PrefilterDecision::Skip,
+                            ..
+                        }
+                    ),
+                    "ZERO-FALSE-NEGATIVE VIOLATION on {label}: fast prefilter skipped threat (expected {expected:?})"
+                );
+            }
+            assert!(
+                matches!(
+                    outcome,
+                    ChainEventOutcome::PendingMempoolScreened { ref decision, .. }
+                        if *decision == expected
+                ),
+                "parity mismatch for case {label}: got {outcome:?}, expected {expected:?}"
+            );
+        }
+        assert!(
+            non_skip_hits >= 15,
+            "expected >= 15 threat/escalation cases verified with 0 false negatives, got {non_skip_hits}"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end cache hit/miss, mempool bypass, commit/revert/preconf invalidation, and capacity bound verification"
+    )]
+    async fn mempool_account_meta_cache_invalidation_bypass_and_bounds() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        use alloy_consensus::{Signed, TxEip1559, TxEnvelope};
+        use alloy_eips::eip2718::Encodable2718 as _;
+        use alloy_eips::eip2930::AccessList;
+        use alloy_primitives::{Signature, TxKind};
+        use hpm_exex_core::{MdbxSnapshotHandle, StateReadRequest};
+        use hpm_sim::{CoWStateDelta, SimAccountInfo, SimBytecode};
+
+        let now_secs = 1_793_902_500;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let h0 = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: 64_200_000,
+            block_hash: B256::repeat_byte(0x21),
+            parent_hash: B256::repeat_byte(0x20),
+            state_root: B256::repeat_byte(0x22),
+            timestamp: now_secs,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0x23)),
+        };
+        let pin0 = OverlayPin::from_block_ref(
+            h0.to_block_ref(),
+            h0.base_fee_per_gas,
+            B256::repeat_byte(0x23),
+            0,
+        );
+
+        let sender = address!("0x4000000000000000000000000000000000000001");
+        let contract_a = address!("0x4000000000000000000000000000000000000002");
+        let contract_b = address!("0x4000000000000000000000000000000000000003");
+        let mutating_target = address!("0x4000000000000000000000000000000000000004");
+        let delegate_impl = address!("0x4000000000000000000000000000000000000005");
+
+        let shared_code = vec![0x60u8, 0x00, 0x60, 0x00, 0xf3];
+        let mut del_code = Vec::from(EIP7702_DELEGATION_PREFIX);
+        del_code.extend_from_slice(delegate_impl.as_slice());
+
+        let mut witness0 = OfflineWitnessSnapshot::pinned_to(h0);
+        witness0.insert_eoa(sender, U256::from(100u64), 0);
+        witness0.insert_eoa(mutating_target, U256::from(10u64), 0);
+        let _ = witness0.insert_contract(contract_a, &shared_code, U256::ZERO, 1);
+        let _ = witness0.insert_contract(contract_b, &shared_code, U256::ZERO, 1);
+        let db0 = Arc::new(OfflineWitnessDb::new(
+            witness0.clone(),
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+
+        let acct_reads = Arc::new(AtomicU64::new(0));
+        let code_reads = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::sync_channel::<StateReadRequest>(64);
+        let db_worker = Arc::clone(&db0);
+        let acct_c = Arc::clone(&acct_reads);
+        let code_c = Arc::clone(&code_reads);
+        let worker = thread::spawn(move || {
+            while let Ok(req) = rx.recv() {
+                match req {
+                    StateReadRequest::BasicAccount { address, reply } => {
+                        acct_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = reply.send(db_worker.basic_account(address));
+                    }
+                    StateReadRequest::CodeByHash { code_hash, reply } => {
+                        code_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = reply.send(db_worker.code_by_hash(code_hash));
+                    }
+                    StateReadRequest::StorageAt {
+                        address,
+                        slot,
+                        reply,
+                    } => {
+                        let _ = reply.send(db_worker.storage_at(address, slot));
+                    }
+                    StateReadRequest::BlockHash { number, reply } => {
+                        let _ = reply.send(db_worker.block_hash(number));
+                    }
+                }
+            }
+        });
+
+        let mdbx = MdbxSnapshotHandle::new(Chain::Base, h0.block_number, h0.block_hash, tx);
+        let overlay = StateOverlayStack::new(pin0, CanonicalStateReader::MdbxLocal(mdbx));
+        let store = SentinelStateStore::open(dir.path().join("cache.redb")).expect("store");
+        let mut engine = SentinelEngine::new(
+            overlay,
+            store,
+            sample_policy("tier0_unsigned_webhook"),
+            WatchlistRegistry::new(Chain::Base),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )
+        .expect("engine");
+
+        let sig = Signature::test_signature();
+        let mk_1559 = |to: Option<Address>, gas: u64| -> Bytes {
+            let tx = TxEip1559 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce: 1,
+                gas_limit: gas,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 100_000_000,
+                to: to.map_or(TxKind::Create, TxKind::Call),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: bytes!("a9059cbb"),
+            };
+            Bytes::from(TxEnvelope::Eip1559(Signed::new_unhashed(tx, sig)).encoded_2718())
+        };
+
+        // 1) Low-gas unwatched EIP-1559 tx AND high-gas contract creation execute ZERO MDBX reads!
+        let _ = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(1),
+            mk_1559(Some(contract_a), 65_000),
+            1,
+            sender,
+            Some(contract_a),
+            65_000,
+        );
+        let _ = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(2),
+            mk_1559(None, 250_000),
+            2,
+            sender,
+            None,
+            250_000,
+        );
+        assert_eq!(acct_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(code_reads.load(Ordering::SeqCst), 0);
+
+        // 2) First high-gas tx to contract_a populates accounts + codes; second hit does ZERO reads!
+        let _ = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(3),
+            mk_1559(Some(contract_a), 250_000),
+            3,
+            sender,
+            Some(contract_a),
+            250_000,
+        );
+        assert_eq!(acct_reads.load(Ordering::SeqCst), 2); // contract_a + sender
+        assert_eq!(code_reads.load(Ordering::SeqCst), 1); // shared_code
+        let _ = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(4),
+            mk_1559(Some(contract_a), 250_000),
+            4,
+            sender,
+            Some(contract_a),
+            250_000,
+        );
+        assert_eq!(acct_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(code_reads.load(Ordering::SeqCst), 1);
+
+        // 3) contract_b shares identical code_hash -> 1 basic_account read, ZERO code_by_hash reads!
+        let _ = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(5),
+            mk_1559(Some(contract_b), 250_000),
+            5,
+            sender,
+            Some(contract_b),
+            250_000,
+        );
+        assert_eq!(acct_reads.load(Ordering::SeqCst), 3);
+        assert_eq!(code_reads.load(Ordering::SeqCst), 1);
+
+        // 4) Cache mutating_target as EOA (Skip), then verify overlay.mempool BYPASSES account cache!
+        let out_eoa = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(6),
+            mk_1559(Some(mutating_target), 250_000),
+            6,
+            sender,
+            Some(mutating_target),
+            250_000,
+        );
+        assert!(matches!(
+            out_eoa,
+            ChainEventOutcome::PendingMempoolScreened {
+                decision: PrefilterDecision::Skip,
+                ..
+            }
+        ));
+
+        let mut mempool_delta = CoWStateDelta::new();
+        let del_bc = SimBytecode::from_raw_checked(del_code.clone().into()).expect("del bytecode");
+        let del_hash = alloy_primitives::keccak256(&del_code);
+        mempool_delta.insert_contract(del_hash, del_bc);
+        mempool_delta.insert_account(
+            mutating_target,
+            SimAccountInfo::new(U256::ZERO, 1, del_hash, None),
+        );
+        engine.overlay.mempool = Some(mempool_delta);
+
+        let out_mempool_7702 = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(7),
+            mk_1559(Some(mutating_target), 250_000),
+            7,
+            sender,
+            Some(mutating_target),
+            250_000,
+        );
+        assert!(matches!(
+            out_mempool_7702,
+            ChainEventOutcome::PendingMempoolScreened {
+                decision: PrefilterDecision::ProbeOnnxTierA {
+                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                },
+                ..
+            }
+        ));
+        engine.overlay.mempool = None;
+
+        // 5) CanonicalCommitted to block N+1 where mutating_target becomes EIP-7702 clears cache!
+        let h1 = SnapshotHeader {
+            chain: Chain::Base,
+            block_number: h0.block_number.saturating_add(1),
+            block_hash: B256::repeat_byte(0x31),
+            parent_hash: h0.block_hash,
+            state_root: B256::repeat_byte(0x32),
+            timestamp: now_secs.saturating_add(2),
+            base_fee_per_gas: h0.base_fee_per_gas,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0x33)),
+        };
+        let mut witness1 = OfflineWitnessSnapshot::pinned_to(h1);
+        witness1.insert_eoa(sender, U256::from(100u64), 0);
+        let _ = witness1.insert_contract(mutating_target, &del_code, U256::ZERO, 1);
+
+        let frame1 = CanonicalBlockFrame {
+            header: h1.to_block_ref(),
+            base_fee_per_gas: h1.base_fee_per_gas,
+            excess_blob_gas: None,
+            prevrandao: B256::repeat_byte(0x33),
+            timestamp_ms: Some(h1.timestamp.saturating_mul(1_000)),
+            transactions: Vec::new(),
+        };
+        let _ = engine
+            .on_chain_event(
+                ChainFeedEvent::CanonicalCommitted {
+                    chain: Chain::Base,
+                    blocks: vec![frame1],
+                    diff: Arc::new(hpm_exex_core::BundleDiffView::default()),
+                },
+                Some(CanonicalStateReader::InMemoryFixture(
+                    OfflineWitnessDb::new(witness1, WitnessMissPolicy::AllowEmptyAccountLookup),
+                )),
+                None,
+                now_secs.saturating_add(2),
+            )
+            .await
+            .expect("commit block N+1");
+        assert!(engine.mempool_account_meta_cache.accounts.is_empty());
+
+        let out_b1 = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(8),
+            mk_1559(Some(mutating_target), 250_000),
+            8,
+            sender,
+            Some(mutating_target),
+            250_000,
+        );
+        assert!(matches!(
+            out_b1,
+            ChainEventOutcome::PendingMempoolScreened {
+                decision: PrefilterDecision::ProbeOnnxTierA {
+                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                },
+                ..
+            }
+        ));
+
+        // 6) CanonicalReverted back to block N clears cache and sees EOA (Skip) again!
+        let _ = engine
+            .on_chain_event(
+                ChainFeedEvent::CanonicalReverted {
+                    chain: Chain::Base,
+                    reverted_blocks: vec![h1.to_block_ref()],
+                    reverted_to: h0.to_block_ref(),
+                },
+                Some(CanonicalStateReader::InMemoryFixture(
+                    OfflineWitnessDb::new(witness0, WitnessMissPolicy::AllowEmptyAccountLookup),
+                )),
+                None,
+                now_secs.saturating_add(3),
+            )
+            .await
+            .expect("revert to block N");
+        assert!(engine.mempool_account_meta_cache.accounts.is_empty());
+
+        let out_reverted = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(9),
+            mk_1559(Some(mutating_target), 250_000),
+            9,
+            sender,
+            Some(mutating_target),
+            250_000,
+        );
+        assert!(matches!(
+            out_reverted,
+            ChainEventOutcome::PendingMempoolScreened {
+                decision: PrefilterDecision::Skip,
+                ..
+            }
+        ));
+
+        // 7) Preconf overlay add/clear auto-invalidates via `sync_overlay(pin, has_preconf)`!
+        let mut preconf_delta = CoWStateDelta::new();
+        let del_hash2 = alloy_primitives::keccak256(&del_code);
+        let del_bc2 = SimBytecode::from_raw_checked(del_code.into()).expect("del bytecode");
+        preconf_delta.insert_contract(del_hash2, del_bc2);
+        preconf_delta.insert_account(
+            mutating_target,
+            SimAccountInfo::new(U256::ZERO, 1, del_hash2, None),
+        );
+        engine.overlay.preconf = Some(preconf_delta);
+        let out_preconf = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(10),
+            mk_1559(Some(mutating_target), 250_000),
+            10,
+            sender,
+            Some(mutating_target),
+            250_000,
+        );
+        assert!(matches!(
+            out_preconf,
+            ChainEventOutcome::PendingMempoolScreened {
+                decision: PrefilterDecision::ProbeOnnxTierA {
+                    reason: crate::prefilter::WrapperEscalationReason::Eip7702DelegatedTarget,
+                },
+                ..
+            }
+        ));
+        engine.overlay.preconf = None;
+        let out_preconf_cleared = engine.handle_pending_mempool_tx(
+            B256::repeat_byte(11),
+            mk_1559(Some(mutating_target), 250_000),
+            11,
+            sender,
+            Some(mutating_target),
+            250_000,
+        );
+        assert!(matches!(
+            out_preconf_cleared,
+            ChainEventOutcome::PendingMempoolScreened {
+                decision: PrefilterDecision::Skip,
+                ..
+            }
+        ));
+
+        // 8) Bounded eviction: populating > MAX_MEMPOOL_ACCOUNT_META_CACHE_ENTRIES stays bounded.
+        let limit = u32::try_from(MAX_MEMPOOL_ACCOUNT_META_CACHE_ENTRIES)
+            .expect("u32")
+            .saturating_add(64);
+        for i in 0u32..limit {
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes[0] = 0x55;
+            addr_bytes[16..20].copy_from_slice(&i.to_be_bytes());
+            let _ = engine.inspect_account_overlay_cached(Address::from(addr_bytes));
+        }
+        assert!(
+            engine.mempool_account_meta_cache.accounts.len()
+                <= MAX_MEMPOOL_ACCOUNT_META_CACHE_ENTRIES
+        );
+
+        drop(engine);
+        let _ = worker.join();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SentinelEngine test across L0, L1 Flashblocks subblocks, L2 mempool mutations, and reorg invalidation"
+    )]
+    async fn engine_warm_tls_and_shared_overlay_reader_invalidate_across_flashblocks_mempool_and_reorg()
+     {
+        let now_secs = 1_793_901_800;
+        let harness = build_drain_harness(now_secs);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+
+        let pos1 = B256::repeat_byte(0x01);
+        let pos2 = B256::repeat_byte(0x02);
+        // Use a non-firing threshold probe override via a benign no-op tx so we inspect exact
+        // Stage-2 `sim_result` across L0 -> L1 subblock 0 -> L1 subblock 1 -> L2 mempool ->
+        // evict L2 -> CanonicalReorged without triggering Tier0 cooldowns.
+        let benign_tx = CounterfactualTxInput::Structured {
+            tx_hash: B256::repeat_byte(0xb1),
+            request: Box::new(ReplayTxRequest::eip1559_call(
+                harness.caller,
+                harness.pool, // EOA call -> 21k gas no-op, leaves token slot 0 untouched
+                U256::ZERO,
+                Bytes::new(),
+                0,
+                100_000,
+                2_000_000_000,
+                100_000_000,
+            )),
+        };
+
+        let make_eval = |pos_key: B256| {
+            let mut eval = build_drain_eval_ctx(&harness, ConfirmationTier::Tier1SequencerPreconf);
+            eval.position_key = pos_key;
+            eval.tx_input = benign_tx.clone();
+            eval.tx_summary.tx_hash = B256::repeat_byte(0xb1);
+            eval.tx_summary.to = Some(harness.pool);
+            eval
+        };
+
+        let chain_sim = ChainSimulator::for_header(
+            harness.header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(harness.header.block_number),
+        )
+        .expect("base sim");
+
+        // 1. L0 canonical baseline: token balance = 1_000_000_000_000 (share 50% => 500_000_000_000).
+        let id_l0 = engine.overlay_identity();
+        assert!(engine.shared_canonical_reader().is_some());
+        assert!(engine.shared_overlay_reader().is_canonical_only());
+        let out_l0 = engine
+            .evaluate_candidate_tx(&make_eval(pos1))
+            .await
+            .expect("L0 eval");
+        assert!(
+            matches!(
+                out_l0,
+                CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                    if sim_result.v_pre_base == U256::from(500_000_000_000u64)
+            ),
+            "expected L0 v_pre_base == 500B, got {out_l0:?}"
+        );
+
+        // 2. Apply L1 Flashblock subblock 0 (empty tx list just attaches preconf_index=Some(0)),
+        //    then layer L2 mempool delta overriding token slot 0 -> 800_000_000_000 (share 50% => 400B).
+        let subblock0_outcome = engine
+            .on_chain_event(
+                ChainFeedEvent::PreconfDelta {
+                    chain: Chain::Base,
+                    parent_block_hash: harness.header.block_hash,
+                    payload_id: B256::repeat_byte(0xaa),
+                    preconf_index: 0,
+                    timestamp_ms: now_secs.saturating_mul(1_000).saturating_add(200),
+                    txs_raw_rlp: Vec::new(),
+                },
+                None,
+                Some(&chain_sim),
+                now_secs,
+            )
+            .await
+            .expect("apply preconf subblock 0");
+        assert!(matches!(
+            subblock0_outcome,
+            ChainEventOutcome::PreconfProcessed {
+                outcome: PreconfApplyOutcome::Applied {
+                    preconf_index: 0,
+                    ..
+                },
+                warning: None,
+            }
+        ));
+        assert!(
+            engine.shared_canonical_reader().is_none(),
+            "shared_canonical_reader stays None when L1 preconf is active"
+        );
+        let reader_l1 = engine.shared_overlay_reader();
+        assert!(!reader_l1.is_canonical_only());
+        assert_ne!(id_l0, engine.overlay_identity());
+
+        // Apply L2 mempool delta on top of L1 (same canonical block + same OverlayPin!).
+        let mut l2_delta_a = CoWStateDelta::new();
+        l2_delta_a.insert_storage(harness.token, U256::ZERO, U256::from(800_000_000_000u64));
+        let pin_before_l2 = engine.overlay_pin();
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0xc1), l2_delta_a);
+        assert_eq!(engine.overlay_pin(), pin_before_l2);
+        let id_l2_a = engine.overlay_identity();
+        assert_ne!(id_l2_a, reader_l1.identity());
+
+        // Evaluate pos1 & pos2 on L1+L2 via warm TLS AND OwnedCounterfactualSimSession::new_with_overlay!
+        for key in [pos1, pos2] {
+            let out_l2 = engine
+                .evaluate_candidate_tx(&make_eval(key))
+                .await
+                .expect("L1+L2 eval");
+            assert!(
+                matches!(
+                    out_l2,
+                    CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                        if sim_result.v_pre_base == U256::from(400_000_000_000u64)
+                ),
+                "expected L1+L2 v_pre_base == 400B, got {out_l2:?}"
+            );
+        }
+
+        let shared_l2 = engine.shared_overlay_reader();
+        let watch = engine.watch_snapshot();
+        let triggers = engine.policy().triggers;
+        let mut owned = crate::simulator::OwnedCounterfactualSimSession::new_with_overlay(
+            shared_l2,
+            chain_sim.share(),
+        );
+        let items = [
+            crate::simulator::PositionProbeBatchItem {
+                position_key: pos1,
+                probes: &harness.probes,
+                triggers: &triggers,
+            },
+            crate::simulator::PositionProbeBatchItem {
+                position_key: pos2,
+                probes: &harness.probes,
+                triggers: &triggers,
+            },
+        ];
+        let batch = owned
+            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                &benign_tx,
+                &items,
+                &watch,
+                engine.sim_config(),
+            )
+            .expect("owned L1+L2 batch");
+        assert_eq!(
+            batch.positions.first().expect("pos 0").v_pre_base,
+            U256::from(400_000_000_000u64)
+        );
+        assert_eq!(
+            batch.positions.get(1).expect("pos 1").v_pre_base,
+            U256::from(400_000_000_000u64)
+        );
+
+        // 3. Mutate L2 mempool again on the SAME canonical block & pin -> 600B (share 50% => 300B).
+        let mut l2_delta_b = CoWStateDelta::new();
+        l2_delta_b.insert_storage(harness.token, U256::ZERO, U256::from(600_000_000_000u64));
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0xc2), l2_delta_b);
+        assert_ne!(engine.overlay_identity(), id_l2_a);
+        let out_l2_b = engine
+            .evaluate_candidate_tx(&make_eval(pos2))
+            .await
+            .expect("L2 mutated eval");
+        assert!(
+            matches!(
+                out_l2_b,
+                CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                    if sim_result.v_pre_base == U256::from(300_000_000_000u64)
+            ),
+            "expected mutated L2 v_pre_base == 300B, got {out_l2_b:?}"
+        );
+
+        // 4. Evict L2 mempool -> immediately sees L1/L0 state (500B)!
+        engine.evict_pending_mempool();
+        let out_evicted = engine
+            .evaluate_candidate_tx(&make_eval(pos1))
+            .await
+            .expect("post-evict eval");
+        assert!(
+            matches!(
+                out_evicted,
+                CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                    if sim_result.v_pre_base == U256::from(500_000_000_000u64)
+            ),
+            "expected post-evict v_pre_base == 500B, got {out_evicted:?}"
+        );
+
+        // 5. CanonicalReorged -> lifts into replacement canonical block with 200B balance (100B share)
+        //    and zeroes L1/L2 overlays.
+        let mut reorg_hdr = harness.header;
+        reorg_hdr.block_hash = B256::repeat_byte(0xee);
+        let mut reorg_snap = OfflineWitnessSnapshot::pinned_to(reorg_hdr);
+        reorg_snap.insert_eoa(
+            harness.caller,
+            U256::from(10_000_000_000_000_000_000u128),
+            0,
+        );
+        reorg_snap.insert_eoa(
+            harness.holder,
+            U256::from(10_000_000_000_000_000_000u128),
+            0,
+        );
+        let view_slot0_code = [
+            0x60u8, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let _ = reorg_snap.insert_contract(harness.token, &view_slot0_code, U256::ZERO, 1);
+        reorg_snap.insert_storage(harness.token, U256::ZERO, U256::from(200_000_000_000u64));
+        reorg_snap.insert_eoa(harness.pool, U256::ZERO, 1);
+        let reorg_reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            reorg_snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let reorg_frame = CanonicalBlockFrame {
+            header: reorg_hdr.to_block_ref(),
+            base_fee_per_gas: reorg_hdr.base_fee_per_gas,
+            excess_blob_gas: reorg_hdr.excess_blob_gas,
+            prevrandao: reorg_hdr.prevrandao.unwrap_or(B256::ZERO),
+            timestamp_ms: Some(reorg_hdr.timestamp.saturating_mul(1_000)),
+            transactions: Vec::new(),
+        };
+        let reorg_out = engine
+            .on_chain_event(
+                ChainFeedEvent::CanonicalReorged {
+                    chain: Chain::Base,
+                    reverted_blocks: vec![harness.header.to_block_ref()],
+                    committed_blocks: vec![reorg_frame],
+                    new_diff: Arc::new(hpm_exex_core::BundleDiffView::default()),
+                },
+                Some(reorg_reader),
+                None,
+                now_secs,
+            )
+            .await
+            .expect("reorg");
+        assert!(matches!(
+            reorg_out,
+            ChainEventOutcome::CanonicalReorged { .. }
+        ));
+        assert_eq!(engine.overlay_pin().reorg_epoch, 1);
+        assert!(engine.shared_overlay_reader().is_canonical_only());
+
+        // Verify shared_overlay_reader immediately reflects the replacement canonical tip!
+        let mut post_reorg_owned =
+            crate::simulator::OwnedCounterfactualSimSession::new_with_overlay(
+                engine.shared_overlay_reader(),
+                chain_sim,
+            );
+        let reorg_batch = post_reorg_owned
+            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                &benign_tx,
+                &items,
+                &watch,
+                engine.sim_config(),
+            )
+            .expect("post-reorg owned batch");
+        assert_eq!(
+            reorg_batch
+                .positions
+                .first()
+                .expect("reorg pos 0")
+                .v_pre_base,
+            U256::from(100_000_000_000u64)
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies clear_preconf_overlay evicts dependent L2 mempool deltas and restores exact canonical trigger verdicts"
+    )]
+    async fn clear_preconf_overlay_evicts_dependent_mempool_and_restores_canonical_verdicts() {
+        let now_secs = 1_793_901_800;
+        let harness = build_drain_harness(now_secs);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut engine = build_drain_engine(
+            dir.path(),
+            &harness,
+            sample_policy("tier0_unsigned_webhook"),
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        );
+        let chain_sim = ChainSimulator::for_header(
+            harness.header,
+            SimulationBlockMode::HistoricalReplay,
+            Address::repeat_byte(0xfe),
+            BaseL1FeeConfig::zero(harness.header.block_number),
+        )
+        .expect("base sim");
+
+        // 1. Attach L1 preconfirmation subblock 0.
+        let preconf_out = engine
+            .on_chain_event(
+                ChainFeedEvent::PreconfDelta {
+                    chain: Chain::Base,
+                    parent_block_hash: harness.header.block_hash,
+                    payload_id: B256::repeat_byte(0x55),
+                    preconf_index: 0,
+                    timestamp_ms: now_secs.saturating_mul(1_000).saturating_add(200),
+                    txs_raw_rlp: Vec::new(),
+                },
+                None,
+                Some(&chain_sim),
+                now_secs,
+            )
+            .await
+            .expect("apply preconf subblock 0");
+        assert!(matches!(
+            preconf_out,
+            ChainEventOutcome::PreconfProcessed {
+                outcome: PreconfApplyOutcome::Applied {
+                    preconf_index: 0,
+                    ..
+                },
+                warning: None,
+            }
+        ));
+
+        // 2. Stack a dependent L2 pending mempool delta atop L1 reducing slot 0 from 1_000B to
+        //    750B so the candidate drain tx (setting slot 0 -> 700B) is only a ~6.67% drop (< 15%
+        //    threshold) and therefore produces NoTriggerFired while L1+L2 is active.
+        let mut dependent_l2 = CoWStateDelta::new();
+        dependent_l2.insert_storage(harness.token, U256::ZERO, U256::from(750_000_000_000u64));
+        engine.apply_pending_mempool_delta(B256::repeat_byte(0xd9), dependent_l2);
+
+        let id_stacked = engine.overlay_identity();
+        assert!(id_stacked.preconf_digest.is_some());
+        assert!(id_stacked.mempool_digest.is_some());
+        assert!(id_stacked.mempool_txs_digest.is_some());
+        assert!(engine.shared_canonical_reader().is_none());
+        assert!(!engine.shared_overlay_reader().is_canonical_only());
+
+        let eval_l1_l2 = build_drain_eval_ctx(&harness, ConfirmationTier::Tier1SequencerPreconf);
+        let outcome_l1_l2 = engine
+            .evaluate_candidate_tx(&eval_l1_l2)
+            .await
+            .expect("eval under L1+L2");
+        assert!(
+            matches!(
+                outcome_l1_l2,
+                CandidateEvalOutcome::NoTriggerFired { ref sim_result, .. }
+                    if sim_result.v_pre_base == U256::from(375_000_000_000u64)
+                        && sim_result.v_post_unprotected_base == U256::from(350_000_000_000u64)
+                        && sim_result.fired_triggers.is_empty()
+            ),
+            "expected NoTriggerFired under stacked L1+L2 mempool delta, got {outcome_l1_l2:?}"
+        );
+
+        // 3. Clear L1 preconfirmation -> MUST also evict dependent L2 mempool delta & hashes!
+        engine.clear_preconf_overlay();
+
+        let id_after_clear = engine.overlay_identity();
+        assert!(id_after_clear.preconf_payload_id.is_none());
+        assert!(id_after_clear.preconf_digest.is_none());
+        assert!(id_after_clear.mempool_digest.is_none());
+        assert!(id_after_clear.mempool_txs_digest.is_none());
+        assert_eq!(engine.overlay.pending_tx_hashes().len(), 0);
+        assert!(engine.shared_canonical_reader().is_some());
+        assert!(engine.shared_overlay_reader().is_canonical_only());
+
+        // 4. Re-evaluate the exact same candidate tx: must restore canonical L0 state (1_000B ->
+        //    700B = 30% drain), fire PoolReserveDrain, and match cold canonical simulation!
+        let eval_canonical = build_drain_eval_ctx(&harness, ConfirmationTier::Tier2CanonicalBlock);
+        let cold = crate::simulator::simulate_counterfactual_tx(
+            &engine.overlay,
+            chain_sim.share(),
+            &eval_canonical.tx_input,
+            eval_canonical.probes,
+            &engine.policy().triggers,
+            engine.pinned_codehashes(),
+            engine.watchlist().all_watched_addresses(),
+            engine.sim_config(),
+        )
+        .expect("cold canonical sim");
+        assert_eq!(cold.v_pre_base, U256::from(500_000_000_000u64));
+        assert_eq!(cold.v_post_unprotected_base, U256::from(350_000_000_000u64));
+        assert_eq!(cold.delta_loss_base, U256::from(150_000_000_000u64));
+        assert_ne!(cold.fired_triggers.len(), 0);
+
+        let watch = engine.watch_snapshot();
+        let triggers = engine.policy().triggers;
+        let mut owned = crate::simulator::OwnedCounterfactualSimSession::new_with_overlay(
+            engine.shared_overlay_reader(),
+            chain_sim,
+        );
+        let items = [crate::simulator::PositionProbeBatchItem {
+            position_key: harness.position_key,
+            probes: &harness.probes,
+            triggers: &triggers,
+        }];
+        let owned_batch = owned
+            .simulate_counterfactual_tx_for_positions_with_snapshot(
+                &eval_canonical.tx_input,
+                &items,
+                &watch,
+                engine.sim_config(),
+            )
+            .expect("owned canonical batch after clear_preconf_overlay");
+        let owned_pos = owned_batch.positions.first().expect("owned pos 0");
+        assert_eq!(owned_pos.v_pre_base, cold.v_pre_base);
+        assert_eq!(
+            owned_pos.v_post_unprotected_base,
+            cold.v_post_unprotected_base
+        );
+        assert_eq!(owned_pos.delta_loss_base, cold.delta_loss_base);
+        assert_eq!(owned_pos.fired_triggers, cold.fired_triggers);
+
+        let outcome_canonical = engine
+            .evaluate_candidate_tx(&eval_canonical)
+            .await
+            .expect("warm TLS canonical eval after clear_preconf_overlay");
+        assert!(
+            matches!(
+                outcome_canonical,
+                CandidateEvalOutcome::DispatchedTier0Webhook { ref payload, .. }
+                    if payload.unwind_pct_bps == 10_000
+            ),
+            "expected DispatchedTier0Webhook restoring canonical verdict, got {outcome_canonical:?}"
+        );
     }
 }

@@ -305,16 +305,15 @@ async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
     let scenario = ForkScenario::B20ReadParity;
     assert_eq!(scenario.block().number, PIN_BLOCK, "the design's pin");
     let upstream = Upstream::from_env();
-    let upstream_header = upstream.header().await;
+    // Spawn qualifies the build, waits for the child's own listener and checks the pin;
+    // overlap it with the independent upstream header read.
+    let launch_cfg = scenario
+        .launch_config()
+        .expect("a base-anvil build directory and a cache directory");
+    let (upstream_header, harness) =
+        tokio::join!(upstream.header(), EphemeralAnvilHarness::spawn(launch_cfg));
     assert_eq!(upstream_header.block_number, PIN_BLOCK);
-    // Spawn qualifies the build, waits for the child's own listener and checks the pin.
-    let harness = EphemeralAnvilHarness::spawn(
-        scenario
-            .launch_config()
-            .expect("a base-anvil build directory and a cache directory"),
-    )
-    .await
-    .expect("the pinned base-anvil fork (run scripts/base-anvil/install.sh)");
+    let harness = harness.expect("the pinned base-anvil fork (run scripts/base-anvil/install.sh)");
     let erpc = harness.erpc();
 
     // The fork serves the chain's own block, and hpm-sim runs it under Denim rules.
@@ -343,21 +342,41 @@ async fn b20_reads_in_hpm_sim_equal_eth_call_at_the_pinned_block() {
         "block {PIN_BLOCK} runs under Denim rules in hpm-sim"
     );
 
-    // hpm-sim, in process, over its RPC fork database.
+    // Overlap hpm-sim's in-process RPC fork database run with all 8 independent eth_call reads
+    // (4 upstream via eRPC + 4 on the local fork node), then verify parity in exact order.
     let sim_erpc = Arc::clone(&erpc);
-    let in_process = tokio::task::spawn_blocking(move || simulate_reads(sim_erpc, header))
-        .await
-        .expect("simulation task joins");
-
-    for (read, sim_bytes) in reads().iter().zip(&in_process) {
-        let on_chain = upstream
-            .eth_call(&upstream_header, NVDAC, &read.calldata)
-            .await;
-        let on_fork = Bytes(
-            erpc.eth_call_pinned(&header, NVDAC, read.calldata.0.clone())
+    let all_reads = reads();
+    let [r0, r1, r2, r3] = &all_reads;
+    let fetch_pair = |read: &Read| {
+        let upstream = &upstream;
+        let erpc = &erpc;
+        let calldata = read.calldata.clone();
+        async move {
+            let (on_chain, on_fork) = tokio::join!(
+                upstream.eth_call(&upstream_header, NVDAC, &calldata),
+                erpc.eth_call_pinned(&header, NVDAC, calldata.0.clone()),
+            );
+            (on_chain, Bytes(on_fork.expect("eth_call on the fork node")))
+        }
+    };
+    let (in_process, (c0, f0), (c1, f1), (c2, f2), (c3, f3)) = tokio::join!(
+        async move {
+            tokio::task::spawn_blocking(move || simulate_reads(sim_erpc, header))
                 .await
-                .expect("eth_call on the fork node"),
-        );
+                .expect("simulation task joins")
+        },
+        fetch_pair(r0),
+        fetch_pair(r1),
+        fetch_pair(r2),
+        fetch_pair(r3),
+    );
+
+    for ((read, sim_bytes), (on_chain, on_fork)) in
+        all_reads
+            .iter()
+            .zip(&in_process)
+            .zip([(c0, f0), (c1, f1), (c2, f2), (c3, f3)])
+    {
         assert_eq!(
             sim_bytes, &on_chain,
             "{}: hpm-sim differs from eth_call on Base at block {PIN_BLOCK}",

@@ -32,8 +32,12 @@ use hpm_exex_core::{
     sign_intent_cancel, sign_trigger_intent, verify_peer_cred, write_hpmx_frame_vectored,
 };
 use hpm_pool_state::{AddressBytes, B256Bytes};
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    TableError,
+};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
 
@@ -50,6 +54,26 @@ const INTENT_SEQ_TABLE: TableDefinition<'_, u64, u64> = TableDefinition::new("gu
 /// [timestamp_be(8) || cost_base_be(32)]`.
 const GRIEFING_CHARGES_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("griefing_charges_24h");
+
+/// Secondary `redb` index over `griefing_charges_24h` mapping
+/// `[timestamp_be(8) || primary_key(48)] -> ()` for `O(log N + K)` 24-hour window pruning.
+const GRIEFING_CHARGES_BY_TS_TABLE: TableDefinition<'_, &[u8], ()> =
+    TableDefinition::new("griefing_charges_by_ts");
+
+/// Secondary `redb` index over `griefing_charges_24h` mapping
+/// `[block_number_be(8) || primary_key(48)] -> ()` for `O(log N + K)` reorg rollback.
+const GRIEFING_CHARGES_BY_BLOCK_TABLE: TableDefinition<'_, &[u8], ()> =
+    TableDefinition::new("griefing_charges_by_block");
+
+/// `redb` metadata table tracking store schema and secondary-index migration versions.
+const STORE_META_TABLE: TableDefinition<'_, &str, u64> =
+    TableDefinition::new("sentinel_store_meta");
+
+/// Metadata key recording the backfilled schema version of the griefing-charge secondary indexes.
+const META_KEY_GRIEFING_INDEX_VERSION: &str = "griefing_charges_index_version";
+
+/// Current schema version for `griefing_charges_by_ts` and `griefing_charges_by_block`.
+const CURRENT_GRIEFING_INDEX_VERSION: u64 = 1;
 
 /// `redb` table mapping `[block_hash(32) || replacement_uuid(16)] -> chain_id`.
 const PENDING_UUIDS_TABLE: TableDefinition<'_, &[u8], u64> =
@@ -164,16 +188,39 @@ pub struct SentinelStateStore {
 impl SentinelStateStore {
     /// Opens or creates `sentinel_state.redb` at `path` and initializes all tables durably.
     ///
+    /// Already-migrated healthy databases return after a read-only verification pass with zero
+    /// write transactions. Legacy databases (or databases with secondary-index cardinality drift)
+    /// are upgraded and backfilled atomically in a single `Durability::Immediate` write
+    /// transaction. Unknown future schema versions fail closed.
+    ///
     /// # Errors
     ///
-    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on database creation or table init
-    /// failure.
+    /// Returns [`SentinelError::WalOrCheckpoint`] (`E9001`) on database creation, unsupported
+    /// future schema version, corrupt primary row during backfill, or table init failure.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SentinelError> {
+        let (store, _) = Self::open_with_migration_flag(path)?;
+        Ok(store)
+    }
+
+    /// Opens or creates `sentinel_state.redb`, returning `(store, ran_write_txn)` where
+    /// `ran_write_txn` is `false` when an already-migrated healthy database took the read-only
+    /// verification fast path.
+    fn open_with_migration_flag(path: impl AsRef<Path>) -> Result<(Self, bool), SentinelError> {
         let db = Database::create(path.as_ref())
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("open redb failed: {err}")))?;
-        let write_txn = db
+
+        if Self::verify_ready_read_only(&db)? {
+            return Ok((Self { db }, false));
+        }
+
+        let mut write_txn = db
             .begin_write()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("begin init write: {err}")))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
+            })?;
         {
             let _ = write_txn.open_table(CHECKPOINTS_TABLE).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("open checkpoints table: {err}"))
@@ -181,19 +228,164 @@ impl SentinelStateStore {
             let _ = write_txn.open_table(INTENT_SEQ_TABLE).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("open intent_seq table: {err}"))
             })?;
-            let _ = write_txn
+            let charges_table = write_txn
                 .open_table(GRIEFING_CHARGES_TABLE)
                 .map_err(|err| {
                     SentinelError::WalOrCheckpoint(format!("open griefing_charges table: {err}"))
                 })?;
+            let mut by_ts_table =
+                write_txn
+                    .open_table(GRIEFING_CHARGES_BY_TS_TABLE)
+                    .map_err(|err| {
+                        SentinelError::WalOrCheckpoint(format!(
+                            "open griefing_charges_by_ts table: {err}"
+                        ))
+                    })?;
+            let mut by_block_table = write_txn
+                .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
+                .map_err(|err| {
+                    SentinelError::WalOrCheckpoint(format!(
+                        "open griefing_charges_by_block table: {err}"
+                    ))
+                })?;
+            let mut meta_table = write_txn.open_table(STORE_META_TABLE).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("open sentinel_store_meta table: {err}"))
+            })?;
             let _ = write_txn.open_table(PENDING_UUIDS_TABLE).map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("open pending_uuids table: {err}"))
             })?;
+
+            let index_version = meta_table
+                .get(META_KEY_GRIEFING_INDEX_VERSION)
+                .map_err(|err| {
+                    SentinelError::WalOrCheckpoint(format!("read griefing index version: {err}"))
+                })?
+                .map(|guard| guard.value());
+            if let Some(version) = index_version
+                && version > CURRENT_GRIEFING_INDEX_VERSION
+            {
+                return Err(SentinelError::WalOrCheckpoint(format!(
+                    "unsupported future griefing index schema version {version} (max supported {CURRENT_GRIEFING_INDEX_VERSION})"
+                )));
+            }
+
+            let primary_len = charges_table.len().map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("count griefing_charges rows: {err}"))
+            })?;
+            let by_ts_len = by_ts_table.len().map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("count griefing_charges_by_ts rows: {err}"))
+            })?;
+            let by_block_len = by_block_table.len().map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!(
+                    "count griefing_charges_by_block rows: {err}"
+                ))
+            })?;
+            let secondary_len_mismatch = primary_len != by_ts_len || primary_len != by_block_len;
+
+            if index_version != Some(CURRENT_GRIEFING_INDEX_VERSION) || secondary_len_mismatch {
+                backfill_griefing_secondary_indexes(
+                    &charges_table,
+                    &mut by_ts_table,
+                    &mut by_block_table,
+                )?;
+                let _ = meta_table
+                    .insert(
+                        META_KEY_GRIEFING_INDEX_VERSION,
+                        CURRENT_GRIEFING_INDEX_VERSION,
+                    )
+                    .map_err(|err| {
+                        SentinelError::WalOrCheckpoint(format!(
+                            "write griefing index version: {err}"
+                        ))
+                    })?;
+            }
         }
         write_txn
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit init tables: {err}")))?;
-        Ok(Self { db })
+        Ok((Self { db }, true))
+    }
+
+    /// Checks in a single read-only transaction whether all 7 store tables exist, the griefing
+    /// index schema version matches [`CURRENT_GRIEFING_INDEX_VERSION`], and both secondary
+    /// indexes match the primary table's `O(1)` row count.
+    fn verify_ready_read_only(db: &Database) -> Result<bool, SentinelError> {
+        fn open_opt<T>(res: Result<T, TableError>, name: &str) -> Result<Option<T>, SentinelError> {
+            match res {
+                Ok(table) => Ok(Some(table)),
+                Err(TableError::TableDoesNotExist(_)) => Ok(None),
+                Err(err) => Err(SentinelError::WalOrCheckpoint(format!(
+                    "open {name} table for read verification: {err}"
+                ))),
+            }
+        }
+
+        let read_txn = db.begin_read().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("begin init read verification: {err}"))
+        })?;
+        if open_opt(read_txn.open_table(CHECKPOINTS_TABLE), "exex_checkpoints")?.is_none()
+            || open_opt(read_txn.open_table(INTENT_SEQ_TABLE), "guardian_intent_seq")?.is_none()
+            || open_opt(
+                read_txn.open_table(PENDING_UUIDS_TABLE),
+                "pending_replacement_uuids",
+            )?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let Some(charges_table) = open_opt(
+            read_txn.open_table(GRIEFING_CHARGES_TABLE),
+            "griefing_charges_24h",
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(by_ts_table) = open_opt(
+            read_txn.open_table(GRIEFING_CHARGES_BY_TS_TABLE),
+            "griefing_charges_by_ts",
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(by_block_table) = open_opt(
+            read_txn.open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE),
+            "griefing_charges_by_block",
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(meta_table) =
+            open_opt(read_txn.open_table(STORE_META_TABLE), "sentinel_store_meta")?
+        else {
+            return Ok(false);
+        };
+
+        let index_version = meta_table
+            .get(META_KEY_GRIEFING_INDEX_VERSION)
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("read griefing index version: {err}"))
+            })?
+            .map(|guard| guard.value());
+        match index_version {
+            Some(version) if version > CURRENT_GRIEFING_INDEX_VERSION => {
+                return Err(SentinelError::WalOrCheckpoint(format!(
+                    "unsupported future griefing index schema version {version} (max supported {CURRENT_GRIEFING_INDEX_VERSION})"
+                )));
+            }
+            Some(CURRENT_GRIEFING_INDEX_VERSION) => {}
+            _ => return Ok(false),
+        }
+
+        let primary_len = charges_table.len().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("count griefing_charges rows: {err}"))
+        })?;
+        let by_ts_len = by_ts_table.len().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("count griefing_charges_by_ts rows: {err}"))
+        })?;
+        let by_block_len = by_block_table.len().map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("count griefing_charges_by_block rows: {err}"))
+        })?;
+        Ok(primary_len == by_ts_len && primary_len == by_block_len)
     }
 
     /// Persists `checkpoint` atomically with [`Durability::Immediate`] (`fsync`) strictly BEFORE
@@ -367,25 +559,6 @@ impl SentinelStateStore {
         intent_seq: u64,
         charge: GriefingCostCharge,
     ) -> Result<(), SentinelError> {
-        let mut key = [0u8; 48];
-        if let Some(dst) = key.get_mut(0..32) {
-            dst.copy_from_slice(charge.position_key.as_slice());
-        }
-        if let Some(dst) = key.get_mut(32..40) {
-            dst.copy_from_slice(&charge.block_number.to_be_bytes());
-        }
-        if let Some(dst) = key.get_mut(40..48) {
-            dst.copy_from_slice(&intent_seq.to_be_bytes());
-        }
-
-        let mut val = [0u8; 40];
-        if let Some(dst) = val.get_mut(0..8) {
-            dst.copy_from_slice(&charge.timestamp_secs.to_be_bytes());
-        }
-        if let Some(dst) = val.get_mut(8..40) {
-            dst.copy_from_slice(&charge.cost_base.to_be_bytes::<32>());
-        }
-
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin griefing charge write: {err}"))
         })?;
@@ -395,16 +568,36 @@ impl SentinelStateStore {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
         {
-            let mut table = write_txn
-                .open_table(GRIEFING_CHARGES_TABLE)
+            let mut charges_table =
+                write_txn
+                    .open_table(GRIEFING_CHARGES_TABLE)
+                    .map_err(|err| {
+                        SentinelError::WalOrCheckpoint(format!(
+                            "open griefing_charges table: {err}"
+                        ))
+                    })?;
+            let mut by_ts_table =
+                write_txn
+                    .open_table(GRIEFING_CHARGES_BY_TS_TABLE)
+                    .map_err(|err| {
+                        SentinelError::WalOrCheckpoint(format!(
+                            "open griefing_charges_by_ts table: {err}"
+                        ))
+                    })?;
+            let mut by_block_table = write_txn
+                .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
                 .map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("open griefing_charges table: {err}"))
+                    SentinelError::WalOrCheckpoint(format!(
+                        "open griefing_charges_by_block table: {err}"
+                    ))
                 })?;
-            table
-                .insert(key.as_slice(), val.as_slice())
-                .map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("insert griefing charge: {err}"))
-                })?;
+            upsert_griefing_charge_indexed(
+                &mut charges_table,
+                &mut by_ts_table,
+                &mut by_block_table,
+                intent_seq,
+                charge,
+            )?;
         }
         write_txn.commit().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("commit griefing charge: {err}"))
@@ -457,7 +650,7 @@ impl SentinelStateStore {
     }
 
     /// Deletes persisted [`GriefingCostCharge`] rows belonging to orphaned blocks strictly above
-    /// `reverted_to_block`.
+    /// `reverted_to_block` using the `griefing_charges_by_block` secondary index (`O(log N + K)`).
     ///
     /// # Errors
     ///
@@ -466,31 +659,36 @@ impl SentinelStateStore {
         &self,
         reverted_to_block: u64,
     ) -> Result<usize, SentinelError> {
-        let mut to_remove: Vec<[u8; 48]> = Vec::new();
-        {
+        let Some(first_orphaned_block) = reverted_to_block.checked_add(1) else {
+            return Ok(0);
+        };
+
+        // Fast read-only O(log N) max-key check: avoids opening a write transaction or fsync when
+        // no charges exist above `reverted_to_block`.
+        let has_orphans = {
             let read_txn = self.db.begin_read().map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("begin rollback read: {err}"))
             })?;
-            let table = read_txn.open_table(GRIEFING_CHARGES_TABLE).map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("open griefing_charges table: {err}"))
-            })?;
-            for entry in table.iter().map_err(|err| {
-                SentinelError::WalOrCheckpoint(format!("iter griefing_charges: {err}"))
-            })? {
-                let (k_guard, _) = entry.map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("read row during rollback: {err}"))
+            let by_block_table = read_txn
+                .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
+                .map_err(|err| {
+                    SentinelError::WalOrCheckpoint(format!(
+                        "open griefing_charges_by_block table: {err}"
+                    ))
                 })?;
-                let k = k_guard.value();
-                if let (Ok(full_key), Some(blk_slice)) = (<[u8; 48]>::try_from(k), k.get(32..40))
-                    && let Ok(blk_arr) = <[u8; 8]>::try_from(blk_slice)
-                    && u64::from_be_bytes(blk_arr) > reverted_to_block
-                {
-                    to_remove.push(full_key);
-                }
+            if let Some((last_key_guard, _)) = by_block_table.last().map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!(
+                    "read last griefing_charges_by_block: {err}"
+                ))
+            })? {
+                let max_block = decode_griefing_index_prefix_u64(last_key_guard.value())?;
+                max_block >= first_orphaned_block
+            } else {
+                false
             }
-        }
+        };
 
-        if to_remove.is_empty() {
+        if !has_orphans {
             return Ok(0);
         }
 
@@ -502,22 +700,11 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        {
-            let mut table = write_txn
-                .open_table(GRIEFING_CHARGES_TABLE)
-                .map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("open griefing_charges table: {err}"))
-                })?;
-            for key in &to_remove {
-                let _ = table.remove(key.as_slice()).map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("remove orphaned charge: {err}"))
-                })?;
-            }
-        }
+        let removed = delete_orphaned_griefing_charges_from(&write_txn, first_orphaned_block)?;
         write_txn
             .commit()
             .map_err(|err| SentinelError::WalOrCheckpoint(format!("commit rollback: {err}")))?;
-        Ok(to_remove.len())
+        Ok(removed)
     }
 
     /// Records a pending L1 builder `replacementUuid` tied to `block_hash` so a subsequent reorg
@@ -612,24 +799,7 @@ impl SentinelStateStore {
             timestamp_secs: params.timestamp_secs,
             cost_base: params.cost_base,
         };
-        let (charge_key, charge_val) = encode_griefing_charge_row(intent_seq, charge);
-
-        {
-            let mut charges_table =
-                write_txn
-                    .open_table(GRIEFING_CHARGES_TABLE)
-                    .map_err(|err| {
-                        SentinelError::WalOrCheckpoint(format!(
-                            "open griefing_charges table: {err}"
-                        ))
-                    })?;
-            prune_expired_griefing_charges(&mut charges_table, prune_cutoff_secs)?;
-            charges_table
-                .insert(charge_key.as_slice(), charge_val.as_slice())
-                .map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("insert griefing charge: {err}"))
-                })?;
-        }
+        prune_and_upsert_griefing_charge(&write_txn, intent_seq, charge, prune_cutoff_secs)?;
 
         let replacement_uuid = match params.uuid_mode {
             ReplacementUuidCommitMode::RecordForEthereum => {
@@ -755,7 +925,6 @@ impl SentinelStateStore {
         let prune_cutoff_secs = charge
             .timestamp_secs
             .saturating_sub(GRIEFING_BUDGET_WINDOW_SECS);
-        let (charge_key, charge_val) = encode_griefing_charge_row(intent_seq, charge);
 
         let mut write_txn = self.db.begin_write().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("begin pruned charge write: {err}"))
@@ -765,22 +934,7 @@ impl SentinelStateStore {
             .map_err(|err| {
                 SentinelError::WalOrCheckpoint(format!("set Durability::Immediate: {err}"))
             })?;
-        {
-            let mut charges_table =
-                write_txn
-                    .open_table(GRIEFING_CHARGES_TABLE)
-                    .map_err(|err| {
-                        SentinelError::WalOrCheckpoint(format!(
-                            "open griefing_charges table: {err}"
-                        ))
-                    })?;
-            prune_expired_griefing_charges(&mut charges_table, prune_cutoff_secs)?;
-            charges_table
-                .insert(charge_key.as_slice(), charge_val.as_slice())
-                .map_err(|err| {
-                    SentinelError::WalOrCheckpoint(format!("insert griefing charge: {err}"))
-                })?;
-        }
+        prune_and_upsert_griefing_charge(&write_txn, intent_seq, charge, prune_cutoff_secs)?;
         write_txn.commit().map_err(|err| {
             SentinelError::WalOrCheckpoint(format!("commit pruned charge: {err}"))
         })?;
@@ -1128,29 +1282,324 @@ fn encode_griefing_charge_row(intent_seq: u64, charge: GriefingCostCharge) -> ([
     (charge_key, charge_val)
 }
 
-fn prune_expired_griefing_charges(
-    charges_table: &mut redb::Table<'_, &[u8], &[u8]>,
-    prune_cutoff_secs: u64,
+fn encode_griefing_ts_index_key(timestamp_secs: u64, primary_key: &[u8; 48]) -> [u8; 56] {
+    let mut key = [0u8; 56];
+    if let Some(dst) = key.get_mut(0..8) {
+        dst.copy_from_slice(&timestamp_secs.to_be_bytes());
+    }
+    if let Some(dst) = key.get_mut(8..56) {
+        dst.copy_from_slice(primary_key);
+    }
+    key
+}
+
+fn encode_griefing_block_index_key(block_number: u64, primary_key: &[u8; 48]) -> [u8; 56] {
+    let mut key = [0u8; 56];
+    if let Some(dst) = key.get_mut(0..8) {
+        dst.copy_from_slice(&block_number.to_be_bytes());
+    }
+    if let Some(dst) = key.get_mut(8..56) {
+        dst.copy_from_slice(primary_key);
+    }
+    key
+}
+
+fn encode_griefing_index_bound(prefix_be: u64) -> [u8; 56] {
+    let mut bound = [0u8; 56];
+    if let Some(dst) = bound.get_mut(0..8) {
+        dst.copy_from_slice(&prefix_be.to_be_bytes());
+    }
+    bound
+}
+
+fn decode_griefing_index_prefix_u64(index_key: &[u8]) -> Result<u64, SentinelError> {
+    let slice = index_key.get(0..8).ok_or_else(|| {
+        SentinelError::WalOrCheckpoint("corrupt griefing secondary index key length".to_owned())
+    })?;
+    let arr = <[u8; 8]>::try_from(slice).map_err(|_| {
+        SentinelError::WalOrCheckpoint("corrupt griefing secondary index prefix bytes".to_owned())
+    })?;
+    Ok(u64::from_be_bytes(arr))
+}
+
+fn decode_griefing_index_primary_key(index_key: &[u8]) -> Result<[u8; 48], SentinelError> {
+    let slice = index_key.get(8..56).ok_or_else(|| {
+        SentinelError::WalOrCheckpoint("corrupt griefing secondary index key length".to_owned())
+    })?;
+    <[u8; 48]>::try_from(slice).map_err(|_| {
+        SentinelError::WalOrCheckpoint("corrupt griefing secondary index primary key".to_owned())
+    })
+}
+
+fn decode_griefing_primary_key_block(primary_key: &[u8]) -> Result<([u8; 48], u64), SentinelError> {
+    let full_key = <[u8; 48]>::try_from(primary_key).map_err(|_| {
+        SentinelError::WalOrCheckpoint("corrupt griefing_charges key length".to_owned())
+    })?;
+    let blk_slice = full_key.get(32..40).ok_or_else(|| {
+        SentinelError::WalOrCheckpoint("corrupt griefing_charges block slice".to_owned())
+    })?;
+    let blk_arr = <[u8; 8]>::try_from(blk_slice).map_err(|_| {
+        SentinelError::WalOrCheckpoint("corrupt griefing_charges block_number bytes".to_owned())
+    })?;
+    Ok((full_key, u64::from_be_bytes(blk_arr)))
+}
+
+fn decode_griefing_timestamp_secs(val: &[u8]) -> Result<u64, SentinelError> {
+    let ts_slice = val.get(0..8).ok_or_else(|| {
+        SentinelError::WalOrCheckpoint("corrupt griefing_charges value length".to_owned())
+    })?;
+    let ts_arr = <[u8; 8]>::try_from(ts_slice).map_err(|_| {
+        SentinelError::WalOrCheckpoint("corrupt griefing_charges timestamp bytes".to_owned())
+    })?;
+    Ok(u64::from_be_bytes(ts_arr))
+}
+
+fn backfill_griefing_secondary_indexes(
+    charges_table: &redb::Table<'_, &[u8], &[u8]>,
+    by_ts_table: &mut redb::Table<'_, &[u8], ()>,
+    by_block_table: &mut redb::Table<'_, &[u8], ()>,
 ) -> Result<(), SentinelError> {
-    let mut expired_keys: Vec<[u8; 48]> = Vec::new();
+    if !by_ts_table.is_empty().map_err(|err| {
+        SentinelError::WalOrCheckpoint(format!("check griefing_charges_by_ts empty: {err}"))
+    })? {
+        by_ts_table.retain(|_, ()| false).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("clear griefing_charges_by_ts: {err}"))
+        })?;
+    }
+    if !by_block_table.is_empty().map_err(|err| {
+        SentinelError::WalOrCheckpoint(format!("check griefing_charges_by_block empty: {err}"))
+    })? {
+        by_block_table.retain(|_, ()| false).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("clear griefing_charges_by_block: {err}"))
+        })?;
+    }
     for entry in charges_table.iter().map_err(|err| {
-        SentinelError::WalOrCheckpoint(format!("iter griefing_charges for prune: {err}"))
+        SentinelError::WalOrCheckpoint(format!("iter griefing_charges for backfill: {err}"))
     })? {
         let (k_guard, v_guard) = entry.map_err(|err| {
-            SentinelError::WalOrCheckpoint(format!("read griefing_charges row: {err}"))
+            SentinelError::WalOrCheckpoint(format!("read griefing_charges backfill row: {err}"))
         })?;
-        if let (Ok(full_key), Some(ts_slice)) = (
-            <[u8; 48]>::try_from(k_guard.value()),
-            v_guard.value().get(0..8),
-        ) && let Ok(ts_arr) = <[u8; 8]>::try_from(ts_slice)
-            && u64::from_be_bytes(ts_arr) < prune_cutoff_secs
-        {
-            expired_keys.push(full_key);
+        let (primary_key, block_number) = decode_griefing_primary_key_block(k_guard.value())?;
+        let timestamp_secs = decode_griefing_timestamp_secs(v_guard.value())?;
+        let ts_key = encode_griefing_ts_index_key(timestamp_secs, &primary_key);
+        let blk_key = encode_griefing_block_index_key(block_number, &primary_key);
+        let _ = by_ts_table.insert(ts_key.as_slice(), ()).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("backfill griefing_charges_by_ts: {err}"))
+        })?;
+        let _ = by_block_table
+            .insert(blk_key.as_slice(), ())
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("backfill griefing_charges_by_block: {err}"))
+            })?;
+    }
+    Ok(())
+}
+
+fn upsert_griefing_charge_indexed(
+    charges_table: &mut redb::Table<'_, &[u8], &[u8]>,
+    by_ts_table: &mut redb::Table<'_, &[u8], ()>,
+    by_block_table: &mut redb::Table<'_, &[u8], ()>,
+    intent_seq: u64,
+    charge: GriefingCostCharge,
+) -> Result<(), SentinelError> {
+    let (charge_key, charge_val) = encode_griefing_charge_row(intent_seq, charge);
+    let prev_ts = {
+        let prev_guard = charges_table
+            .insert(charge_key.as_slice(), charge_val.as_slice())
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("insert griefing charge: {err}"))
+            })?;
+        if let Some(guard) = prev_guard {
+            Some(decode_griefing_timestamp_secs(guard.value())?)
+        } else {
+            None
+        }
+    };
+
+    if let Some(old_ts) = prev_ts
+        && old_ts != charge.timestamp_secs
+    {
+        let old_ts_key = encode_griefing_ts_index_key(old_ts, &charge_key);
+        let _ = by_ts_table.remove(old_ts_key.as_slice()).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!(
+                "remove superseded griefing_charges_by_ts entry: {err}"
+            ))
+        })?;
+    }
+
+    let new_ts_key = encode_griefing_ts_index_key(charge.timestamp_secs, &charge_key);
+    let _ = by_ts_table
+        .insert(new_ts_key.as_slice(), ())
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("insert griefing_charges_by_ts entry: {err}"))
+        })?;
+
+    let blk_key = encode_griefing_block_index_key(charge.block_number, &charge_key);
+    let _ = by_block_table
+        .insert(blk_key.as_slice(), ())
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("insert griefing_charges_by_block entry: {err}"))
+        })?;
+    Ok(())
+}
+
+fn delete_orphaned_griefing_charges_from(
+    write_txn: &redb::WriteTransaction,
+    first_orphaned_block: u64,
+) -> Result<usize, SentinelError> {
+    let lower_bound = encode_griefing_index_bound(first_orphaned_block);
+    let mut charges_table = write_txn
+        .open_table(GRIEFING_CHARGES_TABLE)
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open griefing_charges table: {err}"))
+        })?;
+    let mut by_ts_table = write_txn
+        .open_table(GRIEFING_CHARGES_BY_TS_TABLE)
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open griefing_charges_by_ts table: {err}"))
+        })?;
+    let mut by_block_table = write_txn
+        .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open griefing_charges_by_block table: {err}"))
+        })?;
+
+    let mut orphaned_blk_keys: SmallVec<[[u8; 56]; 16]> = SmallVec::new();
+    for entry in by_block_table
+        .range(lower_bound.as_slice()..)
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("range scan griefing_charges_by_block: {err}"))
+        })?
+    {
+        let (blk_key_guard, _) = entry.map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!(
+                "read orphaned griefing_charges_by_block row: {err}"
+            ))
+        })?;
+        let blk_key = <[u8; 56]>::try_from(blk_key_guard.value()).map_err(|_| {
+            SentinelError::WalOrCheckpoint(
+                "corrupt griefing_charges_by_block key length".to_owned(),
+            )
+        })?;
+        orphaned_blk_keys.push(blk_key);
+    }
+
+    let mut removed: usize = 0;
+    for blk_key in &orphaned_blk_keys {
+        let primary_key = decode_griefing_index_primary_key(blk_key)?;
+        let _ = by_block_table.remove(blk_key.as_slice()).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!(
+                "remove orphaned griefing_charges_by_block entry: {err}"
+            ))
+        })?;
+        let removed_val = charges_table
+            .remove(primary_key.as_slice())
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("remove orphaned charge: {err}"))
+            })?;
+        if let Some(val_guard) = removed_val {
+            let ts = decode_griefing_timestamp_secs(val_guard.value())?;
+            let ts_key = encode_griefing_ts_index_key(ts, &primary_key);
+            let _ = by_ts_table.remove(ts_key.as_slice()).map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!(
+                    "remove orphaned griefing_charges_by_ts entry: {err}"
+                ))
+            })?;
+            removed = removed.saturating_add(1);
         }
     }
-    for old_key in &expired_keys {
-        let _ = charges_table.remove(old_key.as_slice()).map_err(|err| {
-            SentinelError::WalOrCheckpoint(format!("prune expired griefing charge: {err}"))
+    Ok(removed)
+}
+
+fn prune_and_upsert_griefing_charge(
+    write_txn: &redb::WriteTransaction,
+    intent_seq: u64,
+    charge: GriefingCostCharge,
+    prune_cutoff_secs: u64,
+) -> Result<(), SentinelError> {
+    let mut charges_table = write_txn
+        .open_table(GRIEFING_CHARGES_TABLE)
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open griefing_charges table: {err}"))
+        })?;
+    let mut by_ts_table = write_txn
+        .open_table(GRIEFING_CHARGES_BY_TS_TABLE)
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open griefing_charges_by_ts table: {err}"))
+        })?;
+    let mut by_block_table = write_txn
+        .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
+        .map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!("open griefing_charges_by_block table: {err}"))
+        })?;
+    prune_expired_griefing_charges(
+        &mut charges_table,
+        &mut by_ts_table,
+        &mut by_block_table,
+        prune_cutoff_secs,
+    )?;
+    upsert_griefing_charge_indexed(
+        &mut charges_table,
+        &mut by_ts_table,
+        &mut by_block_table,
+        intent_seq,
+        charge,
+    )
+}
+
+fn prune_expired_griefing_charges(
+    charges_table: &mut redb::Table<'_, &[u8], &[u8]>,
+    by_ts_table: &mut redb::Table<'_, &[u8], ()>,
+    by_block_table: &mut redb::Table<'_, &[u8], ()>,
+    prune_cutoff_secs: u64,
+) -> Result<(), SentinelError> {
+    if prune_cutoff_secs == 0 {
+        return Ok(());
+    }
+    let has_expired = if let Some((first_key_guard, _)) = by_ts_table.first().map_err(|err| {
+        SentinelError::WalOrCheckpoint(format!("read first griefing_charges_by_ts: {err}"))
+    })? {
+        decode_griefing_index_prefix_u64(first_key_guard.value())? < prune_cutoff_secs
+    } else {
+        false
+    };
+    if !has_expired {
+        return Ok(());
+    }
+
+    let upper_bound = encode_griefing_index_bound(prune_cutoff_secs);
+    let mut expired_ts_keys: SmallVec<[[u8; 56]; 8]> = SmallVec::new();
+    for entry in by_ts_table.range(..upper_bound.as_slice()).map_err(|err| {
+        SentinelError::WalOrCheckpoint(format!("range scan griefing_charges_by_ts: {err}"))
+    })? {
+        let (ts_key_guard, _) = entry.map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!(
+                "read expired griefing_charges_by_ts row: {err}"
+            ))
+        })?;
+        let ts_key = <[u8; 56]>::try_from(ts_key_guard.value()).map_err(|_| {
+            SentinelError::WalOrCheckpoint("corrupt griefing_charges_by_ts key length".to_owned())
+        })?;
+        expired_ts_keys.push(ts_key);
+    }
+    for ts_key in &expired_ts_keys {
+        let primary_key = decode_griefing_index_primary_key(ts_key)?;
+        let (_, block_number) = decode_griefing_primary_key_block(&primary_key)?;
+        let _ = by_ts_table.remove(ts_key.as_slice()).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!(
+                "prune expired griefing_charges_by_ts entry: {err}"
+            ))
+        })?;
+        let _ = charges_table
+            .remove(primary_key.as_slice())
+            .map_err(|err| {
+                SentinelError::WalOrCheckpoint(format!("prune expired griefing charge: {err}"))
+            })?;
+        let blk_key = encode_griefing_block_index_key(block_number, &primary_key);
+        let _ = by_block_table.remove(blk_key.as_slice()).map_err(|err| {
+            SentinelError::WalOrCheckpoint(format!(
+                "prune expired griefing_charges_by_block entry: {err}"
+            ))
         })?;
     }
     Ok(())
@@ -1660,25 +2109,68 @@ impl Tier0UnsignedWebhookPayload {
     }
 }
 
-/// Closed zero-`dyn` sink recording unsigned Tier-0 protection notifications (`INV-CLI-06`).
-#[derive(Clone, Debug, Default)]
+/// Default bounded ring capacity for [`Tier0IntentSink`] preventing unbounded daemon heap growth
+/// when callers inspect recent alerts without polling [`Tier0IntentSink::drain`].
+pub const DEFAULT_MAX_RETAINED_TIER0_INTENTS: usize = 1_024;
+
+/// Closed zero-`dyn` bounded sink recording unsigned Tier-0 protection notifications (`INV-CLI-06`).
+#[derive(Clone, Debug)]
 pub struct Tier0IntentSink {
     emitted: Vec<Tier0UnsignedWebhookPayload>,
+    max_retained: usize,
+    evicted_count: u64,
+}
+
+impl Default for Tier0IntentSink {
+    fn default() -> Self {
+        Self::with_max_retained(DEFAULT_MAX_RETAINED_TIER0_INTENTS)
+    }
 }
 
 impl Tier0IntentSink {
-    /// Creates an empty [`Tier0IntentSink`].
+    /// Creates an empty [`Tier0IntentSink`] with [`DEFAULT_MAX_RETAINED_TIER0_INTENTS`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Records an unsigned Tier-0 webhook payload.
+    /// Creates an empty [`Tier0IntentSink`] retaining at most `max_retained.max(1)` most-recent
+    /// unsigned payloads in chronological order.
+    #[must_use]
+    pub const fn with_max_retained(max_retained: usize) -> Self {
+        Self {
+            emitted: Vec::new(),
+            max_retained: if max_retained == 0 { 1 } else { max_retained },
+            evicted_count: 0,
+        }
+    }
+
+    /// Returns the maximum number of unsigned payloads retained before oldest entries are evicted.
+    #[must_use]
+    pub const fn max_retained(&self) -> usize {
+        self.max_retained
+    }
+
+    /// Returns the cumulative number of oldest unsigned payloads evicted due to capacity bounds.
+    #[must_use]
+    pub const fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+
+    /// Records an unsigned Tier-0 webhook payload, evicting the oldest retained entry if full.
     pub fn emit(&mut self, payload: Tier0UnsignedWebhookPayload) {
+        let cap = self.max_retained.max(1);
+        if self.emitted.len() >= cap {
+            let drop_count = self.emitted.len().saturating_add(1).saturating_sub(cap);
+            let _ = self.emitted.drain(..drop_count);
+            self.evicted_count = self
+                .evicted_count
+                .saturating_add(u64::try_from(drop_count).unwrap_or(u64::MAX));
+        }
         self.emitted.push(payload);
     }
 
-    /// Returns all emitted unsigned payloads in chronological order.
+    /// Returns all retained emitted unsigned payloads in chronological order.
     #[must_use]
     pub fn emitted(&self) -> &[Tier0UnsignedWebhookPayload] {
         &self.emitted
@@ -2236,5 +2728,673 @@ mod tests {
             store.current_intent_seq(chain_id).expect("seq unchanged"),
             u64::MAX - 1
         );
+    }
+
+    fn assert_griefing_indexes_consistent(store: &SentinelStateStore) {
+        use std::collections::BTreeSet;
+
+        let read_txn = store.db.begin_read().expect("begin consistency read");
+        let meta = read_txn.open_table(STORE_META_TABLE).expect("open meta");
+        assert_eq!(
+            meta.get(META_KEY_GRIEFING_INDEX_VERSION)
+                .expect("get version")
+                .map(|g| g.value()),
+            Some(CURRENT_GRIEFING_INDEX_VERSION),
+            "griefing index schema version must be set"
+        );
+
+        let charges = read_txn
+            .open_table(GRIEFING_CHARGES_TABLE)
+            .expect("open primary");
+        let by_ts = read_txn
+            .open_table(GRIEFING_CHARGES_BY_TS_TABLE)
+            .expect("open by_ts");
+        let by_block = read_txn
+            .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
+            .expect("open by_block");
+
+        let mut expected_ts = BTreeSet::new();
+        let mut expected_blk = BTreeSet::new();
+        for entry in charges.iter().expect("iter primary") {
+            let (k_guard, v_guard) = entry.expect("row");
+            let (pk, blk) = decode_griefing_primary_key_block(k_guard.value()).expect("decode pk");
+            let ts = decode_griefing_timestamp_secs(v_guard.value()).expect("decode ts");
+            expected_ts.insert(encode_griefing_ts_index_key(ts, &pk));
+            expected_blk.insert(encode_griefing_block_index_key(blk, &pk));
+        }
+
+        let mut actual_ts = BTreeSet::new();
+        for entry in by_ts.iter().expect("iter by_ts") {
+            let (k_guard, _) = entry.expect("by_ts row");
+            actual_ts.insert(<[u8; 56]>::try_from(k_guard.value()).expect("56B ts key"));
+        }
+        let mut actual_blk = BTreeSet::new();
+        for entry in by_block.iter().expect("iter by_block") {
+            let (k_guard, _) = entry.expect("by_block row");
+            actual_blk.insert(<[u8; 56]>::try_from(k_guard.value()).expect("56B blk key"));
+        }
+
+        assert_eq!(
+            actual_ts, expected_ts,
+            "by_ts secondary index must be a 1:1 bijection with primary table"
+        );
+        assert_eq!(
+            actual_blk, expected_blk,
+            "by_block secondary index must be a 1:1 bijection with primary table"
+        );
+    }
+
+    #[test]
+    fn legacy_pre_index_db_backfills_secondary_tables_atomically_on_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_sentinel_state.redb");
+
+        // Build a pre-index legacy DB containing ONLY the original 4 tables and 20 rows.
+        let mut expected_rows = Vec::new();
+        {
+            let legacy_db = Database::create(&db_path).expect("create legacy db");
+            let write_txn = legacy_db.begin_write().expect("begin legacy write");
+            {
+                let _ = write_txn.open_table(CHECKPOINTS_TABLE).expect("ckpt");
+                let _ = write_txn.open_table(INTENT_SEQ_TABLE).expect("seq");
+                let _ = write_txn.open_table(PENDING_UUIDS_TABLE).expect("uuids");
+                let mut charges = write_txn
+                    .open_table(GRIEFING_CHARGES_TABLE)
+                    .expect("charges");
+                for i in 0u64..20u64 {
+                    let pos_byte = u8::try_from(i.saturating_add(1)).expect("fits u8");
+                    let charge = GriefingCostCharge {
+                        position_key: B256::repeat_byte(pos_byte),
+                        block_number: 1_000u64.saturating_add(i),
+                        timestamp_secs: 100_000u64.saturating_add(i.saturating_mul(1_000)),
+                        cost_base: U256::from(500u64.saturating_add(i)),
+                    };
+                    let (k, v) = encode_griefing_charge_row(i.saturating_add(1), charge);
+                    charges
+                        .insert(k.as_slice(), v.as_slice())
+                        .expect("insert legacy row");
+                    expected_rows.push(charge);
+                }
+            }
+            write_txn.commit().expect("commit legacy db");
+        }
+
+        // Open through SentinelStateStore: must backfill both secondary tables atomically.
+        let store = SentinelStateStore::open(&db_path).expect("upgrade legacy db");
+        assert_griefing_indexes_consistent(&store);
+        let loaded = store.load_griefing_charges().expect("load legacy rows");
+        assert_eq!(loaded, expected_rows);
+
+        // Indexed rollback_above must delete blocks 1015..=1019 (5 rows).
+        assert_eq!(
+            store
+                .rollback_griefing_charges_above(1_014)
+                .expect("rollback legacy"),
+            5
+        );
+        assert_griefing_indexes_consistent(&store);
+        assert_eq!(
+            store.load_griefing_charges().expect("after rollback").len(),
+            15
+        );
+
+        // Indexed prune at ts = 191_400 => cutoff = 105_000: prunes ts 100k..104k (5 rows),
+        // keeps exact boundary ts == 105_000 and above (10 rows + 1 newly inserted = 11 rows).
+        let new_charge = GriefingCostCharge {
+            position_key: B256::repeat_byte(0xf0),
+            block_number: 1_015,
+            timestamp_secs: 105_000u64.saturating_add(GRIEFING_BUDGET_WINDOW_SECS),
+            cost_base: U256::from(7_777u64),
+        };
+        store
+            .record_griefing_charge_pruned(99, new_charge)
+            .expect("prune legacy rows");
+        assert_griefing_indexes_consistent(&store);
+        let after_prune = store.load_griefing_charges().expect("after prune");
+        assert_eq!(after_prune.len(), 11);
+        assert!(
+            after_prune.iter().any(|c| c.timestamp_secs == 105_000),
+            "exact cutoff boundary row must be preserved"
+        );
+        assert!(
+            after_prune.iter().all(|c| c.timestamp_secs >= 105_000),
+            "all rows strictly below cutoff must be pruned"
+        );
+
+        // Drain all rows and reopen: empty-after-backfill DB must reopen cleanly with version intact.
+        assert_eq!(
+            store
+                .rollback_griefing_charges_above(0)
+                .expect("drain all rows"),
+            11
+        );
+        assert_griefing_indexes_consistent(&store);
+        drop(store);
+
+        let reopened = SentinelStateStore::open(&db_path).expect("reopen empty migrated db");
+        assert_griefing_indexes_consistent(&reopened);
+        assert_eq!(reopened.load_griefing_charges().expect("empty"), Vec::new());
+    }
+
+    #[test]
+    fn idempotent_reopen_after_permanent_migration_skips_redundant_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("idempotent_migration.redb");
+
+        let mut expected_rows = Vec::new();
+        {
+            let legacy_db = Database::create(&db_path).expect("create legacy db");
+            let write_txn = legacy_db.begin_write().expect("begin legacy write");
+            {
+                let _ = write_txn.open_table(CHECKPOINTS_TABLE).expect("ckpt");
+                let _ = write_txn.open_table(INTENT_SEQ_TABLE).expect("seq");
+                let _ = write_txn.open_table(PENDING_UUIDS_TABLE).expect("uuids");
+                let mut charges = write_txn
+                    .open_table(GRIEFING_CHARGES_TABLE)
+                    .expect("charges");
+                for i in 0u64..8u64 {
+                    let pos_byte = u8::try_from(i.saturating_add(1)).expect("fits u8");
+                    let charge = GriefingCostCharge {
+                        position_key: B256::repeat_byte(pos_byte),
+                        block_number: 5_000u64.saturating_add(i),
+                        timestamp_secs: 1_700_000_000u64.saturating_add(i.saturating_mul(60)),
+                        cost_base: U256::from(1_234u64.saturating_add(i)),
+                    };
+                    let (k, v) = encode_griefing_charge_row(i.saturating_add(1), charge);
+                    charges
+                        .insert(k.as_slice(), v.as_slice())
+                        .expect("insert legacy row");
+                    expected_rows.push(charge);
+                }
+            }
+            write_txn.commit().expect("commit legacy db");
+        }
+
+        // First open performs permanent atomic migration.
+        {
+            let (migrated, ran_write_txn) =
+                SentinelStateStore::open_with_migration_flag(&db_path).expect("migrate legacy db");
+            assert!(
+                ran_write_txn,
+                "first open of legacy db must run atomic backfill write transaction"
+            );
+            assert_griefing_indexes_consistent(&migrated);
+            assert_eq!(
+                migrated.load_griefing_charges().expect("loaded"),
+                expected_rows
+            );
+        }
+
+        // Verify the migrated DB is permanently consistent even when opened strictly read-only.
+        {
+            let ro_db = redb::ReadOnlyDatabase::open(&db_path).expect("open migrated db read-only");
+            let ro_txn = ro_db.begin_read().expect("begin ro read");
+            let meta = ro_txn.open_table(STORE_META_TABLE).expect("ro meta");
+            assert_eq!(
+                meta.get(META_KEY_GRIEFING_INDEX_VERSION)
+                    .expect("ro version")
+                    .map(|g| g.value()),
+                Some(CURRENT_GRIEFING_INDEX_VERSION)
+            );
+            let charges = ro_txn
+                .open_table(GRIEFING_CHARGES_TABLE)
+                .expect("ro charges");
+            let by_ts = ro_txn
+                .open_table(GRIEFING_CHARGES_BY_TS_TABLE)
+                .expect("ro by_ts");
+            let by_block = ro_txn
+                .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
+                .expect("ro by_block");
+            assert_eq!(charges.len().expect("charges len"), 8);
+            assert_eq!(by_ts.len().expect("by_ts len"), 8);
+            assert_eq!(by_block.len().expect("by_block len"), 8);
+        }
+
+        // Repeated reopens must take the read-only verification fast path (zero write txns).
+        for _ in 0..3 {
+            let (reopened, ran_write_txn) =
+                SentinelStateStore::open_with_migration_flag(&db_path).expect("idempotent reopen");
+            assert!(
+                !ran_write_txn,
+                "idempotent reopen of migrated healthy db must skip write transactions"
+            );
+            assert_griefing_indexes_consistent(&reopened);
+            assert_eq!(
+                reopened.load_griefing_charges().expect("reload"),
+                expected_rows
+            );
+        }
+    }
+
+    #[test]
+    fn crash_safe_aborted_migration_rolls_back_atomically_and_retries_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("crash_safe_migration.redb");
+
+        let corrupt_key = [0xeeu8; 12]; // invalid length != 48B triggers backfill error
+        let valid_charge = GriefingCostCharge {
+            position_key: B256::repeat_byte(0x11),
+            block_number: 7_777,
+            timestamp_secs: 1_750_000_000,
+            cost_base: U256::from(4_200u64),
+        };
+        let (valid_k, valid_v) = encode_griefing_charge_row(1, valid_charge);
+
+        // Seed a legacy DB with one valid row and one corrupt row so migration aborts mid-way.
+        {
+            let legacy_db = Database::create(&db_path).expect("create legacy db");
+            let write_txn = legacy_db.begin_write().expect("begin legacy write");
+            {
+                let _ = write_txn.open_table(CHECKPOINTS_TABLE).expect("ckpt");
+                let _ = write_txn.open_table(INTENT_SEQ_TABLE).expect("seq");
+                let _ = write_txn.open_table(PENDING_UUIDS_TABLE).expect("uuids");
+                let mut charges = write_txn
+                    .open_table(GRIEFING_CHARGES_TABLE)
+                    .expect("charges");
+                charges
+                    .insert(valid_k.as_slice(), valid_v.as_slice())
+                    .expect("insert valid row");
+                charges
+                    .insert(corrupt_key.as_slice(), valid_v.as_slice())
+                    .expect("insert corrupt row");
+            }
+            write_txn.commit().expect("commit legacy db");
+        }
+
+        // Open must fail closed and atomically roll back the entire migration transaction.
+        let err = SentinelStateStore::open(&db_path)
+            .expect_err("corrupt primary row must abort migration atomically");
+        assert_eq!(err.diag_code(), DiagCode::E9001);
+
+        // Verify meta table and secondary tables were NOT partially committed.
+        {
+            let raw_db = Database::create(&db_path).expect("reopen raw db");
+            let read_txn = raw_db.begin_read().expect("read txn");
+            assert!(
+                matches!(
+                    read_txn.open_table(STORE_META_TABLE),
+                    Err(TableError::TableDoesNotExist(_))
+                ),
+                "aborted migration must not persist sentinel_store_meta"
+            );
+            assert!(
+                matches!(
+                    read_txn.open_table(GRIEFING_CHARGES_BY_TS_TABLE),
+                    Err(TableError::TableDoesNotExist(_))
+                ),
+                "aborted migration must not persist partial by_ts index"
+            );
+            drop(read_txn);
+
+            // Repair corrupt row, simulating clean recovery before retry.
+            let write_txn = raw_db.begin_write().expect("repair write");
+            {
+                let mut charges = write_txn
+                    .open_table(GRIEFING_CHARGES_TABLE)
+                    .expect("charges");
+                let _ = charges
+                    .remove(corrupt_key.as_slice())
+                    .expect("remove corrupt row");
+            }
+            write_txn.commit().expect("commit repair");
+        }
+
+        // Retry open: migration succeeds atomically and permanently.
+        let store = SentinelStateStore::open(&db_path).expect("retry migration");
+        assert_griefing_indexes_consistent(&store);
+        assert_eq!(
+            store.load_griefing_charges().expect("load"),
+            vec![valid_charge]
+        );
+    }
+
+    #[test]
+    fn partial_index_drift_self_heals_and_future_schema_version_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("drift_and_future_version.redb");
+
+        let first_charge = GriefingCostCharge {
+            position_key: B256::repeat_byte(0x11),
+            block_number: 7_777,
+            timestamp_secs: 1_750_000_000,
+            cost_base: U256::from(4_200u64),
+        };
+        let (first_k, _) = encode_griefing_charge_row(1, first_charge);
+
+        {
+            let store = SentinelStateStore::open(&db_path).expect("open store");
+            store
+                .record_griefing_charge(1, first_charge)
+                .expect("seed first row");
+            for i in 2u64..=5u64 {
+                let pos_byte = u8::try_from(i.saturating_add(0x10)).expect("fits u8");
+                store
+                    .record_griefing_charge(
+                        i,
+                        GriefingCostCharge {
+                            position_key: B256::repeat_byte(pos_byte),
+                            block_number: 7_777u64.saturating_add(i),
+                            timestamp_secs: 1_750_000_000u64.saturating_add(i.saturating_mul(10)),
+                            cost_base: U256::from(100u64.saturating_mul(i)),
+                        },
+                    )
+                    .expect("seed extra row");
+            }
+            assert_griefing_indexes_consistent(&store);
+
+            // Simulate partial secondary-index drift while version == 1 remains stamped:
+            // by_ts misses 1 row and by_block holds an extra stale row.
+            let drift_txn = store.db.begin_write().expect("drift write");
+            {
+                let mut by_ts = drift_txn
+                    .open_table(GRIEFING_CHARGES_BY_TS_TABLE)
+                    .expect("by_ts");
+                let drop_ts_key =
+                    encode_griefing_ts_index_key(first_charge.timestamp_secs, &first_k);
+                let _ = by_ts
+                    .remove(drop_ts_key.as_slice())
+                    .expect("drop one ts row");
+
+                let mut by_block = drift_txn
+                    .open_table(GRIEFING_CHARGES_BY_BLOCK_TABLE)
+                    .expect("by_block");
+                let stale_blk_key = encode_griefing_block_index_key(999_999, &[0xaau8; 48]);
+                let _ = by_block
+                    .insert(stale_blk_key.as_slice(), ())
+                    .expect("insert stale blk row");
+            }
+            drift_txn.commit().expect("commit simulated drift");
+        }
+
+        // Reopen must detect O(1) row-count drift and self-heal both secondary indexes atomically.
+        {
+            let healed = SentinelStateStore::open(&db_path).expect("self-heal drifted indexes");
+            assert_griefing_indexes_consistent(&healed);
+            assert_eq!(
+                healed.load_griefing_charges().expect("all 5 intact").len(),
+                5
+            );
+
+            // Stamp a future schema version: reopen must fail closed without clobbering metadata.
+            let future_txn = healed.db.begin_write().expect("future write");
+            {
+                let mut meta = future_txn.open_table(STORE_META_TABLE).expect("meta");
+                let _ = meta
+                    .insert(
+                        META_KEY_GRIEFING_INDEX_VERSION,
+                        CURRENT_GRIEFING_INDEX_VERSION.saturating_add(1),
+                    )
+                    .expect("stamp future version");
+            }
+            future_txn.commit().expect("commit future version");
+        }
+
+        let future_err = SentinelStateStore::open(&db_path)
+            .expect_err("unknown future griefing index schema version must fail closed");
+        assert_eq!(future_err.diag_code(), DiagCode::E9001);
+    }
+
+    #[test]
+    fn overwrite_same_primary_key_updates_secondary_ts_index_without_stale_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            SentinelStateStore::open(dir.path().join("overwrite.redb")).expect("open store");
+        let pos = B256::repeat_byte(0x42);
+
+        // Initial insert at ts = 1_000.
+        store
+            .record_griefing_charge(
+                1,
+                GriefingCostCharge {
+                    position_key: pos,
+                    block_number: 500,
+                    timestamp_secs: 1_000,
+                    cost_base: U256::from(100u64),
+                },
+            )
+            .expect("initial insert");
+        assert_griefing_indexes_consistent(&store);
+
+        // Overwrite exact same primary key (pos, block 500, seq 1) with newer ts = 200_000.
+        let updated = GriefingCostCharge {
+            position_key: pos,
+            block_number: 500,
+            timestamp_secs: 200_000,
+            cost_base: U256::from(999u64),
+        };
+        store
+            .record_griefing_charge(1, updated)
+            .expect("overwrite newer ts");
+        assert_griefing_indexes_consistent(&store);
+
+        // Prune with cutoff = 200_010 - 86_400 = 113_610 MUST NOT delete the updated row!
+        let second = GriefingCostCharge {
+            position_key: B256::repeat_byte(0x43),
+            block_number: 501,
+            timestamp_secs: 200_010,
+            cost_base: U256::from(200u64),
+        };
+        store
+            .record_griefing_charge_pruned(2, second)
+            .expect("prune after overwrite");
+        assert_griefing_indexes_consistent(&store);
+        let rows = store.load_griefing_charges().expect("load rows");
+        assert_eq!(rows, vec![updated, second]);
+
+        // Overwrite same primary key back to older ts = 50_000, then prune with cutoff = 113_620.
+        store
+            .record_griefing_charge(
+                1,
+                GriefingCostCharge {
+                    position_key: pos,
+                    block_number: 500,
+                    timestamp_secs: 50_000,
+                    cost_base: U256::from(300u64),
+                },
+            )
+            .expect("overwrite older ts");
+        assert_griefing_indexes_consistent(&store);
+
+        let third = GriefingCostCharge {
+            position_key: B256::repeat_byte(0x44),
+            block_number: 502,
+            timestamp_secs: 200_020,
+            cost_base: U256::from(400u64),
+        };
+        store
+            .record_griefing_charge_pruned(3, third)
+            .expect("prune older overwritten row");
+        assert_griefing_indexes_consistent(&store);
+        assert_eq!(
+            store.load_griefing_charges().expect("remaining"),
+            vec![second, third]
+        );
+    }
+
+    #[test]
+    fn rollback_above_zero_and_multi_orphan_parity_and_boundaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            SentinelStateStore::open(dir.path().join("rollback_parity.redb")).expect("open store");
+
+        // Empty DB and u64::MAX rollback.
+        assert_eq!(store.rollback_griefing_charges_above(0).expect("empty"), 0);
+        assert_eq!(
+            store
+                .rollback_griefing_charges_above(u64::MAX)
+                .expect("u64::MAX"),
+            0
+        );
+
+        let mut reference = Vec::new();
+        for i in 0u64..40u64 {
+            let pos_byte = u8::try_from((i % 7).saturating_add(1)).expect("fits u8");
+            let charge = GriefingCostCharge {
+                position_key: B256::repeat_byte(pos_byte),
+                block_number: 10_000u64.saturating_add(i / 2), // blocks 10_000..=10_019, 2 per block
+                timestamp_secs: 1_800_000_000u64.saturating_add(i.saturating_mul(10)),
+                cost_base: U256::from(1_000u64.saturating_add(i)),
+            };
+            store
+                .record_griefing_charge(i.saturating_add(1), charge)
+                .expect("seed charge");
+            reference.push(charge);
+        }
+        assert_griefing_indexes_consistent(&store);
+
+        // 0-orphan rollback at tip and above tip.
+        assert_eq!(
+            store
+                .rollback_griefing_charges_above(10_019)
+                .expect("at tip"),
+            0
+        );
+        assert_eq!(
+            store
+                .rollback_griefing_charges_above(99_999)
+                .expect("above tip"),
+            0
+        );
+        assert_griefing_indexes_consistent(&store);
+
+        // Multi-orphan rollback strictly above 10_014 removes blocks 10_015..=10_019 (10 rows).
+        assert_eq!(
+            store
+                .rollback_griefing_charges_above(10_014)
+                .expect("rollback 10"),
+            10
+        );
+        assert_griefing_indexes_consistent(&store);
+        reference.retain(|c| c.block_number <= 10_014);
+        let mut actual = store.load_griefing_charges().expect("load remaining");
+        let mut expected = reference;
+        actual.sort_by_key(|c| (c.position_key, c.block_number, c.timestamp_secs));
+        expected.sort_by_key(|c| (c.position_key, c.block_number, c.timestamp_secs));
+        assert_eq!(actual, expected);
+        assert!(
+            actual.iter().any(|c| c.block_number == 10_014),
+            "exact reverted_to_block boundary must be preserved"
+        );
+    }
+
+    #[test]
+    fn record_griefing_charge_pruned_boundary_high_volume_and_reopen_durability() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("prune_high_volume.redb");
+
+        let cutoff: u64 = 1_800_000_000;
+        let now_ts: u64 = cutoff.saturating_add(GRIEFING_BUDGET_WINDOW_SECS);
+        let mut reference = Vec::new();
+
+        {
+            let store = SentinelStateStore::open(&db_path).expect("open store");
+            // Seed 240 rows spanning below, exactly at, and above `cutoff`.
+            for i in 0u64..240u64 {
+                let pos_byte = u8::try_from((i % 32).saturating_add(1)).expect("fits u8");
+                let ts = cutoff.saturating_sub(120).saturating_add(i); // 120 rows < cutoff, 1 row == cutoff, 119 rows > cutoff
+                let charge = GriefingCostCharge {
+                    position_key: B256::repeat_byte(pos_byte),
+                    block_number: 20_000u64.saturating_add(i),
+                    timestamp_secs: ts,
+                    cost_base: U256::from(10_000u64.saturating_add(i)),
+                };
+                store
+                    .record_griefing_charge(i.saturating_add(1), charge)
+                    .expect("seed charge");
+                reference.push(charge);
+            }
+            assert_griefing_indexes_consistent(&store);
+
+            // Atomic commit_exit_dispatch_state prunes all 120 rows strictly < cutoff and adds 1.
+            let commit_res = store
+                .commit_exit_dispatch_state(&AtomicExitCommitParams {
+                    chain: Chain::Base,
+                    position_key: B256::repeat_byte(0xfe),
+                    block_number: 20_500,
+                    block_hash: B256::repeat_byte(0xab),
+                    timestamp_secs: now_ts,
+                    cost_base: U256::from(55_555u64),
+                    exit_plan_digest: B256::repeat_byte(0xcd),
+                    uuid_mode: ReplacementUuidCommitMode::Skip,
+                })
+                .expect("atomic commit with prune");
+            assert_eq!(commit_res.intent_seq, 1);
+            assert_griefing_indexes_consistent(&store);
+
+            reference.retain(|c| c.timestamp_secs >= cutoff);
+            reference.push(commit_res.charge);
+
+            let mut actual = store.load_griefing_charges().expect("load after prune");
+            let mut expected = reference.clone();
+            actual.sort_by_key(|c| (c.position_key, c.block_number, c.timestamp_secs));
+            expected.sort_by_key(|c| (c.position_key, c.block_number, c.timestamp_secs));
+            assert_eq!(actual.len(), 121);
+            assert_eq!(actual, expected);
+            assert!(
+                actual.iter().any(|c| c.timestamp_secs == cutoff),
+                "row with timestamp == cutoff must survive pruning"
+            );
+        }
+
+        // Reopen and verify full durability + index consistency + post-reopen rollback.
+        let reopened = SentinelStateStore::open(&db_path).expect("reopen durable store");
+        assert_griefing_indexes_consistent(&reopened);
+        let mut reloaded = reopened.load_griefing_charges().expect("reload");
+        reloaded.sort_by_key(|c| (c.position_key, c.block_number, c.timestamp_secs));
+        reference.sort_by_key(|c| (c.position_key, c.block_number, c.timestamp_secs));
+        assert_eq!(reloaded, reference);
+        assert_eq!(
+            reopened
+                .rollback_griefing_charges_above(20_499)
+                .expect("rollback after reopen"),
+            1
+        );
+        assert_griefing_indexes_consistent(&reopened);
+        assert_eq!(
+            reopened
+                .load_griefing_charges()
+                .expect("after post-reopen rollback")
+                .len(),
+            120
+        );
+    }
+
+    #[test]
+    fn tier0_intent_sink_bounds_retained_payloads_and_tracks_evictions() {
+        let mut sink = Tier0IntentSink::with_max_retained(4);
+        let pin = sample_pin();
+        for seq in 1u64..=10 {
+            let params = TriggerIntentBuildParams {
+                intent_seq: seq,
+                overlay_pin: pin,
+                policy_id: B256::repeat_byte(0xaa),
+                holder: address!("0x1111111111111111111111111111111111111111"),
+                position_key: B256::repeat_byte(0xbb),
+                confirmation_tier: GuardianConfirmationTier::Tier2CanonicalBlock,
+                custody_tier: GuardianCustodyTier::Tier0UnsignedWebhook,
+                trigger_evidence_blake3: B256::repeat_byte(0xcc),
+                threat_tx_hash: None,
+                exit_plan_digest: B256::repeat_byte(0xdd),
+                unwind_pct_bps: 10_000,
+                c_bribe_max_wei: 0,
+                bundle_conditioning: BundleConditioningMode::L2SequencerPga,
+                replacement_uuid: None,
+                now_unix_secs: 1_793_901_700u64.saturating_add(seq),
+            };
+            sink.emit(Tier0UnsignedWebhookPayload::from_params(
+                "bounded_test",
+                &params,
+                DEFAULT_GUARDIAN_INTENT_TTL_SECS,
+            ));
+        }
+
+        assert_eq!(sink.max_retained(), 4);
+        assert_eq!(sink.evicted_count(), 6);
+        let seqs: Vec<u64> = sink.emitted().iter().map(|p| p.intent_seq).collect();
+        assert_eq!(seqs, vec![7, 8, 9, 10]);
+
+        let drained = sink.drain();
+        assert_eq!(drained.len(), 4);
+        assert_eq!(sink.emitted().len(), 0);
     }
 }

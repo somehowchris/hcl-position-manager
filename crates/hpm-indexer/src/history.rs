@@ -1256,6 +1256,7 @@ impl WalletHistoryReport {
     }
 }
 
+<<<<<<< HEAD
 /// Pure integer (`u128`) secant interpolation probe clamped strictly inside `(lo_blk, hi_blk)`,
 /// falling back cleanly to midpoint bisection whenever `hi_ts <= lo_ts`.
 fn secant_probe_block(lo_blk: u64, lo_ts: u64, hi_blk: u64, hi_ts: u64, target_ts: u64) -> u64 {
@@ -1273,6 +1274,47 @@ fn secant_probe_block(lo_blk: u64, lo_ts: u64, hi_blk: u64, hi_ts: u64, target_t
     let offset_u128 = u128::from(dt).saturating_mul(u128::from(span_blk)) / u128::from(span_ts);
     let offset = u64::try_from(offset_u128).unwrap_or(span_blk);
     lo_blk.saturating_add(offset).clamp(min_probe, max_probe)
+=======
+/// In-memory write buffer accumulating fetched archive block headers and proven timestamp
+/// resolutions so `resolve_block_by_timestamp_cached`, `resolve_checkpoint_schedule`, and
+/// `reconstruct_wallet_history` commit all cache updates in a single ACID `redb` transaction.
+#[derive(Default)]
+struct PendingHistoryCacheWrites {
+    headers: BTreeMap<u64, SnapshotHeader>,
+    ts_resolutions: Vec<(u64, SnapshotHeader)>,
+}
+
+impl PendingHistoryCacheWrites {
+    fn invalidate_from_block(&mut self, from_block: u64) {
+        let _ = self.headers.split_off(&from_block);
+        let ts_cutoff = from_block.saturating_sub(1);
+        self.ts_resolutions
+            .retain(|(_, hdr)| hdr.block_number < ts_cutoff);
+    }
+
+    fn flush<B: AsRef<[u8]>>(
+        &mut self,
+        store: &IndexerStore,
+        chain: Chain,
+        owner: Address,
+        checkpoints: &[(u64, B)],
+    ) -> Result<(), IndexerError> {
+        if self.headers.is_empty() && self.ts_resolutions.is_empty() && checkpoints.is_empty() {
+            return Ok(());
+        }
+        let headers: Vec<SnapshotHeader> = self.headers.values().copied().collect();
+        store.commit_history_cache_batch(
+            chain,
+            owner,
+            &headers,
+            &self.ts_resolutions,
+            checkpoints,
+        )?;
+        self.headers.clear();
+        self.ts_resolutions.clear();
+        Ok(())
+    }
+>>>>>>> origin/main
 }
 
 /// Resolves `target_unix_secs` to the latest block in `[low_block, high_block]` with
@@ -1294,30 +1336,58 @@ pub async fn resolve_block_by_timestamp_cached(
     low_block: u64,
     high_block: u64,
 ) -> Result<TimestampBlockResolution, IndexerError> {
+<<<<<<< HEAD
     resolve_block_by_timestamp_with_cache(
         client,
         store,
+=======
+    let mut pending = PendingHistoryCacheWrites::default();
+    let res = resolve_block_by_timestamp_buffered(
+        client,
+        store,
+        &mut pending,
+>>>>>>> origin/main
         chain,
         target_unix_secs,
         low_block,
         high_block,
+<<<<<<< HEAD
         RunHeaderCache::default(),
     )
     .await
+=======
+    )
+    .await?;
+    let empty_cp: &[(u64, &[u8])] = &[];
+    pending.flush(store, chain, Address::ZERO, empty_cp)?;
+    Ok(res)
+>>>>>>> origin/main
 }
 
 #[expect(
     clippy::too_many_lines,
+<<<<<<< HEAD
     reason = "checks O(1) ts_to_block cache, tightens verified redb/in-memory bracket, and executes hybrid secant+bisection upper-bound search"
 )]
 async fn resolve_block_by_timestamp_with_cache(
     client: &ErpcClient,
     store: &IndexerStore,
+=======
+    reason = "checks O(1) ts_to_block cache, tightens redb + pending bracket, and executes monotonic archive binary search"
+)]
+async fn resolve_block_by_timestamp_buffered(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    pending: &mut PendingHistoryCacheWrites,
+>>>>>>> origin/main
     chain: Chain,
     target_unix_secs: u64,
     low_block: u64,
     high_block: u64,
+<<<<<<< HEAD
     run_cache: RunHeaderCache,
+=======
+>>>>>>> origin/main
 ) -> Result<TimestampBlockResolution, IndexerError> {
     if low_block > high_block {
         return Err(IndexerError::InvalidInput(Cow::Owned(format!(
@@ -1334,11 +1404,26 @@ async fn resolve_block_by_timestamp_with_cache(
         && cached.block_number <= high_block
         && cached.timestamp <= target_unix_secs
     {
+<<<<<<< HEAD
         if let Some(next_blk) = cached.block_number.checked_add(1)
+=======
+        let mut canonical_ok = verify_cached_header_or_invalidate(
+            client,
+            store,
+            pending,
+            chain,
+            &cached,
+            &mut rpc_calls_used,
+        )
+        .await?;
+        if canonical_ok
+            && let Some(next_blk) = cached.block_number.checked_add(1)
+>>>>>>> origin/main
             && next_blk <= high_block
         {
             // Require a verified canonical `next_blk` header with `timestamp > target_unix_secs`
             // whenever `next_blk <= high_block`! If `next_blk` is absent from cache (e.g. purged
+<<<<<<< HEAD
             // on reorg or `high_block` widened), fall through to verified search rather than
             // serving a potentially stale `ts_to_block` hit!
             if let Some(next_hdr) = run_cache.get(next_blk).map_or_else(
@@ -1348,8 +1433,21 @@ async fn resolve_block_by_timestamp_with_cache(
             {
                 let ((ok_c, rpcs_c), (ok_n, rpcs_n)) = try_join2(
                     verify_cached_header_with_cache(
+=======
+            // on reorg or `high_block` widened), fall through to verified binary search rather
+            // than serving a potentially stale `ts_to_block` hit!
+            let next_hdr = if let Some(&hdr) = pending.headers.get(&next_blk) {
+                Some(hdr)
+            } else {
+                store.get_cached_block_header(chain, next_blk)?
+            };
+            if let Some(next_hdr) = next_hdr {
+                canonical_ok = next_hdr.timestamp > target_unix_secs
+                    && verify_cached_header_or_invalidate(
+>>>>>>> origin/main
                         client,
                         store,
+                        pending,
                         chain,
                         cached,
                         run_cache.share(),
@@ -1389,12 +1487,55 @@ async fn resolve_block_by_timestamp_with_cache(
         }
     }
 
+<<<<<<< HEAD
     // 2. Bracket narrowing from both per-run verified cache and `redb` headers (`M12`).
     let (mut lower_entry, mut upper_entry) =
         run_cache.tightest_bracket(target_unix_secs, low_block, high_block);
     let already_adjacent = lower_entry.zip(upper_entry).is_some_and(|(lo, hi)| {
         lo.header.block_number.checked_add(1) == Some(hi.header.block_number)
     });
+=======
+    // 2. Bracket narrowing from cached archive block headers in `redb` + current batch buffer —
+    //    verified canonical (`M12`).
+    let mut bracket =
+        store.cached_timestamp_bracket(chain, target_unix_secs, low_block, high_block)?;
+    for (&blk, &hdr) in pending.headers.range(low_block..=high_block) {
+        if hdr.timestamp <= target_unix_secs {
+            if bracket.lower.is_none_or(|prev| blk > prev.block_number) {
+                bracket.lower = Some(hdr);
+            }
+        } else if bracket.upper.is_none_or(|prev| blk < prev.block_number) {
+            bracket.upper = Some(hdr);
+        }
+    }
+    if let Some(lo) = bracket.lower
+        && !verify_cached_header_or_invalidate(
+            client,
+            store,
+            pending,
+            chain,
+            &lo,
+            &mut rpc_calls_used,
+        )
+        .await?
+    {
+        bracket.lower = None;
+        bracket.upper = None;
+    }
+    if let Some(hi) = bracket.upper
+        && !verify_cached_header_or_invalidate(
+            client,
+            store,
+            pending,
+            chain,
+            &hi,
+            &mut rpc_calls_used,
+        )
+        .await?
+    {
+        bracket.upper = None;
+    }
+>>>>>>> origin/main
 
     if !already_adjacent {
         let mut bracket =
@@ -1438,6 +1579,7 @@ async fn resolve_block_by_timestamp_with_cache(
         let proven_adjacent = upper_entry
             .is_some_and(|hi| lo.block_number.checked_add(1) == Some(hi.header.block_number));
         if proven_adjacent {
+<<<<<<< HEAD
             store.cache_ts_resolution(chain, target_unix_secs, &lo)?;
             let origin = if lo_entry.origin == CacheOrigin::RedbCache
                 && upper_entry.is_some_and(|hi| hi.origin == CacheOrigin::RedbCache)
@@ -1446,6 +1588,10 @@ async fn resolve_block_by_timestamp_with_cache(
             } else {
                 CacheOrigin::RpcArchive
             };
+=======
+            pending.ts_resolutions.push((target_unix_secs, lo));
+            let _ = pending.headers.insert(lo.block_number, lo);
+>>>>>>> origin/main
             return Ok(TimestampBlockResolution {
                 target_unix_secs,
                 header: lo,
@@ -1474,6 +1620,7 @@ async fn resolve_block_by_timestamp_with_cache(
     let lower_hdr = lower_entry.map(|e| e.header);
     let upper_hdr = upper_entry.map(|e| e.header);
 
+<<<<<<< HEAD
     // 3. Ensure both verified endpoints (`best.timestamp <= target < hi_bound.timestamp`).
     //    When both endpoints are missing and `low_block < high_block`, fetch them concurrently!
     let mut fetched_from_rpc = false;
@@ -1487,6 +1634,26 @@ async fn resolve_block_by_timestamp_with_cache(
                     chain,
                     low_block,
                     run_cache.share(),
+=======
+    let mut best = if let Some(h) = bracket.lower {
+        h
+    } else {
+        let lo_hdr = fetch_or_cached_header(
+            client,
+            store,
+            pending,
+            chain,
+            search_low,
+            &mut rpc_calls_used,
+        )
+        .await?;
+        if lo_hdr.timestamp > target_unix_secs {
+            return Err(IndexerError::Rpc(RpcError::BlockNotFound {
+                chain,
+                selector: format!(
+                    "no block in [{low_block}, {high_block}] has timestamp <= {target_unix_secs} (block {low_block} has timestamp {})",
+                    lo_hdr.timestamp
+>>>>>>> origin/main
                 ),
                 fetch_or_cached_header_with_cache(
                     client,
@@ -1516,6 +1683,7 @@ async fn resolve_block_by_timestamp_with_cache(
                     hi_hdr.timestamp
                 ))));
             }
+<<<<<<< HEAD
             if hi_hdr.timestamp == target_unix_secs {
                 // Exact timestamp match at `high_block` without proving `high_block + 1 > target`:
                 // never cache into `ts_to_block` so later wider queries cannot read an unproven clamp!
@@ -1529,6 +1697,11 @@ async fn resolve_block_by_timestamp_with_cache(
                     },
                     rpc_calls_used,
                 });
+=======
+            if proven_upper_bound.is_some_and(|ub| lo_hdr.block_number.checked_add(1) == Some(ub)) {
+                pending.ts_resolutions.push((target_unix_secs, lo_hdr));
+                let _ = pending.headers.insert(lo_hdr.block_number, lo_hdr);
+>>>>>>> origin/main
             }
             (lo_hdr, hi_hdr)
         }
@@ -1618,6 +1791,7 @@ async fn resolve_block_by_timestamp_with_cache(
         }
     };
 
+<<<<<<< HEAD
     // 4. Hybrid monotonic secant interpolation + bisection fallback loop (`best.ts <= target < hi_bound.ts`).
     //    NEVER breaks early on `hdr.timestamp == target_unix_secs` because L2 chains (e.g.
     //    Arbitrum One) can emit multiple consecutive blocks with identical timestamps; terminates
@@ -1629,6 +1803,55 @@ async fn resolve_block_by_timestamp_with_cache(
         let width = hi_blk.saturating_sub(lo_blk);
         let probe = if stall_count >= 2 {
             lo_blk.saturating_add(width / 2)
+=======
+    if bracket.upper.is_none() {
+        let hi_hdr = fetch_or_cached_header(
+            client,
+            store,
+            pending,
+            chain,
+            search_high,
+            &mut rpc_calls_used,
+        )
+        .await?;
+        if hi_hdr.timestamp < target_unix_secs {
+            return Err(IndexerError::InvalidInput(Cow::Owned(format!(
+                "requested end timestamp ({target_unix_secs}) exceeds upper bound block {search_high} timestamp ({})",
+                hi_hdr.timestamp
+            ))));
+        }
+        if hi_hdr.timestamp == target_unix_secs {
+            // Exact timestamp match at `high_block` without proving `high_block + 1 > target_unix_secs`:
+            // never cache into `ts_to_block` so later wider queries cannot read an unproven clamp!
+            return Ok(TimestampBlockResolution {
+                target_unix_secs,
+                header: hi_hdr,
+                origin: if rpc_calls_used == 0 {
+                    CacheOrigin::RedbCache
+                } else {
+                    CacheOrigin::RpcArchive
+                },
+                rpc_calls_used,
+            });
+        }
+        proven_upper_bound = Some(hi_hdr.block_number);
+        search_high = search_high.saturating_sub(1);
+    }
+
+    search_low = search_low.saturating_add(1);
+    while search_low <= search_high {
+        let mid = search_low.saturating_add(search_high.saturating_sub(search_low) / 2);
+        let hdr =
+            fetch_or_cached_header(client, store, pending, chain, mid, &mut rpc_calls_used).await?;
+        if hdr.timestamp <= target_unix_secs {
+            // True upper-bound binary search: NEVER break early on `==`, because L2 chains
+            // (e.g. Arbitrum One) can emit multiple consecutive blocks with identical timestamps!
+            best = hdr;
+            match mid.checked_add(1) {
+                Some(next) => search_low = next,
+                None => break,
+            }
+>>>>>>> origin/main
         } else {
             secant_probe_block(
                 lo_blk,
@@ -1661,8 +1884,14 @@ async fn resolve_block_by_timestamp_with_cache(
         }
     }
 
+<<<<<<< HEAD
     if best.block_number.checked_add(1) == Some(hi_bound.block_number) {
         store.cache_ts_resolution(chain, target_unix_secs, &best)?;
+=======
+    if proven_upper_bound.is_some_and(|ub| best.block_number.checked_add(1) == Some(ub)) {
+        pending.ts_resolutions.push((target_unix_secs, best));
+        let _ = pending.headers.insert(best.block_number, best);
+>>>>>>> origin/main
     }
     Ok(TimestampBlockResolution {
         target_unix_secs,
@@ -1696,28 +1925,59 @@ pub async fn resolve_checkpoint_schedule(
     low_block: u64,
     high_block: u64,
 ) -> Result<Vec<TimestampBlockResolution>, IndexerError> {
+<<<<<<< HEAD
     let run_cache = RunHeaderCache::default();
     resolve_checkpoint_schedule_with_cache(
         client, store, chain, from_ts, to_ts, cadence, low_block, high_block, &run_cache,
     )
     .await
+=======
+    let mut pending = PendingHistoryCacheWrites::default();
+    let resolved = resolve_checkpoint_schedule_buffered(
+        client,
+        store,
+        &mut pending,
+        chain,
+        from_ts,
+        to_ts,
+        cadence,
+        low_block,
+        high_block,
+    )
+    .await?;
+    let empty_cp: &[(u64, &[u8])] = &[];
+    pending.flush(store, chain, Address::ZERO, empty_cp)?;
+    Ok(resolved)
+>>>>>>> origin/main
 }
 
 #[expect(
     clippy::too_many_arguments,
+<<<<<<< HEAD
     clippy::too_many_lines,
     reason = "explicit range + cadence + search bounds + per-run verified cache orchestrating warm dedup verification, endpoint prefetch, and concurrent secant resolution"
 )]
 async fn resolve_checkpoint_schedule_with_cache(
     client: &ErpcClient,
     store: &IndexerStore,
+=======
+    reason = "explicit range + cadence + search bounds + batch write buffer"
+)]
+async fn resolve_checkpoint_schedule_buffered(
+    client: &ErpcClient,
+    store: &IndexerStore,
+    pending: &mut PendingHistoryCacheWrites,
+>>>>>>> origin/main
     chain: Chain,
     from_ts: u64,
     to_ts: u64,
     cadence: &CheckpointCadence,
     low_block: u64,
     high_block: u64,
+<<<<<<< HEAD
     run_cache: &RunHeaderCache,
+=======
+>>>>>>> origin/main
 ) -> Result<Vec<TimestampBlockResolution>, IndexerError> {
     let _ = validate_history_bounds(from_ts, to_ts, cadence, low_block, high_block)?;
 
@@ -1726,6 +1986,7 @@ async fn resolve_checkpoint_schedule_with_cache(
         return Ok(Vec::new());
     }
 
+<<<<<<< HEAD
     // 1. Collect all distinct cached headers for potential O(1) warm hits and verify them ONCE
     //    concurrently (deduplicated by block number). Any mismatched header invalidates `redb`
     //    caches cleanly and falls through to live secant resolution.
@@ -1837,6 +2098,13 @@ async fn resolve_checkpoint_schedule_with_cache(
     let mut resolved = Vec::with_capacity(all_resolutions.len());
     let mut last_block: Option<u64> = None;
     for res in all_resolutions {
+=======
+    for ts in targets {
+        let res = resolve_block_by_timestamp_buffered(
+            client, store, pending, chain, ts, low_block, high_block,
+        )
+        .await?;
+>>>>>>> origin/main
         if last_block == Some(res.header.block_number) {
             continue;
         }
@@ -2036,13 +2304,24 @@ async fn reconstruct_wallet_history_core(
     // all_cashflows, checkpoints)` TOGETHER on the new canonical branch! NEVER pair a replacement
     // checkpoint header with an old branch's footprint/cashflows.
     'attempt: for attempt in 0u8..2u8 {
+<<<<<<< HEAD
         let run_cache = RunHeaderCache::default();
 
         // 1. Resolve deterministic ascending checkpoint schedule concurrently via secant + `redb`
         //    cache (every cached header verified live ONCE and recorded in `run_cache`).
         let schedule = match resolve_checkpoint_schedule_with_cache(
+=======
+        // Buffer all newly fetched archive headers, timestamp resolutions, and checkpoints across
+        // this attempt so they commit atomically in ONE ACID `redb` write transaction strictly
+        // after the final `R2-M6` post-checkpoint canonicality gate passes!
+        let mut pending = PendingHistoryCacheWrites::default();
+
+        // 1. Resolve deterministic ascending checkpoint schedule (cached in redb ts_to_block).
+        let schedule = resolve_checkpoint_schedule_buffered(
+>>>>>>> origin/main
             client,
             store,
+            &mut pending,
             req.chain,
             req.from_ts,
             req.to_ts,
@@ -2112,6 +2391,7 @@ async fn reconstruct_wallet_history_core(
                 None => match fetch_or_cached_header_with_cache(
                     client,
                     store,
+                    &mut pending,
                     req.chain,
                     dreq.to_block,
                     run_cache.share(),
@@ -2456,6 +2736,89 @@ async fn reconstruct_wallet_history_core(
                 .cloned()
                 .collect();
             prev_block = Some(block_num);
+<<<<<<< HEAD
+=======
+
+            // Slice log footprint strictly up to `block_num` BEFORE checking the persistent redb
+            // cache so `cp_fingerprint` binds BOTH `scan_from` AND the exact discovered asset/NFT
+            // footprint at `block_num` (wider lookbacks never serve incomplete narrow-scan rows!).
+            let cp_footprint = footprint.at_block(block_num);
+            let cp_fingerprint =
+                compute_checkpoint_probe_fingerprint(probe_fingerprint, scan_from, &cp_footprint);
+
+            // Try persistent redb historical checkpoint cache first when enabled — ALWAYS
+            // verifying live canonicality via `erpc.verify_header_canonical`. On reorg, restart
+            // the entire branch atomically instead of mixing a replacement header with old logs!
+            let mut cached_hit: Option<(Known<U256>, Vec<DiscoveredPosition>)> = None;
+            if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
+                && let Some(raw_bytes) =
+                    store.get_raw_historical_checkpoint(req.chain, req.owner, block_num)?
+                && let Ok(cached) = decode_cached_checkpoint(&raw_bytes)
+                && cached.block_hash == hdr.block_hash.0
+                && cached.probe_fingerprint == cp_fingerprint
+            {
+                let mut verify_rpcs = 0usize;
+                if verify_cached_header_or_invalidate(
+                    client,
+                    store,
+                    &mut pending,
+                    req.chain,
+                    &hdr,
+                    &mut verify_rpcs,
+                )
+                .await?
+                {
+                    cached_hit = Some(cached.into_runtime());
+                } else {
+                    store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                    if attempt == 0 {
+                        continue 'attempt;
+                    }
+                    return Err(IndexerError::Rpc(RpcError::ReorgDetected {
+                        chain: req.chain,
+                        expected: hdr.block_hash,
+                        observed: B256::ZERO,
+                    }));
+                }
+            }
+
+            let (native_balance, raw_positions, origin) = if let Some((nat, pos)) = cached_hit {
+                (nat, pos, CacheOrigin::RedbCache)
+            } else {
+                // Execute EIP-1898-pinned archive probes at `hdr`.
+                let (nat, pos, _failed) = match execute_pinned_discovery_probes(
+                    client,
+                    &hdr,
+                    &spec,
+                    &cp_footprint,
+                    &req.extra_tokens,
+                )
+                .await
+                {
+                    Ok(ok) => ok,
+                    Err(IndexerError::Rpc(err @ RpcError::ReorgDetected { .. })) => {
+                        store.invalidate_history_caches_from_block(req.chain, scan_from)?;
+                        if attempt == 0 {
+                            continue 'attempt;
+                        }
+                        return Err(IndexerError::Rpc(err));
+                    }
+                    Err(err) => return Err(err),
+                };
+                if req.cache_mode == CheckpointCacheMode::UseAndPopulateCache
+                    && should_cache_checkpoint(&nat, &pos)
+                {
+                    let archived =
+                        CachedCheckpointPayload::from_runtime(&hdr, cp_fingerprint, &nat, &pos);
+                    if let Ok(encoded) = rkyv::to_bytes::<RkyvError>(&archived) {
+                        pending_cache_writes.push((block_num, encoded));
+                    }
+                }
+                (nat, pos, CacheOrigin::RpcArchive)
+            };
+
+            // Price native balance + each position honestly via Known::and_then (zero silent zero!).
+>>>>>>> origin/main
             let native_price = lookup_effective_price(
                 fetched_canonical_pricing.as_ref(),
                 &req.pricing,
@@ -2534,14 +2897,7 @@ async fn reconstruct_wallet_history_core(
             return Err(err);
         }
 
-        for (block_num, encoded) in pending_cache_writes {
-            let _ = store.put_raw_historical_checkpoint(
-                req.chain,
-                req.owner,
-                block_num,
-                encoded.as_slice(),
-            );
-        }
+        pending.flush(store, req.chain, req.owner, &pending_cache_writes)?;
 
         let disc_report = match (disc_state.take(), disc_probe_res) {
             (
@@ -3165,6 +3521,7 @@ where
 async fn verify_optional_cached_header(
     client: &ErpcClient,
     store: &IndexerStore,
+    pending: &mut PendingHistoryCacheWrites,
     chain: Chain,
     header: Option<SnapshotHeader>,
     run_cache: RunHeaderCache,
@@ -3275,9 +3632,13 @@ async fn verify_cached_header_with_cache(
             Ok((true, 1))
         }
         Err(RpcError::ReorgDetected { .. } | RpcError::BlockNotFound { .. }) => {
+<<<<<<< HEAD
             // Clear the entire per-run verified cache so no earlier pre-reorg fork anchor can be
             // served out of `run_cache` if the reorg extends deeper than `header.block_number`.
             run_cache.clear();
+=======
+            pending.invalidate_from_block(header.block_number);
+>>>>>>> origin/main
             store.invalidate_history_caches_from_block(chain, header.block_number)?;
             Ok((false, 1))
         }
@@ -3288,12 +3649,35 @@ async fn verify_cached_header_with_cache(
 async fn fetch_or_cached_header_with_cache(
     client: &ErpcClient,
     store: &IndexerStore,
+    pending: &mut PendingHistoryCacheWrites,
     chain: Chain,
     block_number: u64,
+<<<<<<< HEAD
     run_cache: RunHeaderCache,
 ) -> Result<(SnapshotHeader, usize, bool), IndexerError> {
     if let Some((hdr, origin)) = run_cache.get_with_origin(block_number) {
         return Ok((hdr, 0, origin == CacheOrigin::RpcArchive));
+=======
+    rpc_calls_used: &mut usize,
+) -> Result<SnapshotHeader, IndexerError> {
+    let cached = if let Some(&hdr) = pending.headers.get(&block_number) {
+        Some(hdr)
+    } else {
+        store.get_cached_block_header(chain, block_number)?
+    };
+    if let Some(cached) = cached
+        && verify_cached_header_or_invalidate(
+            client,
+            store,
+            pending,
+            chain,
+            &cached,
+            rpc_calls_used,
+        )
+        .await?
+    {
+        return Ok(cached);
+>>>>>>> origin/main
     }
     let mut rpc_calls_used: usize = 0;
     if let Some(cached) = store.get_cached_block_header(chain, block_number)? {
@@ -3309,12 +3693,17 @@ async fn fetch_or_cached_header_with_cache(
     let hdr = client
         .fetch_snapshot_header(chain, BlockNumberOrTag::Number(block_number))
         .await?;
+<<<<<<< HEAD
     if let Err(reorg_err) = run_cache.insert_checked(hdr, CacheOrigin::RpcArchive) {
         store.invalidate_history_caches_from_block(chain, block_number.saturating_sub(1))?;
         return Err(IndexerError::Rpc(reorg_err));
     }
     store.cache_block_header(&hdr)?;
     Ok((hdr, rpc_calls_used, true))
+=======
+    let _ = pending.headers.insert(hdr.block_number, hdr);
+    Ok(hdr)
+>>>>>>> origin/main
 }
 
 fn lookup_effective_price(
@@ -5150,6 +5539,7 @@ mod tests {
         );
     }
 
+<<<<<<< HEAD
     #[test]
     fn run_header_cache_rejects_same_height_and_parent_hash_mismatches_and_clears_atomically() {
         let mk = |num: u64, hash_b: u8, parent_b: u8, sr_b: u8, ts: u64| SnapshotHeader {
@@ -5288,5 +5678,222 @@ mod tests {
             String,
         ) = check;
         let _ = check_fn;
+=======
+    #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        clippy::too_many_lines,
+        reason = "loopback JSON-RPC parity test for batched schedule resolution across disk and in-memory stores"
+    )]
+    async fn batched_checkpoint_schedule_matches_between_on_disk_and_in_memory_stores() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+        use url::Url;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = thread::spawn(move || {
+            let block_json = |num: u64| -> serde_json::Value {
+                let mut hash = [0u8; 32];
+                hash[24..32].copy_from_slice(&num.to_be_bytes());
+                let mut parent = [0u8; 32];
+                parent[24..32].copy_from_slice(&num.saturating_sub(1).to_be_bytes());
+                let ts = 1_795_000_000u64.saturating_add(num.saturating_mul(12));
+                serde_json::json!({
+                    "number": format!("{num:#x}"),
+                    "hash": format!("{:#x}", B256::from(hash)),
+                    "parentHash": format!("{:#x}", B256::from(parent)),
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": format!("{:#x}", B256::repeat_byte(0xAA)),
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{:#x}", B256::repeat_byte(0x77)),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x5208",
+                    "timestamp": format!("{ts:#x}"),
+                    "baseFeePerGas": "0x3b9aca00",
+                    "transactions": [],
+                    "uncles": []
+                })
+            };
+
+            let handle_one = |req_v: &serde_json::Value| -> serde_json::Value {
+                let id = req_v["id"].clone();
+                let method = req_v["method"].as_str().unwrap_or_default();
+                let result = match method {
+                    "eth_getBlockByNumber" => {
+                        let raw = req_v["params"][0].as_str().unwrap_or("0x0");
+                        let num =
+                            u64::from_str_radix(raw.trim_start_matches("0x"), 16).unwrap_or(0);
+                        block_json(num)
+                    }
+                    "eth_getBlockByHash" => {
+                        let hash_hex = req_v["params"][0].as_str().unwrap_or_default();
+                        let parsed: B256 = hash_hex.parse().unwrap_or(B256::ZERO);
+                        let mut tail = [0u8; 8];
+                        tail.copy_from_slice(&parsed.as_slice()[24..32]);
+                        block_json(u64::from_be_bytes(tail))
+                    }
+                    _ => serde_json::json!(null),
+                };
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            };
+
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, content_len)
+                        && buf.len() >= he + cl
+                    {
+                        break;
+                    }
+                }
+                let Some(he) = header_end else {
+                    continue;
+                };
+                let body = &buf[he..];
+                let req_v: serde_json::Value =
+                    serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                let resp_v = match req_v {
+                    serde_json::Value::Array(items) => {
+                        serde_json::Value::Array(items.iter().map(handle_one).collect())
+                    }
+                    single => handle_one(&single),
+                };
+                let resp_body = resp_v.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            Chain::Base,
+            Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+        );
+        let erpc = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                endpoints,
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let disk_store = IndexerStore::open(dir.path()).unwrap();
+        let mem_store = IndexerStore::open_in_memory().unwrap();
+
+        let from_ts = 1_795_000_000u64 + 100 * 12;
+        let to_ts = 1_795_000_000u64 + 130 * 12;
+        let cadence = CheckpointCadence::CustomIntervalSecs(120);
+
+        let disk_cold = resolve_checkpoint_schedule(
+            &erpc,
+            &disk_store,
+            Chain::Base,
+            from_ts,
+            to_ts,
+            &cadence,
+            95,
+            135,
+        )
+        .await
+        .unwrap();
+        let mem_cold = resolve_checkpoint_schedule(
+            &erpc,
+            &mem_store,
+            Chain::Base,
+            from_ts,
+            to_ts,
+            &cadence,
+            95,
+            135,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(disk_cold.len(), 4);
+        assert_eq!(disk_cold, mem_cold);
+
+        // Second call MUST serve every resolved checkpoint from the batched redb cache!
+        let disk_warm = resolve_checkpoint_schedule(
+            &erpc,
+            &disk_store,
+            Chain::Base,
+            from_ts,
+            to_ts,
+            &cadence,
+            95,
+            135,
+        )
+        .await
+        .unwrap();
+        let mem_warm = resolve_checkpoint_schedule(
+            &erpc,
+            &mem_store,
+            Chain::Base,
+            from_ts,
+            to_ts,
+            &cadence,
+            95,
+            135,
+        )
+        .await
+        .unwrap();
+        assert_eq!(disk_warm, mem_warm);
+        assert!(
+            mem_warm.iter().all(|r| r.origin == CacheOrigin::RedbCache),
+            "warm batched schedule must hit redb cache for every checkpoint: {mem_warm:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+>>>>>>> origin/main
     }
 }

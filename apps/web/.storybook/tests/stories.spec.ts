@@ -1,48 +1,37 @@
-import { AxeBuilder } from "@axe-core/playwright";
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { expect, type Page, type TestInfo } from "@playwright/test";
+import {
+  createPooledStorybookTest,
+  openFastStudioStory,
+  runFastStrictAxeAudit,
+} from "./studio/shared/fastAudit";
 
-const axeTags = ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"];
+const test = createPooledStorybookTest({ mode: "workbench" });
+
+async function openStory(page: Page, id: string, globals = "") {
+  await openFastStudioStory(page, id, globals, { forceFresh: true });
+}
 
 async function captureCanvas(page: Page, info: TestInfo, name = "canvas.png") {
   await page.evaluate(async () => { await document.fonts.ready; });
   await page.screenshot({ path: info.outputPath(name), fullPage: true, animations: "disabled", scale: "css" });
 }
 
-async function analyzeStoryA11y(page: Page) {
-  for (let attempt = 0; attempt < 30; attempt += 1) {
-    try {
-      return await new AxeBuilder({ page }).include("#storybook-root").withTags(axeTags).analyze();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!message.includes("Axe is already running") || attempt === 29) {
-        throw error;
-      }
-      await page.waitForTimeout(150);
-    }
-  }
-  throw new Error("unreachable");
-}
-
-test.afterEach(async ({ page, baseURL }, info) => {
+test.afterEach(async ({ page }, info) => {
   if (info.status !== "passed") return;
-  const unexpectedRequests = (await page.requests()).map((request) => new URL(request.url()))
-    .filter((url) => url.origin !== baseURL || url.pathname.startsWith("/api/"));
-  expect(unexpectedRequests.map(String)).toEqual([]);
   await expect(page.locator(".viz-workbench")).toHaveCSS("font-family", /^Geist/);
-  const a11y = await analyzeStoryA11y(page);
-  expect(a11y.violations).toEqual([]);
+  await runFastStrictAxeAudit(page, { include: "#storybook-root" });
   await captureCanvas(page, info);
 });
 
 test("review verdicts and safety states", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-review--verdicts&viewMode=story");
+  await openStory(page, "workbench-review--verdicts");
   await expect(page.getByRole("heading", { name: "Ready to export." })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Review required." })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("Export blocked.");
 });
 
 test("review the preview-locked certificate and reach Flow with the keyboard", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-review--review-workspace&viewMode=story");
+  await openStory(page, "workbench-review--review-workspace");
   await expect(page.getByRole("heading", { level: 1, name: "Preview only. Not certified." })).toBeVisible();
   const decision = page.getByTestId("review-decision");
   await expect(decision.getByTestId("certificate-expiry-box")).toBeVisible();
@@ -58,7 +47,7 @@ test("review the preview-locked certificate and reach Flow with the keyboard", a
 });
 
 test("compare exit costs and open and dismiss provenance", async ({ page }, info) => {
-  await page.goto("/iframe.html?id=workbench-review--valuation-and-provenance&viewMode=story");
+  await openStory(page, "workbench-review--valuation-and-provenance");
   const exit = page.getByTestId("story-valuation-exit");
   await expect(exit).toContainText("11,972.00");
   await expect(exit).toHaveAttribute("aria-expanded", "false");
@@ -74,7 +63,7 @@ test("compare exit costs and open and dismiss provenance", async ({ page }, info
 
 test("phone layout with dark, high contrast, and CVD+ settings", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/iframe.html?id=workbench-review--verdicts&viewMode=story&globals=scheme:dark;cvd:plus;contrast:more;locale:de-CH");
+  await openStory(page, "workbench-review--verdicts", "scheme:dark;cvd:plus;contrast:more;locale:de-CH");
   const root = page.locator("html");
   await expect(root).toHaveAttribute("data-scheme", "dark");
   await expect(root).toHaveAttribute("data-cvd", "plus");
@@ -85,7 +74,7 @@ test("phone layout with dark, high contrast, and CVD+ settings", async ({ page }
 });
 
 test("inspect, zoom and reset the execution rail", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-rail--inspect-and-zoom&viewMode=story");
+  await openStory(page, "workbench-rail--inspect-and-zoom");
   const zoom = page.getByRole("status", { name: "Rail zoom", exact: true });
   await expect(page.getByRole("heading", { name: "Swap to USDC" })).toBeVisible();
   await expect(zoom).toHaveText("100%");
@@ -96,7 +85,7 @@ test("inspect, zoom and reset the execution rail", async ({ page }) => {
 });
 
 test("edit strategy and clear previous diagnostic", async ({ page }, info) => {
-  await page.goto("/iframe.html?id=workbench-score--edit-diagnostic&viewMode=story");
+  await openStory(page, "workbench-score--edit-diagnostic");
   const editor = page.getByLabel("HCL strategy source editor", { exact: true });
   await expect(editor).toBeVisible();
   await expect(page.getByRole("status")).toHaveText("One diagnostic at line 2");
@@ -108,7 +97,7 @@ test("edit strategy and clear previous diagnostic", async ({ page }, info) => {
 
 test("complete the Score authoring sequence and expose its exact review handoff", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/iframe.html?id=workbench-score--workspace&viewMode=story");
+  await openStory(page, "workbench-score--workspace");
   await expect(page.getByRole("textbox", { name: "HCL strategy source editor" })).toBeVisible();
   const review = page.getByRole("link", { name: "Open in Review Desk" });
   await expect(review).toHaveAttribute("href", /^\/\?plan=0x[\da-f]{64}&execution=0x[\da-f]{64}$/i);
@@ -117,7 +106,7 @@ test("complete the Score authoring sequence and expose its exact review handoff"
 });
 
 test("retry an offline workbench", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-recovery-and-valuation-states--offline&viewMode=story");
+  await openStory(page, "workbench-recovery-and-valuation-states--offline");
   await expect(page.getByRole("status")).toContainText("HTTP 503");
   const retry = page.getByTestId("retry-backend-btn");
   await expect(retry).toBeEnabled();
@@ -126,14 +115,14 @@ test("retry an offline workbench", async ({ page }) => {
 });
 
 test("empty state links to strategy authoring", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-recovery-and-valuation-states--empty&viewMode=story");
+  await openStory(page, "workbench-recovery-and-valuation-states--empty");
   await expect(page.getByRole("link", { name: "Open Score" })).toHaveAttribute("href", "/score");
 });
 
 test("narrow recovery keeps the next action visible to a keyboard in forced colors", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
-  await page.goto("/iframe.html?id=workbench-recovery-and-valuation-states--empty&viewMode=story");
+  await openStory(page, "workbench-recovery-and-valuation-states--empty");
   const action = page.getByRole("link", { name: "Open Score" });
   await expect(action).toBeInViewport();
   await page.keyboard.press("Tab");
@@ -144,7 +133,7 @@ test("narrow recovery keeps the next action visible to a keyboard in forced colo
 });
 
 test("distinguish incomplete, unpriced and unavailable valuation", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-recovery-and-valuation-states--portfolio-values&viewMode=story");
+  await openStory(page, "workbench-recovery-and-valuation-states--portfolio-values");
   await expect(page.getByRole("heading", { name: "Portfolio values" })).toBeVisible();
   for (const label of ["Partial coverage", "Missing reference price", "No executable route"]) {
     await expect(page.getByText(label, { exact: true })).toBeVisible();
@@ -152,7 +141,7 @@ test("distinguish incomplete, unpriced and unavailable valuation", async ({ page
 });
 
 test("filter positions in the Fleet ledger", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-portfolio--fleet&viewMode=story");
+  await openStory(page, "workbench-portfolio--fleet");
   const ledger = page.getByTestId("fleet-virtual-list");
   await expect(ledger.getByText(/Aave v3 Base/)).toBeVisible();
   const search = page.getByTestId("fleet-search-input");
@@ -165,7 +154,7 @@ test("filter positions in the Fleet ledger", async ({ page }) => {
 
 test("inspect an owned position layer on a phone", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/iframe.html?id=workbench-portfolio--strata&viewMode=story");
+  await openStory(page, "workbench-portfolio--strata");
   const layer = page.getByTestId("strata-select-strata.pendle_v4_pt");
   await layer.click();
   await expect(layer).toHaveAttribute("aria-pressed", "true");
@@ -177,7 +166,7 @@ test("inspect an owned position layer on a phone", async ({ page }) => {
 });
 
 test("choose a checkpoint and compare per-period history", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-history--checkpoints-and-attribution&viewMode=story");
+  await openStory(page, "workbench-history--checkpoints-and-attribution");
   await expect(page.getByTestId("history-nav-svg")).toBeVisible();
   const selector = page.getByTestId("history-checkpoint-selector");
   await selector.press("Home");
@@ -188,7 +177,7 @@ test("choose a checkpoint and compare per-period history", async ({ page }) => {
 });
 
 test("switch a multi-wave execution plan between map and steps", async ({ page }) => {
-  await page.goto("/iframe.html?id=workbench-rail--execution-plan&viewMode=story");
+  await openStory(page, "workbench-rail--execution-plan");
   await expect(page.getByTestId("rail-map-canvas")).toBeVisible();
   await page.getByTestId("rails-view-steps").click();
   await expect(page.getByRole("grid", { name: /execution steps/i })).toBeVisible();

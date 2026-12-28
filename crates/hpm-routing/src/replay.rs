@@ -116,27 +116,371 @@ struct PreparedHopKey {
     token_out: TokenId,
 }
 
-/// Per-trade read-only prepared-quote cache bound to `&'a PoolSnapshot`.
+/// Lightweight borrowed view of a [`PoolSnapshot`] optionally shadowed by an immutable
+/// [`PoolOverlay`].
+///
+/// Zero-cost (`overlay: None` fast path) for unmutated base snapshots, and zero-clone for
+/// portfolio beam prefixes where only a handful of pools were touched by earlier trades.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SnapshotView<'a> {
+    snapshot: &'a PoolSnapshot,
+    overlay: Option<&'a PoolOverlay<'a>>,
+}
+
+impl<'a> SnapshotView<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn base(snapshot: &'a PoolSnapshot) -> Self {
+        Self {
+            snapshot,
+            overlay: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_overlay(overlay: &'a PoolOverlay<'a>) -> Self {
+        Self {
+            snapshot: overlay.snapshot(),
+            overlay: (!overlay.is_empty()).then_some(overlay),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn snapshot(self) -> &'a PoolSnapshot {
+        self.snapshot
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn overlay(self) -> Option<&'a PoolOverlay<'a>> {
+        self.overlay
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_override(self, pool_id: PoolId) -> bool {
+        self.overlay.is_some_and(|ov| ov.has_override(pool_id))
+    }
+
+    #[inline]
+    pub(crate) fn quote_swap_for_execution(
+        self,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+        amount_in: U256,
+    ) -> Result<SwapQuote, ProtocolError> {
+        self.overlay.map_or_else(
+            || {
+                quote_pool_swap_for_execution(
+                    self.snapshot,
+                    pool_id,
+                    token_in,
+                    token_out,
+                    amount_in,
+                )
+            },
+            |ov| ov.quote_swap_for_execution(pool_id, token_in, token_out, amount_in),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn prepare_for_execution(
+        self,
+        pool_id: PoolId,
+        token_in: TokenId,
+        token_out: TokenId,
+    ) -> Result<PreparedPoolQuote<'a>, ProtocolError> {
+        self.overlay.map_or_else(
+            || {
+                PreparedPoolQuote::prepare_for_execution(
+                    self.snapshot,
+                    pool_id,
+                    token_in,
+                    token_out,
+                )
+            },
+            |ov| ov.prepare_for_execution(pool_id, token_in, token_out),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn uni_v2_reserves(self, pool_id: PoolId, row: usize) -> Option<(u128, u128)> {
+        self.overlay.map_or_else(
+            || {
+                Some((
+                    *self.snapshot.uni_v2.reserve0.get(row)?,
+                    *self.snapshot.uni_v2.reserve1.get(row)?,
+                ))
+            },
+            |ov| ov.uni_v2_reserves(pool_id, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn uni_v2_twamm_offsets(self, pool_id: PoolId, row: usize) -> (i128, i128) {
+        self.overlay.map_or_else(
+            || self.snapshot.uni_v2.twamm_offsets_at(row),
+            |ov| ov.uni_v2_twamm_offsets(pool_id, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn aero_v2_reserves(self, pool_id: PoolId, row: usize) -> Option<(U256, U256)> {
+        self.overlay.map_or_else(
+            || {
+                Some((
+                    self.snapshot.aero_v2.reserve0.get(row)?.to_u256(),
+                    self.snapshot.aero_v2.reserve1.get(row)?.to_u256(),
+                ))
+            },
+            |ov| ov.aero_v2_reserves(pool_id, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn clmm_state(
+        self,
+        pool_id: PoolId,
+        kind: PoolKindTag,
+        row: usize,
+    ) -> Option<(U256, i32, u128)> {
+        self.overlay.map_or_else(
+            || {
+                let clmm = match kind {
+                    PoolKindTag::UniV3 => &self.snapshot.uni_v3,
+                    PoolKindTag::AeroCl => &self.snapshot.aero_cl,
+                    PoolKindTag::UniV4 => &self.snapshot.uni_v4.clmm,
+                    _ => return None,
+                };
+                Some((
+                    clmm.sqrt_price_x96.get(row)?.to_u256(),
+                    *clmm.tick.get(row)?,
+                    *clmm.liquidity.get(row)?,
+                ))
+            },
+            |ov| ov.clmm_state(pool_id, kind, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn multi_coin_balance(
+        self,
+        pool_id: PoolId,
+        kind: PoolKindTag,
+        row: usize,
+        coin_idx: usize,
+    ) -> Option<U256> {
+        self.overlay.map_or_else(
+            || {
+                let (range, balances) = match kind {
+                    PoolKindTag::CurveNg => (
+                        *self.snapshot.curve_ng.coin_range.get(row)?,
+                        self.snapshot.curve_ng.balances.as_slice(),
+                    ),
+                    PoolKindTag::Balancer => (
+                        *self.snapshot.balancer.token_range.get(row)?,
+                        self.snapshot.balancer.balances.as_slice(),
+                    ),
+                    PoolKindTag::CurveCrypto => (
+                        *self.snapshot.curve_crypto.coin_range.get(row)?,
+                        self.snapshot.curve_crypto.balances.as_slice(),
+                    ),
+                    PoolKindTag::GyroElliptic => (
+                        *self.snapshot.gyro.token_range.get(row)?,
+                        self.snapshot.gyro.balances.as_slice(),
+                    ),
+                    _ => return None,
+                };
+                if coin_idx >= usize::try_from(range.len).ok()? {
+                    return None;
+                }
+                let idx = usize::try_from(range.start).ok()?.checked_add(coin_idx)?;
+                balances.get(idx).map(|b| b.to_u256())
+            },
+            |ov| ov.multi_coin_balance(pool_id, kind, row, coin_idx),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn multi_coin_balances(
+        self,
+        pool_id: PoolId,
+        kind: PoolKindTag,
+        row: usize,
+    ) -> Option<SmallVec<[U256; 8]>> {
+        self.overlay.map_or_else(
+            || {
+                let (range, balances) = match kind {
+                    PoolKindTag::CurveNg => (
+                        *self.snapshot.curve_ng.coin_range.get(row)?,
+                        self.snapshot.curve_ng.balances.as_slice(),
+                    ),
+                    PoolKindTag::Balancer => (
+                        *self.snapshot.balancer.token_range.get(row)?,
+                        self.snapshot.balancer.balances.as_slice(),
+                    ),
+                    PoolKindTag::CurveCrypto => (
+                        *self.snapshot.curve_crypto.coin_range.get(row)?,
+                        self.snapshot.curve_crypto.balances.as_slice(),
+                    ),
+                    PoolKindTag::GyroElliptic => (
+                        *self.snapshot.gyro.token_range.get(row)?,
+                        self.snapshot.gyro.balances.as_slice(),
+                    ),
+                    _ => return None,
+                };
+                let start = usize::try_from(range.start).ok()?;
+                let len = usize::try_from(range.len).ok()?;
+                let end = start.checked_add(len)?;
+                Some(
+                    balances
+                        .get(start..end)?
+                        .iter()
+                        .map(|b| b.to_u256())
+                        .collect(),
+                )
+            },
+            |ov| ov.multi_coin_balances(pool_id, kind, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn pendle_reserves(self, pool_id: PoolId, row: usize) -> Option<(i128, i128)> {
+        self.overlay.map_or_else(
+            || {
+                Some((
+                    *self.snapshot.pendle.total_pt.get(row)?,
+                    *self.snapshot.pendle.total_sy.get(row)?,
+                ))
+            },
+            |ov| ov.pendle_reserves(pool_id, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn erc4626_amounts(
+        self,
+        pool_id: PoolId,
+        row: usize,
+    ) -> Option<(U256, U256, U256, U256)> {
+        self.overlay.map_or_else(
+            || {
+                Some((
+                    self.snapshot.erc4626.total_assets.get(row)?.to_u256(),
+                    self.snapshot.erc4626.total_supply.get(row)?.to_u256(),
+                    self.snapshot.erc4626.max_deposit.get(row)?.to_u256(),
+                    self.snapshot.erc4626.max_redeem.get(row)?.to_u256(),
+                ))
+            },
+            |ov| ov.erc4626_amounts(pool_id, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn discrete_bin_reserve_sums(
+        self,
+        pool_id: PoolId,
+        row: usize,
+    ) -> Option<(u128, u128)> {
+        self.overlay.map_or_else(
+            || {
+                let range = *self.snapshot.discrete_bin.bin_page_range.get(row)?;
+                let (_, bins_x, bins_y) = self.snapshot.discrete_bin.bins.page(range)?;
+                let sum_x = bins_x.iter().copied().fold(0u128, u128::saturating_add);
+                let sum_y = bins_y.iter().copied().fold(0u128, u128::saturating_add);
+                Some((sum_x, sum_y))
+            },
+            |ov| ov.discrete_bin_reserve_sums(pool_id, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn pmm_reserves(
+        self,
+        pool_id: PoolId,
+        row: usize,
+    ) -> Option<(U256, U256, Option<U256>)> {
+        self.overlay.map_or_else(
+            || {
+                let table = &self.snapshot.proactive_pmm;
+                Some((
+                    table.reserve0.get(row)?.to_u256(),
+                    table.reserve1.get(row)?.to_u256(),
+                    table
+                        .woofi_second_base
+                        .get(row)
+                        .and_then(|opt| opt.as_ref().map(|b| b.reserve.to_u256())),
+                ))
+            },
+            |ov| ov.pmm_reserves(pool_id, row),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn shifted_cp_reserves_and_limits(
+        self,
+        pool_id: PoolId,
+        row: usize,
+    ) -> Option<([U256; 2], [U256; 2])> {
+        self.overlay.map_or_else(
+            || {
+                let table = &self.snapshot.shifted_cp;
+                Some((
+                    [
+                        table.real_r0.get(row)?.to_u256(),
+                        table.real_r1.get(row)?.to_u256(),
+                    ],
+                    table.output_limits_at(row)?,
+                ))
+            },
+            |ov| ov.shifted_cp_reserves_and_limits(pool_id, row),
+        )
+    }
+}
+
+/// Per-trade read-only prepared-quote cache bound to [`SnapshotView`].
 ///
 /// Zero-allocation on construction: only pools that amortize expensive invariant or tick-ratio
-/// setup (`CurveNg`, `CurveCrypto`, `BalancerStable`/`StableSurge`, hydrated-tick CLMM/`UniV4`/
-/// Ekubo) enter the cache; O(1) pool kinds (`UniV2`, `AeroV2`, `BalancerWeighted`, etc.) bypass
-/// directly to [`quote_pool_swap_for_execution`]. Small working sets (`<= 24` hops) use a packed
-/// linear scan over 12-byte keys with zero hashing overhead and spill lazily into `HashMap`.
+/// setup (`CurveNg`, `CurveCrypto`, `BalancerStable`/`StableSurge`, `Pendle`, `GyroElliptic`,
+/// hydrated-tick CLMM/`UniV4`/Ekubo) enter the cache; O(1) pool kinds (`UniV2`, `AeroV2`,
+/// `BalancerWeighted`, etc.) bypass directly to execution quoting. Small working sets (`<= 24`
+/// hops) use a packed linear scan over 12-byte keys with zero hashing overhead and spill lazily
+/// into `HashMap`.
 #[derive(Debug)]
 pub(crate) struct PreparedHopQuoteCache<'a> {
-    snapshot: &'a PoolSnapshot,
+    view: SnapshotView<'a>,
     keys: Vec<PreparedHopKey>,
     values: Vec<PreparedPoolQuote<'a>>,
     overflow: Option<HashMap<PreparedHopKey, PreparedPoolQuote<'a>>>,
 }
 
 impl<'a> PreparedHopQuoteCache<'a> {
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn new(snapshot: &'a PoolSnapshot) -> Self {
+        Self::new_with_view(SnapshotView::base(snapshot))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new_with_view(view: SnapshotView<'a>) -> Self {
         Self {
-            snapshot,
+            view,
             keys: Vec::new(),
             values: Vec::new(),
             overflow: None,
@@ -146,7 +490,7 @@ impl<'a> PreparedHopQuoteCache<'a> {
     #[inline]
     #[must_use]
     pub(crate) const fn snapshot(&self) -> &'a PoolSnapshot {
-        self.snapshot
+        self.view.snapshot()
     }
 
     #[inline]
@@ -160,14 +504,10 @@ impl<'a> PreparedHopQuoteCache<'a> {
         if amount_in.is_zero() {
             return Err(ProtocolError::ZeroInputAmount);
         }
-        if !hpm_protocols::math::benefits_from_prepared_quote(self.snapshot, pool_id) {
-            return quote_pool_swap_for_execution(
-                self.snapshot,
-                pool_id,
-                token_in,
-                token_out,
-                amount_in,
-            );
+        if !hpm_protocols::math::benefits_from_prepared_quote(self.view.snapshot(), pool_id) {
+            return self
+                .view
+                .quote_swap_for_execution(pool_id, token_in, token_out, amount_in);
         }
         let key = PreparedHopKey {
             pool_id,
@@ -184,8 +524,9 @@ impl<'a> PreparedHopQuoteCache<'a> {
         {
             return prepared.quote(amount_in);
         }
-        let mut prepared =
-            PreparedPoolQuote::prepare_for_execution(self.snapshot, pool_id, token_in, token_out)?;
+        let mut prepared = self
+            .view
+            .prepare_for_execution(pool_id, token_in, token_out)?;
         let quote = prepared.quote(amount_in);
         if self.keys.len() < SMALL_PREPARED_CACHE_LIMIT {
             self.keys.push(key);
@@ -207,7 +548,7 @@ impl<'a> PreparedHopQuoteCache<'a> {
         let quote = self
             .quote_swap(hop.pool_id, hop.token_in, hop.token_out, amount_in)
             .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?;
-        let pool_address = pool_address_in_snapshot(self.snapshot, hop.pool_id)?;
+        let pool_address = pool_address_in_snapshot(self.view.snapshot(), hop.pool_id)?;
         Ok(ReplayedHop {
             pool_address,
             protocol_tag: quote.pool_kind,
@@ -265,11 +606,19 @@ pub(crate) struct ProbeOutput {
 
 impl<'s, 'p, 'c> ShapeProbe<'s, 'p, 'c> {
     /// A probe of `shape` on `snapshot` with a local prepared-quote cache.
+    #[cfg(test)]
     pub(crate) fn new(snapshot: &'s PoolSnapshot, shape: &'p SplitShape) -> Self {
-        let backend = if shape_supports_readonly_probe(snapshot, shape) {
-            ProbeBackend::ReadOnly(HopCacheRef::Owned(PreparedHopQuoteCache::new(snapshot)))
+        Self::new_in_view(SnapshotView::base(snapshot), shape)
+    }
+
+    /// A probe of `shape` on `view` with a local prepared-quote cache.
+    pub(crate) fn new_in_view(view: SnapshotView<'s>, shape: &'p SplitShape) -> Self {
+        let backend = if shape_supports_readonly_probe(view.snapshot(), shape) {
+            ProbeBackend::ReadOnly(HopCacheRef::Owned(PreparedHopQuoteCache::new_with_view(
+                view,
+            )))
         } else {
-            ProbeBackend::Stateful(Box::new(PoolStateOverlay::new(snapshot)))
+            ProbeBackend::Stateful(Box::new(PoolStateOverlay::from_view(view)))
         };
         Self {
             backend,
@@ -280,16 +629,16 @@ impl<'s, 'p, 'c> ShapeProbe<'s, 'p, 'c> {
         }
     }
 
-    /// A probe of `shape` on `snapshot` reusing a shared per-trade [`PreparedHopQuoteCache`].
+    /// A probe of `shape` on `view` reusing a shared per-trade [`PreparedHopQuoteCache`].
     pub(crate) fn new_with_cache(
-        snapshot: &'s PoolSnapshot,
+        view: SnapshotView<'s>,
         shape: &'p SplitShape,
         cache: &'c mut PreparedHopQuoteCache<'s>,
     ) -> Self {
-        let backend = if shape_supports_readonly_probe(snapshot, shape) {
+        let backend = if shape_supports_readonly_probe(view.snapshot(), shape) {
             ProbeBackend::ReadOnly(HopCacheRef::Borrowed(cache))
         } else {
-            ProbeBackend::Stateful(Box::new(PoolStateOverlay::new(snapshot)))
+            ProbeBackend::Stateful(Box::new(PoolStateOverlay::from_view(view)))
         };
         Self {
             backend,
@@ -445,9 +794,54 @@ impl<'a> PoolStateOverlay<'a> {
         }
     }
 
+    /// Creates an execution-policy overlay backed by `view` (chaining atop any prefix overlay
+    /// without cloning).
+    #[must_use]
+    pub(crate) fn from_view(view: SnapshotView<'a>) -> Self {
+        let inner = view.overlay().map_or_else(
+            || PoolOverlay::for_execution(view.snapshot()),
+            PoolOverlay::from_parent_for_execution,
+        );
+        Self { inner }
+    }
+
+    /// Creates a child overlay layered atop immutable `parent` with zero cloning.
+    #[must_use]
+    pub(crate) fn from_parent(parent: &'a Self) -> Self {
+        Self {
+            inner: PoolOverlay::from_parent(&parent.inner),
+        }
+    }
+
     /// Clears all mutated pool entries so this overlay can be reused without re-allocating.
     pub fn reset(&mut self) {
         self.inner.reset();
+    }
+
+    /// Quotes a single directed hop against this overlay WITHOUT capturing/mutating post-state
+    /// (skips post-tick recovery and overlay state writes for final-touch coupled hops).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the same [`RoutingError`] variants as [`Self::execute_hop`].
+    pub(crate) fn quote_hop(
+        &self,
+        hop: PathHop,
+        amount_in: U256,
+    ) -> Result<ReplayedHop, RoutingError> {
+        let quote = self
+            .inner
+            .quote_swap_for_execution(hop.pool_id, hop.token_in, hop.token_out, amount_in)
+            .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?;
+        let pool_address = pool_address_in_snapshot(self.inner.snapshot(), hop.pool_id)?;
+
+        Ok(ReplayedHop {
+            pool_address,
+            protocol_tag: quote.pool_kind,
+            amount_out: quote.amount_out,
+            crossed_ticks: quote.crossed_ticks,
+            hop_gas: quote.estimated_gas,
+        })
     }
 
     /// Executes a single directed hop `(pool_id, token_in -> token_out, amount_in)` in exact `U256`,
@@ -529,7 +923,7 @@ impl<'a> PoolStateOverlay<'a> {
 }
 
 enum ReplayHopExecutor<'a, 's> {
-    ReadOnly(&'s PoolSnapshot),
+    ReadOnly(SnapshotView<'s>),
     ReadOnlyCached(&'a mut PreparedHopQuoteCache<'s>),
     Overlay(&'a mut PoolStateOverlay<'s>),
 }
@@ -538,7 +932,7 @@ impl<'s> ReplayHopExecutor<'_, 's> {
     #[inline]
     const fn snapshot(&self) -> &'s PoolSnapshot {
         match self {
-            Self::ReadOnly(s) => s,
+            Self::ReadOnly(view) => view.snapshot(),
             Self::ReadOnlyCached(c) => c.snapshot(),
             Self::Overlay(o) => o.inner.snapshot(),
         }
@@ -547,16 +941,11 @@ impl<'s> ReplayHopExecutor<'_, 's> {
     #[inline]
     fn execute_hop(&mut self, hop: PathHop, amount_in: U256) -> Result<ReplayedHop, RoutingError> {
         match self {
-            Self::ReadOnly(snapshot) => {
-                let quote = quote_pool_swap_for_execution(
-                    snapshot,
-                    hop.pool_id,
-                    hop.token_in,
-                    hop.token_out,
-                    amount_in,
-                )
-                .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?;
-                let pool_address = pool_address_in_snapshot(snapshot, hop.pool_id)?;
+            Self::ReadOnly(view) => {
+                let quote = view
+                    .quote_swap_for_execution(hop.pool_id, hop.token_in, hop.token_out, amount_in)
+                    .map_err(|err| RoutingError::from_protocol_error(hop.pool_id, err))?;
+                let pool_address = pool_address_in_snapshot(view.snapshot(), hop.pool_id)?;
                 Ok(ReplayedHop {
                     pool_address,
                     protocol_tag: quote.pool_kind,
@@ -838,7 +1227,7 @@ pub fn replay_split_sequential(
     max_slippage_bps: u16,
 ) -> Result<SplitReplayOutcome, RoutingError> {
     replay_split_sized(
-        snapshot,
+        SnapshotView::base(snapshot),
         chain,
         paths,
         split_amounts,
@@ -849,7 +1238,7 @@ pub fn replay_split_sequential(
 }
 
 fn replay_split_sized<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     chain: Chain,
     paths: &[&CandidatePath],
     split_amounts: &[U256],
@@ -863,12 +1252,13 @@ fn replay_split_sized<'s>(
         ));
     }
 
-    let mut stateful_overlay = (!split_supports_readonly_replay(snapshot, paths, split_amounts))
-        .then(|| PoolStateOverlay::new(snapshot));
+    let mut stateful_overlay =
+        (!split_supports_readonly_replay(view.snapshot(), paths, split_amounts))
+            .then(|| PoolStateOverlay::from_view(view));
     let mut executor = match (stateful_overlay.as_mut(), hop_cache) {
         (Some(overlay), _) => ReplayHopExecutor::Overlay(overlay),
         (None, Some(cache)) => ReplayHopExecutor::ReadOnlyCached(cache),
-        (None, None) => ReplayHopExecutor::ReadOnly(snapshot),
+        (None, None) => ReplayHopExecutor::ReadOnly(view),
     };
     let mut legs: Vec<SwapLeg> = Vec::with_capacity(paths.len().saturating_mul(2));
     let mut total_in = U256::ZERO;
@@ -941,7 +1331,7 @@ pub fn replay_weighted_split<W: Copy + Into<u128>>(
 }
 
 pub(crate) fn replay_weighted_split_at_guaranteed_inputs_with_cache<'s, W: Copy + Into<u128>>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     chain: Chain,
     paths: &[&CandidatePath],
     weights: &[W],
@@ -951,7 +1341,7 @@ pub(crate) fn replay_weighted_split_at_guaranteed_inputs_with_cache<'s, W: Copy 
 ) -> Result<SplitReplayOutcome, RoutingError> {
     let amounts = quantize_split_amounts_u256(amount_in, weights, tie_first_index(paths))?;
     replay_split_sized(
-        snapshot,
+        view,
         chain,
         paths,
         &amounts,
@@ -978,18 +1368,24 @@ pub fn replay_weighted_split_at_guaranteed_inputs<W: Copy + Into<u128>>(
     max_slippage_bps: u16,
 ) -> Result<SplitReplayOutcome, RoutingError> {
     let amounts = quantize_split_amounts_u256(amount_in, weights, tie_first_index(paths))?;
-    replay_split_at_guaranteed_inputs(snapshot, chain, paths, &amounts, max_slippage_bps)
+    replay_split_at_guaranteed_inputs(
+        SnapshotView::base(snapshot),
+        chain,
+        paths,
+        &amounts,
+        max_slippage_bps,
+    )
 }
 
 pub(crate) fn replay_split_at_guaranteed_inputs(
-    snapshot: &PoolSnapshot,
+    view: SnapshotView<'_>,
     chain: Chain,
     paths: &[&CandidatePath],
     amounts: &[U256],
     max_slippage_bps: u16,
 ) -> Result<SplitReplayOutcome, RoutingError> {
     replay_split_sized(
-        snapshot,
+        view,
         chain,
         paths,
         amounts,

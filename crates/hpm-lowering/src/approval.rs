@@ -112,6 +112,198 @@ fn has_public_spender(word: &[u8]) -> bool {
     word.get(12..32) == Some(MULTICALL3_ADDRESS.as_slice())
 }
 
+fn read_abi_usize(slice: &[u8], offset: usize) -> Option<usize> {
+    const USIZE_BYTES: usize = size_of::<usize>();
+    const ZERO_PREFIX: usize = 32usize.saturating_sub(USIZE_BYTES);
+    let end = offset.checked_add(32)?;
+    let word = slice.get(offset..end)?;
+    let prefix = word.get(..ZERO_PREFIX)?;
+    if prefix.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let tail = word.last_chunk::<USIZE_BYTES>()?;
+    Some(usize::from_be_bytes(*tail))
+}
+
+fn read_abi_word(slice: &[u8], offset: usize) -> Option<&[u8; 32]> {
+    let end = offset.checked_add(32)?;
+    slice.get(offset..end)?.first_chunk::<32>()
+}
+
+fn read_abi_bytes_at(params: &[u8], head_offset: usize) -> Option<&[u8]> {
+    let tail_offset = read_abi_usize(params, head_offset)?;
+    let tail = params.get(tail_offset..)?;
+    let len = read_abi_usize(tail, 0)?;
+    let end = 32usize.checked_add(len)?;
+    tail.get(32..end)
+}
+
+fn is_valid_abi_string_at(params: &[u8], head_offset: usize) -> bool {
+    read_abi_bytes_at(params, head_offset).is_some_and(|raw| core::str::from_utf8(raw).is_ok())
+}
+
+/// Zero-allocation validator for `IPermit2Move::transferFrom(Permit2AllowanceTransfer[])`,
+/// matching `abi_decode_validate` + `transfers.iter().any(|t| t.to == MULTICALL3_ADDRESS)`.
+fn is_unsafe_permit2_allowance_batch(params: &[u8]) -> bool {
+    let Some(arr_offset) = read_abi_usize(params, 0) else {
+        return true;
+    };
+    let Some(arr_buf) = params.get(arr_offset..) else {
+        return true;
+    };
+    let Some(count) = read_abi_usize(arr_buf, 0) else {
+        return true;
+    };
+    let Some(byte_len) = count.checked_mul(128) else {
+        return true;
+    };
+    let Some(body) = arr_buf.get(32..).and_then(|rest| rest.get(..byte_len)) else {
+        return true;
+    };
+    let (entries, _) = body.as_chunks::<128>();
+    for entry in entries {
+        let (words, _) = entry.as_chunks::<32>();
+        let [from, to, amount, token] = words else {
+            return true;
+        };
+        if !is_canonical_160_bit_word(from)
+            || !is_canonical_160_bit_word(to)
+            || !is_canonical_160_bit_word(amount)
+            || !is_canonical_160_bit_word(token)
+            || has_public_spender(to)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+enum PermitBatchCheck {
+    /// Self-contained valid `PermitBatchTransferFrom` tuple with canonical token addresses.
+    Valid,
+    /// Contains a non-canonical 160-bit `TokenPermissions.token` word (guaranteed invalid).
+    InvalidWord,
+    /// Truncated or offset/count extends past the inspected slice.
+    Incomplete,
+}
+
+fn check_permit_batch_tuple(buf: &[u8]) -> PermitBatchCheck {
+    if buf.len() < 96 {
+        return PermitBatchCheck::Incomplete;
+    }
+    let Some(perm_offset) = read_abi_usize(buf, 0) else {
+        return PermitBatchCheck::Incomplete;
+    };
+    let Some(perm_arr) = buf.get(perm_offset..) else {
+        return PermitBatchCheck::Incomplete;
+    };
+    let Some(count) = read_abi_usize(perm_arr, 0) else {
+        return PermitBatchCheck::Incomplete;
+    };
+    let Some(byte_len) = count.checked_mul(64) else {
+        return PermitBatchCheck::Incomplete;
+    };
+    let Some(body) = perm_arr.get(32..).and_then(|rest| rest.get(..byte_len)) else {
+        return PermitBatchCheck::Incomplete;
+    };
+    let (entries, _) = body.as_chunks::<64>();
+    for entry in entries {
+        let Some(token) = entry.first_chunk::<32>() else {
+            return PermitBatchCheck::Incomplete;
+        };
+        if !is_canonical_160_bit_word(token) {
+            return PermitBatchCheck::InvalidWord;
+        }
+    }
+    PermitBatchCheck::Valid
+}
+
+enum TransferDetailsCheck {
+    /// Self-contained valid `SignatureTransferDetails[]` with no public `Multicall3` recipient.
+    Safe,
+    /// Contains a non-canonical recipient word or delivers to public `Multicall3`.
+    Unsafe,
+    /// Truncated or length extends past the inspected slice.
+    Incomplete,
+}
+
+fn check_signature_transfer_details_array(arr_buf: &[u8]) -> TransferDetailsCheck {
+    let Some(count) = read_abi_usize(arr_buf, 0) else {
+        return TransferDetailsCheck::Incomplete;
+    };
+    let Some(byte_len) = count.checked_mul(64) else {
+        return TransferDetailsCheck::Incomplete;
+    };
+    let Some(body) = arr_buf.get(32..).and_then(|rest| rest.get(..byte_len)) else {
+        return TransferDetailsCheck::Incomplete;
+    };
+    let (entries, _) = body.as_chunks::<64>();
+    for entry in entries {
+        let Some(to) = entry.first_chunk::<32>() else {
+            return TransferDetailsCheck::Incomplete;
+        };
+        if !is_canonical_160_bit_word(to) || has_public_spender(to) {
+            return TransferDetailsCheck::Unsafe;
+        }
+    }
+    TransferDetailsCheck::Safe
+}
+
+fn is_unsafe_permit_single_head(params: &[u8]) -> bool {
+    let (Some(token), Some(to), Some(owner)) = (
+        read_abi_word(params, 0),
+        read_abi_word(params, 128),
+        read_abi_word(params, 192),
+    ) else {
+        return true;
+    };
+    !is_canonical_160_bit_word(token)
+        || !is_canonical_160_bit_word(to)
+        || !is_canonical_160_bit_word(owner)
+        || has_public_spender(to)
+}
+
+fn is_unsafe_permit_batch_params(
+    params: &[u8],
+    sig_head_offset: usize,
+    witness_str_head_offset: Option<usize>,
+) -> bool {
+    let (Some(permit_offset), Some(details_offset), Some(owner)) = (
+        read_abi_usize(params, 0),
+        read_abi_usize(params, 32),
+        read_abi_word(params, 64),
+    ) else {
+        return true;
+    };
+    if !is_canonical_160_bit_word(owner) {
+        return true;
+    }
+    if let Some(str_offset) = witness_str_head_offset
+        && !is_valid_abi_string_at(params, str_offset)
+    {
+        return true;
+    }
+    if read_abi_bytes_at(params, sig_head_offset).is_none() {
+        return true;
+    }
+    let Some(permit_buf) = params.get(permit_offset..) else {
+        return true;
+    };
+    if !matches!(
+        check_permit_batch_tuple(permit_buf),
+        PermitBatchCheck::Valid
+    ) {
+        return true;
+    }
+    let Some(details_buf) = params.get(details_offset..) else {
+        return true;
+    };
+    !matches!(
+        check_signature_transfer_details_array(details_buf),
+        TransferDetailsCheck::Safe
+    )
+}
+
 pub(crate) fn unsafe_approval_calldata(target: Address, caller: Address, data: &[u8]) -> bool {
     let Some((&selector, params)) = data.split_first_chunk::<4>() else {
         return false;
@@ -126,11 +318,7 @@ pub(crate) fn unsafe_approval_calldata(target: Address, caller: Address, data: &
         return true;
     }
     if selector == IPermit2Move::transferFrom_1Call::SELECTOR {
-        return IPermit2Move::transferFrom_1Call::abi_decode_validate(data).map_or(true, |call| {
-            call.transfers
-                .iter()
-                .any(|transfer| transfer.to == MULTICALL3_ADDRESS)
-        });
+        return is_unsafe_permit2_allowance_batch(params);
     }
     let Some(field) = approval_spender(selector) else {
         if !is_signature_transfer(selector) {
@@ -138,7 +326,7 @@ pub(crate) fn unsafe_approval_calldata(target: Address, caller: Address, data: &
         }
         return target == MULTICALL3_ADDRESS
             || caller == MULTICALL3_ADDRESS
-            || signature_transfer_recipient_is_public(selector, data);
+            || signature_transfer_recipient_is_public(selector, params);
     };
     let (words, _) = params.as_chunks::<32>();
     let word = match field {
@@ -162,26 +350,19 @@ const fn transfer_recipient_word(selector: [u8; 4]) -> Option<usize> {
     }
 }
 
-fn signature_transfer_recipient_is_public(selector: [u8; 4], data: &[u8]) -> bool {
+fn signature_transfer_recipient_is_public(selector: [u8; 4], params: &[u8]) -> bool {
     match selector {
-        permitTransferFrom_0Call::SELECTOR => permitTransferFrom_0Call::abi_decode_validate(data)
-            .map_or(true, |call| call.transferDetails.to == MULTICALL3_ADDRESS),
-        permitTransferFrom_1Call::SELECTOR => permitTransferFrom_1Call::abi_decode_validate(data)
-            .map_or(true, |call| {
-                call.transferDetails
-                    .iter()
-                    .any(|detail| detail.to == MULTICALL3_ADDRESS)
-            }),
+        permitTransferFrom_0Call::SELECTOR => {
+            is_unsafe_permit_single_head(params) || read_abi_bytes_at(params, 224).is_none()
+        }
+        permitTransferFrom_1Call::SELECTOR => is_unsafe_permit_batch_params(params, 96, None),
         permitWitnessTransferFrom_0Call::SELECTOR => {
-            permitWitnessTransferFrom_0Call::abi_decode_validate(data)
-                .map_or(true, |call| call.transferDetails.to == MULTICALL3_ADDRESS)
+            is_unsafe_permit_single_head(params)
+                || !is_valid_abi_string_at(params, 256)
+                || read_abi_bytes_at(params, 288).is_none()
         }
         permitWitnessTransferFrom_1Call::SELECTOR => {
-            permitWitnessTransferFrom_1Call::abi_decode_validate(data).map_or(true, |call| {
-                call.transferDetails
-                    .iter()
-                    .any(|detail| detail.to == MULTICALL3_ADDRESS)
-            })
+            is_unsafe_permit_batch_params(params, 160, Some(128))
         }
         _ => false,
     }
@@ -195,6 +376,105 @@ pub(crate) const fn has_packed_token_recipients(selector: [u8; 4]) -> bool {
 fn is_canonical_160_bit_word(word: &[u8; 32]) -> bool {
     word.first_chunk::<12>()
         .is_some_and(|prefix| *prefix == [0u8; 12])
+}
+
+fn check_packed_allowance_batch_tail(data: &[u8]) -> Option<bool> {
+    let (words, rem) = data.as_chunks::<32>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let (count_word, body) = words.split_first()?;
+    let count = usize::try_from(U256::from_be_bytes(*count_word)).ok()?;
+    if count.checked_mul(4) != Some(body.len()) {
+        return None;
+    }
+    let (entries, _) = body.as_chunks::<4>();
+    for [from, to, amount, token] in entries {
+        if !is_canonical_160_bit_word(from)
+            || !is_canonical_160_bit_word(to)
+            || !is_canonical_160_bit_word(amount)
+            || !is_canonical_160_bit_word(token)
+            || has_public_spender(to)
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn check_packed_batch_args(
+    permit_tail: &[u8],
+    details_tail: &[u8],
+    owner: &[u8; 32],
+    witness_type: Option<&[u8]>,
+) -> Option<bool> {
+    if !is_canonical_160_bit_word(owner)
+        || witness_type.is_some_and(|raw| core::str::from_utf8(raw).is_err())
+    {
+        return Some(true);
+    }
+    match (
+        check_permit_batch_tuple(permit_tail),
+        check_signature_transfer_details_array(details_tail),
+    ) {
+        (PermitBatchCheck::Valid, TransferDetailsCheck::Safe) => Some(false),
+        (PermitBatchCheck::InvalidWord, _) | (_, TransferDetailsCheck::Unsafe) => Some(true),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PermitWitnessMode {
+    Plain,
+    WithWitness,
+}
+
+fn check_packed_single_args(args: &[CallArg], mode: PermitWitnessMode) -> Option<bool> {
+    if matches!(mode, PermitWitnessMode::WithWitness) {
+        let [
+            CallArg::StaticWord { word: token, .. },
+            CallArg::StaticWord { .. },
+            CallArg::StaticWord { .. },
+            CallArg::StaticWord { .. },
+            CallArg::StaticWord { word: to, .. },
+            CallArg::StaticWord { .. },
+            CallArg::StaticWord { word: owner, .. },
+            CallArg::StaticWord { .. },
+            CallArg::DynamicBytes {
+                data: witness_type, ..
+            },
+            CallArg::DynamicBytes { .. },
+        ] = args
+        else {
+            return None;
+        };
+        return Some(
+            !is_canonical_160_bit_word(&token.0)
+                || !is_canonical_160_bit_word(&to.0)
+                || !is_canonical_160_bit_word(&owner.0)
+                || core::str::from_utf8(witness_type).is_err()
+                || has_public_spender(to.as_slice()),
+        );
+    }
+    let [
+        CallArg::StaticWord { word: token, .. },
+        CallArg::StaticWord { .. },
+        CallArg::StaticWord { .. },
+        CallArg::StaticWord { .. },
+        CallArg::StaticWord { word: to, .. },
+        CallArg::StaticWord { .. },
+        CallArg::StaticWord { word: owner, .. },
+        CallArg::DynamicBytes { .. },
+    ] = args
+    else {
+        return None;
+    };
+    Some(
+        !is_canonical_160_bit_word(&token.0)
+            || !is_canonical_160_bit_word(&to.0)
+            || !is_canonical_160_bit_word(&owner.0)
+            || has_public_spender(to.as_slice()),
+    )
 }
 
 /// Checks whether a Permit2 packed-recipient call (`transferFrom(Permit2AllowanceTransfer[])` or
@@ -213,73 +493,64 @@ pub(crate) fn has_unsafe_packed_token_recipients(call: &LoweringCall, selector: 
         return true;
     }
 
-    match selector {
-        IPermit2Move::transferFrom_1Call::SELECTOR => {
-            if let [CallArg::AbiEncodedDynamicTail { data, .. }] = call.args.as_slice() {
-                let (words, rem) = data.as_chunks::<32>();
-                if rem.is_empty()
-                    && let Some((count_word, body)) = words.split_first()
-                    && let Ok(count) = usize::try_from(U256::from_be_bytes(*count_word))
-                    && count.checked_mul(4) == Some(body.len())
-                {
-                    let (entries, _) = body.as_chunks::<4>();
-                    for entry in entries {
-                        let [from, to, amount, token] = entry;
-                        if !is_canonical_160_bit_word(from)
-                            || !is_canonical_160_bit_word(to)
-                            || !is_canonical_160_bit_word(amount)
-                            || !is_canonical_160_bit_word(token)
-                            || has_public_spender(to)
-                        {
-                            return true;
-                        }
-                    }
-                    return false;
+    if call.selector == Some(selector) {
+        let direct = match selector {
+            IPermit2Move::transferFrom_1Call::SELECTOR => {
+                if let [CallArg::AbiEncodedDynamicTail { data, .. }] = call.args.as_slice() {
+                    check_packed_allowance_batch_tail(data)
+                } else {
+                    None
                 }
             }
-        }
-        permitTransferFrom_0Call::SELECTOR => {
-            if let [
-                CallArg::StaticWord { word: token, .. },
-                CallArg::StaticWord { .. },
-                CallArg::StaticWord { .. },
-                CallArg::StaticWord { .. },
-                CallArg::StaticWord { word: to, .. },
-                CallArg::StaticWord { .. },
-                CallArg::StaticWord { word: owner, .. },
-                CallArg::DynamicBytes { .. },
-            ] = call.args.as_slice()
-            {
-                return !is_canonical_160_bit_word(&token.0)
-                    || !is_canonical_160_bit_word(&to.0)
-                    || !is_canonical_160_bit_word(&owner.0)
-                    || has_public_spender(to.as_slice());
+            permitTransferFrom_0Call::SELECTOR => {
+                check_packed_single_args(&call.args, PermitWitnessMode::Plain)
             }
-        }
-        permitWitnessTransferFrom_0Call::SELECTOR => {
-            if let [
-                CallArg::StaticWord { word: token, .. },
-                CallArg::StaticWord { .. },
-                CallArg::StaticWord { .. },
-                CallArg::StaticWord { .. },
-                CallArg::StaticWord { word: to, .. },
-                CallArg::StaticWord { .. },
-                CallArg::StaticWord { word: owner, .. },
-                CallArg::StaticWord { .. },
-                CallArg::DynamicBytes {
-                    data: witness_type, ..
-                },
-                CallArg::DynamicBytes { .. },
-            ] = call.args.as_slice()
-            {
-                return !is_canonical_160_bit_word(&token.0)
-                    || !is_canonical_160_bit_word(&to.0)
-                    || !is_canonical_160_bit_word(&owner.0)
-                    || core::str::from_utf8(witness_type).is_err()
-                    || has_public_spender(to.as_slice());
+            permitWitnessTransferFrom_0Call::SELECTOR => {
+                check_packed_single_args(&call.args, PermitWitnessMode::WithWitness)
             }
+            permitTransferFrom_1Call::SELECTOR => {
+                if let [
+                    CallArg::AbiEncodedDynamicTail {
+                        data: permit_tail, ..
+                    },
+                    CallArg::AbiEncodedDynamicTail {
+                        data: details_tail, ..
+                    },
+                    CallArg::StaticWord { word: owner, .. },
+                    CallArg::DynamicBytes { .. },
+                ] = call.args.as_slice()
+                {
+                    check_packed_batch_args(permit_tail, details_tail, &owner.0, None)
+                } else {
+                    None
+                }
+            }
+            permitWitnessTransferFrom_1Call::SELECTOR => {
+                if let [
+                    CallArg::AbiEncodedDynamicTail {
+                        data: permit_tail, ..
+                    },
+                    CallArg::AbiEncodedDynamicTail {
+                        data: details_tail, ..
+                    },
+                    CallArg::StaticWord { word: owner, .. },
+                    CallArg::StaticWord { .. },
+                    CallArg::DynamicBytes {
+                        data: witness_type, ..
+                    },
+                    CallArg::DynamicBytes { .. },
+                ] = call.args.as_slice()
+                {
+                    check_packed_batch_args(permit_tail, details_tail, &owner.0, Some(witness_type))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(is_unsafe) = direct {
+            return is_unsafe;
         }
-        _ => {}
     }
 
     crate::swap_batch::encode_lowering_call_calldata(call).is_err()

@@ -818,6 +818,31 @@ impl LotQueue {
         Ok(())
     }
 
+    /// Pre-reserves capacity for `additional` newly opened lots so bulk transfers grow hash tables
+    /// and slot storage in a single allocation without repeated rehashes.
+    fn reserve_additional(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        match &mut self.storage {
+            LotStorage::Deque { lots, seen_lot_ids } => {
+                lots.reserve(additional);
+                seen_lot_ids.reserve(additional);
+            }
+            LotStorage::Indexed(idx) => {
+                let extra_slots = additional.saturating_sub(idx.free_slots.len());
+                idx.slots.reserve(extra_slots);
+                idx.lot_id_index.reserve(additional);
+                if let LotOrder::Deque(deque) = &mut idx.order_index {
+                    deque.reserve(additional);
+                }
+            }
+        }
+        if let Some(active) = self.seq_index_active.as_mut() {
+            active.reserve(additional);
+        }
+    }
+
     /// Inserts `lot` in relief order (caller has already verified `lot.lot_id` is unique).
     #[inline]
     fn insert_lot(&mut self, lot: TaxLot) {
@@ -1458,19 +1483,16 @@ impl LotLedger {
         if req.from_position_id == req.to_position_id {
             return Err(AccountingError::SelfTransfer(req.from_position_id));
         }
-        // Enable active O(1) `AcquisitionSeq` indexing on existing source and destination queues
-        // before staging so repeated transfers never rebuild the seq index.
-        if let Some(src_queue) = self
-            .lots
-            .get_mut(&req.from_position_id)
-            .and_then(|by_asset| by_asset.get_mut(&req.asset))
-        {
-            src_queue.ensure_seq_index_active();
-        }
+        // Enable active O(1) `AcquisitionSeq` indexing on a non-empty existing destination queue
+        // before staging so repeated transfers into it never rebuild the seq index. The source
+        // queue needs no seq index (FIFO/WeightedAverage resolve source lot ids in lockstep with
+        // `src_queue.iter()`, and SpecificId carries `specific_lot_id`), and an empty destination
+        // can stay on the contiguous `VecDeque` fast path until a later transfer arrives.
         if let Some(dst_queue) = self
             .lots
             .get_mut(&req.to_position_id)
             .and_then(|by_asset| by_asset.get_mut(&req.asset))
+            && dst_queue.len() > 0
         {
             dst_queue.ensure_seq_index_active();
         }
@@ -1498,6 +1520,7 @@ impl LotLedger {
             &req.to_position_id,
             req.asset,
             &req.transfer_id,
+            req.specific_lot_id.as_deref(),
             &slices,
         )?;
         let moved = format!("transfer {} as {}", req.quantity, req.transfer_id);
@@ -1699,12 +1722,6 @@ impl LotLedger {
         self.lots.get(position_id)?.get(&asset)
     }
 
-    /// Returns `true` iff `lot_id` was already used for `(position_id, asset)`.
-    fn is_lot_id_seen(&self, position_id: &PositionId, asset: AssetId, lot_id: &str) -> bool {
-        self.get_queue(position_id, asset)
-            .is_some_and(|q| q.is_lot_id_seen(lot_id))
-    }
-
     /// Returns `true` iff any slice in `slices` rejoins a lot participating in an unmaterialized
     /// `WeightedAverage` spread on `(to_position_id, asset)` whose conservative cost sum could
     /// overflow `U256`.
@@ -1844,17 +1861,28 @@ impl LotLedger {
         to_position_id: &PositionId,
         asset: AssetId,
         transfer_id: &str,
+        specific_lot_id: Option<&str>,
         slices: &[LotSlice],
     ) -> Result<StagedArrival, AccountingError> {
         let source_queue = self.get_queue(from_position_id, asset);
+        let mut source_iter =
+            (self.method != CostBasisMethod::SpecificId).then(|| source_queue.map(LotQueue::iter));
         let queue = self.get_queue(to_position_id, asset);
+        let dst_has_open_lots = queue.is_some_and(|q| q.len() > 0);
         let (mut next_total_remaining, mut next_total_remaining_cost) = queue
             .map_or((U512::ZERO, U512::ZERO), |q| {
                 (q.total_remaining, q.total_remaining_cost)
             });
         let mut rejoins = Vec::new();
-        let mut opens: Vec<TaxLot> = Vec::new();
+        let mut opens: Vec<TaxLot> =
+            Vec::with_capacity(if dst_has_open_lots { 0 } else { slices.len() });
         for slice in slices {
+            // Advance lockstep source iterator even when the slice rejoins the destination so it
+            // stays aligned with the remaining FIFO/WeightedAverage slices.
+            let lockstep_entry = source_iter
+                .as_mut()
+                .and_then(|opt| opt.as_mut())
+                .and_then(Iterator::next);
             next_total_remaining = next_total_remaining
                 .checked_add(U512::from(slice.quantity))
                 .ok_or(KernelMathError::Overflow)?;
@@ -1863,67 +1891,38 @@ impl LotLedger {
                 .ok_or(KernelMathError::Overflow)?;
             // The slices descend from distinct acquisitions, so a lot this plan opens is never the
             // open lot of a later slice's acquisition, and the unchanged queue decides each one.
-            if let Some(dst) = queue
+            if dst_has_open_lots
+                && let Some(dst) = queue
                 && let Some((slot, entry)) = dst.get_by_seq(slice.acquisition_seq)
             {
-                let quantity = entry
-                    .lot
-                    .remaining_quantity
-                    .checked_add(slice.quantity)
-                    .ok_or(KernelMathError::Overflow)?;
-                let cost_update = if let Some(ps) = dst.pending_spread
-                    && entry.cost_epoch < ps.epoch
-                {
-                    let (prev_q, prev_c) = dst
-                        .post_spread_rejoins
-                        .get(&slice.acquisition_seq)
-                        .filter(|r| r.spread_epoch == ps.epoch)
-                        .map_or((U256::ZERO, U256::ZERO), |r| (r.added_qty, r.added_cost));
-                    RejoinCostUpdate::PostSpread(PostSpreadRejoin {
-                        spread_epoch: ps.epoch,
-                        added_qty: prev_q
-                            .checked_add(slice.quantity)
-                            .ok_or(KernelMathError::Overflow)?,
-                        added_cost: prev_c
-                            .checked_add(slice.cost_base)
-                            .ok_or(KernelMathError::Overflow)?,
-                    })
-                } else {
-                    RejoinCostUpdate::Direct(
-                        entry
-                            .lot
-                            .remaining_cost_base
-                            .checked_add(slice.cost_base)
-                            .ok_or(KernelMathError::Overflow)?,
-                    )
-                };
-                rejoins.push(Rejoin {
-                    slot,
-                    acquisition_seq: slice.acquisition_seq,
-                    quantity,
-                    cost_update,
-                });
+                rejoins.push(stage_rejoin(dst, slot, entry, slice)?);
                 continue;
             }
             let source_lot_id = slice
                 .lot_id
                 .as_deref()
                 .or_else(|| {
+                    lockstep_entry
+                        .filter(|entry| entry.lot.acquisition_seq == slice.acquisition_seq)
+                        .map(|entry| entry.lot.lot_id.as_str())
+                })
+                .or(specific_lot_id)
+                .or_else(|| {
                     source_queue
                         .and_then(|src| src.get_by_seq(slice.acquisition_seq))
                         .map(|(_, entry)| entry.lot.lot_id.as_str())
                 })
                 .unwrap_or("");
-            let derived_lot_id = format!("{transfer_id}/{source_lot_id}");
+            let derived_lot_id = build_derived_lot_id(transfer_id, source_lot_id);
             // Distinct from the other opened ids by construction; only the destination's can clash.
-            if self.is_lot_id_seen(to_position_id, asset, &derived_lot_id) {
+            if queue.is_some_and(|q| q.is_lot_id_seen(&derived_lot_id)) {
                 return Err(AccountingError::DuplicateLotId {
                     position_id: to_position_id.clone(),
                     asset,
                     lot_id: derived_lot_id,
                 });
             }
-            let lot = TaxLot {
+            opens.push(TaxLot {
                 lot_id: derived_lot_id,
                 position_id: to_position_id.clone(),
                 asset,
@@ -1932,8 +1931,7 @@ impl LotLedger {
                 original_quantity: slice.original_quantity,
                 remaining_quantity: slice.quantity,
                 remaining_cost_base: slice.cost_base,
-            };
-            opens.push(lot);
+            });
         }
         Ok(StagedArrival {
             rejoins,
@@ -1960,7 +1958,9 @@ impl LotLedger {
             .or_default()
             .entry(asset)
             .or_insert_with(|| LotQueue::for_method(method));
-        queue.ensure_seq_index_active();
+        if queue.len() > 0 {
+            queue.ensure_seq_index_active();
+        }
         if queue.materialized.get().is_some() {
             let _ = queue.materialized.take();
         }
@@ -1983,12 +1983,74 @@ impl LotLedger {
                 }
             }
         }
+        queue.reserve_additional(arrival.opens.len());
         for lot in arrival.opens {
             queue.insert_lot(lot);
         }
         queue.total_remaining = arrival.next_total_remaining;
         queue.total_remaining_cost = arrival.next_total_remaining_cost;
     }
+}
+
+/// Stages one transferred slice rejoining an open lot of the same acquisition in `dst`.
+fn stage_rejoin(
+    dst: &LotQueue,
+    slot: usize,
+    entry: &QueueLot,
+    slice: &LotSlice,
+) -> Result<Rejoin, AccountingError> {
+    let quantity = entry
+        .lot
+        .remaining_quantity
+        .checked_add(slice.quantity)
+        .ok_or(KernelMathError::Overflow)?;
+    let cost_update = if let Some(ps) = dst.pending_spread
+        && entry.cost_epoch < ps.epoch
+    {
+        let (prev_q, prev_c) = dst
+            .post_spread_rejoins
+            .get(&slice.acquisition_seq)
+            .filter(|r| r.spread_epoch == ps.epoch)
+            .map_or((U256::ZERO, U256::ZERO), |r| (r.added_qty, r.added_cost));
+        RejoinCostUpdate::PostSpread(PostSpreadRejoin {
+            spread_epoch: ps.epoch,
+            added_qty: prev_q
+                .checked_add(slice.quantity)
+                .ok_or(KernelMathError::Overflow)?,
+            added_cost: prev_c
+                .checked_add(slice.cost_base)
+                .ok_or(KernelMathError::Overflow)?,
+        })
+    } else {
+        RejoinCostUpdate::Direct(
+            entry
+                .lot
+                .remaining_cost_base
+                .checked_add(slice.cost_base)
+                .ok_or(KernelMathError::Overflow)?,
+        )
+    };
+    Ok(Rejoin {
+        slot,
+        acquisition_seq: slice.acquisition_seq,
+        quantity,
+        cost_update,
+    })
+}
+
+/// Builds `<transfer_id>/<source_lot_id>` in a single pre-sized allocation.
+#[inline]
+fn build_derived_lot_id(transfer_id: &str, source_lot_id: &str) -> String {
+    let mut out = String::with_capacity(
+        transfer_id
+            .len()
+            .saturating_add(1)
+            .saturating_add(source_lot_id.len()),
+    );
+    out.push_str(transfer_id);
+    out.push('/');
+    out.push_str(source_lot_id);
+    out
 }
 
 /// Builds the new [`TaxLot`] and matching [`CashFlowEvent`] for an acquisition.
@@ -2510,5 +2572,116 @@ impl ExactSum {
     /// Returns `true` iff the terms sum to zero.
     fn is_zero(&self) -> bool {
         self.positive == self.negative
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{U256, address};
+    use hpm_domain::{AssetId, Chain, CostBasisMethod, PositionId};
+
+    use super::{AcquisitionRequest, CashFlowKind, LotLedger, LotStorage, TransferRequest};
+
+    #[test]
+    fn internal_transfer_keeps_source_and_empty_destination_on_deque_fast_path() {
+        let base = AssetId::erc20(
+            Chain::Base,
+            address!("0x4200000000000000000000000000000000000006"),
+        );
+        let asset = AssetId::erc20(
+            Chain::Base,
+            address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+        );
+        let pos_a = PositionId::new("vault_a").expect("pos_a");
+        let pos_b = PositionId::new("vault_b").expect("pos_b");
+
+        for method in [CostBasisMethod::Fifo, CostBasisMethod::WeightedAverage] {
+            let mut ledger = LotLedger::new(base, method);
+            for idx in 0u64..16u64 {
+                ledger
+                    .record_acquisition(AcquisitionRequest {
+                        lot_id: format!("lot-{idx}"),
+                        position_id: pos_a.clone(),
+                        asset,
+                        timestamp_unix_secs: 1_700_000_000u64.saturating_add(idx),
+                        quantity: U256::from(10u64),
+                        cost_base: U256::from(100u64),
+                        cash_flow_kind: CashFlowKind::ExternalDeposit,
+                    })
+                    .expect("acquire");
+            }
+
+            // First partial transfer into an empty destination must keep BOTH queues on
+            // `LotStorage::Deque` without building `seq_index_active`.
+            let first = ledger
+                .record_internal_transfer(TransferRequest {
+                    transfer_id: "tx-1".to_owned(),
+                    from_position_id: pos_a.clone(),
+                    to_position_id: pos_b.clone(),
+                    asset,
+                    timestamp_unix_secs: 1_800_000_000,
+                    quantity: U256::from(15u64),
+                    specific_lot_id: None,
+                })
+                .expect("first transfer");
+            assert_eq!(first.consumed_lots.len(), 2);
+            assert_eq!(first.moved_cost_base, U256::from(150u64));
+
+            let src_queue = ledger.get_queue(&pos_a, asset).expect("src queue");
+            assert!(
+                matches!(src_queue.storage, LotStorage::Deque { .. }),
+                "{method:?}: source queue must stay on Deque after transfer"
+            );
+            assert!(
+                src_queue.seq_index_active.is_none(),
+                "{method:?}: source queue must not allocate seq_index_active"
+            );
+
+            let dst_queue = ledger.get_queue(&pos_b, asset).expect("dst queue");
+            assert!(
+                matches!(dst_queue.storage, LotStorage::Deque { .. }),
+                "{method:?}: initially-empty destination queue must stay on Deque"
+            );
+            assert!(
+                dst_queue.seq_index_active.is_none(),
+                "{method:?}: initially-empty destination queue must not allocate seq_index_active"
+            );
+
+            // Second transfer moves the remaining half of `lot-1` (must rejoin in `pos_b`) plus
+            // `lot-2` (must open `tx-2/lot-2`) while STILL leaving `pos_a` on `Deque`.
+            let second = ledger
+                .record_internal_transfer(TransferRequest {
+                    transfer_id: "tx-2".to_owned(),
+                    from_position_id: pos_a.clone(),
+                    to_position_id: pos_b.clone(),
+                    asset,
+                    timestamp_unix_secs: 1_800_000_001,
+                    quantity: U256::from(15u64),
+                    specific_lot_id: None,
+                })
+                .expect("second transfer");
+            assert_eq!(second.consumed_lots.len(), 2);
+            assert_eq!(second.moved_cost_base, U256::from(150u64));
+
+            let src_after = ledger.get_queue(&pos_a, asset).expect("src queue after");
+            assert!(
+                matches!(src_after.storage, LotStorage::Deque { .. }),
+                "{method:?}: source queue must remain on Deque across repeated transfers"
+            );
+            assert!(src_after.seq_index_active.is_none());
+
+            let dst_after = ledger.get_queue(&pos_b, asset).expect("dst queue after");
+            assert_eq!(
+                dst_after.len(),
+                3,
+                "{method:?}: lot-1 rejoined rather than opening a duplicate"
+            );
+            assert!(dst_after.seq_index_active.is_some());
+            let dst_ids: Vec<&str> = dst_after
+                .iter()
+                .map(|entry| entry.lot.lot_id.as_str())
+                .collect();
+            assert_eq!(dst_ids, ["tx-1/lot-0", "tx-1/lot-1", "tx-2/lot-2"]);
+        }
     }
 }

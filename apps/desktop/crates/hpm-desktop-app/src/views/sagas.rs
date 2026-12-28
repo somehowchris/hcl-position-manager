@@ -7,7 +7,9 @@
 //! - OP Stack 3-step withdrawal phase badge (`Initiate -> Prove -> Finalize`) when present
 //! - RPC-only `ArrivalVerifier` depth (`k/N`), destination reorg rollback, and mandatory Wave-1 gate.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
 use hpm_app_core::{
@@ -39,9 +41,63 @@ const SAGA_WINDOW_SIZE: usize = 10;
 const MAX_TRACKED_APP_WINDOWS: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SagaSelectionCache {
+    valid: bool,
+    saga_rev: u64,
+    sagas_ptr: usize,
+    sagas_len: usize,
+    first_saga_id: String,
+    last_saga_id: String,
+    selected_id: String,
+    selected_idx: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SagaWindowState {
     window_start: usize,
     last_selected_id: Option<String>,
+    selection_cache: SagaSelectionCache,
+}
+
+/// Resolve the index of `selected_id` inside `sagas` in `O(1)` steady-state using a self-validated
+/// cache inside `SagaWindowState`, falling back to linear scan on any structural/revision change.
+fn resolve_selected_saga_idx(
+    cache: &mut SagaSelectionCache,
+    sagas: &[BridgeSagaRecord],
+    saga_rev: u64,
+    selected_id: Option<&str>,
+) -> Option<usize> {
+    let id = selected_id?;
+    let sagas_ptr = sagas.as_ptr().addr();
+    let sagas_len = sagas.len();
+    let first_id = sagas.first().map_or("", |s| s.saga_id.as_str());
+    let last_id = sagas.last().map_or("", |s| s.saga_id.as_str());
+
+    let hit = cache.valid
+        && cache.saga_rev == saga_rev
+        && cache.sagas_ptr == sagas_ptr
+        && cache.sagas_len == sagas_len
+        && cache.selected_id == id
+        && cache.first_saga_id == first_id
+        && cache.last_saga_id == last_id
+        && cache
+            .selected_idx
+            .is_none_or(|idx| sagas.get(idx).is_some_and(|s| s.saga_id == id));
+
+    if hit {
+        return cache.selected_idx;
+    }
+
+    let found = sagas.iter().position(|s| s.saga_id == id);
+    cache.saga_rev = saga_rev;
+    cache.sagas_ptr = sagas_ptr;
+    cache.sagas_len = sagas_len;
+    first_id.clone_into(&mut cache.first_saga_id);
+    last_id.clone_into(&mut cache.last_saga_id);
+    id.clone_into(&mut cache.selected_id);
+    cache.selected_idx = found;
+    cache.valid = true;
+    found
 }
 
 static SAGA_WINDOWS: OnceLock<Mutex<HashMap<usize, SagaWindowState>>> = OnceLock::new();
@@ -198,15 +254,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         theme,
     );
 
-    let in_transit = if sg.in_transit_usdc_display.is_empty() {
-        "0.00 USDC".to_owned()
+    let in_transit: Cow<'_, str> = if sg.in_transit_usdc_display.is_empty() {
+        Cow::Borrowed("0.00 USDC")
     } else {
-        sg.in_transit_usdc_display.clone()
+        Cow::Borrowed(sg.in_transit_usdc_display.as_str())
     };
-    let awaiting_w1 = if sg.awaiting_wave1_usdc_display.is_empty() {
-        "0.00 USDC".to_owned()
+    let awaiting_w1: Cow<'_, str> = if sg.awaiting_wave1_usdc_display.is_empty() {
+        Cow::Borrowed("0.00 USDC")
     } else {
-        sg.awaiting_wave1_usdc_display.clone()
+        Cow::Borrowed(sg.awaiting_wave1_usdc_display.as_str())
     };
 
     let trailing = row![
@@ -280,29 +336,22 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     }
     let total_sagas = sg.sagas.len();
     let windowed = total_sagas > SAGA_WINDOW_SIZE;
-    let selected_idx = if windowed {
-        sg.selected_saga_id
-            .as_deref()
-            .and_then(|id| sg.sagas.iter().position(|s| s.saga_id == id))
-    } else {
-        None
-    };
     let app_key = if windowed { app_window_key(app) } else { 0 };
-    let (win_start, win_end) = if windowed {
+    let (selected_idx, win_start, win_end) = if windowed {
+        let saga_rev = app.snapshot.slice_revs.saga_rev;
+        let selected_id = sg.selected_saga_id.as_deref();
         let mut map = saga_window_store().lock();
         if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
             map.clear();
         }
         let state = map.entry(app_key).or_default();
-        resolve_saga_window(
-            state,
-            total_sagas,
-            selected_idx,
-            sg.selected_saga_id.as_deref(),
-            SAGA_WINDOW_SIZE,
-        )
+        let sel_idx =
+            resolve_selected_saga_idx(&mut state.selection_cache, &sg.sagas, saga_rev, selected_id);
+        let (start, end) =
+            resolve_saga_window(state, total_sagas, sel_idx, selected_id, SAGA_WINDOW_SIZE);
+        (sel_idx, start, end)
     } else {
-        (0, total_sagas)
+        (None, 0, total_sagas)
     };
     let visible_sagas = sg.sagas.get(win_start..win_end).unwrap_or(&[]);
 
@@ -319,7 +368,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                 0
             }
         };
-        let stages = vec![
+        let stages = [
             PearlStage {
                 label: "Wave 0".to_owned(),
                 state: stage_state(0),
@@ -534,15 +583,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         );
 
         let short_tx = abbreviate_hex_id(&saga.src_tx_hash);
-        let short_saga_ref = if saga.saga_id_short.trim().is_empty() {
-            abbreviate_hex_id(&saga.saga_id)
+        let saga_meta_line = if saga.saga_id_short.trim().is_empty() {
+            format!("Saga {} · tx {short_tx}", abbreviate_hex_id(&saga.saga_id))
         } else {
-            format!("#{}", saga.saga_id_short.trim())
+            format!("Saga #{} · tx {short_tx}", saga.saga_id_short.trim())
         };
-        let status_note_txt = if saga.status_note.trim().is_empty() {
-            saga.state.label().to_owned()
+        let status_note_txt: Cow<'_, str> = if saga.status_note.trim().is_empty() {
+            Cow::Borrowed(saga.state.label())
         } else {
-            saga.status_note.clone()
+            Cow::Borrowed(saga.status_note.as_str())
         };
 
         let mut card_col = column![
@@ -558,7 +607,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     .size(theme.type_scale.title_px)
                     .font(font_sans_medium())
                     .color(ink_c),
-                    text(format!("Saga {short_saga_ref} · tx {short_tx}"))
+                    text(saga_meta_line)
                         .size(11.2)
                         .font(font_mono())
                         .color(ink3_c),
@@ -617,11 +666,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             ))
             .push(hairline_kv_row(
                 "ETA bounds (p50 / p95)",
-                format!(
-                    "{} / {}",
-                    format_duration_human(saga.eta_p50_secs),
-                    format_duration_human(saga.eta_p95_secs),
-                ),
+                format_eta_bounds(saga.eta_p50_secs, saga.eta_p95_secs),
                 true,
                 theme,
             ))
@@ -776,34 +821,48 @@ const fn format_horizon_label(horizon: &LiveActivityHorizon) -> &'static str {
     }
 }
 
-fn format_duration_human(secs: u64) -> String {
+fn write_duration_human(out: &mut String, secs: u64) {
     if secs < 120 {
-        format!("{secs}s")
+        let _ = write!(out, "{secs}s");
     } else if secs < 7_200 {
         let mins = secs / 60;
         let rem = secs % 60;
         if rem == 0 {
-            format!("{mins}m")
+            let _ = write!(out, "{mins}m");
         } else {
-            format!("{mins}m {rem}s")
+            let _ = write!(out, "{mins}m {rem}s");
         }
     } else if secs < 172_800 {
         let hours = secs / 3_600;
         let mins = (secs % 3_600) / 60;
         if mins == 0 {
-            format!("{hours}h")
+            let _ = write!(out, "{hours}h");
         } else {
-            format!("{hours}h {mins}m")
+            let _ = write!(out, "{hours}h {mins}m");
         }
     } else {
         let days = secs / 86_400;
         let hours = (secs % 86_400) / 3_600;
         if hours == 0 {
-            format!("{days}d")
+            let _ = write!(out, "{days}d");
         } else {
-            format!("{days}d {hours}h")
+            let _ = write!(out, "{days}d {hours}h");
         }
     }
+}
+
+fn format_eta_bounds(p50_secs: u64, p95_secs: u64) -> String {
+    let mut out = String::with_capacity(24);
+    write_duration_human(&mut out, p50_secs);
+    out.push_str(" / ");
+    write_duration_human(&mut out, p95_secs);
+    out
+}
+
+fn format_duration_human(secs: u64) -> String {
+    let mut out = String::with_capacity(12);
+    write_duration_human(&mut out, secs);
+    out
 }
 
 fn op_stack_withdrawal_tracker<'a>(
@@ -1072,5 +1131,102 @@ mod tests {
             resolve_saga_window(&mut st, 23, None, None, SAGA_WINDOW_SIZE),
             (20, 23)
         );
+    }
+
+    #[test]
+    fn saga_selection_cache_matches_linear_position_across_rotations_swaps_and_missing_ids() {
+        use hpm_app_core::{AppCore, TestHarnessConfig};
+
+        use super::{SagaSelectionCache, format_eta_bounds, resolve_selected_saga_idx};
+
+        let cfg = TestHarnessConfig {
+            fixture_mode: true,
+            ..TestHarnessConfig::default()
+        };
+        let core = AppCore::with_fixture_demo(cfg);
+        let template = core.snapshot().saga.sagas.first().cloned();
+        assert!(template.is_some());
+        if let Some(s0) = template {
+            let mut sagas = Vec::with_capacity(200);
+            for i in 0..200_usize {
+                let mut s = s0.clone();
+                s.saga_id = format!("saga_{i}");
+                sagas.push(s);
+            }
+            let mut cache = SagaSelectionCache::default();
+            let mut rev = 1_u64;
+
+            // Cold + warm hit for tail element
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, Some("saga_199")),
+                Some(199)
+            );
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, Some("saga_199")),
+                Some(199)
+            );
+
+            // Missing ID returns None on both cold and warm hits
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, Some("saga_missing")),
+                None
+            );
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, Some("saga_missing")),
+                None
+            );
+
+            // None selection returns None cleanly
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, None),
+                None
+            );
+
+            // Direct in-place rotate_right(1) WITHOUT bumping saga_rev (matches headless.rs!)
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, Some("saga_50")),
+                Some(50)
+            );
+            sagas.rotate_right(1);
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, Some("saga_50")),
+                Some(51)
+            );
+
+            // Direct swap of interior elements WITHOUT bumping saga_rev still self-validates!
+            sagas.swap(51, 12);
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, Some("saga_50")),
+                Some(12)
+            );
+
+            // Shrinking + rev bump
+            sagas.truncate(10);
+            rev += 1;
+            assert_eq!(
+                resolve_selected_saga_idx(&mut cache, &sagas, rev, Some("saga_50")),
+                None
+            );
+        }
+
+        // ETA bounds single-buffer formatter matches two-call format_duration_human parity
+        for &(a, b) in &[
+            (0_u64, 45_u64),
+            (119, 120),
+            (180, 185),
+            (7_199, 7_200),
+            (10_800, 11_400),
+            (172_800, 604_800),
+            (608_400, 700_000),
+        ] {
+            assert_eq!(
+                format_eta_bounds(a, b),
+                format!(
+                    "{} / {}",
+                    format_duration_human(a),
+                    format_duration_human(b)
+                )
+            );
+        }
     }
 }

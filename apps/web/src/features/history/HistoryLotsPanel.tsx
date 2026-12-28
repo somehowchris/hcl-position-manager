@@ -9,14 +9,43 @@
  * seamlessly with bounded DOM size.
  */
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { Amount } from "@/components/glacier/FinancialPrimitives";
 import type { CostBasisLotRow } from "@/lib/api/types";
 
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 export const HISTORY_VIRTUALIZE_THRESHOLD = 60;
-const COMPACT_CONTAINER_PX = 672; // matches `@container history (max-width: 42rem)`
+/** Matches `@container history (max-width: 42rem)` in `history.css`. */
+const COMPACT_LOTS_REM = 42;
+const BASE_ROOT_FONT_PX = 16;
+const WIDTH_BUCKET_PX = 8;
+const DESKTOP_LOT_ROW_ESTIMATE_PX = 44;
+const COMPACT_LOT_ROW_ESTIMATE_PX = 184;
+
+export function isCompactLotsWidth(widthPx: number, rootFontPx: number): boolean {
+  const safeRootFont =
+    Number.isFinite(rootFontPx) && rootFontPx > 0 ? rootFontPx : BASE_ROOT_FONT_PX;
+  return widthPx <= COMPACT_LOTS_REM * safeRootFont;
+}
+
+export function estimateLotRowHeightPx(isCompact: boolean, rootFontPx: number): number {
+  const safeRootFont =
+    Number.isFinite(rootFontPx) && rootFontPx > 0 ? rootFontPx : BASE_ROOT_FONT_PX;
+  const basePx = isCompact ? COMPACT_LOT_ROW_ESTIMATE_PX : DESKTOP_LOT_ROW_ESTIMATE_PX;
+  return Math.max(24, Math.round(basePx * (safeRootFont / BASE_ROOT_FONT_PX)));
+}
+
+function readRootFontSizePx(): number {
+  if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
+    return BASE_ROOT_FONT_PX;
+  }
+  const parsed = parseFloat(getComputedStyle(document.documentElement).fontSize);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : BASE_ROOT_FONT_PX;
+}
 
 function LotNotReported() {
   const { t } = usePreferences();
@@ -106,35 +135,151 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
   readonly ariaLabel: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [isCompact, setIsCompact] = useState(false);
+  const lastWidthBucketRef = useRef<number | null>(null);
+  const batchMeasuredRef = useRef<Map<Element, number> | null>(null);
+  const [layoutMetrics, setLayoutMetrics] = useState<{
+    readonly isCompact: boolean;
+    readonly rootFontPx: number;
+    readonly resizeGen: number;
+  }>({ isCompact: false, rootFontPx: BASE_ROOT_FONT_PX, resizeGen: 0 });
+  const prevLayoutMetricsRef = useRef(layoutMetrics);
+  const prevLotsRef = useRef(lots);
+  const pendingRemeasureAfterScrollRef = useRef(false);
+
+  useIsomorphicLayoutEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+    const containerEl = scrollEl.closest<HTMLElement>(".history-body") ?? scrollEl;
+
+    const updateMetrics = (rawWidth: number) => {
+      const width = Math.round(rawWidth);
+      if (width <= 0) return;
+      const rootFontPx = readRootFontSizePx();
+      const isCompact = isCompactLotsWidth(width, rootFontPx);
+      // Quantize width to 8px buckets across BOTH desktop and compact modes so wrapping
+      // cells (asset/protocol or acquired date) and root font-size changes re-measure cleanly
+      // without triggering re-renders on sub-8px scrollbar jitter or initial standard desktop mount.
+      const widthBucket = Math.round(width / WIDTH_BUCKET_PX);
+      const prevBucket = lastWidthBucketRef.current;
+      lastWidthBucketRef.current = widthBucket;
+      const widthChanged = prevBucket !== null && prevBucket !== widthBucket;
+      setLayoutMetrics((prev) => {
+        if (
+          !widthChanged &&
+          prev.isCompact === isCompact &&
+          Math.abs(prev.rootFontPx - rootFontPx) < 0.25
+        ) {
+          return prev;
+        }
+        return {
+          isCompact,
+          rootFontPx,
+          resizeGen: prev.resizeGen + 1,
+        };
+      });
+    };
+
+    if (typeof ResizeObserver === "undefined") {
+      updateMetrics(containerEl.getBoundingClientRect().width);
+      return;
+    }
+
+    const ro = new ResizeObserver((entries) => {
+      const last = entries[entries.length - 1];
+      if (last) updateMetrics(last.contentRect.width);
+    });
+    ro.observe(containerEl);
+    return () => {
+      ro.disconnect();
+      lastWidthBucketRef.current = null;
+    };
+  }, []);
 
   const virtualizer = useVirtualizer({
     count: lots.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => (isCompact ? 136 : 44),
+    estimateSize: () =>
+      estimateLotRowHeightPx(layoutMetrics.isCompact, layoutMetrics.rootFontPx),
+    measureElement: (element, entry, instance) => {
+      const batched = batchMeasuredRef.current?.get(element);
+      if (batched !== undefined) return batched;
+      const box = entry?.borderBoxSize?.[0];
+      if (box && box.blockSize > 0) {
+        return Math.round(box.blockSize);
+      }
+      if (!entry) {
+        const index = instance.indexFromElement(element);
+        const cachedSize = instance.itemSizeCache.get(instance.options.getItemKey(index));
+        if (cachedSize !== undefined) return cachedSize;
+      }
+      const rectHeight =
+        typeof element.getBoundingClientRect === "function"
+          ? Math.round(element.getBoundingClientRect().height)
+          : 0;
+      if (rectHeight > 0) return rectHeight;
+      const offsetHeight = (element as HTMLElement).offsetHeight;
+      return offsetHeight > 0
+        ? offsetHeight
+        : instance.options.estimateSize(instance.indexFromElement(element));
+    },
     overscan: 10,
   });
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const syncWidth = () => {
-      const nextCompact = el.clientWidth > 0 && el.clientWidth <= COMPACT_CONTAINER_PX;
-      setIsCompact((prev) => (prev === nextCompact ? prev : nextCompact));
-      virtualizer.measure();
-    };
-    syncWidth();
-    if (typeof ResizeObserver === "undefined") return;
-    let lastWidth = el.clientWidth;
-    const ro = new ResizeObserver(() => {
-      if (Math.abs(el.clientWidth - lastWidth) >= 16) {
-        lastWidth = el.clientWidth;
-        syncWidth();
+  useIsomorphicLayoutEffect(() => {
+    const prevMetrics = prevLayoutMetricsRef.current;
+    const prevLots = prevLotsRef.current;
+    prevLayoutMetricsRef.current = layoutMetrics;
+    prevLotsRef.current = lots;
+    const layoutOrLotsChanged =
+      prevLots !== lots ||
+      prevMetrics.isCompact !== layoutMetrics.isCompact ||
+      prevMetrics.rootFontPx !== layoutMetrics.rootFontPx ||
+      prevMetrics.resizeGen !== layoutMetrics.resizeGen;
+
+    if (!layoutOrLotsChanged && !(pendingRemeasureAfterScrollRef.current && !virtualizer.isScrolling)) {
+      return;
+    }
+
+    if (virtualizer.isScrolling) {
+      if (layoutOrLotsChanged) {
+        virtualizer.measure();
       }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [virtualizer]);
+      // Virtualizer skips synchronous measureElement while scrolling; complete re-measure
+      // as soon as scrolling settles so no row keeps a stale pre-resize measurement.
+      pendingRemeasureAfterScrollRef.current = true;
+      return;
+    }
+
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) {
+      if (layoutOrLotsChanged) virtualizer.measure();
+      return;
+    }
+
+    // Batch all DOM height reads before clearing and re-applying measurements to avoid
+    // interleaved read-write layout thrashing across rows.
+    const rowEls = scrollEl.querySelectorAll<HTMLElement>("tbody tr[data-index]");
+    const batch = new Map<Element, number>();
+    for (const rowEl of rowEls) {
+      const rectH = Math.round(rowEl.getBoundingClientRect().height);
+      const h = rectH > 0 ? rectH : rowEl.offsetHeight;
+      if (h > 0) batch.set(rowEl, h);
+    }
+
+    if (layoutOrLotsChanged) {
+      virtualizer.measure();
+    }
+
+    pendingRemeasureAfterScrollRef.current = false;
+    batchMeasuredRef.current = batch;
+    try {
+      for (const rowEl of rowEls) {
+        virtualizer.measureElement(rowEl);
+      }
+    } finally {
+      batchMeasuredRef.current = null;
+    }
+  }, [layoutMetrics, lots, virtualizer, virtualizer.isScrolling]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const totalSize = virtualizer.getTotalSize();
@@ -170,7 +315,11 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
         </thead>
         <tbody className="divide-y divide-rule">
           {paddingTop > 0 && (
-            <tr aria-hidden="true" data-virtual-spacer="true">
+            <tr
+              aria-hidden="true"
+              data-virtual-spacer="true"
+              style={{ height: `${paddingTop}px`, padding: 0, border: 0, gap: 0 }}
+            >
               <td colSpan={7} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
             </tr>
           )}
@@ -179,7 +328,7 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
             if (!lot) return null;
             return (
               <tr
-                key={lot.lotId}
+                key={`${lot.lotId}-${vItem.index}`}
                 data-index={vItem.index}
                 aria-rowindex={vItem.index + 2}
                 ref={virtualizer.measureElement}
@@ -189,7 +338,11 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
             );
           })}
           {paddingBottom > 0 && (
-            <tr aria-hidden="true" data-virtual-spacer="true">
+            <tr
+              aria-hidden="true"
+              data-virtual-spacer="true"
+              style={{ height: `${paddingBottom}px`, padding: 0, border: 0, gap: 0 }}
+            >
               <td colSpan={7} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
             </tr>
           )}
@@ -258,8 +411,8 @@ export const HistoryLotsPanel = React.memo(function HistoryLotsPanel({
               </td>
             </tr>
           ) : (
-            lots.map((lot) => (
-              <tr key={lot.lotId}>
+            lots.map((lot, idx) => (
+              <tr key={`${lot.lotId}-${idx}`}>
                 <LotRowCells lot={lot} ccy={ccy} labels={labels} />
               </tr>
             ))

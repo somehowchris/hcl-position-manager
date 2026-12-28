@@ -102,13 +102,23 @@ spec:
             requests:
               cpu: 50m
               memory: 96Mi
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -f /tmp/worker-healthy
+            initialDelaySeconds: 0
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 120
           livenessProbe:
             exec:
               command:
                 - /bin/sh
                 - -c
                 - test -f /tmp/worker-healthy
-            initialDelaySeconds: 15
+            initialDelaySeconds: 0
             periodSeconds: 20
             timeoutSeconds: 5
             failureThreshold: 6
@@ -118,8 +128,8 @@ spec:
                 - /bin/sh
                 - -c
                 - test -f /tmp/worker-healthy
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            initialDelaySeconds: 0
+            periodSeconds: 2
             timeoutSeconds: 5
             failureThreshold: 6
           volumeMounts:

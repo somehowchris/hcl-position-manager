@@ -409,95 +409,135 @@ struct MacCommandPaletteView: View {
     }
 
     private var items: [PaletteItem] {
-        var all: [PaletteItem] = HpmRoute.allCases.map { route in
-            PaletteItem(
-                id: "route-\(route.rawValue)",
-                title: "Go to \(route.title)",
-                subtitle: route.primaryDestination.title,
-                symbol: route.symbol,
-                shortcut: "Cmd+\(route.keyboardIndex)"
-            ) {
-                store.dispatch(.selectRoute(route))
-            }
+        let q = GlacierUtf8Query(query)
+        var matched: [PaletteItem] = []
+        if q.isEmpty {
+            matched.reserveCapacity(HpmRoute.allCases.count + store.fleet.rows.count + 12)
         }
-        all.append(contentsOf: store.fleet.rows.map { row in
-            PaletteItem(
-                id: "pos-\(row.id)",
-                title: row.name,
-                subtitle: "\(row.protocolName) · \(row.chainName) · gap \(row.exitGapBps) bps",
-                symbol: row.statusSymbol,
-                shortcut: nil
-            ) {
-                store.dispatch(.selectFleetRow(row.id))
-                store.dispatch(.selectRoute(.fleet))
-            }
-        })
-        #if DEBUG || HPM_ALLOW_TEST_HARNESS
-        all.append(contentsOf: ReviewSlice.ReviewScenarioPreset.allCases.map { preset in
-            PaletteItem(
-                id: "scenario-\(preset.rawValue)",
-                title: "Review Scenario: \(preset.rawValue)",
-                subtitle: "Debug fixture simulation preset",
-                symbol: preset == .criticalHazard || preset == .expired ? .critical : (preset == .cautionDigest || preset == .ttlExpiring ? .caution : .finalSealed),
-                shortcut: nil
-            ) {
-                store.dispatch(.selectReviewScenario(preset))
-                store.dispatch(.selectRoute(.review))
-            }
-        })
-        #endif
-        all.append(
-            PaletteItem(
-                id: "act-onboarding",
-                title: "Open First-Run Setup (<60s)",
-                subtitle: "Demo / Watch-only / Local node / QR pairing",
-                symbol: .live,
-                shortcut: nil
-            ) {
-                store.dispatch(.setCommandPalette(false))
-                store.dispatch(.setOnboardingPresented(true))
-            }
-        )
-        all.append(
-            PaletteItem(
-                id: "act-privacy",
-                title: store.shell.privacyMode.isRedacted ? "Reveal financial amounts" : "Redact financial amounts (••••)",
-                subtitle: "Safe preference",
-                symbol: .incomplete,
-                shortcut: "Cmd+Shift+P"
-            ) {
-                store.dispatch(.togglePrivacy)
-                store.dispatch(.setCommandPalette(false))
-            }
-        )
-        all.append(
-            PaletteItem(
-                id: "act-cvd",
-                title: store.shell.cvdOverride == .plus ? "Switch CVD+ override off" : "Enable CVD+ palette & patterns",
-                subtitle: "Accessibility",
-                symbol: .succeeded,
-                shortcut: nil
-            ) {
-                store.dispatch(.setCvd(store.shell.cvdOverride == .plus ? nil : .plus))
-                store.dispatch(.setCommandPalette(false))
-            }
-        )
-        all.append(
-            PaletteItem(
-                id: "act-resim",
-                title: "Jump to Review & run fresh REVM simulation",
-                subtitle: "Signing always remains gated",
-                symbol: .simulated,
-                shortcut: "Cmd+Shift+Enter"
-            ) {
-                store.dispatch(.requestSimulation)
-                store.dispatch(.selectRoute(.review))
-            }
-        )
 
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return all }
-        return all.filter { $0.title.lowercased().contains(q) || $0.subtitle.lowercased().contains(q) }
+        for route in HpmRoute.allCases {
+            let title = "Go to \(route.title)"
+            let subtitle = route.primaryDestination.title
+            guard q.isEmpty || q.matches(title) || q.matches(subtitle) else { continue }
+            matched.append(
+                PaletteItem(
+                    id: "route-\(route.rawValue)",
+                    title: title,
+                    subtitle: subtitle,
+                    symbol: route.symbol,
+                    shortcut: "Cmd+\(route.keyboardIndex)"
+                ) {
+                    store.dispatch(.selectRoute(route))
+                }
+            )
+        }
+
+        // Pre-filter raw UTF-8 fields BEFORE materializing PaletteItem, formatted subtitles,
+        // or escaping closures (100% exact uncapped parity with post-materialization filter).
+        for row in store.fleet.rows where q.matchesMacPalettePositionRow(row) {
+            matched.append(
+                PaletteItem(
+                    id: "pos-\(row.id)",
+                    title: row.name,
+                    subtitle: "\(row.protocolName) · \(row.chainName) · gap \(row.exitGapBps) bps",
+                    symbol: row.statusSymbol,
+                    shortcut: nil
+                ) {
+                    store.dispatch(.selectFleetRow(row.id))
+                    store.dispatch(.selectRoute(.fleet))
+                }
+            )
+        }
+
+        #if DEBUG || HPM_ALLOW_TEST_HARNESS
+        for preset in ReviewSlice.ReviewScenarioPreset.allCases {
+            let title = "Review Scenario: \(preset.rawValue)"
+            let subtitle = "Debug fixture simulation preset"
+            guard q.isEmpty || q.matches(title) || q.matches(subtitle) else { continue }
+            matched.append(
+                PaletteItem(
+                    id: "scenario-\(preset.rawValue)",
+                    title: title,
+                    subtitle: subtitle,
+                    symbol: preset == .criticalHazard || preset == .expired ? .critical : (preset == .cautionDigest || preset == .ttlExpiring ? .caution : .finalSealed),
+                    shortcut: nil
+                ) {
+                    store.dispatch(.selectReviewScenario(preset))
+                    store.dispatch(.selectRoute(.review))
+                }
+            )
+        }
+        #endif
+
+        let onboardingTitle = "Open First-Run Setup (<60s)"
+        let onboardingSubtitle = "Demo / Watch-only / Local node / QR pairing"
+        if q.isEmpty || q.matches(onboardingTitle) || q.matches(onboardingSubtitle) {
+            matched.append(
+                PaletteItem(
+                    id: "act-onboarding",
+                    title: onboardingTitle,
+                    subtitle: onboardingSubtitle,
+                    symbol: .live,
+                    shortcut: nil
+                ) {
+                    store.dispatch(.setCommandPalette(false))
+                    store.dispatch(.setOnboardingPresented(true))
+                }
+            )
+        }
+
+        let privacyTitle = store.shell.privacyMode.isRedacted ? "Reveal financial amounts" : "Redact financial amounts (••••)"
+        let privacySubtitle = "Safe preference"
+        if q.isEmpty || q.matches(privacyTitle) || q.matches(privacySubtitle) {
+            matched.append(
+                PaletteItem(
+                    id: "act-privacy",
+                    title: privacyTitle,
+                    subtitle: privacySubtitle,
+                    symbol: .incomplete,
+                    shortcut: "Cmd+Shift+P"
+                ) {
+                    store.dispatch(.togglePrivacy)
+                    store.dispatch(.setCommandPalette(false))
+                }
+            )
+        }
+
+        let cvdTitle = store.shell.cvdOverride == .plus ? "Switch CVD+ override off" : "Enable CVD+ palette & patterns"
+        let cvdSubtitle = "Accessibility"
+        if q.isEmpty || q.matches(cvdTitle) || q.matches(cvdSubtitle) {
+            matched.append(
+                PaletteItem(
+                    id: "act-cvd",
+                    title: cvdTitle,
+                    subtitle: cvdSubtitle,
+                    symbol: .succeeded,
+                    shortcut: nil
+                ) {
+                    store.dispatch(.setCvd(store.shell.cvdOverride == .plus ? nil : .plus))
+                    store.dispatch(.setCommandPalette(false))
+                }
+            )
+        }
+
+        let resimTitle = "Jump to Review & run fresh REVM simulation"
+        let resimSubtitle = "Signing always remains gated"
+        if q.isEmpty || q.matches(resimTitle) || q.matches(resimSubtitle) {
+            matched.append(
+                PaletteItem(
+                    id: "act-resim",
+                    title: resimTitle,
+                    subtitle: resimSubtitle,
+                    symbol: .simulated,
+                    shortcut: "Cmd+Shift+Enter"
+                ) {
+                    store.dispatch(.requestSimulation)
+                    store.dispatch(.selectRoute(.review))
+                }
+            )
+        }
+
+        return matched
     }
 
     var body: some View {

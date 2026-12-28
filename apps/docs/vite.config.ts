@@ -157,7 +157,10 @@ function isText(child) {
 
 // Narrow client-side CodeToHtml from full `shiki/bundle/web` + `@pierre/highlights`
 // to `shiki/core` + JS regex engine with the 2 themes pinned in `vocs.config.ts`
-// and lazy dynamic imports covering every docs/OpenAPI language.
+// and lazy dynamic imports for ONLY the languages highlighted on the client
+// (OpenAPI CodeSample emits `bash`, `ts`, and `json`; Markdown fenced blocks are
+// already pre-highlighted on the server by `@shikijs/rehype`, and custom grammars
+// such as HCL are supplied via `virtual:vocs/langs`).
 const SLIM_CODE_TO_HTML_HIGHLIGHTER = `
 const PINNED_THEMES = {
   'github-light': () => import('shiki/themes/github-light.mjs'),
@@ -169,25 +172,9 @@ const LANG_LOADERS = {
   shell: () => import('shiki/langs/bash.mjs'),
   shellscript: () => import('shiki/langs/bash.mjs'),
   zsh: () => import('shiki/langs/bash.mjs'),
-  diff: () => import('shiki/langs/diff.mjs'),
-  hcl: () => import('shiki/langs/hcl.mjs'),
-  http: () => import('shiki/langs/http.mjs'),
-  javascript: () => import('shiki/langs/javascript.mjs'),
-  js: () => import('shiki/langs/javascript.mjs'),
   json: () => import('shiki/langs/json.mjs'),
-  jsonc: () => import('shiki/langs/jsonc.mjs'),
-  python: () => import('shiki/langs/python.mjs'),
-  py: () => import('shiki/langs/python.mjs'),
-  rust: () => import('shiki/langs/rust.mjs'),
-  rs: () => import('shiki/langs/rust.mjs'),
-  solidity: () => import('shiki/langs/solidity.mjs'),
-  sol: () => import('shiki/langs/solidity.mjs'),
-  sql: () => import('shiki/langs/sql.mjs'),
-  toml: () => import('shiki/langs/toml.mjs'),
   typescript: () => import('shiki/langs/typescript.mjs'),
   ts: () => import('shiki/langs/typescript.mjs'),
-  yaml: () => import('shiki/langs/yaml.mjs'),
-  yml: () => import('shiki/langs/yaml.mjs'),
 }
 const SPECIAL_LANGS = new Set(['txt', 'text', 'plaintext', 'plain', 'ansi'])
 

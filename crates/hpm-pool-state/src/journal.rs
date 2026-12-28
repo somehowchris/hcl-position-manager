@@ -12,6 +12,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use crate::ids::{B256Bytes, PoolKindTag, PoolStateError, U256Bytes};
 use crate::snapshot::PoolSnapshot;
 
+mod retention;
+
+pub use retention::JournalRetention;
+
 /// `(chain_id, block_number) -> rkyv BlockHeaderRecord`.
 const BLOCKS_TABLE: TableDefinition<'static, (u64, u64), &'static [u8]> =
     TableDefinition::new("blocks");
@@ -159,6 +163,23 @@ impl RedbJournal {
     /// Returns [`PoolStateError::Journal`] on database creation or table initialization failure.
     pub fn open(path: &Path) -> Result<Self, PoolStateError> {
         let db = Database::create(path).map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Self::init_tables(db)
+    }
+
+    /// Opens an ephemeral in-memory `redb` journal backed by [`redb::backends::InMemoryBackend`],
+    /// creating zero filesystem entries and performing zero `fsync` syscalls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] on database creation or table initialization failure.
+    pub fn open_in_memory() -> Result<Self, PoolStateError> {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Self::init_tables(db)
+    }
+
+    fn init_tables(db: Database) -> Result<Self, PoolStateError> {
         let write_txn = db
             .begin_write()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
@@ -279,6 +300,29 @@ impl RedbJournal {
         Ok(Some(header))
     }
 
+    /// Returns the number of the oldest block still journaled for `chain`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] on storage failure.
+    pub fn oldest_block_number(&self, chain: Chain) -> Result<Option<u64>, PoolStateError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let table = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let first = table
+            .range((cid, 0u64)..=(cid, u64::MAX))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?
+            .next()
+            .transpose()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Ok(first.map(|(key, _)| key.value().1))
+    }
+
     /// Atomically appends a validated `(BlockHeaderRecord, ReversibleBlockDelta)` tuple and
     /// timestamp mapping.
     ///
@@ -300,7 +344,7 @@ impl RedbJournal {
         header: BlockHeaderRecord,
         delta: &ReversibleBlockDelta,
     ) -> Result<(), PoolStateError> {
-        self.append_block_delta_inner(chain, header, delta, None)
+        self.append_block_delta_inner(chain, header, delta, None, None)
     }
 
     /// Atomically appends `(BlockHeaderRecord, ReversibleBlockDelta, aux_bytes)` and timestamp
@@ -320,7 +364,7 @@ impl RedbJournal {
         delta: &ReversibleBlockDelta,
         aux_bytes: &[u8],
     ) -> Result<(), PoolStateError> {
-        self.append_block_delta_inner(chain, header, delta, Some(aux_bytes))
+        self.append_block_delta_inner(chain, header, delta, Some(aux_bytes), None)
     }
 
     fn append_block_delta_inner(
@@ -329,6 +373,7 @@ impl RedbJournal {
         header: BlockHeaderRecord,
         delta: &ReversibleBlockDelta,
         aux_bytes: Option<&[u8]>,
+        retention: Option<&JournalRetention>,
     ) -> Result<(), PoolStateError> {
         validate_header_delta_tuple(header.block_number, &header, delta)?;
 
@@ -408,6 +453,9 @@ impl RedbJournal {
                     .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
             }
         }
+        if let Some(retention) = retention {
+            retention::prune_expired_rows(&write_txn, cid, header.block_number, 1, retention)?;
+        }
         write_txn
             .commit()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
@@ -428,7 +476,18 @@ impl RedbJournal {
         chain: Chain,
         entries: &[(BlockHeaderRecord, &ReversibleBlockDelta, &[u8])],
     ) -> Result<(), PoolStateError> {
-        let Some(&(first_header, _, _)) = entries.first() else {
+        self.append_block_deltas_batch_inner(chain, entries, None)
+    }
+
+    fn append_block_deltas_batch_inner(
+        &self,
+        chain: Chain,
+        entries: &[(BlockHeaderRecord, &ReversibleBlockDelta, &[u8])],
+        retention: Option<&JournalRetention>,
+    ) -> Result<(), PoolStateError> {
+        let (Some(&(first_header, _, _)), Some(&(last_header, _, _))) =
+            (entries.first(), entries.last())
+        else {
             return Ok(());
         };
         let encoded = encode_validated_batch(entries)?;
@@ -467,6 +526,15 @@ impl RedbJournal {
                     .insert((cid, row.header.block_number), row.aux_bytes)
                     .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
             }
+        }
+        if let Some(retention) = retention {
+            retention::prune_expired_rows(
+                &write_txn,
+                cid,
+                last_header.block_number,
+                entries.len(),
+                retention,
+            )?;
         }
         write_txn
             .commit()
@@ -985,14 +1053,27 @@ impl RedbJournal {
         let ts_idx = read_txn
             .open_table(TS_TO_BLOCK_TABLE)
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        let mut range = ts_idx
+        let blocks = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let range = ts_idx
             .range((cid, 0u64)..=(cid, target_timestamp_unix_secs))
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        let Some(entry) = range.next_back() else {
-            return Ok(None);
-        };
-        let (_k, v) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        Ok(Some(v.value()))
+        // Pruning a row whose header does not decode leaves its timestamp entry behind.
+        for entry in range.rev() {
+            let block = entry
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?
+                .1
+                .value();
+            if blocks
+                .get((cid, block))
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?
+                .is_some()
+            {
+                return Ok(Some(block));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -2215,6 +2296,56 @@ mod unwind_retain_range_tests {
             dump.ts_idx.len(),
             256,
             "exactly 256 ts_idx rows must survive"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_in_memory_matches_on_disk_journal_headers_and_deltas() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = RedbJournal::open(&dir.path().join("index.redb")).unwrap();
+        let mem = RedbJournal::open_in_memory().unwrap();
+
+        let h1 = BlockHeaderRecord {
+            block_number: 100,
+            block_hash: B256Bytes([0x11; 32]),
+            parent_hash: B256Bytes([0x10; 32]),
+            state_root: B256Bytes([0xAA; 32]),
+            timestamp: 1_700_000_200,
+            base_fee_per_gas: 1_000_000,
+        };
+        let d1 = ReversibleBlockDelta {
+            block_number: 100,
+            block_hash: h1.block_hash,
+            parent_hash: h1.parent_hash,
+            uni_v2_deltas: vec![UniV2Delta {
+                row_index: 0,
+                prev_reserve0: 10,
+                prev_reserve1: 20,
+                next_reserve0: 15,
+                next_reserve1: 25,
+            }],
+            clmm_deltas: Vec::new(),
+        };
+
+        disk.append_block_delta(Chain::Base, h1, &d1).unwrap();
+        mem.append_block_delta(Chain::Base, h1, &d1).unwrap();
+
+        assert_eq!(
+            disk.block_header(Chain::Base, 100).unwrap(),
+            mem.block_header(Chain::Base, 100).unwrap()
+        );
+        assert_eq!(
+            disk.latest_block(Chain::Base).unwrap(),
+            mem.latest_block(Chain::Base).unwrap()
+        );
+        assert_eq!(
+            disk.current_generation(Chain::Base).unwrap(),
+            mem.current_generation(Chain::Base).unwrap()
         );
     }
 }

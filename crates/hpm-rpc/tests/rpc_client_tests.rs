@@ -17,9 +17,10 @@ use hpm_rpc::multicall::{
     arbBlockNumberCall, getBlockNumberCall, getCurrentBlockTimestampCall, getLastBlockHashCall,
 };
 use hpm_rpc::{
-    AdaptiveRangeCursor, DEFAULT_CODE_BATCH_CONCURRENCY, ErpcClient, ErpcConfig,
-    ErpcEndpointPolicy, LogScanRequest, MAX_MULTICALL_CALLDATA_BYTES, MulticallFailurePolicy,
-    MulticallRequest, PathValidationMode, PinnedCallOutcome, RpcError, SnapshotHeader,
+    AdaptiveRangeCursor, DEFAULT_CODE_BATCH_CONCURRENCY, DEFAULT_ERPC_POOL_IDLE_TIMEOUT,
+    DEFAULT_ERPC_TCP_KEEPALIVE, ErpcClient, ErpcConfig, ErpcEndpointPolicy, LogScanRequest,
+    MAX_MULTICALL_CALLDATA_BYTES, MulticallFailurePolicy, MulticallRequest, PathValidationMode,
+    PinnedCallOutcome, RpcError, SnapshotHeader, build_strict_erpc_http_client,
     decode_aggregate3_output, encode_aggregate3_call, estimated_aggregate3_calldata_bytes,
     partition_multicall_batches, redact_url_for_debug, validate_erpc_url,
 };
@@ -494,7 +495,7 @@ async fn mock_erpc_verifies_eip1898_pinning_archive_calls_and_adaptive_logs() {
     assert!(matches!(ts_err, RpcError::BlockNotFound { .. }));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pinned_call_preserves_context_and_distinguishes_revert_from_rpc_error() {
     let (url, _) = spawn_mock_erpc().await.unwrap();
     let chain = Chain::EthereumMainnet;
@@ -827,7 +828,7 @@ async fn checked_multicall_adds_context_to_every_split_and_rejects_mismatched_co
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pinned_reads_retry_header_lag_but_never_retry_or_split_a_noncanonical_pin() {
     let chain = Chain::EthereumMainnet;
     let (url, requests) = spawn_scripted_erpc(chain, {
@@ -2186,6 +2187,7 @@ fn batched_rpc_futures_are_send_for_axum_and_tokio_spawn_callers() {
         assert_send(client.get_receipts_canonical_batch(Chain::Base, &[]));
         assert_send(client.fetch_headers_by_number_batch(Chain::Base, &[]));
         assert_send(client.get_transaction_counts_pinned_batch(header, addrs));
+        assert_send(client.fetch_snapshot_headers_batch(Chain::Base, &[1, 2, 3]));
         assert_send(client.multicall3_pinned(header, calls));
         assert_send(client.multicall3_pinned_concurrent(header, calls, 4));
         assert_send(client.multicall3_pinned_checked_concurrent(header, calls, 4));
@@ -3327,7 +3329,7 @@ async fn wide_range_adaptive_logs_fanned_out_concurrently_preserves_block_order(
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
     let chain = Chain::Optimism;
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -3683,4 +3685,1847 @@ async fn get_receipts_canonical_batch_handles_mixed_outcomes_reorgs_and_batch_re
         .await
         .unwrap();
     assert_eq!(fallback_counts.len(), 2);
+}
+
+struct BatchMockFlags {
+    reject_batches: AtomicBool,
+    fault_every_n: AtomicUsize,
+    access_list_unsupported: AtomicBool,
+    non_canonical: AtomicBool,
+    http_counter: AtomicUsize,
+    fault_seq: AtomicUsize,
+}
+
+impl Default for BatchMockFlags {
+    fn default() -> Self {
+        Self {
+            reject_batches: AtomicBool::new(false),
+            fault_every_n: AtomicUsize::new(0),
+            access_list_unsupported: AtomicBool::new(false),
+            non_canonical: AtomicBool::new(false),
+            http_counter: AtomicUsize::new(0),
+            fault_seq: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "loopback JSON-RPC mock handles pinned state, access-list, and block-header methods for batch tests"
+)]
+fn handle_batch_mock_item(flags: &BatchMockFlags, item: &Value) -> Value {
+    let id = item.get("id").cloned().unwrap_or_else(|| json!(1));
+    let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = item
+        .get("params")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if flags.non_canonical.load(Ordering::Acquire) {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32000, "message": "block is not canonical"}
+        });
+    }
+    let f_n = flags.fault_every_n.load(Ordering::Acquire);
+    if f_n > 0 && flags.fault_seq.fetch_add(1, Ordering::Relaxed) % f_n == (f_n - 1) {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32000, "message": "header not found"}
+        });
+    }
+    match method {
+        "eth_getBalance" => {
+            let addr = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(Address::ZERO);
+            let last = u64::from(addr.as_slice().last().copied().unwrap_or(0));
+            json!({"jsonrpc": "2.0", "id": id, "result": format!("{:#x}", last * 100)})
+        }
+        "eth_getCode" => {
+            json!({"jsonrpc": "2.0", "id": id, "result": "0x60016000f3"})
+        }
+        "eth_getTransactionCount" => {
+            let addr = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(Address::ZERO);
+            let last = u64::from(addr.as_slice().last().copied().unwrap_or(0));
+            json!({"jsonrpc": "2.0", "id": id, "result": format!("{last:#x}")})
+        }
+        "eth_getStorageAt" => {
+            let slot_str = params.get(1).and_then(Value::as_str).unwrap_or("0x0");
+            let slot =
+                U256::from_str_radix(slot_str.trim_start_matches("0x"), 16).unwrap_or(U256::ZERO);
+            let word = B256::from(slot.saturating_add(U256::from(7u64)));
+            json!({"jsonrpc": "2.0", "id": id, "result": format!("{word:#x}")})
+        }
+        "eth_createAccessList" => {
+            if flags.access_list_unsupported.load(Ordering::Acquire) {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": "method not found"}
+                });
+            }
+            let to = params
+                .first()
+                .and_then(|v| v.get("to"))
+                .and_then(Value::as_str)
+                .unwrap_or("0x0000000000000000000000000000000000000000");
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "accessList": [{
+                        "address": to,
+                        "storageKeys": [format!("{:#x}", B256::with_last_byte(9))]
+                    }],
+                    "gasUsed": "0x5208"
+                }
+            })
+        }
+        "eth_getBlockByNumber" => {
+            let num_str = params.first().and_then(Value::as_str).unwrap_or("0x0");
+            let num = u64::from_str_radix(num_str.trim_start_matches("0x"), 16).unwrap_or(0);
+            let hash = B256::from(U256::from(num));
+            let parent = B256::from(U256::from(num.saturating_sub(1)));
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "number": format!("{num:#x}"),
+                    "hash": format!("{hash:#x}"),
+                    "parentHash": format!("{parent:#x}"),
+                    "nonce": "0x0000000000000000",
+                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "stateRoot": format!("{:#x}", B256::repeat_byte(0x33)),
+                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                    "miner": "0x0000000000000000000000000000000000000000",
+                    "mixHash": format!("{:#x}", B256::repeat_byte(0x44)),
+                    "difficulty": "0x0",
+                    "extraData": "0x",
+                    "gasLimit": "0x1c9c380",
+                    "gasUsed": "0x0",
+                    "timestamp": "0x67000000",
+                    "baseFeePerGas": "0x3b9aca00",
+                    "transactions": [],
+                    "uncles": []
+                }
+            })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "method not found"}
+        }),
+    }
+}
+
+async fn spawn_batch_capable_mock(flags: Arc<BatchMockFlags>) -> Result<Url, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind loopback failed: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("local addr failed: {e}"))?
+        .port();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            let flags = Arc::clone(&flags);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                loop {
+                    let mut content_len = 0usize;
+                    let mut line = String::new();
+                    let mut got_headers = false;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if line == "\r\n" || line == "\n" {
+                                    break;
+                                }
+                                got_headers = true;
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if !got_headers {
+                        return;
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    flags.http_counter.fetch_add(1, Ordering::Relaxed);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let resp_val = match parsed {
+                        Value::Array(_) if flags.reject_batches.load(Ordering::Acquire) => json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": {"code": -32600, "message": "batch requests disabled"}
+                        }),
+                        Value::Array(items) => Value::Array(
+                            items
+                                .iter()
+                                .map(|item| handle_batch_mock_item(&flags, item))
+                                .collect(),
+                        ),
+                        single => handle_batch_mock_item(&flags, &single),
+                    };
+                    let Ok(resp_bytes) = serde_json::to_vec(&resp_val) else {
+                        return;
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        resp_bytes.len()
+                    );
+                    let mut frame = Vec::with_capacity(header.len() + resp_bytes.len());
+                    frame.extend_from_slice(header.as_bytes());
+                    frame.extend_from_slice(&resp_bytes);
+                    if write_half.write_all(&frame).await.is_err()
+                        || write_half.flush().await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1"))
+        .map_err(|e| format!("url parse failed: {e}"))
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test exercises 256-call chunking, partial fault retries, access-list fallback, header batching, batch rejection, and reorg fail-closed"
+)]
+async fn prefetch_accounts_and_storage_chunks_at_256_retries_partial_and_falls_back() {
+    let header = SnapshotHeader {
+        chain: Chain::EthereumMainnet,
+        block_number: 25_000_000,
+        block_hash: B256::repeat_byte(0xAA),
+        parent_hash: B256::repeat_byte(0xA9),
+        state_root: B256::repeat_byte(0x33),
+        timestamp: 1_800_000_000,
+        base_fee_per_gas: 1_000_000_000,
+        excess_blob_gas: Some(0),
+        prevrandao: Some(B256::repeat_byte(0x44)),
+    };
+
+    let flags = Arc::new(BatchMockFlags::default());
+    let url = spawn_batch_capable_mock(Arc::clone(&flags))
+        .await
+        .expect("mock server");
+    let client = test_client(Chain::EthereumMainnet, url).expect("client");
+
+    // 1. 100 accounts (300 calls) + 200 storage slots = 500 calls -> 2 batches of <=256 calls.
+    let accounts: Vec<Address> = (1u8..=100).map(Address::with_last_byte).collect();
+    let storage: Vec<(Address, U256)> = (0u64..200)
+        .map(|s| (Address::with_last_byte(1), U256::from(s)))
+        .collect();
+    let batch = client
+        .prefetch_accounts_and_storage_pinned(&header, &accounts, &storage)
+        .await
+        .expect("chunked prefetch");
+    assert_eq!(batch.accounts.len(), 100, "all 100 accounts prefetched");
+    assert_eq!(batch.storage.len(), 200, "all 200 storage slots prefetched");
+    assert_eq!(
+        flags.http_counter.load(Ordering::Relaxed),
+        2,
+        "500 calls must pack into exactly 2 JSON-RPC batches of <=256 calls"
+    );
+    assert_eq!(
+        batch
+            .accounts
+            .get(&Address::with_last_byte(42))
+            .map(|(b, _, n)| (*b, *n)),
+        Some((U256::from(4_200u64), 42)),
+        "prefetched balance and nonce must match mock state"
+    );
+    assert_eq!(
+        batch
+            .storage
+            .get(&(Address::with_last_byte(1), U256::from(10u64))),
+        Some(&B256::from(U256::from(17u64))),
+        "prefetched storage word must match mock state"
+    );
+
+    // 2. Partial per-item retry under 5% lagging-replica faults succeeds cleanly.
+    flags.http_counter.store(0, Ordering::Relaxed);
+    flags.fault_every_n.store(20, Ordering::Release);
+    let batch_fault = client
+        .prefetch_accounts_and_storage_pinned(
+            &header,
+            accounts.get(..10).unwrap_or_default(),
+            storage.get(..30).unwrap_or_default(),
+        )
+        .await
+        .expect("fault-tolerant prefetch");
+    assert_eq!(batch_fault.accounts.len(), 10, "10 accounts recovered");
+    assert_eq!(batch_fault.storage.len(), 30, "30 slots recovered");
+    assert!(
+        flags.http_counter.load(Ordering::Relaxed) <= 3,
+        "partial retry must keep HTTP batches bounded"
+    );
+    flags.fault_every_n.store(0, Ordering::Release);
+
+    // 3. `create_access_lists_pinned_batch` works cleanly, then auto-disables on -32601.
+    let tx_reqs: Vec<TransactionRequest> = [1u8, 2, 3]
+        .into_iter()
+        .map(|b| {
+            TransactionRequest::default()
+                .to(Address::with_last_byte(b))
+                .input(TransactionInput::new(
+                    Bytes::from_static(&[0x12, 0x34]).into(),
+                ))
+        })
+        .collect();
+    let lists = client
+        .create_access_lists_pinned_batch(&header, &tx_reqs)
+        .await
+        .expect("access list batch");
+    assert_eq!(lists.len(), 3, "1:1 access list count");
+    assert!(
+        lists.iter().all(Option::is_some),
+        "all advisory access lists resolved"
+    );
+
+    flags.access_list_unsupported.store(true, Ordering::Release);
+    let lists_unsup = client
+        .create_access_lists_pinned_batch(&header, &tx_reqs)
+        .await
+        .expect("unsupported access list degrades cleanly");
+    assert!(
+        lists_unsup.iter().all(Option::is_none),
+        "unsupported access list returns None"
+    );
+    assert!(
+        !client.is_access_list_supported(Chain::EthereumMainnet),
+        "access list auto-disables after -32601"
+    );
+
+    // 4. `fetch_headers_by_range_batch` fetches 64 headers in 1 batch and handles batch rejection.
+    flags.http_counter.store(0, Ordering::Relaxed);
+    let hdrs = client
+        .fetch_headers_by_range_batch(Chain::EthereumMainnet, 100..=163)
+        .await
+        .expect("header batch");
+    assert_eq!(hdrs.len(), 64, "all 64 headers fetched");
+    assert_eq!(
+        flags.http_counter.load(Ordering::Relaxed),
+        1,
+        "64 headers fit in 1 JSON-RPC batch"
+    );
+
+    flags.reject_batches.store(true, Ordering::Release);
+    let hdrs_fb = client
+        .fetch_headers_by_range_batch(Chain::EthereumMainnet, 200..=204)
+        .await
+        .expect("single-read header fallback");
+    assert_eq!(hdrs_fb.len(), 5, "all 5 fallback headers fetched");
+    assert!(
+        !client.is_json_rpc_batch_supported(Chain::EthereumMainnet),
+        "batch rejection disables JSON-RPC batching"
+    );
+
+    // 5. Non-canonical error fails closed with ReorgDetected.
+    flags.non_canonical.store(true, Ordering::Release);
+    let err = client
+        .prefetch_accounts_and_storage_pinned(&header, &[Address::with_last_byte(1)], &[])
+        .await
+        .expect_err("non-canonical read must fail closed");
+    assert!(
+        matches!(err, RpcError::ReorgDetected { .. }),
+        "expected ReorgDetected, got {err:?}"
+    );
+}
+
+fn extract_yaml_string_lists(content: &str, key: &str) -> Vec<Vec<String>> {
+    let mut blocks = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut idx = 0usize;
+    while let Some(&line) = lines.get(idx) {
+        let trimmed = line.trim();
+        if trimmed == format!("{key}:") {
+            let key_indent = line.len().saturating_sub(line.trim_start().len());
+            let mut items = Vec::new();
+            idx = idx.saturating_add(1);
+            while let Some(&next_line) = lines.get(idx) {
+                let next_trimmed = next_line.trim();
+                if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                let next_indent = next_line.len().saturating_sub(next_line.trim_start().len());
+                if next_indent <= key_indent {
+                    break;
+                }
+                if let Some(rest) = next_trimmed.strip_prefix("- ") {
+                    let val = rest.trim().trim_matches('"').trim_matches('\'').to_owned();
+                    items.push(val);
+                }
+                idx = idx.saturating_add(1);
+            }
+            blocks.push(items);
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    blocks
+}
+
+#[test]
+fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
+    const SAFE_EXACT_METHODS: &[&str] = &[
+        "eth_blockNumber",
+        "eth_call",
+        "eth_chainId",
+        "eth_createAccessList",
+        "eth_estimateGas",
+        "eth_feeHistory",
+        "eth_gasPrice",
+        "eth_getBalance",
+        "eth_getBlockByHash",
+        "eth_getBlockByNumber",
+        "eth_getBlockReceipts",
+        "eth_getCode",
+        "eth_getLogs",
+        "eth_getProof",
+        "eth_getStorageAt",
+        "eth_getTransactionByHash",
+        "eth_getTransactionCount",
+        "eth_getTransactionReceipt",
+        "eth_maxPriorityFeePerGas",
+        "eth_sendRawTransaction",
+        "net_version",
+        "web3_clientVersion",
+    ];
+    const REQUIRED_IGNORED: &[&str] = &[
+        "*",
+        "eth_sendTransaction",
+        "eth_sign*",
+        "personal_*",
+        "debug_*",
+        "admin_*",
+    ];
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let safe_set: BTreeSet<&str> = SAFE_EXACT_METHODS.iter().copied().collect();
+
+    for (rel_path, expected_blocks) in [
+        ("infra/erpc/erpc.yaml", 1usize),
+        ("infra/k8s/base/03-erpc.yaml", 1usize),
+        ("infra/helm/hpm-stack/templates/erpc.yaml", 1usize),
+        ("infra/docker/reth/erpc-fork-lab.yaml", 2usize),
+        ("infra/docker/reth/erpc-minimal-l1.yaml", 2usize),
+    ] {
+        let full_path = repo_root.join(rel_path);
+        let raw = std::fs::read_to_string(&full_path).expect("deployed eRPC config readable");
+
+        let allow_blocks = extract_yaml_string_lists(&raw, "allowMethods");
+        let ignore_blocks = extract_yaml_string_lists(&raw, "ignoreMethods");
+        assert_eq!(
+            allow_blocks.len(),
+            expected_blocks,
+            "{rel_path}: unexpected allowMethods block count"
+        );
+        assert_eq!(
+            ignore_blocks.len(),
+            expected_blocks,
+            "{rel_path}: unexpected ignoreMethods block count"
+        );
+
+        for (block_idx, allowed) in allow_blocks.iter().enumerate() {
+            assert!(
+                allowed.iter().any(|m| m == "eth_createAccessList"),
+                "{rel_path} allowMethods[{block_idx}] must include read-only eth_createAccessList"
+            );
+            for method in allowed {
+                assert!(
+                    !method.is_empty()
+                        && method
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    "{rel_path} allowMethods[{block_idx}] contains non-literal entry {method:?}"
+                );
+                assert!(
+                    safe_set.contains(method.as_str()),
+                    "{rel_path} allowMethods[{block_idx}] contains unexpected method {method:?}"
+                );
+            }
+        }
+
+        for (block_idx, ignored) in ignore_blocks.iter().enumerate() {
+            for &required in REQUIRED_IGNORED {
+                assert!(
+                    ignored.iter().any(|m| m == required),
+                    "{rel_path} ignoreMethods[{block_idx}] missing required deny entry {required:?}"
+                );
+            }
+            for entry in ignored {
+                assert!(
+                    !entry.starts_with('!'),
+                    "{rel_path} ignoreMethods[{block_idx}] forbids negated entry {entry:?}"
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultScript {
+    None,
+    DropSocketOnce,
+    Http502Once,
+    Http503Once,
+    Http504Once,
+    Http429Once,
+}
+
+struct BatchFaultServerState {
+    batch_supported: AtomicBool,
+    max_batch_items: AtomicUsize,
+    http_posts: AtomicUsize,
+    code_items: AtomicUsize,
+    header_items: AtomicUsize,
+    reorg_code_addr: Address,
+    missing_block: u64,
+    mismatch_block: u64,
+    fault_kind: AtomicUsize,
+    fault_remaining: AtomicUsize,
+    force_non_canonical: AtomicBool,
+}
+
+impl BatchFaultServerState {
+    const fn new() -> Self {
+        Self {
+            batch_supported: AtomicBool::new(true),
+            max_batch_items: AtomicUsize::new(usize::MAX),
+            http_posts: AtomicUsize::new(0),
+            code_items: AtomicUsize::new(0),
+            header_items: AtomicUsize::new(0),
+            reorg_code_addr: Address::repeat_byte(0xfb),
+            missing_block: u64::MAX,
+            mismatch_block: u64::MAX,
+            fault_kind: AtomicUsize::new(0),
+            fault_remaining: AtomicUsize::new(0),
+            force_non_canonical: AtomicBool::new(false),
+        }
+    }
+
+    fn reset_counters(&self) {
+        self.http_posts.store(0, Ordering::SeqCst);
+        self.code_items.store(0, Ordering::SeqCst);
+        self.header_items.store(0, Ordering::SeqCst);
+    }
+
+    fn set_fault(&self, kind: FaultScript, count: usize) {
+        let code = match kind {
+            FaultScript::None => 0,
+            FaultScript::DropSocketOnce => 1,
+            FaultScript::Http502Once => 2,
+            FaultScript::Http503Once => 3,
+            FaultScript::Http504Once => 4,
+            FaultScript::Http429Once => 5,
+        };
+        self.fault_kind.store(code, Ordering::SeqCst);
+        self.fault_remaining.store(count, Ordering::SeqCst);
+    }
+
+    fn take_fault(&self) -> FaultScript {
+        let code = self.fault_kind.load(Ordering::SeqCst);
+        if code == 0 {
+            return FaultScript::None;
+        }
+        loop {
+            let rem = self.fault_remaining.load(Ordering::SeqCst);
+            if rem == 0 {
+                return FaultScript::None;
+            }
+            if self
+                .fault_remaining
+                .compare_exchange(rem, rem - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return match code {
+                    1 => FaultScript::DropSocketOnce,
+                    2 => FaultScript::Http502Once,
+                    3 => FaultScript::Http503Once,
+                    4 => FaultScript::Http504Once,
+                    5 => FaultScript::Http429Once,
+                    _ => FaultScript::None,
+                };
+            }
+        }
+    }
+}
+
+fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value {
+    let id = item.get("id").cloned().unwrap_or(Value::Null);
+    let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = item
+        .get("params")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+
+    if state.force_non_canonical.load(Ordering::SeqCst) && method != "eth_getBlockByNumber" {
+        return rpc_error(&id, -32000, "block is not canonical");
+    }
+
+    match method {
+        "eth_getBlockByNumber" => {
+            state.header_items.fetch_add(1, Ordering::SeqCst);
+            let selector = params.first().and_then(Value::as_str).unwrap_or("latest");
+            let num = if selector == "latest" {
+                21_000_000
+            } else {
+                parse_hex_u64(selector).unwrap_or(21_000_000)
+            };
+            if num == state.missing_block {
+                return rpc_result(&id, Value::Null);
+            }
+            let reported_num = if num == state.mismatch_block {
+                num.saturating_add(1)
+            } else {
+                num
+            };
+            let mut resp = indexed_block(&id, reported_num, 1_700_000_000 + reported_num * 12);
+            set_block_field(&mut resp, "hash", json!(hash_for_block(reported_num)));
+            set_block_field(
+                &mut resp,
+                "parentHash",
+                json!(hash_for_block(reported_num.saturating_sub(1))),
+            );
+            resp
+        }
+        "eth_getCode" => {
+            assert!(
+                has_eip1898_canonical_pin(params),
+                "batched eth_getCode MUST preserve EIP-1898 canonical blockHash pin"
+            );
+            state.code_items.fetch_add(1, Ordering::SeqCst);
+            let Some(addr) = params
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|raw| raw.parse::<Address>().ok())
+            else {
+                return rpc_error(&id, -32602, "missing address param");
+            };
+            if addr == state.reorg_code_addr {
+                return rpc_error(&id, -32000, "block is not currently canonical");
+            }
+            let b18 = *addr.as_slice().get(18).unwrap_or(&0);
+            let b19 = *addr.as_slice().get(19).unwrap_or(&0);
+            rpc_result(&id, json!(format!("0x6080{b18:02x}{b19:02x}")))
+        }
+        "eth_getBalance" => {
+            assert!(
+                has_eip1898_canonical_pin(params),
+                "eth_getBalance MUST preserve EIP-1898 canonical blockHash pin"
+            );
+            rpc_result(&id, json!("0x1234"))
+        }
+        "eth_getStorageAt" => {
+            let pin_ok = params
+                .get(2)
+                .and_then(|v| v.get("requireCanonical"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            assert!(
+                pin_ok,
+                "eth_getStorageAt MUST preserve EIP-1898 canonical blockHash pin"
+            );
+            rpc_result(&id, json!(B256::repeat_byte(0x5a)))
+        }
+        "eth_call" => {
+            assert!(
+                has_eip1898_canonical_pin(params),
+                "eth_call MUST preserve EIP-1898 canonical blockHash pin"
+            );
+            rpc_result(
+                &id,
+                json!("0x000000000000000000000000000000000000000000000000000000000000002a"),
+            )
+        }
+        "eth_getLogs" => rpc_result(&id, json!([])),
+        "eth_sendRawTransaction" => rpc_result(&id, json!(B256::repeat_byte(0xaa))),
+        _ => rpc_error(&id, -32601, method),
+    }
+}
+
+const fn fault_http_response(fault: FaultScript) -> Option<&'static str> {
+    match fault {
+        FaultScript::Http502Once => Some(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 15\r\nConnection: keep-alive\r\n\r\n502 Bad Gateway",
+        ),
+        FaultScript::Http503Once => Some(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: keep-alive\r\n\r\nService Unavailable",
+        ),
+        FaultScript::Http504Once => Some(
+            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 15\r\nConnection: keep-alive\r\n\r\nGateway Timeout",
+        ),
+        FaultScript::Http429Once => Some(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 17\r\nConnection: keep-alive\r\n\r\nToo Many Requests",
+        ),
+        FaultScript::None | FaultScript::DropSocketOnce => None,
+    }
+}
+
+async fn handle_batch_fault_connection(
+    stream: tokio::net::TcpStream,
+    state: Arc<BatchFaultServerState>,
+) {
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        let mut content_length = None;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = val.trim().parse::<usize>().ok();
+                    }
+                }
+            }
+        }
+        let Some(length) = content_length else {
+            return;
+        };
+        let mut body = vec![0_u8; length];
+        if reader.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        state.http_posts.fetch_add(1, Ordering::SeqCst);
+
+        let fault = state.take_fault();
+        if fault == FaultScript::DropSocketOnce {
+            drop(reader);
+            return;
+        }
+        if let Some(resp) = fault_http_response(fault) {
+            if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                return;
+            }
+            continue;
+        }
+
+        let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+            return;
+        };
+        if let Some(arr) = req.as_array()
+            && state.batch_supported.load(Ordering::SeqCst)
+            && arr.len() > state.max_batch_items.load(Ordering::SeqCst)
+        {
+            let resp = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 15\r\nConnection: keep-alive\r\n\r\nbatch too large";
+            if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        let resp_json = req.as_array().map_or_else(
+            || reply_batch_fault_item(&state, &req),
+            |arr| {
+                if state.batch_supported.load(Ordering::SeqCst) {
+                    Value::Array(
+                        arr.iter()
+                            .map(|item| reply_batch_fault_item(&state, item))
+                            .collect(),
+                    )
+                } else {
+                    rpc_error(&Value::Null, -32600, "batch requests are not supported")
+                }
+            },
+        );
+        let payload = resp_json.to_string();
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+            payload.len()
+        );
+        if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn spawn_batch_fault_server(
+    chain: Chain,
+    state: Arc<BatchFaultServerState>,
+) -> Result<Url, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| err.to_string())?;
+    let port = listener.local_addr().map_err(|err| err.to_string())?.port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(handle_batch_fault_connection(stream, Arc::clone(&state)));
+        }
+    });
+    Url::parse(&format!(
+        "http://127.0.0.1:{port}/main/evm/{}",
+        chain.chain_id().0
+    ))
+    .map_err(|err| err.to_string())
+}
+
+fn numbered_address(idx: u16) -> Address {
+    let mut bytes = [0_u8; 20];
+    let hi_lo = idx.to_be_bytes();
+    if let Some(tail) = bytes.get_mut(18..20) {
+        tail.copy_from_slice(&hi_lo);
+    }
+    Address::from(bytes)
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_uses_json_rpc_array_batches_and_falls_back_cleanly() {
+    let chain = Chain::EthereumMainnet;
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = Arc::new(test_client(chain, url).unwrap());
+
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    // 1. 250 unique addresses + duplicates -> 1 canonical check + 3 JSON-RPC array batches (100+100+50).
+    let mut addrs: Vec<Address> = (1_u16..=250).map(numbered_address).collect();
+    addrs.push(numbered_address(1));
+    addrs.push(numbered_address(42));
+    state.reset_counters();
+    let res = client
+        .get_codes_pinned_batch(&header, &addrs, DEFAULT_CODE_BATCH_CONCURRENCY)
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 250);
+    assert_eq!(
+        state.http_posts.load(Ordering::SeqCst),
+        4,
+        "1 canonical check + 3 JSON-RPC array batches (100 + 100 + 50)"
+    );
+    assert_eq!(state.code_items.load(Ordering::SeqCst), 250);
+    assert!(client.is_json_rpc_batch_supported(chain));
+    for idx in 1_u16..=250 {
+        let [hi, lo] = idx.to_be_bytes();
+        assert_eq!(
+            res.get(&numbered_address(idx)).unwrap().as_ref(),
+            &[0x60, 0x80, hi, lo]
+        );
+    }
+
+    // 2. Warm cache pass -> 1 canonical check + 0 eth_getCode RPCs!
+    state.reset_counters();
+    let cached = client
+        .get_codes_pinned_batch(&header, &addrs, DEFAULT_CODE_BATCH_CONCURRENCY)
+        .await
+        .unwrap();
+    assert_eq!(cached, res);
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 1);
+    assert_eq!(state.code_items.load(Ordering::SeqCst), 0);
+
+    // 3. Concurrent overlapping callers coalesce via singleflight over JSON-RPC batches.
+    let overlap: Vec<Address> = (300_u16..=320).map(numbered_address).collect();
+    state.reset_counters();
+    let (a, b) = tokio::join!(
+        client.get_codes_pinned_batch(&header, &overlap, 4),
+        client.get_codes_pinned_batch(&header, &overlap, 4),
+    );
+    assert_eq!(a.unwrap(), b.unwrap());
+    assert_eq!(
+        state.code_items.load(Ordering::SeqCst),
+        overlap.len(),
+        "concurrent batched callers must coalesce identical addresses to 1 upstream eth_getCode each"
+    );
+
+    // 4. Upstream batch size cap (40 items) splits cleanly without disabling JSON-RPC batching!
+    state.max_batch_items.store(40, Ordering::SeqCst);
+    let capped_addrs: Vec<Address> = (400_u16..=479).map(numbered_address).collect();
+    state.reset_counters();
+    let capped_res = client
+        .get_codes_pinned_batch(&header, &capped_addrs, 4)
+        .await
+        .unwrap();
+    assert_eq!(capped_res.len(), 80);
+    assert!(client.is_json_rpc_batch_supported(chain));
+    state.max_batch_items.store(usize::MAX, Ordering::SeqCst);
+
+    // 5. Mid-batch non-canonicality fails closed with ReorgDetected and invalidates cache.
+    let reorg_batch = [numbered_address(500), state.reorg_code_addr];
+    let reorg_err = client
+        .get_codes_pinned_batch(&header, &reorg_batch, 4)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        reorg_err,
+        RpcError::ReorgDetected { expected, .. } if expected == header.block_hash
+    ));
+    state.reset_counters();
+    let _ = client
+        .get_code_pinned_assumed_canonical(&header, numbered_address(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        state.code_items.load(Ordering::SeqCst),
+        1,
+        "mid-batch reorg must purge previously cached block entries"
+    );
+
+    // 6. Upstream rejecting JSON-RPC array batches falls back automatically & caches unsupported.
+    state.batch_supported.store(false, Ordering::SeqCst);
+    let fb_addrs: Vec<Address> = (600_u16..=609).map(numbered_address).collect();
+    state.reset_counters();
+    let fb_res = client
+        .get_codes_pinned_batch(&header, &fb_addrs, 4)
+        .await
+        .unwrap();
+    assert_eq!(fb_res.len(), 10);
+    assert!(!client.is_json_rpc_batch_supported(chain));
+    assert_eq!(state.code_items.load(Ordering::SeqCst), 10);
+
+    // Subsequent call skips batching directly (1 canonical check + 5 single POSTs = 6 HTTP POSTs).
+    let next_addrs: Vec<Address> = (620_u16..=624).map(numbered_address).collect();
+    state.reset_counters();
+    let next_res = client
+        .get_codes_pinned_batch(&header, &next_addrs, 4)
+        .await
+        .unwrap();
+    assert_eq!(next_res.len(), 5);
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn fetch_snapshot_headers_batch_batches_deduplicates_validates_and_falls_back() {
+    let chain = Chain::Base;
+    let mut state_inner = BatchFaultServerState::new();
+    state_inner.missing_block = 999_999;
+    state_inner.mismatch_block = 888_888;
+    let state = Arc::new(state_inner);
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+
+    // 1. Empty slice issues zero HTTP requests.
+    state.reset_counters();
+    let empty = client
+        .fetch_snapshot_headers_batch(chain, &[])
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 0);
+
+    // 2. 150 unique blocks (unsorted with duplicates) -> 2 JSON-RPC array batch HTTP POSTs!
+    let mut blocks: Vec<u64> = (10_000_u64..10_150).rev().collect();
+    blocks.push(10_000);
+    blocks.push(10_075);
+    state.reset_counters();
+    let headers = client
+        .fetch_snapshot_headers_batch(chain, &blocks)
+        .await
+        .unwrap();
+    assert_eq!(headers.len(), 150);
+    assert_eq!(
+        state.http_posts.load(Ordering::SeqCst),
+        2,
+        "150 headers must pack into 2 JSON-RPC batches (100 + 50)"
+    );
+    assert_eq!(state.header_items.load(Ordering::SeqCst), 150);
+    for blk in 10_000_u64..10_150 {
+        let hdr = headers.get(&blk).unwrap();
+        assert_eq!(hdr.block_number, blk);
+        assert_eq!(hdr.block_hash, hash_for_block(blk));
+    }
+
+    // 3. Missing block fails closed with BlockNotFound.
+    let missing_err = client
+        .fetch_snapshot_headers_batch(chain, &[10_001, 999_999, 10_002])
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_err, RpcError::BlockNotFound { .. }));
+
+    // 4. Mismatched height fails closed with BlockContextMismatch.
+    let mismatch_err = client
+        .fetch_snapshot_headers_batch(chain, &[10_001, 888_888, 10_002])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        mismatch_err,
+        RpcError::BlockContextMismatch { block: 888_888, .. }
+    ));
+
+    // 5. Batch-unsupported fallback returns exact map cleanly and caches unsupported flag.
+    state.batch_supported.store(false, Ordering::SeqCst);
+    let fb_blocks: Vec<u64> = (20_000_u64..20_012).collect();
+    state.reset_counters();
+    let fb_headers = client
+        .fetch_snapshot_headers_batch(chain, &fb_blocks)
+        .await
+        .unwrap();
+    assert_eq!(fb_headers.len(), 12);
+    assert!(!client.is_json_rpc_batch_supported(chain));
+    assert_eq!(state.header_items.load(Ordering::SeqCst), 12);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end fault injection matrix across EOF/502/503/504/429 plus non-retry proof for eth_sendRawTransaction and canonicality"
+)]
+async fn idempotent_reads_recover_from_eof_and_transient_http_faults_while_writes_never_retry() {
+    assert_eq!(
+        DEFAULT_ERPC_POOL_IDLE_TIMEOUT,
+        std::time::Duration::from_secs(45)
+    );
+    assert_eq!(
+        DEFAULT_ERPC_TCP_KEEPALIVE,
+        std::time::Duration::from_secs(30)
+    );
+
+    let chain = Chain::EthereumMainnet;
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url.clone()).unwrap();
+
+    // Warm pooled keep-alive socket and acquire canonical header.
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    for (idx, fault) in [
+        FaultScript::DropSocketOnce,
+        FaultScript::Http502Once,
+        FaultScript::Http503Once,
+        FaultScript::Http504Once,
+        FaultScript::Http429Once,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = u16::try_from(idx + 1).unwrap();
+
+        // fetch_snapshot_header
+        state.reset_counters();
+        state.set_fault(fault, 1);
+        let h = client
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Number(21_000_100 + u64::from(tag)))
+            .await
+            .unwrap();
+        assert_eq!(h.block_number, 21_000_100 + u64::from(tag));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+
+        // fetch_snapshot_headers_batch (must recover AND keep batch_supported = true!)
+        state.reset_counters();
+        state.set_fault(fault, 1);
+        let batch_h = client
+            .fetch_snapshot_headers_batch(chain, &[21_000_200, 21_000_201, 21_000_202])
+            .await
+            .unwrap();
+        assert_eq!(batch_h.len(), 3);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+
+        // eth_call_pinned
+        state.reset_counters();
+        state.set_fault(fault, 1);
+        let call_ret = client
+            .eth_call_pinned(
+                &header,
+                numbered_address(100 + tag),
+                Bytes::from_static(&[1, 2, 3, 4]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(U256::from_be_slice(&call_ret), U256::from(42_u64));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+
+        // get_code_pinned
+        state.reset_counters();
+        state.set_fault(fault, 1);
+        let code_ret = client
+            .get_code_pinned(&header, numbered_address(200 + tag))
+            .await
+            .unwrap();
+        assert_eq!(code_ret.len(), 4);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+
+        // get_codes_pinned_batch (keeps batch_supported = true!)
+        state.reset_counters();
+        state.set_fault(fault, 1);
+        let base_id = 300 + tag * 10;
+        let code_batch = client
+            .get_codes_pinned_batch(
+                &header,
+                &[
+                    numbered_address(base_id),
+                    numbered_address(base_id + 1),
+                    numbered_address(base_id + 2),
+                ],
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(code_batch.len(), 3);
+        assert!(client.is_json_rpc_batch_supported(chain));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 3);
+
+        // get_balance_pinned & get_storage_at_pinned
+        state.reset_counters();
+        state.set_fault(fault, 1);
+        let bal = client
+            .get_balance_pinned(&header, numbered_address(400 + tag))
+            .await
+            .unwrap();
+        assert_eq!(bal, U256::from(0x1234_u64));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+
+        state.reset_counters();
+        state.set_fault(fault, 1);
+        let slot = client
+            .get_storage_at_pinned(&header, numbered_address(500 + tag), U256::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(slot, B256::repeat_byte(0x5a));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+
+        // get_logs_adaptive
+        state.reset_counters();
+        state.set_fault(fault, 1);
+        let logs = client
+            .get_logs_adaptive(&LogScanRequest::new(chain, 1_000, 1_010))
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 0);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 2);
+    }
+
+    // Safety invariant 1: write methods (eth_sendRawTransaction, eth_sendBundle, eth_cancelBundle)
+    // over build_strict_erpc_http_client NEVER retry across EOF / 502 / 503 / 504 / 429!
+    let raw_http = build_strict_erpc_http_client().unwrap();
+    let tx_client = alloy_rpc_client::RpcClient::new_http_with_client(raw_http, url);
+    for write_method in [
+        "eth_sendRawTransaction",
+        "eth_sendBundle",
+        "eth_cancelBundle",
+    ] {
+        for fault in [
+            FaultScript::DropSocketOnce,
+            FaultScript::Http502Once,
+            FaultScript::Http503Once,
+            FaultScript::Http504Once,
+            FaultScript::Http429Once,
+        ] {
+            state.reset_counters();
+            state.set_fault(fault, 1);
+            let res: Result<B256, _> = tx_client
+                .request(
+                    write_method,
+                    (alloy_primitives::Bytes::from_static(&[0x02, 0xc0]),),
+                )
+                .await;
+            assert!(res.is_err(), "{write_method} must fail on fault {fault:?}");
+            assert_eq!(
+                state.http_posts.load(Ordering::SeqCst),
+                1,
+                "{write_method} MUST NEVER be retried on fault {fault:?}"
+            );
+        }
+    }
+
+    // Safety invariant 2: canonicality mismatch fails closed immediately with 1 attempt!
+    state.set_fault(FaultScript::None, 0);
+    state.force_non_canonical.store(true, Ordering::SeqCst);
+    state.reset_counters();
+    let reorg_err = client
+        .eth_call_pinned(
+            &header,
+            numbered_address(999),
+            Bytes::from_static(&[1, 2, 3, 4]),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(reorg_err, RpcError::ReorgDetected { .. }));
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn multicall3_breadth_first_split_runs_concurrent_waves_and_shares_learned_cap() {
+    let chain = Chain::Base;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let rpc_calls = Arc::new(AtomicUsize::new(0));
+
+    let (url, _) = spawn_async_scripted_erpc(chain, {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        let rpc_calls = Arc::clone(&rpc_calls);
+        move |id, method, params| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let rpc_calls = Arc::clone(&rpc_calls);
+            async move {
+                assert_eq!(method, "eth_call");
+                rpc_calls.fetch_add(1, Ordering::SeqCst);
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                let data_hex = params
+                    .first()
+                    .and_then(|tx| tx.get("input").or_else(|| tx.get("data")))
+                    .and_then(Value::as_str)
+                    .unwrap();
+                let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap();
+                let batch = aggregate3Call::abi_decode(&raw).unwrap();
+                if batch.calls.len() > 64 {
+                    return rpc_error(&id, -32005, "gas required exceeds allowance");
+                }
+                let results: Vec<Result3> = batch
+                    .calls
+                    .iter()
+                    .map(|c| Result3 {
+                        success: true,
+                        returnData: c.callData.clone(),
+                    })
+                    .collect();
+                rpc_result(
+                    &id,
+                    json!(format!(
+                        "0x{}",
+                        hex::encode(aggregate3Call::abi_encode_returns(&results))
+                    )),
+                )
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = gas_quote_header(chain);
+
+    // 1. Single 250-call batch splits breadth-first concurrently across waves (max_in_flight >= 2)
+    //    and restores exact 1:1 ordering.
+    let calls_250: Vec<MulticallRequest> = (0_u32..250)
+        .map(|i| {
+            MulticallRequest::allow_failure(
+                Address::repeat_byte(0x42),
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+            )
+        })
+        .collect();
+    let out_250 = client.multicall3_pinned(&header, &calls_250).await.unwrap();
+    assert_eq!(out_250.len(), 250);
+    for (idx, (req, res)) in calls_250.iter().zip(out_250.iter()).enumerate() {
+        assert!(res.succeeded, "call {idx} failed");
+        assert_eq!(res.return_data, req.call_data, "order mismatch at {idx}");
+    }
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) >= 2,
+        "BFS split waves must execute concurrently (observed max_in_flight={})",
+        max_in_flight.load(Ordering::SeqCst)
+    );
+
+    // 2. Sibling 250-call chunks (1,000 calls = 4x250) at max_concurrency=2 share the learned
+    //    safe cap so later chunks pre-split without repeating doomed 250-call / 125-call RPCs!
+    rpc_calls.store(0, Ordering::SeqCst);
+    let splits_before = client.telemetry().multicall_chunk_splits;
+    let calls_1000: Vec<MulticallRequest> = (0_u32..1000)
+        .map(|i| {
+            MulticallRequest::allow_failure(
+                Address::repeat_byte(0x42),
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+            )
+        })
+        .collect();
+    let out_1000 = client
+        .multicall3_pinned_concurrent(&header, &calls_1000, 2)
+        .await
+        .unwrap();
+    assert_eq!(out_1000.len(), 1000);
+    for (idx, (req, res)) in calls_1000.iter().zip(out_1000.iter()).enumerate() {
+        assert!(res.succeeded, "call {idx} failed");
+        assert_eq!(res.return_data, req.call_data, "order mismatch at {idx}");
+    }
+    let total_rpc = rpc_calls.load(Ordering::SeqCst);
+    let new_splits = client.telemetry().multicall_chunk_splits - splits_before;
+    // Without learned-cap sharing, 4x250 chunks would require 4*7=28 RPCs and 4*3=12 splits.
+    // With learned-cap sharing at concurrency=2: Wave 0 fails 2x250 (2 skipped), Wave 1 fails
+    // 2x125 (6 skipped), Wave 2 runs 16x(62..63) -> 20 RPCs and 4 splits!
+    assert!(
+        total_rpc <= 22,
+        "learned cap should avoid doomed sibling RPCs (expected <= 22, got {total_rpc})"
+    );
+    assert!(
+        new_splits <= 6,
+        "learned cap should avoid redundant sibling splits (expected <= 6, got {new_splits})"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline keep-alive mock RPC server reproducing mixed retryable + payload-limit batch responses"
+)]
+async fn get_codes_pinned_batch_preserves_earlier_retryable_fallbacks_when_later_item_hits_payload_limit()
+ {
+    let chain = Chain::EthereumMainnet;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let [a1, a2, a3, a4, a5, a6, a7] = [1_u16, 2, 3, 4, 5, 6, 7].map(numbered_address);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((name, val)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = val.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+
+                    let code_reply = |item: &Value| {
+                        let id = item.get("id").cloned().unwrap_or(Value::Null);
+                        let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                        let params = item
+                            .get("params")
+                            .and_then(Value::as_array)
+                            .map_or(&[][..], Vec::as_slice);
+                        if method == "eth_getBlockByNumber" {
+                            return build_mock_rpc_response(&id, method, params);
+                        }
+                        let addr: Address = params
+                            .first()
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(Address::ZERO);
+                        let lo = *addr.as_slice().get(19).unwrap_or(&0);
+                        rpc_result(&id, json!(format!("0x608000{lo:02x}")))
+                    };
+
+                    let resp_json = req.as_array().map_or_else(
+                        || code_reply(&req),
+                        |arr| {
+                            if arr.len() == 4 {
+                                // Item 0 returns retryable header lag (queued into single_fallbacks)
+                                // BEFORE Item 1 hits a payload-limit error while resolved is empty!
+                                Value::Array(
+                                    arr.iter()
+                                        .enumerate()
+                                        .map(|(idx, item)| {
+                                            let id = item.get("id").cloned().unwrap_or(Value::Null);
+                                            if idx == 0 {
+                                                rpc_error(&id, -32000, "header not found")
+                                            } else {
+                                                rpc_error(&id, -32005, "payload too large")
+                                            }
+                                        })
+                                        .collect(),
+                                )
+                            } else if arr.len() == 3 {
+                                // Item 0 succeeds, Item 1 hits payload limit mid-batch, Item 2 succeeds.
+                                Value::Array(
+                                    arr.iter()
+                                        .enumerate()
+                                        .map(|(idx, item)| {
+                                            if idx == 1 {
+                                                let id =
+                                                    item.get("id").cloned().unwrap_or(Value::Null);
+                                                rpc_error(&id, -32005, "payload too large")
+                                            } else {
+                                                code_reply(item)
+                                            }
+                                        })
+                                        .collect(),
+                                )
+                            } else {
+                                Value::Array(arr.iter().map(code_reply).collect())
+                            }
+                        },
+                    );
+                    let payload = resp_json.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    // Case 1: earlier retryable error + later payload-limit error must restore ALL 4 addresses.
+    let res4 = client
+        .get_codes_pinned_batch(&header, &[a1, a2, a3, a4], 4)
+        .await
+        .unwrap();
+    assert_eq!(res4.len(), 4, "every requested address must be preserved");
+    for (addr, tag) in [(a1, 1_u8), (a2, 2), (a3, 3), (a4, 4)] {
+        assert_eq!(
+            res4.get(&addr).unwrap().as_ref(),
+            &[0x60, 0x80, 0x00, tag],
+            "missing or mismatched bytecode for address {addr}"
+        );
+    }
+
+    // Case 2: mid-batch payload limit after an earlier resolved item recovers via single fallback.
+    let res3 = client
+        .get_codes_pinned_batch(&header, &[a5, a6, a7], 4)
+        .await
+        .unwrap();
+    assert_eq!(res3.len(), 3, "mid-batch payload-limit item must recover");
+    for (addr, tag) in [(a5, 5_u8), (a6, 6), (a7, 7)] {
+        assert_eq!(res3.get(&addr).unwrap().as_ref(), &[0x60, 0x80, 0x00, tag]);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline keep-alive mock RPC server measuring peak concurrent fallback HTTP calls across 400 addresses"
+)]
+async fn get_codes_pinned_batch_shares_concurrency_budget_across_all_fallback_chunks() {
+    let chain = Chain::EthereumMainnet;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let in_flight_srv = Arc::clone(&in_flight);
+    let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let in_flight = Arc::clone(&in_flight_srv);
+            let max_in_flight = Arc::clone(&max_in_flight_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((name, val)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = val.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+
+                    let is_canonical_check = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m == "eth_getBlockByNumber");
+                    if !is_canonical_check {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+
+                    let resp_json = if req.is_array() {
+                        rpc_error(&Value::Null, -32600, "batch requests are not supported")
+                    } else {
+                        let id = req.get("id").cloned().unwrap_or(Value::Null);
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let params = req
+                            .get("params")
+                            .and_then(Value::as_array)
+                            .map_or(&[][..], Vec::as_slice);
+                        if method == "eth_getCode" {
+                            let addr: Address = params
+                                .first()
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(Address::ZERO);
+                            let b18 = *addr.as_slice().get(18).unwrap_or(&0);
+                            let b19 = *addr.as_slice().get(19).unwrap_or(&0);
+                            rpc_result(&id, json!(format!("0x6080{b18:02x}{b19:02x}")))
+                        } else {
+                            build_mock_rpc_response(&id, method, params)
+                        }
+                    };
+
+                    let payload = resp_json.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    // 400 unique addresses split into 4 x 100-address chunks; all 4 reject batching and fall back
+    // to single calls. Shared call_budget MUST keep peak in-flight HTTP calls <= max_concurrency=4!
+    let addrs: Vec<Address> = (1_u16..=400).map(numbered_address).collect();
+    let res = client
+        .get_codes_pinned_batch(&header, &addrs, 4)
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 400);
+    assert!(!client.is_json_rpc_batch_supported(chain));
+    for idx in 1_u16..=400 {
+        let [hi, lo] = idx.to_be_bytes();
+        assert_eq!(
+            res.get(&numbered_address(idx)).unwrap().as_ref(),
+            &[0x60, 0x80, hi, lo]
+        );
+    }
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "expected concurrent fallback execution >= 2, observed {observed_peak}"
+    );
+    assert!(
+        observed_peak <= 4,
+        "shared fallback budget MUST bound peak in-flight HTTP calls <= 4 across 400 addresses, observed {observed_peak}"
+    );
+}
+
+#[tokio::test]
+async fn multicall3_bfs_split_preserves_exact_order_and_allow_failure_semantics() {
+    let chain = Chain::Base;
+    let revert_marker: u16 = 55;
+
+    let (url, _) = spawn_async_scripted_erpc(chain, move |id, method, params| async move {
+        assert_eq!(method, "eth_call");
+        let data_hex = params
+            .first()
+            .and_then(|tx| tx.get("input").or_else(|| tx.get("data")))
+            .and_then(Value::as_str)
+            .unwrap();
+        let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap();
+        let batch = aggregate3Call::abi_decode(&raw).unwrap();
+        if batch.calls.len() > 32 {
+            return rpc_error(&id, -32005, "gas required exceeds allowance");
+        }
+        let mut results = Vec::with_capacity(batch.calls.len());
+        for c in &batch.calls {
+            let hi = *c.callData.first().unwrap_or(&0);
+            let lo = *c.callData.get(1).unwrap_or(&0);
+            let slot = u16::from_be_bytes([hi, lo]);
+            if slot == revert_marker && !c.allowFailure {
+                return rpc_error(&id, 3, "execution reverted: strict multicall slot reverted");
+            }
+            if c.allowFailure && slot.is_multiple_of(5) {
+                results.push(Result3 {
+                    success: false,
+                    returnData: alloy_primitives::Bytes::from(vec![0xde, 0xad, hi, lo]),
+                });
+            } else {
+                results.push(Result3 {
+                    success: true,
+                    returnData: alloy_primitives::Bytes::from(vec![
+                        u8::from(c.allowFailure),
+                        hi,
+                        lo,
+                    ]),
+                });
+            }
+        }
+        let encoded = hex::encode(aggregate3Call::abi_encode_returns(&results));
+        rpc_result(&id, json!(format!("0x{encoded}")))
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let header = gas_quote_header(chain);
+
+    // 1. Mixed allowFailure=true (with soft failures) & allowFailure=false across <=32 BFS waves.
+    let mixed_calls: Vec<MulticallRequest> = (0_u16..180)
+        .map(|slot| {
+            let data = Bytes::copy_from_slice(&slot.to_be_bytes());
+            if slot.is_multiple_of(3) {
+                MulticallRequest::revert_on_failure(Address::repeat_byte(0x42), data)
+            } else {
+                MulticallRequest::allow_failure(Address::repeat_byte(0x42), data)
+            }
+        })
+        .collect();
+    let out = client
+        .multicall3_pinned(&header, &mixed_calls)
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 180);
+    for (slot_usize, res) in out.iter().enumerate() {
+        let slot = u16::try_from(slot_usize).unwrap();
+        let allow_failure = !slot.is_multiple_of(3);
+        let [hi, lo] = slot.to_be_bytes();
+        if allow_failure && slot.is_multiple_of(5) {
+            assert!(!res.succeeded, "slot {slot} expected soft failure");
+            assert_eq!(res.return_data.as_ref(), &[0xde, 0xad, hi, lo]);
+        } else {
+            assert!(res.succeeded, "slot {slot} expected success");
+            assert_eq!(
+                res.return_data.as_ref(),
+                &[u8::from(allow_failure), hi, lo],
+                "slot {slot} order or allowFailure flag corrupted across BFS split"
+            );
+        }
+    }
+
+    // 2. Strict allowFailure=false call reverting inside a split wave MUST fail closed.
+    let strict_calls: Vec<MulticallRequest> = (0_u16..80)
+        .map(|slot| {
+            let data = Bytes::copy_from_slice(&slot.to_be_bytes());
+            if slot == revert_marker {
+                MulticallRequest::revert_on_failure(Address::repeat_byte(0x42), data)
+            } else {
+                MulticallRequest::allow_failure(Address::repeat_byte(0x42), data)
+            }
+        })
+        .collect();
+    let err = client
+        .multicall3_pinned(&header, &strict_calls)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RpcError::RpcCallFailed { ref detail, .. } if detail.contains("strict multicall slot reverted")),
+        "strict allowFailure=false revert across BFS split must fail closed, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline keep-alive mock RPC server measuring peak concurrent per-item fallback recovery across 400 addresses"
+)]
+async fn get_codes_pinned_batch_shares_concurrency_budget_across_per_item_fallback_recovery() {
+    let chain = Chain::EthereumMainnet;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let single_fallback_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let in_flight_srv = Arc::clone(&in_flight);
+    let max_in_flight_srv = Arc::clone(&max_in_flight);
+    let single_fallback_srv = Arc::clone(&single_fallback_calls);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let in_flight = Arc::clone(&in_flight_srv);
+            let max_in_flight = Arc::clone(&max_in_flight_srv);
+            let single_fallback = Arc::clone(&single_fallback_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((name, val)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = val.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+
+                    let is_canonical_check = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m == "eth_getBlockByNumber");
+                    if !is_canonical_check {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+
+                    let resp_json = req.as_array().map_or_else(
+                        || {
+                            let id = req.get("id").cloned().unwrap_or(Value::Null);
+                            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                            let params = req
+                                .get("params")
+                                .and_then(Value::as_array)
+                                .map_or(&[][..], Vec::as_slice);
+                            if method == "eth_getCode" {
+                                single_fallback.fetch_add(1, Ordering::SeqCst);
+                                let addr: Address = params
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(Address::ZERO);
+                                let b18 = *addr.as_slice().get(18).unwrap_or(&0);
+                                let b19 = *addr.as_slice().get(19).unwrap_or(&0);
+                                rpc_result(&id, json!(format!("0x6080{b18:02x}{b19:02x}")))
+                            } else {
+                                build_mock_rpc_response(&id, method, params)
+                            }
+                        },
+                        |arr| {
+                            // Batching stays supported, but every item returns a retryable
+                            // lagging-replica error so all 4 chunks enter per-item single
+                            // fallback recovery concurrently.
+                            Value::Array(
+                                arr.iter()
+                                    .map(|item| {
+                                        let id = item.get("id").cloned().unwrap_or(Value::Null);
+                                        rpc_error(&id, -32000, "header not found")
+                                    })
+                                    .collect(),
+                            )
+                        },
+                    );
+
+                    let payload = resp_json.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    // 400 unique addresses split into 4 x 100-address chunks; every chunk enters per-item
+    // fallback recovery concurrently. Shared call_budget MUST keep peak in-flight <= 4!
+    let addrs: Vec<Address> = (1_u16..=400).map(numbered_address).collect();
+    let res = client
+        .get_codes_pinned_batch(&header, &addrs, 4)
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 400);
+    assert!(
+        client.is_json_rpc_batch_supported(chain),
+        "per-item retryable lag must not disable JSON-RPC batching"
+    );
+    assert_eq!(single_fallback_calls.load(Ordering::SeqCst), 400);
+    for idx in 1_u16..=400 {
+        let [hi, lo] = idx.to_be_bytes();
+        assert_eq!(
+            res.get(&numbered_address(idx)).unwrap().as_ref(),
+            &[0x60, 0x80, hi, lo]
+        );
+    }
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "expected concurrent per-item fallback recovery >= 2, observed {observed_peak}"
+    );
+    assert!(
+        observed_peak <= 4,
+        "shared fallback budget MUST bound peak in-flight HTTP calls <= 4 across per-item fallback recovery, observed {observed_peak}"
+    );
 }

@@ -113,6 +113,8 @@ pub(super) struct Inputs<'a> {
     /// Every bound NFT id claimed by any binding (managed or unmanaged) of `(type_ref, chain)`,
     /// together with the managed positions bound to it in ascending address order.
     bound_claims: HashMap<(&'a ResourceTypeRef, Chain, U256), BoundClaim<'a>>,
+    /// Lazily indexed per-spec `followed_by` dependency graphs reused across positions.
+    followed_by_graphs: HashMap<&'a ResourceTypeRef, attr::FollowedByGraph<'a>>,
 }
 
 impl<'a> Inputs<'a> {
@@ -154,6 +156,7 @@ impl<'a> Inputs<'a> {
             specs,
             touched: Touched::new(records),
             bound_claims,
+            followed_by_graphs: HashMap::new(),
         }
     }
 
@@ -190,7 +193,7 @@ impl<'a> Inputs<'a> {
 /// Classifies the position at `address`, desired as `desired` (if it is), by the lifecycle
 /// table.
 pub(super) fn classify(
-    inputs: &Inputs<'_>,
+    inputs: &mut Inputs<'_>,
     address: &ResourceAddress,
     desired: Option<&DesiredResource>,
     binding: Option<&BindingRecord>,
@@ -456,7 +459,7 @@ fn unbound_ids(
 /// A rule that blocks the whole position still travels with the custody, so an exposed position
 /// keeps its custody entry (and its harvest stays blocked) whatever else is wrong with it.
 fn converge(
-    inputs: &Inputs<'_>,
+    inputs: &mut Inputs<'_>,
     desired: &DesiredResource,
     binding: &BindingRecord,
     observation: &ResourceObservation,
@@ -464,10 +467,17 @@ fn converge(
 ) -> Verdict {
     let outcome = inputs.unshared(binding).and_then(|()| {
         let spec = inputs.spec(&desired.type_ref)?;
-        attr::identity_mismatch(desired, spec, observation)?.map_or_else(
-            || attr::converge(desired, spec, observation, binding),
-            |attr| replace(inputs, desired, spec, observation, attr),
-        )
+        if let Some(attr) = attr::identity_mismatch(desired, spec, observation)? {
+            replace(inputs, desired, spec, observation, attr)
+        } else {
+            attr::converge(
+                desired,
+                spec,
+                observation,
+                binding,
+                &mut inputs.followed_by_graphs,
+            )
+        }
     });
     Verdict::Changes(outcome, custody)
 }

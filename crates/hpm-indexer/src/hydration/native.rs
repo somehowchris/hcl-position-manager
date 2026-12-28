@@ -612,9 +612,11 @@ pub(super) async fn read_bancor_states(
             col_idx,
             "Bancor.collectionByPool",
         ) else {
+            let _ = hints.remove_sync(&(header.chain, network, pool));
             continue;
         };
         if collection.is_zero() {
+            let _ = hints.remove_sync(&(header.chain, network, pool));
             continue;
         }
         if let Some((hint_col, state_start)) = spec

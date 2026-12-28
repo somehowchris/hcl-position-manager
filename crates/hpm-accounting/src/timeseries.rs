@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256};
 use hpm_domain::{
-    AssetId, BlockRef, CostBasisMethod, HistoricalAnalyticsExport, HistoricalCheckpointRow,
+    AssetId, BlockRef, Chain, CostBasisMethod, HistoricalAnalyticsExport, HistoricalCheckpointRow,
     HistoricalPerformanceSummary, PositionId, SCHEMA_VERSION, ValuationCompleteness,
 };
 use hpm_kernel::{BPS_DENOMINATOR, KernelMathError, Rounding};
@@ -315,7 +315,7 @@ struct SeriesAcc {
 }
 
 impl SeriesAcc {
-    fn new(capacity: usize) -> Self {
+    fn new(checkpoint_capacity: usize, row_capacity: usize) -> Self {
         let initial = U256::from(TWR_SCALE);
         Self {
             twr_wealth: initial,
@@ -324,8 +324,8 @@ impl SeriesAcc {
             twr_state: TwrState::Uninitialized,
             prev_nav: None,
             net_external_cf: SignedU256::ZERO,
-            investor_flows: Vec::with_capacity(capacity),
-            rows: Vec::with_capacity(capacity),
+            investor_flows: Vec::with_capacity(checkpoint_capacity.saturating_add(1)),
+            rows: Vec::with_capacity(row_capacity),
         }
     }
 
@@ -534,7 +534,10 @@ pub fn build_historical_analytics_export(
     let from_unix_secs = first.block_ref.timestamp;
     let to_unix_secs = last.block_ref.timestamp;
 
-    let mut acc = SeriesAcc::new(checkpoints.len());
+    let total_rows = checkpoints.iter().fold(checkpoints.len(), |total, cp| {
+        total.saturating_add(cp.position_layers.len())
+    });
+    let mut acc = SeriesAcc::new(checkpoints.len(), total_rows);
     for (idx, cp) in checkpoints.iter().enumerate() {
         acc.process_checkpoint(idx, cp)?;
     }
@@ -2767,15 +2770,214 @@ pub fn export_historical_csv(export: &HistoricalAnalyticsExport) -> String {
     out
 }
 
-/// Renders a [`HistoricalAnalyticsExport`] into canonical deterministic JSON.
+/// Renders a [`HistoricalAnalyticsExport`] into canonical deterministic pretty-printed JSON.
+///
+/// Matches `serde_json::to_string_pretty` byte-for-byte via single-buffer direct streaming with
+/// zero per-row heap allocations.
 ///
 /// # Errors
 ///
-/// Returns [`AccountingError::Serialization`] if `serde_json` fails.
+/// Returns [`AccountingError::Serialization`] if header metadata serialization fails.
 pub fn export_historical_json(
     export: &HistoricalAnalyticsExport,
 ) -> Result<String, AccountingError> {
-    serde_json::to_string_pretty(export).map_err(|e| AccountingError::Serialization(e.to_string()))
+    const HEADER_CAPACITY: usize = 512;
+    const ROW_CAPACITY_ESTIMATE: usize = 928;
+
+    let cap =
+        HEADER_CAPACITY.saturating_add(export.series.len().saturating_mul(ROW_CAPACITY_ESTIMATE));
+    let mut out = String::with_capacity(cap);
+
+    out.push_str("{\n  \"schema_version\": ");
+    write_json_str(&mut out, &export.schema_version);
+    out.push_str(",\n  \"address\": \"");
+    let mut addr_buf = alloy_primitives::hex::Buffer::<20, true>::new();
+    out.push_str(addr_buf.format(&export.address.0));
+    out.push_str("\",\n  \"base_currency\": \"");
+    let _ = write!(&mut out, "{}", export.base_currency);
+    out.push_str("\",\n  \"cost_basis_method\": \"");
+    out.push_str(cost_basis_slug(export.cost_basis_method));
+    out.push_str("\",\n  \"from_unix_secs\": ");
+    write_u64_into(&mut out, export.from_unix_secs);
+    out.push_str(",\n  \"to_unix_secs\": ");
+    write_u64_into(&mut out, export.to_unix_secs);
+
+    let s = &export.summary;
+    out.push_str(",\n  \"summary\": {\n    \"start_nav_base_raw\": ");
+    write_json_opt_str(&mut out, s.start_nav_base_raw.as_deref());
+    out.push_str(",\n    \"end_nav_base_raw\": ");
+    write_json_opt_str(&mut out, s.end_nav_base_raw.as_deref());
+    out.push_str(",\n    \"net_external_cashflow_base_raw\": ");
+    write_json_str(&mut out, &s.net_external_cashflow_base_raw);
+    out.push_str(",\n    \"total_pnl_base_raw\": ");
+    write_json_opt_str(&mut out, s.total_pnl_base_raw.as_deref());
+    out.push_str(",\n    \"cumulative_twr_bps\": ");
+    write_json_opt_i64(&mut out, s.cumulative_twr_bps);
+    out.push_str(",\n    \"cumulative_mwr_bps\": ");
+    write_json_opt_i64(&mut out, s.cumulative_mwr_bps);
+    out.push_str(",\n    \"max_drawdown_bps\": ");
+    write_u64_into(&mut out, u64::from(s.max_drawdown_bps));
+    out.push_str("\n  },\n  \"series\": ");
+
+    if export.series.is_empty() {
+        out.push_str("[]\n}");
+        return Ok(out);
+    }
+
+    out.push_str("[\n");
+    for (idx, row) in export.series.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(",\n");
+        }
+        write_historical_row_json(&mut out, row);
+    }
+    out.push_str("\n  ]\n}");
+    Ok(out)
+}
+
+#[inline]
+fn write_historical_row_json(out: &mut String, row: &HistoricalCheckpointRow) {
+    out.push_str("    {\n      \"timestamp_unix_secs\": ");
+    write_u64_into(out, row.timestamp_unix_secs);
+    out.push_str(",\n      \"chain\": \"");
+    out.push_str(chain_json_slug(row.chain));
+    out.push_str("\",\n      \"block_number\": ");
+    write_u64_into(out, row.block_number);
+    out.push_str(",\n      \"block_hash\": \"");
+    write_b256_lower_hex(out, row.block_hash);
+    out.push_str("\",\n      \"position_id\": ");
+    write_json_opt_str(out, row.position_id.as_ref().map(PositionId::as_str));
+    out.push_str(",\n      \"protocol\": ");
+    write_json_opt_str(out, row.protocol.as_deref());
+    out.push_str(",\n      \"layer_depth\": ");
+    write_json_opt_u64(out, row.layer_depth.map(u64::from));
+    out.push_str(",\n      \"onchain_mark_base_raw\": ");
+    write_json_opt_str(out, row.onchain_mark_base_raw.as_deref());
+    out.push_str(",\n      \"swap_realizable_base_raw\": ");
+    write_json_opt_str(out, row.swap_realizable_base_raw.as_deref());
+    out.push_str(",\n      \"inefficiency_gap_bps\": ");
+    write_json_opt_u64(out, row.inefficiency_gap_bps.map(u64::from));
+    out.push_str(",\n      \"external_cashflow_base_raw\": ");
+    write_json_str(out, &row.external_cashflow_base_raw);
+    out.push_str(",\n      \"principal_base_raw\": ");
+    write_json_str(out, &row.principal_base_raw);
+    out.push_str(",\n      \"native_yield_base_raw\": ");
+    write_json_str(out, &row.native_yield_base_raw);
+    out.push_str(",\n      \"swap_fees_base_raw\": ");
+    write_json_str(out, &row.swap_fees_base_raw);
+    out.push_str(",\n      \"incentives_base_raw\": ");
+    write_json_str(out, &row.incentives_base_raw);
+    out.push_str(",\n      \"protocol_fees_base_raw\": ");
+    write_json_str(out, &row.protocol_fees_base_raw);
+    out.push_str(",\n      \"gas_fees_base_raw\": ");
+    write_json_str(out, &row.gas_fees_base_raw);
+    out.push_str(",\n      \"realized_pnl_base_raw\": ");
+    write_json_str(out, &row.realized_pnl_base_raw);
+    out.push_str(",\n      \"unrealized_pnl_base_raw\": ");
+    write_json_str(out, &row.unrealized_pnl_base_raw);
+    out.push_str(",\n      \"cumulative_twr_bps\": ");
+    write_json_opt_i64(out, row.cumulative_twr_bps);
+    out.push_str(",\n      \"cumulative_mwr_bps\": ");
+    write_json_opt_i64(out, row.cumulative_mwr_bps);
+    out.push_str(",\n      \"completeness\": \"");
+    out.push_str(completeness_slug(row.completeness));
+    out.push_str("\"\n    }");
+}
+
+#[inline]
+fn write_json_str(out: &mut String, s: &str) {
+    const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+    out.push('"');
+    let bytes = s.as_bytes();
+    let needs_escape = bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\');
+    if !needs_escape {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
+    let mut chunk_start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            0x08 => Some("\\b"),
+            0x09 => Some("\\t"),
+            0x0A => Some("\\n"),
+            0x0C => Some("\\f"),
+            0x0D => Some("\\r"),
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if idx > chunk_start
+            && let Some(clean) = s.get(chunk_start..idx)
+        {
+            out.push_str(clean);
+        }
+        if let Some(seq) = esc {
+            out.push_str(seq);
+        } else {
+            let hi = HEX_LOWER
+                .get(usize::from(b.wrapping_shr(4) & 0x0f))
+                .copied()
+                .unwrap_or(b'0');
+            let lo = HEX_LOWER
+                .get(usize::from(b & 0x0f))
+                .copied()
+                .unwrap_or(b'0');
+            let seq = [b'\\', b'u', b'0', b'0', hi, lo];
+            if let Ok(text) = core::str::from_utf8(&seq) {
+                out.push_str(text);
+            }
+        }
+        chunk_start = idx.saturating_add(1);
+    }
+    if chunk_start < s.len()
+        && let Some(tail) = s.get(chunk_start..)
+    {
+        out.push_str(tail);
+    }
+    out.push('"');
+}
+
+#[inline]
+fn write_json_opt_str(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => write_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn write_json_opt_u64(out: &mut String, val: Option<u64>) {
+    match val {
+        Some(v) => write_u64_into(out, v),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn write_json_opt_i64(out: &mut String, val: Option<i64>) {
+    match val {
+        Some(v) => write_i64_into(out, v),
+        None => out.push_str("null"),
+    }
+}
+
+const fn chain_json_slug(c: Chain) -> &'static str {
+    match c {
+        Chain::EthereumMainnet => "mainnet",
+        Chain::Base => "base",
+        Chain::Optimism => "optimism",
+        Chain::ArbitrumOne => "arbitrum",
+    }
+}
+
+const fn cost_basis_slug(m: CostBasisMethod) -> &'static str {
+    match m {
+        CostBasisMethod::Fifo => "fifo",
+        CostBasisMethod::WeightedAverage => "weighted_average",
+        CostBasisMethod::SpecificId => "specific_id",
+    }
 }
 
 const CSV_DEC_LUT: [u8; 200] = *b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
@@ -3261,6 +3463,170 @@ mod tests {
             );
             prev = cur;
             y = y.saturating_add(step);
+        }
+    }
+
+    fn sample_historical_rows() -> Vec<HistoricalCheckpointRow> {
+        vec![
+            HistoricalCheckpointRow {
+                timestamp_unix_secs: 1_700_000_000,
+                chain: Chain::EthereumMainnet,
+                block_number: 20_000_000,
+                block_hash: B256::ZERO,
+                position_id: None,
+                protocol: None,
+                layer_depth: None,
+                onchain_mark_base_raw: Some("1000000".to_owned()),
+                swap_realizable_base_raw: None,
+                inefficiency_gap_bps: None,
+                external_cashflow_base_raw: "0".to_owned(),
+                principal_base_raw: "1000000".to_owned(),
+                native_yield_base_raw: "0".to_owned(),
+                swap_fees_base_raw: "0".to_owned(),
+                incentives_base_raw: "0".to_owned(),
+                protocol_fees_base_raw: "-1".to_owned(),
+                gas_fees_base_raw: "-25000".to_owned(),
+                realized_pnl_base_raw: "0".to_owned(),
+                unrealized_pnl_base_raw: "-25001".to_owned(),
+                cumulative_twr_bps: None,
+                cumulative_mwr_bps: None,
+                completeness: ValuationCompleteness::Unavailable,
+            },
+            HistoricalCheckpointRow {
+                timestamp_unix_secs: 1_700_086_400,
+                chain: Chain::Base,
+                block_number: 20_007_200,
+                block_hash: B256::repeat_byte(0x0f),
+                position_id: Some(PositionId::new("vault\"a\\b").expect("pos id")),
+                protocol: Some("aave\nv3\t\"esc\"\\\u{0001}/α".to_owned()),
+                layer_depth: Some(0),
+                onchain_mark_base_raw: Some("1050000".to_owned()),
+                swap_realizable_base_raw: Some("1049000".to_owned()),
+                inefficiency_gap_bps: Some(9),
+                external_cashflow_base_raw: "50000".to_owned(),
+                principal_base_raw: "1050000".to_owned(),
+                native_yield_base_raw: "12345".to_owned(),
+                swap_fees_base_raw: "678".to_owned(),
+                incentives_base_raw: "90".to_owned(),
+                protocol_fees_base_raw: "-12".to_owned(),
+                gas_fees_base_raw: "-34".to_owned(),
+                realized_pnl_base_raw: "56".to_owned(),
+                unrealized_pnl_base_raw: "789".to_owned(),
+                cumulative_twr_bps: Some(-9_999),
+                cumulative_mwr_bps: Some(1_000_000),
+                completeness: ValuationCompleteness::Partial,
+            },
+            HistoricalCheckpointRow {
+                timestamp_unix_secs: 1_700_172_800,
+                chain: Chain::Optimism,
+                block_number: 20_014_400,
+                block_hash: B256::repeat_byte(0xfe),
+                position_id: Some(PositionId::new("lp_uni_v3").expect("pos id")),
+                protocol: Some("uniswap_v3".to_owned()),
+                layer_depth: Some(u8::MAX),
+                onchain_mark_base_raw: None,
+                swap_realizable_base_raw: Some("99999999999999999999999999".to_owned()),
+                inefficiency_gap_bps: Some(0),
+                external_cashflow_base_raw: "-100".to_owned(),
+                principal_base_raw: "0".to_owned(),
+                native_yield_base_raw: "0".to_owned(),
+                swap_fees_base_raw: "0".to_owned(),
+                incentives_base_raw: "0".to_owned(),
+                protocol_fees_base_raw: "0".to_owned(),
+                gas_fees_base_raw: "0".to_owned(),
+                realized_pnl_base_raw: "0".to_owned(),
+                unrealized_pnl_base_raw: "0".to_owned(),
+                cumulative_twr_bps: Some(0),
+                cumulative_mwr_bps: Some(0),
+                completeness: ValuationCompleteness::Complete,
+            },
+            HistoricalCheckpointRow {
+                timestamp_unix_secs: 1_731_536_000,
+                chain: Chain::ArbitrumOne,
+                block_number: u64::MAX,
+                block_hash: B256::repeat_byte(0xa5),
+                position_id: None,
+                protocol: None,
+                layer_depth: None,
+                onchain_mark_base_raw: Some("1250000000000".to_owned()),
+                swap_realizable_base_raw: Some("1249000000000".to_owned()),
+                inefficiency_gap_bps: Some(8),
+                external_cashflow_base_raw: "0".to_owned(),
+                principal_base_raw: "1000000000000".to_owned(),
+                native_yield_base_raw: "250000000000".to_owned(),
+                swap_fees_base_raw: "0".to_owned(),
+                incentives_base_raw: "0".to_owned(),
+                protocol_fees_base_raw: "0".to_owned(),
+                gas_fees_base_raw: "0".to_owned(),
+                realized_pnl_base_raw: "0".to_owned(),
+                unrealized_pnl_base_raw: "250000000000".to_owned(),
+                cumulative_twr_bps: Some(2_500),
+                cumulative_mwr_bps: Some(2_480),
+                completeness: ValuationCompleteness::Complete,
+            },
+        ]
+    }
+
+    #[test]
+    fn streaming_export_historical_json_matches_serde_json_pretty_byte_for_byte() {
+        let empty_export = HistoricalAnalyticsExport {
+            schema_version:
+                "1.0.0-\"quoted\"\\path/\u{0000}\u{0007}\u{0008}\t\n\u{000c}\r\u{001f}-€🚀"
+                    .to_owned(),
+            address: Address::repeat_byte(0xAB),
+            base_currency: AssetId::native(Chain::Base),
+            cost_basis_method: CostBasisMethod::SpecificId,
+            from_unix_secs: 0,
+            to_unix_secs: u64::MAX,
+            summary: HistoricalPerformanceSummary {
+                start_nav_base_raw: None,
+                end_nav_base_raw: None,
+                net_external_cashflow_base_raw: "0".to_owned(),
+                total_pnl_base_raw: None,
+                cumulative_twr_bps: None,
+                cumulative_mwr_bps: None,
+                max_drawdown_bps: 0,
+            },
+            series: Vec::new(),
+        };
+        assert_eq!(
+            export_historical_json(&empty_export).expect("streaming pretty"),
+            serde_json::to_string_pretty(&empty_export).expect("serde pretty"),
+            "empty-series JSON parity failed"
+        );
+
+        let rows = sample_historical_rows();
+        for method in [
+            CostBasisMethod::Fifo,
+            CostBasisMethod::WeightedAverage,
+            CostBasisMethod::SpecificId,
+        ] {
+            let export = HistoricalAnalyticsExport {
+                schema_version: SCHEMA_VERSION.to_owned(),
+                address: Address::from_slice(&[
+                    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76,
+                    0x54, 0x32, 0x10, 0xaa, 0xbb, 0xcc, 0xdd,
+                ]),
+                base_currency: AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0x42)),
+                cost_basis_method: method,
+                from_unix_secs: 1_700_000_000,
+                to_unix_secs: 1_731_536_000,
+                summary: HistoricalPerformanceSummary {
+                    start_nav_base_raw: Some("1000000000000".to_owned()),
+                    end_nav_base_raw: Some("1250000000000".to_owned()),
+                    net_external_cashflow_base_raw: "-50000000000".to_owned(),
+                    total_pnl_base_raw: Some("300000000000".to_owned()),
+                    cumulative_twr_bps: Some(i64::MIN),
+                    cumulative_mwr_bps: Some(i64::MAX),
+                    max_drawdown_bps: u32::MAX,
+                },
+                series: rows.clone(),
+            };
+            assert_eq!(
+                export_historical_json(&export).expect("streaming pretty"),
+                serde_json::to_string_pretty(&export).expect("serde pretty"),
+                "JSON parity failed for {method:?}"
+            );
         }
     }
 }

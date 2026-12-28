@@ -47,18 +47,26 @@ spec:
             {{- include "hpm-stack.containerSecurityContext" $ | nindent 12 }}
           resources:
             {{- toYaml $.Values.smoke.anvil.resources | nindent 12 }}
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 0
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 40
           livenessProbe:
             tcpSocket:
               port: rpc
-            initialDelaySeconds: 5
+            initialDelaySeconds: 0
             periodSeconds: 10
             timeoutSeconds: 3
           readinessProbe:
             tcpSocket:
               port: rpc
-            initialDelaySeconds: 2
-            periodSeconds: 5
+            initialDelaySeconds: 0
+            periodSeconds: 1
             timeoutSeconds: 3
+            failureThreshold: 15
           volumeMounts:
             - name: tmp
               mountPath: /tmp

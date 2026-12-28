@@ -6,8 +6,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,6 +13,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -24,6 +25,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +43,7 @@ import dev.hpm.glacier.design.GlacierAmountFormatter
 import dev.hpm.glacier.design.GlacierPillTone
 import dev.hpm.glacier.design.GlacierStatusGlyph
 import dev.hpm.glacier.design.LocalGlacierColors
+import dev.hpm.glacier.design.LocalGlacierMotionConfig
 import dev.hpm.glacier.design.LocalGlacierSpacing
 import dev.hpm.glacier.design.LocalGlacierType
 import dev.hpm.glacier.design.PrivacyRedactedText
@@ -57,7 +60,6 @@ import dev.hpm.glacier.design.glacierTestTag
  * - Clearly distinguishes requested vs [HistorySlice.completedAddress], [HistorySlice.queryStatus],
  *   and [HistorySlice.isFixtureData] (`P1-10`).
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HistoryScreen(
     slice: HistorySlice,
@@ -368,11 +370,37 @@ fun HistoryScreen(
                 }
             }
 
-            FlowRow(
+            val checkpointListState = rememberLazyListState(
+                initialFirstVisibleItemIndex = if (slice.points.isNotEmpty()) {
+                    slice.selectedPointIndex.coerceIn(0, slice.points.lastIndex)
+                } else {
+                    0
+                },
+            )
+            val motionConfig = LocalGlacierMotionConfig.current
+            LaunchedEffect(slice.selectedPointIndex, slice.points.size) {
+                val targetIndex = slice.selectedPointIndex
+                if (targetIndex in slice.points.indices) {
+                    val alreadyVisible = checkpointListState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
+                    if (!alreadyVisible) {
+                        if (motionConfig.reducedMotion) {
+                            checkpointListState.scrollToItem(targetIndex)
+                        } else {
+                            checkpointListState.animateScrollToItem(targetIndex)
+                        }
+                    }
+                }
+            }
+            LazyRow(
+                state = checkpointListState,
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                slice.points.forEachIndexed { idx, pt ->
+                itemsIndexed(
+                    items = slice.points,
+                    key = { idx, pt -> "${idx}_${pt.label}" },
+                    contentType = { _, _ -> "history_checkpoint" },
+                ) { idx, pt ->
                     val isSel = idx == slice.selectedPointIndex
                     OutlinedButton(
                         onClick = { onSelectPoint(idx) },

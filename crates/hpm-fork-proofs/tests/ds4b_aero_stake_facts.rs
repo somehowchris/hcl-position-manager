@@ -42,9 +42,10 @@
 )]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use alloy_primitives::aliases::{U48, U160};
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rpc_types_eth::TransactionReceipt;
 use alloy_sol_types::{SolCall, SolError, SolEvent};
 use hpm_domain::Bps;
@@ -62,6 +63,11 @@ use hpm_fork_proofs::{
     BlockStamp, CallOutcome, CallProbe, ChainClock, EphemeralAnvilHarness, ForkScenario,
     GateDirection, GateEvidence, ProofRole, RevertExpectation, workspace_root_dir,
 };
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+/// Bound on concurrent read-only pin/TWAP RPCs per parallel wave.
+const MAX_CONCURRENT_READS: usize = 16;
 
 /// Base's chain id, which every allocation and claim dispatch names (no paid messages on Base).
 const BASE_CHAIN_ID: u64 = 8_453;
@@ -304,11 +310,15 @@ impl Ledger {
 }
 
 /// The harness's typed reads and signed sends, failing loudly.
-struct Fork<'h> {
-    harness: &'h EphemeralAnvilHarness,
+struct Fork {
+    harness: Arc<EphemeralAnvilHarness>,
 }
 
-impl Fork<'_> {
+impl Fork {
+    fn harness_ref(&self) -> &EphemeralAnvilHarness {
+        self.harness.as_ref()
+    }
+
     /// `call` from `from`; a revert is an outcome.
     async fn call_from<C: SolCall + Sync>(
         &self,
@@ -527,40 +537,69 @@ const FIXTURE_POOLS: [&PinnedContract; 5] = [
     &base::USDC_SPCXC_CL_POOL,
 ];
 
-async fn check_pins(fork: &Fork<'_>) {
-    for pinned in STAKE_CONTRACTS.into_iter().chain(FIXTURE_POOLS) {
-        pinned
-            .check_live(fork.harness)
-            .await
-            .expect("the pinned contract's code is the pin");
-    }
-}
-
-/// `observe([1800, 0])` on every Appendix A.7 pool and fixture pool at the pin, plus the EIP-1167
-/// clone-implementation check for every A.7 row published by name (design §1.5 PR-10 erratum,
-/// revisions 5 / 5.1 / 5.2).
-async fn check_twap(fork: &Fork<'_>, ledger: &mut Ledger) {
+/// Wave 1: reads each unique pinned contract's runtime bytecode once, verifies its codehash, and
+/// reuses that same bytecode for Appendix A.7 EIP-1167 clone target verification.
+async fn verify_unique_pins_and_clones(fork: &Fork, sem: &Arc<Semaphore>) {
     let header = fork
         .harness
         .latest_header()
         .await
-        .expect("latest header for Appendix A.7 clone check");
+        .expect("latest header for pin and Appendix A.7 clone check");
+
+    let mut unique_pins: BTreeMap<Address, PinnedContract> = BTreeMap::new();
+    let mut register = |pin: PinnedContract| {
+        if let Some(prev) = unique_pins.insert(pin.address, pin) {
+            assert_eq!(
+                prev.codehash, pin.codehash,
+                "consistent codehash pin for {} / {}",
+                prev.name, pin.name
+            );
+        }
+    };
+    for pinned in STAKE_CONTRACTS.into_iter().chain(FIXTURE_POOLS) {
+        register(*pinned);
+    }
     for row in &base::APPENDIX_A7_POOLS {
         if let Some(expected_impl) = row.implementation {
-            row.contract
-                .check_live(fork.harness)
+            register(row.contract);
+            register(expected_impl);
+        }
+    }
+
+    let rpc = fork.harness.erpc();
+    let mut code_set = JoinSet::new();
+    for (&addr, &pin) in &unique_pins {
+        let permit = Arc::clone(sem)
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
+        let rpc = Arc::clone(&rpc);
+        code_set.spawn(async move {
+            let _permit = permit;
+            let code = rpc
+                .get_code_pinned_uncached(&header, addr)
                 .await
-                .expect("Appendix A.7 named pool code matches pin");
-            expected_impl
-                .check_live(fork.harness)
-                .await
-                .expect("Appendix A.7 pool implementation matches pin");
-            let code = fork
-                .harness
-                .erpc()
-                .get_code_pinned_uncached(&header, row.contract.address)
-                .await
-                .expect("read Appendix A.7 named pool runtime bytecode");
+                .expect("read pinned runtime bytecode");
+            (addr, pin, code)
+        });
+    }
+    let mut codes_by_addr = BTreeMap::new();
+    while let Some(joined) = code_set.join_next().await {
+        let (addr, pin, code) = joined.expect("pin code read joins");
+        let found = keccak256(code.as_ref());
+        assert_eq!(
+            found, pin.codehash,
+            "{} at {} has codehash {found} at block {}, not the pinned {}",
+            pin.name, pin.address, header.block_number, pin.codehash
+        );
+        codes_by_addr.insert(addr, code);
+    }
+
+    for row in &base::APPENDIX_A7_POOLS {
+        if let Some(expected_impl) = row.implementation {
+            let code = codes_by_addr
+                .get(&row.contract.address)
+                .expect("Appendix A.7 named pool bytecode read in wave 1");
             assert_eq!(
                 hpm_registry::extract_eip1167_clone_target(code.as_ref()),
                 Some(expected_impl.address),
@@ -570,6 +609,11 @@ async fn check_twap(fork: &Fork<'_>, ledger: &mut Ledger) {
             );
         }
     }
+}
+
+/// Wave 2: verifies `observe([1800, 0])` across every unique Appendix A.7 and fixture pool in
+/// parallel.
+async fn verify_twap_pools(fork: &Fork, sem: &Arc<Semaphore>, ledger: &mut Ledger) {
     let mut pools: Vec<Address> = base::APPENDIX_A7_POOLS
         .iter()
         .map(|row| row.contract.address)
@@ -582,15 +626,34 @@ async fn check_twap(fork: &Fork<'_>, ledger: &mut Ledger) {
     pools.extend(FIXTURE_POOLS.iter().map(|pool| pool.address));
     pools.sort_unstable();
     pools.dedup();
-    for pool in &pools {
-        let observed = fork
-            .read(
-                *pool,
-                &observeCall {
-                    secondsAgos: vec![TWAP_WINDOW_SECS, 0],
-                },
-            )
-            .await;
+
+    let mut twap_set = JoinSet::new();
+    for (idx, &pool) in pools.iter().enumerate() {
+        let permit = Arc::clone(sem)
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
+        let harness = Arc::clone(&fork.harness);
+        twap_set.spawn(async move {
+            let _permit = permit;
+            let observed = harness
+                .read(
+                    pool,
+                    &observeCall {
+                        secondsAgos: vec![TWAP_WINDOW_SECS, 0],
+                    },
+                )
+                .await
+                .expect("the read returns and decodes");
+            (idx, pool, observed)
+        });
+    }
+    let mut observed_by_idx = BTreeMap::new();
+    while let Some(joined) = twap_set.join_next().await {
+        let (idx, pool, observed) = joined.expect("TWAP observe read joins");
+        observed_by_idx.insert(idx, (pool, observed));
+    }
+    for (_, (pool, observed)) in observed_by_idx {
         assert_eq!(
             observed.tickCumulatives.len(),
             2,
@@ -604,10 +667,19 @@ async fn check_twap(fork: &Fork<'_>, ledger: &mut Ledger) {
     ledger.ok("observe([1800, 0]) succeeds on every example-04 and fixture pool");
 }
 
+/// Checks every pinned contract (deduplicated across stake contracts, fixture pools, Appendix A.7
+/// named pools and their EIP-1167 implementations) and `observe([1800, 0])` on every Appendix A.7
+/// and fixture pool in two bounded parallel waves, avoiding duplicate `get_code` reads.
+async fn check_pins_and_twap(fork: &Fork, ledger: &mut Ledger) {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READS));
+    verify_unique_pins_and_clones(fork, &sem).await;
+    verify_twap_pools(fork, &sem, ledger).await;
+}
+
 /// Funds the holder and the trader by signed swaps only.
-async fn fund_parties(fork: &Fork<'_>, holder: &FreshKey, trader: &FreshKey) {
+async fn fund_parties(fork: &Fork, holder: &FreshKey, trader: &FreshKey) {
     fund(
-        fork.harness,
+        fork.harness_ref(),
         holder,
         &[
             FundingLeg::Native {
@@ -642,7 +714,7 @@ async fn fund_parties(fork: &Fork<'_>, holder: &FreshKey, trader: &FreshKey) {
     .await
     .expect("the holder is funded");
     fund(
-        fork.harness,
+        fork.harness_ref(),
         trader,
         &[
             FundingLeg::Native {
@@ -663,7 +735,7 @@ async fn fund_parties(fork: &Fork<'_>, holder: &FreshKey, trader: &FreshKey) {
 }
 
 /// Spike steps 1 and 2: MAXTIME and a fresh stake at the longest accepted term.
-async fn create_stake(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) -> Stake {
+async fn create_stake(fork: &Fork, holder: &FreshKey, ledger: &mut Ledger) -> Stake {
     let me = holder.address();
     let aero = fork.balance(&base::AERO, me).await;
     let created: u128 = (aero / U256::from(2_u8)).to();
@@ -702,7 +774,7 @@ async fn create_stake(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) -
 
 /// MAXTIME: the largest week count `W*` the escrow accepts at the head, which must be the
 /// kernel's `ve_extension_weeks` there, while `W* + 1` reverts.
-async fn max_weeks(fork: &Fork<'_>, me: Address, created: u128, ledger: &mut Ledger) -> u64 {
+async fn max_weeks(fork: &Fork, me: Address, created: u128, ledger: &mut Ledger) -> u64 {
     let now = fork.head_timestamp().await;
     let floor = measured::STAKE_MAX_TERM_SECS / WEEK_SECS;
     let mut accepted = None;
@@ -741,7 +813,7 @@ async fn max_weeks(fork: &Fork<'_>, me: Address, created: u128, ledger: &mut Led
 
 /// Spike step 2's checks on a new stake; returns its end.
 async fn check_new_stake(
-    fork: &Fork<'_>,
+    fork: &Fork,
     me: Address,
     id: U256,
     created: u128,
@@ -795,7 +867,7 @@ async fn check_new_stake(
 /// Spike steps 3 and 4: one call moves the stake to Base and splits it 50 / 50; what the voter
 /// rejects inside the cooldown.
 async fn allocate_and_reject(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     stake: &mut Stake,
     ledger: &mut Ledger,
@@ -868,7 +940,7 @@ async fn allocate_and_reject(
     ledger.ok("an unsorted gauge list reverts (GaugesNotStrictlyAscending)");
 }
 
-async fn holding_ledger(fork: &Fork<'_>, id: U256) -> u128 {
+async fn holding_ledger(fork: &Fork, id: U256) -> u128 {
     fork.read(
         base::VOTER.address,
         &IVoter::allocationChainAmountsCall {
@@ -904,7 +976,7 @@ fn fee_gauges(total: u128) -> Vec<(Address, u128)> {
 /// Spike steps 5 and 6: an idle increase while the cooldown runs, the advance across the
 /// cooldown (`OpensAfter(CooldownActive)`), and the re-weight that books the addition.
 async fn increase_and_reweight(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     stake: &mut Stake,
     ledger: &mut Ledger,
@@ -952,7 +1024,7 @@ async fn increase_and_reweight(
         U256::from(measured::MAX_GAUGES),
         "at most 20 gauges"
     );
-    let clock = ChainClock::new(fork.harness).expect("a loopback clock");
+    let clock = ChainClock::new(fork.harness_ref()).expect("a loopback clock");
     let advance = clock
         .advance(
             cooldown + COOLDOWN_MARGIN_SECS,
@@ -1013,12 +1085,7 @@ async fn increase_and_reweight(
 
 /// A Makina deposit of half the holder's `NVDAc` into `yNVDAc` with a minimum-shares bound
 /// (design §10.3: does accounting go stale after a clock advance?).
-async fn makina_deposit(
-    fork: &Fork<'_>,
-    holder: &FreshKey,
-    after: &'static str,
-    ledger: &mut Ledger,
-) {
+async fn makina_deposit(fork: &Fork, holder: &FreshKey, after: &'static str, ledger: &mut Ledger) {
     let me = holder.address();
     let depositor = base::YNVDAC_DEPOSITOR.address;
     let machine = fork.read(depositor, &IMakina::machineCall {}).await;
@@ -1028,7 +1095,7 @@ async fn makina_deposit(
         "the depositor's machine is the pin"
     );
     base::YNVDAC_MACHINE
-        .check_live(fork.harness)
+        .check_live(fork.harness_ref())
         .await
         .expect("the machine's code is the pin");
     let assets = fork.balance(&base::NVDAC, me).await / U256::from(2_u8);
@@ -1103,7 +1170,7 @@ const WETH_POOL: FeePool = FeePool {
 
 /// A gauge's voting-rewards manager, as the gauge names it and the registry attests it, and the
 /// pool's gauge as the registry maps it (design §9.3, Appendix A.2).
-async fn rewards_manager(fork: &Fork<'_>, fee_pool: FeePool) -> Address {
+async fn rewards_manager(fork: &Fork, fee_pool: FeePool) -> Address {
     let gauge = fee_pool.gauge.address;
     let registered = fork
         .read(
@@ -1134,14 +1201,14 @@ async fn rewards_manager(fork: &Fork<'_>, fee_pool: FeePool) -> Address {
 }
 
 /// The pool's `sqrtPriceX96` at the head.
-async fn sqrt_price(fork: &Fork<'_>, pool: &PinnedContract) -> U256 {
+async fn sqrt_price(fork: &Fork, pool: &PinnedContract) -> U256 {
     let slot0 = fork.read(pool.address, &slot0Call {}).await;
     U256::from::<U160>(slot0.sqrtPriceX96)
 }
 
 /// The stake's unclaimed fees on `manager`, valued in USDC (the pool's `token0`) at the pool
 /// price.
-async fn earned_value(fork: &Fork<'_>, manager: Address, id: U256, fee_pool: FeePool) -> U256 {
+async fn earned_value(fork: &Fork, manager: Address, id: U256, fee_pool: FeePool) -> U256 {
     let earned = fork
         .read(
             manager,
@@ -1158,7 +1225,7 @@ async fn earned_value(fork: &Fork<'_>, manager: Address, id: U256, fee_pool: Fee
 /// The trader's round trips through one stock pool, and the fees the stake earned from them:
 /// returns the stake's allocation to the pool's gauge and the yield per unit of volume.
 async fn measure_fee_yield(
-    fork: &Fork<'_>,
+    fork: &Fork,
     trader: &FreshKey,
     stake: &Stake,
     fee_pool: FeePool,
@@ -1178,7 +1245,7 @@ async fn measure_fee_yield(
         &base::USDC,
         fee_pool.other,
     );
-    let report = trade(fork.harness, trader, &route, TRADER_ROUNDS)
+    let report = trade(fork.harness_ref(), trader, &route, TRADER_ROUNDS)
         .await
         .expect("the trader's round trips succeed");
     assert!(
@@ -1204,7 +1271,7 @@ async fn measure_fee_yield(
 /// Spike step 7 and task 10.2's measurement: a trader key's round trips through each fee pool;
 /// the stake's fees grow, and their yield per unit of volume on the stock-pool gauges is
 /// measured. No clock RPC: only signed swaps and the blocks they mine (ADR-003 C7).
-async fn trade_and_measure(fork: &Fork<'_>, trader: &FreshKey, stake: &Stake, ledger: &mut Ledger) {
+async fn trade_and_measure(fork: &Fork, trader: &FreshKey, stake: &Stake, ledger: &mut Ledger) {
     let mut measured_rows = Vec::new();
     for (fee_pool, row) in STOCK_POOLS.into_iter().zip(measured::STOCK_FEE_YIELDS) {
         assert_eq!(
@@ -1250,7 +1317,7 @@ async fn trade_and_measure(fork: &Fork<'_>, trader: &FreshKey, stake: &Stake, le
     .await;
     let manager = rewards_manager(fork, WETH_POOL).await;
     let route = TradeRoute::new(&base::METAROUTER, WETH_POOL.pool, &base::WETH9, &base::USDC);
-    let report = trade(fork.harness, trader, &route, TRADER_ROUNDS)
+    let report = trade(fork.harness_ref(), trader, &route, TRADER_ROUNDS)
         .await
         .expect("the trader's WETH round trips succeed");
     assert!(report.a_is_token0, "WETH is the WETH pool's token0");
@@ -1270,7 +1337,7 @@ async fn trade_and_measure(fork: &Fork<'_>, trader: &FreshKey, stake: &Stake, le
 /// Spike step 8 and the native-ETH fact: one claim covers every manager; the receipt says what
 /// arrived, per token; WETH arrives as native ETH.
 async fn claim(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     trader: &FreshKey,
     stake: &Stake,
@@ -1361,7 +1428,7 @@ async fn claim(
 /// `wrappedNative()` of each rewards manager: on the WETH pool's manager it is WETH9, the token
 /// its `ClaimFees` names, and on a stock pool's manager it is neither pool token, so a stock
 /// pool's fees are never taken for native ETH.
-async fn native_discriminator(fork: &Fork<'_>, managers: &[Address]) {
+async fn native_discriminator(fork: &Fork, managers: &[Address]) {
     let stock_manager = managers
         .first()
         .expect("the claim names a stock manager first");
@@ -1387,7 +1454,7 @@ async fn native_discriminator(fork: &Fork<'_>, managers: &[Address]) {
 
 /// Spike step 9: two swaps and two balance checks in one router call from an EOA, and a failing
 /// balance check that reverts the whole call.
-async fn router_batch(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) {
+async fn router_batch(fork: &Fork, holder: &FreshKey, ledger: &mut Ledger) {
     let me = holder.address();
     let router = base::METAROUTER.address;
     let aero0 = fork.balance(&base::AERO, me).await;
@@ -1466,7 +1533,7 @@ async fn router_batch(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) {
 
 /// Metarouter `V2_SWAP_EXACT_IN` (`0x08`, design §9.3 "not yet executed") with a minimum output
 /// and a balance check, through the AERO / USDC volatile pool.
-async fn v2_swap(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) {
+async fn v2_swap(fork: &Fork, holder: &FreshKey, ledger: &mut Ledger) {
     let me = holder.address();
     let router = base::METAROUTER.address;
     let pool = base::AERO_USDC_V2_POOL.address;
@@ -1515,7 +1582,7 @@ async fn v2_swap(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) {
 /// Spike step 10: the term gate is closed at the head, the advance across the term week
 /// (`OpensAfter(StakingPeriodNotInFuture)`), the extension, and the next allocation that carries
 /// the new end to the gauges.
-async fn extend_term(fork: &Fork<'_>, holder: &FreshKey, stake: &Stake, ledger: &mut Ledger) {
+async fn extend_term(fork: &Fork, holder: &FreshKey, stake: &Stake, ledger: &mut Ledger) {
     let me = holder.address();
     let now = fork.head_timestamp().await;
     let weeks = ve_extension_weeks_at(now, measured::STAKE_MAX_TERM_SECS);
@@ -1523,7 +1590,7 @@ async fn extend_term(fork: &Fork<'_>, holder: &FreshKey, stake: &Stake, ledger: 
         tokenId: stake.id,
         stakingWeeks: u48(weeks),
     };
-    let clock = ChainClock::new(fork.harness).expect("a loopback clock");
+    let clock = ChainClock::new(fork.harness_ref()).expect("a loopback clock");
     let advance = clock
         .advance(
             WEEK_SECS,
@@ -1591,7 +1658,7 @@ async fn extend_term(fork: &Fork<'_>, holder: &FreshKey, stake: &Stake, ledger: 
 /// (design §9.4 says "not `owned`"; PR-10 defect D4 corrects it). A partial deposit reverts, and
 /// a stake allocated to gauges cannot be deposited (`InsufficientChain0Allocation`, seen while
 /// exploring; not asserted).
-async fn relay_deposit(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) {
+async fn relay_deposit(fork: &Fork, holder: &FreshKey, ledger: &mut Ledger) {
     let me = holder.address();
     let relay = base::RELAY.address;
     let payments = base::RELAY_PAYMENTS_MODULE.address;
@@ -1669,33 +1736,27 @@ async fn relay_deposit(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) 
 
 /// The relay is registered: an approved factory created it, and it deposits through the pinned
 /// payments module.
-async fn check_relay(fork: &Fork<'_>) {
+async fn check_relay(fork: &Fork) {
     let relay = base::RELAY.address;
-    assert!(
-        fork.read(
-            base::RELAY_FACTORY_REGISTRY.address,
-            &IRelayFactoryRegistry::isRelayFactoryApprovedCall {
-                factory: base::RELAY_FACTORY.address
-            }
-        )
-        .await,
-        "the relay factory is approved"
+    let is_approved_call = IRelayFactoryRegistry::isRelayFactoryApprovedCall {
+        factory: base::RELAY_FACTORY.address,
+    };
+    let is_relay_call = IRelayFactory::isRelayCall { relay };
+    let (approved, is_relay, factory, vpm) = tokio::join!(
+        fork.read(base::RELAY_FACTORY_REGISTRY.address, &is_approved_call),
+        fork.read(base::RELAY_FACTORY.address, &is_relay_call),
+        fork.read(relay, &IRelay::factoryCall {}),
+        fork.read(relay, &IRelay::vpmCall {}),
     );
-    assert!(
-        fork.read(
-            base::RELAY_FACTORY.address,
-            &IRelayFactory::isRelayCall { relay }
-        )
-        .await,
-        "the factory created the relay"
-    );
+    assert!(approved, "the relay factory is approved");
+    assert!(is_relay, "the factory created the relay");
     assert_eq!(
-        fork.read(relay, &IRelay::factoryCall {}).await,
+        factory,
         base::RELAY_FACTORY.address,
         "the relay names its factory"
     );
     assert_eq!(
-        fork.read(relay, &IRelay::vpmCall {}).await,
+        vpm,
         base::RELAY_PAYMENTS_MODULE.address,
         "the relay deposits through the pinned payments module"
     );
@@ -1703,7 +1764,7 @@ async fn check_relay(fork: &Fork<'_>) {
 
 /// A fresh stake of a quarter of the holder's AERO at the longest term, on the holding ledger
 /// (nothing allocated, as a relay deposit requires). Returns its id and amount.
-async fn unallocated_stake(fork: &Fork<'_>, holder: &FreshKey) -> (U256, u128) {
+async fn unallocated_stake(fork: &Fork, holder: &FreshKey) -> (U256, u128) {
     let me = holder.address();
     let value: u128 = (fork.balance(&base::AERO, me).await / U256::from(4_u8)).to();
     fork.approve(holder, &base::AERO, base::ESCROW.address, U256::from(value))
@@ -1725,34 +1786,22 @@ async fn unallocated_stake(fork: &Fork<'_>, holder: &FreshKey) -> (U256, u128) {
 }
 
 /// The relay owns `relay_stake`, a permanent stake that grew by `value` since block `before`.
-async fn relay_stake_grew(fork: &Fork<'_>, relay_stake: U256, value: u128, before: BlockStamp) {
-    let staked_before = fork
-        .harness
-        .read_at(
-            base::ESCROW.address,
-            &IEscrow::stakedCall {
-                tokenId: relay_stake,
-            },
-            before,
-        )
-        .await
-        .expect("the relay's stake before the deposit");
-    let staked_after = fork
-        .read(
-            base::ESCROW.address,
-            &IEscrow::stakedCall {
-                tokenId: relay_stake,
-            },
-        )
-        .await;
+async fn relay_stake_grew(fork: &Fork, relay_stake: U256, value: u128, before: BlockStamp) {
+    let staked_call = IEscrow::stakedCall {
+        tokenId: relay_stake,
+    };
+    let owner_call = IEscrow::ownerOfCall {
+        tokenId: relay_stake,
+    };
+    let (staked_before, staked_after, owner) = tokio::join!(
+        fork.harness
+            .read_at(base::ESCROW.address, &staked_call, before),
+        fork.read(base::ESCROW.address, &staked_call),
+        fork.read(base::ESCROW.address, &owner_call),
+    );
+    let staked_before = staked_before.expect("the relay's stake before the deposit");
     assert_eq!(
-        fork.read(
-            base::ESCROW.address,
-            &IEscrow::ownerOfCall {
-                tokenId: relay_stake
-            }
-        )
-        .await,
+        owner,
         base::RELAY.address,
         "the relay owns the stake it compounds"
     );
@@ -1781,7 +1830,9 @@ async fn stake_facts_hold_from_fresh_keys_on_the_pinned_fork() {
         EphemeralAnvilHarness::spawn(scenario.launch_config().expect("a base-anvil build"))
             .await
             .expect("the pinned base-anvil fork starts and serves its pin");
-    let fork = Fork { harness: &harness };
+    let fork = Fork {
+        harness: Arc::new(harness),
+    };
     assert_eq!(
         fork.head_timestamp().await,
         BASE_DENIM_PIN_TIMESTAMP,
@@ -1792,8 +1843,7 @@ async fn stake_facts_hold_from_fresh_keys_on_the_pinned_fork() {
     let trader = FreshKey::generate(ProofRole::Trader).expect("a fresh trader");
     assert_ne!(holder.address(), trader.address(), "two fresh keys");
 
-    check_pins(&fork).await;
-    check_twap(&fork, &mut ledger).await;
+    check_pins_and_twap(&fork, &mut ledger).await;
     fund_parties(&fork, &holder, &trader).await;
     let mut stake = create_stake(&fork, &holder, &mut ledger).await;
     allocate_and_reject(&fork, &holder, &mut stake, &mut ledger).await;

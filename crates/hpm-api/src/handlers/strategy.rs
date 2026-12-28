@@ -72,7 +72,9 @@ use crate::handlers::portfolio::is_strictly_loopback_url;
 use crate::handlers::{extract_trace_id, parse_b256_hex, parse_evm_address};
 use crate::metrics::SimGuardOutcome;
 use crate::state::{
-    ApiState, CachedExecution, CachedPlan, LatestReviewRecord, LoopbackForkDbError,
+    ApiState, CachedCompileArtifact, CachedExecution, CachedPlan, CompileCacheKey,
+    LatestReviewRecord, LoopbackForkDbError, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode,
+    input_bindings_bytes, outcome_has_live_file_dependencies,
 };
 use crate::telemetry::{AuthenticatedSession, TraceContext, ZeroCustodyVerified, now_unix_ms};
 
@@ -103,9 +105,116 @@ const DEFAULT_SIM_SENDER: Address = address!("0x7a93c4e28b1f6d045e39a7c12d84f06b
 const DEFAULT_SIM_COINBASE: Address = address!("0x4d18f7b02c95e3a618d40f2b7c6e91a38504d2f9");
 const LOCAL_SIM_GUARD: Address = address!("0x5c84d2a93f17e6b084a29c51d7f30e68b421a9c7");
 
-/// Stage-1 HCL compilation endpoint (`POST /v1/compile`).
-///
-/// Compiles strategy HCL via the verified `ADR-025` `ProtocolModuleRegistry` + `hpm-hcl`,
+fn json_bytes_ok_response(bytes: Bytes) -> Response {
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+fn compile_and_cache_json(
+    state: &ApiState,
+    cache_key: Option<CompileCacheKey>,
+    req: CompileRequest,
+    mode: CompileMode,
+) -> Bytes {
+    let path = req.path.as_deref().unwrap_or("strategy.hcl");
+    let render_mode = if req.render_miette {
+        MietteRenderMode::UnicodeNoColor
+    } else {
+        MietteRenderMode::Disabled
+    };
+    let bindings_bytes = input_bindings_bytes(&req.input_bindings);
+    let outcome = if req.input_bindings.is_empty() {
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            state.base_compile_options(mode),
+        )
+    } else {
+        let opts = state.compile_options_with_bindings(mode, req.input_bindings);
+        compile_str(
+            path,
+            req.source.as_str(),
+            Some(state.runtime().registry()),
+            &opts,
+        )
+    };
+
+    let contracts_dir = state.base_compile_options(mode).contracts_dir.as_deref();
+    let live_file_dep =
+        outcome_has_live_file_dependencies(&outcome, req.source.as_str(), contracts_dir);
+    let Some(cache_key) = cache_key.filter(|_| !live_file_dep) else {
+        let rendered = if render_mode == MietteRenderMode::UnicodeNoColor
+            && !outcome.diagnostics.diagnostics.is_empty()
+        {
+            SourceFile::new(FileId(0), path, req.source.as_str())
+                .ok()
+                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
+        } else {
+            None
+        };
+        let resp = CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered);
+        return serde_json::to_vec(&resp).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+    };
+
+    if let Some(existing) = state.get_cached_compile(&cache_key) {
+        if render_mode == MietteRenderMode::UnicodeNoColor {
+            if let Some(already) = existing.miette_json_bytes() {
+                return already;
+            }
+            let src = req.source.as_str();
+            let rendered = if outcome.diagnostics.diagnostics.is_empty() {
+                None
+            } else {
+                SourceFile::new(FileId(0), path, src).ok().map(|sf| {
+                    render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor)
+                })
+            };
+            let resp_m = CompileResponse::from_outcome(&outcome, src, rendered);
+            let bytes =
+                serde_json::to_vec(&resp_m).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+            return state.attach_compile_miette_json(&cache_key, bytes);
+        }
+        return Bytes::clone(&existing.response_no_miette_json);
+    }
+
+    if req.source.len().saturating_add(bindings_bytes) > MAX_COMPILE_CACHE_ENTRY_BYTES {
+        let rendered = if render_mode == MietteRenderMode::UnicodeNoColor
+            && !outcome.diagnostics.diagnostics.is_empty()
+        {
+            SourceFile::new(FileId(0), path, req.source.as_str())
+                .ok()
+                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
+        } else {
+            None
+        };
+        let resp = CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered);
+        return serde_json::to_vec(&resp).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+    }
+
+    let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+        outcome,
+        path,
+        req.source.as_str(),
+        bindings_bytes,
+        render_mode,
+    ));
+    let out_bytes = if render_mode == MietteRenderMode::UnicodeNoColor {
+        artifact
+            .miette_json_bytes()
+            .unwrap_or_else(|| Bytes::clone(&artifact.response_no_miette_json))
+    } else {
+        Bytes::clone(&artifact.response_no_miette_json)
+    };
+    let _ = state.insert_cached_compile(cache_key, artifact);
+    out_bytes
+}
+
+/// Compiles an HCL strategy via `POST /v1/compile`,
 /// returning `ProgramId`, structured `miette`-compatible diagnostics with spans, positions,
 /// IR actions, and concrete `contract_calls`.
 ///
@@ -125,10 +234,13 @@ const LOCAL_SIM_GUARD: Address = address!("0x5c84d2a93f17e6b084a29c51d7f30e68b42
 pub async fn post_compile(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
     Json(req): Json<CompileRequest>,
-) -> Result<Json<CompileResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let started = Instant::now();
     let trace_id = extract_trace_id(ext.as_ref());
+    let session_key =
+        session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let instance = String::from("/v1/compile");
 
     if req.source.trim().is_empty() {
@@ -142,6 +254,34 @@ pub async fn post_compile(
     }
 
     let mode = parse_compile_mode(req.mode.as_deref(), &instance, &trace_id)?;
+    let path_str = req.path.as_deref().unwrap_or("strategy.hcl");
+    let cache_key =
+        (!state.compile_may_read_live_files(req.source.as_str(), &req.input_bindings, mode)).then(
+            || {
+                state.compile_cache_key(
+                    session_key.as_str(),
+                    path_str,
+                    req.source.as_str(),
+                    &req.input_bindings,
+                    mode,
+                )
+            },
+        );
+    if let Some(ref key) = cache_key
+        && let Some(cached) = state.get_cached_compile(key)
+    {
+        let maybe_bytes = if req.render_miette {
+            cached.miette_json_bytes()
+        } else {
+            Some(Bytes::clone(&cached.response_no_miette_json))
+        };
+        if let Some(bytes) = maybe_bytes {
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state.metrics().record_hcl_compile(elapsed_us);
+            return Ok(json_bytes_ok_response(bytes));
+        }
+    }
+
     let permit = state
         .acquire_cpu_permit()
         .await
@@ -152,33 +292,9 @@ pub async fn post_compile(
             trace_id: String::from(trace_id.as_str()),
         })?;
     let worker_state = state.share();
-    let compiled = tokio::task::spawn_blocking(move || {
+    let body_bytes = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let path = req.path.as_deref().unwrap_or("strategy.hcl");
-        let outcome = if req.input_bindings.is_empty() {
-            compile_str(
-                path,
-                req.source.as_str(),
-                Some(worker_state.runtime().registry()),
-                worker_state.base_compile_options(mode),
-            )
-        } else {
-            let opts = worker_state.compile_options_with_bindings(mode, req.input_bindings);
-            compile_str(
-                path,
-                req.source.as_str(),
-                Some(worker_state.runtime().registry()),
-                &opts,
-            )
-        };
-        let rendered = if req.render_miette && !outcome.diagnostics.diagnostics.is_empty() {
-            SourceFile::new(FileId(0), path, req.source.as_str())
-                .ok()
-                .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor))
-        } else {
-            None
-        };
-        CompileResponse::from_outcome(&outcome, req.source.as_str(), rendered)
+        compile_and_cache_json(&worker_state, cache_key, req, mode)
     })
     .await
     .map_err(|err| ApiError::Internal {
@@ -191,7 +307,7 @@ pub async fn post_compile(
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     state.metrics().record_hcl_compile(elapsed_us);
 
-    Ok(Json(compiled))
+    Ok(json_bytes_ok_response(body_bytes))
 }
 
 /// Flow DAG planning & convex routing endpoint (`POST /v1/plan`).
@@ -258,53 +374,114 @@ pub async fn post_plan(
             let _permit = permit;
             let state = worker_state;
             let path = req.path.as_deref().unwrap_or("strategy.hcl");
-            let (outcome, input_bindings) = if req.input_bindings.is_empty() {
-                let outcome = compile_str(
+            let bindings_bytes = input_bindings_bytes(&req.input_bindings);
+            let cache_key = (!state.compile_may_read_live_files(
+                req.source.as_str(),
+                &req.input_bindings,
+                CompileMode::Check,
+            ))
+            .then(|| {
+                state.compile_cache_key(
+                    session_key.as_str(),
                     path,
                     req.source.as_str(),
-                    Some(state.runtime().registry()),
-                    state.base_compile_options(CompileMode::Check),
-                );
-                (outcome, req.input_bindings)
+                    &req.input_bindings,
+                    CompileMode::Check,
+                )
+            });
+            // Reuse cached `Arc<CompiledProgram>` ONLY when Stage-1 emitted zero diagnostics
+            // (zero errors AND zero warnings), preserving full warning fidelity in
+            // `PlanAndRouteRequest.initial_diagnostics` without cloning `Diagnostic` values.
+            let (program, input_bindings, initial_diagnostics) = if let Some(ref key) = cache_key
+                && let Some(cached) = state.get_cached_compile(key)
+                && !cached.has_diagnostics
+                && let Some(prog) = cached.program.as_ref()
+            {
+                (Arc::clone(prog), req.input_bindings, Vec::new())
             } else {
-                let opts =
-                    state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-                let outcome = compile_str(
-                    path,
-                    req.source.as_str(),
-                    Some(state.runtime().registry()),
-                    &opts,
-                );
-                (outcome, opts.input_bindings)
+                let (outcome, input_bindings) = if req.input_bindings.is_empty() {
+                    let outcome = compile_str(
+                        path,
+                        req.source.as_str(),
+                        Some(state.runtime().registry()),
+                        state.base_compile_options(CompileMode::Check),
+                    );
+                    (outcome, req.input_bindings)
+                } else {
+                    let opts =
+                        state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+                    let outcome = compile_str(
+                        path,
+                        req.source.as_str(),
+                        Some(state.runtime().registry()),
+                        &opts,
+                    );
+                    (outcome, opts.input_bindings)
+                };
+                if outcome.diagnostics.has_errors() {
+                    return Err(ApiError::Unprocessable {
+                        diag_code: outcome
+                            .diagnostics
+                            .diagnostics
+                            .first()
+                            .map_or(DiagCode::E0001, |d| d.code),
+                        title: "HCL Compilation Failed During Planning",
+                        detail: format!(
+                            "strategy failed compilation with {} diagnostic(s)",
+                            outcome.diagnostics.diagnostics.len()
+                        ),
+                        instance,
+                        trace_id,
+                        diagnostics: outcome.diagnostics.diagnostics,
+                    });
+                }
+                let contracts_dir = state
+                    .base_compile_options(CompileMode::Check)
+                    .contracts_dir
+                    .as_deref();
+                let can_cache = cache_key.is_some()
+                    && outcome.diagnostics.diagnostics.is_empty()
+                    && !outcome_has_live_file_dependencies(
+                        &outcome,
+                        req.source.as_str(),
+                        contracts_dir,
+                    )
+                    && req.source.len().saturating_add(bindings_bytes)
+                        <= MAX_COMPILE_CACHE_ENTRY_BYTES;
+                if can_cache && let Some(key) = cache_key {
+                    let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+                        outcome,
+                        path,
+                        req.source.as_str(),
+                        bindings_bytes,
+                        MietteRenderMode::Disabled,
+                    ));
+                    let Some(prog) = artifact.program.as_ref().map(Arc::clone) else {
+                        return Err(ApiError::Unprocessable {
+                            diag_code: DiagCode::E0001,
+                            title: "HCL Compilation Produced No Program",
+                            detail: String::from("compiler returned no CompiledProgram"),
+                            instance,
+                            trace_id,
+                            diagnostics: Vec::new(),
+                        });
+                    };
+                    let _ = state.insert_cached_compile(key, artifact);
+                    (prog, input_bindings, Vec::new())
+                } else {
+                    let Some(prog) = outcome.program.map(Arc::new) else {
+                        return Err(ApiError::Unprocessable {
+                            diag_code: DiagCode::E0001,
+                            title: "HCL Compilation Produced No Program",
+                            detail: String::from("compiler returned no CompiledProgram"),
+                            instance,
+                            trace_id,
+                            diagnostics: outcome.diagnostics.diagnostics,
+                        });
+                    };
+                    (prog, input_bindings, outcome.diagnostics.diagnostics)
+                }
             };
-            if outcome.diagnostics.has_errors() {
-                return Err(ApiError::Unprocessable {
-                    diag_code: outcome
-                        .diagnostics
-                        .diagnostics
-                        .first()
-                        .map_or(DiagCode::E0001, |d| d.code),
-                    title: "HCL Compilation Failed During Planning",
-                    detail: format!(
-                        "strategy failed compilation with {} diagnostic(s)",
-                        outcome.diagnostics.diagnostics.len()
-                    ),
-                    instance,
-                    trace_id,
-                    diagnostics: outcome.diagnostics.diagnostics,
-                });
-            }
-            let Some(program) = outcome.program else {
-                return Err(ApiError::Unprocessable {
-                    diag_code: DiagCode::E0001,
-                    title: "HCL Compilation Produced No Program",
-                    detail: String::from("compiler returned no CompiledProgram"),
-                    instance,
-                    trace_id,
-                    diagnostics: outcome.diagnostics.diagnostics,
-                });
-            };
-            let program = Arc::new(program);
 
             let target = if let Some(raw_backend) = req.backend.as_deref() {
                 let Some(parsed) = parse_execution_target_label(raw_backend) else {
@@ -375,7 +552,7 @@ pub async fn post_plan(
                 );
             }
 
-            let has_compile_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
+            let has_compile_diagnostics = !initial_diagnostics.is_empty();
             let planned = state
                 .runtime()
                 .plan_and_route(PlanAndRouteRequest {
@@ -393,7 +570,7 @@ pub async fn post_plan(
                         )
                     })?,
                     planner_config: Some(planner_cfg),
-                    initial_diagnostics: outcome.diagnostics.diagnostics,
+                    initial_diagnostics,
                     route_request: None,
                     pool_snapshot: None,
                 })
@@ -1422,22 +1599,6 @@ pub async fn post_simulate(
     state
         .metrics()
         .record_revm_sim(elapsed_us, spread_bps, guard_outcome);
-    let _ = state.publish_session_event(
-        session_key.as_str(),
-        "simulation.completed",
-        Some(format!("{:#x}", plan_id.0)),
-        Some(String::from(execution_id_hex.as_str())),
-        serde_json::json!({
-            "execution_id": execution_id_hex,
-            "approval_digest": approval_digest_hex,
-            "confirmation_tier": confirmation_tier,
-            "simulation_mode": simulation_mode,
-            "guard_verified_onchain": guard_verified_onchain,
-            "can_approve": !blocked,
-            "signable": signable,
-            "inefficiency_gap_bps": spread_bps
-        }),
-    );
 
     let plan_arc = Arc::new(PlanApiResponse::from_domain(
         &planned.plan.response,
@@ -1467,7 +1628,7 @@ pub async fn post_simulate(
 
     // Atomically record the latest session-scoped review snapshot for `GET /v1/review/latest`.
     state.set_latest_review(
-        session_key,
+        String::from(session_key.as_str()),
         LatestReviewRecord {
             plan: Arc::clone(&plan_arc),
             simulation: Arc::clone(&sim_response),
@@ -1476,6 +1637,24 @@ pub async fn post_simulate(
             passed: !blocked,
             recorded_at_unix_ms: now_unix_ms(),
         },
+    );
+
+    // Only now: a client that refetches the review on this event must not get the previous one.
+    let _ = state.publish_session_event(
+        session_key.as_str(),
+        "simulation.completed",
+        Some(String::from(sim_response.plan_id.as_str())),
+        Some(String::from(sim_response.execution_id.as_str())),
+        serde_json::json!({
+            "execution_id": sim_response.execution_id,
+            "approval_digest": sim_response.approval_digest,
+            "confirmation_tier": confirmation_tier,
+            "simulation_mode": simulation_mode,
+            "guard_verified_onchain": guard_verified_onchain,
+            "can_approve": !blocked,
+            "signable": signable,
+            "inefficiency_gap_bps": spread_bps
+        }),
     );
 
     Ok(Json(sim_response))
@@ -1552,6 +1731,18 @@ pub async fn get_latest_review(
     })
 }
 
+#[derive(Serialize)]
+struct DiffResponseView<'a> {
+    schema_version: &'static str,
+    program_id: &'a str,
+    to_create: usize,
+    to_update: usize,
+    to_destroy: usize,
+    unchanged: usize,
+    entries: &'a [PositionDiffEntryDto],
+    diagnostics: &'a DiagnosticEnvelopeDto,
+}
+
 /// Terraform-style live vs target state diff (`POST /v1/diff`).
 ///
 /// # Errors
@@ -1576,9 +1767,12 @@ pub async fn get_latest_review(
 pub async fn post_diff(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
     Json(req): Json<DiffRequest>,
 ) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
+    let session_key =
+        session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
     let instance = String::from("/v1/diff");
 
     if req.source.trim().is_empty() {
@@ -1606,49 +1800,119 @@ pub async fn post_diff(
     let body = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let _permit = permit;
         let path = req.path.as_deref().unwrap_or("strategy.hcl");
-        let outcome = if req.input_bindings.is_empty() {
-            compile_str(
+        let bindings_bytes = input_bindings_bytes(&req.input_bindings);
+        let cache_key = (!worker_state.compile_may_read_live_files(
+            req.source.as_str(),
+            &req.input_bindings,
+            CompileMode::Check,
+        ))
+        .then(|| {
+            worker_state.compile_cache_key(
+                session_key.as_str(),
                 path,
                 req.source.as_str(),
-                Some(worker_state.runtime().registry()),
-                worker_state.base_compile_options(CompileMode::Check),
+                &req.input_bindings,
+                CompileMode::Check,
+            )
+        });
+        let (program, cached_resp_holder, owned_diagnostics): (
+            Arc<CompiledProgram>,
+            Option<Arc<CompileResponse>>,
+            Option<DiagnosticEnvelopeDto>,
+        ) = if let Some(ref key) = cache_key
+            && let Some(cached) = worker_state.get_cached_compile(key)
+            && !cached.has_errors
+            && let Some(prog) = cached.program.as_ref()
+        {
+            (
+                Arc::clone(prog),
+                Some(Arc::clone(&cached.response_no_miette)),
+                None,
             )
         } else {
-            let opts =
-                worker_state.compile_options_with_bindings(CompileMode::Check, req.input_bindings);
-            compile_str(
-                path,
-                req.source.as_str(),
-                Some(worker_state.runtime().registry()),
-                &opts,
-            )
-        };
-        if outcome.diagnostics.has_errors() {
-            return Err(ApiError::Unprocessable {
-                diag_code: outcome
-                    .diagnostics
-                    .diagnostics
-                    .first()
-                    .map_or(DiagCode::E0001, |d| d.code),
-                title: "HCL Compilation Failed During Diff",
-                detail: format!(
-                    "target strategy failed compilation with {} diagnostic(s)",
-                    outcome.diagnostics.diagnostics.len()
-                ),
-                instance,
-                trace_id,
-                diagnostics: outcome.diagnostics.diagnostics,
-            });
-        }
-        let Some(program) = outcome.program else {
-            return Err(ApiError::Unprocessable {
-                diag_code: DiagCode::E0001,
-                title: "HCL Compilation Produced No Program",
-                detail: String::from("compiler returned no CompiledProgram"),
-                instance,
-                trace_id,
-                diagnostics: outcome.diagnostics.diagnostics,
-            });
+            let outcome = if req.input_bindings.is_empty() {
+                compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(worker_state.runtime().registry()),
+                    worker_state.base_compile_options(CompileMode::Check),
+                )
+            } else {
+                let opts = worker_state
+                    .compile_options_with_bindings(CompileMode::Check, req.input_bindings);
+                compile_str(
+                    path,
+                    req.source.as_str(),
+                    Some(worker_state.runtime().registry()),
+                    &opts,
+                )
+            };
+            if outcome.diagnostics.has_errors() {
+                return Err(ApiError::Unprocessable {
+                    diag_code: outcome
+                        .diagnostics
+                        .diagnostics
+                        .first()
+                        .map_or(DiagCode::E0001, |d| d.code),
+                    title: "HCL Compilation Failed During Diff",
+                    detail: format!(
+                        "target strategy failed compilation with {} diagnostic(s)",
+                        outcome.diagnostics.diagnostics.len()
+                    ),
+                    instance,
+                    trace_id,
+                    diagnostics: outcome.diagnostics.diagnostics,
+                });
+            }
+            let contracts_dir = worker_state
+                .base_compile_options(CompileMode::Check)
+                .contracts_dir
+                .as_deref();
+            let can_cache = cache_key.is_some()
+                && !outcome_has_live_file_dependencies(
+                    &outcome,
+                    req.source.as_str(),
+                    contracts_dir,
+                )
+                && req.source.len().saturating_add(bindings_bytes) <= MAX_COMPILE_CACHE_ENTRY_BYTES;
+            if can_cache && let Some(key) = cache_key {
+                let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+                    outcome,
+                    path,
+                    req.source.as_str(),
+                    bindings_bytes,
+                    MietteRenderMode::Disabled,
+                ));
+                let Some(prog) = artifact.program.as_ref().map(Arc::clone) else {
+                    return Err(ApiError::Unprocessable {
+                        diag_code: DiagCode::E0001,
+                        title: "HCL Compilation Produced No Program",
+                        detail: String::from("compiler returned no CompiledProgram"),
+                        instance,
+                        trace_id,
+                        diagnostics: Vec::new(),
+                    });
+                };
+                let resp_arc = Arc::clone(&artifact.response_no_miette);
+                let _ = worker_state.insert_cached_compile(key, artifact);
+                (prog, Some(resp_arc), None)
+            } else {
+                let Some(prog) = outcome.program.map(Arc::new) else {
+                    return Err(ApiError::Unprocessable {
+                        diag_code: DiagCode::E0001,
+                        title: "HCL Compilation Produced No Program",
+                        detail: String::from("compiler returned no CompiledProgram"),
+                        instance,
+                        trace_id,
+                        diagnostics: outcome.diagnostics.diagnostics,
+                    });
+                };
+                let diag_dto = DiagnosticEnvelopeDto::from_domain(
+                    &outcome.diagnostics,
+                    Some(req.source.as_str()),
+                );
+                (prog, None, Some(diag_dto))
+            }
         };
 
         let desired_targets = derive_desired_position_targets(&program);
@@ -1687,8 +1951,17 @@ pub async fn post_diff(
         }
 
         let program_id = format!("{:#x}", program.program_id.0);
-        let diagnostics =
-            DiagnosticEnvelopeDto::from_domain(&outcome.diagnostics, Some(req.source.as_str()));
+        let fallback_empty_diag = DiagnosticEnvelopeDto {
+            schema_version: String::from(SCHEMA_VERSION),
+            error_count: 0,
+            warning_count: 0,
+            diagnostics: Vec::new(),
+        };
+        let diagnostics: &DiagnosticEnvelopeDto = cached_resp_holder
+            .as_deref()
+            .map(|resp| &resp.diagnostics)
+            .or(owned_diagnostics.as_ref())
+            .unwrap_or(&fallback_empty_diag);
 
         if let Some(explicit) = req.observed_positions.as_deref() {
             let mut explicit_dedup: BTreeMap<&str, (&ObservedPositionInput, U256)> =
@@ -1734,14 +2007,14 @@ pub async fn post_diff(
                     });
                 }
             }
-            serde_json::to_vec(&DiffResponse {
-                schema_version: String::from(SCHEMA_VERSION),
-                program_id,
+            serde_json::to_vec(&DiffResponseView {
+                schema_version: SCHEMA_VERSION,
+                program_id: program_id.as_str(),
                 to_create: counts.to_create,
                 to_update: counts.to_update,
                 to_destroy: counts.to_destroy,
                 unchanged: counts.unchanged,
-                entries,
+                entries: entries.as_slice(),
                 diagnostics,
             })
             .map_err(|err| ApiError::Internal {
@@ -1816,7 +2089,7 @@ pub async fn post_diff(
                 &desired_entries,
                 &destroyed_ranges,
                 destroyed_bytes,
-                &diagnostics,
+                diagnostics,
             )
             .map_err(|err| ApiError::Internal {
                 diag_code: DiagCode::E8001,
@@ -3000,11 +3273,387 @@ fn decode_const_literal_u256(canonical_bytes: &[u8]) -> Option<U256> {
     None
 }
 
+/// Single IR action entry indexed in ascending IR node order for exact k-merge replay when
+/// non-commutative `Withdraw` clamping or `U256::MAX` addition saturation occurs.
+#[derive(Clone, Copy)]
+struct IndexedIrAction {
+    act_idx: usize,
+    is_withdraw: bool,
+    amount: U256,
+}
+
+const fn checked_add_flag(slot: &mut U256, amt: U256, overflowed: &mut bool) {
+    if let Some(sum) = slot.checked_add(amt) {
+        *slot = sum;
+    } else {
+        *slot = U256::MAX;
+        *overflowed = true;
+    }
+}
+
+/// Pre-indexed IR action sums (`O(1)` inclusion-exclusion path) and ordered action lists
+/// (exact 4-way k-merge fallback when `has_withdraw || deposit_overflowed`).
+struct DesiredIrActionIndex {
+    use_kmerge: bool,
+    deposit_by_target: std::collections::HashMap<(Chain, Address), U256>,
+    deposit_by_proto: std::collections::HashMap<(Chain, ProtocolId), U256>,
+    deposit_by_proto_target: std::collections::HashMap<(Chain, ProtocolId, Address), U256>,
+    swap_by_out_asset: std::collections::HashMap<(Chain, AssetId), U256>,
+    actions_by_target: std::collections::HashMap<(Chain, Address), Vec<IndexedIrAction>>,
+    actions_by_proto: std::collections::HashMap<(Chain, ProtocolId), Vec<IndexedIrAction>>,
+    actions_by_swap: std::collections::HashMap<(Chain, AssetId), Vec<IndexedIrAction>>,
+}
+
+impl DesiredIrActionIndex {
+    fn build(
+        program: &CompiledProgram,
+        const_u256: &std::collections::HashMap<ValueId, U256>,
+    ) -> Self {
+        use std::collections::HashMap;
+
+        let nodes = program.ir.graph.nodes();
+        let mut has_withdraw = false;
+        let mut deposit_overflowed = false;
+        let mut deposit_by_target: HashMap<(Chain, Address), U256> = HashMap::new();
+        let mut deposit_by_proto: HashMap<(Chain, ProtocolId), U256> = HashMap::new();
+        let mut deposit_by_proto_target: HashMap<(Chain, ProtocolId, Address), U256> =
+            HashMap::new();
+        let mut swap_by_out_asset: HashMap<(Chain, AssetId), U256> = HashMap::new();
+
+        for ir_node in nodes {
+            let Some(amt) = ir_node
+                .inputs
+                .iter()
+                .find_map(|vid| const_u256.get(vid).copied())
+            else {
+                continue;
+            };
+            match &ir_node.op {
+                IrOp::Deposit {
+                    protocol, target, ..
+                } => {
+                    checked_add_flag(
+                        deposit_by_target
+                            .entry((ir_node.chain, *target))
+                            .or_insert(U256::ZERO),
+                        amt,
+                        &mut deposit_overflowed,
+                    );
+                    checked_add_flag(
+                        deposit_by_proto
+                            .entry((ir_node.chain, *protocol))
+                            .or_insert(U256::ZERO),
+                        amt,
+                        &mut deposit_overflowed,
+                    );
+                    checked_add_flag(
+                        deposit_by_proto_target
+                            .entry((ir_node.chain, *protocol, *target))
+                            .or_insert(U256::ZERO),
+                        amt,
+                        &mut deposit_overflowed,
+                    );
+                }
+                IrOp::Withdraw { .. } => {
+                    has_withdraw = true;
+                }
+                IrOp::Swap { asset_out, .. } => {
+                    let s_entry = swap_by_out_asset
+                        .entry((ir_node.chain, *asset_out))
+                        .or_insert(U256::ZERO);
+                    *s_entry = s_entry.saturating_add(amt);
+                }
+                _ => {}
+            }
+        }
+
+        let use_kmerge = has_withdraw || deposit_overflowed;
+        let (actions_by_target, actions_by_proto, actions_by_swap) = if use_kmerge {
+            Self::build_ordered_action_lists(nodes, const_u256)
+        } else {
+            (HashMap::new(), HashMap::new(), HashMap::new())
+        };
+
+        Self {
+            use_kmerge,
+            deposit_by_target,
+            deposit_by_proto,
+            deposit_by_proto_target,
+            swap_by_out_asset,
+            actions_by_target,
+            actions_by_proto,
+            actions_by_swap,
+        }
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal tuple of three per-key ordered action maps built once for k-merge replay"
+    )]
+    fn build_ordered_action_lists(
+        nodes: &[hpm_execution_ir::IrNode],
+        const_u256: &std::collections::HashMap<ValueId, U256>,
+    ) -> (
+        std::collections::HashMap<(Chain, Address), Vec<IndexedIrAction>>,
+        std::collections::HashMap<(Chain, ProtocolId), Vec<IndexedIrAction>>,
+        std::collections::HashMap<(Chain, AssetId), Vec<IndexedIrAction>>,
+    ) {
+        use std::collections::HashMap;
+
+        let mut actions_by_target: HashMap<(Chain, Address), Vec<IndexedIrAction>> = HashMap::new();
+        let mut actions_by_proto: HashMap<(Chain, ProtocolId), Vec<IndexedIrAction>> =
+            HashMap::new();
+        let mut actions_by_swap: HashMap<(Chain, AssetId), Vec<IndexedIrAction>> = HashMap::new();
+
+        for (act_idx, ir_node) in nodes.iter().enumerate() {
+            let Some(amount) = ir_node
+                .inputs
+                .iter()
+                .find_map(|vid| const_u256.get(vid).copied())
+            else {
+                continue;
+            };
+            match &ir_node.op {
+                IrOp::Deposit {
+                    protocol, target, ..
+                } => {
+                    let entry = IndexedIrAction {
+                        act_idx,
+                        is_withdraw: false,
+                        amount,
+                    };
+                    actions_by_target
+                        .entry((ir_node.chain, *target))
+                        .or_default()
+                        .push(entry);
+                    actions_by_proto
+                        .entry((ir_node.chain, *protocol))
+                        .or_default()
+                        .push(entry);
+                }
+                IrOp::Withdraw { protocol, target } => {
+                    let entry = IndexedIrAction {
+                        act_idx,
+                        is_withdraw: true,
+                        amount,
+                    };
+                    actions_by_target
+                        .entry((ir_node.chain, *target))
+                        .or_default()
+                        .push(entry);
+                    actions_by_proto
+                        .entry((ir_node.chain, *protocol))
+                        .or_default()
+                        .push(entry);
+                }
+                IrOp::Swap { asset_out, .. } => {
+                    actions_by_swap
+                        .entry((ir_node.chain, *asset_out))
+                        .or_default()
+                        .push(IndexedIrAction {
+                            act_idx,
+                            is_withdraw: false,
+                            amount,
+                        });
+                }
+                _ => {}
+            }
+        }
+        (actions_by_target, actions_by_proto, actions_by_swap)
+    }
+
+    fn resolve_position(
+        &self,
+        chain: Chain,
+        addr0: Option<Address>,
+        addr1: Option<Address>,
+        protocol: Option<ProtocolId>,
+        receipt_asset: AssetId,
+    ) -> U256 {
+        if self.use_kmerge {
+            let lists: [&[IndexedIrAction]; 4] = [
+                addr0
+                    .and_then(|a| self.actions_by_target.get(&(chain, a)))
+                    .map_or(&[], Vec::as_slice),
+                addr1
+                    .and_then(|a| self.actions_by_target.get(&(chain, a)))
+                    .map_or(&[], Vec::as_slice),
+                protocol
+                    .and_then(|p| self.actions_by_proto.get(&(chain, p)))
+                    .map_or(&[], Vec::as_slice),
+                self.actions_by_swap
+                    .get(&(chain, receipt_asset))
+                    .map_or(&[], Vec::as_slice),
+            ];
+            return kmerge_indexed_ir_actions(&lists);
+        }
+
+        // Exact inclusion-exclusion over non-overflowed deposit buckets + saturating swap sum:
+        // `addr0` and `addr1` are strictly distinct (`addr1 != addr0`), and since no bucket
+        // overflowed `U256::MAX`, `deposit_by_target[a] - deposit_by_proto_target[p, a]` is exact
+        // with zero saturation loss.
+        let mut net = protocol
+            .and_then(|p| self.deposit_by_proto.get(&(chain, p)).copied())
+            .unwrap_or(U256::ZERO);
+        for addr in [addr0, addr1].into_iter().flatten() {
+            let by_target = self
+                .deposit_by_target
+                .get(&(chain, addr))
+                .copied()
+                .unwrap_or(U256::ZERO);
+            let overlap = protocol
+                .and_then(|p| self.deposit_by_proto_target.get(&(chain, p, addr)).copied())
+                .unwrap_or(U256::ZERO);
+            net = net.saturating_add(by_target.saturating_sub(overlap));
+        }
+        if let Some(&swap_amt) = self.swap_by_out_asset.get(&(chain, receipt_asset)) {
+            net = net.saturating_add(swap_amt);
+        }
+        net
+    }
+}
+
+/// Replays up to 4 sorted per-key action slices in strict ascending `act_idx` order, deduplicating
+/// identical `act_idx` entries so an IR action matching both target and protocol is applied once.
+fn kmerge_indexed_ir_actions(lists: &[&[IndexedIrAction]; 4]) -> U256 {
+    let mut cursors = [0usize; 4];
+    let mut net = U256::ZERO;
+    loop {
+        let mut next_action: Option<IndexedIrAction> = None;
+        for (slice, &cur) in lists.iter().zip(cursors.iter()) {
+            if let Some(&item) = slice.get(cur)
+                && next_action.is_none_or(|best| item.act_idx < best.act_idx)
+            {
+                next_action = Some(item);
+            }
+        }
+        let Some(action) = next_action else {
+            break;
+        };
+        for (slice, cur) in lists.iter().zip(cursors.iter_mut()) {
+            while let Some(&item) = slice.get(*cur) {
+                if item.act_idx != action.act_idx {
+                    break;
+                }
+                *cur = cur.saturating_add(1);
+            }
+        }
+        if action.is_withdraw {
+            net = net.saturating_sub(action.amount);
+        } else {
+            net = net.saturating_add(action.amount);
+        }
+    }
+    net
+}
+
+/// Distinguishes root-layer native positions (which aggregate all payable calls on the chain)
+/// from targeted positions (which only match `pool_address` / `receipt_asset`).
+#[derive(Clone, Copy)]
+enum NativeCallScope {
+    Layer0Native,
+    TargetedOnly,
+}
+
+/// Pre-indexed `O(1)` fallback sums over `program.contract_calls`.
+struct DesiredContractCallIndex {
+    call_amt_by_target: std::collections::HashMap<(Chain, Address), U256>,
+    call_uint_only_by_target: std::collections::HashMap<(Chain, Address), U256>,
+    native_value_by_chain: std::collections::HashMap<Chain, U256>,
+}
+
+impl DesiredContractCallIndex {
+    fn build(program: &CompiledProgram) -> Self {
+        use std::collections::HashMap;
+
+        let mut call_amt_by_target: HashMap<(Chain, Address), U256> =
+            HashMap::with_capacity(program.contract_calls.len());
+        let mut call_uint_only_by_target: HashMap<(Chain, Address), U256> = HashMap::new();
+        let mut native_value_by_chain: HashMap<Chain, U256> = HashMap::new();
+
+        for call in &program.contract_calls {
+            if call.native_value.is_zero() {
+                let uint_amt = call
+                    .args
+                    .iter()
+                    .find_map(|a| match a.value {
+                        CompiledCallArgValue::Uint256(v) => Some(v),
+                        _ => None,
+                    })
+                    .unwrap_or(U256::ZERO);
+                if !uint_amt.is_zero() {
+                    let e_amt = call_amt_by_target
+                        .entry((call.chain, call.target))
+                        .or_insert(U256::ZERO);
+                    *e_amt = e_amt.saturating_add(uint_amt);
+                    let e_uint = call_uint_only_by_target
+                        .entry((call.chain, call.target))
+                        .or_insert(U256::ZERO);
+                    *e_uint = e_uint.saturating_add(uint_amt);
+                }
+            } else {
+                let e_amt = call_amt_by_target
+                    .entry((call.chain, call.target))
+                    .or_insert(U256::ZERO);
+                *e_amt = e_amt.saturating_add(call.native_value);
+                let e_nat = native_value_by_chain
+                    .entry(call.chain)
+                    .or_insert(U256::ZERO);
+                *e_nat = e_nat.saturating_add(call.native_value);
+            }
+        }
+
+        Self {
+            call_amt_by_target,
+            call_uint_only_by_target,
+            native_value_by_chain,
+        }
+    }
+
+    fn resolve_position(
+        &self,
+        chain: Chain,
+        addr0: Option<Address>,
+        addr1: Option<Address>,
+        scope: NativeCallScope,
+    ) -> U256 {
+        if matches!(scope, NativeCallScope::Layer0Native) {
+            // `receipt_addr` is `None` for native assets, so `addr0 == pos.pool_address` and
+            // `addr1 == None`. Every payable call contributes `native_value` via either branch;
+            // non-payable calls on `addr0` contribute their first `Uint256` argument.
+            let native_sum = self
+                .native_value_by_chain
+                .get(&chain)
+                .copied()
+                .unwrap_or(U256::ZERO);
+            let pool_uint = addr0
+                .and_then(|a| self.call_uint_only_by_target.get(&(chain, a)).copied())
+                .unwrap_or(U256::ZERO);
+            return native_sum.saturating_add(pool_uint);
+        }
+        let mut sum = U256::ZERO;
+        for addr in [addr0, addr1].into_iter().flatten() {
+            if let Some(&amt) = self.call_amt_by_target.get(&(chain, addr)) {
+                sum = sum.saturating_add(amt);
+            }
+        }
+        sum
+    }
+}
+
 /// Derives per-position target quantities strictly from compiled HCL IR actions (`Deposit`,
 /// `Withdraw`, `Swap`, `Bridge`) and concrete `CompiledContractCall` amounts instead of a
 /// hardcoded `1e18` stub (`#588` P0 #3).
+///
+/// Runs in `O(P + N_ir + N_calls)` time via single-pass hash indexing with exact inclusion-
+/// exclusion on deposit-only portfolios and allocation-free 4-way k-merge on mixed withdraw or
+/// saturating portfolios.
 fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String, U256> {
-    let mut const_u256: BTreeMap<ValueId, U256> = BTreeMap::new();
+    if program.positions.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut const_u256: std::collections::HashMap<ValueId, U256> = std::collections::HashMap::new();
     for ir_node in program.ir.graph.nodes() {
         if let IrOp::ConstLiteral { canonical_bytes } = &ir_node.op
             && let Some(val) = decode_const_literal_u256(canonical_bytes)
@@ -3014,75 +3663,36 @@ fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String
         }
     }
 
+    let ir_index = DesiredIrActionIndex::build(program, &const_u256);
+    let mut call_index: Option<DesiredContractCallIndex> = None;
+
     let mut targets: BTreeMap<String, U256> = BTreeMap::new();
     for pos in &program.positions {
-        let mut net_target = U256::ZERO;
         let receipt_addr = match pos.receipt_asset.kind {
             AssetKind::Native => None,
             AssetKind::Erc20(addr) => Some(addr),
         };
-        let matches_addr =
-            |target: Address| pos.pool_address == Some(target) || receipt_addr == Some(target);
+        // Deduplicate `(pool_address, receipt_addr)` into at most two distinct addresses.
+        let (addr0, addr1) = match (pos.pool_address, receipt_addr) {
+            (Some(a), Some(b)) if a == b => (Some(a), None),
+            (Some(a), b) => (Some(a), b),
+            (None, b) => (b, None),
+        };
 
-        // 1. Accumulate explicit IR action amounts (`Deposit`/`Swap`/`Bridge` add, `Withdraw` subtracts).
-        for ir_node in program.ir.graph.nodes() {
-            if ir_node.chain != pos.chain {
-                continue;
-            }
-            let ir_amount = ir_node
-                .inputs
-                .iter()
-                .find_map(|vid| const_u256.get(vid).copied());
-            match &ir_node.op {
-                IrOp::Deposit {
-                    protocol, target, ..
-                } if matches_addr(*target) || pos.protocol == Some(*protocol) => {
-                    if let Some(amt) = ir_amount {
-                        net_target = net_target.saturating_add(amt);
-                    }
-                }
-                IrOp::Withdraw { protocol, target }
-                    if matches_addr(*target) || pos.protocol == Some(*protocol) =>
-                {
-                    if let Some(amt) = ir_amount {
-                        net_target = net_target.saturating_sub(amt);
-                    }
-                }
-                IrOp::Swap { asset_out, .. } if pos.receipt_asset == *asset_out => {
-                    if let Some(amt) = ir_amount {
-                        net_target = net_target.saturating_add(amt);
-                    }
-                }
-                _ => {}
-            }
-        }
+        // 1. Accumulate explicit IR action amounts (`Deposit`/`Swap` add, `Withdraw` subtracts).
+        let mut net_target =
+            ir_index.resolve_position(pos.chain, addr0, addr1, pos.protocol, pos.receipt_asset);
 
         // 2. If no IR high-level action matched, derive directly from concrete compiled `call`s.
-        if net_target.is_zero() {
-            for call in &program.contract_calls {
-                if call.chain != pos.chain {
-                    continue;
-                }
-                if matches_addr(call.target) {
-                    let call_amt = if call.native_value.is_zero() {
-                        call.args
-                            .iter()
-                            .find_map(|a| match a.value {
-                                CompiledCallArgValue::Uint256(v) => Some(v),
-                                _ => None,
-                            })
-                            .unwrap_or(U256::ZERO)
-                    } else {
-                        call.native_value
-                    };
-                    net_target = net_target.saturating_add(call_amt);
-                } else if pos.layer_depth == 0
-                    && matches!(pos.receipt_asset.kind, AssetKind::Native)
-                    && !call.native_value.is_zero()
-                {
-                    net_target = net_target.saturating_add(call.native_value);
-                }
-            }
+        if net_target.is_zero() && !program.contract_calls.is_empty() {
+            let calls = call_index.get_or_insert_with(|| DesiredContractCallIndex::build(program));
+            let scope =
+                if pos.layer_depth == 0 && matches!(pos.receipt_asset.kind, AssetKind::Native) {
+                    NativeCallScope::Layer0Native
+                } else {
+                    NativeCallScope::TargetedOnly
+                };
+            net_target = calls.resolve_position(pos.chain, addr0, addr1, scope);
         }
 
         let _ = targets.insert(String::from(pos.id.as_str()), net_target);
@@ -3101,6 +3711,626 @@ fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String
     }
 
     targets
+}
+
+#[cfg(test)]
+mod derive_desired_targets_parity_tests {
+    use super::*;
+    use hpm_domain::{ReceiptStandard, SourceSpan};
+    use hpm_execution_ir::{IrNode, NodeId, ValueId};
+    use hpm_hcl::{CompileOptions, CompiledCallArg, CompiledContractCall, CompiledPosition};
+
+    /// Verbatim quadratic reference implementation for differential parity proofs.
+    fn reference_derive_desired_position_targets(
+        program: &CompiledProgram,
+    ) -> BTreeMap<String, U256> {
+        let mut const_u256: BTreeMap<ValueId, U256> = BTreeMap::new();
+        for ir_node in program.ir.graph.nodes() {
+            if let IrOp::ConstLiteral { canonical_bytes } = &ir_node.op
+                && let Some(val) = decode_const_literal_u256(canonical_bytes)
+                && let Some(&out_val) = ir_node.outputs.first()
+            {
+                let _ = const_u256.insert(out_val, val);
+            }
+        }
+
+        let mut targets: BTreeMap<String, U256> = BTreeMap::new();
+        for pos in &program.positions {
+            let mut net_target = U256::ZERO;
+            let receipt_addr = match pos.receipt_asset.kind {
+                AssetKind::Native => None,
+                AssetKind::Erc20(addr) => Some(addr),
+            };
+            let matches_addr =
+                |target: Address| pos.pool_address == Some(target) || receipt_addr == Some(target);
+
+            for ir_node in program.ir.graph.nodes() {
+                if ir_node.chain != pos.chain {
+                    continue;
+                }
+                let ir_amount = ir_node
+                    .inputs
+                    .iter()
+                    .find_map(|vid| const_u256.get(vid).copied());
+                match &ir_node.op {
+                    IrOp::Deposit {
+                        protocol, target, ..
+                    } if matches_addr(*target) || pos.protocol == Some(*protocol) => {
+                        if let Some(amt) = ir_amount {
+                            net_target = net_target.saturating_add(amt);
+                        }
+                    }
+                    IrOp::Withdraw { protocol, target }
+                        if matches_addr(*target) || pos.protocol == Some(*protocol) =>
+                    {
+                        if let Some(amt) = ir_amount {
+                            net_target = net_target.saturating_sub(amt);
+                        }
+                    }
+                    IrOp::Swap { asset_out, .. } if pos.receipt_asset == *asset_out => {
+                        if let Some(amt) = ir_amount {
+                            net_target = net_target.saturating_add(amt);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if net_target.is_zero() {
+                for call in &program.contract_calls {
+                    if call.chain != pos.chain {
+                        continue;
+                    }
+                    if matches_addr(call.target) {
+                        let call_amt = if call.native_value.is_zero() {
+                            call.args
+                                .iter()
+                                .find_map(|a| match a.value {
+                                    CompiledCallArgValue::Uint256(v) => Some(v),
+                                    _ => None,
+                                })
+                                .unwrap_or(U256::ZERO)
+                        } else {
+                            call.native_value
+                        };
+                        net_target = net_target.saturating_add(call_amt);
+                    } else if pos.layer_depth == 0
+                        && matches!(pos.receipt_asset.kind, AssetKind::Native)
+                        && !call.native_value.is_zero()
+                    {
+                        net_target = net_target.saturating_add(call.native_value);
+                    }
+                }
+            }
+
+            let _ = targets.insert(String::from(pos.id.as_str()), net_target);
+        }
+
+        for pos in &program.positions {
+            let cur = targets.get(pos.id.as_str()).copied().unwrap_or(U256::ZERO);
+            if cur.is_zero()
+                && let Some(parent_id) = pos.parent.as_ref()
+                && let Some(&parent_amt) = targets.get(parent_id.as_str())
+                && !parent_amt.is_zero()
+            {
+                let _ = targets.insert(String::from(pos.id.as_str()), parent_amt);
+            }
+        }
+
+        targets
+    }
+
+    fn base_compiled_program() -> (CompiledProgram, IrNode) {
+        let src = r#"
+workspace "parity" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "weth_base" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+swap "seed_swap" {
+  chain            = "base"
+  asset_in         = asset.eth_base
+  asset_out        = asset.usdc_base
+  amount_in        = raw(1, asset.eth_base)
+  max_slippage_bps = bps(50)
+}
+"#;
+        let outcome = compile_str("parity.hcl", src, None, &CompileOptions::default());
+        assert!(
+            outcome.program.is_some(),
+            "seed strategy failed: {:?}",
+            outcome.diagnostics
+        );
+        let mut prog = outcome.program.expect("seed strategy compiles");
+        let template = prog
+            .ir
+            .graph
+            .nodes()
+            .first()
+            .cloned()
+            .expect("seed program has IR node");
+        prog.positions.clear();
+        prog.contract_calls.clear();
+        (prog, template)
+    }
+
+    fn synth_addr(tag: u8, idx: u32) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[0] = tag;
+        bytes[16..20].copy_from_slice(&idx.to_be_bytes());
+        Address::new(bytes)
+    }
+
+    fn push_const_u256(
+        prog: &mut CompiledProgram,
+        template: &IrNode,
+        chain: Chain,
+        val: U256,
+    ) -> ValueId {
+        let vid = ValueId(
+            u32::try_from(prog.ir.graph.nodes().len().saturating_add(10_000)).unwrap_or(u32::MAX),
+        );
+        let mut node = template.clone();
+        node.id = NodeId(u32::try_from(prog.ir.graph.nodes().len()).unwrap_or(u32::MAX));
+        node.chain = chain;
+        node.op = IrOp::ConstLiteral {
+            canonical_bytes: val.to_be_bytes::<32>().to_vec(),
+        };
+        node.inputs.clear();
+        node.outputs.clear();
+        node.outputs.push(vid);
+        let _ = prog.ir.graph.push_node(node);
+        vid
+    }
+
+    fn push_ir_op(
+        prog: &mut CompiledProgram,
+        template: &IrNode,
+        chain: Chain,
+        op: IrOp,
+        amount_vid: ValueId,
+    ) {
+        let mut node = template.clone();
+        node.id = NodeId(u32::try_from(prog.ir.graph.nodes().len()).unwrap_or(u32::MAX));
+        node.chain = chain;
+        node.op = op;
+        node.inputs.clear();
+        node.inputs.push(amount_vid);
+        node.outputs.clear();
+        let _ = prog.ir.graph.push_node(node);
+    }
+
+    fn make_pos(
+        id: &str,
+        chain: Chain,
+        protocol: Option<ProtocolId>,
+        pool_address: Option<Address>,
+        receipt_asset: AssetId,
+        parent: Option<&str>,
+        layer_depth: u8,
+    ) -> CompiledPosition {
+        CompiledPosition {
+            id: PositionId::new(id).expect("valid position id"),
+            parent: parent.map(|p| PositionId::new(p).expect("valid parent id")),
+            layer_depth,
+            chain,
+            owner: Address::ZERO,
+            protocol,
+            protocol_slug: None,
+            underlying_protocol: None,
+            base_currency: AssetId::native(chain),
+            layer_kind: String::from("test"),
+            receipt_standard: ReceiptStandard::Erc20Fungible,
+            receipt_asset,
+            pool_address,
+            pool_id: None,
+            custody_root: B256::ZERO,
+            span: SourceSpan::new(FileId(0), 0, 1),
+        }
+    }
+
+    fn make_call(
+        label: &str,
+        node_id: NodeId,
+        chain: Chain,
+        target: Address,
+        uint_arg: Option<U256>,
+        native_value: U256,
+    ) -> CompiledContractCall {
+        let args = uint_arg.map_or_default(|v| {
+            vec![CompiledCallArg {
+                abi_type: String::from("uint256"),
+                value_id: ValueId(0),
+                value: CompiledCallArgValue::Uint256(v),
+            }]
+        });
+        CompiledContractCall {
+            node_id,
+            label: String::from(label),
+            chain,
+            target,
+            contract_alias: String::from("alias"),
+            method_name: Some(String::from("supply")),
+            selector: Some([0x12, 0x34, 0x56, 0x78]),
+            native_value,
+            native_value_input: None,
+            args,
+            encoded_calldata: None,
+        }
+    }
+
+    fn assert_parity(prog: &CompiledProgram, label: &str) {
+        let expected = reference_derive_desired_position_targets(prog);
+        let actual = derive_desired_position_targets(prog);
+        assert_eq!(actual, expected, "parity mismatch on {label}");
+    }
+
+    #[test]
+    fn empty_positions_and_zero_actions_match_reference() {
+        let (mut prog, _tpl) = base_compiled_program();
+        assert_parity(&prog, "empty_positions");
+
+        prog.positions.push(make_pos(
+            "idle",
+            Chain::Base,
+            Some(ProtocolId::UniswapV3),
+            Some(synth_addr(0x10, 1)),
+            AssetId::erc20(Chain::Base, synth_addr(0x20, 1)),
+            None,
+            0,
+        ));
+        assert_parity(&prog, "zero_actions");
+    }
+
+    #[test]
+    fn deposit_only_self_receipt_overlap_and_u256_max_saturation_match_reference() {
+        let (mut prog, tpl) = base_compiled_program();
+        let shared = synth_addr(0x30, 1);
+        let other = synth_addr(0x30, 2);
+
+        prog.positions.push(make_pos(
+            "vault_self",
+            Chain::Base,
+            Some(ProtocolId::MorphoBlue),
+            Some(shared),
+            AssetId::erc20(Chain::Base, shared),
+            None,
+            0,
+        ));
+        prog.positions.push(make_pos(
+            "dual_addr",
+            Chain::Base,
+            Some(ProtocolId::MorphoBlue),
+            Some(shared),
+            AssetId::erc20(Chain::Base, other),
+            None,
+            0,
+        ));
+        prog.positions.push(make_pos(
+            "dup_id",
+            Chain::Base,
+            None,
+            Some(shared),
+            AssetId::erc20(Chain::Base, synth_addr(0x30, 9)),
+            None,
+            0,
+        ));
+        prog.positions.push(make_pos(
+            "dup_id",
+            Chain::Base,
+            None,
+            Some(other),
+            AssetId::erc20(Chain::Base, synth_addr(0x30, 10)),
+            None,
+            0,
+        ));
+        prog.positions.push(make_pos(
+            "child_wrapper",
+            Chain::Base,
+            None,
+            Some(synth_addr(0x30, 99)),
+            AssetId::erc20(Chain::Base, synth_addr(0x30, 100)),
+            Some("vault_self"),
+            1,
+        ));
+
+        let v100 = push_const_u256(&mut prog, &tpl, Chain::Base, U256::from(100u64));
+        let v250 = push_const_u256(&mut prog, &tpl, Chain::Base, U256::from(250u64));
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            Chain::Base,
+            IrOp::Deposit {
+                protocol: ProtocolId::MorphoBlue,
+                target: shared,
+                pool_id: None,
+            },
+            v100,
+        );
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            Chain::Base,
+            IrOp::Deposit {
+                protocol: ProtocolId::AaveV3,
+                target: other,
+                pool_id: None,
+            },
+            v250,
+        );
+        assert_parity(&prog, "deposit_inclusion_excl");
+
+        let vmax = push_const_u256(&mut prog, &tpl, Chain::Base, U256::MAX);
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            Chain::Base,
+            IrOp::Deposit {
+                protocol: ProtocolId::MorphoBlue,
+                target: synth_addr(0x30, 77),
+                pool_id: None,
+            },
+            vmax,
+        );
+        assert_parity(&prog, "deposit_u256_max_saturation");
+    }
+
+    #[test]
+    fn withdraw_only_and_mixed_clamping_match_reference() {
+        let (mut prog, tpl) = base_compiled_program();
+        let p_a = synth_addr(0x40, 1);
+        let p_b = synth_addr(0x40, 2);
+
+        prog.positions.push(make_pos(
+            "wd_only",
+            Chain::Base,
+            Some(ProtocolId::UniswapV3),
+            Some(p_a),
+            AssetId::erc20(Chain::Base, p_b),
+            None,
+            0,
+        ));
+        prog.positions.push(make_pos(
+            "mixed_clamp",
+            Chain::EthereumMainnet,
+            Some(ProtocolId::MorphoBlue),
+            Some(p_a),
+            AssetId::erc20(Chain::EthereumMainnet, p_b),
+            None,
+            0,
+        ));
+
+        let v500 = push_const_u256(&mut prog, &tpl, Chain::Base, U256::from(500u64));
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            Chain::Base,
+            IrOp::Withdraw {
+                protocol: ProtocolId::UniswapV3,
+                target: p_a,
+            },
+            v500,
+        );
+
+        let v50 = push_const_u256(&mut prog, &tpl, Chain::EthereumMainnet, U256::from(50u64));
+        let v200 = push_const_u256(&mut prog, &tpl, Chain::EthereumMainnet, U256::from(200u64));
+        let v75 = push_const_u256(&mut prog, &tpl, Chain::EthereumMainnet, U256::from(75u64));
+        let v25 = push_const_u256(&mut prog, &tpl, Chain::EthereumMainnet, U256::from(25u64));
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            Chain::EthereumMainnet,
+            IrOp::Deposit {
+                protocol: ProtocolId::MorphoBlue,
+                target: p_a,
+                pool_id: None,
+            },
+            v50,
+        );
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            Chain::EthereumMainnet,
+            IrOp::Withdraw {
+                protocol: ProtocolId::MorphoBlue,
+                target: p_b,
+            },
+            v200,
+        );
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            Chain::EthereumMainnet,
+            IrOp::Deposit {
+                protocol: ProtocolId::AaveV3,
+                target: p_a,
+                pool_id: None,
+            },
+            v75,
+        );
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            Chain::EthereumMainnet,
+            IrOp::Swap {
+                asset_in: AssetId::native(Chain::EthereumMainnet),
+                asset_out: AssetId::erc20(Chain::EthereumMainnet, p_b),
+                max_slippage_bps: 50,
+                min_amount_out: None,
+            },
+            v25,
+        );
+
+        assert_parity(&prog, "withdraw_and_mixed_clamping");
+    }
+
+    #[test]
+    fn contract_call_fallbacks_layer0_and_targeted_match_reference() {
+        let (mut prog, _tpl) = base_compiled_program();
+        let p_call = synth_addr(0x40, 3);
+        let p_nat = synth_addr(0x40, 4);
+
+        prog.positions.push(make_pos(
+            "call_erc20",
+            Chain::Base,
+            None,
+            Some(p_call),
+            AssetId::erc20(Chain::Base, synth_addr(0x40, 5)),
+            None,
+            0,
+        ));
+        prog.positions.push(make_pos(
+            "call_native_l0",
+            Chain::Base,
+            None,
+            Some(p_nat),
+            AssetId::native(Chain::Base),
+            None,
+            0,
+        ));
+        prog.positions.push(make_pos(
+            "call_native_l1",
+            Chain::Base,
+            None,
+            Some(p_nat),
+            AssetId::native(Chain::Base),
+            None,
+            1,
+        ));
+
+        prog.contract_calls.push(make_call(
+            "c1",
+            NodeId(0),
+            Chain::Base,
+            p_call,
+            Some(U256::from(777u64)),
+            U256::ZERO,
+        ));
+        prog.contract_calls.push(make_call(
+            "c2",
+            NodeId(1),
+            Chain::Base,
+            p_nat,
+            Some(U256::from(333u64)),
+            U256::ZERO,
+        ));
+        prog.contract_calls.push(make_call(
+            "c3",
+            NodeId(2),
+            Chain::Base,
+            synth_addr(0x40, 88),
+            None,
+            U256::from(1_000u64),
+        ));
+
+        assert_parity(&prog, "contract_call_fallbacks");
+    }
+
+    #[test]
+    fn large_adversarial_mixed_portfolio_matches_reference_bit_for_bit() {
+        let (mut prog, tpl) = base_compiled_program();
+
+        for i in 0..200u32 {
+            let chain = if i % 2 == 0 {
+                Chain::Base
+            } else {
+                Chain::EthereumMainnet
+            };
+            let proto = match i % 4 {
+                0 => Some(ProtocolId::AaveV3),
+                1 => Some(ProtocolId::MorphoBlue),
+                2 => Some(ProtocolId::UniswapV3),
+                _ => None,
+            };
+            let pool = synth_addr(0x50, i);
+            let receipt = if i % 5 == 0 {
+                AssetId::erc20(chain, pool)
+            } else if i % 7 == 0 {
+                AssetId::native(chain)
+            } else {
+                AssetId::erc20(chain, synth_addr(0x60, i))
+            };
+            let parent = (i > 0 && i % 11 == 0).then(|| format!("pos_{}", i.saturating_sub(1)));
+            prog.positions.push(make_pos(
+                &format!("pos_{i}"),
+                chain,
+                proto,
+                Some(pool),
+                receipt,
+                parent.as_deref(),
+                u8::from(i % 3 == 0),
+            ));
+
+            let dep_v = push_const_u256(
+                &mut prog,
+                &tpl,
+                chain,
+                U256::from(u64::from(i).saturating_add(10)),
+            );
+            push_ir_op(
+                &mut prog,
+                &tpl,
+                chain,
+                IrOp::Deposit {
+                    protocol: proto.unwrap_or(ProtocolId::AaveV3),
+                    target: pool,
+                    pool_id: None,
+                },
+                dep_v,
+            );
+            if i % 3 == 0 {
+                let wd_v = push_const_u256(
+                    &mut prog,
+                    &tpl,
+                    chain,
+                    U256::from(u64::from(i).saturating_add(20)),
+                );
+                push_ir_op(
+                    &mut prog,
+                    &tpl,
+                    chain,
+                    IrOp::Withdraw {
+                        protocol: proto.unwrap_or(ProtocolId::AaveV3),
+                        target: pool,
+                    },
+                    wd_v,
+                );
+            }
+            if i % 4 == 0 {
+                prog.contract_calls.push(make_call(
+                    &format!("call_{i}"),
+                    NodeId(i),
+                    chain,
+                    pool,
+                    Some(U256::from(u64::from(i) * 100 + 5)),
+                    if i % 8 == 0 {
+                        U256::from(u64::from(i) + 1)
+                    } else {
+                        U256::ZERO
+                    },
+                ));
+            }
+        }
+
+        assert_parity(&prog, "large_adversarial_200_pos");
+    }
 }
 
 async fn fetch_pinned_block_asset_prices(
@@ -4118,5 +5348,666 @@ call "wrap_eth" {
         }
 
         state.set_clock_override_for_testing(None);
+    }
+
+    async fn post_authed_raw(
+        app: axum::Router,
+        token: &str,
+        uri: &str,
+        payload: serde_json::Value,
+    ) -> (StatusCode, Vec<u8>) {
+        use axum::body::Body;
+        use axum::http::{Method, Request, header};
+        use tower::ServiceExt as _;
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::SESSION_HEADER, token)
+            .body(Body::from(payload.to_string()))
+            .expect("request");
+        let resp = app.oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("body bytes");
+        (status, bytes.to_vec())
+    }
+
+    fn build_compile_cache_test_state(token: &str) -> ApiState {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        ApiState::from_workspace(&root, cfg, rt_cfg).expect("ApiState")
+    }
+
+    const TEST_WARNING_UNBOUND_INPUT_HCL: &str = r#"
+workspace "warn_unbound_input" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+input "required_wei" {
+  type = "uint256"
+}
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "weth_base" {
+  chain    = "base"
+  address  = "0x4200000000000000000000000000000000000006"
+  decimals = 18
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "weth_direct" {
+  chain         = "base"
+  address       = "0x4200000000000000000000000000000000000006"
+  registry_ref  = "weth_base"
+  verified_hash = "0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"
+}
+call "wrap_eth" {
+  chain = "base"
+  call  = weth_direct::deposit()
+  value = 100000000000000000
+}
+"#;
+
+    #[tokio::test]
+    async fn compile_cache_byte_exact_parity_across_compile_plan_and_diff() {
+        let token = "unit-cache-parity-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = format!("{token}:0123456789abcdef");
+
+        // 1. POST /v1/compile cold miss vs warm hit (render_miette false & true) are byte-exact.
+        let (st1, compile_cold) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl", "render_miette": false }),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        let (st2, compile_warm) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl", "render_miette": false }),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(compile_cold, compile_warm);
+
+        let (st3, compile_miette) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl", "render_miette": true }),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(compile_cold, compile_miette);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        // 2. POST /v1/plan warm hit matches a completely fresh cold ApiState byte-for-byte.
+        let (plan_warm_st, plan_warm) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl" }),
+        )
+        .await;
+        assert_eq!(plan_warm_st, StatusCode::OK);
+        let fresh_plan_app = crate::build_router(build_compile_cache_test_state(token));
+        let (plan_cold_st, plan_cold) = post_authed_raw(
+            fresh_plan_app,
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl" }),
+        )
+        .await;
+        assert_eq!(plan_cold_st, StatusCode::OK);
+        assert_eq!(plan_warm, plan_cold);
+
+        // 3. POST /v1/diff warm hit matches fresh cold ApiState byte-for-byte (both explicit
+        //    observed_positions AND server snapshot paths).
+        let explicit_obs = serde_json::json!([
+            {
+                "position_id": "legacy_pos",
+                "chain": "base",
+                "protocol": "aave_v3",
+                "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "receipt_amount_raw": "5000000"
+            }
+        ]);
+        for payload in [
+            serde_json::json!({ "source": TEST_CACHED_PLAN_WETH_HCL, "path": "weth.hcl" }),
+            serde_json::json!({
+                "source": TEST_CACHED_PLAN_WETH_HCL,
+                "path": "weth.hcl",
+                "observed_positions": explicit_obs
+            }),
+        ] {
+            let (diff_warm_st, diff_warm) =
+                post_authed_raw(app.clone(), &session, "/v1/diff", payload.clone()).await;
+            assert_eq!(diff_warm_st, StatusCode::OK);
+            let fresh_diff_app = crate::build_router(build_compile_cache_test_state(token));
+            let (diff_cold_st, diff_cold) =
+                post_authed_raw(fresh_diff_app, &session, "/v1/diff", payload).await;
+            assert_eq!(diff_cold_st, StatusCode::OK);
+            assert_eq!(diff_warm, diff_cold);
+        }
+    }
+
+    #[tokio::test]
+    async fn compile_cache_isolates_sessions_and_distinguishes_mode_vars_path_and_miette() {
+        let token = "unit-cache-iso-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session_a = format!("{token}:1111111111111111");
+        let session_b = format!("{token}:2222222222222222");
+
+        // Session A warms cache -> 1 entry.
+        let (sa, bytes_a) = post_authed_raw(
+            app.clone(),
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "check", "render_miette": false }),
+        )
+        .await;
+        assert_eq!(sa, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        // Session B with identical payload MUST miss cache (2 entries) and return identical JSON.
+        let (sb, bytes_b) = post_authed_raw(
+            app.clone(),
+            &session_b,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "check", "render_miette": false }),
+        )
+        .await;
+        assert_eq!(sb, StatusCode::OK);
+        assert_eq!(bytes_a, bytes_b);
+        assert_eq!(state.compile_cache_stats().0, 2);
+
+        // Same session with render_miette: true populates miette on the same entry (still 2 entries)
+        // and includes rendered_diagnostics while render_miette: false keeps it null.
+        let (sm, bytes_miette) = post_authed_raw(
+            app.clone(),
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "check", "render_miette": true }),
+        )
+        .await;
+        assert_eq!(sm, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 2);
+        let parsed_no_m: CompileResponse = serde_json::from_slice(&bytes_a).expect("parse");
+        let parsed_m: CompileResponse = serde_json::from_slice(&bytes_miette).expect("parse");
+        assert!(parsed_no_m.rendered_diagnostics.is_none());
+        assert!(parsed_m.rendered_diagnostics.is_some());
+        assert!(parsed_m.diagnostics.warning_count >= 1);
+
+        // Same source in mode="plan" fails closed on unbound input (E2006) -> distinct entry (3).
+        let (sp, bytes_plan_mode) = post_authed_raw(
+            app.clone(),
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "a.hcl", "mode": "plan" }),
+        )
+        .await;
+        assert_eq!(sp, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 3);
+        let parsed_plan: CompileResponse = serde_json::from_slice(&bytes_plan_mode).expect("parse");
+        assert!(!parsed_plan.success);
+        assert!(parsed_plan.diagnostics.error_count > 0);
+
+        // Providing input_bindings resolves the warning -> distinct entry (4) with 0 warnings.
+        let (sv, bytes_bound) = post_authed_raw(
+            app.clone(),
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({
+                "source": TEST_WARNING_UNBOUND_INPUT_HCL,
+                "path": "a.hcl",
+                "mode": "plan",
+                "input_bindings": { "required_wei": "100" }
+            }),
+        )
+        .await;
+        assert_eq!(sv, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 4);
+        let parsed_bound: CompileResponse = serde_json::from_slice(&bytes_bound).expect("parse");
+        assert!(parsed_bound.success);
+        assert_eq!(parsed_bound.diagnostics.error_count, 0);
+        assert_eq!(parsed_bound.diagnostics.warning_count, 0);
+
+        // Different logical path creates distinct entry (5).
+        let (spath, _) = post_authed_raw(
+            app,
+            &session_a,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "b.hcl", "mode": "check" }),
+        )
+        .await;
+        assert_eq!(spath, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 5);
+    }
+
+    #[tokio::test]
+    async fn compile_cache_preserves_warnings_and_errors_verbatim_in_plan_and_diff() {
+        let token = "unit-cache-warn-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = format!("{token}:abcdef0123456789");
+
+        // Warm cache with warning-bearing HCL (unbound input -> W2005 in check mode).
+        let (sc, _) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "warn.hcl" }),
+        )
+        .await;
+        assert_eq!(sc, StatusCode::OK);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        // POST /v1/plan MUST preserve the exact W2005 warning diagnostic byte-for-byte vs uncached.
+        let (plan_warm_st, plan_warm) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "warn.hcl" }),
+        )
+        .await;
+        let fresh_plan = crate::build_router(build_compile_cache_test_state(token));
+        let (plan_cold_st, plan_cold) = post_authed_raw(
+            fresh_plan,
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "warn.hcl" }),
+        )
+        .await;
+        assert_eq!(plan_warm_st, StatusCode::OK);
+        assert_eq!(plan_cold_st, StatusCode::OK);
+        assert_eq!(plan_warm, plan_cold);
+        let plan_dto: PlanApiResponse = serde_json::from_slice(&plan_warm).expect("plan dto");
+        assert!(
+            plan_dto.diagnostics.warning_count >= 1,
+            "plan must preserve W2005 warning diagnostic"
+        );
+
+        // POST /v1/diff (server snapshot + explicit observed) MUST preserve exact W2005 warnings.
+        let explicit_obs = serde_json::json!([
+            {
+                "position_id": "warn_obs",
+                "chain": "base",
+                "protocol": "aave_v3",
+                "receipt_asset": "8453:0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "receipt_amount_raw": "1000"
+            }
+        ]);
+        for payload in [
+            serde_json::json!({ "source": TEST_WARNING_UNBOUND_INPUT_HCL, "path": "warn.hcl" }),
+            serde_json::json!({
+                "source": TEST_WARNING_UNBOUND_INPUT_HCL,
+                "path": "warn.hcl",
+                "observed_positions": explicit_obs
+            }),
+        ] {
+            let (diff_warm_st, diff_warm) =
+                post_authed_raw(app.clone(), &session, "/v1/diff", payload.clone()).await;
+            let fresh_diff = crate::build_router(build_compile_cache_test_state(token));
+            let (diff_cold_st, diff_cold) =
+                post_authed_raw(fresh_diff, &session, "/v1/diff", payload).await;
+            assert_eq!(diff_warm_st, StatusCode::OK);
+            assert_eq!(diff_cold_st, StatusCode::OK);
+            assert_eq!(diff_warm, diff_cold);
+            let diff_dto: DiffResponse = serde_json::from_slice(&diff_warm).expect("diff dto");
+            assert!(
+                diff_dto.diagnostics.warning_count >= 1,
+                "diff must preserve W2005 warning diagnostic"
+            );
+        }
+
+        // Error-bearing HCL cached via /v1/compile must still yield HTTP 422 on /v1/plan & /v1/diff.
+        let bad_hcl = "unknown_block \"broken\" { bad_attr = 1 }";
+        let (sb_c, _) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" }),
+        )
+        .await;
+        assert_eq!(sb_c, StatusCode::OK);
+        let (sb_p, _) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/plan",
+            serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" }),
+        )
+        .await;
+        let (sb_d, _) = post_authed_raw(
+            app,
+            &session,
+            "/v1/diff",
+            serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" }),
+        )
+        .await;
+        assert_eq!(sb_p, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(sb_d, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end live abi_file / runtime_bytecode_file bypass test plus example fast-path check"
+    )]
+    async fn compile_cache_bypasses_live_abi_file_and_reflects_disk_creation_and_edits() {
+        let token = "unit-live-file-bypass-token-0123456789abcdef0123456789abcdef";
+        let session = format!("{token}:deadbeef00000001");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let contracts_dir = tmp.path().join("contracts");
+        let protocols_dir = tmp.path().join("protocols");
+        std::fs::create_dir_all(&contracts_dir).expect("mkdir contracts");
+        std::fs::create_dir_all(&protocols_dir).expect("mkdir protocols");
+        std::fs::write(
+            protocols_dir.join("manifest.toml"),
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\nmodules = []\n",
+        )
+        .expect("write protocols manifest");
+
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let contract_registry =
+            Arc::new(ContractRegistry::load_from_dir(&repo_root.join("contracts")).expect("reg"));
+        let protocol_modules =
+            hpm_protocols::ProtocolModuleRegistry::load_from_workspace(tmp.path())
+                .expect("temp protocol registry");
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        let runtime = HpmRuntime::new(rt_cfg, contract_registry);
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let state = ApiState::new(cfg, runtime, protocol_modules);
+        let app = crate::build_router(state.share());
+
+        let live_abi_hcl = r#"
+workspace "live_abi_test" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+asset "eth_base" {
+  chain    = "base"
+  native   = true
+  decimals = 18
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "live_vault" {
+  chain    = "base"
+  address  = "0x1111111111111111111111111111111111111111"
+  abi_file = "live_vault.json"
+}
+call "do_deposit" {
+  chain = "base"
+  call  = live_vault::deposit()
+  value = 1000
+}
+"#;
+        let payload = serde_json::json!({
+            "source": live_abi_hcl,
+            "path": "live_abi.hcl",
+            "render_miette": false
+        });
+
+        // 1. Missing ABI file: fails compilation AND must NOT populate compile cache.
+        let (st1, body1) =
+            post_authed_raw(app.clone(), &session, "/v1/compile", payload.clone()).await;
+        assert_eq!(st1, StatusCode::OK);
+        let resp1: CompileResponse = serde_json::from_slice(&body1).expect("resp1");
+        assert!(!resp1.success, "missing abi_file must fail compile");
+        assert_eq!(
+            state.compile_cache_stats().0,
+            0,
+            "abi_file compile error must bypass cache"
+        );
+
+        // 2. Create valid ABI file with payable `deposit()`: identical request immediately succeeds!
+        let abi_v1 = r#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"}]"#;
+        let abi_path = contracts_dir.join("live_vault.json");
+        std::fs::write(&abi_path, abi_v1).expect("write live_vault.json v1");
+        let (st2, body2) =
+            post_authed_raw(app.clone(), &session, "/v1/compile", payload.clone()).await;
+        assert_eq!(st2, StatusCode::OK);
+        let resp2: CompileResponse = serde_json::from_slice(&body2).expect("resp2");
+        assert!(resp2.success, "valid live_vault.json must compile cleanly");
+        assert_eq!(resp2.contract_calls.len(), 1);
+        assert_eq!(
+            resp2
+                .contract_calls
+                .first()
+                .and_then(|c| c.method_name.as_deref()),
+            Some("deposit")
+        );
+        assert_eq!(
+            state.compile_cache_stats().0,
+            0,
+            "successful abi_file compile must also bypass cache"
+        );
+
+        // 3. Update ABI file on disk (add `ping()`, changing abi_sha256 -> new ProgramId):
+        //    identical request immediately observes the updated ABI!
+        let abi_v2 = r#"[{"type":"function","name":"deposit","inputs":[],"outputs":[],"stateMutability":"payable"},{"type":"function","name":"ping","inputs":[],"outputs":[],"stateMutability":"view"}]"#;
+        std::fs::write(&abi_path, abi_v2).expect("write live_vault.json v2");
+        let (st3, body3) =
+            post_authed_raw(app.clone(), &session, "/v1/compile", payload.clone()).await;
+        assert_eq!(st3, StatusCode::OK);
+        let resp3: CompileResponse = serde_json::from_slice(&body3).expect("resp3");
+        assert!(resp3.success, "updated live_vault.json v2 must succeed");
+        assert_ne!(
+            resp2.program_id, resp3.program_id,
+            "edited ABI file must produce a new ProgramId rather than returning cached v1"
+        );
+        assert_eq!(state.compile_cache_stats().0, 0);
+
+        // 4. Replace ABI file removing `deposit()`: identical request immediately fails!
+        let abi_v3 = r#"[{"type":"function","name":"ping","inputs":[],"outputs":[],"stateMutability":"view"}]"#;
+        std::fs::write(&abi_path, abi_v3).expect("write live_vault.json v3");
+        let (st4, body4) = post_authed_raw(app.clone(), &session, "/v1/compile", payload).await;
+        assert_eq!(st4, StatusCode::OK);
+        let resp4: CompileResponse = serde_json::from_slice(&body4).expect("resp4");
+        assert!(
+            !resp4.success,
+            "removing deposit() from live_vault.json must immediately fail compilation"
+        );
+        assert_eq!(state.compile_cache_stats().0, 0);
+
+        // 5. `runtime_bytecode_file` also bypasses cache cleanly.
+        let live_bc_hcl = r#"
+workspace "live_bc_test" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+contract "live_bc" {
+  chain                 = "base"
+  address               = "0x1111111111111111111111111111111111111111"
+  runtime_bytecode_file = "missing_bc.hex"
+  allow_raw_calldata    = true
+}
+"#;
+        let (st5, _) = post_authed_raw(
+            app,
+            &session,
+            "/v1/compile",
+            serde_json::json!({ "source": live_bc_hcl, "path": "live_bc.hcl" }),
+        )
+        .await;
+        assert_eq!(st5, StatusCode::OK);
+        assert_eq!(
+            state.compile_cache_stats().0,
+            0,
+            "runtime_bytecode_file must bypass compile cache"
+        );
+
+        // 6. Standard Mode-C workspace examples (ex06, ex13, ex14) MUST stay on the fast cache path.
+        let prod_state = build_compile_cache_test_state(token);
+        let prod_app = crate::build_router(prod_state.share());
+        for rel in [
+            "examples/06-base-weth-concrete-revm-call.hcl",
+            "examples/13-multichain-4chain-institutional-treasury.hcl",
+            "examples/14-mainnet-wbtc-eth-uniswap-v4-delta-hedged.hcl",
+        ] {
+            let src = std::fs::read_to_string(repo_root.join(rel)).expect("read example");
+            let (st, body) = post_authed_raw(
+                prod_app.clone(),
+                &session,
+                "/v1/compile",
+                serde_json::json!({ "source": src, "path": rel }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let resp: CompileResponse = serde_json::from_slice(&body).expect("example resp");
+            assert!(resp.success, "example {rel} must compile cleanly");
+        }
+        assert_eq!(
+            prod_state.compile_cache_stats().0,
+            3,
+            "normal examples (ex06, ex13, ex14) must remain on the Stage-1 compile cache fast path"
+        );
+    }
+
+    #[tokio::test]
+    async fn compile_cache_accounts_for_large_retained_output_memory_and_bypasses_budget() {
+        let token = "unit-output-budget-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = format!("{token}:cafe000000000001");
+
+        // Tiny source (~650 B) whose 10 outputs each retain `input.chunk` inside
+        // `CompiledProgram.outputs` without appearing in the serialized `CompileResponse` JSON!
+        let multi_output_hcl = r#"
+workspace "retained_output_budget" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.usdc_base
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+input "chunk" {
+  type = "string"
+}
+asset "usdc_base" {
+  chain    = "base"
+  address  = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  decimals = 6
+}
+output "o0" { value = input.chunk }
+output "o1" { value = input.chunk }
+output "o2" { value = input.chunk }
+output "o3" { value = input.chunk }
+output "o4" { value = input.chunk }
+output "o5" { value = input.chunk }
+output "o6" { value = input.chunk }
+output "o7" { value = input.chunk }
+output "o8" { value = input.chunk }
+output "o9" { value = input.chunk }
+"#;
+
+        // 1. A 250 KiB binding keeps `source + bindings` well under 2 MiB and `CompileResponse`
+        //    JSON under 2 KiB, yet expands to ~2.5 MiB retained inside `CompiledProgram.outputs`!
+        //    The cache MUST account for `program.outputs` and bypass insertion.
+        let big_chunk = String::from_utf8(vec![b'a'; 250_000]).expect("ascii");
+        let (st_big, body_big) = post_authed_raw(
+            app.clone(),
+            &session,
+            "/v1/compile",
+            serde_json::json!({
+                "source": multi_output_hcl,
+                "path": "retained.hcl",
+                "input_bindings": { "chunk": big_chunk }
+            }),
+        )
+        .await;
+        assert_eq!(st_big, StatusCode::OK);
+        assert!(
+            body_big.len() < 4_096,
+            "CompileResponse JSON omits outputs and stays tiny (got {} B)",
+            body_big.len()
+        );
+        let resp_big: CompileResponse = serde_json::from_slice(&body_big).expect("resp_big");
+        assert!(resp_big.success, "large output compile must still succeed");
+        assert_eq!(
+            state.compile_cache_stats(),
+            (0, 0),
+            "entry whose retained CompiledProgram.outputs exceeds 2 MiB must bypass cache"
+        );
+
+        // 2. A smaller 80 KiB binding (~800 KiB retained in `outputs` + 80 KiB binding < 2 MiB)
+        //    caches cleanly AND charges the retained output bytes against `total_bytes`.
+        let med_chunk = String::from_utf8(vec![b'b'; 80_000]).expect("ascii");
+        let (st_med, body_med) = post_authed_raw(
+            app,
+            &session,
+            "/v1/compile",
+            serde_json::json!({
+                "source": multi_output_hcl,
+                "path": "retained.hcl",
+                "input_bindings": { "chunk": med_chunk }
+            }),
+        )
+        .await;
+        assert_eq!(st_med, StatusCode::OK);
+        assert!(body_med.len() < 4_096);
+        let resp_med: CompileResponse = serde_json::from_slice(&body_med).expect("resp_med");
+        assert!(resp_med.success);
+        let (entries, accounted_bytes) = state.compile_cache_stats();
+        assert_eq!(entries, 1, "sub-2 MiB entry should cache");
+        assert!(
+            accounted_bytes >= 880_000,
+            "cache byte budget must charge retained CompiledProgram.outputs + bindings (>= 880 KB, got {accounted_bytes} B)"
+        );
+        assert!(accounted_bytes <= MAX_COMPILE_CACHE_ENTRY_BYTES);
     }
 }

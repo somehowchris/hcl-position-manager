@@ -6,14 +6,15 @@
 //! Uses integer arithmetic and follows each protocol's rounding rules.
 
 use alloy_primitives::{U256, U512};
-use hpm_kernel::{KernelMathError, Rounding};
+use hpm_kernel::{KernelMathError, Rounding, mul_div_floor_u128};
 use hpm_pool_state::PmmFlavor;
 
 use crate::error::ProtocolError;
 use crate::math::clmm::SwapDirection;
 use crate::math::fixed::{
-    I512, WAD, WAD_U512, div_ceil_u512, div_wad_down, mul_div_down, mul_div_u512, mul_div_up,
-    mul_wad_down, mul_wad_up, u256_to_u512, u512_to_u256,
+    I512, WAD, WAD_U512, div_5pow18_u128, div_ceil_u512, div_wad_down, isqrt_u512_ceil,
+    mul_div_down, mul_div_u512, mul_div_up, mul_wad_down, mul_wad_up, u128_to_u256,
+    u256_to_u128_opt, u256_to_u512, u512_to_u256, wide_mul_u128,
 };
 
 const WAD_U64: u64 = 1_000_000_000_000_000_000;
@@ -207,70 +208,11 @@ impl Recip64 {
     }
 }
 
-#[inline]
-fn isqrt_u256_fast(n: U256) -> U256 {
-    let [l0, l1, l2, l3] = *n.as_limbs();
-    if (l2 | l3) == 0 {
-        if l1 == 0 {
-            return U256::from(l0.isqrt());
-        }
-        return U256::from(join_u128(l0, l1).isqrt());
-    }
-    let bits = n.bit_len();
-    let shift = bits.saturating_sub(127) / 2;
-    let hi = n >> (shift * 2);
-    let hl = hi.as_limbs();
-    let seed = join_u128(hl[0], hl[1]).isqrt();
-    let x0 = U256::from(seed.wrapping_add(1)) << shift;
-    let q = n.checked_div(x0).unwrap_or(U256::ZERO);
-    let mut x1: U256 = x0.wrapping_add(q) >> 1usize;
-    if x1.checked_mul(x1).is_none_or(|sq| sq > n) {
-        x1 = x1.wrapping_sub(U256::ONE);
-    }
-    x1
-}
-
-/// Exact integer `ceil(sqrt(n))` over `U512` using `isqrt_u256_fast` + at most 1 `U512` division.
+/// Exact integer `ceil(sqrt(n))` over `U512`, delegating to [`crate::math::fixed::isqrt_u512_ceil`]
+/// (which uses `isqrt_u256` and a single normalized `u384 / u128` Newton step instead of `U512::div`).
 #[inline]
 fn isqrt_u512_ceil_fast(n: U512) -> U512 {
-    let [l0, l1, l2, l3, l4, l5, l6, l7] = *n.as_limbs();
-    if (l4 | l5 | l6 | l7) == 0 {
-        let n256 = U256::from_limbs([l0, l1, l2, l3]);
-        let r = isqrt_u256_fast(n256);
-        let r_ceil = if r.saturating_mul(r) < n256 {
-            r.wrapping_add(U256::ONE)
-        } else {
-            r
-        };
-        return u256_to_u512(r_ceil);
-    }
-    let bits = n.bit_len();
-    let shift = bits.saturating_sub(255) / 2;
-    let hi = n >> (shift * 2);
-    let hl = hi.as_limbs();
-    let seed = isqrt_u256_fast(U256::from_limbs([hl[0], hl[1], hl[2], hl[3]]));
-    let x0 = u256_to_u512(seed).wrapping_add(U512::ONE) << shift;
-    let q = n.checked_div(x0).unwrap_or(U512::ZERO);
-    let mut x1: U512 = x0.wrapping_add(q) >> 1usize;
-    match x1.checked_mul(x1) {
-        None => {
-            x1 = x1.wrapping_sub(U512::ONE);
-            if x1.checked_mul(x1).is_some_and(|sq| sq < n) {
-                x1 = x1.wrapping_add(U512::ONE);
-            }
-        }
-        Some(sq) if sq > n => {
-            x1 = x1.wrapping_sub(U512::ONE);
-            if x1.saturating_mul(x1) < n {
-                x1 = x1.wrapping_add(U512::ONE);
-            }
-        }
-        Some(sq) if sq < n => {
-            x1 = x1.wrapping_add(U512::ONE);
-        }
-        Some(_) => {}
-    }
-    x1
+    isqrt_u512_ceil(n)
 }
 
 /// Exact `div_rem` of a 256-bit integer by a non-zero `u64`, skipping zero upper limbs.
@@ -450,6 +392,22 @@ pub struct ProactivePmmQuote {
     pub estimated_gas: u64,
 }
 
+#[inline]
+const fn u256_is_zero_fast(val: U256) -> bool {
+    let [l0, l1, l2, l3] = *val.as_limbs();
+    (l0 | l1 | l2 | l3) == 0
+}
+
+#[inline]
+const fn u256_le_wad_u64(val: U256) -> Option<u64> {
+    let [l0, l1, l2, l3] = *val.as_limbs();
+    if (l1 | l2 | l3) == 0 && l0 <= WAD_U64 {
+        Some(l0)
+    } else {
+        None
+    }
+}
+
 /// Quotes an exact-input swap across either DODO v2 DVM/DSP or `WOOFi` v2 sPMM.
 ///
 /// # Errors
@@ -461,10 +419,10 @@ pub fn quote_pmm_exact_in(
     direction: SwapDirection,
     amount_in: U256,
 ) -> Result<ProactivePmmQuote, ProtocolError> {
-    if amount_in.is_zero() {
+    if u256_is_zero_fast(amount_in) {
         return Err(ProtocolError::ZeroInputAmount);
     }
-    if view.guide_price_e18.is_zero() {
+    if u256_is_zero_fast(view.guide_price_e18) {
         return Err(ProtocolError::InvalidParameters(
             "PMM guide/oracle price must be non-zero",
         ));
@@ -476,26 +434,163 @@ pub fn quote_pmm_exact_in(
     }
 }
 
-/// Exact DODO v2 DVM/DSP `PMMPricing` swap quote (`sellBase` / `sellQuote`).
+/// Pure `u128` fast path for DODO v2 DVM/DSP swap quoting when all reserves, targets, guide price,
+/// and input fit in `u128` (zero `U256` `bcmp` or out-of-line `ruint` calls).
+/// Returns `None` on any `u128` overflow so [`quote_dodo_exact_in`] falls back to full `U256`/`U512`.
+#[inline]
 #[expect(
     clippy::too_many_lines,
-    reason = "complete 3-state (ONE / ABOVE_ONE / BELOW_ONE) DODO v2 PMM state machine"
+    reason = "complete 3-state (ONE / ABOVE_ONE / BELOW_ONE) u128 DODO fast path"
 )]
+fn quote_dodo_exact_in_u128(
+    view: &ProactivePmmView,
+    direction: SwapDirection,
+    amount_in_u256: U256,
+    k_u64: u64,
+) -> Option<Result<ProactivePmmQuote, ProtocolError>> {
+    let b = u256_to_u128_opt(view.reserve0)?;
+    let q = u256_to_u128_opt(view.reserve1)?;
+    let b0 = u256_to_u128_opt(view.b0)?;
+    let q0 = u256_to_u128_opt(view.q0)?;
+    let i_price = u256_to_u128_opt(view.guide_price_e18)?;
+    let amount_in = u256_to_u128_opt(amount_in_u256)?;
+
+    let (gross_out, new_r_state, reserve_out) = match direction {
+        SwapDirection::ZeroForOne => {
+            if q == 0 {
+                return Some(Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "DODO PMM has zero quote reserve",
+                }));
+            }
+            if view.r_state == DODO_R_ABOVE_ONE {
+                let back_pay = b0.saturating_sub(b);
+                let back_recv = q.saturating_sub(q0);
+                match amount_in.cmp(&back_pay) {
+                    core::cmp::Ordering::Less => {
+                        let b_next = b.checked_add(amount_in)?;
+                        let out = match dodo_general_integrate(
+                            view.b0,
+                            u128_to_u256(b_next),
+                            view.reserve0,
+                            view.guide_price_e18,
+                            view.k_e18,
+                        ) {
+                            Ok(val) => u256_to_u128_opt(val)?,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        (out.min(back_recv), DODO_R_ABOVE_ONE, q)
+                    }
+                    core::cmp::Ordering::Equal => (back_recv, DODO_R_ONE, q),
+                    core::cmp::Ordering::Greater => {
+                        let rem = amount_in - back_pay;
+                        let extra = match dodo_r_one_sell_base_u128(q0, q0, rem, i_price, k_u64)? {
+                            Ok(val) => val,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        (back_recv.checked_add(extra)?, DODO_R_BELOW_ONE, q)
+                    }
+                }
+            } else {
+                // DODO_R_ONE or DODO_R_BELOW_ONE
+                let out = match dodo_r_one_sell_base_u128(q0, q, amount_in, i_price, k_u64)? {
+                    Ok(val) => val,
+                    Err(err) => return Some(Err(err)),
+                };
+                (out, DODO_R_BELOW_ONE, q)
+            }
+        }
+        SwapDirection::OneForZero => {
+            if b == 0 {
+                return Some(Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "DODO PMM has zero base reserve",
+                }));
+            }
+            if view.r_state == DODO_R_BELOW_ONE {
+                let back_pay = q0.saturating_sub(q);
+                let back_recv = b.saturating_sub(b0);
+                match amount_in.cmp(&back_pay) {
+                    core::cmp::Ordering::Less => {
+                        let q_next = q.checked_add(amount_in)?;
+                        let out = match dodo_general_integrate_inv_price(
+                            view.q0,
+                            u128_to_u256(q_next),
+                            view.reserve1,
+                            view.guide_price_e18,
+                            view.k_e18,
+                        ) {
+                            Ok(val) => u256_to_u128_opt(val)?,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        (out.min(back_recv), DODO_R_BELOW_ONE, b)
+                    }
+                    core::cmp::Ordering::Equal => (back_recv, DODO_R_ONE, b),
+                    core::cmp::Ordering::Greater => {
+                        let rem = amount_in - back_pay;
+                        let extra = match dodo_r_one_sell_quote_u128(b0, b0, rem, i_price, k_u64)? {
+                            Ok(val) => val,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        (back_recv.checked_add(extra)?, DODO_R_ABOVE_ONE, b)
+                    }
+                }
+            } else {
+                // DODO_R_ONE or DODO_R_ABOVE_ONE
+                let out = match dodo_r_one_sell_quote_u128(b0, b, amount_in, i_price, k_u64)? {
+                    Ok(val) => val,
+                    Err(err) => return Some(Err(err)),
+                };
+                (out, DODO_R_ABOVE_ONE, b)
+            }
+        }
+    };
+
+    let lp_fee = dodo_mul_wad_up_u128_u64(gross_out, view.lp_fee_e18)?;
+    let mt_fee = dodo_mul_wad_up_u128_u64(gross_out, view.mt_fee_e18)?;
+    let total_fee = lp_fee.checked_add(mt_fee)?;
+    let amount_out = gross_out.saturating_sub(total_fee);
+    let total_deducted = amount_out.checked_add(mt_fee)?;
+    if total_deducted >= reserve_out {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "DODO PMM swap cannot drain entire output reserve",
+        }));
+    }
+
+    let (new_reserve0, new_reserve1) = match direction {
+        SwapDirection::ZeroForOne => (b.checked_add(amount_in)?, q.checked_sub(total_deducted)?),
+        SwapDirection::OneForZero => (b.checked_sub(total_deducted)?, q.checked_add(amount_in)?),
+    };
+
+    Some(Ok(ProactivePmmQuote {
+        amount_in: amount_in_u256,
+        amount_out: u128_to_u256(amount_out),
+        fee_paid: u128_to_u256(total_fee),
+        new_reserve0: u128_to_u256(new_reserve0),
+        new_reserve1: u128_to_u256(new_reserve1),
+        new_r_state,
+        new_guide_price: view.guide_price_e18,
+        estimated_gas: DODO_PMM_SWAP_GAS,
+    }))
+}
+
+/// Exact DODO v2 DVM/DSP `PMMPricing` swap quote (`sellBase` / `sellQuote`).
 fn quote_dodo_exact_in(
     view: &ProactivePmmView,
     direction: SwapDirection,
     amount_in: U256,
 ) -> Result<ProactivePmmQuote, ProtocolError> {
-    if view.k_e18 > WAD {
+    let Some(k_u64) = u256_le_wad_u64(view.k_e18) else {
         return Err(ProtocolError::InvalidParameters(
             "DODO PMM curvature k must be <= 1e18",
         ));
-    }
+    };
     let total_fee_rate = view
         .lp_fee_e18
         .checked_add(view.mt_fee_e18)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-    if U256::from(total_fee_rate) >= WAD {
+    if total_fee_rate >= WAD_U64 {
         return Err(ProtocolError::InvalidParameters(
             "DODO PMM lp_fee + mt_fee must be < 1e18",
         ));
@@ -506,6 +601,24 @@ fn quote_dodo_exact_in(
         ));
     }
 
+    if let Some(res) = quote_dodo_exact_in_u128(view, direction, amount_in, k_u64) {
+        return res;
+    }
+
+    quote_dodo_exact_in_wide(view, direction, amount_in)
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete 3-state (ONE / ABOVE_ONE / BELOW_ONE) DODO v2 PMM fallback for >u128 reserves"
+)]
+fn quote_dodo_exact_in_wide(
+    view: &ProactivePmmView,
+    direction: SwapDirection,
+    amount_in: U256,
+) -> Result<ProactivePmmQuote, ProtocolError> {
     let b = view.reserve0;
     let q = view.reserve1;
     let b0 = view.b0;
@@ -604,8 +717,8 @@ fn quote_dodo_exact_in(
         }
     };
 
-    let lp_fee = mul_wad_up(gross_out, U256::from(view.lp_fee_e18))?;
-    let mt_fee = mul_wad_up(gross_out, U256::from(view.mt_fee_e18))?;
+    let lp_fee = dodo_mul_wad_up_u64(gross_out, view.lp_fee_e18)?;
+    let mt_fee = dodo_mul_wad_up_u64(gross_out, view.mt_fee_e18)?;
     let total_fee = lp_fee
         .checked_add(mt_fee)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
@@ -649,6 +762,59 @@ fn quote_dodo_exact_in(
 }
 
 const DODO_WAD_U128: u128 = 1_000_000_000_000_000_000;
+const DODO_FIVE_POW_18_U128: u128 = 3_814_697_265_625;
+
+#[inline]
+const fn dodo_mul_wad_down_u128(lhs: u128, rhs: u128) -> Option<u128> {
+    if rhs == DODO_WAD_U128 {
+        return Some(lhs);
+    }
+    let (hi, lo) = wide_mul_u128(lhs, rhs);
+    if (hi >> 18) == 0 {
+        let lo_n = (lo >> 18) | (hi << 110);
+        return Some(div_5pow18_u128(lo_n));
+    }
+    None
+}
+
+#[inline]
+fn dodo_mul_wad_up_u128_u64(amount: u128, rate_wad: u64) -> Option<u128> {
+    if rate_wad == 0 || amount == 0 {
+        return Some(0);
+    }
+    let (hi, lo) = wide_mul_u128(amount, u128::from(rate_wad));
+    if (hi >> 18) == 0 {
+        let lo_n = (lo >> 18) | (hi << 110);
+        let q = div_5pow18_u128(lo_n);
+        let exact =
+            (lo & ((1u128 << 18) - 1)) == 0 && q.wrapping_mul(DODO_FIVE_POW_18_U128) == lo_n;
+        return Some(if exact { q } else { q.wrapping_add(1) });
+    }
+    None
+}
+
+#[inline]
+fn dodo_mul_wad_down_fast(a: U256, b: U256) -> Result<U256, ProtocolError> {
+    if let (Some(a128), Some(b128)) = (u256_to_u128_opt(a), u256_to_u128_opt(b))
+        && let Some(q) = dodo_mul_wad_down_u128(a128, b128)
+    {
+        return Ok(u128_to_u256(q));
+    }
+    mul_wad_down(a, b)
+}
+
+#[inline]
+fn dodo_mul_wad_up_u64(amount: U256, rate_wad: u64) -> Result<U256, ProtocolError> {
+    if rate_wad == 0 || u256_is_zero_fast(amount) {
+        return Ok(U256::ZERO);
+    }
+    if let Some(a128) = u256_to_u128_opt(amount)
+        && let Some(q) = dodo_mul_wad_up_u128_u64(a128, rate_wad)
+    {
+        return Ok(u128_to_u256(q));
+    }
+    mul_wad_up(amount, U256::from(rate_wad))
+}
 
 #[inline]
 const fn dodo_split_u128_u64(v: u128) -> (u64, u64) {
@@ -743,7 +909,7 @@ fn dodo_general_integrate_base_term_fast(v0: U256, v1: U256, v2: U256, k: U256) 
         )
     };
 
-    let ratio_wad = crate::math::fixed::mul_div_down(k, v0_sq, prod_v1_v2).ok()?;
+    let ratio_wad = mul_div_down(k, v0_sq, prod_v1_v2).ok()?;
     let one_minus_k = WAD.saturating_sub(k);
     let factor_wad = one_minus_k.checked_add(ratio_wad)?;
     mul_wad_down(delta_v, factor_wad).ok()
@@ -1138,6 +1304,41 @@ mod dodo_general_integrate_parity_tests {
     }
 }
 
+/// Pure `u128` fast path for `_ROneSellBaseToken` / `_RBelowSellBaseToken`.
+#[inline]
+fn dodo_r_one_sell_base_u128(
+    q0: u128,
+    q1: u128,
+    pay_base: u128,
+    i_price: u128,
+    k_u64: u64,
+) -> Option<Result<u128, ProtocolError>> {
+    let u_val = dodo_mul_wad_down_u128(pay_base, i_price)?;
+    dodo_solve_trade_for_output_u128(q0, q1, u_val, k_u64)
+}
+
+/// Pure `u128` fast path for `_ROneSellQuoteToken` / `_RAboveSellQuoteToken`.
+#[inline]
+fn dodo_r_one_sell_quote_u128(
+    b0: u128,
+    b1: u128,
+    pay_quote: u128,
+    i_price: u128,
+    k_u64: u64,
+) -> Option<Result<u128, ProtocolError>> {
+    if i_price == 0 {
+        return Some(Err(ProtocolError::Math(KernelMathError::DivisionByZero)));
+    }
+    let u_val = if i_price == DODO_WAD_U128 {
+        pay_quote
+    } else if let Some(prod) = pay_quote.checked_mul(DODO_WAD_U128) {
+        prod / i_price
+    } else {
+        mul_div_floor_u128(pay_quote, DODO_WAD_U128, i_price).ok()?
+    };
+    dodo_solve_trade_for_output_u128(b0, b1, u_val, k_u64)
+}
+
 /// DODO `_ROneSellBaseToken` / `_RBelowSellBaseToken` solving for quote output `Q - Q2`.
 fn dodo_r_one_sell_base(
     q0: U256,
@@ -1147,7 +1348,7 @@ fn dodo_r_one_sell_base(
     k: U256,
 ) -> Result<U256, ProtocolError> {
     // u = floor(pay_base * i / WAD) in quote units (rounds down conservatively).
-    let u = mul_wad_down(pay_base, i_price)?;
+    let u = dodo_mul_wad_down_fast(pay_base, i_price)?;
     dodo_solve_trade_for_output(q0, q1, u, k)
 }
 
@@ -1160,33 +1361,632 @@ fn dodo_r_one_sell_quote(
     k: U256,
 ) -> Result<U256, ProtocolError> {
     // u = floor(pay_quote * WAD / i) in base units (rounds down conservatively).
-    let u = div_wad_down(pay_quote, i_price)?;
+    let u = if let (Some(p128), Some(i128)) =
+        (u256_to_u128_opt(pay_quote), u256_to_u128_opt(i_price))
+    {
+        if i128 == 0 {
+            return Err(ProtocolError::Math(KernelMathError::DivisionByZero));
+        }
+        if i128 == DODO_WAD_U128 {
+            pay_quote
+        } else if let Some(prod) = p128.checked_mul(DODO_WAD_U128) {
+            u128_to_u256(prod / i128)
+        } else if let Ok(q) = mul_div_floor_u128(p128, DODO_WAD_U128, i128) {
+            u128_to_u256(q)
+        } else {
+            div_wad_down(pay_quote, i_price)?
+        }
+    } else {
+        div_wad_down(pay_quote, i_price)?
+    };
     dodo_solve_trade_for_output(b0, b1, u, k)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuadSign {
+    NonNegative,
+    Negative,
+}
+
+#[inline]
+const fn limbs_is_zero([l0, l1, l2, l3]: [u64; 4]) -> bool {
+    (l0 | l1 | l2 | l3) == 0
+}
+
+#[inline]
+const fn limbs_to_u128_opt([l0, l1, l2, l3]: [u64; 4]) -> Option<u128> {
+    if (l2 | l3) == 0 {
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = l0.to_le_bytes();
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = l1.to_le_bytes();
+        Some(u128::from_le_bytes([
+            a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+        ]))
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn limbs_from_u128(val: u128) -> [u64; 4] {
+    let (l0, l1) = dodo_split_u128_u64(val);
+    [l0, l1, 0, 0]
+}
+
+#[inline]
+const fn limbs_add_checked(lhs: [u64; 4], rhs: [u64; 4]) -> Option<[u64; 4]> {
+    let (s0, c0) = lhs[0].overflowing_add(rhs[0]);
+    let (s1a, c1a) = lhs[1].overflowing_add(rhs[1]);
+    let (s1, c1b) = s1a.overflowing_add(if c0 { 1 } else { 0 });
+    let (s2a, c2a) = lhs[2].overflowing_add(rhs[2]);
+    let (s2, c2b) = s2a.overflowing_add(if c1a || c1b { 1 } else { 0 });
+    let (s3a, c3a) = lhs[3].overflowing_add(rhs[3]);
+    let (s3, c3b) = s3a.overflowing_add(if c2a || c2b { 1 } else { 0 });
+    if c3a || c3b {
+        None
+    } else {
+        Some([s0, s1, s2, s3])
+    }
+}
+
+#[inline]
+const fn limbs_sub_checked(lhs: [u64; 4], rhs: [u64; 4]) -> Option<[u64; 4]> {
+    let (d0, b0) = lhs[0].overflowing_sub(rhs[0]);
+    let (d1a, b1a) = lhs[1].overflowing_sub(rhs[1]);
+    let (d1, b1b) = d1a.overflowing_sub(if b0 { 1 } else { 0 });
+    let (d2a, b2a) = lhs[2].overflowing_sub(rhs[2]);
+    let (d2, b2b) = d2a.overflowing_sub(if b1a || b1b { 1 } else { 0 });
+    let (d3a, b3a) = lhs[3].overflowing_sub(rhs[3]);
+    let (d3, b3b) = d3a.overflowing_sub(if b2a || b2b { 1 } else { 0 });
+    if b3a || b3b {
+        None
+    } else {
+        Some([d0, d1, d2, d3])
+    }
+}
+
+#[inline]
+const fn limbs_lt(lhs: [u64; 4], rhs: [u64; 4]) -> bool {
+    if lhs[3] != rhs[3] {
+        return lhs[3] < rhs[3];
+    }
+    if lhs[2] != rhs[2] {
+        return lhs[2] < rhs[2];
+    }
+    if lhs[1] != rhs[1] {
+        return lhs[1] < rhs[1];
+    }
+    lhs[0] < rhs[0]
+}
+
+#[inline]
+const fn limbs_le(lhs: [u64; 4], rhs: [u64; 4]) -> bool {
+    !limbs_lt(rhs, lhs)
+}
+
+#[inline]
+const fn limbs_signed_diff(lhs: [u64; 4], rhs: [u64; 4]) -> (QuadSign, [u64; 4]) {
+    if let Some(diff) = limbs_sub_checked(lhs, rhs) {
+        (QuadSign::NonNegative, diff)
+    } else if let Some(diff) = limbs_sub_checked(rhs, lhs) {
+        (QuadSign::Negative, diff)
+    } else {
+        (QuadSign::NonNegative, [0; 4])
+    }
+}
+
+#[inline]
+fn limbs_bit_len([l0, l1, l2, l3]: [u64; 4]) -> usize {
+    if l3 != 0 {
+        256usize.saturating_sub(usize::try_from(l3.leading_zeros()).unwrap_or(0))
+    } else if l2 != 0 {
+        192usize.saturating_sub(usize::try_from(l2.leading_zeros()).unwrap_or(0))
+    } else if l1 != 0 {
+        128usize.saturating_sub(usize::try_from(l1.leading_zeros()).unwrap_or(0))
+    } else {
+        64usize.saturating_sub(usize::try_from(l0.leading_zeros()).unwrap_or(0))
+    }
+}
+
+#[inline]
+fn limbs_shr_low_u64(limbs: [u64; 4], shift: usize) -> u64 {
+    let word = shift >> 6;
+    if word >= 4 {
+        return 0;
+    }
+    let bit = u32::try_from(shift & 63).unwrap_or(0);
+    let lo = limbs.get(word).copied().unwrap_or(0);
+    if bit == 0 {
+        return lo;
+    }
+    let hi = limbs.get(word + 1).copied().unwrap_or(0);
+    (lo >> bit) | (hi << (64 - bit))
+}
+
+#[inline]
+fn limbs_shr_u128_opt(limbs: [u64; 4], shift: usize) -> Option<u128> {
+    if limbs_bit_len(limbs).saturating_sub(shift) > 128 {
+        return None;
+    }
+    let lo = limbs_shr_low_u64(limbs, shift);
+    let hi = limbs_shr_low_u64(limbs, shift.saturating_add(64));
+    Some(dodo_u128_from_limbs(lo, hi))
+}
+
+/// Exact `val * scalar` for 4-limb `[u64; 4]` and `u64` (1–2 `mulq`s when upper limbs are 0).
+#[inline]
+fn limbs_mul_u64_checked([x0, x1, x2, x3]: [u64; 4], scalar: u64) -> Option<[u64; 4]> {
+    let s128 = u128::from(scalar);
+    if (x2 | x3) == 0 {
+        let p0 = u128::from(x0).wrapping_mul(s128);
+        let (r0, c0) = dodo_split_u128_u64(p0);
+        if x1 == 0 {
+            return Some([r0, c0, 0, 0]);
+        }
+        let p1 = u128::from(x1)
+            .wrapping_mul(s128)
+            .wrapping_add(u128::from(c0));
+        let (r1, c1) = dodo_split_u128_u64(p1);
+        return Some([r0, r1, c1, 0]);
+    }
+    let p0 = u128::from(x0).wrapping_mul(s128);
+    let (r0, c0) = dodo_split_u128_u64(p0);
+    let p1 = u128::from(x1)
+        .wrapping_mul(s128)
+        .wrapping_add(u128::from(c0));
+    let (r1, c1) = dodo_split_u128_u64(p1);
+    let p2 = u128::from(x2)
+        .wrapping_mul(s128)
+        .wrapping_add(u128::from(c1));
+    let (r2, c2) = dodo_split_u128_u64(p2);
+    let p3 = u128::from(x3)
+        .wrapping_mul(s128)
+        .wrapping_add(u128::from(c2));
+    let (r3, c3) = dodo_split_u128_u64(p3);
+    if c3 != 0 {
+        return None;
+    }
+    Some([r0, r1, r2, r3])
+}
+
+/// Exact `val * scalar` for `u128` and `u64` into `[u64; 4]` (never overflows).
+#[inline]
+fn mul_u128_u64_limbs(val: u128, scalar: u64) -> [u64; 4] {
+    let (lo, hi) = dodo_split_u128_u64(val);
+    let s128 = u128::from(scalar);
+    let p0 = u128::from(lo).wrapping_mul(s128);
+    if hi == 0 {
+        return limbs_from_u128(p0);
+    }
+    let (r0, c0) = dodo_split_u128_u64(p0);
+    let p1 = u128::from(hi)
+        .wrapping_mul(s128)
+        .wrapping_add(u128::from(c0));
+    let (r1, c1) = dodo_split_u128_u64(p1);
+    [r0, r1, c1, 0]
+}
+
+/// Exact `val^2` for `u128` into `[u64; 4]` (1 `mulq` when `val <= u64::MAX`, never overflows).
+#[inline]
+fn square_u128_limbs(val: u128) -> [u64; 4] {
+    let (lo, hi) = dodo_split_u128_u64(val);
+    if hi == 0 {
+        return limbs_from_u128(u128::from(lo).wrapping_mul(u128::from(lo)));
+    }
+    let (p_hi, p_lo) = wide_mul_u128(val, val);
+    let (l0, l1) = dodo_split_u128_u64(p_lo);
+    let (l2, l3) = dodo_split_u128_u64(p_hi);
+    [l0, l1, l2, l3]
+}
+
+/// Exact `lhs * rhs` for `[u64; 4]` and `u128`, avoiding 4x4 multiplication when upper limbs are 0.
+#[inline]
+fn limbs_mul_u128_checked(lhs: [u64; 4], rhs: u128) -> Option<[u64; 4]> {
+    let (r_lo, r_hi) = dodo_split_u128_u64(rhs);
+    if r_hi == 0 {
+        return limbs_mul_u64_checked(lhs, r_lo);
+    }
+    if let Some(lhs128) = limbs_to_u128_opt(lhs) {
+        let (p_hi, p_lo) = wide_mul_u128(lhs128, rhs);
+        let (l0, l1) = dodo_split_u128_u64(p_lo);
+        let (l2, l3) = dodo_split_u128_u64(p_hi);
+        return Some([l0, l1, l2, l3]);
+    }
+    let lo_part = limbs_mul_u64_checked(lhs, r_lo)?;
+    if lhs[3] != 0 {
+        return None;
+    }
+    let hi_unshifted = limbs_mul_u64_checked([lhs[0], lhs[1], lhs[2], 0], r_hi)?;
+    if hi_unshifted[3] != 0 {
+        return None;
+    }
+    limbs_add_checked(
+        lo_part,
+        [0, hi_unshifted[0], hi_unshifted[1], hi_unshifted[2]],
+    )
+}
+
+#[derive(Clone, Copy)]
+struct DodoQuadU256 {
+    coeff_a: u64,
+    coeff_a_limbs: [u64; 4],
+    two_a: u64,
+    two_a_limbs: [u64; 4],
+    b_sign: QuadSign,
+    b_abs: [u64; 4],
+    coeff_c: [u64; 4],
+}
+
+impl DodoQuadU256 {
+    /// Evaluates `f(val) = a * val^2 + b * val - c` for `val: u128` in pure inline `[u64; 4]`.
+    #[inline]
+    fn eval_u128(&self, val: u128) -> Option<(QuadSign, [u64; 4])> {
+        let val_sq = square_u128_limbs(val);
+        let term_a = limbs_mul_u64_checked(val_sq, self.coeff_a)?;
+        let term_b = limbs_mul_u128_checked(self.b_abs, val)?;
+        match self.b_sign {
+            QuadSign::Negative => {
+                let neg = limbs_add_checked(term_b, self.coeff_c)?;
+                Some(limbs_signed_diff(term_a, neg))
+            }
+            QuadSign::NonNegative => {
+                let pos = limbs_add_checked(term_a, term_b)?;
+                Some(limbs_signed_diff(pos, self.coeff_c))
+            }
+        }
+    }
+
+    /// Computes a ~60-bit accurate `u128` seed for the unique positive root of
+    /// `a * val^2 + b * val - c = 0` using one `u128::isqrt` and the cancellation-free
+    /// conjugate formula `2*c / (sqrt(b^2 + 4*a*c) + b)` when `b >= 0`.
+    #[inline]
+    fn seed_u128(&self, upper: u128) -> Option<u128> {
+        let leading_bits =
+            64usize.saturating_sub(usize::try_from(self.coeff_a.leading_zeros()).unwrap_or(0));
+        let b_bits = limbs_bit_len(self.b_abs);
+        let c_bits = limbs_bit_len(self.coeff_c);
+        let prod_bits = leading_bits.saturating_add(c_bits).saturating_add(2);
+        let half_bits = b_bits.max(prod_bits.div_ceil(2));
+        let shift = half_bits.saturating_sub(62);
+
+        let b_scaled = limbs_shr_low_u64(self.b_abs, shift);
+        let b_sq = u128::from(b_scaled).wrapping_mul(u128::from(b_scaled));
+
+        let four_a = 4u64.wrapping_mul(self.coeff_a);
+        let c_shift = c_bits.saturating_sub(64);
+        let c_top = limbs_shr_low_u64(self.coeff_c, c_shift);
+        let prod_ac = u128::from(four_a).wrapping_mul(u128::from(c_top));
+        let two_shift = shift.saturating_mul(2);
+        let four_ac_scaled = if two_shift >= c_shift {
+            let diff = two_shift.saturating_sub(c_shift);
+            if diff >= 128 { 0 } else { prod_ac >> diff }
+        } else {
+            let diff = c_shift.saturating_sub(two_shift);
+            if diff >= 128 {
+                return None;
+            }
+            prod_ac << diff
+        };
+
+        let disc_scaled = b_sq.wrapping_add(four_ac_scaled);
+        let sqrt_scaled = disc_scaled.isqrt();
+        let sum_scaled = sqrt_scaled.wrapping_add(u128::from(b_scaled));
+        if sum_scaled == 0 {
+            return None;
+        }
+
+        let raw = match self.b_sign {
+            QuadSign::Negative => {
+                let denom = u128::from(self.two_a);
+                if shift == 0 {
+                    sum_scaled / denom
+                } else if shift <= 63 {
+                    (sum_scaled << shift) / denom
+                } else {
+                    let rem_shift = shift - 63;
+                    let q_hi = (sum_scaled << 63) / denom;
+                    if rem_shift >= 128 {
+                        upper
+                    } else {
+                        q_hi.checked_shl(u32::try_from(rem_shift).ok()?)
+                            .unwrap_or(upper)
+                    }
+                }
+            }
+            QuadSign::NonNegative => {
+                let two_c_bits = c_bits.saturating_add(1);
+                if two_c_bits <= shift {
+                    1
+                } else if two_c_bits - shift <= 127 {
+                    let num128 = if shift == 0 {
+                        limbs_to_u128_opt(self.coeff_c)?.checked_shl(1)?
+                    } else {
+                        limbs_shr_u128_opt(self.coeff_c, shift - 1)?
+                    };
+                    num128 / sum_scaled
+                } else {
+                    let extra = (two_c_bits - shift) - 126;
+                    let num128 = limbs_shr_u128_opt(self.coeff_c, shift + extra - 1)?;
+                    let q_hi = num128 / sum_scaled;
+                    if extra >= 128 {
+                        upper
+                    } else {
+                        q_hi.checked_shl(u32::try_from(extra).ok()?)
+                            .unwrap_or(upper)
+                    }
+                }
+            }
+        };
+
+        Some(raw.clamp(1, upper))
+    }
+
+    /// Certifies and returns the exact integer `v2 = min { v >= 1 : f(v) >= 0 }` using the
+    /// already-evaluated `(f_sign, f_abs)` and `two_a_v = 2*a*root` with zero extra `eval` calls
+    /// on the common `+-1` case.
+    #[inline]
+    fn certify_from_eval(
+        &self,
+        mut root: u128,
+        upper: u128,
+        f_sign: QuadSign,
+        mut f_abs: [u64; 4],
+        two_a_v: [u64; 4],
+    ) -> Option<u128> {
+        if f_sign == QuadSign::Negative {
+            let two_v_plus_1_a = limbs_add_checked(two_a_v, self.coeff_a_limbs)?;
+            let step_up_opt = match self.b_sign {
+                QuadSign::NonNegative => limbs_add_checked(two_v_plus_1_a, self.b_abs),
+                QuadSign::Negative => limbs_sub_checked(two_v_plus_1_a, self.b_abs),
+            };
+            if let Some(mut step_up) = step_up_opt {
+                for _ in 0..8 {
+                    if root >= upper {
+                        return None;
+                    }
+                    root = root.checked_add(1)?;
+                    if !limbs_lt(step_up, f_abs) {
+                        return Some(root);
+                    }
+                    f_abs = limbs_sub_checked(f_abs, step_up)?;
+                    step_up = limbs_add_checked(step_up, self.two_a_limbs)?;
+                }
+                return None;
+            }
+            for _ in 0..8 {
+                if root >= upper {
+                    return None;
+                }
+                root = root.checked_add(1)?;
+                let (next_sign, _) = self.eval_u128(root)?;
+                if next_sign == QuadSign::NonNegative {
+                    return Some(root);
+                }
+            }
+            return None;
+        }
+
+        let two_v_minus_1_a = limbs_sub_checked(two_a_v, self.coeff_a_limbs)?;
+        let mut step = match self.b_sign {
+            QuadSign::Negative => limbs_sub_checked(two_v_minus_1_a, self.b_abs)?,
+            QuadSign::NonNegative => limbs_add_checked(two_v_minus_1_a, self.b_abs)?,
+        };
+        for _ in 0..8 {
+            if root <= 1 || limbs_lt(f_abs, step) {
+                return Some(root);
+            }
+            root -= 1;
+            f_abs = limbs_sub_checked(f_abs, step)?;
+            if root <= 1 {
+                return Some(root);
+            }
+            if limbs_le(step, self.two_a_limbs) {
+                let (prev_sign, _) = self.eval_u128(root - 1)?;
+                return (prev_sign == QuadSign::Negative).then_some(root);
+            }
+            step = limbs_sub_checked(step, self.two_a_limbs)?;
+        }
+        None
+    }
+
+    /// Runs 0–2 shifted integer Newton steps from `seed_u128` and certifies exact `v2`.
+    #[inline]
+    fn solve_u128(&self, upper: u128) -> Option<u128> {
+        let mut root = self.seed_u128(upper)?;
+        let (mut f_sign, mut f_abs) = self.eval_u128(root)?;
+        if limbs_is_zero(f_abs) {
+            return Some(root);
+        }
+        let mut two_a_v = mul_u128_u64_limbs(root, self.two_a);
+
+        for _ in 0..3 {
+            let deriv = match self.b_sign {
+                QuadSign::Negative => {
+                    if limbs_le(two_a_v, self.b_abs) {
+                        let (vq, _) = div_rem_u256_by_u64(U256::from_limbs(self.b_abs), self.two_a);
+                        let vq128 = u256_to_u128_opt(vq)?;
+                        root = vq128.saturating_add(2).min(upper);
+                        let (next_sign, next_abs) = self.eval_u128(root)?;
+                        f_sign = next_sign;
+                        f_abs = next_abs;
+                        if limbs_is_zero(f_abs) {
+                            return Some(root);
+                        }
+                        two_a_v = mul_u128_u64_limbs(root, self.two_a);
+                        continue;
+                    }
+                    limbs_sub_checked(two_a_v, self.b_abs)?
+                }
+                QuadSign::NonNegative => limbs_add_checked(two_a_v, self.b_abs)?,
+            };
+            if limbs_le(f_abs, deriv) {
+                break;
+            }
+            let d_shift = limbs_bit_len(deriv).saturating_sub(63);
+            let d64 = limbs_shr_low_u64(deriv, d_shift);
+            if d64 == 0 {
+                return None;
+            }
+            let delta = limbs_shr_u128_opt(f_abs, d_shift).map_or_else(
+                || u256_to_u128_opt(U256::from_limbs(f_abs) / U256::from_limbs(deriv)),
+                |f128| Some(f128 / u128::from(d64)),
+            )?;
+            if delta == 0 {
+                break;
+            }
+            root = match f_sign {
+                QuadSign::Negative => root.saturating_add(delta).min(upper),
+                QuadSign::NonNegative => root.saturating_sub(delta).max(1),
+            };
+            let (next_sign, next_abs) = self.eval_u128(root)?;
+            f_sign = next_sign;
+            f_abs = next_abs;
+            if limbs_is_zero(f_abs) {
+                return Some(root);
+            }
+            two_a_v = mul_u128_u64_limbs(root, self.two_a);
+        }
+
+        self.certify_from_eval(root, upper, f_sign, f_abs, two_a_v)
+    }
+}
+
+/// Zero-`U512`, zero-float, zero-`bcmp` exact quadratic root solver when `0 < k < WAD`,
+/// `v0, v1, u <= u128::MAX`, and `a*v^2`, `b*v`, `c = k*v0^2` fit in 256 bits.
+#[inline]
+fn dodo_solve_quadratic_u128(
+    v0: u128,
+    v1: u128,
+    u_val: u128,
+    k_u64: u64,
+    one_minus_k_u64: u64,
+) -> Option<u128> {
+    let coeff_a = one_minus_k_u64;
+    let two_a = 2u64.wrapping_mul(coeff_a);
+
+    let v0_sq = square_u128_limbs(v0);
+    let coeff_c = limbs_mul_u64_checked(v0_sq, k_u64)?;
+    let k_v0_sq_div_v1 = if v0 == v1 {
+        mul_u128_u64_limbs(v0, k_u64)
+    } else if let Some(c128) = limbs_to_u128_opt(coeff_c) {
+        let q = c128 / v1;
+        let rem = c128.wrapping_sub(q.wrapping_mul(v1));
+        limbs_from_u128(if rem == 0 { q } else { q.checked_add(1)? })
+    } else {
+        let (quot, rem) = U256::from_limbs(coeff_c).div_rem(u128_to_u256(v1));
+        if u256_is_zero_fast(rem) {
+            *quot.as_limbs()
+        } else {
+            limbs_add_checked(*quot.as_limbs(), [1, 0, 0, 0])?
+        }
+    };
+
+    let b_pos = limbs_add_checked(mul_u128_u64_limbs(u_val, WAD_U64), k_v0_sq_div_v1)?;
+    let b_neg = mul_u128_u64_limbs(v1, coeff_a);
+    let (b_sign, b_abs) = limbs_signed_diff(b_pos, b_neg);
+
+    let quad = DodoQuadU256 {
+        coeff_a,
+        coeff_a_limbs: [coeff_a, 0, 0, 0],
+        two_a,
+        two_a_limbs: [two_a, 0, 0, 0],
+        b_sign,
+        b_abs,
+        coeff_c,
+    };
+
+    let exact_v2 = quad.solve_u128(v1)?;
+    Some(v1.saturating_sub(exact_v2))
+}
+
+/// Pure `u128` fast path for [`dodo_solve_trade_for_output`] (zero `bcmp` / `ruint` overhead).
+#[inline]
+fn dodo_solve_trade_for_output_u128(
+    v0: u128,
+    v1: u128,
+    u_val: u128,
+    k_u64: u64,
+) -> Option<Result<u128, ProtocolError>> {
+    if u_val == 0 {
+        return Some(Ok(0));
+    }
+    if v1 == 0 {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "DODO PMM reserve V1 == 0",
+        }));
+    }
+    if k_u64 == 0 {
+        if u_val >= v1 {
+            return Some(Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "DODO k=0 flat PMM swap exceeds output reserve",
+            }));
+        }
+        return Some(Ok(u_val));
+    }
+    if v0 == 0 {
+        return Some(Err(ProtocolError::InsufficientLiquidity {
+            pool_id: None,
+            detail: "DODO PMM target reserve V0 == 0",
+        }));
+    }
+
+    if k_u64 == WAD_U64 {
+        if v0 == v1
+            && let Some(denom) = v0.checked_add(u_val)
+        {
+            if v0 <= u128::from(u64::MAX) {
+                let prod = v0.wrapping_mul(v0);
+                let q = prod / denom;
+                let rem = prod.wrapping_sub(q.wrapping_mul(denom));
+                let v2 = if rem == 0 { q } else { q.wrapping_add(1) };
+                return Some(Ok(v0.saturating_sub(v2)));
+            }
+            if let Ok(q) = mul_div_floor_u128(v0, v0, denom) {
+                let v2 = if wide_mul_u128(q, denom) < wide_mul_u128(v0, v0) {
+                    q.wrapping_add(1)
+                } else {
+                    q
+                };
+                return Some(Ok(v0.saturating_sub(v2)));
+            }
+        }
+        return None;
+    }
+
+    let one_minus_k_u64 = WAD_U64.saturating_sub(k_u64);
+    dodo_solve_quadratic_u128(v0, v1, u_val, k_u64, one_minus_k_u64).map(Ok)
 }
 
 /// Solves `(V1 - V2) * (1 - k + k * V0^2 / (V1 * V2)) = u` for `V2` (rounded UP) and returns
 /// `V1 - V2` (rounded DOWN).
-#[expect(
-    clippy::too_many_lines,
-    reason = "exact DODO PMM quadratic root solver handling k=0, k=1, and 0<k<1 in U512/I512"
-)]
 fn dodo_solve_trade_for_output(
     v0: U256,
     v1: U256,
     u: U256,
     k: U256,
 ) -> Result<U256, ProtocolError> {
-    if u.is_zero() {
+    if let (Some(v0_128), Some(v1_128), Some(u_128), Some(k_u64)) = (
+        u256_to_u128_opt(v0),
+        u256_to_u128_opt(v1),
+        u256_to_u128_opt(u),
+        u256_le_wad_u64(k),
+    ) && let Some(res) = dodo_solve_trade_for_output_u128(v0_128, v1_128, u_128, k_u64)
+    {
+        return res.map(u128_to_u256);
+    }
+
+    if u256_is_zero_fast(u) {
         return Ok(U256::ZERO);
     }
-    if v1.is_zero() {
+    if u256_is_zero_fast(v1) {
         return Err(ProtocolError::InsufficientLiquidity {
             pool_id: None,
             detail: "DODO PMM reserve V1 == 0",
         });
     }
     // Special case k == 0: flat linear price V2 = V1 - u.
-    if k.is_zero() {
+    if u256_is_zero_fast(k) {
         if u >= v1 {
             return Err(ProtocolError::InsufficientLiquidity {
                 pool_id: None,
@@ -1195,13 +1995,7 @@ fn dodo_solve_trade_for_output(
         }
         return Ok(u);
     }
-
-    let v0_512 = u256_to_u512(v0);
-    let v1_512 = u256_to_u512(v1);
-    let u_512 = u256_to_u512(u);
-    let k_512 = u256_to_u512(k);
-
-    if v0_512.is_zero() {
+    if u256_is_zero_fast(v0) {
         return Err(ProtocolError::InsufficientLiquidity {
             pool_id: None,
             detail: "DODO PMM target reserve V0 == 0",
@@ -1210,32 +2004,53 @@ fn dodo_solve_trade_for_output(
 
     // Special case k == WAD: pure constant product V2 = ceil(V0^2 * V1 / (V0^2 + u * V1)).
     if k == WAD {
-        let v0_sq = v0_512
-            .checked_mul(v0_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let u_v1 = u_512
-            .checked_mul(v1_512)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let denom = v0_sq
-            .checked_add(u_v1)
-            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-        let v2_512 = mul_div_u512(v0_sq, v1_512, denom, Rounding::Up)?;
-        let v2 = u512_to_u256(v2_512)?;
-        return Ok(v1.saturating_sub(v2));
+        if let Some(v0_sq) = v0.checked_mul(v0)
+            && let Some(u_v1) = u.checked_mul(v1)
+            && let Some(denom) = v0_sq.checked_add(u_v1)
+            && let Ok(v2) = mul_div_up(v0_sq, v1, denom)
+        {
+            return Ok(v1.saturating_sub(v2));
+        }
+        return dodo_solve_k_wad_u512(v0, v1, u);
     }
 
-    // General case 0 < k < WAD:
-    // Normalize by WAD to keep quadratic coefficients compact in U512:
-    //   a = (WAD - k) * V1
-    //   b = u * WAD + k * V0^2 / V1 - (WAD - k) * V1   (scaled by 1, dividing entire equation by V1!)
-    //   c = k * V0^2
-    // Wait: multiplying original equation by V2 * WAD directly gives:
-    //   (WAD - k) * V2^2 + (u * WAD + k * V0^2 / V1 - (WAD - k) * V1) * V2 - k * V0^2 = 0
-    // Let's verify: divide by WAD * V2:
-    //   (1 - k) * V2 + u + k * V0^2 / V1 - (1 - k) * V1 - k * V0^2 / V2 = 0
-    //   => u = (1 - k)*(V1 - V2) + k * V0^2 * (1/V2 - 1/V1) = (V1 - V2)*(1 - k + k*V0^2/(V1*V2)).
-    // EXACT! And keeping a, b, c O(WAD * V1) prevents U512 overflow even for 1e27 balances!
     let one_minus_k_u64 = WAD_U64.saturating_sub(k.as_limbs()[0]);
+    dodo_solve_quadratic_u512(v0, v1, u, k, one_minus_k_u64)
+}
+
+#[cold]
+#[inline(never)]
+fn dodo_solve_k_wad_u512(v0: U256, v1: U256, u: U256) -> Result<U256, ProtocolError> {
+    let v0_512 = u256_to_u512(v0);
+    let v1_512 = u256_to_u512(v1);
+    let u_512 = u256_to_u512(u);
+    let v0_sq = v0_512
+        .checked_mul(v0_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let u_v1 = u_512
+        .checked_mul(v1_512)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let denom = v0_sq
+        .checked_add(u_v1)
+        .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+    let v2_512 = mul_div_u512(v0_sq, v1_512, denom, Rounding::Up)?;
+    let v2 = u512_to_u256(v2_512)?;
+    Ok(v1.saturating_sub(v2))
+}
+
+#[cold]
+#[inline(never)]
+fn dodo_solve_quadratic_u512(
+    v0: U256,
+    v1: U256,
+    u: U256,
+    k: U256,
+    one_minus_k_u64: u64,
+) -> Result<U256, ProtocolError> {
+    let v0_512 = u256_to_u512(v0);
+    let v1_512 = u256_to_u512(v1);
+    let u_512 = u256_to_u512(u);
+    let k_512 = u256_to_u512(k);
     let one_minus_k = U512::from(one_minus_k_u64);
     let v0_sq_opt = v0.checked_mul(v0);
     let k_v0_sq_div_v1 = if let Some(v0_sq_256) = v0_sq_opt
@@ -1252,7 +2067,6 @@ fn dodo_solve_trade_for_output(
             Rounding::Up,
         )?
     };
-    // b = u * WAD + k_v0_sq_div_v1 - (WAD - k) * V1 (signed I512)
     let b_pos = u_512
         .checked_mul(WAD_U512)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
@@ -1261,8 +2075,6 @@ fn dodo_solve_trade_for_output(
     let b_neg = one_minus_k
         .checked_mul(v1_512)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
-
-    // Check b_pos and b_neg fit into positive I512
     let b_i = I512::try_from(b_pos)
         .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
         .checked_sub(
@@ -1270,8 +2082,6 @@ fn dodo_solve_trade_for_output(
         )
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
 
-    // c_term = k * V0^2 (<= WAD * V0^2)
-    // Discriminant = b^2 + 4 * a * c = b^2 + 4 * (WAD - k) * k * V0^2
     let b_abs = b_i.unsigned_abs();
     let b_sq = b_abs
         .checked_mul(b_abs)
@@ -1295,7 +2105,6 @@ fn dodo_solve_trade_for_output(
         .checked_add(four_ac)
         .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
 
-    // Round sqrt UP so V2 rounds UP -> output (V1 - V2) rounds DOWN conservatively!
     let sqrt_disc = isqrt_u512_ceil_fast(disc);
     let numer = if b_i.is_negative() {
         sqrt_disc
@@ -1688,6 +2497,7 @@ mod pmm_fast_parity_tests {
     use alloy_primitives::{U256, U512};
     use hpm_kernel::Rounding;
     use hpm_pool_state::PmmFlavor;
+    use proptest::prelude::Strategy as _;
 
     use super::{
         ProactivePmmView, WAD_U512, WooFiTerms, dodo_solve_trade_for_output, isqrt_u512_ceil_fast,
@@ -1910,6 +2720,220 @@ mod pmm_fast_parity_tests {
         ] {
             let out = dodo_solve_trade_for_output(v0, v1, u, k).unwrap();
             assert!(out > U256::ZERO && out < v1);
+        }
+    }
+
+    /// Pure `U512`/`I512` reference implementation of [`dodo_solve_trade_for_output`] for 0-wei parity.
+    fn ref_dodo_solve_trade_for_output_u512(
+        v0: U256,
+        v1: U256,
+        u: U256,
+        k: U256,
+    ) -> Result<U256, crate::error::ProtocolError> {
+        use crate::error::ProtocolError;
+        use crate::math::fixed::{I512, div_ceil_u512};
+        use hpm_kernel::KernelMathError;
+
+        if u.is_zero() {
+            return Ok(U256::ZERO);
+        }
+        if v1.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "DODO PMM reserve V1 == 0",
+            });
+        }
+        if k.is_zero() {
+            if u >= v1 {
+                return Err(ProtocolError::InsufficientLiquidity {
+                    pool_id: None,
+                    detail: "DODO k=0 flat PMM swap exceeds output reserve",
+                });
+            }
+            return Ok(u);
+        }
+        if v0.is_zero() {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "DODO PMM target reserve V0 == 0",
+            });
+        }
+
+        let v0_512 = u256_to_u512(v0);
+        let v1_512 = u256_to_u512(v1);
+        let u_512 = u256_to_u512(u);
+        let k_512 = u256_to_u512(k);
+
+        if k == WAD {
+            let v0_sq = v0_512
+                .checked_mul(v0_512)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            let u_v1 = u_512
+                .checked_mul(v1_512)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            let denom = v0_sq
+                .checked_add(u_v1)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+            let v2_512 = mul_div_u512(v0_sq, v1_512, denom, Rounding::Up)?;
+            let v2 = u512_to_u256(v2_512)?;
+            return Ok(v1.saturating_sub(v2));
+        }
+
+        let one_minus_k = WAD_U512.saturating_sub(k_512);
+        let v0_sq = v0_512
+            .checked_mul(v0_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let k_v0_sq_div_v1 = mul_div_u512(k_512, v0_sq, v1_512, Rounding::Up)?;
+        let b_pos = u_512
+            .checked_mul(WAD_U512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            .checked_add(k_v0_sq_div_v1)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let b_neg = one_minus_k
+            .checked_mul(v1_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let b_i = I512::try_from(b_pos)
+            .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?
+            .checked_sub(
+                I512::try_from(b_neg)
+                    .map_err(|_| ProtocolError::Math(KernelMathError::Overflow))?,
+            )
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+        let b_abs = b_i.unsigned_abs();
+        let b_sq = b_abs
+            .checked_mul(b_abs)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let four_ac = U512::from(4u64)
+            .checked_mul(one_minus_k)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            .checked_mul(k_512)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+            .checked_mul(v0_sq)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let disc = b_sq
+            .checked_add(four_ac)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+
+        let sqrt_disc = isqrt_u512_ceil(disc);
+        let numer = if b_i.is_negative() {
+            sqrt_disc
+                .checked_add(b_abs)
+                .ok_or(ProtocolError::Math(KernelMathError::Overflow))?
+        } else {
+            sqrt_disc.saturating_sub(b_abs)
+        };
+        let two_a = U512::from(2u64)
+            .checked_mul(one_minus_k)
+            .ok_or(ProtocolError::Math(KernelMathError::Overflow))?;
+        let v2_512 = div_ceil_u512(numer, two_a)?;
+        let v2 = u512_to_u256(v2_512)?;
+        if v2 == U256::ZERO {
+            return Err(ProtocolError::InsufficientLiquidity {
+                pool_id: None,
+                detail: "DODO PMM swap would drain reserve to zero",
+            });
+        }
+        Ok(v1.saturating_sub(v2))
+    }
+
+    fn outcome_str(res: &Result<U256, crate::error::ProtocolError>) -> String {
+        match res {
+            Ok(v) => format!("Ok({v})"),
+            Err(e) => format!("Err({e})"),
+        }
+    }
+
+    #[test]
+    fn dodo_solve_trade_exact_zero_wei_boundary_matrix() {
+        let reserves = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from(1_000_000u64),                      // 1 USDC
+            U256::from(1_000_000_000_000u64),              // 1M USDC (Tier 1 U256 disc)
+            U256::from(100_000_000u64),                    // 1 WBTC
+            WAD,                                           // 1 ETH
+            U256::from(30_000_000u64).saturating_mul(WAD), // 30M WAD (Tier 2 U512 disc)
+            U256::from(u64::MAX),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX).saturating_add(U256::ONE), // Tier 3 U512 fallback
+            U256::ONE << 175usize,
+            U256::MAX,
+        ];
+        let k_vals = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from(100_000_000_000_000_000u64),
+            U256::from(500_000_000_000_000_000u64),
+            WAD.saturating_sub(U256::ONE),
+            WAD,
+        ];
+        let u_vals = [
+            U256::ZERO,
+            U256::ONE,
+            U256::from(1_000_000u64),
+            U256::from(500_000_000_000u64),
+            U256::from(10_000u64).saturating_mul(WAD),
+            U256::from(u64::MAX),
+            U256::from(u128::MAX),
+            U256::ONE << 180usize,
+            U256::MAX,
+        ];
+        for &v0 in &reserves {
+            for &v1 in &[
+                v0,
+                v0.saturating_sub(U256::from(7u64)),
+                v0 / U256::from(2u64),
+            ] {
+                for &u in &u_vals {
+                    for &k in &k_vals {
+                        let got = dodo_solve_trade_for_output(v0, v1, u, k);
+                        let expected = ref_dodo_solve_trade_for_output_u512(v0, v1, u, k);
+                        assert_eq!(
+                            outcome_str(&got),
+                            outcome_str(&expected),
+                            "mismatch v0={v0} v1={v1} u={u} k={k}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn dodo_solve_trade_proptest_zero_wei_parity(
+            v0 in proptest::prop_oneof![
+                (1u64..=10_000_000_000_000u64).prop_map(U256::from),
+                (1u128..=1_000_000_000_000_000_000_000_000_000u128).prop_map(U256::from),
+                (0u128..=u128::MAX).prop_map(U256::from),
+                ([0u64..=u64::MAX, 0u64..=u64::MAX, 0u64..=1024u64, 0u64..=0u64]).prop_map(U256::from_limbs),
+            ],
+            v1_same in proptest::bool::ANY,
+            v1_alt in proptest::prop_oneof![
+                (1u64..=10_000_000_000_000u64).prop_map(U256::from),
+                (1u128..=1_000_000_000_000_000_000_000_000_000u128).prop_map(U256::from),
+                (0u128..=u128::MAX).prop_map(U256::from),
+            ],
+            u in proptest::prop_oneof![
+                (0u64..=10_000_000_000_000u64).prop_map(U256::from),
+                (0u128..=1_000_000_000_000_000_000_000_000_000u128).prop_map(U256::from),
+                (0u128..=u128::MAX).prop_map(U256::from),
+            ],
+            k in proptest::prop_oneof![
+                proptest::strategy::Just(U256::ZERO),
+                proptest::strategy::Just(U256::ONE),
+                proptest::strategy::Just(WAD.saturating_sub(U256::ONE)),
+                proptest::strategy::Just(WAD),
+                (1u64..1_000_000_000_000_000_000u64).prop_map(U256::from),
+            ],
+        ) {
+            let v1 = if v1_same { v0 } else { v1_alt };
+            let got = dodo_solve_trade_for_output(v0, v1, u, k);
+            let expected = ref_dodo_solve_trade_for_output_u512(v0, v1, u, k);
+            proptest::prop_assert_eq!(outcome_str(&got), outcome_str(&expected));
         }
     }
 }

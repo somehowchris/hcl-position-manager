@@ -38,6 +38,8 @@ use hpm_rpc::{
     MulticallRequest, MulticallResult, SnapshotHeader,
 };
 
+mod published_window;
+
 use crate::abi_ext::{balancer_ext, curve_ng_ext, pendle_ext, univ3_ext};
 use crate::error::IndexerError;
 use crate::hydration::{
@@ -127,6 +129,11 @@ const BLOCK_REFRESH_PIPELINE_CONCURRENCY: usize = 16;
 
 /// Controls which non-log-reconstructible pools (`CurveNg`, `Balancer`, `Pendle`, `ERC-4626`)
 /// are re-queried via EIP-1898-pinned `Multicall3` during each synced block.
+///
+/// The `M10` rule: a snapshot that is published, or that can be recovered from disk, never carries
+/// pinned state older than its own block. [`Self::EveryBlock`] and [`Self::PublishedBlockOnly`] both
+/// keep it and differ only in what happens *between* two such snapshots. [`Self::TouchedByLogsOnly`]
+/// does not keep it for a pool whose state changes without a log.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NonLogRefreshMode {
@@ -138,6 +145,16 @@ pub enum NonLogRefreshMode {
     /// for Balancer pools, or SY token address for Pendle markets) emitted at least one canonical
     /// log (of any event topic) in the current block.
     TouchedByLogsOnly,
+    /// Applies logs for every block but re-queries every pinned pool (non-log families, pool fees
+    /// and extended AMMs) only at the blocks that become durable: the last block of the sync call
+    /// and, in a longer catch-up, one block per snapshot checkpoint cadence.
+    ///
+    /// Blocks in between are committed only together with the refreshed block that follows them, as
+    /// log-only journal rows that a reorg rollback never stops at. A failed or cancelled refresh
+    /// therefore drops those blocks and leaves the previous refreshed block published. Choose this
+    /// mode for callers that only read the final snapshot; choose [`Self::EveryBlock`] when the
+    /// journal must describe the pinned state of every single block.
+    PublishedBlockOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,7 +186,9 @@ impl Default for DeltaSyncConfig {
 pub struct ReorgRecoveryReport {
     /// Local tip block height prior to unwinding.
     pub rolled_back_from_block: u64,
-    /// Verified canonical common ancestor height restored.
+    /// Verified canonical common ancestor height restored. After a
+    /// [`NonLogRefreshMode::PublishedBlockOnly`] sync this is the newest common ancestor whose pinned
+    /// state was refreshed, which can be below the fork point.
     pub common_ancestor_block: u64,
     /// Verified common ancestor canonical block hash.
     pub common_ancestor_hash: B256,
@@ -333,6 +352,9 @@ impl<'a> DeltaSyncEngine<'a> {
     /// Configures how frequently crash-atomic `.rkyv` snapshot files are written to disk during
     /// forward block sync (`1` = every block; default `32`). Structural factory admissions and
     /// reorg rollbacks always force an immediate disk checkpoint regardless of cadence.
+    ///
+    /// Under [`NonLogRefreshMode::PublishedBlockOnly`] this is also the longest run of blocks applied
+    /// between two pinned refreshes.
     #[must_use]
     pub const fn with_snapshot_checkpoint_cadence_blocks(mut self, cadence: u64) -> Self {
         self.snapshot_checkpoint_cadence_blocks = cadence;
@@ -418,6 +440,8 @@ impl<'a> DeltaSyncEngine<'a> {
         // Strictly serialize reconciliation, reorg rollback, and per-block commits per chain (`R2-M3`).
         let chain_lock = self.store.chain_sync_lock(chain);
         let _chain_guard = chain_lock.lock().await;
+        self.store
+            .retain_journal_for_reorg_depth(chain, self.config.max_reorg_depth);
 
         // Reconcile any ahead-of-snapshot committed journal deltas first (`M8` / `R2-M3`).
         let active = self
@@ -459,6 +483,7 @@ impl<'a> DeltaSyncEngine<'a> {
 
         // Pin canonical contiguous headers FIRST, fetch logs AFTER, and verify canonicality
         // + exact log blockHash parity before applying a single block (`M9`).
+        let tip_before_fetch = working.header.block_hash;
         let (headers, mut logs_by_block) = self
             .fetch_verified_headers_and_logs(
                 chain,
@@ -468,6 +493,29 @@ impl<'a> DeltaSyncEngine<'a> {
                 &mut reorg_recovery,
             )
             .await?;
+        if working.header.block_hash != tip_before_fetch {
+            // A reorg unwound `working` during the fetch and may have removed pools: row indices
+            // from the old topology must not be used.
+            lookup = PoolAddressLookup::from_snapshot(
+                &working,
+                &refresh_meta,
+                &factory_watch.factories,
+            )?;
+        }
+
+        if self.non_log_refresh_mode == NonLogRefreshMode::PublishedBlockOnly {
+            return Box::pin(self.sync_published_windows(
+                chain,
+                working,
+                lookup,
+                refresh_meta,
+                &factory_watch,
+                &headers,
+                logs_by_block,
+                reorg_recovery,
+            ))
+            .await;
+        }
 
         let synced_from_block = working.header.block_number;
         let mut blocks_applied: usize = 0;
@@ -747,7 +795,7 @@ impl<'a> DeltaSyncEngine<'a> {
 
             // 2. Fetch logs AFTER canonical headers are pinned.
             let raw_logs = match self.non_log_refresh_mode {
-                NonLogRefreshMode::EveryBlock => {
+                NonLogRefreshMode::EveryBlock | NonLogRefreshMode::PublishedBlockOnly => {
                     let watched = lookup.watched_addresses();
                     if watched.is_empty() {
                         Vec::new()
@@ -952,6 +1000,19 @@ impl<'a> DeltaSyncEngine<'a> {
             });
         };
 
+        // Unwinding to a log-only journal row would restore pinned state older than that block. Stop
+        // at the refreshed ancestor below it instead: its state is exact and needs no RPC, and the
+        // blocks above it are simply synced again.
+        let Some((ancestor_block, ancestor_hash)) =
+            self.refreshed_ancestor(chain, ancestor_block, ancestor_hash)?
+        else {
+            return Err(IndexerError::DeepReorgBeyondJournal {
+                chain,
+                local_tip,
+                max_depth: self.config.max_reorg_depth,
+            });
+        };
+
         let ancestor_bytes = B256Bytes::from(ancestor_hash);
         // Validate unwind plan (primary + mandatory atomic aux rows) non-destructively first (`R2-M3`).
         let planned = self.store.journal().plan_rollback_to_block_with_aux(
@@ -1065,25 +1126,7 @@ impl<'a> DeltaSyncEngine<'a> {
         // four independent EIP-1898-pinned refresh phases concurrently with zero extra wrapper
         // overhead, merging deltas in exact deterministic order (`M10`).
         if let Some(prefetched) = prefetched_block {
-            decode_prefetched_non_log_pools(working, header, &prefetched.non_log, &mut aux_delta)?;
-            aux_delta.extended_pool_deltas.extend(
-                crate::hydration::refresh::build_extended_pool_deltas(
-                    working,
-                    prefetched.extended,
-                )?,
-            );
-            aux_delta
-                .extended_pool_deltas
-                .extend(crate::hydration::refresh::build_v4_fee_deltas(
-                    working,
-                    prefetched.v4_fees,
-                )?);
-            aux_delta.extended_pool_deltas.extend(
-                crate::hydration::refresh::build_solidly_fee_deltas(
-                    working,
-                    prefetched.solidly_fees,
-                )?,
-            );
+            merge_prefetched_refresh(working, header, prefetched, &mut aux_delta)?;
         } else {
             let (non_log_prefetched, extended_deltas, v4_fee_deltas, solidly_fee_deltas) = tokio::try_join!(
                 self.prefetch_non_log_pools_pinned(working, header, logs, refresh_meta),
@@ -1386,7 +1429,7 @@ impl<'a> DeltaSyncEngine<'a> {
             return Ok(());
         }
         let raw_logs = match self.non_log_refresh_mode {
-            NonLogRefreshMode::EveryBlock => {
+            NonLogRefreshMode::EveryBlock | NonLogRefreshMode::PublishedBlockOnly => {
                 let mut scan_req =
                     LogScanRequest::new(chain, first_hdr.block_number, last_hdr.block_number);
                 scan_req.initial_chunk_size = self.config.initial_log_chunk_size.max(1);
@@ -1688,37 +1731,15 @@ impl<'a> DeltaSyncEngine<'a> {
         let (watermarks, persisted_creations) = self
             .store
             .load_watermarks_and_creations_after_min(chain, &eligible)?;
-        let mut creations_by_factory: HashMap<Address, Vec<&PersistedFactoryCreation>> =
-            HashMap::new();
-        for ev in &persisted_creations {
-            creations_by_factory
-                .entry(ev.factory.to_address())
-                .or_default()
-                .push(ev);
-        }
-
-        let mut working_seed_index = SnapshotSeedIndex::with_query_hint(persisted_creations.len());
+        let creations_by_factory = group_creations_by_factory(&persisted_creations);
+        let mut seed_index = SnapshotSeedIndex::with_query_hint(persisted_creations.len());
         let mut updates: Vec<(Address, u64)> = Vec::with_capacity(eligible.len());
         for factory in eligible {
-            let wm_floor = watermarks.get(&factory).copied().unwrap_or(0);
-            let mut has_pending_unhydrated = false;
-            if let Some(events) = creations_by_factory.get(&factory) {
-                for ev in events {
-                    if ev.block_number <= wm_floor {
-                        continue;
-                    }
-                    if ev.pool_kind == PoolKindTag::CurveNg {
-                        if ev.block_number < block_number {
-                            has_pending_unhydrated = true;
-                            break;
-                        }
-                    } else if !is_creation_already_indexed(working, ev, &mut working_seed_index)? {
-                        has_pending_unhydrated = true;
-                        break;
-                    }
-                }
-            }
-            if !has_pending_unhydrated {
+            let floor = watermarks.get(&factory).copied().unwrap_or(0);
+            let events = creations_by_factory
+                .get(&factory)
+                .map_or(&[][..], Vec::as_slice);
+            if !has_pending_creation(working, &mut seed_index, events, floor, block_number)? {
                 updates.push((factory, block_number));
             }
         }
@@ -1827,7 +1848,7 @@ impl<'a> DeltaSyncEngine<'a> {
         }
 
         let touched_addresses: Option<HashSet<Address>> = match self.non_log_refresh_mode {
-            NonLogRefreshMode::EveryBlock => None,
+            NonLogRefreshMode::EveryBlock | NonLogRefreshMode::PublishedBlockOnly => None,
             NonLogRefreshMode::TouchedByLogsOnly => {
                 if logs.is_empty() {
                     return Ok(PrefetchedNonLogRefresh::default());
@@ -2161,6 +2182,41 @@ const fn has_non_log_pools(working: &PoolSnapshot) -> bool {
         || !working.erc4626.pool_ids.is_empty()
 }
 
+fn group_creations_by_factory(
+    creations: &[PersistedFactoryCreation],
+) -> HashMap<Address, Vec<&PersistedFactoryCreation>> {
+    let mut grouped: HashMap<Address, Vec<&PersistedFactoryCreation>> = HashMap::new();
+    for ev in creations {
+        grouped.entry(ev.factory.to_address()).or_default().push(ev);
+    }
+    grouped
+}
+
+/// Whether one of a factory's creation `events` in `(floor, block_number]` is still unhydrated and
+/// so blocks advancing its discovery watermark to `block_number`.
+fn has_pending_creation(
+    working: &PoolSnapshot,
+    seed_index: &mut SnapshotSeedIndex,
+    events: &[&PersistedFactoryCreation],
+    floor: u64,
+    block_number: u64,
+) -> Result<bool, IndexerError> {
+    for ev in events {
+        if ev.block_number <= floor || ev.block_number > block_number {
+            continue;
+        }
+        let pending = if ev.pool_kind == PoolKindTag::CurveNg {
+            ev.block_number < block_number
+        } else {
+            !is_creation_already_indexed(working, ev, seed_index)?
+        };
+        if pending {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn has_any_pinned_refresh_pools(working: &PoolSnapshot) -> bool {
     has_non_log_pools(working)
         || crate::hydration::refresh::has_extended_pools(working)
@@ -2344,6 +2400,36 @@ fn decode_prefetched_non_log_pools(
             aux_delta.erc4626_deltas.push(d);
         }
     }
+    Ok(())
+}
+
+/// Turns one block's pinned responses into deltas against `working`, in the deterministic order the
+/// journal replays them (`M10`).
+fn merge_prefetched_refresh(
+    working: &PoolSnapshot,
+    header: &SnapshotHeader,
+    prefetched: PrefetchedBlockRefresh,
+    aux_delta: &mut ReversibleAuxiliaryDelta,
+) -> Result<(), IndexerError> {
+    decode_prefetched_non_log_pools(working, header, &prefetched.non_log, aux_delta)?;
+    aux_delta
+        .extended_pool_deltas
+        .extend(crate::hydration::refresh::build_extended_pool_deltas(
+            working,
+            prefetched.extended,
+        )?);
+    aux_delta
+        .extended_pool_deltas
+        .extend(crate::hydration::refresh::build_v4_fee_deltas(
+            working,
+            prefetched.v4_fees,
+        )?);
+    aux_delta
+        .extended_pool_deltas
+        .extend(crate::hydration::refresh::build_solidly_fee_deltas(
+            working,
+            prefetched.solidly_fees,
+        )?);
     Ok(())
 }
 
@@ -7338,8 +7424,13 @@ fn apply_structural_swap_forward(
             )),
         ));
     }
-    if working.header.block_number != pre_snap.header.block_number
-        || working.header.block_hash != pre_snap.header.block_hash
+    // The swap that closes a `PublishedBlockOnly` window starts from the window's base block, and the
+    // rows in between change nothing: there `working` must equal the base in every table.
+    let continues_base = working.header.block_number > pre_snap.header.block_number
+        && snapshot_tables_equal(working, &pre_snap);
+    if !continues_base
+        && (working.header.block_number != pre_snap.header.block_number
+            || working.header.block_hash != pre_snap.header.block_hash)
     {
         return Err(IndexerError::PoolState(
             hpm_pool_state::PoolStateError::JournalIntegrity(format!(
@@ -7363,9 +7454,11 @@ fn apply_structural_swap_reverse(
 ) -> Result<(), IndexerError> {
     let pre_snap = PoolSnapshot::from_rkyv_bytes(&swap.pre_block_snapshot_rkyv)?;
     let post_snap = PoolSnapshot::from_rkyv_bytes(&swap.post_block_snapshot_rkyv)?;
+    let spans_window =
+        pre_snap.header.block_number.saturating_add(1) < post_snap.header.block_number;
     if post_snap.header.block_number != aux.block_number
         || post_snap.header.block_hash != aux.block_hash
-        || pre_snap.header.block_hash != post_snap.header.parent_hash
+        || (!spans_window && pre_snap.header.block_hash != post_snap.header.parent_hash)
     {
         return Err(IndexerError::PoolState(
             hpm_pool_state::PoolStateError::JournalIntegrity(format!(
@@ -11272,6 +11365,168 @@ mod pipeline_batch_tests {
     }
 
     #[tokio::test]
+    async fn published_block_only_matches_sequential_snapshot_and_marks_the_rows_between() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"window_1000"),
+            parent_hash: keccak256(b"window_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (base_snap, v4_key) = build_five_family_snapshot(&blk0);
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(blk0.clone());
+        let mut prev = blk0;
+        for step in 1..=6u64 {
+            let number = 1_000 + step;
+            let block = TestBlock {
+                number,
+                hash: keccak256(format!("window_{number}").as_bytes()),
+                parent_hash: prev.hash,
+                timestamp: prev.timestamp + 2,
+            };
+            seed_five_family_block(&mut rpc, &block, step, v4_id);
+            rpc.put_block(block.clone());
+            prev = block;
+        }
+        let client = serve_test_rpc(Arc::new(RwLock::new(rpc))).await;
+        let run = async |mode, targets: &[u64]| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = IndexerStore::open(dir.path()).unwrap();
+            store
+                .publish_snapshot(Chain::Base, base_snap.clone())
+                .unwrap();
+            for &target in targets {
+                DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+                    .with_non_log_refresh_mode(mode)
+                    .with_watched_factories(vec![WatchedFactory {
+                        address: FACTORY_V2,
+                        pool_kind: PoolKindTag::UniV2,
+                    }])
+                    .sync_to_block(Chain::Base, target)
+                    .await
+                    .unwrap();
+            }
+            (dir, store)
+        };
+        let (_dir, sequential) = run(
+            NonLogRefreshMode::EveryBlock,
+            &[1_001, 1_002, 1_003, 1_004, 1_005, 1_006],
+        )
+        .await;
+        let (_dir, window) = run(NonLogRefreshMode::PublishedBlockOnly, &[1_006]).await;
+
+        let bytes = |store: &IndexerStore| {
+            let snapshot = store.active_snapshot(Chain::Base).unwrap();
+            snapshot.to_rkyv_bytes().unwrap()
+        };
+        assert_eq!(bytes(&sequential).as_slice(), bytes(&window).as_slice());
+        let aux = |store: &IndexerStore, block| {
+            let row = store.journal().aux_delta_bytes(Chain::Base, block);
+            IndexerStore::decode_auxiliary_delta_bytes(&row.unwrap().unwrap()).unwrap()
+        };
+        for block in 1_001..=1_006 {
+            assert_eq!(
+                sequential
+                    .journal()
+                    .block_header(Chain::Base, block)
+                    .unwrap(),
+                window.journal().block_header(Chain::Base, block).unwrap()
+            );
+            assert_eq!(
+                sequential
+                    .get_cached_block_header(Chain::Base, block)
+                    .unwrap(),
+                window.get_cached_block_header(Chain::Base, block).unwrap()
+            );
+            // Rows between two refreshes hold no pinned state and say so; the tip row holds the
+            // change since the last refresh in one step.
+            let between = block < 1_006;
+            assert!(aux(&sequential, block).total_updates() > 0);
+            assert_eq!(aux(&window, block).total_updates() == 0, between);
+            assert_eq!(
+                window.is_log_only_block(Chain::Base, block).unwrap(),
+                between
+            );
+            assert!(!sequential.is_log_only_block(Chain::Base, block).unwrap());
+        }
+        assert_eq!(
+            aux(&window, 1_006).erc4626_deltas[0]
+                .prev_total_assets
+                .to_u256(),
+            U256::from(5_000_000u64)
+        );
+        for store in [&sequential, &window] {
+            let watermark = store.get_factory_watermark(Chain::Base, FACTORY_V2);
+            assert_eq!(watermark.unwrap(), Some(1_006));
+        }
+    }
+
+    /// The counterpart of `mid_window_rpc_error_durably_persists_earlier_blocks`: no block before the
+    /// failed refresh was refreshed, so none is kept. A block that fails without being the one to
+    /// publish is never read.
+    #[tokio::test]
+    async fn published_block_only_keeps_nothing_of_a_window_whose_refresh_fails() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"drop_1000"),
+            parent_hash: keccak256(b"drop_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (base_snap, v4_key) = build_five_family_snapshot(&blk0);
+        let v4_id = compute_univ4_pool_id(&v4_key).unwrap();
+        let mut rpc = TestRpc::default();
+        rpc.put_block(blk0.clone());
+        let mut chain = vec![blk0];
+        for (step, parent) in (1..=4u64).zip(0usize..) {
+            let number = 1_000 + step;
+            let block = TestBlock {
+                number,
+                hash: keccak256(format!("drop_{number}").as_bytes()),
+                parent_hash: chain[parent].hash,
+                timestamp: chain[parent].timestamp + 2,
+            };
+            // Blocks 1003 and 1004 have no ERC-4626 answers yet.
+            if step <= 2 {
+                seed_five_family_block(&mut rpc, &block, step, v4_id);
+            }
+            rpc.put_block(block.clone());
+            chain.push(block);
+        }
+        let shared = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&shared)).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.publish_snapshot(Chain::Base, base_snap).unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly)
+            .with_watched_factories(vec![WatchedFactory {
+                address: FACTORY_V2,
+                pool_kind: PoolKindTag::UniV2,
+            }]);
+
+        let err = engine.sync_to_block(Chain::Base, 1_004).await.unwrap_err();
+        assert!(matches!(err, IndexerError::InvalidInput(_)));
+        let tip = store.journal().latest_block(Chain::Base).unwrap().unwrap();
+        assert_eq!(tip.block_number, 1_000);
+        let watermark = store.get_factory_watermark(Chain::Base, FACTORY_V2);
+        assert_eq!(watermark.unwrap(), None);
+        for block in 1_001..=1_004 {
+            let cached = store.get_cached_block_header(Chain::Base, block);
+            assert!(cached.unwrap().is_none());
+        }
+
+        // Block 1003 stays unreadable, but it is no longer the block to publish.
+        seed_five_family_block(&mut shared.write(), &chain[4], 4, v4_id);
+        let report = engine.sync_to_block(Chain::Base, 1_004).await.unwrap();
+        assert_eq!(report.blocks_applied, 4);
+        assert_eq!(
+            report.snapshot.erc4626.total_assets[0].to_u256(),
+            U256::from(5_400_000u64)
+        );
+    }
+
+    #[tokio::test]
     async fn mid_window_rpc_error_durably_persists_earlier_blocks() {
         let blk0 = TestBlock {
             number: 1_000,
@@ -11370,6 +11625,17 @@ mod pipeline_batch_tests {
 
     #[tokio::test]
     async fn factory_creation_interleaved_in_multi_block_window_preserves_m8_order() {
+        factory_creation_inside_a_sync(NonLogRefreshMode::EveryBlock, 1_003).await;
+    }
+
+    /// The pool is created at block 1003, but only block 1005 is refreshed: the swap that adds the
+    /// pool spans 1000 to 1005 and no snapshot of the blocks in between is archived.
+    #[tokio::test]
+    async fn factory_creation_inside_a_sync_when_refreshing_only_published_blocks() {
+        factory_creation_inside_a_sync(NonLogRefreshMode::PublishedBlockOnly, 1_005).await;
+    }
+
+    async fn factory_creation_inside_a_sync(mode: NonLogRefreshMode, swap_block: u64) {
         let blk0 = TestBlock {
             number: 1_000,
             hash: keccak256(b"fac_1000"),
@@ -11453,6 +11719,7 @@ mod pipeline_batch_tests {
         let store = IndexerStore::open(dir.path()).unwrap();
         store.publish_snapshot(Chain::Base, base_snap).unwrap();
         let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_non_log_refresh_mode(mode)
             .with_watched_factories(vec![WatchedFactory {
                 address: FACTORY_V2,
                 pool_kind: PoolKindTag::UniV2,
@@ -11466,25 +11733,16 @@ mod pipeline_batch_tests {
         // Post-creation Sync on block 1005 applied cleanly to the new pair!
         assert_eq!(rep.snapshot.uni_v2.reserve0[1], 20_050_000);
         assert_eq!(rep.snapshot.uni_v2.reserve1[1], 24_975_000);
-        // Block 1003 journal aux holds the StructuralSnapshotSwap; 1001..=1002 & 1004..=1005 do not.
-        let aux_1002 = IndexerStore::decode_auxiliary_delta_bytes(
-            &store
+        // Exactly one journal row holds the StructuralSnapshotSwap.
+        for block in 1_001..=1_005 {
+            let row = store
                 .journal()
-                .aux_delta_bytes(Chain::Base, 1_002)
+                .aux_delta_bytes(Chain::Base, block)
                 .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        let aux_1003 = IndexerStore::decode_auxiliary_delta_bytes(
-            &store
-                .journal()
-                .aux_delta_bytes(Chain::Base, 1_003)
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(aux_1002.structural_swap.is_none());
-        assert!(aux_1003.structural_swap.is_some());
+                .unwrap();
+            let aux = IndexerStore::decode_auxiliary_delta_bytes(&row).unwrap();
+            assert_eq!(aux.structural_swap.is_some(), block == swap_block);
+        }
         assert_eq!(
             store
                 .get_factory_watermark(Chain::Base, FACTORY_V2)

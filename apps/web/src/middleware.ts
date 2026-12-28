@@ -14,6 +14,7 @@
 
 import { NextResponse, type NextRequest } from "next/server";
 import {
+  INTERNAL_RSC_HEADER,
   INTERNAL_SID_HEADER,
   SESSION_COOKIE_NAME,
   mintSignedSessionCookie,
@@ -24,7 +25,17 @@ import {
 } from "@/lib/api/session";
 
 export const config = {
-  matcher: ["/", "/rails", "/positions", "/fleet", "/analytics/history", "/score"],
+  matcher: [
+    "/",
+    "/rails",
+    "/rail",
+    "/positions",
+    "/strata",
+    "/fleet",
+    "/analytics/history",
+    "/history",
+    "/score",
+  ],
 };
 
 /** Router prefetches / RSC payload fetches are not document navigations: never mint on them. */
@@ -48,6 +59,12 @@ function isHttps(req: NextRequest): boolean {
 export async function middleware(req: NextRequest): Promise<NextResponse> {
   const requestHeaders = new Headers(req.headers);
   requestHeaders.delete(INTERNAL_SID_HEADER);
+  requestHeaders.delete(INTERNAL_RSC_HEADER);
+
+  const docNav = isDocumentNavigation(req);
+  if (!docNav) {
+    requestHeaders.set(INTERNAL_RSC_HEADER, "1");
+  }
 
   const secret = resolveSessionCookieSecret();
   if (!resolveRootSessionToken() || !secret) {
@@ -61,7 +78,7 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
     return NextResponse.next({ request: { headers: requestHeaders } });
   }
 
-  if (!isDocumentNavigation(req)) {
+  if (!docNav) {
     return NextResponse.next({ request: { headers: requestHeaders } });
   }
 

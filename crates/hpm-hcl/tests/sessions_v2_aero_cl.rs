@@ -24,8 +24,7 @@ use std::sync::OnceLock;
 use alloy_dyn_abi::DynSolValue;
 use alloy_primitives::{Address, B256, Bytes, I256, U256, address, b256, keccak256};
 use hpm_domain::{
-    AssetId, BlockRef, Chain, ContractId, FileId, PolicyId, ResourceAddress, SourceFile,
-    UnavailableReason,
+    AssetId, BlockRef, Chain, FileId, PolicyId, ResourceAddress, SourceFile, UnavailableReason,
 };
 use hpm_execution_ir::model::{
     AbsorbTarget, AttrName, AttrValue, BindingIdentity, BindingOrigin, BindingRecord, BoundKind,
@@ -40,7 +39,7 @@ use hpm_hcl::{
     ModuleResolutionPolicy, ObservationParts, ObservationSession, TransitionResolver, compile_any,
     evaluate_import,
 };
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 use sha2::{Digest, Sha256};
 
 const HOLDER: Address = address!("0x1111111111111111111111111111111111111111");
@@ -111,8 +110,7 @@ fn harness() -> &'static OfflineAeroHarness {
     static HARNESS: OnceLock<OfflineAeroHarness> = OnceLock::new();
     HARNESS.get_or_init(|| {
         let root = repo_root();
-        let canonical =
-            ContractRegistry::load_from_dir(&root.join("contracts")).expect("canonical registry");
+        let contracts_dir = root.join("contracts");
         let synthetic_hash = format!("{:#x}", keccak256(SYNTHETIC_RUNTIME));
 
         let contract_ids = [
@@ -135,9 +133,18 @@ fn harness() -> &'static OfflineAeroHarness {
             "weth_base",
             "weth_eth",
         ];
+        // `protocols/uniswap_v3/provider.hcl` also references `abi = "uniswap/UniswapV3Pool"`,
+        // which is registered via `uniswap_v3_pool_sample_eth`.
+        let abi_only_ids = ["uniswap_v3_pool_sample_eth"];
 
-        let mut manifest_text = std::fs::read_to_string(root.join("contracts/manifest.toml"))
+        let manifest_text = std::fs::read_to_string(contracts_dir.join("manifest.toml"))
             .expect("read contracts/manifest.toml");
+        let mut manifest =
+            ManifestFile::from_toml_str(&manifest_text).expect("parse manifest.toml");
+        manifest.contracts.retain(|c| {
+            contract_ids.contains(&c.id.as_str()) || abi_only_ids.contains(&c.id.as_str())
+        });
+
         let mut aero_hcl = std::fs::read_to_string(root.join("protocols/aero/provider.hcl"))
             .expect("read aero provider");
         let mut uni_hcl = std::fs::read_to_string(root.join("protocols/uniswap_v3/provider.hcl"))
@@ -146,22 +153,20 @@ fn harness() -> &'static OfflineAeroHarness {
             .expect("read weth provider");
 
         for id in contract_ids {
-            let entry = canonical
-                .get_by_id(&ContractId::new(id).expect("id"))
+            let entry = manifest
+                .contracts
+                .iter_mut()
+                .find(|c| c.id == id)
                 .expect("manifest entry");
-            let real_hash = format!("{:#x}", entry.codehash);
-            manifest_text = manifest_text.replace(&real_hash, &synthetic_hash);
+            let real_hash = entry.codehash.to_ascii_lowercase();
+            entry.codehash.clone_from(&synthetic_hash);
             aero_hcl = aero_hcl.replace(&real_hash, &synthetic_hash);
             uni_hcl = uni_hcl.replace(&real_hash, &synthetic_hash);
             weth_hcl = weth_hcl.replace(&real_hash, &synthetic_hash);
         }
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        std::fs::write(tmp.path().join("manifest.toml"), manifest_text).expect("write manifest");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(root.join("contracts/abis"), tmp.path().join("abis"))
-            .expect("symlink abis");
-        let reg = ContractRegistry::load_from_dir(tmp.path()).expect("offline patched registry");
+        let reg = ContractRegistry::from_manifest(&contracts_dir, &manifest)
+            .expect("offline patched registry");
 
         let fixture_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v2/aero-cl.hcl");

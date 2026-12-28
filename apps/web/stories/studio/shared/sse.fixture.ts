@@ -1,8 +1,8 @@
 import { createContext, useContext } from "react";
-import type { SseStoreSnapshot } from "@/lib/api/sse-store";
+import type { SseStoreSnapshot, WorkbenchSseTopic } from "@/lib/api/sse-store";
 import transcript from "../../../../../fixtures/ui/10-live-sse-transcript.json";
 
-export type { SseStoreSnapshot };
+export type { SseStoreSnapshot, WorkbenchSseTopic };
 
 // Replay a snapshot, never instantiate EventSource. Wrap a story in
 // <StudioConnection value={offlineConnection}> for a disconnected shell.
@@ -38,6 +38,21 @@ export function useSseStore(): SseStoreSnapshot {
 }
 
 // Static transcripts have no subsequent events or live stream to unsubscribe.
-export function onWorkbenchEvent(): () => void {
+export function onWorkbenchEvent(
+  _topic?: WorkbenchSseTopic,
+  _callback?: () => void,
+): () => void {
   return () => {};
+}
+
+export function onWorkbenchDisconnect(_callback?: () => void): () => void {
+  return () => {};
+}
+
+export function onWorkbenchReconnect(_callback?: () => void): () => void {
+  return () => {};
+}
+
+export function hasWorkbenchSseDisconnected(): boolean {
+  return false;
 }

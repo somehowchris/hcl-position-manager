@@ -257,6 +257,10 @@ inherits = "dev"
 [profile.bench]
 debug = true
 
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
 [profile.maxperf]
 inherits = "release"
 lto = "fat"

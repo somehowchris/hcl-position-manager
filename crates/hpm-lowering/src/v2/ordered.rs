@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, Keccak256, U256, b256, keccak256};
-use alloy_sol_types::{SolCall, SolValue, sol};
+use alloy_sol_types::{SolCall, sol};
 use hpm_domain::{AccountStack, AssetId, AssetKind, EoaCode, ExecutableId};
 use hpm_execution_ir::model::{
     AbiShape, ArgPath, BoundCall, BoundKind, BoundSource, CodeIdentity, CommandField,
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::eoa::{AssignedRound, assign_ordered_round, seal_step_with_intents};
 use crate::guard::{assertSnapshotPostConditionsCall, snapshotBalancesCall};
-use crate::makina::{abi_padded_len, write_abi_usize};
+use crate::makina::{abi_padded_len, write_abi_bytes_padded, write_abi_usize};
 use crate::{
     AERO_METAROUTER_CMD_CL_SWAP_EXACT_IN, AERO_METAROUTER_CMD_V2_SWAP_EXACT_IN,
     AERO_METAROUTER_EXECUTE_SELECTOR, MULTICALL3_ADDRESS, assertDeadlineCall,
@@ -25,19 +25,6 @@ use crate::{
 };
 
 sol! {
-    struct AeroExactSpend {
-        uint8 mode;
-        uint256 amount;
-    }
-    struct AeroSwap {
-        address[] pools;
-        address tokenIn;
-        AeroExactSpend spend;
-        bool payerIsUser;
-        uint256 minOut;
-        address recipient;
-    }
-    function execute(bytes commands, bytes[] inputs, uint256 deadline) external payable;
     function multiSend(bytes transactions) external payable;
     function aggregate3((address,bool,bytes)[] calls) external payable;
     function aggregate3Value((address,bool,uint256,bytes)[] calls) external payable;
@@ -299,20 +286,284 @@ const fn addr(asset: AssetId) -> Address {
     }
 }
 
+enum AssetTotals {
+    Empty,
+    Single(AssetId, U256),
+    Map(BTreeMap<AssetId, U256>),
+}
+
+#[derive(Clone, Copy)]
+enum SumBound {
+    AllowMax,
+    RejectMax,
+}
+
+impl AssetTotals {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_, _) => 1,
+            Self::Map(map) => map.len(),
+        }
+    }
+
+    fn get(&self, asset: &AssetId) -> U256 {
+        match self {
+            Self::Single(k, v) if k == asset => *v,
+            Self::Empty | Self::Single(_, _) => U256::ZERO,
+            Self::Map(map) => map.get(asset).copied().unwrap_or_default(),
+        }
+    }
+
+    fn add_checked(&mut self, asset: AssetId, amount: U256, bound: SumBound) -> Option<()> {
+        let reject_max = matches!(bound, SumBound::RejectMax);
+        match self {
+            Self::Empty => {
+                if reject_max && amount == U256::MAX {
+                    return None;
+                }
+                *self = Self::Single(asset, amount);
+            }
+            Self::Single(k, v) if *k == asset => {
+                let next = v.checked_add(amount)?;
+                if reject_max && next == U256::MAX {
+                    return None;
+                }
+                *v = next;
+            }
+            Self::Single(k, v) => {
+                if reject_max && amount == U256::MAX {
+                    return None;
+                }
+                let mut map = BTreeMap::new();
+                map.insert(*k, *v);
+                map.insert(asset, amount);
+                *self = Self::Map(map);
+            }
+            Self::Map(map) => {
+                let entry = map.entry(asset).or_default();
+                let next = entry.checked_add(amount)?;
+                if reject_max && next == U256::MAX {
+                    return None;
+                }
+                *entry = next;
+            }
+        }
+        Some(())
+    }
+
+    fn try_for_each<E>(&self, mut f: impl FnMut(AssetId, U256) -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Self::Empty => Ok(()),
+            Self::Single(asset, amount) => f(*asset, *amount),
+            Self::Map(map) => {
+                for (&asset, &amount) in map {
+                    f(asset, amount)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 struct PackedCommands {
     commands: Vec<u8>,
-    inputs: Vec<Bytes>,
-    spends: BTreeMap<AssetId, U256>,
-    productions: BTreeMap<AssetId, U256>,
+    inputs_tail_bytes: usize,
+    spends: AssetTotals,
+    productions: AssetTotals,
 }
 
 impl PackedCommands {
-    fn add(&mut self, id: u8, input: Vec<u8>) -> Result<u16, RoundLoweringError> {
+    fn push_command(
+        &mut self,
+        id: u8,
+        payload_bytes: usize,
+        batch: u16,
+    ) -> Result<u16, RoundLoweringError> {
         let command = index(self.commands.len())?;
         self.commands.push(id);
-        self.inputs.push(Bytes::from(input));
+        self.inputs_tail_bytes = self
+            .inputs_tail_bytes
+            .checked_add(32)
+            .and_then(|total| total.checked_add(payload_bytes))
+            .ok_or_else(|| batch_error(batch, "packed swap calldata length overflow"))?;
         Ok(command)
     }
+}
+
+#[derive(Clone, Copy)]
+enum MetaRouterLayoutStatus {
+    Missing,
+    Invalid,
+    Valid(u8),
+}
+
+fn check_metarouter_layout(
+    spec: &SwapBatchSpec,
+    venue: &hpm_execution_ir::model::CommandBatchSpec,
+    slug: &str,
+    expected_id: u8,
+    fields: &[CommandField],
+) -> MetaRouterLayoutStatus {
+    let Some((key, layout)) = venue
+        .exact_in
+        .iter()
+        .find(|(kind, _)| kind.as_str() == slug)
+    else {
+        return MetaRouterLayoutStatus::Missing;
+    };
+    if !layout_is(
+        layout,
+        expected_id,
+        "(address[],address,(uint8,uint256),bool,uint256,address)",
+        fields,
+    ) || layout.id & venue.forbidden_flags != 0
+        || !spec.venue.pool_kinds.contains(key)
+    {
+        return MetaRouterLayoutStatus::Invalid;
+    }
+    MetaRouterLayoutStatus::Valid(layout.id)
+}
+
+#[inline]
+fn write_usize_word(dst: &mut [u8; 32], value: usize) {
+    const USIZE_BYTES: usize = size_of::<usize>();
+    const PREFIX: usize = 32usize.saturating_sub(USIZE_BYTES);
+    if let Some(head) = dst.get_mut(..PREFIX) {
+        head.fill(0);
+    }
+    if let Some(tail) = dst.get_mut(PREFIX..) {
+        tail.copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+#[inline]
+fn write_addr_word(dst: &mut [u8; 32], address: Address) {
+    if let Some(tail) = dst.get_mut(12..32) {
+        tail.copy_from_slice(address.as_slice());
+    }
+}
+
+fn write_packed_leg_inputs(out: &mut Vec<u8>, spec: &SwapBatchSpec) {
+    // Dynamic tuple `AeroSwap::abi_encode()` prefixed by its `bytes` length word:
+    // [payload_len, outer_off=32, pools_off=224, tokenIn, spend.mode=0, spend.amount,
+    //  payerIsUser=1, minOut, recipient=spec.holder, pools.len] + pools[..].
+    let mut leg_header = [[0u8; 32]; 10];
+    {
+        let [_, w_outer, w_pools_off, _, _, _, w_payer, _, w_holder, _] = &mut leg_header;
+        if let Some(last) = w_outer.last_mut() {
+            *last = 32;
+        }
+        if let Some(last) = w_pools_off.last_mut() {
+            *last = 224;
+        }
+        if let Some(last) = w_payer.last_mut() {
+            *last = 1;
+        }
+        write_addr_word(w_holder, spec.holder);
+    }
+    let mut pool_word = [0u8; 32];
+    for leg in &spec.legs {
+        if let LegKind::Pool { pools, .. } = &leg.kind {
+            let payload_len = 288usize.saturating_add(pools.len().saturating_mul(32));
+            {
+                let [
+                    w_len,
+                    _,
+                    _,
+                    w_token,
+                    _,
+                    w_amount,
+                    _,
+                    w_min_out,
+                    _,
+                    w_pools_len,
+                ] = &mut leg_header;
+                write_usize_word(w_len, payload_len);
+                write_addr_word(w_token, addr(leg.token_in));
+                *w_amount = leg.amount_in.to_be_bytes::<32>();
+                *w_min_out = leg.min_out.to_be_bytes::<32>();
+                write_usize_word(w_pools_len, pools.len());
+            }
+            out.extend_from_slice(leg_header.as_flattened());
+            for &pool in pools {
+                write_addr_word(&mut pool_word, pool);
+                out.extend_from_slice(&pool_word);
+            }
+        }
+    }
+}
+
+fn encode_packed_execute_calldata(
+    batch: u16,
+    spec: &SwapBatchSpec,
+    commands: &[u8],
+    inputs_tail_bytes: usize,
+) -> Result<Bytes, RoundLoweringError> {
+    let invalid = |why| batch_error(batch, why);
+    let cmd_count = commands.len();
+    let commands_section_len = 32usize
+        .checked_add(abi_padded_len(cmd_count))
+        .ok_or_else(|| invalid("packed swap calldata length overflow"))?;
+    let inputs_head_bytes = cmd_count
+        .checked_mul(32)
+        .ok_or_else(|| invalid("packed swap calldata length overflow"))?;
+    let inputs_section_len = 32usize
+        .checked_add(inputs_head_bytes)
+        .and_then(|total| total.checked_add(inputs_tail_bytes))
+        .ok_or_else(|| invalid("packed swap calldata length overflow"))?;
+    let inputs_offset = 96usize
+        .checked_add(commands_section_len)
+        .ok_or_else(|| invalid("packed swap calldata length overflow"))?;
+    let total_len = 100usize
+        .checked_add(commands_section_len)
+        .and_then(|total| total.checked_add(inputs_section_len))
+        .ok_or_else(|| invalid("packed swap calldata length overflow"))?;
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&AERO_METAROUTER_EXECUTE_SELECTOR);
+    write_abi_usize(&mut out, 96);
+    write_abi_usize(&mut out, inputs_offset);
+    out.extend_from_slice(&U256::from(spec.deadline).to_be_bytes::<32>());
+    write_abi_bytes_padded(&mut out, commands);
+
+    write_abi_usize(&mut out, cmd_count);
+    let mut cursor = inputs_head_bytes;
+    let mut offset_word = [0u8; 32];
+    for leg in &spec.legs {
+        if let LegKind::Pool { pools, .. } = &leg.kind {
+            write_usize_word(&mut offset_word, cursor);
+            out.extend_from_slice(&offset_word);
+            let payload_len = 288usize.saturating_add(pools.len().saturating_mul(32));
+            cursor = cursor.saturating_add(32).saturating_add(payload_len);
+        }
+    }
+    for _ in &spec.checks {
+        write_usize_word(&mut offset_word, cursor);
+        out.extend_from_slice(&offset_word);
+        cursor = cursor.saturating_add(128);
+    }
+
+    write_packed_leg_inputs(&mut out, spec);
+
+    let mut check_block = [[0u8; 32]; 4];
+    {
+        let [w_len, ..] = &mut check_block;
+        if let Some(last) = w_len.last_mut() {
+            *last = 96;
+        }
+    }
+    for check in &spec.checks {
+        {
+            let [_, w_asset, w_owner, w_min] = &mut check_block;
+            write_addr_word(w_asset, addr(check.asset));
+            write_addr_word(w_owner, check.owner);
+            *w_min = check.min_balance.to_be_bytes::<32>();
+        }
+        out.extend_from_slice(check_block.as_flattened());
+    }
+
+    Ok(Bytes::from(out))
 }
 
 #[expect(
@@ -368,8 +619,14 @@ fn bind_packed_swap(
         .ok_or_else(|| invalid("packed batch has no bound intents"))?;
 
     let mut packed = pack_legs(req, batch, spec, venue)?;
-    let mut bounds = Vec::new();
-    for (&asset, &amount) in &packed.spends {
+    let mut bounds = Vec::with_capacity(
+        packed
+            .spends
+            .len()
+            .saturating_add(spec.checks.len())
+            .saturating_add(2),
+    );
+    packed.spends.try_for_each(|asset, amount| {
         let approval_call = *latest_approvals
             .get(&(addr(asset), venue.target))
             .ok_or_else(|| invalid("an ERC-20 input requires its preceding exact approval"))?;
@@ -377,7 +634,8 @@ fn bind_packed_swap(
             bound: BoundKind::MaxSpent { asset, amount },
             mode: EnforcementMode::Allowance { approval_call },
         });
-    }
+        Ok(())
+    })?;
     if !layout_is(
         &venue.balance_check,
         0x0e,
@@ -397,34 +655,28 @@ fn bind_packed_swap(
         if check.asset.chain != req.chain || check.owner != holder || !checked.insert(check.asset) {
             return Err(invalid("duplicate or foreign settlement balance check"));
         }
-        let produced = packed
-            .productions
-            .get(&check.asset)
-            .copied()
-            .unwrap_or_default();
-        let consumed = packed.spends.get(&check.asset).copied().unwrap_or_default();
+        let produced = packed.productions.get(&check.asset);
+        let consumed = packed.spends.get(&check.asset);
         let min = produced.saturating_sub(consumed);
         let pre = context
             .pre_balances
             .get(&(batch, check.asset))
             .copied()
             .ok_or_else(|| invalid("missing pre-batch balance observation"))?;
-        let command = packed.add(
-            venue.balance_check.id,
-            (addr(check.asset), check.owner, check.min_balance).abi_encode_params(),
-        )?;
+        let command = packed.push_command(venue.balance_check.id, 96, batch)?;
         bounds.push(assign_balance_check(
             step, command, holder, check, pre, min,
         )?);
     }
-    for (&asset, &total) in &packed.productions {
-        let spent = packed.spends.get(&asset).copied().unwrap_or_default();
+    packed.productions.try_for_each(|asset, total| {
+        let spent = packed.spends.get(&asset);
         if total > spent && !checked.contains(&asset) {
             return Err(invalid(
                 "positive net output has no closing router balance check",
             ));
         }
-    }
+        Ok(())
+    })?;
     let deadline_path =
         ArgPath::new("deadline").map_err(|_| invalid("invalid deadline argument path"))?;
     bounds.push(StepBound {
@@ -457,12 +709,8 @@ fn bind_packed_swap(
             },
         })
         .collect();
-    let data = executeCall {
-        commands: Bytes::from(packed.commands),
-        inputs: packed.inputs,
-        deadline: U256::from(spec.deadline),
-    }
-    .abi_encode();
+    let calldata =
+        encode_packed_execute_calldata(batch, spec, &packed.commands, packed.inputs_tail_bytes)?;
     Ok((
         BoundCall {
             index: step,
@@ -470,7 +718,7 @@ fn bind_packed_swap(
             intent,
             target: venue.target,
             value: U256::ZERO,
-            calldata: Bytes::from(data),
+            calldata,
             bounds: declared,
             pins: vec![(venue.target, pin.clone())],
             approval: None,
@@ -489,10 +737,10 @@ fn pack_legs(
 ) -> Result<PackedCommands, RoundLoweringError> {
     let invalid = |why| batch_error(batch, why);
     let mut packed = PackedCommands {
-        commands: Vec::new(),
-        inputs: Vec::new(),
-        spends: BTreeMap::new(),
-        productions: BTreeMap::new(),
+        commands: Vec::with_capacity(spec.legs.len().saturating_add(spec.checks.len())),
+        inputs_tail_bytes: 0,
+        spends: AssetTotals::Empty,
+        productions: AssetTotals::Empty,
     };
     let fields = [
         CommandField::Pools,
@@ -502,29 +750,45 @@ fn pack_legs(
         CommandField::MinOut,
         CommandField::Recipient,
     ];
+    let cl_status = check_metarouter_layout(
+        spec,
+        venue,
+        "aero_cl",
+        AERO_METAROUTER_CMD_CL_SWAP_EXACT_IN,
+        &fields,
+    );
+    let v2_status = check_metarouter_layout(
+        spec,
+        venue,
+        "aero_v2",
+        AERO_METAROUTER_CMD_V2_SWAP_EXACT_IN,
+        &fields,
+    );
+
     for leg in &spec.legs {
         let LegKind::Pool { pool_kind, pools } = &leg.kind else {
             return Err(invalid("command router has no verified native wrap layout"));
         };
-        let layout = venue
-            .exact_in
-            .get(pool_kind)
-            .ok_or_else(|| invalid("pool kind has no router command"))?;
-        let cl = AERO_METAROUTER_CMD_CL_SWAP_EXACT_IN;
-        let v2 = AERO_METAROUTER_CMD_V2_SWAP_EXACT_IN;
-        let expected = match pool_kind.as_str() {
-            "aero_cl" => cl,
-            "aero_v2" => v2,
-            _ => return Err(invalid("unknown MetaRouter pool kind")),
+        let status = match pool_kind.as_str() {
+            "aero_cl" => cl_status,
+            "aero_v2" => v2_status,
+            _ => {
+                if !venue.exact_in.contains_key(pool_kind) {
+                    return Err(invalid("pool kind has no router command"));
+                }
+                return Err(invalid("unknown MetaRouter pool kind"));
+            }
         };
-        if !layout_is(
-            layout,
-            expected,
-            "(address[],address,(uint8,uint256),bool,uint256,address)",
-            &fields,
-        ) || layout.id & venue.forbidden_flags != 0
-            || !spec.venue.pool_kinds.contains(pool_kind)
-            || pools.is_empty()
+        let cmd_id = match status {
+            MetaRouterLayoutStatus::Missing => {
+                return Err(invalid("pool kind has no router command"));
+            }
+            MetaRouterLayoutStatus::Invalid => {
+                return Err(invalid("invalid MetaRouter command or leg"));
+            }
+            MetaRouterLayoutStatus::Valid(id) => id,
+        };
+        if pools.is_empty()
             || pools
                 .iter()
                 .any(|pool| pool.is_zero() || *pool == MULTICALL3_ADDRESS)
@@ -538,30 +802,20 @@ fn pack_legs(
         {
             return Err(invalid("invalid MetaRouter command or leg"));
         }
-        let spent = packed.spends.entry(leg.token_in).or_default();
-        *spent = spent
-            .checked_add(leg.amount_in)
-            .filter(|x| *x != U256::MAX)
+        packed
+            .spends
+            .add_checked(leg.token_in, leg.amount_in, SumBound::RejectMax)
             .ok_or_else(|| invalid("invalid aggregate spend"))?;
-        let produced = packed.productions.entry(leg.token_out).or_default();
-        *produced = produced
-            .checked_add(leg.min_out)
+        packed
+            .productions
+            .add_checked(leg.token_out, leg.min_out, SumBound::AllowMax)
             .ok_or_else(|| invalid("invalid aggregate production"))?;
-        packed.add(
-            layout.id,
-            AeroSwap {
-                pools: pools.as_slice().to_vec(),
-                tokenIn: addr(leg.token_in),
-                spend: AeroExactSpend {
-                    mode: 0,
-                    amount: leg.amount_in,
-                },
-                payerIsUser: true,
-                minOut: leg.min_out,
-                recipient: spec.holder,
-            }
-            .abi_encode(),
-        )?;
+        let payload_len = pools
+            .len()
+            .checked_mul(32)
+            .and_then(|pool_bytes| 288usize.checked_add(pool_bytes))
+            .ok_or_else(|| invalid("packed swap calldata length overflow"))?;
+        packed.push_command(cmd_id, payload_len, batch)?;
     }
     Ok(packed)
 }

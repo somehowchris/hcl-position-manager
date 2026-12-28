@@ -419,8 +419,20 @@ fn prepare_calls_with_mandatory_guard<'a>(
         });
     };
 
-    let (decoded_details, encoded_calldata) = validate_post_condition_guard_spec(guard)?;
-    let decoded = decoded_details.summary;
+    let needs_full_details = uses_unpinned_or_runtime
+        && !internally_wired_route
+        && matches!(
+            request.target,
+            ExecutionTarget::Weiroll | ExecutionTarget::Makina { .. } | ExecutionTarget::Multicall3
+        );
+    let decode_depth = if needs_full_details {
+        GuardDecodeDepth::FullDetails
+    } else {
+        GuardDecodeDepth::SummaryOnly
+    };
+    let (decoded_guard, encoded_calldata) =
+        validate_post_condition_guard_spec(guard, decode_depth)?;
+    let decoded = decoded_guard.summary();
     if has_state_change && !decoded.has_non_deadline_check() {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
@@ -444,7 +456,7 @@ fn prepare_calls_with_mandatory_guard<'a>(
         // Route-generated slots are sourced from a unique production leg, and the route's
         // snapshot guard restores the starting balance of every dynamically spent intermediate.
         // Generic user-provided calls always need the per-argument verification.
-        if !internally_wired_route {
+        if let VerifiedGuardDecoded::FullDetails(decoded_details) = decoded_guard {
             verify_mutable_and_runtime_slot_bindings(request, policy, guard, &decoded_details)?;
         }
     }
@@ -1208,9 +1220,30 @@ fn verify_derived_canonical_runtime(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardDecodeDepth {
+    SummaryOnly,
+    FullDetails,
+}
+
+enum VerifiedGuardDecoded {
+    SummaryOnly(DecodedGuardChecks),
+    FullDetails(Box<DecodedGuardDetails>),
+}
+
+impl VerifiedGuardDecoded {
+    const fn summary(&self) -> DecodedGuardChecks {
+        match self {
+            Self::SummaryOnly(summary) => *summary,
+            Self::FullDetails(details) => details.summary,
+        }
+    }
+}
+
 fn validate_post_condition_guard_spec(
     guard: &PostConditionGuardSpec,
-) -> Result<(DecodedGuardDetails, Bytes), LoweringError> {
+    depth: GuardDecodeDepth,
+) -> Result<(VerifiedGuardDecoded, Bytes), LoweringError> {
     if guard.guard_address.is_zero() || guard.guard_call.target != guard.guard_address {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
@@ -1287,8 +1320,15 @@ fn validate_post_condition_guard_spec(
         ExecutionTarget::Multicall3,
         default_policy(),
     )?;
-    let decoded_details = decode_and_verify_guard_details(&encoded_calldata)?;
-    let decoded = decoded_details.summary;
+    let decoded_guard = match depth {
+        GuardDecodeDepth::SummaryOnly => {
+            VerifiedGuardDecoded::SummaryOnly(decode_and_verify_guard_calldata(&encoded_calldata)?)
+        }
+        GuardDecodeDepth::FullDetails => VerifiedGuardDecoded::FullDetails(Box::new(
+            decode_and_verify_guard_details(&encoded_calldata)?,
+        )),
+    };
+    let decoded = decoded_guard.summary();
 
     if guard.min_output_check_count != decoded.min_output_checks
         || guard.health_check_count != decoded.health_checks
@@ -1308,7 +1348,7 @@ fn validate_post_condition_guard_spec(
         });
     }
 
-    Ok((decoded_details, encoded_calldata))
+    Ok((decoded_guard, encoded_calldata))
 }
 
 fn lower_weiroll_target(
@@ -1821,9 +1861,9 @@ mod weiroll_envelope_parity_tests {
 
         use crate::guard::{DecodedGuardIndex, DecodedGuardLookup};
         use crate::{
-            GuardBoundTarget, LoweringPolicy, MutableSlotGuardBinding, SafeErc20ReturnPolicy,
-            SlotBindingLookup, lower_bundle, validate_post_condition_guard_spec,
-            verify_mutable_slot_binding,
+            GuardBoundTarget, GuardDecodeDepth, LoweringPolicy, MutableSlotGuardBinding,
+            SafeErc20ReturnPolicy, SlotBindingLookup, VerifiedGuardDecoded, lower_bundle,
+            validate_post_condition_guard_spec, verify_mutable_slot_binding,
         };
 
         let (req, guard) = build_large_multicall3_mutable_fixture(96);
@@ -1862,13 +1902,20 @@ mod weiroll_envelope_parity_tests {
                 },
             },
         );
-        let (decoded, _) =
-            validate_post_condition_guard_spec(&dup_guard).expect("guard spec decodes");
+        let (decoded_guard, _) =
+            validate_post_condition_guard_spec(&dup_guard, GuardDecodeDepth::FullDetails)
+                .expect("guard spec decodes");
+        let decoded = match decoded_guard {
+            VerifiedGuardDecoded::FullDetails(details) => Some(details),
+            VerifiedGuardDecoded::SummaryOnly(_) => None,
+        }
+        .expect("FullDetails decode depth must return full decoded guard details");
         let direct_slots = SlotBindingLookup::Direct(&dup_guard.slot_bindings);
         let indexed_slots = SlotBindingLookup::adaptive(&dup_guard.slot_bindings);
-        let direct_guard = DecodedGuardLookup::Direct(&decoded);
-        let indexed_guard =
-            DecodedGuardLookup::Indexed(Box::new(DecodedGuardIndex::from_details(&decoded)));
+        let direct_guard = DecodedGuardLookup::Direct(decoded.as_ref());
+        let indexed_guard = DecodedGuardLookup::Indexed(Box::new(DecodedGuardIndex::from_details(
+            decoded.as_ref(),
+        )));
 
         for (call_idx, call) in req.calls.iter().enumerate() {
             let direct_res = verify_mutable_slot_binding(

@@ -1,9 +1,22 @@
 //! Multi-frame animation pacing, settle latency, and frame-time budget assertions.
 
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
 use serde::{Deserialize, Serialize};
 
 use crate::image_io::RgbaImage;
 use crate::visual_diff::{VisualDiffConfig, compute_diff_ratio_fast};
+
+/// Minimum adjacent frame pairs before spawning parallel motion diff workers.
+const PARALLEL_MOTION_MIN_PAIRS: usize = 3;
+
+/// Minimum aggregate compared pixels across adjacent pairs before spawning worker threads.
+const PARALLEL_MOTION_MIN_PIXELS: u64 = 262_144;
+
+/// Upper bound on concurrent scoped worker threads for motion frame diffing.
+const MAX_MOTION_WORKERS: usize = 24;
 
 /// Single captured frame sample within a motion sequence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,14 +118,16 @@ pub fn evaluate_motion(frames: &[CapturedMotionFrame], budget: &MotionBudget) ->
     let mut monotonic = true;
 
     let yiq_threshold = VisualDiffConfig::default().yiq_threshold;
+    let inter_diffs = compute_inter_frame_diffs(frames, yiq_threshold);
 
     for (idx, frame) in frames.iter().enumerate() {
         let inter_diff = if idx == 0 {
             0.0
-        } else if let Some(prev) = frames.get(idx.saturating_sub(1)) {
-            compute_diff_ratio_fast(&prev.image, &frame.image, yiq_threshold)
         } else {
-            0.0
+            inter_diffs
+                .get(idx.saturating_sub(1))
+                .copied()
+                .unwrap_or(0.0)
         };
         if inter_diff > peak_inter_frame_diff {
             peak_inter_frame_diff = inter_diff;
@@ -206,6 +221,101 @@ pub fn evaluate_motion(frames: &[CapturedMotionFrame], budget: &MotionBudget) ->
     }
 }
 
+fn motion_worker_count(frames: &[CapturedMotionFrame]) -> usize {
+    let pair_count = frames.len().saturating_sub(1);
+    if pair_count < PARALLEL_MOTION_MIN_PAIRS {
+        return 1;
+    }
+    let mut total_pixels = 0_u64;
+    for pair in frames.windows(2) {
+        if let [prev, curr] = pair {
+            let w = u64::from(prev.image.width().max(curr.image.width()));
+            let h = u64::from(prev.image.height().max(curr.image.height()));
+            total_pixels = total_pixels.saturating_add(w.saturating_mul(h));
+            if total_pixels >= PARALLEL_MOTION_MIN_PIXELS {
+                break;
+            }
+        }
+    }
+    if total_pixels < PARALLEL_MOTION_MIN_PIXELS {
+        return 1;
+    }
+    thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_MOTION_WORKERS)
+        .min(pair_count)
+}
+
+fn compute_inter_frame_diffs_sequential(
+    frames: &[CapturedMotionFrame],
+    yiq_threshold: f64,
+) -> Vec<f64> {
+    let pair_count = frames.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(pair_count);
+    for pair in frames.windows(2) {
+        if let [prev, curr] = pair {
+            out.push(compute_diff_ratio_fast(
+                &prev.image,
+                &curr.image,
+                yiq_threshold,
+            ));
+        }
+    }
+    out
+}
+
+fn compute_inter_frame_diffs(frames: &[CapturedMotionFrame], yiq_threshold: f64) -> Vec<f64> {
+    let workers = motion_worker_count(frames);
+    if workers <= 1 {
+        return compute_inter_frame_diffs_sequential(frames, yiq_threshold);
+    }
+
+    let pair_count = frames.len().saturating_sub(1);
+    let next_pair = AtomicUsize::new(0);
+    let batches = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let est = pair_count.div_ceil(workers);
+        for _ in 0..workers {
+            let next_ref = &next_pair;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(est);
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= pair_count {
+                        break;
+                    }
+                    if let (Some(prev), Some(curr)) =
+                        (frames.get(idx), frames.get(idx.saturating_add(1)))
+                    {
+                        let ratio =
+                            compute_diff_ratio_fast(&prev.image, &curr.image, yiq_threshold);
+                        local.push((idx, ratio));
+                    }
+                }
+                local
+            }));
+        }
+
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                results.push(local);
+            }
+        }
+        results
+    });
+
+    let mut out = vec![0.0_f64; pair_count];
+    for batch in batches {
+        for (idx, ratio) in batch {
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = ratio;
+            }
+        }
+    }
+    out
+}
+
 fn percentile_95(sorted: &[f64]) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -261,5 +371,145 @@ mod tests {
         let jank = evaluate_motion(&frames, &budget);
         assert!(!jank.passed);
         assert_eq!(jank.dropped_frames, 1);
+    }
+
+    #[test]
+    fn parallel_motion_diffs_match_sequential_zero_ulp() {
+        let mut frames = Vec::with_capacity(12);
+        for i in 0_u32..12_u32 {
+            // 320x240 x 11 pairs = 844,800 pixels > PARALLEL_MOTION_MIN_PIXELS
+            let mut img =
+                RgbaImage::new_filled(320, 240, Rgba::rgb(26, 20, 30)).expect("alloc frame");
+            // Keep frames 4 and 5 identical to exercise mixed identical + changing pairs.
+            let step = if i == 5 { 4 } else { i };
+            img.fill_rect(
+                PixelRect::new(16 + step * 18, 40, 64, 120),
+                Rgba::rgb(68, 178, 152),
+            );
+            frames.push(CapturedMotionFrame {
+                sample: MotionFrameSample {
+                    frame_index: i,
+                    timestamp_ms: f64::from(i) * 8.33,
+                    frame_duration_ms: 8.1,
+                    progress: f64::from(i) / 11.0,
+                    inter_frame_diff_ratio: 0.0,
+                },
+                image: img,
+            });
+        }
+
+        let thresh = crate::visual_diff::VisualDiffConfig::default().yiq_threshold;
+        let par = super::compute_inter_frame_diffs(&frames, thresh);
+        let seq = super::compute_inter_frame_diffs_sequential(&frames, thresh);
+        assert_eq!(par.len(), seq.len());
+        for (idx, (p, s)) in par.iter().zip(seq.iter()).enumerate() {
+            assert_eq!(p.to_bits(), s.to_bits(), "0-ULP mismatch at pair {idx}");
+        }
+        assert_eq!(
+            par.get(4).copied().map(f64::to_bits),
+            Some(0.0_f64.to_bits())
+        );
+
+        let report = evaluate_motion(
+            &frames,
+            &MotionBudget {
+                max_frame_time_ms: 12.0,
+                p95_frame_time_ms: 12.0,
+                max_settle_ms: 120.0,
+                ..MotionBudget::default()
+            },
+        );
+        assert!(report.passed);
+        assert_eq!(report.frame_count, 12);
+        assert!(report.peak_inter_frame_diff_ratio > 0.0);
+    }
+
+    #[test]
+    fn motion_edge_counts_and_odd_resolutions_match_sequential_zero_ulp() {
+        let thresh = crate::visual_diff::VisualDiffConfig::default().yiq_threshold;
+        let mk_frame = |idx: u32, w: u32, h: u32, denom: f64| -> CapturedMotionFrame {
+            let mut img = RgbaImage::new_filled(w, h, Rgba::rgb(26, 20, 30)).expect("alloc frame");
+            let rx = (idx.saturating_mul(11)) % w.max(1);
+            let rw = (w / 3).max(1);
+            let rh = (h / 3).max(1);
+            img.fill_rect(PixelRect::new(rx, 0, rw, rh), Rgba::rgb(68, 178, 152));
+            CapturedMotionFrame {
+                sample: MotionFrameSample {
+                    frame_index: idx,
+                    timestamp_ms: f64::from(idx) * 8.33,
+                    frame_duration_ms: 8.0,
+                    progress: f64::from(idx) / denom,
+                    inter_frame_diff_ratio: 0.0,
+                },
+                image: img,
+            }
+        };
+
+        // 0, 1 (< 2), 2, and 3 frames across tiny and odd dimensions.
+        for (count, w, h) in [
+            (0_u32, 1_u32, 1_u32),
+            (1, 1, 1),
+            (1, 333, 271),
+            (2, 1, 1),
+            (2, 17, 13),
+            (3, 333, 271),
+            // 4 frames (3 pairs = PARALLEL_MOTION_MIN_PAIRS) at 333x271 => 270,729 px >= 262,144
+            (4, 333, 271),
+            (7, 515, 177),
+        ] {
+            let denom = f64::from(count.saturating_sub(1).max(1));
+            let frames: Vec<CapturedMotionFrame> =
+                (0..count).map(|i| mk_frame(i, w, h, denom)).collect();
+            let par = super::compute_inter_frame_diffs(&frames, thresh);
+            let seq = super::compute_inter_frame_diffs_sequential(&frames, thresh);
+            assert_eq!(
+                par.len(),
+                usize::try_from(count.saturating_sub(1)).unwrap_or(0)
+            );
+            assert_eq!(par.len(), seq.len());
+            for (pair_idx, (p, s)) in par.iter().zip(seq.iter()).enumerate() {
+                assert_eq!(
+                    p.to_bits(),
+                    s.to_bits(),
+                    "0-ULP mismatch for count={count} {w}x{h} pair={pair_idx}"
+                );
+            }
+
+            let report = evaluate_motion(&frames, &MotionBudget::default());
+            assert_eq!(report.frame_count, usize::try_from(count).unwrap_or(0));
+            if count < 2 {
+                assert_eq!(
+                    report.peak_inter_frame_diff_ratio.to_bits(),
+                    0.0_f64.to_bits()
+                );
+            }
+        }
+
+        // Mixed odd resolutions across adjacent frames above parallel threshold.
+        let mixed_dims = [
+            (333_u32, 271_u32),
+            (335, 269),
+            (331, 273),
+            (337, 267),
+            (333, 271),
+        ];
+        let mixed_frames: Vec<CapturedMotionFrame> = mixed_dims
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| {
+                let idx = u32::try_from(i).unwrap_or(0);
+                mk_frame(idx, w, h, 4.0)
+            })
+            .collect();
+        let par = super::compute_inter_frame_diffs(&mixed_frames, thresh);
+        let seq = super::compute_inter_frame_diffs_sequential(&mixed_frames, thresh);
+        assert_eq!(par.len(), seq.len());
+        for (pair_idx, (p, s)) in par.iter().zip(seq.iter()).enumerate() {
+            assert_eq!(
+                p.to_bits(),
+                s.to_bits(),
+                "0-ULP mismatch on mixed odd dims pair={pair_idx}"
+            );
+        }
     }
 }

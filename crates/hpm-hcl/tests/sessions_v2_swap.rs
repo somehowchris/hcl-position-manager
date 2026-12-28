@@ -25,7 +25,7 @@ use hpm_execution_ir::model::{
 use hpm_hcl::bind::{BindError, BoundLegCoverage, BoundUnit, CallBinder};
 use hpm_hcl::provider::{ProviderLibrary, compile_provider};
 use hpm_hcl::{CompileMode, CompileOptions, CompiledFile, CompiledStrategy, compile_any};
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 
 const HOLDER: Address = address!("0x1111111111111111111111111111111111111111");
 const WETH_BASE: Address = address!("0x4200000000000000000000000000000000000006");
@@ -42,8 +42,27 @@ const POOL_UNI_HOP2: Address = address!("0x4444444444444444444444444444444444444
 fn registry() -> &'static ContractRegistry {
     static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
+        const USED_IDS: &[&str] = &[
+            "aero_metarouter_base",
+            "aero_cl_factory_base",
+            "aero_cl_pool_impl_base",
+            "uniswap_v3_swap_router02_base",
+            "uniswap_v3_swap_router02_eth",
+            "uniswap_v3_factory_base",
+            "uniswap_v3_factory_eth",
+            "weth_base",
+            // Registers `abis/uniswap/UniswapV3Pool.json` for `interface "uni_pool"`.
+            "uniswap_v3_pool_sample_eth",
+        ];
         let contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&contracts).expect("canonical repository contracts")
+        let raw = std::fs::read_to_string(contracts.join("manifest.toml"))
+            .expect("read contracts/manifest.toml");
+        let mut manifest = ManifestFile::from_toml_str(&raw).expect("parse manifest.toml");
+        manifest
+            .contracts
+            .retain(|c| USED_IDS.contains(&c.id.as_str()));
+        ContractRegistry::from_manifest(&contracts, &manifest)
+            .expect("filtered canonical contract registry")
     })
 }
 

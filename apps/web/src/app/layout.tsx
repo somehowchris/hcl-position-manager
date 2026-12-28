@@ -56,6 +56,11 @@ export default async function RootLayout({
     baseCurrency: cookieStore.get("hpm_base_currency")?.value || "USDC",
   };
 
+  const initialDeChMessages =
+    initial.locale === "de-CH"
+      ? (await import("@/lib/i18n/messages.de-ch")).DE_CH_MESSAGES
+      : undefined;
+
   return (
     <html
       lang={htmlLang(initial.locale)}
@@ -76,7 +81,7 @@ export default async function RootLayout({
         />
       </head>
       <body className="viz-workbench font-sans bg-paper text-ink">
-        <PreferencesProvider initial={initial}>
+        <PreferencesProvider initial={initial} initialDeChMessages={initialDeChMessages}>
           <AppShell>{children}</AppShell>
         </PreferencesProvider>
       </body>

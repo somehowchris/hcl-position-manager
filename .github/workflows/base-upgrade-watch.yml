@@ -34,7 +34,8 @@ jobs:
   watch:
     name: Pinned vs. Released Base Mainnet Upgrade Schedule
     runs-on: ubuntu-latest
-    # A cold build of xtask (it links the workspace crates) takes most of this.
+    # Built with `--no-default-features --features base-watch` (no workspace crates);
+    # headroom covers cold toolchain/cache restores and upstream base/base git checkout.
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
@@ -48,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build xtask
-        run: cargo build --locked -p xtask
+        run: cargo build --locked -p xtask --no-default-features --features base-watch
 
       - name: Read the pins from scripts/base-anvil/install.sh
         id: pins
@@ -58,7 +59,7 @@ jobs:
 
           # BASE_NODE_COMMIT and SOURCE_COMMIT, read with check-base-rev's parser (Bash's word
           # rule); a missing, repeated or malformed pin fails here.
-          if ! pins=$(cargo run -q --locked -p xtask -- base-watch pins); then
+          if ! pins=$(cargo run -q --locked -p xtask --no-default-features --features base-watch -- base-watch pins); then
             echo "::error title=Unreadable pins::scripts/base-anvil/install.sh must assign BASE_NODE_COMMIT and SOURCE_COMMIT exactly once each, to a full commit id."
             exit 1
           fi
@@ -100,7 +101,7 @@ jobs:
           # `same`, or `drift` and one line per changed item: every MAINNET field (schedule
           # fields resolved to their values, constants followed) and the functions that map them
           # onto the upgrade ladder. A schedule either side cannot evaluate fails the job.
-          if ! result=$(cargo run -q --locked -p xtask -- base-watch schedule "$work/pinned.rs" "$work/released.rs" "$work/pinned-upgrade.rs" "$work/released-upgrade.rs"); then
+          if ! result=$(cargo run -q --locked -p xtask --no-default-features --features base-watch -- base-watch schedule "$work/pinned.rs" "$work/released.rs" "$work/pinned-upgrade.rs" "$work/released-upgrade.rs"); then
             echo "::error title=Base schedule not evaluable::xtask base-watch could not resolve Base mainnet's schedule in ${SCHEDULE_PATH} and ${LADDER_PATH} at ${PINNED} or ${release}; see the log and update xtask/src/base_watch.rs."
             exit 1
           fi
@@ -188,7 +189,7 @@ jobs:
               esac
             done <<< "$config_names"
           fi
-          if ! provenance=$(cargo run -q --locked -p xtask -- base-watch anvil-lock "$work/Cargo.lock" "$PINNED" "$work/Cargo.toml" "${configs[@]}"); then
+          if ! provenance=$(cargo run -q --locked -p xtask --no-default-features --features base-watch -- base-watch anvil-lock "$work/Cargo.lock" "$PINNED" "$work/Cargo.toml" "${configs[@]}"); then
             echo "::error title=base-anvil is not built from BASE_NODE_COMMIT::base/base-anvil ${SOURCE_COMMIT} does not take the pinned base/base tree from ${PINNED} alone (see the log); re-pin scripts/base-anvil/install.sh and Cargo.toml together."
             exit 1
           fi

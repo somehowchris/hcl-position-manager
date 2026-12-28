@@ -63,11 +63,6 @@ object ZeroPiiPushGuard {
     const val ERR_INVALID_TIER = "E8205"
 
     private val ALLOWED_TOPICS = setOf("silent_sync", "saga", "signing", "sentinel")
-    private val HEX_40_REGEX = Regex("0x[0-9a-fA-F]{40}")
-    private val AMOUNT_REGEX = Regex(
-        """(?i)(\$\s*\d|(?<![a-z0-9])\d[\d,.'’]*(?:\.\d+)?[\s_]*(?:usdc|usdt|eth|weth|wsteth|btc|cbbtc|dai|usd|eur|chf)(?![a-z0-9]))""",
-    )
-    private val BANNED_KEYS = listOf("private_key", "mnemonic", "seed_phrase", "wallet_address", "balance_usd")
 
     private val json = Json { ignoreUnknownKeys = false; isLenient = false }
 
@@ -94,33 +89,14 @@ object ZeroPiiPushGuard {
             )
         }
 
-        val cleartextFields = listOf(
-            envelope.notificationId,
-            envelope.topicKind,
-            envelope.collapseId,
-        )
-        for (field in cleartextFields) {
-            if (HEX_40_REGEX.containsMatchIn(field)) {
-                return ZeroPiiValidationResult.Rejected(
-                    code = ERR_EVM_ADDRESS_LEAK,
-                    reason = "Cleartext 40-hex EVM address detected in push envelope metadata (NAT-008).",
-                )
-            }
-            if (AMOUNT_REGEX.containsMatchIn(field)) {
-                return ZeroPiiValidationResult.Rejected(
-                    code = ERR_AMOUNT_LEAK,
-                    reason = "Cleartext currency amount detected in push envelope metadata (NAT-008).",
-                )
-            }
-        }
-        val lowerRaw = rawEnvelopeJson.lowercase()
-        for (banned in BANNED_KEYS) {
-            if (lowerRaw.contains("\"$banned\"")) {
-                return ZeroPiiValidationResult.Rejected(
-                    code = ERR_CUSTODY_FIELD_LEAK,
-                    reason = "Forbidden cleartext field '$banned' found in push envelope.",
-                )
-            }
+        rejectCleartextField(envelope.notificationId)?.let { return it }
+        rejectCleartextField(envelope.topicKind)?.let { return it }
+        rejectCleartextField(envelope.collapseId)?.let { return it }
+        ZeroPiiFastScanner.findFirstBannedQuotedKey(rawEnvelopeJson)?.let { banned ->
+            return ZeroPiiValidationResult.Rejected(
+                code = ERR_CUSTODY_FIELD_LEAK,
+                reason = "Forbidden cleartext field '$banned' found in push envelope.",
+            )
         }
         if (envelope.ciphertextB64.isBlank() || envelope.ivB64.isBlank()) {
             return ZeroPiiValidationResult.Rejected(
@@ -131,9 +107,25 @@ object ZeroPiiPushGuard {
         return ZeroPiiValidationResult.Valid(envelope)
     }
 
+    private fun rejectCleartextField(field: String): ZeroPiiValidationResult.Rejected? {
+        if (ZeroPiiFastScanner.containsEvmHex40(field)) {
+            return ZeroPiiValidationResult.Rejected(
+                code = ERR_EVM_ADDRESS_LEAK,
+                reason = "Cleartext 40-hex EVM address detected in push envelope metadata (NAT-008).",
+            )
+        }
+        if (ZeroPiiFastScanner.containsCurrencyAmount(field)) {
+            return ZeroPiiValidationResult.Rejected(
+                code = ERR_AMOUNT_LEAK,
+                reason = "Cleartext currency amount detected in push envelope metadata (NAT-008).",
+            )
+        }
+        return null
+    }
+
     /** Returns true if a plaintext string contains no 40-hex EVM address or raw currency figure. */
     fun containsNoCleartextPii(text: String): Boolean =
-        !HEX_40_REGEX.containsMatchIn(text) && !AMOUNT_REGEX.containsMatchIn(text)
+        !ZeroPiiFastScanner.containsEvmHex40(text) && !ZeroPiiFastScanner.containsCurrencyAmount(text)
 }
 
 /**

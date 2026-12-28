@@ -13,6 +13,7 @@
 //!   zero-dependency atomic Prometheus `/metrics`, and optional `OTEL_EXPORTER_OTLP_ENDPOINT`
 //!   OTLP/HTTP JSON span emission.
 
+mod analyze_jobs;
 pub mod config;
 pub mod dto;
 pub mod error;
@@ -179,10 +180,13 @@ where
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     tracing::info!(bind_addr = %local_addr, schema_version = API_SCHEMA_VERSION, "hpm_api_listening");
-    let app = build_router(state);
-    axum::serve(listener, app)
+    let app = build_router(state.share());
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
-        .await
+        .await;
+    // No request is left to wait on a detached analysis, so do not let one outlive the server.
+    state.analyze_jobs().abort_all();
+    served
 }
 
 /// Binds `state.config().bind_addr` and serves `hpm-api` until `Ctrl+C` (SIGINT) is received.
