@@ -153,6 +153,50 @@ test("History validates real calendar dates and sends inclusive UTC endpoints", 
   ]);
 });
 
+test("History applies tolerance edits to static and virtual rows and refreshes on new inputs", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  await page.getByTestId("history-tab-reconcile").click();
+
+  const csv = page.locator("#reconcile-csv");
+  const tolerance = page.getByRole("spinbutton", { name: /Tolerance/ });
+  const summary = page.getByTestId("history-reconcile-summary");
+  const table = page.getByRole("region", { name: "Reconciliation comparison" });
+  const firstBand = table.locator("tbody tr").first().getByRole("cell").last();
+  // The first fixture checkpoint exits at 49,860, exactly -28 bps from 50,000.
+  const line = "2026-09-01,50000\n";
+  await csv.fill(`date,nav_usdc\n${line}2026-10-19,1\n2026-09-01,invalid`);
+  await expect(summary).toHaveText("0 within tolerance · 1 outside · 2 skipped (±25 bps)");
+  await expect(firstBand).toHaveText("outside band");
+  await tolerance.fill("28");
+  await expect(summary).toHaveText("1 within tolerance · 0 outside · 2 skipped (±28 bps)");
+  await expect(firstBand).toHaveText("within band");
+  await expect(firstBand.locator("svg")).toHaveAttribute("data-state", "succeeded");
+
+  await csv.fill(`date,nav_usdc\n${line.repeat(100)}`);
+  const scroll = page.getByTestId("history-reconcile-virtual-scroll");
+  await expect(scroll).toBeVisible();
+  await expect(summary).toHaveText("100 within tolerance · 0 outside · 0 skipped (±28 bps)");
+  await tolerance.fill("27.5");
+  await expect(summary).toHaveText("0 within tolerance · 100 outside · 0 skipped (±27.5 bps)");
+  await expect(firstBand).toHaveText("outside band");
+  await expect(firstBand.locator("svg")).toHaveAttribute("data-state", "caution");
+  await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(scroll.locator('[data-index="99"]')).toContainText("outside band");
+
+  await page.route(ANALYZE, async (route) => {
+    const body = buildHistoricalAnalyzeFixture(route.request().postDataJSON());
+    const historyExport = body.export as { series: { swap_realizable_base_raw: string }[] };
+    historyExport.series[0]!.swap_realizable_base_raw = "50000000000";
+    await route.fulfill({ json: body });
+  });
+  await page.getByTestId("history-edit-query-btn").click();
+  await runAnalysis(page);
+  await expect(summary).toHaveText("100 within tolerance · 0 outside · 0 skipped (±27.5 bps)");
+  await expect(scroll.locator('[data-index="99"]')).toContainText("within band");
+});
+
 test("Populated History keeps responsive plot axes and working checkpoint details", async ({ page, baseURL }) => {
   if (!baseURL) throw new Error("Playwright base URL is required");
   const url = new URL(baseURL);
