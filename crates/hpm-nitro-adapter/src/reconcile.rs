@@ -21,7 +21,7 @@ use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY, Signature, TxKind, U256, address, keccak256,
 };
-use futures_util::future::try_join_all;
+use futures_util::future::{join_all, try_join_all};
 use hpm_domain::{BlockRef, Chain};
 use hpm_exex_core::{
     AccountDiff, AccountTransitionKind, BundleDiffView, CanonicalBlockFrame, ChainFeedEvent,
@@ -62,8 +62,12 @@ pub const DEFAULT_MAX_REORG_DEPTH: usize = 64;
 /// single HTTP round trip while remaining safely below standard node and proxy batch limits.
 pub const DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE: usize = 100;
 
-/// Maximum concurrent individual JSON-RPC requests used when an endpoint rejects batch arrays.
-const NITRO_RPC_FALLBACK_MAX_CONCURRENCY: usize = 8;
+/// Maximum concurrent JSON-RPC batch array POSTs issued for multi-chunk prefetch or raw-tx backfill.
+const NITRO_RPC_BATCH_MAX_CONCURRENCY: usize = 16;
+
+/// Maximum concurrent individual JSON-RPC requests used when an endpoint rejects batch arrays
+/// or when isolating per-item errors after a failed mixed-state batch.
+const NITRO_RPC_FALLBACK_MAX_CONCURRENCY: usize = 16;
 
 /// Magic 3-byte prefix (`0xEFF000`) identifying activated Arbitrum Stylus WASM programs on-chain.
 pub const STYLUS_WASM_PREFIX: [u8; 3] = [0xEF, 0xF0, 0x00];
@@ -1011,46 +1015,93 @@ impl NitroRpcClient {
 
         let mut parts = PrefetchPartialParts::new(unique_accounts.len(), unique_slots.len());
         let pin = Eip1898BlockHashParam::canonical(block_hash);
-        let mut fallback_from: Option<usize> = None;
+        let mut fallback_ops: Vec<PrefetchOp> = Vec::new();
 
         if self.inner.batch_supported.load(Ordering::Relaxed) {
-            let mut offset = 0usize;
-            for chunk in ops.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE) {
-                let entries = self.build_prefetch_batch_entries(
-                    chunk,
-                    &unique_accounts,
-                    &unique_slots,
-                    &pin,
-                )?;
-                match self.rpc_batch_raw("eth_prefetchBatch", &entries).await? {
-                    BatchRpcOutcome::Responses(results) => {
-                        apply_prefetch_batch_results(chunk, results, &unique_slots, &mut parts)?;
-                    }
-                    BatchRpcOutcome::Unsupported => {
-                        fallback_from = Some(offset);
-                        break;
-                    }
-                }
-                offset = offset.saturating_add(chunk.len());
-            }
+            self.prefetch_chunks_concurrent(
+                &ops,
+                &unique_accounts,
+                &unique_slots,
+                &pin,
+                &mut parts,
+                &mut fallback_ops,
+            )
+            .await?;
         } else {
-            fallback_from = Some(0);
+            fallback_ops = ops;
         }
 
-        if let Some(start) = fallback_from
-            && let Some(remaining) = ops.get(start..)
-        {
+        if !fallback_ops.is_empty() {
             self.prefetch_ops_fallback(
                 block_hash,
                 &unique_accounts,
                 &unique_slots,
-                remaining,
+                &fallback_ops,
                 &mut parts,
             )
             .await?;
         }
 
         parts.finalize(&unique_accounts)
+    }
+
+    async fn prefetch_chunks_concurrent(
+        &self,
+        ops: &[PrefetchOp],
+        unique_accounts: &[Address],
+        unique_slots: &[(Address, U256)],
+        pin: &Eip1898BlockHashParam,
+        parts: &mut PrefetchPartialParts,
+        fallback_ops: &mut Vec<PrefetchOp>,
+    ) -> Result<(), NitroAdapterError> {
+        let chunks: Vec<&[PrefetchOp]> = ops.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE).collect();
+        if let [only_chunk] = chunks.as_slice() {
+            let entries =
+                self.build_prefetch_batch_entries(only_chunk, unique_accounts, unique_slots, pin)?;
+            match self.rpc_batch_raw("eth_prefetchBatch", &entries).await? {
+                BatchRpcOutcome::Responses(results) => {
+                    apply_prefetch_batch_results(only_chunk, results, unique_slots, parts)?;
+                }
+                BatchRpcOutcome::Unsupported => {
+                    fallback_ops.extend_from_slice(only_chunk);
+                }
+            }
+            return Ok(());
+        }
+
+        let sem = tokio::sync::Semaphore::new(NITRO_RPC_BATCH_MAX_CONCURRENCY);
+        let chunk_futs = chunks.iter().map(|&chunk| {
+            let sem_ref = &sem;
+            async move {
+                let _permit =
+                    sem_ref
+                        .acquire()
+                        .await
+                        .map_err(|_| NitroAdapterError::RpcTransport {
+                            method: "eth_prefetchBatch",
+                            detail: "batch concurrency semaphore closed".to_owned(),
+                        })?;
+                if !self.inner.batch_supported.load(Ordering::Relaxed) {
+                    return Ok((chunk, BatchRpcOutcome::Unsupported));
+                }
+                let entries =
+                    self.build_prefetch_batch_entries(chunk, unique_accounts, unique_slots, pin)?;
+                let outcome = self.rpc_batch_raw("eth_prefetchBatch", &entries).await?;
+                Ok::<_, NitroAdapterError>((chunk, outcome))
+            }
+        });
+        let outcomes = try_join_all(chunk_futs).await?;
+        for (chunk, outcome) in outcomes {
+            match outcome {
+                BatchRpcOutcome::Responses(results) => {
+                    apply_prefetch_batch_results(chunk, results, unique_slots, parts)?;
+                }
+                BatchRpcOutcome::Unsupported => {
+                    fallback_ops.extend_from_slice(chunk);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn build_prefetch_batch_entries<'a>(
@@ -1336,13 +1387,13 @@ impl NitroRpcClient {
         }
 
         let mut out = Vec::with_capacity(tx_hashes.len());
-        let mut fallback_from: Option<usize> = None;
-
         if self.inner.batch_supported.load(Ordering::Relaxed) {
-            let mut offset = 0usize;
-            for chunk in tx_hashes.chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE) {
-                let mut entries = Vec::with_capacity(chunk.len());
-                for &tx_hash in chunk {
+            let chunks: Vec<&[B256]> = tx_hashes
+                .chunks(DEFAULT_NITRO_RPC_BATCH_CHUNK_SIZE)
+                .collect();
+            if let [only_chunk] = chunks.as_slice() {
+                let mut entries = Vec::with_capacity(only_chunk.len());
+                for &tx_hash in *only_chunk {
                     let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
                     entries.push(JsonRpcBatchEntry {
                         jsonrpc: "2.0",
@@ -1356,34 +1407,71 @@ impl NitroRpcClient {
                     .await?
                 {
                     BatchRpcOutcome::Responses(results) => {
-                        for (&tx_hash, res) in chunk.iter().zip(results) {
-                            let val = res?;
-                            let raw_opt: Option<Bytes> = serde_json::from_value(val).map_err(
-                                |err| NitroAdapterError::RpcTransport {
-                                    method: "eth_getRawTransactionByHash",
-                                    detail: format!(
-                                        "failed to parse eth_getRawTransactionByHash result: {err}"
-                                    ),
-                                },
-                            )?;
-                            out.push(verify_raw_transaction_bytes(tx_hash, raw_opt)?);
-                        }
+                        decode_raw_tx_batch_chunk(only_chunk, results, &mut out)?;
                     }
                     BatchRpcOutcome::Unsupported => {
-                        fallback_from = Some(offset);
-                        break;
+                        let rest = self.get_raw_transactions_fallback(only_chunk).await?;
+                        out.extend(rest);
                     }
                 }
-                offset = offset.saturating_add(chunk.len());
+            } else {
+                let sem = tokio::sync::Semaphore::new(NITRO_RPC_BATCH_MAX_CONCURRENCY);
+                let chunk_futs = chunks.iter().map(|&chunk| {
+                    let sem_ref = &sem;
+                    async move {
+                        let _permit = sem_ref.acquire().await.map_err(|_| {
+                            NitroAdapterError::RpcTransport {
+                                method: "eth_getRawTransactionByHash",
+                                detail: "batch concurrency semaphore closed".to_owned(),
+                            }
+                        })?;
+                        if !self.inner.batch_supported.load(Ordering::Relaxed) {
+                            return Ok((chunk, BatchRpcOutcome::Unsupported));
+                        }
+                        let mut entries = Vec::with_capacity(chunk.len());
+                        for &tx_hash in chunk {
+                            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+                            entries.push(JsonRpcBatchEntry {
+                                jsonrpc: "2.0",
+                                id,
+                                method: "eth_getRawTransactionByHash",
+                                params: JsonRpcBatchParams::SingleHash([tx_hash]),
+                            });
+                        }
+                        let outcome = self
+                            .rpc_batch_raw("eth_getRawTransactionByHash", &entries)
+                            .await?;
+                        Ok::<_, NitroAdapterError>((chunk, outcome))
+                    }
+                });
+                let outcomes = try_join_all(chunk_futs).await?;
+                let mut fallback_hashes: Vec<B256> = Vec::new();
+                let mut fallback_positions: Vec<usize> = Vec::new();
+                for (chunk, outcome) in outcomes {
+                    match outcome {
+                        BatchRpcOutcome::Responses(results) => {
+                            decode_raw_tx_batch_chunk(chunk, results, &mut out)?;
+                        }
+                        BatchRpcOutcome::Unsupported => {
+                            for &tx_hash in chunk {
+                                fallback_positions.push(out.len());
+                                fallback_hashes.push(tx_hash);
+                                out.push(Bytes::new());
+                            }
+                        }
+                    }
+                }
+                if !fallback_hashes.is_empty() {
+                    let fetched = self.get_raw_transactions_fallback(&fallback_hashes).await?;
+                    for (pos, raw) in fallback_positions.into_iter().zip(fetched) {
+                        if let Some(slot) = out.get_mut(pos) {
+                            *slot = raw;
+                        }
+                    }
+                }
             }
         } else {
-            fallback_from = Some(0);
-        }
-
-        if let Some(start) = fallback_from
-            && let Some(remaining) = tx_hashes.get(start..)
-        {
-            let rest = self.get_raw_transactions_fallback(remaining).await?;
+            let rest = self.get_raw_transactions_fallback(tx_hashes).await?;
             out.extend(rest);
         }
         Ok(out)
@@ -1410,6 +1498,23 @@ impl NitroRpcClient {
         });
         try_join_all(futs).await
     }
+}
+
+fn decode_raw_tx_batch_chunk(
+    chunk: &[B256],
+    results: Vec<Result<serde_json::Value, NitroAdapterError>>,
+    out: &mut Vec<Bytes>,
+) -> Result<(), NitroAdapterError> {
+    for (&tx_hash, res) in chunk.iter().zip(results) {
+        let val = res?;
+        let raw_opt: Option<Bytes> =
+            serde_json::from_value(val).map_err(|err| NitroAdapterError::RpcTransport {
+                method: "eth_getRawTransactionByHash",
+                detail: format!("failed to parse eth_getRawTransactionByHash result: {err}"),
+            })?;
+        out.push(verify_raw_transaction_bytes(tx_hash, raw_opt)?);
+    }
+    Ok(())
 }
 
 /// Batch-prefetched pinned account headers, runtime bytecodes, and storage slots for one
@@ -3779,45 +3884,56 @@ async fn fetch_mixed_state_batch_pinned(
         }
         caches.insert_prefetched(fetched).await;
     } else {
-        // Isolate per-item errors so one failing account/slot never poisons concurrent peers.
-        for (addr, replies) in acct_waiters {
-            let res = fetch_basic_account_pinned(rpc, addr, block_hash, caches).await;
-            match res {
-                Ok(account_opt) => {
-                    for reply in replies {
-                        let _ = reply.send(Ok(account_opt.as_ref().map(SimAccountInfo::share)));
+        // Isolate per-item errors concurrently (bounded by NITRO_RPC_FALLBACK_MAX_CONCURRENCY)
+        // so one failing account/slot never poisons concurrent peers or stalls the 250 ms block budget.
+        let sem = tokio::sync::Semaphore::new(NITRO_RPC_FALLBACK_MAX_CONCURRENCY);
+        let acct_futs = acct_waiters.into_iter().map(|(addr, replies)| {
+            let sem_ref = &sem;
+            async move {
+                let _permit = sem_ref.acquire().await;
+                let res = fetch_basic_account_pinned(rpc, addr, block_hash, caches).await;
+                match res {
+                    Ok(account_opt) => {
+                        for reply in replies {
+                            let _ = reply.send(Ok(account_opt.as_ref().map(SimAccountInfo::share)));
+                        }
                     }
-                }
-                Err(err) => {
-                    for reply in replies {
-                        let _ = reply.send(Err(SimError::RpcUnavailable {
-                            chain: Chain::ArbitrumOne,
-                            block_hash,
-                            reason: err.to_string(),
-                        }));
-                    }
-                }
-            }
-        }
-        for ((addr, slot), replies) in slot_waiters {
-            let res = fetch_storage_at_pinned(rpc, addr, slot, block_hash, caches).await;
-            match res {
-                Ok(value) => {
-                    for reply in replies {
-                        let _ = reply.send(Ok(value));
-                    }
-                }
-                Err(err) => {
-                    for reply in replies {
-                        let _ = reply.send(Err(SimError::RpcUnavailable {
-                            chain: Chain::ArbitrumOne,
-                            block_hash,
-                            reason: err.to_string(),
-                        }));
+                    Err(err) => {
+                        for reply in replies {
+                            let _ = reply.send(Err(SimError::RpcUnavailable {
+                                chain: Chain::ArbitrumOne,
+                                block_hash,
+                                reason: err.to_string(),
+                            }));
+                        }
                     }
                 }
             }
-        }
+        });
+        let slot_futs = slot_waiters.into_iter().map(|((addr, slot), replies)| {
+            let sem_ref = &sem;
+            async move {
+                let _permit = sem_ref.acquire().await;
+                let res = fetch_storage_at_pinned(rpc, addr, slot, block_hash, caches).await;
+                match res {
+                    Ok(value) => {
+                        for reply in replies {
+                            let _ = reply.send(Ok(value));
+                        }
+                    }
+                    Err(err) => {
+                        for reply in replies {
+                            let _ = reply.send(Err(SimError::RpcUnavailable {
+                                chain: Chain::ArbitrumOne,
+                                block_hash,
+                                reason: err.to_string(),
+                            }));
+                        }
+                    }
+                }
+            }
+        });
+        let _ = tokio::join!(join_all(acct_futs), join_all(slot_futs));
     }
 }
 
