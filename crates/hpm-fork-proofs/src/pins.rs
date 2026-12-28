@@ -439,18 +439,20 @@ where
                     if let Some((best_idx, _)) = first_err.as_ref() {
                         let cutoff = *best_idx;
                         // Drop any in-flight futures strictly after `cutoff` immediately; only
-                        // earlier indices can supersede `first_err`.
-                        let mut i = 0usize;
-                        while i < active.len() {
-                            if active.get(i).is_some_and(|(aid, _)| *aid > cutoff) {
-                                let _ = active.swap_remove(i);
-                                if i < cursor {
-                                    cursor = cursor.saturating_sub(1);
-                                }
-                            } else {
-                                i = i.saturating_add(1);
+                        // earlier indices can supersede `first_err`. Retain preserves relative
+                        // order so unpolled entries at `>= cursor` are never swapped behind
+                        // `cursor`.
+                        let mut removed_before_cursor = 0usize;
+                        let mut pos = 0usize;
+                        active.retain(|(aid, _)| {
+                            let keep = *aid <= cutoff;
+                            if !keep && pos < cursor {
+                                removed_before_cursor = removed_before_cursor.saturating_add(1);
                             }
-                        }
+                            pos = pos.saturating_add(1);
+                            keep
+                        });
+                        cursor = cursor.saturating_sub(removed_before_cursor);
                     }
                 }
             }
@@ -3433,5 +3435,210 @@ mod tests {
             launched.load(Ordering::Acquire) <= MAX_CONCURRENT_LIVE_PIN_CHECKS,
             "queued tail must not launch after index-0 failure"
         );
+    }
+
+    #[tokio::test]
+    async fn try_join_ordered_bounded_seven_pin_pruning_repro_resolves_immediately() {
+        use std::task::{Context, Waker};
+
+        #[derive(Clone, Copy)]
+        enum Outcome {
+            ReadyOk,
+            ReadyErr(usize),
+            ForeverPending,
+        }
+
+        struct ScriptedFuture {
+            outcome: Outcome,
+        }
+
+        impl Future for ScriptedFuture {
+            type Output = Result<(), usize>;
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                match self.outcome {
+                    Outcome::ReadyOk => Poll::Ready(Ok(())),
+                    Outcome::ReadyErr(idx) => Poll::Ready(Err(idx)),
+                    Outcome::ForeverPending => Poll::Pending,
+                }
+            }
+        }
+
+        // Exact 7-pin repro: indices 0..=3 ready Ok, index 4 ready Err(4), indices 5..=6 always
+        // Pending (no wake source). Must resolve to Err(4) on the very first poll with zero hang.
+        let make_wave = || {
+            [
+                Outcome::ReadyOk,
+                Outcome::ReadyOk,
+                Outcome::ReadyOk,
+                Outcome::ReadyOk,
+                Outcome::ReadyErr(4),
+                Outcome::ForeverPending,
+                Outcome::ForeverPending,
+            ]
+            .into_iter()
+            .map(|outcome| ScriptedFuture { outcome })
+        };
+
+        let mut single_poll_fut = Box::pin(try_join_ordered_bounded(
+            MAX_CONCURRENT_LIVE_PIN_CHECKS,
+            make_wave(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            single_poll_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(4)),
+            "7-pin cancellation wave must poll moved survivors and resolve Err(4) in one poll"
+        );
+
+        let timed = tokio::time::timeout(
+            Duration::from_secs(1),
+            try_join_ordered_bounded(MAX_CONCURRENT_LIVE_PIN_CHECKS, make_wave()),
+        )
+        .await
+        .expect("7-pin cancellation wave must not hang");
+        assert_eq!(timed, Err(4));
+    }
+
+    #[derive(Clone, Copy)]
+    enum JoinTestScript {
+        OkAt(u8),
+        ErrAt(u8),
+        ForeverPending,
+    }
+
+    struct SteppedJoinFuture {
+        idx: usize,
+        script: JoinTestScript,
+        step: std::rc::Rc<std::cell::Cell<u8>>,
+        active_now: std::rc::Rc<std::cell::Cell<usize>>,
+        peak_active: std::rc::Rc<std::cell::Cell<usize>>,
+        started: bool,
+    }
+
+    impl Drop for SteppedJoinFuture {
+        fn drop(&mut self) {
+            if self.started {
+                self.active_now.set(self.active_now.get().saturating_sub(1));
+            }
+        }
+    }
+
+    impl Future for SteppedJoinFuture {
+        type Output = Result<(), usize>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+            if !self.started {
+                self.started = true;
+                let now = self.active_now.get().saturating_add(1);
+                self.active_now.set(now);
+                if now > self.peak_active.get() {
+                    self.peak_active.set(now);
+                }
+            }
+            let cur = self.step.get();
+            match self.script {
+                JoinTestScript::OkAt(ready) if cur >= ready => Poll::Ready(Ok(())),
+                JoinTestScript::ErrAt(ready) if cur >= ready => Poll::Ready(Err(self.idx)),
+                JoinTestScript::OkAt(_)
+                | JoinTestScript::ErrAt(_)
+                | JoinTestScript::ForeverPending => Poll::Pending,
+            }
+        }
+    }
+
+    #[test]
+    fn try_join_ordered_bounded_randomized_permutations_preserve_order_and_never_stall() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::task::{Context, Waker};
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut cx = Context::from_waker(Waker::noop());
+        for case in 0..400usize {
+            let len = usize::try_from(next_u64() % 20).unwrap().saturating_add(1);
+            let concurrency = usize::try_from(next_u64() % 16).unwrap().saturating_add(1);
+            let mut scripts = Vec::with_capacity(len);
+            let mut earliest_err: Option<usize> = None;
+
+            for idx in 0..len {
+                let roll = next_u64() % 100;
+                let ready_step = u8::try_from(next_u64() % 4).unwrap();
+                let script = if earliest_err.is_some() && roll < 35 {
+                    JoinTestScript::ForeverPending
+                } else if roll < 65 {
+                    JoinTestScript::OkAt(ready_step)
+                } else {
+                    if earliest_err.is_none() {
+                        earliest_err = Some(idx);
+                    }
+                    JoinTestScript::ErrAt(ready_step)
+                };
+                scripts.push(script);
+            }
+
+            let expected: Result<(), usize> = earliest_err.map_or(Ok(()), Err);
+            let prefix_len = earliest_err.map_or(scripts.len(), |idx| idx.saturating_add(1));
+            let required_step = scripts
+                .iter()
+                .take(prefix_len)
+                .filter_map(|s| match *s {
+                    JoinTestScript::OkAt(r) | JoinTestScript::ErrAt(r) => Some(r),
+                    JoinTestScript::ForeverPending => None,
+                })
+                .max()
+                .unwrap_or(0);
+
+            let step = Rc::new(Cell::new(0u8));
+            let active_now = Rc::new(Cell::new(0usize));
+            let peak_active = Rc::new(Cell::new(0usize));
+            let futs = scripts
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(idx, script)| SteppedJoinFuture {
+                    idx,
+                    script,
+                    step: Rc::clone(&step),
+                    active_now: Rc::clone(&active_now),
+                    peak_active: Rc::clone(&peak_active),
+                    started: false,
+                });
+
+            let mut join_fut = Box::pin(try_join_ordered_bounded(concurrency, futs));
+            let mut result = None;
+            for cur_step in 0..=4u8 {
+                step.set(cur_step);
+                if let Poll::Ready(res) = join_fut.as_mut().poll(&mut cx) {
+                    result = Some((cur_step, res));
+                    break;
+                }
+                assert!(
+                    cur_step < required_step,
+                    "case {case} (len={len}, concurrency={concurrency}): stalled at step {cur_step} >= required_step {required_step}"
+                );
+            }
+
+            assert_eq!(
+                result,
+                Some((required_step, expected)),
+                "case {case} (len={len}, concurrency={concurrency}) resolved unexpectedly"
+            );
+            assert!(
+                peak_active.get() <= concurrency,
+                "case {case}: peak concurrency {} exceeded limit {concurrency}",
+                peak_active.get()
+            );
+            drop(join_fut);
+            assert_eq!(active_now.get(), 0, "case {case}: leaked active futures");
+        }
     }
 }
