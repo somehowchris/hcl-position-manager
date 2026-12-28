@@ -166,22 +166,8 @@ impl SagaTransitTotals {
     }
 }
 
-/// Raw unformatted fleet position data used to re-project `FleetSlice` cleanly on locale/privacy/sort changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RawFleetRow {
-    pub id: String,
-    pub label: String,
-    pub protocol: String,
-    pub chain: String,
-    pub firn_mark_raw: i128,
-    pub ice_realizable_raw: i128,
-    pub delta_24h_raw: i128,
-    pub exit_gap_bps: u32,
-    pub health_factor_bps: Option<u32>,
-    pub needs_attention: bool,
-    pub attention_reason: Option<String>,
-    pub tone: StatusTone,
-}
+/// Keep the original inputs so derived equality covers every field used for projection.
+pub(crate) type RawFleetRow = crate::engine::LiveFleetRowInput;
 
 /// Raw unformatted Strata claim-graph row.
 #[derive(Clone, Debug, PartialEq, Eq)]

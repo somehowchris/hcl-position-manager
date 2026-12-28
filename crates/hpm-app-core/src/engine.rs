@@ -1167,6 +1167,8 @@ pub struct AppCore {
     raw_review: RawReviewAmounts,
     raw_fleet: Vec<RawFleetRow>,
     hidden_fleet_rows: Vec<FleetRowView>,
+    // Even an empty fleet needs a first live projection after bootstrap or a mode reset.
+    live_fleet_projected: bool,
     raw_strata: Vec<RawStrataRow>,
     strata_index: HashMap<String, usize>,
     raw_history: Vec<RawHistoryPoint>,
@@ -1199,6 +1201,7 @@ impl AppCore {
             raw_review: RawReviewAmounts::empty(),
             raw_fleet: Vec::new(),
             hidden_fleet_rows: Vec::new(),
+            live_fleet_projected: false,
             raw_strata: Vec::new(),
             strata_index: HashMap::new(),
             raw_history: Vec::new(),
@@ -1264,6 +1267,7 @@ impl AppCore {
             raw_review,
             raw_fleet,
             hidden_fleet_rows: Vec::new(),
+            live_fleet_projected: false,
             raw_strata,
             strata_index,
             raw_history,
@@ -1635,6 +1639,9 @@ impl AppCore {
                     chain_filter,
                     sort_by,
                 );
+                // In-place swaps can change the order of duplicate IDs with equal sort keys.
+                // Restore the source-based partition on the next live snapshot.
+                self.live_fleet_projected = false;
                 dirty.mark(DirtySlices::FLEET);
             }
             AppCommand::ToggleFleetPin { position_id } => {
@@ -2584,6 +2591,7 @@ impl AppCore {
         self.raw_review = raw_review;
         self.raw_fleet = raw_fleet;
         self.hidden_fleet_rows.clear();
+        self.live_fleet_projected = false;
         self.strata_index = rebuild_strata_index(&raw_strata);
         self.raw_strata = raw_strata;
         self.raw_history = raw_history;
@@ -2636,6 +2644,7 @@ impl AppCore {
         self.raw_review = RawReviewAmounts::empty();
         self.raw_fleet.clear();
         self.hidden_fleet_rows.clear();
+        self.live_fleet_projected = false;
         self.raw_strata.clear();
         self.strata_index.clear();
         self.raw_history.clear();
@@ -2678,35 +2687,35 @@ impl AppCore {
         self.snapshot.shell.block_pin.observed_at_unix_ms = payload.server_now_unix_ms;
         self.refresh_block_pin_age();
 
-        self.raw_fleet = payload
-            .fleet_rows
-            .into_iter()
-            .map(|r| RawFleetRow {
-                id: r.id,
-                label: r.label,
-                protocol: r.protocol,
-                chain: r.chain,
-                firn_mark_raw: r.firn_mark_raw,
-                ice_realizable_raw: r.ice_realizable_raw,
-                delta_24h_raw: r.delta_24h_raw,
-                exit_gap_bps: r.exit_gap_bps,
-                health_factor_bps: r.health_factor_bps,
-                needs_attention: r.needs_attention,
-                attention_reason: r.attention_reason,
-                tone: r.tone,
-            })
-            .collect();
         if !payload.sagas.is_empty() {
             self.snapshot.saga.sagas = payload.sagas;
             self.saga_index = build_saga_index(&self.snapshot.saga.sagas);
-            let _ = self.refresh_saga_counters();
+            if self.refresh_saga_counters() {
+                dirty.mark(DirtySlices::FLEET);
+            }
             dirty.mark(DirtySlices::SAGA);
         }
+        // Compare in source order, including hidden rows. Locale and privacy commands
+        // already reproject both partitions, and pins live directly on the slice.
+        if !self.live_fleet_projected || self.raw_fleet != payload.fleet_rows {
+            self.raw_fleet = payload.fleet_rows;
+            self.reproject_fleet(self.saga_counters.transit_totals());
+            self.live_fleet_projected = true;
+            dirty.mark(DirtySlices::FLEET);
+        }
+        self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
+        self.recompute_review_gate(dirty);
+        dirty.mark(DirtySlices::SHELL);
+        effects.push(AppEffect::PushWatchSnapshot(Box::new(
+            self.project_watch_snapshot_v1(),
+        )));
+    }
+
+    fn reproject_fleet(&mut self, transit: SagaTransitTotals) {
         let query = std::mem::take(&mut self.snapshot.fleet.search_query);
         let chain_filter = self.snapshot.fleet.chain_filter.take();
         let sort_by = self.snapshot.fleet.sort_by;
         let pinned = std::mem::take(&mut self.snapshot.fleet.pinned_ids);
-        let transit = self.saga_counters.transit_totals();
         let (fleet, hidden_rows) = project_fleet_slice_partitioned(
             &self.raw_fleet,
             query,
@@ -2719,12 +2728,6 @@ impl AppCore {
         );
         self.snapshot.fleet = fleet;
         self.hidden_fleet_rows = hidden_rows;
-        self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
-        self.recompute_review_gate(dirty);
-        dirty.mark(DirtySlices::FLEET | DirtySlices::SHELL);
-        effects.push(AppEffect::PushWatchSnapshot(Box::new(
-            self.project_watch_snapshot_v1(),
-        )));
     }
 
     fn handle_set_watch_only_address(
@@ -2951,23 +2954,8 @@ impl AppCore {
             locale,
             privacy,
         );
-        let query = std::mem::take(&mut self.snapshot.fleet.search_query);
-        let chain_filter = self.snapshot.fleet.chain_filter.take();
-        let sort_by = self.snapshot.fleet.sort_by;
-        let pinned = std::mem::take(&mut self.snapshot.fleet.pinned_ids);
         let transit = self.saga_counters.transit_totals();
-        let (fleet, hidden_rows) = project_fleet_slice_partitioned(
-            &self.raw_fleet,
-            query,
-            chain_filter,
-            sort_by,
-            pinned,
-            transit,
-            locale,
-            privacy,
-        );
-        self.snapshot.fleet = fleet;
-        self.hidden_fleet_rows = hidden_rows;
+        self.reproject_fleet(transit);
         let (saga_in_transit, saga_awaiting) = transit.format_displays(locale, privacy);
         self.snapshot.saga.in_transit_usdc_display = saga_in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = saga_awaiting;

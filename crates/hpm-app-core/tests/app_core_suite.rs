@@ -3216,13 +3216,247 @@ fn assert_saga_counters_match_reference(core: &AppCore, label: &str) {
     );
 }
 
+fn live_fleet_payload() -> LiveSnapshotPayload {
+    LiveSnapshotPayload {
+        server_now_unix_ms: DEFAULT_FROZEN_CLOCK_MS,
+        chain_id: 8453,
+        chain_label: String::from("Base"),
+        block_number: 54_218_400,
+        block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+        fleet_rows: vec![LiveFleetRowInput {
+            id: String::from("pos_base_01"),
+            label: String::from("Base Reserve"),
+            protocol: String::from("aave_v3"),
+            chain: String::from("base"),
+            firn_mark_raw: 100_000_000_000,
+            ice_realizable_raw: 99_800_000_000,
+            delta_24h_raw: 120_000_000,
+            exit_gap_bps: 20,
+            health_factor_bps: Some(25_000),
+            needs_attention: false,
+            attention_reason: None,
+            tone: StatusTone::Lagoon,
+        }],
+        sagas: Vec::new(),
+    }
+}
+
+fn hydrate_and_check_parity(
+    core: &mut AppCore,
+    payload: &LiveSnapshotPayload,
+) -> hpm_app_core::DispatchOutput {
+    let mut cached = core.snapshot().clone();
+    dispatch_and_verify_incremental_parity(
+        core,
+        &mut cached,
+        &mut std::collections::BTreeSet::new(),
+        AppCommand::HydrateLiveSnapshot(Box::new(payload.clone())),
+    )
+}
+
+#[test]
+fn unchanged_live_fleet_still_updates_pin_review_and_watch() {
+    let mut core = AppCore::with_live_backend(
+        TestHarnessConfig::default(),
+        String::from("http://127.0.0.1"),
+    );
+    let mut payload = live_fleet_payload();
+    let first = hydrate_and_check_parity(&mut core, &payload);
+    assert!(first.dirty.contains(DirtySlices::FLEET));
+    let seq = request_sim_seq(&mut core).expect("simulation request");
+    let _ = core.dispatch(AppCommand::SimulationCompleted(clean_sim_payload(
+        seq,
+        payload.server_now_unix_ms,
+    )));
+    assert!(core.sign_gate().is_ready());
+    let fleet_rev = core.snapshot().slice_revs.fleet_rev;
+    let rows = core.snapshot().fleet.rows.as_ptr();
+    payload.server_now_unix_ms += 300_000;
+    payload.block_number += 1;
+    payload.block_hash = format!("0x{:064x}", payload.block_number);
+    let next = hydrate_and_check_parity(&mut core, &payload);
+    assert_eq!(next.dirty.mask, DirtySlices::SHELL | DirtySlices::REVIEW);
+    assert_eq!(core.snapshot().slice_revs.fleet_rev, fleet_rev);
+    assert_eq!(core.snapshot().fleet.rows.as_ptr(), rows);
+    let shell = &core.snapshot().shell;
+    assert_eq!(shell.now_unix_ms, payload.server_now_unix_ms);
+    assert_eq!(shell.block_pin.block_number, payload.block_number);
+    assert_eq!(
+        shell.block_pin.block_hash_short,
+        abbreviate_hex_id(&payload.block_hash)
+    );
+    assert!(matches!(core.sign_gate(), SignGateState::Expired { .. }));
+    assert_eq!(
+        next.effects,
+        vec![AppEffect::PushWatchSnapshot(Box::new(
+            core.project_watch_snapshot_v1()
+        ))]
+    );
+}
+
+#[test]
+fn empty_live_fleet_projects_on_bootstrap_and_after_reset() {
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    let mut payload = live_fleet_payload();
+    payload.fleet_rows.clear();
+    for privacy in [PrivacyMode::Visible, PrivacyMode::Redacted] {
+        let first = hydrate_and_check_parity(&mut core, &payload);
+        assert!(first.dirty.contains(DirtySlices::FLEET));
+        assert_eq!(core.snapshot().fleet.total_firn_mark.privacy, privacy);
+        let repeat = hydrate_and_check_parity(&mut core, &payload);
+        assert!(!repeat.dirty.contains(DirtySlices::FLEET));
+        if privacy == PrivacyMode::Visible {
+            let _ = core.dispatch(AppCommand::TogglePrivacyMode);
+            let _ = core.dispatch(AppCommand::SetWatchOnlyAddress {
+                address: String::from(DEMO_HOLDER_ADDRESS),
+            });
+        }
+    }
+}
+
+#[test]
+fn live_fleet_compares_every_field_including_filtered_rows() {
+    let mutations: [fn(&mut LiveFleetRowInput); 12] = [
+        |r| r.id.push('2'),
+        |r| r.label.push('2'),
+        |r| r.protocol.push('2'),
+        |r| r.chain.push('2'),
+        |r| r.firn_mark_raw += 1,
+        |r| r.ice_realizable_raw -= 1,
+        |r| r.delta_24h_raw += 1,
+        |r| r.exit_gap_bps += 1,
+        |r| r.health_factor_bps = None,
+        |r| r.needs_attention = true,
+        |r| r.attention_reason = Some(String::from("Check")),
+        |r| r.tone = StatusTone::Saffron,
+    ];
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    let _ = core.dispatch(AppCommand::UpdateFleetFilter {
+        search_query: String::from("absent"),
+        chain_filter: None,
+        sort_by: FleetSortBy::LabelAsc,
+    });
+    let mut payload = live_fleet_payload();
+    let _ = hydrate_and_check_parity(&mut core, &payload);
+    for mutate in mutations {
+        mutate(payload.fleet_rows.last_mut().expect("one row"));
+        let update = hydrate_and_check_parity(&mut core, &payload);
+        assert!(update.dirty.contains(DirtySlices::FLEET));
+        assert_eq!(core.snapshot().fleet.rows.len(), 0);
+        let repeat = hydrate_and_check_parity(&mut core, &payload);
+        assert!(!repeat.dirty.contains(DirtySlices::FLEET));
+    }
+    let _ = core.dispatch(AppCommand::UpdateFleetFilter {
+        search_query: String::new(),
+        chain_filter: None,
+        sort_by: FleetSortBy::RealizableDesc,
+    });
+    let mut cold = AppCore::new(TestHarnessConfig::default());
+    let _ = hydrate_and_check_parity(&mut cold, &payload);
+    assert_eq!(core.snapshot().fleet, cold.snapshot().fleet);
+    payload.fleet_rows.clear();
+    assert!(
+        hydrate_and_check_parity(&mut core, &payload)
+            .dirty
+            .contains(DirtySlices::FLEET)
+    );
+    assert_eq!(core.snapshot().fleet.total_count, 0);
+}
+
+#[test]
+fn live_fleet_restores_source_order_for_tied_duplicates_and_preserves_display_changes() {
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    let mut payload = live_fleet_payload();
+    let row = payload.fleet_rows.first().expect("one row").clone();
+    for label in ["Keep Z", "Keep A"] {
+        payload.fleet_rows.push(LiveFleetRowInput {
+            label: String::from(label),
+            ..row.clone()
+        });
+    }
+    let _ = hydrate_and_check_parity(&mut core, &payload);
+    let filter = AppCommand::UpdateFleetFilter {
+        search_query: String::from(" keep "),
+        chain_filter: Some(String::from("BASE")),
+        sort_by: FleetSortBy::ExitGapDesc,
+    };
+    let _ = core.dispatch(filter.clone());
+    let mut cold = AppCore::new(TestHarnessConfig::default());
+    let _ = cold.dispatch(filter);
+    let _ = hydrate_and_check_parity(&mut cold, &payload);
+    // Filtering by swap_remove may permute tied rows compared with a fresh projection.
+    let _ = hydrate_and_check_parity(&mut core, &payload);
+    assert_eq!(core.snapshot().fleet, cold.snapshot().fleet);
+    for command in [
+        AppCommand::ToggleFleetPin {
+            position_id: row.id,
+        },
+        AppCommand::SetLocale {
+            locale: Locale::DeCh,
+        },
+        AppCommand::TogglePrivacyMode,
+        AppCommand::TogglePrivacyMode,
+    ] {
+        let _ = core.dispatch(command.clone());
+        let _ = cold.dispatch(command);
+        let repeat = hydrate_and_check_parity(&mut core, &payload);
+        assert!(!repeat.dirty.contains(DirtySlices::FLEET));
+        assert_eq!(core.snapshot().fleet, cold.snapshot().fleet);
+    }
+    payload.fleet_rows.reverse();
+    let changed = hydrate_and_check_parity(&mut core, &payload);
+    assert!(changed.dirty.contains(DirtySlices::FLEET));
+    assert_ne!(core.snapshot().fleet.rows, cold.snapshot().fleet.rows);
+}
+
+#[test]
+fn live_fleet_saga_replacement_only_dirties_changed_transit_displays() {
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    let mut payload = live_fleet_payload();
+    let _ = hydrate_and_check_parity(&mut core, &payload);
+    let mut saga = fresh_saga(payload.server_now_unix_ms);
+    payload.sagas = vec![saga.clone()];
+    let added = hydrate_and_check_parity(&mut core, &payload);
+    assert!(added.dirty.contains(DirtySlices::SAGA | DirtySlices::FLEET));
+    assert_saga_counters_match_reference(&core, "in transit");
+    saga.current_confirmations += 1;
+    payload.sagas = vec![saga.clone()];
+    let progress = hydrate_and_check_parity(&mut core, &payload);
+    assert!(progress.dirty.contains(DirtySlices::SAGA));
+    assert!(!progress.dirty.contains(DirtySlices::FLEET));
+    saga.state = BridgeSagaState::SettledReserved;
+    saga.actual_delivered_amount_raw = Some(saga.expected_amount_raw);
+    payload.sagas = vec![saga.clone()];
+    let settled = hydrate_and_check_parity(&mut core, &payload);
+    assert!(
+        settled
+            .dirty
+            .contains(DirtySlices::SAGA | DirtySlices::FLEET)
+    );
+    assert_saga_counters_match_reference(&core, "awaiting wave 1");
+    let _ = core.dispatch(AppCommand::TogglePrivacyMode);
+    saga.actual_delivered_amount_raw = Some(42_000_000);
+    payload.sagas = vec![saga];
+    let redacted = hydrate_and_check_parity(&mut core, &payload);
+    assert!(!redacted.dirty.contains(DirtySlices::FLEET));
+    payload.sagas.clear();
+    let retained = hydrate_and_check_parity(&mut core, &payload);
+    assert_eq!(
+        retained.dirty.mask,
+        DirtySlices::SHELL | DirtySlices::REVIEW
+    );
+    assert_eq!(core.snapshot().saga.sagas.len(), 1);
+    let _ = core.dispatch(AppCommand::TogglePrivacyMode);
+    assert_saga_counters_match_reference(&core, "visible again");
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
     reason = "verifies conditional DirtySlices::FLEET across every bridge saga lifecycle edge"
 )]
 fn saga_mutations_mark_fleet_dirty_only_when_fleet_visible_totals_change() {
-    use hpm_app_core::{LiveFleetRowInput, LiveSnapshotPayload, OpStackWithdrawalPhase};
+    use hpm_app_core::OpStackWithdrawalPhase;
 
     let now = DEFAULT_FROZEN_CLOCK_MS;
     let mut core = AppCore::with_live_backend(
@@ -3230,30 +3464,7 @@ fn saga_mutations_mark_fleet_dirty_only_when_fleet_visible_totals_change() {
         String::from("http://127.0.0.1:8787"),
     );
 
-    let _ = core.dispatch(AppCommand::HydrateLiveSnapshot(Box::new(
-        LiveSnapshotPayload {
-            server_now_unix_ms: now,
-            chain_id: 8453,
-            chain_label: String::from("Base"),
-            block_number: 54_218_400,
-            block_hash: String::from(DEMO_BASE_BLOCK_HASH),
-            fleet_rows: vec![LiveFleetRowInput {
-                id: String::from("pos_base_01"),
-                label: String::from("Base Reserve"),
-                protocol: String::from("aave_v3"),
-                chain: String::from("base"),
-                firn_mark_raw: 100_000_000_000,
-                ice_realizable_raw: 99_800_000_000,
-                delta_24h_raw: 120_000_000,
-                exit_gap_bps: 20,
-                health_factor_bps: Some(25_000),
-                needs_attention: false,
-                attention_reason: None,
-                tone: StatusTone::Lagoon,
-            }],
-            sagas: Vec::new(),
-        },
-    )));
+    let _ = hydrate_and_check_parity(&mut core, &live_fleet_payload());
     assert_saga_counters_match_reference(&core, "initial hydrated");
 
     // 1. Track USDC saga -> fleet.in_transit changes 0.00 -> 50,000.00 USDC -> FLEET dirty!
