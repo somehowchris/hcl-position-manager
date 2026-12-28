@@ -10,6 +10,7 @@ type Props = Candidate & {
 };
 
 const EMPTY_EDGES: readonly LiveGraphEdgeDto[] = [];
+const EMPTY_PATHS: readonly string[] = [];
 
 // Visit prerequisites before their consumers. This keeps short edges on
 // the inside track and lets longer connections bypass the intervening rows.
@@ -105,6 +106,8 @@ export type GraphLookup = {
   readonly indexById: ReadonlyMap<string, number>;
   readonly nodeById: ReadonlyMap<string, LiveGraphNodeDto>;
   readonly incomingById: ReadonlyMap<string, readonly LiveGraphEdgeDto[]>;
+  /** Interleaved `[fromIdx, toIdx, trackX, portOffset]` per edge for O(1) layout/resize path builds. */
+  readonly edgeLayout: Int32Array;
 };
 
 export function buildGraphLookup(
@@ -120,14 +123,25 @@ export function buildGraphLookup(
       nodeById.set(node.id, node);
     }
   }
+  const edgeCount = edges.length;
   const incomingById = new Map<string, LiveGraphEdgeDto[]>();
-  for (let i = 0; i < edges.length; i++) {
+  const edgeLayout = new Int32Array(edgeCount * 4);
+  for (let i = 0; i < edgeCount; i++) {
     const edge = edges[i]!;
     const list = incomingById.get(edge.to);
     if (list) list.push(edge);
     else incomingById.set(edge.to, [edge]);
+
+    const fromIdx = indexById.get(edge.from) ?? -1;
+    const toIdx = indexById.get(edge.to) ?? -1;
+    const distance = fromIdx >= toIdx ? fromIdx - toIdx : toIdx - fromIdx;
+    const base = i * 4;
+    edgeLayout[base] = fromIdx;
+    edgeLayout[base + 1] = toIdx;
+    edgeLayout[base + 2] = distance >= 3 ? 6 : 42 - 12 * distance;
+    edgeLayout[base + 3] = distance >= 4 ? -15 : 18 - 10 * distance;
   }
-  return { indexById, nodeById, incomingById };
+  return { indexById, nodeById, incomingById, edgeLayout };
 }
 
 export function formatNodeParents(
@@ -147,13 +161,56 @@ export function formatNodeParents(
   return out;
 }
 
+/**
+ * Computes SVG polyline `d` attributes for all dependency edges from the precomputed
+ * flat `edgeLayout` table with zero per-edge `Map.get` lookups and zero `[x, y]` tuple allocations.
+ * Exact bit-for-bit parity with `[x, y]` array interpolation.
+ */
+export function buildDependencyEdgePaths(
+  edgeLayout: Int32Array,
+  ports: readonly number[],
+  horizontal: boolean,
+): readonly string[] {
+  const len = edgeLayout.length;
+  const out: string[] = [];
+  if (horizontal) {
+    for (let base = 0; base < len; base += 4) {
+      const fromIdx = edgeLayout[base]!;
+      const toIdx = edgeLayout[base + 1]!;
+      const x = edgeLayout[base + 2]!;
+      const portOffset = edgeLayout[base + 3]!;
+      const start = (ports[fromIdx] ?? 0) + portOffset;
+      const y = (ports[toIdx] ?? 0) - portOffset;
+      out.push(`M${start},56 L${start},${x} L${y},${x} L${y},56`);
+    }
+  } else {
+    for (let base = 0; base < len; base += 4) {
+      const fromIdx = edgeLayout[base]!;
+      const toIdx = edgeLayout[base + 1]!;
+      const x = edgeLayout[base + 2]!;
+      const portOffset = edgeLayout[base + 3]!;
+      const start = (ports[fromIdx] ?? 0) + portOffset;
+      const y = (ports[toIdx] ?? 0) - portOffset;
+      out.push(`M56,${start} L${x},${start} L${x},${y} L56,${y}`);
+    }
+  }
+  return out;
+}
+
 export function DependencyGraph({ option, graph, stale, selected, go }: Props) {
   const marker = useId();
   const [visual, setVisual] = useState(option !== "C");
   const [open, setOpen] = useState(true);
   const nodes = useMemo(() => orderedNodes(graph), [graph]);
   const edges = graph?.edges ?? EMPTY_EDGES;
-  const { indexById, nodeById, incomingById } = useMemo(() => buildGraphLookup(nodes, edges), [nodes, edges]);
+  const { nodeById, incomingById, edgeLayout } = useMemo(() => buildGraphLookup(nodes, edges), [nodes, edges]);
+  const parentLabels = useMemo(() => {
+    const labels: string[] = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      labels.push(formatNodeParents(nodes[i]!.id, incomingById, nodeById));
+    }
+    return labels;
+  }, [nodes, incomingById, nodeById]);
   const [wide, setWide] = useState(() => matchMedia("(min-width: 48rem)").matches);
   useEffect(() => {
     const query = matchMedia("(min-width: 48rem)");
@@ -172,19 +229,33 @@ export function DependencyGraph({ option, graph, stale, selected, go }: Props) {
     const items = Array.from(root.children);
     const measure = () => {
       const origin = root.getBoundingClientRect();
-      setPorts(
-        items.map((item) => {
-          const box = item.getBoundingClientRect();
-          return horizontal ? box.left - origin.left + box.width / 2 : box.top - origin.top + box.height / 2;
-        }),
-      );
+      const next = items.map((item) => {
+        const box = item.getBoundingClientRect();
+        return horizontal ? box.left - origin.left + box.width / 2 : box.top - origin.top + box.height / 2;
+      });
+      setPorts((prev) => {
+        if (prev.length === next.length) {
+          let same = true;
+          for (let i = 0; i < next.length; i += 1) {
+            if (!Object.is(prev[i], next[i])) {
+              same = false;
+              break;
+            }
+          }
+          if (same) return prev;
+        }
+        return next;
+      });
     };
     const observer = new ResizeObserver(measure);
     items.forEach((item) => observer.observe(item));
     measure();
     return () => observer.disconnect();
   }, [horizontal, nodes, open, visual]);
-  const track = (x: number, y: number) => (horizontal ? [y, x] : [x, y]);
+  const edgePaths = useMemo(
+    () => (visual ? buildDependencyEdgePaths(edgeLayout, ports, horizontal) : EMPTY_PATHS),
+    [visual, edgeLayout, ports, horizontal],
+  );
   return (
     <section tabIndex={-1} className="ex-paper ex-pad ex-stack ex-graph">
       <div className="ex-line">
@@ -237,19 +308,12 @@ export function DependencyGraph({ option, graph, stale, selected, go }: Props) {
                     <path d="M1 1L7 4 1 7Z" fill="context-stroke" />
                   </marker>
                 </defs>
-                {edges.map((e) => {
+                {edges.map((e, i) => {
                   const active = !stale && (selected === e.to || selected === e.from);
-                  const fromIdx = indexById.get(e.from) ?? -1;
-                  const toIdx = indexById.get(e.to) ?? -1;
-                  const distance = Math.abs(toIdx - fromIdx);
-                  const x = Math.max(6, 42 - 12 * distance);
-                  const portOffset = Math.max(-15, 18 - 10 * distance);
-                  const start = (ports[fromIdx] ?? 0) + portOffset;
-                  const y = (ports[toIdx] ?? 0) - portOffset;
                   return (
                     <path
                       key={e.id}
-                      d={`M${track(56, start)} L${track(x, start)} L${track(x, y)} L${track(56, y)}`}
+                      d={edgePaths[i]}
                       stroke={active ? "var(--brand)" : "var(--line-control)"}
                       strokeWidth={active ? 2 : 1}
                       vectorEffect="non-scaling-stroke"
@@ -262,9 +326,9 @@ export function DependencyGraph({ option, graph, stale, selected, go }: Props) {
               </svg>
             )}
             <ol ref={list}>
-              {nodes.map((n) => {
+              {nodes.map((n, i) => {
                 const span = n.span;
-                const parents = formatNodeParents(n.id, incomingById, nodeById);
+                const parents = parentLabels[i] ?? "";
                 return (
                   <li key={n.id}>
                     <button
