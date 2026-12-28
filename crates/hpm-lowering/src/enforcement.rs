@@ -41,6 +41,7 @@ use hpm_execution_ir::model::{
     BoundSource, CodeIdentity, DeclaredBound, EnforcementMode, GuardCheckRef, GuardSection,
     RateKind, SimOnlyReason, StepBound, YieldClass, YieldClassMap,
 };
+use smallvec::SmallVec;
 
 use crate::approval_allowance;
 use crate::guard::{
@@ -803,6 +804,58 @@ const fn guard_token(asset: AssetId) -> Address {
     }
 }
 
+/// Whether the call target carries a contracts-manifest pin (DD-42).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetPinKind {
+    Manifest,
+    NonManifest,
+}
+
+/// Which slice of `bounds` needs scanning for duplicate `CodeIdentity` entries when `PinIndex` is absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinScanRange {
+    Full,
+    TailOnly,
+}
+
+/// Lazy validation/compilation state for a step's [`AbiShape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbiCacheState {
+    Uninitialized,
+    Invalid,
+    Ready,
+}
+
+/// Per-step scratch state shared across declared-bound checks in [`EoaStep::assign`].
+struct StepAssignCtx<'a> {
+    target_pin: TargetPinKind,
+    abi_state: AbiCacheState,
+    abi: CompiledAbiShape<'a>,
+}
+
+impl StepAssignCtx<'_> {
+    fn new(target_pin: TargetPinKind) -> Self {
+        Self {
+            target_pin,
+            abi_state: AbiCacheState::Uninitialized,
+            abi: CompiledAbiShape::empty(),
+        }
+    }
+}
+
+fn scan_target_pin(pins: &[(Address, CodeIdentity)], target: Address) -> (bool, TargetPinKind) {
+    let mut pinned = false;
+    for (at, pin) in pins {
+        if *at == target {
+            pinned = true;
+            if matches!(pin, CodeIdentity::Manifest { .. }) {
+                return (true, TargetPinKind::Manifest);
+            }
+        }
+    }
+    (pinned, TargetPinKind::NonManifest)
+}
+
 /// One step of a sequential holder, being assigned.
 struct EoaStep<'a> {
     holder: Address,
@@ -812,17 +865,20 @@ struct EoaStep<'a> {
     round_deadline: u64,
 }
 
-impl EoaStep<'_> {
+impl<'a> EoaStep<'a> {
     /// The step's bounds with their modes, in the order [`assign_enforcement`] documents.
     fn assign(
         &self,
         mut guard: Option<&mut SnapshotPostConditionBundle>,
     ) -> Result<Vec<StepBound>, RoundLoweringError> {
+        let use_pin_index = self.call.pins.len() > PIN_INDEX_THRESHOLD
+            || self.call.pins.len().saturating_mul(self.call.bounds.len())
+                > PIN_INDEX_WORK_THRESHOLD;
         let mut pin_index =
-            (self.call.pins.len() > PIN_INDEX_THRESHOLD).then(|| PinIndex::build(&self.call.pins));
-        let target_pinned = pin_index.as_ref().map_or_else(
-            || self.call.pins.iter().any(|(at, _)| *at == self.call.target),
-            |index| index.contains(self.call.target),
+            use_pin_index.then(|| PinIndex::build(&self.call.pins, self.call.target));
+        let (target_pinned, target_pin) = pin_index.as_ref().map_or_else(
+            || scan_target_pin(&self.call.pins, self.call.target),
+            |index| (index.contains(self.call.target), index.target_pin_kind()),
         );
         if !target_pinned {
             return Err(RoundLoweringError::UnpinnedTarget {
@@ -834,6 +890,8 @@ impl EoaStep<'_> {
         let native = AssetId::native(self.call.chain);
         let mut has_native_max_spent = false;
         let mut has_deadline = false;
+        let mut has_declared_code_identity = false;
+        let mut assign_ctx = StepAssignCtx::new(target_pin);
         let mut bounds = Vec::with_capacity(
             self.call
                 .bounds
@@ -846,7 +904,12 @@ impl EoaStep<'_> {
                 (BoundKind::CodeIdentity { address, pin }, Some(index)) => {
                     index.check_and_mark_declared(*address, pin).map(Some)
                 }
-                _ => self.declared_mode_with_guard(declared, pricing, guard.as_deref_mut()),
+                _ => self.declared_mode_with_guard(
+                    declared,
+                    pricing,
+                    guard.as_deref_mut(),
+                    &mut assign_ctx,
+                ),
             };
             let mode = mode_res
                 .map_err(|reason| refuse(self.call.index, declared.kind.clone(), reason))?;
@@ -855,9 +918,8 @@ impl EoaStep<'_> {
                     BoundKind::MaxSpent { asset, .. } if asset == native => {
                         has_native_max_spent = true;
                     }
-                    BoundKind::Deadline { .. } => {
-                        has_deadline = true;
-                    }
+                    BoundKind::Deadline { .. } => has_deadline = true,
+                    BoundKind::CodeIdentity { .. } => has_declared_code_identity = true,
                     _ => {}
                 }
                 bounds.push(StepBound {
@@ -876,14 +938,11 @@ impl EoaStep<'_> {
                 let mode = self
                     .guard_spend(guard, native, self.call.value)
                     .map_err(|reason| {
-                        refuse(
-                            self.call.index,
-                            BoundKind::MaxSpent {
-                                asset: native,
-                                amount: self.call.value,
-                            },
-                            reason,
-                        )
+                        let b = BoundKind::MaxSpent {
+                            asset: native,
+                            amount: self.call.value,
+                        };
+                        refuse(self.call.index, b, reason)
                     })?;
                 bounds.push(StepBound { bound, mode });
             }
@@ -893,10 +952,41 @@ impl EoaStep<'_> {
         if !has_deadline {
             bounds.push(self.engine_deadline(if atomic { Pricing::Other } else { pricing })?);
         }
+        let non_pin_bounds_len = bounds.len();
+        let scan_range = if has_declared_code_identity {
+            PinScanRange::Full
+        } else {
+            PinScanRange::TailOnly
+        };
+        self.append_pin_bounds(
+            &mut bounds,
+            non_pin_bounds_len,
+            scan_range,
+            pin_index.as_mut(),
+        )?;
+        self.require_minimums(bounds.get(..non_pin_bounds_len).unwrap_or(&bounds))?;
+        Ok(bounds)
+    }
+
+    fn append_pin_bounds(
+        &self,
+        bounds: &mut Vec<StepBound>,
+        non_pin_bounds_len: usize,
+        scan_range: PinScanRange,
+        mut pin_index: Option<&mut PinIndex<'_>>,
+    ) -> Result<(), RoundLoweringError> {
         for (address, pin) in &self.call.pins {
-            self.refuse_conflicting_pin(*address, pin, pin_index.as_ref())?;
-            let already_declared = pin_index.as_mut().map_or_else(
-                || declares_identity(&bounds, *address, pin),
+            self.refuse_conflicting_pin(*address, pin, pin_index.as_deref())?;
+            let already_declared = pin_index.as_deref_mut().map_or_else(
+                || {
+                    let scan_slice = match scan_range {
+                        PinScanRange::Full => bounds.as_slice(),
+                        PinScanRange::TailOnly => {
+                            bounds.get(non_pin_bounds_len..).unwrap_or_default()
+                        }
+                    };
+                    declares_identity(scan_slice, *address, pin)
+                },
                 |index| index.mark_emitted(*address),
             );
             if !already_declared {
@@ -909,8 +999,7 @@ impl EoaStep<'_> {
                 });
             }
         }
-        self.require_minimums(&bounds)?;
-        Ok(bounds)
+        Ok(())
     }
 
     fn declared_mode_with_guard(
@@ -918,9 +1007,10 @@ impl EoaStep<'_> {
         declared: &DeclaredBound,
         pricing: Pricing,
         guard: Option<&mut SnapshotPostConditionBundle>,
+        ctx: &mut StepAssignCtx<'a>,
     ) -> Result<Option<EnforcementMode>, Unenforceable> {
         let Some(guard) = guard else {
-            return self.declared_mode(declared, pricing);
+            return self.declared_mode(declared, pricing, ctx);
         };
         match (&declared.kind, &declared.by) {
             (BoundKind::MaxSpent { asset, amount }, BoundSource::None) => {
@@ -942,9 +1032,9 @@ impl EoaStep<'_> {
                 self.guard_receive(guard, *asset, *amount).map(Some)
             }
             (BoundKind::Deadline { .. }, BoundSource::None) => {
-                self.declared_mode(declared, Pricing::Other)
+                self.declared_mode(declared, Pricing::Other, ctx)
             }
-            _ => self.declared_mode(declared, pricing),
+            _ => self.declared_mode(declared, pricing, ctx),
         }
     }
 
@@ -999,21 +1089,22 @@ impl EoaStep<'_> {
         &self,
         declared: &DeclaredBound,
         pricing: Pricing,
+        ctx: &mut StepAssignCtx<'a>,
     ) -> Result<Option<EnforcementMode>, Unenforceable> {
         match &declared.kind {
-            BoundKind::MaxSpent { asset, amount } => {
-                self.max_spent_mode(*asset, *amount, &declared.by).map(Some)
-            }
+            BoundKind::MaxSpent { asset, amount } => self
+                .max_spent_mode(*asset, *amount, &declared.by, ctx)
+                .map(Some),
             BoundKind::MinReceived {
                 asset,
                 amount,
                 class,
-            } => self.min_received_mode(*asset, *amount, *class, &declared.by),
+            } => self.min_received_mode(*asset, *amount, *class, &declared.by, ctx),
             BoundKind::Deadline { unix } => self
-                .declared_deadline_mode(*unix, &declared.by, pricing)
+                .declared_deadline_mode(*unix, &declared.by, pricing, ctx)
                 .map(Some),
             BoundKind::Recipient { address } => {
-                self.recipient_mode(*address, &declared.by).map(Some)
+                self.recipient_mode(*address, &declared.by, ctx).map(Some)
             }
             BoundKind::CodeIdentity { address, pin } => {
                 self.code_identity_mode(*address, pin).map(Some)
@@ -1027,6 +1118,7 @@ impl EoaStep<'_> {
         asset: AssetId,
         amount: U256,
         by: &BoundSource,
+        ctx: &mut StepAssignCtx<'a>,
     ) -> Result<EnforcementMode, Unenforceable> {
         if amount == U256::MAX {
             return Err(Unenforceable::Vacuous);
@@ -1034,14 +1126,16 @@ impl EoaStep<'_> {
         match (asset.kind, by) {
             (AssetKind::Native, BoundSource::TxValue) => Err(Unenforceable::TxValueMode),
             (AssetKind::Erc20(_), BoundSource::Arg { path }) => {
-                self.native_arg(path, ExpectedArg::Uint(amount))
+                self.native_arg(path, ExpectedArg::Uint(amount), ctx)
             }
             (AssetKind::Erc20(_), BoundSource::Allowance { approval_call }) => {
                 Ok(EnforcementMode::Allowance {
                     approval_call: *approval_call,
                 })
             }
-            (AssetKind::Erc20(_), BoundSource::None) => self.fixed_protocol_rate(asset),
+            (AssetKind::Erc20(_), BoundSource::None) => {
+                self.fixed_protocol_rate(asset, ctx.target_pin)
+            }
             (AssetKind::Erc20(_), BoundSource::TxValue)
             | (
                 AssetKind::Native,
@@ -1057,18 +1151,21 @@ impl EoaStep<'_> {
         amount: U256,
         class: YieldClass,
         by: &BoundSource,
+        ctx: &mut StepAssignCtx<'a>,
     ) -> Result<Option<EnforcementMode>, Unenforceable> {
-        let without_argument = match class {
-            YieldClass::Discovered => return Ok(None),
-            YieldClass::Market => Err(Unenforceable::MarketNeedsArgument),
-            YieldClass::ProtocolRate => self.fixed_protocol_rate(asset),
-        };
+        if class == YieldClass::Discovered {
+            return Ok(None);
+        }
         if amount.is_zero() {
             return Err(Unenforceable::Vacuous);
         }
         match by {
-            BoundSource::Arg { path } => self.native_arg(path, ExpectedArg::Uint(amount)),
-            BoundSource::None => without_argument,
+            BoundSource::Arg { path } => self.native_arg(path, ExpectedArg::Uint(amount), ctx),
+            BoundSource::None => match class {
+                YieldClass::Discovered => return Ok(None),
+                YieldClass::Market => Err(Unenforceable::MarketNeedsArgument),
+                YieldClass::ProtocolRate => self.fixed_protocol_rate(asset, ctx.target_pin),
+            },
             BoundSource::TxValue | BoundSource::Allowance { .. } => {
                 Err(Unenforceable::SourceMismatch)
             }
@@ -1083,6 +1180,7 @@ impl EoaStep<'_> {
         unix: u64,
         by: &BoundSource,
         pricing: Pricing,
+        ctx: &mut StepAssignCtx<'a>,
     ) -> Result<EnforcementMode, Unenforceable> {
         match unix.cmp(&self.round_deadline) {
             Ordering::Greater => return Err(Unenforceable::Vacuous),
@@ -1090,7 +1188,9 @@ impl EoaStep<'_> {
             Ordering::Equal => {}
         }
         match by {
-            BoundSource::Arg { path } => self.native_arg(path, ExpectedArg::Uint(U256::from(unix))),
+            BoundSource::Arg { path } => {
+                self.native_arg(path, ExpectedArg::Uint(U256::from(unix)), ctx)
+            }
             BoundSource::None => no_deadline_argument(pricing),
             BoundSource::TxValue | BoundSource::Allowance { .. } => {
                 Err(Unenforceable::SourceMismatch)
@@ -1114,12 +1214,13 @@ impl EoaStep<'_> {
         &self,
         address: Address,
         by: &BoundSource,
+        ctx: &mut StepAssignCtx<'a>,
     ) -> Result<EnforcementMode, Unenforceable> {
         if address != self.holder {
             return Err(Unenforceable::ForeignRecipient);
         }
         match by {
-            BoundSource::Arg { path } => self.native_arg(path, ExpectedArg::Address(address)),
+            BoundSource::Arg { path } => self.native_arg(path, ExpectedArg::Address(address), ctx),
             BoundSource::TxValue | BoundSource::Allowance { .. } | BoundSource::None => {
                 Err(Unenforceable::SourceMismatch)
             }
@@ -1191,21 +1292,101 @@ impl EoaStep<'_> {
     /// A market yield needs a market minimum. A protocol-rate entry needs a minimum or a max
     /// spent of its asset, because the class map also lists assets spent at a protocol rate. A
     /// declared discovered minimum has no step bound, so it never covers a priced entry.
-    fn require_minimums(&self, bounds: &[StepBound]) -> Result<(), RoundLoweringError> {
-        let missing = yields_for_call(self.classes, self.call.index)
-            .find(|&(&(_, asset), &(class, _))| !bounds_yield(bounds, asset, class));
-        match missing {
-            Some((&(_, asset), &(class, _))) => Err(refuse(
-                self.call.index,
+    fn require_minimums(&self, non_pin_bounds: &[StepBound]) -> Result<(), RoundLoweringError> {
+        const YIELD_COVERAGE_INDEX_THRESHOLD: usize = 16;
+        const COVER_MARKET: u8 = 0b01;
+        const COVER_PROTOCOL_RATE: u8 = 0b10;
+
+        let mut yields = yields_for_call(self.classes, self.call.index)
+            .filter(|&(_, &(class, _))| class != YieldClass::Discovered);
+        let Some((&(_, first_asset), &(first_class, _))) = yields.next() else {
+            return Ok(());
+        };
+        if non_pin_bounds.len() <= YIELD_COVERAGE_INDEX_THRESHOLD {
+            if !bounds_yield(non_pin_bounds, first_asset, first_class) {
+                return Err(refuse(
+                    self.call.index,
+                    BoundKind::MinReceived {
+                        asset: first_asset,
+                        amount: U256::ZERO,
+                        class: first_class,
+                    },
+                    Unenforceable::MissingMinimum,
+                ));
+            }
+            if let Some((&(_, asset), &(class, _))) = yields
+                .find(|&(&(_, asset), &(class, _))| !bounds_yield(non_pin_bounds, asset, class))
+            {
+                return Err(refuse(
+                    self.call.index,
+                    BoundKind::MinReceived {
+                        asset,
+                        amount: U256::ZERO,
+                        class,
+                    },
+                    Unenforceable::MissingMinimum,
+                ));
+            }
+            return Ok(());
+        }
+
+        // Keep single-yield calls zero-allocation even when `non_pin_bounds` is large.
+        let Some((&(_, second_asset), &(second_class, _))) = yields.next() else {
+            if !bounds_yield(non_pin_bounds, first_asset, first_class) {
+                return Err(refuse(
+                    self.call.index,
+                    BoundKind::MinReceived {
+                        asset: first_asset,
+                        amount: U256::ZERO,
+                        class: first_class,
+                    },
+                    Unenforceable::MissingMinimum,
+                ));
+            }
+            return Ok(());
+        };
+
+        let mut coverage: HashMap<AssetId, u8> = HashMap::with_capacity(non_pin_bounds.len());
+        for step_bound in non_pin_bounds {
+            match step_bound.bound {
                 BoundKind::MinReceived {
                     asset,
-                    amount: U256::ZERO,
-                    class,
-                },
-                Unenforceable::MissingMinimum,
-            )),
-            None => Ok(()),
+                    class: YieldClass::Market,
+                    ..
+                } => {
+                    *coverage.entry(asset).or_insert(0) |= COVER_MARKET | COVER_PROTOCOL_RATE;
+                }
+                BoundKind::MinReceived { asset, .. } | BoundKind::MaxSpent { asset, .. } => {
+                    *coverage.entry(asset).or_insert(0) |= COVER_PROTOCOL_RATE;
+                }
+                BoundKind::Deadline { .. }
+                | BoundKind::Recipient { .. }
+                | BoundKind::CodeIdentity { .. } => {}
+            }
         }
+        for (asset, class) in [(first_asset, first_class), (second_asset, second_class)]
+            .into_iter()
+            .chain(yields.map(|(&(_, asset), &(class, _))| (asset, class)))
+        {
+            let mask = coverage.get(&asset).copied().unwrap_or(0);
+            let covered = match class {
+                YieldClass::Discovered => true,
+                YieldClass::Market => (mask & COVER_MARKET) != 0,
+                YieldClass::ProtocolRate => (mask & COVER_PROTOCOL_RATE) != 0,
+            };
+            if !covered {
+                return Err(refuse(
+                    self.call.index,
+                    BoundKind::MinReceived {
+                        asset,
+                        amount: U256::ZERO,
+                        class,
+                    },
+                    Unenforceable::MissingMinimum,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// `NativeArg` when `self.abi_shape` is present and decoding `self.call.calldata[4..]` at the
@@ -1214,11 +1395,25 @@ impl EoaStep<'_> {
         &self,
         path: &ArgPath,
         expected: ExpectedArg,
+        ctx: &mut StepAssignCtx<'a>,
     ) -> Result<EnforcementMode, Unenforceable> {
-        let Some(shape) = self.abi_shape else {
+        if ctx.abi_state == AbiCacheState::Uninitialized {
+            let compiled_ok = self
+                .abi_shape
+                .is_some_and(|shape| ctx.abi.compile_into(shape));
+            ctx.abi_state = if compiled_ok {
+                AbiCacheState::Ready
+            } else {
+                AbiCacheState::Invalid
+            };
+        }
+        if ctx.abi_state != AbiCacheState::Ready {
             return Err(Unenforceable::NotInCalldata);
-        };
-        if matches_arg_at_path(&self.call.calldata, shape, path, expected) {
+        }
+        if ctx
+            .abi
+            .matches_arg_at_path(&self.call.calldata, path, expected)
+        {
             Ok(EnforcementMode::NativeArg {
                 call: self.call.index,
                 path: path.clone(),
@@ -1230,11 +1425,19 @@ impl EoaStep<'_> {
 
     /// `SimulationGateOnly(ProtocolRateOnEoa)` for a fixed rate on a manifest-pinned target
     /// (DD-42).
-    fn fixed_protocol_rate(&self, asset: AssetId) -> Result<EnforcementMode, Unenforceable> {
+    fn fixed_protocol_rate(
+        &self,
+        asset: AssetId,
+        target_pin: TargetPinKind,
+    ) -> Result<EnforcementMode, Unenforceable> {
         match self.classes.by_call.get(&(self.call.index, asset)) {
-            Some((YieldClass::ProtocolRate, RateKind::Fixed)) if self.target_is_manifest() => Ok(
-                EnforcementMode::SimulationGateOnly(SimOnlyReason::ProtocolRateOnEoa),
-            ),
+            Some((YieldClass::ProtocolRate, RateKind::Fixed))
+                if target_pin == TargetPinKind::Manifest =>
+            {
+                Ok(EnforcementMode::SimulationGateOnly(
+                    SimOnlyReason::ProtocolRateOnEoa,
+                ))
+            }
             Some((YieldClass::ProtocolRate, RateKind::Fixed)) => {
                 Err(Unenforceable::TargetNotManifestPinned)
             }
@@ -1242,11 +1445,16 @@ impl EoaStep<'_> {
         }
     }
 
+    #[cfg(test)]
     /// Whether the call target's pin is a contracts-manifest entry.
-    fn target_is_manifest(&self) -> bool {
-        self.call.pins.iter().any(|(at, pin)| {
+    fn target_pin_kind(&self) -> TargetPinKind {
+        if self.call.pins.iter().any(|(at, pin)| {
             *at == self.call.target && matches!(pin, CodeIdentity::Manifest { .. })
-        })
+        }) {
+            TargetPinKind::Manifest
+        } else {
+            TargetPinKind::NonManifest
+        }
     }
 
     /// Whether the step converts at a market price: a declared market minimum, or a market
@@ -1296,6 +1504,9 @@ const fn no_deadline_argument(pricing: Pricing) -> Result<EnforcementMode, Unenf
 /// linear scans while keeping small calls zero-extra-allocation.
 const PIN_INDEX_THRESHOLD: usize = 24;
 
+/// Minimum `pins.len() * bounds.len()` product before indexing pins even when `pins.len() <= 24`.
+const PIN_INDEX_WORK_THRESHOLD: usize = 576;
+
 /// State of one contract address in [`PinIndex`].
 enum PinSlot<'a> {
     /// All pins seen for this address agree on this identity, not yet emitted into `bounds`.
@@ -1310,12 +1521,17 @@ enum PinSlot<'a> {
 /// deduplication semantics.
 struct PinIndex<'a> {
     by_address: HashMap<Address, PinSlot<'a>>,
+    target_pin: TargetPinKind,
 }
 
 impl<'a> PinIndex<'a> {
-    fn build(pins: &'a [(Address, CodeIdentity)]) -> Self {
+    fn build(pins: &'a [(Address, CodeIdentity)], target: Address) -> Self {
         let mut by_address = HashMap::with_capacity(pins.len());
+        let mut target_pin = TargetPinKind::NonManifest;
         for (address, pin) in pins {
+            if *address == target && matches!(pin, CodeIdentity::Manifest { .. }) {
+                target_pin = TargetPinKind::Manifest;
+            }
             match by_address.entry(*address) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(PinSlot::Pending(pin));
@@ -1328,11 +1544,18 @@ impl<'a> PinIndex<'a> {
                 },
             }
         }
-        Self { by_address }
+        Self {
+            by_address,
+            target_pin,
+        }
     }
 
     fn contains(&self, address: Address) -> bool {
         self.by_address.contains_key(&address)
+    }
+
+    const fn target_pin_kind(&self) -> TargetPinKind {
+        self.target_pin
     }
 
     fn check_pin(
@@ -1403,7 +1626,7 @@ mod pin_index_differential_tests {
         IntentIndex, SimOnlyReason, StepBound, YieldClassMap,
     };
 
-    use super::{EoaStep, Pricing, declares_identity, refuse};
+    use super::{EoaStep, Pricing, StepAssignCtx, declares_identity, refuse};
     use crate::guard::SnapshotPostConditionBundle;
     use crate::v2::RoundLoweringError;
 
@@ -1419,10 +1642,11 @@ mod pin_index_differential_tests {
             });
         }
         let pricing = step.pricing();
+        let mut oracle_ctx = StepAssignCtx::new(step.target_pin_kind());
         let mut bounds = Vec::new();
         for declared in &step.call.bounds {
             let mode = step
-                .declared_mode_with_guard(declared, pricing, guard.as_deref_mut())
+                .declared_mode_with_guard(declared, pricing, guard.as_deref_mut(), &mut oracle_ctx)
                 .map_err(|reason| refuse(step.call.index, declared.kind.clone(), reason))?;
             if let Some(mode) = mode {
                 bounds.push(StepBound {
@@ -1773,7 +1997,399 @@ enum ExpectedArg {
 /// Maximum nesting depth permitted for an [`AbiShape`] during ABI decoding.
 const MAX_ABI_SHAPE_DEPTH: usize = 32;
 
-/// Validates `shape` structurally (scalar bit/byte widths and nesting depth).
+/// Minimum tuple field count before building a `HashMap` for `O(1)` field-name lookups.
+const TUPLE_FIELD_MAP_THRESHOLD: usize = 16;
+
+#[derive(Clone, Copy)]
+enum AbiNodeKind {
+    Scalar(AbiScalar),
+    Tuple {
+        fields_start: usize,
+        fields_len: usize,
+        total_head: Option<usize>,
+        field_map_idx: Option<usize>,
+    },
+    FixedArray {
+        inner_idx: usize,
+        len: u16,
+    },
+    Array {
+        inner_idx: usize,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildLayout {
+    Static,
+    Dynamic,
+}
+
+#[derive(Clone, Copy)]
+struct AbiNode {
+    layout: ChildLayout,
+    head_size: Option<usize>,
+    kind: AbiNodeKind,
+}
+
+#[derive(Clone, Copy)]
+struct TupleFieldEntry<'a> {
+    name: Option<&'a str>,
+    node_idx: usize,
+    rel_head: Option<usize>,
+}
+
+/// Validated, precomputed flat ABI layout for a single `BoundCall`'s [`AbiShape`].
+///
+/// Built lazily once on the first `BoundSource::Arg` bound in a single `O(S)` bottom-up pass,
+/// reducing multi-bound argument checks from `O(K * path_len * D * S)` to `O(S + K * path_len)`.
+struct CompiledAbiShape<'a> {
+    nodes: SmallVec<[AbiNode; 16]>,
+    tuple_fields: SmallVec<[TupleFieldEntry<'a>; 16]>,
+    tuple_field_maps: Vec<HashMap<&'a str, Option<usize>>>,
+    root_idx: usize,
+}
+
+impl<'a> CompiledAbiShape<'a> {
+    fn empty() -> Self {
+        Self {
+            nodes: SmallVec::new(),
+            tuple_fields: SmallVec::new(),
+            tuple_field_maps: Vec::new(),
+            root_idx: 0,
+        }
+    }
+
+    fn compile_into(&mut self, root: &'a AbiShape) -> bool {
+        if !matches!(root, AbiShape::Tuple(_)) {
+            return false;
+        }
+        self.nodes.clear();
+        self.tuple_fields.clear();
+        self.tuple_field_maps.clear();
+        let Some(root_idx) = self.compile_node(root, 0) else {
+            return false;
+        };
+        self.root_idx = root_idx;
+        true
+    }
+
+    #[cfg(test)]
+    fn compile(root: &'a AbiShape) -> Option<Self> {
+        let mut compiled = Self::empty();
+        compiled.compile_into(root).then_some(compiled)
+    }
+
+    fn compile_node(&mut self, shape: &'a AbiShape, depth: usize) -> Option<usize> {
+        if depth > MAX_ABI_SHAPE_DEPTH {
+            return None;
+        }
+        let next_depth = depth.saturating_add(1);
+        let node = match shape {
+            AbiShape::Scalar(scalar) => {
+                let valid = match scalar {
+                    AbiScalar::Bool | AbiScalar::Address | AbiScalar::Bytes | AbiScalar::String => {
+                        true
+                    }
+                    AbiScalar::Uint(bits) | AbiScalar::Int(bits) => {
+                        (8..=256).contains(bits) && bits.is_multiple_of(8)
+                    }
+                    AbiScalar::FixedBytes(bytes) => (1..=32).contains(bytes),
+                };
+                if !valid {
+                    return None;
+                }
+                let layout = if matches!(scalar, AbiScalar::Bytes | AbiScalar::String) {
+                    ChildLayout::Dynamic
+                } else {
+                    ChildLayout::Static
+                };
+                AbiNode {
+                    layout,
+                    head_size: Some(32),
+                    kind: AbiNodeKind::Scalar(*scalar),
+                }
+            }
+            AbiShape::Array(inner) => {
+                let inner_idx = self.compile_node(inner, next_depth)?;
+                AbiNode {
+                    layout: ChildLayout::Dynamic,
+                    head_size: Some(32),
+                    kind: AbiNodeKind::Array { inner_idx },
+                }
+            }
+            AbiShape::FixedArray(inner, len) => {
+                let inner_idx = self.compile_node(inner, next_depth)?;
+                let inner_node = *self.nodes.get(inner_idx)?;
+                let layout = if *len > 0 && inner_node.layout == ChildLayout::Dynamic {
+                    ChildLayout::Dynamic
+                } else {
+                    ChildLayout::Static
+                };
+                let head_size = if layout == ChildLayout::Dynamic {
+                    Some(32)
+                } else {
+                    inner_node
+                        .head_size
+                        .and_then(|sz| sz.checked_mul(usize::from(*len)))
+                };
+                AbiNode {
+                    layout,
+                    head_size,
+                    kind: AbiNodeKind::FixedArray {
+                        inner_idx,
+                        len: *len,
+                    },
+                }
+            }
+            AbiShape::Tuple(fields) => self.compile_tuple(fields, next_depth)?,
+        };
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        Some(idx)
+    }
+
+    fn compile_tuple(
+        &mut self,
+        fields: &'a [(Option<String>, AbiShape)],
+        next_depth: usize,
+    ) -> Option<AbiNode> {
+        let mut child_indices: SmallVec<[usize; 16]> = SmallVec::with_capacity(fields.len());
+        for (_, field_shape) in fields {
+            child_indices.push(self.compile_node(field_shape, next_depth)?);
+        }
+        let fields_start = self.tuple_fields.len();
+        self.tuple_fields.reserve(fields.len());
+        let mut layout = ChildLayout::Static;
+        let mut running_head: Option<usize> = Some(0);
+        let mut field_map = (fields.len() > TUPLE_FIELD_MAP_THRESHOLD)
+            .then(|| HashMap::with_capacity(fields.len()));
+        for (local_idx, ((field_name, _), child_idx)) in
+            fields.iter().zip(child_indices).enumerate()
+        {
+            let child_node = *self.nodes.get(child_idx)?;
+            if child_node.layout == ChildLayout::Dynamic {
+                layout = ChildLayout::Dynamic;
+            }
+            let rel_head = running_head;
+            running_head = running_head.and_then(|acc| acc.checked_add(child_node.head_size?));
+            let name = field_name.as_deref();
+            if let (Some(map), Some(name_str)) = (field_map.as_mut(), name) {
+                match map.entry(name_str) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(Some(local_idx));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        slot.insert(None);
+                    }
+                }
+            }
+            self.tuple_fields.push(TupleFieldEntry {
+                name,
+                node_idx: child_idx,
+                rel_head,
+            });
+        }
+        let total_head = running_head;
+        let head_size = if layout == ChildLayout::Dynamic {
+            Some(32)
+        } else {
+            total_head
+        };
+        let field_map_idx = field_map.map(|map| {
+            let idx = self.tuple_field_maps.len();
+            self.tuple_field_maps.push(map);
+            idx
+        });
+        Some(AbiNode {
+            layout,
+            head_size,
+            kind: AbiNodeKind::Tuple {
+                fields_start,
+                fields_len: fields.len(),
+                total_head,
+                field_map_idx,
+            },
+        })
+    }
+
+    fn step_container(
+        &self,
+        args: &[u8],
+        node_idx: usize,
+        body_start: usize,
+        step: ArgStep<'_>,
+    ) -> Option<(usize, usize)> {
+        let node = *self.nodes.get(node_idx)?;
+        match node.kind {
+            AbiNodeKind::Tuple {
+                fields_start,
+                fields_len,
+                total_head,
+                field_map_idx,
+            } => {
+                let total_head = total_head?;
+                if body_start.checked_add(total_head)? > args.len() {
+                    return None;
+                }
+                let fields_end = fields_start.checked_add(fields_len)?;
+                let fields = self.tuple_fields.get(fields_start..fields_end)?;
+                let idx = match step {
+                    ArgStep::Field(name) => {
+                        if let Some(map_idx) = field_map_idx {
+                            self.tuple_field_maps
+                                .get(map_idx)?
+                                .get(name)
+                                .copied()
+                                .flatten()?
+                        } else {
+                            let mut matched = None;
+                            for (i, entry) in fields.iter().enumerate() {
+                                if entry.name == Some(name) {
+                                    if matched.is_some() {
+                                        return None;
+                                    }
+                                    matched = Some(i);
+                                }
+                            }
+                            matched?
+                        }
+                    }
+                    ArgStep::Index(i) => {
+                        let idx = usize::try_from(i).ok()?;
+                        (idx < fields_len).then_some(idx)?
+                    }
+                };
+                let entry = *fields.get(idx)?;
+                let child_head = body_start.checked_add(entry.rel_head?)?;
+                let child_node = *self.nodes.get(entry.node_idx)?;
+                let next_body =
+                    resolve_child_body_layout(args, body_start, child_head, child_node.layout)?;
+                Some((entry.node_idx, next_body))
+            }
+            AbiNodeKind::FixedArray { inner_idx, len } => {
+                let ArgStep::Index(i) = step else {
+                    return None;
+                };
+                let idx = usize::try_from(i).ok()?;
+                let count = usize::from(len);
+                if idx >= count {
+                    return None;
+                }
+                let inner_node = *self.nodes.get(inner_idx)?;
+                let elem_head_sz = inner_node.head_size?;
+                if body_start.checked_add(elem_head_sz.checked_mul(count)?)? > args.len() {
+                    return None;
+                }
+                let child_head = body_start.checked_add(elem_head_sz.checked_mul(idx)?)?;
+                let next_body =
+                    resolve_child_body_layout(args, body_start, child_head, inner_node.layout)?;
+                Some((inner_idx, next_body))
+            }
+            AbiNodeKind::Array { inner_idx } => {
+                let ArgStep::Index(i) = step else {
+                    return None;
+                };
+                let idx = usize::try_from(i).ok()?;
+                let array_len = read_abi_usize(args, body_start)?;
+                if idx >= array_len {
+                    return None;
+                }
+                let elems_base = body_start.checked_add(32)?;
+                let inner_node = *self.nodes.get(inner_idx)?;
+                let elem_head_sz = inner_node.head_size?;
+                if elems_base.checked_add(elem_head_sz.checked_mul(array_len)?)? > args.len() {
+                    return None;
+                }
+                let child_head = elems_base.checked_add(elem_head_sz.checked_mul(idx)?)?;
+                let next_body =
+                    resolve_child_body_layout(args, elems_base, child_head, inner_node.layout)?;
+                Some((inner_idx, next_body))
+            }
+            AbiNodeKind::Scalar(_) => None,
+        }
+    }
+
+    fn matches_arg_at_path(&self, calldata: &[u8], path: &ArgPath, expected: ExpectedArg) -> bool {
+        let Some(args) = calldata.get(4..) else {
+            return false;
+        };
+        let mut cur_idx = self.root_idx;
+        let mut body_start = 0_usize;
+        let mut stepped = false;
+        for step in path.steps() {
+            let Some((next_idx, next_body)) = self.step_container(args, cur_idx, body_start, step)
+            else {
+                return false;
+            };
+            cur_idx = next_idx;
+            body_start = next_body;
+            stepped = true;
+        }
+        if !stepped {
+            return false;
+        }
+        let Some(AbiNode {
+            kind: AbiNodeKind::Scalar(scalar),
+            ..
+        }) = self.nodes.get(cur_idx).copied()
+        else {
+            return false;
+        };
+        let Some(end) = body_start.checked_add(32) else {
+            return false;
+        };
+        let Some(word) = args.get(body_start..end) else {
+            return false;
+        };
+        match (scalar, expected) {
+            (AbiScalar::Uint(bits), ExpectedArg::Uint(target)) => {
+                let observed = U256::from_be_slice(word);
+                if bits < 256
+                    && observed
+                        .checked_shr(usize::from(bits))
+                        .is_some_and(|hi| !hi.is_zero())
+                {
+                    return false;
+                }
+                observed == target
+            }
+            (AbiScalar::Address, ExpectedArg::Address(target)) => {
+                word.get(..12) == Some([0_u8; 12].as_slice())
+                    && word.get(12..32) == Some(target.as_slice())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Decodes a 32-byte big-endian ABI word at `offset` as a `usize` offset/length.
+fn read_abi_usize(args: &[u8], offset: usize) -> Option<usize> {
+    let end = offset.checked_add(32)?;
+    let word = args.get(offset..end)?;
+    let value = U256::from_be_slice(word);
+    usize::try_from(value).ok()
+}
+
+/// Dereferences a dynamic child's relative offset against `base`, or returns `child_head` for a
+/// static child.
+fn resolve_child_body_layout(
+    args: &[u8],
+    base: usize,
+    child_head: usize,
+    layout: ChildLayout,
+) -> Option<usize> {
+    match layout {
+        ChildLayout::Dynamic => {
+            let rel_off = read_abi_usize(args, child_head)?;
+            let target = base.checked_add(rel_off)?;
+            (target <= args.len()).then_some(target)
+        }
+        ChildLayout::Static => Some(child_head),
+    }
+}
+
+#[cfg(test)]
+/// Validates `shape` structurally (scalar bit/byte widths and nesting depth) — reference oracle.
 fn validate_abi_shape(shape: &AbiShape, depth: usize) -> bool {
     if depth > MAX_ABI_SHAPE_DEPTH {
         return false;
@@ -1795,7 +2411,8 @@ fn validate_abi_shape(shape: &AbiShape, depth: usize) -> bool {
     }
 }
 
-/// Whether `shape` is dynamic under the Solidity ABI specification.
+#[cfg(test)]
+/// Whether `shape` is dynamic under the Solidity ABI specification — reference oracle.
 fn abi_is_dynamic(shape: &AbiShape) -> bool {
     match shape {
         AbiShape::Scalar(AbiScalar::Bytes | AbiScalar::String) | AbiShape::Array(_) => true,
@@ -1805,8 +2422,8 @@ fn abi_is_dynamic(shape: &AbiShape) -> bool {
     }
 }
 
-/// Byte size of `shape`'s head slot inside an enclosing tuple or array (32 for dynamic types,
-/// or the exact static byte width for static types).
+#[cfg(test)]
+/// Byte size of `shape`'s head slot — reference oracle.
 fn abi_head_size(shape: &AbiShape) -> Option<usize> {
     if abi_is_dynamic(shape) {
         return Some(32);
@@ -1824,33 +2441,7 @@ fn abi_head_size(shape: &AbiShape) -> Option<usize> {
     }
 }
 
-/// Decodes a 32-byte big-endian ABI word at `offset` as a `usize` offset/length.
-fn read_abi_usize(args: &[u8], offset: usize) -> Option<usize> {
-    let end = offset.checked_add(32)?;
-    let word = args.get(offset..end)?;
-    let value = U256::from_be_slice(word);
-    usize::try_from(value).ok()
-}
-
-/// Dereferences a dynamic child's relative offset against `base`, or returns `child_head` for a
-/// static child.
-fn resolve_child_body(
-    args: &[u8],
-    base: usize,
-    child_head: usize,
-    child_shape: &AbiShape,
-) -> Option<usize> {
-    if abi_is_dynamic(child_shape) {
-        let rel_off = read_abi_usize(args, child_head)?;
-        let target = base.checked_add(rel_off)?;
-        (target <= args.len()).then_some(target)
-    } else {
-        Some(child_head)
-    }
-}
-
-/// Resolves one step of `path` inside a container (`Tuple`, `FixedArray`, or `Array`), returning
-/// the child shape and the start offset of the child's body in `args`.
+#[cfg(test)]
 fn step_abi_container<'a>(
     args: &[u8],
     container: &'a AbiShape,
@@ -1887,7 +2478,16 @@ fn step_abi_container<'a>(
             }
             let child_head = body_start.checked_add(rel_head)?;
             let child_shape = &fields.get(idx)?.1;
-            let next_body = resolve_child_body(args, body_start, child_head, child_shape)?;
+            let next_body = resolve_child_body_layout(
+                args,
+                body_start,
+                child_head,
+                if abi_is_dynamic(child_shape) {
+                    ChildLayout::Dynamic
+                } else {
+                    ChildLayout::Static
+                },
+            )?;
             Some((child_shape, next_body))
         }
         AbiShape::FixedArray(inner, len) => {
@@ -1904,7 +2504,16 @@ fn step_abi_container<'a>(
                 return None;
             }
             let child_head = body_start.checked_add(elem_head_sz.checked_mul(idx)?)?;
-            let next_body = resolve_child_body(args, body_start, child_head, inner)?;
+            let next_body = resolve_child_body_layout(
+                args,
+                body_start,
+                child_head,
+                if abi_is_dynamic(inner) {
+                    ChildLayout::Dynamic
+                } else {
+                    ChildLayout::Static
+                },
+            )?;
             Some((inner.as_ref(), next_body))
         }
         AbiShape::Array(inner) => {
@@ -1922,15 +2531,23 @@ fn step_abi_container<'a>(
                 return None;
             }
             let child_head = elems_base.checked_add(elem_head_sz.checked_mul(idx)?)?;
-            let next_body = resolve_child_body(args, elems_base, child_head, inner)?;
+            let next_body = resolve_child_body_layout(
+                args,
+                elems_base,
+                child_head,
+                if abi_is_dynamic(inner) {
+                    ChildLayout::Dynamic
+                } else {
+                    ChildLayout::Static
+                },
+            )?;
             Some((inner.as_ref(), next_body))
         }
         AbiShape::Scalar(_) => None,
     }
 }
 
-/// Total head size of a tuple's inline parameter head table (ignoring whether the tuple itself is
-/// dynamic, because its members' heads start at its body).
+#[cfg(test)]
 fn abi_head_size_tuple(fields: &[(Option<String>, AbiShape)]) -> Option<usize> {
     let mut total = 0_usize;
     for (_, field) in fields {
@@ -1939,8 +2556,8 @@ fn abi_head_size_tuple(fields: &[(Option<String>, AbiShape)]) -> Option<usize> {
     Some(total)
 }
 
-/// Decodes `calldata[4..]` strictly according to `shape` at exact `path` and verifies canonical
-/// scalar equality against `expected`.
+#[cfg(test)]
+/// Reference recursive ABI path matcher for differential parity tests against [`CompiledAbiShape`].
 fn matches_arg_at_path(
     calldata: &[u8],
     shape: &AbiShape,
@@ -2761,6 +3378,313 @@ mod tests {
                 verify_exact_approvals_direct(&calls),
                 "verify_exact_approvals fuzz mismatch on case {case_id} (len={len})"
             );
+        }
+    }
+
+    #[test]
+    fn compiled_abi_shape_matches_recursive_oracle_wide_tuple_and_duplicates() {
+        use hpm_execution_ir::model::ArgPath;
+
+        fn push_u256(buf: &mut Vec<u8>, v: U256) {
+            buf.extend_from_slice(&v.to_be_bytes::<32>());
+        }
+        fn push_addr(buf: &mut Vec<u8>, a: Address) {
+            buf.extend_from_slice(&[0u8; 12]);
+            buf.extend_from_slice(a.as_slice());
+        }
+
+        let assert_abi_parity = |shape: &AbiShape,
+                                 calldata: &[u8],
+                                 path: &ArgPath,
+                                 expected: ExpectedArg,
+                                 tag: &str| {
+            let oracle = matches_arg_at_path(calldata, shape, path, expected);
+            let compiled_res = CompiledAbiShape::compile(shape)
+                .is_some_and(|c| c.matches_arg_at_path(calldata, path, expected));
+            assert_eq!(compiled_res, oracle, "ABI parity mismatch on {tag}");
+        };
+
+        let mut fields = Vec::new();
+        let mut calldata = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        for i in 0u64..22 {
+            let name = match i {
+                3 | 17 => Some(String::from("dup")),
+                9 => None,
+                _ => Some(format!("f{i}")),
+            };
+            if i == 19 {
+                fields.push((name, AbiShape::Scalar(AbiScalar::Address)));
+                push_addr(&mut calldata, test_addr(0x77, 19));
+            } else {
+                fields.push((name, AbiShape::Scalar(AbiScalar::Uint(128))));
+                push_u256(&mut calldata, U256::from(i.saturating_add(100)));
+            }
+        }
+        let wide_shape = AbiShape::Tuple(fields.clone());
+        for (path, expected, tag) in [
+            ("f0", ExpectedArg::Uint(U256::from(100u64)), "wide_f0"),
+            ("f21", ExpectedArg::Uint(U256::from(121u64)), "wide_f21"),
+            (
+                "f19",
+                ExpectedArg::Address(test_addr(0x77, 19)),
+                "wide_addr",
+            ),
+            ("dup", ExpectedArg::Uint(U256::from(103u64)), "wide_dup_rej"),
+        ] {
+            assert_abi_parity(
+                &wide_shape,
+                &calldata,
+                &ArgPath::new(path).expect("path"),
+                expected,
+                tag,
+            );
+        }
+        // Nested wide tuple also exercises `ArgStep::Index` on duplicate and anonymous fields.
+        let nested_wide = AbiShape::Tuple(vec![(Some(String::from("params")), wide_shape)]);
+        for (path, expected, tag) in [
+            ("params.f0", ExpectedArg::Uint(U256::from(100u64)), "n_f0"),
+            ("params.f21", ExpectedArg::Uint(U256::from(121u64)), "n_f21"),
+            ("params.dup", ExpectedArg::Uint(U256::from(103u64)), "n_dup"),
+            ("params[3]", ExpectedArg::Uint(U256::from(103u64)), "n_idx3"),
+            ("params[9]", ExpectedArg::Uint(U256::from(109u64)), "n_idx9"),
+            (
+                "params[19]",
+                ExpectedArg::Address(test_addr(0x77, 19)),
+                "n_idx19",
+            ),
+            (
+                "params[22]",
+                ExpectedArg::Uint(U256::from(0u64)),
+                "n_idx_oob",
+            ),
+        ] {
+            assert_abi_parity(
+                &nested_wide,
+                &calldata,
+                &ArgPath::new(path).expect("path"),
+                expected,
+                tag,
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_abi_shape_matches_recursive_oracle_overflow_depth_and_lazy_validation() {
+        use hpm_execution_ir::model::ArgPath;
+
+        fn push_u256(buf: &mut Vec<u8>, v: U256) {
+            buf.extend_from_slice(&v.to_be_bytes::<32>());
+        }
+
+        let assert_abi_parity = |shape: &AbiShape,
+                                 calldata: &[u8],
+                                 path: &ArgPath,
+                                 expected: ExpectedArg,
+                                 tag: &str| {
+            let oracle = matches_arg_at_path(calldata, shape, path, expected);
+            let compiled_res = CompiledAbiShape::compile(shape)
+                .is_some_and(|c| c.matches_arg_at_path(calldata, path, expected));
+            assert_eq!(compiled_res, oracle, "ABI parity mismatch on {tag}");
+        };
+
+        let mut huge = AbiShape::Scalar(AbiScalar::Uint(256));
+        for _ in 0..5 {
+            huge = AbiShape::FixedArray(Box::new(huge), u16::MAX);
+        }
+        let overflow_sibling_shape = AbiShape::Tuple(vec![
+            (
+                Some(String::from("ok")),
+                AbiShape::Scalar(AbiScalar::Uint(256)),
+            ),
+            (
+                Some(String::from("bad_dyn")),
+                AbiShape::Array(Box::new(huge)),
+            ),
+        ]);
+        let mut cd_ov = vec![1, 2, 3, 4];
+        push_u256(&mut cd_ov, U256::from(42u64));
+        push_u256(&mut cd_ov, U256::from(64u64));
+        push_u256(&mut cd_ov, U256::from(1u64));
+        assert_abi_parity(
+            &overflow_sibling_shape,
+            &cd_ov,
+            &ArgPath::new("ok").expect("path"),
+            ExpectedArg::Uint(U256::from(42u64)),
+            "overflow_unvisited_dynamic_sibling_ok",
+        );
+        assert_abi_parity(
+            &overflow_sibling_shape,
+            &cd_ov,
+            &ArgPath::new("bad_dyn[0]").expect("path"),
+            ExpectedArg::Uint(U256::from(0u64)),
+            "overflow_visited_dynamic_branch_rejected",
+        );
+
+        let zero_fa_shape = AbiShape::Tuple(vec![
+            (
+                Some(String::from("empty")),
+                AbiShape::FixedArray(Box::new(AbiShape::Scalar(AbiScalar::Bytes)), 0),
+            ),
+            (
+                Some(String::from("val")),
+                AbiShape::Scalar(AbiScalar::Uint(64)),
+            ),
+        ]);
+        let mut cd_zfa = vec![0, 0, 0, 1];
+        push_u256(&mut cd_zfa, U256::from(999u64));
+        assert_abi_parity(
+            &zero_fa_shape,
+            &cd_zfa,
+            &ArgPath::new("val").expect("path"),
+            ExpectedArg::Uint(U256::from(999u64)),
+            "zero_len_dynamic_fixed_array_head_0",
+        );
+    }
+
+    #[test]
+    fn compiled_abi_shape_depth_limits_and_lazy_validation() {
+        use alloy_primitives::Bytes as AlloyBytes;
+        use hpm_execution_ir::model::IntentIndex;
+
+        let mut d32 = AbiShape::Scalar(AbiScalar::Uint(256));
+        for _ in 0..32 {
+            d32 = AbiShape::Tuple(vec![(Some(String::from("x")), d32)]);
+        }
+        let d33 = AbiShape::Tuple(vec![(Some(String::from("x")), d32.clone())]);
+        let bad_scalar = AbiShape::Tuple(vec![(
+            Some(String::from("x")),
+            AbiShape::Scalar(AbiScalar::Uint(7)),
+        )]);
+        assert!(CompiledAbiShape::compile(&d32).is_some());
+        assert!(CompiledAbiShape::compile(&d33).is_none());
+        assert!(CompiledAbiShape::compile(&bad_scalar).is_none());
+
+        let target = test_addr(0x55, 1);
+        let call = BoundCall {
+            index: 0,
+            intent: IntentIndex(0),
+            chain: Chain::Base,
+            target,
+            value: U256::ZERO,
+            calldata: AlloyBytes::new(),
+            pins: vec![(
+                target,
+                CodeIdentity::Manifest {
+                    id: String::from("target"),
+                    codehash: alloy_primitives::B256::repeat_byte(0x11),
+                    proxy: None,
+                },
+            )],
+            bounds: Vec::new(),
+            approval: None,
+            verify: Vec::new(),
+        };
+        let classes = YieldClassMap::default();
+        let step = EoaStep {
+            holder: test_addr(0x55, 9),
+            call: &call,
+            abi_shape: Some(&bad_scalar),
+            classes: &classes,
+            round_deadline: 1_700_000_000,
+        };
+        assert!(
+            step.assign(None).is_ok(),
+            "malformed abi_shape must remain lazily unvalidated when zero Arg bounds exist"
+        );
+    }
+
+    #[test]
+    fn require_minimums_and_hoisted_manifest_pin_match_linear_oracle() {
+        use alloy_primitives::{B256, Bytes as AlloyBytes};
+        use hpm_execution_ir::model::{CodeIdentity, IntentIndex, RateKind};
+
+        let target = test_addr(0x88, 1);
+        let holder = test_addr(0x88, 2);
+        let manifest_pin = CodeIdentity::Manifest {
+            id: String::from("vault"),
+            codehash: B256::repeat_byte(0x22),
+            proxy: None,
+        };
+        let hash_pin = CodeIdentity::Observed(B256::repeat_byte(0x33));
+
+        // 24 pins x 32 bounds triggers widened `PIN_INDEX_WORK_THRESHOLD` (768 > 576) AND
+        // `require_minimums` HashMap coverage (> 16 non-pin bounds, >= 2 non-discovered yields).
+        for missing_idx in [None, Some(0usize), Some(15), Some(31)] {
+            let mut pins = Vec::with_capacity(24);
+            for p in 0u16..23 {
+                pins.push((test_addr(0x90, p), hash_pin.clone()));
+            }
+            pins.push((target, manifest_pin.clone()));
+
+            let mut classes = YieldClassMap::default();
+            let mut bounds = Vec::new();
+            for i in 0usize..32 {
+                let asset = AssetId::erc20(
+                    Chain::Base,
+                    test_addr(0x91, u16::try_from(i).expect("fits u16")),
+                );
+                let class = if i % 4 == 0 {
+                    YieldClass::Discovered
+                } else {
+                    YieldClass::ProtocolRate
+                };
+                classes.by_call.insert((0, asset), (class, RateKind::Fixed));
+                if missing_idx != Some(i) {
+                    bounds.push(DeclaredBound {
+                        call: 0,
+                        kind: BoundKind::MinReceived {
+                            asset,
+                            amount: U256::from(10u64),
+                            class,
+                        },
+                        by: BoundSource::None,
+                    });
+                }
+            }
+            let call = BoundCall {
+                index: 0,
+                intent: IntentIndex(0),
+                chain: Chain::Base,
+                target,
+                value: U256::ZERO,
+                calldata: AlloyBytes::new(),
+                pins,
+                bounds,
+                approval: None,
+                verify: Vec::new(),
+            };
+            let step = EoaStep {
+                holder,
+                call: &call,
+                abi_shape: None,
+                classes: &classes,
+                round_deadline: 1_700_000_000,
+            };
+            let actual = step.assign(None);
+            let expected_missing = missing_idx.filter(|&i| i % 4 != 0).map(|i| {
+                AssetId::erc20(
+                    Chain::Base,
+                    test_addr(0x91, u16::try_from(i).expect("fits u16")),
+                )
+            });
+            match expected_missing {
+                None => assert!(
+                    actual.is_ok(),
+                    "all yields covered (missing={missing_idx:?})"
+                ),
+                Some(missing_asset) => assert_eq!(
+                    actual,
+                    Err(refuse(
+                        0,
+                        BoundKind::MinReceived {
+                            asset: missing_asset,
+                            amount: U256::ZERO,
+                            class: YieldClass::ProtocolRate,
+                        },
+                        Unenforceable::MissingMinimum,
+                    ))
+                ),
+            }
         }
     }
 }
