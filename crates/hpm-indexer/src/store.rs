@@ -3224,10 +3224,11 @@ impl IndexerStore {
         chain: Chain,
         block_number: u64,
     ) -> Result<bool, IndexerError> {
-        Ok(self
-            .journal
-            .aux_delta_bytes(chain, block_number)?
-            .is_some_and(|raw| raw.starts_with(AUX_DELTA_V8_LOG_ONLY_PREFIX)))
+        Ok(self.journal.aux_delta_starts_with_any(
+            chain,
+            block_number,
+            &[AUX_DELTA_V8_LOG_ONLY_PREFIX],
+        )?)
     }
 
     fn append_block_deltas(
@@ -5275,11 +5276,11 @@ impl IndexerStore {
             }
             let journal_tip = self.journal.latest_block(chain)?;
             let old_auxiliary_layout = if let Some(tip) = journal_tip {
-                self.journal
-                    .aux_delta_bytes(chain, tip.block_number)?
-                    .is_some_and(|raw| {
-                        raw.starts_with(AUX_DELTA_V5_PREFIX) || raw.starts_with(AUX_DELTA_V7_PREFIX)
-                    })
+                self.journal.aux_delta_starts_with_any(
+                    chain,
+                    tip.block_number,
+                    &[AUX_DELTA_V5_PREFIX, AUX_DELTA_V7_PREFIX],
+                )?
             } else {
                 false
             };
