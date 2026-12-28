@@ -21,11 +21,19 @@ import {
  * - Uses `role="group"` + `aria-pressed` for Graph/List switcher (never a second `role="tablist"`).
  */
 
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
-import { formatInteger } from "@/lib/format/amount";
+import { formatInteger, type AppLocale } from "@/lib/format/amount";
 import { useRailViewport } from "@/lib/rail-viewport/useRailViewport";
 import type {
   LiveGraphDto,
@@ -35,22 +43,238 @@ import type {
 } from "../lsp/types";
 import {
   computeGraphLayout,
-  computeNodeRelations,
+  computeSparseNodeRelations,
+  EDGE_REL_INBOUND,
+  EDGE_REL_OUTBOUND,
   formatCategoryCode,
   formatChainDisplayName,
+  getSparseEdgeRelation,
+  getSparseNodeRelation,
+  hasGraphNode,
+  NODE_REL_REMOTE,
+  NODE_REL_SELECTED,
+  nodeRelationFromCode,
+  type EdgeRelation,
+  type GraphLayoutResult,
+  type PositionedBundle,
   type RelationGraph,
   type RoutedEdge,
+  type SparseRelationGraph,
 } from "./graphLayout";
 import "./score-graph.css";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 const DENSE_EDGE_THRESHOLD = 300;
 const DENSE_SELECTED_EDGE_CAP = 250;
 const DENSE_REPEATED_LABEL_CAP = 8;
+const DENSE_DIRECT_EXTRA_CAP = 64;
 
 export interface VisibleGraphEdge {
   readonly routed: RoutedEdge;
   readonly relation: "inbound" | "outbound" | "context";
   readonly showLabel: boolean;
+}
+
+interface BaseVisualEdgeIndex {
+  readonly isDense: boolean;
+  readonly repeatedLabels: ReadonlySet<string>;
+  readonly unselectedVisible: readonly VisibleGraphEdge[];
+  readonly routedIdxByEdgeId: ReadonlyMap<string, number>;
+  /** Maps routed edge index -> index inside `unselectedVisible` (or -1 if excluded from base skeleton). */
+  readonly baseSlotByRoutedIdx: Int32Array;
+  readonly isUniqueEndpointKind: Uint8Array;
+}
+
+interface EdgeIndexPair {
+  withBoundaries?: BaseVisualEdgeIndex;
+  withoutBoundaries?: BaseVisualEdgeIndex;
+}
+
+const visualEdgeIndexCache = new WeakMap<readonly RoutedEdge[], EdgeIndexPair>();
+
+function buildBaseVisualEdgeIndex(
+  edges: readonly RoutedEdge[],
+  hasBoundaries: boolean,
+): BaseVisualEdgeIndex {
+  const isDense = edges.length > DENSE_EDGE_THRESHOLD;
+  const routedIdxByEdgeId = new Map<string, number>();
+  const baseSlotByRoutedIdx = new Int32Array(edges.length);
+  baseSlotByRoutedIdx.fill(-1);
+  const isUniqueEndpointKind = new Uint8Array(edges.length);
+
+  if (!isDense) {
+    const unselectedVisible: VisibleGraphEdge[] = [];
+    isUniqueEndpointKind.fill(1);
+    for (let i = 0; i < edges.length; i += 1) {
+      const routed = edges[i]!;
+      routedIdxByEdgeId.set(routed.edge.id, i);
+      baseSlotByRoutedIdx[i] = i;
+      unselectedVisible.push({
+        routed,
+        relation: "context",
+        showLabel:
+          Boolean(routed.edge.label) &&
+          !(routed.edge.kind === "async_bridge" && hasBoundaries),
+      });
+    }
+    return {
+      isDense: false,
+      repeatedLabels: new Set<string>(),
+      unselectedVisible,
+      routedIdxByEdgeId,
+      baseSlotByRoutedIdx,
+      isUniqueEndpointKind,
+    };
+  }
+
+  const labelCounts = new Map<string, number>();
+  for (let i = 0; i < edges.length; i += 1) {
+    const routed = edges[i]!;
+    routedIdxByEdgeId.set(routed.edge.id, i);
+    const lbl = routed.edge.label;
+    if (lbl) labelCounts.set(lbl, (labelCounts.get(lbl) ?? 0) + 1);
+  }
+
+  const repeatedLabels = new Set<string>();
+  for (const [lbl, cnt] of labelCounts) {
+    if (cnt > DENSE_REPEATED_LABEL_CAP) repeatedLabels.add(lbl);
+  }
+
+  const seenEndpointKind = new Set<string>();
+  const seenOutgoingAsset = new Set<string>();
+  const seenIncomingAsset = new Set<string>();
+  const unselectedVisible: VisibleGraphEdge[] = [];
+
+  for (let i = 0; i < edges.length; i += 1) {
+    const routed = edges[i]!;
+    const { edge } = routed;
+    const endpointKey = `${edge.from}\0${edge.to}\0${edge.kind}`;
+    if (seenEndpointKind.has(endpointKey)) continue;
+    seenEndpointKind.add(endpointKey);
+    isUniqueEndpointKind[i] = 1;
+
+    const isStructural =
+      edge.kind === "position_parent" ||
+      edge.kind === "order" ||
+      edge.kind === "async_bridge" ||
+      edge.kind === "guard";
+
+    let include = isStructural;
+    if (!include) {
+      const lblKey = edge.label ?? "";
+      const outKey = `${edge.from}\0${edge.kind}\0${lblKey}`;
+      const inKey = `${edge.to}\0${edge.kind}\0${lblKey}`;
+      const needOut = !seenOutgoingAsset.has(outKey);
+      const needIn = !seenIncomingAsset.has(inKey);
+      if (needOut || needIn) {
+        include = true;
+        seenOutgoingAsset.add(outKey);
+        seenIncomingAsset.add(inKey);
+      }
+    }
+
+    if (!include) continue;
+
+    const lbl = edge.label;
+    const isRepeatedNoise = lbl !== null && lbl !== "" && repeatedLabels.has(lbl);
+    const showLabel =
+      Boolean(lbl) &&
+      !isRepeatedNoise &&
+      !(edge.kind === "async_bridge" && hasBoundaries);
+
+    baseSlotByRoutedIdx[i] = unselectedVisible.length;
+    unselectedVisible.push({ routed, relation: "context", showLabel });
+  }
+
+  return {
+    isDense: true,
+    repeatedLabels,
+    unselectedVisible,
+    routedIdxByEdgeId,
+    baseSlotByRoutedIdx,
+    isUniqueEndpointKind,
+  };
+}
+
+function getBaseVisualEdgeIndex(
+  edges: readonly RoutedEdge[],
+  hasBoundaries: boolean,
+): BaseVisualEdgeIndex {
+  let pair = visualEdgeIndexCache.get(edges);
+  if (!pair) {
+    pair = {};
+    visualEdgeIndexCache.set(edges, pair);
+  }
+  if (hasBoundaries) {
+    if (!pair.withBoundaries) {
+      pair.withBoundaries = buildBaseVisualEdgeIndex(edges, true);
+    }
+    return pair.withBoundaries;
+  }
+  if (!pair.withoutBoundaries) {
+    pair.withoutBoundaries = buildBaseVisualEdgeIndex(edges, false);
+  }
+  return pair.withoutBoundaries;
+}
+
+const EMPTY_VISIBLE_EDGES: readonly VisibleGraphEdge[] = [];
+
+/**
+ * Selects only direct 1-hop highlighted edges incident on `selectedId` that were omitted
+ * from the deduplicated dense base skeleton. Keeping every edge as an individual SVG `<path>`
+ * preserves Skia's spatial viewport culling while avoiding O(E) re-selection on cursor moves.
+ */
+export function selectDirectExtraDenseEdges(
+  edges: readonly RoutedEdge[],
+  graphToRouted: Int32Array | null,
+  sparseRelations: SparseRelationGraph | null,
+  hasBoundaries: boolean,
+): readonly VisibleGraphEdge[] {
+  if (
+    !sparseRelations ||
+    sparseRelations.selectedId === null ||
+    (sparseRelations.inboundEdgeIndices.length === 0 &&
+      sparseRelations.outboundEdgeIndices.length === 0)
+  ) {
+    return EMPTY_VISIBLE_EDGES;
+  }
+
+  const index = getBaseVisualEdgeIndex(edges, hasBoundaries);
+  if (!index.isDense) return EMPTY_VISIBLE_EDGES;
+
+  const uniqueFlags = index.isUniqueEndpointKind;
+  const baseSlots = index.baseSlotByRoutedIdx;
+  const selectedId = sparseRelations.selectedId;
+  const extras: VisibleGraphEdge[] = [];
+
+  const collect = (edgeIndices: Int32Array, relation: "inbound" | "outbound") => {
+    for (let i = 0; i < edgeIndices.length; i += 1) {
+      if (extras.length >= DENSE_DIRECT_EXTRA_CAP) return;
+      const gIdx = edgeIndices[i]!;
+      const rIdx = graphToRouted ? graphToRouted[gIdx]! : gIdx;
+      if (
+        rIdx < 0 ||
+        rIdx >= edges.length ||
+        uniqueFlags[rIdx] === 0 ||
+        baseSlots[rIdx] !== -1
+      ) {
+        continue;
+      }
+      const routed = edges[rIdx]!;
+      const { edge } = routed;
+      if (edge.from !== selectedId && edge.to !== selectedId) continue;
+      const showLabel =
+        Boolean(edge.label) &&
+        !(edge.kind === "async_bridge" && hasBoundaries);
+      extras.push({ routed, relation, showLabel });
+    }
+  };
+
+  collect(sparseRelations.inboundEdgeIndices, "inbound");
+  collect(sparseRelations.outboundEdgeIndices, "outbound");
+  return extras.length > 0 ? extras : EMPTY_VISIBLE_EDGES;
 }
 
 /**
@@ -64,31 +288,37 @@ export function selectVisualEdges(
   relations: RelationGraph | null,
   hasBoundaries: boolean,
 ): readonly VisibleGraphEdge[] {
-  if (edges.length <= DENSE_EDGE_THRESHOLD) {
-    return edges.map((routed) => ({
-      routed,
-      relation: relations?.edgeRelations.get(routed.edge.id) ?? "context",
-      showLabel:
-        Boolean(routed.edge.label) &&
-        !(routed.edge.kind === "async_bridge" && hasBoundaries),
-    }));
+  const index = getBaseVisualEdgeIndex(edges, hasBoundaries);
+  if (relations === null) {
+    return index.unselectedVisible;
   }
 
-  const labelCounts = new Map<string, number>();
-  for (const re of edges) {
-    const lbl = re.edge.label;
-    if (lbl) labelCounts.set(lbl, (labelCounts.get(lbl) ?? 0) + 1);
+  if (!index.isDense) {
+    const out: VisibleGraphEdge[] = [];
+    for (let i = 0; i < edges.length; i += 1) {
+      const routed = edges[i]!;
+      out.push({
+        routed,
+        relation: relations.edgeRelations.get(routed.edge.id) ?? "context",
+        showLabel:
+          Boolean(routed.edge.label) &&
+          !(routed.edge.kind === "async_bridge" && hasBoundaries),
+      });
+    }
+    return out;
   }
 
+  const repeatedLabels = index.repeatedLabels;
   const seenEndpointKind = new Set<string>();
   const seenOutgoingAsset = new Set<string>();
   const seenIncomingAsset = new Set<string>();
   let selectedKept = 0;
   const kept: VisibleGraphEdge[] = [];
 
-  for (const routed of edges) {
+  for (let i = 0; i < edges.length; i += 1) {
+    const routed = edges[i]!;
     const { edge } = routed;
-    const relation = relations?.edgeRelations.get(edge.id) ?? "context";
+    const relation = relations.edgeRelations.get(edge.id) ?? "context";
     const endpointKey = `${edge.from}\0${edge.to}\0${edge.kind}`;
     if (seenEndpointKind.has(endpointKey)) continue;
 
@@ -126,7 +356,7 @@ export function selectVisualEdges(
       !isHighlighted &&
       lbl !== null &&
       lbl !== "" &&
-      (labelCounts.get(lbl) ?? 0) > DENSE_REPEATED_LABEL_CAP;
+      repeatedLabels.has(lbl);
     const showLabel =
       Boolean(lbl) &&
       !isRepeatedNoise &&
@@ -195,6 +425,352 @@ function markerIdForEdge(prefix: string, kind: LiveGraphEdgeKind): string {
   }
 }
 
+const StaticGraphSvgDefs = React.memo(function StaticGraphSvgDefs({
+  markerPrefix,
+}: {
+  readonly markerPrefix: string;
+}) {
+  return (
+    <defs>
+      <marker
+        id={`${markerPrefix}-arrow`}
+        viewBox="0 0 10 10"
+        refX="8.5"
+        refY="5"
+        markerWidth="6.5"
+        markerHeight="6.5"
+        orient="auto-start-reverse"
+      >
+        <path d="M 1 1.5 L 9 5 L 1 8.5 Z" fill="currentColor" />
+      </marker>
+      <marker
+        id={`${markerPrefix}-diamond`}
+        viewBox="0 0 12 12"
+        refX="10"
+        refY="6"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto"
+      >
+        <polygon
+          points="6,1.5 10.5,6 6,10.5 1.5,6"
+          fill="var(--sheet)"
+          stroke="currentColor"
+          strokeWidth="1.6"
+        />
+      </marker>
+      <marker
+        id={`${markerPrefix}-bar`}
+        viewBox="0 0 8 12"
+        refX="6"
+        refY="6"
+        markerWidth="6"
+        markerHeight="8"
+        orient="auto"
+      >
+        <line
+          x1="6"
+          y1="1.5"
+          x2="6"
+          y2="10.5"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+        />
+      </marker>
+      <marker
+        id={`${markerPrefix}-chevron`}
+        viewBox="0 0 10 10"
+        refX="8"
+        refY="5"
+        markerWidth="6"
+        markerHeight="6"
+        orient="auto"
+      >
+        <path
+          d="M 2 1.8 L 8 5 L 2 8.2"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </marker>
+    </defs>
+  );
+});
+
+const StaticGraphStageChrome = React.memo(function StaticGraphStageChrome({
+  layout,
+  locale,
+  waveLabel,
+}: {
+  readonly layout: GraphLayoutResult;
+  readonly locale: "en-US" | "de-CH" | "pseudo";
+  readonly waveLabel: string;
+}) {
+  return (
+    <>
+      {/* 1. Chain Swimlanes */}
+      {layout.lanes.map((lane) => (
+        <div
+          key={lane.chain}
+          data-testid={`score-graph-lane-${lane.chain}`}
+          data-parity={lane.index % 2 === 0 ? "even" : "odd"}
+          className="score-graph-lane"
+          style={{
+            top: `${lane.y}px`,
+            height: `${lane.height}px`,
+            width: "100%",
+          }}
+        >
+          <span className="score-graph-lane-label type-caption">{lane.displayName}</span>
+        </div>
+      ))}
+
+      {/* 2. Wave Column Headers & Hairlines */}
+      {layout.waves.map((wave) => (
+        <div
+          key={wave.wave}
+          data-testid={`score-graph-wave-${wave.wave}`}
+          className="score-graph-wave-col"
+          style={{
+            left: `${wave.x}px`,
+            width: `${wave.width}px`,
+            height: `${layout.worldHeight}px`,
+          }}
+        >
+          <span className="score-graph-wave-label type-hash" data-ui-number="true">
+            {waveLabel} {formatInteger(wave.wave, locale)}
+          </span>
+        </div>
+      ))}
+    </>
+  );
+});
+
+const StaticGraphBoundaries = React.memo(function StaticGraphBoundaries({
+  layout,
+}: {
+  readonly layout: GraphLayoutResult;
+}) {
+  if (layout.boundaries.length === 0) return null;
+  return (
+    <>
+      {layout.boundaries.map((pb) => (
+        <div
+          key={pb.boundary.boundary_id}
+          data-testid={`score-graph-boundary-${pb.boundary.boundary_id}`}
+          className="score-graph-boundary"
+          style={{ left: `${pb.x}px`, top: `${pb.y}px` }}
+        >
+          <StatusGlyph state="bridge-pending" size={14} decorative />
+          <span className="score-graph-boundary-text type-hash">
+            {pb.boundary.bridge_protocol}
+            {pb.boundary.eta_p50_secs > 0 ? ` ~${pb.boundary.eta_p50_secs}s` : ""}
+          </span>
+        </div>
+      ))}
+    </>
+  );
+});
+
+const GraphBundleLeaf = React.memo(function GraphBundleLeaf({
+  pb,
+  isSelected,
+  onRegisterRef,
+}: {
+  readonly pb: PositionedBundle;
+  readonly isSelected: boolean;
+  readonly onRegisterRef?: (bundleId: number, el: SVGGElement | null) => void;
+}) {
+  const tick = 9;
+  const x1 = pb.x;
+  const y1 = pb.y;
+  const x2 = pb.x + pb.width;
+  const y2 = pb.y + pb.height;
+  const bundleId = pb.bundle.bundle_id;
+  const setRef = useCallback(
+    (el: SVGGElement | null) => {
+      onRegisterRef?.(bundleId, el);
+    },
+    [bundleId, onRegisterRef],
+  );
+  return (
+    <g
+      ref={onRegisterRef ? setRef : undefined}
+      data-testid={`score-graph-bundle-${bundleId}`}
+      data-selected={isSelected ? "true" : "false"}
+      className="score-graph-bundle"
+    >
+      <path
+        d={`M ${x1} ${y1 + tick} V ${y1} H ${x1 + tick} M ${x2 - tick} ${y1} H ${x2} V ${y1 + tick} M ${x1} ${y2 - tick} V ${y2} H ${x1 + tick} M ${x2 - tick} ${y2} H ${x2} V ${y2 - tick}`}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.25"
+      />
+      <text x={x1 + tick + 5} y={y1 + 4} className="score-graph-bundle-caption">
+        B{bundleId} · {pb.bundle.target}
+      </text>
+    </g>
+  );
+});
+
+const StaticGraphBundles = React.memo(function StaticGraphBundles({
+  layout,
+  selectedBundleIdsRef,
+  onRegisterRef,
+}: {
+  readonly layout: GraphLayoutResult;
+  readonly selectedBundleIdsRef: React.RefObject<ReadonlySet<number> | null>;
+  readonly onRegisterRef: (bundleId: number, el: SVGGElement | null) => void;
+}) {
+  const sel = selectedBundleIdsRef.current;
+  return (
+    <>
+      {layout.bundles.map((pb) => (
+        <GraphBundleLeaf
+          key={pb.bundle.bundle_id}
+          pb={pb}
+          isSelected={sel !== null && sel.has(pb.bundle.bundle_id)}
+          onRegisterRef={onRegisterRef}
+        />
+      ))}
+    </>
+  );
+});
+
+const GraphEdgeLeaf = React.memo(function GraphEdgeLeaf({
+  re,
+  relation,
+  showLabel,
+  markerEnd,
+  edgeIndex,
+  onRegisterRef,
+}: {
+  readonly re: RoutedEdge;
+  readonly relation: EdgeRelation;
+  readonly showLabel: boolean;
+  readonly markerEnd: string;
+  readonly edgeIndex?: number;
+  readonly onRegisterRef?: (index: number, el: SVGGElement | null) => void;
+}) {
+  const setRef = useCallback(
+    (el: SVGGElement | null) => {
+      if (edgeIndex !== undefined) {
+        onRegisterRef?.(edgeIndex, el);
+      }
+    },
+    [edgeIndex, onRegisterRef],
+  );
+  return (
+    <g
+      ref={onRegisterRef && edgeIndex !== undefined ? setRef : undefined}
+      data-edge-kind={re.edge.kind}
+      data-relation={relation}
+      className="score-graph-edge"
+    >
+      <path
+        d={re.path}
+        fill="none"
+        stroke="currentColor"
+        markerEnd={markerEnd}
+        className="score-graph-edge-path"
+      />
+      {showLabel && re.edge.label && (
+        <text
+          x={re.labelX}
+          y={re.labelY}
+          textAnchor="middle"
+          className="score-graph-edge-label"
+        >
+          {re.edge.label}
+        </text>
+      )}
+    </g>
+  );
+});
+
+const StaticBaseGraphEdges = React.memo(function StaticBaseGraphEdges({
+  edgeIndex,
+  markerPrefix,
+  sparseRelationsRef,
+  onRegisterRef,
+}: {
+  readonly edgeIndex: BaseVisualEdgeIndex;
+  readonly markerPrefix: string;
+  readonly sparseRelationsRef: React.RefObject<SparseRelationGraph | null>;
+  readonly onRegisterRef: (slot: number, el: SVGGElement | null) => void;
+}) {
+  const rel = sparseRelationsRef.current;
+  return (
+    <>
+      {edgeIndex.unselectedVisible.map(({ routed: re, showLabel }, slot) => (
+        <GraphEdgeLeaf
+          key={re.edge.id}
+          re={re}
+          relation={getSparseEdgeRelation(rel, re.edge.id)}
+          showLabel={showLabel}
+          markerEnd={markerIdForEdge(markerPrefix, re.edge.kind)}
+          edgeIndex={slot}
+          onRegisterRef={onRegisterRef}
+        />
+      ))}
+    </>
+  );
+});
+
+const StaticGraphNodes = React.memo(function StaticGraphNodes({
+  layout,
+  locale,
+  errShort,
+  warnShort,
+  sparseRelationsRef,
+  focusedIndexRef,
+  onActivate,
+  onKeyDown,
+  onRegisterRef,
+}: {
+  readonly layout: GraphLayoutResult;
+  readonly locale: AppLocale;
+  readonly errShort: string;
+  readonly warnShort: string;
+  readonly sparseRelationsRef: React.RefObject<SparseRelationGraph | null>;
+  readonly focusedIndexRef: React.RefObject<number>;
+  readonly onActivate: (node: LiveGraphNodeDto, index: number) => void;
+  readonly onKeyDown: (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
+  readonly onRegisterRef: (index: number, el: HTMLButtonElement | null) => void;
+}) {
+  const rel = sparseRelationsRef.current;
+  const focIdx = focusedIndexRef.current;
+  return (
+    <>
+      {layout.nodes.map((pn, index) => (
+        <GraphNodeButton
+          key={pn.node.id}
+          pn={pn}
+          index={index}
+          relation={getSparseNodeRelation(rel, pn.node.id)}
+          isFocused={index === focIdx}
+          locale={locale}
+          errShort={errShort}
+          warnShort={warnShort}
+          onActivate={onActivate}
+          onKeyDown={onKeyDown}
+          onRegisterRef={onRegisterRef}
+        />
+      ))}
+    </>
+  );
+});
+
+interface AppliedGraphDomState {
+  readonly layout: GraphLayoutResult;
+  readonly sparse: SparseRelationGraph | null;
+  readonly focusedIndex: number;
+  readonly selectedBundleIds: ReadonlySet<number> | null;
+}
+
 export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   graph,
   engineMode,
@@ -210,17 +786,16 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   const markerPrefix = useId().replace(/:/g, "");
   const [viewMode, setViewMode] = useState<"graph" | "list">(initialViewMode ?? "graph");
   const userToggledModeRef = useRef(false);
-  const [selectedId, setSelectedId] = useState<string | null>(activeNodeId);
-  const [focusedIndex, setFocusedIndex] = useState(0);
+  const [localSelection, setLocalSelection] = useState<{
+    readonly baseActiveId: string | null;
+    readonly nodeId: string | null;
+    readonly focusIdx: number | null;
+  }>({ baseActiveId: activeNodeId, nodeId: null, focusIdx: null });
   const nodeRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const bundleRefs = useRef<Map<number, SVGGElement>>(new Map());
+  const baseEdgeRefs = useRef<Array<SVGGElement | null>>([]);
+  const appliedDomRef = useRef<AppliedGraphDomState | null>(null);
   const lastFittedShapeRef = useRef<string | null>(null);
-
-  // Sync external caret-driven active node into local selection
-  useEffect(() => {
-    if (activeNodeId !== null) {
-      setSelectedId(activeNodeId);
-    }
-  }, [activeNodeId]);
 
   // Default to compact List view on < 48rem (mobile phones) unless operator toggled manually
   useEffect(() => {
@@ -242,24 +817,80 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     [graph],
   );
 
+  const nodeIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!layout) return map;
+    for (let i = 0; i < layout.nodes.length; i += 1) {
+      map.set(layout.nodes[i]!.node.id, i);
+    }
+    return map;
+  }, [layout]);
+
+  const graphNodeToLayoutIdx = useMemo(() => {
+    if (!graph || !layout) return null;
+    const arr = new Int32Array(graph.nodes.length);
+    for (let i = 0; i < graph.nodes.length; i += 1) {
+      arr[i] = nodeIndexById.get(graph.nodes[i]!.id) ?? -1;
+    }
+    return arr;
+  }, [graph, layout, nodeIndexById]);
+
+  const useLocal = localSelection.baseActiveId === activeNodeId;
+  const requestedSelectedId =
+    useLocal && localSelection.nodeId !== null ? localSelection.nodeId : activeNodeId;
+
   const effectiveSelectedId = useMemo(() => {
     if (!graph || graph.nodes.length === 0) return null;
-    if (selectedId && graph.nodes.some((n) => n.id === selectedId)) return selectedId;
-    if (activeNodeId && graph.nodes.some((n) => n.id === activeNodeId)) return activeNodeId;
+    if (requestedSelectedId && hasGraphNode(graph, requestedSelectedId)) return requestedSelectedId;
+    if (activeNodeId && hasGraphNode(graph, activeNodeId)) return activeNodeId;
     return null;
-  }, [graph, selectedId, activeNodeId]);
+  }, [graph, requestedSelectedId, activeNodeId]);
 
-  const relations = useMemo(
-    () => (graph ? computeNodeRelations(graph, effectiveSelectedId) : null),
+  const focusedIndex = useMemo(() => {
+    if (!layout || layout.nodes.length === 0) return 0;
+    if (useLocal && localSelection.focusIdx !== null) {
+      return Math.max(0, Math.min(layout.nodes.length - 1, localSelection.focusIdx));
+    }
+    if (effectiveSelectedId) {
+      const idx = nodeIndexById.get(effectiveSelectedId);
+      if (idx !== undefined) return idx;
+    }
+    return 0;
+  }, [layout, useLocal, localSelection.focusIdx, effectiveSelectedId, nodeIndexById]);
+
+  const sparseRelations = useMemo(
+    () => (graph ? computeSparseNodeRelations(graph, effectiveSelectedId) : null),
     [graph, effectiveSelectedId],
   );
 
-  const visibleEdges = useMemo(
+  const edgeIndex = useMemo(
     () =>
       layout
-        ? selectVisualEdges(layout.edges, relations, layout.boundaries.length > 0)
-        : [],
-    [layout, relations],
+        ? getBaseVisualEdgeIndex(layout.edges, layout.boundaries.length > 0)
+        : null,
+    [layout],
+  );
+
+  const graphEdgeToRoutedIdx = useMemo(() => {
+    if (!graph || !edgeIndex) return null;
+    const arr = new Int32Array(graph.edges.length);
+    for (let i = 0; i < graph.edges.length; i += 1) {
+      arr[i] = edgeIndex.routedIdxByEdgeId.get(graph.edges[i]!.id) ?? -1;
+    }
+    return arr;
+  }, [graph, edgeIndex]);
+
+  const directExtraDenseEdges = useMemo(
+    () =>
+      layout && edgeIndex?.isDense
+        ? selectDirectExtraDenseEdges(
+            layout.edges,
+            graphEdgeToRoutedIdx,
+            sparseRelations,
+            layout.boundaries.length > 0,
+          )
+        : EMPTY_VISIBLE_EDGES,
+    [layout, edgeIndex, graphEdgeToRoutedIdx, sparseRelations],
   );
 
   const viewport = useRailViewport({
@@ -292,6 +923,8 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
+  const activeNodeIdRef = useRef(activeNodeId);
+  activeNodeIdRef.current = activeNodeId;
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const lastListWidthRef = useRef<number>(0);
   const pendingKeyboardFocusRef = useRef<number | null>(null);
@@ -316,15 +949,6 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     pendingKeyboardFocusRef.current = null;
     setPendingFocusIndex(null);
   }, [graph]);
-
-  const nodeIndexById = useMemo(() => {
-    const map = new Map<string, number>();
-    if (!layout) return map;
-    for (let i = 0; i < layout.nodes.length; i += 1) {
-      map.set(layout.nodes[i]!.node.id, i);
-    }
-    return map;
-  }, [layout]);
 
   const bundleIdsByNodeId = useMemo(() => {
     const map = new Map<string, number[]>();
@@ -518,12 +1142,169 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     setPendingFocusIndex(null);
   }, [focusedIndex, listViewportHeight, listWindow, pendingFocusIndex, viewMode]);
 
+  const sparseRelationsRef = useRef<SparseRelationGraph | null>(sparseRelations);
+  sparseRelationsRef.current = sparseRelations;
+  const focusedIndexRef = useRef<number>(focusedIndex);
+  focusedIndexRef.current = focusedIndex;
+  const selectedBundleIdsRef = useRef<ReadonlySet<number> | null>(selectedBundleIds);
+  selectedBundleIdsRef.current = selectedBundleIds;
+
+  // Imperatively sync ONLY the changed DOM attributes (`data-relation`, `aria-current`,
+  // `tabIndex`, bundle `data-selected`, and small-graph edge `data-relation`) on selection/focus
+  // updates so StaticGraphNodes / StaticGraphBundles / StaticSmallGraphEdges do 0 React reconciles.
+  useIsomorphicLayoutEffect(() => {
+    if (!layout || viewMode !== "graph") {
+      appliedDomRef.current = null;
+      return;
+    }
+
+    const prev = appliedDomRef.current;
+    if (!prev || prev.layout !== layout) {
+      appliedDomRef.current = {
+        layout,
+        sparse: sparseRelations,
+        focusedIndex,
+        selectedBundleIds,
+      };
+      return;
+    }
+
+    // 1. Node relation & aria-current diff (O(|changed component|))
+    if (prev.sparse !== sparseRelations && graphNodeToLayoutIdx) {
+      const prevSparse = prev.sparse;
+      const nextSparse = sparseRelations;
+      const prevCodes = prevSparse?.nodeRelationCodes;
+      const nextCodes = nextSparse?.nodeRelationCodes;
+
+      if (prevSparse && prevSparse.activeNodeIndices.length > 0) {
+        const prevActive = prevSparse.activeNodeIndices;
+        for (let i = 0; i < prevActive.length; i += 1) {
+          const gIdx = prevActive[i]!;
+          const nextCode =
+            nextCodes && gIdx < nextCodes.length ? nextCodes[gIdx]! : NODE_REL_REMOTE;
+          if (nextCode === NODE_REL_REMOTE) {
+            const lIdx = graphNodeToLayoutIdx[gIdx]!;
+            const btn = lIdx >= 0 ? nodeRefs.current[lIdx] : null;
+            if (btn) {
+              btn.dataset.relation = "remote";
+              if (prevSparse.selectedIndex === gIdx) {
+                btn.removeAttribute("aria-current");
+              }
+            }
+          }
+        }
+      }
+
+      if (nextSparse && nextSparse.activeNodeIndices.length > 0 && nextCodes) {
+        const nextActive = nextSparse.activeNodeIndices;
+        for (let i = 0; i < nextActive.length; i += 1) {
+          const gIdx = nextActive[i]!;
+          const nextCode = nextCodes[gIdx]!;
+          const prevCode =
+            prevCodes && gIdx < prevCodes.length ? prevCodes[gIdx]! : NODE_REL_REMOTE;
+          if (nextCode !== prevCode) {
+            const lIdx = graphNodeToLayoutIdx[gIdx]!;
+            const btn = lIdx >= 0 ? nodeRefs.current[lIdx] : null;
+            if (btn) {
+              btn.dataset.relation = nodeRelationFromCode(nextCode);
+              if (nextCode === NODE_REL_SELECTED) {
+                btn.setAttribute("aria-current", "true");
+              } else if (prevCode === NODE_REL_SELECTED) {
+                btn.removeAttribute("aria-current");
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Base edge relation diff (O(|changed edges|), works for BOTH small and dense graphs
+      //    while keeping every edge an individual SVG <path> for Skia spatial culling!)
+      if (edgeIndex && graphEdgeToRoutedIdx) {
+        const baseSlots = edgeIndex.baseSlotByRoutedIdx;
+        const prevECodes = prevSparse?.edgeRelationCodes;
+        const nextECodes = nextSparse?.edgeRelationCodes;
+        const resetEdges = (indices: Int32Array | undefined) => {
+          if (!indices) return;
+          for (let i = 0; i < indices.length; i += 1) {
+            const gIdx = indices[i]!;
+            const nextCode = nextECodes && gIdx < nextECodes.length ? nextECodes[gIdx]! : 0;
+            if (nextCode === 0) {
+              const rIdx = graphEdgeToRoutedIdx[gIdx]!;
+              const slot = rIdx >= 0 ? baseSlots[rIdx]! : -1;
+              const el = slot >= 0 ? baseEdgeRefs.current[slot] : null;
+              if (el) el.dataset.relation = "context";
+            }
+          }
+        };
+        const applyEdges = (indices: Int32Array | undefined, code: number, relName: string) => {
+          if (!indices) return;
+          for (let i = 0; i < indices.length; i += 1) {
+            const gIdx = indices[i]!;
+            const prevCode = prevECodes && gIdx < prevECodes.length ? prevECodes[gIdx]! : 0;
+            if (prevCode !== code) {
+              const rIdx = graphEdgeToRoutedIdx[gIdx]!;
+              const slot = rIdx >= 0 ? baseSlots[rIdx]! : -1;
+              const el = slot >= 0 ? baseEdgeRefs.current[slot] : null;
+              if (el) el.dataset.relation = relName;
+            }
+          }
+        };
+        resetEdges(prevSparse?.inboundEdgeIndices);
+        resetEdges(prevSparse?.outboundEdgeIndices);
+        applyEdges(nextSparse?.inboundEdgeIndices, EDGE_REL_INBOUND, "inbound");
+        applyEdges(nextSparse?.outboundEdgeIndices, EDGE_REL_OUTBOUND, "outbound");
+      }
+    }
+
+    // 3. Roving tabindex diff (O(1))
+    if (prev.focusedIndex !== focusedIndex) {
+      const prevBtn = nodeRefs.current[prev.focusedIndex];
+      if (prevBtn) prevBtn.tabIndex = -1;
+      const nextBtn = nodeRefs.current[focusedIndex];
+      if (nextBtn) nextBtn.tabIndex = 0;
+    }
+
+    // 4. Atomic bundle selection diff (O(|bundles touched|))
+    if (prev.selectedBundleIds !== selectedBundleIds) {
+      if (prev.selectedBundleIds) {
+        for (const bid of prev.selectedBundleIds) {
+          if (!selectedBundleIds || !selectedBundleIds.has(bid)) {
+            const el = bundleRefs.current.get(bid);
+            if (el) el.dataset.selected = "false";
+          }
+        }
+      }
+      if (selectedBundleIds) {
+        for (const bid of selectedBundleIds) {
+          if (!prev.selectedBundleIds || !prev.selectedBundleIds.has(bid)) {
+            const el = bundleRefs.current.get(bid);
+            if (el) el.dataset.selected = "true";
+          }
+        }
+      }
+    }
+
+    appliedDomRef.current = {
+      layout,
+      sparse: sparseRelations,
+      focusedIndex,
+      selectedBundleIds,
+    };
+  }, [
+    layout,
+    viewMode,
+    sparseRelations,
+    focusedIndex,
+    selectedBundleIds,
+    edgeIndex,
+    graphNodeToLayoutIdx,
+    graphEdgeToRoutedIdx,
+  ]);
+
   useEffect(() => {
-    if (!layout || !effectiveSelectedId) return;
+    if (!layout || !effectiveSelectedId || viewMode !== "graph") return;
     const idx = nodeIndexById.get(effectiveSelectedId);
     if (idx === undefined) return;
-    setFocusedIndex(idx);
-    if (viewMode !== "graph") return;
     const pn = layout.nodes[idx];
     if (!pn) return;
     revealBounds(
@@ -534,6 +1315,18 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
   const handleRegisterNodeRef = useCallback((index: number, el: HTMLButtonElement | null) => {
     nodeRefs.current[index] = el;
+  }, []);
+
+  const handleRegisterBundleRef = useCallback((bundleId: number, el: SVGGElement | null) => {
+    if (el) {
+      bundleRefs.current.set(bundleId, el);
+    } else {
+      bundleRefs.current.delete(bundleId);
+    }
+  }, []);
+
+  const handleRegisterBaseEdgeRef = useCallback((slot: number, el: SVGGElement | null) => {
+    baseEdgeRefs.current[slot] = el;
   }, []);
 
   const handleFit = useCallback(() => {
@@ -551,13 +1344,19 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     }
   }, [layout, fitBounds, reset, viewport.containerRef]);
 
+  const onSelectNodeRef = useRef(onSelectNode);
+  onSelectNodeRef.current = onSelectNode;
+
   const handleActivateNode = useCallback(
     (node: LiveGraphNodeDto, index: number) => {
-      setSelectedId(node.id);
-      setFocusedIndex(index);
-      onSelectNode(node);
+      setLocalSelection({
+        baseActiveId: activeNodeIdRef.current,
+        nodeId: node.id,
+        focusIdx: index,
+      });
+      onSelectNodeRef.current(node);
     },
-    [onSelectNode],
+    [],
   );
 
   const handleNodeKeyDown = useCallback(
@@ -587,11 +1386,12 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
       }
 
       event.preventDefault();
-      setFocusedIndex(nextIdx);
       const nextNode = curLayout.nodes[nextIdx];
-      if (nextNode) {
-        setSelectedId(nextNode.node.id);
-      }
+      setLocalSelection({
+        baseActiveId: activeNodeIdRef.current,
+        nodeId: nextNode ? nextNode.node.id : null,
+        focusIdx: nextIdx,
+      });
       const targetBtn = nodeRefs.current[nextIdx];
       if (targetBtn) {
         pendingKeyboardFocusRef.current = null;
@@ -801,7 +1601,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
             )}
             {(listWindow?.items ?? []).map(({ pn, index }) => {
               const { node } = pn;
-              const relation = relations?.nodeRelations.get(node.id) ?? "remote";
+              const relation = getSparseNodeRelation(sparseRelations, node.id);
               const isSelected = relation === "selected";
               const { title, callDetail } = splitNodeLabel(node.label);
               const flowDetail = node.inputs[0] ?? node.outputs[0] ?? null;
@@ -909,40 +1709,11 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
               transform: viewport.transform,
             }}
           >
-            {/* 1. Chain Swimlanes */}
-            {layout.lanes.map((lane) => (
-              <div
-                key={lane.chain}
-                data-testid={`score-graph-lane-${lane.chain}`}
-                data-parity={lane.index % 2 === 0 ? "even" : "odd"}
-                className="score-graph-lane"
-                style={{
-                  top: `${lane.y}px`,
-                  height: `${lane.height}px`,
-                  width: "100%",
-                }}
-              >
-                <span className="score-graph-lane-label type-caption">{lane.displayName}</span>
-              </div>
-            ))}
-
-            {/* 2. Wave Column Headers & Hairlines */}
-            {layout.waves.map((wave) => (
-              <div
-                key={wave.wave}
-                data-testid={`score-graph-wave-${wave.wave}`}
-                className="score-graph-wave-col"
-                style={{
-                  left: `${wave.x}px`,
-                  width: `${wave.width}px`,
-                  height: `${layout.worldHeight}px`,
-                }}
-              >
-                <span className="score-graph-wave-label type-hash" data-ui-number="true">
-                  {t("rails.wave")} {formatInteger(wave.wave, locale)}
-                </span>
-              </div>
-            ))}
+            <StaticGraphStageChrome
+              layout={layout}
+              locale={locale}
+              waveLabel={t("rails.wave")}
+            />
 
             {/* 3. SVG Layer: Atomic Bundle Corner Ticks + CVD+ Directed Edges */}
             <svg
@@ -952,172 +1723,51 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
               height={layout.worldHeight}
               viewBox={`0 0 ${layout.worldWidth} ${layout.worldHeight}`}
             >
-              <defs>
-                <marker
-                  id={`${markerPrefix}-arrow`}
-                  viewBox="0 0 10 10"
-                  refX="8.5"
-                  refY="5"
-                  markerWidth="6.5"
-                  markerHeight="6.5"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 1 1.5 L 9 5 L 1 8.5 Z" fill="currentColor" />
-                </marker>
-                <marker
-                  id={`${markerPrefix}-diamond`}
-                  viewBox="0 0 12 12"
-                  refX="10"
-                  refY="6"
-                  markerWidth="7"
-                  markerHeight="7"
-                  orient="auto"
-                >
-                  <polygon
-                    points="6,1.5 10.5,6 6,10.5 1.5,6"
-                    fill="var(--sheet)"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                  />
-                </marker>
-                <marker
-                  id={`${markerPrefix}-bar`}
-                  viewBox="0 0 8 12"
-                  refX="6"
-                  refY="6"
-                  markerWidth="6"
-                  markerHeight="8"
-                  orient="auto"
-                >
-                  <line
-                    x1="6"
-                    y1="1.5"
-                    x2="6"
-                    y2="10.5"
-                    stroke="currentColor"
-                    strokeWidth="2.2"
-                    strokeLinecap="round"
-                  />
-                </marker>
-                <marker
-                  id={`${markerPrefix}-chevron`}
-                  viewBox="0 0 10 10"
-                  refX="8"
-                  refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
-                  orient="auto"
-                >
-                  <path
-                    d="M 2 1.8 L 8 5 L 2 8.2"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </marker>
-              </defs>
+              <StaticGraphSvgDefs markerPrefix={markerPrefix} />
 
               {/* Corner-tick SVG atomic bundle brackets */}
-              {layout.bundles.map((pb) => {
-                const tick = 9;
-                const x1 = pb.x;
-                const y1 = pb.y;
-                const x2 = pb.x + pb.width;
-                const y2 = pb.y + pb.height;
-                const isBundleSelected =
-                  selectedBundleIds !== null && selectedBundleIds.has(pb.bundle.bundle_id);
-                return (
-                  <g
-                    key={pb.bundle.bundle_id}
-                    data-testid={`score-graph-bundle-${pb.bundle.bundle_id}`}
-                    data-selected={isBundleSelected ? "true" : "false"}
-                    className="score-graph-bundle"
-                  >
-                    <path
-                      d={[
-                        `M ${x1} ${y1 + tick} V ${y1} H ${x1 + tick}`,
-                        `M ${x2 - tick} ${y1} H ${x2} V ${y1 + tick}`,
-                        `M ${x1} ${y2 - tick} V ${y2} H ${x1 + tick}`,
-                        `M ${x2 - tick} ${y2} H ${x2} V ${y2 - tick}`,
-                      ].join(" ")}
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.25"
-                    />
-                    <text
-                      x={x1 + tick + 5}
-                      y={y1 + 4}
-                      className="score-graph-bundle-caption"
-                    >
-                      B{pb.bundle.bundle_id} · {pb.bundle.target}
-                    </text>
-                  </g>
-                );
-              })}
+              <StaticGraphBundles
+                layout={layout}
+                selectedBundleIdsRef={selectedBundleIdsRef}
+                onRegisterRef={handleRegisterBundleRef}
+              />
 
-              {/* CVD+ Separable Edges */}
-              {visibleEdges.map(({ routed: re, relation: edgeRel, showLabel }) => (
-                <g
-                  key={re.edge.id}
-                  data-edge-kind={re.edge.kind}
-                  data-relation={edgeRel}
-                  className="score-graph-edge"
-                >
-                  <path
-                    d={re.path}
-                    fill="none"
-                    stroke="currentColor"
+              {/* CVD+ Separable Edges: individual spatially-cullable leaves with O(|changed|) imperative relation sync */}
+              {edgeIndex && (
+                <StaticBaseGraphEdges
+                  edgeIndex={edgeIndex}
+                  markerPrefix={markerPrefix}
+                  sparseRelationsRef={sparseRelationsRef}
+                  onRegisterRef={handleRegisterBaseEdgeRef}
+                />
+              )}
+              {directExtraDenseEdges.length > 0 &&
+                directExtraDenseEdges.map(({ routed: re, relation: edgeRel, showLabel }) => (
+                  <GraphEdgeLeaf
+                    key={`direct-extra-${re.edge.id}`}
+                    re={re}
+                    relation={edgeRel}
+                    showLabel={showLabel}
                     markerEnd={markerIdForEdge(markerPrefix, re.edge.kind)}
-                    className="score-graph-edge-path"
                   />
-                  {showLabel && re.edge.label && (
-                    <text
-                      x={re.labelX}
-                      y={re.labelY}
-                      textAnchor="middle"
-                      className="score-graph-edge-label"
-                    >
-                      {re.edge.label}
-                    </text>
-                  )}
-                </g>
-              ))}
+                ))}
             </svg>
 
             {/* 4. Async Bridge Diamond Checkpoints */}
-            {layout.boundaries.map((pb) => (
-              <div
-                key={pb.boundary.boundary_id}
-                data-testid={`score-graph-boundary-${pb.boundary.boundary_id}`}
-                className="score-graph-boundary"
-                style={{ left: `${pb.x}px`, top: `${pb.y}px` }}
-              >
-                <StatusGlyph state="bridge-pending" size={14} decorative />
-                <span className="score-graph-boundary-text type-hash">
-                  {pb.boundary.bridge_protocol}
-                  {pb.boundary.eta_p50_secs > 0 ? ` ~${pb.boundary.eta_p50_secs}s` : ""}
-                </span>
-              </div>
-            ))}
+            <StaticGraphBoundaries layout={layout} />
 
             {/* 5. Interactive Roving-Tabindex Graph Nodes */}
-            {layout.nodes.map((pn, index) => (
-              <GraphNodeButton
-                key={pn.node.id}
-                pn={pn}
-                index={index}
-                relation={relations?.nodeRelations.get(pn.node.id) ?? "remote"}
-                isFocused={index === focusedIndex}
-                locale={locale}
-                errShort={t("score.graph.errShort")}
-                warnShort={t("score.graph.warnShort")}
-                onActivate={handleActivateNode}
-                onKeyDown={handleNodeKeyDown}
-                onRegisterRef={handleRegisterNodeRef}
-              />
-            ))}
+            <StaticGraphNodes
+              layout={layout}
+              locale={locale}
+              errShort={t("score.graph.errShort")}
+              warnShort={t("score.graph.warnShort")}
+              sparseRelationsRef={sparseRelationsRef}
+              focusedIndexRef={focusedIndexRef}
+              onActivate={handleActivateNode}
+              onKeyDown={handleNodeKeyDown}
+              onRegisterRef={handleRegisterNodeRef}
+            />
           </div>
         </div>
       )}
