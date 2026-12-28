@@ -735,6 +735,16 @@ pub fn chain_to_committed_transitions_for_watch(
         .collect())
 }
 
+/// Policy controlling whether transactions classified as [`PrefilterDecision::ProbeOnnxTierA`]
+/// need EIP-2718 encoding when building [`CommittedBlockTransition`]s for `"hpm-sentinel"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TierAProbePolicy {
+    /// Encode both direct watchlist hits and Tier-A probe candidates (ONNX enabled or reorg resync).
+    Include,
+    /// Skip encoding Tier-A probe candidates (ONNX disabled and not suspended for reorg resync).
+    Skip,
+}
+
 /// Converts a Reth [`RethChain<BasePrimitives>`] into exact ascending per-block
 /// [`CommittedBlockTransition`]s for `"hpm-sentinel"`, lazily EIP-2718-encoding ONLY transactions
 /// that pass `watchlist.filter_tx` (zero encoded bytes when the watchlist is empty or no tx
@@ -748,6 +758,28 @@ pub fn chain_to_committed_transitions_for_watch(
 pub fn chain_to_committed_transitions_for_sentinel(
     chain: &RethChain<BasePrimitives>,
     watchlist: &WatchlistRegistry,
+) -> Result<Vec<CommittedBlockTransition>, BaseExExError> {
+    chain_to_committed_transitions_for_sentinel_with_policy(
+        chain,
+        watchlist,
+        TierAProbePolicy::Include,
+    )
+}
+
+/// Policy-aware variant of [`chain_to_committed_transitions_for_sentinel`]: under
+/// [`TierAProbePolicy::Skip`] (`OnnxAssistMode::Disabled` and not suspended for reorg resync),
+/// transactions classified as [`PrefilterDecision::ProbeOnnxTierA`] are also omitted from
+/// EIP-2718 encoding since `evaluate_canonical_block_candidates` skips them immediately.
+///
+/// # Errors
+///
+/// Returns [`BaseExExError::EmptyChainNotification`] if `chain` has zero blocks, or
+/// [`BaseExExError::MissingPerBlockReverts`] if multi-block state diffs lack matching per-block
+/// reverts.
+pub fn chain_to_committed_transitions_for_sentinel_with_policy(
+    chain: &RethChain<BasePrimitives>,
+    watchlist: &WatchlistRegistry,
+    probe_policy: TierAProbePolicy,
 ) -> Result<Vec<CommittedBlockTransition>, BaseExExError> {
     if watchlist.all_watched_addresses().is_empty() {
         return chain_to_committed_transitions_filtered(chain, |_, _, _, _, _, _| false);
@@ -780,7 +812,13 @@ pub fn chain_to_committed_transitions_for_sentinel(
             target_age_blocks: u64::MAX,
             is_eip7702_delegated,
         };
-        !matches!(watchlist.filter_tx(&summary), PrefilterDecision::Skip)
+        match watchlist.filter_tx(&summary) {
+            PrefilterDecision::AdmitDirect { .. } => true,
+            PrefilterDecision::ProbeOnnxTierA { .. } => {
+                matches!(probe_policy, TierAProbePolicy::Include)
+            }
+            PrefilterDecision::Skip => false,
+        }
     })
 }
 
