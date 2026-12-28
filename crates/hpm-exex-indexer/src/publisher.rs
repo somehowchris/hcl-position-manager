@@ -35,7 +35,9 @@ use parking_lot::Mutex;
 use rkyv::util::AlignedVec;
 use tokio::sync::{mpsc, watch};
 
-use crate::bridges::BridgeStateSnapshot;
+use crate::bridges::{
+    BridgeStateSnapshot, sync_parent_dir, write_bytes_crash_atomic_deferred_dir_sync,
+};
 use crate::error::{ExExIndexerError, ExExIndexerWarning};
 use crate::protocols::ProtocolStateSnapshot;
 
@@ -200,6 +202,11 @@ struct LastDiskSnapshot {
     pools: String,
     bridges: Option<String>,
     protocols: Option<String>,
+    /// Immutable `Arc` handles matching `bridges` / `protocols` on disk so subsequent generations
+    /// with unchanged bridge/protocol state can hard-link the immutable `.rkyv` file instead of
+    /// re-serializing, re-writing, and re-`fsync`ing identical bytes.
+    bridges_arc: Option<Arc<BridgeStateSnapshot>>,
+    protocols_arc: Option<Arc<ProtocolStateSnapshot>>,
     /// Exact BLAKE3 digest of the `.rkyv` bytes on disk at `pools` (`D1-07`).
     file_blake3: B256Bytes,
     /// O(delta) rolling state digest updated across off-cadence blocks.
@@ -701,8 +708,8 @@ impl SnapshotPublisher {
         chain: Chain,
         generation: u64,
         pools: &PoolSnapshot,
-        bridges: &BridgeStateSnapshot,
-        protocols: &ProtocolStateSnapshot,
+        bridges: &Arc<BridgeStateSnapshot>,
+        protocols: &Arc<ProtocolStateSnapshot>,
     ) -> Result<(String, B256Bytes, Option<String>, Option<String>), ExExIndexerError> {
         let cid = chain.chain_id().0;
         let pool_path = self
@@ -711,28 +718,70 @@ impl SnapshotPublisher {
             .join(format!("pools-chain-{cid}-gen-{generation}.rkyv"));
         let pool_bytes = pools.to_rkyv_bytes()?;
         let pool_blake3 = B256Bytes(*blake3::hash(pool_bytes.as_slice()).as_bytes());
-        PoolSnapshot::write_preencoded_rkyv_file(pool_bytes.as_slice(), &pool_path)?;
 
-        let (bridge_path_buf, bridge_path_str, protocol_path_buf, protocol_path_str) =
-            if self.config.write_bridge_and_protocol_files {
-                let b_path = self
-                    .config
-                    .snapshot_dir
-                    .join(format!("bridges-chain-{cid}-gen-{generation}.rkyv"));
-                bridges.write_rkyv_file(&b_path)?;
+        // Snapshot previous immutable bridge/protocol Arcs + paths once so unchanged artifacts can
+        // reuse their immutable on-disk inode via `hard_link` without holding `last_disk` across I/O.
+        let (prev_bridges, prev_protocols) = if self.config.write_bridge_and_protocol_files {
+            let guard = self.last_disk.lock();
+            guard.as_ref().map_or((None, None), |prev| {
+                (
+                    prev.bridges_arc
+                        .as_ref()
+                        .zip(prev.bridges.as_deref())
+                        .map(|(arc, path)| (Arc::clone(arc), PathBuf::from(path))),
+                    prev.protocols_arc
+                        .as_ref()
+                        .zip(prev.protocols.as_deref())
+                        .map(|(arc, path)| (Arc::clone(arc), PathBuf::from(path))),
+                )
+            })
+        } else {
+            (None, None)
+        };
 
-                let p_path = self
-                    .config
-                    .snapshot_dir
-                    .join(format!("protocols-chain-{cid}-gen-{generation}.rkyv"));
-                protocols.write_rkyv_file(&p_path)?;
+        fs::create_dir_all(&self.config.snapshot_dir)?;
+        write_bytes_crash_atomic_deferred_dir_sync(&pool_path, pool_bytes.as_slice())?;
 
-                let b_str = b_path.to_string_lossy().into_owned();
-                let p_str = p_path.to_string_lossy().into_owned();
-                (Some(b_path), Some(b_str), Some(p_path), Some(p_str))
-            } else {
-                (None, None, None, None)
-            };
+        let (bridge_path_buf, bridge_path_str, protocol_path_buf, protocol_path_str) = if self
+            .config
+            .write_bridge_and_protocol_files
+        {
+            let b_path = self
+                .config
+                .snapshot_dir
+                .join(format!("bridges-chain-{cid}-gen-{generation}.rkyv"));
+            let bridges_linked = prev_bridges.as_ref().is_some_and(|(prev_arc, prev_path)| {
+                Arc::ptr_eq(prev_arc, bridges) && fs::hard_link(prev_path, &b_path).is_ok()
+            });
+            if !bridges_linked {
+                let b_bytes = bridges.to_rkyv_bytes()?;
+                write_bytes_crash_atomic_deferred_dir_sync(&b_path, b_bytes.as_slice())?;
+            }
+
+            let p_path = self
+                .config
+                .snapshot_dir
+                .join(format!("protocols-chain-{cid}-gen-{generation}.rkyv"));
+            let protocols_linked = prev_protocols
+                .as_ref()
+                .is_some_and(|(prev_arc, prev_path)| {
+                    Arc::ptr_eq(prev_arc, protocols) && fs::hard_link(prev_path, &p_path).is_ok()
+                });
+            if !protocols_linked {
+                let p_bytes = protocols.to_rkyv_bytes()?;
+                write_bytes_crash_atomic_deferred_dir_sync(&p_path, p_bytes.as_slice())?;
+            }
+
+            let b_str = b_path.to_string_lossy().into_owned();
+            let p_str = p_path.to_string_lossy().into_owned();
+            (Some(b_path), Some(b_str), Some(p_path), Some(p_str))
+        } else {
+            (None, None, None, None)
+        };
+
+        // Single directory `fsync` durably commits all renamed/hard-linked generation files
+        // (`pools`, `bridges`, `protocols`) together instead of 3 separate directory barriers.
+        sync_parent_dir(&self.config.snapshot_dir)?;
 
         let pool_path_str = pool_path.to_string_lossy().into_owned();
         {
@@ -741,6 +790,14 @@ impl SnapshotPublisher {
                 pools: String::from(pool_path_str.as_str()),
                 bridges: bridge_path_str.as_deref().map(String::from),
                 protocols: protocol_path_str.as_deref().map(String::from),
+                bridges_arc: self
+                    .config
+                    .write_bridge_and_protocol_files
+                    .then(|| Arc::clone(bridges)),
+                protocols_arc: self
+                    .config
+                    .write_bridge_and_protocol_files
+                    .then(|| Arc::clone(protocols)),
                 file_blake3: pool_blake3,
                 rolling_state_digest: pool_blake3,
             });
@@ -1742,6 +1799,141 @@ mod tests {
             assert_eq!(
                 kept_fast_keys, kept_ref_keys,
                 "retained queue ordering mismatch for case `{label}`"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 4 generations across hard-link dedup, pruning, and mutation"
+    )]
+    fn batched_dir_sync_and_hardlink_dedup_preserve_bytes_across_pruning_and_mutations() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = SnapshotPublisherConfig::new(dir.path().join("snaps"));
+        cfg.retained_generations = 2;
+        cfg.rkyv_checkpoint_cadence_blocks = 1;
+        cfg.write_bridge_and_protocol_files = true;
+        let publisher = SnapshotPublisher::new(cfg).expect("publisher");
+
+        let shared_b = Arc::new(BridgeStateSnapshot::empty(
+            Chain::Base,
+            100,
+            B256Bytes([0x11; 32]),
+        ));
+        let shared_p = Arc::new(ProtocolStateSnapshot::empty(
+            Chain::Base,
+            100,
+            B256Bytes([0x11; 32]),
+        ));
+        let expected_b = shared_b.to_rkyv_bytes().expect("bridges rkyv");
+        let expected_p = shared_p.to_rkyv_bytes().expect("protocols rkyv");
+
+        let mut bridge_paths = Vec::new();
+        let mut proto_paths = Vec::new();
+        for blk in 100u64..=102 {
+            let out = publisher
+                .publish(
+                    Chain::Base,
+                    Arc::new(empty_pool_snapshot(blk)),
+                    Arc::clone(&shared_b),
+                    Arc::clone(&shared_p),
+                    SnapshotDiskPolicy::ForceWrite,
+                )
+                .expect("publish");
+            bridge_paths.push(PathBuf::from(
+                out.snapshot
+                    .header
+                    .bridge_snapshot_path
+                    .as_deref()
+                    .expect("b"),
+            ));
+            proto_paths.push(PathBuf::from(
+                out.snapshot
+                    .header
+                    .protocol_snapshot_path
+                    .as_deref()
+                    .expect("p"),
+            ));
+        }
+
+        let [g1_b, g2_b, g3_b]: [PathBuf; 3] = bridge_paths.try_into().expect("3 bridge paths");
+        let [_, _, g3_p]: [PathBuf; 3] = proto_paths.try_into().expect("3 proto paths");
+
+        // Gen 1 was pruned beyond retained_generations = 2, while hard-linked Gen 2 & Gen 3
+        // remain intact on disk with identical bytes and shared inode.
+        assert!(!g1_b.exists(), "gen 1 bridge file must be pruned");
+        assert_eq!(
+            fs::read(&g2_b).expect("read g2 b").as_slice(),
+            expected_b.as_slice()
+        );
+        assert_eq!(
+            fs::read(&g3_b).expect("read g3 b").as_slice(),
+            expected_b.as_slice()
+        );
+        assert_eq!(
+            fs::read(&g3_p).expect("read g3 p").as_slice(),
+            expected_p.as_slice()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                fs::metadata(&g2_b).expect("meta g2").ino(),
+                fs::metadata(&g3_b).expect("meta g3").ino(),
+                "unchanged bridge Arc must hard-link the same immutable inode"
+            );
+        }
+
+        // Gen 4 with updated BridgeStateSnapshot & ProtocolStateSnapshot writes fresh files.
+        let upd_b = Arc::new(BridgeStateSnapshot::empty(
+            Chain::Base,
+            103,
+            B256Bytes([0x14; 32]),
+        ));
+        let upd_p = Arc::new(ProtocolStateSnapshot::empty(
+            Chain::Base,
+            103,
+            B256Bytes([0x14; 32]),
+        ));
+        let g4 = publisher
+            .publish(
+                Chain::Base,
+                Arc::new(empty_pool_snapshot(103)),
+                Arc::clone(&upd_b),
+                Arc::clone(&upd_p),
+                SnapshotDiskPolicy::ForceWrite,
+            )
+            .expect("gen 4");
+        let g4_b = PathBuf::from(
+            g4.snapshot
+                .header
+                .bridge_snapshot_path
+                .as_deref()
+                .expect("g4 b"),
+        );
+        let g4_p = PathBuf::from(
+            g4.snapshot
+                .header
+                .protocol_snapshot_path
+                .as_deref()
+                .expect("g4 p"),
+        );
+        assert_eq!(
+            fs::read(&g4_b).expect("read g4 b").as_slice(),
+            upd_b.to_rkyv_bytes().expect("upd b").as_slice()
+        );
+        assert_eq!(
+            fs::read(&g4_p).expect("read g4 p").as_slice(),
+            upd_p.to_rkyv_bytes().expect("upd p").as_slice()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_ne!(
+                fs::metadata(&g3_b).expect("meta g3").ino(),
+                fs::metadata(&g4_b).expect("meta g4").ino(),
+                "mutated bridge Arc must produce a fresh inode"
             );
         }
     }
