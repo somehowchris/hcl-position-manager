@@ -897,6 +897,17 @@ async fn spawn_mock_rpc_server(
     synthetic_wallet: Address,
     code: MockRpcCode,
 ) -> TestResult<(u16, oneshot::Sender<()>)> {
+    spawn_loopback_rpc(move |req, _| {
+        build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, code)
+    })
+    .await
+}
+
+/// Pass each JSON-RPC call (including batch members) and its cache-bypass flag to `respond`.
+async fn spawn_loopback_rpc(
+    respond: impl Fn(&Value, bool) -> Value + Send + Sync + 'static,
+) -> TestResult<(u16, oneshot::Sender<()>)> {
+    let respond = Arc::new(respond);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("bind mock rpc: {e}"))?;
@@ -914,17 +925,12 @@ async fn spawn_mock_rpc_server(
                     let Ok((mut stream, _)) = accepted else {
                         break;
                     };
+                    let respond = Arc::clone(&respond);
                     tokio::spawn(async move {
-                        let Some(body) = read_http_request_body(&mut stream).await else {
+                        let Some((body, skip_cache)) = read_http_request(&mut stream).await else {
                             return;
                         };
-                        let resp_body = handle_mock_rpc_payload(
-                            &body,
-                            base_timestamp,
-                            head_block,
-                            synthetic_wallet,
-                            code,
-                        );
+                        let resp_body = handle_mock_rpc_payload(&body, |req| respond(req, skip_cache));
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                             resp_body.len()
@@ -939,11 +945,11 @@ async fn spawn_mock_rpc_server(
     Ok((port, tx))
 }
 
-/// Reads one HTTP/1.1 request and returns its body. A single `read` may return only part of a
-/// request on a loaded host, so this keeps reading until the headers have ended and
-/// `Content-Length` body bytes have arrived (without `Content-Length`, the bytes after the headers
-/// in hand are the body).
-async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+/// Reads one HTTP/1.1 request and returns its body and whether it bypasses the eRPC cache.
+/// A single `read` may return only part of a request on a loaded host, so keep reading until
+/// the headers and `Content-Length` body bytes have arrived. Without `Content-Length`, use
+/// the bytes already received after the headers.
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(Vec<u8>, bool)> {
     const MAX_REQUEST_BYTES: usize = 1 << 20;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -951,17 +957,22 @@ async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Option<Ve
         if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let body_start = header_end.saturating_add(4);
             let headers = String::from_utf8_lossy(buf.get(..header_end)?);
-            let content_length = headers
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+            let header = |key: &str| {
+                headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value.trim())
+            };
+            let skip_cache = header("x-erpc-skip-cache-read") == Some("true");
+            let content_length =
+                header("content-length").and_then(|value| value.parse::<usize>().ok());
             let Some(len) = content_length else {
-                return buf.get(body_start..).map(<[u8]>::to_vec);
+                return Some((buf.get(body_start..)?.to_vec(), skip_cache));
             };
             let body_end = body_start.saturating_add(len);
             if buf.len() >= body_end {
-                return buf.get(body_start..body_end).map(<[u8]>::to_vec);
+                return Some((buf.get(body_start..body_end)?.to_vec(), skip_cache));
             }
         }
         if buf.len() > MAX_REQUEST_BYTES {
@@ -975,28 +986,17 @@ async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Option<Ve
     }
 }
 
-fn handle_mock_rpc_payload(
-    body: &[u8],
-    base_timestamp: u64,
-    head_block: u64,
-    synthetic_wallet: Address,
-    code: MockRpcCode,
-) -> String {
+fn handle_mock_rpc_payload(body: &[u8], respond: impl Fn(&Value) -> Value) -> String {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return String::from(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"parse error"}}"#,
         );
     };
     if let Some(arr) = val.as_array() {
-        let items: Vec<Value> = arr
-            .iter()
-            .map(|req| {
-                build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, code)
-            })
-            .collect();
+        let items: Vec<Value> = arr.iter().map(respond).collect();
         return serde_json::to_string(&items).unwrap_or_else(|_| String::from("[]"));
     }
-    let single = build_mock_rpc_response(&val, base_timestamp, head_block, synthetic_wallet, code);
+    let single = respond(&val);
     serde_json::to_string(&single).unwrap_or_else(|_| String::from("{}"))
 }
 
@@ -1151,6 +1151,110 @@ fn encode_mock_multicall3_return(hex_without_prefix: &str) -> String {
         out.extend_from_slice(&word_val.to_be_bytes::<32>()); // 100_000_000
     }
     format!("0x{}", hex::encode(out))
+}
+
+async fn diff_with_mock_head(replacement_hash: Option<B256>) -> TestResult<Output> {
+    const HEAD: u64 = 100_000;
+    let (tx, reads) = std::sync::mpsc::channel();
+    let (port, shutdown) = spawn_loopback_rpc(move |req, skip_cache| {
+        let mut response = build_mock_rpc_response(
+            req,
+            1_760_000_000,
+            HEAD,
+            Address::repeat_byte(0x11),
+            MockRpcCode::Stub,
+        );
+        if req.get("method").and_then(Value::as_str) == Some("eth_getBlockByNumber") {
+            let tag = req
+                .pointer("/params/0")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let _ = tx.send((tag.to_owned(), skip_cache));
+            // Every numbered lookup sees the replacement, even if discovery tries to re-pin.
+            if tag != "latest"
+                && let Some(hash) = replacement_hash
+                && let Some(value) = response.pointer_mut("/result/hash")
+            {
+                *value = serde_json::json!(hash);
+            }
+        }
+        response
+    })
+    .await?;
+    let out = tokio::task::spawn_blocking(move || {
+        let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+        let strategy = workspace_root()?.join("examples/04-weth-wrap-minimal.hcl");
+        run_hpm(
+            &[
+                "--data-dir",
+                "data",
+                "diff",
+                &strategy.to_string_lossy(),
+                "--rpc-url",
+                &format!("http://127.0.0.1:{port}"),
+                "--json",
+            ],
+            tmp.path(),
+        )
+    })
+    .await
+    .map_err(|e| format!("join diff: {e}"))??;
+    let _ = shutdown.send(());
+    let selectors: Vec<_> = reads.try_iter().collect();
+    ensure_eq!(
+        selectors,
+        [
+            (String::from("latest"), false),
+            (format!("0x{HEAD:x}"), true)
+        ],
+        "expected one snapshot and one uncached canonical check"
+    );
+    Ok(out)
+}
+
+#[tokio::test]
+async fn cli_diff_reuses_latest_header_for_discovery() -> TestResult {
+    let out = diff_with_mock_head(None).await?;
+    assert_exit(&out, 0, "diff against stable head")?;
+    let report = parse_stdout_json(&out)?;
+    ensure_eq!(
+        report.get("observation_source").and_then(Value::as_str),
+        Some("live_rpc")
+    );
+    // The fixture returns 100_000_000 for both native and wrapped balances.
+    for (path, expected) in [
+        ("/diffs/0/position_id", "eth_wallet"),
+        ("/diffs/0/change", "destroy"),
+        ("/diffs/0/observed_amount", "0x5f5e100"),
+        ("/diffs/1/position_id", "weth_position_inner_wrapped"),
+        ("/diffs/1/change", "increase"),
+        ("/diffs/1/observed_amount", "0x5f5e100"),
+    ] {
+        ensure_eq!(
+            report.pointer(path).and_then(Value::as_str),
+            Some(expected),
+            "{path}"
+        );
+    }
+    ensure_eq!(report.get("diagnostics"), Some(&serde_json::json!([])));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_diff_rejects_replaced_head() -> TestResult {
+    let out = diff_with_mock_head(Some(B256::repeat_byte(0xab))).await?;
+    assert_exit(&out, 5, "diff against replaced head")?;
+    ensure!(
+        out.stdout.is_empty(),
+        "unexpected diff on reorg: {}",
+        stdout_str(&out)
+    );
+    ensure!(
+        stderr_str(&out).contains("reorg detected"),
+        "{}",
+        stderr_str(&out)
+    );
+    Ok(())
 }
 
 #[tokio::test]
