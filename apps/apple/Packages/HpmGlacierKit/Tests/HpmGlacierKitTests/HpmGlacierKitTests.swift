@@ -1563,46 +1563,94 @@ final class HpmGlacierKitTests: XCTestCase {
     }
 
     func testSseIdleWatchdogSurvivesKeepalivesPastDoubleTimeoutAndReconnectsOnStall() async throws {
-        let mockCfg = URLSessionConfiguration.ephemeral
-        mockCfg.protocolClasses = [MockStreamingSseURLProtocol.self]
-        let executor = HpmApiEffectExecutor(configuration: mockCfg)
+        let keepaliveCfg = URLSessionConfiguration.ephemeral
+        keepaliveCfg.protocolClasses = [MockStreamingSseURLProtocol.self]
+        let keepaliveExecutor = HpmApiEffectExecutor(configuration: keepaliveCfg)
+
+        let stallCfg = URLSessionConfiguration.ephemeral
+        stallCfg.protocolClasses = [MockStreamingSseURLProtocol.self]
+        let stallExecutor = HpmApiEffectExecutor(configuration: stallCfg)
+
         defer {
             MockStreamingSseURLProtocol.scriptBox.withLock { $0 = nil }
         }
 
-        // (a) Keepalives within the idle window keep the stream alive past 2x the idle timeout
-        //     without dropping or reconnecting.
         let keepaliveAttempts = LockedBox<Int>(0)
         let keepaliveEvents = LockedBox<[(String, String, Int)]>([])
+        let stallAttempts = LockedBox<Int>(0)
+        let stallHeaders = LockedBox<[String?]>([])
+        let stallEvents = LockedBox<[(String, String)]>([])
+
+        // Route scripts strictly by port so any late-arriving reconnect from subtest (a)
+        // on :8788 can never consume attempt #1 or record Last-Event-ID in subtest (b) on :8789.
         MockStreamingSseURLProtocol.scriptBox.withLock { box in
-            box = { _ in
-                let attempt = keepaliveAttempts.withLock { n -> Int in
-                    n += 1
-                    return n
-                }
-                if attempt == 1 {
-                    var actions: [MockStreamingSseURLProtocol.ScriptAction] = [
-                        .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
+            box = { request in
+                guard let port = request.url?.port else {
+                    return [
+                        .respond(statusCode: 403, headers: [:]),
+                        .finish,
                     ]
-                    // 8 keepalives every 60ms = 480ms (> 2.4x the 200ms idle timeout).
-                    for _ in 0..<8 {
-                        actions.append(.sleepMs(60))
-                        actions.append(.send(": keepalive\n\n"))
-                    }
-                    actions.append(.send("id: 77\nevent: portfolio_updated\ndata: {\"alive\":true}\n\n"))
-                    actions.append(.finish)
-                    return actions
                 }
-                return [
-                    .respond(statusCode: 403, headers: [:]),
-                    .finish,
-                ]
+                switch port {
+                case 8788:
+                    let attempt = keepaliveAttempts.withLock { n -> Int in
+                        n += 1
+                        return n
+                    }
+                    if attempt == 1 {
+                        var actions: [MockStreamingSseURLProtocol.ScriptAction] = [
+                            .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
+                        ]
+                        // 8 keepalives every 60ms = 480ms (> 2.4x the 200ms idle timeout).
+                        for _ in 0..<8 {
+                            actions.append(.sleepMs(60))
+                            actions.append(.send(": keepalive\n\n"))
+                        }
+                        actions.append(.send("id: 77\nevent: portfolio_updated\ndata: {\"alive\":true}\n\n"))
+                        actions.append(.finish)
+                        return actions
+                    }
+                    return [
+                        .respond(statusCode: 403, headers: [:]),
+                        .finish,
+                    ]
+                case 8789:
+                    let attempt = stallAttempts.withLock { n -> Int in
+                        n += 1
+                        return n
+                    }
+                    stallHeaders.withLock { $0.append(request.value(forHTTPHeaderField: "Last-Event-ID")) }
+                    if attempt == 1 {
+                        return [
+                            .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
+                            .send("id: 50\nevent: portfolio_updated\ndata: {\"phase\":\"before_stall\"}\n\n"),
+                            .stallForever,
+                        ]
+                    } else if attempt == 2 {
+                        return [
+                            .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
+                            .send("id: 51\nevent: portfolio_updated\ndata: {\"phase\":\"after_reconnect\"}\n\n"),
+                            .finish,
+                        ]
+                    }
+                    return [
+                        .respond(statusCode: 403, headers: [:]),
+                        .finish,
+                    ]
+                default:
+                    return [
+                        .respond(statusCode: 403, headers: [:]),
+                        .finish,
+                    ]
+                }
             }
         }
 
+        // (a) Keepalives within the idle window keep the stream alive past 2x the idle timeout
+        //     without dropping or reconnecting.
         let keepaliveClock = ContinuousClock()
         let keepaliveStart = keepaliveClock.now
-        await executor.startSseStream(
+        await keepaliveExecutor.startSseStream(
             apiBaseUrl: "http://127.0.0.1:8788",
             sessionToken: nil,
             lastEventId: nil,
@@ -1617,8 +1665,8 @@ final class HpmGlacierKitTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         let keepaliveElapsed = keepaliveStart.duration(to: keepaliveClock.now)
-        let keepaliveCursor = await executor.currentLastSseEventId()
-        await executor.cancelAll()
+        let keepaliveCursor = await keepaliveExecutor.currentLastSseEventId()
+        await keepaliveExecutor.cancelAll()
 
         let deliveredKeepalive = keepaliveEvents.withLock { $0 }
         XCTAssertEqual(deliveredKeepalive.count, 1)
@@ -1634,38 +1682,8 @@ final class HpmGlacierKitTests: XCTestCase {
 
         // (b) A silent/stalled half-open stream times out after the configured idle timeout (100ms)
         //     and triggers automatic reconnect forwarding the latest `Last-Event-ID`.
-        let stallAttempts = LockedBox<Int>(0)
-        let stallHeaders = LockedBox<[String?]>([])
-        let stallEvents = LockedBox<[(String, String)]>([])
-        MockStreamingSseURLProtocol.scriptBox.withLock { box in
-            box = { request in
-                let attempt = stallAttempts.withLock { n -> Int in
-                    n += 1
-                    return n
-                }
-                stallHeaders.withLock { $0.append(request.value(forHTTPHeaderField: "Last-Event-ID")) }
-                if attempt == 1 {
-                    return [
-                        .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
-                        .send("id: 50\nevent: portfolio_updated\ndata: {\"phase\":\"before_stall\"}\n\n"),
-                        .stallForever,
-                    ]
-                } else if attempt == 2 {
-                    return [
-                        .respond(statusCode: 200, headers: ["Content-Type": "text/event-stream"]),
-                        .send("id: 51\nevent: portfolio_updated\ndata: {\"phase\":\"after_reconnect\"}\n\n"),
-                        .finish,
-                    ]
-                }
-                return [
-                    .respond(statusCode: 403, headers: [:]),
-                    .finish,
-                ]
-            }
-        }
-
         let stallStart = keepaliveClock.now
-        await executor.startSseStream(
+        await stallExecutor.startSseStream(
             apiBaseUrl: "http://127.0.0.1:8789",
             sessionToken: nil,
             lastEventId: nil,
@@ -1679,8 +1697,8 @@ final class HpmGlacierKitTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         let stallElapsed = stallStart.duration(to: keepaliveClock.now)
-        let stallCursor = await executor.currentLastSseEventId()
-        await executor.cancelAll()
+        let stallCursor = await stallExecutor.currentLastSseEventId()
+        await stallExecutor.cancelAll()
 
         let deliveredStall = stallEvents.withLock { $0 }
         XCTAssertEqual(deliveredStall.count, 2, "Stalled SSE stream must time out and reconnect cleanly")

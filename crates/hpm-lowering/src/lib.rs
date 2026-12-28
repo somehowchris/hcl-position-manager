@@ -1861,9 +1861,9 @@ mod weiroll_envelope_parity_tests {
 
         use crate::guard::{DecodedGuardIndex, DecodedGuardLookup};
         use crate::{
-            GuardBoundTarget, LoweringPolicy, MutableSlotGuardBinding, SafeErc20ReturnPolicy,
-            SlotBindingLookup, lower_bundle, validate_post_condition_guard_spec,
-            verify_mutable_slot_binding,
+            GuardBoundTarget, GuardDecodeDepth, LoweringPolicy, MutableSlotGuardBinding,
+            SafeErc20ReturnPolicy, SlotBindingLookup, VerifiedGuardDecoded, lower_bundle,
+            validate_post_condition_guard_spec, verify_mutable_slot_binding,
         };
 
         let (req, guard) = build_large_multicall3_mutable_fixture(96);
@@ -1902,13 +1902,20 @@ mod weiroll_envelope_parity_tests {
                 },
             },
         );
-        let (decoded, _) =
-            validate_post_condition_guard_spec(&dup_guard).expect("guard spec decodes");
+        let (decoded_guard, _) =
+            validate_post_condition_guard_spec(&dup_guard, GuardDecodeDepth::FullDetails)
+                .expect("guard spec decodes");
+        let decoded = match decoded_guard {
+            VerifiedGuardDecoded::FullDetails(details) => Some(details),
+            VerifiedGuardDecoded::SummaryOnly(_) => None,
+        }
+        .expect("FullDetails decode depth must return full decoded guard details");
         let direct_slots = SlotBindingLookup::Direct(&dup_guard.slot_bindings);
         let indexed_slots = SlotBindingLookup::adaptive(&dup_guard.slot_bindings);
-        let direct_guard = DecodedGuardLookup::Direct(&decoded);
-        let indexed_guard =
-            DecodedGuardLookup::Indexed(Box::new(DecodedGuardIndex::from_details(&decoded)));
+        let direct_guard = DecodedGuardLookup::Direct(decoded.as_ref());
+        let indexed_guard = DecodedGuardLookup::Indexed(Box::new(DecodedGuardIndex::from_details(
+            decoded.as_ref(),
+        )));
 
         for (call_idx, call) in req.calls.iter().enumerate() {
             let direct_res = verify_mutable_slot_binding(
