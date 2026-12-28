@@ -2,8 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr as _;
+use std::task::Poll;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
@@ -402,6 +405,68 @@ async fn query_erc20_balance_pinned_with_calldata(
 /// Queries ERC-20 `balanceOf(owner)` for all distinct `tokens` at the pinned EIP-1898 `header`
 /// in a single `Multicall3.aggregate3` RPC pass, falling back to individual `eth_call_pinned`
 /// queries only if Multicall3 is unavailable on the target chain/fork.
+/// Maximum concurrent fallback ERC-20 `balanceOf` RPCs polled simultaneously when Multicall3 is
+/// unavailable or fails.
+const MAX_CONCURRENT_BALANCE_FALLBACKS: usize = 16;
+
+async fn join_all_bounded<F, T>(
+    max_concurrency: usize,
+    futures: impl IntoIterator<Item = F>,
+) -> Vec<T>
+where
+    F: Future<Output = T>,
+{
+    let limit = max_concurrency.max(1);
+    let mut queued = futures.into_iter().enumerate();
+    let (lower_hint, _) = queued.size_hint();
+    let mut active: Vec<(usize, Pin<Box<F>>)> = Vec::with_capacity(limit.min(lower_hint.max(1)));
+    let mut results: Vec<Option<T>> = Vec::with_capacity(lower_hint);
+
+    while active.len() < limit {
+        let Some((idx, fut)) = queued.next() else {
+            break;
+        };
+        if results.len() <= idx {
+            results.resize_with(idx.saturating_add(1), || None);
+        }
+        active.push((idx, Box::pin(fut)));
+    }
+
+    poll_fn(|cx| {
+        let mut cursor = 0;
+        while cursor < active.len() {
+            let poll_res = match active.get_mut(cursor) {
+                Some((_, fut)) => fut.as_mut().poll(cx),
+                None => break,
+            };
+            match poll_res {
+                Poll::Pending => {
+                    cursor = cursor.saturating_add(1);
+                }
+                Poll::Ready(value) => {
+                    let (idx, _) = active.swap_remove(cursor);
+                    if let Some(slot) = results.get_mut(idx) {
+                        *slot = Some(value);
+                    }
+                    if let Some((next_idx, next_fut)) = queued.next() {
+                        if results.len() <= next_idx {
+                            results.resize_with(next_idx.saturating_add(1), || None);
+                        }
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+            }
+        }
+        if active.is_empty() {
+            let collected = results.iter_mut().filter_map(Option::take).collect();
+            Poll::Ready(collected)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 pub(crate) async fn query_erc20_balances_pinned_batch(
     erpc: &hpm_rpc::ErpcClient,
     header: &hpm_rpc::SnapshotHeader,
@@ -447,11 +512,21 @@ pub(crate) async fn query_erc20_balances_pinned_batch(
         return results;
     }
 
-    // Graceful fallback if the target chain/fork has no Multicall3 deployment or aggregate3 fails.
-    for &token in &unique_tokens {
-        let bal =
-            query_erc20_balance_pinned_with_calldata(erpc, header, token, Bytes::clone(&calldata))
-                .await;
+    // Graceful bounded-concurrency fallback if the target chain/fork has no Multicall3 deployment
+    // or aggregate3 fails.
+    let fetched = join_all_bounded(
+        MAX_CONCURRENT_BALANCE_FALLBACKS,
+        unique_tokens.iter().map(|&token| {
+            let calldata = Bytes::clone(&calldata);
+            async move {
+                let bal =
+                    query_erc20_balance_pinned_with_calldata(erpc, header, token, calldata).await;
+                (token, bal)
+            }
+        }),
+    )
+    .await;
+    for (token, bal) in fetched {
         let _ = results.insert(token, bal);
     }
     results
@@ -1909,6 +1984,40 @@ mod tests {
             if indexed.get(key).copied() != Some(want) {
                 return Err(format!("expected {key}={want}, got {:?}", indexed.get(key)));
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn join_all_bounded_enforces_concurrency_cap_and_preserves_order() -> Result<(), String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let out = super::join_all_bounded(
+            5,
+            (0..20usize).map(|idx| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(if idx % 3 == 0 { 5 } else { 1 }))
+                        .await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    idx.saturating_mul(3)
+                }
+            }),
+        )
+        .await;
+        let expected: Vec<usize> = (0..20usize).map(|idx| idx.saturating_mul(3)).collect();
+        if out != expected {
+            return Err(format!("order mismatch: got {out:?}"));
+        }
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        if !(2..=5).contains(&peak) {
+            return Err(format!("expected peak concurrency in 2..=5, got {peak}"));
         }
         Ok(())
     }
