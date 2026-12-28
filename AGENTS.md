@@ -36,6 +36,12 @@ Use the actual new target directory if you set `CARGO_TARGET_DIR`. It must
 not exist. For a custom source target, pass `--source-lockfile` with the
 original workspace's lockfile. Use `--profile release` for release builds.
 
+For a focused build, append `-p hpm-rpc` (repeat `-p` for more packages)
+to copy only dependencies listed by `cargo tree --locked --offline` for
+the native target with default features. This includes build and test
+dependencies. Cargo builds any missing feature variants on demand. Omit
+`-p` for a full seed. If offline resolution fails, the helper skips seeding.
+
 Run the usual locked Cargo command afterwards, even if the helper skips a
 busy or incompatible source. It checks the compiler, lockfile, native
 layout and flags before copying third-party dependencies. It reports copy
