@@ -504,6 +504,110 @@ impl WalletLogFootprint {
             dex_swaps: BTreeMap::new(),
         }
     }
+
+    /// Filters this footprint in place to retain only events observed within the inclusive block
+    /// interval `[from_block, to_block]`, rebuilding `touched_contracts` and `nft_holdings`
+    /// causally without allocating duplicate map entries.
+    pub(crate) fn retain_block_range(&mut self, from_block: u64, to_block: u64) {
+        self.interactions
+            .retain(|inter| inter.block_number >= from_block && inter.block_number <= to_block);
+        self.touched_contracts.clear();
+        for inter in &self.interactions {
+            if inter.token_id.is_some() || is_dex_swap_event_name(inter.event_name) {
+                continue;
+            }
+            self.touched_contracts
+                .entry(inter.emitter)
+                .and_modify(|entry| {
+                    entry.1 = entry.1.min(inter.block_number);
+                    entry.2 = entry.2.max(inter.block_number);
+                })
+                .or_insert((inter.protocol, inter.block_number, inter.block_number));
+        }
+
+        self.nft_transfers
+            .retain(|ev| ev.block_number >= from_block && ev.block_number <= to_block);
+        self.nft_holdings.clear();
+        for &ev in &self.nft_transfers {
+            self.nft_holdings
+                .entry((ev.nfpm, ev.token_id))
+                .and_modify(|entry| {
+                    entry.1 = ev.held_after;
+                    entry.2 = entry.2.min(ev.block_number);
+                    entry.3 = entry.3.max(ev.block_number);
+                })
+                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+        }
+
+        self.erc20_transfer_meta
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+        self.protocol_legs
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+        self.dex_swaps
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+    }
+
+    /// Extracts the discovery-relevant slice (`interactions`, `touched_contracts`, `nft_holdings`,
+    /// `nft_transfers`) for `[from_block, to_block]` without duplicating cashflow matching tables.
+    pub(crate) fn for_discovery_range(&self, from_block: u64, to_block: u64) -> Self {
+        let mut interactions = Vec::new();
+        let mut touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)> = BTreeMap::new();
+        for inter in &self.interactions {
+            if inter.block_number < from_block || inter.block_number > to_block {
+                continue;
+            }
+            if inter.token_id.is_none() && !is_dex_swap_event_name(inter.event_name) {
+                touched_contracts
+                    .entry(inter.emitter)
+                    .and_modify(|entry| {
+                        entry.1 = entry.1.min(inter.block_number);
+                        entry.2 = entry.2.max(inter.block_number);
+                    })
+                    .or_insert((inter.protocol, inter.block_number, inter.block_number));
+            }
+            interactions.push(DiscoveredInteraction {
+                block_number: inter.block_number,
+                tx_hash: inter.tx_hash,
+                tx_index: inter.tx_index,
+                log_index: inter.log_index,
+                emitter: inter.emitter,
+                protocol: inter.protocol,
+                event_name: inter.event_name,
+                direction: inter.direction,
+                asset: inter.asset,
+                amount: inter.amount,
+                token_id: inter.token_id,
+            });
+        }
+
+        let mut nft_transfers = Vec::new();
+        let mut nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)> =
+            BTreeMap::new();
+        for &ev in &self.nft_transfers {
+            if ev.block_number < from_block || ev.block_number > to_block {
+                continue;
+            }
+            nft_transfers.push(ev);
+            nft_holdings
+                .entry((ev.nfpm, ev.token_id))
+                .and_modify(|entry| {
+                    entry.1 = ev.held_after;
+                    entry.2 = entry.2.min(ev.block_number);
+                    entry.3 = entry.3.max(ev.block_number);
+                })
+                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+        }
+
+        Self {
+            interactions,
+            touched_contracts,
+            nft_holdings,
+            nft_transfers,
+            erc20_transfer_meta: BTreeMap::new(),
+            protocol_legs: BTreeMap::new(),
+            dex_swaps: BTreeMap::new(),
+        }
+    }
 }
 
 /// Runs generalized, 100% RPC-only arbitrary-wallet position discovery across Top-50 protocols
@@ -3581,41 +3685,82 @@ fn extract_aave_v4_legs(
     }
 }
 
-async fn run_bounded_indexed<F, T>(
+struct BoundedIndexed<F, T> {
+    queued: std::collections::VecDeque<(usize, std::pin::Pin<Box<F>>)>,
+    active: Vec<(usize, std::pin::Pin<Box<F>>)>,
+    completed: Vec<(usize, T)>,
+}
+
+impl<F, T> Future for BoundedIndexed<F, T>
+where
+    T: Unpin,
+    F: Future<Output = Result<T, IndexerError>>,
+{
+    type Output = Result<Vec<T>, IndexerError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        loop {
+            let mut ready_item: Option<(usize, Result<T, IndexerError>)> = None;
+            for (pos, (_, fut)) in this.active.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    ready_item = Some((pos, res));
+                    break;
+                }
+            }
+            let Some((pos, res)) = ready_item else {
+                if this.active.is_empty() {
+                    let mut done = std::mem::take(&mut this.completed);
+                    done.sort_unstable_by_key(|(idx, _)| *idx);
+                    return std::task::Poll::Ready(Ok(done
+                        .into_iter()
+                        .map(|(_, val)| val)
+                        .collect()));
+                }
+                return std::task::Poll::Pending;
+            };
+            let (idx, _) = this.active.swap_remove(pos);
+            match res {
+                Ok(val) => this.completed.push((idx, val)),
+                Err(err) => return std::task::Poll::Ready(Err(err)),
+            }
+            if let Some(next_item) = this.queued.pop_front() {
+                this.active.push(next_item);
+            }
+        }
+    }
+}
+
+pub(crate) fn run_bounded_indexed<F, T>(
     concurrency: usize,
     futures: impl IntoIterator<Item = F>,
-) -> Result<Vec<T>, IndexerError>
+) -> impl Future<Output = Result<Vec<T>, IndexerError>>
 where
+    T: Unpin,
     F: Future<Output = Result<T, IndexerError>>,
 {
     let limit = concurrency.max(1);
-    let mut queued = futures.into_iter().enumerate();
-    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = queued
-        .by_ref()
-        .take(limit)
+    let mut queued: std::collections::VecDeque<(usize, std::pin::Pin<Box<F>>)> = futures
+        .into_iter()
+        .enumerate()
         .map(|(idx, fut)| (idx, Box::pin(fut)))
         .collect();
-    let mut completed: Vec<(usize, T)> = Vec::new();
-
-    while !active.is_empty() {
-        let (pos, res) = std::future::poll_fn(|cx| {
-            for (pos, (_, fut)) in active.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-                    return std::task::Poll::Ready((pos, res));
-                }
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-        let (idx, _) = active.swap_remove(pos);
-        completed.push((idx, res?));
-        if let Some((next_idx, next_fut)) = queued.next() {
-            active.push((next_idx, Box::pin(next_fut)));
+    let active_cap = limit.min(queued.len());
+    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(active_cap);
+    for _ in 0..active_cap {
+        if let Some(item) = queued.pop_front() {
+            active.push(item);
         }
     }
-
-    completed.sort_unstable_by_key(|(idx, _)| *idx);
-    Ok(completed.into_iter().map(|(_, val)| val).collect())
+    let total = active.len().saturating_add(queued.len());
+    BoundedIndexed {
+        queued,
+        active,
+        completed: Vec::with_capacity(total),
+    }
 }
 
 #[cfg(test)]

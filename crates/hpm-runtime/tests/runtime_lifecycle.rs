@@ -3088,3 +3088,250 @@ fn r3_ci_fallback_bytecodes_decode_and_match_canonical_guard_codehash() {
         "R3-CI: embedded MockERC20 fallback bytecode must be non-empty"
     );
 }
+
+#[test]
+fn analyze_wallet_history_shares_single_log_footprint_and_harmonizes_chunks() {
+    use alloy_sol_types::{SolCall, SolValue};
+    use hpm_rpc::multicall::{MULTICALL3_ADDRESS, Result3, aggregate3Call, getEthBalanceCall};
+    use serde_json::{Value, json};
+
+    let registry = load_workspace_registry();
+    let usdc = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let wallet = address!("0x5555555555555555555555555555555555554321");
+    let base_currency = AssetId::erc20(Chain::Base, usdc);
+    let base_ts: u64 = 1_830_000_000;
+    let start_block: u64 = 10_000;
+    let end_block: u64 = 30_000; // 20_000 blocks -> 4 chunks @ 5_000 vs 20 chunks @ default 1_000!
+    let log_calls = Arc::new(AtomicU64::new(0));
+    let log_calls_srv = Arc::clone(&log_calls);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+    let port = listener.local_addr().expect("local_addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+
+    let srv_thread = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp) else {
+                            break 0;
+                        };
+                        if n == 0 {
+                            break 0;
+                        }
+                        buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    if header_end == 0 {
+                        continue;
+                    }
+                    let head = String::from_utf8_lossy(buf.get(..header_end).unwrap_or(&[]));
+                    let clen = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end.saturating_add(clen) {
+                        let Ok(n) = stream.read(&mut tmp) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
+                    }
+                    let req: Value = serde_json::from_slice(buf.get(header_end..).unwrap_or(&[]))
+                        .unwrap_or_else(|_| json!({}));
+                    let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = req
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+
+                    let resp_val = match method {
+                        "eth_getBlockByNumber" => {
+                            let tag = params.first().and_then(Value::as_str).unwrap_or("0x0");
+                            let num = u64::from_str_radix(tag.trim_start_matches("0x"), 16)
+                                .unwrap_or(end_block);
+                            let hash = keccak256(num.to_be_bytes());
+                            let parent = keccak256(num.saturating_sub(1).to_be_bytes());
+                            let sr = keccak256((num + 1_000_000).to_be_bytes());
+                            let ts = base_ts + num.saturating_sub(start_block) * 2;
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "number": format!("{num:#x}"),
+                                    "hash": format!("{hash:#x}"),
+                                    "parentHash": format!("{parent:#x}"),
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "stateRoot": format!("{sr:#x}"),
+                                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "miner": "0x0000000000000000000000000000000000000000",
+                                    "mixHash": "0x4444444444444444444444444444444444444444444444444444444444444444",
+                                    "difficulty": "0x0",
+                                    "extraData": "0x",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x0",
+                                    "timestamp": format!("{ts:#x}"),
+                                    "baseFeePerGas": "0x3b9aca00",
+                                    "transactions": [],
+                                    "uncles": []
+                                }
+                            })
+                        }
+                        "eth_getLogs" => {
+                            log_calls_srv.fetch_add(1, Ordering::SeqCst);
+                            json!({ "jsonrpc": "2.0", "id": id, "result": [] })
+                        }
+                        "eth_getBalance" => {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": "0x0" })
+                        }
+                        "eth_call" => {
+                            let tx = params.first();
+                            let input_hex = tx
+                                .and_then(|t| t.get("input").or_else(|| t.get("data")))
+                                .and_then(Value::as_str)
+                                .unwrap_or("0x");
+                            let input =
+                                hex::decode(input_hex.trim_start_matches("0x")).unwrap_or_default();
+                            if let Ok(decoded) = aggregate3Call::abi_decode(&input) {
+                                let results: Vec<Result3> = decoded
+                                    .calls
+                                    .into_iter()
+                                    .map(|c| {
+                                        if c.target == MULTICALL3_ADDRESS
+                                            && c.callData.starts_with(&getEthBalanceCall::SELECTOR)
+                                        {
+                                            Result3 {
+                                                success: true,
+                                                returnData: U256::ZERO.abi_encode().into(),
+                                            }
+                                        } else {
+                                            Result3 {
+                                                success: true,
+                                                returnData: U256::from(1_000_000_000u64)
+                                                    .abi_encode()
+                                                    .into(),
+                                            }
+                                        }
+                                    })
+                                    .collect();
+                                let out = aggregate3Call::abi_encode_returns(&results);
+                                json!({ "jsonrpc": "2.0", "id": id, "result": format!("0x{}", hex::encode(out)) })
+                            } else {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": "0x" })
+                            }
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                    };
+                    let body = resp_val.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/8453")).expect("url");
+    let erpc = Arc::new(
+        ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                BTreeMap::from([(Chain::Base, url)]),
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::RequireErpcChainPath,
+            )
+            .expect("erpc cfg"),
+        )
+        .expect("erpc"),
+    );
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Arc::new(IndexerStore::open(tmp.path()).expect("store"));
+
+    let config = RuntimeConfig::strict_defaults(base_currency).expect("config");
+    let runtime = HpmRuntime::new(config, registry)
+        .with_erpc(erpc)
+        .with_indexer_store(store);
+
+    let mut disc = WalletDiscoveryRequest::new(Chain::Base, wallet, start_block, end_block);
+    disc.protocols = vec![ProtocolId::Weth];
+    disc.extra_tokens = vec![usdc];
+    disc.initial_log_chunk_size = 5_000;
+
+    let mut hist = WalletHistoryRequest::new(
+        Chain::Base,
+        wallet,
+        base_ts,
+        base_ts + (end_block - start_block) * 2,
+        CheckpointCadence::CustomIntervalSecs(10_000),
+        start_block..=end_block,
+        base_currency,
+    );
+    hist.protocols = vec![ProtocolId::Weth];
+    hist.extra_tokens = vec![usdc];
+    // Leave `hist.initial_log_chunk_size` at default (1_000) to verify harmonization to 5_000!
+    let mut pricing = hpm_indexer::HistoricalPricingTable::default();
+    pricing.default_by_token.insert(
+        usdc,
+        Known::Known(
+            hpm_indexer::AssetBasePrice::from_base_units_per_token(6, U256::from(1_000_000u64))
+                .expect("price"),
+        ),
+    );
+    hist.pricing = pricing;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let bundle = rt
+        .block_on(
+            runtime.analyze_wallet_history(&AnalyzeWalletHistoryRequest {
+                discovery: disc,
+                history: hist,
+                cost_basis_method: None,
+                max_stale_blocks: None,
+            }),
+        )
+        .expect("analyze_wallet_history");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_thread.join();
+
+    assert_eq!(bundle.history.checkpoints.len(), 5);
+    assert_ne!(bundle.csv, "");
+    assert_ne!(bundle.json, "");
+
+    // Previously: discovery ran 4 chunks * 5 topic batches = 20 eth_getLogs AND history ran
+    // 20 chunks * 5 topic batches = 100 eth_getLogs (= 120 eth_getLogs total!).
+    // With shared WalletLogFootprint + chunk harmonization: strictly ONE 5k-chunk scan (<= 25)!
+    let total_logs = log_calls.load(Ordering::SeqCst);
+    assert!(
+        total_logs <= 25,
+        "shared WalletLogFootprint + chunk harmonization must eliminate duplicate/1k log scans, got {total_logs}"
+    );
+}
