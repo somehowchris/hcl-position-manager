@@ -207,10 +207,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Run cargo-deny check
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
         with:
-          command: check
+          tool: cargo-deny
+      - name: Restore cargo-deny Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/advisory-dbs
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: cargo-deny-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-deny-${{ runner.os }}-
+      - name: Run cargo-deny check
+        run: |
+          set -euo pipefail
+          cargo-deny --version
+          cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features check
 
   solidity-foundry:
     name: Solidity Guard Build & Fuzz Tests (Foundry)
