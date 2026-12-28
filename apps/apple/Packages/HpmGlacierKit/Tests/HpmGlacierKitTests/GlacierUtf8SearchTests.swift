@@ -6,7 +6,7 @@ final class GlacierUtf8SearchTests: XCTestCase {
     private func makeRows(count: Int) -> [FleetPositionRow] {
         let protocols = ["Aave v3", "Aerodrome", "Morpho Blue", "Pendle v4", "Uniswap v4", "Curve NG"]
         let chains = ["Ethereum", "Base", "Optimism", "Arbitrum"]
-        let assets = ["WETH/USDC", "wstETH/ETH", "cbBTC/USDC", "PT-wstETH", "Café Vault"]
+        let assets = ["WETH/USDC", "wstETH/ETH", "cbBTC/USDC", "PT-wstETH", "Café Vault", "Cafe\u{301} Vault"]
         return (0..<count).map { i in
             let name: String
             if i == count - 3 {
@@ -63,6 +63,12 @@ final class GlacierUtf8SearchTests: XCTestCase {
             "zzzz_none",
             "café",
             "CAFÉ",
+            "cafe",
+            "CAFE",
+            "cafe\u{301}",
+            "e",
+            "E",
+            "vault",
             "kelvin",
             "istanbul",
         ]
@@ -107,5 +113,112 @@ final class GlacierUtf8SearchTests: XCTestCase {
         XCTAssertTrue(GlacierUtf8Query("kelvin").matches("\u{212A}elvin"))
         XCTAssertTrue(GlacierUtf8Query("CAFÉ").matches("Café Vault"))
         XCTAssertFalse(GlacierUtf8Query("longer_than_haystack").matches("short"))
+    }
+
+    func testDecomposedUnicodeMatchesSwiftReferenceSemanticsExactly() {
+        let decomposed = "Cafe\u{301} Vault"
+        let precomposed = "Café Vault"
+        let trailingDecomposed = "Vault Cafe\u{301}"
+
+        // Decomposed and precomposed forms must agree identically with String.lowercased().contains(...)
+        XCTAssertFalse(GlacierUtf8Query("cafe").matches(decomposed))
+        XCTAssertFalse(GlacierUtf8Query("CAFE").matches(decomposed))
+        XCTAssertFalse(GlacierUtf8Query("e").matches(decomposed))
+        XCTAssertFalse(GlacierUtf8Query("E").matches(decomposed))
+
+        XCTAssertFalse(GlacierUtf8Query("cafe").matches(precomposed))
+        XCTAssertFalse(GlacierUtf8Query("CAFE").matches(precomposed))
+        XCTAssertFalse(GlacierUtf8Query("e").matches(precomposed))
+        XCTAssertFalse(GlacierUtf8Query("E").matches(precomposed))
+
+        XCTAssertTrue(GlacierUtf8Query("café").matches(decomposed))
+        XCTAssertTrue(GlacierUtf8Query("CAFÉ").matches(decomposed))
+        XCTAssertTrue(GlacierUtf8Query("cafe\u{301}").matches(precomposed))
+        XCTAssertTrue(GlacierUtf8Query("vault").matches(decomposed))
+        XCTAssertTrue(GlacierUtf8Query("vault").matches(trailingDecomposed))
+        XCTAssertFalse(GlacierUtf8Query("cafe").matches(trailingDecomposed))
+        XCTAssertFalse(GlacierUtf8Query("ab").matches("ab\u{301}c"))
+
+        let haystacks = [
+            decomposed,
+            precomposed,
+            trailingDecomposed,
+            "ab\u{301}c",
+            "A\u{301}B",
+            "Pure ASCII Vault",
+            "\u{212A}elvin Pool",
+            "İstanbul Vault",
+        ]
+        let probeQueries = [
+            "cafe", "CAFE", "café", "CAFÉ", "cafe\u{301}",
+            "e", "E", "a", "ab", "vault", "kelvin", "istanbul",
+        ]
+        for h in haystacks {
+            for q in probeQueries {
+                let expected = h.lowercased().contains(q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                let actual = GlacierUtf8Query(q).matches(h)
+                XCTAssertEqual(actual, expected, "Unicode parity mismatch for haystack='\(h)' query='\(q)'")
+            }
+        }
+
+        // Verify row-level Mac Command Palette and iOS Search parity for decomposed vs precomposed names.
+        // Use protocol/chain names without "e" so single-character query "e" exercises `name` directly.
+        let decomposedRow = FleetPositionRow(
+            id: "pos-decomposed",
+            name: decomposed,
+            protocolName: "Morpho",
+            chainName: "OP",
+            holderShort: "0x1111…2222",
+            markUnits: 1_000_000,
+            realizableUnits: 995_000,
+            delta24hUnits: 1_200,
+            exitGapBps: 12,
+            healthFactorBps: 0,
+            statusSymbol: .finalSealed,
+            statusLabel: "Nominal",
+            needsAttention: false,
+            attentionReason: nil
+        )
+        let precomposedRow = FleetPositionRow(
+            id: "pos-precomposed",
+            name: precomposed,
+            protocolName: "Morpho",
+            chainName: "OP",
+            holderShort: "0x1111…2222",
+            markUnits: 1_000_000,
+            realizableUnits: 995_000,
+            delta24hUnits: 1_200,
+            exitGapBps: 12,
+            healthFactorBps: 0,
+            statusSymbol: .finalSealed,
+            statusLabel: "Nominal",
+            needsAttention: false,
+            attentionReason: nil
+        )
+
+        for q in ["cafe", "CAFE", "café", "CAFÉ", "cafe\u{301}", "e", "vault"] {
+            let query = GlacierUtf8Query(q)
+            let expectedIos = q == "café" || q == "CAFÉ" || q == "cafe\u{301}" || q == "vault"
+            XCTAssertEqual(
+                query.matchesFleetSearchRow(decomposedRow),
+                expectedIos,
+                "iOS decomposed mismatch for query='\(q)'"
+            )
+            XCTAssertEqual(
+                query.matchesFleetSearchRow(precomposedRow),
+                expectedIos,
+                "iOS precomposed mismatch for query='\(q)'"
+            )
+            XCTAssertEqual(
+                query.matchesMacPalettePositionRow(decomposedRow),
+                expectedIos,
+                "Mac decomposed mismatch for query='\(q)'"
+            )
+            XCTAssertEqual(
+                query.matchesMacPalettePositionRow(precomposedRow),
+                expectedIos,
+                "Mac precomposed mismatch for query='\(q)'"
+            )
+        }
     }
 }

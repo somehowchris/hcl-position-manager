@@ -106,30 +106,46 @@ public struct GlacierUtf8Query: Sendable, Equatable {
         let hLen = utf8.count
         if hLen < nLen { return false }
 
-        var sawNonAscii = false
         var i = utf8.startIndex
-        var remaining = hLen
 
         if nLen == 1 {
             while i < utf8.endIndex {
                 let b = utf8[i]
-                if b == firstLo || b == firstHi { return true }
-                if b >= 0x80 { sawNonAscii = true }
+                if b >= 0x80 {
+                    return haystack.lowercased().contains(needleLowerString)
+                }
+                if b == firstLo || b == firstHi {
+                    // Gate byte-level hit strictly on pure-ASCII haystack so decomposed Unicode
+                    // (e.g. "Cafe\u{301} Vault" vs "e") uses exact Swift grapheme-cluster semantics.
+                    var tail = utf8.index(after: i)
+                    while tail < utf8.endIndex {
+                        if utf8[tail] >= 0x80 {
+                            return haystack.lowercased().contains(needleLowerString)
+                        }
+                        tail = utf8.index(after: tail)
+                    }
+                    return true
+                }
                 i = utf8.index(after: i)
             }
-            return sawNonAscii && haystack.lowercased().contains(needleLowerString)
+            return false
         }
 
+        var remaining = hLen
         while remaining >= nLen {
             let b0 = utf8[i]
-            if b0 >= 0x80 { sawNonAscii = true }
+            if b0 >= 0x80 {
+                return haystack.lowercased().contains(needleLowerString)
+            }
             if b0 == firstLo || b0 == firstHi {
                 var k = utf8.index(after: i)
                 var j = 1
                 var allMatched = true
                 while j < nLen {
                     let hb = utf8[k]
-                    if hb >= 0x80 { sawNonAscii = true }
+                    if hb >= 0x80 {
+                        return haystack.lowercased().contains(needleLowerString)
+                    }
                     let folded: UInt8 = (hb >= 0x41 && hb <= 0x5A) ? (hb &+ 32) : hb
                     if folded != needleLowerBytes[j] {
                         allMatched = false
@@ -138,21 +154,29 @@ public struct GlacierUtf8Query: Sendable, Equatable {
                     k = utf8.index(after: k)
                     j &+= 1
                 }
-                if allMatched { return true }
+                if allMatched {
+                    // Every byte before `k` is already verified < 0x80. Verify the remaining
+                    // suffix is also pure ASCII before accepting a byte-level hit, preserving
+                    // exact Swift String semantics on decomposed Unicode (e.g. "Cafe\u{301}" vs "cafe").
+                    while k < utf8.endIndex {
+                        if utf8[k] >= 0x80 {
+                            return haystack.lowercased().contains(needleLowerString)
+                        }
+                        k = utf8.index(after: k)
+                    }
+                    return true
+                }
             }
             i = utf8.index(after: i)
             remaining &-= 1
         }
 
-        if !sawNonAscii {
-            while i < utf8.endIndex {
-                if utf8[i] >= 0x80 {
-                    sawNonAscii = true
-                    break
-                }
-                i = utf8.index(after: i)
+        while i < utf8.endIndex {
+            if utf8[i] >= 0x80 {
+                return haystack.lowercased().contains(needleLowerString)
             }
+            i = utf8.index(after: i)
         }
-        return sawNonAscii && haystack.lowercased().contains(needleLowerString)
+        return false
     }
 }
