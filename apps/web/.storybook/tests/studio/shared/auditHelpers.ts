@@ -82,7 +82,10 @@ export async function runStrictAxeAudit(page: Page) {
               };
             }
           ).axe;
-          return axe.run(document, { runOnly: { type: "tag", values: tags } });
+          // Only violations are asserted. Keep passing nodes in the browser instead
+          // of serializing the whole document's audit over Playwright on every run.
+          const { violations } = await axe.run(document, { runOnly: { type: "tag", values: tags } });
+          return { violations };
         }, [...STRICT_AXE_TAGS]);
         expect(audit.violations).toEqual([]);
         return audit;
