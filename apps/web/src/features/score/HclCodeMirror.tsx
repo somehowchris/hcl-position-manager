@@ -95,6 +95,19 @@ const NUMBER_MARK = Decoration.mark({
 const COMMENT_MARK = Decoration.mark({
   attributes: { style: "color: var(--ink-2);" },
 });
+const DIAG_ERROR_MARK = Decoration.mark({
+  attributes: {
+    style:
+      "text-decoration: underline wavy var(--ember-ink); background: var(--ember-wash);",
+  },
+});
+const DIAG_WARNING_MARK = Decoration.mark({
+  attributes: {
+    style:
+      "text-decoration: underline dotted var(--saffron-ink); background: var(--saffron-wash);",
+  },
+});
+const FOCUS_LINE_MARK = Decoration.line({ class: "cm-focus-target" });
 
 const HCL_TOKEN_RE = /"(?:\\.|[^"\\])*"|\b[a-zA-Z_][a-zA-Z0-9_]*\b|\b\d+(?:\.\d+)?\b/g;
 
@@ -255,38 +268,202 @@ const monochromeHclPlugin = ViewPlugin.fromClass(
   { decorations: (v) => v.decorations },
 );
 
+export interface IndexedDiagnostic {
+  readonly line: number;
+  readonly colOffset: number;
+  readonly length: number;
+  readonly isError: boolean;
+  readonly order: number;
+}
+
+/**
+ * Pre-sorts diagnostics once per diagnostic snapshot by `(clampedMinLine, colOffset, order)` so
+ * viewport-scoped decoration updates can slice only visible windows via binary search while
+ * preserving exact tie-break order on equal start offsets (including `line < 1` clamping to line 1).
+ */
+export function indexDiagnosticsForViewport(
+  diagnostics: readonly HclDiagnosticItem[],
+): readonly IndexedDiagnostic[] {
+  const n = diagnostics.length;
+  if (n === 0) return [];
+  const indexed: IndexedDiagnostic[] = [];
+  let alreadySorted = true;
+  let prevLine = Number.NEGATIVE_INFINITY;
+  let prevColOffset = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < n; i++) {
+    const d = diagnostics[i]!;
+    const line = d.line < 1 ? 1 : d.line;
+    const colOffset = Math.max(0, d.col - 1);
+    if (line < prevLine || (line === prevLine && colOffset < prevColOffset)) {
+      alreadySorted = false;
+    }
+    prevLine = line;
+    prevColOffset = colOffset;
+    indexed.push({
+      line,
+      colOffset,
+      length: d.length,
+      isError: d.severity === "error",
+      order: i,
+    });
+  }
+  if (!alreadySorted) {
+    indexed.sort((a, b) => a.line - b.line || a.colOffset - b.colOffset || a.order - b.order);
+  }
+  return indexed;
+}
+
+function lowerBoundDiagnosticLine(
+  sorted: readonly IndexedDiagnostic[],
+  targetLine: number,
+): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]!.line < targetLine) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function upperBoundDiagnosticLine(
+  sorted: readonly IndexedDiagnostic[],
+  targetLine: number,
+): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]!.line <= targetLine) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * Builds diagnostic underline decorations strictly for the given ascending buffered line
+ * windows in `O(log D + visible_D)` using static marks and `RangeSetBuilder`, preserving
+ * exact out-of-bounds line clamping parity with full-document decoration computation.
+ */
+export function buildDiagnosticDecorationsForWindows(
+  doc: Text,
+  indexed: readonly IndexedDiagnostic[],
+  windows: readonly LineWindow[],
+): DecorationSet {
+  const total = indexed.length;
+  if (total === 0 || windows.length === 0 || doc.lines <= 0) {
+    return Decoration.none;
+  }
+  const maxLine = doc.lines;
+  const allLinesInBounds = indexed[0]!.line >= 1 && indexed[total - 1]!.line <= maxLine;
+
+  if (allLinesInBounds) {
+    const builder = new RangeSetBuilder<Decoration>();
+    let cachedLineNo = -1;
+    let cachedLine: { readonly from: number; readonly to: number } | null = null;
+
+    for (const win of windows) {
+      const startIdx = win.fromLine <= 1 ? 0 : lowerBoundDiagnosticLine(indexed, win.fromLine);
+      const endIdx = win.toLine >= maxLine ? total : upperBoundDiagnosticLine(indexed, win.toLine);
+      for (let i = startIdx; i < endIdx; i++) {
+        const d = indexed[i]!;
+        if (d.line !== cachedLineNo) {
+          cachedLine = doc.line(d.line);
+          cachedLineNo = d.line;
+        }
+        const line = cachedLine!;
+        const from = Math.min(line.from + d.colOffset, line.to);
+        const to = Math.min(Math.max(from + 1, from + d.length), line.to);
+        if (from < to) {
+          builder.add(from, to, d.isError ? DIAG_ERROR_MARK : DIAG_WARNING_MARK);
+        }
+      }
+    }
+    return builder.finish();
+  }
+
+  // Fallback when any diagnostic carries `line > doc.lines` that clamps onto `maxLine`
+  // and could invert column or original-input tie-break ordering on the final line.
+  const entries: { readonly from: number; readonly to: number; readonly order: number; readonly isError: boolean }[] = [];
+  let cachedLineNo = -1;
+  let cachedLine: { readonly from: number; readonly to: number } | null = null;
+  for (const win of windows) {
+    const startIdx = win.fromLine <= 1 ? 0 : lowerBoundDiagnosticLine(indexed, win.fromLine);
+    const endIdx = win.toLine >= maxLine ? total : upperBoundDiagnosticLine(indexed, win.toLine);
+    for (let i = startIdx; i < endIdx; i++) {
+      const d = indexed[i]!;
+      const safeLine = d.line > maxLine ? maxLine : d.line;
+      if (safeLine !== cachedLineNo) {
+        cachedLine = doc.line(safeLine);
+        cachedLineNo = safeLine;
+      }
+      const line = cachedLine!;
+      const from = Math.min(line.from + d.colOffset, line.to);
+      const to = Math.min(Math.max(from + 1, from + d.length), line.to);
+      if (from < to) {
+        entries.push({ from, to, order: d.order, isError: d.isError });
+      }
+    }
+  }
+  if (entries.length === 0) return Decoration.none;
+  entries.sort((a, b) => a.from - b.from || a.order - b.order);
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const e of entries) {
+    builder.add(e.from, e.to, e.isError ? DIAG_ERROR_MARK : DIAG_WARNING_MARK);
+  }
+  return builder.finish();
+}
+
+export function needsDiagnosticWindowRebuild(
+  update: Pick<ViewUpdate, "docChanged" | "viewportChanged" | "geometryChanged">,
+  doc: Text,
+  visibleRanges: readonly { readonly from: number; readonly to: number }[],
+  builtWindows: readonly LineWindow[],
+): boolean {
+  if (update.docChanged) return true;
+  if (!update.viewportChanged && !update.geometryChanged) return false;
+  return !visibleRangesCoveredByWindows(doc, visibleRanges, builtWindows);
+}
+
 function buildDiagnosticPlugin(diagnostics: readonly HclDiagnosticItem[]) {
+  const indexed = indexDiagnosticsForViewport(diagnostics);
   return ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
+      builtWindows: LineWindow[];
+
       constructor(view: EditorView) {
-        this.decorations = this.compute(view);
+        if (indexed.length === 0) {
+          this.builtWindows = [];
+          this.decorations = Decoration.none;
+        } else {
+          this.builtWindows = computeBufferedLineWindows(view.state.doc, view.visibleRanges);
+          this.decorations = buildDiagnosticDecorationsForWindows(
+            view.state.doc,
+            indexed,
+            this.builtWindows,
+          );
+        }
       }
+
       update(update: ViewUpdate) {
-        if (update.docChanged) {
-          this.decorations = this.compute(update.view);
+        if (indexed.length === 0) return;
+        if (
+          needsDiagnosticWindowRebuild(
+            update,
+            update.state.doc,
+            update.view.visibleRanges,
+            this.builtWindows,
+          )
+        ) {
+          this.builtWindows = computeBufferedLineWindows(update.state.doc, update.view.visibleRanges);
+          this.decorations = buildDiagnosticDecorationsForWindows(
+            update.state.doc,
+            indexed,
+            this.builtWindows,
+          );
         }
-      }
-      compute(view: EditorView): DecorationSet {
-        const decos: { from: number; to: number; deco: Decoration }[] = [];
-        for (const d of diagnostics) {
-          const safeLine = Math.min(Math.max(1, d.line), view.state.doc.lines);
-          const line = view.state.doc.line(safeLine);
-          const from = Math.min(line.from + Math.max(0, d.col - 1), line.to);
-          const to = Math.min(Math.max(from + 1, from + d.length), line.to);
-          if (from < to) {
-            const underline =
-              d.severity === "error"
-                ? "text-decoration: underline wavy var(--ember-ink); background: var(--ember-wash);"
-                : "text-decoration: underline dotted var(--saffron-ink); background: var(--saffron-wash);";
-            decos.push({
-              from,
-              to,
-              deco: Decoration.mark({ attributes: { style: underline } }),
-            });
-          }
-        }
-        return Decoration.set(decos.map((x) => x.deco.range(x.from, x.to)), true);
       }
     },
     { decorations: (v) => v.decorations },
@@ -340,7 +517,7 @@ function buildFocusLinePlugin(focusLine: number | null) {
           return Decoration.none;
         }
         const line = view.state.doc.line(focusLine);
-        return Decoration.set([Decoration.line({ class: "cm-focus-target" }).range(line.from)]);
+        return Decoration.set([FOCUS_LINE_MARK.range(line.from)]);
       }
     },
     { decorations: (v) => v.decorations },
