@@ -2397,9 +2397,10 @@ impl HpmRuntime {
             }
             (None, Some(bundle)) => {
                 // `fetch_pinned_gas_quote` and `compiled_bundle_route_request` both perform
-                // independent read-only RPCs pinned to `header`; overlap them and preserve
-                // `gas_quote` error precedence.
-                let (gas_quote_res, route_res) = Box::pin(join2(
+                // independent read-only RPCs pinned to `header`; overlap them while
+                // short-circuiting immediately on gas-quote failure and preserving gas-quote
+                // error precedence.
+                Box::pin(try_join2_primary(
                     req.rpc.fetch_pinned_gas_quote(header),
                     compiled_bundle_route_request(
                         req.program,
@@ -2409,8 +2410,7 @@ impl HpmRuntime {
                         req.simulation,
                     ),
                 ))
-                .await;
-                (gas_quote_res?, route_res?)
+                .await?
             }
             (None, None) => {
                 let _ = req.rpc.fetch_pinned_gas_quote(header).await?;
@@ -2705,32 +2705,42 @@ async fn pinned_token_balance_with_calldata(
     Ok(U256::from_be_slice(&raw))
 }
 
-/// Polls two independent futures concurrently to completion without extra heap allocation.
-async fn join2<F1, F2>(f1: F1, f2: F2) -> (F1::Output, F2::Output)
+/// Polls two fallible futures concurrently while preserving strict left-hand error precedence:
+/// - If `primary` resolves to `Err(e)`, short-circuits immediately and drops `secondary`.
+/// - If `secondary` resolves first (with `Ok` or `Err`), waits for `primary` so `primary`'s
+///   error always takes precedence over `secondary`'s error.
+async fn try_join2_primary<F1, F2, T1, T2, E1, E2>(
+    primary: F1,
+    secondary: F2,
+) -> Result<(T1, T2), E2>
 where
-    F1: Future,
-    F2: Future,
+    F1: Future<Output = Result<T1, E1>>,
+    F2: Future<Output = Result<T2, E2>>,
+    E2: From<E1>,
 {
-    let mut f1 = std::pin::pin!(f1);
-    let mut f2 = std::pin::pin!(f2);
-    let mut out1: Option<F1::Output> = None;
-    let mut out2: Option<F2::Output> = None;
+    let mut primary = std::pin::pin!(primary);
+    let mut secondary = std::pin::pin!(secondary);
+    let mut primary_ok: Option<T1> = None;
+    let mut secondary_res: Option<Result<T2, E2>> = None;
     poll_fn(|cx| {
-        if out1.is_none()
-            && let Poll::Ready(v) = f1.as_mut().poll(cx)
+        if primary_ok.is_none()
+            && let Poll::Ready(res1) = primary.as_mut().poll(cx)
         {
-            out1 = Some(v);
+            match res1 {
+                Ok(v1) => primary_ok = Some(v1),
+                Err(err) => return Poll::Ready(Err(E2::from(err))),
+            }
         }
-        if out2.is_none()
-            && let Poll::Ready(v) = f2.as_mut().poll(cx)
+        if secondary_res.is_none()
+            && let Poll::Ready(res2) = secondary.as_mut().poll(cx)
         {
-            out2 = Some(v);
+            secondary_res = Some(res2);
         }
-        if out1.is_some()
-            && out2.is_some()
-            && let (Some(v1), Some(v2)) = (out1.take(), out2.take())
+        if primary_ok.is_some()
+            && secondary_res.is_some()
+            && let (Some(v1), Some(res2)) = (primary_ok.take(), secondary_res.take())
         {
-            return Poll::Ready((v1, v2));
+            return Poll::Ready(res2.map(|v2| (v1, v2)));
         }
         Poll::Pending
     })
@@ -2769,16 +2779,6 @@ where
     poll_fn(|cx| {
         let mut cursor = 0;
         while cursor < active.len() {
-            // Once an error at index `err_idx` is recorded, any in-flight future at a
-            // strictly higher index cannot change the lowest-index error outcome; drop it
-            // immediately instead of waiting on its latency.
-            if let Some((err_idx, _)) = first_error.as_ref()
-                && active.get(cursor).is_some_and(|(idx, _)| idx > err_idx)
-            {
-                let _ = active.swap_remove(cursor);
-                continue;
-            }
-
             let poll_res = match active.get_mut(cursor) {
                 Some((_, fut)) => fut.as_mut().poll(cx),
                 None => break,
@@ -2809,13 +2809,26 @@ where
                     {
                         first_error = Some((idx, err));
                     }
+                    if let Some((best_idx, _)) = first_error.as_ref() {
+                        let cutoff = *best_idx;
+                        // Drop any in-flight futures strictly after `cutoff` immediately; only
+                        // earlier indices can supersede `first_error`. Retain preserves relative
+                        // order so unpolled entries at `>= cursor` are never swapped behind
+                        // `cursor`.
+                        let mut removed_before_cursor = 0usize;
+                        let mut pos = 0usize;
+                        active.retain(|(aid, _)| {
+                            let keep = *aid < cutoff;
+                            if !keep && pos < cursor {
+                                removed_before_cursor = removed_before_cursor.saturating_add(1);
+                            }
+                            pos = pos.saturating_add(1);
+                            keep
+                        });
+                        cursor = cursor.saturating_sub(removed_before_cursor);
+                    }
                 }
             }
-        }
-
-        if let Some((err_idx, _)) = first_error.as_ref() {
-            let err_idx = *err_idx;
-            active.retain(|(idx, _)| *idx < err_idx);
         }
 
         if active.is_empty() {
@@ -4070,5 +4083,323 @@ mod tests {
         )
         .await;
         assert_eq!(err_res, Err(200));
+    }
+
+    #[tokio::test]
+    async fn try_join2_primary_short_circuits_on_gas_quote_error_and_preserves_precedence() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // 1. Immediate gas-quote error short-circuits without awaiting a permanently pending route
+        //    future and drops it immediately without even polling it.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let route_polled = Arc::new(AtomicBool::new(false));
+        let guard = DropGuard(Arc::clone(&dropped));
+        let route_fut = {
+            let route_polled = Arc::clone(&route_polled);
+            async move {
+                let _guard = guard;
+                route_polled.store(true, Ordering::Release);
+                std::future::pending::<Result<usize, &'static str>>().await
+            }
+        };
+        let immediate = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::try_join2_primary(async { Err::<usize, _>("gas_err") }, route_fut),
+        )
+        .await;
+        assert_eq!(immediate, Ok(Err("gas_err")));
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "pending route future must be dropped immediately on gas_quote failure"
+        );
+        assert!(
+            !route_polled.load(Ordering::Acquire),
+            "route future should not even start when gas_quote fails immediately"
+        );
+
+        // 2. Gas-quote failing after yielding once cancels an already-polled pending route future.
+        let dropped_in_flight = Arc::new(AtomicBool::new(false));
+        let in_flight_polled = Arc::new(AtomicBool::new(false));
+        let in_flight_guard = DropGuard(Arc::clone(&dropped_in_flight));
+        let in_flight_route = {
+            let in_flight_polled = Arc::clone(&in_flight_polled);
+            async move {
+                let _guard = in_flight_guard;
+                in_flight_polled.store(true, Ordering::Release);
+                std::future::pending::<Result<usize, &'static str>>().await
+            }
+        };
+        let delayed_gas_err = async {
+            tokio::task::yield_now().await;
+            Err::<usize, _>("gas_err_delayed")
+        };
+        let delayed = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::try_join2_primary(delayed_gas_err, in_flight_route),
+        )
+        .await;
+        assert_eq!(delayed, Ok(Err("gas_err_delayed")));
+        assert!(
+            in_flight_polled.load(Ordering::Acquire),
+            "route future must overlap concurrently while gas_quote is in flight"
+        );
+        assert!(
+            dropped_in_flight.load(Ordering::Acquire),
+            "in-flight route future must be dropped when gas_quote fails"
+        );
+
+        // 3. Route failing first still waits for gas_quote so gas_quote error precedence holds.
+        let both_fail = super::try_join2_primary(
+            async {
+                tokio::task::yield_now().await;
+                Err::<usize, _>("gas_err_wins")
+            },
+            async { Err::<usize, _>("route_err_loses") },
+        )
+        .await;
+        assert_eq!(both_fail, Err("gas_err_wins"));
+
+        // 4. Route failing first propagates when gas_quote succeeds.
+        let route_only_fail = super::try_join2_primary(
+            async {
+                tokio::task::yield_now().await;
+                Ok::<usize, &'static str>(42)
+            },
+            async { Err::<usize, _>("route_err") },
+        )
+        .await;
+        assert_eq!(route_only_fail, Err("route_err"));
+
+        // 5. Route succeeding first still yields gas_quote error when gas_quote fails.
+        let gas_only_fail = super::try_join2_primary(
+            async {
+                tokio::task::yield_now().await;
+                Err::<usize, _>("gas_err")
+            },
+            async { Ok::<usize, &'static str>(99) },
+        )
+        .await;
+        assert_eq!(gas_only_fail, Err("gas_err"));
+
+        // 6. Both succeeding returns both outputs.
+        let both_ok = super::try_join2_primary(async { Ok::<usize, &'static str>(42) }, async {
+            Ok::<usize, &'static str>(99)
+        })
+        .await;
+        assert_eq!(both_ok, Ok((42, 99)));
+    }
+
+    #[derive(Clone, Copy)]
+    enum JoinTestScript {
+        OkAt(u8),
+        ErrAt(u8),
+        ForeverPending,
+    }
+
+    struct SteppedJoinFuture {
+        idx: usize,
+        script: JoinTestScript,
+        step: std::rc::Rc<std::cell::Cell<u8>>,
+        active_now: std::rc::Rc<std::cell::Cell<usize>>,
+        peak_active: std::rc::Rc<std::cell::Cell<usize>>,
+        started: bool,
+    }
+
+    impl Drop for SteppedJoinFuture {
+        fn drop(&mut self) {
+            if self.started {
+                self.active_now.set(self.active_now.get().saturating_sub(1));
+            }
+        }
+    }
+
+    impl Future for SteppedJoinFuture {
+        type Output = Result<usize, usize>;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            if !self.started {
+                self.started = true;
+                let now = self.active_now.get().saturating_add(1);
+                self.active_now.set(now);
+                if now > self.peak_active.get() {
+                    self.peak_active.set(now);
+                }
+            }
+            let cur = self.step.get();
+            match self.script {
+                JoinTestScript::OkAt(ready) if cur >= ready => {
+                    std::task::Poll::Ready(Ok(self.idx.saturating_mul(10)))
+                }
+                JoinTestScript::ErrAt(ready) if cur >= ready => {
+                    std::task::Poll::Ready(Err(self.idx))
+                }
+                JoinTestScript::OkAt(_)
+                | JoinTestScript::ErrAt(_)
+                | JoinTestScript::ForeverPending => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn try_join_ordered_bounded_seven_item_pruning_repro_resolves_immediately() {
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        let make_wave = || {
+            let step = std::rc::Rc::new(std::cell::Cell::new(0u8));
+            let active_now = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let peak_active = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            [
+                JoinTestScript::OkAt(0),
+                JoinTestScript::OkAt(0),
+                JoinTestScript::OkAt(0),
+                JoinTestScript::OkAt(0),
+                JoinTestScript::ErrAt(0),
+                JoinTestScript::ForeverPending,
+                JoinTestScript::ForeverPending,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(move |(idx, script)| SteppedJoinFuture {
+                idx,
+                script,
+                step: std::rc::Rc::clone(&step),
+                active_now: std::rc::Rc::clone(&active_now),
+                peak_active: std::rc::Rc::clone(&peak_active),
+                started: false,
+            })
+        };
+
+        let mut single_poll_fut = Box::pin(super::try_join_ordered_bounded(
+            super::MAX_CONCURRENT_BALANCE_FALLBACKS,
+            make_wave(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            single_poll_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(4)),
+            "7-item cancellation wave must poll moved survivors and resolve Err(4) in one poll"
+        );
+
+        let timed = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::try_join_ordered_bounded(super::MAX_CONCURRENT_BALANCE_FALLBACKS, make_wave()),
+        )
+        .await;
+        assert_eq!(timed, Ok(Err(4)));
+    }
+
+    #[test]
+    fn try_join_ordered_bounded_randomized_permutations_preserve_order_and_never_stall() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::task::{Context, Poll, Waker};
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut cx = Context::from_waker(Waker::noop());
+        for case in 0..400usize {
+            let len = usize::try_from(next_u64() % 20)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let concurrency = usize::try_from(next_u64() % 16)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let mut scripts = Vec::with_capacity(len);
+            let mut earliest_err: Option<usize> = None;
+
+            for idx in 0..len {
+                let roll = next_u64() % 100;
+                let ready_step = u8::try_from(next_u64() % 4).unwrap_or(0);
+                let script = if earliest_err.is_some() && roll < 35 {
+                    JoinTestScript::ForeverPending
+                } else if roll < 65 {
+                    JoinTestScript::OkAt(ready_step)
+                } else {
+                    if earliest_err.is_none() {
+                        earliest_err = Some(idx);
+                    }
+                    JoinTestScript::ErrAt(ready_step)
+                };
+                scripts.push(script);
+            }
+
+            let expected: Result<Vec<usize>, usize> = earliest_err.map_or_else(
+                || Ok((0..len).map(|idx| idx.saturating_mul(10)).collect()),
+                Err,
+            );
+            let prefix_len = earliest_err.map_or(scripts.len(), |idx| idx.saturating_add(1));
+            let required_step = scripts
+                .iter()
+                .take(prefix_len)
+                .filter_map(|s| match *s {
+                    JoinTestScript::OkAt(r) | JoinTestScript::ErrAt(r) => Some(r),
+                    JoinTestScript::ForeverPending => None,
+                })
+                .max()
+                .unwrap_or(0);
+
+            let step = Rc::new(Cell::new(0u8));
+            let active_now = Rc::new(Cell::new(0usize));
+            let peak_active = Rc::new(Cell::new(0usize));
+            let futs = scripts
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(idx, script)| SteppedJoinFuture {
+                    idx,
+                    script,
+                    step: Rc::clone(&step),
+                    active_now: Rc::clone(&active_now),
+                    peak_active: Rc::clone(&peak_active),
+                    started: false,
+                });
+
+            let mut join_fut = Box::pin(super::try_join_ordered_bounded(concurrency, futs));
+            let mut result = None;
+            for cur_step in 0..=4u8 {
+                step.set(cur_step);
+                if let Poll::Ready(res) = join_fut.as_mut().poll(&mut cx) {
+                    result = Some((cur_step, res));
+                    break;
+                }
+                assert!(
+                    cur_step < required_step,
+                    "case {case} (len={len}, concurrency={concurrency}): stalled at step {cur_step} >= required_step {required_step}"
+                );
+            }
+
+            assert_eq!(
+                result,
+                Some((required_step, expected)),
+                "case {case} (len={len}, concurrency={concurrency}) resolved unexpectedly"
+            );
+            assert!(
+                peak_active.get() <= concurrency,
+                "case {case}: peak concurrency {} exceeded limit {concurrency}",
+                peak_active.get()
+            );
+            drop(join_fut);
+            assert_eq!(active_now.get(), 0, "case {case}: leaked active futures");
+        }
     }
 }
