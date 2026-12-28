@@ -358,11 +358,7 @@ impl<'a> Tokenizer<'a> {
             } else if body.starts_with(b"->") {
                 6
             } else {
-                [&b"-->"[..], b"--!>"]
-                    .iter()
-                    .filter_map(|end| find(body, end).map(|at| at.saturating_add(end.len())))
-                    .min()
-                    .map_or(rest.len(), |end| end.saturating_add(4))
+                find_comment_end(body).map_or(rest.len(), |end| end.saturating_add(4))
             };
             self.skip(len);
         } else if rest.starts_with(b"<![CDATA[") && self.foreign_depth > 0 {
@@ -841,6 +837,28 @@ fn newlines(text: &[u8]) -> usize {
     count
 }
 
+/// The offset immediately past the earliest HTML5 comment closing delimiter (`-->` or `--!>`) in
+/// `body`, scanned in a single linear pass so standard `-->` comments do not scan to EOF for
+/// `--!>` (and vice versa).
+fn find_comment_end(body: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = body.get(offset..).and_then(|tail| find(tail, b"--")) {
+        let mut dash_end = offset.saturating_add(rel).saturating_add(2);
+        while body.get(dash_end) == Some(&b'-') {
+            dash_end = dash_end.saturating_add(1);
+        }
+        match body.get(dash_end) {
+            Some(b'>') => return Some(dash_end.saturating_add(1)),
+            Some(b'!') if body.get(dash_end.saturating_add(1)) == Some(&b'>') => {
+                return Some(dash_end.saturating_add(2));
+            }
+            Some(_) => offset = dash_end,
+            None => return None,
+        }
+    }
+    None
+}
+
 /// The offset of the first `needle` in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let (&first, rest_needle) = needle.split_first()?;
@@ -1050,5 +1068,58 @@ mod tests {
             [(1, String::from("a b c d e")), (2, String::from("two")),],
             "empty and invisible-only attributes dropped; multi-line attribute line tracked"
         );
+    }
+
+    #[test]
+    fn html_text_comment_end_matches_reference_exhaustively_and_handles_edge_cases() {
+        const ALPHABET: [u8; 4] = *b"-!>a";
+
+        let reference = |body: &[u8]| -> Option<usize> {
+            [&b"-->"[..], b"--!>"]
+                .iter()
+                .filter_map(|end| super::find(body, end).map(|at| at.saturating_add(end.len())))
+                .min()
+        };
+
+        // Exhaustive parity over all strings of length 0..=7 drawn from {b'-', b'!', b'>', b'a'}.
+        let mut buf = Vec::with_capacity(7);
+        for len in 0usize..=7 {
+            let total = 4usize.pow(u32::try_from(len).unwrap_or(0));
+            for mask in 0..total {
+                buf.clear();
+                let mut cur = mask;
+                for _ in 0..len {
+                    if let Some(&byte) = ALPHABET.get(cur & 3) {
+                        buf.push(byte);
+                    }
+                    cur >>= 2;
+                }
+                assert_eq!(
+                    super::find_comment_end(&buf),
+                    reference(&buf),
+                    "comment end mismatch for {:?}",
+                    String::from_utf8_lossy(&buf)
+                );
+            }
+        }
+
+        // Direct HTML comment edge cases including `<!-->`, `<!--->`, `<!---!>`, `--!>`,
+        // dash floods, multiline comments, UTF-8 inside comments, and unclosed comments.
+        let page = page_text(
+            concat!(
+                "a<!-->b<!--->c<!---->d<!-- --!>e<!-- --!-->f<!-- --!--!>g",
+                "<!-- line1\nline2 -->h<!---!>i<!-- \u{2014}\u{1f600} -->j<!-- unclosed"
+            )
+            .as_bytes(),
+        );
+        // `<!---!>` has body `-!>` (no `--`), so it consumes through the next `-->` after UTF-8!
+        assert_eq!(text(&page), "abcdefg\nhj");
+
+        // Adversarial dash-flood and React 19 hydration markers preserve exact line count & text.
+        let mut html = Vec::new();
+        html.extend_from_slice(b"start<!--");
+        html.extend(std::iter::repeat_n(b'-', 4_096));
+        html.extend_from_slice(b"!>mid<!-- -->end<!--$-->ok<!--/$-->");
+        assert_eq!(text(&page_text(&html)), "startmidendok");
     }
 }
