@@ -21,7 +21,7 @@
 //!   rows, visual emphasis on `"Unexplained value leak"` when it represents `>= 50%` of the gap
 //!   (integer math only, zero monetary floats), and proper singular/plural guard copy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use hpm_app_core::signing_journal::SigningIntentStatus;
@@ -58,6 +58,14 @@ const FOCAL_CARD_WIDTH_PX: f32 = 384.0;
 /// (`120 Hz` budget). All demo fixtures hold `<= 4` guard checks and render identically.
 const REVIEW_GUARDS_WINDOW_SIZE: usize = 12;
 
+/// Maximum deduplicated caution reasons rendered by [`verdict_band`] (`VerdictBandKind::Caution`
+/// renders `.take(3)`). Bounding collection to this cap avoids O(N) `HashSet` allocations and
+/// string formatting when hundreds or thousands of hazards are present.
+const CAUTION_REASONS_RENDER_LIMIT: usize = 3;
+
+/// Maximum blocking hazard reasons rendered by [`hazard_slab`] (`hazard_slab` renders `.take(4)`).
+const HAZARD_SLAB_REASONS_RENDER_LIMIT: usize = 4;
+
 /// Maximum per-instance entries retained in the process-local window table.
 const MAX_TRACKED_APP_WINDOWS: usize = 64;
 
@@ -93,12 +101,80 @@ fn set_guards_window_start(app_key: usize, new_start: usize, total: usize) {
     map.insert(app_key, clamped);
 }
 
-/// Collect deduplicated caution reasons in O(N) using a `HashSet`, preserving exact insertion order.
+/// Collect up to `max_reasons` deduplicated caution reasons in O(1) extra space for small display
+/// caps (`max_reasons <= 4`), preserving exact insertion order and matching
+/// `collect_caution_reasons(...)[..max_reasons]` bit-for-bit.
+fn collect_caution_reasons_capped(
+    hazards: &[HazardItem],
+    verdict_detail: &str,
+    recovery_hint: Option<&str>,
+    max_reasons: usize,
+) -> Vec<String> {
+    if max_reasons == 0 {
+        return Vec::new();
+    }
+    if hazards.is_empty() {
+        let mut out = Vec::new();
+        if let Some(hint) = recovery_hint {
+            let trimmed = hint.trim();
+            if !trimmed.is_empty() && trimmed != verdict_detail.trim() {
+                out.push(hint.to_owned());
+            }
+        }
+        return out;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(max_reasons.min(hazards.len().saturating_add(1)));
+    let mut seen_pairs: [(&str, &str); 4] = [("", ""); 4];
+    let mut seen_len = 0usize;
+    let use_inline_seen = max_reasons <= seen_pairs.len();
+
+    for h in hazards {
+        if out.len() >= max_reasons {
+            break;
+        }
+        let pair = (h.title.as_str(), h.detail.as_str());
+        if use_inline_seen
+            && seen_pairs
+                .get(..seen_len)
+                .is_some_and(|slice| slice.contains(&pair))
+        {
+            continue;
+        }
+        let formatted = format!("{} \u{2014} {}", h.title, h.detail);
+        let trimmed = formatted.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing.trim() == trimmed) {
+            if use_inline_seen && let Some(slot) = seen_pairs.get_mut(seen_len) {
+                *slot = pair;
+                seen_len += 1;
+            }
+            out.push(formatted);
+        }
+    }
+
+    if out.len() < max_reasons
+        && let Some(hint) = recovery_hint
+    {
+        let trimmed = hint.trim();
+        if !trimmed.is_empty()
+            && trimmed != verdict_detail.trim()
+            && !out.iter().any(|existing| existing.trim() == trimmed)
+        {
+            out.push(hint.to_owned());
+        }
+    }
+    out
+}
+
+/// Unbounded O(N) reference implementation retained for differential parity tests.
+#[cfg(test)]
 fn collect_caution_reasons(
     hazards: &[HazardItem],
     verdict_detail: &str,
     recovery_hint: Option<&str>,
 ) -> Vec<String> {
+    use std::collections::HashSet;
+
     if hazards.is_empty() {
         let mut out = Vec::new();
         if let Some(hint) = recovery_hint {
@@ -111,8 +187,6 @@ fn collect_caution_reasons(
     }
 
     let mut out = Vec::with_capacity(hazards.len().min(32).saturating_add(1));
-    // Zero-allocation borrowed pre-filter skips repeated `(title, detail)` hazards without
-    // formatting intermediate `String`s.
     let mut seen_pairs: HashSet<(&str, &str)> = HashSet::with_capacity(hazards.len().min(64));
     let mut seen_formatted: HashSet<String> = HashSet::with_capacity(hazards.len().min(32));
     for h in hazards {
@@ -524,6 +598,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     .hazards
                     .iter()
                     .filter(|h| h.blocks_approval)
+                    .take(HAZARD_SLAB_REASONS_RENDER_LIMIT)
                     .map(|h| format!("{} \u{2014} {}", h.title, h.detail))
                     .collect();
                 // Currency loss ALWAYS precedes bps (Fable 5.2).
@@ -911,11 +986,16 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
                     VerdictKind::Caution | VerdictKind::Stale => VerdictBandKind::Caution,
                     _ => VerdictBandKind::Pending,
                 };
-                let caution_reasons = collect_caution_reasons(
-                    &rev.hazards,
-                    &rev.verdict_detail,
-                    rev.sign_gate.recovery_hint(),
-                );
+                let caution_reasons = if kind == VerdictBandKind::Caution {
+                    collect_caution_reasons_capped(
+                        &rev.hazards,
+                        &rev.verdict_detail,
+                        rev.sign_gate.recovery_hint(),
+                        CAUTION_REASONS_RENDER_LIMIT,
+                    )
+                } else {
+                    Vec::new()
+                };
                 let latch_seal = if app.hold_to_arm_active || app.hold_to_arm_confirm_step {
                     f32::from(app.hold_to_arm_progress_bps.min(10_000)) / 10_000.0
                 } else {
@@ -1717,7 +1797,10 @@ fn format_review_origin_strip(origin: &ReviewOrigin) -> Option<(&'static str, St
 mod tests {
     use hpm_app_core::HazardItem;
 
-    use super::{REVIEW_GUARDS_WINDOW_SIZE, collect_caution_reasons, resolve_guards_window};
+    use super::{
+        CAUTION_REASONS_RENDER_LIMIT, REVIEW_GUARDS_WINDOW_SIZE, collect_caution_reasons,
+        collect_caution_reasons_capped, resolve_guards_window,
+    };
 
     fn hazard(title: &str, detail: &str) -> HazardItem {
         HazardItem {
@@ -1764,6 +1847,65 @@ mod tests {
         // Blank hint is omitted.
         let blank_hint = collect_caution_reasons(&hazards, "Other", Some("   "));
         assert_eq!(blank_hint.len(), 3);
+    }
+
+    #[test]
+    fn caution_reasons_capped_matches_unbounded_prefix_across_edge_cases() {
+        let cases: Vec<(Vec<HazardItem>, &str, Option<&str>)> = vec![
+            (vec![], "Detail", None),
+            (vec![], "Detail", Some("Re-simulate.")),
+            (vec![], "  Detail  ", Some("Detail")),
+            (vec![hazard("A", "1")], "Detail", Some("Re-simulate.")),
+            (
+                vec![hazard("A", "1"), hazard("A", "1"), hazard("B", "2")],
+                "Detail",
+                Some("Re-simulate."),
+            ),
+            (
+                vec![
+                    hazard(" A", "1"),
+                    hazard("A", "1 "),
+                    hazard("B", "2"),
+                    hazard("C", "3"),
+                    hazard("D", "4"),
+                ],
+                "Detail",
+                Some("Re-simulate."),
+            ),
+            (
+                vec![hazard("Slippage", "41 bps"), hazard("TTL", "12s")],
+                "Other",
+                Some("  Slippage \u{2014} 41 bps  "),
+            ),
+            (
+                (0..5_000usize)
+                    .map(|idx| hazard(&format!("Hazard {idx}"), &format!("Detail {idx}")))
+                    .collect(),
+                "Many cautions",
+                Some("Re-simulate."),
+            ),
+            (
+                (0..5_000usize)
+                    .map(|_| hazard("Repeated", "Same detail"))
+                    .collect(),
+                "Dupes",
+                Some("Re-simulate."),
+            ),
+        ];
+
+        for (hazards, detail, hint) in cases {
+            let expected: Vec<String> = collect_caution_reasons(&hazards, detail, hint)
+                .into_iter()
+                .take(CAUTION_REASONS_RENDER_LIMIT)
+                .collect();
+            let got = collect_caution_reasons_capped(
+                &hazards,
+                detail,
+                hint,
+                CAUTION_REASONS_RENDER_LIMIT,
+            );
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
