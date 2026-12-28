@@ -20,25 +20,105 @@ export type ValuationOutcomeKind =
 export const UNICODE_MINUS = "\u2212";
 export const SWISS_APOSTROPHE = "\u2019";
 
+const MAX_FORMATTER_CACHE_SIZE = 128;
+const NUMBER_FORMAT_CACHE = new Map<string, Intl.NumberFormat>();
+const MINUS_SIGN_BY_LOCALE = new Map<string, string | null>();
+let cachedDeChGroupChar: string | null | undefined;
+
 function intlLocaleFor(locale: AppLocale): string {
   if (locale === "de-CH") return "de-CH";
   return "en-US";
 }
 
+function getLocaleMinusChar(intlLocale: string): string | null {
+  const existing = MINUS_SIGN_BY_LOCALE.get(intlLocale);
+  if (existing !== undefined) return existing;
+  const part = new Intl.NumberFormat(intlLocale)
+    .formatToParts(-1)
+    .find((p) => p.type === "minusSign");
+  const resolved = part ? part.value : "-";
+  MINUS_SIGN_BY_LOCALE.set(intlLocale, resolved);
+  return resolved;
+}
+
+function getDeChGroupChar(): string | null {
+  if (cachedDeChGroupChar !== undefined) return cachedDeChGroupChar;
+  const part = new Intl.NumberFormat("de-CH")
+    .formatToParts(1000)
+    .find((p) => p.type === "group");
+  cachedDeChGroupChar = part ? part.value : "'";
+  return cachedDeChGroupChar;
+}
+
+/**
+ * Bounded `Intl.NumberFormat` cache shared across formatters and adapters to avoid
+ * per-cell ICU formatter construction overhead.
+ */
+export function getCachedIntlNumberFormat(
+  intlLocale: string,
+  minimumFractionDigits: number,
+  maximumFractionDigits: number,
+  signDisplay: "auto" | "never" | "always" | "exceptZero" | "negative" = "auto",
+  notation: "standard" | "compact" = "standard",
+): Intl.NumberFormat {
+  const key = `${intlLocale}|${minimumFractionDigits}|${maximumFractionDigits}|${signDisplay}|${notation}`;
+  const cached = NUMBER_FORMAT_CACHE.get(key);
+  if (cached) return cached;
+
+  if (NUMBER_FORMAT_CACHE.size >= MAX_FORMATTER_CACHE_SIZE) {
+    const oldestKey = NUMBER_FORMAT_CACHE.keys().next().value;
+    if (oldestKey !== undefined) {
+      NUMBER_FORMAT_CACHE.delete(oldestKey);
+    }
+  }
+
+  const nf = new Intl.NumberFormat(intlLocale, {
+    minimumFractionDigits,
+    maximumFractionDigits,
+    signDisplay,
+    notation,
+  });
+  NUMBER_FORMAT_CACHE.set(key, nf);
+  return nf;
+}
+
 export function scaleRawToDecimalString(rawSigned: string, decimals: number): string {
   const trimmed = rawSigned.trim();
   if (!trimmed || trimmed === "0") return "0";
-  const neg = trimmed.startsWith("-");
-  const digitsOnly = (neg || trimmed.startsWith("+") ? trimmed.slice(1) : trimmed).replace(
-    /^0+(?=\d)/,
-    "",
-  );
+  const firstCode = trimmed.charCodeAt(0);
+  const neg = firstCode === 45; // '-'
+  const hasSign = neg || firstCode === 43; // '+'
+  let start = hasSign ? 1 : 0;
+  const len = trimmed.length;
+  // Strip leading zeros followed by a digit (exact equivalent of `/^0+(?=\d)/`)
+  while (
+    start + 1 < len &&
+    trimmed.charCodeAt(start) === 48 &&
+    trimmed.charCodeAt(start + 1) >= 48 &&
+    trimmed.charCodeAt(start + 1) <= 57
+  ) {
+    start += 1;
+  }
+  const digitsOnly = start === 0 ? trimmed : trimmed.slice(start);
   if (decimals <= 0) {
     return `${neg ? "-" : ""}${digitsOnly || "0"}`;
   }
-  const padded = digitsOnly.padStart(decimals + 1, "0");
-  const intPart = padded.slice(0, padded.length - decimals);
-  const fracPart = padded.slice(padded.length - decimals).replace(/0+$/, "");
+  const dLen = digitsOnly.length;
+  let intPart: string;
+  let rawFrac: string;
+  if (dLen > decimals) {
+    const split = dLen - decimals;
+    intPart = digitsOnly.slice(0, split);
+    rawFrac = digitsOnly.slice(split);
+  } else {
+    intPart = "0";
+    rawFrac = dLen === decimals ? digitsOnly : `${"0".repeat(decimals - dLen)}${digitsOnly}`;
+  }
+  let fracEnd = rawFrac.length;
+  while (fracEnd > 0 && rawFrac.charCodeAt(fracEnd - 1) === 48) {
+    fracEnd -= 1;
+  }
+  const fracPart = fracEnd === rawFrac.length ? rawFrac : rawFrac.slice(0, fracEnd);
   const sign = neg && (intPart !== "0" || fracPart !== "") ? "-" : "";
   return fracPart ? `${sign}${intPart}.${fracPart}` : `${sign}${intPart}`;
 }
@@ -55,8 +135,11 @@ export interface FormatDecimalOptions {
 function countSignificantFractionDigits(trimmed: string): number {
   const dotIdx = trimmed.indexOf(".");
   if (dotIdx < 0) return 0;
-  const frac = trimmed.slice(dotIdx + 1).replace(/0+$/, "");
-  return frac.length;
+  let end = trimmed.length;
+  while (end > dotIdx + 1 && trimmed.charCodeAt(end - 1) === 48) {
+    end -= 1;
+  }
+  return end - (dotIdx + 1);
 }
 
 export function formatDecimalString(
@@ -82,11 +165,10 @@ export function formatDecimalString(
   const isZero = numericVal === 0;
   const normalizedZero = isZero ? 0 : numericVal;
 
-  const sigFrac = countSignificantFractionDigits(trimmed);
   const resolvedMaxFrac =
     maximumFractionDigits !== undefined
       ? Math.max(minimumFractionDigits, maximumFractionDigits)
-      : Math.min(6, Math.max(minimumFractionDigits, sigFrac));
+      : Math.min(6, Math.max(minimumFractionDigits, countSignificantFractionDigits(trimmed)));
 
   const absVal = Math.abs(normalizedZero);
   const smallThreshold = resolvedMaxFrac <= 4 ? 0.0001 : 10 ** -resolvedMaxFrac;
@@ -96,12 +178,14 @@ export function formatDecimalString(
     return `${prefixAtLeast ? "≥ " : ""}${signPrefix}${thresholdText}`;
   }
 
-  const nf = new Intl.NumberFormat(intlLocaleFor(locale), {
-    minimumFractionDigits: compact ? 2 : minimumFractionDigits,
-    maximumFractionDigits: compact ? 2 : resolvedMaxFrac,
-    signDisplay: signed ? "exceptZero" : "negative",
-    notation: compact ? "compact" : "standard",
-  });
+  const intlLocale = intlLocaleFor(locale);
+  const nf = getCachedIntlNumberFormat(
+    intlLocale,
+    compact ? 2 : minimumFractionDigits,
+    compact ? 2 : resolvedMaxFrac,
+    signed ? "exceptZero" : "negative",
+    compact ? "compact" : "standard",
+  );
 
   const input =
     isZero
@@ -110,14 +194,17 @@ export function formatDecimalString(
         ? normalizedZero
         : (trimmed as unknown as number);
 
-  const parts = nf.formatToParts(input);
-  const formatted = parts
-    .map((part) => {
-      if (part.type === "minusSign") return UNICODE_MINUS;
-      if (part.type === "group" && locale === "de-CH") return SWISS_APOSTROPHE;
-      return part.value;
-    })
-    .join("");
+  let formatted = nf.format(input);
+  if (locale === "de-CH") {
+    const groupChar = getDeChGroupChar();
+    if (groupChar && groupChar !== SWISS_APOSTROPHE && formatted.includes(groupChar)) {
+      formatted = formatted.replaceAll(groupChar, SWISS_APOSTROPHE);
+    }
+  }
+  const minusChar = getLocaleMinusChar(intlLocale);
+  if (minusChar && minusChar !== UNICODE_MINUS && formatted.startsWith(minusChar)) {
+    formatted = `${UNICODE_MINUS}${formatted.slice(minusChar.length)}`;
+  }
 
   return prefixAtLeast ? `≥ ${formatted}` : formatted;
 }
