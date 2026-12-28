@@ -472,10 +472,37 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")
     }
 
-    /// The workspace manifest with `edit` applied to its entries, loaded as a registry.
+    /// Guard-and-deployer subset of the workspace manifest, parsed once per test process.
+    ///
+    /// Every caller of [`edited_registry`] exercises [`check_guard_pins`] or
+    /// [`check_guard_v2_pins`], which inspect only `PostConditionGuard`, `PostConditionGuardV2`,
+    /// and `DeterministicDeployer` entries. Retaining only those archetypes skips re-hashing and
+    /// JSON-parsing ~77 unrelated protocol ABIs per mutation while still running full
+    /// [`ContractRegistry::from_manifest`] validation (EIP-55, CREATE2, ABI SHA-256 & `JsonAbi`)
+    /// on every guard/deployer entry. Full-manifest coverage remains intact in
+    /// `verify_contracts_passes_on_the_workspace_manifest`,
+    /// `verify_contracts_guard_pins_equal_the_artifact`, and
+    /// `verify_contracts_guard_v2_pins_cover_all_four_chains`.
+    fn guard_manifest_template() -> &'static ManifestFile {
+        static TEMPLATE: std::sync::OnceLock<ManifestFile> = std::sync::OnceLock::new();
+        TEMPLATE.get_or_init(|| {
+            let raw = std::fs::read_to_string(contracts_dir().join("manifest.toml")).unwrap();
+            let mut manifest = ManifestFile::from_toml_str(&raw).unwrap();
+            manifest.standards.clear();
+            manifest.contracts.retain(|c| {
+                matches!(
+                    c.archetype.as_str(),
+                    "PostConditionGuard" | "PostConditionGuardV2" | "DeterministicDeployer"
+                )
+            });
+            manifest
+        })
+    }
+
+    /// The workspace manifest's guard/deployer entries with `edit` applied, loaded as a verified
+    /// registry.
     fn edited_registry(edit: impl Fn(&mut Vec<ContractEntry>)) -> ContractRegistry {
-        let raw = std::fs::read_to_string(contracts_dir().join("manifest.toml")).unwrap();
-        let mut manifest = ManifestFile::from_toml_str(&raw).unwrap();
+        let mut manifest = guard_manifest_template().clone();
         edit(&mut manifest.contracts);
         ContractRegistry::from_manifest(&contracts_dir(), &manifest).unwrap()
     }
