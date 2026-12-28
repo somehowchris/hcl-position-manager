@@ -5942,9 +5942,65 @@ async fn run_opt_tick_lens_chunk(
     }
 }
 
+const TICK_LENS_WAVE_SLOTS: usize = 16;
+
+async fn run_tick_lens_octa_wave(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    wave: &[&[MulticallRequest]],
+) -> Result<[Vec<hpm_rpc::MulticallResult>; 8], IndexerError> {
+    if wave.is_empty() {
+        return Ok(core::array::from_fn(|_| Vec::new()));
+    }
+    let batches = tokio::try_join!(
+        Box::pin(run_opt_tick_lens_chunk(
+            client,
+            header,
+            wave.first().copied()
+        )),
+        Box::pin(run_opt_tick_lens_chunk(
+            client,
+            header,
+            wave.get(1).copied()
+        )),
+        Box::pin(run_opt_tick_lens_chunk(
+            client,
+            header,
+            wave.get(2).copied()
+        )),
+        Box::pin(run_opt_tick_lens_chunk(
+            client,
+            header,
+            wave.get(3).copied()
+        )),
+        Box::pin(run_opt_tick_lens_chunk(
+            client,
+            header,
+            wave.get(4).copied()
+        )),
+        Box::pin(run_opt_tick_lens_chunk(
+            client,
+            header,
+            wave.get(5).copied()
+        )),
+        Box::pin(run_opt_tick_lens_chunk(
+            client,
+            header,
+            wave.get(6).copied()
+        )),
+        Box::pin(run_opt_tick_lens_chunk(
+            client,
+            header,
+            wave.get(7).copied()
+        )),
+    )?;
+    Ok(<[Vec<hpm_rpc::MulticallResult>; 8]>::from(batches))
+}
+
 /// Executes `TickLens` subcalls in conservative [`TICK_LENS_WORDS_PER_BATCH`]-word `Multicall3`
-/// chunks with bounded wave concurrency (`HYDRATION_MULTICALL_CONCURRENCY = 8`), preserving exact
-/// 1:1 deterministic result ordering and `ErpcClient`'s automatic split-on-gas-limit behavior.
+/// chunks with bounded wave concurrency (`min(HYDRATION_MULTICALL_CONCURRENCY, MAX_MULTICALL_CONCURRENCY, 16)`),
+/// preserving exact 1:1 deterministic result ordering and `ErpcClient`'s automatic
+/// split-on-gas-limit behavior.
 async fn execute_tick_lens_batches(
     client: &ErpcClient,
     header: &SnapshotHeader,
@@ -5960,52 +6016,24 @@ async fn execute_tick_lens_batches(
         return Ok((outputs, 1));
     }
 
+    let wave_width = HYDRATION_MULTICALL_CONCURRENCY
+        .min(MAX_MULTICALL_CONCURRENCY)
+        .clamp(1, TICK_LENS_WAVE_SLOTS);
     let mut all_outputs = Vec::with_capacity(reqs.len());
-    for wave in chunks.chunks(HYDRATION_MULTICALL_CONCURRENCY) {
-        let batches = tokio::try_join!(
-            Box::pin(run_opt_tick_lens_chunk(
-                client,
-                header,
-                wave.first().copied()
-            )),
-            Box::pin(run_opt_tick_lens_chunk(
-                client,
-                header,
-                wave.get(1).copied()
-            )),
-            Box::pin(run_opt_tick_lens_chunk(
-                client,
-                header,
-                wave.get(2).copied()
-            )),
-            Box::pin(run_opt_tick_lens_chunk(
-                client,
-                header,
-                wave.get(3).copied()
-            )),
-            Box::pin(run_opt_tick_lens_chunk(
-                client,
-                header,
-                wave.get(4).copied()
-            )),
-            Box::pin(run_opt_tick_lens_chunk(
-                client,
-                header,
-                wave.get(5).copied()
-            )),
-            Box::pin(run_opt_tick_lens_chunk(
-                client,
-                header,
-                wave.get(6).copied()
-            )),
-            Box::pin(run_opt_tick_lens_chunk(
-                client,
-                header,
-                wave.get(7).copied()
-            )),
-        )?;
-        for mut batch in <[Vec<hpm_rpc::MulticallResult>; 8]>::from(batches) {
-            all_outputs.append(&mut batch);
+    for wave in chunks.chunks(wave_width) {
+        let (lo, hi) = wave.split_at(wave.len().min(8));
+        if hi.is_empty() {
+            for mut batch in run_tick_lens_octa_wave(client, header, lo).await? {
+                all_outputs.append(&mut batch);
+            }
+        } else {
+            let (first_half, second_half) = tokio::try_join!(
+                Box::pin(run_tick_lens_octa_wave(client, header, lo)),
+                Box::pin(run_tick_lens_octa_wave(client, header, hi)),
+            )?;
+            for mut batch in first_half.into_iter().chain(second_half) {
+                all_outputs.append(&mut batch);
+            }
         }
     }
     Ok((all_outputs, batch_count))
