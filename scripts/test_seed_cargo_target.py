@@ -70,6 +70,7 @@ name = "local"
 
     def test_only_external_packages_are_copied_and_writes_are_private(self):
         count, size = self.copy()
+        self.assertEqual(self.tool.call_count, 2)  # No tree query for a full seed.
         self.assertEqual(count, 1)
         self.assertGreater(size, 0)
         copied = self.dest / "debug" / "build"
@@ -79,6 +80,46 @@ name = "local"
         (copied / artifact).write_text("new")
         self.assertEqual((self.build / artifact).read_text(), "dep")
         self.assertTrue((self.dest / "CACHEDIR.TAG").is_file())
+
+    def test_package_filter_applies_before_space_check_and_excludes_local_names(self):
+        with self.lockfile.open("a") as lock:
+            lock.write('[[package]]\nname = "unlisted"\nsource = "registry+example"\n')
+        size = module["artifact_bytes"](self.unit)
+        self.space.free = 2**30 + size
+        with self.assertRaisesRegex(ValueError, "1 GiB"):
+            self.copy()
+
+        version = self.tool.side_effect
+
+        def query(cmd, **kwargs):
+            if cmd[:2] == ["cargo", "tree"]:
+                with self.lock.open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return "local v1\nshared v1\ndep v1 (proc-macro)\ndep v1 (*)\n"
+            return version(cmd, **kwargs)
+
+        self.tool.reset_mock()
+        self.tool.side_effect = query
+        result = seed(
+            self.source, self.dest, "debug", self.lockfile, package_specs=["local", "shared"]
+        )
+        self.assertEqual(result, (1, size))
+        copied = self.dest / "debug/build"
+        self.assertEqual(list(copied.iterdir()), [copied / "dep"])
+        tree = self.tool.call_args_list[0]
+        command = tree.args[0]
+        self.assertEqual(command[:2], ["cargo", "tree"])
+        for arg in ("--locked", "--offline", "--package=local", "--package=shared"):
+            self.assertIn(arg, command)
+        self.assertEqual(tree.kwargs["cwd"], self.lockfile.parent)
+        scratch = Path(tree.kwargs["env"]["CARGO_TARGET_DIR"])
+        self.assertFalse(scratch.exists())
+
+    def test_failed_package_query_never_falls_back_to_full_copy(self):
+        self.tool.side_effect = subprocess.CalledProcessError(101, "cargo tree")
+        with self.assertRaises(subprocess.CalledProcessError):
+            seed(self.source, self.dest, "debug", self.lockfile, package_specs=["missing"])
+        self.assertFalse(self.dest.exists())
 
     def test_existing_destination_is_untouched(self):
         self.dest.mkdir()
@@ -210,7 +251,7 @@ class CargoIntegration(unittest.TestCase):
             expected = run_suite(source)
             self.assertTrue(expected)
             lock = workspace / "Cargo.lock"
-            count, _ = seed(source, destination, "debug", lock, lock)
+            count, _ = seed(source, destination, "debug", lock, lock, package_specs=["hpm-domain"])
             self.assertGreater(count, 0)
             self.assertFalse((destination / "debug/build/hpm-domain").exists())
             source.rename(root / "unavailable")
