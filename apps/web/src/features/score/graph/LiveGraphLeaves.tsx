@@ -53,11 +53,235 @@ export interface VirtualRowHeightMetrics {
 }
 
 const MIN_VIRTUAL_ROW_HEIGHT_PX = 24;
+const SPARSE_INDEX_MIN_TOTAL = 256;
 
 function normalizeRowHeight(value: number | undefined, fallback: number): number {
   return value !== undefined && Number.isFinite(value) && value >= MIN_VIRTUAL_ROW_HEIGHT_PX
     ? value
     : fallback;
+}
+
+interface SparseHeightIndex {
+  readonly kind: "sparse";
+  readonly total: number;
+  readonly fallback: number;
+  readonly mapSize: number;
+  readonly indices: Int32Array;
+  readonly rowHeights: Float64Array;
+  readonly prefixDelta: Float64Array;
+  readonly totalHeight: number;
+}
+
+interface DenseHeightIndex {
+  readonly kind: "dense";
+  readonly total: number;
+  readonly fallback: number;
+  readonly mapSize: number;
+  readonly offsets: Float64Array;
+  readonly totalHeight: number;
+}
+
+type CachedHeightIndex = SparseHeightIndex | DenseHeightIndex;
+
+const HEIGHT_INDEX_CACHE = new WeakMap<ReadonlyMap<number, number>, CachedHeightIndex>();
+
+function lowerBoundInt32(sorted: Int32Array, target: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function getOrBuildHeightIndex(
+  total: number,
+  fallback: number,
+  heights: ReadonlyMap<number, number>,
+): CachedHeightIndex {
+  const mapSize = heights.size;
+  const cached = HEIGHT_INDEX_CACHE.get(heights);
+  if (
+    cached !== undefined &&
+    cached.total === total &&
+    cached.fallback === fallback &&
+    cached.mapSize === mapSize
+  ) {
+    return cached;
+  }
+
+  let built: CachedHeightIndex;
+  if (total > SPARSE_INDEX_MIN_TOTAL && mapSize < (total >>> 2)) {
+    const validKeys: number[] = [];
+    for (const k of heights.keys()) {
+      if (Number.isInteger(k) && k >= 0 && k < total) {
+        validKeys.push(k);
+      }
+    }
+    validKeys.sort((a, b) => a - b);
+    const len = validKeys.length;
+    const indices = new Int32Array(len);
+    const rowHeights = new Float64Array(len);
+    const prefixDelta = new Float64Array(len + 1);
+    let deltaAcc = 0;
+    for (let j = 0; j < len; j += 1) {
+      const rowIdx = validKeys[j]!;
+      const h = normalizeRowHeight(heights.get(rowIdx), fallback);
+      indices[j] = rowIdx;
+      rowHeights[j] = h;
+      deltaAcc += h - fallback;
+      prefixDelta[j + 1] = deltaAcc;
+    }
+    built = {
+      kind: "sparse",
+      total,
+      fallback,
+      mapSize,
+      indices,
+      rowHeights,
+      prefixDelta,
+      totalHeight: total * fallback + deltaAcc,
+    };
+  } else {
+    const offsets = new Float64Array(total + 1);
+    let acc = 0;
+    for (let i = 0; i < total; i += 1) {
+      offsets[i] = acc;
+      acc += normalizeRowHeight(heights.get(i), fallback);
+    }
+    offsets[total] = acc;
+    built = {
+      kind: "dense",
+      total,
+      fallback,
+      mapSize,
+      offsets,
+      totalHeight: acc,
+    };
+  }
+
+  HEIGHT_INDEX_CACHE.set(heights, built);
+  return built;
+}
+
+function offsetAtIndex(index: CachedHeightIndex, row: number): number {
+  if (index.kind === "dense") {
+    return index.offsets[row]!;
+  }
+  const count = lowerBoundInt32(index.indices, row);
+  return row * index.fallback + index.prefixDelta[count]!;
+}
+
+function rowHeightAtIndex(index: CachedHeightIndex, row: number): number {
+  if (index.kind === "dense") {
+    return index.offsets[row + 1]! - index.offsets[row]!;
+  }
+  const pos = lowerBoundInt32(index.indices, row);
+  return pos < index.indices.length && index.indices[pos] === row
+    ? index.rowHeights[pos]!
+    : index.fallback;
+}
+
+/** Finds the smallest row index `r` in `[0, total - 1]` with `offset(r + 1) > targetTop`. */
+function findRowAtOffset(index: CachedHeightIndex, targetTop: number): number {
+  const { total } = index;
+  if (index.kind === "dense") {
+    const { offsets } = index;
+    let lo = 0;
+    let hi = total - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (offsets[mid + 1]! <= targetTop) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  const { indices, prefixDelta, fallback } = index;
+  const len = indices.length;
+  if (len === 0) {
+    return Math.max(0, Math.min(total - 1, Math.floor(targetTop / fallback)));
+  }
+
+  // Binary search measured anchors for first measured row whose bottom exceeds `targetTop`.
+  let jLo = 0;
+  let jHi = len;
+  while (jLo < jHi) {
+    const mid = (jLo + jHi) >>> 1;
+    const rowBottom = (indices[mid]! + 1) * fallback + prefixDelta[mid + 1]!;
+    if (rowBottom <= targetTop) {
+      jLo = mid + 1;
+    } else {
+      jHi = mid;
+    }
+  }
+
+  const minRow = jLo > 0 ? indices[jLo - 1]! + 1 : 0;
+  if (minRow >= total - 1) return total - 1;
+
+  const deltaBefore = prefixDelta[jLo]!;
+  const maxRow = jLo < len ? indices[jLo]! : total - 1;
+  const maxRowTop = maxRow * fallback + deltaBefore;
+  if (jLo < len && targetTop >= maxRowTop) {
+    return maxRow;
+  }
+
+  const minRowTop = minRow * fallback + deltaBefore;
+  let guess = minRow + Math.floor((targetTop - minRowTop) / fallback);
+  if (guess < minRow) guess = minRow;
+  if (guess > maxRow) guess = maxRow;
+
+  // Exact boundary correction (at most 1 step under IEEE-754 rounding).
+  while (guess < maxRow && offsetAtIndex(index, guess + 1) <= targetTop) {
+    guess += 1;
+  }
+  while (guess > minRow && offsetAtIndex(index, guess) > targetTop) {
+    guess -= 1;
+  }
+  return guess;
+}
+
+/** Finds the smallest `e` in `[visibleStart + 1, total]` with `offset(e) >= viewBottom`. */
+function findRowEndAtOffset(
+  index: CachedHeightIndex,
+  visibleStart: number,
+  viewBottom: number,
+): number {
+  const { total } = index;
+  if (visibleStart + 1 >= total) return total;
+  if (viewBottom >= index.totalHeight) return total;
+  if (index.kind === "dense") {
+    const { offsets } = index;
+    let lo = visibleStart + 1;
+    let hi = total;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (offsets[mid]! < viewBottom) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+  // Exact row covering `viewBottom`: if `offset(r) < viewBottom <= offset(r + 1)`,
+  // `visibleEnd` is `r + 1` unless `offset(r) === viewBottom` (then `r`).
+  let row = findRowAtOffset(index, viewBottom);
+  while (row < total && offsetAtIndex(index, row) < viewBottom) {
+    row += 1;
+  }
+  while (row > visibleStart + 1 && offsetAtIndex(index, row - 1) >= viewBottom) {
+    row -= 1;
+  }
+  return Math.max(visibleStart + 1, Math.min(total, row));
 }
 
 export function computeListItemBounds(
@@ -77,16 +301,12 @@ export function computeListItemBounds(
       totalHeight: total * fallback,
     };
   }
-  let top = 0;
-  let totalHeight = 0;
-  let height = fallback;
-  for (let i = 0; i < total; i += 1) {
-    const h = normalizeRowHeight(metrics.heights.get(i), fallback);
-    if (i < clampedIdx) top += h;
-    if (i === clampedIdx) height = h;
-    totalHeight += h;
-  }
-  return { top, height, totalHeight };
+  const heightIndex = getOrBuildHeightIndex(total, fallback, metrics.heights);
+  return {
+    top: offsetAtIndex(heightIndex, clampedIdx),
+    height: rowHeightAtIndex(heightIndex, clampedIdx),
+    totalHeight: heightIndex.totalHeight,
+  };
 }
 
 export function computeListVirtualWindow(
@@ -154,33 +374,13 @@ export function computeListVirtualWindow(
     topPad = Math.round(start * fallback);
     bottomPad = Math.round(Math.max(0, (total - end) * fallback));
   } else {
-    const offsets = new Float64Array(total + 1);
-    let acc = 0;
-    for (let i = 0; i < total; i += 1) {
-      offsets[i] = acc;
-      acc += normalizeRowHeight(metrics!.heights.get(i), fallback);
-    }
-    offsets[total] = acc;
-    const totalHeight = acc;
+    const heightIndex = getOrBuildHeightIndex(total, fallback, metrics!.heights);
+    const { totalHeight } = heightIndex;
     const clampedScrollTop = Math.min(safeScrollTop, Math.max(0, totalHeight - safeViewport));
     const viewBottom = clampedScrollTop + safeViewport;
 
-    let lo = 0;
-    let hi = total - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (offsets[mid + 1]! <= clampedScrollTop) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-    const visibleStart = lo;
-
-    let visibleEnd = visibleStart + 1;
-    while (visibleEnd < total && offsets[visibleEnd]! < viewBottom) {
-      visibleEnd += 1;
-    }
+    const visibleStart = findRowAtOffset(heightIndex, clampedScrollTop);
+    const visibleEnd = findRowEndAtOffset(heightIndex, visibleStart, viewBottom);
 
     start = Math.max(0, visibleStart - LIST_OVERSCAN_ROWS);
     end = Math.min(total, visibleEnd + LIST_OVERSCAN_ROWS);
@@ -193,23 +393,14 @@ export function computeListVirtualWindow(
     ) {
       const targetTop = Math.max(
         0,
-        Math.min(totalHeight - safeViewport, offsets[pinnedIndex]! - safeViewport * 0.5),
+        Math.min(
+          totalHeight - safeViewport,
+          offsetAtIndex(heightIndex, pinnedIndex) - safeViewport * 0.5,
+        ),
       );
       const targetBottom = targetTop + safeViewport;
-      let pLo = 0;
-      let pHi = total - 1;
-      while (pLo < pHi) {
-        const mid = (pLo + pHi) >>> 1;
-        if (offsets[mid + 1]! <= targetTop) {
-          pLo = mid + 1;
-        } else {
-          pHi = mid;
-        }
-      }
-      let pEnd = pLo + 1;
-      while (pEnd < total && offsets[pEnd]! < targetBottom) {
-        pEnd += 1;
-      }
+      const pLo = findRowAtOffset(heightIndex, targetTop);
+      const pEnd = findRowEndAtOffset(heightIndex, pLo, targetBottom);
       start = Math.max(0, Math.min(pLo - LIST_OVERSCAN_ROWS, pinnedIndex));
       end = Math.min(total, Math.max(pEnd + LIST_OVERSCAN_ROWS, pinnedIndex + 1));
     } else if (focusedIndex >= 0 && focusedIndex < total) {
@@ -220,8 +411,8 @@ export function computeListVirtualWindow(
       }
     }
 
-    topPad = Math.round(offsets[start]!);
-    bottomPad = Math.round(Math.max(0, totalHeight - offsets[end]!));
+    topPad = Math.round(offsetAtIndex(heightIndex, start));
+    bottomPad = Math.round(Math.max(0, totalHeight - offsetAtIndex(heightIndex, end)));
   }
 
   const items: VirtualListWindowItem[] = [];
