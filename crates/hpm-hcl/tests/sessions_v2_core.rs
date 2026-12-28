@@ -42,6 +42,7 @@ use hpm_hcl::{
 };
 use hpm_registry::{
     ContractRegistry, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT, IMPLEMENTATION_SELECTOR,
+    ManifestFile,
 };
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
@@ -80,8 +81,16 @@ fn repo_root() -> PathBuf {
 fn registry() -> &'static ContractRegistry {
     static REG: OnceLock<ContractRegistry> = OnceLock::new();
     REG.get_or_init(|| {
-        ContractRegistry::load_from_dir(&repo_root().join("contracts"))
-            .expect("canonical contracts registry")
+        const USED_IDS: &[&str] = &["aave_v3_pool_eth", "aave_v3_pool_base"];
+        let contracts = repo_root().join("contracts");
+        let raw = std::fs::read_to_string(contracts.join("manifest.toml"))
+            .expect("read contracts/manifest.toml");
+        let mut manifest = ManifestFile::from_toml_str(&raw).expect("parse manifest.toml");
+        manifest
+            .contracts
+            .retain(|c| USED_IDS.contains(&c.id.as_str()));
+        ContractRegistry::from_manifest(&contracts, &manifest)
+            .expect("filtered canonical contracts registry")
     })
 }
 

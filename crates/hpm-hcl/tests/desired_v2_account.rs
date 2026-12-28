@@ -14,7 +14,7 @@ use hpm_hcl::{
     CompileMode, CompileOptions, CompiledFile, CompiledStrategy, ModuleResolutionPolicy,
     compile_any,
 };
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 use sha2::{Digest, Sha256};
 
 const SYNTHETIC_PROVIDER_PATH: &str = "protocols/synthetic/provider.hcl";
@@ -28,7 +28,14 @@ fn registry() -> &'static ContractRegistry {
     static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         let contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&contracts).expect("canonical repository contracts")
+        let raw = std::fs::read_to_string(contracts.join("manifest.toml"))
+            .expect("read contracts/manifest.toml");
+        let mut manifest = ManifestFile::from_toml_str(&raw).expect("parse manifest.toml");
+        // All tests in this binary compile `synthetic_erc4626.hcl`, which references only
+        // `standards/ERC20` and `standards/ERC4626`.
+        manifest.contracts.clear();
+        ContractRegistry::from_manifest(&contracts, &manifest)
+            .expect("standards-only contract registry")
     })
 }
 
