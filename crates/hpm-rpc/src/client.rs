@@ -1902,12 +1902,15 @@ impl ErpcClient {
             }
         }
 
-        for hash in retry_hashes {
-            let hdr = self
-                .fetch_block_by_hash(chain, hash)
-                .await
-                .map_err(BatchCallError::Rpc)?;
-            headers_by_hash.insert(hash, hdr);
+        if !retry_hashes.is_empty() {
+            // Overlap pinned reads but report the first failure in the original retry order.
+            let mut retries = stream::iter(retry_hashes)
+                .map(|hash| self.fetch_block_by_hash(chain, hash))
+                .buffered(DEFAULT_CODE_BATCH_CONCURRENCY);
+            while let Some(result) = retries.next().await {
+                let header = result.map_err(BatchCallError::Rpc)?;
+                headers_by_hash.insert(header.block_hash, header);
+            }
         }
 
         Ok((headers_by_hash, live_by_number))
@@ -6812,6 +6815,30 @@ mod tests {
         F: Fn(Value, String, Vec<Value>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Value> + Send + 'static,
     {
+        spawn_unit_erpc_post(chain, move |request| {
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            let method = request
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let params = request
+                .get("params")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let response = respond(id, method, params);
+            async move { Some(response.await) }
+        })
+        .await
+    }
+
+    // Respond to an entire POST (including JSON-RPC arrays), or drop the socket on None.
+    async fn spawn_unit_erpc_post<F, Fut>(chain: Chain, respond: F) -> (Url, Arc<AtomicUsize>)
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let call_counter = Arc::new(AtomicUsize::new(0));
@@ -6847,19 +6874,11 @@ mod tests {
                     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
                         return;
                     };
-                    let id = request.get("id").cloned().unwrap_or(Value::Null);
-                    let method = request
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let params = request
-                        .get("params")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let response = respond(id, method, params).await.to_string();
+                    let Some(response) = respond(request).await else {
+                        return;
+                    };
+                    let response = response.to_string();
                     let http_response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
                         response.len()
@@ -8290,6 +8309,143 @@ mod tests {
             "status": "0x1",
             "type": "0x2"
         })
+    }
+
+    #[tokio::test]
+    async fn receipt_header_retries_overlap_only_failed_hashes_and_recover_a_dropped_read() {
+        let chain = Chain::Base;
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (url, posts) = spawn_unit_erpc_post(chain, {
+            let peak = Arc::clone(&peak);
+            let active = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            move |request| {
+                let peak = Arc::clone(&peak);
+                let active = Arc::clone(&active);
+                let dropped = Arc::clone(&dropped);
+                async move {
+                    if let Some(batch) = request.as_array() {
+                        let replies = batch.iter().map(|item| {
+                            let id = item.get("id").unwrap();
+                            let n = parse_hex_block(item.pointer("/params/0")).unwrap();
+                            match item.get("method").and_then(Value::as_str) {
+                                Some("eth_getTransactionReceipt") => unit_rpc_result(
+                                    id,
+                                    &mock_receipt_json(hash(n), hash(1000 + n), 1000 + n),
+                                ),
+                                // Only the first hash succeeds in the array.
+                                Some("eth_getBlockByHash") if n != 1001 => {
+                                    unit_rpc_error(id, -32000, "header not found")
+                                }
+                                Some("eth_getBlockByHash" | "eth_getBlockByNumber") => {
+                                    unit_rpc_result(id, &mock_receipt_block_json(n, hash(n)))
+                                }
+                                _ => unit_rpc_error(id, -32601, "unexpected method"),
+                            }
+                        });
+                        return Some(Value::Array(replies.collect()));
+                    }
+
+                    assert_eq!(
+                        request.get("method").and_then(Value::as_str),
+                        Some("eth_getBlockByHash")
+                    );
+                    let n = parse_hex_block(request.pointer("/params/0")).unwrap();
+                    assert_ne!(n, 1001, "the successful hash must not be retried");
+                    if !dropped.swap(true, Ordering::SeqCst) {
+                        return None;
+                    }
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Some(unit_rpc_result(
+                        request.get("id").unwrap(),
+                        &mock_receipt_block_json(n, hash(n)),
+                    ))
+                }
+            }
+        })
+        .await;
+
+        let client = unit_client(chain, url);
+        let txs: Vec<_> = (1..=96).map(hash).collect();
+        let receipts = client
+            .get_receipts_canonical_batch(chain, &txs)
+            .await
+            .unwrap();
+        for n in 1..=96 {
+            let receipt = receipts.get(&hash(n)).unwrap().as_ref().unwrap();
+            assert_eq!(receipt.header.block_hash, hash(1000 + n));
+            assert_eq!(receipt.header.block_number, 1000 + n);
+        }
+        assert_eq!(client.telemetry().canonical_checks, 96);
+        assert_eq!(posts.load(Ordering::SeqCst), 3 + 95 + 1);
+        let observed = peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=super::DEFAULT_CODE_BATCH_CONCURRENCY).contains(&observed),
+            "expected bounded concurrent retries, saw {observed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_header_retries_report_the_first_queued_error_and_stop() {
+        let chain = Chain::Base;
+        let (url, posts) = spawn_unit_erpc_post(chain, {
+            let second = Arc::new(tokio::sync::Notify::new());
+            move |request| {
+                let second = Arc::clone(&second);
+                async move {
+                    if let Some(batch) = request.as_array() {
+                        return Some(Value::Array(
+                            batch
+                                .iter()
+                                .map(|item| {
+                                    unit_rpc_error(
+                                        item.get("id").unwrap(),
+                                        -32000,
+                                        "header not found",
+                                    )
+                                })
+                                .collect(),
+                        ));
+                    }
+                    let id = request.get("id").unwrap();
+                    if request.pointer("/params/0") == Some(&json!(unit_hash(1))) {
+                        // Return a mismatched hash after a later lookup has already failed.
+                        second.notified().await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        return Some(unit_rpc_result(
+                            id,
+                            &mock_receipt_block_json(1, unit_hash(99)),
+                        ));
+                    }
+                    second.notify_one();
+                    Some(unit_rpc_result(id, &Value::Null))
+                }
+            }
+        })
+        .await;
+
+        let client = unit_client(chain, url);
+        let hashes: Vec<_> = (1..=48).map(unit_hash).collect();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.fetch_canonical_block_pairs_batch(chain, &hashes, &[]),
+        )
+        .await
+        .expect("the first retry must overlap a later retry")
+        .unwrap_err();
+        assert!(
+            matches!(err, RpcError::ReorgDetected { expected, observed, .. }
+                if expected == unit_hash(1) && observed == unit_hash(99)),
+            "wrong retry error: {err:?}"
+        );
+        assert!(
+            posts.load(Ordering::SeqCst) <= 1 + super::DEFAULT_CODE_BATCH_CONCURRENCY,
+            "a terminal error must stop retries beyond the initial window"
+        );
     }
 
     #[expect(
