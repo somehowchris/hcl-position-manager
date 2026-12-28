@@ -1,15 +1,18 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
-  assertSingleGlowClaimant,
-  assertZeroExternalTraffic,
-  assertZeroOverflowAndClipping,
-  isolateStudio,
-  openStudioStory,
-  runStrictAxeAudit,
   shouldCaptureStudioScreenshots,
   studioViewports,
 } from "../shared/auditHelpers";
-import { STUDIO_NOW, studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
+import {
+  assertFastOverflowAndClipping,
+  assertFastOverflowAndGlow,
+  createPooledStorybookTest,
+  openFastStudioStory,
+  runFastStrictAxeAudit,
+} from "../shared/fastAudit";
+import { STUDIO_NOW, STUDIO_NOW_MS, studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
+
+const test = createPooledStorybookTest({ fixedTimeMs: STUDIO_NOW_MS });
 
 const families = [
   "RailMap",
@@ -26,21 +29,9 @@ const families = [
 const options = ["A", "B", "C"] as const;
 const captures = "/tmp/studio-screenshots-r2/w6-execution";
 
-test.beforeEach(async ({ page }) => {
-  await isolateStudio(page);
-  await page.clock.setFixedTime(new Date(STUDIO_NOW));
-});
-test.afterEach(async ({ page }) => {
-  await assertZeroExternalTraffic(page);
-});
-
 async function visit(page: Page, family: string, option: string, globals = "", reuseStory = false) {
   const id = "studio-execution-" + family.toLowerCase() + "--option-" + option.toLowerCase();
-  if (reuseStory) {
-    await openStudioStory(page, id, globals);
-  } else {
-    await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=${globals}`);
-  }
+  await openFastStudioStory(page, id, globals, { forceFresh: !reuseStory });
   await expect(page.locator(".studio-canvas .ex")).toBeVisible();
   if (["HclEditor", "Diagnostics", "DependencyGraph", "ProtocolCatalog"].includes(family)) {
     await expect(page.locator("[data-engine]")).toHaveAttribute("data-engine", /wasm|fallback/);
@@ -49,25 +40,11 @@ async function visit(page: Page, family: string, option: string, globals = "", r
 }
 
 async function audit(page: Page, name: string) {
-  await assertZeroOverflowAndClipping(page, page.viewportSize()!);
-  await assertSingleGlowClaimant(page);
-  for (const frame of page.frames()) {
-    const clipped = await frame.locator(".ex-arcs path[marker-end]").evaluateAll(
-      (paths) =>
-        paths.filter((path) => {
-          const svg = path.closest("svg")!.getBoundingClientRect();
-          const box = path.getBoundingClientRect();
-          return (
-            box.left < svg.left - 1 || box.top < svg.top - 1 || box.right > svg.right + 1 || box.bottom > svg.bottom + 1
-          );
-        }).length,
-    );
-    expect(clipped, "Dependency edges must fit the visible map").toBe(0);
-  }
+  await assertFastOverflowAndGlow(page, page.viewportSize()!, { checkExecutionArcs: true });
   if (shouldCaptureStudioScreenshots(captures)) {
     await page.screenshot({ path: `${captures}/${name}.png`, fullPage: true, animations: "disabled", scale: "css" });
   }
-  await runStrictAxeAudit(page);
+  await runFastStrictAxeAudit(page);
 }
 
 for (const viewport of studioViewports) {
@@ -80,7 +57,7 @@ for (const viewport of studioViewports) {
           await audit(page, `${family}-${option}-${viewport.width}`);
           if (viewport.width === 375) {
             await page.setViewportSize({ width: 320, height: 568 });
-            await assertZeroOverflowAndClipping(page, { width: 320 });
+            await assertFastOverflowAndClipping(page, { width: 320 });
           }
           if (family === "RailMap") {
             const mobile = viewport.width === 375;
@@ -437,7 +414,8 @@ for (const option of options) {
   );
 }
 
-test("Worker unavailable keeps an editable local fallback with stale checks", async ({ page }) => {
+test("Worker unavailable keeps an editable local fallback with stale checks", async ({ freshPage: page }) => {
+  await page.clock.setFixedTime(new Date(STUDIO_NOW));
   await page.addInitScript(() => Object.defineProperty(window, "Worker", { value: undefined }));
   await visit(page, "HclEditor", "A");
   await expect(page.locator("[data-engine]")).toHaveAttribute("data-engine", "fallback");
@@ -450,16 +428,19 @@ for (const family of families) {
   test(family + " Compare isolates three options, including dark high contrast on a phone", async ({ page }) => {
     const id = "studio-execution-" + family.toLowerCase() + "--compare";
     await page.setViewportSize(studioViewports[0]);
-    await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=scheme:dark;contrast:more;cvd:plus`);
+    await openFastStudioStory(page, id, "scheme:dark;contrast:more;cvd:plus", { forceFresh: true });
     const frames = page.locator(".studio-frames iframe");
     await expect(frames).toHaveCount(3);
-    for (let i = 0; i < 3; i++) {
-      const frame = frames.nth(i).contentFrame();
-      await expect(frame.locator("html[data-scheme=dark][data-contrast=more][data-cvd=plus] .ex")).toBeVisible();
-      if (["HclEditor", "Diagnostics", "DependencyGraph", "ProtocolCatalog"].includes(family)) {
-        await expect(frame.locator("[data-engine=wasm]")).toBeVisible();
-      }
-    }
+    const needsWasm = ["HclEditor", "Diagnostics", "DependencyGraph", "ProtocolCatalog"].includes(family);
+    await Promise.all(
+      [0, 1, 2].map(async (i) => {
+        const frame = frames.nth(i).contentFrame();
+        await expect(frame.locator("html[data-scheme=dark][data-contrast=more][data-cvd=plus] .ex")).toBeVisible();
+        if (needsWasm) {
+          await expect(frame.locator("[data-engine=wasm]")).toBeVisible();
+        }
+      }),
+    );
     await audit(page, family + "-Compare-375");
   });
 }
@@ -495,59 +476,123 @@ if (process.env.STUDIO_EXECUTION_MATRIX === "1") {
 // Check painted rings as well as computed foregrounds. Forced-colors emulation
 // can paint a different canvas from the one reported by getComputedStyle.
 async function editorContrast(page: Page, name: string) {
+  const writeShot = shouldCaptureStudioScreenshots(captures);
+  let clip: { x: number; y: number; width: number; height: number } | undefined;
+  if (!writeShot) {
+    clip = await page.evaluate(() => {
+      const outer = document.querySelector(".ex-code")!.getBoundingClientRect();
+      const inner = document.querySelector(".glacier-cm-host")!.getBoundingClientRect();
+      const sy = window.scrollY;
+      const xs = [Math.floor(outer.left + 12), Math.floor(inner.left + 12)];
+      const ys = [
+        Math.floor(outer.top + sy - 9),
+        Math.floor(outer.top + sy - 5),
+        Math.floor(inner.top + sy + 1),
+        Math.floor(inner.top + sy + 6),
+      ];
+      const x = Math.max(0, Math.min(...xs));
+      const y = Math.max(0, Math.min(...ys));
+      return { x, y, width: Math.max(...xs) - x + 2, height: Math.max(...ys) - y + 2 };
+    });
+  }
   const png = await page.screenshot({
-    ...(shouldCaptureStudioScreenshots(captures) ? { path: `${captures}/${name}.png` } : {}),
+    ...(writeShot ? { path: `${captures}/${name}.png` } : { clip }),
     fullPage: true,
     scale: "css",
     caret: "hide",
   });
-  const ratios = await page.evaluate(async (data) => {
-    const canvas = document.createElement("canvas");
-    const image = new Image();
-    image.src = "data:image/png;base64," + data;
-    await image.decode();
-    canvas.width = image.width;
-    canvas.height = image.height;
-    const ctx = canvas.getContext("2d")!;
-    ctx.drawImage(image, 0, 0);
-    function luminance(x: number, y: number) {
-      const pixels = ctx.getImageData(Math.floor(x), Math.floor(y), 1, 1).data;
-      return [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
-        const u = pixels[i]! / 255;
-        return sum + weight * (u <= 0.04045 ? u / 12.92 : ((u + 0.055) / 1.055) ** 2.4);
-      }, 0);
-    }
-    const contrast = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-    function ring(selector: string, edge: number, background: number) {
-      const rect = document.querySelector(selector)!.getBoundingClientRect();
-      const x = rect.left + 12;
-      const y = rect.top + window.scrollY;
-      return contrast(luminance(x, y + edge), luminance(x, y + background));
-    }
-    function color(css: string) {
-      ctx.fillStyle = css;
-      ctx.fillRect(0, 0, 1, 1);
-      return luminance(0, 0);
-    }
-    const text = [
-      ...document.querySelectorAll(
-        ".ex-file, .ex-file span, .ex-file strong, .cm-line, .cm-line span, .cm-gutterElement",
-      ),
-    ];
-    const foregrounds = text
-      .filter((el) => el.textContent?.trim())
-      .map((el) => {
-        let parent = el;
-        while (parent.parentElement && getComputedStyle(parent).backgroundColor.endsWith(", 0)"))
-          parent = parent.parentElement;
-        return contrast(color(getComputedStyle(el).color), color(getComputedStyle(parent).backgroundColor));
-      });
-    return {
-      outer: ring(".ex-code", -5, -9),
-      inner: ring(".glacier-cm-host", 1, 6),
-      minimum: Math.min(...foregrounds),
-    };
-  }, png.toString("base64"));
+  const clipOrigin = clip ? { x: clip.x, y: clip.y } : { x: 0, y: 0 };
+  const ratios = await page.evaluate(
+    async ({ data, origin }) => {
+      const canvas = document.createElement("canvas");
+      const image = new Image();
+      image.src = "data:image/png;base64," + data;
+      await image.decode();
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+      ctx.drawImage(image, 0, 0);
+      const rgbLuminance = (r: number, g: number, b: number) => {
+        const channel = (v: number) => {
+          const u = v / 255;
+          return u <= 0.04045 ? u / 12.92 : ((u + 0.055) / 1.055) ** 2.4;
+        };
+        return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+      };
+      function luminance(x: number, y: number) {
+        const pixels = ctx.getImageData(Math.floor(x) - origin.x, Math.floor(y) - origin.y, 1, 1).data;
+        return rgbLuminance(pixels[0]!, pixels[1]!, pixels[2]!);
+      }
+      const contrast = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      function ring(selector: string, edge: number, background: number) {
+        const rect = document.querySelector(selector)!.getBoundingClientRect();
+        const x = rect.left + 12;
+        const y = rect.top + window.scrollY;
+        return contrast(luminance(x, y + edge), luminance(x, y + background));
+      }
+      const rgbRe = /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*[\d.]+)?\s*\)$/;
+      const colorCache = new Map<string, number>();
+      let scratchCtx: CanvasRenderingContext2D | null = null;
+      function color(css: string) {
+        const cached = colorCache.get(css);
+        if (cached !== undefined) return cached;
+        let lum: number;
+        const match = rgbRe.exec(css);
+        if (match) {
+          lum = rgbLuminance(Number(match[1]), Number(match[2]), Number(match[3]));
+        } else {
+          if (!scratchCtx) {
+            const scratch = document.createElement("canvas");
+            scratch.width = 1;
+            scratch.height = 1;
+            scratchCtx = scratch.getContext("2d", { willReadFrequently: true })!;
+          }
+          scratchCtx.clearRect(0, 0, 1, 1);
+          scratchCtx.fillStyle = css;
+          scratchCtx.fillRect(0, 0, 1, 1);
+          const px = scratchCtx.getImageData(0, 0, 1, 1).data;
+          lum = rgbLuminance(px[0]!, px[1]!, px[2]!);
+        }
+        colorCache.set(css, lum);
+        return lum;
+      }
+      const bgCache = new Map<Element, string>();
+      function opaqueBackground(start: Element): string {
+        const cached = bgCache.get(start);
+        if (cached !== undefined) return cached;
+        const chain: Element[] = [];
+        let cur: Element = start;
+        let bg = "";
+        while (true) {
+          const hit = bgCache.get(cur);
+          if (hit !== undefined) {
+            bg = hit;
+            break;
+          }
+          chain.push(cur);
+          bg = getComputedStyle(cur).backgroundColor;
+          if (!cur.parentElement || !bg.endsWith(", 0)")) break;
+          cur = cur.parentElement;
+        }
+        for (const node of chain) bgCache.set(node, bg);
+        return bg;
+      }
+      const text = [
+        ...document.querySelectorAll(
+          ".ex-file, .ex-file span, .ex-file strong, .cm-line, .cm-line span, .cm-gutterElement",
+        ),
+      ];
+      const foregrounds = text
+        .filter((el) => el.textContent?.trim())
+        .map((el) => contrast(color(getComputedStyle(el).color), color(opaqueBackground(el))));
+      return {
+        outer: ring(".ex-code", -5, -9),
+        inner: ring(".glacier-cm-host", 1, 6),
+        minimum: Math.min(...foregrounds),
+      };
+    },
+    { data: png.toString("base64"), origin: clipOrigin },
+  );
   expect(ratios.outer, "visible outer CodeMirror outline").toBeGreaterThanOrEqual(3);
   expect(ratios.inner, "visible inner viewport border").toBeGreaterThanOrEqual(3);
   expect(ratios.minimum, "editor text and gutter contrast").toBeGreaterThanOrEqual(7);
@@ -569,12 +614,12 @@ for (const option of options) {
       await expect(source(page)).toBeFocused();
       await page.keyboard.press("Control+End");
       await editorContrast(page, `${family}-${option}-forced-textbox`);
-      await runStrictAxeAudit(page);
+      await runFastStrictAxeAudit(page);
       if (family === "HclEditor") {
-        await visit(page, family, option, "scheme:light");
+        await visit(page, family, option, "scheme:light", true);
         await source(page).focus();
         await editorContrast(page, `${family}-${option}-forced-light`);
-        await runStrictAxeAudit(page);
+        await runFastStrictAxeAudit(page);
       }
     });
   }
@@ -678,7 +723,8 @@ for (const option of options) {
     await audit(page, `OpWithdrawal-${option}-invalidated-dark-375`);
   });
 
-  test(`SimulationTrace ${option} keeps keyboard focus through receipt matching`, async ({ page }) => {
+  test(`SimulationTrace ${option} keeps keyboard focus through receipt matching`, async ({ freshPage: page }) => {
+    await page.clock.setFixedTime(new Date(STUDIO_NOW));
     await page.setViewportSize(studioViewports[0]);
     await visit(page, "SimulationTrace", option, "scheme:dark");
     const simulate = button(page, "Simulate");
@@ -870,7 +916,7 @@ test("RailToolbar B aligns viewport controls to the map edge without obstructing
       )
       .toBeLessThan(1);
     await geometry(page, false);
-    await assertZeroOverflowAndClipping(page, { width });
+    await assertFastOverflowAndClipping(page, { width });
   }
 });
 
