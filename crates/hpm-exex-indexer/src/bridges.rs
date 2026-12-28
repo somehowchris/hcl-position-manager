@@ -1985,13 +1985,18 @@ fn rate_limit_remaining_bps(remaining: U256, capacity: U256) -> u16 {
     u16::try_from(scaled).unwrap_or(10_000).min(10_000)
 }
 
-pub(crate) fn write_bytes_crash_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExExIndexerError> {
+/// Writes `bytes` to a sibling temp file, `fsync`s the file, and atomically renames it to `path`
+/// without syncing the parent directory yet (callers batching multiple files in the same directory
+/// follow up with a single [`sync_parent_dir`] call).
+pub(crate) fn write_bytes_crash_atomic_deferred_dir_sync(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), ExExIndexerError> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
     let base_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -2008,8 +2013,6 @@ pub(crate) fn write_bytes_crash_atomic(path: &Path, bytes: &[u8]) -> Result<(), 
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
-        let dir = fs::File::open(parent)?;
-        dir.sync_all()?;
         Ok(())
     })();
 
@@ -2018,6 +2021,23 @@ pub(crate) fn write_bytes_crash_atomic(path: &Path, bytes: &[u8]) -> Result<(), 
         return Err(ExExIndexerError::Io(err));
     }
     Ok(())
+}
+
+/// Flushes pending atomic renames and hard links inside `dir` with a single `fsync` barrier.
+pub(crate) fn sync_parent_dir(dir: &Path) -> Result<(), ExExIndexerError> {
+    let dir_handle = fs::File::open(dir)?;
+    dir_handle.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn write_bytes_crash_atomic(path: &Path, bytes: &[u8]) -> Result<(), ExExIndexerError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    write_bytes_crash_atomic_deferred_dir_sync(path, bytes)?;
+    sync_parent_dir(parent)
 }
 
 #[cfg(test)]
