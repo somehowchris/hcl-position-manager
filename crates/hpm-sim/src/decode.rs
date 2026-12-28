@@ -172,10 +172,8 @@ pub fn decode_revert_data(
     chain_id: ChainId,
     source_span: Option<SourceSpan>,
 ) -> DecodedRevert {
-    let raw_data_hex = format!("0x{}", hex::encode(raw_data));
-    let selector = raw_data
-        .get(0..4)
-        .map(|bytes| format!("0x{}", hex::encode(bytes)));
+    let raw_data_hex = encode_hex_prefixed(raw_data);
+    let selector = raw_data_hex.get(0..10).map(str::to_owned);
 
     if raw_data.is_empty() {
         return DecodedRevert {
@@ -193,10 +191,14 @@ pub fn decode_revert_data(
         if sel == Revert::SELECTOR
             && let Ok(err) = Revert::abi_decode(raw_data)
         {
+            let mut reason = String::with_capacity(err.reason.len().saturating_add(7));
+            reason.push_str("Error(");
+            reason.push_str(&err.reason);
+            reason.push(')');
             return DecodedRevert {
                 target,
                 selector,
-                reason: format!("Error({})", err.reason),
+                reason,
                 raw_data_hex,
                 source_span,
             };
@@ -207,10 +209,16 @@ pub fn decode_revert_data(
         {
             let code_u64 = u64::try_from(panic.code).unwrap_or(u64::MAX);
             let label = solidity_panic_name(code_u64);
+            let mut reason = String::with_capacity(label.len().saturating_add(28));
+            reason.push_str("Panic(0x");
+            push_hex_u64_min2(&mut reason, code_u64);
+            reason.push_str(": ");
+            reason.push_str(label);
+            reason.push(')');
             return DecodedRevert {
                 target,
                 selector,
-                reason: format!("Panic(0x{code_u64:02x}: {label})"),
+                reason,
                 raw_data_hex,
                 source_span,
             };
@@ -242,7 +250,13 @@ pub fn decode_revert_data(
 
     let fallback = selector.as_ref().map_or_else(
         || "execution reverted with short data".to_owned(),
-        |sel| format!("custom revert ({sel})"),
+        |sel| {
+            let mut s = String::with_capacity(sel.len().saturating_add(16));
+            s.push_str("custom revert (");
+            s.push_str(sel);
+            s.push(')');
+            s
+        },
     );
     DecodedRevert {
         target,
@@ -253,8 +267,12 @@ pub fn decode_revert_data(
     }
 }
 
-const EIP55_CACHE_SETS: usize = 64;
-const EIP55_CACHE_MASK: usize = EIP55_CACHE_SETS - 1;
+const EIP55_CACHE_SETS: usize = 2_048;
+const EIP55_CACHE_SET_MASK: usize = EIP55_CACHE_SETS - 1;
+const EIP55_CACHE_WAYS: usize = 8;
+const EIP55_CACHE_WAY_MASK: u8 = 7;
+const EIP55_ENTRY_CAP: usize = 8_192;
+const EIP55_ENTRY_MASK: usize = EIP55_ENTRY_CAP - 1;
 const ERC20_SUMMARY_DEFAULT_CAP: usize = 144;
 const ERC20_SUMMARY_WIDE_CAP: usize = 192;
 const SAFE_MODULE_SUMMARY_CAP: usize = 49;
@@ -272,28 +290,113 @@ const DEC_DIGITS_LUT: [[u8; 2]; 100] = [
 ];
 
 #[derive(Clone, Copy)]
-struct Eip55CacheSet {
-    ways: [Option<(Address, [u8; 42])>; 2],
-    next_victim: u8,
+struct Eip55Entry {
+    addr: Address,
+    ascii: [u8; 42],
+    occupied: bool,
 }
 
-impl Eip55CacheSet {
-    const fn empty() -> Self {
+impl Eip55Entry {
+    const EMPTY: Self = Self {
+        addr: Address::ZERO,
+        ascii: [0u8; 42],
+        occupied: false,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct Eip55IndexSet {
+    tags: [u8; EIP55_CACHE_WAYS],
+    slots: [u16; EIP55_CACHE_WAYS],
+    cursor: u8,
+}
+
+impl Eip55IndexSet {
+    const EMPTY: Self = Self {
+        tags: [0u8; EIP55_CACHE_WAYS],
+        slots: [0u16; EIP55_CACHE_WAYS],
+        cursor: 0,
+    };
+
+    #[inline]
+    fn insert(&mut self, tag: u8, slot: u16) {
+        for (way_tag, way_slot) in self.tags.iter_mut().zip(self.slots.iter_mut()) {
+            if *way_tag == 0 || *way_slot == slot {
+                *way_tag = tag;
+                *way_slot = slot;
+                return;
+            }
+        }
+        let victim = usize::from(self.cursor & EIP55_CACHE_WAY_MASK);
+        if let (Some(way_tag), Some(way_slot)) =
+            (self.tags.get_mut(victim), self.slots.get_mut(victim))
+        {
+            *way_tag = tag;
+            *way_slot = slot;
+        }
+        self.cursor = self.cursor.wrapping_add(1) & EIP55_CACHE_WAY_MASK;
+    }
+}
+
+/// Lazily heap-allocated 8,192-entry (2,048×8-way) EIP-55 formatter cache.
+///
+/// Threads that never decode simulation logs or reverts allocate zero heap memory; hot hits take
+/// a read-only `RefCell::try_borrow()` and append directly to the destination `String`.
+struct Eip55FormatCache {
+    entries: Vec<Eip55Entry>,
+    sets: Vec<Eip55IndexSet>,
+    ring_cursor: usize,
+}
+
+impl Eip55FormatCache {
+    fn new() -> Self {
         Self {
-            ways: [None, None],
-            next_victim: 0,
+            entries: vec![Eip55Entry::EMPTY; EIP55_ENTRY_CAP],
+            sets: vec![Eip55IndexSet::EMPTY; EIP55_CACHE_SETS],
+            ring_cursor: 0,
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, addr: Address, set_idx: usize, tag: u8) -> Option<&[u8; 42]> {
+        let set = self.sets.get(set_idx)?;
+        for (&way_tag, &slot) in set.tags.iter().zip(set.slots.iter()) {
+            if way_tag == tag
+                && let Some(entry) = self.entries.get(usize::from(slot))
+                && entry.occupied
+                && entry.addr == addr
+            {
+                return Some(&entry.ascii);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, addr: Address, ascii: [u8; 42], set_idx: usize, tag: u8) {
+        let slot_idx = self.ring_cursor;
+        self.ring_cursor = slot_idx.wrapping_add(1) & EIP55_ENTRY_MASK;
+        if let Some(cell) = self.entries.get_mut(slot_idx) {
+            *cell = Eip55Entry {
+                addr,
+                ascii,
+                occupied: true,
+            };
+        }
+        if let Some(set) = self.sets.get_mut(set_idx) {
+            set.insert(tag, u16::try_from(slot_idx).unwrap_or(0));
         }
     }
 }
 
 thread_local! {
-    static EIP55_FORMAT_CACHE: RefCell<[Eip55CacheSet; EIP55_CACHE_SETS]> =
-        const { RefCell::new([Eip55CacheSet::empty(); EIP55_CACHE_SETS]) };
+    static EIP55_FORMAT_CACHE: RefCell<Option<Eip55FormatCache>> = const { RefCell::new(None) };
 }
 
-/// Zero-`as` 20-byte XOR-fold hash indexing into the 64×2-way EIP-55 formatter cache.
+/// Zero-`as` full 20-byte `SplitMix64` hash yielding `(set_idx, non_zero_tag)` for the 2,048×8-way
+/// EIP-55 formatter cache.
 #[inline]
-fn eip55_set_index(addr: Address) -> usize {
+fn eip55_addr_hash(addr: Address) -> (usize, u8) {
     let [
         b0,
         b1,
@@ -319,57 +422,166 @@ fn eip55_set_index(addr: Address) -> usize {
     let w0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
     let w1 = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
     let w2 = u64::from(u32::from_le_bytes([b16, b17, b18, b19]));
-    let mut h = w0 ^ w1.rotate_left(21) ^ w2.rotate_left(43);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    let [low, ..] = h.to_le_bytes();
-    usize::from(low) & EIP55_CACHE_MASK
+    let mut h = w0 ^ w1.rotate_left(21) ^ w2.rotate_left(42);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let set_idx =
+        usize::try_from(h & u64::try_from(EIP55_CACHE_SET_MASK).unwrap_or(0)).unwrap_or(0);
+    let tag = u8::try_from((h >> 16) & 0xff).unwrap_or(0) | 1;
+    (set_idx, tag)
 }
 
-/// Formats `addr` as EIP-55 checksummed ASCII (`0x` + 40 hex chars) using a thread-local
-/// 64×2-way set-associative cache with zero heap allocation.
+/// Formats `addr` as EIP-55 checksummed ASCII (`0x` + 40 hex chars) using the thread-local
+/// 8,192-entry (2,048×8-way) cache with read-only `try_borrow()` hits.
+#[cfg(test)]
 #[inline]
 fn format_address_eip55_cached(addr: Address) -> [u8; 42] {
-    let set_idx = eip55_set_index(addr);
-    let cached = EIP55_FORMAT_CACHE.try_with(|cell| {
-        if let Ok(mut table) = cell.try_borrow_mut()
-            && let Some(set) = table.get_mut(set_idx)
-        {
-            for (way_idx, entry) in set.ways.iter().enumerate() {
-                if let Some((cached_addr, formatted)) = entry
-                    && *cached_addr == addr
-                {
-                    set.next_victim = u8::from(way_idx == 0);
-                    return *formatted;
-                }
-            }
-            let mut buf = [0u8; 42];
-            let _ = addr.to_checksum_raw(&mut buf, None);
-            let victim = usize::from(set.next_victim & 1);
-            if let Some(slot) = set.ways.get_mut(victim) {
-                *slot = Some((addr, buf));
-                set.next_victim = u8::from(victim == 0);
-            }
-            return buf;
+    let (set_idx, tag) = eip55_addr_hash(addr);
+    if let Ok(Some(cached)) = EIP55_FORMAT_CACHE.try_with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|opt| opt.as_ref()?.lookup(addr, set_idx, tag).copied())
+    }) {
+        return cached;
+    }
+    let mut buf = [0u8; 42];
+    let _ = addr.to_checksum_raw(&mut buf, None);
+    let _ = EIP55_FORMAT_CACHE.try_with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            opt.get_or_insert_with(Eip55FormatCache::new)
+                .insert(addr, buf, set_idx, tag);
         }
-        let mut buf = [0u8; 42];
-        let _ = addr.to_checksum_raw(&mut buf, None);
-        buf
     });
-    cached.unwrap_or_else(|_| {
-        let mut buf = [0u8; 42];
-        let _ = addr.to_checksum_raw(&mut buf, None);
-        buf
-    })
+    buf
 }
 
 #[inline]
-fn push_eip55_address(out: &mut String, addr: Address, buf: &[u8; 42]) {
-    if let Ok(s) = core::str::from_utf8(buf) {
+fn push_eip55_address_cached(out: &mut String, addr: Address) {
+    let (set_idx, tag) = eip55_addr_hash(addr);
+    let hit = EIP55_FORMAT_CACHE
+        .try_with(|cell| {
+            let Ok(opt) = cell.try_borrow() else {
+                return false;
+            };
+            if let Some(ascii) = opt.as_ref().and_then(|c| c.lookup(addr, set_idx, tag))
+                && let Ok(s) = core::str::from_utf8(ascii)
+            {
+                out.push_str(s);
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false);
+    if hit {
+        return;
+    }
+
+    let mut buf = [0u8; 42];
+    let _ = addr.to_checksum_raw(&mut buf, None);
+    if let Ok(s) = core::str::from_utf8(&buf) {
         out.push_str(s);
     } else {
         let _ = write!(out, "{addr}");
+    }
+    let _ = EIP55_FORMAT_CACHE.try_with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            opt.get_or_insert_with(Eip55FormatCache::new)
+                .insert(addr, buf, set_idx, tag);
+        }
+    });
+}
+
+/// Converts a 4-bit nibble (`0..=15`) to its lowercase ASCII hex byte without table indexing.
+#[inline]
+const fn hex_nibble(nibble: u8) -> u8 {
+    match nibble {
+        0..=9 => b'0'.wrapping_add(nibble),
+        10..=15 => b'a'.wrapping_add(nibble.wrapping_sub(10)),
+        _ => b'0',
+    }
+}
+
+/// Appends lowercase `"0x"`-prefixed hex for `bytes` directly into `out` via a 128-byte stack
+/// staging buffer (zero intermediate `hex::encode` allocation, zero `core::fmt`, zero `unsafe`).
+#[inline]
+fn push_hex_prefixed(out: &mut String, bytes: &[u8]) {
+    out.push_str("0x");
+    let mut stage = [0u8; 128];
+    for chunk in bytes.chunks(64) {
+        let byte_len = chunk.len().saturating_mul(2);
+        for ([hi, lo], &byte) in stage.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+            *hi = hex_nibble(byte >> 4);
+            *lo = hex_nibble(byte & 0x0f);
+        }
+        if let Some(slice) = stage.get(..byte_len)
+            && let Ok(s) = core::str::from_utf8(slice)
+        {
+            out.push_str(s);
+        }
+    }
+}
+
+/// Encodes `bytes` as `"0x"` + lowercase hex in a single exact-capacity heap allocation.
+#[inline]
+fn encode_hex_prefixed(bytes: &[u8]) -> String {
+    let cap = bytes.len().saturating_mul(2).saturating_add(2);
+    let mut out = String::with_capacity(cap);
+    push_hex_prefixed(&mut out, bytes);
+    out
+}
+
+/// Appends lowercase hex of `value` with at least 2 hex digits (matching `{value:02x}`).
+#[inline]
+fn push_hex_u64_min2(out: &mut String, mut value: u64) {
+    let mut buf = [0u8; 16];
+    let mut pos = buf.len();
+    loop {
+        let nibble = u8::try_from(value & 0x0f).unwrap_or(0);
+        value >>= 4;
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = hex_nibble(nibble);
+        }
+        if value == 0 {
+            break;
+        }
+    }
+    if buf.len().saturating_sub(pos) < 2 {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0';
+        }
+    }
+    if let Some(slice) = buf.get(pos..)
+        && let Ok(s) = core::str::from_utf8(slice)
+    {
+        out.push_str(s);
+    }
+}
+
+/// Appends base-10 ASCII digits of `value` using the fast stack `u128` path when `value <= u128::MAX`.
+#[inline]
+fn push_u256_decimal(out: &mut String, value: U256) {
+    if let Ok(v) = u128::try_from(value) {
+        let mut buf = [0u8; 40];
+        out.push_str(format_u128_decimal(v, &mut buf));
+    } else {
+        let _ = write!(out, "{value}");
+    }
+}
+
+/// Appends base-10 ASCII digits of `value` using the fast stack `u128` path when within `i128`.
+#[inline]
+fn push_i256_decimal(out: &mut String, value: alloy_primitives::I256) {
+    if let Ok(v) = i128::try_from(value) {
+        if v < 0 {
+            out.push('-');
+        }
+        let mut buf = [0u8; 40];
+        out.push_str(format_u128_decimal(v.unsigned_abs(), &mut buf));
+    } else {
+        let _ = write!(out, "{value}");
     }
 }
 
@@ -436,6 +648,48 @@ fn format_u128_decimal(mut value: u128, buf: &mut [u8; 40]) -> &str {
         .unwrap_or("0")
 }
 
+/// Appends `first_label`, EIP-55 `first_addr`, `second_label`, EIP-55 `second_addr` under a
+/// single `EIP55_FORMAT_CACHE` thread-local read borrow on the common double-hit path.
+#[inline]
+fn push_two_eip55_addresses_cached(
+    out: &mut String,
+    first_label: &str,
+    first_addr: Address,
+    second_label: &str,
+    second_addr: Address,
+) {
+    let (s1, t1) = eip55_addr_hash(first_addr);
+    let (s2, t2) = eip55_addr_hash(second_addr);
+    let both_hit = EIP55_FORMAT_CACHE
+        .try_with(|cell| {
+            let Ok(opt) = cell.try_borrow() else {
+                return false;
+            };
+            let Some(cache) = opt.as_ref() else {
+                return false;
+            };
+            if let Some(a1) = cache.lookup(first_addr, s1, t1)
+                && let Some(a2) = cache.lookup(second_addr, s2, t2)
+                && let (Ok(str1), Ok(str2)) = (core::str::from_utf8(a1), core::str::from_utf8(a2))
+            {
+                out.push_str(first_label);
+                out.push_str(str1);
+                out.push_str(second_label);
+                out.push_str(str2);
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false);
+    if both_hit {
+        return;
+    }
+    out.push_str(first_label);
+    push_eip55_address_cached(out, first_addr);
+    out.push_str(second_label);
+    push_eip55_address_cached(out, second_addr);
+}
+
 #[inline]
 fn format_erc20_transfer_or_approval_summary(
     first_label: &str,
@@ -444,15 +698,16 @@ fn format_erc20_transfer_or_approval_summary(
     second_addr: Address,
     value: U256,
 ) -> String {
-    let first_buf = format_address_eip55_cached(first_addr);
-    let second_buf = format_address_eip55_cached(second_addr);
     u128::try_from(value).map_or_else(
         |_| {
             let mut out = String::with_capacity(ERC20_SUMMARY_WIDE_CAP);
-            out.push_str(first_label);
-            push_eip55_address(&mut out, first_addr, &first_buf);
-            out.push_str(second_label);
-            push_eip55_address(&mut out, second_addr, &second_buf);
+            push_two_eip55_addresses_cached(
+                &mut out,
+                first_label,
+                first_addr,
+                second_label,
+                second_addr,
+            );
             out.push_str(", value=");
             let _ = write!(out, "{value}");
             out
@@ -468,10 +723,13 @@ fn format_erc20_transfer_or_approval_summary(
                 .saturating_add(8)
                 .saturating_add(digits.len());
             let mut out = String::with_capacity(exact_len.max(ERC20_SUMMARY_DEFAULT_CAP));
-            out.push_str(first_label);
-            push_eip55_address(&mut out, first_addr, &first_buf);
-            out.push_str(second_label);
-            push_eip55_address(&mut out, second_addr, &second_buf);
+            push_two_eip55_addresses_cached(
+                &mut out,
+                first_label,
+                first_addr,
+                second_label,
+                second_addr,
+            );
             out.push_str(", value=");
             out.push_str(digits);
             out
@@ -490,13 +748,40 @@ fn decode_safe_module_event(
         .map(|t| Address::from_word(*t))
         .or_else(|| log.data.data.get(12..32).map(Address::from_slice))
         .unwrap_or(Address::ZERO);
-    let module_buf = format_address_eip55_cached(module);
     let mut summary = String::with_capacity(SAFE_MODULE_SUMMARY_CAP);
     summary.push_str("module=");
-    push_eip55_address(&mut summary, module, &module_buf);
+    push_eip55_address_cached(&mut summary, module);
     DecodedEventDto {
         emitter: log.address,
         event_name: event_name.to_owned(),
+        summary,
+    }
+}
+
+#[inline]
+fn decode_unknown_log_event(
+    emitter: Address,
+    event_sig: B256,
+    topic_count: usize,
+    data_len: usize,
+) -> DecodedEventDto {
+    let mut topics_buf = [0u8; 40];
+    let topics_str = format_u128_decimal(u128::try_from(topic_count).unwrap_or(0), &mut topics_buf);
+    let mut len_buf = [0u8; 40];
+    let len_str = format_u128_decimal(u128::try_from(data_len).unwrap_or(0), &mut len_buf);
+    let mut summary = String::with_capacity(
+        18usize
+            .saturating_add(topics_str.len())
+            .saturating_add(len_str.len()),
+    );
+    summary.push_str("topics=");
+    summary.push_str(topics_str);
+    summary.push_str(", data_len=");
+    summary.push_str(len_str);
+
+    DecodedEventDto {
+        emitter,
+        event_name: encode_hex_prefixed(event_sig.as_slice()),
         summary,
     }
 }
@@ -511,10 +796,14 @@ pub fn decode_log_event(
 ) -> DecodedEventDto {
     let log_topics = log.topics();
     let Some(&event_sig) = log_topics.first() else {
+        let mut summary =
+            String::with_capacity(log.data.data.len().saturating_mul(2).saturating_add(7));
+        summary.push_str("data=");
+        push_hex_prefixed(&mut summary, &log.data.data);
         return DecodedEventDto {
             emitter: log.address,
             event_name: "AnonymousLog".to_owned(),
-            summary: format!("data=0x{}", hex::encode(&log.data.data)),
+            summary,
         };
     };
 
@@ -576,28 +865,34 @@ pub fn decode_log_event(
         for event in verified.events_for_topic0(event_sig) {
             if let Ok(decoded) = event.decode_log_parts(log_topics.iter().copied(), &log.data.data)
             {
-                let mut parts = Vec::with_capacity(decoded.indexed.len() + decoded.body.len());
-                for val in decoded.indexed.iter().chain(decoded.body.iter()) {
-                    parts.push(format_dyn_sol_value(val));
+                let field_count = decoded.indexed.len().saturating_add(decoded.body.len());
+                let mut summary = String::with_capacity(field_count.saturating_mul(48));
+                for (idx, val) in decoded
+                    .indexed
+                    .iter()
+                    .chain(decoded.body.iter())
+                    .enumerate()
+                {
+                    if idx > 0 {
+                        summary.push_str(", ");
+                    }
+                    push_dyn_sol_value(&mut summary, val);
                 }
                 return DecodedEventDto {
                     emitter: log.address,
                     event_name: String::from(event.name.as_str()),
-                    summary: parts.join(", "),
+                    summary,
                 };
             }
         }
     }
 
-    DecodedEventDto {
-        emitter: log.address,
-        event_name: format!("{event_sig}"),
-        summary: format!(
-            "topics={}, data_len={}",
-            log_topics.len(),
-            log.data.data.len()
-        ),
-    }
+    decode_unknown_log_event(
+        log.address,
+        event_sig,
+        log_topics.len(),
+        log.data.data.len(),
+    )
 }
 
 fn decode_registry_custom_error(
@@ -612,8 +907,52 @@ fn decode_registry_custom_error(
     let decoded = err
         .abi_decode_input(raw_data.get(4..).unwrap_or_default())
         .ok()?;
-    let args: Vec<String> = decoded.iter().map(format_dyn_sol_value).collect();
-    Some(format!("{}({})", err.name, args.join(", ")))
+    let mut out = String::with_capacity(
+        err.name
+            .len()
+            .saturating_add(decoded.len().saturating_mul(48))
+            .saturating_add(2),
+    );
+    out.push_str(&err.name);
+    out.push('(');
+    for (idx, val) in decoded.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_dyn_sol_value(&mut out, val);
+    }
+    out.push(')');
+    Some(out)
+}
+
+enum GuardFmtField<'a> {
+    Addr(Address),
+    U256(U256),
+    Hex(&'a [u8]),
+}
+
+fn format_guard_error(name: &str, fields: &[(&str, GuardFmtField<'_>)]) -> String {
+    let mut out = String::with_capacity(
+        name.len()
+            .saturating_add(fields.len().saturating_mul(56))
+            .saturating_add(2),
+    );
+    out.push_str(name);
+    out.push('(');
+    for (idx, (label, val)) in fields.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(label);
+        out.push('=');
+        match *val {
+            GuardFmtField::Addr(a) => push_eip55_address_cached(&mut out, a),
+            GuardFmtField::U256(u) => push_u256_decimal(&mut out, u),
+            GuardFmtField::Hex(bytes) => push_hex_prefixed(&mut out, bytes),
+        }
+    }
+    out.push(')');
+    out
 }
 
 #[expect(
@@ -623,149 +962,243 @@ fn decode_registry_custom_error(
 fn decode_post_condition_guard_error(sel: [u8; 4], raw: &[u8]) -> Option<String> {
     match sel {
         DeadlineExpired::SELECTOR => DeadlineExpired::abi_decode(raw).ok().map(|e| {
-            format!(
-                "DeadlineExpired(nowTs={}, deadline={})",
-                e.nowTs, e.deadline
+            format_guard_error(
+                "DeadlineExpired",
+                &[
+                    ("nowTs", GuardFmtField::U256(e.nowTs)),
+                    ("deadline", GuardFmtField::U256(e.deadline)),
+                ],
             )
         }),
         ZeroAddressNotAllowed::SELECTOR => ZeroAddressNotAllowed::abi_decode(raw)
             .ok()
             .map(|_| "ZeroAddressNotAllowed()".to_owned()),
-        InvalidExpectedCodehash::SELECTOR => InvalidExpectedCodehash::abi_decode(raw)
-            .ok()
-            .map(|e| format!("InvalidExpectedCodehash(target={})", e.target)),
-        EmptyContractCode::SELECTOR => EmptyContractCode::abi_decode(raw)
-            .ok()
-            .map(|e| format!("EmptyContractCode(target={})", e.target)),
-        CodehashMismatch::SELECTOR => CodehashMismatch::abi_decode(raw).ok().map(|e| {
-            format!(
-                "CodehashMismatch(target={}, expected={}, actual={})",
-                e.target, e.expected, e.actual
+        InvalidExpectedCodehash::SELECTOR => {
+            InvalidExpectedCodehash::abi_decode(raw).ok().map(|e| {
+                format_guard_error(
+                    "InvalidExpectedCodehash",
+                    &[("target", GuardFmtField::Addr(e.target))],
+                )
+            })
+        }
+        EmptyContractCode::SELECTOR => EmptyContractCode::abi_decode(raw).ok().map(|e| {
+            format_guard_error(
+                "EmptyContractCode",
+                &[("target", GuardFmtField::Addr(e.target))],
             )
         }),
-        BeaconProxyBindingUnverifiable::SELECTOR => {
-            BeaconProxyBindingUnverifiable::abi_decode(raw)
-                .ok()
-                .map(|e| {
-                    format!(
-                        "BeaconProxyBindingUnverifiable(proxy={}, selector={})",
-                        e.proxy, e.selector
-                    )
-                })
-        }
+        CodehashMismatch::SELECTOR => CodehashMismatch::abi_decode(raw).ok().map(|e| {
+            format_guard_error(
+                "CodehashMismatch",
+                &[
+                    ("target", GuardFmtField::Addr(e.target)),
+                    ("expected", GuardFmtField::Hex(e.expected.as_slice())),
+                    ("actual", GuardFmtField::Hex(e.actual.as_slice())),
+                ],
+            )
+        }),
+        BeaconProxyBindingUnverifiable::SELECTOR => BeaconProxyBindingUnverifiable::abi_decode(raw)
+            .ok()
+            .map(|e| {
+                format_guard_error(
+                    "BeaconProxyBindingUnverifiable",
+                    &[
+                        ("proxy", GuardFmtField::Addr(e.proxy)),
+                        ("selector", GuardFmtField::Hex(e.selector.as_slice())),
+                    ],
+                )
+            }),
         BeaconProxyMismatch::SELECTOR => BeaconProxyMismatch::abi_decode(raw).ok().map(|e| {
-            format!(
-                "BeaconProxyMismatch(proxy={}, expectedBeacon={}, actualBeacon={})",
-                e.proxy, e.expectedBeacon, e.actualBeacon
+            format_guard_error(
+                "BeaconProxyMismatch",
+                &[
+                    ("proxy", GuardFmtField::Addr(e.proxy)),
+                    ("expectedBeacon", GuardFmtField::Addr(e.expectedBeacon)),
+                    ("actualBeacon", GuardFmtField::Addr(e.actualBeacon)),
+                ],
             )
         }),
         BeaconImplementationCodehashMismatch::SELECTOR => {
             BeaconImplementationCodehashMismatch::abi_decode(raw)
                 .ok()
                 .map(|e| {
-                    format!(
-                        "BeaconImplementationCodehashMismatch(beacon={}, implementation={}, expected={}, actual={})",
-                        e.beacon, e.implementation, e.expected, e.actual
+                    format_guard_error(
+                        "BeaconImplementationCodehashMismatch",
+                        &[
+                            ("beacon", GuardFmtField::Addr(e.beacon)),
+                            ("implementation", GuardFmtField::Addr(e.implementation)),
+                            ("expected", GuardFmtField::Hex(e.expected.as_slice())),
+                            ("actual", GuardFmtField::Hex(e.actual.as_slice())),
+                        ],
                     )
                 })
         }
         DiamondFacetCodehashMismatch::SELECTOR => {
-            DiamondFacetCodehashMismatch::abi_decode(raw)
-                .ok()
-                .map(|e| {
-                    format!(
-                        "DiamondFacetCodehashMismatch(diamond={}, selector={}, facet={}, expected={}, actual={})",
-                        e.diamond, e.selector, e.facet, e.expected, e.actual
-                    )
-                })
+            DiamondFacetCodehashMismatch::abi_decode(raw).ok().map(|e| {
+                format_guard_error(
+                    "DiamondFacetCodehashMismatch",
+                    &[
+                        ("diamond", GuardFmtField::Addr(e.diamond)),
+                        ("selector", GuardFmtField::Hex(e.selector.as_slice())),
+                        ("facet", GuardFmtField::Addr(e.facet)),
+                        ("expected", GuardFmtField::Hex(e.expected.as_slice())),
+                        ("actual", GuardFmtField::Hex(e.actual.as_slice())),
+                    ],
+                )
+            })
         }
         MinBalanceNotMet::SELECTOR => MinBalanceNotMet::abi_decode(raw).ok().map(|e| {
-            format!(
-                "MinBalanceNotMet(token={}, account={}, minExpected={}, actual={})",
-                e.token, e.account, e.minExpected, e.actual
+            format_guard_error(
+                "MinBalanceNotMet",
+                &[
+                    ("token", GuardFmtField::Addr(e.token)),
+                    ("account", GuardFmtField::Addr(e.account)),
+                    ("minExpected", GuardFmtField::U256(e.minExpected)),
+                    ("actual", GuardFmtField::U256(e.actual)),
+                ],
             )
         }),
         MaxSpendExceeded::SELECTOR => MaxSpendExceeded::abi_decode(raw).ok().map(|e| {
-            format!(
-                "MaxSpendExceeded(token={}, account={}, maxSpend={}, actualSpend={})",
-                e.token, e.account, e.maxSpend, e.actualSpend
+            format_guard_error(
+                "MaxSpendExceeded",
+                &[
+                    ("token", GuardFmtField::Addr(e.token)),
+                    ("account", GuardFmtField::Addr(e.account)),
+                    ("maxSpend", GuardFmtField::U256(e.maxSpend)),
+                    ("actualSpend", GuardFmtField::U256(e.actualSpend)),
+                ],
             )
         }),
         MinDeltaNotMet::SELECTOR => MinDeltaNotMet::abi_decode(raw).ok().map(|e| {
-            format!(
-                "MinDeltaNotMet(token={}, account={}, minIncrease={}, actualIncrease={})",
-                e.token, e.account, e.minIncrease, e.actualIncrease
+            format_guard_error(
+                "MinDeltaNotMet",
+                &[
+                    ("token", GuardFmtField::Addr(e.token)),
+                    ("account", GuardFmtField::Addr(e.account)),
+                    ("minIncrease", GuardFmtField::U256(e.minIncrease)),
+                    ("actualIncrease", GuardFmtField::U256(e.actualIncrease)),
+                ],
             )
         }),
         BalanceDecreasedWhenGainRequired::SELECTOR => {
             BalanceDecreasedWhenGainRequired::abi_decode(raw)
                 .ok()
                 .map(|e| {
-                    format!(
-                        "BalanceDecreasedWhenGainRequired(token={}, account={}, preBalance={}, postBalance={}, minIncrease={})",
-                        e.token, e.account, e.preBalance, e.postBalance, e.minIncrease
+                    format_guard_error(
+                        "BalanceDecreasedWhenGainRequired",
+                        &[
+                            ("token", GuardFmtField::Addr(e.token)),
+                            ("account", GuardFmtField::Addr(e.account)),
+                            ("preBalance", GuardFmtField::U256(e.preBalance)),
+                            ("postBalance", GuardFmtField::U256(e.postBalance)),
+                            ("minIncrease", GuardFmtField::U256(e.minIncrease)),
+                        ],
                     )
                 })
         }
         InvalidDeltaBounds::SELECTOR => InvalidDeltaBounds::abi_decode(raw).ok().map(|e| {
-            format!(
-                "InvalidDeltaBounds(token={}, account={}, minIncrease={}, maxDecrease={})",
-                e.token, e.account, e.minIncrease, e.maxDecrease
+            format_guard_error(
+                "InvalidDeltaBounds",
+                &[
+                    ("token", GuardFmtField::Addr(e.token)),
+                    ("account", GuardFmtField::Addr(e.account)),
+                    ("minIncrease", GuardFmtField::U256(e.minIncrease)),
+                    ("maxDecrease", GuardFmtField::U256(e.maxDecrease)),
+                ],
             )
         }),
         ResidualAllowanceNonZero::SELECTOR => {
             ResidualAllowanceNonZero::abi_decode(raw).ok().map(|e| {
-                format!(
-                    "ResidualAllowanceNonZero(token={}, owner={}, spender={}, remaining={})",
-                    e.token, e.owner, e.spender, e.remaining
+                format_guard_error(
+                    "ResidualAllowanceNonZero",
+                    &[
+                        ("token", GuardFmtField::Addr(e.token)),
+                        ("owner", GuardFmtField::Addr(e.owner)),
+                        ("spender", GuardFmtField::Addr(e.spender)),
+                        ("remaining", GuardFmtField::U256(e.remaining)),
+                    ],
                 )
             })
         }
         HealthFactorTooLow::SELECTOR => HealthFactorTooLow::abi_decode(raw).ok().map(|e| {
-            format!(
-                "HealthFactorTooLow(pool={}, account={}, minHealthFactor={}, actualHealthFactor={})",
-                e.pool, e.account, e.minHealthFactor, e.actualHealthFactor
+            format_guard_error(
+                "HealthFactorTooLow",
+                &[
+                    ("pool", GuardFmtField::Addr(e.pool)),
+                    ("account", GuardFmtField::Addr(e.account)),
+                    ("minHealthFactor", GuardFmtField::U256(e.minHealthFactor)),
+                    (
+                        "actualHealthFactor",
+                        GuardFmtField::U256(e.actualHealthFactor),
+                    ),
+                ],
             )
         }),
         MaxDebtExceeded::SELECTOR => MaxDebtExceeded::abi_decode(raw).ok().map(|e| {
-            format!(
-                "MaxDebtExceeded(market={}, account={}, maxDebt={}, actualDebt={})",
-                e.market, e.account, e.maxDebt, e.actualDebt
+            format_guard_error(
+                "MaxDebtExceeded",
+                &[
+                    ("market", GuardFmtField::Addr(e.market)),
+                    ("account", GuardFmtField::Addr(e.account)),
+                    ("maxDebt", GuardFmtField::U256(e.maxDebt)),
+                    ("actualDebt", GuardFmtField::U256(e.actualDebt)),
+                ],
             )
         }),
         ComptrollerLiquidityError::SELECTOR => {
             ComptrollerLiquidityError::abi_decode(raw).ok().map(|e| {
-                format!(
-                    "ComptrollerLiquidityError(comptroller={}, account={}, errorCode={})",
-                    e.comptroller, e.account, e.errorCode
+                format_guard_error(
+                    "ComptrollerLiquidityError",
+                    &[
+                        ("comptroller", GuardFmtField::Addr(e.comptroller)),
+                        ("account", GuardFmtField::Addr(e.account)),
+                        ("errorCode", GuardFmtField::U256(e.errorCode)),
+                    ],
                 )
             })
         }
         AccountShortfallExceeded::SELECTOR => {
             AccountShortfallExceeded::abi_decode(raw).ok().map(|e| {
-                format!(
-                    "AccountShortfallExceeded(comptroller={}, account={}, maxShortfall={}, actualShortfall={})",
-                    e.comptroller, e.account, e.maxShortfall, e.actualShortfall
+                format_guard_error(
+                    "AccountShortfallExceeded",
+                    &[
+                        ("comptroller", GuardFmtField::Addr(e.comptroller)),
+                        ("account", GuardFmtField::Addr(e.account)),
+                        ("maxShortfall", GuardFmtField::U256(e.maxShortfall)),
+                        ("actualShortfall", GuardFmtField::U256(e.actualShortfall)),
+                    ],
                 )
             })
         }
         MinLiquidityNotMet::SELECTOR => MinLiquidityNotMet::abi_decode(raw).ok().map(|e| {
-            format!(
-                "MinLiquidityNotMet(comptroller={}, account={}, minLiquidity={}, actualLiquidity={})",
-                e.comptroller, e.account, e.minLiquidity, e.actualLiquidity
+            format_guard_error(
+                "MinLiquidityNotMet",
+                &[
+                    ("comptroller", GuardFmtField::Addr(e.comptroller)),
+                    ("account", GuardFmtField::Addr(e.account)),
+                    ("minLiquidity", GuardFmtField::U256(e.minLiquidity)),
+                    ("actualLiquidity", GuardFmtField::U256(e.actualLiquidity)),
+                ],
             )
         }),
         SnapshotMissing::SELECTOR => SnapshotMissing::abi_decode(raw).ok().map(|e| {
-            format!(
-                "SnapshotMissing(caller={}, token={}, account={})",
-                e.caller, e.token, e.account
+            format_guard_error(
+                "SnapshotMissing",
+                &[
+                    ("caller", GuardFmtField::Addr(e.caller)),
+                    ("token", GuardFmtField::Addr(e.token)),
+                    ("account", GuardFmtField::Addr(e.account)),
+                ],
             )
         }),
         SnapshotBalanceTooLarge::SELECTOR => {
             SnapshotBalanceTooLarge::abi_decode(raw).ok().map(|e| {
-                format!(
-                    "SnapshotBalanceTooLarge(token={}, account={})",
-                    e.token, e.account
+                format_guard_error(
+                    "SnapshotBalanceTooLarge",
+                    &[
+                        ("token", GuardFmtField::Addr(e.token)),
+                        ("account", GuardFmtField::Addr(e.account)),
+                    ],
                 )
             })
         }
@@ -789,33 +1222,47 @@ const fn solidity_panic_name(code: u64) -> &'static str {
     }
 }
 
-fn format_dyn_sol_value(val: &DynSolValue) -> String {
+fn push_dyn_sol_value(out: &mut String, val: &DynSolValue) {
     match val {
-        DynSolValue::Bool(b) => b.to_string(),
-        DynSolValue::Int(i, _) => i.to_string(),
-        DynSolValue::Uint(u, _) => u.to_string(),
-        DynSolValue::Address(a) => a.to_checksum(None),
+        DynSolValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        DynSolValue::Int(i, _) => push_i256_decimal(out, *i),
+        DynSolValue::Uint(u, _) => push_u256_decimal(out, *u),
+        DynSolValue::Address(a) => push_eip55_address_cached(out, *a),
         DynSolValue::FixedBytes(word, len) => {
             let slice = word.as_slice().get(0..*len).unwrap_or(word.as_slice());
-            format!("0x{}", hex::encode(slice))
+            push_hex_prefixed(out, slice);
         }
-        DynSolValue::Bytes(b) => format!("0x{}", hex::encode(b)),
-        DynSolValue::String(s) => format!("\"{s}\""),
+        DynSolValue::Bytes(b) => push_hex_prefixed(out, b),
+        DynSolValue::String(s) => {
+            out.push('"');
+            out.push_str(s);
+            out.push('"');
+        }
         DynSolValue::Array(items) | DynSolValue::FixedArray(items) => {
-            let inner: Vec<String> = items.iter().map(format_dyn_sol_value).collect();
-            format!("[{}]", inner.join(", "))
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                push_dyn_sol_value(out, item);
+            }
+            out.push(']');
         }
         other => {
             if let DynSolValue::Function(f) = other {
-                format!("0x{}", hex::encode(f.as_slice()))
-            } else {
-                other
-                    .as_tuple()
-                    .or_else(|| other.as_custom_struct().map(|(_, _, items)| items))
-                    .map_or_else(String::new, |items| {
-                        let inner: Vec<String> = items.iter().map(format_dyn_sol_value).collect();
-                        format!("({})", inner.join(", "))
-                    })
+                push_hex_prefixed(out, f.as_slice());
+            } else if let Some(items) = other
+                .as_tuple()
+                .or_else(|| other.as_custom_struct().map(|(_, _, items)| items))
+            {
+                out.push('(');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    push_dyn_sol_value(out, item);
+                }
+                out.push(')');
             }
         }
     }
@@ -1031,5 +1478,503 @@ mod tests {
                 format!("module={}", module.to_checksum(None))
             );
         }
+    }
+
+    #[test]
+    fn eip55_cache_ring_wraparound_9way_set_collision_and_reentrancy_fallback_exact() {
+        use super::{
+            EIP55_CACHE_WAYS, EIP55_ENTRY_CAP, EIP55_FORMAT_CACHE, eip55_addr_hash,
+            format_address_eip55_cached, push_eip55_address_cached,
+            push_two_eip55_addresses_cached,
+        };
+
+        // 1. Ring wraparound beyond EIP55_ENTRY_CAP (8,192 -> 8,500 distinct addresses),
+        // exercising stale index-set slot rejection and re-insertion.
+        let total = EIP55_ENTRY_CAP + 308;
+        let mut ring_addrs = Vec::with_capacity(total);
+        for i in 0u32..u32::try_from(total).expect("u32") {
+            let h = keccak256((i.wrapping_add(100_000)).to_be_bytes());
+            let addr = Address::from_slice(&h.0[12..32]);
+            ring_addrs.push(addr);
+            let mut out = String::new();
+            push_eip55_address_cached(&mut out, addr);
+            assert_eq!(out, addr.to_checksum(None), "ring fill mismatch at i={i}");
+        }
+        // Re-query the oldest (evicted) and newest (resident) entries.
+        for &addr in ring_addrs
+            .iter()
+            .take(256)
+            .chain(ring_addrs.iter().rev().take(256))
+        {
+            let mut out = String::new();
+            push_eip55_address_cached(&mut out, addr);
+            assert_eq!(
+                out,
+                addr.to_checksum(None),
+                "post-wraparound mismatch for {addr}"
+            );
+        }
+
+        // 2. Mine 12 distinct addresses colliding into the EXACT same cache set (> 8 ways).
+        let target_set = 42usize;
+        let mut same_set = Vec::with_capacity(EIP55_CACHE_WAYS + 4);
+        let mut nonce: u32 = 0;
+        while same_set.len() < EIP55_CACHE_WAYS + 4 {
+            let h = keccak256(nonce.to_le_bytes());
+            let addr = Address::from_slice(&h.0[12..32]);
+            let (set_idx, _) = eip55_addr_hash(addr);
+            if set_idx == target_set && !same_set.contains(&addr) {
+                same_set.push(addr);
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+        for round in 0..3 {
+            for &addr in &same_set {
+                let mut out = String::new();
+                push_eip55_address_cached(&mut out, addr);
+                assert_eq!(
+                    out,
+                    addr.to_checksum(None),
+                    "same-set collision mismatch round={round} addr={addr}"
+                );
+            }
+        }
+
+        // 3. RefCell re-entrancy fallback when EIP55_FORMAT_CACHE is already mutably borrowed.
+        let a = *same_set.first().expect("first colliding address");
+        let b = *same_set.get(1).expect("second colliding address");
+        EIP55_FORMAT_CACHE.with(|cell| {
+            let _active_borrow = cell.borrow_mut();
+            let raw = format_address_eip55_cached(a);
+            assert_eq!(
+                core::str::from_utf8(&raw).expect("utf8"),
+                a.to_checksum(None)
+            );
+            let mut single = String::new();
+            push_eip55_address_cached(&mut single, a);
+            assert_eq!(single, a.to_checksum(None));
+            let mut pair = String::new();
+            push_two_eip55_addresses_cached(&mut pair, "from=", a, ", to=", b);
+            assert_eq!(
+                pair,
+                format!("from={}, to={}", a.to_checksum(None), b.to_checksum(None))
+            );
+        });
+    }
+
+    #[test]
+    fn hex_prefixed_chunk_boundaries_and_u64_min2_match_reference() {
+        use super::{encode_hex_prefixed, push_hex_u64_min2};
+
+        let lengths = [
+            0usize, 1, 2, 3, 4, 5, 31, 32, 63, 64, 65, 127, 128, 129, 257,
+        ];
+        for len in lengths {
+            let data: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 37 + 13) & 0xff).expect("u8"))
+                .collect();
+            assert_eq!(
+                encode_hex_prefixed(&data),
+                format!("0x{}", hex::encode(&data)),
+                "encode_hex_prefixed mismatch at len={len}"
+            );
+        }
+
+        let vals = [
+            0u64,
+            1,
+            9,
+            10,
+            15,
+            16,
+            17,
+            0x51,
+            255,
+            256,
+            0x0fff,
+            0x1000,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ];
+        for v in vals {
+            let mut out = String::new();
+            push_hex_u64_min2(&mut out, v);
+            assert_eq!(
+                out,
+                format!("{v:02x}"),
+                "push_hex_u64_min2 mismatch for {v}"
+            );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive exact-string parity coverage across all 22 HpmPostConditionGuard custom errors plus standard Solidity reverts"
+    )]
+    #[test]
+    fn all_22_post_condition_guard_errors_and_std_reverts_match_reference_exact() {
+        use alloy_primitives::FixedBytes;
+        use alloy_sol_types::{Panic, Revert};
+
+        use super::{
+            AccountShortfallExceeded, BalanceDecreasedWhenGainRequired,
+            BeaconImplementationCodehashMismatch, BeaconProxyBindingUnverifiable,
+            BeaconProxyMismatch, CodehashMismatch, ComptrollerLiquidityError,
+            DiamondFacetCodehashMismatch, EmptyContractCode, HealthFactorTooLow,
+            InvalidDeltaBounds, InvalidExpectedCodehash, MaxDebtExceeded, MaxSpendExceeded,
+            MinDeltaNotMet, MinLiquidityNotMet, ResidualAllowanceNonZero, SnapshotMissing,
+            ZeroAddressNotAllowed,
+        };
+
+        let target = Address::repeat_byte(0x99);
+        let a = Address::from_slice(&keccak256(b"addr-a").0[12..32]);
+        let b = Address::from_slice(&keccak256(b"addr-b").0[12..32]);
+        let c = Address::from_slice(&keccak256(b"addr-c").0[12..32]);
+        let h1 = keccak256(b"hash-1");
+        let h2 = keccak256(b"hash-2");
+        let sel = FixedBytes::<4>::from([0x12, 0x34, 0xab, 0xcd]);
+        let big = U256::from(u128::MAX) + U256::from(42u64);
+
+        let cases: Vec<(Vec<u8>, String)> = vec![
+            (
+                DeadlineExpired {
+                    nowTs: big,
+                    deadline: U256::from(100u64),
+                }
+                .abi_encode(),
+                format!("DeadlineExpired(nowTs={big}, deadline=100)"),
+            ),
+            (
+                ZeroAddressNotAllowed {}.abi_encode(),
+                "ZeroAddressNotAllowed()".to_owned(),
+            ),
+            (
+                InvalidExpectedCodehash { target: a }.abi_encode(),
+                format!("InvalidExpectedCodehash(target={a})"),
+            ),
+            (
+                EmptyContractCode { target: a }.abi_encode(),
+                format!("EmptyContractCode(target={a})"),
+            ),
+            (
+                CodehashMismatch {
+                    target: a,
+                    expected: h1,
+                    actual: h2,
+                }
+                .abi_encode(),
+                format!(
+                    "CodehashMismatch(target={a}, expected=0x{}, actual=0x{})",
+                    hex::encode(h1),
+                    hex::encode(h2)
+                ),
+            ),
+            (
+                BeaconProxyBindingUnverifiable {
+                    proxy: a,
+                    selector: sel,
+                }
+                .abi_encode(),
+                format!(
+                    "BeaconProxyBindingUnverifiable(proxy={a}, selector=0x{})",
+                    hex::encode(sel)
+                ),
+            ),
+            (
+                BeaconProxyMismatch {
+                    proxy: a,
+                    expectedBeacon: b,
+                    actualBeacon: c,
+                }
+                .abi_encode(),
+                format!("BeaconProxyMismatch(proxy={a}, expectedBeacon={b}, actualBeacon={c})"),
+            ),
+            (
+                BeaconImplementationCodehashMismatch {
+                    beacon: a,
+                    implementation: b,
+                    expected: h1,
+                    actual: h2,
+                }
+                .abi_encode(),
+                format!(
+                    "BeaconImplementationCodehashMismatch(beacon={a}, implementation={b}, expected=0x{}, actual=0x{})",
+                    hex::encode(h1),
+                    hex::encode(h2)
+                ),
+            ),
+            (
+                DiamondFacetCodehashMismatch {
+                    diamond: a,
+                    selector: sel,
+                    facet: b,
+                    expected: h1,
+                    actual: h2,
+                }
+                .abi_encode(),
+                format!(
+                    "DiamondFacetCodehashMismatch(diamond={a}, selector=0x{}, facet={b}, expected=0x{}, actual=0x{})",
+                    hex::encode(sel),
+                    hex::encode(h1),
+                    hex::encode(h2)
+                ),
+            ),
+            (
+                MinBalanceNotMet {
+                    token: a,
+                    account: b,
+                    minExpected: big,
+                    actual: U256::ZERO,
+                }
+                .abi_encode(),
+                format!("MinBalanceNotMet(token={a}, account={b}, minExpected={big}, actual=0)"),
+            ),
+            (
+                MaxSpendExceeded {
+                    token: a,
+                    account: b,
+                    maxSpend: U256::from(10u64),
+                    actualSpend: U256::from(20u64),
+                }
+                .abi_encode(),
+                format!("MaxSpendExceeded(token={a}, account={b}, maxSpend=10, actualSpend=20)"),
+            ),
+            (
+                MinDeltaNotMet {
+                    token: a,
+                    account: b,
+                    minIncrease: U256::from(5u64),
+                    actualIncrease: U256::from(1u64),
+                }
+                .abi_encode(),
+                format!("MinDeltaNotMet(token={a}, account={b}, minIncrease=5, actualIncrease=1)"),
+            ),
+            (
+                BalanceDecreasedWhenGainRequired {
+                    token: a,
+                    account: b,
+                    preBalance: U256::from(100u64),
+                    postBalance: U256::from(90u64),
+                    minIncrease: U256::from(5u64),
+                }
+                .abi_encode(),
+                format!(
+                    "BalanceDecreasedWhenGainRequired(token={a}, account={b}, preBalance=100, postBalance=90, minIncrease=5)"
+                ),
+            ),
+            (
+                InvalidDeltaBounds {
+                    token: a,
+                    account: b,
+                    minIncrease: U256::from(1u64),
+                    maxDecrease: U256::from(2u64),
+                }
+                .abi_encode(),
+                format!("InvalidDeltaBounds(token={a}, account={b}, minIncrease=1, maxDecrease=2)"),
+            ),
+            (
+                ResidualAllowanceNonZero {
+                    token: a,
+                    owner: b,
+                    spender: c,
+                    remaining: big,
+                }
+                .abi_encode(),
+                format!(
+                    "ResidualAllowanceNonZero(token={a}, owner={b}, spender={c}, remaining={big})"
+                ),
+            ),
+            (
+                HealthFactorTooLow {
+                    pool: a,
+                    account: b,
+                    minHealthFactor: U256::from(150u64),
+                    actualHealthFactor: U256::from(110u64),
+                }
+                .abi_encode(),
+                format!(
+                    "HealthFactorTooLow(pool={a}, account={b}, minHealthFactor=150, actualHealthFactor=110)"
+                ),
+            ),
+            (
+                MaxDebtExceeded {
+                    market: a,
+                    account: b,
+                    maxDebt: U256::from(50u64),
+                    actualDebt: U256::from(60u64),
+                }
+                .abi_encode(),
+                format!("MaxDebtExceeded(market={a}, account={b}, maxDebt=50, actualDebt=60)"),
+            ),
+            (
+                ComptrollerLiquidityError {
+                    comptroller: a,
+                    account: b,
+                    errorCode: U256::from(7u64),
+                }
+                .abi_encode(),
+                format!("ComptrollerLiquidityError(comptroller={a}, account={b}, errorCode=7)"),
+            ),
+            (
+                AccountShortfallExceeded {
+                    comptroller: a,
+                    account: b,
+                    maxShortfall: U256::ZERO,
+                    actualShortfall: U256::from(9u64),
+                }
+                .abi_encode(),
+                format!(
+                    "AccountShortfallExceeded(comptroller={a}, account={b}, maxShortfall=0, actualShortfall=9)"
+                ),
+            ),
+            (
+                MinLiquidityNotMet {
+                    comptroller: a,
+                    account: b,
+                    minLiquidity: U256::from(100u64),
+                    actualLiquidity: U256::from(10u64),
+                }
+                .abi_encode(),
+                format!(
+                    "MinLiquidityNotMet(comptroller={a}, account={b}, minLiquidity=100, actualLiquidity=10)"
+                ),
+            ),
+            (
+                SnapshotMissing {
+                    caller: a,
+                    token: b,
+                    account: c,
+                }
+                .abi_encode(),
+                format!("SnapshotMissing(caller={a}, token={b}, account={c})"),
+            ),
+            (
+                SnapshotBalanceTooLarge {
+                    token: a,
+                    account: b,
+                }
+                .abi_encode(),
+                format!("SnapshotBalanceTooLarge(token={a}, account={b})"),
+            ),
+        ];
+
+        assert_eq!(cases.len(), 22);
+        for (raw, expected_reason) in cases {
+            let dec = decode_revert_data(target, &raw, None, ChainId(1), None);
+            assert_eq!(dec.reason, expected_reason);
+            assert_eq!(dec.raw_data_hex, format!("0x{}", hex::encode(&raw)));
+            assert_eq!(
+                dec.selector.as_deref(),
+                Some(format!("0x{}", hex::encode(raw.get(..4).expect("4B selector"))).as_str())
+            );
+        }
+
+        // Empty, short (1..=3 bytes), unknown 4-byte, Revert(string), and Panic codes.
+        let empty = decode_revert_data(target, &[], None, ChainId(1), None);
+        assert_eq!(empty.selector, None);
+        assert_eq!(empty.raw_data_hex, "0x");
+        assert_eq!(empty.reason, "execution reverted without revert data");
+
+        for short in [&[0xaa][..], &[0xaa, 0xbb][..], &[0xaa, 0xbb, 0xcc][..]] {
+            let dec = decode_revert_data(target, short, None, ChainId(1), None);
+            assert_eq!(dec.selector, None);
+            assert_eq!(dec.raw_data_hex, format!("0x{}", hex::encode(short)));
+            assert_eq!(dec.reason, "execution reverted with short data");
+        }
+
+        let unknown = decode_revert_data(target, &[0xde, 0xad, 0xbe, 0xef], None, ChainId(1), None);
+        assert_eq!(unknown.selector.as_deref(), Some("0xdeadbeef"));
+        assert_eq!(unknown.reason, "custom revert (0xdeadbeef)");
+
+        for msg in ["", "insufficient output", "unicode €"] {
+            let raw = Revert {
+                reason: msg.to_owned(),
+            }
+            .abi_encode();
+            let dec = decode_revert_data(target, &raw, None, ChainId(1), None);
+            assert_eq!(dec.reason, format!("Error({msg})"));
+        }
+
+        for (code, expected) in [
+            (U256::ZERO, "Panic(0x00: GenericCompilerPanic)"),
+            (U256::from(0x01u64), "Panic(0x01: AssertionError)"),
+            (
+                U256::from(0x11u64),
+                "Panic(0x11: ArithmeticOverflowUnderflow)",
+            ),
+            (U256::from(0x12u64), "Panic(0x12: DivisionOrModuloByZero)"),
+            (
+                U256::from(0x51u64),
+                "Panic(0x51: ZeroInitializedFunctionPointer)",
+            ),
+            (U256::from(0x100u64), "Panic(0x100: UnknownPanic)"),
+            (U256::MAX, "Panic(0xffffffffffffffff: UnknownPanic)"),
+        ] {
+            let raw = Panic { code }.abi_encode();
+            let dec = decode_revert_data(target, &raw, None, ChainId(1), None);
+            assert_eq!(dec.reason, expected);
+        }
+    }
+
+    #[test]
+    fn push_dyn_sol_value_all_variants_and_i256_edges_match_reference() {
+        use alloy_dyn_abi::{DynSolValue, Word};
+        use alloy_primitives::{Function, I256};
+
+        use super::push_dyn_sol_value;
+
+        let addr = Address::from_slice(&keccak256(b"dyn-addr").0[12..32]);
+        let i256_edges = [
+            I256::MIN,
+            I256::try_from(i128::MIN).expect("i128::MIN") - I256::ONE,
+            I256::try_from(i128::MIN).expect("i128::MIN"),
+            I256::MINUS_ONE,
+            I256::ZERO,
+            I256::ONE,
+            I256::try_from(i128::MAX).expect("i128::MAX"),
+            I256::try_from(i128::MAX).expect("i128::MAX") + I256::ONE,
+            I256::MAX,
+        ];
+        for v in i256_edges {
+            let mut out = String::new();
+            push_dyn_sol_value(&mut out, &DynSolValue::Int(v, 256));
+            assert_eq!(out, v.to_string(), "I256 mismatch for {v}");
+        }
+
+        let long_bytes: Vec<u8> = (0u8..130u8).collect();
+        let word = Word::from(keccak256(b"fixed-word").0);
+        let func = Function::from([0xab; 24]);
+
+        let composite = DynSolValue::Tuple(vec![
+            DynSolValue::Bool(true),
+            DynSolValue::Bool(false),
+            DynSolValue::Uint(U256::MAX, 256),
+            DynSolValue::Address(addr),
+            DynSolValue::FixedBytes(word, 4),
+            DynSolValue::Bytes(long_bytes.clone()),
+            DynSolValue::String("hello".to_owned()),
+            DynSolValue::Array(vec![
+                DynSolValue::Address(addr),
+                DynSolValue::Int(I256::try_from(-42i128).expect("-42"), 256),
+            ]),
+            DynSolValue::FixedArray(vec![DynSolValue::Uint(U256::from(7u64), 256)]),
+            DynSolValue::Tuple(vec![
+                DynSolValue::Uint(U256::from(1u64), 256),
+                DynSolValue::Function(func),
+            ]),
+        ]);
+
+        let expected = format!(
+            "(true, false, {}, {}, 0x{}, 0x{}, \"hello\", [{}, -42], [7], (1, 0x{}))",
+            U256::MAX,
+            addr.to_checksum(None),
+            hex::encode(word.get(..4).expect("4B fixed")),
+            hex::encode(&long_bytes),
+            addr.to_checksum(None),
+            hex::encode(func.as_slice()),
+        );
+        let mut actual = String::new();
+        push_dyn_sol_value(&mut actual, &composite);
+        assert_eq!(actual, expected);
     }
 }
