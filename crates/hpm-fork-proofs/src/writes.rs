@@ -13,7 +13,11 @@
 //! unsettled transaction's receipt; one that never shows (within [`SETTLE_TIMEOUT`]) retires the
 //! node, because it could still land in any later block, inside a clock advance included.
 
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
@@ -34,6 +38,131 @@ const SETTLE_POLL_CAP_MS: u64 = 25;
 
 /// Maximum interval between receipt polls for an unsettled transaction.
 const SETTLE_POLL: Duration = Duration::from_millis(SETTLE_POLL_CAP_MS);
+
+/// Maximum number of unsettled transactions polled concurrently during [`ChainWrites::settle`].
+///
+/// Bounded to stay well below loopback ephemeral-port and file-descriptor limits while eliminating
+/// the N-round-trip serial receipt waterfall when multiple transactions are unsettled.
+const SETTLE_CONCURRENCY: usize = 16;
+
+/// Snapshot of pending unsettled transactions preserving first-seen submission order.
+enum UnsettledBatch {
+    Empty,
+    One(B256),
+    Many(Vec<B256>),
+}
+
+/// Terminal failure for polling a single unsettled transaction.
+enum TxSettleFailure {
+    Link(LinkError),
+    TimedOut,
+}
+
+/// Outcome of polling a single unsettled transaction.
+enum TxSettleOutcome {
+    Settled,
+    Failed(TxSettleFailure),
+}
+
+/// In-flight transaction settlement future tagged with its submission-order index.
+struct ActiveSettle<Fut> {
+    idx: usize,
+    tx_hash: B256,
+    fut: Pin<Box<Fut>>,
+}
+
+/// Polls `batch` with up to `limit` concurrent futures while preserving exact submission-order
+/// failure precedence. Active futures are pruned in-place with order-preserving `retain_mut`
+/// (never `swap_remove`-behind-cursor).
+async fn run_bounded_settle<F, Fut, OnSettled>(
+    batch: Vec<B256>,
+    limit: usize,
+    mut make_fut: F,
+    on_settled: OnSettled,
+) -> Result<(), (B256, TxSettleFailure)>
+where
+    F: FnMut(B256) -> Fut + Send,
+    Fut: Future<Output = TxSettleOutcome> + Send,
+    OnSettled: Fn(B256) + Send + Sync,
+{
+    let limit = limit.max(1);
+    let mut pending = batch.into_iter().enumerate();
+    let mut active: Vec<ActiveSettle<Fut>> = Vec::with_capacity(limit);
+    let mut earliest_err: Option<(usize, B256, TxSettleFailure)> = None;
+
+    std::future::poll_fn(|cx| {
+        let mut poll_from: usize = 0;
+        loop {
+            if earliest_err.is_none() {
+                while active.len() < limit {
+                    let Some((idx, tx_hash)) = pending.next() else {
+                        break;
+                    };
+                    active.push(ActiveSettle {
+                        idx,
+                        tx_hash,
+                        fut: Box::pin(make_fut(tx_hash)),
+                    });
+                }
+            }
+
+            let mut pos: usize = 0;
+            active.retain_mut(|entry| {
+                let cur_pos = pos;
+                pos = pos.saturating_add(1);
+                if let Some((best_idx, _, _)) = &earliest_err
+                    && entry.idx > *best_idx
+                {
+                    return false;
+                }
+                if cur_pos < poll_from {
+                    return true;
+                }
+                match entry.fut.as_mut().poll(cx) {
+                    Poll::Pending => true,
+                    Poll::Ready(outcome) => {
+                        match outcome {
+                            TxSettleOutcome::Settled => {
+                                on_settled(entry.tx_hash);
+                            }
+                            TxSettleOutcome::Failed(failure) => {
+                                let replace = earliest_err
+                                    .as_ref()
+                                    .is_none_or(|(best_idx, _, _)| entry.idx < *best_idx);
+                                if replace {
+                                    earliest_err = Some((entry.idx, entry.tx_hash, failure));
+                                }
+                            }
+                        }
+                        false
+                    }
+                }
+            });
+
+            if let Some((best_idx, _, _)) = &earliest_err {
+                let cutoff = *best_idx;
+                active.retain(|entry| entry.idx < cutoff);
+            }
+
+            if active.is_empty() {
+                if let Some((_, tx_hash, failure)) = earliest_err.take() {
+                    return Poll::Ready(Err((tx_hash, failure)));
+                }
+                if pending.len() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+
+            if earliest_err.is_none() && pending.len() > 0 && active.len() < limit {
+                poll_from = active.len();
+                continue;
+            }
+
+            return Poll::Pending;
+        }
+    })
+    .await
+}
 
 /// A clock write whose RPCs have started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,71 +403,151 @@ impl ChainWrites {
         self.state.lock().unsettled.contains(&tx_hash)
     }
 
-    fn next_unsettled(&self) -> Option<B256> {
-        self.state.lock().unsettled.first().copied()
+    fn snapshot_unsettled(&self) -> UnsettledBatch {
+        let state = self.state.lock();
+        match state.unsettled.as_slice() {
+            [] => UnsettledBatch::Empty,
+            &[tx_hash] => UnsettledBatch::One(tx_hash),
+            hashes => {
+                let mut seen = HashSet::with_capacity(hashes.len());
+                let mut batch = Vec::with_capacity(hashes.len());
+                for &tx_hash in hashes {
+                    if seen.insert(tx_hash) {
+                        batch.push(tx_hash);
+                    }
+                }
+                match batch.as_slice() {
+                    [] => UnsettledBatch::Empty,
+                    &[tx_hash] => UnsettledBatch::One(tx_hash),
+                    _ => UnsettledBatch::Many(batch),
+                }
+            }
+        }
+    }
+
+    /// Resolves as soon as `tx_hash` is no longer in `unsettled`, without disturbing in-flight
+    /// polls for unrelated transactions when another hash calls [`Self::settled`].
+    async fn wait_until_settled(&self, tx_hash: B256) {
+        loop {
+            // Register the Notify waiter BEFORE checking `is_unsettled` so a concurrent
+            // `settled(tx_hash)` from `send_recorded` cannot race between check and await!
+            let notified = self.settled_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_unsettled(tx_hash) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Polls one unsettled transaction until its receipt appears, it is settled concurrently,
+    /// the link fails, or `settle_timeout` elapses.
+    async fn poll_one_tx(
+        &self,
+        link: &NodeLink,
+        tx_hash: B256,
+        settle_timeout: Duration,
+    ) -> TxSettleOutcome {
+        let started = Instant::now();
+        let receipt = tokio::time::timeout(settle_timeout, async {
+            let mut backoff = PollBackoff::new(1, SETTLE_POLL_CAP_MS);
+            loop {
+                if !self.is_unsettled(tx_hash) {
+                    return Ok::<(), LinkError>(());
+                }
+                let receipt: Option<Value> = tokio::select! {
+                    biased;
+                    () = self.wait_until_settled(tx_hash) => {
+                        return Ok::<(), LinkError>(());
+                    }
+                    res = link.request(NodeMethod::GetTransactionReceipt, (tx_hash,)) => res?,
+                };
+                if receipt.is_some() || !self.is_unsettled(tx_hash) {
+                    return Ok::<(), LinkError>(());
+                }
+                let remaining = settle_timeout
+                    .saturating_sub(started.elapsed())
+                    .min(SETTLE_POLL);
+                let delay = backoff.next_delay(remaining);
+                tokio::select! {
+                    biased;
+                    () = self.wait_until_settled(tx_hash) => {
+                        return Ok::<(), LinkError>(());
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+        })
+        .await;
+        match receipt {
+            Ok(Ok(())) => TxSettleOutcome::Settled,
+            Ok(Err(err)) => TxSettleOutcome::Failed(TxSettleFailure::Link(err)),
+            Err(_) => {
+                // Re-check once after timeout in case concurrent settlement beat retirement.
+                if self.is_unsettled(tx_hash) {
+                    TxSettleOutcome::Failed(TxSettleFailure::TimedOut)
+                } else {
+                    TxSettleOutcome::Settled
+                }
+            }
+        }
+    }
+
+    fn handle_settle_failure(
+        &self,
+        link: &NodeLink,
+        tx_hash: B256,
+        failure: TxSettleFailure,
+    ) -> Result<(), ForkProofError> {
+        match failure {
+            TxSettleFailure::Link(err) => Err(err.into()),
+            TxSettleFailure::TimedOut => {
+                // Re-check once right before retiring in case concurrent settlement raced
+                // while waiting for earlier submissions in the wave.
+                if !self.is_unsettled(tx_hash) {
+                    return Ok(());
+                }
+                link.retire(Retirement::Unsettled { tx_hash });
+                Err(WriteRefusal::Unsettled { tx_hash }.into())
+            }
+        }
     }
 
     /// Waits until every unsettled transaction shows its receipt or is settled concurrently (e.g.
     /// when detached [`send_recorded`] observes a JSON-RPC refusal from the node). One that does
     /// not settle within the settle timeout ([`SETTLE_TIMEOUT`]) retires the link.
+    ///
+    /// When multiple transactions are unsettled, receipt polling runs with bounded concurrency
+    /// ([`SETTLE_CONCURRENCY`]) while preserving exact submission-order error and retirement
+    /// precedence.
     pub(crate) async fn settle(&self, link: &NodeLink) -> Result<(), ForkProofError> {
         let settle_timeout = self.state.lock().settle_timeout;
-        while let Some(tx_hash) = self.next_unsettled() {
-            let started = Instant::now();
-            let receipt = tokio::time::timeout(settle_timeout, async {
-                let mut backoff = PollBackoff::new(1, SETTLE_POLL_CAP_MS);
-                loop {
-                    // Register the Notify waiter BEFORE checking `is_unsettled` so a concurrent
-                    // `settled(tx_hash)` from `send_recorded` cannot race between check and await!
-                    let notified = self.settled_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if !self.is_unsettled(tx_hash) {
-                        return Ok::<(), LinkError>(());
-                    }
-                    let receipt: Option<Value> = tokio::select! {
-                        biased;
-                        () = notified.as_mut() => {
-                            if !self.is_unsettled(tx_hash) {
-                                return Ok::<(), LinkError>(());
-                            }
-                            continue;
+        loop {
+            match self.snapshot_unsettled() {
+                UnsettledBatch::Empty => return Ok(()),
+                UnsettledBatch::One(tx_hash) => {
+                    match self.poll_one_tx(link, tx_hash, settle_timeout).await {
+                        TxSettleOutcome::Settled => self.settled(tx_hash),
+                        TxSettleOutcome::Failed(failure) => {
+                            self.handle_settle_failure(link, tx_hash, failure)?;
                         }
-                        res = link.request(NodeMethod::GetTransactionReceipt, (tx_hash,)) => res?,
-                    };
-                    if receipt.is_some() || !self.is_unsettled(tx_hash) {
-                        return Ok::<(), LinkError>(());
-                    }
-                    let sleep_notified = self.settled_notify.notified();
-                    tokio::pin!(sleep_notified);
-                    sleep_notified.as_mut().enable();
-                    if !self.is_unsettled(tx_hash) {
-                        return Ok::<(), LinkError>(());
-                    }
-                    let remaining = settle_timeout
-                        .saturating_sub(started.elapsed())
-                        .min(SETTLE_POLL);
-                    let delay = backoff.next_delay(remaining);
-                    tokio::select! {
-                        biased;
-                        () = sleep_notified => {}
-                        () = tokio::time::sleep(delay) => {}
                     }
                 }
-            })
-            .await;
-            let Ok(receipt) = receipt else {
-                // Re-check once after timeout in case concurrent settlement beat retirement.
-                if !self.is_unsettled(tx_hash) {
-                    continue;
+                UnsettledBatch::Many(batch) => {
+                    if let Err((tx_hash, failure)) = run_bounded_settle(
+                        batch,
+                        SETTLE_CONCURRENCY,
+                        |hash| self.poll_one_tx(link, hash, settle_timeout),
+                        |hash| self.settled(hash),
+                    )
+                    .await
+                    {
+                        self.handle_settle_failure(link, tx_hash, failure)?;
+                    }
                 }
-                link.retire(Retirement::Unsettled { tx_hash });
-                return Err(WriteRefusal::Unsettled { tx_hash }.into());
-            };
-            receipt?;
-            self.settled(tx_hash);
+            }
         }
-        Ok(())
     }
 
     /// Marks a clock write as started in the current turn.
@@ -581,6 +790,334 @@ mod tests {
         assert_eq!(
             backoff.next_delay(Duration::from_millis(7)),
             Duration::from_millis(7)
+        );
+    }
+
+    #[test]
+    fn snapshot_unsettled_deduplicates_preserving_submission_order() {
+        let writes = ChainWrites::default();
+        assert!(matches!(writes.snapshot_unsettled(), UnsettledBatch::Empty));
+
+        let h1 = B256::repeat_byte(0x01);
+        let h2 = B256::repeat_byte(0x02);
+        let h3 = B256::repeat_byte(0x03);
+        writes.record_submitted(h1);
+        assert!(matches!(
+            writes.snapshot_unsettled(),
+            UnsettledBatch::One(h) if h == h1
+        ));
+
+        writes.record_submitted(h1);
+        assert!(matches!(
+            writes.snapshot_unsettled(),
+            UnsettledBatch::One(h) if h == h1
+        ));
+
+        writes.record_submitted(h3);
+        writes.record_submitted(h2);
+        writes.record_submitted(h3);
+        assert!(matches!(
+            writes.snapshot_unsettled(),
+            UnsettledBatch::Many(batch) if batch == vec![h1, h3, h2]
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_settle_enforces_concurrency_cap_and_settles_all_hashes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let batch: Vec<B256> = (1_u8..=24).map(B256::repeat_byte).collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let settled = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let active_ref = Arc::clone(&active);
+        let peak_ref = Arc::clone(&peak);
+        let settled_ref = Arc::clone(&settled);
+
+        let res = run_bounded_settle(
+            batch.clone(),
+            6,
+            move |tx_hash| {
+                let active_inner = Arc::clone(&active_ref);
+                let peak_inner = Arc::clone(&peak_ref);
+                async move {
+                    let cur = active_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_inner.fetch_max(cur, Ordering::SeqCst);
+                    let first_byte = tx_hash.as_slice().first().copied().unwrap_or(0);
+                    let delay_ms = u64::from(25_u8.saturating_sub(first_byte));
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    active_inner.fetch_sub(1, Ordering::SeqCst);
+                    TxSettleOutcome::Settled
+                }
+            },
+            move |tx_hash| settled_ref.lock().push(tx_hash),
+        )
+        .await;
+
+        assert!(res.is_ok(), "all hashes must settle");
+        assert!(
+            peak.load(Ordering::SeqCst) <= 6,
+            "peak concurrency {} exceeded cap 6",
+            peak.load(Ordering::SeqCst)
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "expected concurrent execution, peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+        let mut got = settled.lock().clone();
+        got.sort();
+        let mut want = batch;
+        want.sort();
+        assert_eq!(got, want, "every submitted hash must settle exactly once");
+    }
+
+    #[tokio::test]
+    async fn bounded_settle_preserves_submission_order_error_precedence_and_cancels_later() {
+        // Indices: 0..4 succeed at 18ms; 5 fails at 10ms; 6..15 would sleep 500ms; 10 fails at 2ms.
+        // Expected: returns error for index 5 (earliest in submission order), indices 0..4 settle,
+        // and indices 6..15 are cancelled immediately so wall time stays << 250ms.
+        let batch: Vec<B256> = (0_u8..16).map(B256::repeat_byte).collect();
+        let settled = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let settled_ref = Arc::clone(&settled);
+        let started = Instant::now();
+
+        let res = run_bounded_settle(
+            batch.clone(),
+            16,
+            move |tx_hash| async move {
+                let idx = tx_hash.as_slice().first().copied().unwrap_or(0);
+                match idx {
+                    0..=4 => {
+                        tokio::time::sleep(Duration::from_millis(18)).await;
+                        TxSettleOutcome::Settled
+                    }
+                    5 => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        TxSettleOutcome::Failed(TxSettleFailure::TimedOut)
+                    }
+                    10 => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        TxSettleOutcome::Failed(TxSettleFailure::Link(LinkError::Transport {
+                            method: NodeMethod::GetTransactionReceipt,
+                            detail: String::from("later synthetic error"),
+                        }))
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        TxSettleOutcome::Settled
+                    }
+                }
+            },
+            move |tx_hash| settled_ref.lock().push(tx_hash),
+        )
+        .await;
+
+        let elapsed = started.elapsed();
+        let (err_hash, err_kind) = res.expect_err("expected earliest failure at index 5");
+        assert_eq!(
+            Some(&err_hash),
+            batch.get(5),
+            "earliest failing tx in submission order must win over faster later failure"
+        );
+        assert!(
+            matches!(err_kind, TxSettleFailure::TimedOut),
+            "must preserve index 5's failure variant"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "post-error futures must be cancelled promptly, elapsed={elapsed:?}"
+        );
+        let mut got = settled.lock().clone();
+        got.sort();
+        assert_eq!(
+            got.as_slice(),
+            batch.get(0..5).unwrap_or_default(),
+            "all earlier transactions must still settle before returning index 5's error"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_settle_retires_earliest_unsettled_tx_in_submission_order() {
+        use crate::harness::EphemeralAnvilHarness;
+        use crate::node::AnvilLaunchConfig;
+
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_base())
+            .await
+            .expect("spawn local anvil");
+        let writes = harness.chain_writes();
+        writes.settle_within(Duration::from_millis(90));
+
+        let tx0 = B256::repeat_byte(0xA0);
+        let tx1 = B256::repeat_byte(0xA1);
+        let tx2 = B256::repeat_byte(0xA2);
+        writes.record_submitted(tx0);
+        writes.record_submitted(tx1);
+        writes.record_submitted(tx2);
+
+        let err = harness
+            .settle_writes()
+            .await
+            .expect_err("unmined transactions must time out");
+        assert!(
+            matches!(
+                err,
+                ForkProofError::Write(WriteRefusal::Unsettled { tx_hash }) if tx_hash == tx0
+            ),
+            "earliest unsettled tx in submission order must be reported: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_settle_concurrent_error_settlement_across_many_hashes_keeps_node_alive() {
+        use crate::harness::EphemeralAnvilHarness;
+        use crate::node::AnvilLaunchConfig;
+
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_base())
+            .await
+            .expect("spawn local anvil");
+        let writes = harness.chain_writes();
+        writes.settle_within(Duration::from_secs(5));
+
+        let hashes: Vec<B256> = (0xC0_u8..0xC8).map(B256::repeat_byte).collect();
+        for &h in &hashes {
+            writes.record_submitted(h);
+        }
+
+        let started = Instant::now();
+        let (settle_res, ()) = tokio::join!(harness.settle_writes(), async {
+            for &h in hashes.iter().rev() {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                writes.settled(h);
+            }
+        });
+        settle_res.expect("all concurrent settlements must complete cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected prompt exit, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            writes.unsettled().is_empty(),
+            "all concurrently settled hashes must be cleared"
+        );
+        assert!(
+            harness.latest_header().await.is_ok(),
+            "healthy Anvil node must stay alive"
+        );
+    }
+
+    /// Regression test mirroring the `#375` pruning invariant: when early futures settle
+    /// synchronously across refill iterations and a newly refilled mid-wave future fails while
+    /// earlier futures remain pending (and require being woken via their registered waker),
+    /// order-preserving `retain_mut` pruning must NEVER strand an unpolled surviving future behind
+    /// `poll_from`.
+    #[tokio::test]
+    async fn bounded_settle_order_preserving_pruning_never_strands_unpolled_survivors() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Limit = 4 over 8 entries:
+        // - idx 0: settles synchronously on first poll -> triggers refill of idx 4
+        // - idx 1: waits for manual notify (waker must be registered before returning Pending)
+        // - idx 2: settles synchronously on first poll -> triggers refill of idx 5
+        // - idx 3: waits for manual notify
+        // - idx 4: fails synchronously on refill poll -> prunes idx 5, keeps idx 1 & idx 3
+        // - idx 5..7: must never block completion (idx 5 dropped immediately, 6..7 never spawned)
+        let batch: Vec<B256> = (0_u8..8).map(B256::repeat_byte).collect();
+        let gate_notify = Arc::new(Notify::new());
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let poll_counts: Arc<[AtomicUsize; 8]> =
+            Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+        let settled = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let notify_ref = Arc::clone(&gate_notify);
+        let open_ref = Arc::clone(&gate_open);
+        let counts_ref = Arc::clone(&poll_counts);
+        let settled_ref = Arc::clone(&settled);
+
+        let settle_fut = run_bounded_settle(
+            batch.clone(),
+            4,
+            move |tx_hash| {
+                let idx = usize::from(tx_hash.as_slice().first().copied().unwrap_or(0));
+                let rel = Arc::clone(&notify_ref);
+                let flag = Arc::clone(&open_ref);
+                let counts = Arc::clone(&counts_ref);
+                async move {
+                    if let Some(c) = counts.get(idx) {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match idx {
+                        0 | 2 => TxSettleOutcome::Settled,
+                        1 | 3 => {
+                            loop {
+                                let notified = rel.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if flag.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                notified.await;
+                            }
+                            TxSettleOutcome::Settled
+                        }
+                        4 => TxSettleOutcome::Failed(TxSettleFailure::TimedOut),
+                        _ => {
+                            // idx 5..7 must be cancelled/unspawned, never awaited to timeout.
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            TxSettleOutcome::Settled
+                        }
+                    }
+                }
+            },
+            move |tx_hash| settled_ref.lock().push(tx_hash),
+        );
+
+        let waker_task = async {
+            // Yield once so Wave 1 + refill poll complete and register wakers for idx 1 & idx 3.
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            gate_open.store(true, Ordering::SeqCst);
+            gate_notify.notify_waiters();
+        };
+
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(settle_fut, waker_task)
+        })
+        .await
+        .expect("surviving futures must never strand unpolled");
+
+        let (err_hash, err_kind) = res.expect_err("idx 4 must report earliest failure");
+        assert_eq!(Some(&err_hash), batch.get(4));
+        assert!(matches!(err_kind, TxSettleFailure::TimedOut));
+
+        // idx 0..=4 were all polled at least once; idx 5 was pruned without hanging; idx 6..7 never spawned.
+        for idx in 0..=4_usize {
+            assert!(
+                poll_counts
+                    .get(idx)
+                    .is_some_and(|c| c.load(Ordering::SeqCst) >= 1),
+                "future {idx} must have been polled"
+            );
+        }
+        assert_eq!(
+            poll_counts.get(6).map(|c| c.load(Ordering::SeqCst)),
+            Some(0),
+            "queued future 6 after earliest error must never be spawned"
+        );
+        assert_eq!(
+            poll_counts.get(7).map(|c| c.load(Ordering::SeqCst)),
+            Some(0),
+            "queued future 7 after earliest error must never be spawned"
+        );
+
+        let mut got = settled.lock().clone();
+        got.sort();
+        assert_eq!(
+            got.as_slice(),
+            batch.get(0..4).unwrap_or_default(),
+            "all earlier transactions 0..4 must settle before returning idx 4's failure"
         );
     }
 }
