@@ -54,6 +54,12 @@ After a merge or rebase, run `./scripts/check-rust-conflicts.sh` before a
 long Cargo build. It checks tracked Rust files, including markers that
 were committed earlier. Run the usual verification commands once it passes.
 
+During a single-package edit, check formatting with
+`cargo fmt -p hpm-rpc -- --check` (replace `hpm-rpc` with the package you
+edited). Repeat `-p` in one invocation for several packages. This checks the
+selected packages only. Use the workspace command below for final verification
+and after changes to shared formatting settings or workspace membership.
+
 For a focused check on a cold target, use `cargo policy check-signer-isolation`,
 `cargo policy no-dyn`, `cargo policy verify-models`, or
 `cargo policy alloc-budget --fail-on-regression`. These run the same checks
