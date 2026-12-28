@@ -6,7 +6,7 @@
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::{fmt, future::Future};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -2810,87 +2810,71 @@ impl ErpcClient {
         if leaders.is_empty() {
             return Ok(Vec::new());
         }
-        let call_budget = Arc::new(Semaphore::new(concurrency));
+        let call_budget = Semaphore::new(concurrency);
         if !self.is_json_rpc_batch_supported(header.chain) || leaders.len() <= 1 {
             return self
                 .fetch_code_leaders_single(header, leaders, concurrency, &call_budget)
                 .await;
         }
 
-        let chunks = split_owned_chunks(leaders, MAX_CODE_JSON_RPC_BATCH_SIZE);
+        // Split children share the initial chunks' slots. Keep the HTTP budget too, since
+        // a single chunk can fall back to multiple concurrent individual reads.
+        let mut pending = VecDeque::from(split_owned_chunks(leaders, MAX_CODE_JSON_RPC_BATCH_SIZE));
+        let mut in_flight = FuturesUnordered::new();
         let mut out = Vec::new();
-        let mut chunk_stream = stream::iter(chunks)
-            .map(|chunk| {
-                let budget = Arc::clone(&call_budget);
-                async move {
-                    self.fetch_code_batch_chunk(header, chunk, concurrency, &budget)
-                        .await
-                }
-            })
-            .buffer_unordered(concurrency);
-
-        while let Some(chunk_res) = chunk_stream.next().await {
-            match chunk_res {
-                Ok(mut pairs) => out.append(&mut pairs),
-                Err(err) => {
-                    drop(chunk_stream);
-                    return Err(err);
+        loop {
+            while in_flight.len() < concurrency {
+                let Some(chunk) = pending.pop_front() else {
+                    break;
+                };
+                in_flight.push(self.fetch_code_batch_chunk(
+                    header,
+                    chunk,
+                    concurrency,
+                    &call_budget,
+                ));
+            }
+            let Some(result) = in_flight.next().await else {
+                return Ok(out);
+            };
+            match result? {
+                CodeBatchOutcome::Resolved(mut pairs) => out.append(&mut pairs),
+                CodeBatchOutcome::Split(mut chunk) => {
+                    // Preserve depth-first, left-before-right traversal at concurrency one.
+                    let right = chunk.split_off(chunk.len() / 2);
+                    pending.push_front(right);
+                    pending.push_front(chunk);
                 }
             }
         }
-        Ok(out)
     }
 
     async fn fetch_code_batch_chunk(
         &self,
         header: &SnapshotHeader,
-        initial_chunk: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
+        mut chunk: Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         fallback_concurrency: usize,
         call_budget: &Semaphore,
-    ) -> Result<Vec<(Address, Bytes)>, RpcError> {
-        let mut out = Vec::with_capacity(initial_chunk.len());
-        let mut pending = vec![initial_chunk];
-
-        while let Some(mut chunk) = pending.pop() {
-            if chunk.is_empty() {
-                continue;
-            }
-            if !self.is_json_rpc_batch_supported(header.chain) || chunk.len() <= 1 {
-                let mut pairs = self
-                    .fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
-                    .await?;
-                out.append(&mut pairs);
-                continue;
-            }
-
+    ) -> Result<CodeBatchOutcome, RpcError> {
+        if chunk.len() > 1 && self.is_json_rpc_batch_supported(header.chain) {
             match self
                 .send_code_json_rpc_batch(header, &mut chunk, fallback_concurrency, call_budget)
                 .await
             {
-                Ok(mut pairs) => out.append(&mut pairs),
+                Ok(pairs) => return Ok(CodeBatchOutcome::Resolved(pairs)),
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(header.chain);
-                    let mut pairs = self
-                        .fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
-                        .await?;
-                    out.append(&mut pairs);
                 }
                 Err(BatchChunkError::PayloadTooLarge) if chunk.len() > 1 => {
-                    let mid = chunk.len() / 2;
-                    let right = chunk.split_off(mid);
-                    pending.push(right);
-                    pending.push(chunk);
+                    return Ok(CodeBatchOutcome::Split(chunk));
                 }
-                Err(BatchChunkError::PayloadTooLarge) => {
-                    let mut pairs = self
-                        .fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
-                        .await?;
-                    out.append(&mut pairs);
-                }
+                Err(BatchChunkError::PayloadTooLarge) => {}
                 Err(BatchChunkError::Rpc(err)) => return Err(err),
             }
         }
-        Ok(out)
+        self.fetch_code_leaders_single(header, chunk, fallback_concurrency, call_budget)
+            .await
+            .map(CodeBatchOutcome::Resolved)
     }
 
     async fn send_code_json_rpc_batch(
@@ -5816,6 +5800,11 @@ enum BatchChunkError {
     BatchUnsupported,
     PayloadTooLarge,
     Rpc(RpcError),
+}
+
+enum CodeBatchOutcome {
+    Resolved(Vec<(Address, Bytes)>),
+    Split(Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>),
 }
 
 enum MulticallWaveOutcome {

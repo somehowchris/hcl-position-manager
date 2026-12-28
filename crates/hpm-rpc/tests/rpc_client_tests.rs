@@ -27,6 +27,7 @@ use hpm_rpc::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use url::Url;
 
 #[test]
@@ -4201,12 +4202,23 @@ enum FaultScript {
     Http429Once,
 }
 
+// Hold accepted code requests open so split concurrency and cancellation can be
+// tested without depending on how quickly the loopback server responds.
+struct CodeReplyGate {
+    arrived: Semaphore,
+    resume: Semaphore,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
 struct BatchFaultServerState {
     batch_supported: AtomicBool,
     max_batch_items: AtomicUsize,
     http_posts: AtomicUsize,
     code_items: AtomicUsize,
+    code_gate: Option<CodeReplyGate>,
     header_items: AtomicUsize,
+    fail_code_addr: Option<Address>,
     reorg_code_addr: Address,
     missing_block: u64,
     mismatch_block: u64,
@@ -4222,13 +4234,28 @@ impl BatchFaultServerState {
             max_batch_items: AtomicUsize::new(usize::MAX),
             http_posts: AtomicUsize::new(0),
             code_items: AtomicUsize::new(0),
+            code_gate: None,
             header_items: AtomicUsize::new(0),
+            fail_code_addr: None,
             reorg_code_addr: Address::repeat_byte(0xfb),
             missing_block: u64::MAX,
             mismatch_block: u64::MAX,
             fault_kind: AtomicUsize::new(0),
             fault_remaining: AtomicUsize::new(0),
             force_non_canonical: AtomicBool::new(false),
+        }
+    }
+
+    fn gated_code(cap: usize) -> Self {
+        Self {
+            max_batch_items: AtomicUsize::new(cap),
+            code_gate: Some(CodeReplyGate {
+                arrived: Semaphore::new(0),
+                resume: Semaphore::new(0),
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            }),
+            ..Self::new()
         }
     }
 
@@ -4330,6 +4357,9 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
             else {
                 return rpc_error(&id, -32602, "missing address param");
             };
+            if Some(addr) == state.fail_code_addr {
+                return rpc_error(&id, -32000, "upstream eth_getCode execution failed");
+            }
             if addr == state.reorg_code_addr {
                 return rpc_error(&id, -32000, "block is not currently canonical");
             }
@@ -4448,6 +4478,15 @@ async fn handle_batch_fault_connection(
             }
             continue;
         }
+        if let Some(gate) = &state.code_gate
+            && req.get("method").and_then(Value::as_str) != Some("eth_getBlockByNumber")
+        {
+            let active = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.peak.fetch_max(active, Ordering::SeqCst);
+            gate.arrived.add_permits(1);
+            let _permit = gate.resume.acquire().await;
+            gate.active.fetch_sub(1, Ordering::SeqCst);
+        }
         let resp_json = req.as_array().map_or_else(
             || reply_batch_fault_item(&state, &req),
             |arr| {
@@ -4500,6 +4539,177 @@ fn numbered_address(idx: u16) -> Address {
         tail.copy_from_slice(&hi_lo);
     }
     Address::from(bytes)
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_bounds_split_siblings_and_retries_only_the_dropped_child() {
+    let chain = Chain::EthereumMainnet;
+    // (addresses, upstream cap, requested concurrency, peak, total POSTs including canonicality)
+    for (n, cap, limit, peak, posts) in [
+        (4, 100, 4, 1, 2),   // clean small batch
+        (4, 2, 1, 1, 5),     // right child drops its first connection
+        (32, 2, 4, 4, 32),   // four sibling batches from a single root must overlap
+        (200, 25, 3, 3, 15), // two roots share the same budget
+        (64, 1, usize::MAX, hpm_rpc::MAX_CODE_BATCH_CONCURRENCY, 128),
+    ] {
+        let state = Arc::new(BatchFaultServerState::gated_code(cap));
+        let gate = state.code_gate.as_ref().unwrap();
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+            .await
+            .unwrap();
+        let addrs: Vec<_> = (1..=n).map(numbered_address).collect();
+        state.reset_counters();
+
+        let release = async {
+            gate.arrived
+                .acquire_many(u32::try_from(peak).unwrap())
+                .await
+                .unwrap()
+                .forget();
+            let follower = client.get_code_pinned_assumed_canonical(&header, numbered_address(1));
+            tokio::pin!(follower);
+            assert!(futures_util::poll!(&mut follower).is_pending());
+            if limit == 1 {
+                // The first child has passed fault injection. Only its sibling is pending.
+                state.set_fault(FaultScript::DropSocketOnce, 1);
+            }
+            gate.resume.add_permits(peak);
+            assert_eq!(follower.await.unwrap().as_ref(), &[0x60, 0x80, 0, 1]);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                client.get_codes_pinned_batch(&header, &addrs, limit),
+                release
+            )
+        })
+        .await
+        .expect("split recovery must fill its available slots");
+        let codes = result.unwrap();
+        assert_eq!(gate.peak.load(Ordering::SeqCst), peak);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts);
+        assert_eq!(state.code_items.load(Ordering::SeqCst), addrs.len());
+        assert!(client.is_json_rpc_batch_supported(chain));
+        for idx in 1..=n {
+            let [hi, lo] = idx.to_be_bytes();
+            assert_eq!(
+                codes.get(&numbered_address(idx)).unwrap().as_ref(),
+                &[0x60, 0x80, hi, lo]
+            );
+        }
+        let warm = client
+            .get_codes_pinned_batch(&header, &addrs, limit)
+            .await
+            .unwrap();
+        assert_eq!(warm, codes);
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts + 1);
+    }
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_split_propagates_errors_and_purges_successes_on_reorg() {
+    let chain = Chain::EthereumMainnet;
+    let [left, right, cached, bad] = [1, 2, 3, 4].map(numbered_address);
+    let state = Arc::new(BatchFaultServerState {
+        max_batch_items: AtomicUsize::new(2),
+        fail_code_addr: Some(bad),
+        ..BatchFaultServerState::new()
+    });
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    // The first item in the failing child is resolved before its terminal error.
+    let err = client
+        .get_codes_pinned_batch(&header, &[left, right, cached, bad], 2)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RpcError::RpcCallFailed {
+            method: "eth_getCode",
+            ..
+        }
+    ));
+    let hits = client.telemetry().code_cache_hits;
+    client
+        .get_code_pinned_assumed_canonical(&header, cached)
+        .await
+        .unwrap();
+    assert_eq!(client.telemetry().code_cache_hits, hits + 1);
+    assert!(
+        client
+            .get_code_pinned_assumed_canonical(&header, bad)
+            .await
+            .is_err()
+    );
+
+    // A reorg in a different split must evict the old hit and any new sibling successes.
+    let [first, second, third] = [5, 6, 7].map(numbered_address);
+    let err = client
+        .get_codes_pinned_batch(&header, &[first, second, third, state.reorg_code_addr], 2)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RpcError::ReorgDetected { expected, .. } if expected == header.block_hash)
+    );
+    let misses = client.telemetry().code_cache_misses;
+    for addr in [cached, first, second, third] {
+        client
+            .get_code_pinned_assumed_canonical(&header, addr)
+            .await
+            .unwrap();
+    }
+    assert_eq!(client.telemetry().code_cache_misses, misses + 4);
+}
+
+#[tokio::test]
+async fn dropping_code_batch_during_split_releases_active_and_queued_flights() {
+    let chain = Chain::EthereumMainnet;
+    let state = Arc::new(BatchFaultServerState::gated_code(2));
+    let gate = state.code_gate.as_ref().unwrap();
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let addrs: Vec<_> = (1..=8).map(numbered_address).collect();
+    let mut leader = Box::pin(client.get_codes_pinned_batch(&header, &addrs, 2));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // Two of four leaves are in flight. Attach followers before dropping the entire queue.
+        let blocked = tokio::select! {
+            _ = &mut leader => false,
+            arrived = gate.arrived.acquire_many(2) => arrived.is_ok(),
+        };
+        assert!(blocked);
+        let followers = futures_util::future::join_all(
+            addrs
+                .iter()
+                .map(|&address| client.get_code_pinned_assumed_canonical(&header, address)),
+        );
+        tokio::pin!(followers);
+        assert!(futures_util::poll!(&mut followers).is_pending());
+        drop(leader);
+        gate.resume.add_permits(2);
+        for (idx, result) in (1_u16..=8).zip(followers.await) {
+            let [hi, lo] = idx.to_be_bytes();
+            assert_eq!(result.unwrap().as_ref(), &[0x60, 0x80, hi, lo]);
+        }
+    })
+    .await
+    .expect("cancelled split guards must wake every follower");
 }
 
 #[tokio::test]
