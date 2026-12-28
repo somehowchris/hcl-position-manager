@@ -1746,6 +1746,7 @@ pub struct CachedTimestampBracket {
 pub struct IndexerStore {
     data_dir: PathBuf,
     snapshot_dir: PathBuf,
+    in_memory: bool,
     journal: RedbJournal,
     meta_db: Database,
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
@@ -1792,6 +1793,47 @@ impl IndexerStore {
         Ok(store)
     }
 
+    /// Opens an ephemeral in-memory [`IndexerStore`] backed by
+    /// [`redb::backends::InMemoryBackend`] with zero filesystem directories, zero files, and zero
+    /// `fsync` syscalls.
+    ///
+    /// Supports all `redb` cache, watermark, discovery, and journal operations identically to an
+    /// on-disk [`IndexerStore`]. Operations that publish on-disk `.rkyv` snapshot files fail
+    /// closed with [`IndexerError::Store`] so an ephemeral store never touches local disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError`] on in-memory `redb` initialization failure.
+    pub fn open_in_memory() -> Result<Self, IndexerError> {
+        let journal = RedbJournal::open_in_memory()?;
+        let meta_db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .map_err(|e| {
+                IndexerError::Store(Cow::Owned(format!(
+                    "open in-memory history_cache.redb: {e}"
+                )))
+            })?;
+        init_and_backfill_meta_db(&meta_db)?;
+        Ok(Self {
+            data_dir: PathBuf::new(),
+            snapshot_dir: PathBuf::new(),
+            in_memory: true,
+            journal,
+            meta_db,
+            active_snapshots: scc::HashMap::new(),
+            chain_sync_locks: scc::HashMap::new(),
+            chain_publish_locks: scc::HashMap::new(),
+            ephemeral_write_seq: AtomicU64::new(0),
+            flushed_ephemeral_seq: AtomicU64::new(0),
+        })
+    }
+
+    /// Returns `true` when this store is backed purely by in-memory `redb` databases.
+    #[must_use]
+    pub const fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
     fn open_without_recovery(data_dir: &Path) -> Result<Self, IndexerError> {
         let snapshot_dir = data_dir.join("snapshots");
         if !snapshot_dir.is_dir() {
@@ -1822,6 +1864,7 @@ impl IndexerStore {
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             snapshot_dir,
+            in_memory: false,
             journal,
             meta_db,
             active_snapshots,
@@ -2081,6 +2124,11 @@ impl IndexerStore {
         chain: Chain,
         snapshot: &PoolSnapshot,
     ) -> Result<(PathBuf, PathBuf, AlignedVec), IndexerError> {
+        if self.in_memory {
+            return Err(IndexerError::Store(Cow::Borrowed(
+                "cannot publish on-disk snapshot files from an in-memory IndexerStore",
+            )));
+        }
         snapshot.validate_invariants()?;
         let cid = chain.chain_id().0;
         if snapshot.header.chain_id != cid {
@@ -2138,29 +2186,32 @@ impl IndexerStore {
             let publish_lock = self.chain_publish_lock(chain);
             let _publish_guard = publish_lock.lock();
             let _ = self.active_snapshots.remove_sync(&chain);
-            let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
-            remove_file_if_exists(&latest_path)?;
-            if let Some(gen_path) = current_gen_file {
-                remove_file_if_exists(&gen_path)?;
-            }
-            let versioned_prefix = format!("chain-{cid}-block-");
-            if self.snapshot_dir.is_dir() {
-                for entry in fs::read_dir(&self.snapshot_dir)? {
-                    let entry = entry?;
-                    let file_name = entry.file_name();
-                    if let Some(name) = file_name.to_str()
-                        && name.starts_with(&versioned_prefix)
-                        && Path::new(name)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
-                    {
-                        remove_file_if_exists(&entry.path())?;
+            if !self.in_memory {
+                let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
+                remove_file_if_exists(&latest_path)?;
+                if let Some(gen_path) = current_gen_file {
+                    remove_file_if_exists(&gen_path)?;
+                }
+                let versioned_prefix = format!("chain-{cid}-block-");
+                if self.snapshot_dir.is_dir() {
+                    for entry in fs::read_dir(&self.snapshot_dir)? {
+                        let entry = entry?;
+                        let file_name = entry.file_name();
+                        if let Some(name) = file_name.to_str()
+                            && name.starts_with(&versioned_prefix)
+                            && Path::new(name)
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
+                        {
+                            remove_file_if_exists(&entry.path())?;
+                        }
                     }
                 }
+                // Durably persist all directory-entry unlinks on disk before clearing
+                // `history_cache.redb` or `index.redb`, so sudden power loss can NEVER resurrect
+                // an unlinked `.rkyv` snapshot.
+                sync_directory(&self.snapshot_dir)?;
             }
-            // Durably persist all directory-entry unlinks on disk before clearing `history_cache.redb`
-            // or `index.redb`, so sudden power loss can NEVER resurrect an unlinked `.rkyv` snapshot.
-            sync_directory(&self.snapshot_dir)?;
         }
 
         // 2. Clear all per-chain discovery/cache/metadata tables and secondary indexes in
@@ -2435,7 +2486,12 @@ impl IndexerStore {
 
     /// Persists a batch of fetched archive [`SnapshotHeader`]s into `block_header_cache` and
     /// updates the `(chain_id, timestamp, block_number)` secondary index inside a single
-    /// [`redb::Durability::None`] write transaction.
+    /// [`redb::Durability::None`] write transaction, reusing a single `rkyv` encoding buffer.
+    ///
+    /// Strictly cache-only buffering: `block_header_cache` is RPC-reconstructible ephemeral data
+    /// (canonical journal, watermarks, and reset markers always commit separately with
+    /// [`redb::Durability::Immediate`]). Call [`Self::flush_history_cache`] or
+    /// [`Self::commit_history_cache_batch`] to promote buffered ephemeral commits durably.
     ///
     /// # Errors
     ///
@@ -2447,6 +2503,7 @@ impl IndexerStore {
         if headers.is_empty() {
             return Ok(());
         }
+        let mut scratch: AlignedVec = AlignedVec::with_capacity(256);
         let write_txn = self.begin_ephemeral_meta_write("begin header write")?;
         {
             let mut blk_table = write_txn
@@ -2456,7 +2513,20 @@ impl IndexerStore {
                 .open_table(BLOCK_HEADER_BY_TS_INDEX)
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header ts idx: {e}"))))?;
             for header in headers {
-                upsert_cached_block_header(&mut blk_table, &mut ts_idx, header)?;
+                let cid = header.chain.chain_id().0;
+                scratch.clear();
+                let record = CachedHeaderRecord::from_snapshot_header(header);
+                scratch = rkyv::api::high::to_bytes_in::<_, RkyvError>(&record, scratch).map_err(
+                    |e| IndexerError::Archive(Cow::Owned(format!("encode header cache: {e}"))),
+                )?;
+                upsert_cached_block_header_encoded(
+                    &mut blk_table,
+                    &mut ts_idx,
+                    cid,
+                    header.block_number,
+                    header.timestamp,
+                    scratch.as_slice(),
+                )?;
             }
         }
         self.commit_ephemeral_meta_write(write_txn, "commit header write")
@@ -2785,6 +2855,186 @@ impl IndexerStore {
             }
         }
         self.commit_ephemeral_meta_write(write_txn, "commit checkpoint write")
+    }
+
+    /// Persists a batch of resolved `(target_unix_secs, SnapshotHeader)` mappings into
+    /// `ts_to_block`, `block_header_cache`, and their secondary/reverse indexes inside a **single**
+    /// ACID `redb` write transaction ([`redb::Durability::Immediate`]).
+    ///
+    /// Semantically equivalent to calling [`Self::cache_ts_resolution`] for each entry in order,
+    /// while committing durably once and promoting any prior buffered ephemeral cache writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on persistence failure.
+    pub fn cache_ts_resolutions_batch(
+        &self,
+        chain: Chain,
+        entries: &[(u64, SnapshotHeader)],
+    ) -> Result<(), IndexerError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let empty_cp: &[(u64, &[u8])] = &[];
+        self.commit_history_cache_batch(chain, Address::ZERO, &[], entries, empty_cp)
+    }
+
+    /// Atomically persists block headers, timestamp resolutions, historical checkpoints, and all
+    /// secondary/reverse invalidation indexes (`BLOCK_HEADER_BY_TS_INDEX`,
+    /// `TS_RESOLUTION_BY_BLOCK_INDEX`, `HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX`) inside **ONE** ACID
+    /// `redb` write transaction ([`redb::Durability::Immediate`]).
+    ///
+    /// **Crash-safe cache-only buffering semantics:**
+    /// - Operates strictly on RPC-reconstructible ephemeral history cache tables
+    ///   (`block_header_cache`, `ts_to_block`, `historical_checkpoints`) — NEVER on canonical
+    ///   `RedbJournal`, log watermarks, or pending chain reset markers.
+    /// - Callers buffer fetched headers, proven timestamp resolutions, and checkpoints in memory
+    ///   and invoke this method ONLY after the live `R2-M6` canonicality barrier succeeds.
+    /// - Commits via [`Self::commit_durable_meta_write`] (`Durability::Immediate`), guaranteeing
+    ///   all-or-nothing rollback on abort/crash, zero orphaned secondary-index entries, and
+    ///   promoting any earlier [`redb::Durability::None`] ephemeral cache writes in the same sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexerError::Store`] or [`IndexerError::Archive`] on serialization or commit
+    /// failure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "updates all 3 history cache tables and their 3 secondary/reverse indexes inside one ACID write transaction with a shared rkyv buffer"
+    )]
+    pub fn commit_history_cache_batch<B: AsRef<[u8]>>(
+        &self,
+        chain: Chain,
+        owner: Address,
+        headers: &[SnapshotHeader],
+        ts_resolutions: &[(u64, SnapshotHeader)],
+        checkpoints: &[(u64, B)],
+    ) -> Result<(), IndexerError> {
+        if headers.is_empty() && ts_resolutions.is_empty() && checkpoints.is_empty() {
+            return Ok(());
+        }
+        let cid = chain.chain_id().0;
+        let owner_bytes = owner.into_array();
+        let mut scratch: AlignedVec = AlignedVec::with_capacity(256);
+
+        let write_txn = self.meta_db.begin_write().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin history cache batch write: {e}")))
+        })?;
+        {
+            if !headers.is_empty() || !ts_resolutions.is_empty() {
+                let mut blk_table =
+                    write_txn
+                        .open_table(BLOCK_HEADER_CACHE_TABLE)
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("open header cache: {e}")))
+                        })?;
+                let mut blk_ts_idx =
+                    write_txn
+                        .open_table(BLOCK_HEADER_BY_TS_INDEX)
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("open header ts idx: {e}")))
+                        })?;
+                for header in headers {
+                    let hdr_cid = header.chain.chain_id().0;
+                    scratch.clear();
+                    let record = CachedHeaderRecord::from_snapshot_header(header);
+                    scratch = rkyv::api::high::to_bytes_in::<_, RkyvError>(&record, scratch)
+                        .map_err(|e| {
+                            IndexerError::Archive(Cow::Owned(format!("encode header cache: {e}")))
+                        })?;
+                    upsert_cached_block_header_encoded(
+                        &mut blk_table,
+                        &mut blk_ts_idx,
+                        hdr_cid,
+                        header.block_number,
+                        header.timestamp,
+                        scratch.as_slice(),
+                    )?;
+                }
+                if !ts_resolutions.is_empty() {
+                    let mut ts_table =
+                        write_txn
+                            .open_table(TS_RESOLUTION_CACHE_TABLE)
+                            .map_err(|e| {
+                                IndexerError::Store(Cow::Owned(format!("open ts table: {e}")))
+                            })?;
+                    let mut ts_rev_idx = write_txn
+                        .open_table(TS_RESOLUTION_BY_BLOCK_INDEX)
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("open ts rev idx: {e}")))
+                        })?;
+                    for (target_unix_secs, header) in ts_resolutions {
+                        scratch.clear();
+                        let record = CachedHeaderRecord::from_snapshot_header(header);
+                        scratch = rkyv::api::high::to_bytes_in::<_, RkyvError>(&record, scratch)
+                            .map_err(|e| {
+                                IndexerError::Archive(Cow::Owned(format!(
+                                    "encode ts resolution: {e}"
+                                )))
+                            })?;
+                        if let Some(prev) = ts_table
+                            .insert((cid, *target_unix_secs), scratch.as_slice())
+                            .map_err(|e| {
+                                IndexerError::Store(Cow::Owned(format!("insert ts table: {e}")))
+                            })?
+                        {
+                            let prev_rec = decode_cached_header(prev.value())?;
+                            if prev_rec.block_number != header.block_number {
+                                let _ = ts_rev_idx
+                                    .remove((cid, prev_rec.block_number, *target_unix_secs))
+                                    .map_err(|e| {
+                                        IndexerError::Store(Cow::Owned(format!(
+                                            "remove old ts rev idx: {e}"
+                                        )))
+                                    })?;
+                            }
+                        }
+                        let _ = ts_rev_idx
+                            .insert((cid, header.block_number, *target_unix_secs), ())
+                            .map_err(|e| {
+                                IndexerError::Store(Cow::Owned(format!("insert ts rev idx: {e}")))
+                            })?;
+                        upsert_cached_block_header_encoded(
+                            &mut blk_table,
+                            &mut blk_ts_idx,
+                            cid,
+                            header.block_number,
+                            header.timestamp,
+                            scratch.as_slice(),
+                        )?;
+                    }
+                }
+            }
+
+            if !checkpoints.is_empty() {
+                let mut cp_table =
+                    write_txn
+                        .open_table(HISTORICAL_CHECKPOINT_TABLE)
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("open checkpoint table: {e}")))
+                        })?;
+                let mut cp_rev_idx = write_txn
+                    .open_table(HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX)
+                    .map_err(|e| {
+                        IndexerError::Store(Cow::Owned(format!("open checkpoint rev idx: {e}")))
+                    })?;
+                for (block_number, encoded) in checkpoints {
+                    let _ = cp_table
+                        .insert((cid, owner_bytes, *block_number), encoded.as_ref())
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!("insert checkpoint: {e}")))
+                        })?;
+                    let _ = cp_rev_idx
+                        .insert((cid, *block_number, owner_bytes), ())
+                        .map_err(|e| {
+                            IndexerError::Store(Cow::Owned(format!(
+                                "insert checkpoint rev idx: {e}"
+                            )))
+                        })?;
+                }
+            }
+        }
+        self.commit_durable_meta_write(write_txn, "commit history cache batch write")
     }
 
     /// Reads raw serialized bytes for a cached historical checkpoint at `(chain, owner, block_number)`.
@@ -4871,6 +5121,9 @@ impl IndexerStore {
             Chain::Optimism,
             Chain::ArbitrumOne,
         ];
+        if self.in_memory {
+            return Ok(());
+        }
         let (persisted_format_version, pending_resets) = {
             let read_txn = self.meta_db.begin_read().map_err(|e| {
                 IndexerError::Store(Cow::Owned(format!("begin recovery meta read: {e}")))
@@ -5403,25 +5656,6 @@ fn init_and_backfill_meta_db(meta_db: &Database) -> Result<(), IndexerError> {
         .commit()
         .map_err(|e| IndexerError::Store(Cow::Owned(format!("commit init txn: {e}"))))?;
     Ok(())
-}
-
-fn upsert_cached_block_header(
-    blk_table: &mut redb::Table<'_, (u64, u64), &'static [u8]>,
-    ts_idx: &mut redb::Table<'_, (u64, u64, u64), ()>,
-    header: &SnapshotHeader,
-) -> Result<(), IndexerError> {
-    let cid = header.chain.chain_id().0;
-    let record = CachedHeaderRecord::from_snapshot_header(header);
-    let encoded = rkyv::to_bytes::<RkyvError>(&record)
-        .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode header cache: {e}"))))?;
-    upsert_cached_block_header_encoded(
-        blk_table,
-        ts_idx,
-        cid,
-        header.block_number,
-        header.timestamp,
-        encoded.as_slice(),
-    )
 }
 
 fn upsert_cached_block_header_encoded(
@@ -7680,6 +7914,424 @@ mod cursor_tests {
                 .len()
                 .unwrap(),
             7
+        );
+    }
+
+    fn test_snapshot_header(
+        chain: Chain,
+        block_number: u64,
+        hash_byte: u8,
+        ts: u64,
+    ) -> SnapshotHeader {
+        SnapshotHeader {
+            chain,
+            block_number,
+            block_hash: B256::repeat_byte(hash_byte),
+            parent_hash: B256::repeat_byte(hash_byte.wrapping_sub(1)),
+            state_root: B256::repeat_byte(0xAA),
+            timestamp: ts,
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: None,
+        }
+    }
+
+    fn digest_history_tables(
+        store: &IndexerStore,
+        chain: Chain,
+        owner: Address,
+        blocks: &[u64],
+        timestamps: &[u64],
+    ) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        for &blk in blocks {
+            if let Some(h) = store.get_cached_block_header(chain, blk).unwrap() {
+                hasher.update(b"hdr");
+                hasher.update(&h.block_number.to_be_bytes());
+                hasher.update(h.block_hash.as_slice());
+                hasher.update(&h.timestamp.to_be_bytes());
+            }
+            if let Some(cp) = store
+                .get_raw_historical_checkpoint(chain, owner, blk)
+                .unwrap()
+            {
+                hasher.update(b"cp");
+                hasher.update(&blk.to_be_bytes());
+                hasher.update(&cp);
+            }
+        }
+        for &ts in timestamps {
+            if let Some(h) = store.get_cached_ts_resolution(chain, ts).unwrap() {
+                hasher.update(b"ts");
+                hasher.update(&ts.to_be_bytes());
+                hasher.update(&h.block_number.to_be_bytes());
+                hasher.update(h.block_hash.as_slice());
+            }
+        }
+        hasher.finalize()
+    }
+
+    #[test]
+    fn in_memory_store_matches_on_disk_store_bit_for_bit_and_rejects_disk_snapshot_publish() {
+        use hpm_pool_state::{
+            PoolBitmaps, PoolGraphCsr, PoolSnapshot, PoolSnapshotHeader, TokenMeta,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let disk = IndexerStore::open(dir.path()).unwrap();
+        let mem = IndexerStore::open_in_memory().unwrap();
+        assert!(!disk.is_in_memory());
+        assert!(mem.is_in_memory());
+
+        let chain = Chain::Base;
+        let owner = Address::repeat_byte(0x42);
+        let h100 = test_snapshot_header(chain, 100, 0x10, 1_700_000_100);
+        let h101 = test_snapshot_header(chain, 101, 0x11, 1_700_000_102);
+        let h105 = test_snapshot_header(chain, 105, 0x15, 1_700_000_110);
+        let headers = vec![h100, h101, h105];
+        let ts_res = vec![(1_700_000_101, h100), (1_700_000_110, h105)];
+        let checkpoints: Vec<(u64, Vec<u8>)> = vec![(100, vec![1, 2, 3, 4]), (105, vec![9, 8, 7])];
+
+        disk.commit_history_cache_batch(chain, owner, &headers, &ts_res, &checkpoints)
+            .unwrap();
+        mem.commit_history_cache_batch(chain, owner, &headers, &ts_res, &checkpoints)
+            .unwrap();
+
+        let disk_digest = digest_history_tables(
+            &disk,
+            chain,
+            owner,
+            &[100, 101, 105],
+            &[1_700_000_101, 1_700_000_110],
+        );
+        let mem_digest = digest_history_tables(
+            &mem,
+            chain,
+            owner,
+            &[100, 101, 105],
+            &[1_700_000_101, 1_700_000_110],
+        );
+        assert_eq!(
+            disk_digest, mem_digest,
+            "in-memory store must match on-disk store bit-for-bit"
+        );
+        assert_eq!(
+            disk.cached_timestamp_bracket(chain, 1_700_000_105, 100, 105)
+                .unwrap(),
+            mem.cached_timestamp_bracket(chain, 1_700_000_105, 100, 105)
+                .unwrap()
+        );
+
+        // Disk snapshot publication MUST fail closed on an in-memory store.
+        let csr = PoolGraphCsr::build(1, &[], Vec::new()).unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: chain.chain_id().0,
+                block_number: 105,
+                block_hash: super::B256Bytes::from(B256::repeat_byte(0x15)),
+                parent_hash: super::B256Bytes::from(B256::repeat_byte(0x14)),
+                state_root: super::B256Bytes::from(B256::repeat_byte(0xAA)),
+                timestamp: 1_700_000_110,
+            },
+            vec![TokenMeta {
+                address: super::AddressBytes::from(Address::repeat_byte(0x01)),
+                decimals: 18,
+                flags: super::TokenFlags::NONE,
+                custody_kind: super::CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            }],
+            csr,
+            bitmaps,
+        );
+        let pub_err = mem.publish_snapshot(chain, snap);
+        assert!(
+            matches!(pub_err, Err(super::IndexerError::Store(_))),
+            "in-memory store must fail closed on disk publish_snapshot"
+        );
+
+        // Resetting chain state on an in-memory store clears caches without touching disk.
+        mem.reset_chain_state_for_rehydrate(chain).unwrap();
+        assert!(mem.get_cached_block_header(chain, 100).unwrap().is_none());
+        assert!(
+            mem.get_cached_ts_resolution(chain, 1_700_000_101)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            mem.get_raw_historical_checkpoint(chain, owner, 100)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies per-entry vs batched parity across headers, ts_to_block, checkpoints, duplicates, overwrites, and timestamp bracket"
+    )]
+    fn history_cache_batch_writes_match_per_entry_writes_with_duplicates_overwrites_and_empty() {
+        let dir_a = tempfile::TempDir::new().unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap();
+        let per_entry = IndexerStore::open(dir_a.path()).unwrap();
+        let batched = IndexerStore::open(dir_b.path()).unwrap();
+
+        let chain = Chain::Base;
+        let owner = Address::repeat_byte(0x55);
+
+        // Include duplicate keys with updated payloads to verify last-write-wins equivalence.
+        let headers = vec![
+            test_snapshot_header(chain, 200, 0x01, 1_700_001_000),
+            test_snapshot_header(chain, 201, 0x02, 1_700_001_002),
+            test_snapshot_header(chain, 200, 0x99, 1_700_001_000), // overwrite block 200
+            test_snapshot_header(Chain::EthereumMainnet, 50, 0x77, 1_700_000_500),
+        ];
+        let ts_entries = vec![
+            (
+                1_700_001_001,
+                test_snapshot_header(chain, 200, 0x01, 1_700_001_000),
+            ),
+            (
+                1_700_001_001,
+                test_snapshot_header(chain, 200, 0x99, 1_700_001_000),
+            ), // overwrite ts
+            (
+                1_700_001_003,
+                test_snapshot_header(chain, 201, 0x02, 1_700_001_002),
+            ),
+        ];
+        let checkpoints: Vec<(u64, Vec<u8>)> = vec![
+            (200, vec![0xAA, 0xBB]),
+            (201, vec![0xCC]),
+            (200, vec![0xDD, 0xEE, 0xFF]), // overwrite checkpoint 200
+        ];
+
+        for h in &headers {
+            per_entry.cache_block_header(h).unwrap();
+        }
+        for (ts, h) in &ts_entries {
+            per_entry.cache_ts_resolution(chain, *ts, h).unwrap();
+        }
+        for (blk, raw) in &checkpoints {
+            per_entry
+                .put_raw_historical_checkpoint(chain, owner, *blk, raw)
+                .unwrap();
+        }
+
+        // Empty batch helpers must be clean no-ops.
+        batched.cache_block_headers_batch(&[]).unwrap();
+        batched.cache_ts_resolutions_batch(chain, &[]).unwrap();
+        let empty_cp_entries: &[(Address, u64, &[u8])] = &[];
+        batched
+            .put_raw_historical_checkpoints_batch(chain, empty_cp_entries)
+            .unwrap();
+        let empty_cp: &[(u64, &[u8])] = &[];
+        batched
+            .commit_history_cache_batch(chain, owner, &[], &[], empty_cp)
+            .unwrap();
+
+        // Populate batched store via single-transaction helpers.
+        batched.cache_block_headers_batch(&headers).unwrap();
+        batched
+            .cache_ts_resolutions_batch(chain, &ts_entries)
+            .unwrap();
+        let cp_entries: Vec<(Address, u64, &[u8])> = checkpoints
+            .iter()
+            .map(|(blk, raw)| (owner, *blk, raw.as_slice()))
+            .collect();
+        batched
+            .put_raw_historical_checkpoints_batch(chain, &cp_entries)
+            .unwrap();
+        batched.flush_history_cache().unwrap();
+
+        assert_eq!(
+            digest_history_tables(
+                &per_entry,
+                chain,
+                owner,
+                &[200, 201],
+                &[1_700_001_001, 1_700_001_003]
+            ),
+            digest_history_tables(
+                &batched,
+                chain,
+                owner,
+                &[200, 201],
+                &[1_700_001_001, 1_700_001_003]
+            )
+        );
+        assert_eq!(
+            per_entry
+                .cached_timestamp_bracket(chain, 1_700_001_001, 200, 201)
+                .unwrap(),
+            batched
+                .cached_timestamp_bracket(chain, 1_700_001_001, 200, 201)
+                .unwrap()
+        );
+        assert_eq!(
+            per_entry
+                .get_cached_block_header(Chain::EthereumMainnet, 50)
+                .unwrap(),
+            batched
+                .get_cached_block_header(Chain::EthereumMainnet, 50)
+                .unwrap()
+        );
+        assert_eq!(
+            batched
+                .get_cached_block_header(chain, 200)
+                .unwrap()
+                .unwrap()
+                .block_hash,
+            B256::repeat_byte(0x99)
+        );
+        assert_eq!(
+            batched
+                .get_raw_historical_checkpoint(chain, owner, 200)
+                .unwrap(),
+            Some(vec![0xDD, 0xEE, 0xFF])
+        );
+    }
+
+    #[test]
+    fn commit_history_cache_batch_is_durable_and_maintains_secondary_invalidation_indexes() {
+        let chain = Chain::Base;
+        let owner = Address::repeat_byte(0x55);
+        let h200 = test_snapshot_header(chain, 200, 0x99, 1_700_001_000);
+        let h201 = test_snapshot_header(chain, 201, 0x02, 1_700_001_002);
+        let headers = vec![h200, h201];
+        let ts_entries = vec![(1_700_001_001, h200), (1_700_001_003, h201)];
+        let checkpoints: Vec<(u64, Vec<u8>)> =
+            vec![(200, vec![0xDD, 0xEE, 0xFF]), (201, vec![0xCC])];
+
+        // Verify `commit_history_cache_batch` commits durably with zero pending ephemeral debt,
+        // survives close + reopen, and maintains all secondary/reverse indexes so
+        // `invalidate_history_caches_from_block` purges every affected row cleanly.
+        let dir_c = tempfile::TempDir::new().unwrap();
+        let expected_digest = {
+            let durable = IndexerStore::open(dir_c.path()).unwrap();
+            // Mix an earlier ephemeral write before committing the durable batch to verify
+            // `commit_durable_meta_write` promotes `flushed_ephemeral_seq` cleanly.
+            durable.cache_block_header(&h200).unwrap();
+            durable
+                .commit_history_cache_batch(chain, owner, &headers, &ts_entries, &checkpoints)
+                .unwrap();
+            assert_eq!(
+                durable
+                    .ephemeral_write_seq
+                    .load(std::sync::atomic::Ordering::Acquire),
+                durable
+                    .flushed_ephemeral_seq
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "durable batch commit must not leave unflushed ephemeral cache debt"
+            );
+            digest_history_tables(
+                &durable,
+                chain,
+                owner,
+                &[200, 201],
+                &[1_700_001_001, 1_700_001_003],
+            )
+        };
+        let reopened = IndexerStore::open(dir_c.path()).unwrap();
+        assert_eq!(
+            digest_history_tables(
+                &reopened,
+                chain,
+                owner,
+                &[200, 201],
+                &[1_700_001_001, 1_700_001_003]
+            ),
+            expected_digest
+        );
+        let bracket = reopened
+            .cached_timestamp_bracket(chain, 1_700_001_001, 200, 201)
+            .unwrap();
+        assert_eq!(bracket.lower, Some(h200));
+        assert_eq!(bracket.upper, Some(h201));
+
+        reopened
+            .invalidate_history_caches_from_block(chain, 201)
+            .unwrap();
+        assert!(
+            reopened
+                .get_cached_block_header(chain, 201)
+                .unwrap()
+                .is_none(),
+            "header >= 201 must be purged via secondary index"
+        );
+        assert!(
+            reopened
+                .get_cached_ts_resolution(chain, 1_700_001_001)
+                .unwrap()
+                .is_none(),
+            "ts_to_block pointing to 200 (from_block - 1) must be purged via TS_RESOLUTION_BY_BLOCK_INDEX"
+        );
+        assert!(
+            reopened
+                .get_raw_historical_checkpoint(chain, owner, 201)
+                .unwrap()
+                .is_none(),
+            "checkpoint >= 201 must be purged via HISTORICAL_CHECKPOINT_BY_BLOCK_INDEX"
+        );
+        assert!(
+            reopened
+                .get_raw_historical_checkpoint(chain, owner, 200)
+                .unwrap()
+                .is_some(),
+            "checkpoint strictly below 201 must remain intact"
+        );
+    }
+
+    #[test]
+    fn history_cache_uncommitted_write_txn_rolls_back_atomically() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let owner = Address::repeat_byte(0x33);
+        let committed_hdr = test_snapshot_header(chain, 300, 0x11, 1_700_002_000);
+        store
+            .commit_history_cache_batch(
+                chain,
+                owner,
+                &[committed_hdr],
+                &[(1_700_002_000, committed_hdr)],
+                &[(300, b"committed".as_slice())],
+            )
+            .unwrap();
+
+        // Start a write transaction, mutate tables, then drop without commit -> full ACID rollback.
+        {
+            let write_txn = store.meta_db.begin_write().unwrap();
+            {
+                let mut cp_table = write_txn
+                    .open_table(super::HISTORICAL_CHECKPOINT_TABLE)
+                    .unwrap();
+                cp_table
+                    .insert(
+                        (chain.chain_id().0, owner.into_array(), 300),
+                        b"rolled-back".as_slice(),
+                    )
+                    .unwrap();
+                cp_table
+                    .insert(
+                        (chain.chain_id().0, owner.into_array(), 301),
+                        b"uncommitted".as_slice(),
+                    )
+                    .unwrap();
+            }
+            drop(write_txn);
+        }
+
+        assert_eq!(
+            store
+                .get_raw_historical_checkpoint(chain, owner, 300)
+                .unwrap(),
+            Some(b"committed".to_vec())
+        );
+        assert_eq!(
+            store
+                .get_raw_historical_checkpoint(chain, owner, 301)
+                .unwrap(),
+            None
         );
     }
 }
