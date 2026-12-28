@@ -9,8 +9,8 @@ use clap::Args;
 use hpm_indexer::{
     BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, DEFAULT_MAX_POOLS_PER_FACTORY,
     DeltaSyncConfig, DeltaSyncEngine, HydrationConfig, HydrationRequest, HydrationStrictness,
-    IndexerError, IndexerStore, PoolDiscoveryConfig, TickHydrationMode, discover_chain_pools,
-    hydrate_pool_snapshot_with_store,
+    IndexerError, IndexerStore, NonLogRefreshMode, PoolDiscoveryConfig, TickHydrationMode,
+    discover_chain_pools, hydrate_pool_snapshot_with_store,
 };
 use serde::Serialize;
 
@@ -136,8 +136,12 @@ pub async fn run(
                 .map_err(IndexerError::PoolState)?
                 .is_some());
     if !args.full_rehydrate && args.from_block.is_none() && store.active_snapshot(chain).is_some() {
+        // Only the final snapshot is read, so pinned pool state is refreshed once per published block.
+        // 64 blocks keep a worker tick (about 31 Base blocks) in one refresh even after a missed tick.
         let engine = DeltaSyncEngine::new(erpc.as_ref(), &store, DeltaSyncConfig::default())
-            .with_registry_factories(regs.contracts.as_ref(), chain);
+            .with_registry_factories(regs.contracts.as_ref(), chain)
+            .with_non_log_refresh_mode(NonLogRefreshMode::PublishedBlockOnly)
+            .with_snapshot_checkpoint_cadence_blocks(64);
         match engine.sync_to_block(chain, header.block_number).await {
             Ok(sync_rep) => {
                 let hydrated_pools = usize::try_from(sync_rep.snapshot.csr.num_pools).unwrap_or(0);

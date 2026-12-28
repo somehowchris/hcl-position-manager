@@ -1646,6 +1646,10 @@ pub struct ReversibleAuxiliaryDelta {
 
 // The pre-v5 journal layout remains readable during crash recovery and reorg rollback.
 const AUX_DELTA_V8_PREFIX: &[u8] = b"HPM-AUX-8\0";
+/// Same layout as [`AUX_DELTA_V8_PREFIX`], for a block whose pinned state was not refreshed. Such a
+/// row is only a step between two refreshed blocks: it is never the journal tip and a rollback never
+/// stops at it.
+const AUX_DELTA_V8_LOG_ONLY_PREFIX: &[u8] = b"HPM-AUX-8L\0";
 const AUX_DELTA_V7_PREFIX: &[u8] = b"HPM-AUX-7\0";
 const AUX_DELTA_V5_PREFIX: &[u8] = b"HPM-AUX-5\0";
 
@@ -3112,11 +3116,50 @@ impl IndexerStore {
             ReversibleAuxiliaryDelta,
         )],
     ) -> Result<(), IndexerError> {
+        self.append_block_deltas(chain, entries, 0)
+    }
+
+    /// Atomically appends one window of blocks of which only the last was refreshed at its own pin.
+    /// All earlier rows are marked log-only, so the journal tip is refreshed by construction.
+    pub(crate) fn append_published_window_atomic(
+        &self,
+        chain: Chain,
+        entries: &[(
+            BlockHeaderRecord,
+            ReversibleBlockDelta,
+            ReversibleAuxiliaryDelta,
+        )],
+    ) -> Result<(), IndexerError> {
+        self.append_block_deltas(chain, entries, entries.len().saturating_sub(1))
+    }
+
+    /// Whether `block_number` was journaled without refreshing its pinned pool state.
+    pub(crate) fn is_log_only_block(
+        &self,
+        chain: Chain,
+        block_number: u64,
+    ) -> Result<bool, IndexerError> {
+        Ok(self
+            .journal
+            .aux_delta_bytes(chain, block_number)?
+            .is_some_and(|raw| raw.starts_with(AUX_DELTA_V8_LOG_ONLY_PREFIX)))
+    }
+
+    fn append_block_deltas(
+        &self,
+        chain: Chain,
+        entries: &[(
+            BlockHeaderRecord,
+            ReversibleBlockDelta,
+            ReversibleAuxiliaryDelta,
+        )],
+        log_only: usize,
+    ) -> Result<(), IndexerError> {
         if entries.is_empty() {
             return Ok(());
         }
         let mut encoded_auxs = Vec::with_capacity(entries.len());
-        for (header, _, aux) in entries {
+        for (position, (header, _, aux)) in entries.iter().enumerate() {
             if aux.block_number != header.block_number || aux.block_hash != header.block_hash {
                 return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
                     format!(
@@ -3127,8 +3170,13 @@ impl IndexerStore {
             }
             let encoded_aux = rkyv::to_bytes::<RkyvError>(aux)
                 .map_err(|e| IndexerError::Archive(Cow::Owned(format!("encode aux delta: {e}"))))?;
-            let mut record = Vec::with_capacity(AUX_DELTA_V8_PREFIX.len() + encoded_aux.len());
-            record.extend_from_slice(AUX_DELTA_V8_PREFIX);
+            let prefix = if position < log_only {
+                AUX_DELTA_V8_LOG_ONLY_PREFIX
+            } else {
+                AUX_DELTA_V8_PREFIX
+            };
+            let mut record = Vec::with_capacity(prefix.len() + encoded_aux.len());
+            record.extend_from_slice(prefix);
             record.extend_from_slice(encoded_aux.as_slice());
             encoded_auxs.push(record);
         }
@@ -3304,53 +3352,7 @@ impl IndexerStore {
         seeds: &[PoolSeed],
     ) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
-        let mut records: Vec<([u8; 20], PoolRefreshMetaRecord)> = Vec::new();
-        for seed in seeds {
-            match seed {
-                PoolSeed::Balancer {
-                    address,
-                    vault_binding,
-                    ..
-                }
-                | PoolSeed::GyroElliptic {
-                    address,
-                    vault_binding,
-                    ..
-                } => {
-                    let rec = match *vault_binding {
-                        BalancerVaultBinding::V2 { vault, pool_id } => {
-                            PoolRefreshMetaRecord::BalancerV2 {
-                                vault: vault.into_array(),
-                                pool_id: pool_id.0,
-                            }
-                        }
-                        BalancerVaultBinding::V3 { vault } => PoolRefreshMetaRecord::BalancerV3 {
-                            vault: vault.into_array(),
-                        },
-                    };
-                    records.push((address.into_array(), rec));
-                }
-                PoolSeed::UniV4 {
-                    pool_manager,
-                    state_view,
-                    ..
-                } => records.push((
-                    pool_manager.into_array(),
-                    PoolRefreshMetaRecord::UniV4StateView {
-                        address: state_view.into_array(),
-                    },
-                )),
-                PoolSeed::Pendle { market, router, .. } => {
-                    records.push((
-                        market.into_array(),
-                        PoolRefreshMetaRecord::PendleRouter {
-                            router: router.into_array(),
-                        },
-                    ));
-                }
-                _ => {}
-            }
-        }
+        let records = refresh_meta_records(seeds);
         if records.is_empty() {
             return Ok(());
         }
@@ -6027,7 +6029,9 @@ fn decode_cached_header_with_buf(
 }
 
 fn decode_aux_delta(raw: &[u8]) -> Result<ReversibleAuxiliaryDelta, IndexerError> {
-    let v8 = raw.strip_prefix(AUX_DELTA_V8_PREFIX);
+    let v8 = raw
+        .strip_prefix(AUX_DELTA_V8_PREFIX)
+        .or_else(|| raw.strip_prefix(AUX_DELTA_V8_LOG_ONLY_PREFIX));
     if raw.starts_with(AUX_DELTA_V5_PREFIX) || raw.starts_with(AUX_DELTA_V7_PREFIX) {
         return Err(IndexerError::Archive(Cow::Borrowed(
             "pre-v8 auxiliary journal requires a fresh hydration checkpoint",
@@ -6070,6 +6074,67 @@ fn decode_aux_delta(raw: &[u8]) -> Result<ReversibleAuxiliaryDelta, IndexerError
         extended_pool_deltas: Vec::new(),
         structural_swap: old.structural_swap,
     })
+}
+
+fn refresh_meta_records(seeds: &[PoolSeed]) -> Vec<([u8; 20], PoolRefreshMetaRecord)> {
+    let mut records: Vec<([u8; 20], PoolRefreshMetaRecord)> = Vec::new();
+    for seed in seeds {
+        match seed {
+            PoolSeed::Balancer {
+                address,
+                vault_binding,
+                ..
+            }
+            | PoolSeed::GyroElliptic {
+                address,
+                vault_binding,
+                ..
+            } => {
+                let rec = match *vault_binding {
+                    BalancerVaultBinding::V2 { vault, pool_id } => {
+                        PoolRefreshMetaRecord::BalancerV2 {
+                            vault: vault.into_array(),
+                            pool_id: pool_id.0,
+                        }
+                    }
+                    BalancerVaultBinding::V3 { vault } => PoolRefreshMetaRecord::BalancerV3 {
+                        vault: vault.into_array(),
+                    },
+                };
+                records.push((address.into_array(), rec));
+            }
+            PoolSeed::UniV4 {
+                pool_manager,
+                state_view,
+                ..
+            } => records.push((
+                pool_manager.into_array(),
+                PoolRefreshMetaRecord::UniV4StateView {
+                    address: state_view.into_array(),
+                },
+            )),
+            PoolSeed::Pendle { market, router, .. } => {
+                records.push((
+                    market.into_array(),
+                    PoolRefreshMetaRecord::PendleRouter {
+                        router: router.into_array(),
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+    records
+}
+
+/// Refresh metadata of `seeds` as [`IndexerStore::load_all_refresh_meta`] would return it after
+/// [`IndexerStore::register_refresh_metadata_from_seeds`], without writing anything.
+pub(crate) fn refresh_meta_from_seeds(
+    seeds: &[PoolSeed],
+) -> impl Iterator<Item = (Address, PoolRefreshMeta)> {
+    refresh_meta_records(seeds)
+        .into_iter()
+        .map(|(address, record)| (Address::new(address), record.into_meta()))
 }
 
 fn decode_refresh_meta(raw: &[u8]) -> Result<PoolRefreshMetaRecord, IndexerError> {
