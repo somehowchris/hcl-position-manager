@@ -1955,15 +1955,32 @@ const fn is_safe_route_keyword(seg: &str) -> bool {
 }
 
 fn is_sensitive_query_key(key: &str) -> bool {
-    const SENSITIVE_SUBSTRINGS: [&str; 7] = [
-        "key", "token", "secret", "pass", "auth", "session", "bearer",
-    ];
-    if key.len() < 3 {
+    let bytes = key.as_bytes();
+    if bytes.len() < 3 {
         return false;
     }
-    SENSITIVE_SUBSTRINGS
-        .iter()
-        .any(|needle| contains_ascii_case_insensitive(key, needle))
+    let limit = bytes.len().saturating_sub(2);
+    let Some(scan_slice) = bytes.get(..limit) else {
+        return false;
+    };
+    for (idx, &b) in scan_slice.iter().enumerate() {
+        let Some(tail) = bytes.get(idx..) else {
+            break;
+        };
+        let matched = match b | 0x20 {
+            b'k' => starts_with_ascii_ci(tail, b"key"),
+            b't' => starts_with_ascii_ci(tail, b"token"),
+            b's' => starts_with_ascii_ci(tail, b"secret") || starts_with_ascii_ci(tail, b"session"),
+            b'p' => starts_with_ascii_ci(tail, b"pass"),
+            b'a' => starts_with_ascii_ci(tail, b"auth"),
+            b'b' => starts_with_ascii_ci(tail, b"bearer"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 fn scrub_url_path(parsed: &mut url::Url, depth: u8, path_scratch: &mut String) {
@@ -3344,6 +3361,327 @@ mod redaction_tests {
             assert_eq!(actual, expected, "parity mismatch on {label}");
             assert!(!actual.contains("secret_val"), "secret leaked in {label}");
             assert!(!actual.contains("a)b(c)"), "inner secret leaked in {label}");
+        }
+    }
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        const fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            let idx = usize::try_from(self.next_u64() % u64::try_from(items.len()).unwrap_or(1))
+                .unwrap_or(0);
+            items
+                .get(idx)
+                .or_else(|| items.first())
+                .expect("non-empty fuzz vocabulary")
+        }
+
+        fn mutate_ascii_case(&mut self, s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                if ch.is_ascii_alphabetic() && (self.next_u64() & 1) == 1 {
+                    if ch.is_ascii_lowercase() {
+                        out.push(ch.to_ascii_uppercase());
+                    } else {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+
+        fn pick_cased(&mut self, items: &[&str]) -> String {
+            let raw = *self.pick(items);
+            self.mutate_ascii_case(raw)
+        }
+    }
+
+    const FUZZ_KEYS: &[&str] = &[
+        "Authorization",
+        "Bearer",
+        "Basic",
+        "X-Api-Key",
+        "X-HPM-Session",
+        "access_token",
+        "refresh_token",
+        "session_token",
+        "auth_token",
+        "private_key",
+        "priv_key",
+        "secret_key",
+        "secret",
+        "passphrase",
+        "password",
+        "mnemonic",
+        "api_key",
+        "apikey",
+        "token",
+        "my_token",
+        "x-token",
+        "1secret",
+        "chain",
+    ];
+    const FUZZ_SEPS: &[&str] = &[
+        ":", "=", ": ", " = ", "\": \"", "\":\"", "': '", " ", "\t", " Bearer ", " Basic ",
+        " Token ", " ApiKey ", ":Bearer ", ":Basic ", "=Bearer ", "\" : \"", "Bearer ", "Basic ",
+    ];
+    const FUZZ_VALS: &[&str] = &[
+        "sec_val_99",
+        "\"quoted secret \\\"inner\\\" \\\\tail\"",
+        "'single quoted \\'inner\\' tail'",
+        "\"unterminated_quote_secret",
+        "'unterminated_single_secret",
+        "\"\\é\"secret=adjacent_after_utf8",
+        "Bearer",
+        "Basic",
+        "Token",
+        "ApiKey",
+        "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+        "秘密トークン",
+        "clé_secrète",
+        "",
+        ",",
+        ";",
+        ")",
+    ];
+    const FUZZ_SCHEMES: &[&str] = &[
+        "http",
+        "https",
+        "ws",
+        "wss",
+        "postgres",
+        "postgresql",
+        "redis",
+        "rediss",
+        "amqp",
+        "amqps",
+        "ftp",
+        "ftps",
+        "grpc",
+        "grpcs",
+        "mongodb",
+        "mysql",
+        "sqlite",
+        "rpc",
+        "custom",
+        "123bad",
+    ];
+    const FUZZ_DELIMS: &[&str] = &[
+        " ",
+        "\t",
+        "\n",
+        "\x0B",
+        "\x0C",
+        ",",
+        ";",
+        "(",
+        ")",
+        "((",
+        "))",
+        "[",
+        "]",
+        "\"",
+        "'",
+        "{",
+        "}",
+        "&",
+        "?",
+        "#",
+        "é",
+        "€",
+        "🚀",
+        "日本語",
+        "\u{00A0}",
+        "\u{2003}",
+        "",
+    ];
+    const FUZZ_URL_TAILS: &[&str] = &[
+        "user:pw_url@rpc.example/v2/key_url_1?api_key=qsec1&chain=base#frag_sec",
+        "[2001:db8::1]:8545/v2/k(1)sec))",
+        "a.example/v1/mainnet?next=https://u:p_nest@b.example/v2/nest_sec",
+        "a.example/v2/https://u:p_path@b.example/v3/path_sec",
+        "a.example/v1/mainnet?foo,https://u:p_k@b.example/v2/k_sec=1",
+        "a.example/v2/a)b(c)))",
+        "a.example/v2/abc'def'",
+        "a.example/v2/k(1,);\"",
+        "a.example/v1/mainnet?token=https://secret-host/s_val&x=1",
+        "a.example/v1/v2/chained_key/ws",
+        "http://u:p_mal@b.example/v2/mal_sec",
+        "[2001:db8::1]]",
+        "rpc.example/v2/🚀(α))€",
+        "rpc.example/v1/compile",
+        "rpc.example/v2/key;semi,comma?MyPass=p1&xAuth=a2&SessionId=s3&BearerTok=b4",
+        "",
+    ];
+    const FUZZ_PUNCT: &[u8] = b"(),;'\"[]?#:/.a";
+    const FUZZ_EDGE_CHARS: &[char] = &['(', ')', ',', ';', '\'', '"', ']', 'a', 'é'];
+
+    fn generate_adversarial_sample(rng: &mut FuzzRng, pk_lo: &str, pk_hi: &str) -> String {
+        let parts = usize::try_from(1 + (rng.next_u64() % 7)).unwrap_or(1);
+        let mut s = String::with_capacity(256);
+        for _ in 0..parts {
+            s.push_str(rng.pick(FUZZ_DELIMS));
+            match rng.next_u64() % 6 {
+                0 => {
+                    let key = rng.pick_cased(FUZZ_KEYS);
+                    let sep = rng.pick_cased(FUZZ_SEPS);
+                    let val = if rng.next_u64().is_multiple_of(7) {
+                        if (rng.next_u64() & 1) == 0 {
+                            pk_lo
+                        } else {
+                            pk_hi
+                        }
+                    } else {
+                        rng.pick(FUZZ_VALS)
+                    };
+                    s.push_str(&key);
+                    s.push_str(&sep);
+                    s.push_str(val);
+                }
+                1 => {
+                    let scheme = rng.pick_cased(FUZZ_SCHEMES);
+                    s.push_str(&scheme);
+                    s.push_str("://");
+                    s.push_str(rng.pick(FUZZ_URL_TAILS));
+                }
+                2 => {
+                    let k1 = rng.pick_cased(FUZZ_KEYS);
+                    let k2 = rng.pick_cased(FUZZ_KEYS);
+                    let v1 = *rng.pick(FUZZ_VALS);
+                    s.push_str(r#"{"nested":{""#);
+                    s.push_str(&k1);
+                    s.push_str(r#"":"#);
+                    if v1.starts_with('"') {
+                        s.push_str(v1);
+                    } else {
+                        s.push('"');
+                        s.push_str(v1);
+                        s.push('"');
+                    }
+                    s.push_str(r#",""#);
+                    s.push_str(&k2);
+                    s.push_str(r#"":""#);
+                    s.push_str(pk_lo);
+                    s.push_str(r#""}}"#);
+                }
+                3 => {
+                    let k1 = rng.pick_cased(FUZZ_KEYS);
+                    let k2 = rng.pick_cased(FUZZ_KEYS);
+                    s.push_str(&k1);
+                    s.push_str("=\"v1\"");
+                    s.push_str(&k2);
+                    s.push_str("='v2'");
+                }
+                4 => {
+                    s.push_str("https://a.example/v2/");
+                    let len = usize::try_from(1 + (rng.next_u64() % 18)).unwrap_or(1);
+                    for _ in 0..len {
+                        s.push(char::from(*rng.pick(FUZZ_PUNCT)));
+                    }
+                }
+                _ => {
+                    s.push_str("?api_key=qk1&");
+                    let qk = rng.pick_cased(FUZZ_KEYS);
+                    s.push_str(&qk);
+                    s.push('=');
+                    s.push_str(pk_lo);
+                    s.push_str("&next=https://u:p@h.example/v2/qnest");
+                }
+            }
+            s.push_str(rng.pick(FUZZ_DELIMS));
+        }
+        s
+    }
+
+    #[test]
+    fn differential_fuzz_5000_adversarial_and_64kib_inputs_match_reference_byte_for_byte() {
+        use std::fmt::Write as _;
+
+        let pk_lo = format!("0x{}", "a1b2c3d4e5f60718".repeat(4));
+        let pk_hi = format!("0X{}", "A1B2C3D4E5F60718".repeat(4));
+        let mut rng = FuzzRng(0x5eed_cafe_9400_0001);
+
+        // 1. 4,000 randomized adversarial combinations of URLs, credentials, nested JSON,
+        //    query strings, 0x 64-hex private keys, mixed case, escapes, parens, and UTF-8.
+        for case_idx in 0..4_000usize {
+            let s = generate_adversarial_sample(&mut rng, &pk_lo, &pk_hi);
+            assert_eq!(
+                redact_secrets(s.as_str()),
+                reference_redactor::redact_secrets(s.as_str()),
+                "adversarial fuzz parity mismatch at case #{case_idx} on input `{s:?}`"
+            );
+        }
+
+        // 2. 1,000 targeted parenthesis/punctuation exhaustion inputs around URLs.
+        for case_idx in 0..1_000usize {
+            let quoted = (case_idx & 1) == 1;
+            let mut s = String::with_capacity(64);
+            if quoted {
+                s.push('\'');
+            }
+            s.push_str("https://rpc.example/v2/");
+            let n = usize::try_from(1 + (rng.next_u64() % 14)).unwrap_or(1);
+            for _ in 0..n {
+                s.push(*rng.pick(FUZZ_EDGE_CHARS));
+            }
+            if quoted {
+                s.push('\'');
+            }
+            assert_eq!(
+                redact_secrets(s.as_str()),
+                reference_redactor::redact_secrets(s.as_str()),
+                "URL punctuation parity mismatch at case #{case_idx} on input `{s:?}`"
+            );
+        }
+
+        // 3. Huge 64 KiB+ adversarial payload combining every secret shape + UTF-8 + 0x 64-hex keys.
+        let mut huge = String::with_capacity(72 * 1024);
+        let mut block_idx = 0usize;
+        while huge.len() < 66 * 1024 {
+            let _ = writeln!(
+                huge,
+                concat!(
+                    "{{\"idx\":{i},\"Authorization\":\"Bearer jwt_huge_{i}\",",
+                    "\"X-Api-Key\":\"xak_huge_{i}\",\"private_key\":\"{pk}\"}} ",
+                    "https://user{i}:pw_huge_{i}@rpc{i}.example.com/v2/key_huge_{i}?token=qtok_huge_{i}&chain=base ",
+                    "(https://[2001:db8::1]:8545/v2/k({i})sec_{i}), ",
+                    "café X-HPM-Session:sess_huge_{i} 🚀 password=\"p\\\"q\\\\{i}\""
+                ),
+                i = block_idx,
+                pk = pk_lo,
+            );
+            block_idx = block_idx.saturating_add(1);
+        }
+        assert!(huge.len() >= 64 * 1024);
+        let actual_huge = redact_secrets(huge.as_str());
+        assert_eq!(
+            actual_huge,
+            reference_redactor::redact_secrets(huge.as_str()),
+            "64 KiB+ adversarial payload diverged from reference redactor"
+        );
+        for leaked in [
+            "jwt_huge_",
+            "xak_huge_",
+            pk_lo.as_str(),
+            "pw_huge_",
+            "key_huge_",
+            "qtok_huge_",
+            "sess_huge_",
+        ] {
+            assert!(
+                !actual_huge.contains(leaked),
+                "64 KiB+ payload leaked `{leaked}`"
+            );
         }
     }
 }
