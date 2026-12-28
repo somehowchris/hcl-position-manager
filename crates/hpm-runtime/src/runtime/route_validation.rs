@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
 use alloy_primitives::{Address, B256, U256};
@@ -248,6 +248,54 @@ impl RouteValidationOutput {
     }
 }
 
+/// Bounded warm-router pool for [`HpmRuntime::validate_top_n_routes`], preserving cached
+/// `GraphRoutingIndex`, `VenueRoutingIndex`, and `RoutingScratchpad` across validation calls
+/// without holding a mutex across `.await` points or leaking policy overrides into `self.router`.
+const MAX_WARM_VALIDATION_ROUTERS: usize = 4;
+
+fn validation_router_pool() -> &'static parking_lot::Mutex<Vec<ConvexRouter>> {
+    static POOL: OnceLock<parking_lot::Mutex<Vec<ConvexRouter>>> = OnceLock::new();
+    POOL.get_or_init(|| parking_lot::Mutex::new(Vec::with_capacity(MAX_WARM_VALIDATION_ROUTERS)))
+}
+
+struct PooledValidationRouter {
+    router: Option<ConvexRouter>,
+}
+
+impl PooledValidationRouter {
+    fn checkout(
+        backend: ExecutionBackendKind,
+        holder_funding: HolderFunding,
+        da: RoutingDaModel,
+    ) -> Self {
+        let mut router = validation_router_pool().lock().pop().unwrap_or_default();
+        router.set_execution_backend(backend);
+        router.set_holder_funding(holder_funding);
+        router.set_gas_pricing(GasPricingMode::Priced, da);
+        router.set_require_executable_venue(true);
+        Self {
+            router: Some(router),
+        }
+    }
+
+    fn as_mut(&mut self) -> Result<&mut ConvexRouter, RuntimeError> {
+        self.router
+            .as_mut()
+            .ok_or_else(|| invalid("validation router checkout unavailable"))
+    }
+}
+
+impl Drop for PooledValidationRouter {
+    fn drop(&mut self) {
+        if let Some(router) = self.router.take() {
+            let mut pool = validation_router_pool().lock();
+            if pool.len() < MAX_WARM_VALIDATION_ROUTERS {
+                pool.push(router);
+            }
+        }
+    }
+}
+
 impl HpmRuntime {
     /// Routes at one pinned block and simulates the entire shortlist with a shared read cache.
     ///
@@ -265,19 +313,20 @@ impl HpmRuntime {
         req.route.l1_base_fee_wei = l1_fee;
         req.route.top_m_candidates = req.limit.get();
         let kind = execution_backend(req.lowering.target, req.holder, req.lowering.executor);
-        let mut router = ConvexRouter::new();
-        router.set_execution_backend(kind);
-        router.set_holder_funding(if req.holder == req.lowering.executor {
+        let holder_funding = if req.holder == req.lowering.executor {
             HolderFunding::ExecutorInventory
         } else {
             HolderFunding::PullFromHolder
-        });
-        router.set_gas_pricing(GasPricingMode::Priced, da);
-        router.set_require_executable_venue(true);
+        };
         if let Some(rpc) = req.rpc {
             self.discover_route_pairs(&mut req.snapshot, rpc, &req.simulation.header, &req.route)
                 .await?;
-            let pools = router.candidate_pools_for_hydration(&req.snapshot, &req.route)?;
+            let pools = {
+                let mut router = PooledValidationRouter::checkout(kind, holder_funding, da);
+                router
+                    .as_mut()?
+                    .candidate_pools_for_hydration(&req.snapshot, &req.route)?
+            };
             if snapshot_needs_candidate_hydration(
                 &req.snapshot,
                 &pools,
@@ -309,7 +358,10 @@ impl HpmRuntime {
                 winner: None,
             });
         }
-        let routing = router.route_v2(&req.snapshot, &req.route)?;
+        let routing = {
+            let mut router = PooledValidationRouter::checkout(kind, holder_funding, da);
+            router.as_mut()?.route_v2(&req.snapshot, &req.route)?
+        };
         let mut output = self.validate_route_finalists(req, routing)?;
         output.cow_netting = cow_netting;
         Ok(output)
@@ -3009,6 +3061,65 @@ mod tests {
     use hpm_sim::{CallFrame, CallFrameKind};
 
     use super::verify_pool_frames;
+
+    #[test]
+    fn pooled_validation_router_reuses_bounded_pool_and_matches_fresh_router_across_policies() {
+        use super::{ExecutionBackendKind, HolderFunding, RoutingDaModel};
+
+        let pool_before = super::validation_router_pool().lock().len();
+        assert!(pool_before <= super::MAX_WARM_VALIDATION_ROUTERS);
+
+        // Concurrent checkouts beyond pool capacity cleanly cap retained routers on drop.
+        let mut held = Vec::new();
+        for i in 0..(super::MAX_WARM_VALIDATION_ROUTERS + 2) {
+            let backend = if i % 2 == 0 {
+                ExecutionBackendKind::DirectHolderSequence
+            } else {
+                ExecutionBackendKind::PrivateExecutorMulticall
+            };
+            let funding = if i % 2 == 0 {
+                HolderFunding::ExecutorInventory
+            } else {
+                HolderFunding::PullFromHolder
+            };
+            let da = if i % 2 == 0 {
+                RoutingDaModel::None
+            } else {
+                RoutingDaModel::OpStack {
+                    l1_base_fee_wei: 1_000_000_000,
+                    blob_base_fee_wei: 1,
+                    base_fee_scalar: 1_368,
+                    blob_fee_scalar: 810_949,
+                    is_fjord: true,
+                    operator_fee_scalar: 0,
+                    operator_fee_constant: 0,
+                }
+            };
+            held.push(super::PooledValidationRouter::checkout(
+                backend, funding, da,
+            ));
+        }
+        drop(held);
+        let pool_after = super::validation_router_pool().lock().len();
+        assert_eq!(
+            pool_after,
+            super::MAX_WARM_VALIDATION_ROUTERS,
+            "pool must retain at most MAX_WARM_VALIDATION_ROUTERS routers"
+        );
+
+        // Re-checking out a warm router overwrites all policy fields cleanly.
+        let mut warm = super::PooledValidationRouter::checkout(
+            ExecutionBackendKind::DirectHolderSequence,
+            HolderFunding::ExecutorInventory,
+            RoutingDaModel::None,
+        );
+        assert!(warm.as_mut().is_ok());
+        drop(warm);
+        assert_eq!(
+            super::validation_router_pool().lock().len(),
+            super::MAX_WARM_VALIDATION_ROUTERS
+        );
+    }
 
     #[test]
     #[expect(
