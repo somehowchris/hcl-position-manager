@@ -1288,9 +1288,9 @@ pub const fn default_base_usdc() -> AssetId {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use alloy_primitives::{Address, B256};
     use axum::Json;
@@ -1299,7 +1299,7 @@ mod tests {
     use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, SnapshotHeader};
     use hpm_runtime::RuntimeConfig;
     use hpm_sim::{ErpcForkDb, SimBackendDb};
-    use parking_lot::Mutex;
+    use parking_lot::{Condvar, Mutex};
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
     use url::Url;
@@ -1537,26 +1537,119 @@ mod tests {
         );
     }
 
+    /// Two-phase, timeout-bounded, panic-aborting rendezvous for concurrent-miss tests.
+    ///
+    /// Unlike `std::sync::Barrier`, an unwind or timeout in either thread wakes its peer
+    /// immediately instead of deadlocking `JoinHandle::join()`, and separating Phase 1 (both
+    /// threads entered `build` outside the cache mutex) from Phase 2 (single leader performs
+    /// `try_lock`) eliminates lookup-vs-`try_lock` and `try_lock`-vs-`try_lock` races.
+    struct TwoThreadRendezvous {
+        state: Mutex<RendezvousState>,
+        cv: Condvar,
+    }
+
+    #[derive(Default)]
+    struct RendezvousState {
+        phase1: u8,
+        phase2: u8,
+        aborted: bool,
+    }
+
+    struct RendezvousAbortGuard<'a>(&'a TwoThreadRendezvous);
+
+    impl Drop for RendezvousAbortGuard<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.abort();
+            }
+        }
+    }
+
+    impl TwoThreadRendezvous {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(RendezvousState::default()),
+                cv: Condvar::new(),
+            }
+        }
+
+        const fn arm(&self) -> RendezvousAbortGuard<'_> {
+            RendezvousAbortGuard(self)
+        }
+
+        fn abort(&self) {
+            let mut st = self.state.lock();
+            st.aborted = true;
+            self.cv.notify_all();
+        }
+
+        fn arrive_phase(&self, phase: u8, timeout: Duration) -> Result<bool, &'static str> {
+            let start = Instant::now();
+            let mut st = self.state.lock();
+            if st.aborted {
+                return Err("peer thread aborted");
+            }
+            let count = if phase == 1 {
+                st.phase1 = st.phase1.saturating_add(1);
+                st.phase1
+            } else {
+                st.phase2 = st.phase2.saturating_add(1);
+                st.phase2
+            };
+            if count >= 2 {
+                self.cv.notify_all();
+                return Ok(true);
+            }
+            loop {
+                let current = if phase == 1 { st.phase1 } else { st.phase2 };
+                if current >= 2 {
+                    return Ok(false);
+                }
+                if st.aborted {
+                    return Err("peer thread aborted");
+                }
+                let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                    st.aborted = true;
+                    self.cv.notify_all();
+                    return Err("timed out waiting for peer thread outside cache mutex");
+                };
+                if self.cv.wait_for(&mut st, remaining).timed_out() {
+                    st.aborted = true;
+                    self.cv.notify_all();
+                    return Err("timed out waiting for peer thread outside cache mutex");
+                }
+            }
+        }
+    }
+
     #[test]
     fn loopback_erpc_clients_concurrent_miss_deduplicates_outside_lock() {
         let state = test_api_state();
         let dedup_cfg = loopback_cfg(Chain::ArbitrumOne, 18_700);
-        let barrier = Arc::new(Barrier::new(2));
+        let rendezvous = Arc::new(TwoThreadRendezvous::new());
         let build_count = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::new();
         for _ in 0..2 {
             let st = state.share();
             let cfg_cl = dedup_cfg.clone();
-            let bar = Arc::clone(&barrier);
+            let rdv = Arc::clone(&rendezvous);
             let builds = Arc::clone(&build_count);
             handles.push(std::thread::spawn(move || {
                 st.get_or_insert_loopback_erpc_client_with(cfg_cl, |cfg| {
-                    assert!(
-                        st.inner.loopback_erpc_clients.try_lock().is_some(),
-                        "loopback_erpc_clients mutex must NOT be held during ErpcClient::new"
+                    let _guard = rdv.arm();
+                    let is_leader = rdv.arrive_phase(1, Duration::from_secs(5)).expect(
+                        "both threads must enter ErpcClient::new concurrently outside lock",
                     );
+                    if is_leader {
+                        assert!(
+                            st.inner.loopback_erpc_clients.try_lock().is_some(),
+                            "loopback_erpc_clients mutex must NOT be held during ErpcClient::new"
+                        );
+                    }
+                    let _ = rdv
+                        .arrive_phase(2, Duration::from_secs(5))
+                        .expect("peer thread failed during loopback_erpc_clients lock check");
                     let _ = builds.fetch_add(1, Ordering::SeqCst);
-                    let _ = bar.wait();
                     ErpcClient::new(cfg).map(Arc::new)
                 })
                 .expect("concurrent erpc client build")
@@ -1724,22 +1817,30 @@ mod tests {
 
         let h_race = mk_header(Chain::Base, 300, hash_race, parent, 1_700_000_300);
         let race_key = LoopbackForkDbKey::from_config(&cfg, h_race);
-        let barrier = Arc::new(Barrier::new(2));
+        let rendezvous = Arc::new(TwoThreadRendezvous::new());
         let build_calls = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::new();
         for _ in 0..2 {
             let st = state.share();
             let cfg_cl = cfg.clone();
-            let bar = Arc::clone(&barrier);
+            let rdv = Arc::clone(&rendezvous);
             let builds = Arc::clone(&build_calls);
             threads.push(std::thread::spawn(move || {
                 st.get_or_insert_loopback_fork_db_with(cfg_cl, h_race, |erpc_cfg, hdr| {
-                    assert!(
-                        st.inner.loopback_fork_dbs.try_lock().is_some(),
-                        "loopback_fork_dbs mutex must NOT be held during ErpcForkDb construction"
-                    );
+                    let _guard = rdv.arm();
+                    let is_leader = rdv
+                        .arrive_phase(1, Duration::from_secs(5))
+                        .expect("both threads must enter ErpcForkDb build concurrently outside lock");
+                    if is_leader {
+                        assert!(
+                            st.inner.loopback_fork_dbs.try_lock().is_some(),
+                            "loopback_fork_dbs mutex must NOT be held during ErpcForkDb construction"
+                        );
+                    }
+                    let _ = rdv
+                        .arrive_phase(2, Duration::from_secs(5))
+                        .expect("peer thread failed during loopback_fork_dbs lock check");
                     let _ = builds.fetch_add(1, Ordering::SeqCst);
-                    let _ = bar.wait();
                     let dedicated = ErpcClient::new(erpc_cfg)?;
                     let fork_db = ErpcForkDb::new(Arc::new(dedicated), hdr, BTreeMap::new())?;
                     Ok(fork_db)
