@@ -1374,6 +1374,94 @@ async fn parallel_ekubo_and_bancor_refresh_preserve_exact_parity() {
     assert_eq!(hash1, hash2);
 }
 
+#[tokio::test]
+async fn tick_lens_wave16_preserves_all_chunks_above_eight_batches_and_matches_two_pass_parity() {
+    // 36 UniV3 pools x 9 words = 324 TickLens words -> 9 chunks of 36 (> 8 chunks!).
+    // 64 UniV3 pools x 9 words = 576 TickLens words -> 16 chunks of 36 (full 16-wide wave).
+    // 100 UniV3 pools x 9 words = 900 TickLens words -> 25 chunks of 36 (multi-wave: 16 + 9).
+    for (clmm_pools, expected_words) in [(36usize, 324usize), (64, 576), (100, 900)] {
+        let tl = run_full_hydrate_bench(
+            Chain::EthereumMainnet,
+            Duration::ZERO,
+            TickLensMode::Enabled,
+            clmm_pools,
+            4,
+            16,
+            0,
+        )
+        .await;
+        let fb = run_full_hydrate_bench(
+            Chain::EthereumMainnet,
+            Duration::ZERO,
+            TickLensMode::Disabled,
+            clmm_pools,
+            4,
+            16,
+            0,
+        )
+        .await;
+        assert_eq!(
+            tl.tick_lens_subcalls, expected_words,
+            "every TickLens word must execute for {clmm_pools} pools"
+        );
+        assert_eq!(
+            tl.total_ticks,
+            expected_words * 16,
+            "all populated ticks must hydrate without silent wave truncation"
+        );
+        assert_eq!(
+            tl.blake3_hex, fb.blake3_hex,
+            "TickLens wave-16 snapshot for {clmm_pools} pools must match 2-pass oracle bit-for-bit"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "empirical release benchmark"]
+async fn bench_tick_lens_wave16_scale_release() {
+    for (label, clmm_pools, rtt_ms) in [
+        ("Normal 36 pools (324w = 9 chunks @ 50ms)", 36usize, 50u64),
+        ("Stress 64 pools (576w = 16 chunks @ 50ms)", 64, 50),
+        ("Stress 64 pools (576w = 16 chunks @ 200ms)", 64, 200),
+        ("Adversarial 100 pools (900w = 25 chunks @ 50ms)", 100, 50),
+    ] {
+        let tl = run_candidate_pages_bench(
+            Chain::EthereumMainnet,
+            Duration::from_millis(rtt_ms),
+            TickLensMode::Enabled,
+            clmm_pools,
+            4,
+            32,
+            0,
+        )
+        .await;
+        let fb = run_candidate_pages_bench(
+            Chain::EthereumMainnet,
+            Duration::from_millis(rtt_ms),
+            TickLensMode::Disabled,
+            clmm_pools,
+            4,
+            32,
+            0,
+        )
+        .await;
+        assert_eq!(
+            tl.blake3_hex, fb.blake3_hex,
+            "BLAKE3 parity mismatch for {label}"
+        );
+        println!(
+            "WAVE16 | {label:<48} | tl={:8.2} ms (mcs={:3}) | 2pass={:8.2} ms (mcs={:3}) | speedup={:5.2}x | ticks={:6} | blake3={}",
+            tl.wall_ms,
+            tl.http_multicalls,
+            fb.wall_ms,
+            fb.http_multicalls,
+            fb.wall_ms / tl.wall_ms,
+            tl.total_ticks,
+            &tl.blake3_hex[..16],
+        );
+    }
+}
+
 // ============================================================================
 // Empirical `--release` Benchmark Suite
 // ============================================================================
