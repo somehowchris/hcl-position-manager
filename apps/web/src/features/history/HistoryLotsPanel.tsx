@@ -109,30 +109,39 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
   readonly ariaLabel: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [containerLayout, setContainerLayout] = useState<{
-    readonly width: number;
+  const [compactState, setCompactState] = useState<{
     readonly isCompact: boolean;
-  }>({ width: 0, isCompact: false });
+    readonly compactWidthBucket: number;
+  }>({ isCompact: false, compactWidthBucket: 0 });
+  const prevCompactStateRef = useRef(compactState);
 
   useEffect(() => {
     const scrollEl = scrollRef.current;
-    if (!scrollEl) return;
+    if (!scrollEl || typeof ResizeObserver === "undefined") return;
     const containerEl = scrollEl.closest<HTMLElement>(".history-body") ?? scrollEl;
+    let cachedRootFontPx = 0;
+
     const updateWidth = (rawWidth: number) => {
       const width = Math.round(rawWidth);
       if (width <= 0) return;
-      const rootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-      const isCompact = width <= COMPACT_LOTS_REM * rootFontPx;
-      setContainerLayout((prev) =>
-        prev.width === width && prev.isCompact === isCompact ? prev : { width, isCompact },
+      if (cachedRootFontPx <= 0) {
+        cachedRootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      }
+      const isCompact = width <= COMPACT_LOTS_REM * cachedRootFontPx;
+      // On desktop (!isCompact), table rows have uniform non-wrapping layout so width jitter
+      // needs 0 React re-renders and 0 redundant re-measurements. In stacked compact cards,
+      // quantize width to 8px buckets so wrapping card height updates stay crisp.
+      const compactWidthBucket = isCompact ? Math.round(width / 8) : 0;
+      setCompactState((prev) =>
+        prev.isCompact === isCompact && prev.compactWidthBucket === compactWidthBucket
+          ? prev
+          : { isCompact, compactWidthBucket },
       );
     };
-    updateWidth(containerEl.getBoundingClientRect().width);
-    if (typeof ResizeObserver === "undefined") return;
+
     const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        updateWidth(entry.contentRect.width);
-      }
+      const last = entries[entries.length - 1];
+      if (last) updateWidth(last.contentRect.width);
     });
     ro.observe(containerEl);
     return () => ro.disconnect();
@@ -141,21 +150,28 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
   const virtualizer = useVirtualizer({
     count: lots.length,
     getScrollElement: () => scrollRef.current,
-    getItemKey: (i) => `${lots[i]?.lotId ?? "lot"}-${i}`,
     estimateSize: () =>
-      containerLayout.isCompact ? COMPACT_LOT_ROW_ESTIMATE_PX : DESKTOP_LOT_ROW_ESTIMATE_PX,
+      compactState.isCompact ? COMPACT_LOT_ROW_ESTIMATE_PX : DESKTOP_LOT_ROW_ESTIMATE_PX,
     overscan: 10,
   });
 
   useEffect(() => {
-    if (containerLayout.width <= 0) return;
+    const prev = prevCompactStateRef.current;
+    prevCompactStateRef.current = compactState;
+    if (
+      prev.isCompact === compactState.isCompact &&
+      prev.compactWidthBucket === compactState.compactWidthBucket
+    ) {
+      return;
+    }
     virtualizer.measure();
+    if (!compactState.isCompact) return;
     const scrollEl = scrollRef.current;
     if (!scrollEl) return;
     for (const rowEl of scrollEl.querySelectorAll<HTMLElement>("tbody tr[data-index]")) {
       virtualizer.measureElement(rowEl);
     }
-  }, [containerLayout, virtualizer]);
+  }, [compactState, virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const totalSize = virtualizer.getTotalSize();
@@ -207,7 +223,7 @@ const VirtualizedLotsTable = React.memo(function VirtualizedLotsTable({
                 key={`${lot.lotId}-${vItem.index}`}
                 data-index={vItem.index}
                 aria-rowindex={vItem.index + 2}
-                ref={virtualizer.measureElement}
+                ref={compactState.isCompact ? virtualizer.measureElement : undefined}
               >
                 <LotRowCells lot={lot} ccy={ccy} labels={labels} />
               </tr>

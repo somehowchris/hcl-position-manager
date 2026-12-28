@@ -307,8 +307,14 @@ export function HistoricalAnalyticsView({
   const attribution = useMemo(() => {
     if (!payload) return null;
     const pts = payload.checkpoints;
-    const finalCp =
-      [...pts].reverse().find((c) => c.completeness !== "unpriced") ?? pts[pts.length - 1] ?? null;
+    let finalCp = pts[pts.length - 1] ?? null;
+    for (let i = pts.length - 1; i >= 0; i -= 1) {
+      const candidate = pts[i]!;
+      if (candidate.completeness !== "unpriced") {
+        finalCp = candidate;
+        break;
+      }
+    }
     const nativeYield = finalCp?.nativeYieldBase ?? 0;
     const swapFees = finalCp?.swapFeesBase ?? 0;
     const incentives = finalCp?.incentivesBase ?? 0;
@@ -340,8 +346,14 @@ export function HistoricalAnalyticsView({
     };
   }, [payload]);
 
-  // Per-period increments derived from consecutive cumulative checkpoints (O(N), stack-safe at 100k+ rows).
-  const periodBars = useMemo(() => computePeriodBars(payload?.checkpoints ?? []), [payload]);
+  // Per-period increments derived lazily only when the "periods" view is active.
+  const periodBars = useMemo(
+    () =>
+      attributionMode === "periods" && payload
+        ? computePeriodBars(payload.checkpoints)
+        : { rows: [], scale: 1 },
+    [attributionMode, payload],
+  );
 
   const pinnedCheckpoint = payload
     ? (payload.checkpoints[pinnedIdx] ?? payload.checkpoints[payload.checkpoints.length - 1] ?? null)
