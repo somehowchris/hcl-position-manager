@@ -1117,7 +1117,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
         })?;
 
     let mut fleet_rows = Vec::new();
-    flatten_positions(&snap.positions, &mut fleet_rows);
+    flatten_positions(snap.positions, &mut fleet_rows);
 
     let sagas = match sagas_res {
         Ok(sr) if (200..300).contains(&sr.status) => {
@@ -2370,7 +2370,13 @@ fn flush_sse_frame(
 // Pure Mapping & Integer Formatting Helpers (Zero Floats!)
 // ============================================================================
 
-fn flatten_positions(nodes: &[PositionNodeWire], out: &mut Vec<LiveFleetRowInput>) {
+fn flatten_positions(nodes: Vec<PositionNodeWire>, out: &mut Vec<LiveFleetRowInput>) {
+    // Reserve only rows emitted at this level. Look-through nodes may have visible children.
+    let visible = nodes
+        .iter()
+        .filter(|node| !node.is_look_through_only)
+        .count();
+    out.reserve(visible);
     for node in nodes {
         if !node.is_look_through_only {
             let firn = parse_i128_opt(node.dual_valuation.onchain_mark_base.as_deref());
@@ -2379,7 +2385,8 @@ fn flatten_positions(nodes: &[PositionNodeWire], out: &mut Vec<LiveFleetRowInput
             let is_crit = node.dual_valuation.status == "critical_anomaly_or_trap"
                 || gap_bps >= 250
                 || node.health_factor_bps.is_some_and(|hf| hf < 11_500);
-            let needs_attention = is_crit || !node.risk_flags.is_empty() || gap_bps >= 100;
+            let attention_reason = node.risk_flags.into_iter().next();
+            let needs_attention = is_crit || attention_reason.is_some() || gap_bps >= 100;
             let tone = if is_crit {
                 StatusTone::Garnet
             } else if needs_attention {
@@ -2388,21 +2395,23 @@ fn flatten_positions(nodes: &[PositionNodeWire], out: &mut Vec<LiveFleetRowInput
                 StatusTone::Lagoon
             };
             out.push(LiveFleetRowInput {
-                id: node.position_id.clone(),
-                label: node.label.clone(),
-                protocol: node.protocol.clone(),
-                chain: node.chain.clone(),
+                id: node.position_id,
+                label: node.label,
+                protocol: node.protocol,
+                chain: node.chain,
                 firn_mark_raw: firn,
                 ice_realizable_raw: ice,
                 delta_24h_raw: 0,
                 exit_gap_bps: gap_bps,
                 health_factor_bps: node.health_factor_bps,
                 needs_attention,
-                attention_reason: node.risk_flags.first().cloned(),
+                attention_reason,
                 tone,
             });
         }
-        flatten_positions(&node.children, out);
+        if !node.children.is_empty() {
+            flatten_positions(node.children, out);
+        }
     }
 }
 
@@ -2773,6 +2782,65 @@ mod tests {
     }
 
     #[test]
+    fn flatten_positions_moves_strings_and_visits_look_through_children_in_order() {
+        let snap: PortfolioSnapshotWire = serde_json::from_str(
+            r#"{"positions":[
+                {"position_id":"parent","label":"Deposit","protocol":"aave","chain":"base",
+                 "risk_flags":["first","second"],"children":[
+                    {"position_id":"hidden","label":"Wrapper","protocol":"lp","chain":"base",
+                     "is_look_through_only":true,"risk_flags":["hidden"],"children":[
+                        {"position_id":"nested","label":"Loan","protocol":"lending","chain":"eth",
+                         "health_factor_bps":11499,"dual_valuation":{"onchain_mark_base":" 123 ",
+                         "swap_realizable_base":"-42","inefficiency_gap_bps":25}}
+                    ]},
+                    {"position_id":"sibling","label":"LP","protocol":"dex","chain":"base"}
+                ]},
+                {"position_id":"last","label":"Cash","protocol":"wallet","chain":"base"}
+            ]}"#,
+        )
+        .expect("nested snapshot");
+        let root = snap.positions.first().expect("parent");
+        let buffers = [
+            root.position_id.as_ptr(),
+            root.label.as_ptr(),
+            root.protocol.as_ptr(),
+            root.chain.as_ptr(),
+            root.risk_flags.first().expect("first flag").as_ptr(),
+        ];
+
+        let mut rows = Vec::new();
+        flatten_positions(snap.positions, &mut rows);
+        let [parent, nested, sibling, last]: &[_; 4] =
+            rows.as_slice().try_into().expect("four rows");
+        assert_eq!(
+            [&parent.id, &nested.id, &sibling.id, &last.id],
+            ["parent", "nested", "sibling", "last"]
+        );
+        assert_eq!(
+            buffers,
+            [
+                parent.id.as_ptr(),
+                parent.label.as_ptr(),
+                parent.protocol.as_ptr(),
+                parent.chain.as_ptr(),
+                parent.attention_reason.as_ref().expect("reason").as_ptr(),
+            ]
+        );
+        assert_eq!(parent.attention_reason.as_deref(), Some("first"));
+        assert!(parent.needs_attention);
+        assert_eq!(parent.tone, StatusTone::Saffron);
+        assert_eq!(nested.firn_mark_raw, 123);
+        assert_eq!(nested.ice_realizable_raw, -42);
+        assert_eq!(nested.exit_gap_bps, 25);
+        assert_eq!(nested.health_factor_bps, Some(11_499));
+        assert!(nested.needs_attention);
+        assert_eq!(nested.attention_reason, None);
+        assert_eq!(nested.tone, StatusTone::Garnet);
+        assert!(!sibling.needs_attention);
+        assert_eq!(sibling.tone, StatusTone::Lagoon);
+    }
+
+    #[test]
     fn end_to_end_http_positions_simulate_execute_analyze_and_sse_against_local_mock() {
         let health_body =
             r#"{"status":"alive","service":"hpm-api","schema_version":"1.0.0","uptime_secs":42}"#;
@@ -2841,10 +2909,13 @@ mod tests {
         let snap = fetch_live_snapshot(&base_url).expect("positions");
         assert_eq!(snap.block_number, 54_218_499);
         assert_eq!(snap.fleet_rows.len(), 1);
-        assert_eq!(
-            snap.fleet_rows.first().map(|r| r.id.as_str()),
-            Some("pos_live_1")
-        );
+        let row = snap.fleet_rows.first().expect("live position");
+        assert_eq!(row.id, "pos_live_1");
+        assert_eq!(row.label, "Live Aerodrome LP");
+        assert_eq!(row.protocol, "aerodrome");
+        assert_eq!(row.chain, "base");
+        assert_eq!(row.firn_mark_raw, 100_000_000_000);
+        assert_eq!(row.ice_realizable_raw, 99_600_000_000);
 
         let sim = simulate_strategy(&base_url, 9, "test.hcl", "abcd", "workspace \"w\" {}")
             .expect("simulate");
@@ -2978,6 +3049,7 @@ mod tests {
         for _ in 0..3 {
             let snap = fetch_live_snapshot(&base_url).expect("snapshot fetch");
             assert_eq!(snap.block_number, 54_218_499);
+            assert_eq!(snap.fleet_rows, []);
         }
         // 3 fetches = 6 HTTP requests, yet at most 2 TCP connections should be opened thanks to pooling!
         assert!(
