@@ -116,14 +116,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "xtask-release"
-      - name: Build xtask Binary Once (Release, Cached)
-        run: cargo build --release --locked -p xtask
+          shared-key: "xtask-policy"
+      - name: Build xtask Binary Once (Policy Profile, Cached)
+        run: cargo build --profile policy --locked -p xtask
       - name: Run All 10 Independent Read-Only Xtask Invariant Checks in Parallel
         shell: bash
         run: |
           set -euo pipefail
-          XTASK="./target/release/xtask"
+          XTASK="./target/policy/xtask"
           LOG_DIR="$(mktemp -d)"
           trap 'rm -rf "${LOG_DIR}"' EXIT
 
@@ -176,7 +176,7 @@ jobs:
       - name: Verify Deterministic UI Fixtures & OpenAPI 3.1 Schema
         run: |
           set -euo pipefail
-          ./target/release/xtask emit-ui-fixtures
+          ./target/policy/xtask emit-ui-fixtures
           git diff --exit-code -- fixtures/ui/
           if [ -n "$(git status --porcelain -- fixtures/ui/)" ]; then
             echo "ERROR: xtask emit-ui-fixtures produced untracked or drifted files under fixtures/ui/!" >&2
