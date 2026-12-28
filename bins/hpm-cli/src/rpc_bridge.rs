@@ -50,8 +50,15 @@ const MAX_RELAY_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RELAY_HEADER_BYTES: usize = 64 * 1024;
 /// Idle keep-alive timeout before closing an inactive loopback relay connection.
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default linear retry backoff base per upstream attempt (`400ms * attempt`, 5 retries = 6s total).
+const DEFAULT_RELAY_RETRY_BASE: Duration = Duration::from_millis(400);
 /// Upper bound on retained per-connection read/write buffer capacity after large RPC bursts.
 const MAX_PERSISTENT_BUF_CAPACITY: usize = 64 * 1024;
+
+#[inline]
+const fn relay_retry_backoff(base: Duration, attempt: u32) -> Duration {
+    base.saturating_mul(attempt)
+}
 
 /// Managed strictly RPC-only [`ErpcClient`] paired with an optional embedded loopback relay task
 /// that shuts down cleanly on drop.
@@ -433,10 +440,27 @@ async fn handle_relay_connection(
 }
 
 async fn handle_relay_connection_with_timeout(
+    stream: tokio::net::TcpStream,
+    http: Arc<reqwest::Client>,
+    upstream: Arc<Url>,
+    idle_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    handle_relay_connection_with_config(
+        stream,
+        http,
+        upstream,
+        idle_timeout,
+        DEFAULT_RELAY_RETRY_BASE,
+    )
+    .await
+}
+
+async fn handle_relay_connection_with_config(
     mut stream: tokio::net::TcpStream,
     http: Arc<reqwest::Client>,
     upstream: Arc<Url>,
     idle_timeout: Duration,
+    retry_backoff_base: Duration,
 ) -> Result<(), std::io::Error> {
     // Enable TCP_NODELAY together with single combined header+body writes and persistent HTTP/1.1
     // keep-alive so Linux TCP Nagle + Delayed-ACK 40ms stalls never occur on loopback connections.
@@ -490,16 +514,20 @@ async fn handle_relay_connection_with_timeout(
                     let retryable_body =
                         !is_broadcast && body_looks_like_rate_limit(bytes.as_ref());
                     if (retryable_status || retryable_body) && attempt < max_attempts {
-                        let backoff_ms = 400u64.saturating_mul(u64::from(attempt));
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        let backoff = relay_retry_backoff(retry_backoff_base, attempt);
+                        if !backoff.is_zero() {
+                            tokio::time::sleep(backoff).await;
+                        }
                         continue;
                     }
                     break (code, bytes);
                 }
                 Err(err) => {
                     if attempt < max_attempts {
-                        let backoff_ms = 400u64.saturating_mul(u64::from(attempt));
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        let backoff = relay_retry_backoff(retry_backoff_base, attempt);
+                        if !backoff.is_zero() {
+                            tokio::time::sleep(backoff).await;
+                        }
                         continue;
                     }
                     let sanitized = format!("{}", err.without_url());
@@ -1083,6 +1111,21 @@ mod tests {
         idle_timeout: std::time::Duration,
         relay_accepts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<(u16, tokio::sync::oneshot::Sender<()>), String> {
+        spawn_instrumented_relay_with_retry_base(
+            upstream,
+            idle_timeout,
+            super::DEFAULT_RELAY_RETRY_BASE,
+            relay_accepts,
+        )
+        .await
+    }
+
+    async fn spawn_instrumented_relay_with_retry_base(
+        upstream: url::Url,
+        idle_timeout: std::time::Duration,
+        retry_backoff_base: std::time::Duration,
+        relay_accepts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<(u16, tokio::sync::oneshot::Sender<()>), String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("bind instrumented relay: {e}"))?;
@@ -1111,11 +1154,12 @@ mod tests {
                         let http_c = std::sync::Arc::clone(&http);
                         let up_c = std::sync::Arc::clone(&upstream_arc);
                         tokio::spawn(async move {
-                            let _ = super::handle_relay_connection_with_timeout(
+                            let _ = super::handle_relay_connection_with_config(
                                 stream,
                                 http_c,
                                 up_c,
                                 idle_timeout,
+                                retry_backoff_base,
                             )
                             .await;
                         });
@@ -1159,7 +1203,13 @@ mod tests {
         let upstream = url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?;
         let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let idle = std::time::Duration::from_secs(60);
-        let (port, stop) = spawn_instrumented_relay(upstream, idle, accepts).await?;
+        let (port, stop) = spawn_instrumented_relay_with_retry_base(
+            upstream,
+            idle,
+            std::time::Duration::ZERO,
+            accepts,
+        )
+        .await?;
         let reply = reqwest::Client::new()
             .post(format!("http://127.0.0.1:{port}/main/evm/1"))
             .body(request)
@@ -1171,6 +1221,20 @@ mod tests {
             .map_err(|e| format!("read: {e}"))?;
         let _ = stop.send(());
         Ok((reply, hits.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    #[test]
+    fn relay_retry_backoff_matches_production_schedule() {
+        let schedule: Vec<u128> = (1u32..=5)
+            .map(|attempt| {
+                super::relay_retry_backoff(super::DEFAULT_RELAY_RETRY_BASE, attempt).as_millis()
+            })
+            .collect();
+        assert_eq!(schedule, vec![400, 800, 1200, 1600, 2000]);
+        assert_eq!(
+            super::relay_retry_backoff(std::time::Duration::ZERO, 5),
+            std::time::Duration::ZERO
+        );
     }
 
     #[tokio::test]
