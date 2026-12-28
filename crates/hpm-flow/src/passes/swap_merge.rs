@@ -25,6 +25,7 @@ use crate::dag::{
     FlowDagArena, FlowNodePayload, FlowVertex, MakinaLockStatus, ReachabilityScratch,
 };
 use crate::error::FlowGraphError;
+use crate::passes::pooling::IndexedAdjacency;
 use crate::passes::{
     AvailabilityKey, CustodyKeyRef, FlowPlannerConfig, OptimizationAccumulator, SwapConsolidation,
     SwapGroupFeeDelta, SwapGroupQuote, SwapMergePolicy, SwapQuoteProvenance, TopologyChange,
@@ -138,12 +139,13 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
     };
 
     let initial_n = arena.node_count();
-    let mut state = SwapContractionState::new(arena, initial_topo, grouped.len());
+    let total_groups = grouped.len();
+    let mut state = SwapContractionState::new(arena, initial_topo, total_groups);
     let mut replacements: Vec<Option<GraphIdx>> = vec![None; initial_n];
     let mut mutated = TopologyChange::Unchanged;
     let mut eval_scratch = SwapEvalScratch::default();
 
-    for mut group in grouped {
+    for (group_pos, mut group) in grouped.into_iter().enumerate() {
         group.members.sort_unstable();
 
         let Some((min_lvl, max_lvl)) = state.check_group_merge_cycle_safe(&group.members) else {
@@ -169,7 +171,9 @@ pub(crate) fn run_pass3_swap_merge_with_topo(
                     *slot = Some(consolidated_idx);
                 }
             }
-            state.record_group_contraction(consolidated_idx, &group.members, min_lvl, max_lvl);
+            if group_pos.saturating_add(1) < total_groups {
+                state.record_group_contraction(consolidated_idx, &group.members, min_lvl, max_lvl);
+            }
         }
     }
 
@@ -188,12 +192,13 @@ struct SwapEvalScratch {
     floor_allocs: Vec<u128>,
 }
 
-/// Incremental contracted DAG state for Pass 3: maintains symmetric `out_adj`/`in_adj` and a
-/// valid strict topological level (`levels[u] < levels[v]` for every edge `u -> v`), avoiding
-/// per-group full topo rebuilds and full-edge deduplications.
+/// Incremental contracted DAG state for Pass 3: maintains symmetric `out_adj`/`in_adj` via
+/// [`IndexedAdjacency`] (`O(1)` neighbor replacement on high-degree hubs) and a valid strict
+/// topological level (`levels[u] < levels[v]` for every edge `u -> v`), avoiding per-group full
+/// topo rebuilds, full-edge deduplications, and `O(M^2)` hub-list `retain` scans.
 struct SwapContractionState {
-    out_adj: Vec<SmallVec<[usize; 4]>>,
-    in_adj: Vec<SmallVec<[usize; 4]>>,
+    out_adj: IndexedAdjacency,
+    in_adj: IndexedAdjacency,
     levels: Vec<u32>,
     scratch: ReachabilityScratch,
     level_heap: BinaryHeap<Reverse<(u32, usize)>>,
@@ -203,10 +208,10 @@ impl SwapContractionState {
     fn new(arena: &FlowDagArena, topo: &[GraphIdx], max_extra_groups: usize) -> Self {
         let n = arena.node_count();
         let total_cap = n.saturating_add(max_extra_groups);
-        let mut out_adj = arena.build_out_adjacency();
-        let mut in_adj = arena.build_in_adjacency();
-        out_adj.reserve(max_extra_groups);
-        in_adj.reserve(max_extra_groups);
+        let mut out_adj = IndexedAdjacency::from_lists(arena.build_out_adjacency());
+        let mut in_adj = IndexedAdjacency::from_lists(arena.build_in_adjacency());
+        out_adj.reserve_nodes(max_extra_groups);
+        in_adj.reserve_nodes(max_extra_groups);
 
         let mut levels = Vec::with_capacity(total_cap);
         levels.resize(n, 0u32);
@@ -276,7 +281,7 @@ impl SwapContractionState {
         }
 
         if self.scratch.has_inter_member_path_bounded(
-            &self.out_adj,
+            self.out_adj.as_slice(),
             &self.levels,
             members,
             min_lvl,
@@ -300,12 +305,8 @@ impl SwapContractionState {
         let Ok(c_i) = usize::try_from(consolidated_idx.0) else {
             return;
         };
-        while self.out_adj.len() <= c_i {
-            self.out_adj.push(SmallVec::new());
-        }
-        while self.in_adj.len() <= c_i {
-            self.in_adj.push(SmallVec::new());
-        }
+        self.out_adj.ensure_node(c_i);
+        self.in_adj.ensure_node(c_i);
         while self.levels.len() <= c_i {
             self.levels.push(0);
         }
@@ -329,28 +330,15 @@ impl SwapContractionState {
     }
 
     fn redirect_member_into_consolidated(&mut self, c_i: usize, m_i: usize) {
-        let m_outs: SmallVec<[usize; 4]> =
-            self.out_adj.get_mut(m_i).map_or_default(core::mem::take);
-        let m_ins: SmallVec<[usize; 4]> = self.in_adj.get_mut(m_i).map_or_default(core::mem::take);
+        let m_outs = self.out_adj.take_node(m_i);
+        let m_ins = self.in_adj.take_node(m_i);
 
         for dst in m_outs {
             if dst == m_i || dst == c_i {
                 continue;
             }
-            let mut already_has_c = false;
-            if let Some(dst_in) = self.in_adj.get_mut(dst) {
-                dst_in.retain(|u| {
-                    if *u == c_i {
-                        already_has_c = true;
-                    }
-                    *u != m_i
-                });
-                if !already_has_c {
-                    dst_in.push(c_i);
-                }
-            }
-            if !already_has_c && let Some(c_out) = self.out_adj.get_mut(c_i) {
-                c_out.push(dst);
+            if self.in_adj.replace_neighbor(dst, m_i, c_i) {
+                self.out_adj.push_absent(c_i, dst);
             }
         }
 
@@ -358,20 +346,8 @@ impl SwapContractionState {
             if src == m_i || src == c_i {
                 continue;
             }
-            let mut already_has_c = false;
-            if let Some(src_out) = self.out_adj.get_mut(src) {
-                src_out.retain(|v| {
-                    if *v == c_i {
-                        already_has_c = true;
-                    }
-                    *v != m_i
-                });
-                if !already_has_c {
-                    src_out.push(c_i);
-                }
-            }
-            if !already_has_c && let Some(c_in) = self.in_adj.get_mut(c_i) {
-                c_in.push(src);
+            if self.out_adj.replace_neighbor(src, m_i, c_i) {
+                self.in_adj.push_absent(c_i, src);
             }
         }
     }
@@ -1251,5 +1227,102 @@ mod vertex_dedup_parity_tests {
                 .collect();
             assert_ne!(outgoing_to_sink.len(), 0);
         }
+    }
+
+    #[test]
+    fn run_pass3_multi_group_hub_contraction_rejects_cross_group_cycle_and_preserves_dag() {
+        let sender = Address::repeat_byte(0x11);
+        let base_currency = AssetId::erc20(Chain::Base, Address::repeat_byte(0x22));
+        let asset_a = AssetId::erc20(Chain::Base, Address::repeat_byte(0x11));
+        let asset_b = AssetId::erc20(Chain::Base, Address::repeat_byte(0x22));
+        let asset_c = AssetId::erc20(Chain::Base, Address::repeat_byte(0x33));
+        let mut arena = FlowDagArena::new();
+
+        let mk_swap = |label: String, ai: AssetId, ao: AssetId, amt: u128| {
+            make_test_vertex(
+                label,
+                FlowNodeKind::ConvexSwap,
+                Chain::Base,
+                sender,
+                FlowNodePayload::SwapLeg {
+                    asset_in: ai,
+                    asset_out: ao,
+                    amount_in: amt,
+                    expected_out: amt.saturating_sub(10),
+                    min_amount_out: amt.saturating_sub(20),
+                    exact_min_amount_out: None,
+                    max_slippage_bps: 100,
+                    isolated_gas_units: 120_000,
+                },
+            )
+        };
+        let mk_order = |from: GraphIdx, to: GraphIdx| FlowGraphEdge {
+            from,
+            to,
+            kind: DependencyKind::ResourceOrder,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        };
+
+        let hub_in = arena
+            .push_vertex(make_test_vertex(
+                "hub_in".to_owned(),
+                FlowNodeKind::Deposit,
+                Chain::Base,
+                sender,
+                FlowNodePayload::OffchainRead {
+                    snapshot_id: B256::repeat_byte(0x01),
+                    target: Address::repeat_byte(0x01),
+                    selector: [1, 2, 3, 4],
+                    encoded_args: bytes::Bytes::new(),
+                },
+            ))
+            .expect("hub_in");
+
+        let mut group_a = Vec::new();
+        for i in 0..64usize {
+            let sw = arena
+                .push_vertex(mk_swap(format!("swap_a_{i}"), asset_a, asset_b, 1_000))
+                .expect("swap_a");
+            arena
+                .push_edge(FlowGraphEdge {
+                    from: hub_in,
+                    to: sw,
+                    kind: DependencyKind::TokenFlow,
+                    asset: Some(asset_a),
+                    amount_raw: Some(1_000),
+                    base_value_raw: None,
+                })
+                .expect("hub -> a");
+            group_a.push(sw);
+        }
+
+        let b0 = arena
+            .push_vertex(mk_swap("swap_b_0".to_owned(), asset_b, asset_c, 500))
+            .expect("b0");
+        let b1 = arena
+            .push_vertex(mk_swap("swap_b_1".to_owned(), asset_b, asset_c, 500))
+            .expect("b1");
+
+        // Cross-edges: b0 -> a1 and a0 -> b1 (acyclic before Pass 3; merging A creates b0 -> c_A -> b1).
+        let a0 = *group_a.first().expect("a0");
+        let a1 = *group_a.get(1).expect("a1");
+        arena.push_edge(mk_order(b0, a1)).expect("b0 -> a1");
+        arena.push_edge(mk_order(a0, b1)).expect("a0 -> b1");
+
+        let mut config = FlowPlannerConfig::new(base_currency);
+        config.swap_merge_policy = SwapMergePolicy::SimulatedConservativeEstimate;
+        let mut acc = OptimizationAccumulator::default();
+        run_pass3_swap_merge(&mut arena, &config, &mut acc).expect("pass 3");
+
+        assert_eq!(
+            acc.merged_swap_groups, 1,
+            "only group A may merge; group B would cycle"
+        );
+        assert!(
+            arena.topo_order_verified().is_ok(),
+            "DAG must remain strictly acyclic after cross-group hub contraction"
+        );
     }
 }

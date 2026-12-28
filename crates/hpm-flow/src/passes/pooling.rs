@@ -5,7 +5,7 @@
 //! state or redirecting edges, so Pass 1 can NEVER reject an acyclic input (e.g., `R1 -> pure -> R2`
 //! or cross-group `A1 -> B1, B2 -> A2`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use alloy_primitives::{Address, B256};
 use hpm_domain::{Chain, GraphIdx, NodeStateDto, ProtocolId};
@@ -22,19 +22,188 @@ const GAS_SAVED_PER_APPROVAL: u64 = 26_000;
 /// Estimated EVM gas units saved per pooled shared gauge claim.
 const GAS_SAVED_PER_CLAIM: u64 = 65_000;
 
+/// Minimum adjacency degree at which [`IndexedAdjacency`] lazily materializes an `O(1)`
+/// neighbor-to-slot index to prevent `O(M^2)` linear `retain` scans when contracting many nodes
+/// attached to a shared hub vertex.
+const HUB_INDEX_THRESHOLD: usize = 32;
+
+/// Dense adjacency list with lazy per-hub `O(1)` neighbor lookup and removal.
+///
+/// Low-degree vertices (`< HUB_INDEX_THRESHOLD`) stay purely inline in `SmallVec<[usize; 4]>` with
+/// zero `HashMap` allocations; high-degree hubs lazily build a deduplicated slot index on first
+/// contraction so replacing or removing neighbors runs in `O(1)` worst-case time while keeping
+/// the underlying `&[SmallVec<[usize; 4]>]` slice 100% clean for BFS reachability queries.
+pub(crate) struct IndexedAdjacency {
+    lists: Vec<SmallVec<[usize; 4]>>,
+    hub_pos: HashMap<usize, HashMap<usize, usize>>,
+}
+
+impl IndexedAdjacency {
+    pub(crate) fn from_lists(lists: Vec<SmallVec<[usize; 4]>>) -> Self {
+        Self {
+            lists,
+            hub_pos: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[SmallVec<[usize; 4]>] {
+        &self.lists
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.lists.len()
+    }
+
+    pub(crate) fn reserve_nodes(&mut self, extra: usize) {
+        self.lists.reserve(extra);
+    }
+
+    pub(crate) fn ensure_node(&mut self, node: usize) {
+        while self.lists.len() <= node {
+            self.lists.push(SmallVec::new());
+        }
+    }
+
+    pub(crate) fn get(&self, node: usize) -> Option<&SmallVec<[usize; 4]>> {
+        self.lists.get(node)
+    }
+
+    pub(crate) fn take_node(&mut self, node: usize) -> SmallVec<[usize; 4]> {
+        let _ = self.hub_pos.remove(&node);
+        self.lists.get_mut(node).map_or_default(core::mem::take)
+    }
+
+    /// Removes all occurrences of `old_nbr` from `lists[node]` and ensures `new_nbr` is present.
+    /// Returns `true` iff `new_nbr` was newly added to `lists[node]`.
+    pub(crate) fn replace_neighbor(&mut self, node: usize, old_nbr: usize, new_nbr: usize) -> bool {
+        let Some(list) = self.lists.get_mut(node) else {
+            return false;
+        };
+        if !self.hub_pos.contains_key(&node) && list.len() < HUB_INDEX_THRESHOLD {
+            let mut already_has_new = false;
+            list.retain(|u| {
+                if *u == new_nbr {
+                    already_has_new = true;
+                }
+                *u != old_nbr
+            });
+            if !already_has_new {
+                list.push(new_nbr);
+                return true;
+            }
+            return false;
+        }
+
+        let map = Self::get_or_init_hub_map(list, &mut self.hub_pos, node);
+        let already_has_new = map.contains_key(&new_nbr);
+        if let Some(pos) = map.remove(&old_nbr) {
+            if !already_has_new {
+                if let Some(slot) = list.get_mut(pos) {
+                    *slot = new_nbr;
+                }
+                let _ = map.insert(new_nbr, pos);
+                return true;
+            }
+            let _ = list.swap_remove(pos);
+            if let Some(&moved) = list.get(pos) {
+                let _ = map.insert(moved, pos);
+            }
+            return false;
+        }
+        if !already_has_new {
+            let idx = list.len();
+            list.push(new_nbr);
+            let _ = map.insert(new_nbr, idx);
+            return true;
+        }
+        false
+    }
+
+    /// Removes all occurrences of `target` from `lists[node]`.
+    pub(crate) fn remove_neighbor(&mut self, node: usize, target: usize) {
+        let Some(list) = self.lists.get_mut(node) else {
+            return;
+        };
+        if let Some(map) = self.hub_pos.get_mut(&node) {
+            if let Some(pos) = map.remove(&target) {
+                let _ = list.swap_remove(pos);
+                if let Some(&moved) = list.get(pos) {
+                    let _ = map.insert(moved, pos);
+                }
+            }
+            return;
+        }
+        if list.len() >= HUB_INDEX_THRESHOLD {
+            let map = Self::get_or_init_hub_map(list, &mut self.hub_pos, node);
+            if let Some(pos) = map.remove(&target) {
+                let _ = list.swap_remove(pos);
+                if let Some(&moved) = list.get(pos) {
+                    let _ = map.insert(moved, pos);
+                }
+            }
+            return;
+        }
+        list.retain(|u| *u != target);
+    }
+
+    /// Appends `nbr` to `lists[node]` when the caller has already verified via symmetric opposite
+    /// adjacency that `nbr` is absent from `lists[node]`.
+    pub(crate) fn push_absent(&mut self, node: usize, nbr: usize) {
+        let Some(list) = self.lists.get_mut(node) else {
+            return;
+        };
+        if let Some(map) = self.hub_pos.get_mut(&node) {
+            if let Entry::Vacant(entry) = map.entry(nbr) {
+                let idx = list.len();
+                list.push(nbr);
+                let _ = entry.insert(idx);
+            }
+        } else {
+            list.push(nbr);
+        }
+    }
+
+    fn get_or_init_hub_map<'a>(
+        list: &mut SmallVec<[usize; 4]>,
+        hub_pos: &'a mut HashMap<usize, HashMap<usize, usize>>,
+        node: usize,
+    ) -> &'a mut HashMap<usize, usize> {
+        hub_pos.entry(node).or_insert_with(|| {
+            let mut map = HashMap::with_capacity(list.len());
+            let mut write = 0usize;
+            for read in 0..list.len() {
+                let Some(&nbr) = list.get(read) else {
+                    break;
+                };
+                if let Entry::Vacant(entry) = map.entry(nbr) {
+                    let _ = entry.insert(write);
+                    if write != read
+                        && let Some(slot) = list.get_mut(write)
+                    {
+                        *slot = nbr;
+                    }
+                    write = write.saturating_add(1);
+                }
+            }
+            list.truncate(write);
+            map
+        })
+    }
+}
+
 /// Live contracted graph view enabling O(visited) full-contraction cycle checks across all
 /// pooling and bridge-consolidation sub-passes without ever creating cycles.
 pub(crate) struct ContractionState {
-    out_adj: Vec<SmallVec<[usize; 4]>>,
-    in_adj: Vec<SmallVec<[usize; 4]>>,
+    out_adj: IndexedAdjacency,
+    in_adj: IndexedAdjacency,
     scratch: ReachabilityScratch,
 }
 
 impl ContractionState {
     pub(crate) fn from_arena(arena: &FlowDagArena) -> Self {
         Self {
-            out_adj: arena.build_out_adjacency(),
-            in_adj: arena.build_in_adjacency(),
+            out_adj: IndexedAdjacency::from_lists(arena.build_out_adjacency()),
+            in_adj: IndexedAdjacency::from_lists(arena.build_in_adjacency()),
             scratch: ReachabilityScratch::with_nodes(arena.node_count()),
         }
     }
@@ -53,12 +222,17 @@ impl ContractionState {
         if rep_i == cand_i {
             return false;
         }
-        !self
-            .scratch
-            .has_path_len_ge_2(&self.out_adj, &self.in_adj, rep_i, cand_i)
-            && !self
-                .scratch
-                .has_path_len_ge_2(&self.out_adj, &self.in_adj, cand_i, rep_i)
+        !self.scratch.has_path_len_ge_2(
+            self.out_adj.as_slice(),
+            self.in_adj.as_slice(),
+            rep_i,
+            cand_i,
+        ) && !self.scratch.has_path_len_ge_2(
+            self.out_adj.as_slice(),
+            self.in_adj.as_slice(),
+            cand_i,
+            rep_i,
+        )
     }
 
     /// Returns `true` iff `rep` and `cand` have NO directed path between them in either direction
@@ -71,12 +245,17 @@ impl ContractionState {
         if rep_i == cand_i {
             return false;
         }
-        !self
-            .scratch
-            .has_path_bidir(&self.out_adj, &self.in_adj, rep_i, cand_i)
-            && !self
-                .scratch
-                .has_path_bidir(&self.out_adj, &self.in_adj, cand_i, rep_i)
+        !self.scratch.has_path_bidir(
+            self.out_adj.as_slice(),
+            self.in_adj.as_slice(),
+            rep_i,
+            cand_i,
+        ) && !self.scratch.has_path_bidir(
+            self.out_adj.as_slice(),
+            self.in_adj.as_slice(),
+            cand_i,
+            rep_i,
+        )
     }
 
     /// Returns whether `node` has any incident edges in the live contracted graph.
@@ -108,11 +287,12 @@ impl ContractionState {
             DirMarkState::Empty
         } else {
             if let Some(prev) = *last_upstream_anchor
-                && is_dist2_neighbor(&self.in_adj, cand_i, prev)
+                && is_dist2_neighbor(self.in_adj.as_slice(), cand_i, prev)
             {
-                self.scratch.extend_len_ge_2(&self.in_adj, prev, cand_i);
+                self.scratch
+                    .extend_len_ge_2(self.in_adj.as_slice(), prev, cand_i);
             } else {
-                self.scratch.mark_len_ge_2(&self.in_adj, cand_i);
+                self.scratch.mark_len_ge_2(self.in_adj.as_slice(), cand_i);
             }
             *last_upstream_anchor = Some(cand_i);
             DirMarkState::Marked
@@ -135,12 +315,13 @@ impl ContractionState {
                     fwd_state = LazyDirMark::Empty;
                 } else {
                     if let Some(prev) = *last_downstream_anchor
-                        && is_dist2_neighbor(&self.out_adj, cand_i, prev)
+                        && is_dist2_neighbor(self.out_adj.as_slice(), cand_i, prev)
                     {
                         self.scratch
-                            .extend_len_ge_2_aux(&self.out_adj, prev, cand_i);
+                            .extend_len_ge_2_aux(self.out_adj.as_slice(), prev, cand_i);
                     } else {
-                        self.scratch.mark_len_ge_2_aux(&self.out_adj, cand_i);
+                        self.scratch
+                            .mark_len_ge_2_aux(self.out_adj.as_slice(), cand_i);
                     }
                     *last_downstream_anchor = Some(cand_i);
                     fwd_state = LazyDirMark::Marked;
@@ -167,13 +348,14 @@ impl ContractionState {
         let bwd = if self.in_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
             DirMarkState::Empty
         } else {
-            self.scratch.mark_len_ge_2(&self.in_adj, rep_i);
+            self.scratch.mark_len_ge_2(self.in_adj.as_slice(), rep_i);
             DirMarkState::Marked
         };
         let fwd = if self.out_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
             DirMarkState::Empty
         } else {
-            self.scratch.mark_len_ge_2_aux(&self.out_adj, rep_i);
+            self.scratch
+                .mark_len_ge_2_aux(self.out_adj.as_slice(), rep_i);
             DirMarkState::Marked
         };
         FixedRepMarks { bwd, fwd }
@@ -200,9 +382,9 @@ impl ContractionState {
     /// Applies the edge contraction `cand -> rep` to the live adjacency lists so all subsequent
     /// candidate merges see the contracted graph immediately.
     ///
-    /// Maintains the exact symmetry invariant `v in out_adj[u] <=> u in in_adj[v]`, allowing
-    /// duplicate detection on `rep_out`/`rep_in` to piggyback on the single `retain` pass over
-    /// each neighbor's opposite adjacency list without scanning `rep_out`/`rep_in`.
+    /// Maintains the exact symmetry invariant `v in out_adj[u] <=> u in in_adj[v]`, using
+    /// [`IndexedAdjacency`] so contracting `M` nodes attached to a shared high-degree hub runs
+    /// in `O(1)` per neighbor instead of `O(M^2)` linear scans.
     pub(crate) fn record_contraction(&mut self, rep: GraphIdx, cand: GraphIdx) {
         let (Ok(rep_i), Ok(cand_i)) = (usize::try_from(rep.0), usize::try_from(cand.0)) else {
             return;
@@ -211,10 +393,8 @@ impl ContractionState {
             return;
         }
 
-        let cand_outs: SmallVec<[usize; 4]> =
-            self.out_adj.get_mut(cand_i).map_or_default(core::mem::take);
-        let cand_ins: SmallVec<[usize; 4]> =
-            self.in_adj.get_mut(cand_i).map_or_default(core::mem::take);
+        let cand_outs = self.out_adj.take_node(cand_i);
+        let cand_ins = self.in_adj.take_node(cand_i);
 
         // Redirect cand's outgoing edges (cand -> dst) to (rep -> dst).
         let mut had_cand_to_rep = false;
@@ -226,24 +406,12 @@ impl ContractionState {
                 had_cand_to_rep = true;
                 continue;
             }
-            let mut already_has_rep = false;
-            if let Some(dst_in) = self.in_adj.get_mut(dst) {
-                dst_in.retain(|u| {
-                    if *u == rep_i {
-                        already_has_rep = true;
-                    }
-                    *u != cand_i
-                });
-                if !already_has_rep {
-                    dst_in.push(rep_i);
-                }
-            }
-            if !already_has_rep && let Some(rep_out) = self.out_adj.get_mut(rep_i) {
-                rep_out.push(dst);
+            if self.in_adj.replace_neighbor(dst, cand_i, rep_i) {
+                self.out_adj.push_absent(rep_i, dst);
             }
         }
-        if had_cand_to_rep && let Some(rep_in) = self.in_adj.get_mut(rep_i) {
-            rep_in.retain(|u| *u != cand_i);
+        if had_cand_to_rep {
+            self.in_adj.remove_neighbor(rep_i, cand_i);
         }
 
         // Redirect cand's incoming edges (src -> cand) to (src -> rep).
@@ -256,24 +424,12 @@ impl ContractionState {
                 had_rep_to_cand = true;
                 continue;
             }
-            let mut already_has_rep = false;
-            if let Some(src_out) = self.out_adj.get_mut(src) {
-                src_out.retain(|v| {
-                    if *v == rep_i {
-                        already_has_rep = true;
-                    }
-                    *v != cand_i
-                });
-                if !already_has_rep {
-                    src_out.push(rep_i);
-                }
-            }
-            if !already_has_rep && let Some(rep_in) = self.in_adj.get_mut(rep_i) {
-                rep_in.push(src);
+            if self.out_adj.replace_neighbor(src, cand_i, rep_i) {
+                self.in_adj.push_absent(rep_i, src);
             }
         }
-        if had_rep_to_cand && let Some(rep_out) = self.out_adj.get_mut(rep_i) {
-            rep_out.retain(|v| *v != cand_i);
+        if had_rep_to_cand {
+            self.out_adj.remove_neighbor(rep_i, cand_i);
         }
     }
 }
@@ -722,4 +878,237 @@ fn pool_gauge_claims(
         }
     }
     mutated
+}
+
+#[cfg(test)]
+mod indexed_adjacency_parity_tests {
+    use std::collections::BTreeSet;
+
+    use alloy_primitives::{Address, B256};
+    use bytes::Bytes;
+    use hpm_domain::{
+        AssetId, Availability, BatchId, Chain, DependencyKind, ExecutionTarget, FlowNodeKind,
+        GraphIdx, NodeStateDto, Stage,
+    };
+    use hpm_execution_ir::CustodyDomain;
+    use smallvec::{SmallVec, smallvec};
+
+    use super::{ContractionState, HUB_INDEX_THRESHOLD, IndexedAdjacency, run_pass1_pooling};
+    use crate::dag::{
+        FlowDagArena, FlowGraphEdge, FlowNodePayload, FlowVertex, MakinaLockStatus,
+        PreAsyncSafetyFlags,
+    };
+    use crate::passes::{FlowPlannerConfig, OptimizationAccumulator};
+
+    fn sorted_unique(list: &[usize]) -> Vec<usize> {
+        list.iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn make_test_vertex(
+        label: String,
+        kind: FlowNodeKind,
+        payload: FlowNodePayload,
+        owner: Address,
+        executor: Address,
+    ) -> FlowVertex {
+        FlowVertex {
+            idx: GraphIdx(0),
+            label,
+            kind,
+            chain: Chain::Base,
+            position_id: None,
+            pool_id: None,
+            target: ExecutionTarget::Multicall3,
+            sender: owner,
+            executor,
+            wave: 0,
+            batch_id: None,
+            bundle_id: None,
+            produced_boundary: None,
+            required_boundaries: smallvec![],
+            stage: Stage::Transaction,
+            availability: Availability::InTx(BatchId(0)),
+            state: NodeStateDto::Ready,
+            custody: Some(CustodyDomain {
+                chain: Chain::Base,
+                owner,
+                scope_tag: "treasury".to_owned(),
+            }),
+            resources: smallvec![],
+            entitlements: smallvec![],
+            token_in: smallvec![],
+            token_out: smallvec![],
+            min_amount_out: None,
+            makina_lock: MakinaLockStatus::Unlocked,
+            pre_async_safety: PreAsyncSafetyFlags::default(),
+            payload,
+            source_span: None,
+        }
+    }
+
+    #[test]
+    fn indexed_adjacency_matches_linear_retain_across_threshold_and_parallel_edges() {
+        let total_nodes = HUB_INDEX_THRESHOLD * 3 + 2;
+        let mut lists: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); total_nodes];
+        let hub0 = lists.first_mut().expect("hub 0");
+        for dst in 1..total_nodes {
+            hub0.push(dst);
+            if dst % 5 == 0 {
+                hub0.push(dst);
+            }
+        }
+        let mut ref_hub = lists.first().cloned().expect("hub 0");
+        let mut indexed = IndexedAdjacency::from_lists(lists);
+
+        for cand in 2..=64 {
+            let opt_added = indexed.replace_neighbor(0, cand, 1);
+            let mut ref_had = false;
+            ref_hub.retain(|u| {
+                if *u == 1 {
+                    ref_had = true;
+                }
+                *u != cand
+            });
+            let ref_added = if ref_had {
+                false
+            } else {
+                ref_hub.push(1);
+                true
+            };
+            assert_eq!(opt_added, ref_added, "mismatch on cand={cand}");
+            assert_eq!(
+                sorted_unique(indexed.get(0).expect("hub 0")),
+                sorted_unique(&ref_hub),
+                "neighbor set mismatch after cand={cand}"
+            );
+        }
+
+        let new_node = total_nodes + 1;
+        indexed.ensure_node(new_node);
+        let opt_added = indexed.replace_neighbor(0, 65, new_node);
+        ref_hub.retain(|u| *u != 65);
+        ref_hub.push(new_node);
+        assert!(opt_added);
+        assert_eq!(
+            sorted_unique(indexed.get(0).expect("hub 0")),
+            sorted_unique(&ref_hub)
+        );
+
+        for rem in [1, 66, 70, new_node] {
+            indexed.remove_neighbor(0, rem);
+            ref_hub.retain(|u| *u != rem);
+            assert_eq!(
+                sorted_unique(indexed.get(0).expect("hub 0")),
+                sorted_unique(&ref_hub)
+            );
+        }
+    }
+
+    #[test]
+    fn pass1_hub_pooling_preserves_cycle_safety_and_reduces_approvals_and_reads() {
+        let owner = Address::repeat_byte(0x11);
+        let executor = Address::repeat_byte(0x33);
+        let token = Address::repeat_byte(0xAA);
+        let spender = Address::repeat_byte(0xBB);
+        let base = AssetId::erc20(Chain::Base, token);
+        let mut arena = FlowDagArena::new();
+
+        let mk_read = |label: &str, snap: u8, target: u8, sel: [u8; 4]| {
+            make_test_vertex(
+                label.to_owned(),
+                FlowNodeKind::OffchainRead,
+                FlowNodePayload::OffchainRead {
+                    snapshot_id: B256::repeat_byte(snap),
+                    target: Address::repeat_byte(target),
+                    selector: sel,
+                    encoded_args: Bytes::from_static(&[9u8; 32]),
+                },
+                owner,
+                executor,
+            )
+        };
+        let mk_edge = |from: GraphIdx, to: GraphIdx| FlowGraphEdge {
+            from,
+            to,
+            kind: DependencyKind::ResourceOrder,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        };
+
+        let hub_in = arena
+            .push_vertex(mk_read("hub_in", 1, 9, [1, 2, 3, 4]))
+            .expect("hub_in");
+        let hub_out = arena
+            .push_vertex(mk_read("hub_out", 2, 10, [5, 6, 7, 8]))
+            .expect("hub_out");
+
+        let count = 128usize;
+        for i in 0..count {
+            let app = arena
+                .push_vertex(make_test_vertex(
+                    format!("approve_{i}"),
+                    FlowNodeKind::Update,
+                    FlowNodePayload::Approval {
+                        token,
+                        spender,
+                        amount: 100,
+                        requires_zero_reset: false,
+                    },
+                    owner,
+                    executor,
+                ))
+                .expect("approve");
+            arena.push_edge(mk_edge(hub_in, app)).expect("edge in");
+            arena.push_edge(mk_edge(app, hub_out)).expect("edge out");
+        }
+
+        let mid = arena
+            .push_vertex(mk_read("intervening", 3, 11, [9, 9, 9, 9]))
+            .expect("mid");
+        let blocked = arena
+            .push_vertex(make_test_vertex(
+                "approve_blocked".to_owned(),
+                FlowNodeKind::Update,
+                FlowNodePayload::Approval {
+                    token,
+                    spender,
+                    amount: 55,
+                    requires_zero_reset: false,
+                },
+                owner,
+                executor,
+            ))
+            .expect("blocked");
+        arena
+            .push_edge(mk_edge(hub_out, mid))
+            .expect("hub_out -> mid");
+        arena
+            .push_edge(mk_edge(mid, blocked))
+            .expect("mid -> blocked");
+
+        let cfg = FlowPlannerConfig::new(base);
+        let mut acc = OptimizationAccumulator::default();
+        run_pass1_pooling(&mut arena, &cfg, &mut acc).expect("pass 1 pooling");
+
+        assert_eq!(
+            acc.coalesced_approvals_count,
+            u32::try_from(count - 1).expect("u32")
+        );
+        assert_eq!(
+            arena.get(blocked).expect("blocked").state,
+            NodeStateDto::Ready,
+            "approval behind intervening hub_out -> mid path must NOT coalesce"
+        );
+        assert!(
+            arena.topo_order_verified().is_ok(),
+            "contracted DAG must remain strictly acyclic"
+        );
+        let mut state = ContractionState::from_arena(&arena);
+        assert!(!state.can_contract_safely(GraphIdx(2), blocked));
+    }
 }
