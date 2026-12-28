@@ -188,6 +188,68 @@ test("History uses a single hit rect, batched gap strip, and virtualized lots fo
   await expect(pinSummary).not.toHaveText(beforePin);
 });
 
+for (const route of ["/rails", "/positions"] as const) {
+  test(`${route} shows the trailing snapshot despite a stalled first read across 24 SSE frames`, async ({ page }) => {
+    const rails = route === "/rails";
+    const topics = rails ? ["plan.created", "simulation.completed"] : ["portfolio.updated"];
+    const updated = rails ? buildReviewLatestFixture("clean") : buildStrataPositionsFixture();
+    if (rails) {
+      const plan = updated.plan as { dag: { nodes: JsonRecord[] } };
+      plan.dag.nodes[2]!.label = "Updated bridge";
+    } else {
+      const portfolio = updated.portfolio as { positions: JsonRecord[] };
+      portfolio.positions[1]!.label = "Updated collateral";
+    }
+
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await page.addInitScript((topics) => {
+      class BurstStream extends EventTarget {
+        constructor() {
+          super();
+          window.addEventListener("burst", () => {
+            for (const topic of topics) this.dispatchEvent(new MessageEvent(topic, { data: "{}" }));
+          });
+        }
+        close() {}
+      }
+      Object.defineProperty(window, "EventSource", { value: BurstStream });
+    }, topics);
+    await installFixtureRoutes(page);
+    await page.goto(route, { waitUntil: "domcontentloaded" });
+    const content = rails ? page.locator("#rail-selected-step") : page.getByTestId("strata-treegrid");
+    await expect(content).toContainText(rails ? "Across v3" : "Aave v3");
+    if (rails) {
+      await page.getByTestId("rail-reset-view").click();
+      await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+    }
+    await page.clock.pauseAt(new Date(Date.parse(FROZEN_ISO) + 60_000));
+
+    let requests = 0;
+    const path = rails ? "review/latest" : "positions";
+    await page.route(`**/api/hpm/v1/${path}`, async (request) => {
+      requests++;
+      if (requests === 1) return; // Hold until the client aborts.
+      await request.fulfill({ json: updated });
+    });
+    const aborted = page.waitForEvent("requestfailed", (request) =>
+      request.url().endsWith(`/api/hpm/v1/${path}`),
+    );
+    for (let i = 0; i < 24; i++) {
+      await page.evaluate(() => window.dispatchEvent(new Event("burst")));
+      await page.clock.runFor(20);
+    }
+    await aborted;
+    await expect(content).toContainText(rails ? "Across v3" : "Aave v3");
+    await page.clock.runFor(100);
+    await expect(content).toContainText(rails ? "Updated bridge" : "Updated collateral");
+    if (rails) {
+      await page.clock.runFor(32);
+      await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+    }
+    expect(requests).toBe(2);
+  });
+}
+
 test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bursts", async ({ page }) => {
   await page.addInitScript(() => {
     class BurstStream extends EventTarget {

@@ -29,6 +29,7 @@ import {
   reconcileInitialLatestReview,
   subscribeReviewInvalidation,
 } from "@/lib/api/workbenchCache";
+import { useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
 import { advanceClock, clockSample } from "@/lib/domain/certificate";
 import {
   assetLabelFromId,
@@ -2423,13 +2424,10 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     if (viewMode === "steps") cancelGesture();
   }, [viewMode, cancelGesture]);
 
-  const requestId = useRef(0);
-  const refresh = useCallback(async () => {
-    const id = ++requestId.current;
-    const version = getReviewCacheVersion();
+  const read = useCallback(async (signal: AbortSignal, isCurrent: () => boolean, version: number) => {
     const start = clockSample();
-    const fresh = await fetchLatestReview();
-    if (id !== requestId.current) return;
+    const fresh = await fetchLatestReview(signal);
+    if (!isCurrent()) return;
     if (fresh.ok && fresh.source === "live") {
       const now = clockSample();
       const rev = fresh.data.review;
@@ -2449,20 +2447,12 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     }
     setResult(fresh);
   }, []);
-
-  // Skip redundant client-side fetch when SSR already delivered live review data.
-  useEffect(() => {
-    if (initialResolved.shouldFetch) {
-      void refresh();
-    }
-    const unsubscribe = subscribeReviewInvalidation(() => {
-      void refresh();
-    });
-    return () => {
-      requestId.current++;
-      unsubscribe();
-    };
-  }, [initialResolved.shouldFetch, refresh]);
+  const refresh = useInvalidationRefresh(
+    initialResolved.shouldFetch,
+    subscribeReviewInvalidation,
+    getReviewCacheVersion,
+    read,
+  );
 
   const isDemo = Boolean(result?.ok && result.source === "demo");
   const dag: RailDagData | null = result?.ok ? result.data.railDag : null;
@@ -2743,28 +2733,31 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   }, [derivedGraph.edges, selectedNode]);
 
   // Content bounds: every lane plus the right edge of the furthest derived node.
-  const contentBounds = useMemo(() => {
-    if (!dag || activeNodes.length === 0) return null;
+  const planId = dag?.planId ?? null;
+  const maxX = useMemo(() => {
+    if (activeNodes.length === 0) return null;
     let maxRight = Number.NEGATIVE_INFINITY;
     for (const n of activeNodes) {
       maxRight = Math.max(maxRight, n.x + RAIL_NODE_W);
     }
-    return { minX: 0, minY: 0, maxX: maxRight + 24, maxY: dag.chains.length * RAIL_LANE_HEIGHT };
-  }, [dag, activeNodes]);
+    return maxRight + 24;
+  }, [activeNodes]);
+  const maxY = (dag?.chains.length ?? 0) * RAIL_LANE_HEIGHT;
 
   const fitCanvas = useCallback(() => {
-    if (contentBounds) fitBounds(contentBounds, FIT_PADDING);
-  }, [contentBounds, fitBounds]);
+    if (maxX !== null) fitBounds({ minX: 0, minY: 0, maxX, maxY }, FIT_PADDING);
+  }, [maxX, maxY, fitBounds]);
 
-  // Fit the mapped plan on arrival and when a layout change resizes the stage.
+  // Re-observing triggers an initial fit. Keep pan and zoom when a refresh
+  // returns a new object for the same plan and layout.
   const stage = viewport.containerRef;
   useEffect(() => {
     const canvas = stage.current;
-    if (!dag || viewMode !== "canvas" || !canvas) return;
+    if (planId === null || viewMode !== "canvas" || !canvas) return;
     const resize = new ResizeObserver(fitCanvas);
     resize.observe(canvas);
     return () => resize.disconnect();
-  }, [dag, strategy, viewMode, fitCanvas, stage]);
+  }, [planId, strategy, viewMode, fitCanvas, stage]);
 
   const zoom = viewport.state.zoom;
   const tier = viewport.zoomTier;
@@ -2839,8 +2832,6 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
   const nodeDimsRef = useRef({ nodeW, nodeH });
   nodeDimsRef.current = { nodeW, nodeH };
-  const planId = dag?.planId ?? null;
-
   const selectStep = useCallback(
     (node: RailNodeData) => {
       if (planId) {
