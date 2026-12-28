@@ -8769,12 +8769,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stage3_model_cache_slippage_aware_multihop_split_beats_zero_slippage_under_guaranteed_replay()
-     {
-        // Reproduces the exact 2-hop (WETH->USDT->USDC) vs 1-hop (WETH->USDC) UniV2 topology
-        // from `dust_flooded_10k_and_50k_hubs_preserve_optimal_route_and_never_miss_executable_route`
-        // under `max_slippage_bps = 50` (`HopInput::Guaranteed`).
+    fn build_slippage_aware_multihop_test_snapshot() -> PoolSnapshot {
         let weth_1e18 = 1_000_000_000_000_000_000u128;
         let usdc_1e6 = 1_000_000u128;
         let tokens = vec![
@@ -8857,6 +8852,17 @@ mod tests {
             .gas_overhead
             .extend_from_slice(&[95_000, 95_000, 95_000]);
         snap.validate_invariants().unwrap();
+        snap
+    }
+
+    #[test]
+    fn stage3_model_cache_slippage_aware_multihop_split_beats_zero_slippage_under_guaranteed_replay()
+     {
+        // Reproduces the exact 2-hop (WETH->USDT->USDC) vs 1-hop (WETH->USDC) UniV2 topology
+        // from `dust_flooded_10k_and_50k_hubs_preserve_optimal_route_and_never_miss_executable_route`
+        // under `max_slippage_bps = 50` (`HopInput::Guaranteed`).
+        let weth_1e18 = 1_000_000_000_000_000_000u128;
+        let snap = build_slippage_aware_multihop_test_snapshot();
 
         let two_hop = CandidatePath {
             hops: smallvec![
