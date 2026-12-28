@@ -1745,6 +1745,38 @@ pub struct CachedTimestampBracket {
     pub upper: Option<SnapshotHeader>,
 }
 
+/// One read snapshot for the synchronous checkpoint preflight. Its headers still need live
+/// canonicality checks before use.
+pub(crate) struct CheckpointCacheRead {
+    cid: u64,
+    pub(crate) high: Option<SnapshotHeader>,
+    headers: redb::ReadOnlyTable<(u64, u64), &'static [u8]>,
+    resolutions: redb::ReadOnlyTable<(u64, u64), &'static [u8]>,
+}
+
+impl CheckpointCacheRead {
+    fn lookup(
+        table: &redb::ReadOnlyTable<(u64, u64), &'static [u8]>,
+        cid: u64,
+        key: u64,
+        context: &str,
+    ) -> Result<Option<SnapshotHeader>, IndexerError> {
+        table
+            .get((cid, key))
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("{context}: {e}"))))?
+            .map(|guard| decode_cached_header(guard.value())?.to_snapshot_header())
+            .transpose()
+    }
+
+    pub(crate) fn resolution(&self, ts: u64) -> Result<Option<SnapshotHeader>, IndexerError> {
+        Self::lookup(&self.resolutions, self.cid, ts, "get ts table")
+    }
+
+    pub(crate) fn header(&self, block: u64) -> Result<Option<SnapshotHeader>, IndexerError> {
+        Self::lookup(&self.headers, self.cid, block, "get header cache")
+    }
+}
+
 /// Durable storage & lock-free active snapshot registry backing `hpm-indexer`.
 #[derive(Debug)]
 pub struct IndexerStore {
@@ -2612,6 +2644,32 @@ impl IndexerStore {
             }
         }
         self.commit_ephemeral_meta_write(write_txn, "commit header write")
+    }
+
+    /// Read the high header first, then reuse both tables for all targets and their successors.
+    pub(crate) fn checkpoint_cache_read(
+        &self,
+        chain: Chain,
+        high_block: u64,
+    ) -> Result<CheckpointCacheRead, IndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .meta_db
+            .begin_read()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin header read: {e}"))))?;
+        let headers = read_txn
+            .open_table(BLOCK_HEADER_CACHE_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open header cache: {e}"))))?;
+        let high = CheckpointCacheRead::lookup(&headers, cid, high_block, "get header cache")?;
+        let resolutions = read_txn
+            .open_table(TS_RESOLUTION_CACHE_TABLE)
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("open ts table: {e}"))))?;
+        Ok(CheckpointCacheRead {
+            cid,
+            high,
+            headers,
+            resolutions,
+        })
     }
 
     /// Looks up a cached archive [`SnapshotHeader`] by exact `(chain, block_number)`.
@@ -8119,6 +8177,30 @@ mod cursor_tests {
             excess_blob_gas: None,
             prevrandao: None,
         }
+    }
+
+    #[test]
+    fn checkpoint_preflight_uses_one_snapshot_across_invalidation() {
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let target = test_snapshot_header(chain, 100, 0x10, 1_000);
+        let successor = test_snapshot_header(chain, 101, 0x11, 1_002);
+        let high = test_snapshot_header(chain, 105, 0x15, 1_010);
+        store.cache_ts_resolution(chain, 1_001, &target).unwrap();
+        store.cache_block_headers_batch(&[successor, high]).unwrap();
+
+        let preflight = store.checkpoint_cache_read(chain, 105).unwrap();
+        store
+            .invalidate_history_caches_from_block(chain, 100)
+            .unwrap();
+        assert_eq!(preflight.high, Some(high));
+        assert_eq!(preflight.resolution(1_001).unwrap(), Some(target));
+        assert_eq!(preflight.header(101).unwrap(), Some(successor));
+        drop(preflight);
+
+        assert_eq!(store.get_cached_ts_resolution(chain, 1_001).unwrap(), None);
+        assert_eq!(store.get_cached_block_header(chain, 101).unwrap(), None);
+        assert_eq!(store.checkpoint_cache_read(chain, 105).unwrap().high, None);
     }
 
     fn digest_history_tables(
