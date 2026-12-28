@@ -41,16 +41,19 @@
 //! harness, its [`crate::ChainClock`] and the loopback gateway the harness hands out
 //! ([`crate::EphemeralAnvilHarness::rpc_url`]), which serves only the reads and the signed sends.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Write as _};
+use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{B256, Bytes};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{
+    Deserialize, DeserializeOwned, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -422,17 +425,26 @@ impl NodeLink {
     /// node the harness started has exited, [`LinkError::Transport`] when the loopback connection
     /// fails (which retires the link for a write), [`LinkError::Rpc`] when the node answers with
     /// a JSON-RPC error, and [`LinkError::Malformed`] when its answer does not decode.
-    pub async fn request<P, R>(&self, method: NodeMethod, params: P) -> Result<R, LinkError>
+    pub fn request<P, R>(
+        &self,
+        method: NodeMethod,
+        params: P,
+    ) -> impl Future<Output = Result<R, LinkError>> + Send + '_
     where
         P: Serialize + Send,
         R: DeserializeOwned,
     {
-        let params = serde_json::to_value(params).map_err(|e| LinkError::Malformed {
-            method,
-            detail: format!("cannot encode the parameters: {e}"),
-        })?;
-        let body = self.send(method, &Value::from(1_u8), params).await?;
-        decode(method, &body)
+        let encoded = encode_http_rpc_request(self.port, method, &1_u8, &params).map_err(|e| {
+            LinkError::Malformed {
+                method,
+                detail: format!("cannot encode the parameters: {e}"),
+            }
+        });
+        drop(params);
+        async move {
+            let raw_http = self.send_wire(method, encoded?).await?;
+            decode_http_response(method, &raw_http)
+        }
     }
 
     /// Sends `method` with `id` and `params` for a client the harness handed out, and returns the
@@ -443,23 +455,19 @@ impl NodeLink {
         id: &Value,
         params: Value,
     ) -> Result<Vec<u8>, LinkError> {
-        self.send(method, id, params).await
+        let encoded = encode_http_rpc_request(self.port, method, id, &params)
+            .map_err(|e| malformed(method, &e))?;
+        drop(params);
+        let raw_http = self.send_wire(method, encoded).await?;
+        http_body_owned(raw_http).map_err(|detail| LinkError::Transport { method, detail })
     }
 
-    /// One request on its own connection; see the module docs.
-    async fn send(
+    /// One pre-framed HTTP/1.1 request on its own connection; see the module docs.
+    async fn send_wire(
         &self,
         method: NodeMethod,
-        id: &Value,
-        params: Value,
+        encoded: WireRequest,
     ) -> Result<Vec<u8>, LinkError> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method.name(),
-            "params": params,
-        }))
-        .map_err(|e| malformed(method, &e))?;
         let mut retired = self.retired.subscribe();
         let already = *retired.borrow_and_update();
         if let Some(reason) = already {
@@ -471,7 +479,7 @@ impl NodeLink {
                 let reason = reason.ok().and_then(|reason| *reason).unwrap_or(Retirement::Finished);
                 Err(LinkError::Retired { method, reason })
             }
-            answer = self.exchange(method, &body) => answer,
+            answer = self.exchange(method, encoded.as_bytes()) => answer,
         };
         if method.writes() && matches!(answer, Err(LinkError::Transport { .. })) {
             self.retire(Retirement::WriteTransport { method });
@@ -479,8 +487,9 @@ impl NodeLink {
         answer
     }
 
-    /// Connects, checks that the child still runs, writes `body`, and reads the whole answer.
-    async fn exchange(&self, method: NodeMethod, body: &[u8]) -> Result<Vec<u8>, LinkError> {
+    /// Connects, checks that the child still runs, writes `request`, and reads the whole raw HTTP
+    /// answer.
+    async fn exchange(&self, method: NodeMethod, request: &[u8]) -> Result<Vec<u8>, LinkError> {
         let transport = |e: io::Error| LinkError::Transport {
             method,
             detail: e.to_string(),
@@ -491,8 +500,7 @@ impl NodeLink {
         let _ = stream.set_nodelay(true);
         // Check that the child still holds the witnessed listener after the connect.
         self.require_child(method)?;
-        let request = format_http_post_request(self.port, body);
-        stream.write_all(&request).await.map_err(transport)?;
+        stream.write_all(request).await.map_err(transport)?;
         stream.flush().await.map_err(transport)?;
         #[cfg(test)]
         if let Some(sent) = self.sent_notification(method) {
@@ -505,7 +513,7 @@ impl NodeLink {
             .read_to_end(&mut response)
             .await
             .map_err(transport)?;
-        http_body(&response).map_err(|detail| LinkError::Transport { method, detail })
+        Ok(response)
     }
 
     /// Refuses unless the child still holds its listening socket and is not reaped.
@@ -565,23 +573,156 @@ fn holds_listener(listener: &Listener) -> bool {
         .is_ok_and(|link| link.as_os_str() == listener.expected_link.as_os_str())
 }
 
+/// Maximum byte length of the HTTP/1.1 `POST /` header formatted by
+/// [`format_http_post_header_into`] (`131` bytes for `u16::MAX` port and `usize::MAX` length).
+const HTTP_POST_HEADER_RESERVE: usize = 144;
+
+/// Writes an unsigned decimal integer into `dst` starting at `pos` and returns the new offset.
+fn write_decimal_usize(dst: &mut [u8], mut pos: usize, mut n: usize) -> usize {
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    loop {
+        let rem = u8::try_from(n % 10).unwrap_or(0);
+        if let Some(slot) = digits.get_mut(len) {
+            *slot = b'0'.saturating_add(rem);
+        }
+        len = len.saturating_add(1);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    while len > 0 {
+        len = len.saturating_sub(1);
+        if let (Some(out), Some(&d)) = (dst.get_mut(pos), digits.get(len)) {
+            *out = d;
+            pos = pos.saturating_add(1);
+        }
+    }
+    pos
+}
+
+fn copy_bytes(dst: &mut [u8], pos: usize, src: &[u8]) -> usize {
+    let end = pos.saturating_add(src.len());
+    dst.get_mut(pos..end).map_or(pos, |target| {
+        target.copy_from_slice(src);
+        end
+    })
+}
+
+/// Formats the HTTP/1.1 `POST /` header into a fixed stack buffer with zero heap allocations.
+fn format_http_post_header_into(
+    dst: &mut [u8; HTTP_POST_HEADER_RESERVE],
+    port: u16,
+    body_len: usize,
+) -> usize {
+    let mut pos = copy_bytes(dst, 0, b"POST / HTTP/1.1\r\nHost: 127.0.0.1:");
+    pos = write_decimal_usize(dst, pos, usize::from(port));
+    pos = copy_bytes(
+        dst,
+        pos,
+        b"\r\nContent-Type: application/json\r\nContent-Length: ",
+    );
+    pos = write_decimal_usize(dst, pos, body_len);
+    copy_bytes(dst, pos, b"\r\nConnection: close\r\n\r\n")
+}
+
+/// Borrowed JSON-RPC 2.0 request envelope serialized directly without intermediate `Value` DOMs.
+#[derive(Serialize)]
+struct RpcRequest<'a, I, P> {
+    jsonrpc: &'static str,
+    id: &'a I,
+    method: &'static str,
+    params: &'a P,
+}
+
+/// Single-allocation HTTP/1.1 + JSON-RPC request buffer (`start <= HTTP_POST_HEADER_RESERVE`).
+struct WireRequest {
+    buf: Vec<u8>,
+    start: u8,
+}
+
+impl WireRequest {
+    fn as_bytes(&self) -> &[u8] {
+        self.buf.get(usize::from(self.start)..).unwrap_or_default()
+    }
+}
+
+/// Serializes a JSON-RPC 2.0 request and prepends its HTTP/1.1 `POST /` header in a single
+/// contiguous buffer with zero intermediate `serde_json::Value` DOMs and zero body copies.
+fn encode_http_rpc_request<I: Serialize, P: Serialize>(
+    port: u16,
+    method: NodeMethod,
+    id: &I,
+    params: &P,
+) -> Result<WireRequest, serde_json::Error> {
+    let mut buf = Vec::with_capacity(HTTP_POST_HEADER_RESERVE.saturating_add(256));
+    buf.resize(HTTP_POST_HEADER_RESERVE, 0);
+    let payload = RpcRequest {
+        jsonrpc: "2.0",
+        id,
+        method: method.name(),
+        params,
+    };
+    serde_json::to_writer(&mut buf, &payload)?;
+    let body_len = buf.len().saturating_sub(HTTP_POST_HEADER_RESERVE);
+    let mut head = [0u8; HTTP_POST_HEADER_RESERVE];
+    let head_len = format_http_post_header_into(&mut head, port, body_len);
+    let start = HTTP_POST_HEADER_RESERVE.saturating_sub(head_len);
+    if let (Some(dst), Some(src)) = (
+        buf.get_mut(start..HTTP_POST_HEADER_RESERVE),
+        head.get(..head_len),
+    ) {
+        dst.copy_from_slice(src);
+    }
+    Ok(WireRequest {
+        buf,
+        start: u8::try_from(start).unwrap_or(0),
+    })
+}
+
+/// Strips HTTP/1.1 framing zero-copy and decodes the JSON-RPC response payload.
+fn decode_http_response<R: DeserializeOwned>(
+    method: NodeMethod,
+    raw_http: &[u8],
+) -> Result<R, LinkError> {
+    let body =
+        http_body_slice(raw_http).map_err(|detail| LinkError::Transport { method, detail })?;
+    decode(method, &body)
+}
+
 /// Coalesces an HTTP/1.1 `POST /` header and JSON-RPC request body into one contiguous buffer so
 /// `NodeLink::exchange` submits the full request in a single loopback write.
+#[cfg(test)]
 fn format_http_post_request(port: u16, body: &[u8]) -> Vec<u8> {
-    const HEADER_RESERVE: usize = 128;
-    let mut request = Vec::with_capacity(HEADER_RESERVE.saturating_add(body.len()));
-    let _ = write!(
-        request,
-        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let mut head = [0u8; HTTP_POST_HEADER_RESERVE];
+    let head_len = format_http_post_header_into(&mut head, port, body.len());
+    let mut request = Vec::with_capacity(head_len.saturating_add(body.len()));
+    request.extend_from_slice(head.get(..head_len).unwrap_or_default());
     request.extend_from_slice(body);
     request
 }
 
-/// Decodes the node's JSON-RPC answer `body` to `method`.
+/// Decodes the node's JSON-RPC answer `body` to `method` in a single zero-DOM pass, falling back
+/// to the DOM path only on duplicate keys, non-object envelopes, or error/result precedence edges.
 pub(crate) fn decode<R: DeserializeOwned>(method: NodeMethod, body: &[u8]) -> Result<R, LinkError> {
+    if let Ok(reply) = serde_json::from_slice::<DirectReply<R>>(body)
+        && !reply.saw_duplicate
+    {
+        if let Some(error) = reply.error {
+            return Err(error.into_link_error(method));
+        }
+        return reply.result.map_or_else(
+            || serde_json::from_value(Value::Null).map_err(|e| malformed(method, &e)),
+            Ok,
+        );
+    }
+    decode_via_dom(method, body)
+}
+
+/// Cold-path DOM fallback preserving 100% exact `serde_json` error messages and edge-case
+/// precedence (e.g. `"result": null` preceding `"error"`, duplicate keys, or malformed inputs).
+fn decode_via_dom<R: DeserializeOwned>(method: NodeMethod, body: &[u8]) -> Result<R, LinkError> {
     let reply: Reply = serde_json::from_slice(body).map_err(|e| malformed(method, &e))?;
     if let Some(error) = reply.error {
         return Err(error.into_link_error(method));
@@ -589,9 +730,10 @@ pub(crate) fn decode<R: DeserializeOwned>(method: NodeMethod, body: &[u8]) -> Re
     serde_json::from_value(reply.result).map_err(|e| malformed(method, &e))
 }
 
-/// Whether the node's answer `body` is a JSON-RPC error.
+/// Whether the node's answer `body` is a JSON-RPC error, validated without materializing `result`
+/// or `error.message`/`error.data` onto the heap.
 pub(crate) fn is_error_reply(body: &[u8]) -> bool {
-    serde_json::from_slice::<Reply>(body).is_ok_and(|reply| reply.error.is_some())
+    serde_json::from_slice::<ErrorOnlyReply>(body).is_ok_and(|reply| reply.error.is_some())
 }
 
 fn malformed(method: NodeMethod, e: &impl fmt::Display) -> LinkError {
@@ -601,7 +743,259 @@ fn malformed(method: NodeMethod, e: &impl fmt::Display) -> LinkError {
     }
 }
 
-/// A JSON-RPC answer.
+/// Zero-allocation field discriminator for [`DirectReply`].
+enum ReplyField {
+    Result,
+    Error,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for ReplyField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ReplyFieldVisitor;
+
+        impl Visitor<'_> for ReplyFieldVisitor {
+            type Value = ReplyField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON-RPC reply field name")
+            }
+
+            #[inline]
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(match value {
+                    "result" => ReplyField::Result,
+                    "error" => ReplyField::Error,
+                    _ => ReplyField::Ignore,
+                })
+            }
+
+            #[inline]
+            fn visit_bytes<E>(self, value: &[u8]) -> Result<Self::Value, E> {
+                Ok(match value {
+                    b"result" => ReplyField::Result,
+                    b"error" => ReplyField::Error,
+                    _ => ReplyField::Ignore,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(ReplyFieldVisitor)
+    }
+}
+
+/// Single-pass zero-DOM JSON-RPC reply envelope deserializing `result` directly into `R`.
+struct DirectReply<R> {
+    result: Option<R>,
+    error: Option<Box<DirectErrorObject>>,
+    saw_duplicate: bool,
+}
+
+impl<'de, R: Deserialize<'de>> Deserialize<'de> for DirectReply<R> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DirectReplyVisitor<R>(std::marker::PhantomData<R>);
+
+        impl<'de, R: Deserialize<'de>> Visitor<'de> for DirectReplyVisitor<R> {
+            type Value = DirectReply<R>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON-RPC reply object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut result: Option<R> = None;
+                let mut error: Option<Box<DirectErrorObject>> = None;
+                let mut saw_result = false;
+                let mut saw_error = false;
+                let mut saw_duplicate = false;
+                while let Some(key) = map.next_key::<ReplyField>()? {
+                    match key {
+                        ReplyField::Result => {
+                            if saw_result {
+                                saw_duplicate = true;
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            } else {
+                                saw_result = true;
+                                if error.is_some() {
+                                    let _ = map.next_value::<IgnoredAny>()?;
+                                } else {
+                                    result = Some(map.next_value::<R>()?);
+                                }
+                            }
+                        }
+                        ReplyField::Error => {
+                            if saw_error {
+                                saw_duplicate = true;
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            } else {
+                                saw_error = true;
+                                error = map.next_value::<Option<Box<DirectErrorObject>>>()?;
+                            }
+                        }
+                        ReplyField::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(DirectReply {
+                    result,
+                    error,
+                    saw_duplicate,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DirectReplyVisitor(std::marker::PhantomData))
+    }
+}
+
+/// Zero-DOM JSON-RPC error object parsing optional hex revert `data` directly without `Value`.
+#[derive(serde::Deserialize)]
+struct DirectErrorObject {
+    code: i64,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    data: OptionalHexBytes,
+}
+
+impl DirectErrorObject {
+    fn into_link_error(self, method: NodeMethod) -> LinkError {
+        LinkError::Rpc {
+            method,
+            code: self.code,
+            message: self.message,
+            data: self.data.0,
+        }
+    }
+}
+
+/// Parses an optional JSON string as hex [`Bytes`], skipping any non-string JSON value cleanly.
+#[derive(Default)]
+struct OptionalHexBytes(Option<Bytes>);
+
+impl<'de> Deserialize<'de> for OptionalHexBytes {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptionalHexBytesVisitor;
+
+        impl<'de> Visitor<'de> for OptionalHexBytesVisitor {
+            type Value = Option<Bytes>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(value.parse::<Bytes>().ok())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer
+            .deserialize_any(OptionalHexBytesVisitor)
+            .map(Self)
+    }
+}
+
+/// Zero-allocation JSON string type validator used by [`ErrorOnlyReply`].
+#[derive(Default)]
+struct ExpectJsonString;
+
+impl<'de> Deserialize<'de> for ExpectJsonString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ExpectJsonStringVisitor;
+
+        impl Visitor<'_> for ExpectJsonStringVisitor {
+            type Value = ExpectJsonString;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+                Ok(ExpectJsonString)
+            }
+        }
+
+        deserializer.deserialize_str(ExpectJsonStringVisitor)
+    }
+}
+
+/// Zero-DOM reply probe matching [`Reply`]'s exact JSON schema without heap allocations.
+#[derive(serde::Deserialize)]
+struct ErrorOnlyReply {
+    #[serde(default, rename = "result")]
+    _result: IgnoredAny,
+    #[serde(default)]
+    error: Option<ErrorProbe>,
+}
+
+/// Zero-allocation error-object schema probe matching [`ErrorObject`].
+#[derive(serde::Deserialize)]
+struct ErrorProbe {
+    #[serde(rename = "code")]
+    _code: i64,
+    #[serde(default, rename = "message")]
+    _message: ExpectJsonString,
+    #[serde(default, rename = "data")]
+    _data: IgnoredAny,
+}
+
+/// A JSON-RPC answer (cold-path fallback DOM).
 #[derive(serde::Deserialize)]
 struct Reply {
     #[serde(default)]
@@ -609,7 +1003,7 @@ struct Reply {
     error: Option<ErrorObject>,
 }
 
-/// A JSON-RPC error object.
+/// A JSON-RPC error object (cold-path fallback DOM).
 #[derive(serde::Deserialize)]
 struct ErrorObject {
     code: i64,
@@ -635,58 +1029,253 @@ impl ErrorObject {
     }
 }
 
-/// The body of an HTTP/1.1 `200` answer read to its end (the connection was `close`), decoded
-/// from `Content-Length` or chunked framing.
-fn http_body(response: &[u8]) -> Result<Vec<u8>, String> {
-    let split = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| format!("no complete HTTP head in {} bytes", response.len()))?;
-    let head = String::from_utf8_lossy(response.get(..split).unwrap_or_default());
-    let rest = response.get(split.saturating_add(4)..).unwrap_or_default();
-    let (status, headers) = head.split_once("\r\n").unwrap_or((&head, ""));
-    let code = status.split_whitespace().nth(1);
-    if !status.starts_with("HTTP/1.") || code != Some("200") {
-        return Err(format!("the node answered `{status}`"));
-    }
-    let header = |name: &str| {
-        headers.split("\r\n").find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
-        })
-    };
-    if header("transfer-encoding").is_some_and(|coding| {
-        coding
-            .split(',')
-            .any(|encoding| encoding.trim().eq_ignore_ascii_case("chunked"))
-    }) {
-        return dechunk(rest);
-    }
-    match header("content-length") {
-        Some(length) => {
-            let length: usize = length
-                .parse()
-                .map_err(|e| format!("bad Content-Length `{length}`: {e}"))?;
-            rest.get(..length)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| format!("the answer ended after {} of {length} bytes", rest.len()))
+/// Finds the offset of the first `\r\n` sequence in `bytes`.
+fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = bytes.get(offset..)?.iter().position(|&b| b == b'\r') {
+        let pos = offset.saturating_add(rel);
+        if bytes.get(pos.saturating_add(1)) == Some(&b'\n') {
+            return Some(pos);
         }
-        None => Ok(rest.to_vec()),
+        offset = pos.saturating_add(1);
+    }
+    None
+}
+
+/// Finds the offset of the first `\r\n\r\n` header terminator in `bytes`.
+fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = bytes.get(offset..)?.iter().position(|&b| b == b'\r') {
+        let pos = offset.saturating_add(rel);
+        if bytes.get(pos..pos.saturating_add(4)) == Some(b"\r\n\r\n") {
+            return Some(pos);
+        }
+        offset = pos.saturating_add(1);
+    }
+    None
+}
+
+/// Trims ASCII horizontal/vertical whitespace (exact match for `str::trim` on ASCII bytes).
+const fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Parses an HTTP/1.1 `200` head in a single zero-alloc pass and locates the body span.
+enum HttpBodySpan {
+    /// Body bytes live directly in `response[start..end]`.
+    Slice { start: usize, end: usize },
+    /// Body bytes starting at `start` require chunked transfer decoding.
+    Chunked { start: usize },
+}
+
+fn locate_http_body(response: &[u8]) -> Result<HttpBodySpan, String> {
+    let split = find_crlf_crlf(response)
+        .ok_or_else(|| format!("no complete HTTP head in {} bytes", response.len()))?;
+    let head = response.get(..split).unwrap_or_default();
+    let body_start = split.saturating_add(4);
+    let rest = response.get(body_start..).unwrap_or_default();
+
+    let (status, mut headers) = find_crlf(head).map_or_else(
+        || (head, &b""[..]),
+        |end| {
+            (
+                head.get(..end).unwrap_or_default(),
+                head.get(end.saturating_add(2)..).unwrap_or_default(),
+            )
+        },
+    );
+
+    let status_ok = status.starts_with(b"HTTP/1.")
+        && status
+            .split(u8::is_ascii_whitespace)
+            .filter(|part| !part.is_empty())
+            .nth(1)
+            == Some(&b"200"[..]);
+    if !status_ok {
+        return Err(format!(
+            "the node answered `{}`",
+            String::from_utf8_lossy(status)
+        ));
+    }
+
+    let mut transfer_encoding: Option<&[u8]> = None;
+    let mut content_length: Option<&[u8]> = None;
+    while !headers.is_empty() {
+        let (line, next) = find_crlf(headers).map_or_else(
+            || (headers, &b""[..]),
+            |end| {
+                (
+                    headers.get(..end).unwrap_or_default(),
+                    headers.get(end.saturating_add(2)..).unwrap_or_default(),
+                )
+            },
+        );
+        headers = next;
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let key = trim_ascii_ws(line.get(..colon).unwrap_or_default());
+            let value = trim_ascii_ws(line.get(colon.saturating_add(1)..).unwrap_or_default());
+            if transfer_encoding.is_none() && key.eq_ignore_ascii_case(b"transfer-encoding") {
+                transfer_encoding = Some(value);
+            } else if content_length.is_none() && key.eq_ignore_ascii_case(b"content-length") {
+                content_length = Some(value);
+            }
+            if transfer_encoding.is_some() && content_length.is_some() {
+                break;
+            }
+        }
+    }
+
+    if transfer_encoding.is_some_and(|coding| {
+        coding
+            .split(|&b| b == b',')
+            .any(|enc| trim_ascii_ws(enc).eq_ignore_ascii_case(b"chunked"))
+    }) {
+        return Ok(HttpBodySpan::Chunked { start: body_start });
+    }
+
+    match content_length {
+        Some(length_bytes) => {
+            let length = parse_decimal_header_usize(length_bytes)?;
+            if rest.len() < length {
+                return Err(format!(
+                    "the answer ended after {} of {length} bytes",
+                    rest.len()
+                ));
+            }
+            Ok(HttpBodySpan::Slice {
+                start: body_start,
+                end: body_start.saturating_add(length),
+            })
+        }
+        None => Ok(HttpBodySpan::Slice {
+            start: body_start,
+            end: response.len(),
+        }),
     }
 }
 
-/// Decodes a chunked HTTP/1.1 body.
+fn parse_decimal_header_usize(bytes: &[u8]) -> Result<usize, String> {
+    if !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit) {
+        let mut val = 0usize;
+        let mut overflow = false;
+        for &b in bytes {
+            let digit = usize::from(b.saturating_sub(b'0'));
+            if let Some(next) = val
+                .checked_mul(10)
+                .and_then(|shifted| shifted.checked_add(digit))
+            {
+                val = next;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow {
+            return Ok(val);
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    text.trim()
+        .parse::<usize>()
+        .map_err(|e| format!("bad Content-Length `{text}`: {e}"))
+}
+
+/// Borrows the body of an HTTP/1.1 `200` answer zero-copy for `Content-Length`/unframed
+/// responses, or allocates once to decode `Transfer-Encoding: chunked`.
+fn http_body_slice(response: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    match locate_http_body(response)? {
+        HttpBodySpan::Slice { start, end } => {
+            Ok(Cow::Borrowed(response.get(start..end).unwrap_or_default()))
+        }
+        HttpBodySpan::Chunked { start } => {
+            dechunk(response.get(start..).unwrap_or_default()).map(Cow::Owned)
+        }
+    }
+}
+
+/// Extracts an owned body `Vec<u8>` in-place without a second allocation for
+/// `Content-Length`/unframed responses.
+fn http_body_owned(mut response: Vec<u8>) -> Result<Vec<u8>, String> {
+    match locate_http_body(&response)? {
+        HttpBodySpan::Slice { start, end } => {
+            let len = end.saturating_sub(start);
+            if start > 0 && len > 0 {
+                response.copy_within(start..end, 0);
+            }
+            response.truncate(len);
+            Ok(response)
+        }
+        HttpBodySpan::Chunked { start } => dechunk(response.get(start..).unwrap_or_default()),
+    }
+}
+
+/// The body of an HTTP/1.1 `200` answer read to its end (the connection was `close`), decoded
+/// from `Content-Length` or chunked framing.
+#[cfg(test)]
+fn http_body(response: &[u8]) -> Result<Vec<u8>, String> {
+    http_body_slice(response).map(Cow::into_owned)
+}
+
+fn parse_chunk_size_hex(line: &[u8]) -> Result<usize, String> {
+    let raw = line
+        .iter()
+        .position(|&b| b == b';')
+        .map_or(line, |semi| line.get(..semi).unwrap_or_default());
+    let trimmed = trim_ascii_ws(raw);
+    if !trimmed.is_empty() {
+        let mut val = 0usize;
+        let mut ok = true;
+        for &b in trimmed {
+            let nibble = match b {
+                b'0'..=b'9' => usize::from(b.saturating_sub(b'0')),
+                b'a'..=b'f' => usize::from(b.saturating_sub(b'a')).saturating_add(10),
+                b'A'..=b'F' => usize::from(b.saturating_sub(b'A')).saturating_add(10),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            if let Some(next) = val
+                .checked_mul(16)
+                .and_then(|shifted| shifted.checked_add(nibble))
+            {
+                val = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Ok(val);
+        }
+    }
+    let lossy = String::from_utf8_lossy(line);
+    let size_text = lossy.split(';').next().unwrap_or_default().trim();
+    usize::from_str_radix(size_text, 16).map_err(|e| format!("bad chunk size `{size_text}`: {e}"))
+}
+
+/// Decodes a chunked HTTP/1.1 body with a single bounded pre-reservation and zero UTF-8
+/// allocations on valid chunk headers.
 fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
+    let mut reserved = false;
     loop {
-        let line_end = rest
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or("a chunk size line has no end")?;
-        let line = String::from_utf8_lossy(rest.get(..line_end).unwrap_or_default());
-        let size_text = line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|e| format!("bad chunk size `{size_text}`: {e}"))?;
+        let line_end = find_crlf(rest).ok_or("a chunk size line has no end")?;
+        let size = parse_chunk_size_hex(rest.get(..line_end).unwrap_or_default())?;
         rest = rest.get(line_end.saturating_add(2)..).unwrap_or_default();
         if size == 0 {
             return Ok(body);
@@ -694,6 +1283,12 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
         let chunk = rest
             .get(..size)
             .ok_or_else(|| format!("a chunk of {size} bytes was cut short"))?;
+        if !reserved {
+            // `rest.len()` is a strict upper bound on the remaining decoded body bytes because
+            // chunk framing adds overhead; reserving once eliminates geometric reallocations.
+            body.reserve_exact(rest.len());
+            reserved = true;
+        }
         body.extend_from_slice(chunk);
         rest = rest
             .get(size.saturating_add(2)..)
@@ -870,5 +1465,164 @@ mod tests {
             !holds_listener(&listener),
             "closed listening socket must be rejected"
         );
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    struct TestTraceFrame {
+        #[serde(rename = "type")]
+        kind: String,
+        to: Option<alloy_primitives::Address>,
+        #[serde(default)]
+        calls: Vec<Self>,
+    }
+
+    #[test]
+    fn direct_decode_matches_dom_fallback_across_success_errors_and_edge_cases() {
+        let cases: &[&[u8]] = &[
+            br#"{"jsonrpc":"2.0","id":1,"result":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            br#"{"result":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","error":null,"id":"abc","jsonrpc":"2.0"}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted","data":"0x08c379a0"}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"bad","data":"not-hex"}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"obj","data":{"nested":[1,2]}}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"arr","data":[1,"x"]}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"num","data":42}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"bool","data":true}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"null","data":null}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}"#,
+            // Result before error (including non-matching null result): error must still win!
+            br#"{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-32000,"message":"out of gas"}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","error":{"code":-32001,"message":"err wins"}}"#,
+            // Error before arbitrary result.
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"err first"},"result":{"ignored":[1,2,3]}}"#,
+            // Error before invalid JSON must still fail as malformed.
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"err"},"result":}"#,
+            // Missing result (defaults to null), duplicate keys, arrays, malformed JSON.
+            br#"{"jsonrpc":"2.0","id":1}"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","result":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":null,"error":{"code":-32000,"message":"dup"}}"#,
+            br#"["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",null]"#,
+            br#"{"jsonrpc":"2.0","id":1,"result":"#,
+            b"",
+        ];
+
+        for &raw in cases {
+            assert_eq!(
+                decode::<B256>(NodeMethod::Call, raw),
+                decode_via_dom::<B256>(NodeMethod::Call, raw),
+                "B256 decode mismatch for {}",
+                String::from_utf8_lossy(raw)
+            );
+            assert_eq!(
+                decode::<Option<B256>>(NodeMethod::GetTransactionByHash, raw),
+                decode_via_dom::<Option<B256>>(NodeMethod::GetTransactionByHash, raw),
+                "Option<B256> decode mismatch for {}",
+                String::from_utf8_lossy(raw)
+            );
+            let dom_is_err =
+                serde_json::from_slice::<Reply>(raw).is_ok_and(|reply| reply.error.is_some());
+            assert_eq!(
+                is_error_reply(raw),
+                dom_is_err,
+                "is_error_reply mismatch for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // Invalid error-field types must also match Reply's is_error_reply semantics.
+        for raw in [
+            &br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":123}}"#[..],
+            br#"{"jsonrpc":"2.0","id":1,"error":{"message":"missing code"}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":"not-int","message":"bad"}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"escaped\n\"ok\""}}"#,
+        ] {
+            let dom_is_err =
+                serde_json::from_slice::<Reply>(raw).is_ok_and(|reply| reply.error.is_some());
+            assert_eq!(
+                is_error_reply(raw),
+                dom_is_err,
+                "error-probe mismatch for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        // Nested trace with large ignored fields decodes identically to DOM fallback.
+        let trace = br#"{"jsonrpc":"2.0","id":1,"result":{"type":"CALL","from":"0x1111111111111111111111111111111111111111","to":"0x2222222222222222222222222222222222222222","input":"0xdeadbeef","output":"0xcafebabe","calls":[{"type":"STATICCALL","to":"0x3333333333333333333333333333333333333333","input":"0x01","calls":[]}]}}"#;
+        assert_eq!(
+            decode::<TestTraceFrame>(NodeMethod::DebugTraceTransaction, trace),
+            decode_via_dom::<TestTraceFrame>(NodeMethod::DebugTraceTransaction, trace)
+        );
+    }
+
+    #[test]
+    fn single_buffer_rpc_request_matches_format_http_post_request_byte_for_byte() {
+        for (port, method, id, params) in [
+            (
+                8545_u16,
+                NodeMethod::BlockNumber,
+                Value::from(1_u8),
+                serde_json::json!([]),
+            ),
+            (
+                18_545_u16,
+                NodeMethod::Call,
+                Value::from("req-42"),
+                serde_json::json!([{"to": "0x2222222222222222222222222222222222222222", "data": "0x1234"}, "latest"]),
+            ),
+            (
+                65_535_u16,
+                NodeMethod::Mine,
+                Value::Null,
+                serde_json::json!(null),
+            ),
+        ] {
+            let encoded = encode_http_rpc_request(port, method, &id, &params).unwrap();
+            let actual = encoded.as_bytes();
+            let expected_body = serde_json::to_vec(&RpcRequest {
+                jsonrpc: "2.0",
+                id: &id,
+                method: method.name(),
+                params: &params,
+            })
+            .unwrap();
+            let expected = format_http_post_request(port, &expected_body);
+            assert_eq!(actual, expected.as_slice(), "wire mismatch for {method}");
+        }
+    }
+
+    #[test]
+    fn http_body_slice_and_owned_match_across_framing_and_trailing_bytes() {
+        let with_trailing = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+        assert_eq!(http_body_slice(with_trailing).unwrap().as_ref(), b"hello");
+        assert_eq!(http_body_owned(with_trailing.to_vec()).unwrap(), b"hello");
+
+        let empty_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(http_body_slice(empty_cl).unwrap().as_ref(), b"");
+        assert_eq!(http_body_owned(empty_cl.to_vec()).unwrap(), b"");
+
+        let chunked_empty = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+        assert_eq!(http_body_slice(chunked_empty).unwrap().as_ref(), b"");
+        assert_eq!(http_body_owned(chunked_empty.to_vec()).unwrap(), b"");
+
+        let chunked_multi = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;foo=bar\r\nrust\r\n1\r\n!\r\n0\r\n\r\n";
+        assert_eq!(http_body_slice(chunked_multi).unwrap().as_ref(), b"rust!");
+        assert_eq!(http_body_owned(chunked_multi.to_vec()).unwrap(), b"rust!");
+
+        // First Content-Length / Transfer-Encoding wins just like header.find_map.
+        let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(http_body_slice(dup_cl).unwrap().as_ref(), b"he");
+
+        for bad in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999999\r\n\r\n"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffffffffff\r\n",
+        ] {
+            assert!(http_body_slice(bad).is_err(), "expected error for {bad:?}");
+            assert!(
+                http_body_owned(bad.to_vec()).is_err(),
+                "expected owned error for {bad:?}"
+            );
+        }
     }
 }
