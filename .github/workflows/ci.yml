@@ -78,6 +78,10 @@ jobs:
       - name: Run Strategy Returns Standalone Example Tests
         run: cargo nextest run --manifest-path examples/strategy-returns/Cargo.toml --locked
       - name: Run Atomic Strategies Standalone Example Tests
+        # Reuse compatible HCL dependencies from the preceding example's cached
+        # build directory. Both workspaces still resolve their own lockfiles.
+        env:
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/examples/strategy-returns/target
         run: cargo nextest run --manifest-path examples/atomic-strategies/Cargo.toml --locked
 
   onnx-sidecar:
