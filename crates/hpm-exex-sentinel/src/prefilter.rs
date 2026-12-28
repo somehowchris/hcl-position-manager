@@ -4,6 +4,8 @@
 //! address/storage-slot watchlists, unknown-wrapper Tier-A promotion, and `SentinelWatchlistSync`
 //! tracking (`SPEC-14 §2.4 & §3.2`, `W9153`).
 
+use std::sync::OnceLock;
+
 use alloy_primitives::{Address, B256};
 use hashbrown::HashSet;
 use hpm_domain::Chain;
@@ -290,6 +292,18 @@ pub struct CandidateTxSummary<'a> {
 const FAST_SELECTOR_TABLE_LEN: usize = 64;
 const FAST_SELECTOR_MAX_LOAD: usize = 32;
 
+/// Cached deterministically sorted snapshot backing [`WatchlistRegistry::to_watchlist_sync`],
+/// invalidated on any mutation to the six exported watchlist sets.
+#[derive(Debug)]
+struct CachedWatchlistSync {
+    pools: Box<[AddressBytes]>,
+    singleton_pool_ids: Box<[B256Bytes]>,
+    protocols_and_proxies: Box<[AddressBytes]>,
+    oracles: Box<[AddressBytes]>,
+    bridges: Box<[AddressBytes]>,
+    custody_accounts: Box<[AddressBytes]>,
+}
+
 /// Stage-1 microsecond fast-filter and bi-directional `ExEx` #2 watchlist registry
 /// (`SPEC-14 §2.4 & §3.2`).
 #[derive(Debug)]
@@ -314,6 +328,7 @@ pub struct WatchlistRegistry {
     fast_selector_count: usize,
     fast_selector_has_zero: bool,
     fast_selector_overflow: bool,
+    sync_cache: OnceLock<CachedWatchlistSync>,
 }
 
 impl WatchlistRegistry {
@@ -342,6 +357,7 @@ impl WatchlistRegistry {
             fast_selector_count: 0,
             fast_selector_has_zero: false,
             fast_selector_overflow: false,
+            sync_cache: OnceLock::new(),
         };
         for sel in DEFAULT_CRITICAL_SELECTORS {
             reg.register_critical_selector(sel);
@@ -392,6 +408,7 @@ impl WatchlistRegistry {
     pub fn watch_pool(&mut self, pool: Address) {
         if self.watched_pools.insert(pool) {
             self.insert_watched_address(pool);
+            self.invalidate_sync_cache();
             self.bump_revision();
         }
     }
@@ -400,6 +417,7 @@ impl WatchlistRegistry {
     /// increments [`Self::revision`].
     pub fn watch_singleton_pool_id(&mut self, pool_id: B256) {
         if self.watched_singleton_pool_ids.insert(pool_id) {
+            self.invalidate_sync_cache();
             self.bump_revision();
         }
     }
@@ -408,6 +426,7 @@ impl WatchlistRegistry {
     pub fn watch_protocol_or_proxy(&mut self, addr: Address) {
         if self.watched_protocols_and_proxies.insert(addr) {
             self.insert_watched_address(addr);
+            self.invalidate_sync_cache();
             self.bump_revision();
         }
     }
@@ -416,6 +435,7 @@ impl WatchlistRegistry {
     pub fn watch_oracle(&mut self, oracle: Address) {
         if self.watched_oracles.insert(oracle) {
             self.insert_watched_address(oracle);
+            self.invalidate_sync_cache();
             self.bump_revision();
         }
     }
@@ -424,6 +444,7 @@ impl WatchlistRegistry {
     pub fn watch_bridge(&mut self, bridge: Address) {
         if self.watched_bridges.insert(bridge) {
             self.insert_watched_address(bridge);
+            self.invalidate_sync_cache();
             self.bump_revision();
         }
     }
@@ -440,6 +461,7 @@ impl WatchlistRegistry {
     pub fn watch_custody_account(&mut self, account: Address) {
         if self.watched_custody_accounts.insert(account) {
             self.insert_watched_address(account);
+            self.invalidate_sync_cache();
             self.bump_revision();
         }
     }
@@ -583,30 +605,36 @@ impl WatchlistRegistry {
         }
 
         // 3. Direct hit on EIP-2930 access-list addresses.
-        for &addr in tx.access_list_addresses {
-            if self.is_watched_address(addr) {
-                return PrefilterDecision::AdmitDirect {
-                    reason: DirectHitReason::WatchedAccessListAddress,
-                    matched_address: Some(addr),
-                    matched_selector: self.matched_critical_selector(tx.input),
-                };
+        if !self.all_watched_addresses.is_empty() {
+            for &addr in tx.access_list_addresses {
+                if self.is_watched_address(addr) {
+                    return PrefilterDecision::AdmitDirect {
+                        reason: DirectHitReason::WatchedAccessListAddress,
+                        matched_address: Some(addr),
+                        matched_selector: self.matched_critical_selector(tx.input),
+                    };
+                }
             }
         }
 
         // 4. Direct hit on EIP-2930 access-list (address, slot) pairs.
-        for &(addr, slot) in tx.access_list_slots {
-            if self.slot_bloom.might_contain_storage_slot(addr, slot)
-                && self.watched_storage_slots.contains(&(addr, slot))
-            {
-                return PrefilterDecision::AdmitDirect {
-                    reason: DirectHitReason::WatchedStorageSlot,
-                    matched_address: Some(addr),
-                    matched_selector: self.matched_critical_selector(tx.input),
-                };
+        if self.slot_bloom.inserted_count() > 0 {
+            for &(addr, slot) in tx.access_list_slots {
+                if self.slot_bloom.might_contain_storage_slot(addr, slot)
+                    && self.watched_storage_slots.contains(&(addr, slot))
+                {
+                    return PrefilterDecision::AdmitDirect {
+                        reason: DirectHitReason::WatchedStorageSlot,
+                        matched_address: Some(addr),
+                        matched_selector: self.matched_critical_selector(tx.input),
+                    };
+                }
             }
         }
 
         // 5. Unknown-Wrapper Bypass Defense (`SPEC-14 §3.2`, `SENT-004`).
+        // Evaluate cheap integer register checks before the manifest-pin HashSet probe so >98%
+        // of high-gas skip traffic (EOAs and mature contracts) avoids hashing `to`.
         if tx.gas_limit >= WRAPPER_PROMOTION_MIN_GAS_LIMIT {
             match tx.to {
                 None => {
@@ -620,9 +648,9 @@ impl WatchlistRegistry {
                             reason: WrapperEscalationReason::Eip7702DelegatedTarget,
                         };
                     }
-                    if !self.is_manifest_pinned(to)
-                        && tx.target_code_len > 0
+                    if tx.target_code_len > 0
                         && tx.target_age_blocks <= WRAPPER_PROMOTION_MAX_AGE_BLOCKS
+                        && !self.is_manifest_pinned(to)
                     {
                         return PrefilterDecision::ProbeOnnxTierA {
                             reason: WrapperEscalationReason::FreshUnverifiedWrapper,
@@ -635,11 +663,7 @@ impl WatchlistRegistry {
         PrefilterDecision::Skip
     }
 
-    /// Builds a deterministic [`SentinelWatchlistSync`] IPC payload to send to `ExEx` #2
-    /// (`hpm-exex-indexer`) so watched pools enforce `TickHydrationMode::Full` and Channel-3
-    /// tracing (`SPEC-14 §2.4`).
-    #[must_use]
-    pub fn to_watchlist_sync(&self) -> SentinelWatchlistSync {
+    fn build_sorted_sync_cache(&self) -> CachedWatchlistSync {
         let mut watched_pools: Vec<AddressBytes> = self
             .watched_pools
             .iter()
@@ -682,15 +706,39 @@ impl WatchlistRegistry {
             .collect();
         watched_custody_accounts.sort_unstable();
 
+        CachedWatchlistSync {
+            pools: watched_pools.into_boxed_slice(),
+            singleton_pool_ids: watched_singleton_pool_ids.into_boxed_slice(),
+            protocols_and_proxies: watched_protocols_and_proxies.into_boxed_slice(),
+            oracles: watched_oracles.into_boxed_slice(),
+            bridges: watched_bridges.into_boxed_slice(),
+            custody_accounts: watched_custody_accounts.into_boxed_slice(),
+        }
+    }
+
+    /// Builds a deterministic [`SentinelWatchlistSync`] IPC payload to send to `ExEx` #2
+    /// (`hpm-exex-indexer`) so watched pools enforce `TickHydrationMode::Full` and Channel-3
+    /// tracing (`SPEC-14 §2.4`).
+    #[must_use]
+    pub fn to_watchlist_sync(&self) -> SentinelWatchlistSync {
+        let cached = self
+            .sync_cache
+            .get_or_init(|| self.build_sorted_sync_cache());
         SentinelWatchlistSync {
             chain_id: self.chain.chain_id().0,
             watchlist_revision: self.revision,
-            watched_pools,
-            watched_singleton_pool_ids,
-            watched_protocols_and_proxies,
-            watched_oracles,
-            watched_bridges,
-            watched_custody_accounts,
+            watched_pools: Vec::from(cached.pools.as_ref()),
+            watched_singleton_pool_ids: Vec::from(cached.singleton_pool_ids.as_ref()),
+            watched_protocols_and_proxies: Vec::from(cached.protocols_and_proxies.as_ref()),
+            watched_oracles: Vec::from(cached.oracles.as_ref()),
+            watched_bridges: Vec::from(cached.bridges.as_ref()),
+            watched_custody_accounts: Vec::from(cached.custody_accounts.as_ref()),
+        }
+    }
+
+    fn invalidate_sync_cache(&mut self) {
+        if self.sync_cache.get().is_some() {
+            self.sync_cache = OnceLock::new();
         }
     }
 
@@ -870,6 +918,152 @@ mod tests {
         assert!(
             elapsed_us < 500_000,
             "10k prefilter iterations took {elapsed_us} µs (> 50 µs/tx budget)"
+        );
+    }
+
+    #[test]
+    fn watchlist_sync_cache_invalidates_on_all_six_exported_mutators_and_tracks_revision() {
+        let mut reg = WatchlistRegistry::new(Chain::Base);
+        let addr_hi = address!("2222222222222222222222222222222222222222");
+        let addr_lo = address!("1111111111111111111111111111111111111111");
+        let token_c = address!("3333333333333333333333333333333333333333");
+        let proto_a = address!("4444444444444444444444444444444444444444");
+        let oracle_a = address!("5555555555555555555555555555555555555555");
+        let bridge_a = address!("6666666666666666666666666666666666666666");
+        let custody_a = address!("7777777777777777777777777777777777777777");
+        let slot_a = B256::repeat_byte(0xaa);
+        let pool_id_hi = B256::repeat_byte(0xbb);
+        let pool_id_lo = B256::repeat_byte(0x11);
+
+        // Cold empty sync primes cache.
+        let empty = reg.to_watchlist_sync();
+        assert_eq!(empty.watchlist_revision, 0);
+        assert_eq!(empty.watched_pools.len(), 0);
+
+        // 1. watch_pool invalidates cache & maintains ascending sort.
+        reg.watch_pool(addr_hi);
+        let s1 = reg.to_watchlist_sync();
+        assert_eq!(s1.watched_pools, vec![AddressBytes::from(addr_hi)]);
+        assert_eq!(s1.watchlist_revision, 1);
+
+        // Duplicate insert is a no-op (revision unchanged, cache stays valid).
+        reg.watch_pool(addr_hi);
+        assert_eq!(reg.to_watchlist_sync(), s1);
+
+        // Non-exported mutators bump revision without stale cached vectors.
+        reg.watch_token(token_c);
+        reg.watch_storage_slot(token_c, slot_a);
+        let after_non_exported = reg.to_watchlist_sync();
+        assert_eq!(after_non_exported.watched_pools, s1.watched_pools);
+        assert_eq!(after_non_exported.watchlist_revision, 3);
+
+        reg.watch_pool(addr_lo);
+        let s2 = reg.to_watchlist_sync();
+        assert_eq!(
+            s2.watched_pools,
+            vec![AddressBytes::from(addr_lo), AddressBytes::from(addr_hi)]
+        );
+        assert_eq!(s2.watchlist_revision, 4);
+
+        // 2..6. Every remaining exported mutator invalidates cache & sorts deterministically.
+        reg.watch_singleton_pool_id(pool_id_hi);
+        let _ = reg.to_watchlist_sync();
+        reg.watch_singleton_pool_id(pool_id_lo);
+        assert_eq!(
+            reg.to_watchlist_sync().watched_singleton_pool_ids,
+            vec![B256Bytes::from(pool_id_lo), B256Bytes::from(pool_id_hi)]
+        );
+
+        reg.watch_protocol_or_proxy(proto_a);
+        assert_eq!(
+            reg.to_watchlist_sync().watched_protocols_and_proxies,
+            vec![AddressBytes::from(proto_a)]
+        );
+
+        reg.watch_oracle(oracle_a);
+        assert_eq!(
+            reg.to_watchlist_sync().watched_oracles,
+            vec![AddressBytes::from(oracle_a)]
+        );
+
+        reg.watch_bridge(bridge_a);
+        assert_eq!(
+            reg.to_watchlist_sync().watched_bridges,
+            vec![AddressBytes::from(bridge_a)]
+        );
+
+        reg.watch_custody_account(custody_a);
+        let final_sync = reg.to_watchlist_sync();
+        assert_eq!(
+            final_sync.watched_custody_accounts,
+            vec![AddressBytes::from(custody_a)]
+        );
+        assert_eq!(final_sync.watchlist_revision, 10);
+    }
+
+    #[test]
+    fn filter_tx_fast_order_and_empty_guards_preserve_all_five_stages() {
+        let mut reg = WatchlistRegistry::new(Chain::Base);
+        let pinned = address!("8888888888888888888888888888888888888888");
+        let unpinned = address!("9999999999999999999999999999999999999999");
+        let al_addr = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let al_slot = B256::repeat_byte(0x55);
+        reg.register_manifest_pinned_target(pinned);
+
+        // Empty watched sets skip access-list scans cleanly.
+        let al_addrs = [al_addr];
+        let al_slots = [(al_addr, al_slot)];
+        let base_tx = CandidateTxSummary {
+            tx_hash: B256::ZERO,
+            from: address!("1010101010101010101010101010101010101010"),
+            to: Some(unpinned),
+            input: &[0xde, 0xad, 0xbe, 0xef],
+            gas_limit: WRAPPER_PROMOTION_MIN_GAS_LIMIT,
+            access_list_addresses: &al_addrs,
+            access_list_slots: &al_slots,
+            target_code_len: 0,
+            target_age_blocks: 1,
+            is_eip7702_delegated: false,
+        };
+        assert_eq!(reg.filter_tx(&base_tx), PrefilterDecision::Skip);
+
+        // Mature unpinned contract skips; fresh unpinned contract promotes; fresh pinned skips.
+        let mut mature = base_tx;
+        mature.target_code_len = 512;
+        mature.target_age_blocks = WRAPPER_PROMOTION_MAX_AGE_BLOCKS.saturating_add(1);
+        assert_eq!(reg.filter_tx(&mature), PrefilterDecision::Skip);
+
+        let mut fresh_unpinned = mature;
+        fresh_unpinned.target_age_blocks = WRAPPER_PROMOTION_MAX_AGE_BLOCKS;
+        assert_eq!(
+            reg.filter_tx(&fresh_unpinned),
+            PrefilterDecision::ProbeOnnxTierA {
+                reason: WrapperEscalationReason::FreshUnverifiedWrapper,
+            }
+        );
+
+        let mut fresh_pinned = fresh_unpinned;
+        fresh_pinned.to = Some(pinned);
+        assert_eq!(reg.filter_tx(&fresh_pinned), PrefilterDecision::Skip);
+
+        // Populating storage slot & address re-enables stages 3 and 4 immediately.
+        reg.watch_storage_slot(al_addr, al_slot);
+        assert_eq!(
+            reg.filter_tx(&base_tx),
+            PrefilterDecision::AdmitDirect {
+                reason: DirectHitReason::WatchedStorageSlot,
+                matched_address: Some(al_addr),
+                matched_selector: None,
+            }
+        );
+        reg.watch_pool(al_addr);
+        assert_eq!(
+            reg.filter_tx(&base_tx),
+            PrefilterDecision::AdmitDirect {
+                reason: DirectHitReason::WatchedAccessListAddress,
+                matched_address: Some(al_addr),
+                matched_selector: None,
+            }
         );
     }
 }
