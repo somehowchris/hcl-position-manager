@@ -1191,27 +1191,30 @@ pub fn max_bribe_ceiling_i3(inputs: &ProtectionCostInputs) -> Result<U256Limbs, 
     Ok(u256_min(inputs.policy_fee_ceiling_base, room))
 }
 
-/// Tier-invariant precomputed quantities hoisted across [`evaluate_protection_trigger`] and
-/// [`select_optimal_bid_tier`].
+/// Tier-invariant precomputed quantities hoisted across [`select_optimal_bid_tier`].
+///
+/// Deferring the `(I2)` and `(I1)` divisions until a candidate actually fires eliminates every
+/// 256-bit division from suppressed evaluations and from non-winning bid-tier candidates.
 struct PrecomputedTriggerCtx {
+    v_pre_base: U256Limbs,
     c_fixed: U256Limbs,
     delta_loss: U256Limbs,
     p_material_bps: u16,
+    max_exit_cost_bps: u16,
     m_scaled: u64,
     allowed_cost_320: [u64; 5],
     cat_active: bool,
-    c_max_i2: U256Limbs,
     policy_fee_ceiling_base: U256Limbs,
 }
 
 impl PrecomputedTriggerCtx {
-    /// Precomputes tier-invariant `(I1)/(I2)/(I3)` bounds from already-validated inputs.
+    /// Precomputes division-free tier-invariant `(I1)/(I2)` quantities from validated inputs.
     #[inline]
     fn from_validated(
         inputs: &ProtectionCostInputs,
         c_fixed: U256Limbs,
         delta_loss: U256Limbs,
-    ) -> Result<Self, KernelMathError> {
+    ) -> Self {
         let m_scaled = u64::from(inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
         let allowed_cost_320 =
             u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.max_exit_cost_bps));
@@ -1223,98 +1226,75 @@ impl PrecomputedTriggerCtx {
                 ),
                 Ordering::Greater
             );
-        let c_max_i2 = if cat_active {
-            u256_sat_sub(delta_loss, U256_ONE)
+        Self {
+            v_pre_base: inputs.v_pre_base,
+            c_fixed,
+            delta_loss,
+            p_material_bps: inputs.p_material_bps,
+            max_exit_cost_bps: inputs.max_exit_cost_bps,
+            m_scaled,
+            allowed_cost_320,
+            cat_active,
+            policy_fee_ceiling_base: inputs.policy_fee_ceiling_base,
+        }
+    }
+
+    /// Computes the `(I3)` joint optimal bribe ceiling for a candidate that has already passed
+    /// `(I1)`, `(I2)`, and `c_bribe_base <= policy_fee_ceiling_base`.
+    #[inline]
+    fn compute_bribe_max(
+        &self,
+        c_bribe_base: U256Limbs,
+        p_incl_bps: u16,
+    ) -> Result<U256Limbs, KernelMathError> {
+        // Because (I1) and (I2) already hold, `c_fixed + c_bribe_base <= c_max_joint`, hence
+        // `room >= c_bribe_base`. When `c_bribe_base == policy_fee_ceiling_base`, `min(policy, room)`
+        // equals `policy_fee_ceiling_base` without any division.
+        if c_bribe_base == self.policy_fee_ceiling_base {
+            return Ok(self.policy_fee_ceiling_base);
+        }
+        let p_prod = u64::from(self.p_material_bps).wrapping_mul(u64::from(p_incl_bps));
+        let ceil_i1 = checked_mul_div_u256(
+            self.delta_loss,
+            [p_prod, 0, 0, 0],
+            [self.m_scaled, 0, 0, 0],
+            Rounding::Up,
+        )?;
+        let c_max_i1 = u256_sat_sub(ceil_i1, U256_ONE);
+        let c_max_i2 = if self.cat_active {
+            u256_sat_sub(self.delta_loss, U256_ONE)
         } else {
             checked_mul_div_u256(
-                inputs.v_pre_base,
-                [u64::from(inputs.max_exit_cost_bps), 0, 0, 0],
+                self.v_pre_base,
+                [u64::from(self.max_exit_cost_bps), 0, 0, 0],
                 [u64::from(BPS_DENOMINATOR), 0, 0, 0],
                 Rounding::Down,
             )?
         };
-        Ok(Self {
-            c_fixed,
-            delta_loss,
-            p_material_bps: inputs.p_material_bps,
-            m_scaled,
-            allowed_cost_320,
-            cat_active,
-            c_max_i2,
-            policy_fee_ceiling_base: inputs.policy_fee_ceiling_base,
-        })
-    }
-}
-
-/// Evaluates `(I1)`, `(I2)`, and `(I3)` for one `(c_bribe_base, p_incl_bps)` candidate against
-/// precomputed tier-invariant `ctx` and `c_total = c_fixed + c_bribe_base`.
-#[inline]
-fn eval_trigger_precomputed(
-    ctx: &PrecomputedTriggerCtx,
-    c_bribe_base: U256Limbs,
-    c_total: U256Limbs,
-    p_incl_bps: u16,
-) -> Result<ProtectionDecision, KernelMathError> {
-    if u256_is_zero(ctx.delta_loss) {
-        return Ok(ProtectionDecision::SuppressAlertOnly {
-            delta_loss_base: U256_ZERO,
-            c_total_base: c_total,
-            reason: SuppressReason::ZeroAvoidableLoss,
-        });
+        let c_max_joint = u256_min(c_max_i1, c_max_i2);
+        let room = u256_sat_sub(c_max_joint, self.c_fixed);
+        Ok(u256_min(self.policy_fee_ceiling_base, room))
     }
 
-    let p_prod = u64::from(ctx.p_material_bps).wrapping_mul(u64::from(p_incl_bps));
-    let lhs_i1 = u256_mul_u64_wide(ctx.delta_loss, p_prod);
-    let rhs_i1 = u256_mul_u64_wide(c_total, ctx.m_scaled);
-    if !matches!(u320_cmp(lhs_i1, rhs_i1), Ordering::Greater) {
-        return Ok(ProtectionDecision::SuppressAlertOnly {
-            delta_loss_base: ctx.delta_loss,
-            c_total_base: c_total,
-            reason: SuppressReason::EconomicMarginBelowHurdle,
-        });
+    /// Division-free `(I1)` and `(I2)` feasibility check for one candidate, returning
+    /// `Some(used_catastrophic_override)` when both hold.
+    #[inline]
+    fn check_i1_i2(&self, c_total: U256Limbs, p_incl_bps: u16) -> Option<bool> {
+        let p_prod = u64::from(self.p_material_bps).wrapping_mul(u64::from(p_incl_bps));
+        let lhs_i1 = u256_mul_u64_wide(self.delta_loss, p_prod);
+        let rhs_i1 = u256_mul_u64_wide(c_total, self.m_scaled);
+        if !matches!(u320_cmp(lhs_i1, rhs_i1), Ordering::Greater) {
+            return None;
+        }
+        let scaled_cost = u256_mul_u64_wide(c_total, u64::from(BPS_DENOMINATOR));
+        let std_ok = !matches!(
+            u320_cmp(scaled_cost, self.allowed_cost_320),
+            Ordering::Greater
+        );
+        let i2_ok = std_ok
+            || (self.cat_active && matches!(u256_cmp(c_total, self.delta_loss), Ordering::Less));
+        i2_ok.then_some(!std_ok)
     }
-
-    let scaled_cost = u256_mul_u64_wide(c_total, u64::from(BPS_DENOMINATOR));
-    let std_ok = !matches!(
-        u320_cmp(scaled_cost, ctx.allowed_cost_320),
-        Ordering::Greater
-    );
-    let i2_ok =
-        std_ok || (ctx.cat_active && matches!(u256_cmp(c_total, ctx.delta_loss), Ordering::Less));
-    if !i2_ok {
-        return Ok(ProtectionDecision::SuppressAlertOnly {
-            delta_loss_base: ctx.delta_loss,
-            c_total_base: c_total,
-            reason: SuppressReason::CostExceedsHardCeiling,
-        });
-    }
-    let used_catastrophic_override = !std_ok;
-
-    let ceil_i1 = checked_mul_div_u256(
-        ctx.delta_loss,
-        [p_prod, 0, 0, 0],
-        [ctx.m_scaled, 0, 0, 0],
-        Rounding::Up,
-    )?;
-    let c_max_i1 = u256_sat_sub(ceil_i1, U256_ONE);
-    let c_max_joint = u256_min(c_max_i1, ctx.c_max_i2);
-    let room = u256_sat_sub(c_max_joint, ctx.c_fixed);
-    let c_bribe_max = u256_min(ctx.policy_fee_ceiling_base, room);
-
-    if matches!(u256_cmp(c_bribe_base, c_bribe_max), Ordering::Greater) {
-        return Ok(ProtectionDecision::SuppressAlertOnly {
-            delta_loss_base: ctx.delta_loss,
-            c_total_base: c_total,
-            reason: SuppressReason::BribeExceedsOptimalCeiling,
-        });
-    }
-
-    Ok(ProtectionDecision::Fire {
-        delta_loss_base: ctx.delta_loss,
-        c_total_base: c_total,
-        c_bribe_max_base: c_bribe_max,
-        used_catastrophic_override,
-    })
 }
 
 /// Evaluates a full 256-bit protection trigger against `(I1)`, `(I2)`, and `(I3)` (`SPEC-14 §3.3`,
@@ -1351,8 +1331,87 @@ pub fn evaluate_protection_trigger(
         });
     }
 
-    let ctx = PrecomputedTriggerCtx::from_validated(inputs, c_fixed, delta_loss)?;
-    eval_trigger_precomputed(&ctx, inputs.c_bribe_base, c_total, inputs.p_incl_bps)
+    // Check (I1) before computing any (I2)/(I3) products or divisions.
+    let m_scaled = u64::from(inputs.m_tier_bps).wrapping_mul(u64::from(BPS_DENOMINATOR));
+    let p_prod = u64::from(inputs.p_material_bps).wrapping_mul(u64::from(inputs.p_incl_bps));
+    let lhs_i1 = u256_mul_u64_wide(delta_loss, p_prod);
+    let rhs_i1 = u256_mul_u64_wide(c_total, m_scaled);
+    if !matches!(u320_cmp(lhs_i1, rhs_i1), Ordering::Greater) {
+        return Ok(ProtectionDecision::SuppressAlertOnly {
+            delta_loss_base: delta_loss,
+            c_total_base: c_total,
+            reason: SuppressReason::EconomicMarginBelowHurdle,
+        });
+    }
+
+    // Check (I2) without any 256-bit division.
+    let allowed_cost_320 =
+        u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.max_exit_cost_bps));
+    let scaled_cost = u256_mul_u64_wide(c_total, u64::from(BPS_DENOMINATOR));
+    let std_ok = !matches!(u320_cmp(scaled_cost, allowed_cost_320), Ordering::Greater);
+    let cat_active = inputs.allow_catastrophic_override
+        && !matches!(
+            u320_cmp(
+                u256_mul_u64_wide(inputs.v_pre_base, u64::from(inputs.catastrophic_loss_bps)),
+                u256_mul_u64_wide(delta_loss, u64::from(BPS_DENOMINATOR)),
+            ),
+            Ordering::Greater
+        );
+    let i2_ok = std_ok || (cat_active && matches!(u256_cmp(c_total, delta_loss), Ordering::Less));
+    if !i2_ok {
+        return Ok(ProtectionDecision::SuppressAlertOnly {
+            delta_loss_base: delta_loss,
+            c_total_base: c_total,
+            reason: SuppressReason::CostExceedsHardCeiling,
+        });
+    }
+    let used_catastrophic_override = !std_ok;
+
+    // Because (I1) (with `p_prod <= 10^8 <= m_scaled`) and (I2) both hold, `c_total <= c_max_i1`
+    // and `c_total <= c_max_i2` are mathematically guaranteed, so `c_bribe_base <= room`.
+    // Therefore `c_bribe_base > c_bribe_max` iff `c_bribe_base > policy_fee_ceiling_base`.
+    if matches!(
+        u256_cmp(inputs.c_bribe_base, inputs.policy_fee_ceiling_base),
+        Ordering::Greater
+    ) {
+        return Ok(ProtectionDecision::SuppressAlertOnly {
+            delta_loss_base: delta_loss,
+            c_total_base: c_total,
+            reason: SuppressReason::BribeExceedsOptimalCeiling,
+        });
+    }
+
+    let c_bribe_max = if inputs.c_bribe_base == inputs.policy_fee_ceiling_base {
+        inputs.policy_fee_ceiling_base
+    } else {
+        let ceil_i1 = checked_mul_div_u256(
+            delta_loss,
+            [p_prod, 0, 0, 0],
+            [m_scaled, 0, 0, 0],
+            Rounding::Up,
+        )?;
+        let c_max_i1 = u256_sat_sub(ceil_i1, U256_ONE);
+        let c_max_i2 = if cat_active {
+            u256_sat_sub(delta_loss, U256_ONE)
+        } else {
+            checked_mul_div_u256(
+                inputs.v_pre_base,
+                [u64::from(inputs.max_exit_cost_bps), 0, 0, 0],
+                [u64::from(BPS_DENOMINATOR), 0, 0, 0],
+                Rounding::Down,
+            )?
+        };
+        let c_max_joint = u256_min(c_max_i1, c_max_i2);
+        let room = u256_sat_sub(c_max_joint, c_fixed);
+        u256_min(inputs.policy_fee_ceiling_base, room)
+    };
+
+    Ok(ProtectionDecision::Fire {
+        delta_loss_base: delta_loss,
+        c_total_base: c_total,
+        c_bribe_max_base: c_bribe_max,
+        used_catastrophic_override,
+    })
 }
 
 /// Selects the minimum-cost 256-bit feasible bid tier satisfying `(I1)`, `(I2)`, and `(I3)`.
@@ -1382,6 +1441,9 @@ pub fn select_optimal_bid_tier(
     let c_fixed = checked_sum_fixed_costs_u256(base_inputs)?;
     let delta_loss = u256_sat_sub(base_inputs.v_pre_base, base_inputs.v_post_unprotected_base);
 
+    if tiers.is_empty() {
+        return Ok(None);
+    }
     if u256_is_zero(delta_loss) || base_inputs.p_material_bps == 0 {
         for &tier in tiers {
             if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
@@ -1391,49 +1453,53 @@ pub fn select_optimal_bid_tier(
         return Ok(None);
     }
 
-    let ctx = PrecomputedTriggerCtx::from_validated(base_inputs, c_fixed, delta_loss)?;
-    let mut best: Option<SelectedBidTier> = None;
-    let mut best_p_incl: u16 = 0;
+    let ctx = PrecomputedTriggerCtx::from_validated(base_inputs, c_fixed, delta_loss);
+    let mut best: Option<(usize, U256Limbs, U256Limbs, u16, bool)> = None;
     let mut cur_index: usize = 0;
 
     for &tier in tiers {
         if u32::from(tier.p_incl_bps) > BPS_DENOMINATOR {
             return Err(KernelMathError::InvalidBps);
         }
-        let dominated =
-            best.is_some_and(
-                |prev| match u256_cmp(tier.c_bribe_base, prev.c_bribe_base) {
-                    Ordering::Less => false,
-                    Ordering::Equal => tier.p_incl_bps <= best_p_incl,
-                    Ordering::Greater => true,
-                },
-            );
+        let dominated = best.is_some_and(|(_, best_bribe, _, best_p_incl, _)| {
+            match u256_cmp(tier.c_bribe_base, best_bribe) {
+                Ordering::Less => false,
+                Ordering::Equal => tier.p_incl_bps <= best_p_incl,
+                Ordering::Greater => true,
+            }
+        });
         if !dominated
             && !matches!(
                 u256_cmp(tier.c_bribe_base, ctx.policy_fee_ceiling_base),
                 Ordering::Greater
             )
             && let Some(c_total) = u256_checked_add(c_fixed, tier.c_bribe_base)
-            && let ProtectionDecision::Fire {
-                c_total_base,
-                c_bribe_max_base,
-                used_catastrophic_override,
-                ..
-            } = eval_trigger_precomputed(&ctx, tier.c_bribe_base, c_total, tier.p_incl_bps)?
+            && let Some(used_catastrophic_override) = ctx.check_i1_i2(c_total, tier.p_incl_bps)
         {
-            best = Some(SelectedBidTier {
-                tier_index: cur_index,
-                c_bribe_base: tier.c_bribe_base,
-                c_total_base,
-                c_bribe_max_base,
+            best = Some((
+                cur_index,
+                tier.c_bribe_base,
+                c_total,
+                tier.p_incl_bps,
                 used_catastrophic_override,
-            });
-            best_p_incl = tier.p_incl_bps;
+            ));
         }
         cur_index = cur_index.wrapping_add(1);
     }
 
-    Ok(best)
+    let Some((tier_index, c_bribe_base, c_total_base, best_p_incl, used_catastrophic_override)) =
+        best
+    else {
+        return Ok(None);
+    };
+    let c_bribe_max_base = ctx.compute_bribe_max(c_bribe_base, best_p_incl)?;
+    Ok(Some(SelectedBidTier {
+        tier_index,
+        c_bribe_base,
+        c_total_base,
+        c_bribe_max_base,
+        used_catastrophic_override,
+    }))
 }
 
 /// Checks Layer-4 rolling 24-hour anti-griefing budget cap over 256-bit amounts (`SPEC-14 §3.5`).
@@ -3074,5 +3140,171 @@ mod tests {
                 "precomputed U256 bid-tier selector must match direct per-tier evaluation bit-for-bit"
             );
         }
+    }
+
+    fn eager_trigger_oracle(
+        inputs: &ProtectionCostInputs,
+    ) -> Result<ProtectionDecision, KernelMathError> {
+        use super::{U256_ZERO, checked_sum_fixed_costs_u256, u256_is_zero};
+
+        let c_fixed = checked_sum_fixed_costs_u256(inputs)?;
+        let c_total =
+            u256_checked_add(c_fixed, inputs.c_bribe_base).ok_or(KernelMathError::Overflow)?;
+        let delta_loss = u256_sat_sub(inputs.v_pre_base, inputs.v_post_unprotected_base);
+        if u256_is_zero(delta_loss) {
+            return Ok(ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base: U256_ZERO,
+                c_total_base: c_total,
+                reason: SuppressReason::ZeroAvoidableLoss,
+            });
+        }
+        if !meets_economic_margin_i1(
+            delta_loss,
+            c_total,
+            inputs.p_material_bps,
+            inputs.p_incl_bps,
+            inputs.m_tier_bps,
+        )? {
+            return Ok(ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base: delta_loss,
+                c_total_base: c_total,
+                reason: SuppressReason::EconomicMarginBelowHurdle,
+            });
+        }
+        let std_ok = meets_cost_ceiling_i2(
+            inputs.v_pre_base,
+            delta_loss,
+            c_total,
+            inputs.max_exit_cost_bps,
+            CatastrophicOverride::Disabled,
+        )?;
+        let cat_override = if inputs.allow_catastrophic_override {
+            CatastrophicOverride::Enabled {
+                min_loss_bps: inputs.catastrophic_loss_bps,
+            }
+        } else {
+            CatastrophicOverride::Disabled
+        };
+        if !meets_cost_ceiling_i2(
+            inputs.v_pre_base,
+            delta_loss,
+            c_total,
+            inputs.max_exit_cost_bps,
+            cat_override,
+        )? {
+            return Ok(ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base: delta_loss,
+                c_total_base: c_total,
+                reason: SuppressReason::CostExceedsHardCeiling,
+            });
+        }
+        let c_bribe_max = max_bribe_ceiling_i3(inputs)?;
+        if matches!(
+            u256_cmp(inputs.c_bribe_base, c_bribe_max),
+            core::cmp::Ordering::Greater
+        ) {
+            return Ok(ProtectionDecision::SuppressAlertOnly {
+                delta_loss_base: delta_loss,
+                c_total_base: c_total,
+                reason: SuppressReason::BribeExceedsOptimalCeiling,
+            });
+        }
+        Ok(ProtectionDecision::Fire {
+            delta_loss_base: delta_loss,
+            c_total_base: c_total,
+            c_bribe_max_base: c_bribe_max,
+            used_catastrophic_override: !std_ok,
+        })
+    }
+
+    #[test]
+    fn deferred_division_trigger_matches_eager_i1_i2_i3_oracle_across_all_paths() {
+        use super::{U256_ONE, U256_ZERO};
+
+        let mut s: u64 = 0xfeed_face_cafe_beef;
+        let mut next = || -> u64 {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            s
+        };
+        let mut seen_reasons = [false; 4];
+        let mut seen_fire_std = false;
+        let mut seen_fire_cat = false;
+        let mut seen_fire_eq_cap = false;
+
+        for i in 0..2_000u32 {
+            let v_pre = if i.is_multiple_of(4) {
+                [next(), next(), next(), next() >> 4]
+            } else {
+                [next() | 0x0010_0000, 0, 0, 0]
+            };
+            let v_post = match i.checked_rem(7).unwrap_or(0) {
+                0 => v_pre,
+                1 => U256_ZERO,
+                _ => [v_pre[0] >> 2, v_pre[1] >> 2, v_pre[2] >> 2, v_pre[3] >> 2],
+            };
+            let c_gas = [v_pre[0] >> 8, v_pre[1] >> 8, v_pre[2] >> 8, v_pre[3] >> 8];
+            let c_bribe = if i.checked_rem(9).unwrap_or(0) == 0 {
+                [v_pre[0] >> 10, v_pre[1] >> 10, 0, 0]
+            } else {
+                [next() & 0xffff, 0, 0, 0]
+            };
+            let policy_cap = match i.checked_rem(5).unwrap_or(0) {
+                0 => c_bribe,
+                1 => u256_sat_sub(c_bribe, U256_ONE),
+                _ => [u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+            };
+            let inputs = ProtectionCostInputs {
+                v_pre_base: v_pre,
+                v_post_unprotected_base: v_post,
+                p_material_bps: u16::try_from(next() & 0x3fff).unwrap_or(10_000).min(10_000),
+                p_incl_bps: u16::try_from(next() & 0x3fff).unwrap_or(10_000).min(10_000),
+                m_tier_bps: 10_000u32.wrapping_add(u32::try_from(next() & 0x7fff).unwrap_or(0)),
+                c_exec_gas_base: c_gas,
+                c_l1_da_base: U256_ZERO,
+                c_slippage_base: U256_ZERO,
+                c_operator_base: U256_ZERO,
+                c_reentry_buf_base: U256_ZERO,
+                c_bribe_base: c_bribe,
+                max_exit_cost_bps: u16::try_from(next() & 0x07ff).unwrap_or(500).min(10_000),
+                allow_catastrophic_override: i.is_multiple_of(2),
+                catastrophic_loss_bps: u16::try_from(next() & 0x0fff).unwrap_or(2_500).min(10_000),
+                policy_fee_ceiling_base: policy_cap,
+            };
+            let actual = evaluate_protection_trigger(&inputs);
+            let expected = eager_trigger_oracle(&inputs);
+            assert_eq!(actual, expected, "mismatch on iter {i}: {inputs:?}");
+            if let Ok(dec) = actual {
+                match dec {
+                    ProtectionDecision::SuppressAlertOnly { reason, .. } => match reason {
+                        SuppressReason::ZeroAvoidableLoss => seen_reasons[0] = true,
+                        SuppressReason::EconomicMarginBelowHurdle => seen_reasons[1] = true,
+                        SuppressReason::CostExceedsHardCeiling => seen_reasons[2] = true,
+                        SuppressReason::BribeExceedsOptimalCeiling => seen_reasons[3] = true,
+                        SuppressReason::GriefingBudgetExhausted
+                        | SuppressReason::HighOnnxUncertainty => {}
+                    },
+                    ProtectionDecision::Fire {
+                        used_catastrophic_override,
+                        ..
+                    } => {
+                        if used_catastrophic_override {
+                            seen_fire_cat = true;
+                        } else {
+                            seen_fire_std = true;
+                        }
+                        if c_bribe == policy_cap {
+                            seen_fire_eq_cap = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            seen_reasons.iter().all(|&x| x),
+            "missed suppress reason: {seen_reasons:?}"
+        );
+        assert!(seen_fire_std && seen_fire_cat && seen_fire_eq_cap);
     }
 }
