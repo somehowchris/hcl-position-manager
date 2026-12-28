@@ -790,7 +790,7 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     readonly baseActiveId: string | null;
     readonly nodeId: string | null;
     readonly focusIdx: number | null;
-  }>({ baseActiveId: activeNodeId, nodeId: null, focusIdx: null });
+  } | null>(null);
   const nodeRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const bundleRefs = useRef<Map<number, SVGGElement>>(new Map());
   const baseEdgeRefs = useRef<Array<SVGGElement | null>>([]);
@@ -835,7 +835,16 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
     return arr;
   }, [graph, layout, nodeIndexById]);
 
-  const useLocal = localSelection.baseActiveId === activeNodeId;
+  const isLocalSelectionStale =
+    localSelection !== null &&
+    (localSelection.baseActiveId !== activeNodeId ||
+      (localSelection.nodeId !== null &&
+        (!graph || !hasGraphNode(graph, localSelection.nodeId))));
+  if (isLocalSelectionStale) {
+    setLocalSelection(null);
+  }
+
+  const useLocal = localSelection !== null && !isLocalSelectionStale;
   const requestedSelectedId =
     useLocal && localSelection.nodeId !== null ? localSelection.nodeId : activeNodeId;
 
@@ -849,14 +858,20 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
   const focusedIndex = useMemo(() => {
     if (!layout || layout.nodes.length === 0) return 0;
     if (useLocal && localSelection.focusIdx !== null) {
-      return Math.max(0, Math.min(layout.nodes.length - 1, localSelection.focusIdx));
+      const clamped = Math.max(0, Math.min(layout.nodes.length - 1, localSelection.focusIdx));
+      if (
+        localSelection.nodeId === null ||
+        layout.nodes[clamped]?.node.id === localSelection.nodeId
+      ) {
+        return clamped;
+      }
     }
     if (effectiveSelectedId) {
       const idx = nodeIndexById.get(effectiveSelectedId);
       if (idx !== undefined) return idx;
     }
     return 0;
-  }, [layout, useLocal, localSelection.focusIdx, effectiveSelectedId, nodeIndexById]);
+  }, [layout, useLocal, localSelection, effectiveSelectedId, nodeIndexById]);
 
   const sparseRelations = useMemo(
     () => (graph ? computeSparseNodeRelations(graph, effectiveSelectedId) : null),
@@ -1160,6 +1175,61 @@ export const LiveDependencyGraph = React.memo(function LiveDependencyGraph({
 
     const prev = appliedDomRef.current;
     if (!prev || prev.layout !== layout) {
+      // React reuses keyed DOM leaves across layout refreshes and skips writing props whose
+      // React-tracked values match the previous React render, even when earlier imperative
+      // selection updates mutated the live DOM. Reconcile any drifted attributes in place.
+      nodeRefs.current.length = layout.nodes.length;
+      for (let lIdx = 0; lIdx < layout.nodes.length; lIdx += 1) {
+        const btn = nodeRefs.current[lIdx];
+        if (!btn) continue;
+        const expectedRelation = getSparseNodeRelation(
+          sparseRelations,
+          layout.nodes[lIdx]!.node.id,
+        );
+        if (btn.dataset.relation !== expectedRelation) {
+          btn.dataset.relation = expectedRelation;
+        }
+        if (expectedRelation === "selected") {
+          if (btn.getAttribute("aria-current") !== "true") {
+            btn.setAttribute("aria-current", "true");
+          }
+        } else if (btn.hasAttribute("aria-current")) {
+          btn.removeAttribute("aria-current");
+        }
+        const expectedTabIndex = lIdx === focusedIndex ? 0 : -1;
+        if (btn.tabIndex !== expectedTabIndex) {
+          btn.tabIndex = expectedTabIndex;
+        }
+      }
+
+      if (edgeIndex) {
+        baseEdgeRefs.current.length = edgeIndex.unselectedVisible.length;
+        for (let slot = 0; slot < edgeIndex.unselectedVisible.length; slot += 1) {
+          const el = baseEdgeRefs.current[slot];
+          if (!el) continue;
+          const expectedEdgeRel = getSparseEdgeRelation(
+            sparseRelations,
+            edgeIndex.unselectedVisible[slot]!.routed.edge.id,
+          );
+          if (el.dataset.relation !== expectedEdgeRel) {
+            el.dataset.relation = expectedEdgeRel;
+          }
+        }
+      } else {
+        baseEdgeRefs.current.length = 0;
+      }
+
+      for (let bIdx = 0; bIdx < layout.bundles.length; bIdx += 1) {
+        const bid = layout.bundles[bIdx]!.bundle.bundle_id;
+        const el = bundleRefs.current.get(bid);
+        if (!el) continue;
+        const expectedSelected =
+          selectedBundleIds !== null && selectedBundleIds.has(bid) ? "true" : "false";
+        if (el.dataset.selected !== expectedSelected) {
+          el.dataset.selected = expectedSelected;
+        }
+      }
+
       appliedDomRef.current = {
         layout,
         sparse: sparseRelations,
