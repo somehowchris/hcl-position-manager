@@ -49,7 +49,15 @@ import type {
   ReviewDeskData,
 } from "@/lib/api/types";
 import { advanceClock, clockSample, hasCertificate, hasVerifiedEvidence, type ClockSample } from "@/lib/domain/certificate";
-import { onWorkbenchEvent } from "@/lib/api/sse-store";
+import {
+  evictLatestReviewCache,
+  fetchLatestReviewFresh,
+  getReviewCacheVersion,
+  hydrateLatestReviewCache,
+  reconcileInitialLatestReview,
+  subscribeReviewInvalidation,
+  type ReviewClockAnchor,
+} from "@/lib/api/workbenchCache";
 import { deriveVerdict } from "@/lib/domain/deriveVerdict";
 import { RISK_THRESHOLDS, computeCeilBpsFromDecimals } from "@/lib/domain/riskThresholds";
 import type { StatusGlyphState } from "@/lib/domain/glyphForState";
@@ -91,12 +99,15 @@ interface ReviewIdentity {
 }
 
 export interface ReviewDeskViewProps {
-  readonly initialResult: ApiResult<LatestReviewPayload>;
+  readonly initialResult: ApiResult<LatestReviewPayload> | null;
   readonly expectedReview?: ReviewIdentity;
 }
 
-function selectReview(result: ApiResult<LatestReviewPayload>, expected?: ReviewIdentity): ReviewDeskData | null {
-  if (!result.ok || !result.data.review) return null;
+function selectReview(
+  result: ApiResult<LatestReviewPayload> | null,
+  expected?: ReviewIdentity,
+): ReviewDeskData | null {
+  if (!result || !result.ok || !result.data.review) return null;
   const review = result.data.review;
   if (!expected) return review;
   return expected.planId && expected.executionId &&
@@ -140,7 +151,43 @@ function digestGroups(digest: string): { readonly prefix: string; readonly group
 export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskViewProps) {
   const { locale, t } = usePreferences();
   const mobileDockRef = useRef<HTMLDivElement>(null);
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload>>(initialResult);
+  const [initialMountState] = useState<{
+    readonly result: ApiResult<LatestReviewPayload> | null;
+    readonly anchor: ReviewClockAnchor | null;
+    readonly synced: boolean;
+    readonly initialNowSecs: number;
+  }>(() => {
+    const reconciled = reconcileInitialLatestReview(initialResult);
+    const matchesExpected =
+      !expectedReview || selectReview(reconciled.result, expectedReview) !== null;
+
+    if (!reconciled.shouldFetch && reconciled.clockAnchor !== null && matchesExpected) {
+      const nowMs = advanceClock(
+        reconciled.clockAnchor.serverMs / 1000,
+        reconciled.clockAnchor.start,
+        clockSample(),
+      );
+      return {
+        result: reconciled.result,
+        anchor: reconciled.clockAnchor,
+        synced: true,
+        initialNowSecs: Math.floor(nowMs / 1000),
+      };
+    }
+
+    if (reconciled.result !== null && (matchesExpected || reconciled.result === initialResult)) {
+      return {
+        result: reconciled.result,
+        anchor: null,
+        synced: false,
+        initialNowSecs: reconciled.result.ok ? reconciled.result.data.serverUnixSecs : 0,
+      };
+    }
+
+    return { result: null, anchor: null, synced: false, initialNowSecs: 0 };
+  });
+
+  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(initialMountState.result);
   const [comparatorTab, setComparatorTab] = useState<"bridge" | "sankey">("bridge");
   const [unwindMode, setUnwindMode] = useState<"solo" | "joint">("solo");
   const [digestMatched, setDigestMatched] = useState(false);
@@ -162,11 +209,11 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     expiresAtUnixSecs: null,
   });
 
-  const initialServerSecs = initialResult.ok ? initialResult.data.serverUnixSecs : 0;
+  const initialServerSecs = initialMountState.initialNowSecs;
   const [clockStore] = useState(() => createReviewClockStore(initialServerSecs));
   const [, setExpiryTick] = useState(0);
-  const [synced, setSynced] = useState(false);
-  const clock = useRef<{ start: ClockSample; serverMs: number; key: string | null } | null>(null);
+  const [synced, setSynced] = useState(initialMountState.synced);
+  const clock = useRef<ReviewClockAnchor | null>(initialMountState.anchor);
   const expiresAtRef = useRef<number | null>(null);
   const lastClockExpiredRef = useRef(false);
   const rescheduleClockRef = useRef<(() => void) | null>(null);
@@ -210,14 +257,19 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
 
   const refreshReview = useCallback(async () => {
     const id = ++refreshId.current;
+    generation.current++;
+    setSynced(false);
     const start = clockSample();
-    const fresh = await fetchLatestReview();
+    const { result: fresh, version } = await fetchLatestReviewFresh(fetchLatestReview);
     if (id !== refreshId.current) return;
     const next = selectReview(fresh, expectedReview);
     const key = next ? exportCacheKey(next) : null;
     const nextExpiry = next?.certificateExpiresAtUnixSecs ?? null;
     expiresAtRef.current = nextExpiry;
-    if (fresh.ok) observeClock(key, fresh.data.serverUnixSecs, start, nextExpiry);
+    if (fresh.ok) {
+      observeClock(key, fresh.data.serverUnixSecs, start, nextExpiry);
+      hydrateLatestReviewCache(fresh, clock.current, version);
+    }
     setResult(fresh);
     setSynced(true);
   }, [expectedReview, observeClock]);
@@ -230,18 +282,20 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
       setExportNotice(null);
       void refreshReview();
     };
-    invalidate();
-    const unsubscribe = onWorkbenchEvent("simulation.completed", invalidate);
+    if (!initialMountState.synced) {
+      invalidate();
+    }
+    const unsubscribe = subscribeReviewInvalidation(invalidate);
     return () => {
       refreshId.current++;
       unsubscribe();
     };
-  }, [refreshReview, initialResult]);
+  }, [refreshReview, initialMountState.synced]);
 
   const review = selectReview(result, expectedReview);
   const currentExportKey = review ? exportCacheKey(review) : null;
   const expiresAt = review?.certificateExpiresAtUnixSecs ?? null;
-  const evidenceReady = review !== null && result.ok && result.source === "live" &&
+  const evidenceReady = review !== null && result !== null && result.ok && result.source === "live" &&
     result.data.status === "ready" && result.data.passed && result.data.signable && hasVerifiedEvidence(review);
 
   const clockExpired = expiresAt !== null && clockStore.getSnapshot() >= expiresAt;
@@ -281,8 +335,8 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     };
   }, [synced, expiresAt, readClock, syncClockStore, result]);
 
-  const isDemo = result.ok && result.source === "demo";
-  const isPreviewOffline = result.ok && result.data.status === "preview_offline";
+  const isDemo = Boolean(result?.ok && result.source === "demo");
+  const isPreviewOffline = Boolean(result?.ok && result.data.status === "preview_offline");
   const isPreviewOnly = isDemo || isPreviewOffline;
 
   const verdictClockSecs = expiresAt === null ? 0 : clockExpired ? expiresAt : expiresAt - 1;
@@ -441,17 +495,21 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     ) {
       // A different tab can supersede the simulation while this receipt is
       // open. Re-read the authoritative evidence before reusing its JSON.
+      const version = getReviewCacheVersion();
       const started = clockSample();
       const fresh = await fetchLatestReview();
       if (!gateStillOpenFor(key, attempt)) return null;
       const latest = selectReview(fresh, expectedReview);
-      if (fresh.ok) {
+      if (fresh.ok && fresh.source === "live") {
         observeClock(
           latest ? exportCacheKey(latest) : null,
           fresh.data.serverUnixSecs,
           started,
           latest?.certificateExpiresAtUnixSecs ?? null,
         );
+        hydrateLatestReviewCache(fresh, clock.current, version);
+      } else {
+        evictLatestReviewCache();
       }
       if (!fresh.ok || fresh.source !== "live" || fresh.data.status !== "ready" ||
           !fresh.data.passed || !fresh.data.signable || !latest || exportCacheKey(latest) !== key ||
@@ -641,6 +699,16 @@ export function ReviewDeskView({ initialResult, expectedReview }: ReviewDeskView
     () => (review ? review.guards.filter((g) => g.status === "pass").length : 0),
     [review],
   );
+
+  if (!result) {
+    return (
+      <div
+        key="review-loading"
+        className="workbench-content workbench-route-content"
+        aria-busy="true"
+      />
+    );
+  }
 
   // Fail-Closed HTTP 503 Offline State
   if (!result.ok) {

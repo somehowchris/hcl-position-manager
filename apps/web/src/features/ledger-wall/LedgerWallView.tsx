@@ -15,8 +15,7 @@
  *   virtualized body `role="rowgroup"` (`@tanstack/react-virtual`).
  */
 
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePreferences } from "@/components/providers/PreferencesProvider";
 import { StatusGlyph } from "@/components/glacier/StatusGlyph";
 import {
@@ -29,8 +28,13 @@ import {
   FigureStrip,
 } from "@/components/glacier/Surfaces";
 import { Amount } from "@/components/glacier/FinancialPrimitives";
-import { onWorkbenchEvent } from "@/lib/api/sse-store";
+import {
+  fetchPortfolioCached,
+  reconcileInitialPortfolio,
+  subscribePortfolioInvalidation,
+} from "@/lib/api/workbenchCache";
 import { useStableLedger } from "./useStableLedger";
+import { VirtualizedFleetGrid, type LedgerSortKey } from "./VirtualizedFleetGrid";
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import type { ApiResult, FleetPositionRow, PortfolioData } from "@/lib/api/types";
 import {
@@ -41,47 +45,15 @@ import {
 import { humanizeIdentifier } from "@/lib/format/evm";
 import type { MessageKey } from "@/lib/i18n/messages";
 import { FleetGapMap } from "./FleetGapMap";
-import { FleetLedgerRow } from "./FleetLedgerRow";
 import "./ledger-wall.css";
 
-type SortKey = "markBase" | "exitBase" | "gapBps" | "accruedYieldBps" | "label";
+type SortKey = LedgerSortKey;
 type RiskBand = FleetPositionRow["riskBand"];
 
 /** Query token that selects exactly the exception queue population. */
 const EXCEPTION_TOKEN = "needs:review";
 const SSE_COALESCE_WINDOW_MS = 600;
 const SSE_TRAILING_DEBOUNCE_MS = 220;
-
-const WIDE_LEDGER_QUERY = "(min-width: 80rem)";
-const COARSE_POINTER_QUERY = "(pointer: coarse)";
-
-function subscribeWideLedger(listener: () => void) {
-  const media = window.matchMedia(WIDE_LEDGER_QUERY);
-  media.addEventListener("change", listener);
-  return () => media.removeEventListener("change", listener);
-}
-
-function wideLedgerSnapshot() {
-  return window.matchMedia(WIDE_LEDGER_QUERY).matches;
-}
-
-function serverWideLedgerSnapshot() {
-  return true;
-}
-
-function subscribeCoarsePointer(listener: () => void) {
-  const media = window.matchMedia(COARSE_POINTER_QUERY);
-  media.addEventListener("change", listener);
-  return () => media.removeEventListener("change", listener);
-}
-
-function coarsePointerSnapshot() {
-  return window.matchMedia(COARSE_POINTER_QUERY).matches;
-}
-
-function serverCoarsePointerSnapshot() {
-  return false;
-}
 
 const SEVERITY_RANK: Record<RiskBand, number> = {
   critical: 0,
@@ -106,10 +78,6 @@ const REASON_KEYS: Record<string, MessageKey> = {
   exit_friction_band: "fleet.reason.exit_friction_band",
   health_factor_low: "fleet.reason.health_factor_low",
 };
-
-/** Ledger grid template (style-driven so Chain / protocol never clips; no arbitrary classes). */
-const GRID_TEMPLATE =
-  "minmax(13rem, 3fr) minmax(10.5rem, 2fr) minmax(7rem, 1.5fr) minmax(7.5rem, 1.6fr) minmax(4.5rem, 0.8fr) minmax(6.5rem, 1fr) minmax(6rem, 0.9fr)";
 
 function rowReasons(row: FleetPositionRow): readonly string[] {
   return row.reasonCodes ?? [];
@@ -195,23 +163,26 @@ function matchesIndexedRow(entry: IndexedFleetRow, matchers: readonly QueryToken
 }
 
 export interface LedgerWallViewProps {
-  readonly initialResult: ApiResult<PortfolioData>;
+  readonly initialResult: ApiResult<PortfolioData> | null;
 }
 
 export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
   const { locale, t } = usePreferences();
-  const [result, setResult] = useState<ApiResult<PortfolioData>>(initialResult);
+  const [initialResolved] = useState(() => reconcileInitialPortfolio(initialResult));
+  const [result, setResult] = useState<ApiResult<PortfolioData> | null>(initialResolved.result);
   const [search, setSearch] = useState("");
   const [chainFilter, setChainFilter] = useState("all");
   const [protocolFilter, setProtocolFilter] = useState("all");
   const [riskFilter, setRiskFilter] = useState("all");
-  const [sortKey, setSortKey] = useState<SortKey>("exitBase");
-  const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
+  const [sort, setSort] = useState<{ readonly key: SortKey; readonly dir: "desc" | "asc" }>({
+    key: "exitBase",
+    dir: "desc",
+  });
+  const sortKey = sort.key;
+  const sortDir = sort.dir;
   const [selectedPositionId, setSelectedPositionId] = useState<string | null>(null);
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
-  const gridId = useId();
 
-  const scrollParentRef = useRef<HTMLDivElement | null>(null);
   const ledgerRef = useRef<HTMLSpanElement | null>(null);
 
   const requestId = useRef(0);
@@ -223,7 +194,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   const refresh = useCallback(async () => {
     const id = ++requestId.current;
-    const fresh = await fetchPortfolioPositions();
+    const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
     if (mountedRef.current && id === requestId.current) {
       setResult(fresh);
     }
@@ -248,7 +219,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     lastSseStartRef.current = performance.now();
     const id = ++requestId.current;
     try {
-      const fresh = await fetchPortfolioPositions();
+      const fresh = await fetchPortfolioCached(fetchPortfolioPositions);
       if (mountedRef.current && id === requestId.current) {
         setResult(fresh);
       }
@@ -300,11 +271,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   useEffect(() => {
     mountedRef.current = true;
-    // Skip redundant mount refetch when SSR already delivered a live snapshot (matches ScoreEditorView).
-    if (!(initialResult.ok && initialResult.source === "live")) {
+    if (initialResolved.shouldFetch) {
       void refresh();
     }
-    const unsubscribe = onWorkbenchEvent("portfolio.updated", scheduleSseRefresh);
+    const unsubscribe = subscribePortfolioInvalidation(scheduleSseRefresh);
     return () => {
       mountedRef.current = false;
       requestId.current++;
@@ -314,11 +284,11 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       }
       unsubscribe();
     };
-  }, [initialResult, refresh, scheduleSseRefresh]);
+  }, [initialResolved.shouldFetch, refresh, scheduleSseRefresh]);
 
-  const isDemo = result.ok && result.source === "demo";
-  const allRows = useMemo(() => (result.ok ? result.data.fleetRows : []), [result]);
-  const baseCurrency = result.ok ? result.data.baseCurrency : "USDC";
+  const isDemo = Boolean(result?.ok && result.source === "demo");
+  const allRows = useMemo(() => (result?.ok ? result.data.fleetRows : []), [result]);
+  const baseCurrency = result?.ok ? result.data.baseCurrency : "USDC";
 
   // Precompute lowercase search haystacks, chain slugs, and exception flags ONCE per snapshot.
   const { indexedRows, hasNonAsciiLabels } = useMemo(() => {
@@ -440,74 +410,30 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
 
   // A filter can temporarily hide the chosen ID. The visible grid starts at its first row and
   // restores the remembered position when it is shown again, until the operator picks another.
-  const isWideLedger = useSyncExternalStore(
-    subscribeWideLedger,
-    wideLedgerSnapshot,
-    serverWideLedgerSnapshot,
-  );
-  const isCoarsePointer = useSyncExternalStore(
-    subscribeCoarsePointer,
-    coarsePointerSnapshot,
-    serverCoarsePointerSnapshot,
-  );
   const selectedIndex =
     selectedPositionId !== null ? (rowIndexById.get(selectedPositionId) ?? -1) : -1;
   const activeRowIndex = selectedIndex < 0 && filteredRows.length > 0 ? 0 : selectedIndex;
   const activeRow = filteredRows[activeRowIndex];
-  const rowId = useCallback(
-    (positionId: string) => `${gridId}-${encodeURIComponent(positionId)}`,
-    [gridId],
+  const activeRowIdRef = useRef<string | undefined>(activeRow?.positionId);
+  activeRowIdRef.current = activeRow?.positionId;
+
+  const handleSort = useCallback((key: SortKey) => {
+    setSelectedPositionId((prev) => prev ?? activeRowIdRef.current ?? null);
+    setSort((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: "desc" },
+    );
+  }, []);
+
+  const clearPendingFocus = useCallback(() => {
+    setPendingFocusId(null);
+  }, []);
+
+  const hasPendingFocusTarget = useMemo(
+    () => (pendingFocusId ? allRows.some((row) => row.positionId === pendingFocusId) : false),
+    [allRows, pendingFocusId],
   );
-  const rowVirtualizer = useVirtualizer({
-    count: filteredRows.length,
-    getScrollElement: () => scrollParentRef.current,
-    getItemKey: (index) => filteredRows[index]?.positionId ?? index,
-    estimateSize: () => (isWideLedger ? (isCoarsePointer ? 48 : 40) : 134),
-    rangeExtractor: (range) => {
-      const indexes = defaultRangeExtractor(range);
-      if (activeRowIndex < 0 || indexes.includes(activeRowIndex)) return indexes;
-      return [...indexes, activeRowIndex].sort((a, b) => a - b);
-    },
-    scrollPaddingStart: 42,
-    overscan: 10,
-  });
-  const virtualRows = rowVirtualizer.getVirtualItems();
-  const activeRowMounted = virtualRows.some((row) => row.index === activeRowIndex);
-
-  useEffect(() => {
-    rowVirtualizer.measure();
-  }, [isWideLedger, isCoarsePointer, rowVirtualizer]);
-
-  useEffect(() => {
-    if (activeRowIndex >= 0) rowVirtualizer.scrollToIndex(activeRowIndex, { align: "auto" });
-  }, [activeRowIndex, rowVirtualizer]);
-
-  const handleSort = (key: SortKey) => {
-    if (selectedPositionId === null && activeRow) setSelectedPositionId(activeRow.positionId);
-    if (sortKey === key) {
-      setSortDir((prev) => (prev === "desc" ? "asc" : "desc"));
-    } else {
-      setSortKey(key);
-      setSortDir("desc");
-    }
-  };
-
-  const handleTableKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
-    if (ev.target !== ev.currentTarget || activeRowIndex < 0) return;
-    let index = activeRowIndex;
-    switch (ev.key) {
-      case "ArrowDown": index = Math.min(filteredRows.length - 1, index + 1); break;
-      case "ArrowUp": index = Math.max(0, index - 1); break;
-      case "Home": index = 0; break;
-      case "End": index = filteredRows.length - 1; break;
-      default: return;
-    }
-    const row = filteredRows[index];
-    if (!row) return;
-    ev.preventDefault();
-    setSelectedPositionId(row.positionId);
-    rowVirtualizer.scrollToIndex(index, { align: "auto" });
-  };
 
   const applyExceptionFilter = () => {
     setSearch(EXCEPTION_TOKEN);
@@ -535,30 +461,20 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     [selectPosition],
   );
 
-  const handleSelectLedgerRow = useCallback((positionId: string) => {
-    setSelectedPositionId(positionId);
-    scrollParentRef.current?.focus({ preventScroll: true });
-  }, []);
-
-  useEffect(() => {
-    if (!pendingFocusId) return;
-    if (!allRows.some((row) => row.positionId === pendingFocusId)) {
-      setPendingFocusId(null);
-      return;
-    }
-    if (activeRow?.positionId !== pendingFocusId || !activeRowMounted) return;
-    const grid = scrollParentRef.current;
-    rowVirtualizer.scrollToIndex(activeRowIndex, { align: "center" });
-    grid?.scrollIntoView({ block: "start" });
-    grid?.focus({ preventScroll: true });
-    setPendingFocusId(null);
-  }, [activeRow, activeRowIndex, activeRowMounted, allRows, pendingFocusId, rowVirtualizer]);
-
   const reasonText = (code: string): string => {
     const key = REASON_KEYS[code];
     return key ? t(key) : humanizeIdentifier(code);
   };
 
+  if (!result) {
+    return (
+      <div
+        key="fleet-loading"
+        className="workbench-content workbench-route-content"
+        aria-busy="true"
+      />
+    );
+  }
   if (!result.ok) {
     return (
       <div key="fleet-offline" className="workbench-content workbench-route-content space-y-6">
@@ -592,12 +508,6 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
       : t("fleet.fig.gapUnassessed");
   const exceptionTotal = allExceptions.length;
   const isExceptionFilter = search.trim().toLowerCase() === EXCEPTION_TOKEN;
-
-  const sortIndicator = (key: SortKey) =>
-    sortKey === key ? <span aria-hidden="true">{sortDir === "desc" ? " ↓" : " ↑"}</span> : null;
-  const ariaSort = (key: SortKey): "ascending" | "descending" | "none" =>
-    sortKey === key ? (sortDir === "desc" ? "descending" : "ascending") : "none";
-
   const bandInkClass = (band: RiskBand) =>
     band === "critical"
       ? "text-garnet-ink"
@@ -935,97 +845,23 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             </p>
           )}
           {/* The selected row stays mounted as the grid's virtual focus target. */}
-          <div
-            ref={scrollParentRef}
-            tabIndex={0}
-            role="grid"
-            aria-label={t("fleet.gridLabel")}
-            aria-rowcount={filteredRows.length + 1}
-            aria-colcount={7}
-            aria-activedescendant={activeRowMounted && activeRow ? rowId(activeRow.positionId) : undefined}
-            data-testid="fleet-virtual-list"
-            onPointerEnter={() => setOver(true)}
-            onPointerLeave={() => setOver(false)}
-            onFocus={() => setFocused(true)}
-            onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
-            onKeyDown={handleTableKeyDown}
-            className="portfolio-ledger overflow-auto scroll-mt-16 border-t border-rule focus-visible:outline-signal-ink"
-            style={{ height: "max(24rem, calc(100dvh - 18rem))", "--ledger-columns": GRID_TEMPLATE } as React.CSSProperties}
-          >
-            <div role="rowgroup" className="portfolio-ledger-head sticky top-0 z-10 border-b border-rule">
-              <div
-                role="row"
-                aria-rowindex={1}
-                className="portfolio-ledger-columns grid items-center px-4 py-2 type-th"
-              >
-                <div role="columnheader" aria-label={t("fleet.col.position")} aria-sort={ariaSort("label")}>
-                  <button type="button" onClick={() => handleSort("label")} className="portfolio-ledger-sort-btn hover:text-ink">
-                    {t("fleet.col.position")}
-                    {sortIndicator("label")}
-                  </button>
-                </div>
-                <div role="columnheader">{t("fleet.col.chainProtocol")}</div>
-                <div role="columnheader" aria-label={`${t("fleet.col.mark")} (${baseCurrency})`} aria-sort={ariaSort("markBase")} className="text-end">
-                  <button type="button" onClick={() => handleSort("markBase")} className="portfolio-ledger-sort-btn hover:text-ink">
-                    {t("fleet.col.mark")} ({baseCurrency})
-                    {sortIndicator("markBase")}
-                  </button>
-                </div>
-                <div role="columnheader" aria-label={`${t("fleet.col.exit")} (${baseCurrency})`} aria-sort={ariaSort("exitBase")} className="text-end">
-                  <button type="button" onClick={() => handleSort("exitBase")} className="portfolio-ledger-sort-btn hover:text-ink">
-                    {t("fleet.col.exit")}
-                    {sortIndicator("exitBase")}
-                  </button>
-                </div>
-                <div role="columnheader" aria-label={t("fleet.col.gap")} aria-sort={ariaSort("gapBps")} className="text-end">
-                  <button type="button" onClick={() => handleSort("gapBps")} className="portfolio-ledger-sort-btn hover:text-ink">
-                    {t("fleet.col.gap")}
-                    {sortIndicator("gapBps")}
-                  </button>
-                </div>
-                <div role="columnheader" aria-label={t("fleet.col.yield")} aria-sort={ariaSort("accruedYieldBps")} className="text-end">
-                  <button
-                    type="button"
-                    title={t("fleet.col.yieldHint")}
-                    onClick={() => handleSort("accruedYieldBps")}
-                    className="portfolio-ledger-sort-btn hover:text-ink"
-                  >
-                    {t("fleet.col.yield")}
-                    {sortIndicator("accruedYieldBps")}
-                  </button>
-                </div>
-                <div role="columnheader" className="text-end">
-                  {t("fleet.col.risk")}
-                </div>
-              </div>
-            </div>
-
-            <div
-              role="rowgroup"
-              style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}
-              className="min-w-0"
-            >
-              {virtualRows.map((vRow) => {
-                const row = filteredRows[vRow.index];
-                if (!row) return null;
-                return (
-                  <FleetLedgerRow
-                    key={row.positionId}
-                    row={row}
-                    rowDomId={rowId(row.positionId)}
-                    virtualIndex={vRow.index}
-                    startY={vRow.start}
-                    isActive={vRow.index === activeRowIndex}
-                    baseCurrency={baseCurrency}
-                    locale={locale}
-                    t={t}
-                    measureRef={isWideLedger ? undefined : rowVirtualizer.measureElement}
-                    onSelectRow={handleSelectLedgerRow}
-                  />
-                );
-              })}
-            </div>
-          </div>
+          <VirtualizedFleetGrid
+            filteredRows={filteredRows}
+            activeRowIndex={activeRowIndex}
+            activeRow={activeRow}
+            baseCurrency={baseCurrency}
+            locale={locale}
+            t={t}
+            sortKey={sortKey}
+            sortDir={sortDir}
+            onSort={handleSort}
+            onSelectPositionId={setSelectedPositionId}
+            onOverChange={setOver}
+            onFocusedChange={setFocused}
+            pendingFocusId={pendingFocusId}
+            hasPendingFocusTarget={hasPendingFocusTarget}
+            onClearPendingFocus={clearPendingFocus}
+          />
         </EditorialSheet>
       </div>
     </div>
