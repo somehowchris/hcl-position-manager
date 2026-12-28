@@ -1215,6 +1215,9 @@ fn resize_page(
     let len = u32::try_from(replacement_len).map_err(|_| invalid_row())?;
     let new_end = page.start.checked_add(len).ok_or_else(invalid_row)?;
     let old_end = page.start.checked_add(page.len).ok_or_else(invalid_row)?;
+    if old_end == new_end {
+        return Ok(start..end);
+    }
     for (other_row, other) in pages.iter_mut().enumerate() {
         if other_row == row {
             other.len = len;
@@ -1276,6 +1279,7 @@ impl ExtendedPoolDelta {
         snapshot.bump_state_revision();
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "orders before and after values by replay direction"
@@ -3148,18 +3152,79 @@ fn commit_native_clmm_batch_plan(
     }
 }
 
-/// Atomic sequential fallback used when any `PoolId` appears more than once in `deltas`
-/// (chained `A -> B -> C` transitions). Rolls back all previously applied deltas on mid-batch
-/// error so `snapshot` remains untouched.
-fn apply_extended_pool_deltas_sequential_atomic(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainedPageKind {
+    None,
+    DiscreteBin,
+    NativeClmm,
+}
+
+struct ChainedPoolTrack {
+    row: usize,
+    initial_page_len: usize,
+    last_idx: usize,
+    last_write_idx: Option<usize>,
+    last_active_after: bool,
+    page_kind: ChainedPageKind,
+}
+
+#[inline]
+fn state_matches_after_write(
+    prev_target: &ExtendedPoolState,
+    expected: &ExtendedPoolState,
+    snapshot: &PoolSnapshot,
+    row: usize,
+) -> bool {
+    match (prev_target, expected) {
+        (ExtendedPoolState::NativeClmm(prev), ExtendedPoolState::NativeClmm(exp)) => {
+            let eff_fee_otz = if snapshot.uni_v3.fee_otz_ppm.get(row).is_none() {
+                prev.fee_ppm
+            } else {
+                prev.fee_otz_ppm
+            };
+            let eff_ambient = if snapshot.uni_v3.ambient_liq.get(row).is_none() {
+                0
+            } else {
+                prev.ambient_liq
+            };
+            prev.sqrt_price == exp.sqrt_price
+                && prev.tick == exp.tick
+                && prev.liquidity == exp.liquidity
+                && eff_ambient == exp.ambient_liq
+                && prev.fee_ppm == exp.fee_ppm
+                && eff_fee_otz == exp.fee_otz_ppm
+                && prev.protocol_fees == exp.protocol_fees
+                && prev.protocol_take == exp.protocol_take
+                && prev.tick_spacing == exp.tick_spacing
+                && prev.coverage == exp.coverage
+                && prev.ticks == exp.ticks
+        }
+        _ => prev_target == expected,
+    }
+}
+
+/// Atomic `O(T + P)` batch applier for chained duplicate-`PoolId` transitions (`A -> B -> C`).
+///
+/// Phase 1 validates every transition in strict replay order without mutating `snapshot` (so any
+/// mid-batch mismatch leaves `snapshot` completely untouched with zero rollback work). Phase 2
+/// collapses per-pool tick/bin page updates to each unique pool's final state in a single
+/// two-sweep compaction while replaying O(1) scalar/optional-column writes in exact step order so
+/// intermediate optional-column materializations match sequential replay bit-for-bit.
+#[expect(
+    clippy::too_many_lines,
+    reason = "atomic read-only chain validation followed by collapsed O(T + P) page compaction and step-ordered scalar writes"
+)]
+fn apply_extended_pool_deltas_chained_batch(
     snapshot: &mut PoolSnapshot,
     deltas: &[ExtendedPoolDelta],
     direction: ExtendedDeltaDirection,
 ) -> Result<(), IndexerError> {
-    let reverse = matches!(direction, ExtendedDeltaDirection::Reverse);
-    let empty_before = previous_empty_columns(snapshot);
-    let mut applied = 0usize;
     let len = deltas.len();
+    let reverse = matches!(direction, ExtendedDeltaDirection::Reverse);
+    let mut chains: HashMap<PoolId, ChainedPoolTrack> = HashMap::with_capacity(len);
+    let mut unique_pools: Vec<PoolId> = Vec::with_capacity(len);
+
+    // Phase 1: strictly read-only chain validation across all steps before mutating `snapshot`.
     for step in 0..len {
         let idx = if reverse {
             len.saturating_sub(1).saturating_sub(step)
@@ -3169,26 +3234,268 @@ fn apply_extended_pool_deltas_sequential_atomic(
         let Some(delta) = deltas.get(idx) else {
             continue;
         };
-        if let Err(err) = delta.apply(snapshot, reverse) {
-            for undo_step in (0..applied).rev() {
-                let undo_idx = if reverse {
-                    len.saturating_sub(1).saturating_sub(undo_step)
-                } else {
-                    undo_step
+        let next = delta.next.as_ref().unwrap_or(&delta.previous);
+        let (expected, target, active_before, active_after) = if reverse {
+            (
+                next,
+                &delta.previous,
+                delta.active_after,
+                delta.active_before,
+            )
+        } else {
+            (
+                &delta.previous,
+                next,
+                delta.active_before,
+                delta.active_after,
+            )
+        };
+
+        match chains.entry(delta.pool) {
+            hashbrown::hash_map::Entry::Vacant(slot) => {
+                if snapshot.bitmaps.active_pools.contains(delta.pool.0) != active_before
+                    || !expected.matches_snapshot(snapshot, delta.pool)?
+                {
+                    return Err(PoolStateError::JournalIntegrity(format!(
+                        "extended AMM row or eligibility mismatch for pool {}",
+                        delta.pool.0,
+                    ))
+                    .into());
+                }
+                let changed = expected != target;
+                if changed {
+                    target.validate_target_write_preconditions(expected, snapshot, delta.pool)?;
+                }
+                let loc = snapshot.csr.locator(delta.pool).ok_or_else(invalid_row)?;
+                let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
+                let (initial_page_len, page_kind) = match expected {
+                    ExtendedPoolState::DiscreteBin { bins, .. } => {
+                        (bins.len(), ChainedPageKind::DiscreteBin)
+                    }
+                    ExtendedPoolState::NativeClmm(state) => {
+                        (state.ticks.len(), ChainedPageKind::NativeClmm)
+                    }
+                    _ => (0, ChainedPageKind::None),
                 };
-                if let Some(prev_delta) = deltas.get(undo_idx) {
-                    let _ = prev_delta.apply(snapshot, !reverse);
-                }
+                unique_pools.push(delta.pool);
+                slot.insert(ChainedPoolTrack {
+                    row,
+                    initial_page_len,
+                    last_idx: idx,
+                    last_write_idx: changed.then_some(idx),
+                    last_active_after: active_after,
+                    page_kind,
+                });
             }
-            for (index, clear_col) in optional_columns().into_iter().enumerate() {
-                if empty_before & (1u64 << index) != 0 {
-                    clear_col(snapshot);
+            hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                let track = entry.get_mut();
+                let prev_delta = deltas.get(track.last_idx).ok_or_else(invalid_row)?;
+                let prev_next = prev_delta.next.as_ref().unwrap_or(&prev_delta.previous);
+                let prev_target = if reverse {
+                    &prev_delta.previous
+                } else {
+                    prev_next
+                };
+                if track.last_active_after != active_before
+                    || !state_matches_after_write(prev_target, expected, snapshot, track.row)
+                {
+                    return Err(PoolStateError::JournalIntegrity(format!(
+                        "extended AMM row or eligibility mismatch for pool {}",
+                        delta.pool.0,
+                    ))
+                    .into());
                 }
+                let changed = expected != target;
+                if changed {
+                    target.validate_target_write_preconditions(expected, snapshot, delta.pool)?;
+                    track.last_write_idx = Some(idx);
+                }
+                track.last_idx = idx;
+                track.last_active_after = active_after;
             }
-            return Err(err);
         }
-        applied = applied.saturating_add(1);
     }
+
+    // Build collapsed O(T + P) in-place compaction plans (still strictly read-only!) using each
+    // unique pool's final bin/tick page length vs its initial snapshot length.
+    let mut bin_ops = Vec::new();
+    let mut clmm_ops = Vec::new();
+    for &pool in &unique_pools {
+        let Some(track) = chains.get(&pool) else {
+            continue;
+        };
+        let Some(final_idx) = track.last_write_idx else {
+            continue;
+        };
+        let Some(final_delta) = deltas.get(final_idx) else {
+            continue;
+        };
+        let final_target = if reverse {
+            &final_delta.previous
+        } else {
+            final_delta.next.as_ref().unwrap_or(&final_delta.previous)
+        };
+        if track.page_kind == ChainedPageKind::DiscreteBin
+            && let ExtendedPoolState::DiscreteBin { bins, .. } = final_target
+            && bins.len() != track.initial_page_len
+        {
+            bin_ops.push((track.row, final_idx, bins.len()));
+        } else if track.page_kind == ChainedPageKind::NativeClmm
+            && let ExtendedPoolState::NativeClmm(state) = final_target
+            && state.ticks.len() != track.initial_page_len
+        {
+            clmm_ops.push((track.row, final_idx, state.ticks.len()));
+        }
+    }
+
+    let bin_plan = if bin_ops.len() >= 2
+        && snapshot.discrete_bin.bins.bin_id.len() == snapshot.discrete_bin.bins.reserve_x.len()
+        && snapshot.discrete_bin.bins.bin_id.len() == snapshot.discrete_bin.bins.reserve_y.len()
+        && is_contiguous_extended_ranges(
+            &snapshot.discrete_bin.bin_page_range,
+            snapshot.discrete_bin.bins.bin_id.len(),
+        ) {
+        Some(prepare_extended_page_batch_plan(
+            &snapshot.discrete_bin.bin_page_range,
+            snapshot.discrete_bin.bins.bin_id.len(),
+            bin_ops,
+        )?)
+    } else {
+        None
+    };
+
+    let clmm_plan = if clmm_ops.len() >= 2
+        && snapshot.uni_v3.ticks.tick_idx.len() == snapshot.uni_v3.ticks.liquidity_net.len()
+        && snapshot.uni_v3.ticks.tick_idx.len() == snapshot.uni_v3.ticks.liquidity_gross.len()
+        && is_contiguous_extended_ranges(
+            &snapshot.uni_v3.tick_page_range,
+            snapshot.uni_v3.ticks.tick_idx.len(),
+        ) {
+        Some(prepare_extended_page_batch_plan(
+            &snapshot.uni_v3.tick_page_range,
+            snapshot.uni_v3.ticks.tick_idx.len(),
+            clmm_ops,
+        )?)
+    } else {
+        None
+    };
+
+    // Phase 2: commit collapsed page compactions first, then replay O(1) scalar/optional writes in
+    // exact step order, then commit remaining final bin/tick pages and active_pools bitmap once
+    // per unique pool.
+    let used_bin_batch = bin_plan.is_some();
+    if let Some(plan) = &bin_plan {
+        commit_discrete_bin_batch_plan(&mut snapshot.discrete_bin, plan, deltas, direction);
+    }
+    let used_clmm_batch = clmm_plan.is_some();
+    if let Some(plan) = &clmm_plan {
+        commit_native_clmm_batch_plan(&mut snapshot.uni_v3, plan, deltas, direction);
+    }
+
+    for step in 0..len {
+        let idx = if reverse {
+            len.saturating_sub(1).saturating_sub(step)
+        } else {
+            step
+        };
+        let Some(delta) = deltas.get(idx) else {
+            continue;
+        };
+        let next = delta.next.as_ref().unwrap_or(&delta.previous);
+        let (expected, target) = if reverse {
+            (next, &delta.previous)
+        } else {
+            (&delta.previous, next)
+        };
+        if expected == target {
+            continue;
+        }
+        let Some(track) = chains.get(&delta.pool) else {
+            continue;
+        };
+        match target {
+            ExtendedPoolState::DiscreteBin { .. } => {
+                target.write_discrete_bin_scalars(&mut snapshot.discrete_bin, track.row)?;
+            }
+            ExtendedPoolState::NativeClmm(tgt_clmm) => {
+                tgt_clmm.write_scalars(&mut snapshot.uni_v3, track.row)?;
+            }
+            _ => {
+                target.write(snapshot, delta.pool)?;
+            }
+        }
+    }
+
+    for &pool in &unique_pools {
+        let Some(track) = chains.get(&pool) else {
+            continue;
+        };
+        if let Some(final_idx) = track.last_write_idx
+            && let Some(final_delta) = deltas.get(final_idx)
+        {
+            let final_target = if reverse {
+                &final_delta.previous
+            } else {
+                final_delta.next.as_ref().unwrap_or(&final_delta.previous)
+            };
+            match final_target {
+                ExtendedPoolState::DiscreteBin { bins, .. } => {
+                    if bins.len() == track.initial_page_len {
+                        overwrite_discrete_bins_same_len(
+                            &mut snapshot.discrete_bin,
+                            track.row,
+                            bins,
+                        )?;
+                    } else if !used_bin_batch {
+                        replace_bins(&mut snapshot.discrete_bin, track.row, bins)?;
+                    }
+                }
+                ExtendedPoolState::NativeClmm(tgt_clmm) => {
+                    if tgt_clmm.ticks.len() == track.initial_page_len {
+                        overwrite_clmm_ticks_same_len(
+                            &mut snapshot.uni_v3,
+                            track.row,
+                            &tgt_clmm.ticks,
+                        )?;
+                    } else if !used_clmm_batch {
+                        let std::ops::Range { start, end } = resize_page(
+                            &mut snapshot.uni_v3.tick_page_range,
+                            track.row,
+                            tgt_clmm.ticks.len(),
+                        )?;
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .tick_idx
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.0)),
+                        );
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .liquidity_net
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.1)),
+                        );
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .liquidity_gross
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.2)),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if track.last_active_after {
+            snapshot.bitmaps.active_pools.insert(pool.0);
+        } else {
+            snapshot.bitmaps.active_pools.remove(pool.0);
+        }
+    }
+    snapshot.bump_state_revision();
     Ok(())
 }
 
@@ -3205,7 +3512,7 @@ fn apply_extended_pool_deltas_batch(
         return Ok(());
     }
     if has_duplicate_extended_pool_ids(deltas) {
-        return apply_extended_pool_deltas_sequential_atomic(snapshot, deltas, direction);
+        return apply_extended_pool_deltas_chained_batch(snapshot, deltas, direction);
     }
 
     let len = deltas.len();
@@ -4077,5 +4384,478 @@ mod extended_refresh_batch_tests {
             mk_clmm_delta(&base, PoolId(3), 60, vec![(0, 2, 2), (60, 3, 3)], act),
         ];
         assert_batch_vs_seq_parity(&base, &deltas, "non_contiguous_fallback");
+    }
+
+    #[test]
+    fn chained_multi_block_aba_optional_columns_and_same_net_len_parity() {
+        let mut base = build_mixed_snapshot(
+            &[
+                &[(10, 1, 2), (11, 3, 4)],
+                &[(20, 5, 6), (21, 7, 8)],
+                &[(30, 9, 10)],
+            ],
+            &[&[(0, 10, 10), (60, 20, 20)], &[(0, 30, 30)]],
+            1,
+        );
+        // Ensure optional columns start empty so A -> B -> A materialization parity is exercised.
+        base.discrete_bin.id_reference.clear();
+        base.uni_v3.fee_otz_ppm.clear();
+        base.uni_v3.ambient_liq.clear();
+
+        let mut sim = base.clone();
+        let act = ActiveAfter::Active;
+        let inact = ActiveAfter::Inactive;
+
+        // Step 1: Pool 0 grows 2 -> 4 and sets optional `id_reference = 42`.
+        let mut d0_1 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            11,
+            vec![(10, 11, 12), (11, 13, 14), (12, 15, 16), (13, 17, 18)],
+            inact,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = d0_1.next.as_mut() {
+            *id_reference = 42;
+        }
+        assert!(d0_1.apply(&mut sim, false).is_ok());
+
+        // Pool 1 grows 2 -> 3.
+        let d1_1 = mk_bin_delta(
+            &sim,
+            PoolId(1),
+            21,
+            vec![(20, 50, 60), (21, 70, 80), (22, 90, 100)],
+            act,
+        );
+        assert!(d1_1.apply(&mut sim, false).is_ok());
+
+        // CLMM Pool 3 grows 2 -> 3.
+        let d3_1 = mk_clmm_delta(
+            &sim,
+            PoolId(3),
+            60,
+            vec![(0, 11, 11), (60, 22, 22), (120, 33, 33)],
+            act,
+        );
+        assert!(d3_1.apply(&mut sim, false).is_ok());
+
+        // CLMM Pool 4 grows 1 -> 2.
+        let d4_1 = mk_clmm_delta(&sim, PoolId(4), 60, vec![(0, 40, 40), (60, 50, 50)], act);
+        assert!(d4_1.apply(&mut sim, false).is_ok());
+
+        // NativeV2 Pool 5 updates twice.
+        let d5_1 = mk_v2_delta(&sim, PoolId(5), 111, 222);
+        assert!(d5_1.apply(&mut sim, false).is_ok());
+
+        // Step 2: Pool 0 returns to 2 bins (initial_page_len == final_len!) and `id_reference = 0`
+        // (A -> B -> A optional column materialization!) and toggles back to Active.
+        let mut d0_2 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            12,
+            vec![(10, 99, 100), (11, 101, 102)],
+            act,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = d0_2.next.as_mut() {
+            *id_reference = 0;
+        }
+        assert!(d0_2.apply(&mut sim, false).is_ok());
+
+        // Pool 1 shrinks 3 -> 1 (net length change vs initial 2).
+        let d1_2 = mk_bin_delta(&sim, PoolId(1), 22, vec![(22, 555, 666)], act);
+        assert!(d1_2.apply(&mut sim, false).is_ok());
+
+        // Pool 2 grows 1 -> 3 so >= 2 unique bin pools change net length (triggers two-sweep plan).
+        let d2_1 = mk_bin_delta(
+            &sim,
+            PoolId(2),
+            31,
+            vec![(30, 1, 2), (31, 3, 4), (32, 5, 6)],
+            act,
+        );
+        assert!(d2_1.apply(&mut sim, false).is_ok());
+
+        // CLMM Pool 3 shrinks 3 -> 1; Pool 4 grows 2 -> 3 (triggers CLMM two-sweep plan).
+        let d3_2 = mk_clmm_delta(&sim, PoolId(3), 120, vec![(120, 77, 77)], act);
+        assert!(d3_2.apply(&mut sim, false).is_ok());
+        let d4_2 = mk_clmm_delta(
+            &sim,
+            PoolId(4),
+            120,
+            vec![(0, 41, 41), (60, 51, 51), (120, 61, 61)],
+            act,
+        );
+        assert!(d4_2.apply(&mut sim, false).is_ok());
+
+        let d5_2 = mk_v2_delta(&sim, PoolId(5), 333, 444);
+        assert!(d5_2.apply(&mut sim, false).is_ok());
+
+        let chained = vec![
+            d0_1, d1_1, d3_1, d4_1, d5_1, d0_2, d1_2, d2_1, d3_2, d4_2, d5_2,
+        ];
+        assert_batch_vs_seq_parity(&base, &chained, "chained_multi_block_aba");
+    }
+
+    #[test]
+    fn chained_mid_batch_broken_link_is_strictly_atomic_with_exact_error_parity() {
+        let mut base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6)]],
+            &[&[(0, 10, 10)]],
+            0,
+        );
+        base.discrete_bin.id_reference.clear();
+
+        let mut sim = base.clone();
+        let act = ActiveAfter::Active;
+        let mut d0_1 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            11,
+            vec![(10, 10, 20), (11, 30, 40), (12, 50, 60)],
+            act,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = d0_1.next.as_mut() {
+            *id_reference = 77;
+        }
+        assert!(d0_1.apply(&mut sim, false).is_ok());
+        let d1_1 = mk_bin_delta(&sim, PoolId(1), 21, vec![(20, 9, 9), (21, 8, 8)], act);
+        assert!(d1_1.apply(&mut sim, false).is_ok());
+
+        // Broken second link for Pool 0: active_before disagrees with d0_1.active_after.
+        let mut bad_d0_2 = mk_bin_delta(&sim, PoolId(0), 12, vec![(12, 99, 99)], act);
+        bad_d0_2.active_before = false;
+
+        let bad_chain = vec![d0_1, d1_1, bad_d0_2];
+        let mut batched = base.clone();
+        let batch_err = ExtendedPoolDelta::apply_batch_forward(&bad_chain, &mut batched);
+
+        let mut seq = base.clone();
+        let mut seq_err = Ok(());
+        for d in &bad_chain {
+            if let Err(err) = d.apply(&mut seq, false) {
+                seq_err = Err(err);
+                break;
+            }
+        }
+        assert!(batch_err.is_err(), "broken chained eligibility must error");
+        assert_eq!(
+            batch_err.err().map(|e| e.to_string()),
+            seq_err.err().map(|e| e.to_string()),
+            "exact error message parity on broken chained link"
+        );
+        assert_eq!(batched.discrete_bin.id_reference.len(), 0);
+        assert_eq!(
+            batched.state_revision(),
+            base.state_revision(),
+            "failed chained batch must not bump state_revision"
+        );
+        assert_eq!(
+            batched.to_rkyv_bytes().expect("batched rkyv").as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+            "failed chained batch must leave snapshot byte-for-byte untouched"
+        );
+    }
+
+    #[test]
+    fn empty_and_single_delta_batch_parity() {
+        let base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)]],
+            &[&[(0, 10, 10), (60, 20, 20)]],
+            1,
+        );
+        // Empty batch must be a strict no-op (including state_revision).
+        let mut empty_snap = base.clone();
+        assert!(ExtendedPoolDelta::apply_batch_forward(&[], &mut empty_snap).is_ok());
+        assert!(ExtendedPoolDelta::apply_batch_reverse(&[], &mut empty_snap).is_ok());
+        assert_eq!(empty_snap.state_revision(), base.state_revision());
+        assert_eq!(
+            empty_snap.to_rkyv_bytes().expect("empty rkyv").as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+        );
+
+        // Single-delta batches across DiscreteBin, NativeClmm, and UniV2.
+        let act = ActiveAfter::Active;
+        let single_bin = vec![mk_bin_delta(
+            &base,
+            PoolId(0),
+            12,
+            vec![(10, 9, 9), (11, 8, 8), (12, 7, 7)],
+            act,
+        )];
+        assert_batch_vs_seq_parity(&base, &single_bin, "single_bin");
+
+        let single_clmm = vec![mk_clmm_delta(
+            &base,
+            PoolId(1),
+            120,
+            vec![(120, 44, 44)],
+            ActiveAfter::Inactive,
+        )];
+        assert_batch_vs_seq_parity(&base, &single_clmm, "single_clmm");
+
+        let single_v2 = vec![mk_v2_delta(&base, PoolId(2), 777, 888)];
+        assert_batch_vs_seq_parity(&base, &single_v2, "single_v2");
+    }
+
+    #[test]
+    fn chained_consecutive_grow_shrink_grow_and_native_clmm_optional_normalization() {
+        let mut base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6), (21, 7, 8)]],
+            &[&[(0, 10, 10), (60, 20, 20)], &[(0, 30, 30), (60, 40, 40)]],
+            0,
+        );
+        // Empty optional columns for NativeClmm fee_otz_ppm and ambient_liq.
+        base.uni_v3.fee_otz_ppm.clear();
+        base.uni_v3.ambient_liq.clear();
+        base.uni_v3.protocol_fee_01_ppm.clear();
+        base.discrete_bin.id_reference.clear();
+
+        let mut sim = base.clone();
+        let act = ActiveAfter::Active;
+
+        // Same DiscreteBin PoolId(0): consecutive grow (2->5) -> shrink (5->1) -> grow (1->4)
+        // plus A -> B -> A optional id_reference materialization.
+        let mut b0_1 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            11,
+            vec![(10, 1, 1), (11, 2, 2), (12, 3, 3), (13, 4, 4), (14, 5, 5)],
+            act,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = b0_1.next.as_mut() {
+            *id_reference = 99;
+        }
+        assert!(b0_1.apply(&mut sim, false).is_ok());
+
+        let mut b0_2 = mk_bin_delta(&sim, PoolId(0), 12, vec![(12, 50, 60)], act);
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = b0_2.next.as_mut() {
+            *id_reference = 0;
+        }
+        assert!(b0_2.apply(&mut sim, false).is_ok());
+
+        let b0_3 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            13,
+            vec![(10, 7, 8), (11, 9, 10), (12, 11, 12), (13, 13, 14)],
+            act,
+        );
+        assert!(b0_3.apply(&mut sim, false).is_ok());
+
+        // Second bin pool changes length too so >= 2 unique pools trigger two-sweep plan.
+        let b1_1 = mk_bin_delta(&sim, PoolId(1), 21, vec![(20, 88, 99)], act);
+        assert!(b1_1.apply(&mut sim, false).is_ok());
+
+        // NativeClmm PoolId(2): grow (2->4) -> shrink (4->1) -> grow (1->3), with empty
+        // `fee_otz_ppm` and `ambient_liq` columns and a step setting non-default values on `next`
+        // (which `write_scalars` drops when the column is empty, so step 2 reads normalized values!).
+        let mut c2_1 = mk_clmm_delta(
+            &sim,
+            PoolId(2),
+            60,
+            vec![(0, 1, 1), (60, 2, 2), (120, 3, 3), (180, 4, 4)],
+            act,
+        );
+        if let Some(ExtendedPoolState::NativeClmm(st)) = c2_1.next.as_mut() {
+            st.fee_ppm = 3000;
+            st.fee_otz_ppm = 9999; // dropped because `fee_otz_ppm` column is empty!
+            st.ambient_liq = 12345; // dropped because `ambient_liq` column is empty!
+            st.protocol_fees = [50, 0]; // materializes `protocol_fee_01_ppm`!
+        }
+        assert!(c2_1.apply(&mut sim, false).is_ok());
+
+        // Step 2 reads back normalized `fee_otz_ppm == 3000` and `ambient_liq == 0` from `sim`!
+        let mut c2_2 = mk_clmm_delta(&sim, PoolId(2), 120, vec![(120, 77, 77)], act);
+        if let Some(ExtendedPoolState::NativeClmm(st)) = c2_2.next.as_mut() {
+            st.protocol_fees = [0, 0]; // A -> B -> A optional column materialization!
+        }
+        assert!(c2_2.apply(&mut sim, false).is_ok());
+
+        let c2_3 = mk_clmm_delta(
+            &sim,
+            PoolId(2),
+            180,
+            vec![(0, 5, 5), (60, 6, 6), (120, 7, 7)],
+            act,
+        );
+        assert!(c2_3.apply(&mut sim, false).is_ok());
+
+        // Second CLMM pool changes length so CLMM two-sweep plan also engages.
+        let c3_1 = mk_clmm_delta(&sim, PoolId(3), 60, vec![(60, 55, 55)], act);
+        assert!(c3_1.apply(&mut sim, false).is_ok());
+
+        let deltas = vec![b0_1, b0_2, b0_3, b1_1, c2_1, c2_2, c2_3, c3_1];
+        // Note: forward parity holds even when step 1 had dropped `fee_otz_ppm`/`ambient_liq`;
+        // reverse requires valid reverse chain (where `next` matches post-write state), so test
+        // forward parity vs sequential directly here!
+        let mut batched = base.clone();
+        let mut sequential = base.clone();
+        assert!(ExtendedPoolDelta::apply_batch_forward(&deltas, &mut batched).is_ok());
+        for d in &deltas {
+            assert!(d.apply(&mut sequential, false).is_ok());
+        }
+        assert_eq!(
+            batched.to_rkyv_bytes().expect("batched rkyv").as_slice(),
+            sequential
+                .to_rkyv_bytes()
+                .expect("sequential rkyv")
+                .as_slice(),
+            "forward parity with grow->shrink->grow and NativeClmm optional normalization"
+        );
+        assert!(
+            batched.state_revision() > base.state_revision(),
+            "chained batch must advance state_revision"
+        );
+    }
+
+    #[test]
+    fn chained_populated_clmm_optional_columns_and_non_contiguous_parity() {
+        let mut pop_base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6), (21, 7, 8)]],
+            &[&[(0, 10, 10), (60, 20, 20)], &[(0, 30, 30), (60, 40, 40)]],
+            0,
+        );
+        let act = ActiveAfter::Active;
+        pop_base.uni_v3.fee_otz_ppm = vec![500, 500];
+        pop_base.uni_v3.ambient_liq = vec![10, 20];
+        let mut pop_sim = pop_base.clone();
+        let mut p2_1 = mk_clmm_delta(
+            &pop_sim,
+            PoolId(2),
+            60,
+            vec![(0, 1, 1), (60, 2, 2), (120, 3, 3)],
+            act,
+        );
+        if let Some(ExtendedPoolState::NativeClmm(st)) = p2_1.next.as_mut() {
+            st.fee_ppm = 3000;
+            st.fee_otz_ppm = 2500;
+            st.ambient_liq = 777;
+        }
+        assert!(p2_1.apply(&mut pop_sim, false).is_ok());
+        let mut p2_2 = mk_clmm_delta(&pop_sim, PoolId(2), 120, vec![(120, 9, 9)], act);
+        if let Some(ExtendedPoolState::NativeClmm(st)) = p2_2.next.as_mut() {
+            st.fee_otz_ppm = 1500;
+            st.ambient_liq = 888;
+        }
+        assert!(p2_2.apply(&mut pop_sim, false).is_ok());
+        let p2_3 = mk_clmm_delta(
+            &pop_sim,
+            PoolId(2),
+            180,
+            vec![(0, 11, 11), (60, 12, 12), (120, 13, 13), (180, 14, 14)],
+            act,
+        );
+        assert!(p2_3.apply(&mut pop_sim, false).is_ok());
+        let p3_1 = mk_clmm_delta(&pop_sim, PoolId(3), 60, vec![(0, 1, 1)], act);
+        assert!(p3_1.apply(&mut pop_sim, false).is_ok());
+
+        assert_batch_vs_seq_parity(
+            &pop_base,
+            &[p2_1, p2_2, p2_3, p3_1],
+            "populated_clmm_chained_roundtrip",
+        );
+
+        // Chained duplicate PoolId on non-contiguous page ranges (fallback to splice).
+        let mut nc_base = build_mixed_snapshot(
+            &[&[(10, 1, 2)], &[(20, 3, 4), (21, 5, 6)]],
+            &[&[(0, 10, 10)], &[(0, 20, 20), (60, 30, 30)]],
+            0,
+        );
+        nc_base.discrete_bin.bin_page_range =
+            vec![RangeU32 { start: 1, len: 2 }, RangeU32 { start: 0, len: 1 }];
+        nc_base.uni_v3.tick_page_range =
+            vec![RangeU32 { start: 1, len: 2 }, RangeU32 { start: 0, len: 1 }];
+        let mut nc_sim = nc_base.clone();
+        let bin_step_one = mk_bin_delta(
+            &nc_sim,
+            PoolId(0),
+            21,
+            vec![(20, 9, 9), (21, 8, 8), (22, 7, 7)],
+            act,
+        );
+        assert!(bin_step_one.apply(&mut nc_sim, false).is_ok());
+        let bin_step_two = mk_bin_delta(&nc_sim, PoolId(0), 22, vec![(22, 77, 88)], act);
+        assert!(bin_step_two.apply(&mut nc_sim, false).is_ok());
+        let clmm_step_one = mk_clmm_delta(&nc_sim, PoolId(2), 60, vec![(0, 1, 1)], act);
+        assert!(clmm_step_one.apply(&mut nc_sim, false).is_ok());
+        let clmm_step_two = mk_clmm_delta(
+            &nc_sim,
+            PoolId(2),
+            120,
+            vec![(0, 2, 2), (60, 3, 3), (120, 4, 4)],
+            act,
+        );
+        assert!(clmm_step_two.apply(&mut nc_sim, false).is_ok());
+        assert_batch_vs_seq_parity(
+            &nc_base,
+            &[bin_step_one, clmm_step_one, bin_step_two, clmm_step_two],
+            "chained_non_contiguous_roundtrip",
+        );
+    }
+
+    #[test]
+    fn chained_mid_batch_error_atomicity_reverse_and_precondition_failure() {
+        let mut base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6)]],
+            &[&[(0, 10, 10), (60, 20, 20)]],
+            0,
+        );
+        base.uni_v3.tick_spacing_ext = vec![60];
+        base.discrete_bin.id_reference.clear();
+
+        let mut sim = base.clone();
+        let act = ActiveAfter::Active;
+
+        // 1. Precondition failure on step 2 of a chained CLMM pool (negative tick_spacing when
+        //    tick_spacing_ext is populated): snapshot must remain 100% untouched.
+        let mut d0_1 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            11,
+            vec![(10, 9, 9), (11, 8, 8), (12, 7, 7)],
+            act,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = d0_1.next.as_mut() {
+            *id_reference = 55;
+        }
+        assert!(d0_1.apply(&mut sim, false).is_ok());
+        let c2_1 = mk_clmm_delta(&sim, PoolId(2), 60, vec![(0, 11, 11)], act);
+        assert!(c2_1.apply(&mut sim, false).is_ok());
+        let mut bad_c2_2 = mk_clmm_delta(&sim, PoolId(2), 120, vec![(0, 1, 1), (60, 2, 2)], act);
+        if let Some(ExtendedPoolState::NativeClmm(st)) = bad_c2_2.next.as_mut() {
+            st.tick_spacing = -1; // invalid for `u32::try_from` in `tick_spacing_ext`!
+        }
+
+        let bad_precond_batch = vec![d0_1.clone(), c2_1.clone(), bad_c2_2];
+        let mut batched = base.clone();
+        let err = ExtendedPoolDelta::apply_batch_forward(&bad_precond_batch, &mut batched);
+        assert!(err.is_err(), "invalid step-2 precondition must error");
+        assert_eq!(batched.discrete_bin.id_reference.len(), 0);
+        assert_eq!(batched.state_revision(), base.state_revision());
+        assert_eq!(
+            batched.to_rkyv_bytes().expect("batched rkyv").as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+        );
+
+        // 2. Reverse chained mid-batch mismatch: build valid forward end state, corrupt earlier
+        //    link's `next` so reverse fails mid-batch, and verify end state is 100% untouched.
+        let d0_2 = mk_bin_delta(&sim, PoolId(0), 12, vec![(12, 99, 99)], act);
+        assert!(d0_2.apply(&mut sim, false).is_ok());
+        let mut corrupt_rev_first = d0_1;
+        if let Some(ExtendedPoolState::DiscreteBin { active_id, .. }) =
+            corrupt_rev_first.next.as_mut()
+        {
+            *active_id = 999_999; // breaks reverse link from d0_2.previous -> d0_1.next!
+        }
+        let rev_batch = vec![corrupt_rev_first, c2_1, d0_2];
+        let mut rev_snap = sim.clone();
+        let rev_err = ExtendedPoolDelta::apply_batch_reverse(&rev_batch, &mut rev_snap);
+        assert!(rev_err.is_err(), "broken reverse link must error");
+        assert_eq!(rev_snap.state_revision(), sim.state_revision());
+        assert_eq!(
+            rev_snap.to_rkyv_bytes().expect("rev rkyv").as_slice(),
+            sim.to_rkyv_bytes().expect("sim rkyv").as_slice(),
+            "failed reverse chained batch must leave snapshot byte-for-byte untouched"
+        );
     }
 }
