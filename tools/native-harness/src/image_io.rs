@@ -344,6 +344,7 @@ impl RgbaImage {
                 }
             }
         } else {
+            let blender = AlphaBlender::new(color);
             for row in self
                 .pixels
                 .chunks_exact_mut(row_stride)
@@ -351,13 +352,7 @@ impl RgbaImage {
                 .take(row_count)
             {
                 if let Some(span) = row.get_mut(x0_bytes..x1_bytes) {
-                    for [r, g, b, a] in span.as_chunks_mut::<4>().0 {
-                        let blended = color.blend_over(Rgba::new(*r, *g, *b, *a));
-                        *r = blended.r;
-                        *g = blended.g;
-                        *b = blended.b;
-                        *a = blended.a;
-                    }
+                    blender.blend_span(span.as_chunks_mut::<4>().0);
                 }
             }
         }
@@ -365,36 +360,93 @@ impl RgbaImage {
 
     /// Fill a rounded rectangle with crisp corner clipping.
     pub fn fill_rounded_rect(&mut self, rect: PixelRect, radius: u32, color: Rgba) {
-        let r = radius.min(rect.width / 2).min(rect.height / 2);
-        let r_sq = u64::from(r) * u64::from(r);
+        if color.a == 0 || rect.width == 0 || rect.height == 0 {
+            return;
+        }
         let x_end = rect.x.saturating_add(rect.width).min(self.width);
         let y_end = rect.y.saturating_add(rect.height).min(self.height);
-        for y in rect.y..y_end {
-            for x in rect.x..x_end {
-                let lx = x.saturating_sub(rect.x);
-                let ly = y.saturating_sub(rect.y);
-                let in_corner = |dx: u32, dy: u32| -> bool {
-                    u64::from(dx) * u64::from(dx) + u64::from(dy) * u64::from(dy) <= r_sq
+        if rect.x >= x_end || rect.y >= y_end {
+            return;
+        }
+        let r = radius.min(rect.width / 2).min(rect.height / 2);
+        if r == 0 {
+            self.fill_rect(rect, color);
+            return;
+        }
+
+        // Fill the full-width middle body between the top and bottom corner bands in one pass.
+        let mid_y_start = rect.y.saturating_add(r);
+        let bot_y_start = rect.y.saturating_add(rect.height.saturating_sub(r));
+        if mid_y_start < bot_y_start && mid_y_start < y_end {
+            let mid_h = bot_y_start.min(y_end).saturating_sub(mid_y_start);
+            self.fill_rect(
+                PixelRect::new(rect.x, mid_y_start, rect.width, mid_h),
+                color,
+            );
+        }
+
+        let Some(row_stride) = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+        else {
+            return;
+        };
+        let r_sq = u64::from(r) * u64::from(r);
+        let right_base = rect.width.saturating_sub(r);
+        let bottom_origin = rect.height.saturating_sub(r).saturating_sub(1);
+        let blender = AlphaBlender::new(color);
+        let opaque_rgba = [color.r, color.g, color.b, 255];
+
+        // Top rounded band: `ly in 0..r` -> `dy = r - ly`.
+        let top_end = mid_y_start.min(y_end);
+        if rect.y < top_end
+            && let (Ok(ty0), Ok(ty1)) = (usize::try_from(rect.y), usize::try_from(top_end))
+        {
+            for (rel_y, row) in self
+                .pixels
+                .chunks_exact_mut(row_stride)
+                .skip(ty0)
+                .take(ty1.saturating_sub(ty0))
+                .enumerate()
+            {
+                let Ok(ly) = u32::try_from(rel_y) else {
+                    break;
                 };
-                let inside = if lx < r && ly < r {
-                    in_corner(r.saturating_sub(lx), r.saturating_sub(ly))
-                } else if lx >= rect.width.saturating_sub(r) && ly < r {
-                    let dx = lx.saturating_sub(rect.width.saturating_sub(r).saturating_sub(1));
-                    in_corner(dx, r.saturating_sub(ly))
-                } else if lx < r && ly >= rect.height.saturating_sub(r) {
-                    let dy = ly.saturating_sub(rect.height.saturating_sub(r).saturating_sub(1));
-                    in_corner(r.saturating_sub(lx), dy)
-                } else if lx >= rect.width.saturating_sub(r) && ly >= rect.height.saturating_sub(r)
-                {
-                    let dx = lx.saturating_sub(rect.width.saturating_sub(r).saturating_sub(1));
-                    let dy = ly.saturating_sub(rect.height.saturating_sub(r).saturating_sub(1));
-                    in_corner(dx, dy)
-                } else {
-                    true
+                let dy = u64::from(r.saturating_sub(ly));
+                let max_dx = u32::try_from(r_sq.saturating_sub(dy * dy).isqrt()).unwrap_or(r);
+                let span_x0 = rect.x.saturating_add(r.saturating_sub(max_dx));
+                let span_x1 = rect
+                    .x
+                    .saturating_add(right_base.saturating_add(max_dx))
+                    .min(x_end);
+                paint_row_span(row, span_x0, span_x1, color.a == 255, opaque_rgba, blender);
+            }
+        }
+
+        // Bottom rounded band: `ly in (rect.height - r)..rect.height` -> `dy = ly - (height - r - 1)`.
+        if bot_y_start < y_end
+            && let (Ok(by0), Ok(by1)) = (usize::try_from(bot_y_start), usize::try_from(y_end))
+        {
+            let base_ly = rect.height.saturating_sub(r);
+            for (rel_y, row) in self
+                .pixels
+                .chunks_exact_mut(row_stride)
+                .skip(by0)
+                .take(by1.saturating_sub(by0))
+                .enumerate()
+            {
+                let Ok(rel_u32) = u32::try_from(rel_y) else {
+                    break;
                 };
-                if inside {
-                    self.blend_pixel(x, y, color);
-                }
+                let ly = base_ly.saturating_add(rel_u32);
+                let dy = u64::from(ly.saturating_sub(bottom_origin));
+                let max_dx = u32::try_from(r_sq.saturating_sub(dy * dy).isqrt()).unwrap_or(r);
+                let span_x0 = rect.x.saturating_add(r.saturating_sub(max_dx));
+                let span_x1 = rect
+                    .x
+                    .saturating_add(right_base.saturating_add(max_dx))
+                    .min(x_end);
+                paint_row_span(row, span_x0, span_x1, color.a == 255, opaque_rgba, blender);
             }
         }
     }
@@ -431,10 +483,69 @@ impl RgbaImage {
     pub fn draw_hatched_rect(&mut self, rect: PixelRect, stripe_color: Rgba, border_color: Rgba) {
         let x_end = rect.x.saturating_add(rect.width).min(self.width);
         let y_end = rect.y.saturating_add(rect.height).min(self.height);
-        for y in rect.y..y_end {
-            for x in rect.x..x_end {
-                if (x.saturating_add(y)) % 8 < 2 {
-                    self.blend_pixel(x, y, stripe_color);
+        if stripe_color.a > 0
+            && rect.x < x_end
+            && rect.y < y_end
+            && let (Some(row_stride), Some(x0_bytes), Some(x1_bytes), Ok(y0), Ok(y1)) = (
+                usize::try_from(self.width)
+                    .ok()
+                    .and_then(|w| w.checked_mul(4)),
+                usize::try_from(rect.x).ok().and_then(|x| x.checked_mul(4)),
+                usize::try_from(x_end).ok().and_then(|x| x.checked_mul(4)),
+                usize::try_from(rect.y),
+                usize::try_from(y_end),
+            )
+        {
+            let opaque = stripe_color.a == 255;
+            let opaque_rgba = [stripe_color.r, stripe_color.g, stripe_color.b, 255];
+            let blender = AlphaBlender::new(stripe_color);
+            for (rel_y, row) in self
+                .pixels
+                .chunks_exact_mut(row_stride)
+                .skip(y0)
+                .take(y1.saturating_sub(y0))
+                .enumerate()
+            {
+                let Ok(rel_u32) = u32::try_from(rel_y) else {
+                    break;
+                };
+                let y = rect.y.saturating_add(rel_u32);
+                let Some(span) = row.get_mut(x0_bytes..x1_bytes) else {
+                    continue;
+                };
+                let px = span.as_chunks_mut::<4>().0;
+                let phase = rect.x.saturating_add(y) % 8;
+                let mut lx = if phase == 0 {
+                    0
+                } else if phase == 1 {
+                    if let Some(first) = px.first_mut() {
+                        if opaque {
+                            *first = opaque_rgba;
+                        } else {
+                            blender.blend_one(first);
+                        }
+                    }
+                    7
+                } else {
+                    usize::try_from(8_u32.saturating_sub(phase)).unwrap_or(0)
+                };
+                while lx < px.len() {
+                    if let Some(p0) = px.get_mut(lx) {
+                        if opaque {
+                            *p0 = opaque_rgba;
+                        } else {
+                            blender.blend_one(p0);
+                        }
+                    }
+                    let next = lx.saturating_add(1);
+                    if let Some(p1) = px.get_mut(next) {
+                        if opaque {
+                            *p1 = opaque_rgba;
+                        } else {
+                            blender.blend_one(p1);
+                        }
+                    }
+                    lx = lx.saturating_add(8);
                 }
             }
         }
@@ -443,19 +554,60 @@ impl RgbaImage {
 
     /// Draw a filled circle centered at `(cx, cy)`.
     pub fn fill_circle(&mut self, cx: u32, cy: u32, radius: u32, color: Rgba) {
-        let r_sq = u64::from(radius) * u64::from(radius);
+        if color.a == 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
         let x0 = cx.saturating_sub(radius);
         let y0 = cy.saturating_sub(radius);
         let x1 = cx.saturating_add(radius).min(self.width.saturating_sub(1));
         let y1 = cy.saturating_add(radius).min(self.height.saturating_sub(1));
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let dx = u64::from(x.abs_diff(cx));
-                let dy = u64::from(y.abs_diff(cy));
-                if dx * dx + dy * dy <= r_sq {
-                    self.blend_pixel(x, y, color);
-                }
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let (Some(row_stride), Ok(y0_us), Ok(y1_us)) = (
+            usize::try_from(self.width)
+                .ok()
+                .and_then(|w| w.checked_mul(4)),
+            usize::try_from(y0),
+            usize::try_from(y1),
+        ) else {
+            return;
+        };
+        let r_sq = u64::from(radius) * u64::from(radius);
+        let opaque = color.a == 255;
+        let opaque_rgba = [color.r, color.g, color.b, 255];
+        let blender = AlphaBlender::new(color);
+        let row_count = y1_us.saturating_sub(y0_us).saturating_add(1);
+
+        for (rel_y, row) in self
+            .pixels
+            .chunks_exact_mut(row_stride)
+            .skip(y0_us)
+            .take(row_count)
+            .enumerate()
+        {
+            let Ok(rel_u32) = u32::try_from(rel_y) else {
+                break;
+            };
+            let y = y0.saturating_add(rel_u32);
+            let dy = u64::from(y.abs_diff(cy));
+            let Some(rem_sq) = r_sq.checked_sub(dy * dy) else {
+                continue;
+            };
+            let max_dx = u32::try_from(rem_sq.isqrt()).unwrap_or(radius);
+            let span_x0 = cx.saturating_sub(max_dx).max(x0);
+            let span_x1_incl = cx.saturating_add(max_dx).min(x1);
+            if span_x0 > span_x1_incl {
+                continue;
             }
+            paint_row_span(
+                row,
+                span_x0,
+                span_x1_incl.saturating_add(1),
+                opaque,
+                opaque_rgba,
+                blender,
+            );
         }
     }
 
@@ -684,6 +836,79 @@ impl RgbaImage {
     }
 }
 
+/// Precomputed constant-source alpha blender matching [`Rgba::blend_over`] bit-for-bit.
+#[derive(Clone, Copy)]
+struct AlphaBlender {
+    sr_sa: u32,
+    sg_sa: u32,
+    sb_sa: u32,
+    inv: u32,
+}
+
+impl AlphaBlender {
+    #[inline]
+    fn new(color: Rgba) -> Self {
+        let sa = u32::from(color.a);
+        Self {
+            sr_sa: u32::from(color.r) * sa + 127,
+            sg_sa: u32::from(color.g) * sa + 127,
+            sb_sa: u32::from(color.b) * sa + 127,
+            inv: 255_u32.saturating_sub(sa),
+        }
+    }
+
+    #[inline]
+    const fn div255_exact(v: u32) -> u8 {
+        // Exact for all `0 <= v <= 65_279` (`255 * 255 + 254`; max blend numerator is `65_152`).
+        let q = (v + 1 + (v >> 8)) >> 8;
+        let [lo, ..] = q.to_le_bytes();
+        lo
+    }
+
+    #[inline]
+    fn blend_one(self, dst: &mut [u8; 4]) {
+        dst[0] = Self::div255_exact(self.sr_sa + u32::from(dst[0]) * self.inv);
+        dst[1] = Self::div255_exact(self.sg_sa + u32::from(dst[1]) * self.inv);
+        dst[2] = Self::div255_exact(self.sb_sa + u32::from(dst[2]) * self.inv);
+        dst[3] = 255;
+    }
+
+    #[inline]
+    fn blend_span(self, pixels: &mut [[u8; 4]]) {
+        for px in pixels {
+            self.blend_one(px);
+        }
+    }
+}
+
+#[inline]
+fn paint_row_span(
+    row: &mut [u8],
+    x0: u32,
+    x1: u32,
+    opaque: bool,
+    opaque_rgba: [u8; 4],
+    blender: AlphaBlender,
+) {
+    if x0 >= x1 {
+        return;
+    }
+    let (Some(b0), Some(b1)) = (
+        usize::try_from(x0).ok().and_then(|x| x.checked_mul(4)),
+        usize::try_from(x1).ok().and_then(|x| x.checked_mul(4)),
+    ) else {
+        return;
+    };
+    if let Some(span) = row.get_mut(b0..b1) {
+        let px = span.as_chunks_mut::<4>().0;
+        if opaque {
+            px.fill(opaque_rgba);
+        } else {
+            blender.blend_span(px);
+        }
+    }
+}
+
 /// Compute SHA-256 hex digest of a file on disk.
 pub fn file_sha256(path: &Path) -> HarnessResult<String> {
     let bytes = fs::read(path).map_err(|err| HarnessError::io(path, err))?;
@@ -789,5 +1014,301 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         _ => [0x00, 0x0E, 0x0A, 0x0A, 0x0A, 0x0E, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AlphaBlender, PixelRect, Rgba, RgbaImage};
+
+    #[test]
+    fn div255_exact_matches_integer_division_across_full_blend_range() {
+        // Covers every numerator with quotient <= 255 (`0..=255*255 + 254`), strictly
+        // containing the maximum possible alpha-blend numerator `255 * 255 + 127 = 65_152`.
+        for v in 0_u32..=65_279_u32 {
+            let expected = u8::try_from(v / 255).unwrap_or(255);
+            assert_eq!(AlphaBlender::div255_exact(v), expected, "mismatch at v={v}");
+        }
+    }
+
+    #[test]
+    fn span_rasterizers_match_pixel_by_pixel_reference_exactly() {
+        // Rounded rect parity across odd/even sizes, clipping, opaque & alpha
+        let mut fast = RgbaImage::new_filled(97, 73, Rgba::rgb(245, 240, 232)).expect("alloc");
+        let mut slow = fast.clone();
+        for (rect, radius, color) in [
+            (PixelRect::new(5, 7, 43, 31), 11, Rgba::rgb(42, 31, 45)),
+            (
+                PixelRect::new(20, 18, 40, 28),
+                20,
+                Rgba::new(210, 60, 80, 137),
+            ),
+            (
+                PixelRect::new(72, 50, 40, 35),
+                12,
+                Rgba::new(40, 160, 200, 200),
+            ),
+        ] {
+            fast.fill_rounded_rect(rect, radius, color);
+            let r = radius.min(rect.width / 2).min(rect.height / 2);
+            let r_sq = u64::from(r) * u64::from(r);
+            let x_end = rect.x.saturating_add(rect.width).min(slow.width());
+            let y_end = rect.y.saturating_add(rect.height).min(slow.height());
+            for y in rect.y..y_end {
+                for x in rect.x..x_end {
+                    let lx = x.saturating_sub(rect.x);
+                    let ly = y.saturating_sub(rect.y);
+                    let in_corner = |dx: u32, dy: u32| -> bool {
+                        u64::from(dx) * u64::from(dx) + u64::from(dy) * u64::from(dy) <= r_sq
+                    };
+                    let inside = if lx < r && ly < r {
+                        in_corner(r.saturating_sub(lx), r.saturating_sub(ly))
+                    } else if lx >= rect.width.saturating_sub(r) && ly < r {
+                        let dx = lx.saturating_sub(rect.width.saturating_sub(r).saturating_sub(1));
+                        in_corner(dx, r.saturating_sub(ly))
+                    } else if lx < r && ly >= rect.height.saturating_sub(r) {
+                        let dy = ly.saturating_sub(rect.height.saturating_sub(r).saturating_sub(1));
+                        in_corner(r.saturating_sub(lx), dy)
+                    } else if lx >= rect.width.saturating_sub(r)
+                        && ly >= rect.height.saturating_sub(r)
+                    {
+                        let dx = lx.saturating_sub(rect.width.saturating_sub(r).saturating_sub(1));
+                        let dy = ly.saturating_sub(rect.height.saturating_sub(r).saturating_sub(1));
+                        in_corner(dx, dy)
+                    } else {
+                        true
+                    };
+                    if inside {
+                        slow.blend_pixel(x, y, color);
+                    }
+                }
+            }
+            assert_eq!(fast.as_bytes(), slow.as_bytes());
+        }
+
+        // Circle parity across clipped edges, out-of-bounds centers, opaque & alpha
+        for (cx, cy, radius, color) in [
+            (48_u32, 36_u32, 23_u32, Rgba::rgb(68, 178, 152)),
+            (0, 0, 17, Rgba::new(232, 184, 72, 145)),
+            (102, 36, 15, Rgba::new(82, 198, 224, 180)),
+        ] {
+            fast.fill_circle(cx, cy, radius, color);
+            let r_sq = u64::from(radius) * u64::from(radius);
+            let x0 = cx.saturating_sub(radius);
+            let y0 = cy.saturating_sub(radius);
+            let x1 = cx
+                .saturating_add(radius)
+                .min(slow.width().saturating_sub(1));
+            let y1 = cy
+                .saturating_add(radius)
+                .min(slow.height().saturating_sub(1));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let dx = u64::from(x.abs_diff(cx));
+                    let dy = u64::from(y.abs_diff(cy));
+                    if dx * dx + dy * dy <= r_sq {
+                        slow.blend_pixel(x, y, color);
+                    }
+                }
+            }
+            assert_eq!(fast.as_bytes(), slow.as_bytes());
+        }
+
+        // Hatched rect parity across all 8 phase alignments
+        for phase in 0_u32..8_u32 {
+            let rect = PixelRect::new(3 + phase, 5 + (phase * 5) % 8, 37, 29);
+            let stripe = Rgba::new(82, 198, 224, 110);
+            let border = Rgba::new(82, 198, 224, 220);
+            fast.draw_hatched_rect(rect, stripe, border);
+            let x_end = rect.x.saturating_add(rect.width).min(slow.width());
+            let y_end = rect.y.saturating_add(rect.height).min(slow.height());
+            for y in rect.y..y_end {
+                for x in rect.x..x_end {
+                    if (x.saturating_add(y)) % 8 < 2 {
+                        slow.blend_pixel(x, y, stripe);
+                    }
+                }
+            }
+            slow.stroke_rect(rect, 1, border);
+            assert_eq!(fast.as_bytes(), slow.as_bytes());
+        }
+    }
+
+    fn reference_fill_rounded_rect(img: &mut RgbaImage, rect: PixelRect, radius: u32, color: Rgba) {
+        let r = radius.min(rect.width / 2).min(rect.height / 2);
+        let r_sq = u64::from(r) * u64::from(r);
+        let x_end = rect.x.saturating_add(rect.width).min(img.width());
+        let y_end = rect.y.saturating_add(rect.height).min(img.height());
+        for y in rect.y..y_end {
+            for x in rect.x..x_end {
+                let lx = x.saturating_sub(rect.x);
+                let ly = y.saturating_sub(rect.y);
+                let in_corner = |dx: u32, dy: u32| -> bool {
+                    u64::from(dx) * u64::from(dx) + u64::from(dy) * u64::from(dy) <= r_sq
+                };
+                let inside = if lx < r && ly < r {
+                    in_corner(r.saturating_sub(lx), r.saturating_sub(ly))
+                } else if lx >= rect.width.saturating_sub(r) && ly < r {
+                    let dx = lx.saturating_sub(rect.width.saturating_sub(r).saturating_sub(1));
+                    in_corner(dx, r.saturating_sub(ly))
+                } else if lx < r && ly >= rect.height.saturating_sub(r) {
+                    let dy = ly.saturating_sub(rect.height.saturating_sub(r).saturating_sub(1));
+                    in_corner(r.saturating_sub(lx), dy)
+                } else if lx >= rect.width.saturating_sub(r) && ly >= rect.height.saturating_sub(r)
+                {
+                    let dx = lx.saturating_sub(rect.width.saturating_sub(r).saturating_sub(1));
+                    let dy = ly.saturating_sub(rect.height.saturating_sub(r).saturating_sub(1));
+                    in_corner(dx, dy)
+                } else {
+                    true
+                };
+                if inside {
+                    img.blend_pixel(x, y, color);
+                }
+            }
+        }
+    }
+
+    fn reference_fill_circle(img: &mut RgbaImage, cx: u32, cy: u32, radius: u32, color: Rgba) {
+        let r_sq = u128::from(radius) * u128::from(radius);
+        let x0 = cx.saturating_sub(radius);
+        let y0 = cy.saturating_sub(radius);
+        let x1 = cx.saturating_add(radius).min(img.width().saturating_sub(1));
+        let y1 = cy
+            .saturating_add(radius)
+            .min(img.height().saturating_sub(1));
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = u128::from(x.abs_diff(cx));
+                let dy = u128::from(y.abs_diff(cy));
+                if dx * dx + dy * dy <= r_sq {
+                    img.blend_pixel(x, y, color);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn span_rasterizers_handle_clipping_tiny_and_overflow_bounds_exactly() {
+        // 1x1 canvas and non-opaque dst preserve exact pixel parity across all edge cases.
+        for &(w, h) in &[(1_u32, 1_u32), (2, 2), (3, 3), (17, 13)] {
+            let mut fast = RgbaImage::new_filled(w, h, Rgba::new(11, 22, 33, 123)).expect("alloc");
+            let mut slow = fast.clone();
+
+            let rrect_cases = [
+                (PixelRect::new(0, 0, 0, 0), 0, Rgba::rgb(200, 10, 20)),
+                (PixelRect::new(0, 0, 0, 5), 3, Rgba::rgb(200, 10, 20)),
+                (PixelRect::new(0, 0, 5, 0), 3, Rgba::rgb(200, 10, 20)),
+                (PixelRect::new(0, 0, 1, 1), 10, Rgba::new(90, 80, 70, 0)),
+                (PixelRect::new(0, 0, 1, 1), 10, Rgba::new(90, 80, 70, 140)),
+                (PixelRect::new(0, 0, 2, 2), 99, Rgba::rgb(12, 34, 56)),
+                (PixelRect::new(1, 1, 3, 3), 99, Rgba::new(77, 88, 99, 180)),
+                (PixelRect::new(1, 2, 4, 5), 50, Rgba::new(150, 20, 40, 111)),
+                (PixelRect::new(2, 1, 5, 4), 50, Rgba::rgb(40, 150, 20)),
+                (PixelRect::new(3, 2, 10, 11), 20, Rgba::new(10, 90, 210, 95)),
+                (PixelRect::new(2, 3, 11, 10), 20, Rgba::rgb(210, 90, 10)),
+                (
+                    PixelRect::new(u32::MAX, u32::MAX, 10, 10),
+                    4,
+                    Rgba::rgb(255, 0, 0),
+                ),
+                (
+                    PixelRect::new(2, 2, u32::MAX, 9),
+                    4,
+                    Rgba::new(33, 144, 222, 175),
+                ),
+                (
+                    PixelRect::new(2, 2, 9, u32::MAX),
+                    4,
+                    Rgba::rgb(222, 144, 33),
+                ),
+                (
+                    PixelRect::new(0, 0, u32::MAX, u32::MAX),
+                    u32::MAX,
+                    Rgba::rgb(120, 130, 140),
+                ),
+            ];
+            for (rect, radius, color) in rrect_cases {
+                fast.fill_rounded_rect(rect, radius, color);
+                reference_fill_rounded_rect(&mut slow, rect, radius, color);
+                assert_eq!(
+                    fast.as_bytes(),
+                    slow.as_bytes(),
+                    "rrect mismatch on {w}x{h} rect={rect:?} radius={radius} color={color:?}"
+                );
+            }
+
+            let circle_cases = [
+                (0_u32, 0_u32, 0_u32, Rgba::new(10, 20, 30, 0)),
+                (0, 0, 0, Rgba::new(10, 20, 30, 128)),
+                (0, 0, 1, Rgba::rgb(200, 100, 50)),
+                (0, 0, u32::MAX, Rgba::new(50, 100, 200, 90)),
+                (w, h, 0, Rgba::rgb(255, 255, 0)),
+                (
+                    w.saturating_add(5),
+                    h.saturating_add(5),
+                    2,
+                    Rgba::rgb(255, 0, 255),
+                ),
+                (
+                    w.saturating_add(3),
+                    h.saturating_add(2),
+                    10,
+                    Rgba::new(12, 200, 150, 200),
+                ),
+                (u32::MAX, u32::MAX, 100, Rgba::rgb(9, 8, 7)),
+                (u32::MAX, u32::MAX, u32::MAX, Rgba::new(180, 90, 45, 160)),
+            ];
+            for (cx, cy, radius, color) in circle_cases {
+                fast.fill_circle(cx, cy, radius, color);
+                reference_fill_circle(&mut slow, cx, cy, radius, color);
+                assert_eq!(
+                    fast.as_bytes(),
+                    slow.as_bytes(),
+                    "circle mismatch on {w}x{h} center=({cx},{cy}) radius={radius} color={color:?}"
+                );
+            }
+
+            // Hatched rect with zero-alpha stripe, zero-sized rect, and clipped overflow rect.
+            for (rect, stripe, border) in [
+                (
+                    PixelRect::new(0, 0, 0, 0),
+                    Rgba::rgb(10, 20, 30),
+                    Rgba::rgb(40, 50, 60),
+                ),
+                (
+                    PixelRect::new(0, 0, w, h),
+                    Rgba::new(10, 20, 30, 0),
+                    Rgba::new(40, 50, 60, 0),
+                ),
+                (
+                    PixelRect::new(u32::MAX, 0, 10, 10),
+                    Rgba::rgb(10, 20, 30),
+                    Rgba::rgb(40, 50, 60),
+                ),
+                (
+                    PixelRect::new(0, 0, u32::MAX, u32::MAX),
+                    Rgba::new(82, 198, 224, 110),
+                    Rgba::rgb(82, 198, 224),
+                ),
+            ] {
+                fast.draw_hatched_rect(rect, stripe, border);
+                let x_end = rect.x.saturating_add(rect.width).min(slow.width());
+                let y_end = rect.y.saturating_add(rect.height).min(slow.height());
+                for y in rect.y..y_end {
+                    for x in rect.x..x_end {
+                        if (x.saturating_add(y)) % 8 < 2 {
+                            slow.blend_pixel(x, y, stripe);
+                        }
+                    }
+                }
+                slow.stroke_rect(rect, 1, border);
+                assert_eq!(
+                    fast.as_bytes(),
+                    slow.as_bytes(),
+                    "hatched mismatch on {w}x{h} rect={rect:?}"
+                );
+            }
+        }
     }
 }
