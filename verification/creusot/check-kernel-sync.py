@@ -376,6 +376,15 @@ def strip_comments(src: str) -> str:
 
 
 CFG_TEST_ATTR: tuple[str, ...] = ("#", "[", "cfg", "(", "test", ")", "]")
+_CFG_TEST_SCAN_RE = re.compile(
+    r'"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])'"
+    r"|#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"
+)
+_CFG_TEST_HEAD_RE = re.compile(
+    r"\s*(?:pub\s+)?(?:mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([\{;])|extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)"
+)
+_CFG_TEST_BRACE_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*"|\'(?:\\.|[^\'\\])\'|[{}]')
 
 
 @functools.lru_cache(maxsize=256)
@@ -386,38 +395,64 @@ def _cfg_test_items(cleaned: str) -> tuple[tuple[tuple[int, int], ...], tuple[st
     anything else is reported, so test-only code cannot stand in for compiled code."""
     if not _CFG_TEST_CANDIDATE_RE.search(cleaned):
         return ((), ())
-    toks = [(m.group(), m.start(), m.end()) for m in FILE_TOKEN_RE.finditer(cleaned)]
-    texts = [tok for tok, _, _ in toks]
     spans: list[tuple[int, int]] = []
     errors: list[str] = []
-    i = 0
-    attr_len = len(CFG_TEST_ATTR)
-    n_texts = len(texts)
-    while i < n_texts:
-        if texts[i] != "#" or tuple(texts[i : i + attr_len]) != CFG_TEST_ATTR:
-            i += 1
+    pos = 0
+    n = len(cleaned)
+    while pos < n:
+        m = _CFG_TEST_SCAN_RE.search(cleaned, pos)
+        if m is None:
+            break
+        if m.group()[0] != "#":
+            pos = m.end()
             continue
-        k = i + attr_len
-        if k < n_texts and texts[k] == "pub":
-            k += 1
-        head = texts[k : k + 4]
-        end = -1
-        if len(head) >= 3 and head[0] == "mod" and is_ident(head[1]) and head[2] == "{":
-            end = find_matching_delim(texts, k + 2, "{", "}")
-        elif len(head) >= 3 and head[0] == "mod" and is_ident(head[1]) and head[2] == ";":
-            end = k + 2
-        elif head[:2] == ["extern", "crate"] and len(head) == 4 and is_ident(head[2]) and head[3] == ";":
-            end = k + 3
-        if end == -1:
-            line = cleaned.count("\n", 0, toks[i][1]) + 1
-            what = "an unterminated module" if head[:1] == ["mod"] and head[2:3] == ["{"] else (
-                "something other than a test module or `extern crate`"
+        attr_start = m.start()
+        attr_end = m.end()
+        hm = _CFG_TEST_HEAD_RE.match(cleaned, attr_end)
+        if hm is None:
+            line = cleaned.count("\n", 0, attr_start) + 1
+            head: list[str] = []
+            for tm in FILE_TOKEN_RE.finditer(cleaned, attr_end):
+                head.append(tm.group())
+                if len(head) == 4:
+                    break
+            if head[:1] == ["pub"]:
+                head = head[1:]
+            what = (
+                "an unterminated module"
+                if head[:1] == ["mod"] and head[2:3] == ["{"]
+                else "something other than a test module or `extern crate`"
             )
             errors.append(f"line {line}: `#[cfg(test)]` gates {what}")
-            i = k
+            pos = attr_end
             continue
-        spans.append((toks[i][1], toks[end][2]))
-        i = end + 1
+        if hm.group(2) == "{":
+            depth = 1
+            bpos = hm.end()
+            end_pos = -1
+            while bpos < n:
+                bm = _CFG_TEST_BRACE_RE.search(cleaned, bpos)
+                if bm is None:
+                    break
+                tok = bm.group()
+                bpos = bm.end()
+                if tok == "{":
+                    depth += 1
+                elif tok == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = bpos
+                        break
+            if end_pos == -1:
+                line = cleaned.count("\n", 0, attr_start) + 1
+                errors.append(f"line {line}: `#[cfg(test)]` gates an unterminated module")
+                pos = attr_end
+                continue
+            spans.append((attr_start, end_pos))
+            pos = end_pos
+        else:
+            spans.append((attr_start, hm.end()))
+            pos = hm.end()
     return (tuple(spans), tuple(errors))
 
 
@@ -815,15 +850,21 @@ def compare_function_bodies(fn_name: str, prod_body: str, cre_body: str) -> str 
     return None
 
 
+_ALL_EXPECTED_FN_NAMES: frozenset[str] = frozenset(EXPECTED_PUBLIC_FUNCTIONS) | frozenset(
+    EXPECTED_INTERNAL_FUNCTIONS
+)
+
+
 @functools.lru_cache(maxsize=256)
-def extract_all_fns(src: str) -> Mapping[str, FnItem]:
-    cleaned = strip_cfg_tests(src)
+def _extract_all_fns_cleaned(cleaned: str) -> Mapping[str, FnItem]:
     fns: dict[str, FnItem] = {}
     for m in _FN_HEAD_RE.finditer(cleaned):
+        name = m.group("name")
+        if name not in _ALL_EXPECTED_FN_NAMES:
+            continue
         vis = m.group("vis") or ""
         is_pub = vis == "pub"
         is_const = bool(m.group("const"))
-        name = m.group("name")
         open_paren = m.end() - 1
         depth = 0
         close_paren = -1
@@ -866,6 +907,10 @@ def extract_all_fns(src: str) -> Mapping[str, FnItem]:
             body=body,
         )
     return MappingProxyType(fns)
+
+
+def extract_all_fns(src: str) -> Mapping[str, FnItem]:
+    return _extract_all_fns_cleaned(strip_cfg_tests(src))
 
 
 def extract_brace_body(cleaned: str, decl_pattern: str) -> str | None:
@@ -1029,7 +1074,7 @@ def tokenize_file(src: str) -> tuple[str, ...]:
 
 
 def is_ident(tok: str) -> bool:
-    return IDENT_RE.fullmatch(tok) is not None
+    return tok.isascii() and tok.isidentifier()
 
 
 def _item_end(tokens: Sequence[str], i: int, stop_at_brace: bool) -> int:
@@ -1201,8 +1246,8 @@ def parse_use_tree(tokens: list[str], prefix: list[str]) -> list[tuple[str, list
 
 
 @functools.lru_cache(maxsize=256)
-def build_module_table(file: str, src: str) -> ModuleTable:
-    items, errors = parse_items(tokenize_file(src))
+def _build_module_table_cleaned(file: str, cleaned: str) -> ModuleTable:
+    items, errors = parse_items(_tokenize_cleaned(cleaned))
     table = ModuleTable(file=file, items={}, imports={}, globs=[], all_items=items, errors=errors)
     for item in items:
         if item.kind == "use":
@@ -1230,6 +1275,10 @@ def build_module_table(file: str, src: str) -> ModuleTable:
         if joined not in ALLOWED_GLOB_IMPORTS:
             table.errors.append(f"glob import `{joined}::*` could supply an unchecked binding")
     return table
+
+
+def build_module_table(file: str, src: str) -> ModuleTable:
+    return _build_module_table_cleaned(file, strip_cfg_tests(src))
 
 
 def module_of(file: str) -> str | None:
@@ -1287,16 +1336,17 @@ def resolve_path(tables: dict[str, ModuleTable], file: str, path: list[str], dep
     return f"unresolvable path `{'::'.join(path)}`"
 
 
-def body_references(tokens: list[str], file_names: frozenset[str] = frozenset()) -> list[list[str]]:
-    """Paths a body takes from outside itself: calls, path heads (`X::`), macros, capitalised
-    names (types, constants, struct literals) and any bare name the file defines or imports (a
-    helper passed as a value). Other bare names are locals or fields and are skipped."""
+@functools.lru_cache(maxsize=512)
+def _body_references_cached(
+    tokens: tuple[str, ...], file_names: frozenset[str] = frozenset()
+) -> tuple[tuple[str, ...], ...]:
+    """Cached implementation of `body_references` returning immutable path tuples."""
     local_items = {
         tokens[k + 1]
         for k in range(len(tokens) - 1)
         if tokens[k] in ("const", "static", "fn") and is_ident(tokens[k + 1])
     }
-    refs: list[list[str]] = []
+    refs: list[tuple[str, ...]] = []
     i = 0
     n = len(tokens)
     while i < n:
@@ -1313,13 +1363,21 @@ def body_references(tokens: list[str], file_names: frozenset[str] = frozenset())
         nxt = tokens[j + 1] if j + 1 < n else ""
         if tok in ("crate", "self", "super"):
             if len(path) > 1:
-                refs.append(path)
+                refs.append(tuple(path))
         elif tok in RUST_KEYWORDS or tok in local_items:
             pass
         elif len(path) > 1 or nxt in ("(", "!") or tok[0].isupper() or tok in file_names:
-            refs.append(path)
+            refs.append(tuple(path))
         i = j + 1
-    return refs
+    return tuple(refs)
+
+
+def body_references(tokens: Sequence[str], file_names: frozenset[str] = frozenset()) -> list[list[str]]:
+    """Paths a body takes from outside itself: calls, path heads (`X::`), macros, capitalised
+    names (types, constants, struct literals) and any bare name the file defines or imports (a
+    helper passed as a value). Other bare names are locals or fields and are skipped."""
+    tok_tuple = tokens if isinstance(tokens, tuple) else tuple(tokens)
+    return [list(p) for p in _body_references_cached(tok_tuple, file_names)]
 
 
 def resolve_reference(tables: dict[str, ModuleTable], file: str, path: list[str]) -> tuple[str, Binding | str]:
@@ -1339,22 +1397,44 @@ def resolve_reference(tables: dict[str, ModuleTable], file: str, path: list[str]
     return (written, binding)
 
 
+_EXPECTED_SCOPE_MAPS: tuple[dict[str, str], dict[str, str]] = (
+    {
+        **{name: "std" for name in STD_NAMES},
+        **{
+            name: files[0]
+            for tbl in (
+                EXPECTED_PUBLIC_FUNCTIONS,
+                EXPECTED_INTERNAL_FUNCTIONS,
+                EXPECTED_ENUMS,
+                EXPECTED_STRUCTS,
+                EXPECTED_CONSTS,
+            )
+            for name, files in tbl.items()
+        },
+    },
+    {
+        **{name: "std" for name in STD_NAMES},
+        **{
+            name: files[1]
+            for tbl in (
+                EXPECTED_PUBLIC_FUNCTIONS,
+                EXPECTED_INTERNAL_FUNCTIONS,
+                EXPECTED_ENUMS,
+                EXPECTED_STRUCTS,
+                EXPECTED_CONSTS,
+            )
+            for name, files in tbl.items()
+        },
+    },
+)
+
+
 def expected_scope(name: str, side: int) -> str | None:
-    for table in (
-        EXPECTED_PUBLIC_FUNCTIONS,
-        EXPECTED_INTERNAL_FUNCTIONS,
-        EXPECTED_ENUMS,
-        EXPECTED_STRUCTS,
-        EXPECTED_CONSTS,
-    ):
-        if name in table:
-            return table[name][side]
-    if name in STD_NAMES:
-        return "std"
-    return None
+    return _EXPECTED_SCOPE_MAPS[side].get(name)
 
 
-def strip_token_attrs(tokens: tuple[str, ...]) -> list[str]:
+@functools.lru_cache(maxsize=512)
+def strip_token_attrs(tokens: tuple[str, ...]) -> tuple[str, ...]:
     out: list[str] = []
     i = 0
     n = len(tokens)
@@ -1364,23 +1444,48 @@ def strip_token_attrs(tokens: tuple[str, ...]) -> list[str]:
             continue
         out.append(tokens[i])
         i += 1
-    return out
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=512)
+def _unique_body_references_cached(
+    tokens: tuple[str, ...], file_names: frozenset[str] = frozenset()
+) -> tuple[tuple[str, ...], ...]:
+    """Order-preserving deduplicated paths referenced by `tokens`."""
+    return tuple(dict.fromkeys(_body_references_cached(tokens, file_names)))
 
 
 def check_body_bindings(
-    tables: dict[str, ModuleTable], file: str, fn_name: str, body: tuple[str, ...], side: int
+    tables: dict[str, ModuleTable],
+    file: str,
+    fn_name: str,
+    body: tuple[str, ...],
+    side: int,
+    ref_cache: dict[tuple[str, tuple[str, ...]], tuple[str, Binding | str]] | None = None,
+    file_names: frozenset[str] | None = None,
 ) -> list[str]:
     """Every name a mirrored body takes from outside must bind to the checked item production
     binds it to (side 0 = production file, side 1 = mirror file), never to a stub or alias."""
     errors: list[str] = []
-    seen: set[tuple[str, str]] = set()
-    file_names = frozenset(tables[file].items) | frozenset(tables[file].imports)
-    for path in body_references(strip_token_attrs(body), file_names):
-        written, binding = resolve_reference(tables, file, path)
-        if (written, repr(binding)) in seen:
+    seen: set[tuple[str, Binding | str]] = set()
+    if file_names is None:
+        file_names = frozenset(tables[file].items) | frozenset(tables[file].imports)
+    expected_map = _EXPECTED_SCOPE_MAPS[side]
+    for path in _unique_body_references_cached(strip_token_attrs(body), file_names):
+        if ref_cache is not None:
+            rkey = (file, path)
+            resolved = ref_cache.get(rkey)
+            if resolved is None:
+                resolved = resolve_reference(tables, file, list(path))
+                ref_cache[rkey] = resolved
+            written, binding = resolved
+        else:
+            written, binding = resolve_reference(tables, file, list(path))
+        key = (written, binding)
+        if key in seen:
             continue
-        seen.add((written, repr(binding)))
-        expected = expected_scope(written, side)
+        seen.add(key)
+        expected = expected_map.get(written)
         if isinstance(binding, str):
             errors.append(f"{file}::{fn_name}: `{written}` does not resolve ({binding})")
         elif expected is None:
@@ -1398,6 +1503,31 @@ def check_body_bindings(
     return errors
 
 
+@functools.lru_cache(maxsize=128)
+def _check_side_body_bindings_cached(
+    side_items: tuple[tuple[str, str], ...], side: int
+) -> Mapping[str, tuple[str, ...]]:
+    """Cached per-side body-binding results keyed by immutable `(filename, source)` pairs."""
+    tables = {name: build_module_table(name, src) for name, src in side_items}
+    file_names_map = {
+        name: frozenset(t.items) | frozenset(t.imports) for name, t in tables.items()
+    }
+    expected_fns = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
+    ref_cache: dict[tuple[str, tuple[str, ...]], tuple[str, Binding | str]] = {}
+    by_fn: dict[str, tuple[str, ...]] = {}
+    for fn_name, files in expected_fns.items():
+        file = files[side]
+        item = top_level_fn(tables[file], fn_name)
+        if item is not None:
+            by_fn[fn_name] = tuple(
+                check_body_bindings(
+                    tables, file, fn_name, item.body, side, ref_cache, file_names_map[file]
+                )
+            )
+    return MappingProxyType(by_fn)
+
+
+@functools.lru_cache(maxsize=512)
 def attr_name(attr: tuple[str, ...]) -> str:
     parts: list[str] = []
     for tok in attr:
@@ -1418,10 +1548,13 @@ def norm_clause(text: str) -> str:
     return " ".join(FILE_TOKEN_RE.findall(text))
 
 
-def split_body_attrs(body: tuple[str, ...]) -> tuple[list[tuple[list[tuple[str, ...]], list[str]]], list[tuple[str, ...]]]:
+@functools.lru_cache(maxsize=512)
+def split_body_attrs(
+    body: tuple[str, ...],
+) -> tuple[tuple[tuple[tuple[tuple[str, ...], ...], tuple[str, ...]], ...], tuple[tuple[str, ...], ...]]:
     """Return `(loops, statement_attrs)`: each `while` loop with the attributes directly
     attached to it and its header tokens, and every other in-body attribute."""
-    loops: list[tuple[list[tuple[str, ...]], list[str]]] = []
+    loops: list[tuple[tuple[tuple[str, ...], ...], tuple[str, ...]]] = []
     statement_attrs: list[tuple[str, ...]] = []
     pending: list[tuple[str, ...]] = []
     i = 0
@@ -1434,14 +1567,14 @@ def split_body_attrs(body: tuple[str, ...]) -> tuple[list[tuple[list[tuple[str, 
             continue
         if body[i] == "while":
             open_idx = next((j for j in range(i, n) if body[j] == "{"), n)
-            loops.append((pending, list(body[i + 1 : open_idx])))
+            loops.append((tuple(pending), tuple(body[i + 1 : open_idx])))
             pending = []
         elif pending:
             statement_attrs.extend(pending)
             pending = []
         i += 1
     statement_attrs.extend(pending)
-    return (loops, statement_attrs)
+    return (tuple(loops), tuple(statement_attrs))
 
 
 def contract_lines(item: Item) -> list[str]:
@@ -1460,6 +1593,12 @@ def digest(lines: list[str]) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
 
 
+@functools.lru_cache(maxsize=512)
+def _contract_digest_cached(item: Item) -> str:
+    return digest(contract_lines(item))
+
+
+@functools.lru_cache(maxsize=512)
 def logic_item_digest(item: Item) -> str:
     attrs = [" ".join(a) for a in item.attrs if attr_name(a) != "doc"]
     return digest(attrs + [" ".join(item.tokens)])
@@ -1494,12 +1633,70 @@ def current_digests(cre_tables: dict[str, ModuleTable]) -> tuple[dict[str, str],
     for fn_name, (_, creusot_file) in {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}.items():
         item = top_level_fn(cre_tables[creusot_file], fn_name)
         if item is not None:
-            contracts[fn_name] = digest(contract_lines(item))
+            contracts[fn_name] = _contract_digest_cached(item)
     for file, table in sorted(cre_tables.items()):
         for item in table.all_items:
             if item.kind == "fn" and is_logic_fn(item):
                 logic[f"{file}::{item.name}"] = logic_item_digest(item)
     return (contracts, logic)
+
+
+@functools.lru_cache(maxsize=512)
+def _check_fn_pair_attrs_and_loops(
+    fn_name: str, prod_file: str, creusot_file: str, p_item: Item, c_item: Item
+) -> tuple[tuple[str, ...], int]:
+    """Cached per-function attribute, precondition, and loop invariant/variant checks."""
+    errors: list[str] = []
+    where = f"{creusot_file}::{fn_name}"
+
+    for attr in p_item.attrs:
+        if attr_name(attr) not in PROD_FN_ATTRS:
+            errors.append(
+                f"{prod_file}::{fn_name}: attribute `#[{' '.join(attr)}]` is not allowed on a mirrored function"
+            )
+    prod_attrs = {" ".join(a) for a in p_item.attrs if attr_name(a) != "doc"}
+    for attr in c_item.attrs:
+        if attr_name(attr) in ("requires", "ensures", "doc"):
+            continue
+        if " ".join(attr) not in prod_attrs:
+            errors.append(f"{where}: attribute `#[{' '.join(attr)}]` is not on the production function")
+
+    requires = [" ".join(attr_args(a)) for a in c_item.attrs if attr_name(a) == "requires"]
+    expected_requires = [norm_clause(c) for c in EXPECTED_REQUIRES.get(fn_name, [])]
+    if requires != expected_requires:
+        errors.append(
+            f"{where}: precondition(s) {requires} differ from the expected {expected_requires}; "
+            f"production `{fn_name}` assumes nothing else of its inputs"
+        )
+    if expected_requires and (p_item.vis or c_item.vis):
+        errors.append(f"{where}: a precondition is allowed only on a private helper")
+    if not any(attr_name(a) == "ensures" for a in c_item.attrs):
+        errors.append(f"{where}: missing `#[ensures(...)]` Pearlite contract")
+
+    loops_checked = 0
+    loops, statement_attrs = split_body_attrs(c_item.body)
+    _, prod_statement_attrs = split_body_attrs(p_item.body)
+    for k, (attrs, header) in enumerate(loops, start=1):
+        loops_checked += 1
+        names = [attr_name(a) for a in attrs]
+        if names.count("invariant") < 1:
+            errors.append(f"{where}: loop {k} has no `#[invariant]`")
+        if names.count("variant") != 1:
+            errors.append(f"{where}: loop {k} has {names.count('variant')} `#[variant]` attributes, expected 1")
+        for other in sorted(set(names) - {"invariant", "variant"}):
+            errors.append(f"{where}: loop {k} carries `#[{other}]`")
+        if len(header) == 7 and header[1] == "<" and header[3:] == (".", "len", "(", ")"):
+            idx, slice_name = header[0], header[2]
+            want = (slice_name, "@", ".", "len", "(", ")", "-", idx, "@")
+            for a in attrs:
+                if attr_name(a) == "variant" and attr_args(a) != want:
+                    errors.append(
+                        f"{where}: loop {k} variant measure `{' '.join(attr_args(a))}` is not "
+                        f"`{slice_name}@.len() - {idx}@` for `while {idx} < {slice_name}.len()`"
+                    )
+    if [" ".join(a) for a in statement_attrs] != [" ".join(a) for a in prod_statement_attrs]:
+        errors.append(f"{where}: in-body attributes {list(statement_attrs)} differ from production")
+    return (tuple(errors), loops_checked)
 
 
 def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[list[str], int]:
@@ -1564,6 +1761,8 @@ def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[
 
     loops_checked = 0
     contracts, logic = current_digests(cre_tables)
+    prod_binding_errs = _check_side_body_bindings_cached(tuple(sorted(prod_src.items())), 0)
+    cre_binding_errs = _check_side_body_bindings_cached(tuple(sorted(cre_src.items())), 1)
     for fn_name, (prod_file, creusot_file) in expected_fns.items():
         p_item = top_level_fn(prod_tables[prod_file], fn_name)
         c_item = top_level_fn(cre_tables[creusot_file], fn_name)
@@ -1573,58 +1772,15 @@ def check_structure(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[
         where = f"{creusot_file}::{fn_name}"
 
         # Bindings: every called helper, type and constant is the checked one, on both sides.
-        errors.extend(check_body_bindings(prod_tables, prod_file, fn_name, p_item.body, 0))
-        errors.extend(check_body_bindings(cre_tables, creusot_file, fn_name, c_item.body, 1))
+        errors.extend(prod_binding_errs.get(fn_name, ()))
+        errors.extend(cre_binding_errs.get(fn_name, ()))
 
-        # Attributes: production carries only attributes that do not change the computation, and
-        # contracts aside, the mirror carries only attributes production carries.
-        for attr in p_item.attrs:
-            if attr_name(attr) not in PROD_FN_ATTRS:
-                errors.append(f"{prod_file}::{fn_name}: attribute `#[{' '.join(attr)}]` is not allowed on a mirrored function")
-        prod_attrs = {" ".join(a) for a in p_item.attrs if attr_name(a) != "doc"}
-        for attr in c_item.attrs:
-            if attr_name(attr) in ("requires", "ensures", "doc"):
-                continue
-            if " ".join(attr) not in prod_attrs:
-                errors.append(f"{where}: attribute `#[{' '.join(attr)}]` is not on the production function")
-
-        # Preconditions: none unless listed, and only on private helpers.
-        requires = [" ".join(attr_args(a)) for a in c_item.attrs if attr_name(a) == "requires"]
-        expected_requires = [norm_clause(c) for c in EXPECTED_REQUIRES.get(fn_name, [])]
-        if requires != expected_requires:
-            errors.append(
-                f"{where}: precondition(s) {requires} differ from the expected {expected_requires}; "
-                f"production `{fn_name}` assumes nothing else of its inputs"
-            )
-        if expected_requires and (p_item.vis or c_item.vis):
-            errors.append(f"{where}: a precondition is allowed only on a private helper")
-        if not any(attr_name(a) == "ensures" for a in c_item.attrs):
-            errors.append(f"{where}: missing `#[ensures(...)]` Pearlite contract")
-
-        # Loops: each `while` carries its own invariant(s) and exactly one variant; a slice loop's
-        # variant is the measure its header implies.
-        loops, statement_attrs = split_body_attrs(c_item.body)
-        _, prod_statement_attrs = split_body_attrs(p_item.body)
-        for k, (attrs, header) in enumerate(loops, start=1):
-            loops_checked += 1
-            names = [attr_name(a) for a in attrs]
-            if names.count("invariant") < 1:
-                errors.append(f"{where}: loop {k} has no `#[invariant]`")
-            if names.count("variant") != 1:
-                errors.append(f"{where}: loop {k} has {names.count('variant')} `#[variant]` attributes, expected 1")
-            for other in sorted(set(names) - {"invariant", "variant"}):
-                errors.append(f"{where}: loop {k} carries `#[{other}]`")
-            if len(header) == 7 and header[1] == "<" and header[3:] == [".", "len", "(", ")"]:
-                idx, slice_name = header[0], header[2]
-                want = (slice_name, "@", ".", "len", "(", ")", "-", idx, "@")
-                for a in attrs:
-                    if attr_name(a) == "variant" and attr_args(a) != want:
-                        errors.append(
-                            f"{where}: loop {k} variant measure `{' '.join(attr_args(a))}` is not "
-                            f"`{slice_name}@.len() - {idx}@` for `while {idx} < {slice_name}.len()`"
-                        )
-        if [" ".join(a) for a in statement_attrs] != [" ".join(a) for a in prod_statement_attrs]:
-            errors.append(f"{where}: in-body attributes {statement_attrs} differ from production")
+        # Attributes, preconditions, and loop invariants/variants (cached per item pair).
+        fn_errors, fn_loops = _check_fn_pair_attrs_and_loops(
+            fn_name, prod_file, creusot_file, p_item, c_item
+        )
+        errors.extend(fn_errors)
+        loops_checked += fn_loops
 
         # Contracts (postconditions, invariants, variants) are pinned: production has none to
         # compare against, so a weakened clause must show up as a reviewed digest change.
@@ -1662,20 +1818,43 @@ RAW_PREFIXES: frozenset[str] = frozenset({"r", "br", "cr"})
 QUOTE_CHAR_RE = re.compile(r"'\\?\"'")
 
 
+def _has_raw_candidate(cleaned: str) -> bool:
+    """Fast C-level substring prefilter for `r"`, `r#`, `br"`, `br#`, `cr"`, `cr#`."""
+    for needle in ('r"', "r#"):
+        pos = cleaned.find(needle)
+        while pos != -1:
+            if pos == 0:
+                return True
+            prev = cleaned[pos - 1]
+            if not (prev.isascii() and (prev.isalnum() or prev == "_")):
+                return True
+            if prev in ("b", "c") and (
+                pos == 1
+                or not (
+                    cleaned[pos - 2].isascii()
+                    and (cleaned[pos - 2].isalnum() or cleaned[pos - 2] == "_")
+                )
+            ):
+                return True
+            pos = cleaned.find(needle, pos + 2)
+    return False
+
+
 @functools.lru_cache(maxsize=256)
 def unmodelled_lexemes(cleaned: str) -> tuple[str, ...]:
     found: list[str] = []
-    if 'r"' in cleaned or "r#" in cleaned:
+    if _has_raw_candidate(cleaned):
         toks = list(FILE_TOKEN_RE.finditer(cleaned))
         for cur, nxt in zip(toks, toks[1:]):
             if cur.group() in RAW_PREFIXES and nxt.start() == cur.end() and nxt.group()[0] in ('"', "#"):
                 found.append("raw string literal or raw identifier")
-    if QUOTE_CHAR_RE.search(cleaned):
+    if '"\'' in cleaned and QUOTE_CHAR_RE.search(cleaned):
         found.append("char literal `'\"'`")
     return tuple(found)
 
 
-def _attributes(tokens: Sequence[str]) -> list[tuple[str, ...]]:
+@functools.lru_cache(maxsize=256)
+def _attributes(tokens: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     """Every outer or inner attribute in a token stream, as its tokens inside `[...]`."""
     out: list[tuple[str, ...]] = []
     for i, tok in enumerate(tokens):
@@ -1685,7 +1864,83 @@ def _attributes(tokens: Sequence[str]) -> list[tuple[str, ...]]:
         if open_idx < len(tokens) and tokens[open_idx] == "[":
             close = find_matching_delim(tokens, open_idx, "[", "]")
             out.append(tuple(tokens[open_idx + 1 : close if close != -1 else len(tokens)]))
-    return out
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=256)
+def _check_compiled_file(side: str, name: str, raw: str) -> tuple[str, tuple[str, ...]]:
+    """Per-file lexeme, cfg-test-gate, attribute, and redirecting-macro checks."""
+    file_errors: list[str] = []
+    cleaned = strip_comments(raw)
+    for desc in unmodelled_lexemes(cleaned):
+        file_errors.append(f"{side} {name}: {desc} (not modelled by the checker)")
+    _, gate_errors = _cfg_test_items(cleaned)
+    file_errors.extend(f"{side} {name}: {err}" for err in gate_errors)
+    compiled_text = strip_cfg_tests(raw)
+    tokens = _tokenize_cleaned(compiled_text)
+    if '"' in tokens:
+        file_errors.append(f"{side} {name}: unterminated string literal")
+    for attr in _attributes(tokens):
+        segments = attr_name(attr).split("::")
+        if REDIRECTING_ATTRS & set(segments):
+            file_errors.append(
+                f"{side} {name}: `#[{' '.join(attr)}]` conditionally compiles or redirects "
+                "code outside a test module"
+            )
+    for k in range(len(tokens) - 1):
+        if tokens[k] in REDIRECTING_MACROS and tokens[k + 1] == "!" and (k == 0 or tokens[k - 1] != "."):
+            file_errors.append(f"{side} {name}: `{tokens[k]}!` outside a test module")
+    return (compiled_text, tuple(file_errors))
+
+
+@functools.lru_cache(maxsize=128)
+def _check_compiled_side(
+    side: str, idx: int, side_items: tuple[tuple[str, str], ...]
+) -> tuple[str, ...]:
+    errors: list[str] = []
+    expected_fns = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
+    expected_types = {**EXPECTED_ENUMS, **EXPECTED_STRUCTS, **EXPECTED_CONSTS}
+    srcs = dict(side_items)
+    compiled: dict[str, str] = {}
+    for name, raw in side_items:
+        compiled_text, file_errors = _check_compiled_file(side, name, raw)
+        errors.extend(file_errors)
+        compiled[name] = compiled_text
+
+    # The crate root declares exactly the sibling files, as plain `pub mod <name>;`, and
+    # otherwise holds only imports and inner attributes.
+    lib = build_module_table("lib.rs", srcs.get("lib.rs", ""))
+    declared: list[str] = []
+    for item in lib.all_items:
+        if item.kind == "mod":
+            if item.tokens != ("pub", "mod", item.name, ";") or any(attr_name(a) != "doc" for a in item.attrs):
+                errors.append(f"{side} lib.rs: module `{item.name}` is not a plain `pub mod {item.name};`")
+            declared.append(item.name)
+        elif item.kind not in ("use", "inner_attr"):
+            errors.append(f"{side} lib.rs: forbidden `{item.kind}` item `{item.name}`")
+    files = sorted(name.removesuffix(".rs") for name in srcs if name != "lib.rs")
+    if sorted(declared) != files:
+        errors.append(f"{side} lib.rs declares modules {sorted(declared)}, the source files are {files}")
+
+    # A mirrored item is defined in its expected file only, and the root re-exports it from there.
+    tables = {name: build_module_table(name, src) for name, src in side_items}
+    defined_names = {name: _defined_item_names(text) for name, text in sorted(compiled.items())}
+    for item_name, item_files in sorted({**expected_fns, **expected_types}.items()):
+        for name, names in defined_names.items():
+            if name != item_files[idx] and item_name in names:
+                errors.append(
+                    f"{side} {name}: defines `{item_name}`, which only {item_files[idx]} may define"
+                )
+        if item_name in EXPECTED_INTERNAL_FUNCTIONS:
+            continue
+        binding = resolve_item_in(tables, "lib.rs", item_name, 0)
+        if not (isinstance(binding, Binding) and (binding.scope, binding.name) == (item_files[idx], item_name)):
+            shown = binding if isinstance(binding, str) else f"{binding.scope}::{binding.name}"
+            errors.append(
+                f"{side} lib.rs: re-export `{item_name}` resolves to {shown}, "
+                f"expected {item_files[idx]}::{item_name}"
+            )
+    return tuple(errors)
 
 
 def check_compiled_sources(prod_src: dict[str, str], cre_src: dict[str, str]) -> list[str]:
@@ -1695,65 +1950,15 @@ def check_compiled_sources(prod_src: dict[str, str], cre_src: dict[str, str]) ->
     mirrored function, type and constant is defined only in its expected file, which is where
     the crate root re-exports it from (no same-named wrapper elsewhere)."""
     errors: list[str] = []
-    expected_fns = {**EXPECTED_PUBLIC_FUNCTIONS, **EXPECTED_INTERNAL_FUNCTIONS}
-    expected_types = {**EXPECTED_ENUMS, **EXPECTED_STRUCTS, **EXPECTED_CONSTS}
-    for side, idx, srcs in (("production", 0, prod_src), ("mirror", 1, cre_src)):
-        compiled: dict[str, str] = {}
-        for name, raw in sorted(srcs.items()):
-            cleaned = strip_comments(raw)
-            for desc in unmodelled_lexemes(cleaned):
-                errors.append(f"{side} {name}: {desc} (not modelled by the checker)")
-            _, gate_errors = _cfg_test_items(cleaned)
-            errors.extend(f"{side} {name}: {err}" for err in gate_errors)
-            compiled[name] = strip_cfg_tests(raw)
-            tokens = _tokenize_cleaned(compiled[name])
-            if '"' in tokens:
-                errors.append(f"{side} {name}: unterminated string literal")
-            for attr in _attributes(tokens):
-                segments = attr_name(attr).split("::")
-                if REDIRECTING_ATTRS & set(segments):
-                    errors.append(
-                        f"{side} {name}: `#[{' '.join(attr)}]` conditionally compiles or redirects "
-                        "code outside a test module"
-                    )
-            for k in range(len(tokens) - 1):
-                if tokens[k] in REDIRECTING_MACROS and tokens[k + 1] == "!" and (k == 0 or tokens[k - 1] != "."):
-                    errors.append(f"{side} {name}: `{tokens[k]}!` outside a test module")
-
-        # The crate root declares exactly the sibling files, as plain `pub mod <name>;`, and
-        # otherwise holds only imports and inner attributes.
-        lib = build_module_table("lib.rs", srcs.get("lib.rs", ""))
-        declared: list[str] = []
-        for item in lib.all_items:
-            if item.kind == "mod":
-                if item.tokens != ("pub", "mod", item.name, ";") or any(attr_name(a) != "doc" for a in item.attrs):
-                    errors.append(f"{side} lib.rs: module `{item.name}` is not a plain `pub mod {item.name};`")
-                declared.append(item.name)
-            elif item.kind not in ("use", "inner_attr"):
-                errors.append(f"{side} lib.rs: forbidden `{item.kind}` item `{item.name}`")
-        files = sorted(name.removesuffix(".rs") for name in srcs if name != "lib.rs")
-        if sorted(declared) != files:
-            errors.append(f"{side} lib.rs declares modules {sorted(declared)}, the source files are {files}")
-
-        # A mirrored item is defined in its expected file only, and the root re-exports it from there.
-        tables = {name: build_module_table(name, src) for name, src in srcs.items()}
-        defined_names = {name: _defined_item_names(text) for name, text in sorted(compiled.items())}
-        for item_name, item_files in sorted({**expected_fns, **expected_types}.items()):
-            for name, names in defined_names.items():
-                if name != item_files[idx] and item_name in names:
-                    errors.append(
-                        f"{side} {name}: defines `{item_name}`, which only {item_files[idx]} may define"
-                    )
-            if item_name in EXPECTED_INTERNAL_FUNCTIONS:
-                continue
-            binding = resolve_item_in(tables, "lib.rs", item_name, 0)
-            if not (isinstance(binding, Binding) and (binding.scope, binding.name) == (item_files[idx], item_name)):
-                shown = binding if isinstance(binding, str) else f"{binding.scope}::{binding.name}"
-                errors.append(
-                    f"{side} lib.rs: re-export `{item_name}` resolves to {shown}, "
-                    f"expected {item_files[idx]}::{item_name}"
-                )
+    errors.extend(_check_compiled_side("production", 0, tuple(sorted(prod_src.items()))))
+    errors.extend(_check_compiled_side("mirror", 1, tuple(sorted(cre_src.items()))))
     return errors
+
+
+@functools.lru_cache(maxsize=256)
+def _check_forbidden_file(name: str, raw: str) -> tuple[str, ...]:
+    cleaned = strip_comments(raw)
+    return tuple(f"{name}: {desc}" for pat, desc in _FORBIDDEN_RES if pat.search(cleaned))
 
 
 # The library dependencies each crate may have: hpm-kernel none (it is zero-dependency, so no
@@ -2708,10 +2913,7 @@ def collect_errors(prod_src: dict[str, str], cre_src: dict[str, str]) -> tuple[l
 
     # 5. Forbidden escapes, conditional-compilation attrs, deprecated macros, and loop hygiene
     for name, raw in sorted(cre_src.items()):
-        cleaned = strip_comments(raw)
-        for pat, desc in _FORBIDDEN_RES:
-            if pat.search(cleaned):
-                errors.append(f"{name}: {desc}")
+        errors.extend(_check_forbidden_file(name, raw))
 
     # 6. Structural checks: bindings, preconditions, pinned contracts, loop attributes, items.
     structure_errors, loops_checked = check_structure(prod_src, cre_src)
