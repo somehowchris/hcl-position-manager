@@ -3664,4 +3664,306 @@ mod tests {
         assert_eq!(snap.bitmaps, PoolBitmaps::from_csr(&ref_csr));
         snap.validate_invariants().expect("large batch invariants");
     }
+
+    struct RefDecoderRegistry {
+        bindings: HashMap<(Address, B256), SlotLayoutKind>,
+        last_verified_block: HashMap<(Address, B256), u64>,
+        failed_over_bindings: HashSet<(Address, B256)>,
+        cross_verify_interval: u64,
+    }
+
+    impl RefDecoderRegistry {
+        fn new(interval: u64) -> Self {
+            Self {
+                bindings: HashMap::new(),
+                last_verified_block: HashMap::new(),
+                failed_over_bindings: HashSet::new(),
+                cross_verify_interval: interval,
+            }
+        }
+
+        fn pin_binding(&mut self, addr: Address, hash: B256, layout: SlotLayoutKind) {
+            let key = (addr, hash);
+            if self.failed_over_bindings.contains(&key) {
+                self.bindings.insert(key, SlotLayoutKind::LocalViewFallback);
+            } else {
+                self.bindings.insert(key, layout);
+            }
+        }
+
+        fn invalidate_address(&mut self, addr: Address) {
+            self.bindings.retain(|&(a, _), _| a != addr);
+            self.last_verified_block.retain(|&(a, _), _| a != addr);
+        }
+
+        fn force_permanent_failover(&mut self, addr: Address, hash: B256) {
+            let key = (addr, hash);
+            self.failed_over_bindings.insert(key);
+            self.bindings.insert(key, SlotLayoutKind::LocalViewFallback);
+        }
+
+        fn mark_verified(&mut self, addr: Address, hash: B256, block: u64) {
+            self.last_verified_block.insert((addr, hash), block);
+        }
+
+        fn resolve_layout(&self, addr: Address, hash: B256) -> SlotLayoutKind {
+            let key = (addr, hash);
+            if self.failed_over_bindings.contains(&key) {
+                return SlotLayoutKind::LocalViewFallback;
+            }
+            self.bindings
+                .get(&key)
+                .copied()
+                .unwrap_or(SlotLayoutKind::LocalViewFallback)
+        }
+
+        fn needs_univ2_session(&self, addr: Address, hash: B256, block: u64) -> bool {
+            if self.resolve_layout(addr, hash) != SlotLayoutKind::UniV2PackedSlot8 {
+                return true;
+            }
+            match self.last_verified_block.get(&(addr, hash)) {
+                None => true,
+                Some(&last) => block.saturating_sub(last) >= self.cross_verify_interval,
+            }
+        }
+    }
+
+    #[test]
+    fn slot_decoder_invalidation_differential_set_equality_across_proxy_upgrades_and_failovers() {
+        let mut reg = SlotDecoderRegistry::new().with_cross_verify_interval(100);
+        let mut ref_reg = RefDecoderRegistry::new(100);
+
+        let addrs: Vec<Address> = (1u8..=12)
+            .map(|i| Address::repeat_byte(0x10u8.saturating_add(i)))
+            .collect();
+        let hashes: Vec<B256> = (1u8..=6)
+            .map(|i| B256::repeat_byte(0xA0u8.saturating_add(i)))
+            .collect();
+        let layouts = [
+            SlotLayoutKind::UniV2PackedSlot8,
+            SlotLayoutKind::SolidlyV2Pinned,
+            SlotLayoutKind::UniV3Canonical,
+            SlotLayoutKind::SlipstreamClPinned,
+            SlotLayoutKind::MorphoBlueSlot3,
+            SlotLayoutKind::LocalViewFallback,
+        ];
+
+        let mut seed: u64 = 0x8851_07DE_C0DE_0001;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for step in 1u64..=300 {
+            let a_idx = usize::try_from(next_u64() % 12).unwrap_or(0);
+            let h_idx = usize::try_from(next_u64() % 6).unwrap_or(0);
+            let l_idx = usize::try_from(next_u64() % 6).unwrap_or(0);
+            let (Some(&addr), Some(&hash), Some(&layout)) =
+                (addrs.get(a_idx), hashes.get(h_idx), layouts.get(l_idx))
+            else {
+                continue;
+            };
+
+            match next_u64() % 5 {
+                0 | 1 => {
+                    reg.pin_binding(addr, hash, layout);
+                    ref_reg.pin_binding(addr, hash, layout);
+                }
+                2 => {
+                    // Simulate recording a Tier-B cross-verify timestamp on a currently pinned key.
+                    if reg.resolve_layout(addr, hash) == SlotLayoutKind::UniV2PackedSlot8 {
+                        reg.last_verified_block.insert((addr, hash), step);
+                        ref_reg.mark_verified(addr, hash, step);
+                    }
+                }
+                3 => {
+                    reg.force_permanent_failover(addr, hash);
+                    ref_reg.force_permanent_failover(addr, hash);
+                }
+                _ => {
+                    // Proxy or beacon upgrade invalidation of `addr` (and an adjacent sibling).
+                    reg.invalidate_address(addr);
+                    ref_reg.invalidate_address(addr);
+                }
+            }
+
+            // Assert 100% set-equality across all (addr, hash) pairs after EVERY step!
+            assert_eq!(
+                reg.bindings, ref_reg.bindings,
+                "step {step}: bindings drifted"
+            );
+            assert_eq!(
+                reg.last_verified_block, ref_reg.last_verified_block,
+                "step {step}: last_verified_block drifted"
+            );
+            assert_eq!(
+                reg.failed_over_bindings, ref_reg.failed_over_bindings,
+                "step {step}: failed_over_bindings drifted"
+            );
+            for &a in &addrs {
+                for &h in &hashes {
+                    assert_eq!(reg.resolve_layout(a, h), ref_reg.resolve_layout(a, h));
+                    assert_eq!(
+                        reg.needs_univ2_session(a, h, step.saturating_add(50)),
+                        ref_reg.needs_univ2_session(a, h, step.saturating_add(50))
+                    );
+                }
+            }
+        }
+    }
+
+    fn diff_test_addr(tag: u8, n: u32) -> Address {
+        let mut raw = [0u8; 20];
+        if let Some(first) = raw.first_mut() {
+            *first = tag;
+        }
+        if let Some(tail) = raw.get_mut(16..20) {
+            tail.copy_from_slice(&n.to_be_bytes());
+        }
+        Address::from(raw)
+    }
+
+    fn diff_test_amm_record(
+        pool: Address,
+        kind: PoolKindTag,
+        t0: Address,
+        t1: Address,
+        tier: hpm_exex_core::DiscoveryTrustTier,
+        params: DiscoveredPoolParams,
+    ) -> DiscoveredEntityRecord {
+        use crate::discovery::{SAFETY_FLAGS_ALL_CLEAN, pool_kind_to_u8};
+        use hpm_exex_core::DiscoveredEntityKind;
+        use hpm_pool_state::B256Bytes;
+
+        DiscoveredEntityRecord {
+            chain_id: 8453,
+            block_number: 500,
+            block_hash: B256Bytes([0x22; 32]),
+            tx_hash: B256Bytes([0x33; 32]),
+            codehash: B256Bytes([0x44; 32]),
+            impl_address: None,
+            impl_codehash: None,
+            safety_flags: SAFETY_FLAGS_ALL_CLEAN,
+            entity: DiscoveredEntityKind::AmmPool {
+                address: AddressBytes::from(pool),
+                singleton_pool_id: None,
+                pool_kind_tag: pool_kind_to_u8(kind),
+                wire_abi: 1,
+                tokens: vec![AddressBytes::from(t0), AddressBytes::from(t1)],
+                trust_tier: tier,
+            },
+            pool_params: params,
+        }
+    }
+
+    #[test]
+    fn admit_discovered_amm_pools_batch_differential_parity_against_sequential_reference() {
+        use hpm_exex_core::DiscoveryTrustTier;
+
+        let mut snap_batch = base_empty_snapshot();
+        let mut snap_seq = snap_batch.clone();
+        let mut addr_index = build_pool_addr_index(&snap_batch);
+
+        let token_universe: Vec<Address> = (1u32..=24).map(|i| diff_test_addr(0xAA, i)).collect();
+        let kinds = [
+            PoolKindTag::UniV2,
+            PoolKindTag::AeroV2,
+            PoolKindTag::UniV3,
+            PoolKindTag::AeroCl,
+            PoolKindTag::UniV4,
+        ];
+
+        let mut seed: u64 = 0x88BA_7C40_5EED_0001;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for (batch_idx, batch_len) in [0usize, 1, 5, 16, 17, 28].into_iter().enumerate() {
+            let mut records = Vec::with_capacity(batch_len);
+            for j in 0..batch_len {
+                let pool_num =
+                    u32::try_from(batch_idx.saturating_mul(10).saturating_add(j) % 35).unwrap_or(0);
+                let pool_addr = diff_test_addr(0x70, pool_num);
+                let kind = kinds
+                    .get(usize::try_from(next_u64() % 5).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(PoolKindTag::UniV2);
+                let t0 = token_universe
+                    .get(usize::try_from(next_u64() % 24).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(Address::ZERO);
+                let t1 = token_universe
+                    .get(usize::try_from(next_u64() % 24).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(Address::ZERO);
+                let tier = if next_u64().is_multiple_of(4) {
+                    DiscoveryTrustTier::UnverifiedHeuristic
+                } else {
+                    DiscoveryTrustTier::RegistryVerified
+                };
+                let valid_params = !next_u64().is_multiple_of(5);
+                let params = DiscoveredPoolParams {
+                    fee_ppm: valid_params.then_some(3_000),
+                    tick_spacing: valid_params.then_some(60),
+                    is_stable: valid_params.then_some(j.is_multiple_of(2)),
+                    token0_decimals: valid_params.then_some(6),
+                    token1_decimals: valid_params.then_some(18),
+                    ..DiscoveredPoolParams::default()
+                };
+                records.push(diff_test_amm_record(pool_addr, kind, t0, t1, tier, params));
+            }
+
+            let refs: Vec<(&DiscoveredEntityRecord, Option<PoolVenueMeta>)> =
+                records.iter().map(|r| (r, None)).collect();
+            let batch_ids = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+                &mut snap_batch,
+                &refs,
+                InitialLiquidity::NonZero,
+                &mut addr_index,
+            )
+            .expect("batch admit");
+
+            let mut seq_ids = Vec::new();
+            for rec in &records {
+                if let Some(pid) = PoolSnapshotMutator::admit_discovered_amm_pool(
+                    &mut snap_seq,
+                    rec,
+                    None,
+                    InitialLiquidity::NonZero,
+                )
+                .expect("sequential admit")
+                {
+                    seq_ids.push(pid);
+                }
+            }
+
+            assert_eq!(batch_ids, seq_ids, "batch {batch_idx}: PoolIds diverged");
+            assert_eq!(
+                snap_batch.tokens, snap_seq.tokens,
+                "batch {batch_idx}: tokens diverged"
+            );
+            assert_eq!(
+                snap_batch.csr, snap_seq.csr,
+                "batch {batch_idx}: CSR diverged"
+            );
+            assert_eq!(
+                snap_batch.bitmaps,
+                PoolBitmaps::from_csr(&snap_seq.csr),
+                "batch {batch_idx}: bitmaps diverged"
+            );
+            assert_eq!(
+                addr_index,
+                build_pool_addr_index(&snap_seq),
+                "batch {batch_idx}: pool_addr_index diverged"
+            );
+            snap_batch.validate_invariants().expect("batch invariants");
+        }
+    }
 }

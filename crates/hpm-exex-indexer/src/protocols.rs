@@ -2044,4 +2044,285 @@ mod tests {
             Some(U256::from(5_555u128))
         );
     }
+
+    struct BruteForceMorphoRef {
+        watched: Vec<(Address, B256, [U256; 3])>,
+        lending_markets: BTreeMap<B256, LendingMarketState>,
+    }
+
+    impl BruteForceMorphoRef {
+        fn new() -> Self {
+            Self {
+                watched: Vec::new(),
+                lending_markets: BTreeMap::new(),
+            }
+        }
+
+        fn register(&mut self, addr: Address, id: B256) {
+            if !self.watched.iter().any(|&(a, m, _)| a == addr && m == id) {
+                self.watched.push((addr, id, morpho_blue_market_slots(id)));
+            }
+        }
+
+        fn watched_singleton_set(&self) -> std::collections::BTreeSet<Address> {
+            self.watched.iter().map(|&(a, _, _)| a).collect()
+        }
+
+        fn process_block_morpho(
+            &mut self,
+            timestamp: u64,
+            diff: &BundleDiffView,
+            extracted: &BlockExtractionResult,
+        ) -> Vec<(B256Bytes, Option<LendingMarketState>)> {
+            let mut undo_diffs = Vec::new();
+            for &(morpho_addr, market_id, [s0, s1, s2]) in &self.watched {
+                let mut w0 = None;
+                let mut w1 = None;
+                let mut w2 = None;
+                if let Some(diffs) = extracted.ch2.storage_by_address.get(&morpho_addr) {
+                    for d in diffs {
+                        if d.slot == s0 {
+                            w0 = Some(d.next_value);
+                        } else if d.slot == s1 {
+                            w1 = Some(d.next_value);
+                        } else if d.slot == s2 {
+                            w2 = Some(d.next_value);
+                        }
+                    }
+                } else {
+                    for d in &diff.storage_diffs {
+                        if d.address != morpho_addr || d.prev_value == d.next_value {
+                            continue;
+                        }
+                        if d.slot == s0 {
+                            w0 = Some(d.next_value);
+                        } else if d.slot == s1 {
+                            w1 = Some(d.next_value);
+                        } else if d.slot == s2 {
+                            w2 = Some(d.next_value);
+                        }
+                    }
+                }
+                if w0.is_some() || w1.is_some() || w2.is_some() {
+                    let key = lending_key(morpho_addr, Some(market_id), Address::ZERO);
+                    let prev = self.lending_markets.get(&key).copied();
+                    let decoded = decode_morpho_blue_market(
+                        w0.unwrap_or(U256::ZERO),
+                        w1.unwrap_or(U256::ZERO),
+                        w2.unwrap_or(U256::ZERO),
+                    );
+                    let mut next = prev.unwrap_or_else(|| LendingMarketState {
+                        protocol_id: ProtocolId::MorphoBlue.as_u8(),
+                        market_address: AddressBytes::from(morpho_addr),
+                        market_id: Some(B256Bytes::from(market_id)),
+                        asset: AddressBytes::default(),
+                        total_supply_assets: U256Bytes::default(),
+                        total_borrow_assets: U256Bytes::default(),
+                        liquidity_index_ray: U256Bytes::default(),
+                        borrow_index_ray: U256Bytes::default(),
+                        supply_rate_ray: U256Bytes::default(),
+                        borrow_rate_ray: U256Bytes::default(),
+                        supply_cap: U256Bytes::default(),
+                        borrow_cap: U256Bytes::default(),
+                        ltv_bps: 0,
+                        liquidation_threshold_bps: 0,
+                        status_flags: LENDING_FLAG_ACTIVE | LENDING_FLAG_BORROWING_ENABLED,
+                        last_update_ts: timestamp,
+                    });
+                    if w0.is_some() {
+                        next.total_supply_assets =
+                            U256Bytes::from(U256::from(decoded.total_supply_assets));
+                    }
+                    if w1.is_some() {
+                        next.total_borrow_assets =
+                            U256Bytes::from(U256::from(decoded.total_borrow_assets));
+                    }
+                    if w2.is_some() {
+                        next.last_update_ts =
+                            u64::try_from(decoded.last_update).unwrap_or(timestamp);
+                    }
+                    self.lending_markets.insert(key, next);
+                    undo_diffs.push((B256Bytes::from(key), prev));
+                }
+            }
+            undo_diffs
+        }
+
+        fn apply_undo(&mut self, diffs: &[(B256Bytes, Option<LendingMarketState>)]) {
+            for (k, prev) in diffs.iter().rev() {
+                match prev {
+                    Some(old) => {
+                        self.lending_markets.insert(k.to_b256(), *old);
+                    }
+                    None => {
+                        self.lending_markets.remove(&k.to_b256());
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_random_morpho_block(
+        step: u64,
+        seed: &mut u64,
+        singletons: &[Address],
+        market_ids: &[B256],
+    ) -> (CanonicalBlockFrame, BundleDiffView, BlockExtractionResult) {
+        use hpm_exex_core::StorageSlotDiff;
+
+        let mut next_rand = || {
+            *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let frame = CanonicalBlockFrame {
+            header: BlockRef {
+                chain: Chain::Base,
+                number: step,
+                hash: B256::repeat_byte(u8::try_from(step % 251).unwrap_or(1)),
+                parent_hash: B256::repeat_byte(
+                    u8::try_from(step.saturating_add(250) % 251).unwrap_or(0),
+                ),
+                state_root: B256::repeat_byte(0x43),
+                timestamp: 1_793_902_000u64.saturating_add(step.saturating_mul(2)),
+            },
+            base_fee_per_gas: 1_000_000,
+            excess_blob_gas: None,
+            prevrandao: B256::ZERO,
+            timestamp_ms: None,
+            transactions: Vec::new(),
+        };
+        let mut extracted = BlockExtractionResult::default();
+        let mut diff = BundleDiffView {
+            first_block: step,
+            ..BundleDiffView::default()
+        };
+        let writes = usize::try_from((next_rand() % 10).saturating_add(1)).unwrap_or(1);
+        for w in 0..writes {
+            let s_idx = usize::try_from(next_rand() % 8).unwrap_or(0);
+            let m_idx = usize::try_from(next_rand() % 16).unwrap_or(0);
+            let slot_kind = usize::try_from(next_rand() % 4).unwrap_or(0);
+            let (Some(&addr), Some(&mid)) = (singletons.get(s_idx), market_ids.get(m_idx)) else {
+                continue;
+            };
+            let slots = morpho_blue_market_slots(mid);
+            let slot = slots
+                .get(slot_kind)
+                .copied()
+                .unwrap_or_else(|| U256::from(step.saturating_mul(100)));
+            let next_val = U256::from(
+                step.saturating_mul(1_000)
+                    .saturating_add(u64::try_from(w).unwrap_or(0).saturating_mul(7))
+                    .saturating_add(1),
+            );
+            let prev_val = if slot_kind == 3 || next_rand().is_multiple_of(8) {
+                next_val
+            } else {
+                U256::ZERO
+            };
+            let entry = StorageSlotDiff {
+                address: addr,
+                slot,
+                prev_value: prev_val,
+                next_value: next_val,
+            };
+            if (s_idx & 1) == 0 && prev_val != next_val {
+                extracted
+                    .ch2
+                    .storage_by_address
+                    .entry(addr)
+                    .or_default()
+                    .push(entry);
+            } else {
+                diff.storage_diffs.push(entry);
+            }
+        }
+        (frame, diff, extracted)
+    }
+
+    #[test]
+    fn morpho_watch_index_differential_set_equality_across_reorgs_duplicates_and_restores() {
+        use std::collections::BTreeSet;
+
+        type UndoPair = (
+            ProtocolBlockUndo,
+            Vec<(B256Bytes, Option<LendingMarketState>)>,
+        );
+
+        let mut indexer = ProtocolStateIndexer::new(Chain::Base, ProtocolRiskThresholds::default());
+        let mut reference = BruteForceMorphoRef::new();
+        let singletons: Vec<Address> = (1u8..=8)
+            .map(|i| Address::repeat_byte(0x40u8.saturating_add(i)))
+            .collect();
+        let market_ids: Vec<B256> = (1u8..=16)
+            .map(|i| B256::repeat_byte(0x70u8.saturating_add(i)))
+            .collect();
+        let mut seed: u64 = 0x8800_C0DE_1234_5678;
+        let mut undo_stack: Vec<UndoPair> = Vec::new();
+
+        for step in 1u64..=60 {
+            if step <= 24 {
+                seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let s_idx = usize::try_from(seed % 8).unwrap_or(0);
+                let m_idx = usize::try_from((seed >> 8) % 16).unwrap_or(0);
+                if let (Some(&addr), Some(&mid)) = (singletons.get(s_idx), market_ids.get(m_idx)) {
+                    indexer.register_morpho_market(addr, mid);
+                    reference.register(addr, mid);
+                    if step.is_multiple_of(3) {
+                        indexer.register_morpho_market(addr, mid);
+                        reference.register(addr, mid);
+                    }
+                }
+            }
+
+            let actual_singletons: BTreeSet<Address> =
+                indexer.watched_morpho_singletons().collect();
+            assert_eq!(
+                actual_singletons,
+                reference.watched_singleton_set(),
+                "step {step}: watched Morpho singleton set diverged"
+            );
+
+            let (frame, diff, extracted) =
+                build_random_morpho_block(step, &mut seed, &singletons, &market_ids);
+            let out = indexer.process_block(&frame, &diff, &extracted);
+            let ref_undo =
+                reference.process_block_morpho(frame.header.timestamp, &diff, &extracted);
+            assert_eq!(
+                out.undo.lending_diffs, ref_undo,
+                "step {step}: undo diverged"
+            );
+            assert_eq!(
+                indexer.lending_markets, reference.lending_markets,
+                "step {step}: markets diverged"
+            );
+            undo_stack.push((out.undo, ref_undo));
+
+            if step.is_multiple_of(11) {
+                for _ in 0..2 {
+                    if let Some((u_opt, u_ref)) = undo_stack.pop() {
+                        indexer.apply_undo(&u_opt);
+                        reference.apply_undo(&u_ref);
+                        assert_eq!(indexer.lending_markets, reference.lending_markets);
+                    }
+                }
+            }
+            if step.is_multiple_of(15) {
+                let mut snap = indexer.full_state_snapshot();
+                if let Some(&first) = snap.morpho_watched_markets.first() {
+                    snap.morpho_watched_markets.push(first);
+                }
+                let mut restored =
+                    ProtocolStateIndexer::new(Chain::Base, ProtocolRiskThresholds::default());
+                restored.restore_from_full_state(&snap);
+                let restored_singletons: BTreeSet<Address> =
+                    restored.watched_morpho_singletons().collect();
+                assert_eq!(restored_singletons, reference.watched_singleton_set());
+                assert_eq!(restored.lending_markets, reference.lending_markets);
+                indexer = restored;
+            }
+        }
+    }
 }

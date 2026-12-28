@@ -708,19 +708,17 @@ impl UniversalDiscoveryEngine {
         self.state_epoch = self.state_epoch.saturating_add(1);
     }
 
-    /// Registers a Beacon -> child proxy relationship in the O(k) reverse beacon index.
-    pub fn register_beacon_proxy(&mut self, beacon: Address, proxy: Address) {
+    fn insert_beacon_proxy_inner(&mut self, beacon: Address, proxy: Address) -> bool {
         let children = self.beacon_reverse_index.entry(beacon).or_default();
         if let Some(set) = self.beacon_children_sets.get_mut(&beacon) {
             if !set.insert(proxy) {
-                return;
+                return false;
             }
             children.push(proxy);
-            self.state_epoch = self.state_epoch.saturating_add(1);
-            return;
+            return true;
         }
         if children.contains(&proxy) {
-            return;
+            return false;
         }
         children.push(proxy);
         if children.len() >= BEACON_CHILDREN_SET_PROMOTION_THRESHOLD {
@@ -730,7 +728,14 @@ impl UniversalDiscoveryEngine {
             }
             self.beacon_children_sets.insert(beacon, set);
         }
-        self.state_epoch = self.state_epoch.saturating_add(1);
+        true
+    }
+
+    /// Registers a Beacon -> child proxy relationship in the O(k) reverse beacon index.
+    pub fn register_beacon_proxy(&mut self, beacon: Address, proxy: Address) {
+        if self.insert_beacon_proxy_inner(beacon, proxy) {
+            self.state_epoch = self.state_epoch.saturating_add(1);
+        }
     }
 
     /// Monotonic state mutation counter used to persist dirty discovery state alongside WAL commits.
@@ -821,18 +826,9 @@ impl UniversalDiscoveryEngine {
         self.beacon_children_sets.clear();
         for (beacon, children) in snap.beacon_reverse_index {
             let beacon_addr = beacon.to_address();
-            let mut list = SmallVec::with_capacity(children.len());
             for child in children {
-                list.push(child.to_address());
+                let _ = self.insert_beacon_proxy_inner(beacon_addr, child.to_address());
             }
-            if list.len() >= BEACON_CHILDREN_SET_PROMOTION_THRESHOLD {
-                let mut set = HashSet::with_capacity(list.len());
-                for &child_addr in &list {
-                    set.insert(child_addr);
-                }
-                self.beacon_children_sets.insert(beacon_addr, set);
-            }
-            self.beacon_reverse_index.insert(beacon_addr, list);
         }
         self.explicitly_allowlisted_pools.clear();
         for (addr, tier) in snap.explicitly_allowlisted_pools {
@@ -2891,5 +2887,104 @@ mod tests {
 
         let _ = engine.apply_undo(&outcome.undo);
         assert_eq!(engine.state_snapshot(), baseline);
+    }
+
+    #[test]
+    fn beacon_reverse_index_matches_bruteforce_across_duplicates_upgrades_and_snapshot_restore() {
+        use std::collections::BTreeSet;
+
+        let make_addr = |tag: u8, n: u32| {
+            let mut raw = [0u8; 20];
+            if let Some(first) = raw.first_mut() {
+                *first = tag;
+            }
+            if let Some(tail) = raw.get_mut(16..20) {
+                tail.copy_from_slice(&n.to_be_bytes());
+            }
+            Address::from(raw)
+        };
+
+        let mut engine = UniversalDiscoveryEngine::for_chain(Chain::Base);
+        let mut ref_index: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
+        let beacon_a = make_addr(0xB0, 1);
+        let beacon_b = make_addr(0xB0, 2);
+        let beacon_c = make_addr(0xB0, 3);
+
+        let register_both = |eng: &mut UniversalDiscoveryEngine,
+                             ref_map: &mut BTreeMap<Address, Vec<Address>>,
+                             b: Address,
+                             p: Address| {
+            eng.register_beacon_proxy(b, p);
+            let entry = ref_map.entry(b).or_default();
+            if !entry.contains(&p) {
+                entry.push(p);
+            }
+        };
+
+        // 1. Register across promotion boundary (< 16 and >= 16) with duplicates interleaved.
+        for i in 0u32..24 {
+            register_both(&mut engine, &mut ref_index, beacon_a, make_addr(0xD1, i));
+            if i.is_multiple_of(3) {
+                register_both(&mut engine, &mut ref_index, beacon_a, make_addr(0xD1, 0));
+                register_both(&mut engine, &mut ref_index, beacon_a, make_addr(0xD1, i));
+            }
+        }
+        for i in 0u32..10 {
+            register_both(&mut engine, &mut ref_index, beacon_b, make_addr(0xD2, i));
+            register_both(&mut engine, &mut ref_index, beacon_b, make_addr(0xD2, i));
+        }
+
+        for b in [beacon_a, beacon_b, beacon_c] {
+            let expected = ref_index.get(&b).map_or(&[][..], Vec::as_slice);
+            assert_eq!(engine.beacon_children(b), expected);
+            let actual_set: BTreeSet<Address> = engine.beacon_children(b).iter().copied().collect();
+            let expected_set: BTreeSet<Address> = expected.iter().copied().collect();
+            assert_eq!(actual_set, expected_set);
+        }
+
+        // 2. Adversarial snapshot containing DUPLICATE beacon keys (first >= 16 children, second
+        //    < 16 children) AND duplicate child addresses within a single beacon list.
+        //    Restoring must merge + deduplicate without desyncing `beacon_children_sets`!
+        let mut adversarial_snap = engine.state_snapshot();
+        let extra_a = make_addr(0xD1, 99);
+        let dup_a = make_addr(0xD1, 5);
+        adversarial_snap.beacon_reverse_index.push((
+            AddressBytes::from(beacon_a),
+            vec![
+                AddressBytes::from(dup_a),
+                AddressBytes::from(extra_a),
+                AddressBytes::from(extra_a),
+            ],
+        ));
+        let dup_c_child = make_addr(0xD3, 1);
+        adversarial_snap.beacon_reverse_index.push((
+            AddressBytes::from(beacon_c),
+            vec![AddressBytes::from(dup_c_child); 20],
+        ));
+
+        let mut restored = UniversalDiscoveryEngine::for_chain(Chain::Base);
+        restored.restore_from_state_snapshot(adversarial_snap);
+
+        ref_index.entry(beacon_a).or_default().push(extra_a);
+        ref_index.entry(beacon_c).or_default().push(dup_c_child);
+
+        // Beacon C had 20 copies of 1 address -> deduplicated count is 1 (< 16), NOT promoted.
+        assert_eq!(restored.beacon_children(beacon_c), &[dup_c_child]);
+        assert!(!restored.beacon_children_sets.contains_key(&beacon_c));
+
+        // Beacon A merged both snapshot entries cleanly and stays promoted in `beacon_children_sets`.
+        assert!(restored.beacon_children_sets.contains_key(&beacon_a));
+        let post_restore_child = make_addr(0xD1, 100);
+        register_both(&mut restored, &mut ref_index, beacon_a, dup_a);
+        register_both(&mut restored, &mut ref_index, beacon_a, post_restore_child);
+
+        for b in [beacon_a, beacon_b, beacon_c] {
+            let expected = ref_index.get(&b).map_or(&[][..], Vec::as_slice);
+            assert_eq!(restored.beacon_children(b), expected);
+            let actual_set: BTreeSet<Address> =
+                restored.beacon_children(b).iter().copied().collect();
+            let expected_set: BTreeSet<Address> = expected.iter().copied().collect();
+            assert_eq!(actual_set, expected_set);
+        }
     }
 }
