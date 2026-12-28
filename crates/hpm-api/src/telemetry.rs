@@ -444,7 +444,7 @@ async fn export_otlp_queue(
                     .map(|resp| resp.status()),
                 None => None,
             };
-            let size_rejected = status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+            let size_rejected = status == Some(StatusCode::PAYLOAD_TOO_LARGE);
             if status.is_some_and(|s| s.is_success()) {
                 attempt.acknowledged_spans = Some(u64::try_from(size).unwrap_or(1));
                 limit = if first_post {

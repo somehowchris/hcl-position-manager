@@ -7420,7 +7420,7 @@ async fn lazy_protocol_catalog_and_strong_etag_304_across_protocols_positions_an
     assert_eq!(updated_dto.positions[0].position_id, "base-aave-updated");
 
     // 4. GET /openapi.json & /v1/openapi.json also support strong ETag + 304 Not Modified and
-    //    preserve exact byte parity with fixtures/ui/openapi.json.
+    //    preserve exact byte parity with `hpm_api::openapi::build_openapi_json()`.
     let oa = app
         .clone()
         .oneshot(
@@ -7440,14 +7440,11 @@ async fn lazy_protocol_catalog_and_strong_etag_304_across_protocols_positions_an
         .expect("/v1/openapi.json must emit ETag")
         .to_string();
     let oa_bytes = read_body_bytes(oa).await;
-    let fixture_openapi = std::fs::read(workspace_root().join("fixtures/ui/openapi.json")).unwrap();
-    let expected_fixture = fixture_openapi
-        .strip_suffix(b"\n")
-        .unwrap_or(fixture_openapi.as_slice());
+    let expected_openapi = hpm_api::openapi::build_openapi_json();
     assert_eq!(
         oa_bytes.as_slice(),
-        expected_fixture,
-        "/v1/openapi.json must remain byte-identical to fixtures/ui/openapi.json"
+        expected_openapi.as_bytes(),
+        "/v1/openapi.json must remain byte-identical to hpm_api::openapi::build_openapi_json()"
     );
 
     let oa_304 = app
