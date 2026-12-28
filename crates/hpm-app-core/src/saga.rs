@@ -272,6 +272,7 @@ pub struct Wave1ResimReceipt {
     /// Destination block hash matching finalized `SettledReserved` pin.
     pub dst_block_hash: String,
     /// Exact input amount simulated (decimal smallest units); MUST equal `actual_delivered_amount`.
+    #[serde(with = "crate::serde_int128::u128_flex")]
     pub simulated_input_amount_raw: u128,
     /// Canonical `0x...` `ExecutionId` for the resized Wave-1 bundle.
     pub execution_id: String,
@@ -314,8 +315,10 @@ pub struct BridgeSagaRecord {
     /// Asset decimal precision.
     pub asset_decimals: u8,
     /// Expected bridged amount in raw smallest units.
+    #[serde(with = "crate::serde_int128::u128_flex")]
     pub expected_amount_raw: u128,
     /// Exact delivered destination amount once observed/reserved in raw smallest units.
+    #[serde(default, with = "crate::serde_int128::opt_u128_flex")]
     pub actual_delivered_amount_raw: Option<u128>,
     /// Current saga lifecycle state.
     pub state: BridgeSagaState,

@@ -161,29 +161,51 @@ pub fn format_amount_i128(raw: i128, spec: AmountFormatSpec<'_>) -> FormattedAmo
         raw_signed.push_str(s);
     }
 
+    let display = format_display_from_digits(raw, raw_digits, spec);
+
+    FormattedAmount {
+        raw_signed,
+        display,
+        unit: String::from(spec.unit),
+        decimals: spec.raw_decimals,
+        locale: spec.locale,
+        privacy: spec.privacy,
+    }
+}
+
+/// Formats only the display string of a signed 128-bit integer smallest-unit amount without
+/// allocating `raw_signed` or `unit` strings.
+#[must_use]
+pub fn format_amount_display_i128(raw: i128, spec: AmountFormatSpec<'_>) -> String {
     if spec.privacy == PrivacyMode::Redacted {
-        let display = if spec.unit.is_empty() {
-            String::from(REDACTED_MASK)
-        } else {
-            let mut out = String::with_capacity(
-                REDACTED_MASK
-                    .len()
-                    .saturating_add(1)
-                    .saturating_add(spec.unit.len()),
-            );
-            out.push_str(REDACTED_MASK);
-            out.push(' ');
-            out.push_str(spec.unit);
-            out
-        };
-        return FormattedAmount {
-            raw_signed,
-            display,
-            unit: String::from(spec.unit),
-            decimals: spec.raw_decimals,
-            locale: spec.locale,
-            privacy: spec.privacy,
-        };
+        return format_redacted_display(spec.unit);
+    }
+    let mag: u128 = raw.unsigned_abs();
+    let mut raw_buf = [0u8; 40];
+    let raw_digits = format_u128_stack(mag, &mut raw_buf);
+    format_display_from_digits(raw, raw_digits, spec)
+}
+
+fn format_redacted_display(unit: &str) -> String {
+    if unit.is_empty() {
+        String::from(REDACTED_MASK)
+    } else {
+        let mut out = String::with_capacity(
+            REDACTED_MASK
+                .len()
+                .saturating_add(1)
+                .saturating_add(unit.len()),
+        );
+        out.push_str(REDACTED_MASK);
+        out.push(' ');
+        out.push_str(unit);
+        out
+    }
+}
+
+fn format_display_from_digits(raw: i128, raw_digits: &[u8], spec: AmountFormatSpec<'_>) -> String {
+    if spec.privacy == PrivacyMode::Redacted {
+        return format_redacted_display(spec.unit);
     }
 
     let mut scaled_buf = [0u8; 48];
@@ -235,15 +257,7 @@ pub fn format_amount_i128(raw: i128, spec: AmountFormatSpec<'_>) -> FormattedAmo
     if is_pseudo {
         display.push(']');
     }
-
-    FormattedAmount {
-        raw_signed,
-        display,
-        unit: String::from(spec.unit),
-        decimals: spec.raw_decimals,
-        locale: spec.locale,
-        privacy: spec.privacy,
-    }
+    display
 }
 
 /// Formats an unsigned 128-bit integer with locale thousands grouping (e.g., block numbers or counts).
