@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { HclCodeMirror } from "@/features/score/HclCodeMirror";
-import type { HclAnalyzeResponse, LspEngineMode } from "@/features/score/lsp/types";
+import type { HclAnalyzeResponse, LiveGraphNodeDto, LspEngineMode } from "@/features/score/lsp/types";
 import { studioFixtures } from "../../../../stories/studio/shared/studioFixtures";
 import { StudioClient } from "./StudioClient";
 import { Flag, Frame, type Candidate } from "./Frame";
@@ -47,6 +47,243 @@ export function lineNumberAtOffset(
     else hi = mid - 1;
   }
   return lo + 1;
+}
+
+export function areBundleNodesReady(
+  nodeIds: readonly string[],
+  nodes: readonly LiveGraphNodeDto[],
+): boolean {
+  const targetCount = nodeIds.length;
+  if (targetCount === 0) return true;
+  const nodeCount = nodes.length;
+  if (nodeCount === 0) return false;
+  if (targetCount === 1) {
+    const target = nodeIds[0]!;
+    for (let i = 0; i < nodeCount; i += 1) {
+      const node = nodes[i]!;
+      if (node.id === target && node.state === "ready") return true;
+    }
+    return false;
+  }
+  const readyIds = new Set<string>();
+  for (let i = 0; i < nodeCount; i += 1) {
+    const node = nodes[i]!;
+    if (node.state === "ready") readyIds.add(node.id);
+  }
+  for (let i = 0; i < targetCount; i += 1) {
+    if (!readyIds.has(nodeIds[i]!)) return false;
+  }
+  return true;
+}
+
+export interface NodeSpanIndex {
+  readonly nodes: readonly LiveGraphNodeDto[];
+  readonly starts: Float64Array;
+  readonly ends: Float64Array;
+  readonly isDisjoint: boolean;
+  readonly orders: Uint32Array | null;
+  readonly prefixMaxEnd: Float64Array | null;
+  readonly prefixMinOrder: Uint32Array | null;
+}
+
+const EMPTY_FLOAT64 = new Float64Array(0);
+const EMPTY_NODE_SPAN_INDEX: NodeSpanIndex = {
+  nodes: [],
+  starts: EMPTY_FLOAT64,
+  ends: EMPTY_FLOAT64,
+  isDisjoint: true,
+  orders: null,
+  prefixMaxEnd: null,
+  prefixMinOrder: null,
+};
+
+export function buildNodeSpanIndex(
+  nodes: readonly LiveGraphNodeDto[] | undefined,
+): NodeSpanIndex {
+  if (!nodes || nodes.length === 0) return EMPTY_NODE_SPAN_INDEX;
+
+  const validNodes: LiveGraphNodeDto[] = [];
+  const validOrders: number[] = [];
+  let isSorted = true;
+  let isDisjoint = true;
+  let prevStart = Number.NEGATIVE_INFINITY;
+  let prevEnd = Number.NEGATIVE_INFINITY;
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!;
+    const span = node.span;
+    if (!span || !(span.start_utf16 < span.end_utf16)) continue;
+    const start = span.start_utf16;
+    const end = span.end_utf16;
+    if (start < prevStart) {
+      isSorted = false;
+      isDisjoint = false;
+    } else if (start < prevEnd) {
+      isDisjoint = false;
+    }
+    prevStart = start;
+    if (end > prevEnd) prevEnd = end;
+    validNodes.push(node);
+    validOrders.push(i);
+  }
+
+  const count = validNodes.length;
+  if (count === 0) return EMPTY_NODE_SPAN_INDEX;
+
+  if (!isSorted) {
+    const perm: number[] = [];
+    for (let i = 0; i < count; i += 1) perm.push(i);
+    perm.sort((a, b) => {
+      const sa = validNodes[a]!.span!.start_utf16;
+      const sb = validNodes[b]!.span!.start_utf16;
+      return sa !== sb ? sa - sb : validOrders[a]! - validOrders[b]!;
+    });
+
+    const sortedNodes: LiveGraphNodeDto[] = [];
+    const starts = new Float64Array(count);
+    const ends = new Float64Array(count);
+    const orders = new Uint32Array(count);
+    let sortedDisjoint = true;
+    let runningEnd = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < count; i += 1) {
+      const idx = perm[i]!;
+      const node = validNodes[idx]!;
+      const span = node.span!;
+      sortedNodes.push(node);
+      starts[i] = span.start_utf16;
+      ends[i] = span.end_utf16;
+      orders[i] = validOrders[idx]!;
+      if (span.start_utf16 < runningEnd) sortedDisjoint = false;
+      if (span.end_utf16 > runningEnd) runningEnd = span.end_utf16;
+    }
+
+    if (sortedDisjoint) {
+      return {
+        nodes: sortedNodes,
+        starts,
+        ends,
+        isDisjoint: true,
+        orders: null,
+        prefixMaxEnd: null,
+        prefixMinOrder: null,
+      };
+    }
+
+    const prefixMaxEnd = new Float64Array(count);
+    const prefixMinOrder = new Uint32Array(count);
+    let maxEnd = Number.NEGATIVE_INFINITY;
+    let minOrder = 0xffffffff;
+    for (let i = 0; i < count; i += 1) {
+      const end = ends[i]!;
+      if (end > maxEnd) maxEnd = end;
+      prefixMaxEnd[i] = maxEnd;
+      const order = orders[i]!;
+      if (order < minOrder) minOrder = order;
+      prefixMinOrder[i] = minOrder;
+    }
+    return {
+      nodes: sortedNodes,
+      starts,
+      ends,
+      isDisjoint: false,
+      orders,
+      prefixMaxEnd,
+      prefixMinOrder,
+    };
+  }
+
+  const starts = new Float64Array(count);
+  const ends = new Float64Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const span = validNodes[i]!.span!;
+    starts[i] = span.start_utf16;
+    ends[i] = span.end_utf16;
+  }
+
+  if (isDisjoint) {
+    return {
+      nodes: validNodes,
+      starts,
+      ends,
+      isDisjoint: true,
+      orders: null,
+      prefixMaxEnd: null,
+      prefixMinOrder: null,
+    };
+  }
+
+  const orders = new Uint32Array(count);
+  const prefixMaxEnd = new Float64Array(count);
+  const prefixMinOrder = new Uint32Array(count);
+  let maxEnd = Number.NEGATIVE_INFINITY;
+  let minOrder = 0xffffffff;
+  for (let i = 0; i < count; i += 1) {
+    const end = ends[i]!;
+    if (end > maxEnd) maxEnd = end;
+    prefixMaxEnd[i] = maxEnd;
+    const order = validOrders[i]!;
+    orders[i] = order;
+    if (order < minOrder) minOrder = order;
+    prefixMinOrder[i] = minOrder;
+  }
+  return {
+    nodes: validNodes,
+    starts,
+    ends,
+    isDisjoint: false,
+    orders,
+    prefixMaxEnd,
+    prefixMinOrder,
+  };
+}
+
+export function findNodeAtCursor(
+  index: NodeSpanIndex,
+  cursor: number,
+): LiveGraphNodeDto | undefined {
+  const count = index.nodes.length;
+  if (count === 0 || Number.isNaN(cursor)) return undefined;
+
+  const { starts, ends } = index;
+  let lo = 0;
+  let hi = count - 1;
+  let right = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (starts[mid]! <= cursor) {
+      right = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (right < 0) return undefined;
+
+  if (index.isDisjoint) {
+    return cursor < ends[right]! ? index.nodes[right] : undefined;
+  }
+
+  const prefixMaxEnd = index.prefixMaxEnd!;
+  if (prefixMaxEnd[right]! <= cursor) return undefined;
+
+  const orders = index.orders!;
+  const prefixMinOrder = index.prefixMinOrder!;
+  let bestIdx = -1;
+  let bestOrder = Number.POSITIVE_INFINITY;
+
+  for (let i = right; i >= 0; i -= 1) {
+    if (prefixMaxEnd[i]! <= cursor) break;
+    if (bestOrder <= prefixMinOrder[i]!) break;
+    if (cursor < ends[i]!) {
+      const order = orders[i]!;
+      if (order < bestOrder) {
+        bestOrder = order;
+        bestIdx = i;
+      }
+    }
+  }
+
+  return bestIdx >= 0 ? index.nodes[bestIdx] : undefined;
 }
 
 export function HclEditor({ option, family = "HclEditor" }: Candidate & { family?: Family }) {
@@ -169,7 +406,7 @@ export function HclEditor({ option, family = "HclEditor" }: Candidate & { family
       !current ||
       !result.graph.plan_id ||
       result.program_id !== snapshot?.program_id ||
-      !current.node_ids.every((id) => result.graph.nodes.some((node) => node.id === id && node.state === "ready"))
+      !areBundleNodesReady(current.node_ids, result.graph.nodes)
     ) {
       setAnalysis(result);
       setStale(true);
@@ -217,9 +454,8 @@ export function HclEditor({ option, family = "HclEditor" }: Candidate & { family
   const lineStarts = useMemo(() => computeLineStarts(source), [source]);
   const currentLine = lineNumberAtOffset(lineStarts, cursor, source.length);
   const totalLines = lineStarts.length;
-  const selected = snapshot?.graph.nodes.find(
-    (n) => n.span && cursor >= n.span.start_utf16 && cursor < n.span.end_utf16,
-  );
+  const nodeSpanIndex = useMemo(() => buildNodeSpanIndex(snapshot?.graph.nodes), [snapshot?.graph.nodes]);
+  const selected = findNodeAtCursor(nodeSpanIndex, cursor);
   const focus = initialError ? (jump?.line ?? repair.span.start_line) : !stale ? selected?.span?.line : null;
   const editor = (
     <section ref={editorRef} className="ex-code" data-night={scoreView && option === "B"} data-wrap={wrapped}>
