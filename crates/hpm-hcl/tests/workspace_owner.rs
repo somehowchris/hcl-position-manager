@@ -7,7 +7,7 @@ use alloy_primitives::{Address, U256};
 use hpm_domain::{DiagCode, FileId, ProtocolId, SourceFile};
 use hpm_execution_ir::{IrOp, IrType};
 use hpm_hcl::{CompileOptions, ConstValue, compile_source};
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 
 type TestResult = Result<(), String>;
 
@@ -317,7 +317,21 @@ fn example_07_binds_explicit_nonzero_gauge_in_ir_claim_and_gates_staking_on_live
         .parent()
         .and_then(|p| p.parent())
         .ok_or("could not resolve workspace root")?;
-    let contracts = ContractRegistry::load_from_dir(&root.join("contracts"))
+    let contracts_dir = root.join("contracts");
+    let raw_manifest = fs::read_to_string(contracts_dir.join("manifest.toml"))
+        .map_err(|e| format!("read manifest.toml: {e}"))?;
+    let mut manifest =
+        ManifestFile::from_toml_str(&raw_manifest).map_err(|e| format!("parse manifest: {e}"))?;
+    // `examples/07-optimism-velodrome-v2-lp.hcl` references only Velodrome v2 OP contracts + `erc20`.
+    let ex7_ids = [
+        "velodrome_v2_pool_factory_op",
+        "velodrome_v2_router_op",
+        "velodrome_voter_op",
+    ];
+    manifest
+        .contracts
+        .retain(|c| ex7_ids.contains(&c.id.as_str()));
+    let contracts = ContractRegistry::from_manifest(&contracts_dir, &manifest)
         .map_err(|e| format!("load contract registry: {e}"))?;
     let ex7_path = root.join("examples/07-optimism-velodrome-v2-lp.hcl");
     let ex7_src = fs::read_to_string(&ex7_path).map_err(|e| format!("read ex7: {e}"))?;

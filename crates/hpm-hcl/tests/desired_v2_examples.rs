@@ -25,7 +25,10 @@ use hpm_hcl::{
     compile_any, compile_source,
 };
 #[cfg(unix)]
-use hpm_registry::ContractRegistry;
+use std::sync::OnceLock;
+
+#[cfg(unix)]
+use hpm_registry::{ContractRegistry, ManifestFile};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
 
@@ -53,10 +56,47 @@ fn repo_root() -> PathBuf {
 }
 
 #[cfg(unix)]
-fn load_contract_registry() -> Result<ContractRegistry, String> {
+const V2_ALL_EXAMPLE_CONTRACT_IDS: &[&str] = &[
+    "weth_base",
+    "weth_eth",
+    "aave_v3_pool_base",
+    "aave_v3_pool_eth",
+    "aero_cl_dynamic_swap_fee_hook_base",
+    "aero_cl_factory_base",
+    "aero_cl_gauge_impl_base",
+    "aero_cl_nfpm_base",
+    "aero_cl_pool_impl_base",
+    "aero_factory_registry_base",
+    "aero_leaf_voter_base",
+    "aero_metaquoter_base",
+    "aero_metarouter_base",
+    "aero_staking_escrow_base",
+    "aero_token_base",
+    "aero_voter_base",
+    "uniswap_v3_factory_base",
+    "uniswap_v3_factory_eth",
+    "uniswap_v3_swap_router02_base",
+    "uniswap_v3_swap_router02_eth",
+    "uniswap_v3_pool_sample_eth",
+];
+
+#[cfg(unix)]
+fn load_filtered_contract_registry(ids: &[&str]) -> Result<ContractRegistry, String> {
     let contracts = repo_root().join("contracts");
-    ContractRegistry::load_from_dir(&contracts)
-        .map_err(|err| format!("failed to load canonical contracts registry: {err}"))
+    let raw = std::fs::read_to_string(contracts.join("manifest.toml"))
+        .map_err(|err| format!("failed to read contracts/manifest.toml: {err}"))?;
+    let mut manifest = ManifestFile::from_toml_str(&raw)
+        .map_err(|err| format!("failed to parse contracts/manifest.toml: {err}"))?;
+    manifest.contracts.retain(|c| ids.contains(&c.id.as_str()));
+    ContractRegistry::from_manifest(&contracts, &manifest)
+        .map_err(|err| format!("failed to load filtered canonical contracts registry: {err}"))
+}
+
+#[cfg(unix)]
+fn load_contract_registry() -> Result<&'static ContractRegistry, String> {
+    static REGISTRY: OnceLock<Result<ContractRegistry, String>> = OnceLock::new();
+    let res = REGISTRY.get_or_init(|| load_filtered_contract_registry(V2_ALL_EXAMPLE_CONTRACT_IDS));
+    res.as_ref().map_err(Clone::clone)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -450,10 +490,10 @@ fn every_desired_state_v2_example_compiles_cleanly_with_verified_manifest_pins()
 
     for (name, path) in &discovered {
         let rel = format!("examples/desired-state/{name}");
-        let strategy = compile_example_file(&rel, path, &registry, &options)?;
+        let strategy = compile_example_file(&rel, path, registry, &options)?;
         verify_strategy_invariants(&rel, &strategy, &verified.hashes)?;
 
-        let second = compile_example_file(&rel, path, &registry, &options)?;
+        let second = compile_example_file(&rel, path, registry, &options)?;
         if strategy.program_digest != second.program_digest {
             return Err(format!("`{rel}` program_digest is non-deterministic"));
         }
@@ -548,7 +588,12 @@ fn verify_strategy_invariants(
 #[cfg(unix)]
 #[test]
 fn example_01_weth_wrap_v2_compiles_with_wrap_venue_and_weth_supply() -> Result<(), String> {
-    let registry = load_contract_registry()?;
+    let registry = load_filtered_contract_registry(&[
+        "weth_base",
+        "weth_eth",
+        "aave_v3_pool_base",
+        "aave_v3_pool_eth",
+    ])?;
     let verified = load_verified_protocol_modules()?;
     let options = v2_compile_options(verified.sources);
 
@@ -636,7 +681,7 @@ fn example_01_weth_wrap_v2_compiles_with_wrap_venue_and_weth_supply() -> Result<
 #[test]
 fn example_02_aave_erc4626_treasury_v2_conserves_integer_usdc_across_two_providers()
 -> Result<(), String> {
-    let registry = load_contract_registry()?;
+    let registry = load_filtered_contract_registry(&["aave_v3_pool_base", "aave_v3_pool_eth"])?;
     let verified = load_verified_protocol_modules()?;
     let options = v2_compile_options(verified.sources);
 
@@ -733,7 +778,7 @@ fn example_02_aave_erc4626_treasury_v2_conserves_integer_usdc_across_two_provide
 #[cfg(unix)]
 #[test]
 fn example_02_odd_wei_budget_preserves_exact_dust_free_conservation() -> Result<(), String> {
-    let registry = load_contract_registry()?;
+    let registry = load_filtered_contract_registry(&["aave_v3_pool_base", "aave_v3_pool_eth"])?;
     let verified = load_verified_protocol_modules()?;
     let options = v2_compile_options(verified.sources);
 
@@ -772,7 +817,7 @@ fn example_03_uniswap_v3_aave_weth_v2_loads_all_five_providers_and_four_position
     let strategy = compile_example_file(
         "examples/desired-state/03-uniswap-v3-aave-weth-v2.hcl",
         &path,
-        &registry,
+        registry,
         &options,
     )?;
 
@@ -867,7 +912,7 @@ fn example_03_uniswap_v3_aave_weth_v2_loads_all_five_providers_and_four_position
 #[cfg(unix)]
 #[test]
 fn v2_examples_var_bindings_input_refusal_and_compile_source_boundary() -> Result<(), String> {
-    let registry = load_contract_registry()?;
+    let registry = load_filtered_contract_registry(&["aave_v3_pool_base", "aave_v3_pool_eth"])?;
     let verified = load_verified_protocol_modules()?;
     let base_options = v2_compile_options(verified.sources);
 
