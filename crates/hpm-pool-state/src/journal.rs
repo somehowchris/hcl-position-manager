@@ -156,14 +156,29 @@ enum ReverseAuxOrder {
 }
 
 impl RedbJournal {
-    /// Opens or creates a `redb` journal database at `path` and initializes all tables atomically.
+    /// Opens or creates a `redb` journal at `path`, atomically initializing any missing tables.
     ///
     /// # Errors
     ///
     /// Returns [`PoolStateError::Journal`] on database creation or table initialization failure.
     pub fn open(path: &Path) -> Result<Self, PoolStateError> {
         let db = Database::create(path).map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        Self::init_tables(db)
+        match Self::check_tables(&db) {
+            Ok(()) => Ok(Self { db }),
+            Err(redb::Error::TableDoesNotExist(_)) => Self::init_tables(db),
+            Err(e) => Err(PoolStateError::Journal(e.to_string())),
+        }
+    }
+
+    // Validate the same types as init_tables without a durable commit on every reopen.
+    fn check_tables(db: &Database) -> Result<(), redb::Error> {
+        let read_txn = db.begin_read()?;
+        read_txn.open_table(BLOCKS_TABLE)?;
+        read_txn.open_table(DELTAS_TABLE)?;
+        read_txn.open_table(TS_TO_BLOCK_TABLE)?;
+        read_txn.open_table(GENERATION_TABLE)?;
+        read_txn.open_table(AUX_DELTAS_TABLE)?;
+        Ok(())
     }
 
     /// Opens an ephemeral in-memory `redb` journal backed by [`redb::backends::InMemoryBackend`],
@@ -2304,10 +2319,50 @@ mod unwind_retain_range_tests {
 mod tests {
     use super::*;
 
+    fn create_without_aux(path: &Path) -> Result<Database, redb::Error> {
+        let db = Database::create(path)?;
+        let write = db.begin_write()?;
+        write.open_table(BLOCKS_TABLE)?;
+        write.open_table(DELTAS_TABLE)?;
+        write.open_table(TS_TO_BLOCK_TABLE)?;
+        write.open_table(GENERATION_TABLE)?;
+        write.commit()?;
+        Ok(db)
+    }
+
+    #[test]
+    fn open_initializes_missing_aux_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.redb");
+        drop(create_without_aux(&path).unwrap());
+
+        let journal = RedbJournal::open(&path).unwrap();
+        assert_eq!(journal.aux_delta_bytes(Chain::Base, 100).unwrap(), None);
+    }
+
+    #[test]
+    fn open_rejects_incompatible_aux_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.redb");
+        let db = create_without_aux(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        write
+            .open_table(TableDefinition::<u64, u64>::new("aux_deltas"))
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+
+        assert!(
+            matches!(RedbJournal::open(&path), Err(PoolStateError::Journal(e)) if e.contains("aux_deltas")),
+            "opening all five table names must still validate their types"
+        );
+    }
+
     #[test]
     fn open_in_memory_matches_on_disk_journal_headers_and_deltas() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = RedbJournal::open(&dir.path().join("index.redb")).unwrap();
+        let path = dir.path().join("index.redb");
+        let disk = RedbJournal::open(&path).unwrap();
         let mem = RedbJournal::open_in_memory().unwrap();
 
         let h1 = BlockHeaderRecord {
@@ -2334,6 +2389,8 @@ mod tests {
 
         disk.append_block_delta(Chain::Base, h1, &d1).unwrap();
         mem.append_block_delta(Chain::Base, h1, &d1).unwrap();
+        drop(disk);
+        let disk = RedbJournal::open(&path).unwrap();
 
         assert_eq!(
             disk.block_header(Chain::Base, 100).unwrap(),
