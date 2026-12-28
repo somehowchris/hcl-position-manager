@@ -59,6 +59,7 @@ interface GapMapGeometry {
   readonly yTicks: readonly number[];
   readonly points: readonly PlottedPoint[];
   readonly nonOutlierPoints: readonly PlottedPoint[];
+  readonly nonOutlierPointsByBand: Readonly<Record<RiskBand, readonly PlottedPoint[]>>;
   readonly pointById: ReadonlyMap<string, PlottedPoint>;
   readonly spatialGrid: ReadonlyMap<number, readonly PlottedPoint[]>;
   readonly labels: readonly OutlierLabel[];
@@ -66,6 +67,23 @@ interface GapMapGeometry {
   readonly visibleBands: readonly ("nominal" | "caution" | "elevated" | "critical")[];
   readonly plottedCount: number;
   readonly unplotted: number;
+}
+
+const BAND_DRAW_ORDER: readonly RiskBand[] = [
+  "unassessed",
+  "nominal",
+  "caution",
+  "elevated",
+  "critical",
+];
+
+function isBetterOutlier(
+  cand: FleetPositionRow & { readonly exitBase: number; readonly gapBps: number },
+  incumbent: FleetPositionRow & { readonly exitBase: number; readonly gapBps: number },
+): boolean {
+  if (cand.gapBps !== incumbent.gapBps) return cand.gapBps > incumbent.gapBps;
+  if (cand.exitBase !== incumbent.exitBase) return cand.exitBase > incumbent.exitBase;
+  return SEVERITY_RANK[cand.riskBand] > SEVERITY_RANK[incumbent.riskBand];
 }
 
 function cellKey(gx: number, gy: number): number {
@@ -140,30 +158,61 @@ function BandMark({
   }
 }
 
-function buildGapMapGeometry(allRows: readonly FleetPositionRow[], W: number): GapMapGeometry {
+export function buildGapMapGeometry(
+  allRows: readonly FleetPositionRow[],
+  W: number,
+): GapMapGeometry {
   const padL = 44;
   const padR = 16;
   const top = 48;
   const base = W > 640 ? 184 : 212;
   const H = base + 36;
 
-  const plotted: (FleetPositionRow & { readonly exitBase: number; readonly gapBps: number })[] = [];
+  type PlottedRow = FleetPositionRow & { readonly exitBase: number; readonly gapBps: number };
+  const rowsByBand: Record<RiskBand, PlottedRow[]> = {
+    unassessed: [],
+    nominal: [],
+    caution: [],
+    elevated: [],
+    critical: [],
+  };
+  let plottedCount = 0;
   let minSize = Number.POSITIVE_INFINITY;
   let maxSize = Number.NEGATIVE_INFINITY;
   let maxGap = 0;
 
+  const maxOutliers = W < 480 ? 1 : 2;
+  let topOutlier1: PlottedRow | null = null;
+  let topOutlier2: PlottedRow | null = null;
+
+  // Single O(N) pass: bucket by riskBand (replaces O(N log N) severity sort), compute domain
+  // extrema, band counts, and exact top-1/top-2 outliers (replaces O(N log N) outlier sort).
   for (let i = 0; i < allRows.length; i += 1) {
-    const row = allRows[i]!;
-    if (row.exitBase !== null && row.exitBase > 0 && row.gapBps !== null) {
-      plotted.push(row as FleetPositionRow & { readonly exitBase: number; readonly gapBps: number });
+    const raw = allRows[i]!;
+    if (raw.exitBase !== null && raw.exitBase > 0 && raw.gapBps !== null) {
+      const row = raw as PlottedRow;
+      rowsByBand[row.riskBand].push(row);
+      plottedCount += 1;
       if (row.exitBase < minSize) minSize = row.exitBase;
       if (row.exitBase > maxSize) maxSize = row.exitBase;
       if (row.gapBps > maxGap) maxGap = row.gapBps;
+
+      if (row.gapBps > RISK_THRESHOLDS.spreadCapBps) {
+        if (topOutlier1 === null || isBetterOutlier(row, topOutlier1)) {
+          if (maxOutliers > 1) topOutlier2 = topOutlier1;
+          topOutlier1 = row;
+        } else if (
+          maxOutliers > 1 &&
+          (topOutlier2 === null || isBetterOutlier(row, topOutlier2))
+        ) {
+          topOutlier2 = row;
+        }
+      }
     }
   }
 
-  const unplotted = allRows.length - plotted.length;
-  if (plotted.length === 0) {
+  const unplotted = allRows.length - plottedCount;
+  if (plottedCount === 0) {
     minSize = 1_000;
     maxSize = 100_000;
   }
@@ -173,11 +222,16 @@ function buildGapMapGeometry(allRows: readonly FleetPositionRow[], W: number): G
   const logSpan = hiLog - loLog;
   const yMax = Math.max(300, Math.ceil((maxGap * 1.1) / 50) * 50);
 
+  const plotW = W - padL - padR;
+  const plotH = base - top;
+  const invLogSpan = 1 / logSpan;
+  const invYMax = 1 / yMax;
+
   const round2 = (v: number) => Math.round(v * 100) / 100;
   const xFor = (size: number) =>
-    round2(padL + ((Math.log10(size) - loLog) / logSpan) * (W - padL - padR));
+    round2(padL + (Math.log10(size) - loLog) * invLogSpan * plotW);
   const yFor = (bps: number) =>
-    round2(base - (Math.max(0, Math.min(yMax, bps)) / yMax) * (base - top));
+    round2(base - Math.max(0, Math.min(yMax, bps)) * invYMax * plotH);
 
   const xTicks: number[] = [];
   let lastTickX = -Infinity;
@@ -205,46 +259,55 @@ function buildGapMapGeometry(allRows: readonly FleetPositionRow[], W: number): G
   ).filter((v) => v <= yMax);
 
   const bandCounts: Record<RiskBand, number> = {
-    nominal: 0,
-    caution: 0,
-    elevated: 0,
-    critical: 0,
-    unassessed: 0,
+    nominal: rowsByBand.nominal.length,
+    caution: rowsByBand.caution.length,
+    elevated: rowsByBand.elevated.length,
+    critical: rowsByBand.critical.length,
+    unassessed: rowsByBand.unassessed.length,
   };
-  for (const r of plotted) bandCounts[r.riskBand] += 1;
   const visibleBands = (["nominal", "caution", "elevated", "critical"] as const).filter(
     (b) => bandCounts[b] > 0,
   );
 
-  plotted.sort((a, b) => SEVERITY_RANK[b.riskBand] - SEVERITY_RANK[a.riskBand]);
+  const outlierId1 = topOutlier1 ? topOutlier1.positionId : null;
+  const outlierId2 = topOutlier2 ? topOutlier2.positionId : null;
 
   const points: PlottedPoint[] = [];
-  const pointById = new Map<string, PlottedPoint>();
-  const spatialGrid = new Map<number, PlottedPoint[]>();
+  const nonOutlierPoints: PlottedPoint[] = [];
+  const nonOutlierPointsByBand: Record<RiskBand, PlottedPoint[]> = {
+    unassessed: [],
+    nominal: [],
+    caution: [],
+    elevated: [],
+    critical: [],
+  };
+  let outlierPt1: PlottedPoint | null = null;
+  let outlierPt2: PlottedPoint | null = null;
 
-  for (let i = 0; i < plotted.length; i += 1) {
-    const row = plotted[i]!;
-    const cx = xFor(row.exitBase);
-    const cy = yFor(row.gapBps);
-    const pt: PlottedPoint = { row, cx, cy };
-    points.push(pt);
-    pointById.set(row.positionId, pt);
-    const gx = Math.floor(cx / HIT_CELL_PX);
-    const gy = Math.floor(cy / HIT_CELL_PX);
-    const key = cellKey(gx, gy);
-    let bucket = spatialGrid.get(key);
-    if (!bucket) {
-      bucket = [];
-      spatialGrid.set(key, bucket);
+  for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
+    const band = BAND_DRAW_ORDER[b]!;
+    const bandRows = rowsByBand[band];
+    const bandNonOutliers = nonOutlierPointsByBand[band];
+    for (let i = 0; i < bandRows.length; i += 1) {
+      const row = bandRows[i]!;
+      const cx = xFor(row.exitBase);
+      const cy = yFor(row.gapBps);
+      const pt: PlottedPoint = { row, cx, cy };
+      points.push(pt);
+      if (row.positionId === outlierId1) {
+        outlierPt1 = pt;
+      } else if (row.positionId === outlierId2) {
+        outlierPt2 = pt;
+      } else {
+        nonOutlierPoints.push(pt);
+        bandNonOutliers.push(pt);
+      }
     }
-    bucket.push(pt);
   }
 
-  const outliers = plotted
-    .filter((r) => r.gapBps > RISK_THRESHOLDS.spreadCapBps)
-    .sort((a, b) => b.gapBps - a.gapBps || b.exitBase - a.exitBase)
-    .slice(0, W < 480 ? 1 : 2)
-    .map((r) => pointById.get(r.positionId)!);
+  const outliers: PlottedPoint[] = [];
+  if (outlierPt1) outliers.push(outlierPt1);
+  if (outlierPt2) outliers.push(outlierPt2);
 
   const placed: { cx: number; ly: number }[] = [];
   const labels: OutlierLabel[] = outliers.map((o) => {
@@ -259,8 +322,10 @@ function buildGapMapGeometry(allRows: readonly FleetPositionRow[], W: number): G
     return { ...o, anchor, below: false, lx: anchor === "end" ? o.cx + 3 : o.cx - 3, ly };
   });
 
-  const outlierIds = new Set(outliers.map((o) => o.row.positionId));
-  const nonOutlierPoints = points.filter((pt) => !outlierIds.has(pt.row.positionId));
+  // Lazily materialize hit-test grid and ID index on first click/selection so mount, resize,
+  // and live SSE updates incur zero Map/array allocation overhead when idle.
+  let lazyPointById: Map<string, PlottedPoint> | null = null;
+  let lazySpatialGrid: Map<number, PlottedPoint[]> | null = null;
 
   return {
     W,
@@ -276,14 +341,129 @@ function buildGapMapGeometry(allRows: readonly FleetPositionRow[], W: number): G
     yTicks,
     points,
     nonOutlierPoints,
-    pointById,
-    spatialGrid,
+    nonOutlierPointsByBand,
+    get pointById(): ReadonlyMap<string, PlottedPoint> {
+      if (!lazyPointById) {
+        lazyPointById = new Map<string, PlottedPoint>();
+        for (let i = 0; i < points.length; i += 1) {
+          const pt = points[i]!;
+          lazyPointById.set(pt.row.positionId, pt);
+        }
+      }
+      return lazyPointById;
+    },
+    get spatialGrid(): ReadonlyMap<number, readonly PlottedPoint[]> {
+      if (!lazySpatialGrid) {
+        lazySpatialGrid = new Map<number, PlottedPoint[]>();
+        for (let i = 0; i < points.length; i += 1) {
+          const pt = points[i]!;
+          const gx = Math.floor(pt.cx / HIT_CELL_PX);
+          const gy = Math.floor(pt.cy / HIT_CELL_PX);
+          const key = cellKey(gx, gy);
+          let bucket = lazySpatialGrid.get(key);
+          if (!bucket) {
+            bucket = [];
+            lazySpatialGrid.set(key, bucket);
+          }
+          bucket.push(pt);
+        }
+      }
+      return lazySpatialGrid;
+    },
     labels,
     bandCounts,
     visibleBands,
-    plottedCount: plotted.length,
+    plottedCount,
     unplotted,
   };
+}
+
+type ResolvedCanvasPalette = Record<
+  RiskBand,
+  { readonly fill: string; readonly stroke: string; readonly lineWidth: number }
+>;
+
+interface PaletteCacheEntry {
+  key: string;
+  palette: ResolvedCanvasPalette;
+}
+
+const CANVAS_TOKEN_NAMES = [
+  "--garnet-mark",
+  "--garnet-ink",
+  "--ember-mark",
+  "--ember-ink",
+  "--saffron-wash",
+  "--saffron-ink",
+  "--lagoon-mark",
+  "--lagoon-ink",
+] as const;
+
+let cachedCanvasPalette: PaletteCacheEntry | null = null;
+
+function computePaletteThemeKey(scheme: string, cvd: string, contrast: string): string {
+  const root = document.documentElement;
+  const forced =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(forced-colors: active)").matches
+      ? "1"
+      : "0";
+  const prefersDark =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "1"
+      : "0";
+  return `${scheme}|${cvd}|${contrast}|${root.dataset.scheme ?? ""}|${root.dataset.cvd ?? ""}|${root.dataset.contrast ?? ""}|${forced}|${prefersDark}`;
+}
+
+/**
+ * Resolves all 8 Glacier Ledger scatter tokens in a SINGLE style recalc (zero write-read
+ * interleaving) and caches the resolved palette across resizes and SSE ticks until theme,
+ * CVD, contrast, or forced-colors actually changes.
+ */
+function resolveCanvasPalette(
+  host: Element,
+  scheme: string,
+  cvd: string,
+  contrast: string,
+): ResolvedCanvasPalette {
+  const key = computePaletteThemeKey(scheme, cvd, contrast);
+  if (cachedCanvasPalette && cachedCanvasPalette.key === key) {
+    return cachedCanvasPalette.palette;
+  }
+
+  const container = document.createElement("span");
+  container.style.position = "absolute";
+  container.style.visibility = "hidden";
+  container.style.pointerEvents = "none";
+  const probes: HTMLSpanElement[] = [];
+  for (let i = 0; i < CANVAS_TOKEN_NAMES.length; i += 1) {
+    const s = document.createElement("span");
+    s.style.color = `var(${CANVAS_TOKEN_NAMES[i]!})`;
+    container.appendChild(s);
+    probes.push(s);
+  }
+  host.appendChild(container);
+  // All 8 reads happen after a single append -> strictly 1 style recalc total (down from 10).
+  const colors = probes.map((s) => getComputedStyle(s).color);
+  container.remove();
+
+  const nominalStyle = {
+    fill: colors[6]!,
+    stroke: colors[7]!,
+    lineWidth: 0.75,
+  };
+  const palette: ResolvedCanvasPalette = {
+    critical: { fill: colors[0]!, stroke: colors[1]!, lineWidth: 1.25 },
+    elevated: { fill: colors[2]!, stroke: colors[3]!, lineWidth: 1.25 },
+    caution: { fill: colors[4]!, stroke: colors[5]!, lineWidth: 1.25 },
+    nominal: nominalStyle,
+    unassessed: nominalStyle,
+  };
+  cachedCanvasPalette = { key, palette };
+  return palette;
 }
 
 /**
@@ -294,134 +474,116 @@ function buildGapMapGeometry(allRows: readonly FleetPositionRow[], W: number): G
 const CanvasScatterLayer = memo(function CanvasScatterLayer({
   width,
   height,
-  points,
+  pointsByBand,
   scheme,
   cvd,
   contrast,
 }: {
   readonly width: number;
   readonly height: number;
-  readonly points: readonly PlottedPoint[];
+  readonly pointsByBand: Readonly<Record<RiskBand, readonly PlottedPoint[]>>;
   readonly scheme: string;
   readonly cvd: string;
   readonly contrast: string;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawRef = useRef<() => void>(() => {});
 
-  useEffect(() => {
+  const draw = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const pixelW = Math.max(1, Math.round(width * dpr));
+    const pixelH = Math.max(1, Math.round(height * dpr));
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
 
-    const draw = () => {
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 3);
-      const pixelW = Math.max(1, Math.round(width * dpr));
-      const pixelH = Math.max(1, Math.round(height * dpr));
-      if (canvas.width !== pixelW || canvas.height !== pixelH) {
-        canvas.width = pixelW;
-        canvas.height = pixelH;
-      }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, width, height);
+    const host = canvas.parentElement ?? document.body;
+    const palette = resolveCanvasPalette(host, scheme, cvd, contrast);
 
-      // Resolve CSS custom properties (including `light-dark(oklch(...))`, `[data-cvd="plus"]`,
-      // `[data-contrast="more"]`, and `forced-colors: active`) via a single offscreen probe so
-      // Canvas 2D receives computed colors rather than raw `light-dark(...)` strings.
-      const host = canvas.parentElement ?? document.body;
-      const probe = document.createElement("span");
-      probe.style.position = "absolute";
-      probe.style.visibility = "hidden";
-      probe.style.pointerEvents = "none";
-      host.appendChild(probe);
-      const readToken = (name: string): string => {
-        probe.style.color = `var(${name})`;
-        return getComputedStyle(probe).color;
-      };
-      const palette: Record<RiskBand, { fill: string; stroke: string; lineWidth: number }> = {
-        critical: {
-          fill: readToken("--garnet-mark"),
-          stroke: readToken("--garnet-ink"),
-          lineWidth: 1.25,
-        },
-        elevated: {
-          fill: readToken("--ember-mark"),
-          stroke: readToken("--ember-ink"),
-          lineWidth: 1.25,
-        },
-        caution: {
-          fill: readToken("--saffron-wash"),
-          stroke: readToken("--saffron-ink"),
-          lineWidth: 1.25,
-        },
-        nominal: {
-          fill: readToken("--lagoon-mark"),
-          stroke: readToken("--lagoon-ink"),
-          lineWidth: 0.75,
-        },
-        unassessed: {
-          fill: readToken("--lagoon-mark"),
-          stroke: readToken("--lagoon-ink"),
-          lineWidth: 0.75,
-        },
-      };
-      probe.remove();
+    // Draw pre-bucketed bands directly in ascending severity order (1x O(N) total, zero rescans).
+    for (let b = 0; b < BAND_DRAW_ORDER.length; b += 1) {
+      const band = BAND_DRAW_ORDER[b]!;
+      const bucket = pointsByBand[band];
+      const len = bucket.length;
+      if (len === 0) continue;
 
-      // Batch paths by risk band in ascending severity order so severe points draw on top.
-      const order: readonly RiskBand[] = ["unassessed", "nominal", "caution", "elevated", "critical"];
-      for (const band of order) {
-        const style = palette[band];
-        ctx.fillStyle = style.fill;
-        ctx.strokeStyle = style.stroke;
-        ctx.lineWidth = style.lineWidth;
-        ctx.beginPath();
-        let count = 0;
-        for (let i = 0; i < points.length; i += 1) {
-          const pt = points[i]!;
-          if (pt.row.riskBand !== band) continue;
-          const { cx, cy } = pt;
-          count += 1;
-          if (band === "critical") {
-            ctx.moveTo(cx, cy - 5);
-            ctx.lineTo(cx + 5, cy);
-            ctx.lineTo(cx, cy + 5);
-            ctx.lineTo(cx - 5, cy);
-            ctx.closePath();
-          } else if (band === "elevated") {
-            ctx.moveTo(cx, cy - 4.75);
-            ctx.lineTo(cx + 4.75, cy + 3.75);
-            ctx.lineTo(cx - 4.75, cy + 3.75);
-            ctx.closePath();
-          } else if (band === "caution") {
-            ctx.moveTo(cx, cy - 4.5);
-            ctx.lineTo(cx + 4.5, cy + 3.5);
-            ctx.lineTo(cx - 4.5, cy + 3.5);
-            ctx.closePath();
-          } else {
-            ctx.moveTo(cx + 3, cy);
-            ctx.arc(cx, cy, 3, 0, Math.PI * 2);
-          }
+      const style = palette[band];
+      ctx.fillStyle = style.fill;
+      ctx.strokeStyle = style.stroke;
+      ctx.lineWidth = style.lineWidth;
+      ctx.beginPath();
+      if (band === "critical") {
+        for (let i = 0; i < len; i += 1) {
+          const { cx, cy } = bucket[i]!;
+          ctx.moveTo(cx, cy - 5);
+          ctx.lineTo(cx + 5, cy);
+          ctx.lineTo(cx, cy + 5);
+          ctx.lineTo(cx - 5, cy);
+          ctx.closePath();
         }
-        if (count > 0) {
-          ctx.fill();
-          ctx.stroke();
+      } else if (band === "elevated") {
+        for (let i = 0; i < len; i += 1) {
+          const { cx, cy } = bucket[i]!;
+          ctx.moveTo(cx, cy - 4.75);
+          ctx.lineTo(cx + 4.75, cy + 3.75);
+          ctx.lineTo(cx - 4.75, cy + 3.75);
+          ctx.closePath();
+        }
+      } else if (band === "caution") {
+        for (let i = 0; i < len; i += 1) {
+          const { cx, cy } = bucket[i]!;
+          ctx.moveTo(cx, cy - 4.5);
+          ctx.lineTo(cx + 4.5, cy + 3.5);
+          ctx.lineTo(cx - 4.5, cy + 3.5);
+          ctx.closePath();
+        }
+      } else {
+        const tau = Math.PI * 2;
+        for (let i = 0; i < len; i += 1) {
+          const { cx, cy } = bucket[i]!;
+          ctx.moveTo(cx + 3, cy);
+          ctx.arc(cx, cy, 3, 0, tau);
         }
       }
-    };
+      ctx.fill();
+      ctx.stroke();
+    }
+  }, [width, height, pointsByBand, scheme, cvd, contrast]);
 
+  drawRef.current = draw;
+
+  useEffect(() => {
     draw();
+  }, [draw]);
+
+  // Attach theme/forced-colors observers once per canvas mount instead of tearing down on every resize.
+  useEffect(() => {
+    const onThemeChange = () => {
+      cachedCanvasPalette = null;
+      drawRef.current();
+    };
     const forcedColorsMedia = window.matchMedia("(forced-colors: active)");
-    forcedColorsMedia.addEventListener("change", draw);
-    const attrObserver = new MutationObserver(draw);
+    const prefersDarkMedia = window.matchMedia("(prefers-color-scheme: dark)");
+    forcedColorsMedia.addEventListener("change", onThemeChange);
+    prefersDarkMedia.addEventListener("change", onThemeChange);
+    const attrObserver = new MutationObserver(onThemeChange);
     attrObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["data-scheme", "data-cvd", "data-contrast"],
     });
     return () => {
-      forcedColorsMedia.removeEventListener("change", draw);
+      forcedColorsMedia.removeEventListener("change", onThemeChange);
+      prefersDarkMedia.removeEventListener("change", onThemeChange);
       attrObserver.disconnect();
     };
-  }, [width, height, points, scheme, cvd, contrast]);
+  }, []);
 
   return (
     <canvas
@@ -680,7 +842,7 @@ export const FleetGapMap = memo(function FleetGapMap({
               <CanvasScatterLayer
                 width={gapMap.W}
                 height={gapMap.H}
-                points={gapMap.nonOutlierPoints}
+                pointsByBand={gapMap.nonOutlierPointsByBand}
                 scheme={scheme}
                 cvd={cvd}
                 contrast={contrast}
