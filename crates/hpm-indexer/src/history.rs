@@ -987,6 +987,22 @@ pub struct ExternalCashflowRecord {
     pub amount_base: Known<U256>,
 }
 
+/// Select from block-sorted cashflows. The first checkpoint includes only its own
+/// block, and each subsequent interval excludes the previous checkpoint's block.
+fn checkpoint_cashflows(
+    sorted: &[ExternalCashflowRecord],
+    prev_block: Option<u64>,
+    block_num: u64,
+) -> &[ExternalCashflowRecord] {
+    let start = prev_block.map_or_else(
+        || sorted.partition_point(|cf| cf.block_number < block_num),
+        |prev| sorted.partition_point(|cf| cf.block_number <= prev),
+    );
+    let end = sorted.partition_point(|cf| cf.block_number <= block_num);
+    // A descending checkpoint can put the start past the end, yielding no rows.
+    sorted.get(start..end).unwrap_or_default()
+}
+
 /// Single token, receipt, vault, gauge, or lending balance observed at a historical checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoricalBalanceEntry {
@@ -2726,15 +2742,8 @@ async fn reconstruct_wallet_history_core(
             };
 
             let block_num = hdr.block_number;
-            let interval_cashflows: Vec<ExternalCashflowRecord> = all_cashflows
-                .iter()
-                .filter(|cf| {
-                    prev_block.map_or(cf.block_number == block_num, |prev| {
-                        cf.block_number > prev && cf.block_number <= block_num
-                    })
-                })
-                .cloned()
-                .collect();
+            let interval_cashflows =
+                checkpoint_cashflows(&all_cashflows, prev_block, block_num).to_vec();
             prev_block = Some(block_num);
 <<<<<<< HEAD
 =======
@@ -4524,6 +4533,54 @@ mod tests {
         ClmmPositionObservation, DexSwapEvidence, LendingAccountObservation, ProtocolLifecycleLeg,
         TransferCounterpartyMeta,
     };
+
+    #[test]
+    fn checkpoint_cashflows_match_full_scan_for_all_interval_bounds() {
+        let flow = |block_number, log_index, amount_base| ExternalCashflowRecord {
+            block_number,
+            timestamp: 42,
+            tx_hash: B256::ZERO,
+            log_index,
+            protocol: ProtocolId::Weth,
+            asset: Address::ZERO,
+            direction: CashflowDirection::Inflow,
+            amount_raw: U256::ONE,
+            amount_base,
+        };
+        let rows = [
+            flow(0, 0, Known::Known(U256::ONE)),
+            flow(3, 0, Known::Unavailable(UnavailableReason::RpcTimeout)),
+            flow(3, 0, Known::Unavailable(UnavailableReason::RpcTimeout)),
+            flow(3, 0, Known::Unknown(UnknownReason::MissingOraclePrice)),
+            flow(3, 1, Known::Known(U256::MAX)),
+            flow(
+                u64::MAX,
+                0,
+                Known::Unavailable(UnavailableReason::ArchiveUnavailable),
+            ),
+        ];
+        let bounds = [0, 1, 2, 3, 4, u64::MAX - 1, u64::MAX];
+        for sorted in [rows.as_slice(), &[]] {
+            for prev_block in std::iter::once(None).chain(bounds.map(Some)) {
+                for block_num in bounds {
+                    let expected: Vec<_> = sorted
+                        .iter()
+                        .filter(|cf| {
+                            prev_block.map_or(cf.block_number == block_num, |prev| {
+                                cf.block_number > prev && cf.block_number <= block_num
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    assert_eq!(
+                        checkpoint_cashflows(sorted, prev_block, block_num),
+                        expected,
+                        "previous {prev_block:?}, current {block_num}"
+                    );
+                }
+            }
+        }
+    }
 
     fn test_addr(tag: u64) -> Address {
         let mut bytes = [0u8; 20];
