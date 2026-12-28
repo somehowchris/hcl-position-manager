@@ -54,8 +54,126 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use alloy_primitives::{B256, b256};
 use sha2::{Digest as _, Sha256};
+
+/// Decodes one lowercase or uppercase ASCII hex digit at compile time.
+const fn const_hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b.saturating_sub(b'0'),
+        b'a'..=b'f' => b.saturating_sub(b'a').saturating_add(10),
+        b'A'..=b'F' => b.saturating_sub(b'A').saturating_add(10),
+        _ => 0,
+    }
+}
+
+const fn const_hex_byte(hi: u8, lo: u8) -> u8 {
+    (const_hex_nibble(hi) << 4) | const_hex_nibble(lo)
+}
+
+/// Decodes a 64-byte ASCII hex SHA-256 literal into `[u8; 32]` at compile time with zero
+/// `alloy-primitives` dependency so `cargo policy check-heldout` builds in the lean policy profile.
+const fn sha256_hex(hex: &[u8; 64]) -> [u8; 32] {
+    let [
+        h0,
+        l0,
+        h1,
+        l1,
+        h2,
+        l2,
+        h3,
+        l3,
+        h4,
+        l4,
+        h5,
+        l5,
+        h6,
+        l6,
+        h7,
+        l7,
+        h8,
+        l8,
+        h9,
+        l9,
+        h10,
+        l10,
+        h11,
+        l11,
+        h12,
+        l12,
+        h13,
+        l13,
+        h14,
+        l14,
+        h15,
+        l15,
+        h16,
+        l16,
+        h17,
+        l17,
+        h18,
+        l18,
+        h19,
+        l19,
+        h20,
+        l20,
+        h21,
+        l21,
+        h22,
+        l22,
+        h23,
+        l23,
+        h24,
+        l24,
+        h25,
+        l25,
+        h26,
+        l26,
+        h27,
+        l27,
+        h28,
+        l28,
+        h29,
+        l29,
+        h30,
+        l30,
+        h31,
+        l31,
+    ] = *hex;
+    [
+        const_hex_byte(h0, l0),
+        const_hex_byte(h1, l1),
+        const_hex_byte(h2, l2),
+        const_hex_byte(h3, l3),
+        const_hex_byte(h4, l4),
+        const_hex_byte(h5, l5),
+        const_hex_byte(h6, l6),
+        const_hex_byte(h7, l7),
+        const_hex_byte(h8, l8),
+        const_hex_byte(h9, l9),
+        const_hex_byte(h10, l10),
+        const_hex_byte(h11, l11),
+        const_hex_byte(h12, l12),
+        const_hex_byte(h13, l13),
+        const_hex_byte(h14, l14),
+        const_hex_byte(h15, l15),
+        const_hex_byte(h16, l16),
+        const_hex_byte(h17, l17),
+        const_hex_byte(h18, l18),
+        const_hex_byte(h19, l19),
+        const_hex_byte(h20, l20),
+        const_hex_byte(h21, l21),
+        const_hex_byte(h22, l22),
+        const_hex_byte(h23, l23),
+        const_hex_byte(h24, l24),
+        const_hex_byte(h25, l25),
+        const_hex_byte(h26, l26),
+        const_hex_byte(h27, l27),
+        const_hex_byte(h28, l28),
+        const_hex_byte(h29, l29),
+        const_hex_byte(h30, l30),
+        const_hex_byte(h31, l31),
+    ]
+}
 
 /// Hex digits in an EVM address.
 const ADDRESS_HEX_DIGITS: usize = 40;
@@ -69,22 +187,22 @@ pub(crate) struct HeldOut {
     /// Registry id from `STATE.md` §5 (safe to print; the address is not).
     pub(crate) id: &'static str,
     /// `sha256("0x" ‖ lowercase 40-hex address)`.
-    pub(crate) digest: B256,
+    pub(crate) digest: [u8; 32],
 }
 
 /// Digests of the held-out benchmark addresses registered in `STATE.md` §5.
 pub(crate) const HELD_OUT: [HeldOut; 3] = [
     HeldOut {
         id: "HO-01",
-        digest: b256!("e7bbaf2cde89947b1669262e834784f3571c434497cdf4046e96e0fd6c724887"),
+        digest: sha256_hex(b"e7bbaf2cde89947b1669262e834784f3571c434497cdf4046e96e0fd6c724887"),
     },
     HeldOut {
         id: "HO-02",
-        digest: b256!("312323003935d6dc2339a3ccd14816d8cdb55a26466d9c698adb0c776d38c12e"),
+        digest: sha256_hex(b"312323003935d6dc2339a3ccd14816d8cdb55a26466d9c698adb0c776d38c12e"),
     },
     HeldOut {
         id: "HO-03",
-        digest: b256!("07aefc70b3c07858eccbe5b1e0164f00aba4030dd58d35ea0d58b8dbaf55f596"),
+        digest: sha256_hex(b"07aefc70b3c07858eccbe5b1e0164f00aba4030dd58d35ea0d58b8dbaf55f596"),
     },
 ];
 
@@ -288,7 +406,7 @@ struct FileScanResult {
     violations: Vec<Violation>,
     /// BLAKE3 digest of the raw working-tree bytes when pre-hashed in the worker so Phase 3 can
     /// skip re-scanning staged blobs that match the worktree byte-for-byte.
-    worktree_hash: Option<blake3::Hash>,
+    worktree_hash: Option<[u8; 32]>,
 }
 
 /// Outcome of reading and scanning one tracked regular file in the working tree.
@@ -533,7 +651,7 @@ fn check_tree(
 
     let mut scan = Scan::default();
     let mut missing_indices: Vec<usize> = Vec::new();
-    let mut extra_checks: Vec<(usize, Option<blake3::Hash>)> = Vec::new();
+    let mut extra_checks: Vec<(usize, Option<[u8; 32]>)> = Vec::new();
     let mut needed_blob_oids: BTreeSet<&str> = BTreeSet::new();
 
     for (idx, item) in git_meta.tracked.iter().enumerate() {
@@ -745,7 +863,8 @@ fn scan_worktree_parallel(
                     || !normal_index.contains(path)
                     || (cr_presence == FileCrPresence::HasCr
                         && nul_presence == FileNulPresence::NoNul);
-                let worktree_hash = should_prehash.then(|| blake3::hash(&bytes));
+                let worktree_hash: Option<[u8; 32]> =
+                    should_prehash.then(|| Sha256::digest(&bytes).into());
                 // Strip NULs in place to avoid allocating a second multi-megabyte buffer for
                 // wide-encoded or binary assets.
                 if nul_presence == FileNulPresence::HasNul {
@@ -820,7 +939,7 @@ fn scan_worktree_parallel(
 fn scan_staged_differences(
     tracked: &[Tracked],
     missing_indices: &[usize],
-    extra_checks: &[(usize, Option<blake3::Hash>)],
+    extra_checks: &[(usize, Option<[u8; 32]>)],
     staged_blobs: &BTreeMap<String, Vec<u8>>,
     held_out: &[HeldOut],
     allowlist: &[Holder],
@@ -859,7 +978,10 @@ fn scan_staged_differences(
         };
         for oid in &item.blob_oids {
             if let Some(blob) = staged_blobs.get(oid.as_str())
-                && wt_hash.is_none_or(|hash| blake3::hash(blob) != hash)
+                && wt_hash.is_none_or(|hash| {
+                    let blob_hash: [u8; 32] = Sha256::digest(blob).into();
+                    blob_hash != hash
+                })
             {
                 diff_blobs.push((item.path.as_str(), blob.as_slice()));
             }
@@ -1404,6 +1526,7 @@ pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
 /// tags of any length, comments and unrendered elements and every character reference is decoded,
 /// and in each attribute value, unrendered element and CDATA section on its own; at the page's
 /// lines. This is on top of [`sightings`] of the page's bytes, which a scan keeps.
+#[cfg(any(feature = "full", test))]
 pub(crate) fn page_sightings(html: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
     if held_out.is_empty() {
         return Vec::new();
@@ -2290,16 +2413,16 @@ fn decode_escape(rest: &[u8]) -> Option<(u8, usize)> {
 
 /// `sha256("0x" ‖ lowercase(window))` for a 40-hex-digit window.
 #[cfg(test)]
-fn normalised_digest(window: &[u8; ADDRESS_HEX_DIGITS]) -> B256 {
+fn normalised_digest(window: &[u8; ADDRESS_HEX_DIGITS]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(HEX_PREFIX);
     hasher.update(window.map(|byte| byte.to_ascii_lowercase()));
-    B256::new(hasher.finalize().into())
+    hasher.finalize().into()
 }
 
 /// The digest [`HELD_OUT`] would hold for `address`, given with or without `0x`, in any case.
 #[cfg(test)]
-pub(crate) fn digest_of(address: &str) -> B256 {
+pub(crate) fn digest_of(address: &str) -> [u8; 32] {
     let hex = address
         .strip_prefix("0x")
         .or_else(|| address.strip_prefix("0X"))
@@ -3736,5 +3859,28 @@ f.txt\0working-tree-encoding\0unspecified\0f.txt\0filter\0unspecified\0f.txt\0id
         let root = manifest_dir.parent().unwrap_or(&manifest_dir);
         let summary = check_workspace(root);
         assert!(summary.is_ok(), "check-heldout failed: {summary:?}");
+    }
+
+    #[test]
+    fn held_out_digests_match_canonical_sha256_hex() {
+        let expected = [
+            (
+                "HO-01",
+                "e7bbaf2cde89947b1669262e834784f3571c434497cdf4046e96e0fd6c724887",
+            ),
+            (
+                "HO-02",
+                "312323003935d6dc2339a3ccd14816d8cdb55a26466d9c698adb0c776d38c12e",
+            ),
+            (
+                "HO-03",
+                "07aefc70b3c07858eccbe5b1e0164f00aba4030dd58d35ea0d58b8dbaf55f596",
+            ),
+        ];
+        assert_eq!(HELD_OUT.len(), expected.len());
+        for (entry, (id, hex_str)) in HELD_OUT.iter().zip(expected) {
+            assert_eq!(entry.id, id);
+            assert_eq!(hex::encode(entry.digest), hex_str);
+        }
     }
 }
