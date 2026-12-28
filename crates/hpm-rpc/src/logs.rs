@@ -95,6 +95,10 @@ impl LogScanRequest {
 /// (which should back off and retry rather than halving the `eth_getLogs` block range).
 #[must_use]
 pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
+    // The refusal carries the requested range, whose digits can contain "429".
+    if is_erpc_range_cap(err_msg) {
+        return false;
+    }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("rate-limit")
         || lower.contains("rate limit")
@@ -104,12 +108,22 @@ pub fn is_log_rate_limit_error(err_msg: &str) -> bool {
         || lower.contains("429")
 }
 
+/// Returns `true` for eRPC's own refusal of a range above its `getLogsMaxAllowedRange` (30,000 blocks
+/// unless configured), worded alike in 0.5.0 and 0.7.0. The code alone is not enough: other limits
+/// use it too, and a smaller range would not cure all of them.
+fn is_erpc_range_cap(err_msg: &str) -> bool {
+    err_msg.contains("error code -32012: getLogs request exceeded max allowed range")
+}
+
 /// Returns `true` if an upstream JSON-RPC error string indicates a log range or response-size
 /// limit that should trigger deterministic chunk halving.
 #[must_use]
 pub fn is_log_limit_error(err_msg: &str) -> bool {
     if is_log_rate_limit_error(err_msg) {
         return false;
+    }
+    if is_erpc_range_cap(err_msg) {
+        return true;
     }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("-32005")
@@ -132,6 +146,9 @@ pub fn is_log_limit_error(err_msg: &str) -> bool {
 pub(crate) fn is_block_range_hard_cap_error(err_msg: &str) -> bool {
     if !is_log_limit_error(err_msg) {
         return false;
+    }
+    if is_erpc_range_cap(err_msg) {
+        return true;
     }
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("block range")
@@ -1420,8 +1437,49 @@ fn build_downward_probe_partition(from: u64, to: u64, max_steps: u32) -> Vec<Blo
 mod tests {
     use super::{
         AdaptiveRangeCursor, BatchSupport, LogScanScheduler, UnitErrorFlag,
-        build_downward_probe_partition,
+        build_downward_probe_partition, is_block_range_hard_cap_error, is_log_limit_error,
+        is_log_rate_limit_error, is_log_transient_timeout_error,
     };
+
+    #[test]
+    fn erpc_range_refusal_is_a_hard_cap_whatever_digits_it_carries() {
+        let refusal = |message: &str, details: &str| {
+            format!(
+                "server returned an error response: error code -32012: {message}, data: \
+                 {{\"message\":\"{message}\",\"details\":{{{details}}}}}"
+            )
+        };
+        // 42900 contains "429", which elsewhere means throttling.
+        for span in [40_000, 42_900, 50_000] {
+            let detail = refusal(
+                "getLogs request exceeded max allowed range",
+                &format!("\"requestRange\":{span},\"maxAllowedRange\":30000"),
+            );
+            assert!(is_log_limit_error(&detail), "{detail}");
+            assert!(is_block_range_hard_cap_error(&detail), "{detail}");
+            assert!(!is_log_rate_limit_error(&detail), "{detail}");
+            assert!(!is_log_transient_timeout_error(&detail), "{detail}");
+        }
+        // A throttled reply that only mentions the refusal still backs off.
+        for code in ["429: throttled", "-32005: rate-limit exceeded"] {
+            let detail = format!(
+                "error code {code}, data: {{\"code\":\"ErrGetLogsExceededMaxAllowedRange\",\
+                 \"message\":\"getLogs request exceeded max allowed range\"}}"
+            );
+            assert!(is_log_rate_limit_error(&detail), "{detail}");
+            assert!(!is_log_limit_error(&detail), "{detail}");
+        }
+        // The code alone says nothing: a smaller range cures none of these.
+        for other in [
+            "getLogs request exceeded max allowed addresses",
+            "getLogs request exceeded max allowed topics",
+            "request exceeded max allowed addresses: 5001 filters",
+            "credits limited to 6000/sec",
+        ] {
+            let detail = refusal(other, "");
+            assert!(!is_log_limit_error(&detail), "{detail}");
+        }
+    }
 
     #[test]
     fn downward_probe_partition_covers_range_exactly_once() {
