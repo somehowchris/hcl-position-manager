@@ -13,9 +13,10 @@ use hpm_indexer::{
     DeltaSyncConfig, DeltaSyncEngine, IndexerError, IndexerStore, ReversibleAuxiliaryDelta,
 };
 use hpm_pool_state::{
-    AddressBytes, B256Bytes, BlockHeaderRecord, CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr,
-    PoolId, PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader, PoolStateError,
-    PoolVenueMeta, ReversibleBlockDelta, TokenFlags, TokenId, TokenMeta, UniV2Delta,
+    AddressBytes, B256Bytes, BlockHeaderRecord, CustodyKind, JournalGeneration, PoolBitmaps,
+    PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator, PoolSnapshot, PoolSnapshotHeader,
+    PoolStateError, PoolVenueMeta, RedbJournal, ReversibleBlockDelta, TokenFlags, TokenId,
+    TokenMeta, UniV2Delta,
 };
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
 use serde_json::{Value, json};
@@ -409,6 +410,222 @@ fn recovery_replays_only_onto_a_snapshot_the_journal_still_reaches() {
     ));
     let store = IndexerStore::open_resetting_chain(dir.path(), CHAIN).unwrap();
     assert!(store.active_snapshot(CHAIN).is_none());
+}
+
+fn rollback_one(store: &IndexerStore, tip: u64) -> Result<JournalGeneration, PoolStateError> {
+    let (pin, _) = store.journal().rollback_snapshot_to_block(
+        CHAIN,
+        &mut snapshot_at(tip)?,
+        tip - 1,
+        B256Bytes::from(hash(tip - 1, u64::MAX)),
+        store.snapshot_dir(),
+    )?;
+    Ok(pin)
+}
+
+/// Die with an older latest file on disk and one more generation renamed but uncommitted.
+#[test]
+fn rollback_crash_child() {
+    let Some(dir) = std::env::var_os(CRASH_DIR) else {
+        return;
+    };
+    let store = open(Path::new(&dir)).unwrap();
+    let tip = store.active_snapshot(CHAIN).unwrap().header.block_number;
+    let pin = rollback_one(&store, tip).unwrap();
+    assert_eq!(pin.generation, 13);
+    snapshot_at(tip - 2)
+        .unwrap()
+        .write_rkyv_file(&store.snapshot_dir().join("snapshot-chain-8453-gen-14.rkyv"))
+        .unwrap();
+    println!("rollback committed");
+    loop {
+        std::thread::park();
+    }
+}
+
+#[tokio::test]
+async fn rollback_history_keeps_the_pin_and_four_older_files_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let tip = START + 400;
+    let store = pruned_store(dir.path(), tip).unwrap();
+    let snapshots = store.snapshot_dir();
+    let generation = |n: u64| snapshots.join(format!("snapshot-chain-8453-gen-{n}.rkyv"));
+    let untouched = [
+        "snapshot-chain-1-gen-1.rkyv",
+        "snapshot-chain-8453-gen-0.rkyv",
+        "snapshot-chain-8453-gen-01.rkyv",
+        "snapshot-chain-8453-gen-+1.rkyv",
+        "snapshot-chain-8453-gen-18446744073709551616.rkyv",
+        "snapshot-chain-8453-gen-1.RKYV",
+        "snapshot-chain-8453-gen-1.rkyv.tmp",
+        "snapshot-chain-8453-gen-1-copy.rkyv",
+        "chain-8453-block-1-backup.rkyv",
+        "chain-8453-block-1-aaaaaaaaaaaaaaaa.RKYV",
+    ];
+    for name in untouched {
+        std::fs::write(snapshots.join(name), b"untouched").unwrap();
+    }
+    // A file can become visible before its journal commit.
+    snapshot_at(tip - 1)
+        .unwrap()
+        .write_rkyv_file(&generation(13))
+        .unwrap();
+    for n in 1..=12 {
+        let node = forked_node(tip - n, tip - n).await.unwrap();
+        let engine = DeltaSyncEngine::new(&node, &store, config(16));
+        let report = engine.sync_to_head(CHAIN).await.unwrap();
+        let pin = report.reorg_recovery.unwrap().generation;
+        assert_eq!(pin.generation, n);
+        assert_eq!(
+            IndexerStore::load_snapshot_file(&generation(n))
+                .unwrap()
+                .header,
+            report.snapshot.header
+        );
+        assert!(generation(13).is_file());
+        if n == 8 {
+            assert!(!generation(1).exists());
+            std::fs::create_dir(generation(1)).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(generation(13), generation(2)).unwrap();
+        }
+    }
+    assert!(generation(1).is_dir());
+    #[cfg(unix)]
+    assert!(generation(2).is_symlink());
+    for n in 3..=12 {
+        assert_eq!(generation(n).is_file(), n >= 8, "generation {n}");
+    }
+    for name in untouched {
+        assert_eq!(std::fs::read(snapshots.join(name)).unwrap(), b"untouched");
+    }
+    let latest = snapshots.join("latest-chain-8453.rkyv");
+    drop(store);
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "rollback_crash_child", "--nocapture"])
+        .env(CRASH_DIR, dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains("rollback committed"))
+    );
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+
+    // Only generation 13 matches the journal. The stale latest is at 12, and 14 never committed.
+    let reopened = open(dir.path()).unwrap();
+    let expected = snapshot_at(tip - 13).unwrap();
+    let active = reopened.active_snapshot(CHAIN).unwrap();
+    assert_eq!(active.header, expected.header);
+    assert_eq!(active.uni_v2.reserve0, expected.uni_v2.reserve0);
+    assert_eq!(
+        IndexerStore::load_snapshot_file(&latest).unwrap().header,
+        expected.header
+    );
+}
+
+#[test]
+fn unreadable_generation_metadata_skips_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).unwrap();
+    append(&store, START, START + 2).unwrap();
+    let first = rollback_one(&store, START + 2).unwrap();
+    let observed = rollback_one(&store, START + 1).unwrap();
+    let snapshots = store.snapshot_dir().to_owned();
+    drop(store);
+    let path = dir.path().join("index.redb");
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        let table = redb::TableDefinition::<u64, &[u8]>::new("generations");
+        txn.open_table(table)
+            .unwrap()
+            .insert(CHAIN.chain_id().0, b"corrupt".as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let journal = RedbJournal::open(&path).unwrap();
+    assert!(journal.current_generation(CHAIN).is_err());
+    journal.prune_snapshot_generations(CHAIN, &snapshots, &observed, &[1]);
+    assert!(snapshots.join(first.snapshot_file).is_file());
+    assert!(snapshots.join(observed.snapshot_file).is_file());
+}
+
+#[test]
+fn a_busy_writer_or_a_reset_invalidates_generation_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).unwrap();
+    let snapshots = store.snapshot_dir();
+    let journal = store.journal();
+    let tip = START + 10;
+    append(&store, START, tip).unwrap();
+    let first = rollback_one(&store, tip).unwrap();
+    let old_pin = rollback_one(&store, tip - 1).unwrap();
+    let reused = snapshots.join(first.snapshot_file);
+    let stale_cleanup = || journal.prune_snapshot_generations(CHAIN, snapshots, &old_pin, &[1]);
+
+    // A rollback holds the exclusive journal writer throughout this callback. Even though
+    // the committed pin still matches, another thread must skip without waiting or unlinking.
+    journal
+        .rollback_snapshot_to_block_with_aux(
+            CHAIN,
+            &mut snapshot_at(tip - 2).unwrap(),
+            tip - 3,
+            B256Bytes::from(hash(tip - 3, u64::MAX)),
+            snapshots,
+            |_, _| {
+                std::thread::scope(|scope| {
+                    scope.spawn(stale_cleanup);
+                });
+                assert!(reused.is_file());
+                Ok(())
+            },
+        )
+        .unwrap();
+    stale_cleanup();
+    assert!(
+        reused.is_file(),
+        "a different committed pin invalidates the scan"
+    );
+
+    store.reset_chain_state_for_rehydrate(CHAIN).unwrap();
+    stale_cleanup();
+    assert!(reused.is_file(), "no pin after reset");
+    append(&store, START, START + 2).unwrap();
+    let new_pin = rollback_one(&store, START + 2).unwrap();
+    assert_eq!(new_pin.generation, 1);
+    stale_cleanup();
+    assert_eq!(
+        IndexerStore::load_snapshot_file(&reused)
+            .unwrap()
+            .header
+            .block_number,
+        START + 1
+    );
+    let second = rollback_one(&store, START + 1).unwrap();
+    assert_eq!(second.generation, old_pin.generation);
+    stale_cleanup();
+    assert!(reused.is_file(), "same number, different tip");
+    let pinned = snapshots.join(&second.snapshot_file);
+    let moved = snapshots.join("missing-pin");
+    std::fs::rename(&pinned, &moved).unwrap();
+    journal.prune_snapshot_generations(CHAIN, snapshots, &second, &[1]);
+    assert!(reused.is_file(), "missing pin must prevent cleanup");
+    std::fs::rename(moved, &pinned).unwrap();
+    journal.prune_snapshot_generations(CHAIN, snapshots, &second, &[1, 2, 3]);
+    assert!(!reused.exists());
+    assert!(pinned.is_file());
+    drop(store);
+    let reopened = open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.active_snapshot(CHAIN).unwrap().header.block_number,
+        START
+    );
 }
 
 /// A sync writes disk checkpoints as it goes but moves the in-memory snapshot only when it ends.

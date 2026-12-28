@@ -1,11 +1,13 @@
 //! Bounded per-chain retention for [`RedbJournal`]: expired rows are deleted in the same `redb`
 //! write transaction as the append that expires them (`SPEC-06 §3.5`).
 
+use std::path::Path;
+
 use redb::ReadableTable;
 
 use super::{
-    AUX_DELTAS_TABLE, BLOCKS_TABLE, BlockHeaderRecord, DELTAS_TABLE, RedbJournal,
-    ReversibleBlockDelta, TS_TO_BLOCK_TABLE, decode_header,
+    AUX_DELTAS_TABLE, BLOCKS_TABLE, BlockHeaderRecord, DELTAS_TABLE, JournalGeneration,
+    RedbJournal, ReversibleBlockDelta, TS_TO_BLOCK_TABLE, decode_header,
 };
 use crate::ids::{B256Bytes, PoolStateError};
 use hpm_domain::Chain;
@@ -68,6 +70,48 @@ impl JournalRetention {
 }
 
 impl RedbJournal {
+    /// Best-effort removal of expired rollback files in this journal's exclusive snapshot
+    /// directory. `observed` is the committed generation seen before collecting `expired`.
+    /// Skips a busy journal, a changed or missing pin, and anything except regular files.
+    pub fn prune_snapshot_generations(
+        &self,
+        chain: Chain,
+        snapshot_dir: &Path,
+        observed: &JournalGeneration,
+        expired: &[u64],
+    ) {
+        if !snapshot_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        // Rollback takes the writer slot before publishing its file. Reset also needs it to
+        // clear the generation counter. Hold it from the pin recheck through the last unlink
+        // so a reset cannot turn an old name into a pending or committed generation 1.
+        // Dropping this empty transaction releases the slot without committing anything.
+        let Ok(_writer) = self.db.try_begin_write() else {
+            return;
+        };
+        let Ok(Some(current)) = self.current_generation(chain) else {
+            return;
+        };
+        let cid = chain.chain_id().0;
+        let filename = |n: u64| format!("snapshot-chain-{cid}-gen-{n}.rkyv");
+        let regular = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_file());
+        if current != *observed
+            || current.snapshot_file != filename(current.generation)
+            || !regular(&snapshot_dir.join(&current.snapshot_file))
+        {
+            return;
+        }
+        for &n in expired {
+            if n > 0 && n < current.generation {
+                let path = snapshot_dir.join(filename(n));
+                if regular(&path) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
     /// [`Self::append_block_delta_with_aux`], also deleting rows expired under `retention` in the
     /// same write transaction. `None` keeps every row.
     ///

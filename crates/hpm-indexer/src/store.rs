@@ -2136,6 +2136,8 @@ impl IndexerStore {
         Ok(versioned_path)
     }
 
+    /// Under the chain publish lock, keep independent histories for block and rollback files.
+    /// Only the journal can establish that rollback filenames are still safe to unlink.
     fn prune_unpinned_versioned_snapshots(
         &self,
         chain: Chain,
@@ -2144,15 +2146,17 @@ impl IndexerStore {
     ) {
         let cid = chain.chain_id().0;
         let prefix = format!("chain-{cid}-block-");
+        let gen_prefix = format!("snapshot-chain-{cid}-gen-");
+        let Ok(generation) = self.journal.current_generation(chain) else {
+            return;
+        };
         let mut pinned_names: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         if let Some(name) = newly_written_path.file_name().and_then(|n| n.to_str()) {
             pinned_names.insert(name.to_owned());
         }
-        if let Ok(Some(generation)) = self.journal.current_generation(chain)
-            && !generation.snapshot_file.is_empty()
-        {
-            pinned_names.insert(generation.snapshot_file);
+        if let Some(pin) = &generation {
+            pinned_names.insert(pin.snapshot_file.clone());
         }
         if let Some(active) = self.active_snapshot(chain) {
             let hash_hex = format!("{:x}", active.header.block_hash.to_b256());
@@ -2167,28 +2171,54 @@ impl IndexerStore {
             return;
         };
         let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
+        let mut generations = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return;
+            };
             let file_name = entry.file_name();
             let Some(name_str) = file_name.to_str() else {
                 continue;
             };
-            if !name_str.starts_with(&prefix)
-                || !Path::new(name_str)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rkyv"))
-            {
+            let Some(stem) = name_str.strip_suffix(".rkyv") else {
                 continue;
-            }
+            };
             if pinned_names.contains(name_str) {
                 continue;
             }
-            let rest = name_str.strip_prefix(&prefix).unwrap_or_default();
-            let block_num = rest
-                .split('-')
-                .next()
-                .and_then(|digits| digits.parse::<u64>().ok())
-                .unwrap_or(0);
-            candidates.push((block_num, name_str.to_owned(), entry.path()));
+            let Ok(kind) = entry.file_type() else {
+                return;
+            };
+            if !kind.is_file() {
+                continue;
+            }
+            if let Some(pin) = &generation
+                && let Some(digits) = stem.strip_prefix(&gen_prefix)
+                && let Some(n) = snapshot_number(digits)
+                && n > 0
+                && n < pin.generation
+            {
+                generations.push(n);
+            } else if let Some(rest) = stem.strip_prefix(&prefix)
+                && let Some((digits, hash)) = rest.split_once('-')
+                && let Some(block) = snapshot_number(digits)
+                && hash.len() == 16
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                candidates.push((block, name_str.to_owned(), entry.path()));
+            }
+        }
+
+        if let Some(pin) = &generation
+            && generations.len() > max_unpinned
+        {
+            generations.sort_unstable();
+            generations.dedup();
+            generations.truncate(generations.len().saturating_sub(max_unpinned));
+            self.journal
+                .prune_snapshot_generations(chain, &self.snapshot_dir, pin, &generations);
         }
 
         if candidates.len() <= max_unpinned {
@@ -6044,9 +6074,17 @@ fn write_versioned_and_latest_files(
     Ok(())
 }
 
-/// Default number of unpinned historical versioned `.rkyv` snapshots retained on disk per chain
-/// in addition to actively pinned (`latest`, journal generation, replay base) snapshots.
+/// Default number of unpinned historical versioned snapshots retained per chain. The same
+/// limit applies independently to rollback files older than the journal's committed generation.
 pub const DEFAULT_RETAINED_SNAPSHOT_GENERATIONS: usize = 4;
+
+/// Match only the decimal spelling emitted by the snapshot writers.
+fn snapshot_number(digits: &str) -> Option<u64> {
+    if digits.starts_with('+') || (digits.len() > 1 && digits.starts_with('0')) {
+        return None;
+    }
+    digits.parse().ok()
+}
 
 fn remove_file_if_exists(path: &Path) -> Result<(), IndexerError> {
     match fs::remove_file(path) {
