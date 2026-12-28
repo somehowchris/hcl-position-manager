@@ -2,9 +2,10 @@ import os from "node:os";
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import {
   ALL_ROUTES,
-  attachRuntimeObservers,
+  attachScopedRuntimeObservers,
   auditKeyboardNavigation,
   checkHorizontalOverflow,
+  preinstallAxeScript,
   recordMetricsArtifact,
   runAxeAudit,
   waitForStableRender,
@@ -255,7 +256,7 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
           assertLang: true,
           assertStepStrip: false,
           assertExternalFonts: true,
-          lptWeight: routeWeight * 10 + 1,
+          lptWeight: routeWeight * 10 + 2,
         });
       }
     }
@@ -280,7 +281,7 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
         assertLang: false,
         assertStepStrip: false,
         assertExternalFonts: false,
-        lptWeight: routeWeight * 10 + 2,
+        lptWeight: routeWeight * 10 + 1,
       });
     }
 
@@ -294,37 +295,63 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
     let nextJobCursor = 0;
     let firstError: unknown = null;
 
-    const runMatrixCell = async (job: Gate4MatrixJob): Promise<Gate4Record> => {
-      const context: BrowserContext = await browser.newContext({
-        baseURL: effectiveBaseUrl,
-        viewport: { width: job.viewport.width, height: job.viewport.height },
-        deviceScaleFactor: 2,
-        locale: "en-US",
-        timezoneId: "UTC",
-        reducedMotion: "no-preference",
-      });
-      try {
-        const page = await context.newPage();
-        await page.clock.install({ time: new Date(FROZEN_ISO) });
-        await applyPreferences(
-          page,
-          {
-            scheme: job.scheme,
-            cvd: job.cvd,
-            locale: job.locale,
-          },
-          effectiveBaseUrl,
-        );
+    const runMatrixCell = async (
+      page: Page,
+      job: Gate4MatrixJob,
+      workerState: {
+        viewportWidth: number;
+        viewportHeight: number;
+        positionsKind: "strata" | "fleet" | null;
+        hasNavigated: boolean;
+      },
+    ): Promise<Gate4Record> => {
+      if (
+        workerState.viewportWidth !== job.viewport.width ||
+        workerState.viewportHeight !== job.viewport.height
+      ) {
+        await page.setViewportSize({
+          width: job.viewport.width,
+          height: job.viewport.height,
+        });
+        workerState.viewportWidth = job.viewport.width;
+        workerState.viewportHeight = job.viewport.height;
+      }
+
+      const desiredPositionsKind = fixtureKindForRoute(job.route.path).positionsKind;
+      if (workerState.positionsKind !== desiredPositionsKind) {
+        if (workerState.positionsKind !== null) {
+          await page.unroute("**/api/hpm/**");
+        }
         await installFixtureRoutes(page, {
           reviewKind: "clean",
-          ...fixtureKindForRoute(job.route.path),
+          positionsKind: desiredPositionsKind,
         });
-        if (job.route.path === "/score") {
-          await installCatalogFixture(page);
-        }
-        const diag = attachRuntimeObservers(page);
+        await installCatalogFixture(page);
+        workerState.positionsKind = desiredPositionsKind;
+      }
 
+      if (workerState.hasNavigated) {
+        await page.evaluate(() => {
+          window.localStorage.clear();
+          window.sessionStorage.clear();
+        });
+        await page.goto("about:blank");
+      }
+
+      await applyPreferences(
+        page,
+        {
+          scheme: job.scheme,
+          cvd: job.cvd,
+          locale: job.locale,
+        },
+        effectiveBaseUrl,
+      );
+
+      const { diag, detach } = attachScopedRuntimeObservers(page);
+      try {
         await page.goto(job.route.path, { waitUntil: "domcontentloaded" });
+        workerState.hasNavigated = true;
         await page.locator('[data-app-ready="true"]').waitFor();
         await waitForStableRender(page);
 
@@ -421,23 +448,48 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
 
         return record;
       } finally {
-        await context.close();
+        detach();
       }
     };
 
     const worker = async (): Promise<void> => {
-      while (firstError === null) {
-        const currentIndex = nextJobCursor++;
-        if (currentIndex >= scheduledJobs.length) return;
-        const job = scheduledJobs[currentIndex]!;
-        try {
-          orderedResults[job.orderIndex] = await runMatrixCell(job);
-        } catch (err) {
-          if (firstError === null) {
-            firstError = err;
+      const context: BrowserContext = await browser.newContext({
+        baseURL: effectiveBaseUrl,
+        viewport: { width: 1440, height: 900 },
+        deviceScaleFactor: 2,
+        locale: "en-US",
+        timezoneId: "UTC",
+        reducedMotion: "no-preference",
+      });
+      try {
+        await preinstallAxeScript(context);
+        const page = await context.newPage();
+        await page.clock.install({ time: new Date(FROZEN_ISO) });
+        const workerState = {
+          viewportWidth: 1440,
+          viewportHeight: 900,
+          positionsKind: null as "strata" | "fleet" | null,
+          hasNavigated: false,
+        };
+        while (firstError === null) {
+          const currentIndex = nextJobCursor++;
+          if (currentIndex >= scheduledJobs.length) return;
+          const job = scheduledJobs[currentIndex]!;
+          try {
+            orderedResults[job.orderIndex] = await runMatrixCell(
+              page,
+              job,
+              workerState,
+            );
+          } catch (err) {
+            if (firstError === null) {
+              firstError = err;
+            }
+            return;
           }
-          return;
         }
+      } finally {
+        await context.close();
       }
     };
 
@@ -462,6 +514,7 @@ test.describe("Gate 4 — WCAG 2.2 AA/AAA (axe-core), CVD+, Keyboard, Overflow &
   test("CVD+ Caution & HazardSlab axe + interactive theme/CVD+/locale + reduced-motion + forced-colors + 320px reflow", async ({
     page,
   }) => {
+    await preinstallAxeScript(page.context());
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.clock.install({ time: new Date(FROZEN_ISO) });
     await applyPreferences(page, {
