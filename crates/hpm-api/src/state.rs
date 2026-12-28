@@ -30,6 +30,7 @@ use hpm_sim::{ErpcForkDb, SimError};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
+use crate::analyze_jobs::{AnalyzeJobLimits, AnalyzeJobs};
 use crate::config::ApiConfig;
 use crate::dto::{
     CompileResponse, CompiledActionDto, CompiledContractCallDto, CompiledPositionDto,
@@ -1422,6 +1423,8 @@ struct ApiStateInner {
     sagas_list_cache: RwLock<Option<CachedSagasList>>,
     /// Single-flight lock coalescing cold/post-write `GET /v1/sagas` table scans.
     sagas_list_flight: Arc<AsyncMutex<()>>,
+    /// Detached `POST /v1/analyze` jobs and their recently finished results.
+    analyze_jobs: AnalyzeJobs,
     plans: RwLock<BoundedMap<CachedPlan>>,
     executions: RwLock<BoundedMap<CachedExecution>>,
     /// Bounded record of offline-witness / unverified-guard `execution_id`s so `POST /v1/execute`
@@ -1522,6 +1525,7 @@ impl ApiState {
                 saga_readiness_flight: Arc::new(AsyncMutex::new(())),
                 sagas_list_cache: RwLock::new(None),
                 sagas_list_flight: Arc::new(AsyncMutex::new(())),
+                analyze_jobs: AnalyzeJobs::new(AnalyzeJobLimits::default()),
                 plans: RwLock::new(BoundedMap::new(cache_cap)),
                 executions: RwLock::new(BoundedMap::new(cache_cap)),
                 unverified_executions: RwLock::new(BoundedMap::new(cache_cap)),
@@ -2080,6 +2084,11 @@ impl ApiState {
     #[must_use]
     pub fn metrics(&self) -> &ApiMetrics {
         self.inner.metrics.as_ref()
+    }
+
+    /// Borrows the detached `POST /v1/analyze` job table.
+    pub(crate) fn analyze_jobs(&self) -> &AnalyzeJobs {
+        &self.inner.analyze_jobs
     }
 
     /// Borrows the bounded SSE/WS [`EventBus`].
