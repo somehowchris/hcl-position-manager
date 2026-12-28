@@ -482,7 +482,15 @@ impl ChainWrites {
         .await;
         match receipt {
             Ok(Ok(())) => TxSettleOutcome::Settled,
-            Ok(Err(err)) => TxSettleOutcome::Failed(TxSettleFailure::Link(err)),
+            Ok(Err(err)) => {
+                // Re-check once after a link error in case concurrent settlement raced
+                // with `eth_getTransactionReceipt`.
+                if self.is_unsettled(tx_hash) {
+                    TxSettleOutcome::Failed(TxSettleFailure::Link(err))
+                } else {
+                    TxSettleOutcome::Settled
+                }
+            }
             Err(_) => {
                 // Re-check once after timeout in case concurrent settlement beat retirement.
                 if self.is_unsettled(tx_hash) {
@@ -496,20 +504,54 @@ impl ChainWrites {
 
     fn handle_settle_failure(
         &self,
-        link: &NodeLink,
         tx_hash: B256,
         failure: TxSettleFailure,
+        mut retire: impl FnMut(Retirement),
     ) -> Result<(), ForkProofError> {
+        // Re-check once right before propagating or retiring in case concurrent settlement
+        // (e.g. detached `send_recorded` observing a JSON-RPC refusal) completed while
+        // waiting on earlier transactions in the wave.
+        if !self.is_unsettled(tx_hash) {
+            return Ok(());
+        }
         match failure {
             TxSettleFailure::Link(err) => Err(err.into()),
             TxSettleFailure::TimedOut => {
-                // Re-check once right before retiring in case concurrent settlement raced
-                // while waiting for earlier submissions in the wave.
-                if !self.is_unsettled(tx_hash) {
-                    return Ok(());
-                }
-                link.retire(Retirement::Unsettled { tx_hash });
+                retire(Retirement::Unsettled { tx_hash });
                 Err(WriteRefusal::Unsettled { tx_hash }.into())
+            }
+        }
+    }
+
+    async fn settle_with<PollFn, PollFut, RetireFn>(
+        &self,
+        mut poll_one: PollFn,
+        mut retire: RetireFn,
+    ) -> Result<(), ForkProofError>
+    where
+        PollFn: FnMut(B256) -> PollFut + Send,
+        PollFut: Future<Output = TxSettleOutcome> + Send,
+        RetireFn: FnMut(Retirement),
+    {
+        loop {
+            match self.snapshot_unsettled() {
+                UnsettledBatch::Empty => return Ok(()),
+                UnsettledBatch::One(tx_hash) => match poll_one(tx_hash).await {
+                    TxSettleOutcome::Settled => self.settled(tx_hash),
+                    TxSettleOutcome::Failed(failure) => {
+                        self.handle_settle_failure(tx_hash, failure, &mut retire)?;
+                    }
+                },
+                UnsettledBatch::Many(batch) => {
+                    if let Err((tx_hash, failure)) =
+                        run_bounded_settle(batch, SETTLE_CONCURRENCY, &mut poll_one, |hash| {
+                            self.settled(hash);
+                        })
+                        .await
+                    {
+                        self.handle_settle_failure(tx_hash, failure, &mut retire)?;
+                    }
+                }
             }
         }
     }
@@ -523,31 +565,11 @@ impl ChainWrites {
     /// precedence.
     pub(crate) async fn settle(&self, link: &NodeLink) -> Result<(), ForkProofError> {
         let settle_timeout = self.state.lock().settle_timeout;
-        loop {
-            match self.snapshot_unsettled() {
-                UnsettledBatch::Empty => return Ok(()),
-                UnsettledBatch::One(tx_hash) => {
-                    match self.poll_one_tx(link, tx_hash, settle_timeout).await {
-                        TxSettleOutcome::Settled => self.settled(tx_hash),
-                        TxSettleOutcome::Failed(failure) => {
-                            self.handle_settle_failure(link, tx_hash, failure)?;
-                        }
-                    }
-                }
-                UnsettledBatch::Many(batch) => {
-                    if let Err((tx_hash, failure)) = run_bounded_settle(
-                        batch,
-                        SETTLE_CONCURRENCY,
-                        |hash| self.poll_one_tx(link, hash, settle_timeout),
-                        |hash| self.settled(hash),
-                    )
-                    .await
-                    {
-                        self.handle_settle_failure(link, tx_hash, failure)?;
-                    }
-                }
-            }
-        }
+        self.settle_with(
+            |hash| self.poll_one_tx(link, hash, settle_timeout),
+            |retirement| link.retire(retirement),
+        )
+        .await
     }
 
     /// Marks a clock write as started in the current turn.
@@ -1118,6 +1140,260 @@ mod tests {
             got.as_slice(),
             batch.get(0..4).unwrap_or_default(),
             "all earlier transactions 0..4 must settle before returning idx 4's failure"
+        );
+    }
+
+    /// Regression test for cached link failure race:
+    /// When `tx1` fails its receipt request while earlier `tx0` is still pending,
+    /// `run_bounded_settle` caches `tx1`'s `Link` failure and cancels tail `tx2`. If detached
+    /// `send_recorded` subsequently receives a JSON-RPC refusal and calls `writes.settled(tx1)`
+    /// before `tx0` completes, `settle` must recheck `is_unsettled(tx1)`, skip the obsolete
+    /// error without retiring the link, and resume the outer loop to settle tail `tx2`.
+    #[tokio::test]
+    async fn settle_skips_cached_link_failure_when_concurrently_settled_and_finishes_tail() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let writes = Arc::new(ChainWrites::default());
+        let tx0 = B256::repeat_byte(0x10);
+        let tx1 = B256::repeat_byte(0x11);
+        let tx2 = B256::repeat_byte(0x12);
+        writes.record_submitted(tx0);
+        writes.record_submitted(tx1);
+        writes.record_submitted(tx2);
+
+        let tx1_failed = Arc::new(AtomicBool::new(false));
+        let tx1_failed_notify = Arc::new(Notify::new());
+        let tx0_release = Arc::new(AtomicBool::new(false));
+        let tx0_release_notify = Arc::new(Notify::new());
+        let tx2_settled_count = Arc::new(AtomicUsize::new(0));
+        let retired = Arc::new(AtomicBool::new(false));
+
+        let tx1_failed_poll = Arc::clone(&tx1_failed);
+        let tx1_failed_notify_poll = Arc::clone(&tx1_failed_notify);
+        let tx0_release_poll = Arc::clone(&tx0_release);
+        let tx0_release_notify_poll = Arc::clone(&tx0_release_notify);
+        let tx2_settled_poll = Arc::clone(&tx2_settled_count);
+        let retired_cb = Arc::clone(&retired);
+        let writes_settle = Arc::clone(&writes);
+
+        let settle_fut = async move {
+            writes_settle
+                .settle_with(
+                    move |hash| {
+                        let tx1_f = Arc::clone(&tx1_failed_poll);
+                        let tx1_n = Arc::clone(&tx1_failed_notify_poll);
+                        let tx0_r = Arc::clone(&tx0_release_poll);
+                        let tx0_n = Arc::clone(&tx0_release_notify_poll);
+                        let tx2_c = Arc::clone(&tx2_settled_poll);
+                        async move {
+                            if hash == tx0 {
+                                loop {
+                                    let notified = tx0_n.notified();
+                                    tokio::pin!(notified);
+                                    notified.as_mut().enable();
+                                    if tx0_r.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    notified.await;
+                                }
+                                TxSettleOutcome::Settled
+                            } else if hash == tx1 {
+                                tx1_f.store(true, Ordering::SeqCst);
+                                tx1_n.notify_waiters();
+                                TxSettleOutcome::Failed(TxSettleFailure::Link(
+                                    LinkError::Transport {
+                                        method: NodeMethod::GetTransactionReceipt,
+                                        detail: String::from("transient receipt error on tx1"),
+                                    },
+                                ))
+                            } else {
+                                // First wave cancels tx2 once tx1 fails; second wave settles tx2.
+                                // Yield once so wave 1 observes tx1's failure before tx2 resolves,
+                                // then resolve cleanly once tx2 is polled alone in wave 2.
+                                tokio::task::yield_now().await;
+                                tx2_c.fetch_add(1, Ordering::SeqCst);
+                                TxSettleOutcome::Settled
+                            }
+                        }
+                    },
+                    move |_retirement| {
+                        retired_cb.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await
+        };
+
+        let driver = async {
+            // Wait until tx1 has returned its Link error while tx0 is still blocked.
+            loop {
+                let notified = tx1_failed_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if tx1_failed.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            // Yield so `run_bounded_settle` caches tx1's Link failure and prunes tx2.
+            tokio::task::yield_now().await;
+            // Detached `send_recorded` observes JSON-RPC refusal for tx1 and settles it.
+            writes.settled(tx1);
+            // Now allow tx0's receipt poll to complete.
+            tx0_release.store(true, Ordering::SeqCst);
+            tx0_release_notify.notify_waiters();
+        };
+
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(settle_fut, driver)
+        })
+        .await
+        .expect("settle must complete promptly");
+
+        res.expect("already-settled tx1's cached link failure must be skipped cleanly");
+        assert!(
+            writes.unsettled().is_empty(),
+            "tx0, tx1, and tail tx2 must all be settled"
+        );
+        assert_eq!(
+            tx2_settled_count.load(Ordering::SeqCst),
+            1,
+            "tail tx2 must be settled after resuming outer settle loop"
+        );
+        assert!(
+            !retired.load(Ordering::SeqCst),
+            "link must never be retired when all txs settle"
+        );
+    }
+
+    /// Preserves exact submission-order error precedence when an intermediate tx's cached link
+    /// failure is superseded by concurrent settlement and a later tail tx still fails.
+    #[tokio::test]
+    async fn settle_propagates_tail_failure_after_skipping_concurrently_settled_mid_tx() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let writes = Arc::new(ChainWrites::default());
+        let tx0 = B256::repeat_byte(0x20);
+        let tx1 = B256::repeat_byte(0x21);
+        let tx2 = B256::repeat_byte(0x22);
+        writes.record_submitted(tx0);
+        writes.record_submitted(tx1);
+        writes.record_submitted(tx2);
+
+        let tx1_failed = Arc::new(AtomicBool::new(false));
+        let tx1_notify = Arc::new(Notify::new());
+        let tx0_release = Arc::new(AtomicBool::new(false));
+        let tx0_notify = Arc::new(Notify::new());
+
+        let tx1_f = Arc::clone(&tx1_failed);
+        let tx1_n = Arc::clone(&tx1_notify);
+        let tx0_r = Arc::clone(&tx0_release);
+        let tx0_n = Arc::clone(&tx0_notify);
+        let writes_settle = Arc::clone(&writes);
+
+        let (res, ()) = tokio::join!(
+            writes_settle.settle_with(
+                move |hash| {
+                    let tx1_f = Arc::clone(&tx1_f);
+                    let tx1_n = Arc::clone(&tx1_n);
+                    let tx0_r = Arc::clone(&tx0_r);
+                    let tx0_n = Arc::clone(&tx0_n);
+                    async move {
+                        if hash == tx0 {
+                            loop {
+                                let n = tx0_n.notified();
+                                tokio::pin!(n);
+                                n.as_mut().enable();
+                                if tx0_r.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                n.await;
+                            }
+                            TxSettleOutcome::Settled
+                        } else if hash == tx1 {
+                            tx1_f.store(true, Ordering::SeqCst);
+                            tx1_n.notify_waiters();
+                            TxSettleOutcome::Failed(TxSettleFailure::Link(LinkError::Transport {
+                                method: NodeMethod::GetTransactionReceipt,
+                                detail: String::from("obsolete tx1 link error"),
+                            }))
+                        } else {
+                            tokio::task::yield_now().await;
+                            TxSettleOutcome::Failed(TxSettleFailure::Link(LinkError::Transport {
+                                method: NodeMethod::GetTransactionReceipt,
+                                detail: String::from("tail tx2 link error"),
+                            }))
+                        }
+                    }
+                },
+                |_retirement| {},
+            ),
+            async {
+                loop {
+                    let n = tx1_notify.notified();
+                    tokio::pin!(n);
+                    n.as_mut().enable();
+                    if tx1_failed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    n.await;
+                }
+                tokio::task::yield_now().await;
+                writes.settled(tx1);
+                tx0_release.store(true, Ordering::SeqCst);
+                tx0_notify.notify_waiters();
+            }
+        );
+
+        let err = res.expect_err("tail tx2's link failure must propagate once tx1 is skipped");
+        assert!(
+            err.to_string().contains("tail tx2 link error"),
+            "expected tx2 error after skipping settled tx1, got: {err}"
+        );
+        assert_eq!(
+            writes.unsettled(),
+            [tx2],
+            "tx0 and tx1 settled; tx2 remains"
+        );
+    }
+
+    /// Verifies that an unsettled tx's cached link failure is still propagated once earlier txs settle.
+    #[tokio::test]
+    async fn settle_propagates_cached_link_failure_when_tx_remains_unsettled() {
+        let tx0 = B256::repeat_byte(0x20);
+        let tx1 = B256::repeat_byte(0x21);
+        let tx2 = B256::repeat_byte(0x22);
+        let writes_b = ChainWrites::default();
+        writes_b.record_submitted(tx0);
+        writes_b.record_submitted(tx1);
+        writes_b.record_submitted(tx2);
+        let err_b = writes_b
+            .settle_with(
+                move |hash| async move {
+                    if hash == tx0 {
+                        tokio::task::yield_now().await;
+                        TxSettleOutcome::Settled
+                    } else if hash == tx1 {
+                        TxSettleOutcome::Failed(TxSettleFailure::Link(LinkError::Transport {
+                            method: NodeMethod::GetTransactionReceipt,
+                            detail: String::from("live tx1 link error"),
+                        }))
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        TxSettleOutcome::Settled
+                    }
+                },
+                |_retirement| {},
+            )
+            .await
+            .expect_err("unsettled tx1's link failure must still propagate");
+        assert!(
+            err_b.to_string().contains("live tx1 link error"),
+            "expected live tx1 link error, got: {err_b}"
+        );
+        assert_eq!(
+            writes_b.unsettled(),
+            [tx1, tx2],
+            "tx0 settled; tx1 and tx2 remain unsettled"
         );
     }
 }
