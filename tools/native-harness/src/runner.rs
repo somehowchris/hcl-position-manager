@@ -504,7 +504,8 @@ fn execute_run_pipelined(
     Ok((scenario_reports, embedded_images, rollup))
 }
 
-/// Exact `SyntheticDriver::snapshot_counter` increment consumed by one scenario.
+/// Exact `SyntheticDriver::snapshot_counter` increment (and raw RGBA frame budget) consumed by one
+/// scenario.
 fn synthetic_scenario_snapshot_delta(scenario: &ScenarioSpec) -> u32 {
     let mut delta = 0_u32;
     for step in &scenario.steps {
@@ -516,6 +517,24 @@ fn synthetic_scenario_snapshot_delta(scenario: &ScenarioSpec) -> u32 {
     }
     delta
 }
+
+/// Effective raw-frame buffer weight for a synthetic scenario: takes the maximum of its step count
+/// and its total captured frames (`CaptureMotion` retains `frames.max(2) + 1` RGBA images per step).
+fn synthetic_scenario_buffer_weight(scenario: &ScenarioSpec) -> usize {
+    let frame_weight = usize::try_from(synthetic_scenario_snapshot_delta(scenario))
+        .unwrap_or(usize::MAX);
+    scenario.steps.len().max(frame_weight)
+}
+
+#[cfg(test)]
+fn record_peak_buffered(peak: Option<&AtomicUsize>, candidate: usize) {
+    if let Some(counter) = peak {
+        counter.fetch_max(candidate, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(test))]
+const fn record_peak_buffered(_peak: Option<&AtomicUsize>, _candidate: usize) {}
 
 fn rebase_snapshot_id(raw: &str, offset: u32) -> Option<String> {
     if offset == 0 {
@@ -557,14 +576,30 @@ fn rebase_a11y_tree(tree: &mut A11yTree, offset: u32) {
 }
 
 /// Fully parallel capture + evaluation for pure-Rust `SyntheticDriver` suites.
-/// Processes scenarios in bounded-memory waves (`<= MAX_SYNTHETIC_WAVE_STEPS`), running
-/// per-scenario synthetic rendering concurrently and dynamically work-stealing all captured
-/// steps across `workers` threads while preserving bit-for-bit canonical output parity.
+/// Processes normal scenarios in bounded-memory waves (`<= MAX_SYNTHETIC_WAVE_STEPS`), running
+/// per-scenario synthetic rendering concurrently and dynamically work-stealing captured steps
+/// across `workers` threads, while streaming any oversized scenario (`> MAX_SYNTHETIC_WAVE_STEPS`
+/// steps or frames) through the bounded `<= workers` step pipeline so raw screenshots/motion
+/// frames are never buffered unboundedly. Preserves bit-for-bit canonical output parity.
 fn execute_run_synthetic_parallel(
     args: &RunArgs,
     suite: &ScenarioSuite,
     golden_manifest: &mut GoldenManifest,
     workers: usize,
+) -> HarnessResult<(
+    Vec<ScenarioReport>,
+    BTreeMap<String, EmbeddedStepImages>,
+    RunRollup,
+)> {
+    execute_run_synthetic_parallel_inner(args, suite, golden_manifest, workers, None)
+}
+
+fn execute_run_synthetic_parallel_inner(
+    args: &RunArgs,
+    suite: &ScenarioSuite,
+    golden_manifest: &mut GoldenManifest,
+    workers: usize,
+    peak_buffered_steps: Option<&AtomicUsize>,
 ) -> HarnessResult<(
     Vec<ScenarioReport>,
     BTreeMap<String, EmbeddedStepImages>,
@@ -669,18 +704,53 @@ fn execute_run_synthetic_parallel(
 
     let mut wave_start = 0_usize;
     while wave_start < suite.scenarios.len() {
+        let Some(first_scen) = suite.scenarios.get(wave_start) else {
+            break;
+        };
+        let first_weight = synthetic_scenario_buffer_weight(first_scen);
+        if first_weight > MAX_SYNTHETIC_WAVE_STEPS {
+            // Stream oversized scenarios through the bounded `<= workers` pipeline instead of
+            // buffering all raw screenshots/motion frames in a single wave vector.
+            let offset = base_offsets.get(wave_start).copied().unwrap_or(0);
+            let evaluated_steps = run_synthetic_scenario_pipelined(
+                args,
+                ctx,
+                first_scen,
+                offset,
+                workers,
+                peak_buffered_steps,
+            )?;
+            scenario_reports.push(finalize_scenario_report(
+                first_scen,
+                evaluated_steps,
+                golden_manifest,
+                &mut embedded_images,
+                &mut rollup,
+            ));
+            wave_start = wave_start.saturating_add(1);
+            continue;
+        }
+
         let mut wave_end = wave_start;
+        let mut wave_weight = 0_usize;
         let mut wave_steps = 0_usize;
         while wave_end < suite.scenarios.len() {
-            let scen_steps = suite.scenarios.get(wave_end).map_or(0, |s| s.steps.len());
-            if wave_end > wave_start
-                && wave_steps.saturating_add(scen_steps) > MAX_SYNTHETIC_WAVE_STEPS
+            let Some(scen) = suite.scenarios.get(wave_end) else {
+                break;
+            };
+            let scen_weight = synthetic_scenario_buffer_weight(scen);
+            if scen_weight > MAX_SYNTHETIC_WAVE_STEPS
+                || (wave_end > wave_start
+                    && wave_weight.saturating_add(scen_weight) > MAX_SYNTHETIC_WAVE_STEPS)
             {
                 break;
             }
-            wave_steps = wave_steps.saturating_add(scen_steps);
+            wave_weight = wave_weight.saturating_add(scen_weight);
+            wave_steps = wave_steps.saturating_add(scen.steps.len());
             wave_end = wave_end.saturating_add(1);
         }
+
+        record_peak_buffered(peak_buffered_steps, wave_steps);
 
         let Some(wave_scenarios) = suite.scenarios.get(wave_start..wave_end) else {
             break;
@@ -872,6 +942,179 @@ fn execute_run_synthetic_parallel(
     }
 
     Ok((scenario_reports, embedded_images, rollup))
+}
+
+fn run_synthetic_scenario_pipelined(
+    args: &RunArgs,
+    ctx: StepEvalContext<'_>,
+    scenario: &ScenarioSpec,
+    snapshot_offset: u32,
+    workers: usize,
+    peak_buffered_steps: Option<&AtomicUsize>,
+) -> HarnessResult<Vec<EvaluatedStep>> {
+    let eval_workers = workers
+        .min(scenario.steps.len())
+        .clamp(1, MAX_SYNTHETIC_WAVE_STEPS);
+    if eval_workers <= 1 {
+        if !scenario.steps.is_empty() {
+            record_peak_buffered(peak_buffered_steps, 1);
+        }
+        return run_synthetic_scenario_inline(args, ctx, scenario, snapshot_offset);
+    }
+
+    let scenario_work = args.out.join("work").join(&scenario.id);
+    fs::create_dir_all(&scenario_work).map_err(|err| HarnessError::io(&scenario_work, err))?;
+
+    let mut driver = PlatformDriver::for_kind(DriverKind::Synthetic, args.inject_fault);
+    let _prep_trace = driver.prepare_scenario(scenario, &scenario_work)?;
+
+    let total_steps = scenario.steps.len();
+    let mut slots: Vec<Option<HarnessResult<EvaluatedStep>>> =
+        std::iter::repeat_with(|| None).take(total_steps).collect();
+    let mut driver_err: Option<HarnessError> = None;
+    let mut dispatched_steps = 0_usize;
+
+    thread::scope(|scope| {
+        let (result_tx, result_rx) =
+            mpsc::channel::<(usize, usize, HarnessResult<EvaluatedStep>)>();
+        let mut job_txs = Vec::with_capacity(eval_workers);
+        let mut handles = Vec::with_capacity(eval_workers);
+        for worker_id in 0..eval_workers {
+            let (job_tx, job_rx) = mpsc::channel::<StepEvalJob<'_>>();
+            let tx_clone = result_tx.clone();
+            job_txs.push(job_tx);
+            handles.push(scope.spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let seq_idx = job.seq_idx;
+                    let res = evaluate_captured_step(ctx, job);
+                    if tx_clone.send((worker_id, seq_idx, res)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(result_tx);
+
+        // Acquire a free worker slot BEFORE capturing the next step so at most `eval_workers`
+        // raw `DriverObservation`s exist in flight simultaneously (never `eval_workers + 1`).
+        let mut free_workers: Vec<usize> = (0..eval_workers).rev().collect();
+        let mut in_flight = 0_usize;
+
+        for (step_idx, step) in scenario.steps.iter().enumerate() {
+            let mut eval_failed = false;
+            while let Ok((wid, seq, res)) = result_rx.try_recv() {
+                in_flight = in_flight.saturating_sub(1);
+                if res.is_err() {
+                    eval_failed = true;
+                }
+                if let Some(slot) = slots.get_mut(seq) {
+                    *slot = Some(res);
+                }
+                free_workers.push(wid);
+            }
+            if eval_failed {
+                break;
+            }
+
+            let worker_id = if let Some(wid) = free_workers.pop() {
+                wid
+            } else if let Ok((wid, seq, res)) = result_rx.recv() {
+                in_flight = in_flight.saturating_sub(1);
+                let is_err = res.is_err();
+                if let Some(slot) = slots.get_mut(seq) {
+                    *slot = Some(res);
+                }
+                if is_err {
+                    break;
+                }
+                wid
+            } else {
+                break;
+            };
+
+            let step_dir_rel = format!("artifacts/{}/{step_idx:02}-{}", scenario.id, step.id);
+            let step_dir = args.out.join(&step_dir_rel);
+            if let Err(err) = fs::create_dir_all(&step_dir) {
+                driver_err = Some(HarnessError::io(&step_dir, err));
+                break;
+            }
+
+            let mut obs = match driver.execute_step(scenario, &step.action, &step_dir) {
+                Ok(obs) => obs,
+                Err(err) => {
+                    driver_err = Some(err);
+                    break;
+                }
+            };
+            rebase_a11y_tree(&mut obs.a11y, snapshot_offset);
+
+            in_flight = in_flight.saturating_add(1);
+            record_peak_buffered(peak_buffered_steps, in_flight);
+
+            let job = StepEvalJob {
+                seq_idx: step_idx,
+                scenario_id: &scenario.id,
+                step_idx,
+                step,
+                step_dir_rel,
+                step_dir,
+                obs,
+            };
+            if let Some(tx) = job_txs.get(worker_id)
+                && tx.send(job).is_ok()
+            {
+                dispatched_steps = dispatched_steps.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+
+        if driver_err.is_none()
+            && dispatched_steps == total_steps
+            && let Err(err) = driver.teardown_scenario(scenario)
+        {
+            driver_err = Some(err);
+        }
+
+        drop(job_txs);
+        while let Ok((_wid, seq, res)) = result_rx.recv() {
+            if let Some(slot) = slots.get_mut(seq) {
+                *slot = Some(res);
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+
+    let mut evaluated_steps = Vec::with_capacity(total_steps);
+    for (step_idx, (step, slot)) in scenario.steps.iter().zip(slots).enumerate() {
+        match slot {
+            Some(Ok(done)) => evaluated_steps.push(done),
+            Some(Err(err)) => return Err(err),
+            None if step_idx < dispatched_steps => {
+                return Err(HarnessError::InvalidInput(format!(
+                    "synthetic step worker did not complete '{}/{}'",
+                    scenario.id, step.id
+                )));
+            }
+            None => {
+                if let Some(err) = driver_err {
+                    return Err(err);
+                }
+                return Err(HarnessError::InvalidInput(format!(
+                    "synthetic step worker did not complete '{}/{}'",
+                    scenario.id, step.id
+                )));
+            }
+        }
+    }
+
+    if let Some(err) = driver_err {
+        return Err(err);
+    }
+
+    Ok(evaluated_steps)
 }
 
 fn run_synthetic_scenario_inline(
@@ -1641,14 +1884,17 @@ fn write_stdout(text: &str) -> HarnessResult<()> {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        execute_run, execute_run_pipelined, execute_run_sequential, execute_run_synthetic_parallel,
+        MAX_SYNTHETIC_WAVE_STEPS, execute_run, execute_run_pipelined, execute_run_sequential,
+        execute_run_synthetic_parallel, execute_run_synthetic_parallel_inner,
         has_duplicate_step_keys,
     };
     use crate::cli::{DriverKind, FaultInjection, OutputFormat, RunArgs};
     use crate::driver::PlatformDriver;
     use crate::error::{HarnessError, HarnessExitCode};
+    use crate::motion::MotionBudget;
     use crate::report::GoldenManifest;
     use crate::scenario::{
         DeterministicEnv, ScenarioSpec, ScenarioStep, ScenarioSuite, StepAction, StepAssertions,
@@ -2073,5 +2319,160 @@ mod tests {
         })
         .expect("missing + fault run");
         assert_eq!(code_regression, HarnessExitCode::Regression);
+    }
+
+    #[test]
+    fn oversized_synthetic_scenario_streams_with_bounded_buffering_and_exact_parity() {
+        let oversized_steps = MAX_SYNTHETIC_WAVE_STEPS + 10; // 42 steps > 32 wave cap
+        let make_steps = |prefix: &str, count: usize| -> Vec<ScenarioStep> {
+            (0..count)
+                .map(|i| ScenarioStep {
+                    id: format!("{prefix}-{i:02}"),
+                    description: format!("Step {i}"),
+                    action: if i % 15 == 14 {
+                        StepAction::CaptureMotion {
+                            trigger: "advance-bridge-saga".to_owned(),
+                            frames: 3,
+                            budget: MotionBudget::default(),
+                        }
+                    } else {
+                        StepAction::Snapshot
+                    },
+                    assertions: StepAssertions::default(),
+                })
+                .collect()
+        };
+
+        // 2 scenarios < 4 workers -> exercises the wave/oversized streaming path in
+        // `execute_run_synthetic_parallel`, combining an oversized 42-step scenario
+        // with a normal 3-step trailing scenario (verifying snapshot_counter rebase too!).
+        let suite = ScenarioSuite {
+            suite_name: "oversized-bounded-suite".to_owned(),
+            schema_version: "1.0.0".to_owned(),
+            scenarios: vec![
+                ScenarioSpec {
+                    id: "oversized-scenario".to_owned(),
+                    name: "Oversized Scenario".to_owned(),
+                    surface: "review-desk".to_owned(),
+                    app_target: None,
+                    viewport: ViewportSpec {
+                        width: 128,
+                        height: 96,
+                        scale_factor: 1.0,
+                    },
+                    env: DeterministicEnv::default(),
+                    steps: make_steps("snap", oversized_steps),
+                },
+                ScenarioSpec {
+                    id: "trailing-normal".to_owned(),
+                    name: "Trailing Normal".to_owned(),
+                    surface: "review-desk".to_owned(),
+                    app_target: None,
+                    viewport: ViewportSpec {
+                        width: 128,
+                        height: 96,
+                        scale_factor: 1.0,
+                    },
+                    env: DeterministicEnv::default(),
+                    steps: make_steps("tail", 3),
+                },
+            ],
+        };
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let seq_goldens = tmp.path().join("goldens-seq");
+        let par_goldens = tmp.path().join("goldens-par");
+        let mk_args = |out: PathBuf, goldens: PathBuf, update: bool| RunArgs {
+            suite: tmp.path().join("inline.toml"),
+            goldens,
+            out,
+            driver: DriverKind::Synthetic,
+            platform_label: Some("synthetic".to_owned()),
+            git_sha: Some("oversized-test".to_owned()),
+            update_goldens: update,
+            fail_fast: false,
+            inject_fault: FaultInjection::None,
+            format: OutputFormat::Json,
+        };
+
+        let seq_args = mk_args(tmp.path().join("out-seq"), seq_goldens.clone(), true);
+        let par_args = mk_args(tmp.path().join("out-par"), par_goldens.clone(), true);
+
+        let mut seq_drv = PlatformDriver::for_kind(DriverKind::Synthetic, FaultInjection::None);
+        let mut seq_manifest = GoldenManifest::load_or_empty(&seq_goldens).expect("seq manifest");
+        let (seq_scens, seq_imgs, seq_roll) =
+            execute_run_sequential(&seq_args, &suite, &mut seq_drv, &mut seq_manifest)
+                .expect("seq oversized run");
+
+        let workers = 4_usize;
+        assert!(suite.scenarios.len() < workers);
+        let peak_buffered = AtomicUsize::new(0);
+        let mut par_manifest = GoldenManifest::load_or_empty(&par_goldens).expect("par manifest");
+        let (par_scens, par_imgs, par_roll) = execute_run_synthetic_parallel_inner(
+            &par_args,
+            &suite,
+            &mut par_manifest,
+            workers,
+            Some(&peak_buffered),
+        )
+        .expect("par oversized run");
+
+        // Peak simultaneously buffered steps MUST stay strictly bounded (`<= workers`, never 42!).
+        let observed_peak = peak_buffered.load(Ordering::Relaxed);
+        assert!(
+            observed_peak >= 1 && observed_peak <= workers,
+            "expected peak buffered steps in 1..={workers}, got {observed_peak}"
+        );
+        assert!(observed_peak < oversized_steps);
+
+        // Bit-for-bit parity on reports, golden SHA-256 hashes, snapshot_id rebasing, and rollup.
+        assert_eq!(seq_roll.steps_total, par_roll.steps_total);
+        assert_eq!(seq_roll.steps_passed, par_roll.steps_passed);
+        assert_eq!(seq_roll.min_ssim.to_bits(), par_roll.min_ssim.to_bits());
+        assert_eq!(
+            serde_json::to_string(&seq_scens).expect("ser seq oversized"),
+            serde_json::to_string(&par_scens).expect("ser par oversized")
+        );
+        assert_eq!(
+            seq_imgs.keys().collect::<Vec<_>>(),
+            par_imgs.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(seq_manifest.entries.len(), par_manifest.entries.len());
+        for (k, se) in &seq_manifest.entries {
+            let pe = par_manifest.entries.get(k).expect("matching golden entry");
+            assert_eq!(se.png_sha256, pe.png_sha256);
+            assert_eq!(se.a11y_sha256, pe.a11y_sha256);
+        }
+
+        // Canonical first-error precedence inside an oversized scenario: corrupt step 0 and step 41
+        // and verify step 0's PngDecode error is surfaced deterministically.
+        let first_png = par_goldens
+            .join("oversized-scenario")
+            .join("snap-00")
+            .join("baseline.png");
+        let last_png = par_goldens
+            .join("oversized-scenario")
+            .join(format!("snap-{:02}", oversized_steps - 1))
+            .join("baseline.png");
+        fs::write(&first_png, b"corrupt-step-0").expect("corrupt first");
+        fs::write(&last_png, b"corrupt-step-last").expect("corrupt last");
+
+        let err_peak = AtomicUsize::new(0);
+        let mut err_manifest = GoldenManifest::load_or_empty(&par_goldens).expect("err manifest");
+        let err_res = execute_run_synthetic_parallel_inner(
+            &mk_args(tmp.path().join("out-err"), par_goldens, false),
+            &suite,
+            &mut err_manifest,
+            workers,
+            Some(&err_peak),
+        );
+        match err_res {
+            Err(HarnessError::PngDecode { path, .. }) => assert_eq!(path, first_png),
+            other => assert!(
+                matches!(other, Err(HarnessError::PngDecode { .. })),
+                "expected PngDecode on step 0 of oversized scenario"
+            ),
+        }
+        assert!(err_peak.load(Ordering::Relaxed) <= workers);
     }
 }
