@@ -55,6 +55,7 @@ import type { MessageKey } from "@/lib/i18n/messages";
 import {
   REVIEW_VIRTUALIZE_THRESHOLD,
   buildAlertChecksumMap,
+  buildTargetedAlertChecksumMap,
   collectAlertAddresses,
   normalizeAddressesEip55,
   normalizeAddressesEip55WithMap,
@@ -66,6 +67,7 @@ import {
 export {
   REVIEW_VIRTUALIZE_THRESHOLD,
   buildAlertChecksumMap,
+  buildTargetedAlertChecksumMap,
   collectAlertAddresses,
   normalizeAddressesEip55,
   normalizeAddressesEip55WithMap,
@@ -211,8 +213,7 @@ export const ReviewHazardOpening = React.memo(function ReviewHazardOpening({
 
   const derived = useMemo(() => {
     if (!blockingAlert) return null;
-    const addrs = collectAlertAddresses(blockingAlert);
-    const checksumMap = buildAlertChecksumMap(addrs);
+    const checksumMap = buildTargetedAlertChecksumMap(blockingAlert);
     const summaryText = normalizeAddressesEip55WithMap(blockingAlert.summary, checksumMap);
     const counterfactualText = normalizeAddressesEip55WithMap(
       blockingAlert.counterfactual ?? fallbackCounterfactual,
