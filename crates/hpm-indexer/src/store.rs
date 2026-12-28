@@ -1835,6 +1835,8 @@ impl IndexerStore {
             chain_publish_locks: scc::HashMap::new(),
             ephemeral_write_seq: AtomicU64::new(0),
             flushed_ephemeral_seq: AtomicU64::new(0),
+            durable_snapshots: scc::HashMap::new(),
+            journal_windows: scc::HashMap::new(),
         })
     }
 
