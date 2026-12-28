@@ -12,7 +12,8 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alloy_primitives::{Address, U256};
 use hpm_domain::{
@@ -210,7 +211,7 @@ pub fn fill_routed_queries(
 
     // 3. Materialize `ConvexSwap` vertices and wire causal `Approval` & `TokenFlow` edges.
     let mut filled = Vec::with_capacity(validated.len());
-    let mut producers_scratch = ProducersByAssetScratch::new();
+    let mut producers_scratch = ProducersByAssetScratch::default();
     for fill in validated {
         let record = materialize_query_swaps(
             arena,
@@ -286,12 +287,90 @@ impl<'a> VenueSpenderIndex<'a> {
     }
 }
 
+/// Distinct intermediate-asset threshold at which linear scratch tables spill into a `HashMap`
+/// to prevent `O(L^2)` scans on deep multi-hop or wide split routes while keeping common `<= 16`
+/// intermediate-asset routes on flat inline storage.
+const INTERMEDIATE_SPILL_THRESHOLD: usize = 16;
+
+/// Hybrid stack-backed / spilled map of available intermediate token balances cleared per query.
+///
+/// Never iterated by key, so spilled `HashMap` ordering cannot affect output determinism.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "single stack-local scratch per fill_routed_queries call; inline SmallVec avoids heap allocation on common <= 4-hop routes"
+)]
+enum IntermediateBalances {
+    Inline(SmallVec<[(Address, U256); 4]>),
+    Spilled(HashMap<Address, U256>),
+}
+
+impl Default for IntermediateBalances {
+    fn default() -> Self {
+        Self::Inline(SmallVec::new())
+    }
+}
+
+impl IntermediateBalances {
+    fn clear(&mut self) {
+        match self {
+            Self::Inline(entries) => entries.clear(),
+            Self::Spilled(map) => map.clear(),
+        }
+    }
+
+    fn consume(&mut self, key: Address, amount: U256) -> Result<(), U256> {
+        let slot = match self {
+            Self::Inline(entries) => entries.iter_mut().find(|(k, _)| *k == key).map(|(_, v)| v),
+            Self::Spilled(map) => map.get_mut(&key),
+        };
+        let observed = slot.as_ref().map_or(U256::ZERO, |bal| **bal);
+        let Some(remaining) = observed.checked_sub(amount) else {
+            return Err(observed);
+        };
+        if let Some(bal) = slot {
+            *bal = remaining;
+        }
+        Ok(())
+    }
+
+    fn credit(&mut self, key: Address, amount: U256) -> Result<(), ()> {
+        match self {
+            Self::Inline(entries) => {
+                if let Some((_, bal)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                    *bal = bal.checked_add(amount).ok_or(())?;
+                    return Ok(());
+                }
+                if entries.len() < INTERMEDIATE_SPILL_THRESHOLD {
+                    entries.push((key, amount));
+                    return Ok(());
+                }
+                let mut map = HashMap::with_capacity(entries.len().saturating_mul(2));
+                for (existing_key, existing_bal) in entries.drain(..) {
+                    map.insert(existing_key, existing_bal);
+                }
+                map.insert(key, amount);
+                *self = Self::Spilled(map);
+            }
+            Self::Spilled(map) => match map.entry(key) {
+                Entry::Occupied(mut occ) => {
+                    let next = occ.get().checked_add(amount).ok_or(())?;
+                    *occ.get_mut() = next;
+                }
+                Entry::Vacant(vac) => {
+                    vac.insert(amount);
+                }
+            },
+        }
+        Ok(())
+    }
+}
+
 /// Reusable stack-backed validation temporaries cleared once per query across `fill_routed_queries`.
 #[derive(Default)]
 struct ValidationScratch {
     root_leg_ins: SmallVec<[u128; 4]>,
     terminal_leg_outs: SmallVec<[u128; 4]>,
-    available_intermediate: SmallVec<[(Address, U256); 4]>,
+    available_intermediate: IntermediateBalances,
     leg_approvals: SmallVec<[(Address, Address, u128); 4]>,
 }
 
@@ -304,8 +383,65 @@ impl ValidationScratch {
     }
 }
 
-/// Reusable stack-backed map of intermediate asset -> producing swap vertices, cleared per query.
-type ProducersByAssetScratch = SmallVec<[(AssetId, SmallVec<[GraphIdx; 2]>); 4]>;
+/// Hybrid stack-backed / spilled map of intermediate asset -> producing swap vertices, cleared per
+/// query. Never iterated by key; each asset's producing vertices remain in exact leg-insertion order.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "single stack-local scratch per fill_routed_queries call; inline SmallVec avoids heap allocation on common <= 4-hop routes"
+)]
+enum ProducersByAssetScratch {
+    Inline(SmallVec<[(AssetId, SmallVec<[GraphIdx; 2]>); 4]>),
+    Spilled(HashMap<AssetId, SmallVec<[GraphIdx; 2]>>),
+}
+
+impl Default for ProducersByAssetScratch {
+    fn default() -> Self {
+        Self::Inline(SmallVec::new())
+    }
+}
+
+impl ProducersByAssetScratch {
+    fn clear(&mut self) {
+        match self {
+            Self::Inline(entries) => entries.clear(),
+            Self::Spilled(map) => map.clear(),
+        }
+    }
+
+    fn get(&self, asset: AssetId) -> Option<&[GraphIdx]> {
+        match self {
+            Self::Inline(entries) => entries
+                .iter()
+                .find(|(a, _)| *a == asset)
+                .map(|(_, nodes)| nodes.as_slice()),
+            Self::Spilled(map) => map.get(&asset).map(SmallVec::as_slice),
+        }
+    }
+
+    fn push_producer(&mut self, asset: AssetId, swap_idx: GraphIdx) {
+        match self {
+            Self::Inline(entries) => {
+                if let Some((_, nodes)) = entries.iter_mut().find(|(a, _)| *a == asset) {
+                    nodes.push(swap_idx);
+                    return;
+                }
+                if entries.len() < INTERMEDIATE_SPILL_THRESHOLD {
+                    entries.push((asset, smallvec![swap_idx]));
+                    return;
+                }
+                let mut map = HashMap::with_capacity(entries.len().saturating_mul(2));
+                for (existing_asset, existing_nodes) in entries.drain(..) {
+                    map.insert(existing_asset, existing_nodes);
+                }
+                map.insert(asset, smallvec![swap_idx]);
+                *self = Self::Spilled(map);
+            }
+            Self::Spilled(map) => {
+                map.entry(asset).or_default().push(swap_idx);
+            }
+        }
+    }
+}
 
 /// Per-leg resolved ERC-20 approval `(token, spender)` pairs for one validated query.
 type LegSpenderList = SmallVec<[Option<(Address, Address)>; 4]>;
@@ -503,12 +639,10 @@ fn validate_query_legs(
             scratch.root_leg_ins.push(leg_in);
         } else {
             let in_key = asset_ledger_key(leg.token_in);
-            let slot = scratch
+            if let Err(observed) = scratch
                 .available_intermediate
-                .iter_mut()
-                .find(|(k, _)| *k == in_key);
-            let observed = slot.as_ref().map_or(U256::ZERO, |(_, v)| *v);
-            let Some(remaining) = observed.checked_sub(leg.amount_in) else {
+                .consume(in_key, leg.amount_in)
+            {
                 return Err(FlowGraphError::RewriteWitnessRejected {
                     asset: leg.token_in,
                     reason: format!(
@@ -516,9 +650,6 @@ fn validate_query_legs(
                         query.id, leg.amount_in, leg.token_in
                     ),
                 });
-            };
-            if let Some((_, bal)) = slot {
-                *bal = remaining;
             }
         }
 
@@ -535,20 +666,15 @@ fn validate_query_legs(
             scratch.terminal_leg_outs.push(leg_min_out);
         } else {
             let out_key = asset_ledger_key(leg.token_out);
-            if let Some((_, bal)) = scratch
+            scratch
                 .available_intermediate
-                .iter_mut()
-                .find(|(k, _)| *k == out_key)
-            {
-                *bal = bal.checked_add(leg.min_out).ok_or_else(|| {
+                .credit(out_key, leg.min_out)
+                .map_err(|()| {
                     FlowGraphError::InvalidInput(format!(
                         "RouteQueryId({}) leg #{idx} intermediate output sum overflowed U256",
                         query.id
                     ))
                 })?;
-            } else {
-                scratch.available_intermediate.push((out_key, leg.min_out));
-            }
         }
 
         let spender_opt = resolve_leg_approval(query, venue, leg, spender_index)?;
@@ -975,10 +1101,7 @@ fn materialize_query_swaps(
             })?;
         }
 
-        if let Some((_, upstream_nodes)) = producers_by_asset
-            .iter()
-            .find(|(asset, _)| *asset == leg.token_in)
-        {
+        if let Some(upstream_nodes) = producers_by_asset.get(leg.token_in) {
             for &up_idx in upstream_nodes {
                 arena.push_edge(FlowGraphEdge {
                     from: up_idx,
@@ -1002,13 +1125,8 @@ fn materialize_query_swaps(
                     base_value_raw: None,
                 })?;
             }
-        } else if let Some((_, nodes)) = producers_by_asset
-            .iter_mut()
-            .find(|(asset, _)| *asset == leg.token_out)
-        {
-            nodes.push(swap_idx);
         } else {
-            producers_by_asset.push((leg.token_out, smallvec![swap_idx]));
+            producers_by_asset.push_producer(leg.token_out, swap_idx);
         }
 
         swap_nodes.push(swap_idx);
@@ -1807,6 +1925,435 @@ mod tests {
             Some(250_000)
         );
         assert_eq!(arena.topo_order_verified()?.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn intermediate_balances_handles_spill_boundary_overflow_and_clear_isolation() {
+        let mut bal = IntermediateBalances::default();
+        assert!(matches!(bal, IntermediateBalances::Inline(_)));
+
+        // Fill exactly INTERMEDIATE_SPILL_THRESHOLD (16) distinct keys -> still Inline.
+        for idx in 1u8..=16 {
+            let addr = Address::repeat_byte(idx);
+            assert!(bal.credit(addr, U256::from(100u64)).is_ok());
+        }
+        assert!(matches!(bal, IntermediateBalances::Inline(_)));
+
+        // Crediting an existing key at threshold stays Inline and accumulates cleanly.
+        assert!(
+            bal.credit(Address::repeat_byte(1), U256::from(50u64))
+                .is_ok()
+        );
+        assert!(matches!(bal, IntermediateBalances::Inline(_)));
+
+        // Overflow on Inline path fails closed without mutating the balance.
+        assert!(bal.credit(Address::repeat_byte(1), U256::MAX).is_err());
+
+        // 17th distinct key triggers spill to HashMap, preserving all 16 prior balances.
+        let addr_17 = Address::repeat_byte(17);
+        assert!(bal.credit(addr_17, U256::from(77u64)).is_ok());
+        assert!(matches!(bal, IntermediateBalances::Spilled(_)));
+
+        // Overflow on Spilled path fails closed without mutating the balance.
+        assert!(bal.credit(addr_17, U256::MAX).is_err());
+
+        // Exact consumption parity for pre-spill and post-spill keys.
+        assert_eq!(
+            bal.consume(Address::repeat_byte(1), U256::from(151u64)),
+            Err(U256::from(150u64))
+        );
+        assert!(
+            bal.consume(Address::repeat_byte(1), U256::from(150u64))
+                .is_ok()
+        );
+        assert_eq!(
+            bal.consume(Address::repeat_byte(1), U256::from(1u64)),
+            Err(U256::ZERO)
+        );
+        assert!(bal.consume(addr_17, U256::from(77u64)).is_ok());
+        assert_eq!(
+            bal.consume(Address::repeat_byte(99), U256::from(1u64)),
+            Err(U256::ZERO)
+        );
+
+        // `clear()` wipes all spilled entries so no balance leaks into the next query.
+        bal.clear();
+        assert!(matches!(bal, IntermediateBalances::Spilled(_)));
+        assert_eq!(
+            bal.consume(Address::repeat_byte(2), U256::from(1u64)),
+            Err(U256::ZERO)
+        );
+        assert!(
+            bal.credit(Address::repeat_byte(2), U256::from(42u64))
+                .is_ok()
+        );
+        assert!(
+            bal.consume(Address::repeat_byte(2), U256::from(42u64))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn producers_by_asset_scratch_preserves_insertion_order_across_spill_and_clear() {
+        let chain = Chain::Base;
+        let mut scratch = ProducersByAssetScratch::default();
+        assert!(matches!(scratch, ProducersByAssetScratch::Inline(_)));
+
+        for idx in 1u8..=16 {
+            let asset = AssetId::erc20(chain, Address::repeat_byte(idx));
+            scratch.push_producer(asset, GraphIdx(u32::from(idx)));
+        }
+        assert!(matches!(scratch, ProducersByAssetScratch::Inline(_)));
+
+        // Add a second and third producer to asset #1 (exceeding inline SmallVec<[GraphIdx; 2]>).
+        let asset_1 = AssetId::erc20(chain, Address::repeat_byte(1));
+        scratch.push_producer(asset_1, GraphIdx(101));
+        scratch.push_producer(asset_1, GraphIdx(201));
+        assert!(matches!(scratch, ProducersByAssetScratch::Inline(_)));
+
+        // 17th distinct asset triggers spill while preserving exact producer order.
+        let asset_17 = AssetId::erc20(chain, Address::repeat_byte(17));
+        scratch.push_producer(asset_17, GraphIdx(17));
+        scratch.push_producer(asset_17, GraphIdx(117));
+        scratch.push_producer(asset_17, GraphIdx(217));
+        assert!(matches!(scratch, ProducersByAssetScratch::Spilled(_)));
+
+        assert_eq!(
+            scratch.get(asset_1),
+            Some(&[GraphIdx(1), GraphIdx(101), GraphIdx(201)][..])
+        );
+        assert_eq!(
+            scratch.get(asset_17),
+            Some(&[GraphIdx(17), GraphIdx(117), GraphIdx(217)][..])
+        );
+        assert_eq!(
+            scratch.get(AssetId::erc20(chain, Address::repeat_byte(99))),
+            None
+        );
+
+        // `clear()` leaves no stale producers across queries.
+        scratch.clear();
+        assert_eq!(scratch.get(asset_1), None);
+        assert_eq!(scratch.get(asset_17), None);
+        scratch.push_producer(asset_1, GraphIdx(999));
+        assert_eq!(scratch.get(asset_1), Some(&[GraphIdx(999)][..]));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end spill-boundary, multi-producer fan-in/fan-out, and cross-query isolation parity test"
+    )]
+    fn route_fill_spilled_multihop_fanin_and_cross_query_isolation() -> Result<(), FlowGraphError> {
+        let chain = Chain::Base;
+        let holder = HolderRef {
+            chain,
+            holder: HOLDER,
+        };
+        let root_in = AssetId::erc20(chain, WETH);
+        let term_out = AssetId::erc20(chain, WSTETH);
+        let slug = v3_slug()?;
+
+        // Helper to build a deterministic intermediate ERC-20 address for index `1..=64`.
+        let mid_asset = |k: u8| {
+            let mut bytes = [0xAA; 20];
+            if let Some(last) = bytes.last_mut() {
+                *last = k;
+            }
+            AssetId::erc20(chain, Address::from(bytes))
+        };
+
+        // Query 0: 24 distinct intermediate assets (spills both scratch tables > 16).
+        // First intermediate `mid_asset(1)` is produced by 3 parallel root legs (fan-in > 2),
+        // then chained through `mid_asset(2..=24)` (including native ETH as one intermediate!),
+        // and consumed by 2 terminal legs into `term_out`.
+        let mut q0_legs = Vec::new();
+        for p in 0u64..3 {
+            q0_legs.push(SwapLegSpec {
+                kind: LegKind::Pool {
+                    pool_kind: slug.clone(),
+                    pools: vec![POOL_A],
+                },
+                token_in: root_in,
+                token_out: mid_asset(1),
+                amount_in: U256::from(100u64.saturating_add(p)),
+                min_out: U256::from(200u64),
+            });
+        }
+        // Native ETH as intermediate #2, then ERC-20 intermediates #3..=24.
+        let native = AssetId::native(chain);
+        q0_legs.push(SwapLegSpec {
+            kind: LegKind::Pool {
+                pool_kind: slug.clone(),
+                pools: vec![POOL_B],
+            },
+            token_in: mid_asset(1),
+            token_out: native,
+            amount_in: U256::from(600u64),
+            min_out: U256::from(600u64),
+        });
+        q0_legs.push(SwapLegSpec {
+            kind: LegKind::WrapNative,
+            token_in: native,
+            token_out: mid_asset(3),
+            amount_in: U256::from(600u64),
+            min_out: U256::from(600u64),
+        });
+        for k in 3u8..24 {
+            q0_legs.push(SwapLegSpec {
+                kind: LegKind::Pool {
+                    pool_kind: slug.clone(),
+                    pools: vec![POOL_A],
+                },
+                token_in: mid_asset(k),
+                token_out: mid_asset(k.saturating_add(1)),
+                amount_in: U256::from(600u64),
+                min_out: U256::from(600u64),
+            });
+        }
+        q0_legs.push(SwapLegSpec {
+            kind: LegKind::Pool {
+                pool_kind: slug.clone(),
+                pools: vec![POOL_B],
+            },
+            token_in: mid_asset(24),
+            token_out: term_out,
+            amount_in: U256::from(350u64),
+            min_out: U256::from(300u64),
+        });
+        q0_legs.push(SwapLegSpec {
+            kind: LegKind::Pool {
+                pool_kind: slug.clone(),
+                pools: vec![POOL_A],
+            },
+            token_in: mid_asset(24),
+            token_out: term_out,
+            amount_in: U256::from(250u64),
+            min_out: U256::from(200u64),
+        });
+
+        let q0 = RouteQuery {
+            id: RouteQueryId(0),
+            holder,
+            kind: RouteQueryKind::SpendBucket {
+                bucket: BucketId(B256::repeat_byte(0x21)),
+                asset_in: root_in,
+                amount_in: U256::from(303u64),
+                asset_out: term_out,
+            },
+            demand: IntentIndex(0),
+        };
+        let q1 = RouteQuery {
+            id: RouteQueryId(1),
+            holder,
+            kind: RouteQueryKind::SpendBucket {
+                bucket: BucketId(B256::repeat_byte(0x22)),
+                asset_in: root_in,
+                amount_in: U256::from(50u64),
+                asset_out: term_out,
+            },
+            demand: IntentIndex(1),
+        };
+
+        let mut cfg = RouteFillConfig::new(ExecutionTarget::Multicall3, EXECUTOR);
+        cfg.venue_spenders
+            .insert((chain, "uni_v3".to_owned()), ROUTER_V3);
+
+        // 1. Cross-query balance isolation: Query 1 tries to consume Query 0's `mid_asset(1)`
+        //    without producing it first -> must fail closed with `observed == 0`.
+        let mut leaked_answers = RouteAnswers::default();
+        leaked_answers.answers.insert(
+            RouteQueryId(0),
+            RouteAnswer::Routed {
+                venue: "uni_v3".to_owned(),
+                legs: q0_legs.clone(),
+                amount_in: U256::from(303u64),
+                min_out: U256::from(500u64),
+            },
+        );
+        leaked_answers.answers.insert(
+            RouteQueryId(1),
+            RouteAnswer::Routed {
+                venue: "uni_v3".to_owned(),
+                legs: vec![
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: slug.clone(),
+                            pools: vec![POOL_A],
+                        },
+                        token_in: root_in,
+                        token_out: mid_asset(2),
+                        amount_in: U256::from(50u64),
+                        min_out: U256::from(50u64),
+                    },
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: slug.clone(),
+                            pools: vec![POOL_B],
+                        },
+                        token_in: mid_asset(1),
+                        token_out: term_out,
+                        amount_in: U256::from(10u64),
+                        min_out: U256::from(10u64),
+                    },
+                ],
+                amount_in: U256::from(50u64),
+                min_out: U256::from(10u64),
+            },
+        );
+        let mut leak_arena = FlowDagArena::new();
+        let leak_err = fill_routed_queries(
+            &mut leak_arena,
+            &[q0.clone(), q1.clone()],
+            &leaked_answers,
+            &cfg,
+        )
+        .err();
+        assert!(
+            matches!(
+                leak_err,
+                Some(FlowGraphError::RewriteWitnessRejected { asset, ref reason })
+                    if asset == mid_asset(1) && reason.contains("available quantity 0")
+            ),
+            "expected fail-closed zero available balance after spill clear, got {leak_err:?}"
+        );
+        assert_eq!(leak_arena.node_count(), 0);
+
+        // 2. Spilled over-consumption inside Query 0 itself -> fails closed with exact observed qty.
+        let mut over_legs = q0_legs.clone();
+        if let Some(last_leg) = over_legs.last_mut() {
+            last_leg.amount_in = U256::from(251u64);
+        }
+        let mut over_answers = RouteAnswers::default();
+        over_answers.answers.insert(
+            RouteQueryId(0),
+            RouteAnswer::Routed {
+                venue: "uni_v3".to_owned(),
+                legs: over_legs,
+                amount_in: U256::from(303u64),
+                min_out: U256::from(500u64),
+            },
+        );
+        let over_err = fill_routed_queries(
+            &mut leak_arena,
+            std::slice::from_ref(&q0),
+            &over_answers,
+            &cfg,
+        )
+        .err();
+        assert!(
+            matches!(
+                over_err,
+                Some(FlowGraphError::RewriteWitnessRejected { asset, ref reason })
+                    if asset == mid_asset(24) && reason.contains("available quantity 250")
+            ),
+            "expected spilled over-consumption error citing available quantity 250, got {over_err:?}"
+        );
+        assert_eq!(leak_arena.node_count(), 0);
+
+        // 3. Valid spilled Query 0 followed by Query 1 reusing `mid_asset(1)` verifies:
+        //    - Fan-in leg #3 of Query 0 has TokenFlow edges from legs 0, 1, 2 in exact order.
+        //    - Query 1's consumer of `mid_asset(1)` ONLY gets an edge from Query 1's own producer
+        //      (never from Query 0's producers after `ProducersByAssetScratch::clear()`).
+        let mut good_answers = RouteAnswers::default();
+        good_answers.answers.insert(
+            RouteQueryId(0),
+            RouteAnswer::Routed {
+                venue: "uni_v3".to_owned(),
+                legs: q0_legs,
+                amount_in: U256::from(303u64),
+                min_out: U256::from(500u64),
+            },
+        );
+        good_answers.answers.insert(
+            RouteQueryId(1),
+            RouteAnswer::Routed {
+                venue: "uni_v3".to_owned(),
+                legs: vec![
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: slug.clone(),
+                            pools: vec![POOL_A],
+                        },
+                        token_in: root_in,
+                        token_out: mid_asset(1),
+                        amount_in: U256::from(50u64),
+                        min_out: U256::from(50u64),
+                    },
+                    SwapLegSpec {
+                        kind: LegKind::Pool {
+                            pool_kind: slug,
+                            pools: vec![POOL_B],
+                        },
+                        token_in: mid_asset(1),
+                        token_out: term_out,
+                        amount_in: U256::from(50u64),
+                        min_out: U256::from(45u64),
+                    },
+                ],
+                amount_in: U256::from(50u64),
+                min_out: U256::from(45u64),
+            },
+        );
+
+        let mut arena = FlowDagArena::new();
+        let report = fill_routed_queries(&mut arena, &[q0, q1], &good_answers, &cfg)?;
+        assert_eq!(report.filled.len(), 2);
+
+        let q0_swaps = &report
+            .filled
+            .first()
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing q0 fill".to_owned()))?
+            .swap_nodes;
+        let q1_swaps = &report
+            .filled
+            .get(1)
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing q1 fill".to_owned()))?
+            .swap_nodes;
+        let q0_fanin_consumer = *q0_swaps
+            .get(3)
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing q0 leg3".to_owned()))?;
+        let q0_fanin_sources: Vec<GraphIdx> = arena
+            .edges()
+            .iter()
+            .filter(|e| e.kind == DependencyKind::TokenFlow && e.to == q0_fanin_consumer)
+            .map(|e| e.from)
+            .collect();
+        assert_eq!(
+            q0_fanin_sources,
+            vec![
+                *q0_swaps
+                    .first()
+                    .ok_or_else(|| FlowGraphError::InvalidInput("missing q0 leg0".to_owned()))?,
+                *q0_swaps
+                    .get(1)
+                    .ok_or_else(|| FlowGraphError::InvalidInput("missing q0 leg1".to_owned()))?,
+                *q0_swaps
+                    .get(2)
+                    .ok_or_else(|| FlowGraphError::InvalidInput("missing q0 leg2".to_owned()))?,
+            ],
+            "multi-producer fan-in TokenFlow edges must preserve exact leg-insertion order"
+        );
+
+        let q1_producer = *q1_swaps
+            .first()
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing q1 leg0".to_owned()))?;
+        let q1_consumer = *q1_swaps
+            .get(1)
+            .ok_or_else(|| FlowGraphError::InvalidInput("missing q1 leg1".to_owned()))?;
+        let q1_sources: Vec<GraphIdx> = arena
+            .edges()
+            .iter()
+            .filter(|e| e.kind == DependencyKind::TokenFlow && e.to == q1_consumer)
+            .map(|e| e.from)
+            .collect();
+        assert_eq!(
+            q1_sources,
+            vec![q1_producer],
+            "Query 1 must only see its own producer after ProducersByAssetScratch::clear()"
+        );
+        assert_eq!(arena.topo_order_verified()?.len(), arena.node_count());
         Ok(())
     }
 }
