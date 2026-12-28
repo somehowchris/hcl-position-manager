@@ -891,7 +891,7 @@ pub struct PortfolioSnapshotDto {
     pub claim_graph: Option<ClaimGraphSummaryDto>,
 }
 
-type DtoEip55CacheSlot = Option<(alloy_primitives::Address, [u8; 42])>;
+type DtoEip55CacheSlot = Option<(Address, [u8; 42])>;
 
 std::thread_local! {
     static DTO_EIP55_CACHE: std::cell::RefCell<[DtoEip55CacheSlot; 512]> =
@@ -899,7 +899,7 @@ std::thread_local! {
 }
 
 #[inline]
-fn dto_eip55_cache_slot(addr: alloy_primitives::Address) -> usize {
+fn dto_eip55_cache_slot(addr: Address) -> usize {
     let [
         b0,
         b1,
@@ -931,7 +931,7 @@ fn dto_eip55_cache_slot(addr: alloy_primitives::Address) -> usize {
 }
 
 #[inline]
-fn format_dto_eip55_cached(addr: alloy_primitives::Address) -> String {
+fn format_dto_eip55_cached(addr: Address) -> String {
     DTO_EIP55_CACHE.with(|cell| {
         let Ok(mut cache) = cell.try_borrow_mut() else {
             return addr.to_checksum(None);
@@ -967,7 +967,7 @@ fn format_dto_selector_0x(selector: [u8; 4]) -> String {
 }
 
 #[inline]
-fn format_dto_b256_0x(hash: alloy_primitives::B256) -> String {
+fn format_dto_b256_0x(hash: B256) -> String {
     let mut buf = [0u8; 66];
     if let Some((prefix, hex_dst)) = buf.split_at_mut_checked(2) {
         prefix.copy_from_slice(b"0x");
@@ -1004,7 +1004,7 @@ fn format_dto_bytes_0x(bytes: &[u8]) -> String {
 }
 
 #[inline]
-fn format_dto_u256_dec(val: alloy_primitives::U256) -> String {
+fn format_dto_u256_dec(val: U256) -> String {
     if val.is_zero() {
         String::from("0")
     } else {
