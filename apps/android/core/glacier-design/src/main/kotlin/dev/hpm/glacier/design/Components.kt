@@ -41,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,6 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -2264,6 +2266,79 @@ data class RailMapBundleUi(
     val endColumn: Int,
 )
 
+private class CompiledRailMapGraph(
+    val edgeFromIdx: IntArray,
+    val edgeToIdx: IntArray,
+    val edgeIsAsync: BooleanArray,
+    val edgeCount: Int,
+    val nodeCenterX: FloatArray,
+    val nodeCenterY: FloatArray,
+)
+
+private fun compileRailMapGraph(
+    nodes: List<RailMapNodeUi>,
+    edges: List<RailMapEdgeUi>,
+): CompiledRailMapGraph {
+    val idToIndex = HashMap<String, Int>((nodes.size * 4) / 3 + 1)
+    for (i in nodes.indices) {
+        idToIndex[nodes[i].stepId] = i
+    }
+    val edgeFromIdx = IntArray(edges.size)
+    val edgeToIdx = IntArray(edges.size)
+    val edgeIsAsync = BooleanArray(edges.size)
+    var validCount = 0
+    for (edge in edges) {
+        val fromIdx = idToIndex[edge.fromStepId] ?: continue
+        val toIdx = idToIndex[edge.toStepId] ?: continue
+        edgeFromIdx[validCount] = fromIdx
+        edgeToIdx[validCount] = toIdx
+        edgeIsAsync[validCount] = edge.isAsyncBridge
+        validCount += 1
+    }
+    return CompiledRailMapGraph(
+        edgeFromIdx = edgeFromIdx,
+        edgeToIdx = edgeToIdx,
+        edgeIsAsync = edgeIsAsync,
+        edgeCount = validCount,
+        nodeCenterX = FloatArray(nodes.size),
+        nodeCenterY = FloatArray(nodes.size),
+    )
+}
+
+@Composable
+private fun RailMapZoomHeader(
+    zoomProvider: () -> Float,
+    onResetView: () -> Unit,
+) {
+    val colors = LocalGlacierColors.current
+    val type = LocalGlacierType.current
+    val zoomPct by remember(zoomProvider) { derivedStateOf { (zoomProvider() * 100f).toInt() } }
+    val isCompact by remember(zoomProvider) { derivedStateOf { zoomProvider() < 0.5f } }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val semanticHint = if (isCompact) "Compact silhouette" else "Full labels"
+        Text(
+            text = "Route DAG $zoomPct% \u00b7 $semanticHint",
+            style = type.axisTick,
+            color = colors.ink2,
+        )
+        OutlinedButton(
+            onClick = onResetView,
+            border = BorderStroke(1.dp, colors.lineControl),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier
+                .glacierMinTouchTarget()
+                .glacierTestTag("hpm.railmap.reset-zoom-btn", "Reset Rail Map zoom"),
+        ) {
+            Text("Reset view", style = type.label, color = colors.ink)
+        }
+    }
+}
+
 /**
  * Hardware-accelerated Execution Rail Map DAG (`SPEC-16 §5.3`).
  *
@@ -2289,9 +2364,16 @@ fun RailMapCanvas(
     val claimant = LocalGlacierGlowClaimant.current
     val density = LocalDensity.current
 
-    // Hoist reusable Path, Stroke, and center-lookup map out of DrawScope (zero pan/zoom allocs).
-    val scratchPath = remember { Path() }
-    val nodeCenters = remember { HashMap<String, Offset>() }
+    // Pre-index node->edge endpoints once when topology changes (zero HashMap lookups or Offset boxing in DrawScope).
+    val compiledGraph = remember(nodes, edges) { compileRailMapGraph(nodes, edges) }
+
+    // Hoist reusable batched Paths and Strokes out of DrawScope (zero pan/zoom allocs; O(1) GPU commands for bundles & edges).
+    val diamondPath = remember { Path() }
+    val bundlesPath = remember { Path() }
+    val syncEdgesPath = remember { Path() }
+    val asyncEdgesPath = remember { Path() }
+    val syncDotsPath = remember { Path() }
+    val asyncDotsPath = remember { Path() }
     val stroke12 = remember(density) { Stroke(width = with(density) { 1.2.dp.toPx() }) }
     val stroke14 = remember(density) { Stroke(width = with(density) { 1.4.dp.toPx() }) }
     val stroke15 = remember(density) { Stroke(width = with(density) { 1.5.dp.toPx() }) }
@@ -2299,37 +2381,20 @@ fun RailMapCanvas(
 
     var zoom by remember { mutableFloatStateOf(1.0f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+    // Isolate zoom threshold flips so 120 Hz pinch/pan gestures never recompose the N-node FlowRow below.
+    val isCompactSilhouette by remember { derivedStateOf { zoom < 0.5f } }
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(spacing.sm),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val zoomPct = (zoom * 100f).toInt()
-            val semanticHint = if (zoom < 0.5f) "Compact silhouette" else "Full labels"
-            Text(
-                text = "Route DAG $zoomPct% \u00b7 $semanticHint",
-                style = type.axisTick,
-                color = colors.ink2,
-            )
-            OutlinedButton(
-                onClick = {
-                    zoom = 1.0f
-                    panOffset = Offset.Zero
-                },
-                border = BorderStroke(1.dp, colors.lineControl),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                modifier = Modifier
-                    .glacierMinTouchTarget()
-                    .glacierTestTag("hpm.railmap.reset-zoom-btn", "Reset Rail Map zoom"),
-            ) {
-                Text("Reset view", style = type.label, color = colors.ink)
-            }
-        }
+        RailMapZoomHeader(
+            zoomProvider = { zoom },
+            onResetView = {
+                zoom = 1.0f
+                panOffset = Offset.Zero
+            },
+        )
 
         Box(
             modifier = Modifier
@@ -2350,13 +2415,18 @@ fun RailMapCanvas(
                 },
         ) {
             Canvas(modifier = Modifier.matchParentSize()) {
+                val currentZoom = zoom
+                val currentPan = panOffset
                 val laneCount = lanes.size.coerceAtLeast(1)
-                val baseLaneH = (size.height / laneCount) * zoom
-                val baseColW = 112.dp.toPx() * zoom
-                val nodeW = 72.dp.toPx() * zoom
-                val nodeH = 34.dp.toPx() * zoom
-                val leftPad = 24.dp.toPx() * zoom + panOffset.x
-                val topPad = panOffset.y
+                val baseLaneH = (size.height / laneCount) * currentZoom
+                val baseColW = 112.dp.toPx() * currentZoom
+                val nodeW = 72.dp.toPx() * currentZoom
+                val nodeH = 34.dp.toPx() * currentZoom
+                val halfNodeW = nodeW * 0.5f
+                val halfNodeH = nodeH * 0.5f
+                val leftPad = 24.dp.toPx() * currentZoom + currentPan.x
+                val topPad = currentPan.y
+                val hairlinePx = 1.dp.toPx()
 
                 for (laneIdx in 0 until laneCount) {
                     val yTop = topPad + laneIdx * baseLaneH
@@ -2370,60 +2440,105 @@ fun RailMapCanvas(
                             color = colors.lineHair,
                             start = Offset(0f, yTop),
                             end = Offset(size.width, yTop),
-                            strokeWidth = 1.dp.toPx(),
+                            strokeWidth = hairlinePx,
                         )
                     }
                 }
 
-                nodeCenters.clear()
-                for (node in nodes) {
-                    val cx = leftPad + node.columnIndex * baseColW + nodeW * 0.5f
-                    val cy = topPad + (node.laneIndex + 0.5f) * baseLaneH
-                    nodeCenters[node.stepId] = Offset(cx, cy)
+                val centerX = compiledGraph.nodeCenterX
+                val centerY = compiledGraph.nodeCenterY
+                for (i in nodes.indices) {
+                    val node = nodes[i]
+                    centerX[i] = leftPad + node.columnIndex * baseColW + halfNodeW
+                    centerY[i] = topPad + (node.laneIndex + 0.5f) * baseLaneH
                 }
 
-                for (bundle in bundles) {
-                    val x0 = leftPad + bundle.startColumn * baseColW - 8.dp.toPx() * zoom
-                    val x1 = leftPad + bundle.endColumn * baseColW + nodeW + 8.dp.toPx() * zoom
-                    val cy = topPad + (bundle.laneIndex + 0.5f) * baseLaneH
-                    val y0 = cy - nodeH * 0.78f
-                    val y1 = cy + nodeH * 0.78f
-                    val tick = 8.dp.toPx() * zoom
-                    scratchPath.rewind()
-                    scratchPath.moveTo(x0 + tick, y0)
-                    scratchPath.lineTo(x0, y0)
-                    scratchPath.lineTo(x0, y1)
-                    scratchPath.lineTo(x0 + tick, y1)
-                    scratchPath.moveTo(x1 - tick, y0)
-                    scratchPath.lineTo(x1, y0)
-                    scratchPath.lineTo(x1, y1)
-                    scratchPath.lineTo(x1 - tick, y1)
-                    drawPath(scratchPath, color = colors.lineControl, style = stroke14)
-                }
-
-                for (edge in edges) {
-                    val from = nodeCenters[edge.fromStepId] ?: continue
-                    val to = nodeCenters[edge.toStepId] ?: continue
-                    val startPt = Offset(from.x + nodeW * 0.5f, from.y)
-                    val endPt = Offset(to.x - nodeW * 0.5f, to.y)
-                    val midX = (startPt.x + endPt.x) * 0.5f
-                    val edgeColor = if (edge.isAsyncBridge) colors.signalInk else colors.lineControl
-                    scratchPath.rewind()
-                    scratchPath.moveTo(startPt.x, startPt.y)
-                    if (abs(startPt.y - endPt.y) < 1f) {
-                        scratchPath.lineTo(endPt.x, endPt.y)
-                    } else {
-                        scratchPath.lineTo(midX, startPt.y)
-                        scratchPath.lineTo(midX, endPt.y)
-                        scratchPath.lineTo(endPt.x, endPt.y)
+                if (bundles.isNotEmpty()) {
+                    val pad8 = 8.dp.toPx() * currentZoom
+                    val bracketHalfH = nodeH * 0.78f
+                    bundlesPath.rewind()
+                    for (bundle in bundles) {
+                        val x0 = leftPad + bundle.startColumn * baseColW - pad8
+                        val x1 = leftPad + bundle.endColumn * baseColW + nodeW + pad8
+                        val cy = topPad + (bundle.laneIndex + 0.5f) * baseLaneH
+                        val y0 = cy - bracketHalfH
+                        val y1 = cy + bracketHalfH
+                        bundlesPath.moveTo(x0 + pad8, y0)
+                        bundlesPath.lineTo(x0, y0)
+                        bundlesPath.lineTo(x0, y1)
+                        bundlesPath.lineTo(x0 + pad8, y1)
+                        bundlesPath.moveTo(x1 - pad8, y0)
+                        bundlesPath.lineTo(x1, y0)
+                        bundlesPath.lineTo(x1, y1)
+                        bundlesPath.lineTo(x1 - pad8, y1)
                     }
-                    drawPath(scratchPath, color = edgeColor, style = stroke14)
-                    drawCircle(edgeColor, radius = 2.6.dp.toPx(), center = startPt)
-                    drawCircle(edgeColor, radius = 2.6.dp.toPx(), center = endPt)
+                    drawPath(bundlesPath, color = colors.lineControl, style = stroke14)
                 }
 
-                for (node in nodes) {
-                    val center = nodeCenters[node.stepId] ?: continue
+                val edgeCount = compiledGraph.edgeCount
+                if (edgeCount > 0) {
+                    val fromIndices = compiledGraph.edgeFromIdx
+                    val toIndices = compiledGraph.edgeToIdx
+                    val asyncFlags = compiledGraph.edgeIsAsync
+                    val portR = 2.6.dp.toPx()
+                    var hasSync = false
+                    var hasAsync = false
+                    syncEdgesPath.rewind()
+                    asyncEdgesPath.rewind()
+                    syncDotsPath.rewind()
+                    asyncDotsPath.rewind()
+
+                    for (e in 0 until edgeCount) {
+                        val fi = fromIndices[e]
+                        val ti = toIndices[e]
+                        val sx = centerX[fi] + halfNodeW
+                        val sy = centerY[fi]
+                        val ex = centerX[ti] - halfNodeW
+                        val ey = centerY[ti]
+                        val edgePath: Path
+                        val dotPath: Path
+                        if (asyncFlags[e]) {
+                            hasAsync = true
+                            edgePath = asyncEdgesPath
+                            dotPath = asyncDotsPath
+                        } else {
+                            hasSync = true
+                            edgePath = syncEdgesPath
+                            dotPath = syncDotsPath
+                        }
+                        edgePath.moveTo(sx, sy)
+                        if (abs(sy - ey) < 1f) {
+                            edgePath.lineTo(ex, ey)
+                        } else {
+                            val midX = (sx + ex) * 0.5f
+                            edgePath.lineTo(midX, sy)
+                            edgePath.lineTo(midX, ey)
+                            edgePath.lineTo(ex, ey)
+                        }
+                        dotPath.addOval(Rect(sx - portR, sy - portR, sx + portR, sy + portR))
+                        dotPath.addOval(Rect(ex - portR, ey - portR, ex + portR, ey + portR))
+                    }
+                    if (hasSync) {
+                        drawPath(syncEdgesPath, color = colors.lineControl, style = stroke14)
+                        drawPath(syncDotsPath, color = colors.lineControl)
+                    }
+                    if (hasAsync) {
+                        drawPath(asyncEdgesPath, color = colors.signalInk, style = stroke14)
+                        drawPath(asyncDotsPath, color = colors.signalInk)
+                    }
+                }
+
+                val diamondR = 18.dp.toPx() * currentZoom
+                val cornerPx = 10.dp.toPx() * currentZoom
+                val corner = CornerRadius(cornerPx, cornerPx)
+                val nodeSize = Size(nodeW, nodeH)
+                val dotR = 4.dp.toPx() * currentZoom.coerceAtLeast(0.75f)
+
+                for (i in nodes.indices) {
+                    val node = nodes[i]
+                    val cx = centerX[i]
+                    val cy = centerY[i]
+                    val center = Offset(cx, cy)
                     val isSelected = node.stepId == selectedStepId
                     val isLiveGlowing = node.glyph == GlacierStatusGlyph.LIVE &&
                         claimant == GlacierGlowClaimant.LIVE_NODE
@@ -2443,28 +2558,26 @@ fun RailMapCanvas(
                     val nodeStroke = if (isSelected || isLiveGlowing) stroke20 else stroke12
 
                     if (node.isBridgeBoundary) {
-                        val r = 18.dp.toPx() * zoom
-                        scratchPath.rewind()
-                        scratchPath.moveTo(center.x, center.y - r)
-                        scratchPath.lineTo(center.x + r, center.y)
-                        scratchPath.lineTo(center.x, center.y + r)
-                        scratchPath.lineTo(center.x - r, center.y)
-                        scratchPath.close()
-                        drawPath(scratchPath, color = fillColor)
-                        drawPath(scratchPath, color = strokeColor, style = nodeStroke)
+                        diamondPath.rewind()
+                        diamondPath.moveTo(cx, cy - diamondR)
+                        diamondPath.lineTo(cx + diamondR, cy)
+                        diamondPath.lineTo(cx, cy + diamondR)
+                        diamondPath.lineTo(cx - diamondR, cy)
+                        diamondPath.close()
+                        drawPath(diamondPath, color = fillColor)
+                        drawPath(diamondPath, color = strokeColor, style = nodeStroke)
                     } else {
-                        val topLeft = Offset(center.x - nodeW * 0.5f, center.y - nodeH * 0.5f)
-                        val corner = CornerRadius(10.dp.toPx() * zoom, 10.dp.toPx() * zoom)
+                        val topLeft = Offset(cx - halfNodeW, cy - halfNodeH)
                         drawRoundRect(
                             color = fillColor,
                             topLeft = topLeft,
-                            size = Size(nodeW, nodeH),
+                            size = nodeSize,
                             cornerRadius = corner,
                         )
                         drawRoundRect(
                             color = strokeColor,
                             topLeft = topLeft,
-                            size = Size(nodeW, nodeH),
+                            size = nodeSize,
                             cornerRadius = corner,
                             style = nodeStroke,
                         )
@@ -2480,7 +2593,6 @@ fun RailMapCanvas(
                         GlacierStatusGlyph.FAILED -> colors.emberInk
                         else -> colors.ink2
                     }
-                    val dotR = 4.dp.toPx() * zoom.coerceAtLeast(0.75f)
                     drawCircle(dotColor, radius = dotR, center = center)
                     // Mandatory Light-mode 1.5.dp outlines on signalCore & saffronMark
                     if (!colors.isDark && node.glyph == GlacierStatusGlyph.CAUTION) {
@@ -2555,7 +2667,7 @@ fun RailMapCanvas(
                     GlacierStatusGlyphView(glyph = node.glyph, size = 16.dp, contentDesc = null)
                     Column {
                         Text(
-                            text = if (zoom < 0.5f) node.stepId else node.label,
+                            text = if (isCompactSilhouette) node.stepId else node.label,
                             style = type.label,
                             color = colors.ink,
                         )
