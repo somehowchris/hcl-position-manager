@@ -148,6 +148,24 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
     let file_display = format!("{}", args.file.display());
     let source = SourceFile::new(FileId(0), file_display.as_str(), source_text.as_str())?;
     let input_bindings = parse_var_bindings(&args.vars)?;
+    let backend_override = match &args.backend {
+        Some(raw) => Some(parse_backend_arg(raw)?),
+        None => None,
+    };
+    let sender_override = match &args.sender {
+        Some(raw) => Some(
+            Address::from_str(raw.trim())
+                .map_err(|_| CliError::usage(format!("invalid --sender address '{raw}'")))?,
+        ),
+        None => None,
+    };
+    let guard_address_override = match &args.guard_address {
+        Some(raw) => Some(
+            Address::from_str(raw.trim())
+                .map_err(|_| CliError::usage(format!("invalid --guard-address '{raw}'")))?,
+        ),
+        None => None,
+    };
 
     let regs = WorkspaceRegistries::load(ctx.workspace_root)?;
     let mut opts = regs.protocols.build_compile_options(CompileMode::Plan);
@@ -168,26 +186,6 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
         return Err(CliError::Compile {
             detail: String::from("compiler returned no CompiledProgram"),
         });
-    };
-
-    let backend_override = match &args.backend {
-        Some(raw) => Some(parse_backend_arg(raw)?),
-        None => None,
-    };
-    let sender_override = match &args.sender {
-        Some(raw) => Some(
-            Address::from_str(raw.trim())
-                .map_err(|_| CliError::usage(format!("invalid --sender address '{raw}'")))?,
-        ),
-        None => None,
-    };
-
-    let guard_address_override = match &args.guard_address {
-        Some(raw) => Some(
-            Address::from_str(raw.trim())
-                .map_err(|_| CliError::usage(format!("invalid --guard-address '{raw}'")))?,
-        ),
-        None => None,
     };
 
     // 1. Fresh lowering + local REVM 43 simulation (`INV-CLI-07`: NEVER self-approves!).
@@ -668,6 +666,94 @@ mod tests {
                 "expected CliError::Usage for BAD (exit 7), got {bad_var_err:?} (exit {})",
                 bad_var_err.exit_code_u8()
             ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_fails_fast_on_bad_backend_sender_and_guard_address_without_touching_workspace()
+    -> Result<(), String> {
+        use std::fs;
+
+        use super::{ExecuteArgs, run};
+        use crate::ExecuteContext;
+        use crate::lowering_bridge::ExecutionOptions;
+        use crate::output::{CliTheme, ColorMode, OutputFormat, TerminalStyle};
+        use crate::tty::InteractivePolicy;
+
+        let broken_workspace = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let contracts_dir = broken_workspace.path().join("contracts");
+        fs::create_dir_all(&contracts_dir).map_err(|e| format!("mkdir contracts: {e}"))?;
+        fs::write(contracts_dir.join("manifest.toml"), "not valid toml {{{")
+            .map_err(|e| format!("write corrupt manifest: {e}"))?;
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").map_err(|e| format!("write minimal.hcl: {e}"))?;
+        let data_dir = broken_workspace.path().join(".hpm");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        let ctx = ExecuteContext {
+            workspace_root: Some(broken_workspace.path()),
+            data_dir: data_dir.as_path(),
+            erpc_base_url: "http://127.0.0.1:4000",
+            base_currency_raw: "USDC",
+            interactive: InteractivePolicy::NonInteractive,
+            global_format: OutputFormat::Human,
+            style,
+        };
+        let default_exec = || ExecutionOptions {
+            finalists: 5,
+            executor: None,
+            makina_context: None,
+            delta_math: None,
+        };
+
+        for (label, backend, sender, guard_address, expected_substr) in [
+            (
+                "invalid --backend",
+                Some(String::from("not-a-backend")),
+                Some(String::from("bad-sender")),
+                Some(String::from("bad-guard")),
+                "not-a-backend",
+            ),
+            (
+                "invalid --sender",
+                Some(String::from("multicall3")),
+                Some(String::from("not-an-address")),
+                Some(String::from("bad-guard")),
+                "invalid --sender address 'not-an-address'",
+            ),
+            (
+                "invalid --guard-address",
+                Some(String::from("multicall3")),
+                Some(String::from("0x1111111111111111111111111111111111111111")),
+                Some(String::from("not-a-guard")),
+                "invalid --guard-address 'not-a-guard'",
+            ),
+        ] {
+            let flag_args = ExecuteArgs {
+                file: existing_file.clone(),
+                keystore: None,
+                passphrase_file: None,
+                unsigned_out: Some(broken_workspace.path().join("unsigned.json")),
+                approve_digest: None,
+                backend,
+                execution: default_exec(),
+                sender,
+                guard_address,
+                rpc_url: None,
+                vars: Vec::new(),
+                json: false,
+            };
+            let Err(err) = Box::pin(run(&flag_args, ctx)).await else {
+                return Err(format!("{label} must fail fast before workspace load"));
+            };
+            if !matches!(err, CliError::Usage { ref detail } if detail.contains(expected_substr))
+                || err.exit_code_u8() != 7
+            {
+                return Err(format!(
+                    "{label}: expected CliError::Usage containing `{expected_substr}` (exit 7), got {err:?} (exit {})",
+                    err.exit_code_u8()
+                ));
+            }
         }
         Ok(())
     }
