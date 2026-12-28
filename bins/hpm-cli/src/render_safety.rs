@@ -8,27 +8,188 @@
 //! 5. **Post-Condition Guard Pins & State Diff Summary**
 //! 6. **Cryptographic Approval Gate (`execution_id` + `approval_digest`)**
 
-use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use alloy_primitives::{Address, B256};
 use hpm_domain::{
-    AlertSeverity, AsyncExecutionStrategy, DualValuation, InefficiencyStatus, SimulationReport,
-    ValuationOutcome,
+    AlertSeverity, AssetId, AssetKind, AsyncExecutionStrategy, Chain, DualValuation,
+    InefficiencyStatus, SimulationReport, ValuationOutcome,
 };
 use hpm_execution_ir::LoweredBundle;
 
 use crate::lowering_bridge::{GuardVerificationStatus, LiveBroadcastVerdict, SimulationMode};
 use crate::output::{
-    TerminalStyle, format_scaled_signed_denom, format_scaled_unsigned_denom, glyphs, render_bar,
+    TerminalStyle, glyphs, push_bar, push_scaled_signed_denom, push_scaled_unsigned_denom,
 };
+use crate::render_dag::execution_target_label;
+use crate::workspace::{ResolvedBaseCurrency, chain_slug};
 
 /// Static UTF-8 minus sign (`U+2212`) matching [`crate::output::UNICODE_MINUS`] without per-row
 /// heap allocation.
 const UNICODE_MINUS_STR: &str = "−";
+#[cfg(test)]
 const DIR_OUT_LABEL: &str = "[−] OUT";
-const DIR_IN_LABEL: &str = "[+] IN ";
-use crate::render_dag::{execution_target_label, short_hex};
-use crate::workspace::{ResolvedBaseCurrency, chain_slug};
+const DIR_OUT_ROW_PREFIX: &str = "│  [−] OUT  ";
+const DIR_IN_ROW_PREFIX: &str = "│  [+] IN   ";
+const PADDING_SPACES_27: &str = "                           ";
+
+#[inline]
+const fn hex_nibble(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0'.saturating_add(nibble)
+    } else {
+        b'a'.saturating_add(nibble.saturating_sub(10))
+    }
+}
+
+#[inline]
+fn push_short_hex_bytes(out: &mut String, bytes: &[u8]) {
+    let mut buf = [0u8; 19];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    for (idx, &byte) in bytes.get(0..4).unwrap_or(&[]).iter().enumerate() {
+        let pos = 2usize.saturating_add(idx.saturating_mul(2));
+        if let Some(hi) = buf.get_mut(pos) {
+            *hi = hex_nibble(byte >> 4);
+        }
+        if let Some(lo) = buf.get_mut(pos.saturating_add(1)) {
+            *lo = hex_nibble(byte & 0x0F);
+        }
+    }
+    // UTF-8 encoding of '…' (U+2026) is [0xE2, 0x80, 0xA6].
+    buf[10] = 0xE2;
+    buf[11] = 0x80;
+    buf[12] = 0xA6;
+    let tail_start = bytes.len().saturating_sub(3);
+    for (idx, &byte) in bytes.get(tail_start..).unwrap_or(&[]).iter().enumerate() {
+        let pos = 13usize.saturating_add(idx.saturating_mul(2));
+        if let Some(hi) = buf.get_mut(pos) {
+            *hi = hex_nibble(byte >> 4);
+        }
+        if let Some(lo) = buf.get_mut(pos.saturating_add(1)) {
+            *lo = hex_nibble(byte & 0x0F);
+        }
+    }
+    if let Ok(short) = core::str::from_utf8(&buf) {
+        out.push_str(short);
+    }
+}
+
+#[inline]
+fn push_short_b256_hex(out: &mut String, hash: B256) {
+    push_short_hex_bytes(out, hash.as_slice());
+}
+
+#[inline]
+fn push_short_address_hex(out: &mut String, addr: Address) {
+    push_short_hex_bytes(out, addr.as_slice());
+}
+
+#[inline]
+fn format_b256_lower_hex_stack(hash: B256) -> [u8; 66] {
+    let mut buf = [0u8; 66];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    for (idx, &byte) in hash.as_slice().iter().enumerate() {
+        let pos = 2usize.saturating_add(idx.saturating_mul(2));
+        if let Some(hi) = buf.get_mut(pos) {
+            *hi = hex_nibble(byte >> 4);
+        }
+        if let Some(lo) = buf.get_mut(pos.saturating_add(1)) {
+            *lo = hex_nibble(byte & 0x0F);
+        }
+    }
+    buf
+}
+
+#[inline]
+fn push_u64(out: &mut String, mut value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut cursor = buf.len();
+    while value > 0 {
+        cursor = cursor.saturating_sub(1);
+        let digit = u8::try_from(value % 10).unwrap_or(0);
+        if let Some(slot) = buf.get_mut(cursor) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        value /= 10;
+    }
+    if let Some(slice) = buf.get(cursor..)
+        && let Ok(digits) = core::str::from_utf8(slice)
+    {
+        out.push_str(digits);
+    }
+}
+
+#[inline]
+const fn chain_slug_col11(chain: Chain) -> &'static str {
+    match chain {
+        Chain::EthereumMainnet => "mainnet    ",
+        Chain::Base => "base       ",
+        Chain::Optimism => "optimism   ",
+        Chain::ArbitrumOne => "arbitrum   ",
+    }
+}
+
+#[inline]
+fn push_asset_id_short_col27(out: &mut String, asset: &AssetId) {
+    let slug = chain_slug(asset.chain);
+    out.push_str(slug);
+    let char_len = match asset.kind {
+        AssetKind::Native => {
+            out.push_str(":NATIVE");
+            slug.len().saturating_add(7)
+        }
+        AssetKind::Erc20(addr) => {
+            out.push(':');
+            push_short_address_hex(out, addr);
+            slug.len().saturating_add(18)
+        }
+    };
+    let pad_with_sep = 26usize.saturating_sub(char_len).saturating_add(1);
+    if let Some(spaces) = PADDING_SPACES_27.get(..pad_with_sep) {
+        out.push_str(spaces);
+    } else {
+        for _ in 0..pad_with_sep {
+            out.push(' ');
+        }
+    }
+}
+
+#[inline]
+fn push_delta_display_replacing_minus(out: &mut String, display: &str) {
+    let mut first = true;
+    for part in display.split('-') {
+        if !first {
+            out.push_str(UNICODE_MINUS_STR);
+        }
+        first = false;
+        out.push_str(part);
+    }
+}
+
+fn estimate_safety_screen_capacity(report: &SimulationReport) -> usize {
+    let mut cap = 3_584usize;
+    for delta in &report.token_deltas {
+        cap = cap
+            .saturating_add(96)
+            .saturating_add(delta.display.len().saturating_mul(3));
+    }
+    if let Some(ref rev) = report.revert_reason {
+        cap = cap.saturating_add(96).saturating_add(rev.reason.len());
+    }
+    for alert in &report.risk_alerts {
+        cap = cap
+            .saturating_add(64)
+            .saturating_add(alert.alert_id.len())
+            .saturating_add(alert.summary.len());
+    }
+    cap
+}
 
 /// Simulation provenance and post-condition guard verification status surfaced on the safety screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,13 +242,14 @@ pub fn render_safety_screen(
     gate: SafetyScreenGate,
     style: TerminalStyle,
 ) -> String {
-    let mut out = String::with_capacity(4096);
+    let mut out = String::with_capacity(estimate_safety_screen_capacity(report));
     let provenance = gate.provenance;
 
-    let plan_short = short_hex(&format!("{:#x}", report.plan_id.0));
-    let exec_hex = format!("{:#x}", bundle.compute_execution_id().0);
-    let approval_hex = format!("{:#x}", report.approval_digest);
-    let suffix_6 = digest_suffix_6(&approval_hex);
+    let exec_buf = format_b256_lower_hex_stack(bundle.compute_execution_id().0);
+    let exec_hex = core::str::from_utf8(&exec_buf).unwrap_or("");
+    let approval_buf = format_b256_lower_hex_stack(report.approval_digest);
+    let approval_hex = core::str::from_utf8(&approval_buf).unwrap_or("");
+    let suffix_6 = approval_hex.get(60..66).unwrap_or("");
     let has_blocking = !report.success
         || report.certificate.is_none()
         || report.risk_alerts.iter().any(|a| a.blocks_approval);
@@ -96,20 +258,10 @@ pub fn render_safety_screen(
         .iter()
         .any(|a| a.severity == AlertSeverity::Warning);
 
-    let sim_badge = if report.success {
-        match provenance.simulation_mode {
-            SimulationMode::LiveFork => style.signal("[SIMULATED: LIVE RPC FORK · REVM 43]"),
-            SimulationMode::OfflineWitness => style.warn("[SIMULATED: OFFLINE WITNESS · REVM 43]"),
-        }
-    } else {
-        style.critical("[REVERTED: LOCAL REVM 43]")
-    };
-
     let strategy_str = match async_strategy {
         AsyncExecutionStrategy::ParallelPreAsync => "parallel_pre_async",
         AsyncExecutionStrategy::SequentialSourceFirst => "sequential_source_first",
     };
-
     let mode_label = match provenance.simulation_mode {
         SimulationMode::LiveFork => "live_fork",
         SimulationMode::OfflineWitness => "offline_witness (live broadcast blocked)",
@@ -119,209 +271,236 @@ pub fn render_safety_screen(
         GuardVerificationStatus::OfflineWitnessOnly => "offline_witness_only",
     };
 
-    let _ = writeln!(
-        out,
-        "╭─ HPM PRE-EXECUTION SAFETY GATE ──────────────────────────────────── {sim_badge} ─╮"
-    );
-    let _ = writeln!(
-        out,
-        "│ Plan: {plan_short} │ Bundle: B{} (wave {}) │ Backend: {} │ Async: {strategy_str}",
-        bundle.bundle_id,
-        bundle.wave,
-        execution_target_label(bundle.target),
-    );
-    let _ = writeln!(
-        out,
-        "│ Pin: {} #{} ({}) │ Base Currency: {} ({} dec)",
-        chain_slug(report.block_ref.chain),
-        report.block_ref.number,
-        short_hex(&format!("{:#x}", report.block_ref.hash)),
-        base.symbol,
-        base.decimals,
-    );
-    let _ = writeln!(out, "│ Mode: {mode_label} │ Guard Status: {guard_label}");
+    out.push_str("╭─ HPM PRE-EXECUTION SAFETY GATE ──────────────────────────────────── ");
+    if report.success {
+        match provenance.simulation_mode {
+            SimulationMode::LiveFork => {
+                style.push_signal(&mut out, "[SIMULATED: LIVE RPC FORK · REVM 43]");
+            }
+            SimulationMode::OfflineWitness => {
+                style.push_warn(&mut out, "[SIMULATED: OFFLINE WITNESS · REVM 43]");
+            }
+        }
+    } else {
+        style.push_critical(&mut out, "[REVERTED: LOCAL REVM 43]");
+    }
+    out.push_str(" ─╮\n│ Plan: ");
+    push_short_b256_hex(&mut out, report.plan_id.0);
+    out.push_str(" │ Bundle: B");
+    push_u64(&mut out, u64::from(bundle.bundle_id));
+    out.push_str(" (wave ");
+    push_u64(&mut out, u64::from(bundle.wave));
+    out.push_str(") │ Backend: ");
+    out.push_str(execution_target_label(bundle.target));
+    out.push_str(" │ Async: ");
+    out.push_str(strategy_str);
+    out.push_str("\n│ Pin: ");
+    out.push_str(chain_slug(report.block_ref.chain));
+    out.push_str(" #");
+    push_u64(&mut out, report.block_ref.number);
+    out.push_str(" (");
+    push_short_b256_hex(&mut out, report.block_ref.hash);
+    out.push_str(") │ Base Currency: ");
+    out.push_str(base.symbol);
+    out.push_str(" (");
+    push_u64(&mut out, u64::from(base.decimals));
+    out.push_str(" dec)\n│ Mode: ");
+    out.push_str(mode_label);
+    out.push_str(" │ Guard Status: ");
+    out.push_str(guard_label);
+    out.push('\n');
 
     // ── ZONE 1: NET ASSET FLOWS ─────────────────────────────────────────────
-    let _ = writeln!(
-        out,
-        "├─ 1. NET ASSET FLOWS (IN / OUT) ──────────────────────────────────────────────────────────┤"
+    out.push_str(
+        "├─ 1. NET ASSET FLOWS (IN / OUT) ──────────────────────────────────────────────────────────┤\n",
     );
     if report.token_deltas.is_empty() {
-        let _ = writeln!(
-            out,
-            "│  {} No net ERC-20 / native asset deltas recorded beyond gas.",
-            glyphs::IDLE
-        );
+        out.push_str("│  ");
+        out.push_str(glyphs::IDLE);
+        out.push_str(" No net ERC-20 / native asset deltas recorded beyond gas.\n");
     } else {
-        let _ = writeln!(
-            out,
-            "│  {:<8} {:<10} {:<16} {:<26} DELTA",
-            "DIR", "CHAIN", "ACCOUNT", "ASSET"
-        );
+        out.push_str("│  DIR      CHAIN      ACCOUNT          ASSET                      DELTA\n");
         for delta in &report.token_deltas {
             let is_neg = delta.delta_raw_signed.trim().starts_with('-');
-            let dir_str = if is_neg { DIR_OUT_LABEL } else { DIR_IN_LABEL };
-            let acct_short = short_hex(&format!("{:#x}", delta.account));
-            let asset_label = format_asset_id_short(&delta.asset);
-            let formatted_delta: Cow<'_, str> = if is_neg && delta.display.contains('-') {
-                Cow::Owned(delta.display.replace('-', UNICODE_MINUS_STR))
+            out.push_str(if is_neg {
+                DIR_OUT_ROW_PREFIX
             } else {
-                Cow::Borrowed(delta.display.as_str())
-            };
-            let _ = writeln!(
-                out,
-                "│  {dir_str:<8} {:<10} {:<16} {:<26} {formatted_delta}",
-                chain_slug(delta.asset.chain),
-                acct_short,
-                asset_label,
-            );
+                DIR_IN_ROW_PREFIX
+            });
+            out.push_str(chain_slug_col11(delta.asset.chain));
+            push_short_address_hex(&mut out, delta.account);
+            out.push(' ');
+            push_asset_id_short_col27(&mut out, &delta.asset);
+            if is_neg && delta.display.contains('-') {
+                push_delta_display_replacing_minus(&mut out, delta.display.as_str());
+            } else {
+                out.push_str(delta.display.as_str());
+            }
+            out.push('\n');
         }
     }
 
     // ── ZONE 2: DUAL VALUATION & EXECUTION FRICTION ─────────────────────────
-    let _ = writeln!(
-        out,
-        "├─ 2. DUAL VALUATION & EXECUTION FRICTION (BASE: {}) ──────────────────────────────────┤",
-        base.symbol
-    );
-    let mark_display = dual_valuation.onchain_mark_base.as_deref().map_or_else(
-        || {
-            format!(
-                "{} ({})",
-                glyphs::INCOMPLETE,
-                outcome_label(dual_valuation.mark_outcome)
-            )
-        },
-        |raw| format_scaled_unsigned_denom(raw, base.decimals, base.symbol),
-    );
-    let unwind_display = dual_valuation.swap_realizable_base.as_deref().map_or_else(
-        || {
-            format!(
-                "{} ({})",
-                glyphs::INCOMPLETE,
-                outcome_label(dual_valuation.unwind_outcome)
-            )
-        },
-        |raw| format_scaled_unsigned_denom(raw, base.decimals, base.symbol),
-    );
-    let gap_display = dual_valuation.inefficiency_gap_base.as_deref().map_or_else(
-        || format!("{} unavailable", glyphs::INCOMPLETE),
-        |raw| format_scaled_signed_denom(raw, base.decimals, base.symbol),
-    );
+    out.push_str("├─ 2. DUAL VALUATION & EXECUTION FRICTION (BASE: ");
+    out.push_str(base.symbol);
+    out.push_str(") ──────────────────────────────────┤\n│  Onchain Accounting Mark Value   : ");
+    if let Some(raw) = dual_valuation.onchain_mark_base.as_deref() {
+        push_scaled_unsigned_denom(&mut out, raw, base.decimals, base.symbol);
+    } else {
+        out.push_str(glyphs::INCOMPLETE);
+        out.push_str(" (");
+        out.push_str(outcome_label(dual_valuation.mark_outcome));
+        out.push(')');
+    }
+    out.push_str("\n│  Realizable Swap Unwind Value    : ");
+    if let Some(raw) = dual_valuation.swap_realizable_base.as_deref() {
+        push_scaled_unsigned_denom(&mut out, raw, base.decimals, base.symbol);
+    } else {
+        out.push_str(glyphs::INCOMPLETE);
+        out.push_str(" (");
+        out.push_str(outcome_label(dual_valuation.unwind_outcome));
+        out.push(')');
+    }
+    out.push_str("\n│  ▸ Accounting vs Unwind Spread   : ");
+    if let Some(raw) = dual_valuation.inefficiency_gap_base.as_deref() {
+        push_scaled_signed_denom(&mut out, raw, base.decimals, base.symbol);
+    } else {
+        out.push_str(glyphs::INCOMPLETE);
+        out.push_str(" unavailable");
+    }
     let spread_bps = dual_valuation.inefficiency_gap_bps.unwrap_or(0);
-    let spread_bar = render_bar(spread_bps.min(500), 500, 16);
-    let status_tag = inefficiency_status_tag(dual_valuation.status, style);
-
-    let _ = writeln!(
-        out,
-        "│  Onchain Accounting Mark Value   : {}",
-        style.gain(&mark_display)
-    );
-    let _ = writeln!(out, "│  Realizable Swap Unwind Value    : {unwind_display}");
-    let _ = writeln!(
-        out,
-        "│  ▸ Accounting vs Unwind Spread   : {gap_display} ({spread_bps} bps) {spread_bar} {status_tag}"
-    );
+    out.push_str(" (");
+    push_u64(&mut out, u64::from(spread_bps));
+    out.push_str(" bps) ");
+    push_bar(&mut out, spread_bps.min(500), 500, 16);
+    out.push(' ');
+    push_inefficiency_status_tag(&mut out, dual_valuation.status, style);
     let fb = &dual_valuation.friction_breakdown;
-    let _ = writeln!(
-        out,
-        "│  ▸ Friction Breakdown            : slippage={} · exit_fee={} · gas={} · leak={}",
-        format_scaled_unsigned_denom(&fb.slippage_base, base.decimals, base.symbol),
-        format_scaled_unsigned_denom(&fb.protocol_exit_fees_base, base.decimals, base.symbol),
-        format_scaled_unsigned_denom(&fb.gas_cost_base, base.decimals, base.symbol),
-        format_scaled_unsigned_denom(&fb.unexplained_leak_base, base.decimals, base.symbol),
+    out.push_str("\n│  ▸ Friction Breakdown            : slippage=");
+    push_scaled_unsigned_denom(&mut out, &fb.slippage_base, base.decimals, base.symbol);
+    out.push_str(" · exit_fee=");
+    push_scaled_unsigned_denom(
+        &mut out,
+        &fb.protocol_exit_fees_base,
+        base.decimals,
+        base.symbol,
     );
+    out.push_str(" · gas=");
+    push_scaled_unsigned_denom(&mut out, &fb.gas_cost_base, base.decimals, base.symbol);
+    out.push_str(" · leak=");
+    push_scaled_unsigned_denom(
+        &mut out,
+        &fb.unexplained_leak_base,
+        base.decimals,
+        base.symbol,
+    );
+    out.push('\n');
 
     // ── ZONE 3: HAZARD ALERTS & SCAM/DRAIN INVARIANT GUARD ──────────────────
-    let _ = writeln!(
-        out,
-        "├─ 3. HAZARD ALERTS & SCAM/DRAIN INVARIANT GUARD ──────────────────────────────────────────┤"
+    out.push_str(
+        "├─ 3. HAZARD ALERTS & SCAM/DRAIN INVARIANT GUARD ──────────────────────────────────────────┤\n│  [",
     );
-    let _ = writeln!(
-        out,
-        "│  [{} PASS] Simulation Purity           : 100% local REVM 43 (0 external sim APIs)",
-        glyphs::PASS
+    out.push_str(glyphs::PASS);
+    out.push_str(
+        " PASS] Simulation Purity           : 100% local REVM 43 (0 external sim APIs)\n│  [",
     );
-    let _ = writeln!(
-        out,
-        "│  [{} PASS] Codehash Pin Manifest       : {} verified codehash pin(s) sealed in bundle",
-        glyphs::PASS,
-        bundle.sealed_code_pins.len()
+    out.push_str(glyphs::PASS);
+    out.push_str(" PASS] Codehash Pin Manifest       : ");
+    push_u64(
+        &mut out,
+        u64::try_from(bundle.sealed_code_pins.len()).unwrap_or(u64::MAX),
     );
+    out.push_str(" verified codehash pin(s) sealed in bundle\n");
     if let Some(ref rev) = report.revert_reason {
-        let rev_line = format!(
-            "[{} REVERT] EVM Execution Reverted @ {}: {}",
-            glyphs::FAIL,
-            short_hex(&format!("{:#x}", rev.target)),
-            rev.reason
-        );
-        let _ = writeln!(out, "│  {}", style.critical(&rev_line));
+        out.push_str("│  ");
+        style.push_critical_start(&mut out);
+        out.push('[');
+        out.push_str(glyphs::FAIL);
+        out.push_str(" REVERT] EVM Execution Reverted @ ");
+        push_short_address_hex(&mut out, rev.target);
+        out.push_str(": ");
+        out.push_str(&rev.reason);
+        style.push_reset(&mut out);
+        out.push('\n');
     }
     if report.risk_alerts.is_empty() {
-        let _ = writeln!(
-            out,
-            "│  [{} PASS] Hazard & Drain Invariants   : 0 alerts (drain cap, approvals, recipients clean)",
-            glyphs::PASS
+        out.push_str("│  [");
+        out.push_str(glyphs::PASS);
+        out.push_str(
+            " PASS] Hazard & Drain Invariants   : 0 alerts (drain cap, approvals, recipients clean)\n",
         );
     } else {
         for alert in &report.risk_alerts {
-            let line = match alert.severity {
+            out.push_str("│  ");
+            match alert.severity {
                 AlertSeverity::Info => {
-                    format!(
-                        "[{} INFO] {}: {}",
-                        glyphs::PASS,
-                        alert.alert_id,
-                        alert.summary
-                    )
+                    out.push('[');
+                    out.push_str(glyphs::PASS);
+                    out.push_str(" INFO] ");
+                    out.push_str(&alert.alert_id);
+                    out.push_str(": ");
+                    out.push_str(&alert.summary);
                 }
-                AlertSeverity::Warning => style.warn(&format!(
-                    "[{} WARN] {}: {}",
-                    glyphs::WARN,
-                    alert.alert_id,
-                    alert.summary
-                )),
-                AlertSeverity::Critical => style.critical(&format!(
-                    "[{} CRITICAL DO NOT SIGN] {}: {}",
-                    glyphs::HAZARD,
-                    alert.alert_id,
-                    alert.summary
-                )),
-            };
-            let _ = writeln!(out, "│  {line}");
+                AlertSeverity::Warning => {
+                    style.push_warn_start(&mut out);
+                    out.push('[');
+                    out.push_str(glyphs::WARN);
+                    out.push_str(" WARN] ");
+                    out.push_str(&alert.alert_id);
+                    out.push_str(": ");
+                    out.push_str(&alert.summary);
+                    style.push_reset(&mut out);
+                }
+                AlertSeverity::Critical => {
+                    style.push_critical_start(&mut out);
+                    out.push('[');
+                    out.push_str(glyphs::HAZARD);
+                    out.push_str(" CRITICAL DO NOT SIGN] ");
+                    out.push_str(&alert.alert_id);
+                    out.push_str(": ");
+                    out.push_str(&alert.summary);
+                    style.push_reset(&mut out);
+                }
+            }
+            out.push('\n');
         }
     }
 
     // ── ZONE 4: GAS + BASE L1 DA & OPERATOR FEE BREAKDOWN ───────────────────
-    let _ = writeln!(
-        out,
-        "├─ 4. GAS + BASE L1 DA & OPERATOR FEE BREAKDOWN ───────────────────────────────────────────┤"
+    out.push_str(
+        "├─ 4. GAS + BASE L1 DA & OPERATOR FEE BREAKDOWN ───────────────────────────────────────────┤\n",
     );
     let gas = &report.gas_breakdown;
-    let _ = writeln!(
-        out,
-        "│  Execution Gas Used : {} / {} limit (base_fee={} wei · prio={} wei · eff={} wei)",
-        gas.tx_gas_used,
-        gas.gas_limit,
-        gas.base_fee_wei,
-        gas.priority_fee_wei,
-        gas.effective_gas_price_wei,
+    out.push_str("│  Execution Gas Used : ");
+    push_u64(&mut out, gas.tx_gas_used);
+    out.push_str(" / ");
+    push_u64(&mut out, gas.gas_limit);
+    out.push_str(" limit (base_fee=");
+    out.push_str(&gas.base_fee_wei);
+    out.push_str(" wei · prio=");
+    out.push_str(&gas.priority_fee_wei);
+    out.push_str(" wei · eff=");
+    out.push_str(&gas.effective_gas_price_wei);
+    out.push_str(" wei)\n│  Native Fee Split   : exec=");
+    out.push_str(&gas.execution_fee_wei);
+    out.push_str(" wei · Base L1 DA=");
+    out.push_str(&gas.l1_data_fee_wei);
+    out.push_str(" wei · Jovian op=");
+    out.push_str(&gas.operator_fee_wei);
+    out.push_str(" wei\n│  Total Fee          : ");
+    out.push_str(&gas.total_native_fee_wei);
+    out.push_str(" wei (");
+    push_scaled_unsigned_denom(
+        &mut out,
+        &gas.total_fee_base_raw,
+        base.decimals,
+        base.symbol,
     );
-    let _ = writeln!(
-        out,
-        "│  Native Fee Split   : exec={} wei · Base L1 DA={} wei · Jovian op={} wei",
-        gas.execution_fee_wei, gas.l1_data_fee_wei, gas.operator_fee_wei,
-    );
-    let _ = writeln!(
-        out,
-        "│  Total Fee          : {} wei ({})",
-        gas.total_native_fee_wei,
-        format_scaled_unsigned_denom(&gas.total_fee_base_raw, base.decimals, base.symbol),
-    );
+    out.push_str(")\n");
 
     // ── ZONE 5: POST-CONDITION GUARD PINS & STATE DIFF ──────────────────────
-    let _ = writeln!(
-        out,
-        "├─ 5. POST-CONDITION GUARD PINS & STATE DIFF SUMMARY ──────────────────────────────────────┤"
+    out.push_str(
+        "├─ 5. POST-CONDITION GUARD PINS & STATE DIFF SUMMARY ──────────────────────────────────────┤\n",
     );
     if let Some(ref pc) = bundle.postcondition_commitment {
         let guard_badge = match provenance.guard_status {
@@ -330,103 +509,102 @@ pub fn render_safety_screen(
                 "OFFLINE WITNESS ONLY (--keystore broadcast blocked)"
             }
         };
-        let _ = writeln!(
-            out,
-            "│  {} Guard Contract : {} (terminal call index #{} · {guard_badge})",
-            glyphs::PASS,
-            pc.guard_address,
-            pc.mandatory_guard_call_index
-        );
-        let _ = writeln!(
-            out,
-            "│  {} Checks Digest  : {} (min_out={} · health={} · codehash_pins={})",
-            glyphs::PASS,
-            short_hex(&format!("{:#x}", pc.checks_digest)),
-            pc.min_output_check_count,
-            pc.health_check_count,
-            pc.codehash_pin_count,
-        );
+        out.push_str("│  ");
+        out.push_str(glyphs::PASS);
+        out.push_str(" Guard Contract : ");
+        // Preserves exact EIP-55 checksummed formatting via `Address::Display`.
+        let _ = write!(out, "{}", pc.guard_address);
+        out.push_str(" (terminal call index #");
+        push_u64(&mut out, u64::from(pc.mandatory_guard_call_index));
+        out.push_str(" · ");
+        out.push_str(guard_badge);
+        out.push_str(")\n│  ");
+        out.push_str(glyphs::PASS);
+        out.push_str(" Checks Digest  : ");
+        push_short_b256_hex(&mut out, pc.checks_digest);
+        out.push_str(" (min_out=");
+        push_u64(&mut out, u64::from(pc.min_output_check_count));
+        out.push_str(" · health=");
+        push_u64(&mut out, u64::from(pc.health_check_count));
+        out.push_str(" · codehash_pins=");
+        push_u64(&mut out, u64::from(pc.codehash_pin_count));
+        out.push_str(")\n");
     } else {
-        let _ = writeln!(
-            out,
-            "│  {} Guard Contract : (read-only / no terminal guard commitment)",
-            glyphs::WARN
-        );
+        out.push_str("│  ");
+        out.push_str(glyphs::WARN);
+        out.push_str(" Guard Contract : (read-only / no terminal guard commitment)\n");
     }
     let sd = &report.state_diff_summary;
-    let _ = writeln!(
-        out,
-        "│  State Diff        : {} touched account(s) · {} storage write(s) · {} emitted log(s) · {} approval delta(s)",
-        sd.touched_accounts,
-        sd.storage_writes,
-        sd.emitted_logs,
-        report.approval_deltas.len(),
+    out.push_str("│  State Diff        : ");
+    push_u64(&mut out, u64::from(sd.touched_accounts));
+    out.push_str(" touched account(s) · ");
+    push_u64(&mut out, u64::from(sd.storage_writes));
+    out.push_str(" storage write(s) · ");
+    push_u64(&mut out, u64::from(sd.emitted_logs));
+    out.push_str(" emitted log(s) · ");
+    push_u64(
+        &mut out,
+        u64::try_from(report.approval_deltas.len()).unwrap_or(u64::MAX),
     );
+    out.push_str(" approval delta(s)\n");
 
     // ── ZONE 6: CRYPTOGRAPHIC APPROVAL GATE ─────────────────────────────────
-    let _ = writeln!(
-        out,
-        "├─ 6. CRYPTOGRAPHIC APPROVAL GATE (EXPLICIT CONFIRMATION REQUIRED) ────────────────────────┤"
+    out.push_str(
+        "├─ 6. CRYPTOGRAPHIC APPROVAL GATE (EXPLICIT CONFIRMATION REQUIRED) ────────────────────────┤\n│  ExecutionId       : ",
     );
-    let _ = writeln!(
-        out,
-        "│  ExecutionId       : {exec_hex} (lowered bytes == simulated bytes)"
-    );
-    let _ = writeln!(out, "│  Approval Digest   : {approval_hex}");
+    out.push_str(exec_hex);
+    out.push_str(" (lowered bytes == simulated bytes)\n│  Approval Digest   : ");
+    out.push_str(approval_hex);
+    out.push('\n');
+    out.push_str("│  Certificate       : ");
     if let Some(ref cert) = report.certificate {
-        let _ = writeln!(
-            out,
-            "│  Certificate       : {} CERTIFIED (expires_at_unix_secs={})",
-            glyphs::PASS,
-            cert.expires_at_unix_secs
-        );
+        out.push_str(glyphs::PASS);
+        out.push_str(" CERTIFIED (expires_at_unix_secs=");
+        push_u64(&mut out, cert.expires_at_unix_secs);
+        out.push_str(")\n");
     } else {
-        let _ = writeln!(
-            out,
-            "│  Certificate       : {}",
-            style.critical("⬣ NONE — SIMULATION NOT CERTIFIED (SIGNING DISABLED)")
+        style.push_critical(
+            &mut out,
+            "⬣ NONE — SIMULATION NOT CERTIFIED (SIGNING DISABLED)",
         );
+        out.push('\n');
     }
 
     // Same order as `hpm execute`: revert / blocking alert / missing certificate first, then the
     // `FC-01` / `FC-10` keystore refusal, which also beats TIER-2 CAUTION (no approval instructions
     // for a run that will be refused anyway).
+    out.push_str("│  Gate Verdict      : ");
     if has_blocking {
-        let _ = writeln!(
-            out,
-            "│  Gate Verdict      : {}",
-            style.critical("⬣ BLOCKED — DO NOT SIGN (policy/hazard or REVM revert)")
+        style.push_critical(
+            &mut out,
+            "⬣ BLOCKED — DO NOT SIGN (policy/hazard or REVM revert)",
         );
+        out.push('\n');
     } else if gate.requested == RequestedExecution::KeystoreBroadcast(LiveBroadcastVerdict::Refused)
     {
-        let _ = writeln!(
-            out,
-            "│  Gate Verdict      : {}",
-            style.critical(
-                "⬣ BLOCKED — FC-01/FC-10: `--keystore` live broadcast refused for this simulation — DO NOT SIGN"
-            )
+        style.push_critical(
+            &mut out,
+            "⬣ BLOCKED — FC-01/FC-10: `--keystore` live broadcast refused for this simulation — DO NOT SIGN",
         );
-        let _ = writeln!(
-            out,
-            "│  Live Broadcast    : requires a live RPC fork simulation (`--rpc-url`) AND an HpmPostConditionGuard verified onchain (`--guard-address`); `--unsigned-out` exports for offline signing"
-        );
+        out.push_str("\n│  Live Broadcast    : requires a live RPC fork simulation (`--rpc-url`) AND an HpmPostConditionGuard verified onchain (`--guard-address`); `--unsigned-out` exports for offline signing\n");
     } else if has_warning {
-        let _ = writeln!(
-            out,
-            "│  Gate Verdict      : {} TIER-2 CAUTION — requires explicit `--approve-digest {approval_hex}` (or suffix `{suffix_6}`)",
-            glyphs::WARN
-        );
+        out.push_str(glyphs::WARN);
+        out.push_str(" TIER-2 CAUTION — requires explicit `--approve-digest ");
+        out.push_str(approval_hex);
+        out.push_str("` (or suffix `");
+        out.push_str(suffix_6);
+        out.push_str("`)\n");
     } else {
-        let _ = writeln!(
-            out,
-            "│  Gate Verdict      : {} READY — pass `--approve-digest {approval_hex}` (or type `{suffix_6}` interactively)",
-            glyphs::PASS
-        );
+        out.push_str(glyphs::PASS);
+        out.push_str(" READY — pass `--approve-digest ");
+        out.push_str(approval_hex);
+        out.push_str("` (or type `");
+        out.push_str(suffix_6);
+        out.push_str("` interactively)\n");
     }
 
-    let _ = writeln!(
-        out,
-        "╰──────────────────────────────────────────────────────────────────────────────────────────╯"
+    out.push_str(
+        "╰──────────────────────────────────────────────────────────────────────────────────────────╯\n",
     );
     out
 }
@@ -466,31 +644,37 @@ const fn outcome_label(outcome: ValuationOutcome) -> &'static str {
     }
 }
 
-fn inefficiency_status_tag(status: InefficiencyStatus, style: TerminalStyle) -> String {
+fn push_inefficiency_status_tag(
+    out: &mut String,
+    status: InefficiencyStatus,
+    style: TerminalStyle,
+) {
     match status {
-        InefficiencyStatus::Nominal => format!("{} NOMINAL", glyphs::PASS),
+        InefficiencyStatus::Nominal => {
+            out.push_str(glyphs::PASS);
+            out.push_str(" NOMINAL");
+        }
         InefficiencyStatus::ElevatedFriction => {
-            style.warn(&format!("{} ELEVATED_FRICTION", glyphs::WARN))
+            style.push_warn_start(out);
+            out.push_str(glyphs::WARN);
+            out.push_str(" ELEVATED_FRICTION");
+            style.push_reset(out);
         }
         InefficiencyStatus::HighIlliquidity => {
-            style.warn(&format!("{} HIGH_ILLIQUIDITY", glyphs::WARN))
+            style.push_warn_start(out);
+            out.push_str(glyphs::WARN);
+            out.push_str(" HIGH_ILLIQUIDITY");
+            style.push_reset(out);
         }
         InefficiencyStatus::CriticalAnomalyOrTrap => {
-            style.critical(&format!("{} CRITICAL_TRAP DO NOT SIGN", glyphs::HAZARD))
+            style.push_critical_start(out);
+            out.push_str(glyphs::HAZARD);
+            out.push_str(" CRITICAL_TRAP DO NOT SIGN");
+            style.push_reset(out);
         }
-        InefficiencyStatus::Incomplete => format!("{} INCOMPLETE", glyphs::INCOMPLETE),
-    }
-}
-
-fn format_asset_id_short(asset: &hpm_domain::AssetId) -> String {
-    match asset.kind {
-        hpm_domain::AssetKind::Native => format!("{}:NATIVE", chain_slug(asset.chain)),
-        hpm_domain::AssetKind::Erc20(addr) => {
-            format!(
-                "{}:{}",
-                chain_slug(asset.chain),
-                short_hex(&format!("{addr:#x}"))
-            )
+        InefficiencyStatus::Incomplete => {
+            out.push_str(glyphs::INCOMPLETE);
+            out.push_str(" INCOMPLETE");
         }
     }
 }
@@ -899,5 +1083,153 @@ mod tests {
                 "digest_suffix_6 parity mismatch on `{input}`"
             );
         }
+    }
+
+    fn rich_fixture() -> Fixture {
+        use hpm_domain::{DecodedRevert, TokenDeltaDto};
+
+        let mut fx = fixture();
+        fx.bundle.postcondition_commitment = Some(PostConditionCommitment {
+            guard_address: address!("0xcA11bde05977b3631167028862bE2a173976CA11"),
+            mandatory_guard_call_index: 7,
+            checks_digest: B256::repeat_byte(0xab),
+            min_output_check_count: 3,
+            health_check_count: 2,
+            codehash_pin_count: 4,
+        });
+        fx.report.token_deltas = vec![
+            TokenDeltaDto {
+                asset: AssetId::native(Chain::Base),
+                account: address!("0x1111111111111111111111111111111111111111"),
+                delta_raw_signed: String::from(" -1000000000000000000"),
+                display: String::from("-1.00 ETH (fee-adjusted)"),
+            },
+            TokenDeltaDto {
+                asset: AssetId::erc20(
+                    Chain::EthereumMainnet,
+                    address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+                ),
+                account: address!("0x2222222222222222222222222222222222222222"),
+                delta_raw_signed: String::from("+2500000000"),
+                display: String::from("+2,500 USDC"),
+            },
+            TokenDeltaDto {
+                asset: AssetId::erc20(
+                    Chain::Optimism,
+                    address!("0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85"),
+                ),
+                account: address!("0x3333333333333333333333333333333333333333"),
+                delta_raw_signed: String::from("-500000"),
+                display: String::from("--500-USDC-€"),
+            },
+            TokenDeltaDto {
+                asset: AssetId::erc20(
+                    Chain::ArbitrumOne,
+                    address!("0xaf88d065e77c8cC2239327C5EDb3A432268e5831"),
+                ),
+                account: address!("0x4444444444444444444444444444444444444444"),
+                delta_raw_signed: String::from("0"),
+                display: String::from("0.00 USDC"),
+            },
+        ];
+        fx.report.dual_valuation.swap_realizable_base = Some(String::from("99500000000000000000"));
+        fx.report.dual_valuation.inefficiency_gap_base = Some(String::from("-499915000000000000"));
+        fx.report.dual_valuation.inefficiency_gap_bps = Some(50);
+        fx.report.revert_reason = Some(DecodedRevert {
+            target: address!("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            selector: None,
+            reason: String::from("SlippageExceeded(min=100, got=90)"),
+            raw_data_hex: String::from("0x"),
+            source_span: None,
+        });
+        let sample_kind = || AnomalyKind::NetBaseValueDrain {
+            pre_base_raw: String::from("100"),
+            post_base_raw: String::from("90"),
+            loss_base_raw: String::from("10"),
+            loss_bps: 1_000,
+            threshold_bps: 250,
+        };
+        fx.report.risk_alerts = vec![
+            AnomalyAlert {
+                alert_id: String::from("A-INFO"),
+                severity: AlertSeverity::Info,
+                kind: sample_kind(),
+                summary: String::from("informational note"),
+                blocks_approval: false,
+            },
+            AnomalyAlert {
+                alert_id: String::from("A-WARN"),
+                severity: AlertSeverity::Warning,
+                kind: sample_kind(),
+                summary: String::from("caution note"),
+                blocks_approval: false,
+            },
+            AnomalyAlert {
+                alert_id: String::from("A-CRIT"),
+                severity: AlertSeverity::Critical,
+                kind: sample_kind(),
+                summary: String::from("critical drain alert"),
+                blocks_approval: true,
+            },
+        ];
+        fx
+    }
+
+    #[test]
+    fn safety_screen_streaming_covers_all_zones_chains_colors_and_edge_cases() -> Result<(), String>
+    {
+        let mut fx = rich_fixture();
+
+        for status in [
+            InefficiencyStatus::Nominal,
+            InefficiencyStatus::ElevatedFriction,
+            InefficiencyStatus::HighIlliquidity,
+            InefficiencyStatus::CriticalAnomalyOrTrap,
+            InefficiencyStatus::Incomplete,
+        ] {
+            fx.report.dual_valuation.status = status;
+            for color_mode in [ColorMode::Never, ColorMode::Always] {
+                let style = TerminalStyle::resolve(color_mode, CliTheme::GlacierDark);
+                let out = render_safety_screen(
+                    &fx.bundle,
+                    &fx.report,
+                    &fx.report.dual_valuation,
+                    fx.base,
+                    AsyncExecutionStrategy::SequentialSourceFirst,
+                    SafetyScreenGate {
+                        provenance: LIVE,
+                        requested: RequestedExecution::SimulateOnly,
+                    },
+                    style,
+                );
+                // Verify EIP-55 checksum casing on guard_address is preserved verbatim.
+                if !out.contains("0xcA11bde05977b3631167028862bE2a173976CA11") {
+                    return Err(format!("EIP-55 guard address missing:\n{out}"));
+                }
+                // Verify exact Zone 1 alignment & minus-sign replacement.
+                if !out.contains("│  [−] OUT  base       0x11111111…111111 base:NATIVE                −1.00 ETH (fee−adjusted)") {
+                    return Err(format!("Zone 1 Base native row mismatch:\n{out}"));
+                }
+                if !out.contains("│  [+] IN   mainnet    0x22222222…222222 mainnet:0xa0b86991…06eb48  +2,500 USDC") {
+                    return Err(format!("Zone 1 Mainnet ERC20 row mismatch:\n{out}"));
+                }
+                if !out.contains("│  [−] OUT  optimism   0x33333333…333333 optimism:0x0b2c639c…97ff85 −−500−USDC−€") {
+                    return Err(format!("Zone 1 Optimism multi-hyphen Unicode row mismatch:\n{out}"));
+                }
+                if !out.contains(
+                    "│  [+] IN   arbitrum   0x44444444…444444 arbitrum:0xaf88d065…8e5831 0.00 USDC",
+                ) {
+                    return Err(format!("Zone 1 Arbitrum row mismatch:\n{out}"));
+                }
+                // Verify ANSI escapes appear iff ColorMode::Always.
+                let has_ansi = out.contains("\x1b[");
+                if has_ansi != (color_mode == ColorMode::Always) {
+                    return Err(format!(
+                        "ANSI presence mismatch for color_mode={color_mode:?} status={status:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
