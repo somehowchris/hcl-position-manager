@@ -5377,3 +5377,155 @@ async fn multicall3_bfs_split_preserves_exact_order_and_allow_failure_semantics(
         "strict allowFailure=false revert across BFS split must fail closed, got: {err:?}"
     );
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "inline keep-alive mock RPC server measuring peak concurrent per-item fallback recovery across 400 addresses"
+)]
+async fn get_codes_pinned_batch_shares_concurrency_budget_across_per_item_fallback_recovery() {
+    let chain = Chain::EthereumMainnet;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let single_fallback_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let in_flight_srv = Arc::clone(&in_flight);
+    let max_in_flight_srv = Arc::clone(&max_in_flight);
+    let single_fallback_srv = Arc::clone(&single_fallback_calls);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let in_flight = Arc::clone(&in_flight_srv);
+            let max_in_flight = Arc::clone(&max_in_flight_srv);
+            let single_fallback = Arc::clone(&single_fallback_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    let mut content_length = None;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((name, val)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = val.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                    let Some(length) = content_length else {
+                        return;
+                    };
+                    let mut body = vec![0_u8; length];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                        return;
+                    };
+
+                    let is_canonical_check = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m == "eth_getBlockByNumber");
+                    if !is_canonical_check {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(4)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+
+                    let resp_json = req.as_array().map_or_else(
+                        || {
+                            let id = req.get("id").cloned().unwrap_or(Value::Null);
+                            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                            let params = req
+                                .get("params")
+                                .and_then(Value::as_array)
+                                .map_or(&[][..], Vec::as_slice);
+                            if method == "eth_getCode" {
+                                single_fallback.fetch_add(1, Ordering::SeqCst);
+                                let addr: Address = params
+                                    .first()
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(Address::ZERO);
+                                let b18 = *addr.as_slice().get(18).unwrap_or(&0);
+                                let b19 = *addr.as_slice().get(19).unwrap_or(&0);
+                                rpc_result(&id, json!(format!("0x6080{b18:02x}{b19:02x}")))
+                            } else {
+                                build_mock_rpc_response(&id, method, params)
+                            }
+                        },
+                        |arr| {
+                            // Batching stays supported, but every item returns a retryable
+                            // lagging-replica error so all 4 chunks enter per-item single
+                            // fallback recovery concurrently.
+                            Value::Array(
+                                arr.iter()
+                                    .map(|item| {
+                                        let id = item.get("id").cloned().unwrap_or(Value::Null);
+                                        rpc_error(&id, -32000, "header not found")
+                                    })
+                                    .collect(),
+                            )
+                        },
+                    );
+
+                    let payload = resp_json.to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/main/evm/1")).unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+
+    // 400 unique addresses split into 4 x 100-address chunks; every chunk enters per-item
+    // fallback recovery concurrently. Shared call_budget MUST keep peak in-flight <= 4!
+    let addrs: Vec<Address> = (1_u16..=400).map(numbered_address).collect();
+    let res = client
+        .get_codes_pinned_batch(&header, &addrs, 4)
+        .await
+        .unwrap();
+    assert_eq!(res.len(), 400);
+    assert!(
+        client.is_json_rpc_batch_supported(chain),
+        "per-item retryable lag must not disable JSON-RPC batching"
+    );
+    assert_eq!(single_fallback_calls.load(Ordering::SeqCst), 400);
+    for idx in 1_u16..=400 {
+        let [hi, lo] = idx.to_be_bytes();
+        assert_eq!(
+            res.get(&numbered_address(idx)).unwrap().as_ref(),
+            &[0x60, 0x80, hi, lo]
+        );
+    }
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "expected concurrent per-item fallback recovery >= 2, observed {observed_peak}"
+    );
+    assert!(
+        observed_peak <= 4,
+        "shared fallback budget MUST bound peak in-flight HTTP calls <= 4 across per-item fallback recovery, observed {observed_peak}"
+    );
+}

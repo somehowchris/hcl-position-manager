@@ -982,6 +982,13 @@ impl ErpcClient {
             }
 
             let send_res = {
+                let _budget_permit = fallback_budget.acquire().await.map_err(|e| {
+                    BatchChunkError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail: format!("header batch concurrency semaphore closed: {e}"),
+                    })
+                })?;
                 let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
                     BatchChunkError::Rpc(RpcError::RpcCallFailed {
                         chain,
@@ -1031,7 +1038,7 @@ impl ErpcClient {
     async fn collect_header_batch_waiters(
         &self,
         chain: Chain,
-        waiters: Vec<(u64, alloy_rpc_client::Waiter<Option<Block>>)>,
+        waiters: Vec<(u64, Waiter<Option<Block>>)>,
         fallback_budget: &Semaphore,
     ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
@@ -2882,7 +2889,7 @@ impl ErpcClient {
         &self,
         header: &SnapshotHeader,
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
-        waiters: Vec<alloy_rpc_client::Waiter<AlloyBytes>>,
+        waiters: Vec<Waiter<AlloyBytes>>,
         fallback_concurrency: usize,
         call_budget: &Semaphore,
     ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
@@ -5696,9 +5703,9 @@ enum LogUnitOutcome {
 
 enum AccountStateBatchOutcome {
     Sent {
-        bal_waiter: alloy_rpc_client::Waiter<U256>,
-        code_waiter: alloy_rpc_client::Waiter<AlloyBytes>,
-        nonce_waiter: alloy_rpc_client::Waiter<U64>,
+        bal_waiter: Waiter<U256>,
+        code_waiter: Waiter<AlloyBytes>,
+        nonce_waiter: Waiter<U64>,
     },
     SendFailed {
         layer: RpcFailureLayer,
