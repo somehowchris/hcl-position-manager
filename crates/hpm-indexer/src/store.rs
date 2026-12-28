@@ -21,9 +21,9 @@ use alloy_primitives::{Address, B256};
 use hashbrown::HashMap;
 use hpm_domain::Chain;
 use hpm_pool_state::{
-    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, CustodyKind, PoolKindTag,
-    PoolSnapshot, PoolStateError, PoolVenueMeta, RedbJournal, ReversibleBlockDelta, TokenFlags,
-    U256Bytes, apply_forward_delta,
+    AddressBytes, AuxDeltaPresencePolicy, B256Bytes, BlockHeaderRecord, CustodyKind,
+    JournalRetention, PoolKindTag, PoolSnapshot, PoolStateError, PoolVenueMeta, RedbJournal,
+    ReversibleBlockDelta, TokenFlags, U256Bytes, apply_forward_delta,
 };
 use hpm_rpc::SnapshotHeader;
 use parking_lot::Mutex as SyncMutex;
@@ -1756,6 +1756,12 @@ pub struct IndexerStore {
     active_snapshots: scc::HashMap<Chain, Arc<PoolSnapshot>>,
     chain_sync_locks: scc::HashMap<Chain, Arc<AsyncMutex<()>>>,
     chain_publish_locks: scc::HashMap<Chain, Arc<SyncMutex<()>>>,
+    /// `(block number, block hash)` of each chain's `latest-chain-*.rkyv`, the file recovery
+    /// replays the journal onto. The journal is never pruned past it. Absent while that file is
+    /// unknown or being replaced; read and written under the chain's publish lock.
+    durable_snapshots: scc::HashMap<Chain, (u64, B256Bytes)>,
+    /// Blocks of journal each chain keeps. Absent until its reorg depth is known.
+    journal_windows: scc::HashMap<Chain, u64>,
     ephemeral_write_seq: AtomicU64,
     flushed_ephemeral_seq: AtomicU64,
 }
@@ -1876,6 +1882,8 @@ impl IndexerStore {
             chain_publish_locks,
             ephemeral_write_seq: AtomicU64::new(0),
             flushed_ephemeral_seq: AtomicU64::new(0),
+            durable_snapshots: scc::HashMap::new(),
+            journal_windows: scc::HashMap::new(),
         })
     }
 
@@ -1948,6 +1956,75 @@ impl IndexerStore {
         self.commit_durable_meta_write(write_txn, "commit history cache flush")
     }
 
+    /// Lets appends to `chain` prune its journal down to what reorg searches `max_reorg_depth`
+    /// blocks deep need. Until this is called for a chain, all its rows are kept. The window never
+    /// narrows, so engines with different depths can share one store.
+    ///
+    /// Rows deleted under a narrower window do not come back: a reorg past them fails closed with
+    /// [`IndexerError::DeepReorgBeyondJournal`].
+    pub fn retain_journal_for_reorg_depth(&self, chain: Chain, max_reorg_depth: u64) {
+        let window = JournalRetention::window_for_reorg_depth(max_reorg_depth);
+        let _ = self
+            .journal_windows
+            .entry_sync(chain)
+            .and_modify(|kept| *kept = window.max(*kept))
+            .or_insert(window);
+    }
+
+    /// Journal rows `chain` may drop on the next append, or `None` (keep all) while its reorg
+    /// depth or its on-disk snapshot is unknown.
+    ///
+    /// The caller holds the chain's publish lock until that append commits: otherwise a snapshot
+    /// could be published at a row the append is about to delete.
+    fn journal_retention(&self, chain: Chain) -> Option<JournalRetention> {
+        let window = self.journal_windows.read_sync(&chain, |_, kept| *kept)?;
+        self.durable_snapshots
+            .read_sync(&chain, |_, &(block, hash)| {
+                JournalRetention::new(window, block, hash)
+            })
+    }
+
+    fn record_durable_snapshot(&self, chain: Chain, snapshot: &PoolSnapshot) {
+        let header = &snapshot.header;
+        let _ = self
+            .durable_snapshots
+            .upsert_sync(chain, (header.block_number, header.block_hash));
+    }
+
+    /// Replaces `latest-chain-*.rkyv`, the snapshot recovery starts from. The caller holds the
+    /// chain's publish lock.
+    ///
+    /// A snapshot outside a nonempty journal is refused: recovery could not replay onto it.
+    fn replace_snapshot_files(
+        &self,
+        chain: Chain,
+        snapshot: &PoolSnapshot,
+        versioned_path: &Path,
+        latest_path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), IndexerError> {
+        let header = &snapshot.header;
+        let journaled = match self.journal.block_header(chain, header.block_number)? {
+            Some(row) => row.block_hash == header.block_hash,
+            None => self.journal.oldest_block_number(chain)?.is_none(),
+        };
+        if !journaled {
+            return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                format!(
+                    "snapshot ({}, {}) is not in the journal of {chain}",
+                    header.block_number, header.block_hash
+                ),
+            )));
+        }
+        // If replacing fails, either file may be the one on disk: prune nothing until a later
+        // replacement succeeds.
+        let _ = self.durable_snapshots.remove_sync(&chain);
+        write_versioned_and_latest_files(versioned_path, latest_path, bytes)?;
+        self.record_durable_snapshot(chain, snapshot);
+        Ok(())
+    }
+
+    /// Lock order: `chain_sync_lock`, then this, then the journal's `redb` write transaction.
     fn chain_publish_lock(&self, chain: Chain) -> Arc<SyncMutex<()>> {
         if let Some(lock) = self
             .chain_publish_locks
@@ -2050,7 +2127,7 @@ impl IndexerStore {
         let (versioned_path, latest_path, bytes) = self.prepare_snapshot_write(chain, snapshot)?;
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
-        write_versioned_and_latest_files(&versioned_path, &latest_path, bytes.as_slice())?;
+        self.replace_snapshot_files(chain, snapshot, &versioned_path, &latest_path, &bytes)?;
         self.prune_unpinned_versioned_snapshots(
             chain,
             &versioned_path,
@@ -2189,6 +2266,7 @@ impl IndexerStore {
         {
             let publish_lock = self.chain_publish_lock(chain);
             let _publish_guard = publish_lock.lock();
+            let _ = self.durable_snapshots.remove_sync(&chain);
             let _ = self.active_snapshots.remove_sync(&chain);
             if !self.in_memory {
                 let latest_path = self.snapshot_dir.join(format!("latest-chain-{cid}.rkyv"));
@@ -2458,7 +2536,7 @@ impl IndexerStore {
         // never diverge between in-memory `active_snapshot(chain)` and on-disk `latest-chain-*`.
         let publish_lock = self.chain_publish_lock(chain);
         let _publish_guard = publish_lock.lock();
-        write_versioned_and_latest_files(&versioned_path, &latest_path, bytes.as_slice())?;
+        self.replace_snapshot_files(chain, &arc, &versioned_path, &latest_path, &bytes)?;
         let _ = self.active_snapshots.upsert_sync(chain, Arc::clone(&arc));
         Ok((arc, versioned_path))
     }
@@ -3095,8 +3173,15 @@ impl IndexerStore {
         let mut record = Vec::with_capacity(AUX_DELTA_V8_PREFIX.len() + encoded_aux.len());
         record.extend_from_slice(AUX_DELTA_V8_PREFIX);
         record.extend_from_slice(encoded_aux.as_slice());
-        self.journal
-            .append_block_delta_with_aux(chain, header, delta, &record)?;
+        let publish_lock = self.chain_publish_lock(chain);
+        let _publish_guard = publish_lock.lock();
+        self.journal.append_block_delta_with_aux_retaining(
+            chain,
+            header,
+            delta,
+            &record,
+            self.journal_retention(chain).as_ref(),
+        )?;
         Ok(())
     }
 
@@ -3184,8 +3269,13 @@ impl IndexerStore {
         for ((header, delta, _), record) in entries.iter().zip(encoded_auxs.iter()) {
             batch.push((*header, delta, record.as_slice()));
         }
-        self.journal
-            .append_block_deltas_batch_with_aux(chain, &batch)?;
+        let publish_lock = self.chain_publish_lock(chain);
+        let _publish_guard = publish_lock.lock();
+        self.journal.append_block_deltas_batch_with_aux_retaining(
+            chain,
+            &batch,
+            self.journal_retention(chain).as_ref(),
+        )?;
         Ok(())
     }
 
@@ -4869,7 +4959,30 @@ impl IndexerStore {
             )));
         }
 
-        let working = PoolSnapshot::clone(active.as_ref());
+        let pruned_past = self
+            .journal
+            .oldest_block_number(chain)?
+            .is_some_and(|oldest| active.header.block_number < oldest);
+        let working = if pruned_past {
+            // A sync that failed after more than a journal window of blocks left this snapshot
+            // behind the pruned rows. Its newest checkpoint on disk is never behind them.
+            let checkpoint = Self::load_snapshot_file(&self.latest_snapshot_path(chain))?;
+            let journaled = self
+                .journal
+                .block_header(chain, checkpoint.header.block_number)?
+                .is_some_and(|row| row.block_hash == checkpoint.header.block_hash);
+            if !journaled {
+                return Err(IndexerError::PoolState(PoolStateError::JournalIntegrity(
+                    format!(
+                        "neither the active snapshot (block {}) nor the one on disk (block {}) is in the journal of {chain}",
+                        active.header.block_number, checkpoint.header.block_number
+                    ),
+                )));
+            }
+            checkpoint
+        } else {
+            PoolSnapshot::clone(active.as_ref())
+        };
         let caught_up = self.replay_ahead_of_snapshot_journal(chain, working, tip.block_number)?;
         let (arc, _) = self.publish_snapshot(chain, caught_up)?;
         Ok(Some(arc))
@@ -5228,9 +5341,13 @@ impl IndexerStore {
                         if old_auxiliary_layout {
                             self.checkpoint_current_journal(chain, snap)?;
                         } else {
-                            if cand != latest_path.as_path() {
+                            if cand == latest_path.as_path() {
+                                // The process that renamed it may have died before syncing.
+                                sync_directory(&self.snapshot_dir)?;
+                            } else {
                                 snap.write_rkyv_file(&latest_path)?;
                             }
+                            self.record_durable_snapshot(chain, &snap);
                             let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
                         }
                         matched_tip = true;
@@ -5295,6 +5412,9 @@ impl IndexerStore {
                         )));
                     }
                 } else if let Some(snap) = no_journal_fallback {
+                    // Read from `latest-chain-*.rkyv`: a generation file needs a journal.
+                    sync_directory(&self.snapshot_dir)?;
+                    self.record_durable_snapshot(chain, &snap);
                     let _ = self.active_snapshots.upsert_sync(chain, Arc::new(snap));
                 }
             }

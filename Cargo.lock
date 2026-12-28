@@ -3494,6 +3494,7 @@ dependencies = [
  "criterion",
  "hashbrown 0.15.5",
  "hpm-domain",
+ "proptest",
  "redb",
  "rkyv",
  "roaring",

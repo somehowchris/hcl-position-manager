@@ -21,8 +21,9 @@ pub use ids::{
     ProtocolVersionRkyv, RangeU32, SwapWireAbiRkyv, TokenFlags, TokenId, TokenMeta, U256Bytes,
 };
 pub use journal::{
-    AuxDeltaPresencePolicy, BlockHeaderRecord, ClmmDelta, JournalGeneration, PlannedBlockUnwind,
-    RedbJournal, ReversibleBlockDelta, UniV2Delta, apply_forward_delta, apply_reverse_deltas,
+    AuxDeltaPresencePolicy, BlockHeaderRecord, ClmmDelta, JournalGeneration, JournalRetention,
+    PlannedBlockUnwind, RedbJournal, ReversibleBlockDelta, UniV2Delta, apply_forward_delta,
+    apply_reverse_deltas,
 };
 pub use snapshot::{
     ArchivedPoolSnapshotArchive, PoolBitmaps, PoolSnapshot, PoolSnapshotArchive,

@@ -12,6 +12,10 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use crate::ids::{B256Bytes, PoolKindTag, PoolStateError, U256Bytes};
 use crate::snapshot::PoolSnapshot;
 
+mod retention;
+
+pub use retention::JournalRetention;
+
 /// `(chain_id, block_number) -> rkyv BlockHeaderRecord`.
 const BLOCKS_TABLE: TableDefinition<'static, (u64, u64), &'static [u8]> =
     TableDefinition::new("blocks");
@@ -296,6 +300,29 @@ impl RedbJournal {
         Ok(Some(header))
     }
 
+    /// Returns the number of the oldest block still journaled for `chain`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolStateError::Journal`] on storage failure.
+    pub fn oldest_block_number(&self, chain: Chain) -> Result<Option<u64>, PoolStateError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let table = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let first = table
+            .range((cid, 0u64)..=(cid, u64::MAX))
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?
+            .next()
+            .transpose()
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        Ok(first.map(|(key, _)| key.value().1))
+    }
+
     /// Atomically appends a validated `(BlockHeaderRecord, ReversibleBlockDelta)` tuple and
     /// timestamp mapping.
     ///
@@ -317,7 +344,7 @@ impl RedbJournal {
         header: BlockHeaderRecord,
         delta: &ReversibleBlockDelta,
     ) -> Result<(), PoolStateError> {
-        self.append_block_delta_inner(chain, header, delta, None)
+        self.append_block_delta_inner(chain, header, delta, None, None)
     }
 
     /// Atomically appends `(BlockHeaderRecord, ReversibleBlockDelta, aux_bytes)` and timestamp
@@ -337,7 +364,7 @@ impl RedbJournal {
         delta: &ReversibleBlockDelta,
         aux_bytes: &[u8],
     ) -> Result<(), PoolStateError> {
-        self.append_block_delta_inner(chain, header, delta, Some(aux_bytes))
+        self.append_block_delta_inner(chain, header, delta, Some(aux_bytes), None)
     }
 
     fn append_block_delta_inner(
@@ -346,6 +373,7 @@ impl RedbJournal {
         header: BlockHeaderRecord,
         delta: &ReversibleBlockDelta,
         aux_bytes: Option<&[u8]>,
+        retention: Option<&JournalRetention>,
     ) -> Result<(), PoolStateError> {
         validate_header_delta_tuple(header.block_number, &header, delta)?;
 
@@ -425,6 +453,9 @@ impl RedbJournal {
                     .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
             }
         }
+        if let Some(retention) = retention {
+            retention::prune_expired_rows(&write_txn, cid, header.block_number, 1, retention)?;
+        }
         write_txn
             .commit()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
@@ -445,7 +476,18 @@ impl RedbJournal {
         chain: Chain,
         entries: &[(BlockHeaderRecord, &ReversibleBlockDelta, &[u8])],
     ) -> Result<(), PoolStateError> {
-        let Some(&(first_header, _, _)) = entries.first() else {
+        self.append_block_deltas_batch_inner(chain, entries, None)
+    }
+
+    fn append_block_deltas_batch_inner(
+        &self,
+        chain: Chain,
+        entries: &[(BlockHeaderRecord, &ReversibleBlockDelta, &[u8])],
+        retention: Option<&JournalRetention>,
+    ) -> Result<(), PoolStateError> {
+        let (Some(&(first_header, _, _)), Some(&(last_header, _, _))) =
+            (entries.first(), entries.last())
+        else {
             return Ok(());
         };
         let encoded = encode_validated_batch(entries)?;
@@ -484,6 +526,15 @@ impl RedbJournal {
                     .insert((cid, row.header.block_number), row.aux_bytes)
                     .map_err(|e| PoolStateError::Journal(format!("{e}")))?;
             }
+        }
+        if let Some(retention) = retention {
+            retention::prune_expired_rows(
+                &write_txn,
+                cid,
+                last_header.block_number,
+                entries.len(),
+                retention,
+            )?;
         }
         write_txn
             .commit()
@@ -1002,14 +1053,27 @@ impl RedbJournal {
         let ts_idx = read_txn
             .open_table(TS_TO_BLOCK_TABLE)
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        let mut range = ts_idx
+        let blocks = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
+        let range = ts_idx
             .range((cid, 0u64)..=(cid, target_timestamp_unix_secs))
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        let Some(entry) = range.next_back() else {
-            return Ok(None);
-        };
-        let (_k, v) = entry.map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        Ok(Some(v.value()))
+        // Pruning a row whose header does not decode leaves its timestamp entry behind.
+        for entry in range.rev() {
+            let block = entry
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?
+                .1
+                .value();
+            if blocks
+                .get((cid, block))
+                .map_err(|e| PoolStateError::Journal(e.to_string()))?
+                .is_some()
+            {
+                return Ok(Some(block));
+            }
+        }
+        Ok(None)
     }
 }
 
