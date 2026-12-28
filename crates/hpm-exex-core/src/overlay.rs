@@ -1232,10 +1232,12 @@ pub enum PreconfApplyOutcome {
 
 static NEXT_OVERLAY_STACK_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Globally monotonic non-zero revision counter advanced on every successful Layer-1 preconf or
-/// Layer-2 pending overlay mutation so cross-thread warm TLS sessions reliably resynchronize even
-/// when repeated native transfers leave map lengths and storage-write counts unchanged.
-static NEXT_OVERLAY_REV: AtomicU64 = AtomicU64::new(1);
+/// Globally monotonic non-zero revision counter (`>= 2`; `0` is reserved as a poisoned
+/// must-resync sentinel and `1` is the initial `const fn StateOverlayStack::new` revision)
+/// advanced on every successful Layer-1 preconf or Layer-2 pending overlay mutation so
+/// cross-thread warm TLS sessions reliably resynchronize even when repeated native transfers
+/// leave map lengths and storage-write counts unchanged.
+static NEXT_OVERLAY_REV: AtomicU64 = AtomicU64::new(2);
 
 #[inline]
 fn next_overlay_rev() -> u64 {
@@ -1397,8 +1399,8 @@ impl StateOverlayStack {
             active_preconf_payload_id: None,
             pending_tx_hashes: Vec::new(),
             stack_id: 0,
-            preconf_gen: 0,
-            pending_gen: 0,
+            preconf_gen: 1,
+            pending_gen: 1,
             warm_canonical_anchor: None,
         }
     }
@@ -1724,102 +1726,113 @@ impl StateOverlayStack {
             let pin_chain = self.pin.chain;
             let reorg_epoch = self.pin.reorg_epoch;
             let preconf_gen = self.preconf_gen;
+            let next_preconf_gen = next_overlay_rev();
             let cur_fp = self.preconf.as_ref().map(DeltaFingerprint::of);
 
-            let derived = WARM_PRECONF_SESSION.with(|cell| -> Result<CoWStateDelta, SimError> {
-                let Ok(mut guard) = cell.try_borrow_mut() else {
-                    let base = LayeredOverlayDb::with_layers(
-                        &self.canonical,
+            let (derived, used_warm) =
+                WARM_PRECONF_SESSION.with(|cell| -> Result<(CoWStateDelta, bool), SimError> {
+                    let Ok(mut guard) = cell.try_borrow_mut() else {
+                        let base = LayeredOverlayDb::with_layers(
+                            &self.canonical,
+                            self.preconf.as_ref(),
+                            None,
+                            None,
+                        );
+                        let mut fallback = Evm2ReplaySession::new(sim.share(), &base);
+                        return fallback
+                            .replay_subblock_delta(
+                                None,
+                                subblock.txs_raw_rlp,
+                                pre_recovered_senders,
+                                effective_limit,
+                                None,
+                            )
+                            .map(|delta| (delta, false));
+                    };
+                    let can_reuse = guard.as_ref().is_some_and(|w| {
+                        w.stack_id == stack_id
+                            && w.chain == pin_chain
+                            && w.canonical_block_number == pin_number
+                            && w.canonical_block_hash == pin_hash
+                            && w.reorg_epoch == reorg_epoch
+                            && Weak::ptr_eq(&w.anchor, &anchor_weak)
+                    });
+                    let warm = if can_reuse && let Some(warm) = guard.as_mut() {
+                        let need_resync = if warm.session.chain_sim().same_execution_env(&sim) {
+                            warm.preconf_gen != preconf_gen
+                                || warm.payload_id != Some(subblock.payload_id)
+                                || warm.preconf_fp != cur_fp
+                        } else {
+                            warm.session.reset_for_chain_sim(sim);
+                            true
+                        };
+                        if need_resync {
+                            warm.session.invalidate_cached_reads();
+                            if let Some(ref existing) = self.preconf {
+                                warm.session.sync_warm_cache_with_overlay(existing);
+                            }
+                            warm.preconf_gen = preconf_gen;
+                            warm.payload_id = Some(subblock.payload_id);
+                            warm.preconf_fp = cur_fp;
+                        }
+                        warm
+                    } else {
+                        let weak_reader = WeakCanonicalStateReader {
+                            inner: reader_weak,
+                            chain: pin_chain,
+                            block_hash: pin_hash,
+                        };
+                        let mut session = Evm2ReplaySession::new_owned(sim, Arc::new(weak_reader));
+                        if let Some(ref existing) = self.preconf {
+                            session.sync_warm_cache_with_overlay(existing);
+                        }
+                        guard.insert(WarmPreconfSession {
+                            stack_id,
+                            anchor: anchor_weak,
+                            chain: pin_chain,
+                            canonical_block_number: pin_number,
+                            canonical_block_hash: pin_hash,
+                            reorg_epoch,
+                            preconf_gen,
+                            payload_id: Some(subblock.payload_id),
+                            preconf_fp: cur_fp,
+                            session,
+                        })
+                    };
+                    // Poison revision across replay so any early error or panic forces a full
+                    // resync on the next call rather than reusing partially mutated session state.
+                    warm.preconf_gen = 0;
+                    warm.preconf_fp = None;
+                    let delta = warm.session.replay_subblock_delta(
                         self.preconf.as_ref(),
-                        None,
-                        None,
-                    );
-                    let mut fallback = Evm2ReplaySession::new(sim.share(), &base);
-                    return fallback.replay_subblock_delta(
-                        None,
                         subblock.txs_raw_rlp,
                         pre_recovered_senders,
                         effective_limit,
                         None,
-                    );
-                };
-                let can_reuse = guard.as_ref().is_some_and(|w| {
-                    w.stack_id == stack_id
-                        && w.chain == pin_chain
-                        && w.canonical_block_number == pin_number
-                        && w.canonical_block_hash == pin_hash
-                        && w.reorg_epoch == reorg_epoch
-                        && Weak::ptr_eq(&w.anchor, &anchor_weak)
-                });
-                let warm = if can_reuse && let Some(warm) = guard.as_mut() {
-                    let need_resync = if warm.session.chain_sim().same_execution_env(&sim) {
-                        warm.preconf_gen != preconf_gen
-                            || warm.payload_id != Some(subblock.payload_id)
-                            || warm.preconf_fp != cur_fp
-                    } else {
-                        warm.session.reset_for_chain_sim(sim);
-                        true
-                    };
-                    if need_resync {
-                        warm.session.invalidate_cached_reads();
-                        if let Some(ref existing) = self.preconf {
-                            warm.session.sync_warm_cache_with_overlay(existing);
-                        }
-                        warm.preconf_gen = preconf_gen;
-                        warm.payload_id = Some(subblock.payload_id);
-                        warm.preconf_fp = cur_fp;
-                    }
-                    warm
-                } else {
-                    let weak_reader = WeakCanonicalStateReader {
-                        inner: reader_weak,
-                        chain: pin_chain,
-                        block_hash: pin_hash,
-                    };
-                    let mut session = Evm2ReplaySession::new_owned(sim, Arc::new(weak_reader));
-                    if let Some(ref existing) = self.preconf {
-                        session.sync_warm_cache_with_overlay(existing);
-                    }
-                    guard.insert(WarmPreconfSession {
-                        stack_id,
-                        anchor: anchor_weak,
-                        chain: pin_chain,
-                        canonical_block_number: pin_number,
-                        canonical_block_hash: pin_hash,
-                        reorg_epoch,
-                        preconf_gen,
-                        payload_id: Some(subblock.payload_id),
-                        preconf_fp: cur_fp,
-                        session,
-                    })
-                };
-                warm.session.replay_subblock_delta(
-                    self.preconf.as_ref(),
-                    subblock.txs_raw_rlp,
-                    pre_recovered_senders,
-                    effective_limit,
-                    None,
-                )
-            })?;
+                    )?;
+                    warm.preconf_gen = next_preconf_gen;
+                    Ok((delta, true))
+                })?;
 
             if let Some(existing) = self.preconf.as_mut() {
                 existing.merge_owned(derived);
             } else {
                 self.preconf = Some(derived);
             }
-            let next_preconf_gen = next_overlay_rev();
             self.preconf_gen = next_preconf_gen;
             self.pending_gen = next_overlay_rev();
-            let updated_fp = self.preconf.as_ref().map(DeltaFingerprint::of);
-            WARM_PRECONF_SESSION.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(warm) = guard.as_mut()
-                    && warm.stack_id == stack_id
-                {
-                    warm.preconf_gen = next_preconf_gen;
-                    warm.preconf_fp = updated_fp;
-                }
-            });
+            if used_warm {
+                let updated_fp = self.preconf.as_ref().map(DeltaFingerprint::of);
+                WARM_PRECONF_SESSION.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(warm) = guard.as_mut()
+                        && warm.stack_id == stack_id
+                        && warm.preconf_gen == next_preconf_gen
+                    {
+                        warm.preconf_fp = updated_fp;
+                    }
+                });
+            }
         }
         self.pin.preconf_index = Some(subblock.preconf_index);
         self.pin.effective_timestamp_ms = Some(subblock.timestamp_ms);
@@ -1848,6 +1861,10 @@ impl StateOverlayStack {
     ///
     /// Returns [`ExExCoreError::Simulation`] on transaction decode, validation, resource budget,
     /// or canonical state read failures.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives thread-local warm Evm2ReplaySession reuse with monotonic generation sync and fail-safe revision poisoning"
+    )]
     pub fn apply_pending_tx(
         &mut self,
         chain_sim: ChainSimulator,
@@ -1866,11 +1883,20 @@ impl StateOverlayStack {
         let preconf_fp = self.preconf.as_ref().map(DeltaFingerprint::of);
         let mempool_fp = self.mempool.as_ref().map(DeltaFingerprint::of);
 
-        let mut outcome =
-            WARM_PENDING_SESSION.with(|cell| -> Result<ReplayTxOutcome, SimError> {
+        let is_commit = matches!(opts.commit_mode, ReplayCommitMode::Commit);
+        let next_pending_gen = if is_commit {
+            next_overlay_rev()
+        } else {
+            pending_gen
+        };
+
+        let (mut outcome, used_warm) =
+            WARM_PENDING_SESSION.with(|cell| -> Result<(ReplayTxOutcome, bool), SimError> {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
                     let mut fallback = self.replay_session(chain_sim);
-                    return fallback.execute_raw_eip2718_tx(raw_eip2718, sender_override, opts);
+                    return fallback
+                        .execute_raw_eip2718_tx(raw_eip2718, sender_override, opts)
+                        .map(|out| (out, false));
                 };
                 let can_reuse = guard.as_ref().is_some_and(|w| {
                     w.stack_id == stack_id
@@ -1932,28 +1958,38 @@ impl StateOverlayStack {
                         session,
                     })
                 };
-                warm.session
-                    .execute_raw_eip2718_tx(raw_eip2718, sender_override, opts)
+                // Poison pending revision across execution so an early error forces a full resync.
+                warm.pending_gen = 0;
+                warm.mempool_fp = None;
+                let out =
+                    warm.session
+                        .execute_raw_eip2718_tx(raw_eip2718, sender_override, opts)?;
+                warm.pending_gen = next_pending_gen;
+                if !is_commit {
+                    warm.mempool_fp = mempool_fp;
+                }
+                Ok((out, true))
             })?;
 
-        if matches!(opts.commit_mode, ReplayCommitMode::Commit) {
+        if is_commit {
             let tx_delta = core::mem::take(&mut outcome.state_delta);
             self.mempool
                 .get_or_insert_with(CoWStateDelta::new)
                 .merge_owned(tx_delta);
             self.pending_tx_hashes.push(tx_hash);
-            let next_pending_gen = next_overlay_rev();
             self.pending_gen = next_pending_gen;
-            let updated_fp = self.mempool.as_ref().map(DeltaFingerprint::of);
-            WARM_PENDING_SESSION.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(warm) = guard.as_mut()
-                    && warm.stack_id == stack_id
-                {
-                    warm.pending_gen = next_pending_gen;
-                    warm.mempool_fp = updated_fp;
-                }
-            });
+            if used_warm {
+                let updated_fp = self.mempool.as_ref().map(DeltaFingerprint::of);
+                WARM_PENDING_SESSION.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(warm) = guard.as_mut()
+                        && warm.stack_id == stack_id
+                        && warm.pending_gen == next_pending_gen
+                    {
+                        warm.mempool_fp = updated_fp;
+                    }
+                });
+            }
         }
         Ok(outcome)
     }
