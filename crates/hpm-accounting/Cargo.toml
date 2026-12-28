@@ -15,13 +15,13 @@ hashbrown.workspace = true
 hpm-domain.workspace = true
 hpm-kernel.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
+serde_json.workspace = true
 
 [[bench]]
 name = "accounting_bench"
