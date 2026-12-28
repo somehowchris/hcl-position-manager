@@ -54,6 +54,17 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: "1.10.0"
+      - name: Restore Solc & Foundry Build Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.svm
+            ~/.local/share/svm
+            contracts/cache
+            contracts/out
+          key: foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**', 'contracts/interfaces/**') }}
+          restore-keys: |
+            foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-
       - name: Build Solidity Test Fixtures
         working-directory: contracts
         run: forge build
@@ -247,11 +258,12 @@ jobs:
         with:
           path: |
             ~/.svm
+            ~/.local/share/svm
             contracts/cache
             contracts/out
-          key: foundry-solc-out-${{ runner.os }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**') }}
+          key: foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**', 'contracts/interfaces/**') }}
           restore-keys: |
-            foundry-solc-out-${{ runner.os }}-
+            foundry-solc-out-${{ runner.os }}-${{ runner.arch }}-
       - name: Build Contracts & Check Sizes
         working-directory: contracts
         run: forge build --sizes
@@ -354,8 +366,32 @@ jobs:
           E2E_START_SERVER: "1"
         run: npm run test:cuj
 
+  web-storybook-build:
+    name: Build Storybook static bundle (shared across shards)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run build-storybook
+      - name: Upload static Storybook bundle for browser shards
+        uses: actions/upload-artifact@v6
+        with:
+          name: web-storybook-static
+          path: apps/web/dist/storybook
+          retention-days: 1
+          if-no-files-found: error
+
   web-storybook:
     name: Storybook (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
+    needs: [web-storybook-build]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -372,6 +408,11 @@ jobs:
           cache: "npm"
           cache-dependency-path: apps/web/package-lock.json
       - run: npm ci
+      - name: Download prebuilt static Storybook bundle
+        uses: actions/download-artifact@v6
+        with:
+          name: web-storybook-static
+          path: apps/web/dist/storybook
       - name: Restore Playwright Chromium Cache
         id: playwright-cache
         uses: actions/cache@v6
@@ -386,18 +427,18 @@ jobs:
           else
             npx playwright install-deps chromium
           fi
-      - run: npm run build-storybook
       - name: Run Storybook browser tests
         run: bash .storybook/run-shard.sh "${{ matrix.shard }}" "${{ strategy.job-total }}"
 
   # Keep the original check name. A failed or skipped prerequisite must fail it.
   web-ci:
     name: Glacier Ledger Next.js Web CI (Node 22)
-    needs: [web-next, web-storybook]
+    needs: [web-next, web-storybook-build, web-storybook]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require Next.js and every Storybook shard
         run: |
           test "${{ needs.web-next.result }}" = success
+          test "${{ needs.web-storybook-build.result }}" = success
           test "${{ needs.web-storybook.result }}" = success
