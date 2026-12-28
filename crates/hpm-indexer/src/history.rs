@@ -2541,12 +2541,13 @@ async fn reconstruct_wallet_history_core(
         //    and optional shared discovery probes execute concurrently via `tokio::try_join!`!
         let mut prepared: Vec<PreparedCheckpoint> = Vec::with_capacity(schedule.len());
         let mut cold_tasks: Vec<ColdCheckpointTask> = Vec::new();
+        let mut checkpoint_footprints = footprint.checkpoint_footprints();
 
         for (cp_idx, res) in schedule.iter().enumerate() {
             let hdr = res.header;
             let block_num = hdr.block_number;
 
-            let cp_footprint = footprint.at_block(block_num);
+            let cp_footprint = checkpoint_footprints.at_block(block_num);
             let cp_fingerprint =
                 compute_checkpoint_probe_fingerprint(probe_fingerprint, scan_from, &cp_footprint);
 
@@ -2600,7 +2601,7 @@ async fn reconstruct_wallet_history_core(
                 cold_tasks.push(ColdCheckpointTask {
                     cp_idx,
                     header: hdr,
-                    footprint: cp_footprint,
+                    footprint: cp_footprint.into_owned(),
                     cp_fingerprint,
                 });
                 prepared.push(PreparedCheckpoint::Cold {
@@ -2609,6 +2610,8 @@ async fn reconstruct_wallet_history_core(
                 });
             }
         }
+
+        drop(checkpoint_footprints);
 
         // Overlap canonical-block oracle pricing, cold checkpoint discovery probes, and optional
         // shared discovery probes concurrently!
@@ -4532,6 +4535,161 @@ mod tests {
             tail.copy_from_slice(&b);
         }
         Address::from(bytes)
+    }
+
+    #[test]
+    fn checkpoint_footprints_match_full_scans_and_cache_fingerprints() {
+        use crate::discovery::NftTransferRecord;
+
+        let token = test_addr(1);
+        let nfpm = test_addr(2);
+        let nft = U256::from(7);
+        let interaction =
+            |block_number, emitter, protocol, event_name, token_id| DiscoveredInteraction {
+                block_number,
+                tx_hash: B256::ZERO,
+                tx_index: 0,
+                log_index: 0,
+                emitter,
+                protocol,
+                event_name,
+                direction: InteractionDirection::Inflow,
+                asset: emitter,
+                amount: U256::from(1),
+                token_id,
+            };
+        let transfer = |block_number, protocol, held_after| NftTransferRecord {
+            block_number,
+            nfpm,
+            protocol,
+            token_id: nft,
+            held_after,
+        };
+        let weth = ProtocolId::Weth;
+        let uni = ProtocolId::UniswapV3;
+        let mut fp = WalletLogFootprint {
+            interactions: vec![
+                interaction(0, token, weth, "ERC20.Transfer", None),
+                interaction(2, test_addr(3), uni, "UniswapV3.Swap", None),
+                interaction(2, nfpm, uni, "ERC721.Transfer", Some(nft)),
+                interaction(4, token, uni, "ERC20.Transfer", None),
+                interaction(8, test_addr(4), weth, "ERC20.Transfer", None),
+            ],
+            nft_transfers: vec![
+                transfer(2, uni, true),
+                transfer(2, weth, false),
+                transfer(5, weth, true),
+                transfer(8, uni, false),
+            ],
+            ..WalletLogFootprint::default()
+        };
+
+        let mut sweep = fp.checkpoint_footprints();
+        let cold = sweep.at_block(2).into_owned();
+        let warm = sweep.at_block(5);
+        assert!(matches!(warm, Cow::Borrowed(_)), "warm hit should borrow");
+        assert_eq!(
+            warm.touched_contracts,
+            BTreeMap::from([(token, (weth, 0, 4))])
+        );
+        assert_eq!(
+            warm.nft_holdings.get(&(nfpm, nft)),
+            Some(&(uni, true, 2, 5))
+        );
+        assert_eq!(
+            cold.touched_contracts,
+            BTreeMap::from([(token, (weth, 0, 0))])
+        );
+        assert_eq!(
+            cold.nft_holdings.get(&(nfpm, nft)),
+            Some(&(uni, false, 2, 2))
+        );
+
+        let check = |source: &WalletLogFootprint| {
+            let mut sweep = source.checkpoint_footprints();
+            for block in [0, 1, 2, 2, 5, 3, 1, 5, 7, 8, u64::MAX, 0, 6] {
+                let actual = sweep.at_block(block);
+                // This full scan rebuilds both maps independently of the sweep and its fallback.
+                let expected = source.for_discovery_range(0, block);
+                assert_eq!(
+                    actual.touched_contracts, expected.touched_contracts,
+                    "block {block}"
+                );
+                assert_eq!(actual.nft_holdings, expected.nft_holdings, "block {block}");
+                assert_eq!(
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &actual),
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &expected),
+                    "block {block}"
+                );
+            }
+        };
+        check(&WalletLogFootprint::default());
+        check(&fp);
+        fp.interactions.reverse();
+        check(&fp);
+        fp.nft_transfers.reverse();
+        check(&fp);
+        fp.interactions.reverse();
+        check(&fp);
+    }
+
+    #[test]
+    #[ignore = "manual comparison of full scans and cold checkpoint snapshots"]
+    fn bench_checkpoint_footprints() {
+        use std::time::Instant;
+
+        use crate::discovery::NftTransferRecord;
+
+        for (events, assets) in [(50_000u64, 50), (100_000, 10)] {
+            let mut fp = WalletLogFootprint::default();
+            let nfpm = test_addr(99);
+            let protocol = ProtocolId::Weth;
+            for i in 0..events {
+                let block_number = 1_000 + i / 2;
+                let asset = test_addr(1 + i % assets);
+                let token_id = (i % 47 == 0).then(|| U256::from(i / 47 % 8));
+                let event_name = if let Some(token_id) = token_id {
+                    fp.nft_transfers.push(NftTransferRecord {
+                        block_number,
+                        nfpm,
+                        protocol,
+                        token_id,
+                        held_after: i / 47 / 8 % 2 == 0,
+                    });
+                    "ERC721.Transfer"
+                } else if i % 23 == 0 {
+                    "UniswapV3.Swap"
+                } else {
+                    "ERC20.Transfer"
+                };
+                fp.interactions.push(DiscoveredInteraction {
+                    block_number,
+                    tx_hash: B256::ZERO,
+                    tx_index: i % 2,
+                    log_index: i % 2,
+                    emitter: if token_id.is_some() { nfpm } else { asset },
+                    protocol,
+                    event_name,
+                    direction: InteractionDirection::Inflow,
+                    asset,
+                    amount: U256::from(i + 1),
+                    token_id,
+                });
+            }
+            let blocks = (0..512).map(|j| 1_000 + (events - 1) / 2 * j / 511);
+            let start = Instant::now();
+            let full: Vec<_> = blocks.clone().map(|b| fp.at_block(b)).collect();
+            let full_time = start.elapsed();
+            let start = Instant::now();
+            let mut sweep = fp.checkpoint_footprints();
+            let snapshots: Vec<_> = blocks.map(|b| sweep.at_block(b).into_owned()).collect();
+            let sweep_time = start.elapsed();
+            for (expected, actual) in full.iter().zip(snapshots) {
+                assert_eq!(actual.touched_contracts, expected.touched_contracts);
+                assert_eq!(actual.nft_holdings, expected.nft_holdings);
+            }
+            println!("{events} events, 512 checkpoints, full {full_time:?}, sweep {sweep_time:?}");
+        }
     }
 
     fn push_test_erc20_transfer(

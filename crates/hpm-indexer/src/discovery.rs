@@ -457,52 +457,87 @@ pub(crate) struct WalletLogFootprint {
     pub(crate) dex_swaps: BTreeMap<TxLogKey, Vec<DexSwapEvidence>>,
 }
 
+/// One history attempt's causal probe maps. Both ledgers keep their original order
+/// within a block, so the last NFT transfer determines ownership at that height.
+pub(crate) struct CheckpointFootprints<'a> {
+    source: &'a WalletLogFootprint,
+    ordered: bool,
+    interactions: std::iter::Peekable<std::slice::Iter<'a, DiscoveredInteraction>>,
+    transfers: std::iter::Peekable<std::slice::Iter<'a, NftTransferRecord>>,
+    through: u64,
+    current: WalletLogFootprint,
+}
+
+impl CheckpointFootprints<'_> {
+    pub(crate) fn at_block(&mut self, block: u64) -> Cow<'_, WalletLogFootprint> {
+        // Keep the forward cursor intact for subsequent checkpoints. A prefix is
+        // only causal for ordered ledgers and cannot answer an earlier query.
+        if !self.ordered || block < self.through {
+            return Cow::Owned(self.source.at_block(block));
+        }
+        while let Some(inter) = self.interactions.next_if(|i| i.block_number <= block) {
+            self.current.observe_interaction(inter);
+        }
+        while let Some(ev) = self.transfers.next_if(|ev| ev.block_number <= block) {
+            self.current.observe_transfer(ev);
+        }
+        self.through = block;
+        Cow::Borrowed(&self.current)
+    }
+}
+
 impl WalletLogFootprint {
+    pub(crate) fn checkpoint_footprints(&self) -> CheckpointFootprints<'_> {
+        CheckpointFootprints {
+            source: self,
+            ordered: self.interactions.is_sorted_by_key(|i| i.block_number)
+                && self.nft_transfers.is_sorted_by_key(|ev| ev.block_number),
+            interactions: self.interactions.iter().peekable(),
+            transfers: self.nft_transfers.iter().peekable(),
+            through: 0,
+            current: Self::default(),
+        }
+    }
+
+    fn observe_interaction(&mut self, inter: &DiscoveredInteraction) {
+        if inter.token_id.is_some() || is_dex_swap_event_name(inter.event_name) {
+            return;
+        }
+        self.touched_contracts
+            .entry(inter.emitter)
+            .and_modify(|entry| {
+                entry.1 = entry.1.min(inter.block_number);
+                entry.2 = entry.2.max(inter.block_number);
+            })
+            .or_insert((inter.protocol, inter.block_number, inter.block_number));
+    }
+
+    fn observe_transfer(&mut self, ev: &NftTransferRecord) {
+        self.nft_holdings
+            .entry((ev.nfpm, ev.token_id))
+            .and_modify(|entry| {
+                entry.1 = ev.held_after;
+                entry.2 = entry.2.min(ev.block_number);
+                entry.3 = entry.3.max(ev.block_number);
+            })
+            .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+    }
+
     /// Returns a causal point-in-time slice of `touched_contracts` and `nft_holdings` containing
     /// strictly log evidence observed at or before `max_block`.
     pub(crate) fn at_block(&self, max_block: u64) -> Self {
-        let mut touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)> = BTreeMap::new();
+        let mut result = Self::default();
         for inter in &self.interactions {
-            if inter.block_number > max_block
-                || inter.token_id.is_some()
-                || is_dex_swap_event_name(inter.event_name)
-            {
-                continue;
+            if inter.block_number <= max_block {
+                result.observe_interaction(inter);
             }
-            touched_contracts
-                .entry(inter.emitter)
-                .and_modify(|entry| {
-                    entry.1 = entry.1.min(inter.block_number);
-                    entry.2 = entry.2.max(inter.block_number);
-                })
-                .or_insert((inter.protocol, inter.block_number, inter.block_number));
         }
-
-        let mut nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)> =
-            BTreeMap::new();
         for ev in &self.nft_transfers {
-            if ev.block_number > max_block {
-                continue;
+            if ev.block_number <= max_block {
+                result.observe_transfer(ev);
             }
-            nft_holdings
-                .entry((ev.nfpm, ev.token_id))
-                .and_modify(|entry| {
-                    entry.1 = ev.held_after;
-                    entry.2 = entry.2.min(ev.block_number);
-                    entry.3 = entry.3.max(ev.block_number);
-                })
-                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
         }
-
-        Self {
-            interactions: Vec::new(),
-            touched_contracts,
-            nft_holdings,
-            nft_transfers: Vec::new(),
-            erc20_transfer_meta: BTreeMap::new(),
-            protocol_legs: BTreeMap::new(),
-            dex_swaps: BTreeMap::new(),
-        }
+        result
     }
 
     /// Filters this footprint in place to retain only events observed within the inclusive block
