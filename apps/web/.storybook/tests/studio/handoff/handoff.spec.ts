@@ -4,7 +4,7 @@ import {
 } from "../../../../stories/studio/shared/studioFixtures";
 import {
   assertSingleGlowClaimant, assertZeroExternalTraffic, assertZeroOverflowAndClipping, captureStudioMatrix,
-  isolateStudio, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports,
+  isolateStudio, openStudioStory, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports, withManualAddonA11y,
 } from "../shared/auditHelpers";
 
 const families = [
@@ -27,8 +27,12 @@ test.afterEach(async ({ page }) => {
   await assertZeroExternalTraffic(page);
 });
 
-async function open(page: Page, family: Family, option: Option, globals = "") {
-  await page.goto(`/iframe.html?id=${id(family, option)}&viewMode=story&globals=${globals}`);
+async function open(page: Page, family: Family, option: Option, globals = "", reuseStory = false) {
+  if (reuseStory) {
+    await openStudioStory(page, id(family, option), globals);
+  } else {
+    await page.goto(`/iframe.html?id=${id(family, option)}&viewMode=story&globals=${withManualAddonA11y(globals)}`);
+  }
   await expect(page.locator(".studio-canvas .handoff")).toBeVisible();
   if (family === "SigningSheet") await expect(page.getByRole("dialog")).toBeVisible();
   await page.evaluate(async () => { await document.fonts.ready; });
@@ -85,7 +89,7 @@ for (const family of families) {
         await expect(button(page, "View ledger")).toBeInViewport({ ratio: 1 });
         await expect(button(page, "Close signing handoff")).toBeInViewport({ ratio: 1 });
       }
-      await open(page, family, option, "scheme:dark");
+      await open(page, family, option, "scheme:dark", true);
       await expect(page.locator("html")).toHaveAttribute("data-scheme", "dark");
       await audit(page, `${family}-${option}-dark-mobile`);
       await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
@@ -93,7 +97,7 @@ for (const family of families) {
       await audit(page, `${family}-${option}-dark-desktop`);
       await page.setViewportSize(mobile);
       await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
-      await open(page, family, option, "scheme:dark;contrast:more;cvd:plus;locale:de-CH");
+      await open(page, family, option, "scheme:dark;contrast:more;cvd:plus;locale:de-CH", true);
       await audit(page, `${family}-${option}-contrast`);
       await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
       await page.setViewportSize({ width: 320, height: 568 });
@@ -532,7 +536,7 @@ test("LinkSAS A keeps the mismatch toggle stationary above both codes and the al
   for (const viewport of [{ width: 720, height: 450 }, mobile]) {
     await page.setViewportSize(viewport);
     await page.emulateMedia({ forcedColors: viewport.width === 375 ? "active" : "none" });
-    await open(page, "LinkSAS", "A", "scheme:dark;contrast:more;cvd:plus");
+    await open(page, "LinkSAS", "A", "scheme:dark;contrast:more;cvd:plus", true);
     const toggle = page.getByLabel("Show different codes");
     await page.keyboard.press("Tab");
     await focused(toggle);

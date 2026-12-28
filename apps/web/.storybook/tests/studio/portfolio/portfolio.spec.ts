@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
-  captureStudioMatrix, isolateStudio, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports,
+  captureStudioMatrix, isolateStudio, openStudioStory, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports, withManualAddonA11y,
 } from "../shared/auditHelpers";
 import { sentinelTriage } from "../../../../stories/studio/shared/studioFixtures";
 
@@ -18,8 +18,13 @@ function story(family: Family, option: Option) {
   return "studio-portfolio-" + family + "--option-" + option;
 }
 
-async function visit(page: Page, family: Family, option: Option, scheme = "light") {
-  await page.goto("/iframe.html?id=" + story(family, option) + "&viewMode=story&globals=scheme:" + scheme);
+async function visit(page: Page, family: Family, option: Option, scheme = "light", reuseStory = false) {
+  const globals = "scheme:" + scheme;
+  if (reuseStory) {
+    await openStudioStory(page, story(family, option), globals);
+  } else {
+    await page.goto("/iframe.html?id=" + story(family, option) + "&viewMode=story&globals=" + withManualAddonA11y(globals));
+  }
   await expect(page.locator(".studio-canvas main")).toBeVisible();
   await page.evaluate(async () => { await document.fonts.ready; });
 }
@@ -84,7 +89,7 @@ for (const option of options) {
       for (const viewport of studioViewports) {
         await page.setViewportSize(viewport);
         await session.send("Emulation.setTouchEmulationEnabled", { enabled: viewport.width === 375 });
-        await visit(page, family, option, viewport.width === 375 ? "dark" : "light");
+        await visit(page, family, option, viewport.width === 375 ? "dark" : "light", true);
         await capture(page, family + "-" + option + "-" + viewport.width);
         await audit(page);
         if (viewport.width === 375) {

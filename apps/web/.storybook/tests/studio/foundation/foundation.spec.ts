@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { STUDIO_NOW } from "../../../../stories/studio/shared/studioFixtures";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
-  isolateStudio, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports,
+  isolateStudio, openStudioStory, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports, withManualAddonA11y,
 } from "../shared/auditHelpers";
 
 const families = [
@@ -23,9 +23,14 @@ test.afterEach(async ({ page }) => {
   await assertZeroExternalTraffic(page);
 });
 
-async function visit(page: Page, family: Family, variant: Option | "Compare", globals = "") {
+async function visit(page: Page, family: Family, variant: Option | "Compare", globals = "", reuseStory = false) {
   const story = variant === "Compare" ? "compare" : "option-" + variant.toLowerCase();
-  await page.goto(`/iframe.html?id=studio-foundation-${family.toLowerCase()}--${story}&viewMode=story&globals=${globals}`);
+  const storyId = `studio-foundation-${family.toLowerCase()}--${story}`;
+  if (reuseStory && variant !== "Compare") {
+    await openStudioStory(page, storyId, globals);
+  } else {
+    await page.goto(`/iframe.html?id=${storyId}&viewMode=story&globals=${withManualAddonA11y(globals)}`);
+  }
   if (variant === "Compare") {
     const frames = page.locator(".studio-frames iframe");
     await expect(frames).toHaveCount(3);
@@ -86,28 +91,25 @@ for (const viewport of studioViewports) {
   test.describe(`Matrix ${viewport.width}px`, () => {
     test.use({ viewport, hasTouch: viewport.width === 375 });
     for (const family of families) {
-      test(family, async ({ page, context }) => {
+      test(family, async ({ page }) => {
         test.setTimeout(120_000);
-        const pages = [page, await context.newPage(), await context.newPage()];
-        await Promise.all(pages.map(async (candidate, index) => {
-          await isolateStudio(candidate);
-          const option = options[index]!;
+        for (const option of options) {
           for (const scheme of ["light", "dark"]) {
             for (const contrast of ["standard", "more"]) {
               for (const cvd of ["off", "plus"]) {
                 const mode = `${family}-${option}-${scheme}-${contrast}-cvd-${cvd}`;
                 await test.step(mode, async () => {
-                  await visit(candidate, family, option, `scheme:${scheme};contrast:${contrast};cvd:${cvd}`);
-                  await expect(candidate.locator(`html[data-scheme="${scheme}"][data-contrast="${contrast}"][data-cvd="${cvd}"]`)).toHaveCount(1);
-                  if (family === "CommandPalette") await candidate.getByRole("button", { name: /Commands/ }).click();
-                  if (family === "Preferences" && option === "B") await candidate.getByRole("button", { name: "Preferences" }).click();
-                  await audit(candidate, mode);
-                  await assertZeroExternalTraffic(candidate);
+                  await visit(page, family, option, `scheme:${scheme};contrast:${contrast};cvd:${cvd}`, true);
+                  await expect(page.locator(`html[data-scheme="${scheme}"][data-contrast="${contrast}"][data-cvd="${cvd}"]`)).toHaveCount(1);
+                  if (family === "CommandPalette") await page.getByRole("button", { name: /Commands/ }).click();
+                  if (family === "Preferences" && option === "B") await page.getByRole("button", { name: "Preferences" }).click();
+                  await audit(page, mode);
+                  await assertZeroExternalTraffic(page);
                 });
               }
             }
           }
-        }));
+        }
       });
     }
   });
