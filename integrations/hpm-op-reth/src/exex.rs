@@ -623,15 +623,18 @@ fn build_hydrated_seed_records<B: SimStateRead>(
 ) -> eyre::Result<Vec<(DiscoveredEntityRecord, Address)>> {
     let mut records: Vec<(DiscoveredEntityRecord, Address)> =
         Vec::with_capacity(manifest.pools.len());
+    // Cache resolved ERC-20 `decimals()` across pools so hub tokens (`WETH`, `USDC`, `OP`, etc.)
+    // execute at most ONE `evm2` static view call across the entire manifest instead of `2 * N`.
+    let mut token_decimals_cache: HashMap<Address, u8> = HashMap::new();
     for entry in &manifest.pools {
         let (_kind, kind_tag_u8, wire_abi_u8) = parse_seed_pool_kind(&entry.kind)?;
-        if entry.tokens.len() != 2 {
+        let [tok0, tok1] = entry.tokens.as_slice() else {
             eyre::bail!(
                 "seed pool {} must declare exactly 2 tokens, got {}",
                 entry.address,
                 entry.tokens.len()
             );
-        }
+        };
         let codehash = state_reader
             .basic_account(entry.address)
             .ok()
@@ -642,12 +645,7 @@ fn build_hydrated_seed_records<B: SimStateRead>(
             singleton_pool_id: None,
             pool_kind_tag: kind_tag_u8,
             wire_abi: wire_abi_u8,
-            tokens: entry
-                .tokens
-                .iter()
-                .copied()
-                .map(AddressBytes::from)
-                .collect(),
+            tokens: vec![AddressBytes::from(*tok0), AddressBytes::from(*tok1)],
             trust_tier: DiscoveryTrustTier::ManifestPinned,
         };
         let mut record = DiscoveredEntityRecord {
@@ -664,12 +662,18 @@ fn build_hydrated_seed_records<B: SimStateRead>(
                 fee_ppm: entry.fee_ppm,
                 tick_spacing: entry.tick_spacing,
                 is_stable: entry.is_stable,
-                token0_decimals: None,
-                token1_decimals: None,
+                token0_decimals: token_decimals_cache.get(tok0).copied(),
+                token1_decimals: token_decimals_cache.get(tok1).copied(),
                 factory_address: entry.factory.map(AddressBytes::from),
             },
         };
         PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, &mut record, session);
+        if let Some(d0) = record.pool_params.token0_decimals {
+            token_decimals_cache.entry(*tok0).or_insert(d0);
+        }
+        if let Some(d1) = record.pool_params.token1_decimals {
+            token_decimals_cache.entry(*tok1).or_insert(d1);
+        }
         records.push((record, entry.address));
     }
     Ok(records)
@@ -4370,6 +4374,141 @@ mod flashblock_screening_tests {
             hash_eval_records_deterministic(&fast_records),
             hash_eval_records_deterministic(&ref_records),
         );
+        Ok(())
+    }
+
+    fn build_selector_router_bytecode(entries: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c]);
+        let dispatch_len = entries.len().saturating_mul(11);
+        let header_len = 6usize.saturating_add(dispatch_len).saturating_add(5);
+        let mut handler_offsets = Vec::with_capacity(entries.len());
+        let mut cursor = header_len;
+        for (_, ret) in entries {
+            handler_offsets.push(cursor);
+            let words = ret.len().div_ceil(32);
+            cursor = cursor.saturating_add(
+                1usize
+                    .saturating_add(words.saturating_mul(36))
+                    .saturating_add(6),
+            );
+        }
+        for ((sel, _), &offset) in entries.iter().zip(&handler_offsets) {
+            let pc = u16::try_from(offset).unwrap_or(u16::MAX);
+            code.push(0x80);
+            code.push(0x63);
+            code.extend_from_slice(sel);
+            code.push(0x14);
+            code.push(0x61);
+            code.extend_from_slice(&pc.to_be_bytes());
+            code.push(0x57);
+        }
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+        for (_, ret) in entries {
+            code.push(0x5b);
+            let words = ret.len().div_ceil(32);
+            for w in 0..words {
+                let start = w.saturating_mul(32);
+                let mut word = [0u8; 32];
+                if let Some(src) = ret.get(start..) {
+                    let copy_len = src.len().min(32);
+                    if let (Some(dst), Some(slice)) =
+                        (word.get_mut(..copy_len), src.get(..copy_len))
+                    {
+                        dst.copy_from_slice(slice);
+                    }
+                }
+                code.push(0x7f);
+                code.extend_from_slice(&word);
+                code.push(0x60);
+                code.push(u8::try_from(start).unwrap_or(0));
+                code.push(0x52);
+            }
+            let ret_len = u16::try_from(ret.len()).unwrap_or(u16::MAX);
+            code.push(0x61);
+            code.extend_from_slice(&ret_len.to_be_bytes());
+            code.extend_from_slice(&[0x60, 0x00, 0xf3]);
+        }
+        code
+    }
+
+    #[test]
+    fn hydrate_manifest_pools_caches_hub_token_decimals_with_exact_parity() -> eyre::Result<()> {
+        let head_ref = BlockRef {
+            chain: Chain::Optimism,
+            number: 130_000_000,
+            hash: B256::repeat_byte(0x41),
+            parent_hash: B256::repeat_byte(0x40),
+            state_root: B256::repeat_byte(0x42),
+            timestamp: 1_794_000_000,
+        };
+        let mut snap = OfflineWitnessSnapshot::new();
+        let decimals_spec: [u8; 4] = [18, 6, 8, 18];
+        let mut hub_tokens = Vec::with_capacity(decimals_spec.len());
+        for (idx, &dec) in decimals_spec.iter().enumerate() {
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes[0] = 0xAA;
+            addr_bytes[19] = u8::try_from(idx + 1)?;
+            let addr = Address::from(addr_bytes);
+            let code = build_selector_router_bytecode(&[(
+                [0x31, 0x3c, 0xe5, 0x67],
+                U256::from(dec).to_be_bytes::<32>().to_vec(),
+            )]);
+            snap.insert_contract(addr, &code, U256::ZERO, 1);
+            hub_tokens.push(addr);
+        }
+
+        let mut reserves_ret = Vec::with_capacity(96);
+        reserves_ret.extend_from_slice(&U256::from(1_000_000u64).to_be_bytes::<32>());
+        reserves_ret.extend_from_slice(&U256::from(2_000_000u64).to_be_bytes::<32>());
+        reserves_ret.extend_from_slice(&U256::from(1_794_000_000u64).to_be_bytes::<32>());
+        let pool_code = Bytes::from(build_selector_router_bytecode(&[(
+            [0x09, 0x02, 0xf1, 0xac],
+            reserves_ret,
+        )]));
+
+        let mut pools = Vec::with_capacity(24);
+        for i in 0..24_usize {
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes[0] = 0xBB;
+            addr_bytes[19] = u8::try_from(i + 1)?;
+            let pool_addr = Address::from(addr_bytes);
+            let packed = U256::from(1_000_000u128)
+                | (U256::from(2_000_000u128) << 112)
+                | (U256::from(1_794_000_000u128) << 224);
+            snap.insert_contract(pool_addr, pool_code.as_ref(), U256::ZERO, 1);
+            snap.insert_storage(pool_addr, U256::from(8u64), packed);
+            let t0 = *hub_tokens
+                .get(i % hub_tokens.len())
+                .ok_or_else(|| eyre::eyre!("missing t0"))?;
+            let t1 = *hub_tokens
+                .get((i + 1) % hub_tokens.len())
+                .ok_or_else(|| eyre::eyre!("missing t1"))?;
+            pools.push(OpPoolSeedEntry {
+                address: pool_addr,
+                kind: "uni_v2".to_owned(),
+                tokens: vec![t0, t1],
+                fee_ppm: Some(3_000),
+                tick_spacing: None,
+                is_stable: None,
+                factory: None,
+            });
+        }
+        let manifest = OpPoolSeedManifest { pools };
+        let reader = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        let mut hydrated = empty_pool_snapshot(head_ref)?;
+        let count = hydrate_manifest_pools_from_mdbx(&mut hydrated, head_ref, &manifest, &reader)?;
+        assert_eq!(count, 24);
+        assert_eq!(hydrated.tokens.len(), 4);
+        for (addr, expected_dec) in hub_tokens.iter().zip(decimals_spec) {
+            let meta = hydrated
+                .tokens
+                .iter()
+                .find(|t| t.address == AddressBytes::from(*addr))
+                .ok_or_else(|| eyre::eyre!("missing hydrated token {addr}"))?;
+            assert_eq!(meta.decimals, expected_dec);
+        }
         Ok(())
     }
 }
