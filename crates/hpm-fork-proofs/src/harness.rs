@@ -1143,38 +1143,32 @@ impl EphemeralAnvilHarness {
                 ),
             });
         }
-        let l1_base_fee_word = self
-            .erpc
-            .get_storage_at_pinned(
+        let (l1_base_fee_res, ecotone_scalars_res, blob_base_fee_res, operator_res) = tokio::join!(
+            self.erpc.get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
                 BaseL1BlockInfo::L1_BASE_FEE_SLOT,
-            )
-            .await?;
-        let ecotone_scalars_word = self
-            .erpc
-            .get_storage_at_pinned(
+            ),
+            self.erpc.get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
                 BaseL1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT,
-            )
-            .await?;
-        let blob_base_fee_word = self
-            .erpc
-            .get_storage_at_pinned(
+            ),
+            self.erpc.get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
                 BaseL1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
-            )
-            .await?;
-        let operator_word = self
-            .erpc
-            .get_storage_at_pinned(
+            ),
+            self.erpc.get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
                 BaseL1BlockInfo::OPERATOR_FEE_SCALARS_SLOT,
-            )
-            .await?;
+            ),
+        );
+        let l1_base_fee_word = l1_base_fee_res?;
+        let ecotone_scalars_word = ecotone_scalars_res?;
+        let blob_base_fee_word = blob_base_fee_res?;
+        let operator_word = operator_res?;
 
         let scalars_bytes = ecotone_scalars_word.as_slice();
         let base_fee_scalar_slice = scalars_bytes
@@ -1773,27 +1767,21 @@ pub async fn run_live_rpc_fork_proof(
     let (guard_address, guard_codehash) = (guard.address, guard.codehash);
 
     let pre_header = harness.latest_header().await?;
-    let pre_native_balance = harness
-        .erpc()
-        .get_balance_pinned(&pre_header, user_eoa)
-        .await?;
-    let pre_weth_balance = harness
-        .query_erc20_balance(&pre_header, weth_address, user_eoa)
-        .await?;
-    let weth_code = harness
-        .erpc()
-        .get_code_pinned_uncached(&pre_header, weth_address)
-        .await?;
-    let mc3_code = harness
-        .erpc()
-        .get_code_pinned_uncached(&pre_header, CANONICAL_MULTICALL3)
-        .await?;
+    let erpc = harness.erpc();
+    let (pre_native_balance_res, pre_weth_balance_res, weth_code_res, mc3_code_res, user_nonce_res) = tokio::join!(
+        erpc.get_balance_pinned(&pre_header, user_eoa),
+        harness.query_erc20_balance(&pre_header, weth_address, user_eoa),
+        erpc.get_code_pinned_uncached(&pre_header, weth_address),
+        erpc.get_code_pinned_uncached(&pre_header, CANONICAL_MULTICALL3),
+        erpc.get_transaction_count_pinned(&pre_header, user_eoa),
+    );
+    let pre_native_balance = pre_native_balance_res?;
+    let pre_weth_balance = pre_weth_balance_res?;
+    let weth_code = weth_code_res?;
+    let mc3_code = mc3_code_res?;
     let weth_codehash = keccak256(weth_code.as_ref());
     let mc3_codehash = keccak256(mc3_code.as_ref());
-    let user_nonce = harness
-        .erpc()
-        .get_transaction_count_pinned(&pre_header, user_eoa)
-        .await?;
+    let user_nonce = user_nonce_res?;
 
     let gas_price = pre_header
         .base_fee_per_gas

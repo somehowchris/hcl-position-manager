@@ -581,15 +581,17 @@ async fn swap_leg(
     swap: SwapLeg,
 ) -> Result<LegReceipt, ForkProofError> {
     let head = harness.latest_header().await?;
-    PinnedContract::check_all_live_at(&swap.pins(), harness, &head).await?;
+    let pins = swap.pins();
     let (router, token_in, token_out) = (swap.router(), swap.token_in(), swap.token_out());
     let me = holder.address();
-    let out_before = harness
-        .query_erc20_balance(&head, token_out.address, me)
-        .await?;
-    let balance_in = harness
-        .query_erc20_balance(&head, token_in.address, me)
-        .await?;
+    let (pins_res, out_before_res, balance_in_res) = tokio::join!(
+        PinnedContract::check_all_live_at(&pins, harness, &head),
+        harness.query_erc20_balance(&head, token_out.address, me),
+        harness.query_erc20_balance(&head, token_in.address, me),
+    );
+    pins_res?;
+    let out_before = out_before_res?;
+    let balance_in = balance_in_res?;
     let payment = swap.payment(balance_in).map_err(SpendRefusal::into_error)?;
     if let Payment::Approval(amount) = payment {
         let approve = approveCall {
@@ -613,15 +615,22 @@ async fn swap_leg(
         .send_ok(holder.signer(), router.address, input, payment.value())
         .await?;
     let after = harness.latest_header().await?;
-    let received = harness
-        .query_erc20_balance(&after, token_out.address, me)
-        .await?
-        .checked_sub(out_before)
-        .unwrap_or_default();
+    let (out_after_res, allowance_res) = if matches!(payment, Payment::Approval(_)) {
+        tokio::join!(
+            harness.query_erc20_balance(&after, token_out.address, me),
+            require_no_allowance(harness, &after, token_in, me, router),
+        )
+    } else {
+        (
+            harness
+                .query_erc20_balance(&after, token_out.address, me)
+                .await,
+            Ok(()),
+        )
+    };
+    let received = out_after_res?.checked_sub(out_before).unwrap_or_default();
     require_at_least(token_out.name, received, swap.min_out())?;
-    if matches!(payment, Payment::Approval(_)) {
-        require_no_allowance(harness, &after, token_in, me, router).await?;
-    }
+    allowance_res?;
     Ok(LegReceipt {
         asset: AssetId::erc20(harness.chain(), token_out.address),
         received,

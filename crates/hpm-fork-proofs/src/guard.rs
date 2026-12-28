@@ -232,11 +232,15 @@ pub async fn ensure_guard(
     let pin =
         guard_pin(registry, chain.chain_id()).map_err(|refusal| refused_pin(chain, refusal))?;
     let head = harness.latest_header().await?;
-    let factory_code = code_at_head(harness, &head, DETERMINISTIC_DEPLOYMENT_PROXY).await?;
+    let address = pin.guard.address;
+    let (factory_res, existing_res) = tokio::join!(
+        code_at_head(harness, &head, DETERMINISTIC_DEPLOYMENT_PROXY),
+        code_at_head(harness, &head, address),
+    );
+    let factory_code = factory_res?;
     verify_code(pin.factory, &factory_code)?;
 
-    let address = pin.guard.address;
-    let existing = code_at_head(harness, &head, address).await?;
+    let existing = existing_res?;
     let (code, provenance) = if existing.is_empty() {
         let provenance = deploy_guard(harness).await?;
         (code_at(harness, address).await?, provenance)

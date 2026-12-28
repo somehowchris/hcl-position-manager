@@ -229,23 +229,22 @@ pub async fn trade(
 ) -> Result<AccrualReport, ForkProofError> {
     admit_account(trader.address(), ProofRole::Trader)?;
     let head = harness.latest_header().await?;
-    PinnedContract::check_all_live_at(
-        &[route.router, route.pool, route.token_a, route.token_b],
-        harness,
-        &head,
-    )
-    .await?;
+    let first = stamp(&head);
+    let pins = [route.router, route.pool, route.token_a, route.token_b];
+    let (pins_res, token0_res, gauge_fees_before_res) = tokio::join!(
+        PinnedContract::check_all_live_at(&pins, harness, &head),
+        harness.read_at(route.pool.address, &token0Call {}, first),
+        gauge_fees_at(harness, route.pool.address, first),
+    );
+    pins_res?;
     let swaps =
         u32::from(rounds)
             .checked_mul(2)
             .ok_or_else(|| ForkProofError::AssertionFailed {
                 detail: format!("{rounds} round trips overflow the swap count"),
             })?;
-    let first = stamp(&head);
-    let token0 = harness
-        .read_at(route.pool.address, &token0Call {}, first)
-        .await?;
-    let gauge_fees_before = gauge_fees_at(harness, route.pool.address, first).await?;
+    let token0 = token0_res?;
+    let gauge_fees_before = gauge_fees_before_res?;
     let mut sold = (U256::ZERO, U256::ZERO);
     for _ in 0..rounds {
         let a = swap_all(harness, trader, route, route.token_a).await?;

@@ -28,11 +28,14 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions, Permissions};
+use std::future::{Future, poll_fn};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Output, Stdio};
+use std::task::Poll;
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, b256, keccak256};
@@ -318,10 +321,12 @@ impl PinnedContract {
     }
 
     /// Verifies every pin in `pins` live at the already-fetched `head` over the warm keep-alive
-    /// RPC connection, deduplicating identical `(address, codehash)` checks at `head.block_hash`.
+    /// RPC connection, deduplicating identical `(address, codehash)` checks at `head.block_hash`
+    /// and dispatching unique checks concurrently in bounded waves.
     ///
     /// Every unique `(address, codehash)` entry executes a live uncached `eth_getCode` pinned to
-    /// `head`; conflicting codehashes for the same address are always checked independently.
+    /// `head`; conflicting codehashes for the same address are always checked independently, and
+    /// errors are always reported for the earliest failing pin in input order.
     ///
     /// # Errors
     ///
@@ -335,34 +340,132 @@ impl PinnedContract {
         if pins.is_empty() {
             return Ok(());
         }
-        // Small waves (<= 32 pins, e.g. swap_leg, accrual::trade, multi-leg suites) avoid any
-        // heap allocation by scanning the already-verified prefix of `pins`.
-        if pins.len() <= 32 {
-            for (idx, pin) in pins.iter().enumerate() {
-                let already_verified = pins.get(..idx).is_some_and(|prior| {
-                    prior
-                        .iter()
-                        .any(|seen| seen.address == pin.address && seen.codehash == pin.codehash)
-                });
-                if already_verified {
-                    continue;
-                }
-                pin.check_live_at(harness, head).await?;
+        if let &[single] = pins {
+            return single.check_live_at(harness, head).await;
+        }
+        let unique = deduplicate_pins_in_order(pins);
+        if let &[single] = unique.as_slice() {
+            return single.check_live_at(harness, head).await;
+        }
+        try_join_ordered_bounded(
+            MAX_CONCURRENT_LIVE_PIN_CHECKS,
+            unique
+                .into_iter()
+                .map(|pin| pin.check_live_at(harness, head)),
+        )
+        .await
+    }
+}
+
+/// Bounded concurrency cap for [`PinnedContract::check_all_live_at`] live `eth_getCode` waves.
+const MAX_CONCURRENT_LIVE_PIN_CHECKS: usize = 16;
+
+/// Deduplicates `(address, codehash)` pairs in strict first-occurrence input order.
+/// Small waves (`<= 32` pins) scan the retained prefix without allocating a `HashSet`.
+fn deduplicate_pins_in_order<'a>(pins: &[&'a PinnedContract]) -> Vec<&'a PinnedContract> {
+    let mut unique: Vec<&'a PinnedContract> = Vec::with_capacity(pins.len());
+    if pins.len() <= 32 {
+        for &pin in pins {
+            if !unique
+                .iter()
+                .any(|seen| seen.address == pin.address && seen.codehash == pin.codehash)
+            {
+                unique.push(pin);
             }
-            return Ok(());
+        }
+        return unique;
+    }
+
+    let mut seen: HashSet<(Address, B256)> = HashSet::with_capacity(pins.len());
+    for &pin in pins {
+        if seen.insert((pin.address, pin.codehash)) {
+            unique.push(pin);
+        }
+    }
+    unique
+}
+
+/// Polls up to `max_concurrency` fallible futures concurrently while preserving strict sequential
+/// first-index error semantics: if index `k` fails, no future `> k` is launched, any active future
+/// `> k` is dropped immediately, and the error from the smallest failing index `<= k` is returned
+/// as soon as all indices `< k` have completed.
+async fn try_join_ordered_bounded<F, E>(
+    max_concurrency: usize,
+    futures: impl IntoIterator<Item = F>,
+) -> Result<(), E>
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let limit = max_concurrency.max(1);
+    let mut queued = futures.into_iter().enumerate();
+    let (lower_hint, _) = queued.size_hint();
+    let mut active: Vec<(usize, Pin<Box<F>>)> = Vec::with_capacity(limit.min(lower_hint.max(1)));
+    let mut first_err: Option<(usize, E)> = None;
+
+    while active.len() < limit {
+        let Some((idx, fut)) = queued.next() else {
+            break;
+        };
+        active.push((idx, Box::pin(fut)));
+    }
+
+    poll_fn(|cx| {
+        let mut cursor = 0usize;
+        while cursor < active.len() {
+            let poll_res = match active.get_mut(cursor) {
+                Some((_, fut)) => fut.as_mut().poll(cx),
+                None => break,
+            };
+            match poll_res {
+                Poll::Pending => {
+                    cursor = cursor.saturating_add(1);
+                }
+                Poll::Ready(Ok(())) => {
+                    let _ = active.swap_remove(cursor);
+                    if first_err.is_none()
+                        && let Some((next_idx, next_fut)) = queued.next()
+                    {
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+                Poll::Ready(Err(err)) => {
+                    let (idx, _) = active.swap_remove(cursor);
+                    let replace = first_err
+                        .as_ref()
+                        .is_none_or(|(best_idx, _)| idx < *best_idx);
+                    if replace {
+                        first_err = Some((idx, err));
+                    }
+                    if let Some((best_idx, _)) = first_err.as_ref() {
+                        let cutoff = *best_idx;
+                        // Drop any in-flight futures strictly after `cutoff` immediately; only
+                        // earlier indices can supersede `first_err`.
+                        let mut i = 0usize;
+                        while i < active.len() {
+                            if active.get(i).is_some_and(|(aid, _)| *aid > cutoff) {
+                                let _ = active.swap_remove(i);
+                                if i < cursor {
+                                    cursor = cursor.saturating_sub(1);
+                                }
+                            } else {
+                                i = i.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        let mut verified: HashSet<(Address, B256)> = HashSet::with_capacity(pins.len());
-        for pin in pins {
-            let key = (pin.address, pin.codehash);
-            if verified.contains(&key) {
-                continue;
+        if active.is_empty() {
+            match first_err.take() {
+                Some((_, err)) => Poll::Ready(Err(err)),
+                None => Poll::Ready(Ok(())),
             }
-            pin.check_live_at(harness, head).await?;
-            verified.insert(key);
+        } else {
+            Poll::Pending
         }
-        Ok(())
-    }
+    })
+    .await
 }
 
 /// The Base contracts the fact proofs and their funding legs call, with their codehashes at
@@ -3212,5 +3315,123 @@ mod tests {
         );
 
         harness.finish().await.unwrap();
+    }
+
+    #[test]
+    fn deduplicate_pins_in_order_preserves_order_and_conflicting_codehashes() {
+        let a1 = PinnedContract::new("A1", Address::repeat_byte(0x11), B256::repeat_byte(0xaa));
+        let a1_dup = PinnedContract::new(
+            "A1-dup",
+            Address::repeat_byte(0x11),
+            B256::repeat_byte(0xaa),
+        );
+        let a1_conflict = PinnedContract::new(
+            "A1-conflict",
+            Address::repeat_byte(0x11),
+            B256::repeat_byte(0xbb),
+        );
+        let b = PinnedContract::new("B", Address::repeat_byte(0x22), B256::repeat_byte(0xcc));
+
+        let small: Vec<&str> = deduplicate_pins_in_order(&[&a1, &a1_dup, &b, &a1_conflict, &b])
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(small, ["A1", "B", "A1-conflict"]);
+
+        let mut large_in: Vec<&PinnedContract> = Vec::with_capacity(40);
+        for _ in 0..12 {
+            large_in.push(&a1);
+            large_in.push(&b);
+            large_in.push(&a1_dup);
+        }
+        large_in.push(&a1_conflict);
+        let large: Vec<&str> = deduplicate_pins_in_order(&large_in)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(large, ["A1", "B", "A1-conflict"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn try_join_ordered_bounded_enforces_concurrency_cap_and_first_index_error_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Concurrency cap respected while achieving high parallelism on a 32-item wave.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let futs = (0..32usize).map(|_| {
+            let in_flight = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+                completed.fetch_add(1, Ordering::AcqRel);
+                Ok::<(), usize>(())
+            }
+        });
+        try_join_ordered_bounded(MAX_CONCURRENT_LIVE_PIN_CHECKS, futs)
+            .await
+            .unwrap();
+        assert_eq!(completed.load(Ordering::Acquire), 32);
+        let observed_peak = peak.load(Ordering::Acquire);
+        assert!(
+            (8..=MAX_CONCURRENT_LIVE_PIN_CHECKS).contains(&observed_peak),
+            "expected bounded concurrent wave in 8..={MAX_CONCURRENT_LIVE_PIN_CHECKS}, got {observed_peak}"
+        );
+
+        // 2. Later index failing earlier in wall-clock time MUST NOT shadow an earlier failing index.
+        let err_futs = (0..12usize).map(|idx| async move {
+            match idx {
+                2 => {
+                    tokio::time::sleep(Duration::from_millis(18)).await;
+                    Err(2usize)
+                }
+                5 => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    Err(5usize)
+                }
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                    Ok(())
+                }
+            }
+        });
+        let err = try_join_ordered_bounded(MAX_CONCURRENT_LIVE_PIN_CHECKS, err_futs)
+            .await
+            .unwrap_err();
+        assert_eq!(err, 2, "must report earliest failing pin in input order");
+
+        // 3. Index 0 failing fast cancels remaining active items without polling queued tail.
+        let launched = Arc::new(AtomicUsize::new(0));
+        let fast_fail_futs = (0..32usize).map(|idx| {
+            let launched = Arc::clone(&launched);
+            async move {
+                launched.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    Err(0usize)
+                } else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(())
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let err0 = try_join_ordered_bounded(MAX_CONCURRENT_LIVE_PIN_CHECKS, fast_fail_futs)
+            .await
+            .unwrap_err();
+        assert_eq!(err0, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "index-0 failure must short-circuit without waiting for later tasks"
+        );
+        assert!(
+            launched.load(Ordering::Acquire) <= MAX_CONCURRENT_LIVE_PIN_CHECKS,
+            "queued tail must not launch after index-0 failure"
+        );
     }
 }
