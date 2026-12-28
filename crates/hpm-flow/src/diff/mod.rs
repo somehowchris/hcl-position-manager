@@ -73,7 +73,7 @@ pub fn diff(
     records: &StateSnapshot,
     specs: &ResourceSpecs,
 ) -> DiffSet {
-    let inputs = Inputs::new(specs, records);
+    let mut inputs = Inputs::new(specs, records);
     let mut set = DiffSet::default();
     let mut desired_iter = desired.resources.iter().peekable();
     let mut binding_iter = records.bindings.iter().peekable();
@@ -114,7 +114,7 @@ pub fn diff(
             }
             (None, None) => break,
         };
-        let verdict = lifecycle::classify(&inputs, address, desired_res, binding_rec, observed);
+        let verdict = lifecycle::classify(&mut inputs, address, desired_res, binding_rec, observed);
         Entries {
             set: &mut set,
             address,

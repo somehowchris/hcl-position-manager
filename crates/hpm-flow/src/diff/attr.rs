@@ -7,10 +7,10 @@
 //! is Kernel D's (`hpm_kernel::policy_math`), which works in `u128`, so every amount it compares
 //! is narrowed first and one that does not fit blocks the position with `E6112`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
 use alloy_primitives::U256;
-use hpm_domain::{Bps, UnavailableReason};
+use hpm_domain::{Bps, ResourceTypeRef, UnavailableReason};
 use hpm_execution_ir::model::{
     Accrual, AttrKind, AttrName, AttrRole, AttrValue, BindingRecord, ChangeReason, CustomDrift,
     DesiredResource, IdentityKind, MinChange, Observed, ObservedAttr, ObservedWeights,
@@ -216,14 +216,15 @@ pub(super) fn create_code_pin_block(
 /// attribute observed unavailable blocks its own transition (`E6101` for `CodePin`, else
 /// `E6001`) and every action whose `followed_by` names it, while other attributes still diff
 /// normally (design §5.4.1, R5.1-01).
-pub(super) fn converge(
+pub(super) fn converge<'a>(
     desired: &DesiredResource,
-    spec: &ResourceSpec,
+    spec: &'a ResourceSpec,
     observation: &ResourceObservation,
     binding: &BindingRecord,
+    followed_by_cache: &mut HashMap<&'a ResourceTypeRef, FollowedByGraph<'a>>,
 ) -> Result<Outcome, DiffError> {
     let mut outcome = Outcome::default();
-    let mut unavailable: BTreeMap<&AttrName, bool> = BTreeMap::new();
+    let mut unavailable: SmallVec<[(&'a AttrName, bool); 4]> = SmallVec::new();
     if let Some(quantity) = quantity_target(spec)?
         && let Some(declared) = desired.attrs.get(quantity.name)
     {
@@ -246,13 +247,13 @@ pub(super) fn converge(
                 return Err(shape(quantity.name, ShapeProblem::ObservedNotQuantity));
             }
             Some(Observed::Unavailable(UnavailableReason::CodePin)) => {
-                unavailable.insert(quantity.name, true);
+                unavailable.push((quantity.name, true));
                 outcome
                     .drift_blocked
                     .push(attr_error(quantity.name, AttrProblem::CodePin));
             }
             Some(Observed::Unavailable(_)) | None => {
-                unavailable.insert(quantity.name, false);
+                unavailable.push((quantity.name, false));
                 outcome.drift_blocked.push(unobserved(quantity.name));
             }
         }
@@ -267,14 +268,14 @@ pub(super) fn converge(
         let observed = match observation.attrs.get(name) {
             Some(Observed::Known(value)) => value,
             Some(Observed::Unavailable(UnavailableReason::CodePin)) => {
-                unavailable.insert(name, true);
+                unavailable.push((name, true));
                 outcome
                     .drift_blocked
                     .push(attr_error(name, AttrProblem::CodePin));
                 continue;
             }
             Some(Observed::Unavailable(_)) | None => {
-                unavailable.insert(name, false);
+                unavailable.push((name, false));
                 outcome.drift_blocked.push(unobserved(name));
                 continue;
             }
@@ -300,82 +301,425 @@ pub(super) fn converge(
             _ => return Err(shape(name, ShapeProblem::KindMismatch)),
         }
     }
-    if !unavailable.is_empty() {
-        filter_followed_by_unavailable(&mut outcome, &spec.followed_by, &unavailable);
+    if !unavailable.is_empty() && !outcome.changes.is_empty() && !spec.followed_by.is_empty() {
+        let graph = followed_by_cache
+            .entry(&spec.type_ref)
+            .or_insert_with(|| FollowedByGraph::build(&spec.followed_by));
+        graph.filter_unavailable(&mut outcome, &unavailable);
     }
     Ok(outcome)
 }
 
-/// Suppresses any transition in `outcome.changes` whose `followed_by` chain names an unavailable
-/// attribute, recording the corresponding blocked entry with that attribute's code (`E6101` or
-/// `E6001`).
-fn filter_followed_by_unavailable<'a>(
-    outcome: &mut Outcome,
-    followed_by: &'a BTreeMap<TransitionKey, Vec<AttrName>>,
-    unavailable: &BTreeMap<&'a AttrName, bool>,
-) {
-    let update_deps: BTreeMap<&'a AttrName, &'a [AttrName]> = followed_by
-        .iter()
-        .filter_map(|(key, deps)| match key {
-            TransitionKey::Update(name) => Some((name, deps.as_slice())),
-            _ => None,
-        })
-        .collect();
-    let changes = core::mem::take(&mut outcome.changes);
-    let mut kept = Vec::with_capacity(changes.len());
-    for change in changes {
-        if let Some((dependency, code_pin)) =
-            followed_by_unavailable(&change.transition, followed_by, &update_deps, unavailable)
-        {
-            let blocked_attr = match change.reason {
-                ChangeReason::Drift { attr } | ChangeReason::Replace { attr } => attr,
-                _ => match change.transition {
-                    TransitionKey::Update(attr) => attr,
-                    _ => dependency.clone(),
-                },
-            };
-            outcome.drift_blocked.push(DiffError::Attr {
-                attr: blocked_attr,
-                problem: AttrProblem::FollowedByUnavailable {
-                    dependency: dependency.clone(),
-                    code_pin,
-                },
-            });
-        } else {
-            kept.push(change);
-        }
+const UNAVAIL_OK: u8 = 0;
+const UNAVAIL_UNOBSERVED: u8 = 1;
+const UNAVAIL_CODE_PIN: u8 = 2;
+const NON_UPDATE_SLOTS: usize = 5;
+
+const fn non_update_slot(transition: &TransitionKey) -> Option<usize> {
+    match transition {
+        TransitionKey::Create => Some(0),
+        TransitionKey::Increase => Some(1),
+        TransitionKey::Decrease => Some(2),
+        TransitionKey::Harvest => Some(3),
+        TransitionKey::Destroy => Some(4),
+        TransitionKey::Update(_) => None,
     }
-    outcome.changes = kept;
 }
 
-/// Returns the first unavailable attribute reachable from `transition` via `followed_by`
-/// (preferring a `CodePin` failure if multiple unreachable attributes exist).
-fn followed_by_unavailable<'a>(
-    transition: &TransitionKey,
-    followed_by: &'a BTreeMap<TransitionKey, Vec<AttrName>>,
-    update_deps: &BTreeMap<&'a AttrName, &'a [AttrName]>,
-    unavailable: &BTreeMap<&'a AttrName, bool>,
-) -> Option<(&'a AttrName, bool)> {
-    let mut visited: BTreeSet<&'a AttrName> = BTreeSet::new();
-    let mut stack: Vec<&'a AttrName> = followed_by
-        .get(transition)
-        .map_or_default(|deps| deps.iter().collect());
-    let mut first_unobserved: Option<&'a AttrName> = None;
-    while let Some(dep) = stack.pop() {
-        if !visited.insert(dep) {
-            continue;
-        }
-        if let Some(&is_code_pin) = unavailable.get(dep) {
-            if is_code_pin {
-                return Some((dep, true));
+#[derive(Clone, Copy, Debug)]
+enum MemoState {
+    Visiting,
+    Cyclic,
+    Done(Option<(usize, bool)>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MemoFrame {
+    node: usize,
+    next_rev_idx: usize,
+    best_unobserved: Option<usize>,
+}
+
+/// Dense CSR index and reusable scratch buffers for one `ResourceSpec`'s `followed_by` graph.
+///
+/// Built lazily at most once per `ResourceSpec` across an entire [`super::diff`] pass when an
+/// attribute is observed unavailable. Evaluates acyclic `followed_by` subgraphs in `O(V + E)`
+/// via iterative post-order memoization (preserving exact DFS `CodePin` and first-`Unobserved`
+/// priority), falling back to an exact generation-stamped dense DFS if a cycle is encountered.
+#[derive(Debug)]
+pub(super) struct FollowedByGraph<'a> {
+    attr_ids: HashMap<&'a AttrName, usize>,
+    names: Vec<&'a AttrName>,
+    non_update_ranges: [(usize, usize); NON_UPDATE_SLOTS],
+    update_ranges: Vec<(usize, usize)>,
+    edges: Vec<usize>,
+    unavail_state: Vec<u8>,
+    touched_unavail: Vec<usize>,
+    memo_gen: Vec<u32>,
+    memo_val: Vec<MemoState>,
+    memo_gen_cur: u32,
+    visited_gen: Vec<u32>,
+    visited_gen_cur: u32,
+    dfs_stack: Vec<MemoFrame>,
+    exact_stack: Vec<usize>,
+}
+
+impl<'a> FollowedByGraph<'a> {
+    fn build(followed_by: &'a BTreeMap<TransitionKey, Vec<AttrName>>) -> Self {
+        let mut attr_ids: HashMap<&'a AttrName, usize> = HashMap::new();
+        let mut names: Vec<&'a AttrName> = Vec::new();
+        let mut edge_count: usize = 0;
+
+        let mut intern = |name: &'a AttrName| -> usize {
+            if let Some(&id) = attr_ids.get(name) {
+                id
+            } else {
+                let id = names.len();
+                attr_ids.insert(name, id);
+                names.push(name);
+                id
             }
-            first_unobserved.get_or_insert(dep);
+        };
+
+        for (key, deps) in followed_by {
+            if let TransitionKey::Update(name) = key {
+                let _ = intern(name);
+            }
+            for dep in deps {
+                let _ = intern(dep);
+            }
+            edge_count = edge_count.saturating_add(deps.len());
         }
-        if let Some(&next_deps) = update_deps.get(dep) {
-            stack.extend(next_deps.iter());
+
+        let node_count = names.len();
+        let mut non_update_ranges = [(0usize, 0usize); NON_UPDATE_SLOTS];
+        let mut update_ranges = vec![(0usize, 0usize); node_count];
+        let mut edges = Vec::with_capacity(edge_count);
+
+        for (key, deps) in followed_by {
+            if deps.is_empty() {
+                continue;
+            }
+            let start = edges.len();
+            for dep in deps {
+                if let Some(&dep_id) = attr_ids.get(dep) {
+                    edges.push(dep_id);
+                }
+            }
+            let end = edges.len();
+            match key {
+                TransitionKey::Update(name) => {
+                    if let Some(&id) = attr_ids.get(name)
+                        && let Some(range) = update_ranges.get_mut(id)
+                    {
+                        *range = (start, end);
+                    }
+                }
+                other => {
+                    if let Some(slot) = non_update_slot(other)
+                        && let Some(range) = non_update_ranges.get_mut(slot)
+                    {
+                        *range = (start, end);
+                    }
+                }
+            }
+        }
+
+        Self {
+            attr_ids,
+            names,
+            non_update_ranges,
+            update_ranges,
+            edges,
+            unavail_state: vec![UNAVAIL_OK; node_count],
+            touched_unavail: Vec::new(),
+            memo_gen: vec![0; node_count],
+            memo_val: vec![MemoState::Done(None); node_count],
+            memo_gen_cur: 0,
+            visited_gen: vec![0; node_count],
+            visited_gen_cur: 0,
+            dfs_stack: Vec::new(),
+            exact_stack: Vec::new(),
         }
     }
-    first_unobserved.map(|dep| (dep, false))
+
+    /// Suppresses any transition in `outcome.changes` whose `followed_by` chain reaches an
+    /// unavailable attribute, recording each blocked entry in place.
+    fn filter_unavailable(&mut self, outcome: &mut Outcome, unavailable: &[(&AttrName, bool)]) {
+        self.touched_unavail.clear();
+        for &(name, is_code_pin) in unavailable {
+            if let Some(&id) = self.attr_ids.get(name)
+                && let Some(slot) = self.unavail_state.get_mut(id)
+            {
+                let next_state = if is_code_pin {
+                    UNAVAIL_CODE_PIN
+                } else {
+                    UNAVAIL_UNOBSERVED
+                };
+                if *slot == UNAVAIL_OK {
+                    self.touched_unavail.push(id);
+                }
+                if next_state > *slot {
+                    *slot = next_state;
+                }
+            }
+        }
+        if self.touched_unavail.is_empty() {
+            return;
+        }
+
+        self.bump_memo_gen();
+
+        let len = outcome.changes.len();
+        let mut write_idx: usize = 0;
+        for read_idx in 0..len {
+            let blocked_dep = outcome
+                .changes
+                .get(read_idx)
+                .and_then(|change| self.lookup_transition(&change.transition));
+            if let Some((dependency, code_pin)) = blocked_dep {
+                if let Some(slot) = outcome.changes.get_mut(read_idx) {
+                    let change = core::mem::replace(slot, Change::destroy(RequestQuantity::None));
+                    let blocked_attr = match change.reason {
+                        ChangeReason::Drift { attr } | ChangeReason::Replace { attr } => attr,
+                        _ => match change.transition {
+                            TransitionKey::Update(attr) => attr,
+                            _ => dependency.clone(),
+                        },
+                    };
+                    outcome.drift_blocked.push(DiffError::Attr {
+                        attr: blocked_attr,
+                        problem: AttrProblem::FollowedByUnavailable {
+                            dependency: dependency.clone(),
+                            code_pin,
+                        },
+                    });
+                }
+            } else {
+                if write_idx != read_idx {
+                    outcome.changes.swap(write_idx, read_idx);
+                }
+                write_idx = write_idx.saturating_add(1);
+            }
+        }
+        outcome.changes.truncate(write_idx);
+
+        for &id in &self.touched_unavail {
+            if let Some(slot) = self.unavail_state.get_mut(id) {
+                *slot = UNAVAIL_OK;
+            }
+        }
+        self.touched_unavail.clear();
+    }
+
+    fn direct_range(&self, transition: &TransitionKey) -> (usize, usize) {
+        match transition {
+            TransitionKey::Update(name) => self
+                .attr_ids
+                .get(name)
+                .and_then(|&id| self.update_ranges.get(id).copied())
+                .unwrap_or((0, 0)),
+            other => non_update_slot(other)
+                .and_then(|slot| self.non_update_ranges.get(slot).copied())
+                .unwrap_or((0, 0)),
+        }
+    }
+
+    fn lookup_transition(&mut self, transition: &TransitionKey) -> Option<(&'a AttrName, bool)> {
+        let (start, end) = self.direct_range(transition);
+        if start >= end {
+            return None;
+        }
+        let mut first_unobserved: Option<usize> = None;
+        let mut edge_idx = end;
+        while edge_idx > start {
+            edge_idx = edge_idx.saturating_sub(1);
+            let Some(&dep_id) = self.edges.get(edge_idx) else {
+                continue;
+            };
+            match self.eval_node(dep_id) {
+                MemoState::Done(Some((found, true))) => {
+                    return self.names.get(found).copied().map(|name| (name, true));
+                }
+                MemoState::Done(Some((found, false))) => {
+                    first_unobserved.get_or_insert(found);
+                }
+                MemoState::Done(None) => {}
+                MemoState::Visiting | MemoState::Cyclic => {
+                    return self.dfs_exact_range(start, end);
+                }
+            }
+        }
+        first_unobserved.and_then(|found| self.names.get(found).copied().map(|name| (name, false)))
+    }
+
+    fn eval_node(&mut self, start: usize) -> MemoState {
+        if let Some(cached) = self.memo_get(start) {
+            return cached;
+        }
+        let start_unavail = self.unavail_state.get(start).copied().unwrap_or(UNAVAIL_OK);
+        if start_unavail == UNAVAIL_CODE_PIN {
+            let done = MemoState::Done(Some((start, true)));
+            self.memo_set(start, done);
+            return done;
+        }
+
+        self.dfs_stack.clear();
+        self.memo_set(start, MemoState::Visiting);
+        let (_, start_end) = self.update_ranges.get(start).copied().unwrap_or((0, 0));
+        self.dfs_stack.push(MemoFrame {
+            node: start,
+            next_rev_idx: start_end,
+            best_unobserved: (start_unavail == UNAVAIL_UNOBSERVED).then_some(start),
+        });
+
+        let mut completed: Option<MemoState> = None;
+        loop {
+            while let Some(res) = completed {
+                let Some(parent) = self.dfs_stack.last_mut() else {
+                    return res;
+                };
+                match res {
+                    MemoState::Cyclic | MemoState::Visiting => {
+                        let node = parent.node;
+                        let _ = self.dfs_stack.pop();
+                        self.memo_set(node, MemoState::Cyclic);
+                        completed = Some(MemoState::Cyclic);
+                    }
+                    MemoState::Done(Some((dep, true))) => {
+                        let node = parent.node;
+                        let _ = self.dfs_stack.pop();
+                        let done = MemoState::Done(Some((dep, true)));
+                        self.memo_set(node, done);
+                        completed = Some(done);
+                    }
+                    MemoState::Done(Some((dep, false))) => {
+                        parent.best_unobserved.get_or_insert(dep);
+                        completed = None;
+                    }
+                    MemoState::Done(None) => {
+                        completed = None;
+                    }
+                }
+            }
+
+            let Some(&frame) = self.dfs_stack.last() else {
+                return MemoState::Done(None);
+            };
+            let (edge_start, _) = self
+                .update_ranges
+                .get(frame.node)
+                .copied()
+                .unwrap_or((0, 0));
+            if frame.next_rev_idx <= edge_start {
+                let _ = self.dfs_stack.pop();
+                let res = MemoState::Done(frame.best_unobserved.map(|dep| (dep, false)));
+                self.memo_set(frame.node, res);
+                completed = Some(res);
+                continue;
+            }
+
+            let edge_pos = frame.next_rev_idx.saturating_sub(1);
+            if let Some(top) = self.dfs_stack.last_mut() {
+                top.next_rev_idx = edge_pos;
+            }
+            let Some(&child) = self.edges.get(edge_pos) else {
+                continue;
+            };
+            if let Some(child_state) = self.memo_get(child) {
+                completed = Some(child_state);
+                continue;
+            }
+            let child_unavail = self.unavail_state.get(child).copied().unwrap_or(UNAVAIL_OK);
+            if child_unavail == UNAVAIL_CODE_PIN {
+                let done = MemoState::Done(Some((child, true)));
+                self.memo_set(child, done);
+                completed = Some(done);
+                continue;
+            }
+            self.memo_set(child, MemoState::Visiting);
+            let (_, child_end) = self.update_ranges.get(child).copied().unwrap_or((0, 0));
+            self.dfs_stack.push(MemoFrame {
+                node: child,
+                next_rev_idx: child_end,
+                best_unobserved: (child_unavail == UNAVAIL_UNOBSERVED).then_some(child),
+            });
+        }
+    }
+
+    fn dfs_exact_range(&mut self, start: usize, end: usize) -> Option<(&'a AttrName, bool)> {
+        self.bump_visited_gen();
+        let gen_id = self.visited_gen_cur;
+        self.exact_stack.clear();
+        if let Some(slice) = self.edges.get(start..end) {
+            self.exact_stack.extend_from_slice(slice);
+        }
+        let mut first_unobserved: Option<usize> = None;
+        while let Some(dep_id) = self.exact_stack.pop() {
+            let Some(vslot) = self.visited_gen.get_mut(dep_id) else {
+                continue;
+            };
+            if *vslot == gen_id {
+                continue;
+            }
+            *vslot = gen_id;
+
+            let state = self
+                .unavail_state
+                .get(dep_id)
+                .copied()
+                .unwrap_or(UNAVAIL_OK);
+            if state == UNAVAIL_CODE_PIN {
+                return self.names.get(dep_id).copied().map(|name| (name, true));
+            }
+            if state == UNAVAIL_UNOBSERVED {
+                first_unobserved.get_or_insert(dep_id);
+            }
+            if let Some(&(s, e)) = self.update_ranges.get(dep_id)
+                && s < e
+                && let Some(next_deps) = self.edges.get(s..e)
+            {
+                self.exact_stack.extend_from_slice(next_deps);
+            }
+        }
+        first_unobserved.and_then(|found| self.names.get(found).copied().map(|name| (name, false)))
+    }
+
+    fn bump_memo_gen(&mut self) {
+        if let Some(next) = self.memo_gen_cur.checked_add(1) {
+            self.memo_gen_cur = next;
+        } else {
+            self.memo_gen.fill(0);
+            self.memo_gen_cur = 1;
+        }
+    }
+
+    fn bump_visited_gen(&mut self) {
+        if let Some(next) = self.visited_gen_cur.checked_add(1) {
+            self.visited_gen_cur = next;
+        } else {
+            self.visited_gen.fill(0);
+            self.visited_gen_cur = 1;
+        }
+    }
+
+    fn memo_get(&self, node: usize) -> Option<MemoState> {
+        let gen_id = self.memo_gen.get(node).copied()?;
+        if gen_id == self.memo_gen_cur {
+            self.memo_val.get(node).copied()
+        } else {
+            None
+        }
+    }
+
+    fn memo_set(&mut self, node: usize, state: MemoState) {
+        if let Some(gen_slot) = self.memo_gen.get_mut(node) {
+            *gen_slot = self.memo_gen_cur;
+        }
+        if let Some(val_slot) = self.memo_val.get_mut(node) {
+            *val_slot = state;
+        }
+    }
 }
 
 /// The first identity attribute, in attribute order, whose observed value differs from the
@@ -792,6 +1136,303 @@ mod weights_drift_tests {
             weights_drift(&name, bps(1)?, &wide_declared, &wide_drifted),
             Ok(true)
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "unit tests combine ? propagation with assert_eq! diagnostics"
+)]
+mod followed_by_parity_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use hpm_execution_ir::model::{AttrName, ChangeReason, RequestQuantity, TransitionKey};
+
+    use super::{Change, FollowedByGraph, Outcome};
+    use crate::error::{AttrProblem, DiffError};
+
+    fn attr(name: &str) -> Result<AttrName, String> {
+        AttrName::new(name).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Verbatim reference implementation of the original `BTreeMap`/`BTreeSet` DFS filter.
+    fn reference_filter<'a>(
+        outcome: &mut Outcome,
+        followed_by: &'a BTreeMap<TransitionKey, Vec<AttrName>>,
+        unavailable: &BTreeMap<&AttrName, bool>,
+    ) {
+        let update_deps: BTreeMap<&'a AttrName, &'a [AttrName]> = followed_by
+            .iter()
+            .filter_map(|(key, deps)| match key {
+                TransitionKey::Update(name) => Some((name, deps.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let changes = core::mem::take(&mut outcome.changes);
+        let mut kept = Vec::with_capacity(changes.len());
+        for change in changes {
+            let mut visited: BTreeSet<&'a AttrName> = BTreeSet::new();
+            let mut stack: Vec<&'a AttrName> = followed_by
+                .get(&change.transition)
+                .map_or_default(|deps| deps.iter().collect());
+            let mut first_unobserved: Option<&'a AttrName> = None;
+            let mut found = None;
+            while let Some(dep) = stack.pop() {
+                if !visited.insert(dep) {
+                    continue;
+                }
+                if let Some(&is_code_pin) = unavailable.get(dep) {
+                    if is_code_pin {
+                        found = Some((dep, true));
+                        break;
+                    }
+                    first_unobserved.get_or_insert(dep);
+                }
+                if let Some(&next_deps) = update_deps.get(dep) {
+                    stack.extend(next_deps.iter());
+                }
+            }
+            if found.is_none() {
+                found = first_unobserved.map(|dep| (dep, false));
+            }
+            if let Some((dependency, code_pin)) = found {
+                let blocked_attr = match change.reason {
+                    ChangeReason::Drift { attr } | ChangeReason::Replace { attr } => attr,
+                    _ => match change.transition {
+                        TransitionKey::Update(attr) => attr,
+                        _ => dependency.clone(),
+                    },
+                };
+                outcome.drift_blocked.push(DiffError::Attr {
+                    attr: blocked_attr,
+                    problem: AttrProblem::FollowedByUnavailable {
+                        dependency: dependency.clone(),
+                        code_pin,
+                    },
+                });
+            } else {
+                kept.push(change);
+            }
+        }
+        outcome.changes = kept;
+    }
+
+    fn make_update_changes(attrs: &[AttrName]) -> Vec<Change> {
+        attrs
+            .iter()
+            .map(|a| Change {
+                transition: TransitionKey::Update(a.clone()),
+                reason: ChangeReason::Drift { attr: a.clone() },
+                quantity: RequestQuantity::None,
+            })
+            .collect()
+    }
+
+    fn make_all_changes(attrs: &[AttrName]) -> Vec<Change> {
+        let mut out = Vec::new();
+        if let Some(first) = attrs.first() {
+            out.push(Change {
+                transition: TransitionKey::Increase,
+                reason: ChangeReason::Drift {
+                    attr: first.clone(),
+                },
+                quantity: RequestQuantity::None,
+            });
+        }
+        out.push(Change::create(RequestQuantity::None));
+        out.push(Change::destroy(RequestQuantity::None));
+        out.extend(make_update_changes(attrs));
+        out
+    }
+
+    fn assert_parity(
+        graph: &mut FollowedByGraph<'_>,
+        followed_by: &BTreeMap<TransitionKey, Vec<AttrName>>,
+        unavailable_pairs: &[(&AttrName, bool)],
+        changes: &[Change],
+    ) {
+        let mut ref_outcome = Outcome {
+            changes: changes.to_vec(),
+            ..Outcome::default()
+        };
+        let mut opt_outcome = ref_outcome.clone();
+        let unavail_map: BTreeMap<&AttrName, bool> = unavailable_pairs.iter().copied().collect();
+        reference_filter(&mut ref_outcome, followed_by, &unavail_map);
+        graph.filter_unavailable(&mut opt_outcome, unavailable_pairs);
+        assert_eq!(opt_outcome, ref_outcome);
+    }
+
+    #[test]
+    fn cycles_diamonds_duplicate_edges_and_generation_wrap_match_reference_exactly()
+    -> Result<(), String> {
+        let names: Vec<AttrName> = (0..8)
+            .map(|i| attr(&format!("a{i}")))
+            .collect::<Result<_, _>>()?;
+        let a = |i: usize| -> Result<AttrName, String> {
+            names
+                .get(i)
+                .cloned()
+                .ok_or_else(|| "index out of bounds".to_owned())
+        };
+
+        // Mix of self-loop, 2-cycle, 3-cycle, diamond, duplicate deps, and non-Update roots.
+        let followed_by = BTreeMap::from([
+            (TransitionKey::Increase, vec![a(0)?, a(3)?, a(0)?]),
+            (TransitionKey::Create, vec![a(4)?]),
+            (TransitionKey::Destroy, vec![a(6)?, a(7)?]),
+            (TransitionKey::Update(a(0)?), vec![a(1)?, a(2)?]),
+            (TransitionKey::Update(a(1)?), vec![a(0)?, a(5)?]),
+            (TransitionKey::Update(a(2)?), vec![a(3)?, a(5)?, a(2)?]),
+            (TransitionKey::Update(a(3)?), vec![a(4)?, a(1)?]),
+            (TransitionKey::Update(a(4)?), vec![a(5)?, a(6)?]),
+            (TransitionKey::Update(a(5)?), vec![a(7)?]),
+            (TransitionKey::Update(a(6)?), vec![a(7)?]),
+        ]);
+
+        let mut graph = FollowedByGraph::build(&followed_by);
+        let changes = make_all_changes(&names);
+
+        // Multiple consecutive calls with shifting unavailable sets (tests state cleanup + reuse).
+        let unreferenced = attr("unrelated_attr")?;
+        let scenarios: [Vec<(&AttrName, bool)>; 6] = [
+            vec![(&unreferenced, true)],
+            vec![(names.get(7).ok_or("n7")?, false)],
+            vec![
+                (names.get(5).ok_or("n5")?, false),
+                (names.get(7).ok_or("n7")?, true),
+            ],
+            vec![
+                (names.get(1).ok_or("n1")?, false),
+                (names.get(6).ok_or("n6")?, true),
+                (names.get(2).ok_or("n2")?, false),
+            ],
+            vec![
+                (names.first().ok_or("n0")?, true),
+                (names.get(4).ok_or("n4")?, false),
+            ],
+            vec![(names.get(2).ok_or("n2")?, true)],
+        ];
+        for scen in &scenarios {
+            assert_parity(&mut graph, &followed_by, scen, &changes);
+        }
+
+        // Force u32::MAX generation wrap-around on both memo and visited counters.
+        graph.memo_gen_cur = u32::MAX;
+        graph.visited_gen_cur = u32::MAX;
+        for scen in &scenarios {
+            assert_parity(&mut graph, &followed_by, scen, &changes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn randomized_500_graphs_match_reference_verbatim() -> Result<(), String> {
+        let pool: Vec<AttrName> = (0..14)
+            .map(|i| attr(&format!("n{i:02}")))
+            .collect::<Result<_, _>>()?;
+        let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next_u64 = || -> u64 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        for trial in 0..500usize {
+            let n = usize::try_from(next_u64() % 11)
+                .unwrap_or(0)
+                .saturating_add(3);
+            let mut followed_by: BTreeMap<TransitionKey, Vec<AttrName>> = BTreeMap::new();
+            let dag_only = trial % 2 == 0;
+            for src in 0..n {
+                let deg = usize::try_from(next_u64() % 4).unwrap_or(0);
+                let mut deps = Vec::with_capacity(deg);
+                for _ in 0..deg {
+                    let dst = if dag_only && src.saturating_add(1) < n {
+                        let span = n.saturating_sub(src.saturating_add(1));
+                        src.saturating_add(1)
+                            .saturating_add(usize::try_from(next_u64()).unwrap_or(0) % span)
+                    } else {
+                        usize::try_from(next_u64()).unwrap_or(0) % n
+                    };
+                    if let Some(dname) = pool.get(dst) {
+                        deps.push(dname.clone());
+                    }
+                }
+                if !deps.is_empty()
+                    && let Some(sname) = pool.get(src)
+                {
+                    followed_by.insert(TransitionKey::Update(sname.clone()), deps);
+                }
+            }
+            // Add non-Update transition edges too
+            let inc_deg = usize::try_from(next_u64() % 3).unwrap_or(0);
+            let mut inc_deps = Vec::with_capacity(inc_deg);
+            for _ in 0..inc_deg {
+                let dst = usize::try_from(next_u64()).unwrap_or(0) % n;
+                if let Some(dname) = pool.get(dst) {
+                    inc_deps.push(dname.clone());
+                }
+            }
+            if !inc_deps.is_empty() {
+                followed_by.insert(TransitionKey::Increase, inc_deps);
+            }
+
+            let mut graph = FollowedByGraph::build(&followed_by);
+            let active_attrs = pool.get(..n).unwrap_or_default();
+            let changes = make_all_changes(active_attrs);
+
+            // Run 3 distinct unavailable masks on the same reused graph instance.
+            for _ in 0..3 {
+                let mut unavail = Vec::new();
+                for name in active_attrs {
+                    match next_u64() % 7 {
+                        0 => unavail.push((name, true)),
+                        1 | 2 => unavail.push((name, false)),
+                        _ => {}
+                    }
+                }
+                assert_parity(&mut graph, &followed_by, &unavail, &changes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deep_chain_2000_nodes_is_stack_safe_and_exact() -> Result<(), String> {
+        let len = 2_000usize;
+        let names: Vec<AttrName> = (0..len)
+            .map(|i| attr(&format!("d{i:04}")))
+            .collect::<Result<_, _>>()?;
+        let mut followed_by = BTreeMap::new();
+        for i in 0..len.saturating_sub(1) {
+            if let (Some(src), Some(dst)) = (names.get(i), names.get(i.saturating_add(1))) {
+                followed_by.insert(TransitionKey::Update(src.clone()), vec![dst.clone()]);
+            }
+        }
+        let mut graph = FollowedByGraph::build(&followed_by);
+        let tail = names.last().ok_or("empty chain")?;
+        let mut outcome = Outcome {
+            changes: make_update_changes(names.get(..len.saturating_sub(1)).unwrap_or_default()),
+            ..Outcome::default()
+        };
+        graph.filter_unavailable(&mut outcome, &[(tail, true)]);
+        assert_eq!(outcome.changes, Vec::new());
+        assert_eq!(outcome.drift_blocked.len(), len.saturating_sub(1));
+        assert!(outcome.drift_blocked.iter().all(|err| {
+            matches!(
+                err,
+                DiffError::Attr {
+                    problem: AttrProblem::FollowedByUnavailable {
+                        dependency,
+                        code_pin: true
+                    },
+                    ..
+                } if dependency == tail
+            )
+        }));
         Ok(())
     }
 }
