@@ -210,4 +210,77 @@ mod tests {
         ));
         assert_eq!(bad_var_err.exit_code_u8(), 7);
     }
+
+    #[test]
+    fn check_fails_closed_on_tampered_transitive_protocol_dependency() {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let contracts_dir = ws.path().join("contracts");
+        let protocols_dir = ws.path().join("protocols");
+        fs::create_dir_all(&contracts_dir).expect("mkdir contracts");
+        fs::create_dir_all(&protocols_dir).expect("mkdir protocols");
+        fs::write(
+            contracts_dir.join("manifest.toml"),
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\ncodehash_algorithm = \"keccak256\"\nverification_policy = \"strict\"\nstandards = []\ncontracts = []\n\n[verified_blocks]\n",
+        )
+        .expect("write contracts manifest");
+
+        let b_good = "# clean transitive dep\n";
+        let b_sha = hpm_protocols::hcl_modules::sha256_hex(b_good.as_bytes());
+        let a_good = format!(
+            "module \"b\" {{\n  source = \"protocols/b.hcl\"\n  sha256 = \"sha256:{b_sha}\"\n}}\n"
+        );
+        let a_sha = hpm_protocols::hcl_modules::sha256_hex(a_good.as_bytes());
+        fs::write(protocols_dir.join("a.hcl"), &a_good).expect("write a.hcl");
+        fs::write(protocols_dir.join("b.hcl"), "# tampered transitive dep\n").expect("write b.hcl");
+        fs::write(
+            protocols_dir.join("manifest.toml"),
+            format!(
+                r#"schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_a"
+kind = "protocol"
+path = "protocols/a.hcl"
+version = "1.0.0"
+sha256 = "{a_sha}"
+depends_on = ["protocols/b.hcl"]
+protocols = []
+
+[[modules]]
+id = "mod_b"
+kind = "archetype"
+path = "protocols/b.hcl"
+version = "1.0.0"
+sha256 = "{b_sha}"
+depends_on = []
+protocols = []
+"#
+            ),
+        )
+        .expect("write protocols manifest");
+
+        let strategy_file = ws.path().join("strategy.hcl");
+        fs::write(
+            &strategy_file,
+            format!(
+                "module \"a\" {{\n  source = \"protocols/a.hcl\"\n  sha256 = \"sha256:{a_sha}\"\n}}\n"
+            ),
+        )
+        .expect("write strategy.hcl");
+
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        let args = CheckArgs {
+            file: strategy_file,
+            vars: Vec::new(),
+            strict: false,
+            json: false,
+        };
+        let err = run(&args, Some(ws.path()), OutputFormat::Human, style)
+            .expect_err("tampered transitive dependency must fail closed");
+        assert!(
+            matches!(err, CliError::Compile { ref detail } if detail.contains("mod_b")),
+            "expected CliError::Compile naming tampered transitive mod_b, got: {err:?}"
+        );
+    }
 }

@@ -1514,4 +1514,145 @@ protocols = []
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end 3-hop transitive tamper, O_NOFOLLOW symlink, and eager full-load contrast test"
+    )]
+    fn load_for_strategy_source_fails_closed_on_deep_transitive_tamper_symlink_and_eager_verify() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hpm_ondemand_deep_sec_{nonce}"));
+        let proto_dir = base.join("protocols");
+        let sub_dir = proto_dir.join("sub");
+        let external_dir = base.join("external_escape");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let c_good = "# clean leaf c\n";
+        let c_sha = super::sha256_hex(c_good.as_bytes());
+        let b_good = format!(
+            "module \"c\" {{\n  source = \"protocols/sub/c.hcl\"\n  sha256 = \"sha256:{c_sha}\"\n}}\n"
+        );
+        let b_sha = super::sha256_hex(b_good.as_bytes());
+        let a_good = format!(
+            "module \"b\" {{\n  source = \"protocols/b.hcl\"\n  sha256 = \"sha256:{b_sha}\"\n}}\n"
+        );
+        let a_sha = super::sha256_hex(a_good.as_bytes());
+        let unimported_good = "# unimported module\n";
+        let unimported_sha = super::sha256_hex(unimported_good.as_bytes());
+
+        fs::write(proto_dir.join("a.hcl"), &a_good).unwrap();
+        fs::write(proto_dir.join("b.hcl"), &b_good).unwrap();
+        fs::write(sub_dir.join("c.hcl"), c_good).unwrap();
+        fs::write(proto_dir.join("unimported.hcl"), unimported_good).unwrap();
+        fs::write(
+            proto_dir.join("manifest.toml"),
+            format!(
+                r#"
+schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_a"
+kind = "protocol"
+path = "protocols/a.hcl"
+version = "1.0.0"
+sha256 = "{a_sha}"
+depends_on = ["protocols/b.hcl"]
+protocols = []
+
+[[modules]]
+id = "mod_b"
+kind = "protocol"
+path = "protocols/b.hcl"
+version = "1.0.0"
+sha256 = "{b_sha}"
+depends_on = ["protocols/sub/c.hcl"]
+protocols = []
+
+[[modules]]
+id = "mod_c"
+kind = "archetype"
+path = "protocols/sub/c.hcl"
+version = "1.0.0"
+sha256 = "{c_sha}"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "mod_unimported"
+kind = "archetype"
+path = "protocols/unimported.hcl"
+version = "1.0.0"
+sha256 = "{unimported_sha}"
+depends_on = []
+protocols = []
+"#
+            ),
+        )
+        .unwrap();
+
+        let strategy_importing_a = format!(
+            "module \"a\" {{\n  source = \"protocols/a.hcl\"\n  sha256 = \"sha256:{a_sha}\"\n}}\n"
+        );
+
+        // 1. Clean 3-hop transitive closure loads {a, b, sub/c} (3 modules, excluding unimported).
+        let loaded =
+            ProtocolModuleRegistry::load_for_strategy_source(&base, &strategy_importing_a).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert!(loaded.module_source("protocols/sub/c.hcl").is_some());
+        assert!(loaded.module_source("protocols/unimported.hcl").is_none());
+
+        // 2. Tampering the 2-hop transitive leaf `sub/c.hcl` MUST fail closed.
+        fs::write(sub_dir.join("c.hcl"), "# tampered leaf c\n").unwrap();
+        assert!(matches!(
+            ProtocolModuleRegistry::load_for_strategy_source(&base, &strategy_importing_a),
+            Err(ProtocolError::ProtocolModuleHashMismatch { ref module_id, .. }) if module_id == "mod_c"
+        ));
+
+        // 3. Replacing either the transitive leaf file OR its parent directory with a Unix symlink
+        //    pointing to identical valid SHA-256 bytes MUST fail closed via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let escaped_c = external_dir.join("c.hcl");
+            fs::write(&escaped_c, c_good).unwrap();
+            fs::remove_file(sub_dir.join("c.hcl")).unwrap();
+            symlink(&escaped_c, sub_dir.join("c.hcl")).unwrap();
+            assert!(matches!(
+                ProtocolModuleRegistry::load_for_strategy_source(&base, &strategy_importing_a),
+                Err(ProtocolError::ProtocolModuleIo { .. })
+            ));
+
+            fs::remove_dir_all(&sub_dir).unwrap();
+            symlink(&external_dir, &sub_dir).unwrap();
+            assert!(matches!(
+                ProtocolModuleRegistry::load_for_strategy_source(&base, &strategy_importing_a),
+                Err(ProtocolError::ProtocolModuleIo { .. })
+            ));
+
+            fs::remove_file(&sub_dir).unwrap();
+            fs::create_dir_all(&sub_dir).unwrap();
+        }
+        fs::write(sub_dir.join("c.hcl"), c_good).unwrap();
+
+        // 4. Tampering ONLY an unimported module allows on-demand loading of clean closure,
+        //    while eager `load_from_workspace` (backing `hpm protocols --verify` and
+        //    `xtask verify-protocols`) MUST still fail closed on the unimported module.
+        fs::write(proto_dir.join("unimported.hcl"), "# tampered unimported\n").unwrap();
+        let on_demand_ok =
+            ProtocolModuleRegistry::load_for_strategy_source(&base, &strategy_importing_a).unwrap();
+        assert_eq!(on_demand_ok.len(), 3);
+        assert!(matches!(
+            ProtocolModuleRegistry::load_from_workspace(&base),
+            Err(ProtocolError::ProtocolModuleHashMismatch { ref module_id, .. }) if module_id == "mod_unimported"
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
