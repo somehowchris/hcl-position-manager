@@ -830,6 +830,27 @@ pub fn bootstrap_pool_snapshot_from_mdbx(
     Ok((snapshot, hydrated))
 }
 
+enum DecodedBootstrapState {
+    UniV2 {
+        reserve0: u128,
+        reserve1: u128,
+    },
+    Clmm {
+        kind: PoolKindTag,
+        sqrt_price: U256,
+        tick: i32,
+        liquidity: u128,
+    },
+}
+
+struct PreparedBootstrapPool {
+    address: Address,
+    pool_kind: PoolKindTag,
+    record: DiscoveredEntityRecord,
+    init_liq: InitialLiquidity,
+    state: DecodedBootstrapState,
+}
+
 fn hydrate_specs_into_snapshot(
     snapshot: &mut PoolSnapshot,
     head_ref: BlockRef,
@@ -856,7 +877,6 @@ fn hydrate_specs_into_snapshot(
         None
     };
 
-    let mut hydrated_count: usize = 0;
     let mut scratch_delta = ReversibleBlockDelta {
         block_number: head_ref.number,
         block_hash: B256Bytes::from(head_ref.hash),
@@ -866,21 +886,235 @@ fn hydrate_specs_into_snapshot(
     };
     let mut scratch_touched = Vec::new();
 
-    for spec in specs {
-        if hydrate_single_bootstrap_pool(
+    if let [single] = specs {
+        let hydrated = hydrate_single_bootstrap_pool(
             snapshot,
             head_ref,
             reader,
             maybe_session.as_mut(),
-            spec,
+            single,
             &mut scratch_delta,
             &mut scratch_touched,
-        )? {
-            hydrated_count = hydrated_count.saturating_add(1);
+        )?;
+        snapshot.validate_invariants()?;
+        return Ok(usize::from(hydrated));
+    }
+
+    let mut prepared = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if let Some(item) =
+            prepare_bootstrap_pool(snapshot, head_ref, reader, maybe_session.as_mut(), spec)?
+        {
+            prepared.push(item);
         }
     }
 
+    let hydrated_count = materialize_prepared_bootstrap_pools(
+        snapshot,
+        &prepared,
+        &mut scratch_delta,
+        &mut scratch_touched,
+    )?;
+
     snapshot.validate_invariants()?;
+    Ok(hydrated_count)
+}
+
+fn prepare_bootstrap_pool(
+    snapshot: &PoolSnapshot,
+    head_ref: BlockRef,
+    reader: &CanonicalStateReader,
+    maybe_session: Option<&mut Evm2ReplaySession<'_, CanonicalStateReader>>,
+    spec: &BootstrapPoolSpec,
+) -> eyre::Result<Option<PreparedBootstrapPool>> {
+    let Some(acct) = reader.basic_account(spec.address)? else {
+        debug!(
+            target: "hpm::reth_mainnet::bootstrap",
+            pool = %spec.address,
+            block_number = head_ref.number,
+            "bootstrap pool not deployed at head block; skipping"
+        );
+        return Ok(None);
+    };
+    if acct.code_hash == KECCAK256_EMPTY || acct.code_hash.is_zero() {
+        return Ok(None);
+    }
+    // Reject EIP-7702 delegated EOAs (`0xef0100`) masquerading as pools (`E3034`).
+    if let Ok(code) = reader.code_by_hash(acct.code_hash)
+        && code.original_byte_slice().starts_with(&[0xef, 0x01, 0x00])
+    {
+        warn!(
+            target: "hpm::reth_mainnet::bootstrap",
+            pool = %spec.address,
+            "skipping EIP-7702 delegated account during MDBX pool bootstrap"
+        );
+        return Ok(None);
+    }
+    let [tok0, tok1] = spec.tokens;
+    if tok0 == tok1 {
+        return Ok(None);
+    }
+
+    let (init_liq, state) = match spec.pool_kind {
+        PoolKindTag::UniV2 => {
+            let slot8 = reader.storage_at(spec.address, U256::from(8u64))?;
+            let decoded = decode_univ2_slot8(slot8);
+            let init_liq = if decoded.reserve0 > 0 && decoded.reserve1 > 0 {
+                InitialLiquidity::NonZero
+            } else {
+                InitialLiquidity::Empty
+            };
+            (
+                init_liq,
+                DecodedBootstrapState::UniV2 {
+                    reserve0: decoded.reserve0,
+                    reserve1: decoded.reserve1,
+                },
+            )
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            let slot0_word = reader.storage_at(spec.address, U256::ZERO)?;
+            let decoded = decode_univ3_slot0(slot0_word);
+            let liq_word = reader.storage_at(spec.address, U256::from(4u64))?;
+            let liquidity = u128::try_from(liq_word & U256::from(u128::MAX)).unwrap_or(0);
+            let init_liq = if liquidity > 0 && !decoded.sqrt_price_x96.is_zero() {
+                InitialLiquidity::NonZero
+            } else {
+                InitialLiquidity::Empty
+            };
+            let sqrt_price = if decoded.sqrt_price_x96.is_zero() {
+                U256::from(1u128 << 96)
+            } else {
+                decoded.sqrt_price_x96
+            };
+            (
+                init_liq,
+                DecodedBootstrapState::Clmm {
+                    kind: spec.pool_kind,
+                    sqrt_price,
+                    tick: decoded.tick,
+                    liquidity,
+                },
+            )
+        }
+        _ => {
+            debug!(
+                target: "hpm::reth_mainnet::bootstrap",
+                pool = %spec.address,
+                kind = ?spec.pool_kind,
+                "skipping unsupported pool kind during live MDBX bootstrap"
+            );
+            return Ok(None);
+        }
+    };
+
+    let mut record = build_bootstrap_discovery_record(head_ref, acct.code_hash, spec);
+    if let Some(session) = maybe_session {
+        PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, &mut record, session);
+    }
+
+    Ok(Some(PreparedBootstrapPool {
+        address: spec.address,
+        pool_kind: spec.pool_kind,
+        record,
+        init_liq,
+        state,
+    }))
+}
+
+fn materialize_prepared_bootstrap_pools(
+    snapshot: &mut PoolSnapshot,
+    prepared: &[PreparedBootstrapPool],
+    scratch_delta: &mut ReversibleBlockDelta,
+    scratch_touched: &mut Vec<u32>,
+) -> eyre::Result<usize> {
+    if prepared.is_empty() {
+        return Ok(0);
+    }
+
+    let pre_existing_pools = snapshot.csr.num_pools;
+    let mut pool_addr_index = hpm_exex_indexer::build_pool_addr_index(snapshot);
+    let batch_refs: Vec<(&DiscoveredEntityRecord, Option<_>)> =
+        prepared.iter().map(|item| (&item.record, None)).collect();
+    let admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+        snapshot,
+        &batch_refs,
+        InitialLiquidity::NonZero,
+        &mut pool_addr_index,
+    )?;
+    if admitted.is_empty() {
+        return Ok(0);
+    }
+
+    let mut applied_newly_admitted = vec![false; admitted.len()];
+    let mut hydrated_count: usize = 0;
+
+    for item in prepared {
+        let Some(&(admitted_kind, row_idx, pid)) =
+            pool_addr_index.get(&AddressBytes::from(item.address))
+        else {
+            continue;
+        };
+        if admitted_kind != item.pool_kind {
+            continue;
+        }
+        let Some(new_offset) = pid.0.checked_sub(pre_existing_pools) else {
+            continue;
+        };
+        let Ok(slot_idx) = usize::try_from(new_offset) else {
+            continue;
+        };
+        let Some(applied_flag) = applied_newly_admitted.get_mut(slot_idx) else {
+            continue;
+        };
+        if *applied_flag {
+            continue;
+        }
+        *applied_flag = true;
+
+        if matches!(item.init_liq, InitialLiquidity::Empty) {
+            if let Ok(pid_us) = usize::try_from(pid.0)
+                && let Some(locator) = snapshot.csr.pool_locator.get_mut(pid_us)
+            {
+                locator.flags = hpm_pool_state::PoolFlags::new(
+                    locator.flags.bits() & !hpm_pool_state::PoolFlags::ACTIVE,
+                );
+            }
+            snapshot.bitmaps.active_pools.remove(pid.0);
+        }
+
+        match item.state {
+            DecodedBootstrapState::UniV2 { reserve0, reserve1 } => {
+                PoolSnapshotMutator::apply_univ2_reserves(
+                    snapshot,
+                    row_idx,
+                    reserve0,
+                    reserve1,
+                    scratch_delta,
+                    scratch_touched,
+                )?;
+            }
+            DecodedBootstrapState::Clmm {
+                kind,
+                sqrt_price,
+                tick,
+                liquidity,
+            } => {
+                PoolSnapshotMutator::apply_clmm_state(
+                    snapshot,
+                    kind,
+                    row_idx,
+                    sqrt_price,
+                    tick,
+                    liquidity,
+                    scratch_delta,
+                    scratch_touched,
+                )?;
+            }
+        }
+        hydrated_count = hydrated_count.saturating_add(1);
+    }
+
     Ok(hydrated_count)
 }
 
