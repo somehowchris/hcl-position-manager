@@ -2,8 +2,6 @@
 //! [`PostConditionCommitment`], the request's expected outputs and its health probes.
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::BTreeSet;
-
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use alloy_sol_types::SolCall;
 use hashbrown::{HashMap, HashSet};
@@ -446,8 +444,8 @@ fn collect_valid_preceding_snapshots(
     guard_frame: &CallFrame,
     guard_address: Address,
     trusted_guard_hash: B256,
-) -> BTreeSet<(Address, Address)> {
-    let mut valid_snapshots = BTreeSet::new();
+) -> HashSet<(Address, Address)> {
+    let mut valid_snapshots = HashSet::new();
     let Some(preceding) = call_frames.get(..guard_pos) else {
         return valid_snapshots;
     };
@@ -580,7 +578,7 @@ fn verify_guard_frame_calldata(
         }
         snaps
     } else {
-        BTreeSet::new()
+        HashSet::new()
     };
 
     // 4. Reconcile executed guard assertions against required expected outputs (using actual
@@ -644,16 +642,264 @@ fn lookup_pre_execution_balance(
 
 /// Fast-path cutoff for `FC-10` guard coverage checks: small bundles (`<= 8` expected outputs /
 /// health probes or decoded checks) use zero-allocation linear scans; larger multi-leg batches
-/// pre-index checks in `O(C)` for `O(E + C)` verification.
+/// pre-index checks in `O(C)` for `O(E + C)` (or `O((E + C) log K)` for multi-delta Pareto
+/// frontiers) verification.
 const FC10_INDEX_THRESHOLD: usize = 8;
 
-struct DeltaIndex {
-    heads: HashMap<(Address, Address), usize>,
-    nodes: Vec<(U256, U256, usize)>,
+/// Compact `entries` in-place to its exact Pareto-optimal suffix-maximum frontier:
+/// strictly increasing `baseline`, strictly decreasing `bound`.
+///
+/// For any `pre_balance`, `max { bound : (b, bound) in entries, b >= pre_balance }` equals the
+/// `bound` of the first element with `b >= pre_balance` in the compacted frontier.
+fn compact_pareto_frontier_in_place(entries: &mut Vec<(U256, U256)>) {
+    entries.sort_unstable();
+    let len = entries.len();
+    if len <= 1 {
+        return;
+    }
+    let mut write = len;
+    let mut running_max_bound = U256::ZERO;
+    let mut has_max = false;
+    for read in (0..len).rev() {
+        let Some(&(baseline, bound)) = entries.get(read) else {
+            break;
+        };
+        if !has_max || bound > running_max_bound {
+            write = write.saturating_sub(1);
+            if let Some(slot) = entries.get_mut(write) {
+                *slot = (baseline, bound);
+            }
+            running_max_bound = bound;
+            has_max = true;
+        }
+    }
+    if write > 0 {
+        entries.copy_within(write..len, 0);
+        entries.truncate(len.saturating_sub(write));
+    }
 }
 
-/// Pre-indexed view over [`DecodedGuardCall`] output checks for `O(1)` amortized coverage queries
-/// when both `expected_outputs` and the corresponding guard check slice exceed
+#[inline]
+fn frontier_covers(slice: &[(U256, U256)], pre_balance: U256, required_post: U256) -> bool {
+    if slice.len() == 1 {
+        return slice
+            .first()
+            .is_some_and(|&(b, m)| b >= pre_balance && m >= required_post);
+    }
+    let pos = slice.partition_point(|&(b, _)| b < pre_balance);
+    slice
+        .get(pos)
+        .is_some_and(|&(_, max_bound)| max_bound >= required_post)
+}
+
+/// Pre-indexed `(token, account)` delta coverage index backed by Pareto-optimal suffix-maximum
+/// frontiers queried in `O(1)` (single-delta pairs) or `O(log K)` (`partition_point` on multi-delta
+/// pairs), eliminating worst-case `O(E * C)` linked-list walks on same-pair delta chains.
+enum DeltaIndex {
+    Empty,
+    SingleKey {
+        key: (Address, Address),
+        frontier: Vec<(U256, U256)>,
+    },
+    MultiKey {
+        buckets: HashMap<(Address, Address), (usize, usize)>,
+        frontier: Vec<(U256, U256)>,
+    },
+}
+
+impl DeltaIndex {
+    fn build(balance_deltas: &[(Address, Address, U256, U256, U256)]) -> Self {
+        let mut valid_count = 0usize;
+        let mut first_key: Option<(Address, Address)> = None;
+        let mut all_same_key = true;
+
+        for &(tok, acct, baseline, min_inc, max_dec) in balance_deltas {
+            if !max_dec.is_zero() || min_inc.is_zero() || baseline.checked_add(min_inc).is_none() {
+                continue;
+            }
+            let key = (tok, acct);
+            match first_key {
+                None => {
+                    first_key = Some(key);
+                    valid_count = valid_count.saturating_add(1);
+                }
+                Some(prev) if prev != key => {
+                    all_same_key = false;
+                    break;
+                }
+                Some(_) => {
+                    valid_count = valid_count.saturating_add(1);
+                }
+            }
+        }
+
+        let Some(single_key) = first_key else {
+            return Self::Empty;
+        };
+
+        if all_same_key {
+            let mut frontier = Vec::with_capacity(valid_count);
+            for &(.., baseline, min_inc, max_dec) in balance_deltas {
+                if !max_dec.is_zero() || min_inc.is_zero() {
+                    continue;
+                }
+                if let Some(bound) = baseline.checked_add(min_inc) {
+                    frontier.push((baseline, bound));
+                }
+            }
+            compact_pareto_frontier_in_place(&mut frontier);
+            return Self::SingleKey {
+                key: single_key,
+                frontier,
+            };
+        }
+
+        Self::build_multi_key(balance_deltas)
+    }
+
+    fn build_multi_key(balance_deltas: &[(Address, Address, U256, U256, U256)]) -> Self {
+        let total_deltas = balance_deltas.len();
+        let mut buckets: HashMap<(Address, Address), (usize, usize)> =
+            HashMap::with_capacity(total_deltas);
+        let mut frontier: Vec<(U256, U256)> = Vec::with_capacity(total_deltas);
+        let mut group_keys: Vec<(Address, Address)> = Vec::new();
+        let mut overflow: Vec<(usize, U256, U256)> = Vec::new();
+
+        for &(tok, acct, baseline, min_inc, max_dec) in balance_deltas {
+            if !max_dec.is_zero() || min_inc.is_zero() {
+                continue;
+            }
+            let Some(bound) = baseline.checked_add(min_inc) else {
+                continue;
+            };
+            let key = (tok, acct);
+            match buckets.entry(key) {
+                hashbrown::hash_map::Entry::Vacant(vacant) => {
+                    let pos = frontier.len();
+                    frontier.push((baseline, bound));
+                    vacant.insert((pos, 1));
+                }
+                hashbrown::hash_map::Entry::Occupied(mut occupied) => {
+                    let (idx, len) = *occupied.get();
+                    if len == 1 {
+                        if let Some(slot) = frontier.get_mut(idx) {
+                            let (first_b, first_m) = *slot;
+                            if baseline >= first_b && bound >= first_m {
+                                *slot = (baseline, bound);
+                            } else if first_b >= baseline && first_m >= bound {
+                                // Strictly dominated by the existing single entry.
+                            } else {
+                                if overflow.is_empty() {
+                                    overflow.reserve(
+                                        total_deltas
+                                            .saturating_sub(frontier.len())
+                                            .saturating_add(2),
+                                    );
+                                }
+                                let gid = group_keys.len();
+                                group_keys.push(key);
+                                overflow.push((gid, first_b, first_m));
+                                overflow.push((gid, baseline, bound));
+                                *occupied.get_mut() = (gid, 0);
+                            }
+                        }
+                    } else {
+                        overflow.push((idx, baseline, bound));
+                    }
+                }
+            }
+        }
+
+        if !overflow.is_empty() {
+            Self::finalize_multi_key_overflow(
+                &mut buckets,
+                &mut frontier,
+                &group_keys,
+                &mut overflow,
+            );
+        }
+
+        Self::MultiKey { buckets, frontier }
+    }
+
+    fn finalize_multi_key_overflow(
+        buckets: &mut HashMap<(Address, Address), (usize, usize)>,
+        frontier: &mut Vec<(U256, U256)>,
+        group_keys: &[(Address, Address)],
+        overflow: &mut [(usize, U256, U256)],
+    ) {
+        // Sort by `(gid, baseline, bound)` ascending so each multi-delta key forms a contiguous
+        // run with equal baselines ordered ascending by `bound`.
+        overflow.sort_unstable();
+        let mut end = overflow.len();
+        while end > 0 {
+            let Some(&(gid, _, _)) = overflow.get(end.saturating_sub(1)) else {
+                break;
+            };
+            let mut start_run = end.saturating_sub(1);
+            while start_run > 0 {
+                if overflow
+                    .get(start_run.saturating_sub(1))
+                    .is_some_and(|&(g, _, _)| g == gid)
+                {
+                    start_run = start_run.saturating_sub(1);
+                } else {
+                    break;
+                }
+            }
+            let f_start = frontier.len();
+            let mut running_max_bound = U256::ZERO;
+            let mut has_max = false;
+            if let Some(run) = overflow.get(start_run..end) {
+                for &(_, baseline, bound) in run.iter().rev() {
+                    if !has_max || bound > running_max_bound {
+                        frontier.push((baseline, bound));
+                        running_max_bound = bound;
+                        has_max = true;
+                    }
+                }
+            }
+            let f_len = frontier.len().saturating_sub(f_start);
+            if let Some(slice) = frontier.get_mut(f_start..) {
+                slice.reverse();
+            }
+            if let Some(&key) = group_keys.get(gid) {
+                buckets.insert(key, (f_start, f_len));
+            }
+            end = start_run;
+        }
+    }
+
+    #[inline]
+    fn covers(
+        &self,
+        token_addr: Address,
+        recipient: Address,
+        pre_balance: U256,
+        required_post: U256,
+    ) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::SingleKey { key, frontier } => {
+                *key == (token_addr, recipient)
+                    && frontier_covers(frontier, pre_balance, required_post)
+            }
+            Self::MultiKey { buckets, frontier } => {
+                let Some(&(start, len)) = buckets.get(&(token_addr, recipient)) else {
+                    return false;
+                };
+                let end = start.saturating_add(len);
+                let Some(slice) = frontier.get(start..end) else {
+                    return false;
+                };
+                frontier_covers(slice, pre_balance, required_post)
+            }
+        }
+    }
+}
+
+/// Pre-indexed view over [`DecodedGuardCall`] output checks for `O(1)` / `O(log K)` coverage
+/// queries when both `expected_outputs` and the corresponding guard check slice exceed
 /// [`FC10_INDEX_THRESHOLD`].
 struct GuardOutputIndex {
     max_floor: Option<HashMap<(Address, Address), U256>>,
@@ -684,23 +930,7 @@ impl GuardOutputIndex {
 
         let deltas = (expected_count > FC10_INDEX_THRESHOLD
             && decoded.balance_deltas.len() > FC10_INDEX_THRESHOLD)
-            .then(|| {
-                let mut heads: HashMap<(Address, Address), usize> =
-                    HashMap::with_capacity(decoded.balance_deltas.len());
-                let mut nodes: Vec<(U256, U256, usize)> =
-                    Vec::with_capacity(decoded.balance_deltas.len());
-                for &(tok, acct, baseline, min_inc, max_dec) in &decoded.balance_deltas {
-                    if max_dec.is_zero()
-                        && !min_inc.is_zero()
-                        && let Some(bound) = baseline.checked_add(min_inc)
-                    {
-                        let node_idx = nodes.len();
-                        let prev = heads.insert((tok, acct), node_idx).unwrap_or(usize::MAX);
-                        nodes.push((baseline, bound, prev));
-                    }
-                }
-                DeltaIndex { heads, nodes }
-            });
+            .then(|| DeltaIndex::build(&decoded.balance_deltas));
 
         let max_snap_inc = (expected_count > FC10_INDEX_THRESHOLD
             && decoded.snapshot_balance_deltas.len() > FC10_INDEX_THRESHOLD)
@@ -775,27 +1005,14 @@ impl GuardOutputIndex {
                                 .is_some_and(|bound| bound >= required_post)
                     })
             },
-            |delta_idx| {
-                let mut cur = delta_idx
-                    .heads
-                    .get(&(token_addr, recipient))
-                    .copied()
-                    .unwrap_or(usize::MAX);
-                while let Some(&(baseline, bound, next)) = delta_idx.nodes.get(cur) {
-                    if baseline >= pre_balance && bound >= required_post {
-                        return true;
-                    }
-                    cur = next;
-                }
-                false
-            },
+            |delta_idx| delta_idx.covers(token_addr, recipient, pre_balance, required_post),
         )
     }
 
     fn snapshot_delta_covers(
         &self,
         decoded: &DecodedGuardCall,
-        valid_snapshots: &BTreeSet<(Address, Address)>,
+        valid_snapshots: &HashSet<(Address, Address)>,
         token_addr: Address,
         recipient: Address,
         min_gain: U256,
@@ -830,7 +1047,7 @@ impl GuardOutputIndex {
 )]
 fn verify_guard_coverage(
     decoded: &DecodedGuardCall,
-    valid_snapshots: &BTreeSet<(Address, Address)>,
+    valid_snapshots: &HashSet<(Address, Address)>,
     req: &SimulationRequest<'_>,
     chain_sim: &ChainSimulator,
     pre_views: &mut LazyPreViewSession<'_>,
@@ -1483,7 +1700,7 @@ source_repo = "test"
     )]
     fn reference_verify_guard_coverage(
         decoded: &super::DecodedGuardCall,
-        valid_snapshots: &std::collections::BTreeSet<(Address, Address)>,
+        valid_snapshots: &hashbrown::HashSet<(Address, Address)>,
         req: &super::SimulationRequest<'_>,
         observed: &super::ObservedStates,
     ) -> Vec<String> {
@@ -1658,7 +1875,7 @@ source_repo = "test"
             let mut pre_eth = BTreeMap::new();
             let mut pre_erc20 = BTreeMap::new();
             let mut expected_outputs = Vec::with_capacity(count);
-            let mut valid_snapshots = BTreeSet::new();
+            let mut valid_snapshots = hashbrown::HashSet::new();
             let mut balance_floors = Vec::new();
             let mut balance_deltas = Vec::new();
             let mut snapshot_balance_deltas = Vec::new();
@@ -1893,6 +2110,232 @@ source_repo = "test"
                 actual_failures, expected_failures,
                 "FC-10 coverage failure vector mismatch at count={count}"
             );
+        }
+    }
+
+    fn linear_delta_oracle(
+        deltas: &[(
+            Address,
+            Address,
+            alloy_primitives::U256,
+            alloy_primitives::U256,
+            alloy_primitives::U256,
+        )],
+        tok: Address,
+        acct: Address,
+        pre: alloy_primitives::U256,
+        req: alloy_primitives::U256,
+    ) -> bool {
+        deltas.iter().any(|&(t, a, base, inc, dec)| {
+            t == tok
+                && a == acct
+                && dec.is_zero()
+                && !inc.is_zero()
+                && base >= pre
+                && base.checked_add(inc).is_some_and(|bound| bound >= req)
+        })
+    }
+
+    #[test]
+    fn delta_pareto_frontier_matches_linear_oracle_across_adversarial_edge_cases() {
+        use alloy_primitives::U256;
+
+        let (tok_a, tok_b, tok_c, acct) = (
+            synthetic_addr(1),
+            synthetic_addr(2),
+            synthetic_addr(3),
+            synthetic_addr(99),
+        );
+        let u = U256::from;
+        let deltas = vec![
+            // Invalid entries ignored identically to linear oracle (zero inc, max_dec > 0, overflow)
+            (tok_a, acct, U256::ZERO, U256::ZERO, U256::ZERO),
+            (tok_a, acct, u(500u64), u(1_000u64), u(1u64)),
+            (tok_a, acct, U256::MAX, u(1u64), U256::ZERO),
+            (
+                tok_a,
+                acct,
+                U256::MAX.saturating_sub(u(5u64)),
+                u(6u64),
+                U256::ZERO,
+            ),
+            // Non-dominated staircase + duplicate baselines + dominated noise + exact U256::MAX bound
+            (tok_a, acct, U256::ZERO, u(1_000u64), U256::ZERO),
+            (tok_a, acct, U256::ZERO, u(1_500u64), U256::ZERO),
+            (tok_a, acct, u(100u64), u(500u64), U256::ZERO),
+            (tok_a, acct, u(100u64), u(1_200u64), U256::ZERO),
+            (tok_a, acct, u(100u64), u(1_200u64), U256::ZERO),
+            (tok_a, acct, u(300u64), u(700u64), U256::ZERO),
+            (tok_a, acct, u(250u64), u(700u64), U256::ZERO),
+            (tok_a, acct, u(600u64), u(100u64), U256::ZERO),
+            (
+                tok_a,
+                acct,
+                U256::MAX.saturating_sub(u(10u64)),
+                u(10u64),
+                U256::ZERO,
+            ),
+            // tok_b: spills to overflow frontier then collapses to 1 dominating entry
+            (tok_b, acct, u(10u64), u(500u64), U256::ZERO),
+            (tok_b, acct, u(100u64), u(100u64), U256::ZERO),
+            (tok_b, acct, u(200u64), u(600u64), U256::ZERO),
+            // tok_c: monotonically dominating chain (stays single-slot)
+            (tok_c, acct, u(10u64), u(5u64), U256::ZERO),
+            (tok_c, acct, u(20u64), u(10u64), U256::ZERO),
+            (tok_c, acct, u(15u64), u(10u64), U256::ZERO),
+        ];
+
+        let idx = super::DeltaIndex::build(&deltas);
+        let baselines = [
+            U256::ZERO,
+            u(1u64),
+            u(10u64),
+            u(99u64),
+            u(100u64),
+            u(101u64),
+            u(200u64),
+            u(201u64),
+            u(250u64),
+            u(300u64),
+            u(600u64),
+            u(601u64),
+            U256::MAX.saturating_sub(u(11u64)),
+            U256::MAX.saturating_sub(u(10u64)),
+            U256::MAX.saturating_sub(u(9u64)),
+            U256::MAX,
+        ];
+        let bounds = [
+            U256::ZERO,
+            u(1u64),
+            u(30u64),
+            u(200u64),
+            u(510u64),
+            u(700u64),
+            u(800u64),
+            u(801u64),
+            u(1_000u64),
+            u(1_300u64),
+            u(1_500u64),
+            u(1_501u64),
+            U256::MAX.saturating_sub(u(1u64)),
+            U256::MAX,
+        ];
+        for tok in [tok_a, tok_b, tok_c, synthetic_addr(404)] {
+            for &pre in &baselines {
+                for &req in &bounds {
+                    assert_eq!(
+                        idx.covers(tok, acct, pre, req),
+                        linear_delta_oracle(&deltas, tok, acct, pre, req),
+                        "DeltaIndex Pareto parity mismatch for tok={tok}, pre={pre}, req={req}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delta_pareto_frontier_handles_empty_and_single_key_staircase() {
+        use alloy_primitives::U256;
+
+        let (tok, tok2, acct) = (synthetic_addr(7), synthetic_addr(9), synthetic_addr(8));
+        let all_invalid = vec![
+            (tok, acct, U256::from(100u64), U256::ZERO, U256::ZERO),
+            (
+                tok,
+                acct,
+                U256::from(100u64),
+                U256::from(50u64),
+                U256::from(1u64),
+            ),
+            (tok, acct, U256::MAX, U256::from(1u64), U256::ZERO),
+        ];
+        assert!(!super::DeltaIndex::build(&all_invalid).covers(tok, acct, U256::ZERO, U256::ZERO));
+
+        let n = 512usize;
+        let deltas: Vec<_> = (0..n)
+            .map(|i| {
+                let i_u64 = u64::try_from(i).unwrap_or(0);
+                let rem = u64::try_from(n.saturating_sub(i)).unwrap_or(0);
+                let base = U256::from(i_u64.saturating_mul(100));
+                let inc = if i.rem_euclid(3) == 0 {
+                    U256::from(rem.saturating_mul(150).saturating_add(10))
+                } else {
+                    U256::from(25u64)
+                };
+                (tok, acct, base, inc, U256::ZERO)
+            })
+            .collect();
+        let decoded = super::DecodedGuardCall {
+            min_output_check_count: u32::try_from(n).unwrap_or(u32::MAX),
+            health_check_count: 0,
+            codehash_pin_count: 0,
+            deadline: None,
+            balance_floors: Vec::new(),
+            balance_deltas: deltas.clone(),
+            snapshot_max_spends: Vec::new(),
+            snapshot_balance_deltas: Vec::new(),
+            uses_snapshot: false,
+            aave_checks: Vec::new(),
+            compound_checks: Vec::new(),
+        };
+        let index = super::GuardOutputIndex::build(&decoded, n);
+        assert!(index.deltas.is_some());
+        for q in (0..n).step_by(7) {
+            let pre = U256::from(
+                u64::try_from(q)
+                    .unwrap_or(0)
+                    .saturating_mul(100)
+                    .saturating_add(50),
+            );
+            for offset in [0u64, 1, 200, 100_000] {
+                let req = pre.saturating_add(U256::from(offset));
+                assert_eq!(
+                    index.delta_covers(&decoded, tok, acct, pre, req),
+                    linear_delta_oracle(&deltas, tok, acct, pre, req),
+                    "single-key staircase mismatch at q={q}, offset={offset}"
+                );
+            }
+        }
+        assert!(!index.delta_covers(&decoded, tok2, acct, U256::ZERO, U256::from(1u64)));
+    }
+
+    #[test]
+    fn delta_pareto_frontier_handles_multi_key_overflow_staircases() {
+        use alloy_primitives::U256;
+
+        let (tok, tok2, acct) = (synthetic_addr(7), synthetic_addr(9), synthetic_addr(8));
+        let mut multi_deltas = Vec::with_capacity(512);
+        for i in 0..256usize {
+            let i_u64 = u64::try_from(i).unwrap_or(0);
+            let rem = u64::try_from(256usize.saturating_sub(i)).unwrap_or(0);
+            multi_deltas.push((
+                tok,
+                acct,
+                U256::from(i_u64.saturating_mul(100)),
+                U256::from(rem.saturating_mul(140).saturating_add(10)),
+                U256::ZERO,
+            ));
+            multi_deltas.push((
+                tok2,
+                acct,
+                U256::from(i_u64.saturating_mul(80)),
+                U256::from(rem.saturating_mul(120).saturating_add(5)),
+                U256::ZERO,
+            ));
+        }
+        let multi_idx = super::DeltaIndex::build(&multi_deltas);
+        for check_tok in [tok, tok2] {
+            for q in (0..256usize).step_by(9) {
+                let pre = U256::from(u64::try_from(q).unwrap_or(0).saturating_mul(90));
+                for req_delta in [1u64, 500, 15_000, 40_000] {
+                    let req = pre.saturating_add(U256::from(req_delta));
+                    assert_eq!(
+                        multi_idx.covers(check_tok, acct, pre, req),
+                        linear_delta_oracle(&multi_deltas, check_tok, acct, pre, req),
+                        "multi-key staircase mismatch for tok={check_tok}, q={q}, req_delta={req_delta}"
+                    );
+                }
+            }
         }
     }
 }
