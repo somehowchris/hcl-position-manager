@@ -4273,6 +4273,151 @@ mod tests {
             .expect("push edge");
     }
 
+    /// Verbatim `origin/main` owned `BridgeInfo` for the independent O(B^2) differential oracle.
+    struct RefBridgeInfo {
+        source_chain: Chain,
+        dest_chain: Chain,
+        asset_in: AssetId,
+        asset_out: AssetId,
+        amount: u128,
+        min_dest_amount: u128,
+        sender: Address,
+        executor: Address,
+        entitlement_count: usize,
+        position_id: PositionId,
+    }
+
+    fn extract_bridge_info_reference(arena: &FlowDagArena, idx: GraphIdx) -> Option<RefBridgeInfo> {
+        let node = arena.get(idx)?;
+        if !node.is_active() {
+            return None;
+        }
+        let FlowNodePayload::BridgeLeg {
+            source_chain,
+            dest_chain,
+            asset_in,
+            asset_out,
+            amount,
+            min_dest_amount,
+            amount_resolution: AmountResolution::Resolved,
+            ..
+        } = &node.payload
+        else {
+            return None;
+        };
+        let position_id = node
+            .position_id
+            .clone()
+            .or_else(|| PositionId::new(format!("bridge_{}", idx.0)).ok())?;
+        Some(RefBridgeInfo {
+            source_chain: *source_chain,
+            dest_chain: *dest_chain,
+            asset_in: *asset_in,
+            asset_out: *asset_out,
+            amount: *amount,
+            min_dest_amount: *min_dest_amount,
+            sender: node.sender,
+            executor: node.executor,
+            entitlement_count: node.entitlements.len(),
+            position_id,
+        })
+    }
+
+    fn bridge_pair_is_cancellable_reference(a: &RefBridgeInfo, b: &RefBridgeInfo) -> bool {
+        a.amount > 0
+            && b.amount > 0
+            && a.entitlement_count == 0
+            && b.entitlement_count == 0
+            && a.sender == b.sender
+            && a.executor == b.executor
+            && a.source_chain == b.dest_chain
+            && a.dest_chain == b.source_chain
+            && a.asset_in == b.asset_out
+            && a.asset_out == b.asset_in
+            && a.min_dest_amount <= a.amount
+            && b.min_dest_amount <= b.amount
+    }
+
+    fn bridge_residual_floor_reference(leg: &RefBridgeInfo, remaining: u128) -> Option<u128> {
+        if remaining == 0 {
+            return Some(0);
+        }
+        let fee = leg.amount.checked_sub(leg.min_dest_amount)?;
+        remaining.checked_sub(fee).filter(|&floor| floor > 0)
+    }
+
+    fn try_cancel_bridge_pair_reference(
+        arena: &mut FlowDagArena,
+        idx_a: GraphIdx,
+        idx_b: GraphIdx,
+        leg_a: &RefBridgeInfo,
+        leg_b: &RefBridgeInfo,
+        acc: &mut OptimizationAccumulator,
+    ) -> Result<Option<u128>, FlowGraphError> {
+        let net_res = net_opposing_flows(leg_a.amount, leg_b.amount);
+        if net_res.netted == 0 {
+            return Ok(None);
+        }
+        let rem_a = net_res.remaining_supply;
+        let rem_b = net_res.remaining_demand;
+        let (Some(residual_floor_a), Some(residual_floor_b)) = (
+            bridge_residual_floor_reference(leg_a, rem_a),
+            bridge_residual_floor_reference(leg_b, rem_b),
+        ) else {
+            return Ok(None);
+        };
+        let Some(delivered_on_a) = net_res.netted.checked_add(residual_floor_b) else {
+            return Err(FlowGraphError::CapacityExceeded);
+        };
+        let Some(delivered_on_b) = net_res.netted.checked_add(residual_floor_a) else {
+            return Err(FlowGraphError::CapacityExceeded);
+        };
+        if delivered_on_a < leg_b.min_dest_amount
+            || delivered_on_a > leg_b.amount
+            || delivered_on_b < leg_a.min_dest_amount
+            || delivered_on_b > leg_a.amount
+        {
+            return Ok(None);
+        }
+
+        let witness_a = build_and_verify_bridge_chain_witness(&BridgeChainWitnessSpec {
+            chain: leg_a.source_chain,
+            asset: leg_a.asset_in,
+            supplier_node: idx_a,
+            consumer_node: idx_b,
+            supplier_position: &leg_a.position_id,
+            consumer_position: &leg_b.position_id,
+            supply_amt: leg_a.amount,
+            demand_amt: leg_b.amount,
+            netted: net_res.netted,
+            rem_supply: rem_a,
+            rem_demand: rem_b,
+            delivered_dest: delivered_on_a,
+            min_dest: leg_b.min_dest_amount,
+        })?;
+        let witness_b = build_and_verify_bridge_chain_witness(&BridgeChainWitnessSpec {
+            chain: leg_a.dest_chain,
+            asset: leg_a.asset_out,
+            supplier_node: idx_b,
+            consumer_node: idx_a,
+            supplier_position: &leg_b.position_id,
+            consumer_position: &leg_a.position_id,
+            supply_amt: leg_b.amount,
+            demand_amt: leg_a.amount,
+            netted: net_res.netted,
+            rem_supply: rem_b,
+            rem_demand: rem_a,
+            delivered_dest: delivered_on_b,
+            min_dest: leg_a.min_dest_amount,
+        })?;
+
+        acc.rewrite_witnesses.push(witness_a);
+        acc.rewrite_witnesses.push(witness_b);
+        update_bridge_residual(arena, idx_a, rem_a, residual_floor_a, acc);
+        update_bridge_residual(arena, idx_b, rem_b, residual_floor_b, acc);
+        Ok(Some(net_res.netted))
+    }
+
     /// Reference naive O(B^2) Pass 5A-1 matching the original unbucketed loop verbatim.
     fn eliminate_round_trip_bridges_reference(
         arena: &mut FlowDagArena,
@@ -4317,20 +4462,19 @@ mod tests {
                 if b1 == b2 || !same_custody_domain(arena, b1, b2) {
                     continue;
                 }
-                let Some(leg1) = extract_bridge_info(arena, b1) else {
+                let Some(leg1) = extract_bridge_info_reference(arena, b1) else {
                     continue;
                 };
-                let Some(leg2) = extract_bridge_info(arena, b2) else {
+                let Some(leg2) = extract_bridge_info_reference(arena, b2) else {
                     continue;
                 };
-                if !bridge_pair_is_cancellable(&leg1, &leg2)
+                if !bridge_pair_is_cancellable_reference(&leg1, &leg2)
                     || !scratch.has_path(&out_adj, b1_i, b2_i)
                     || scratch.has_intervening_write(arena, &out_adj, &in_adj, b1_i, b2_i)
                 {
                     continue;
                 }
-                let _ =
-                    try_cancel_bridge_pair(arena, b1, b2, BridgeCancellationMode::RoundTrip, acc)?;
+                let _ = try_cancel_bridge_pair_reference(arena, b1, b2, &leg1, &leg2, acc)?;
             }
         }
         Ok(())
@@ -4436,22 +4580,26 @@ mod tests {
                     if !same_custody_domain(arena, f_idx, r_idx) {
                         continue;
                     }
-                    let Some(f_info) = extract_bridge_info(arena, f_idx) else {
+                    let Some(f_info) = extract_bridge_info_reference(arena, f_idx) else {
                         continue;
                     };
-                    let Some(r_info) = extract_bridge_info(arena, r_idx) else {
+                    let Some(r_info) = extract_bridge_info_reference(arena, r_idx) else {
                         continue;
                     };
-                    if !bridge_pair_is_cancellable(&f_info, &r_info) {
+                    if !bridge_pair_is_cancellable_reference(&f_info, &r_info) {
                         continue;
                     }
-                    let _ = try_cancel_bridge_pair(
-                        arena,
-                        f_idx,
-                        r_idx,
-                        BridgeCancellationMode::Bidirectional,
-                        acc,
-                    )?;
+                    if let Some(netted) = try_cancel_bridge_pair_reference(
+                        arena, f_idx, r_idx, &f_info, &r_info, acc,
+                    )? {
+                        acc.netted_flows.push(NettedFlowRecord {
+                            chain: f_info.source_chain,
+                            asset: f_info.asset_in,
+                            netted_amount_raw: netted.to_string(),
+                            supplier_position: f_info.position_id,
+                            consumer_position: r_info.position_id,
+                        });
+                    }
                 }
             }
         }
@@ -4471,6 +4619,69 @@ mod tests {
         Ok(topo)
     }
 
+    fn pass5_output_blake3_digest(
+        topo: &[GraphIdx],
+        acc: &OptimizationAccumulator,
+        arena: &FlowDagArena,
+    ) -> B256 {
+        let mut w = CanonicalWriter::new("hpm.flow.pass5.diff_oracle.v1");
+        w.write_len(topo.len());
+        for &idx in topo {
+            w.write_u32(idx.0);
+        }
+        w.write_u32(acc.eliminated_bridges_count);
+        w.write_u64(acc.estimated_gas_saved_units);
+        w.write_bytes(&serde_json::to_vec(&acc.diagnostics).expect("serialize diagnostics"));
+        w.write_bytes(
+            &serde_json::to_vec(&acc.rewrite_witnesses).expect("serialize rewrite_witnesses"),
+        );
+        w.write_bytes(&serde_json::to_vec(&acc.netted_flows).expect("serialize netted_flows"));
+        w.write_bytes(&serde_json::to_vec(&acc.atomic_bundles).expect("serialize atomic_bundles"));
+        w.write_bytes(
+            &serde_json::to_vec(&acc.planned_bundles).expect("serialize planned_bundles"),
+        );
+        w.write_bytes(
+            &serde_json::to_vec(&acc.async_boundaries).expect("serialize async_boundaries"),
+        );
+        w.write_bytes(
+            &serde_json::to_vec(&acc.pre_async_decisions).expect("serialize pre_async_decisions"),
+        );
+        w.write_len(arena.vertices().len());
+        for v in arena.vertices() {
+            w.write_u32(v.idx.0);
+            w.write_bytes(&serde_json::to_vec(&v.state).expect("serialize state"));
+            w.write_u16(v.wave);
+            w.write_u8(u8::from(v.produced_boundary.is_some()));
+            if let Some(pb) = v.produced_boundary {
+                w.write_u32(pb.0);
+            }
+            w.write_len(v.required_boundaries.len());
+            for &rb in &v.required_boundaries {
+                w.write_u32(rb.0);
+            }
+            w.write_bytes(&serde_json::to_vec(&v.availability).expect("serialize availability"));
+            if let FlowNodePayload::BridgeLeg {
+                amount,
+                min_dest_amount,
+                ..
+            } = v.payload
+            {
+                w.write_u8(1);
+                w.write_u128(amount);
+                w.write_u128(min_dest_amount);
+            } else {
+                w.write_u8(0);
+            }
+        }
+        w.write_len(arena.edges().len());
+        for e in arena.edges() {
+            w.write_u32(e.from.0);
+            w.write_u32(e.to.0);
+            w.write_bytes(&serde_json::to_vec(&e.kind).expect("serialize edge kind"));
+        }
+        w.finalize()
+    }
+
     fn assert_pass5_matches_reference(label: &str, arena: &FlowDagArena, cfg: &FlowPlannerConfig) {
         let mut opt_arena = arena.clone();
         let mut opt_acc = OptimizationAccumulator::default();
@@ -4481,6 +4692,13 @@ mod tests {
         let mut ref_acc = OptimizationAccumulator::default();
         let ref_topo = run_pass5_reference(&mut ref_arena, cfg, &mut ref_acc)
             .expect("reference Pass 5 succeeds");
+
+        let opt_digest = pass5_output_blake3_digest(&opt_topo, &opt_acc, &opt_arena);
+        let ref_digest = pass5_output_blake3_digest(&ref_topo, &ref_acc, &ref_arena);
+        assert_eq!(
+            opt_digest, ref_digest,
+            "{label}: canonical BLAKE3 digest must match reference verbatim"
+        );
 
         assert_eq!(
             opt_topo, ref_topo,
@@ -5401,6 +5619,350 @@ mod tests {
         assert_eq!(
             p1.response.optimization_summary.eliminated_bridges_count,
             36
+        );
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        const fn new(seed: u64) -> Self {
+            Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+        }
+
+        const fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn next_usize(&mut self, bound: usize) -> usize {
+            if bound <= 1 {
+                return 0;
+            }
+            let bound_u64 = u64::try_from(bound).unwrap_or(u64::MAX);
+            usize::try_from(self.next_u64() % bound_u64).unwrap_or(0)
+        }
+
+        fn pick<T: Copy>(&mut self, slice: &[T]) -> T {
+            let idx = self.next_usize(slice.len());
+            slice.get(idx).copied().expect("non-empty slice")
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "600-seed randomized differential oracle exercising all Pass 5 round-trip, bidirectional, fee, custody, and ordering edge cases"
+    )]
+    fn randomized_600_multichain_bridge_dags_exact_blake3_and_structural_parity() {
+        let chains = [
+            Chain::EthereumMainnet,
+            Chain::Base,
+            Chain::ArbitrumOne,
+            Chain::Optimism,
+        ];
+        let owners = [Address::repeat_byte(0x11), Address::repeat_byte(0x22)];
+        let executors = [Address::repeat_byte(0x33), Address::repeat_byte(0x44)];
+        let protocols = [
+            ProtocolId::AcrossV3,
+            ProtocolId::CctpV2,
+            ProtocolId::StargateV2,
+        ];
+        let base_usdc = AssetId::erc20(Chain::Base, test_token(1));
+
+        let mut total_round_trip_witnesses: usize = 0;
+        let mut total_bidirectional_flows: usize = 0;
+        let mut total_partial_cancellations: usize = 0;
+        let mut total_reverse_idx_cancellations: usize = 0;
+        let mut total_synthetic_position_witnesses: usize = 0;
+        let mut total_surviving_bridges: usize = 0;
+
+        for seed in 0u64..600 {
+            let mut rng =
+                SplitMix64::new(seed.wrapping_mul(0xD1B5_4A32_D192_ED03).wrapping_add(17));
+            let mode = seed % 6;
+            let node_count = 6 + rng.next_usize(19); // 6..=24 vertices
+
+            // Pick a small active chain/token subspace per seed to drive high reciprocal collision rates.
+            let active_chains = 2 + rng.next_usize(3); // 2..=4 chains
+            let token_pool = 1 + rng.next_usize(2); // 1..=2 token families
+
+            // Build vertex specifications first, then shuffle topological rank vs GraphIdx order
+            // so DAG edges go BOTH forward (u < v) and backward (u > v) in GraphIdx order.
+            let mut topo_perm: Vec<usize> = (0..node_count).collect();
+            for i in (1..node_count).rev() {
+                let j = rng.next_usize(i + 1);
+                topo_perm.swap(i, j);
+            }
+            let mut rank_of = vec![0usize; node_count];
+            for (rank, &node) in topo_perm.iter().enumerate() {
+                if let Some(slot) = rank_of.get_mut(node) {
+                    *slot = rank;
+                }
+            }
+
+            let mut arena = FlowDagArena::with_capacity(node_count, node_count * 2);
+            let mut preassigned_boundaries: Vec<BoundaryId> = Vec::new();
+
+            for i in 0..node_count {
+                let is_non_bridge = mode != 3 && rng.next_usize(100) < 22;
+                let owner = rng.pick(&owners);
+                let sender = if rng.next_usize(100) < 85 {
+                    owner
+                } else {
+                    rng.pick(&owners)
+                };
+                let executor = if rng.next_usize(100) < 85 {
+                    executors[0]
+                } else {
+                    executors[1]
+                };
+
+                let active_chain_slice =
+                    chains.get(..active_chains).expect("active_chains in range");
+
+                if is_non_bridge {
+                    let chain = rng.pick(active_chain_slice);
+                    let kind = match rng.next_usize(3) {
+                        0 => FlowNodeKind::CompilePure,
+                        1 => FlowNodeKind::Deposit,
+                        _ => FlowNodeKind::ConvexSwap,
+                    };
+                    let mut v = make_test_node_vertex(format!("n_{seed}_{i}"), kind, chain, owner);
+                    v.sender = sender;
+                    v.executor = executor;
+                    if rng.next_usize(100) < 12 {
+                        v.state = NodeStateDto::OptimizedAway;
+                    }
+                    if let Some(&b_id) = preassigned_boundaries.last()
+                        && rng.next_usize(100) < 35
+                    {
+                        v.required_boundaries.push(b_id);
+                        v.availability = Availability::AfterReceipt(b_id);
+                    }
+                    let _ = arena.push_vertex(v).expect("push non-bridge");
+                    continue;
+                }
+
+                // Choose (src, dst) pair: mode 1 forces alternating A->B / B->A along topo rank,
+                // mode 2 injects degenerate same-chain same-asset legs, others pick randomly.
+                let (src_chain, dst_chain, tok_seed) = if mode == 1 {
+                    let r = rank_of.get(i).copied().unwrap_or(0);
+                    if r % 2 == 0 {
+                        (chains[0], chains[1], 1u32)
+                    } else {
+                        (chains[1], chains[0], 1u32)
+                    }
+                } else if mode == 2 && rng.next_usize(100) < 40 {
+                    let c = rng.pick(active_chain_slice);
+                    (c, c, 1u32)
+                } else {
+                    let s_i = rng.next_usize(active_chains);
+                    let d_i = if rng.next_usize(100) < 92 {
+                        (s_i + 1 + rng.next_usize(active_chains.saturating_sub(1).max(1)))
+                            % active_chains
+                    } else {
+                        s_i
+                    };
+                    let tok = u32::try_from(1 + rng.next_usize(token_pool)).unwrap_or(1);
+                    let s_chain = active_chain_slice.get(s_i).copied().expect("s_i in range");
+                    let d_chain = active_chain_slice.get(d_i).copied().expect("d_i in range");
+                    (s_chain, d_chain, tok)
+                };
+
+                let asset_in = AssetId::erc20(src_chain, test_token(tok_seed));
+                let asset_out = AssetId::erc20(dst_chain, test_token(tok_seed));
+
+                let (amount, min_dest_amount, resolution) = match rng.next_usize(12) {
+                    0 => (0u128, 0u128, AmountResolution::Unresolved),
+                    1 => (100u128, 100u128, AmountResolution::Resolved), // exact equal zero-fee
+                    2 => (100u128, 0u128, AmountResolution::Resolved),   // zero floor (full-only)
+                    3 => (100u128, 105u128, AmountResolution::Resolved), // invalid floor > amount
+                    4 => (120u128, 80u128, AmountResolution::Resolved),  // large fee refusal edge
+                    5 => (200u128, 198u128, AmountResolution::Resolved),
+                    6 => (150u128, 148u128, AmountResolution::Resolved),
+                    7 => (80u128, 79u128, AmountResolution::Resolved),
+                    _ => {
+                        let amt =
+                            50u128 + u128::from(u32::try_from(rng.next_usize(6) * 25).unwrap_or(0));
+                        let fee = u128::from(u32::try_from(rng.next_usize(6)).unwrap_or(0));
+                        (amt, amt.saturating_sub(fee), AmountResolution::Resolved)
+                    }
+                };
+
+                let intermediate_yield = if rng.next_usize(100) < 8 {
+                    IntermediateYieldRequirement::Required
+                } else {
+                    IntermediateYieldRequirement::None
+                };
+
+                let pos_name = format!("p_{seed}_{i}");
+                let pos_opt = if rng.next_usize(100) < 25 {
+                    None
+                } else {
+                    Some(pos_name.as_str())
+                };
+                let scope_pick = rng.next_usize(5);
+                let scope = match scope_pick {
+                    0..=2 => "treasury",
+                    3 => "",
+                    _ => "vault_b",
+                };
+
+                let mut v = make_test_bridge_vertex(
+                    format!("b_{seed}_{i}"),
+                    pos_opt,
+                    owner,
+                    scope,
+                    sender,
+                    executor,
+                    src_chain,
+                    dst_chain,
+                    asset_in,
+                    asset_out,
+                    amount,
+                    min_dest_amount,
+                    resolution,
+                    intermediate_yield,
+                );
+                if let FlowNodePayload::BridgeLeg { protocol, .. } = &mut v.payload {
+                    *protocol = rng.pick(&protocols);
+                }
+                // Exercise `custody: None` matching `Some(CustodyDomain { owner: sender, scope_tag: "" })`.
+                if scope_pick == 3 && rng.next_usize(2) == 0 {
+                    v.custody = None;
+                }
+                if rng.next_usize(100) < 6 {
+                    v.makina_lock = MakinaLockStatus::LockedInApprovedLeaf;
+                }
+                if rng.next_usize(100) < 6 {
+                    v.entitlements
+                        .push(hpm_execution_ir::EntitlementEffect::Acquire {
+                            custody_root: B256::repeat_byte(0xAA),
+                            asset: asset_out,
+                            standard: hpm_domain::ReceiptStandard::Erc20Fungible,
+                        });
+                }
+                if rng.next_usize(100) < 20 {
+                    let b_id = BoundaryId(u32::try_from(i * 3 + 1).unwrap_or(1));
+                    v.produced_boundary = Some(b_id);
+                    preassigned_boundaries.push(b_id);
+                }
+                let _ = arena.push_vertex(v).expect("push bridge");
+            }
+
+            // Add DAG edges respecting `topo_perm` (acyclic by construction, mixed u<v and u>v).
+            if mode == 1 {
+                // Explicit alternating chain A->B->A->B plus optional skip edges (diamonds).
+                for r in 0..node_count.saturating_sub(1) {
+                    let from_u = topo_perm.get(r).copied().expect("r in range");
+                    let to_u = topo_perm.get(r + 1).copied().expect("r+1 in range");
+                    let from = GraphIdx(u32::try_from(from_u).expect("fits"));
+                    let to = GraphIdx(u32::try_from(to_u).expect("fits"));
+                    push_test_edge(&mut arena, from, to);
+                    if let Some(&skip_u) = topo_perm.get(r + 2)
+                        && rng.next_usize(100) < 35
+                    {
+                        let skip = GraphIdx(u32::try_from(skip_u).expect("fits"));
+                        push_test_edge(&mut arena, from, skip);
+                    }
+                }
+            } else {
+                let edge_prob = match mode {
+                    3 => 15usize, // sparse -> heavy concurrent bidirectional + duplicate consolidation
+                    4 => 45usize, // dense diamonds + multi-hop chains
+                    _ => 28usize,
+                };
+                for (r1, &src_node) in topo_perm.iter().enumerate() {
+                    let from = GraphIdx(u32::try_from(src_node).expect("fits"));
+                    for &dst_node in topo_perm.iter().skip(r1 + 1) {
+                        if rng.next_usize(100) < edge_prob {
+                            let to = GraphIdx(u32::try_from(dst_node).expect("fits"));
+                            push_test_edge(&mut arena, from, to);
+                        }
+                    }
+                }
+            }
+
+            let mut cfg = FlowPlannerConfig::new(base_usdc);
+            if seed % 2 == 1 {
+                cfg.async_strategy = AsyncExecutionStrategy::SequentialSourceFirst;
+            }
+
+            let mut opt_arena = arena.clone();
+            let mut opt_acc = OptimizationAccumulator::default();
+            let opt_topo = run_pass5_cross_chain(&mut opt_arena, &cfg, &mut opt_acc)
+                .expect("optimized Pass 5 succeeds on randomized DAG");
+
+            let mut ref_arena = arena;
+            let mut ref_acc = OptimizationAccumulator::default();
+            let ref_topo = run_pass5_reference(&mut ref_arena, &cfg, &mut ref_acc)
+                .expect("reference Pass 5 succeeds on randomized DAG");
+
+            let opt_digest = pass5_output_blake3_digest(&opt_topo, &opt_acc, &opt_arena);
+            let ref_digest = pass5_output_blake3_digest(&ref_topo, &ref_acc, &ref_arena);
+            assert_eq!(
+                opt_digest, ref_digest,
+                "seed {seed} (mode {mode}): BLAKE3 digest mismatch vs naive O(B^2) reference"
+            );
+            assert_eq!(opt_topo, ref_topo, "seed {seed}: topo mismatch");
+            assert_eq!(opt_acc, ref_acc, "seed {seed}: accumulator mismatch");
+            assert_eq!(opt_arena, ref_arena, "seed {seed}: arena mismatch");
+
+            // Track coverage across all Pass 5 cancellation & guardrail branches.
+            total_bidirectional_flows =
+                total_bidirectional_flows.saturating_add(opt_acc.netted_flows.len());
+            let bidir_witnesses = opt_acc.netted_flows.len().saturating_mul(2);
+            total_round_trip_witnesses = total_round_trip_witnesses.saturating_add(
+                opt_acc
+                    .rewrite_witnesses
+                    .len()
+                    .saturating_sub(bidir_witnesses),
+            );
+            for w in &opt_acc.rewrite_witnesses {
+                if w.after_supplier_amount > 0 || w.after_consumer_amount > 0 {
+                    total_partial_cancellations = total_partial_cancellations.saturating_add(1);
+                }
+                if w.supplier_node.0 > w.consumer_node.0 {
+                    total_reverse_idx_cancellations =
+                        total_reverse_idx_cancellations.saturating_add(1);
+                }
+                if w.supplier_position.as_str().starts_with("bridge_")
+                    || w.consumer_position.as_str().starts_with("bridge_")
+                {
+                    total_synthetic_position_witnesses =
+                        total_synthetic_position_witnesses.saturating_add(1);
+                }
+            }
+            total_surviving_bridges =
+                total_surviving_bridges.saturating_add(opt_acc.async_boundaries.len());
+        }
+
+        assert!(
+            total_round_trip_witnesses > 50,
+            "fuzz suite must thoroughly exercise round-trip cancellations (got {total_round_trip_witnesses})"
+        );
+        assert!(
+            total_bidirectional_flows > 50,
+            "fuzz suite must thoroughly exercise bidirectional cancellations (got {total_bidirectional_flows})"
+        );
+        assert!(
+            total_partial_cancellations > 50,
+            "fuzz suite must thoroughly exercise partial cancellations (got {total_partial_cancellations})"
+        );
+        assert!(
+            total_reverse_idx_cancellations > 50,
+            "fuzz suite must thoroughly exercise reverse GraphIdx order cancellations (got {total_reverse_idx_cancellations})"
+        );
+        assert!(
+            total_synthetic_position_witnesses > 20,
+            "fuzz suite must thoroughly exercise synthetic None position_id fallback (got {total_synthetic_position_witnesses})"
+        );
+        assert!(
+            total_surviving_bridges > 100,
+            "fuzz suite must exercise surviving boundaries alongside cancellations (got {total_surviving_bridges})"
         );
     }
 }
