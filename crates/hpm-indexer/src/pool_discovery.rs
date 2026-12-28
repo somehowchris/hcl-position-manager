@@ -1905,8 +1905,6 @@ pub async fn discover_chain_pools(
     if let Some(st) = store {
         if !newly_persisted.is_empty() {
             st.upsert_discovered_pools(chain, &newly_persisted)?;
-        }
-        if !venue_meta.is_empty() {
             st.upsert_discovered_venue_meta(chain, &venue_meta)?;
         }
         let mut event_watermarks = BTreeMap::new();
@@ -8580,6 +8578,8 @@ mod tests {
         assert_eq!(disc1.pools.len(), 9, "discovered pools: {:?}", disc1.pools);
         assert_eq!(disc1.newly_discovered_pools, 9);
         assert_eq!(disc1.cached_pools_loaded, 0);
+        let persisted_meta = store.load_discovered_venue_meta(Chain::Base).unwrap();
+        assert!(!persisted_meta.is_empty());
         // Every CLMM pool MUST have non-zero active tick window!
         for seed in &disc1.pools {
             match seed {
@@ -8616,6 +8616,10 @@ mod tests {
         assert_eq!(disc2.newly_discovered_pools, 0);
         assert!(disc2.factories_resumed > 0);
         assert_eq!(disc2.pools.len(), 9);
+        assert_eq!(
+            store.load_discovered_venue_meta(Chain::Base).unwrap(),
+            persisted_meta
+        );
 
         // Pass 3: Hand off directly to FailClosed hydration with HydrateActiveWindow!
         let hyd_cfg = HydrationConfig {
