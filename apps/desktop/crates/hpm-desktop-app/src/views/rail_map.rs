@@ -14,8 +14,13 @@ use hpm_desktop_ui::{
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Background, Border, Element, Length};
 
-use crate::store::{DesktopMessage, HpmDesktopApp};
-use crate::views::{dark_sub_bar, ghost_chip_button, operate_hero_band, page_body, section_rule};
+use crate::store::{
+    A11Y_FULL_EMISSION_LIMIT, DEFAULT_A11Y_WINDOW_ROWS, DesktopMessage, HpmDesktopApp,
+};
+use crate::views::{
+    dark_sub_bar, ghost_chip_button, ghost_chip_button_opt, operate_hero_band, page_body,
+    section_rule,
+};
 
 /// Render the Rail Map route.
 #[must_use]
@@ -204,15 +209,8 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .spacing(4);
 
     let total_steps = rm.nodes.len();
-    let selected_idx = if total_steps > RAIL_STEPS_FULL_RENDER_LIMIT {
-        rm.selected_node_id
-            .as_deref()
-            .and_then(|sel| rm.nodes.iter().position(|n| n.id == sel))
-    } else {
-        None
-    };
-    let (win_start, win_end) = rail_steps_window(total_steps, selected_idx);
-    let visible_steps = rm.nodes.get(win_start..win_end).unwrap_or(&[]);
+    let (win_start, win_end) = rail_steps_window(total_steps, app.rail_a11y_window_start);
+    let visible_steps = visible_rail_steps(app);
 
     let sig_wash = to_iced(p.signal_wash);
     let ink_c = to_iced(p.ink);
@@ -287,17 +285,37 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         table = table.push(step_row).push(section_rule(theme));
     }
 
-    if total_steps > RAIL_STEPS_FULL_RENDER_LIMIT {
+    if total_steps > A11Y_FULL_EMISSION_LIMIT {
+        let can_prev = win_start > 0;
+        let can_next = win_end < total_steps;
+        let page_step = isize::try_from(DEFAULT_A11Y_WINDOW_ROWS).unwrap_or(40);
         table = table.push(
             container(
-                text(format!(
-                    "Showing steps {}–{} of {total_steps} (centered on selected step)",
-                    win_start.saturating_add(1),
-                    win_end
-                ))
-                .size(theme.type_scale.axis_tick_px)
-                .font(font_mono())
-                .color(ink3_c),
+                row![
+                    text(format!(
+                        "Showing steps {}–{} of {total_steps}",
+                        win_start.saturating_add(1),
+                        win_end
+                    ))
+                    .size(theme.type_scale.axis_tick_px)
+                    .font(font_mono())
+                    .color(ink3_c),
+                    container(text("")).width(Length::Fill),
+                    ghost_chip_button_opt(
+                        "Prev",
+                        false,
+                        can_prev.then_some(DesktopMessage::A11yWindowStep(-page_step)),
+                        theme,
+                    ),
+                    ghost_chip_button_opt(
+                        "Next",
+                        false,
+                        can_next.then_some(DesktopMessage::A11yWindowStep(page_step)),
+                        theme,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
             )
             .padding([6, 8]),
         );
@@ -322,38 +340,35 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     .into()
 }
 
-/// Maximum step count rendered in full inside the Synchronized Execution Steps table before
-/// switching to a centered virtual window (`RAIL_STEPS_WINDOW_ROWS`).
-const RAIL_STEPS_FULL_RENDER_LIMIT: usize = 64;
-/// Number of step rows materialized per frame when `rm.nodes.len() > RAIL_STEPS_FULL_RENDER_LIMIT`.
-const RAIL_STEPS_WINDOW_ROWS: usize = 40;
-
 /// Computes the half-open `[start, end)` step slice rendered in the Synchronized Execution Steps
-/// table: full `0..total_steps` when `total_steps <= 64`, otherwise a `40`-row window centered on
-/// `selected_idx` (or `0..40` when no step is selected).
-const fn rail_steps_window(total_steps: usize, selected_idx: Option<usize>) -> (usize, usize) {
-    if total_steps <= RAIL_STEPS_FULL_RENDER_LIMIT {
+/// table: full `0..total_steps` when `total_steps <= A11Y_FULL_EMISSION_LIMIT` (`64`), otherwise
+/// a `DEFAULT_A11Y_WINDOW_ROWS` (`40`)-row window anchored at the clamped navigation offset
+/// `window_start` (`app.rail_a11y_window_start`), staying synchronized with `MainCanvasScrolled`,
+/// `A11yWindowStep`, and `SelectRailNode`.
+const fn rail_steps_window(total_steps: usize, window_start: usize) -> (usize, usize) {
+    if total_steps <= A11Y_FULL_EMISSION_LIMIT {
         return (0, total_steps);
     }
-    let anchor = match selected_idx {
-        Some(idx) if idx < total_steps => idx,
-        _ => 0,
-    };
-    let half = RAIL_STEPS_WINDOW_ROWS / 2;
-    let max_start = total_steps.saturating_sub(RAIL_STEPS_WINDOW_ROWS);
-    let raw_start = anchor.saturating_sub(half);
-    let start = if raw_start < max_start {
-        raw_start
+    let max_start = total_steps.saturating_sub(DEFAULT_A11Y_WINDOW_ROWS);
+    let start = if window_start < max_start {
+        window_start
     } else {
         max_start
     };
-    let raw_end = start.saturating_add(RAIL_STEPS_WINDOW_ROWS);
+    let raw_end = start.saturating_add(DEFAULT_A11Y_WINDOW_ROWS);
     let end = if raw_end < total_steps {
         raw_end
     } else {
         total_steps
     };
     (start, end)
+}
+
+/// Returns the visible step slice currently rendered in the Synchronized Execution Steps table.
+fn visible_rail_steps(app: &HpmDesktopApp) -> &[hpm_app_core::RailNodeView] {
+    let nodes = &app.snapshot.rail_map.nodes;
+    let (win_start, win_end) = rail_steps_window(nodes.len(), app.rail_a11y_window_start);
+    nodes.get(win_start..win_end).unwrap_or(&[])
 }
 
 fn humanize_async_strategy(raw: &str) -> String {
@@ -454,6 +469,8 @@ mod tests {
 
     fn make_steps_app(count: usize, selected: Option<&str>) -> HpmDesktopApp {
         let mut app = HpmDesktopApp::from_config(TestHarnessConfig::default(), None, true);
+        let _ = app.update(DesktopMessage::Navigate(hpm_app_core::Route::RailMap));
+        app.rail_a11y_window_start = 0;
         app.snapshot.rail_map.chains = vec!["ethereum".to_owned(), "base".to_owned()];
         app.snapshot.rail_map.edges.clear();
         app.snapshot.rail_map.nodes = (0..count)
@@ -482,47 +499,112 @@ mod tests {
     #[test]
     fn rail_steps_window_renders_full_table_up_to_64_steps() {
         for total in [0usize, 1, 4, 32, 63, 64] {
-            assert_eq!(rail_steps_window(total, None), (0, total));
-            assert_eq!(rail_steps_window(total, Some(0)), (0, total));
-            assert_eq!(
-                rail_steps_window(total, Some(total.saturating_sub(1))),
-                (0, total)
-            );
+            assert_eq!(rail_steps_window(total, 0), (0, total));
+            assert_eq!(rail_steps_window(total, 20), (0, total));
+            assert_eq!(rail_steps_window(total, total), (0, total));
         }
         let app = make_steps_app(64, Some("step-32"));
+        assert_eq!(visible_rail_steps(&app).len(), 64);
         let theme = app.desktop_theme();
         let _ = view(&app, &theme);
     }
 
     #[test]
-    fn rail_steps_window_centers_40_rows_around_selection_above_64() {
-        assert_eq!(rail_steps_window(1_000, None), (0, 40));
-        assert_eq!(rail_steps_window(1_000, Some(0)), (0, 40));
-        assert_eq!(rail_steps_window(1_000, Some(5)), (0, 40));
-        assert_eq!(rail_steps_window(1_000, Some(500)), (480, 520));
-        assert_eq!(rail_steps_window(1_000, Some(985)), (960, 1_000));
-        assert_eq!(rail_steps_window(1_000, Some(999)), (960, 1_000));
-        // Out-of-bounds/missing selection falls back to leading 40-row window.
-        assert_eq!(rail_steps_window(1_000, Some(5_000)), (0, 40));
+    fn rail_steps_window_clamps_navigation_start_above_64() {
+        assert_eq!(rail_steps_window(1_000, 0), (0, 40));
+        assert_eq!(rail_steps_window(1_000, 40), (40, 80));
+        assert_eq!(rail_steps_window(1_000, 480), (480, 520));
+        assert_eq!(rail_steps_window(1_000, 960), (960, 1_000));
+        assert_eq!(rail_steps_window(1_000, 999), (960, 1_000));
+        // Out-of-bounds window start clamps cleanly to the trailing 40-row window.
+        assert_eq!(rail_steps_window(1_000, 5_000), (960, 1_000));
 
-        // Exhaustive invariant across every selection index on a 200-step DAG.
-        for idx in 0..200usize {
-            let (start, end) = rail_steps_window(200, Some(idx));
-            assert_eq!(end.saturating_sub(start), RAIL_STEPS_WINDOW_ROWS);
-            assert!(start <= idx && idx < end);
-            // Status footer 1-based inclusive display range matches window bounds.
+        // Exhaustive invariant across every start offset on a 200-step DAG.
+        for start_in in 0..=220usize {
+            let (start, end) = rail_steps_window(200, start_in);
+            assert_eq!(end.saturating_sub(start), DEFAULT_A11Y_WINDOW_ROWS);
+            assert!(end <= 200);
             assert_eq!(end.saturating_sub(start), end - (start + 1) + 1);
         }
+    }
 
-        // Render smoke check at start, middle, end, and missing selection.
-        for sel in [
-            Some("step-0"),
-            Some("step-100"),
-            Some("step-199"),
-            Some("missing"),
-            None,
-        ] {
-            let app = make_steps_app(200, sel);
+    #[test]
+    fn rail_steps_window_tracks_navigation_without_selection_and_selection_slides_window() {
+        let mut app = make_steps_app(300, None);
+        assert!(app.snapshot.rail_map.selected_node_id.is_none());
+
+        // Initial window shows steps 0..40.
+        let initial = visible_rail_steps(&app);
+        assert_eq!(initial.len(), DEFAULT_A11Y_WINDOW_ROWS);
+        assert_eq!(initial.first().map(|n| n.id.as_str()), Some("step-0"));
+        assert_eq!(initial.last().map(|n| n.id.as_str()), Some("step-39"));
+
+        // PageDown (A11yWindowStep(+40)) with NO selection advances visible slice to steps 40..80.
+        let page_step = isize::try_from(DEFAULT_A11Y_WINDOW_ROWS).unwrap_or(40);
+        let _ = app.update(DesktopMessage::A11yWindowStep(page_step));
+        assert_eq!(app.rail_a11y_window_start, 40);
+        let page2 = visible_rail_steps(&app);
+        assert_eq!(page2.first().map(|n| n.id.as_str()), Some("step-40"));
+        assert_eq!(page2.last().map(|n| n.id.as_str()), Some("step-79"));
+
+        // MainCanvasScrolled at 50% with NO selection advances visible slice to middle steps.
+        let _ = app.update(DesktopMessage::MainCanvasScrolled {
+            offset_y_px: 4_000.0,
+            content_height_px: 8_800.0,
+            viewport_height_px: 800.0,
+        });
+        assert_eq!(app.rail_a11y_window_start, 130);
+        let mid = visible_rail_steps(&app);
+        assert_eq!(mid.first().map(|n| n.id.as_str()), Some("step-130"));
+        assert_eq!(mid.last().map(|n| n.id.as_str()), Some("step-169"));
+
+        // End (A11yWindowStep(isize::MAX)) with NO selection reveals the final steps 260..300!
+        let _ = app.update(DesktopMessage::A11yWindowStep(isize::MAX));
+        assert_eq!(app.rail_a11y_window_start, 260);
+        let tail = visible_rail_steps(&app);
+        assert_eq!(tail.len(), DEFAULT_A11Y_WINDOW_ROWS);
+        assert_eq!(tail.first().map(|n| n.id.as_str()), Some("step-260"));
+        assert_eq!(tail.last().map(|n| n.id.as_str()), Some("step-299"));
+
+        // Home returns cleanly to steps 0..40.
+        let _ = app.update(DesktopMessage::A11yWindowStep(isize::MIN));
+        assert_eq!(app.rail_a11y_window_start, 0);
+        assert_eq!(
+            visible_rail_steps(&app).first().map(|n| n.id.as_str()),
+            Some("step-0")
+        );
+
+        // Selecting a far step slides rail_a11y_window_start so the rendered table centers on it.
+        // Restore the synthetic 300-step list after `dispatch_core` clones the empty demo core snapshot.
+        let synthetic_nodes = app.snapshot.rail_map.nodes.clone();
+        let _ = app.update(DesktopMessage::SelectRailNode("step-180".to_owned()));
+        app.snapshot.rail_map.nodes = synthetic_nodes;
+        assert_eq!(app.rail_a11y_window_start, 160);
+        assert_eq!(
+            app.snapshot.rail_map.selected_node_id.as_deref(),
+            Some("step-180")
+        );
+        let selected_slice = visible_rail_steps(&app);
+        assert_eq!(
+            selected_slice.first().map(|n| n.id.as_str()),
+            Some("step-160")
+        );
+        assert_eq!(
+            selected_slice.last().map(|n| n.id.as_str()),
+            Some("step-199")
+        );
+
+        // Navigating with End while a mid step remains selected still reveals the final steps.
+        let _ = app.update(DesktopMessage::A11yWindowStep(isize::MAX));
+        assert_eq!(app.rail_a11y_window_start, 260);
+        assert_eq!(
+            visible_rail_steps(&app).last().map(|n| n.id.as_str()),
+            Some("step-299")
+        );
+
+        // Render smoke check at start, middle, and tail windows.
+        for start in [0usize, 130, 260] {
+            app.rail_a11y_window_start = start;
             let theme = app.desktop_theme();
             let _ = view(&app, &theme);
         }
