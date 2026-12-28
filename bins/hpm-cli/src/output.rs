@@ -202,6 +202,60 @@ impl TerminalStyle {
             String::from(text)
         }
     }
+
+    #[inline]
+    pub(crate) fn push_signal(self, out: &mut String, text: &str) {
+        if self.is_color_enabled() {
+            out.push_str("\x1b[96m");
+            out.push_str(text);
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str(text);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_warn(self, out: &mut String, text: &str) {
+        if self.is_color_enabled() {
+            out.push_str("\x1b[33m");
+            out.push_str(text);
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str(text);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_critical(self, out: &mut String, text: &str) {
+        if self.is_color_enabled() {
+            out.push_str("\x1b[7;1;31m");
+            out.push_str(text);
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str(text);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_warn_start(self, out: &mut String) {
+        if self.is_color_enabled() {
+            out.push_str("\x1b[33m");
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_critical_start(self, out: &mut String) {
+        if self.is_color_enabled() {
+            out.push_str("\x1b[7;1;31m");
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_reset(self, out: &mut String) {
+        if self.is_color_enabled() {
+            out.push_str("\x1b[0m");
+        }
+    }
 }
 
 /// Writes `text` followed by a newline cleanly to `stdout`.
@@ -256,11 +310,14 @@ pub fn write_stdout_json<T: Serialize>(value: &T, format: OutputFormat) -> Resul
     write_stdout_line(&rendered)
 }
 
-/// Formats a signed raw integer with exact decimal scaling and explicit denomination (`SPEC-09`).
-///
-/// Uses explicit `+` or true Unicode minus `−` (`U+2212`), zero floats, and zero `$` mixing.
-#[must_use]
-pub fn format_scaled_signed_denom(raw_signed: &str, decimals: u8, denom: &str) -> String {
+/// Streams a signed raw integer with exact decimal scaling and explicit denomination directly into
+/// `out` without intermediate heap allocations (`SPEC-09`).
+pub(crate) fn push_scaled_signed_denom(
+    out: &mut String,
+    raw_signed: &str,
+    decimals: u8,
+    denom: &str,
+) {
     let trimmed = raw_signed.trim();
     let (sign_opt, mag_digits) = trimmed.strip_prefix('-').map_or_else(
         || {
@@ -277,19 +334,33 @@ pub fn format_scaled_signed_denom(raw_signed: &str, decimals: u8, denom: &str) -
         },
         |rest| (Some(UNICODE_MINUS), rest),
     );
-    let mut out = String::with_capacity(
-        mag_digits
-            .len()
-            .saturating_add(denom.len())
-            .saturating_add(16),
-    );
     if let Some(sign) = sign_opt {
         out.push(sign);
     }
-    push_unsigned_digits_scaled(&mut out, mag_digits, decimals);
+    push_unsigned_digits_scaled(out, mag_digits, decimals);
     out.push(' ');
     out.push_str(denom);
+}
+
+/// Formats a signed raw integer with exact decimal scaling and explicit denomination (`SPEC-09`).
+///
+/// Uses explicit `+` or true Unicode minus `−` (`U+2212`), zero floats, and zero `$` mixing.
+#[must_use]
+pub fn format_scaled_signed_denom(raw_signed: &str, decimals: u8, denom: &str) -> String {
+    let trimmed = raw_signed.trim();
+    let mut out =
+        String::with_capacity(trimmed.len().saturating_add(denom.len()).saturating_add(16));
+    push_scaled_signed_denom(&mut out, trimmed, decimals, denom);
     out
+}
+
+/// Streams an unsigned raw integer string with exact decimal scaling and explicit denomination
+/// suffix directly into `out` without intermediate heap allocations.
+pub(crate) fn push_scaled_unsigned_denom(out: &mut String, raw: &str, decimals: u8, denom: &str) {
+    let trimmed = raw.trim();
+    push_unsigned_digits_scaled(out, trimmed, decimals);
+    out.push(' ');
+    out.push_str(denom);
 }
 
 /// Formats an unsigned raw integer string (e.g. `"1250000"`) with exact decimal scaling and
@@ -299,9 +370,7 @@ pub fn format_scaled_unsigned_denom(raw: &str, decimals: u8, denom: &str) -> Str
     let trimmed = raw.trim();
     let mut out =
         String::with_capacity(trimmed.len().saturating_add(denom.len()).saturating_add(16));
-    push_unsigned_digits_scaled(&mut out, trimmed, decimals);
-    out.push(' ');
-    out.push_str(denom);
+    push_scaled_unsigned_denom(&mut out, trimmed, decimals, denom);
     out
 }
 
@@ -528,11 +597,13 @@ pub fn format_signed_bps(bps: i64) -> String {
     }
 }
 
-/// Renders a fixed-width ASCII/Unicode progress bar for spread / utilization metrics.
-#[must_use]
-pub fn render_bar(numerator: u32, denominator: u32, width: usize) -> String {
+/// Streams a fixed-width ASCII/Unicode progress bar directly into `out` with zero intermediate
+/// heap allocations.
+pub(crate) fn push_bar(out: &mut String, numerator: u32, denominator: u32, width: usize) {
+    const FILLED_16: &str = "████████████████";
+    const EMPTY_16: &str = "░░░░░░░░░░░░░░░░";
     if width == 0 {
-        return String::new();
+        return;
     }
     let filled = if denominator == 0 {
         width
@@ -544,7 +615,32 @@ pub fn render_bar(numerator: u32, denominator: u32, width: usize) -> String {
         usize::try_from(scaled).unwrap_or(width).min(width)
     };
     let empty = width.saturating_sub(filled);
-    format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
+    out.reserve(width.saturating_mul(3).saturating_add(2));
+    out.push('[');
+    for _ in 0..(filled / 16) {
+        out.push_str(FILLED_16);
+    }
+    if let Some(rem) = FILLED_16.get(..(filled % 16).saturating_mul(3)) {
+        out.push_str(rem);
+    }
+    for _ in 0..(empty / 16) {
+        out.push_str(EMPTY_16);
+    }
+    if let Some(rem) = EMPTY_16.get(..(empty % 16).saturating_mul(3)) {
+        out.push_str(rem);
+    }
+    out.push(']');
+}
+
+/// Renders a fixed-width ASCII/Unicode progress bar for spread / utilization metrics.
+#[must_use]
+pub fn render_bar(numerator: u32, denominator: u32, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(width.saturating_mul(3).saturating_add(2));
+    push_bar(&mut out, numerator, denominator, width);
+    out
 }
 
 /// Resolves whether the command should emit machine JSON (`--json` flag OR `--format json|ndjson`).
@@ -661,18 +757,41 @@ fn format_const_map_key_owned(key: &ConstMapKey, index: &AssetDisplayIndex<'_>) 
     }
 }
 
+const HEX_DIGITS_LUT: &[u8; 512] = b"\
+000102030405060708090a0b0c0d0e0f\
+101112131415161718191a1b1c1d1e1f\
+202122232425262728292a2b2c2d2e2f\
+303132333435363738393a3b3c3d3e3f\
+404142434445464748494a4b4c4d4e4f\
+505152535455565758595a5b5c5d5e5f\
+606162636465666768696a6b6c6d6e6f\
+707172737475767778797a7b7c7d7e7f\
+808182838485868788898a8b8c8d8e8f\
+909192939495969798999a9b9c9d9e9f\
+a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\
+b0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+c0c1c2c3c4c5c6c7c8c9cacbcccdcecf\
+d0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
+e0e1e2e3e4e5e6e7e8e9eaebecedeeef\
+f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+
 fn push_hex_prefixed(out: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.reserve(bytes.len().saturating_mul(2).saturating_add(2));
     out.push_str("0x");
-    for &byte in bytes {
-        let hi = usize::from(byte >> 4);
-        let lo = usize::from(byte & 0x0F);
-        if let Some(&c) = HEX.get(hi) {
-            out.push(char::from(c));
+    let mut buf = [[0u8; 2]; 256];
+    for chunk in bytes.chunks(256) {
+        for (dst, &byte) in buf.iter_mut().zip(chunk) {
+            let offset = usize::from(byte).saturating_mul(2);
+            if let Some(&[hi, lo]) = HEX_DIGITS_LUT
+                .get(offset..offset.saturating_add(2))
+                .and_then(|pair| pair.first_chunk::<2>())
+            {
+                *dst = [hi, lo];
+            }
         }
-        if let Some(&c) = HEX.get(lo) {
-            out.push(char::from(c));
+        let encoded = buf.get(..chunk.len()).unwrap_or(&[]).as_flattened();
+        if let Ok(hex_str) = core::str::from_utf8(encoded) {
+            out.push_str(hex_str);
         }
     }
 }
@@ -1277,6 +1396,69 @@ mod tests {
                 return Err(format!(
                     "public human/json parity mismatch for count={count}"
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn render_bar_and_push_hex_prefixed_match_reference_across_boundaries() -> Result<(), String> {
+        let bar_cases = [
+            (0u32, 0u32, 0usize),
+            (5, 10, 0),
+            (0, 0, 1),
+            (0, 0, 16),
+            (0, 0, 35),
+            (0, 500, 16),
+            (250, 500, 16),
+            (500, 500, 16),
+            (999, 500, 16),
+            (17, 100, 15),
+            (17, 100, 17),
+            (33, 100, 32),
+            (63, 100, 128),
+        ];
+        for (num, den, width) in bar_cases {
+            let expected = if width == 0 {
+                String::new()
+            } else {
+                let filled = if den == 0 {
+                    width
+                } else {
+                    let scaled = u64::from(num)
+                        .saturating_mul(u64::try_from(width).unwrap_or(16))
+                        .checked_div(u64::from(den))
+                        .unwrap_or(0);
+                    usize::try_from(scaled).unwrap_or(width).min(width)
+                };
+                let empty = width.saturating_sub(filled);
+                format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
+            };
+            let got = render_bar(num, den, width);
+            if got != expected {
+                return Err(format!(
+                    "render_bar({num}, {den}, {width}) = '{got}', expected '{expected}'"
+                ));
+            }
+        }
+
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        for &len in &[0usize, 1, 2, 31, 255, 256, 257, 513] {
+            let mut input = Vec::with_capacity(len);
+            for i in 0..len {
+                if let Some(&b) = all_bytes.get(i % 256) {
+                    input.push(b);
+                }
+            }
+            let mut expected = String::with_capacity(len.saturating_mul(2).saturating_add(2));
+            expected.push_str("0x");
+            for &b in &input {
+                let _ = std::fmt::Write::write_fmt(&mut expected, format_args!("{b:02x}"));
+            }
+            let mut got = String::new();
+            push_hex_prefixed(&mut got, &input);
+            if got != expected {
+                return Err(format!("push_hex_prefixed mismatch for len={len}"));
             }
         }
         Ok(())
