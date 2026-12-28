@@ -11,12 +11,14 @@
 //! Technical `ExEx` feed liveness, ONNX Tier B `top_frame_indices`, `GuardV2` selector, rolling
 //! 24h griefing budget, and full policy pause list sit calmly below the primary triage fold.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
 use hpm_app_core::{
-    HeartbeatStatus, Locale, PolicyPauseState, Route, SentinelSeverity, WhoMustAct,
-    format_grouped_u128,
+    HeartbeatStatus, Locale, PolicyPauseState, Route, SentinelAlertView, SentinelSeverity,
+    SentinelSlice, WhoMustAct, format_grouped_u128,
 };
 use hpm_desktop_theme::{DesktopTheme, GlacierSymbol, radius};
 use hpm_desktop_ui::{
@@ -43,10 +45,360 @@ const SENTINEL_POLICIES_WINDOW_SIZE: usize = 12;
 /// Maximum per-instance entries retained in the process-local window table.
 const MAX_TRACKED_APP_WINDOWS: usize = 64;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PolicyLookupCache {
+    valid: bool,
+    sentinel_rev: u64,
+    policies_ptr: usize,
+    policies_len: usize,
+    lead_policy_id: String,
+    first_policy_id: String,
+    last_policy_id: String,
+    matched_idx: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AlertIndexCache {
+    valid: bool,
+    sentinel_rev: u64,
+    alerts_ptr: usize,
+    alerts_len: usize,
+    lead_event_id: String,
+    first_tail_id: String,
+    last_tail_id: String,
+    /// Sorted indices inside `tail_alerts` (`alerts[1..]`) matching `lead_event_id`.
+    dup_tail_indices: Vec<usize>,
+    /// Exact snapshot of `expanded_sentinel_details` for which `expanded_logical_indices` is valid.
+    expanded_valid: bool,
+    expanded_keys: Vec<String>,
+    /// Sorted logical (lead-deduplicated) indices of all expanded tail alerts.
+    expanded_logical_indices: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SentinelWindowState {
     alerts_start: usize,
     policies_start: usize,
+    policy_cache: PolicyLookupCache,
+    alert_cache: AlertIndexCache,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SentinelFramePlan {
+    matching_pol_idx: Option<usize>,
+    other_alerts_total: usize,
+    has_dup_lead: bool,
+    alerts_windowed: bool,
+    policies_windowed: bool,
+    app_key: usize,
+    alert_start: usize,
+    alert_end: usize,
+    /// When `has_dup_lead` is true, holds the exact raw indices in `tail_alerts` for the
+    /// `visible_raw_len` rendered secondary alerts (`<= SENTINEL_ALERTS_WINDOW_SIZE`).
+    visible_raw_indices: [usize; SENTINEL_ALERTS_WINDOW_SIZE],
+    visible_raw_len: usize,
+    expanded_off_page_idx: Option<usize>,
+    pol_start: usize,
+    pol_end: usize,
+}
+
+/// Map a logical (lead-deduplicated) tail index to its exact raw index in `tail_alerts`
+/// in `O(log D)` time given sorted duplicate-lead positions `dup_tail_indices`.
+fn logical_to_raw_tail_index(logical_idx: usize, dup_tail_indices: &[usize]) -> usize {
+    let mut lo = 0_usize;
+    let mut hi = dup_tail_indices.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let p_mid = dup_tail_indices.get(mid).copied().unwrap_or(usize::MAX);
+        if p_mid.saturating_sub(mid) <= logical_idx {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    logical_idx.saturating_add(lo)
+}
+
+/// Find the smallest logical index in sorted `expanded_logical_indices` outside
+/// `[alert_start, alert_end)` in `O(log E)` time.
+fn first_off_page_expanded(
+    expanded_logical_indices: &[usize],
+    alert_start: usize,
+    alert_end: usize,
+) -> Option<usize> {
+    if let Some(&first) = expanded_logical_indices.first()
+        && first < alert_start
+    {
+        return Some(first);
+    }
+    let pos = expanded_logical_indices.partition_point(|&idx| idx < alert_end);
+    expanded_logical_indices.get(pos).copied()
+}
+
+fn has_non_lead_expanded(expanded_details: &BTreeSet<String>, lead_alert_id: Option<&str>) -> bool {
+    match expanded_details.len() {
+        0 => false,
+        1 => lead_alert_id.is_none_or(|id| !expanded_details.contains(id)),
+        _ => true,
+    }
+}
+
+fn resolve_sentinel_frame_plan(app: &HpmDesktopApp, se: &SentinelSlice) -> SentinelFramePlan {
+    let lead = se.alerts.first();
+    let lead_alert_id = lead.map(|a| a.event_id.as_str());
+    let tail_alerts = se.alerts.get(1..).unwrap_or(&[]);
+    let needs_alert_cache = tail_alerts.len() > SENTINEL_ALERTS_WINDOW_SIZE;
+    let needs_policy_cache = se.policies.len() > SENTINEL_POLICIES_WINDOW_SIZE;
+
+    if !needs_alert_cache && !needs_policy_cache {
+        let matching_pol_idx = lead.and_then(|l| {
+            se.policies
+                .iter()
+                .position(|pol| pol.policy_id == l.policy_id)
+        });
+        let mut visible_raw_indices = [0_usize; SENTINEL_ALERTS_WINDOW_SIZE];
+        let mut visible_raw_len = 0_usize;
+        let mut has_dup_lead = false;
+        for (raw_idx, a) in tail_alerts.iter().enumerate() {
+            if Some(a.event_id.as_str()) == lead_alert_id {
+                has_dup_lead = true;
+            } else if let Some(slot) = visible_raw_indices.get_mut(visible_raw_len) {
+                *slot = raw_idx;
+                visible_raw_len = visible_raw_len.saturating_add(1);
+            }
+        }
+        return SentinelFramePlan {
+            matching_pol_idx,
+            other_alerts_total: visible_raw_len,
+            has_dup_lead,
+            alerts_windowed: false,
+            policies_windowed: false,
+            app_key: 0,
+            alert_start: 0,
+            alert_end: visible_raw_len,
+            visible_raw_indices,
+            visible_raw_len,
+            expanded_off_page_idx: None,
+            pol_start: 0,
+            pol_end: se.policies.len(),
+        };
+    }
+
+    let sentinel_rev = app.snapshot.slice_revs.sentinel_rev;
+    let app_key = app_window_key(app);
+    let mut map = sentinel_window_store().lock();
+    if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
+        map.clear();
+    }
+    let st = map.entry(app_key).or_default();
+
+    // 1. Resolve `matching_pol_idx` in O(1) steady-state with unconditional target validation.
+    let matching_pol_idx = if let Some(l) = lead {
+        if needs_policy_cache {
+            let pol_ptr = se.policies.as_ptr().addr();
+            let pol_len = se.policies.len();
+            let first_pol_id = se.policies.first().map_or("", |p| p.policy_id.as_str());
+            let last_pol_id = se.policies.last().map_or("", |p| p.policy_id.as_str());
+            let pc = &mut st.policy_cache;
+            let hit = pc.valid
+                && pc.sentinel_rev == sentinel_rev
+                && pc.policies_ptr == pol_ptr
+                && pc.policies_len == pol_len
+                && pc.lead_policy_id == l.policy_id
+                && pc.first_policy_id == first_pol_id
+                && pc.last_policy_id == last_pol_id
+                && pc.matched_idx.is_none_or(|idx| {
+                    se.policies
+                        .get(idx)
+                        .is_some_and(|p| p.policy_id == l.policy_id)
+                });
+            if !hit {
+                pc.matched_idx = se
+                    .policies
+                    .iter()
+                    .position(|pol| pol.policy_id == l.policy_id);
+                pc.sentinel_rev = sentinel_rev;
+                pc.policies_ptr = pol_ptr;
+                pc.policies_len = pol_len;
+                l.policy_id.clone_into(&mut pc.lead_policy_id);
+                first_pol_id.clone_into(&mut pc.first_policy_id);
+                last_pol_id.clone_into(&mut pc.last_policy_id);
+                pc.valid = true;
+            }
+            pc.matched_idx
+        } else {
+            se.policies
+                .iter()
+                .position(|pol| pol.policy_id == l.policy_id)
+        }
+    } else {
+        None
+    };
+
+    // 2. Resolve duplicate-lead index map & counts in O(1) steady-state.
+    let (
+        other_alerts_total,
+        has_dup_lead,
+        alert_start,
+        alert_end,
+        visible_raw_indices,
+        visible_raw_len,
+        expanded_off_page_idx,
+    ) = if needs_alert_cache {
+        let alerts_ptr = se.alerts.as_ptr().addr();
+        let alerts_len = se.alerts.len();
+        let lead_id_str = lead_alert_id.unwrap_or("");
+        let first_tail_id = tail_alerts.first().map_or("", |a| a.event_id.as_str());
+        let last_tail_id = tail_alerts.last().map_or("", |a| a.event_id.as_str());
+        let ac = &mut st.alert_cache;
+        let dup_spots_valid = ac.dup_tail_indices.first().is_none_or(|&idx| {
+            tail_alerts
+                .get(idx)
+                .is_some_and(|a| a.event_id.as_str() == lead_id_str)
+        }) && ac.dup_tail_indices.last().is_none_or(|&idx| {
+            tail_alerts
+                .get(idx)
+                .is_some_and(|a| a.event_id.as_str() == lead_id_str)
+        });
+        let alert_cache_hit = ac.valid
+            && ac.sentinel_rev == sentinel_rev
+            && ac.alerts_ptr == alerts_ptr
+            && ac.alerts_len == alerts_len
+            && ac.lead_event_id == lead_id_str
+            && ac.first_tail_id == first_tail_id
+            && ac.last_tail_id == last_tail_id
+            && dup_spots_valid;
+
+        if !alert_cache_hit {
+            ac.dup_tail_indices.clear();
+            for (raw_idx, a) in tail_alerts.iter().enumerate() {
+                if a.event_id.as_str() == lead_id_str {
+                    ac.dup_tail_indices.push(raw_idx);
+                }
+            }
+            ac.sentinel_rev = sentinel_rev;
+            ac.alerts_ptr = alerts_ptr;
+            ac.alerts_len = alerts_len;
+            lead_id_str.clone_into(&mut ac.lead_event_id);
+            first_tail_id.clone_into(&mut ac.first_tail_id);
+            last_tail_id.clone_into(&mut ac.last_tail_id);
+            ac.valid = true;
+            ac.expanded_valid = false;
+        }
+
+        let has_dup = !ac.dup_tail_indices.is_empty();
+        let other_total = tail_alerts.len().saturating_sub(ac.dup_tail_indices.len());
+        let (a_start, a_end) =
+            resolve_paged_window(st.alerts_start, other_total, SENTINEL_ALERTS_WINDOW_SIZE);
+        st.alerts_start = a_start;
+
+        let mut visible_raw_indices = [0_usize; SENTINEL_ALERTS_WINDOW_SIZE];
+        let mut visible_raw_len = 0_usize;
+        if has_dup {
+            let page_count = a_end.saturating_sub(a_start);
+            for offset in 0..page_count {
+                let raw_idx =
+                    logical_to_raw_tail_index(a_start.saturating_add(offset), &ac.dup_tail_indices);
+                if let Some(slot) = visible_raw_indices.get_mut(visible_raw_len) {
+                    *slot = raw_idx;
+                    visible_raw_len = visible_raw_len.saturating_add(1);
+                }
+            }
+        }
+
+        // 3. Resolve `expanded_off_page_idx` in O(1) when only lead is expanded, or O(log E) cached.
+        let expanded_off_page = if other_total <= SENTINEL_ALERTS_WINDOW_SIZE
+            || !has_non_lead_expanded(&app.expanded_sentinel_details, lead_alert_id)
+        {
+            if ac.expanded_valid {
+                ac.expanded_keys.clear();
+                ac.expanded_logical_indices.clear();
+                ac.expanded_valid = false;
+            }
+            None
+        } else {
+            let expanded_matches = ac.expanded_valid
+                && ac.expanded_keys.len() == app.expanded_sentinel_details.len()
+                && ac
+                    .expanded_keys
+                    .iter()
+                    .zip(app.expanded_sentinel_details.iter())
+                    .all(|(cached, cur)| cached == cur);
+            if !expanded_matches {
+                ac.expanded_keys.clear();
+                ac.expanded_keys
+                    .extend(app.expanded_sentinel_details.iter().cloned());
+                ac.expanded_logical_indices.clear();
+                let mut logical_idx = 0_usize;
+                for a in tail_alerts {
+                    if a.event_id.as_str() == lead_id_str {
+                        continue;
+                    }
+                    if app.expanded_sentinel_details.contains(&a.event_id) {
+                        ac.expanded_logical_indices.push(logical_idx);
+                    }
+                    logical_idx = logical_idx.saturating_add(1);
+                }
+                ac.expanded_valid = true;
+            }
+            first_off_page_expanded(&ac.expanded_logical_indices, a_start, a_end)
+        };
+
+        (
+            other_total,
+            has_dup,
+            a_start,
+            a_end,
+            visible_raw_indices,
+            visible_raw_len,
+            expanded_off_page,
+        )
+    } else {
+        let mut visible_raw_indices = [0_usize; SENTINEL_ALERTS_WINDOW_SIZE];
+        let mut visible_raw_len = 0_usize;
+        let mut has_dup = false;
+        for (raw_idx, a) in tail_alerts.iter().enumerate() {
+            if Some(a.event_id.as_str()) == lead_alert_id {
+                has_dup = true;
+            } else if let Some(slot) = visible_raw_indices.get_mut(visible_raw_len) {
+                *slot = raw_idx;
+                visible_raw_len = visible_raw_len.saturating_add(1);
+            }
+        }
+        st.alerts_start = 0;
+        (
+            visible_raw_len,
+            has_dup,
+            0,
+            visible_raw_len,
+            visible_raw_indices,
+            visible_raw_len,
+            None,
+        )
+    };
+
+    let (pol_start, pol_end) = resolve_paged_window(
+        st.policies_start,
+        se.policies.len(),
+        SENTINEL_POLICIES_WINDOW_SIZE,
+    );
+    st.policies_start = pol_start;
+
+    SentinelFramePlan {
+        matching_pol_idx,
+        other_alerts_total,
+        has_dup_lead,
+        alerts_windowed: other_alerts_total > SENTINEL_ALERTS_WINDOW_SIZE,
+        policies_windowed: se.policies.len() > SENTINEL_POLICIES_WINDOW_SIZE,
+        app_key,
+        alert_start,
+        alert_end,
+        visible_raw_indices,
+        visible_raw_len,
+        expanded_off_page_idx,
+        pol_start,
+        pol_end,
+    }
 }
 
 static SENTINEL_WINDOWS: OnceLock<Mutex<HashMap<usize, SentinelWindowState>>> = OnceLock::new();
@@ -159,18 +511,18 @@ fn pager_chip_button<'a>(
 fn who_must_act_badge_props(
     who: WhoMustAct,
     custom_label: &str,
-) -> (GlacierSymbol, String, BadgeTone) {
+) -> (GlacierSymbol, Cow<'_, str>, BadgeTone) {
     let label = if custom_label.trim().is_empty() {
-        match who {
-            WhoMustAct::GuardianHandled => "Guardian protected".to_owned(),
-            WhoMustAct::GuardianInFlight => "Guardian rescue in flight".to_owned(),
-            WhoMustAct::UserActionRequired => "Your action needed".to_owned(),
-            WhoMustAct::MultiSigCoSignNeeded => "Needs 2 of 3 signers".to_owned(),
-        }
+        Cow::Borrowed(match who {
+            WhoMustAct::GuardianHandled => "Guardian protected",
+            WhoMustAct::GuardianInFlight => "Guardian rescue in flight",
+            WhoMustAct::UserActionRequired => "Your action needed",
+            WhoMustAct::MultiSigCoSignNeeded => "Needs 2 of 3 signers",
+        })
     } else if custom_label.contains('_') {
-        humanize_snake_title(custom_label)
+        Cow::Owned(humanize_snake_title(custom_label))
     } else {
-        custom_label.to_owned()
+        Cow::Borrowed(custom_label)
     };
     match who {
         WhoMustAct::GuardianHandled => (GlacierSymbol::FinalSealed, label, BadgeTone::Lagoon),
@@ -187,6 +539,7 @@ fn who_must_act_badge_props(
 pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, DesktopMessage> {
     let p = &theme.palette;
     let se = &app.snapshot.sentinel;
+    let frame_plan = resolve_sentinel_frame_plan(app, se);
     let locale = app.snapshot.shell.locale;
     let ink_c = to_iced(p.ink);
     let ink2_c = to_iced(p.ink_2);
@@ -375,10 +728,9 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         };
         let card_border = if is_crit { to_iced(p.garnet_ink) } else { rule };
         // Bind pause strictly to the lead alert's owning policy — never fall back to an unrelated policy!
-        let matching_pol = se
-            .policies
-            .iter()
-            .find(|pol| pol.policy_id == lead.policy_id);
+        let matching_pol = frame_plan
+            .matching_pol_idx
+            .and_then(|idx| se.policies.get(idx));
 
         let mut action_row = row![].spacing(10).align_y(Alignment::Center);
         if !lead.resolved
@@ -457,7 +809,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         let mut lead_col = column![
             // Chunk 1: Who must act badge + chain/time
             row![
-                status_badge(who_sym, who_label, who_tone, theme),
+                status_badge(who_sym, who_label.into_owned(), who_tone, theme),
                 text(format!(
                     "{} · {lead_trigger} · Block {lead_block}",
                     lead.chain_label
@@ -590,47 +942,15 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .into()
     };
 
-    let lead_alert_id = se.alerts.first().map(|a| a.event_id.as_str());
     let tail_alerts = se.alerts.get(1..).unwrap_or(&[]);
-    let has_dup_lead = lead_alert_id
-        .is_some_and(|lead_id| tail_alerts.iter().any(|a| a.event_id.as_str() == lead_id));
-    let other_alerts_total = if has_dup_lead {
-        tail_alerts
-            .iter()
-            .filter(|a| Some(a.event_id.as_str()) != lead_alert_id)
-            .count()
-    } else {
-        tail_alerts.len()
-    };
-    let alerts_windowed = other_alerts_total > SENTINEL_ALERTS_WINDOW_SIZE;
-    let policies_windowed = se.policies.len() > SENTINEL_POLICIES_WINDOW_SIZE;
-    let app_key = if alerts_windowed || policies_windowed {
-        app_window_key(app)
-    } else {
-        0
-    };
-    let (alert_start, alert_end, pol_start, pol_end) = if alerts_windowed || policies_windowed {
-        let mut map = sentinel_window_store().lock();
-        if map.len() >= MAX_TRACKED_APP_WINDOWS && !map.contains_key(&app_key) {
-            map.clear();
-        }
-        let st = map.entry(app_key).or_default();
-        let (a_start, a_end) = resolve_paged_window(
-            st.alerts_start,
-            other_alerts_total,
-            SENTINEL_ALERTS_WINDOW_SIZE,
-        );
-        let (p_start, p_end) = resolve_paged_window(
-            st.policies_start,
-            se.policies.len(),
-            SENTINEL_POLICIES_WINDOW_SIZE,
-        );
-        st.alerts_start = a_start;
-        st.policies_start = p_start;
-        (a_start, a_end, p_start, p_end)
-    } else {
-        (0, other_alerts_total, 0, se.policies.len())
-    };
+    let other_alerts_total = frame_plan.other_alerts_total;
+    let alerts_windowed = frame_plan.alerts_windowed;
+    let policies_windowed = frame_plan.policies_windowed;
+    let app_key = frame_plan.app_key;
+    let alert_start = frame_plan.alert_start;
+    let alert_end = frame_plan.alert_end;
+    let pol_start = frame_plan.pol_start;
+    let pol_end = frame_plan.pol_end;
 
     // Additional open alerts & handled events (excludes lead alert above so nothing duplicates!)
     let mut alerts_list = column![
@@ -642,31 +962,38 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
     ]
     .spacing(8);
 
-    let visible_alerts_slice = if has_dup_lead {
-        &[]
+    let mut page_alerts_buf: [Option<&SentinelAlertView>; SENTINEL_ALERTS_WINDOW_SIZE] =
+        [None; SENTINEL_ALERTS_WINDOW_SIZE];
+    let mut page_alerts_len = 0_usize;
+    if frame_plan.has_dup_lead {
+        for &raw_idx in frame_plan
+            .visible_raw_indices
+            .get(..frame_plan.visible_raw_len)
+            .unwrap_or(&[])
+        {
+            if let Some(alert) = tail_alerts.get(raw_idx)
+                && let Some(slot) = page_alerts_buf.get_mut(page_alerts_len)
+            {
+                *slot = Some(alert);
+                page_alerts_len = page_alerts_len.saturating_add(1);
+            }
+        }
     } else {
-        tail_alerts.get(alert_start..alert_end).unwrap_or(&[])
-    };
-    let visible_alerts_iter = if has_dup_lead {
-        tail_alerts.iter().take(0)
-    } else {
-        visible_alerts_slice
-            .iter()
-            .take(SENTINEL_ALERTS_WINDOW_SIZE.max(other_alerts_total))
-    };
-    let fallback_alerts_iter = if has_dup_lead {
-        Some(
-            tail_alerts
-                .iter()
-                .filter(|a| Some(a.event_id.as_str()) != lead_alert_id)
-                .skip(alert_start)
-                .take(alert_end.saturating_sub(alert_start)),
-        )
-    } else {
-        None
-    };
+        for alert in tail_alerts.get(alert_start..alert_end).unwrap_or(&[]) {
+            if let Some(slot) = page_alerts_buf.get_mut(page_alerts_len) {
+                *slot = Some(alert);
+                page_alerts_len = page_alerts_len.saturating_add(1);
+            }
+        }
+    }
 
-    for alert in visible_alerts_iter.chain(fallback_alerts_iter.into_iter().flatten()) {
+    for alert in page_alerts_buf
+        .get(..page_alerts_len)
+        .unwrap_or(&[])
+        .iter()
+        .flatten()
+        .copied()
+    {
         let (ws, wl, wt) = who_must_act_badge_props(alert.who_must_act, &alert.outcome_label);
         let expanded = app.expanded_sentinel_details.contains(&alert.event_id);
         let plain = if alert.plain_verdict.trim().is_empty() {
@@ -680,7 +1007,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
 
         let mut summary_col = column![
             row![
-                status_badge(ws, wl, wt, theme),
+                status_badge(ws, wl.into_owned(), wt, theme),
                 text(format!("{} · {trigger_label}", alert.chain_label))
                     .size(13.0)
                     .font(font_sans_medium())
@@ -816,19 +1143,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
             .saturating_add(SENTINEL_ALERTS_WINDOW_SIZE)
             .min(max_start);
 
-        let expanded_off_page_idx = if app.expanded_sentinel_details.is_empty() {
-            None
-        } else {
-            tail_alerts
-                .iter()
-                .filter(|a| Some(a.event_id.as_str()) != lead_alert_id)
-                .enumerate()
-                .find_map(|(idx, a)| {
-                    ((idx < alert_start || idx >= alert_end)
-                        && app.expanded_sentinel_details.contains(&a.event_id))
-                    .then_some(idx)
-                })
-        };
+        let expanded_off_page_idx = frame_plan.expanded_off_page_idx;
 
         let mut alert_pager = row![
             text(format!(
@@ -1028,7 +1343,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         let scope_txt = pol
             .position_id
             .as_deref()
-            .map_or_else(|| "1 position".to_owned(), humanize_position_id);
+            .map_or(Cow::Borrowed("1 position"), humanize_position_id);
         let policy_title = humanize_policy_id(&pol.policy_id);
         let policy_kind = humanize_policy_kind(&pol.kind);
         let (pol_sym, pol_badge_lbl, pol_tone, pol_sub) = match &pol.pause_state {
@@ -1223,86 +1538,113 @@ fn format_frame_indices(indices: &[u16]) -> String {
     if indices.is_empty() {
         return "none".to_owned();
     }
-    let joined = indices
-        .iter()
-        .map(|idx| format!("#{idx}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{joined}]")
+    let mut out = String::with_capacity(indices.len().saturating_mul(6).saturating_add(2));
+    out.push('[');
+    for (i, idx) in indices.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "#{idx}");
+    }
+    out.push(']');
+    out
 }
 
-fn humanize_position_id(raw: &str) -> String {
+fn humanize_position_id(raw: &str) -> Cow<'_, str> {
     match raw.trim() {
-        "pos_base_pendle_pt" => "Pendle v4 PT-Beefy CLM (Base)".to_owned(),
-        "pos_op_velodrome" => "Velodrome Stable Vault (Optimism)".to_owned(),
-        "pos_base_aero_cl" => "Aerodrome Slipstream WETH/USDC (Base)".to_owned(),
-        "pos_eth_aave_v3" => "Aave v3 wstETH / USDC Carry (Ethereum)".to_owned(),
-        "pos_arb_morpho" => "Morpho Blue cbBTC Vault (Arbitrum)".to_owned(),
+        "pos_base_pendle_pt" => Cow::Borrowed("Pendle v4 PT-Beefy CLM (Base)"),
+        "pos_op_velodrome" => Cow::Borrowed("Velodrome Stable Vault (Optimism)"),
+        "pos_base_aero_cl" => Cow::Borrowed("Aerodrome Slipstream WETH/USDC (Base)"),
+        "pos_eth_aave_v3" => Cow::Borrowed("Aave v3 wstETH / USDC Carry (Ethereum)"),
+        "pos_arb_morpho" => Cow::Borrowed("Morpho Blue cbBTC Vault (Arbitrum)"),
         other => {
             let trimmed = other.strip_prefix("pos_").unwrap_or(other);
-            humanize_snake_title(trimmed)
+            Cow::Owned(humanize_snake_title(trimmed))
         }
     }
 }
 
-fn humanize_policy_id(raw: &str) -> String {
+fn humanize_policy_id(raw: &str) -> Cow<'_, str> {
     match raw.trim() {
-        "base_clmm_shield" => "Base CLMM Shield".to_owned(),
-        "op_stable_compound" => "Optimism Stable Compound".to_owned(),
-        other => humanize_snake_title(other),
+        "base_clmm_shield" => Cow::Borrowed("Base CLMM Shield"),
+        "op_stable_compound" => Cow::Borrowed("Optimism Stable Compound"),
+        other => Cow::Owned(humanize_snake_title(other)),
     }
 }
 
-fn humanize_policy_kind(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "protect" => "Protection".to_owned(),
-        "compound" => "Auto-compound".to_owned(),
-        "rebalance" => "Rebalance".to_owned(),
-        _ => humanize_snake_title(raw),
-    }
-}
-
-fn humanize_if_snake(raw: &str) -> String {
-    if raw.contains('_') {
-        humanize_snake_title(raw)
+fn humanize_policy_kind(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("protect") {
+        Cow::Borrowed("Protection")
+    } else if trimmed.eq_ignore_ascii_case("compound") {
+        Cow::Borrowed("Auto-compound")
+    } else if trimmed.eq_ignore_ascii_case("rebalance") {
+        Cow::Borrowed("Rebalance")
     } else {
-        raw.to_owned()
+        Cow::Owned(humanize_snake_title(raw))
+    }
+}
+
+fn humanize_if_snake(raw: &str) -> Cow<'_, str> {
+    if raw.contains('_') {
+        Cow::Owned(humanize_snake_title(raw))
+    } else {
+        Cow::Borrowed(raw)
     }
 }
 
 fn humanize_snake_title(raw: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().saturating_add(8));
     for (idx, word) in raw.split(['_', '-']).filter(|w| !w.is_empty()).enumerate() {
         if idx > 0 {
             out.push(' ');
         }
-        let lower = word.to_ascii_lowercase();
-        let mapped = match lower.as_str() {
-            "clmm" => Some("CLMM"),
-            "clm" => Some("CLM"),
-            "usdc" => Some("USDC"),
-            "weth" => Some("WETH"),
-            "eth" => Some("Ethereum"),
-            "op" => Some("Optimism"),
-            "arb" => Some("Arbitrum"),
-            "pt" => Some("PT"),
-            "sy" => Some("SY"),
-            "lp" => Some("LP"),
-            "rpc" => Some("RPC"),
-            "amm" => Some("AMM"),
-            "dex" => Some("DEX"),
-            "nft" => Some("NFT"),
-            "btc" => Some("BTC"),
-            "tvl" => Some("TVL"),
-            _ => None,
+        let mapped = if word.eq_ignore_ascii_case("clmm") {
+            Some("CLMM")
+        } else if word.eq_ignore_ascii_case("clm") {
+            Some("CLM")
+        } else if word.eq_ignore_ascii_case("usdc") {
+            Some("USDC")
+        } else if word.eq_ignore_ascii_case("weth") {
+            Some("WETH")
+        } else if word.eq_ignore_ascii_case("eth") {
+            Some("Ethereum")
+        } else if word.eq_ignore_ascii_case("op") {
+            Some("Optimism")
+        } else if word.eq_ignore_ascii_case("arb") {
+            Some("Arbitrum")
+        } else if word.eq_ignore_ascii_case("pt") {
+            Some("PT")
+        } else if word.eq_ignore_ascii_case("sy") {
+            Some("SY")
+        } else if word.eq_ignore_ascii_case("lp") {
+            Some("LP")
+        } else if word.eq_ignore_ascii_case("rpc") {
+            Some("RPC")
+        } else if word.eq_ignore_ascii_case("amm") {
+            Some("AMM")
+        } else if word.eq_ignore_ascii_case("dex") {
+            Some("DEX")
+        } else if word.eq_ignore_ascii_case("nft") {
+            Some("NFT")
+        } else if word.eq_ignore_ascii_case("btc") {
+            Some("BTC")
+        } else if word.eq_ignore_ascii_case("tvl") {
+            Some("TVL")
+        } else {
+            None
         };
         if let Some(acronym) = mapped {
             out.push_str(acronym);
         } else {
-            let mut chars = lower.chars();
+            let mut chars = word.chars();
             if let Some(first) = chars.next() {
-                out.extend(first.to_uppercase());
-                out.push_str(chars.as_str());
+                for ch in first.to_uppercase() {
+                    out.push(ch);
+                }
+                for ch in chars {
+                    out.push(ch.to_ascii_lowercase());
+                }
             }
         }
     }
@@ -1377,5 +1719,239 @@ mod tests {
         assert_eq!(resolve_paged_window(0, 100, 12), (0, 12));
         assert_eq!(resolve_paged_window(96, 100, 12), (96, 100));
         assert_eq!(resolve_paged_window(200, 100, 12), (96, 100));
+    }
+
+    #[test]
+    fn logical_to_raw_tail_index_matches_linear_filter_across_adversarial_layouts() {
+        use super::logical_to_raw_tail_index;
+
+        let cases: &[(&str, usize, &[usize])] = &[
+            ("no_dups", 20, &[]),
+            ("single_first", 10, &[0]),
+            ("leading_run", 10, &[0, 1, 2, 3]),
+            ("trailing_run", 10, &[7, 8, 9]),
+            ("interleaved", 12, &[0, 2, 3, 5, 9, 11]),
+            ("all_dups", 6, &[0, 1, 2, 3, 4, 5]),
+        ];
+
+        for &(name, total, dups) in cases {
+            let expected_non_dups: Vec<usize> = (0..total).filter(|i| !dups.contains(i)).collect();
+            for (logical, &expected_raw) in expected_non_dups.iter().enumerate() {
+                assert_eq!(
+                    logical_to_raw_tail_index(logical, dups),
+                    expected_raw,
+                    "mismatch on case {name} logical={logical}"
+                );
+            }
+        }
+
+        // Large adversarial layout: 4,990 duplicates scattered across 5,000 items leaving 10 non-dups.
+        let mut big_dups = Vec::with_capacity(4_990);
+        let mut big_non_dups = Vec::with_capacity(10);
+        for i in 0..5_000_usize {
+            if i % 500 == 250 {
+                big_non_dups.push(i);
+            } else {
+                big_dups.push(i);
+            }
+        }
+        for (logical, &expected_raw) in big_non_dups.iter().enumerate() {
+            assert_eq!(logical_to_raw_tail_index(logical, &big_dups), expected_raw);
+        }
+    }
+
+    #[test]
+    fn first_off_page_expanded_matches_linear_scan_across_boundaries() {
+        use super::first_off_page_expanded;
+
+        let sorted_sets: &[&[usize]] = &[
+            &[],
+            &[0],
+            &[11],
+            &[12],
+            &[0, 1, 2, 11],
+            &[0, 1, 2, 12, 99],
+            &[12, 13, 23, 24],
+            &[5, 12, 15, 23, 24, 500],
+        ];
+        let windows = [(0, 12), (12, 24), (24, 36), (492, 504)];
+
+        for &set in sorted_sets {
+            for (start, end) in windows {
+                let expected = set.iter().copied().find(|&idx| idx < start || idx >= end);
+                assert_eq!(
+                    first_off_page_expanded(set, start, end),
+                    expected,
+                    "set={set:?} window=[{start}, {end})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sentinel_frame_plan_matches_reference_across_mutations_paging_and_duplicates() {
+        use hpm_app_core::TestHarnessConfig;
+
+        use super::{
+            app_window_key, format_frame_indices, humanize_snake_title,
+            resolve_sentinel_frame_plan, set_alerts_window_start,
+        };
+        use crate::store::HpmDesktopApp;
+
+        fn ref_visible_and_counts(
+            app: &HpmDesktopApp,
+        ) -> (Option<usize>, usize, Vec<String>, Option<usize>) {
+            let se = &app.snapshot.sentinel;
+            let lead = se.alerts.first();
+            let lead_id = lead.map(|a| a.event_id.as_str());
+            let matching_pol =
+                lead.and_then(|l| se.policies.iter().position(|p| p.policy_id == l.policy_id));
+            let tail = se.alerts.get(1..).unwrap_or(&[]);
+            let filtered: Vec<&hpm_app_core::SentinelAlertView> = tail
+                .iter()
+                .filter(|a| Some(a.event_id.as_str()) != lead_id)
+                .collect();
+            let total = filtered.len();
+            let plan = resolve_sentinel_frame_plan(app, se);
+            let visible: Vec<String> = filtered
+                .get(plan.alert_start..plan.alert_end)
+                .unwrap_or(&[])
+                .iter()
+                .map(|a| a.event_id.clone())
+                .collect();
+            let off_page = if total > SENTINEL_ALERTS_WINDOW_SIZE
+                && !app.expanded_sentinel_details.is_empty()
+            {
+                filtered.iter().enumerate().find_map(|(idx, a)| {
+                    ((idx < plan.alert_start || idx >= plan.alert_end)
+                        && app.expanded_sentinel_details.contains(&a.event_id))
+                    .then_some(idx)
+                })
+            } else {
+                None
+            };
+            (matching_pol, total, visible, off_page)
+        }
+
+        fn actual_visible(
+            app: &HpmDesktopApp,
+        ) -> (Option<usize>, usize, Vec<String>, Option<usize>) {
+            let se = &app.snapshot.sentinel;
+            let tail = se.alerts.get(1..).unwrap_or(&[]);
+            let plan = resolve_sentinel_frame_plan(app, se);
+            let visible: Vec<String> = if plan.has_dup_lead {
+                plan.visible_raw_indices
+                    .get(..plan.visible_raw_len)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|&idx| tail.get(idx).map(|a| a.event_id.clone()))
+                    .collect()
+            } else {
+                tail.get(plan.alert_start..plan.alert_end)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|a| a.event_id.clone())
+                    .collect()
+            };
+            (
+                plan.matching_pol_idx,
+                plan.other_alerts_total,
+                visible,
+                plan.expanded_off_page_idx,
+            )
+        }
+
+        let cfg = TestHarnessConfig {
+            fixture_mode: true,
+            ..TestHarnessConfig::default()
+        };
+        let mut app = HpmDesktopApp::from_config(cfg, None, false);
+
+        // Edge 1: Demo small fixture
+        assert_eq!(actual_visible(&app), ref_visible_and_counts(&app));
+
+        // Edge 2: Large 200 alerts + 100 policies with duplicate lead alerts scattered
+        let base_alert = app.snapshot.sentinel.alerts.first().cloned();
+        let base_pol = app.snapshot.sentinel.policies.first().cloned();
+        assert!(base_alert.is_some() && base_pol.is_some());
+        if let (Some(a0), Some(p0)) = (base_alert, base_pol) {
+            app.snapshot.sentinel.alerts.clear();
+            for i in 0..200_usize {
+                let mut a = a0.clone();
+                a.event_id = if i == 0 || i == 1 || i == 25 || i == 199 {
+                    "ev_lead".to_owned()
+                } else {
+                    format!("ev_{i}")
+                };
+                if i == 0 {
+                    a.policy_id = "pol_77".to_owned();
+                }
+                app.snapshot.sentinel.alerts.push(a);
+            }
+            app.snapshot.sentinel.policies.clear();
+            for i in 0..100_usize {
+                let mut p = p0.clone();
+                p.policy_id = format!("pol_{i}");
+                app.snapshot.sentinel.policies.push(p);
+            }
+            app.snapshot.slice_revs.sentinel_rev += 1;
+
+            // Warm cache + verify cold & warm parity
+            assert_eq!(actual_visible(&app), ref_visible_and_counts(&app));
+            assert_eq!(actual_visible(&app), ref_visible_and_counts(&app));
+
+            // Lead-only expanded -> off_page stays None
+            app.expanded_sentinel_details.insert("ev_lead".to_owned());
+            assert_eq!(actual_visible(&app), ref_visible_and_counts(&app));
+            assert_eq!(actual_visible(&app).3, None);
+
+            // Off-page alert expanded (without bumping sentinel_rev!)
+            app.expanded_sentinel_details.insert("ev_180".to_owned());
+            let res = actual_visible(&app);
+            assert_eq!(res, ref_visible_and_counts(&app));
+            assert!(res.3.is_some());
+
+            // Page to last page -> expanded_off_page_idx updates cleanly without cache stale bug
+            let key = app_window_key(&app);
+            set_alerts_window_start(key, 192, res.1);
+            assert_eq!(actual_visible(&app), ref_visible_and_counts(&app));
+            // Second frame on same page hits warm cache
+            assert_eq!(actual_visible(&app), ref_visible_and_counts(&app));
+
+            // Page to page containing ev_180 -> off_page becomes None
+            if let Some(exp_idx) = res.3 {
+                let target_page =
+                    (exp_idx / SENTINEL_ALERTS_WINDOW_SIZE) * SENTINEL_ALERTS_WINDOW_SIZE;
+                set_alerts_window_start(key, target_page, res.1);
+                assert_eq!(actual_visible(&app), ref_visible_and_counts(&app));
+                assert_eq!(actual_visible(&app).3, None);
+            }
+
+            // Direct mutation of matching policy (swapping policy 77 to index 12) + rev bump
+            app.snapshot.sentinel.policies.swap(12, 77);
+            app.snapshot.slice_revs.sentinel_rev += 1;
+            let swapped = actual_visible(&app);
+            assert_eq!(swapped, ref_visible_and_counts(&app));
+            assert_eq!(swapped.0, Some(12));
+
+            // Direct swap WITHOUT rev bump still catches invalidation via self-check!
+            app.snapshot.sentinel.policies.swap(12, 55);
+            let swapped_no_rev = actual_visible(&app);
+            assert_eq!(swapped_no_rev, ref_visible_and_counts(&app));
+            assert_eq!(swapped_no_rev.0, Some(55));
+
+            // Empty alerts & empty policies
+            app.snapshot.sentinel.alerts.clear();
+            app.snapshot.sentinel.policies.clear();
+            app.snapshot.slice_revs.sentinel_rev += 1;
+            assert_eq!(actual_visible(&app), ref_visible_and_counts(&app));
+        }
+
+        // Formatting helpers parity (Unicode + empty + multi-frame)
+        assert_eq!(format_frame_indices(&[]), "none");
+        assert_eq!(format_frame_indices(&[7]), "[#7]");
+        assert_eq!(format_frame_indices(&[0, 12, 999]), "[#0, #12, #999]");
+        assert_eq!(humanize_snake_title("ÉTHEREUM_v2"), "Éthereum V2");
+        assert_eq!(humanize_snake_title("base_clmm_usdc"), "Base CLMM USDC");
     }
 }
