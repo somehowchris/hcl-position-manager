@@ -22,6 +22,7 @@ use hpm_hcl::provider::{
 use hpm_hcl::recipe::{Node, Provenance, RecipeType, Site};
 use hpm_registry::{
     ContractRegistry, EIP1967_BEACON_SLOT, EIP1967_IMPLEMENTATION_SLOT, IMPLEMENTATION_SELECTOR,
+    ManifestFile,
 };
 use sha2::{Digest, Sha256};
 
@@ -32,8 +33,29 @@ use sha2::{Digest, Sha256};
 fn registry() -> &'static ContractRegistry {
     static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
+        const USED_IDS: &[&str] = &[
+            "weth_base",
+            "weth_eth",
+            "aero_cl_nfpm_base",
+            "aero_token_base",
+            "aero_cl_factory_base",
+            "aero_cl_pool_impl_base",
+            "aero_metarouter_base",
+            "aero_cl_dynamic_swap_fee_hook_base",
+            "uniswap_v3_swap_router02_base",
+            "uniswap_v3_factory_base",
+            // Registers `abis/uniswap/UniswapV3Pool.json` for `interface "uni_pool"`.
+            "uniswap_v3_pool_sample_eth",
+        ];
         let contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&contracts).expect("canonical repository contracts")
+        let raw = std::fs::read_to_string(contracts.join("manifest.toml"))
+            .expect("read contracts/manifest.toml");
+        let mut manifest = ManifestFile::from_toml_str(&raw).expect("parse manifest.toml");
+        manifest
+            .contracts
+            .retain(|c| USED_IDS.contains(&c.id.as_str()));
+        ContractRegistry::from_manifest(&contracts, &manifest)
+            .expect("filtered canonical contract registry")
     })
 }
 
