@@ -2187,4 +2187,553 @@ mod tests {
             );
         }
     }
+
+    /// Computes the exact full `N x N` transitive closure (strict reachability matrix:
+    /// `tc[u * n + v] == true` iff there is a non-empty directed path `u ->+ v`) via
+    /// Floyd-Warshall in `O(N^3)`.
+    fn transitive_closure_matrix(arena: &FlowDagArena) -> Vec<bool> {
+        let n = arena.node_count();
+        let mut tc = vec![false; n.saturating_mul(n)];
+        for edge in arena.edges() {
+            if let (Ok(u), Ok(v)) = (usize::try_from(edge.from.0), usize::try_from(edge.to.0))
+                && u < n
+                && v < n
+                && let Some(cell) = tc.get_mut(u.saturating_mul(n).saturating_add(v))
+            {
+                *cell = true;
+            }
+        }
+        for k in 0..n {
+            for i in 0..n {
+                let i_reaches_k = tc
+                    .get(i.saturating_mul(n).saturating_add(k))
+                    .copied()
+                    .unwrap_or(false);
+                if !i_reaches_k {
+                    continue;
+                }
+                for j in 0..n {
+                    let k_reaches_j = tc
+                        .get(k.saturating_mul(n).saturating_add(j))
+                        .copied()
+                        .unwrap_or(false);
+                    if k_reaches_j
+                        && let Some(cell) = tc.get_mut(i.saturating_mul(n).saturating_add(j))
+                    {
+                        *cell = true;
+                    }
+                }
+            }
+        }
+        tc
+    }
+
+    fn run_pass4_ab_compressed(
+        arena: &mut FlowDagArena,
+        acc: &mut OptimizationAccumulator,
+    ) -> Result<Vec<GraphIdx>, FlowGraphError> {
+        let mut out_adj = arena.build_out_adjacency();
+        let mut in_adj = arena.build_in_adjacency();
+        let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
+        let _ =
+            serialize_lending_health_order(arena, &mut out_adj, &mut in_adj, &mut scratch, acc)?;
+        let _ =
+            serialize_approvals_before_consumers(arena, &mut out_adj, &mut in_adj, &mut scratch)?;
+        arena.deduplicate_edges();
+        arena.topo_order_verified()
+    }
+
+    fn run_pass4_ab_naive(
+        arena: &mut FlowDagArena,
+        acc: &mut OptimizationAccumulator,
+    ) -> Result<Vec<GraphIdx>, FlowGraphError> {
+        let mut out_adj = arena.build_out_adjacency();
+        let mut in_adj = arena.build_in_adjacency();
+        let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
+
+        let (improvers, mut reducers) = collect_lending_risk_buckets(arena);
+        let mut g = GraphMut {
+            arena,
+            out_adj: &mut out_adj,
+            in_adj: &mut in_adj,
+            scratch: &mut scratch,
+        };
+        for (key, mut imp_nodes) in improvers {
+            let Some(mut red_nodes) = reducers.remove(&key) else {
+                continue;
+            };
+            imp_nodes.sort_unstable();
+            imp_nodes.dedup();
+            red_nodes.sort_unstable();
+            red_nodes.dedup();
+            let _ = wire_bucket_pairwise(
+                &mut g,
+                &imp_nodes,
+                &red_nodes,
+                InversionPolicy::EmitLendingE5001(key.3),
+                Some(acc),
+            )?;
+        }
+
+        let (approvals, mut consumers) = collect_approval_buckets(g.arena);
+        for (key, mut app_list) in approvals {
+            let Some(mut cons_list) = consumers.remove(&key) else {
+                continue;
+            };
+            app_list.sort_unstable();
+            app_list.dedup();
+            cons_list.sort_unstable();
+            cons_list.dedup();
+            let _ = wire_bucket_pairwise(
+                &mut g,
+                &app_list,
+                &cons_list,
+                InversionPolicy::SkipInverted,
+                None,
+            )?;
+        }
+
+        arena.deduplicate_edges();
+        arena.topo_order_verified()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TcParityMode {
+        Containment,
+        ExactFullMatrix,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DiamondWiring {
+        FreePeers,
+        AllWired,
+    }
+
+    fn assert_full_tc_matrix_parity(
+        label: &str,
+        input: &FlowDagArena,
+        cfg: &FlowPlannerConfig,
+        parity_mode: TcParityMode,
+    ) {
+        let n = input.node_count();
+
+        // 1. Compare Pass 4A + 4B exact N x N transitive closure matrices.
+        let mut opt_ab = input.clone();
+        let mut naive_ab = input.clone();
+        let mut acc_opt_ab = OptimizationAccumulator::default();
+        let mut acc_naive_ab = OptimizationAccumulator::default();
+
+        let opt_ab_topo = run_pass4_ab_compressed(&mut opt_ab, &mut acc_opt_ab);
+        let naive_ab_topo = run_pass4_ab_naive(&mut naive_ab, &mut acc_naive_ab);
+        assert_eq!(
+            opt_ab_topo.is_ok(),
+            naive_ab_topo.is_ok(),
+            "{label}: Pass 4A/4B acyclicity parity violated"
+        );
+        assert!(
+            opt_ab_topo.is_ok(),
+            "{label}: compressed DAG formed spurious cycle"
+        );
+        assert_eq!(
+            diag_multiset(&acc_opt_ab),
+            diag_multiset(&acc_naive_ab),
+            "{label}: Pass 4A/4B E5001 diagnostic multiset diverged"
+        );
+
+        let tc_opt = transitive_closure_matrix(&opt_ab);
+        let tc_naive = transitive_closure_matrix(&naive_ab);
+        for u in 0..n {
+            // Strictly acyclic: zero self-reachability on the diagonal.
+            assert!(
+                !tc_opt
+                    .get(u.saturating_mul(n).saturating_add(u))
+                    .copied()
+                    .unwrap_or(true),
+                "{label}: compressed DAG has cycle through vertex {u}"
+            );
+            for v in 0..n {
+                let naive_uv = tc_naive
+                    .get(u.saturating_mul(n).saturating_add(v))
+                    .copied()
+                    .unwrap_or(false);
+                let opt_uv = tc_opt
+                    .get(u.saturating_mul(n).saturating_add(v))
+                    .copied()
+                    .unwrap_or(false);
+                let opt_vu = tc_opt
+                    .get(v.saturating_mul(n).saturating_add(u))
+                    .copied()
+                    .unwrap_or(false);
+                // ZERO missing ordering constraints across the entire N x N transitive closure.
+                assert!(
+                    !naive_uv || opt_uv,
+                    "{label}: MISSING ordering constraint ({u} ->* {v}) present in naive TC but absent in compressed TC"
+                );
+                // ZERO reversed ordering constraints.
+                assert!(
+                    !(naive_uv && opt_vu),
+                    "{label}: REVERSED ordering constraint ({u} ->* {v} in naive, {v} ->* {u} in compressed)"
+                );
+                if parity_mode == TcParityMode::ExactFullMatrix {
+                    assert_eq!(
+                        opt_uv, naive_uv,
+                        "{label}: exact N x N TC mismatch at ({u}, {v})"
+                    );
+                }
+            }
+        }
+        assert_lending_and_approval_parity(0, input, &opt_ab, &naive_ab);
+        assert_topo_satisfies_naive_edges(label, n, opt_ab_topo.ok().as_deref(), &naive_ab);
+        assert_full_pass4_preserves_naive_tc(label, input, cfg, &tc_naive);
+    }
+
+    fn assert_topo_satisfies_naive_edges(
+        label: &str,
+        n: usize,
+        topo: Option<&[GraphIdx]>,
+        naive_ab: &FlowDagArena,
+    ) {
+        let Some(topo) = topo else {
+            return;
+        };
+        let mut rank = vec![usize::MAX; n];
+        for (pos, idx) in topo.iter().enumerate() {
+            if let Ok(i) = usize::try_from(idx.0)
+                && let Some(slot) = rank.get_mut(i)
+            {
+                *slot = pos;
+            }
+        }
+        for edge in naive_ab.edges() {
+            if let (Ok(u), Ok(v)) = (usize::try_from(edge.from.0), usize::try_from(edge.to.0)) {
+                let ru = rank.get(u).copied().unwrap_or(usize::MAX);
+                let rv = rank.get(v).copied().unwrap_or(usize::MAX);
+                assert!(
+                    ru < rv,
+                    "{label}: compressed topo order violates naive edge ({u} -> {v}) with ranks ({ru}, {rv})"
+                );
+            }
+        }
+    }
+
+    fn assert_full_pass4_preserves_naive_tc(
+        label: &str,
+        input: &FlowDagArena,
+        cfg: &FlowPlannerConfig,
+        tc_naive_ab: &[bool],
+    ) {
+        let n = input.node_count();
+        let mut opt_full = input.clone();
+        let mut naive_full = input.clone();
+        let mut acc_opt_full = OptimizationAccumulator::default();
+        let mut acc_naive_full = OptimizationAccumulator::default();
+        let opt_full_res = run_pass4_serialization(&mut opt_full, cfg, &mut acc_opt_full);
+        let naive_full_res = run_pass4_naive_reference(&mut naive_full, cfg, &mut acc_naive_full);
+        assert_eq!(
+            opt_full_res.is_ok(),
+            naive_full_res.is_ok(),
+            "{label}: full Pass 4 acyclicity parity violated"
+        );
+        assert!(opt_full_res.is_ok(), "{label}: full Pass 4 formed cycle");
+        assert_eq!(
+            diag_multiset(&acc_opt_full),
+            diag_multiset(&acc_naive_full),
+            "{label}: full Pass 4 diagnostics diverged"
+        );
+        let tc_opt_full = transitive_closure_matrix(&opt_full);
+        for u in 0..n {
+            for v in 0..n {
+                let naive_uv = tc_naive_ab
+                    .get(u.saturating_mul(n).saturating_add(v))
+                    .copied()
+                    .unwrap_or(false);
+                let full_uv = tc_opt_full
+                    .get(u.saturating_mul(n).saturating_add(v))
+                    .copied()
+                    .unwrap_or(false);
+                assert!(
+                    !naive_uv || full_uv,
+                    "{label}: full Pass 4 dropped Pass 4A/4B constraint ({u} ->* {v})"
+                );
+            }
+        }
+    }
+
+    fn build_diamond_graph(wiring: DiamondWiring) -> FlowDagArena {
+        let wired_all = wiring == DiamondWiring::AllWired;
+        let risk_a = ResourceKey::ProtocolRiskAccount {
+            chain: Chain::Base,
+            owner: OWNER,
+            protocol: ProtocolId::AaveV3,
+            market: B256::ZERO,
+        };
+        let allow_a = ResourceKey::Allowance {
+            chain: Chain::Base,
+            owner: OWNER,
+            token: BASE_USDC_ADDR,
+            spender: ROUTER,
+        };
+        let mut arena = FlowDagArena::new();
+        let root = arena
+            .push_vertex(make_test_vertex(
+                "root".to_owned(),
+                FlowNodeKind::OffchainRead,
+                FlowNodePayload::Generic,
+            ))
+            .expect("push root");
+        let sink = arena
+            .push_vertex(make_test_vertex(
+                "sink".to_owned(),
+                FlowNodeKind::ConvexSwap,
+                FlowNodePayload::Generic,
+            ))
+            .expect("push sink");
+
+        for i in 0..4usize {
+            let mut app = make_test_vertex(
+                format!("app_{i}"),
+                FlowNodeKind::Update,
+                FlowNodePayload::Approval {
+                    token: BASE_USDC_ADDR,
+                    spender: ROUTER,
+                    amount: 100,
+                    requires_zero_reset: false,
+                },
+            );
+            app.resources.push(ResourceAccess {
+                key: allow_a,
+                mode: AccessMode::Write,
+            });
+            let app_idx = arena.push_vertex(app).expect("push app");
+            push_edge_ok(&mut arena, root, app_idx, DependencyKind::SnapshotGuard);
+            if wired_all {
+                push_edge_ok(&mut arena, app_idx, sink, DependencyKind::TokenFlow);
+            }
+
+            let mut imp = make_test_vertex(
+                format!("imp_{i}"),
+                FlowNodeKind::Deposit,
+                FlowNodePayload::LendingAction {
+                    protocol: ProtocolId::AaveV3,
+                    market: B256::ZERO,
+                    asset: test_usdc(),
+                    amount: 100,
+                },
+            );
+            imp.resources.push(ResourceAccess {
+                key: risk_a,
+                mode: AccessMode::Write,
+            });
+            imp.resources.push(ResourceAccess {
+                key: allow_a,
+                mode: AccessMode::Read,
+            });
+            let imp_idx = arena.push_vertex(imp).expect("push imp");
+            if wired_all {
+                push_edge_ok(&mut arena, root, imp_idx, DependencyKind::SnapshotGuard);
+                push_edge_ok(&mut arena, imp_idx, sink, DependencyKind::TokenFlow);
+            }
+
+            let mut red = make_test_vertex(
+                format!("red_{i}"),
+                FlowNodeKind::Borrow,
+                FlowNodePayload::LendingAction {
+                    protocol: ProtocolId::AaveV3,
+                    market: B256::ZERO,
+                    asset: test_usdc(),
+                    amount: 50,
+                },
+            );
+            red.resources.push(ResourceAccess {
+                key: risk_a,
+                mode: AccessMode::Write,
+            });
+            let red_idx = arena.push_vertex(red).expect("push red");
+            push_edge_ok(&mut arena, red_idx, sink, DependencyKind::TokenFlow);
+            if wired_all {
+                push_edge_ok(&mut arena, root, red_idx, DependencyKind::SnapshotGuard);
+            }
+        }
+        arena
+    }
+
+    fn build_cycle_adjacent_graph(rng: &mut XorShift64) -> FlowDagArena {
+        // Near-cycle graph: Hamiltonian spine in reversed GraphIdx order with interleaved
+        // reducers, improvers, approvals, and consumers so a single misdirected edge creates a
+        // cycle.
+        let risk_keys = [
+            ResourceKey::ProtocolRiskAccount {
+                chain: Chain::Base,
+                owner: OWNER,
+                protocol: ProtocolId::AaveV3,
+                market: B256::ZERO,
+            },
+            ResourceKey::ProtocolRiskAccount {
+                chain: Chain::Base,
+                owner: OWNER,
+                protocol: ProtocolId::MorphoBlue,
+                market: B256::repeat_byte(0xAA),
+            },
+        ];
+        let allow_keys = [
+            ResourceKey::Allowance {
+                chain: Chain::Base,
+                owner: OWNER,
+                token: BASE_USDC_ADDR,
+                spender: ROUTER,
+            },
+            ResourceKey::Allowance {
+                chain: Chain::Base,
+                owner: OWNER,
+                token: BASE_WETH_ADDR,
+                spender: ALT_ROUTER,
+            },
+        ];
+        let n = 16usize;
+        let mut arena = FlowDagArena::with_capacity(n, n.saturating_mul(3));
+        for i in 0..n {
+            let v = build_random_vertex(i, rng, &risk_keys, &allow_keys);
+            let _ = arena.push_vertex(v).expect("push vertex");
+        }
+        // Build a nearly complete spine in reverse GraphIdx order (15 -> 14 -> ... -> 0) skipping
+        // a few spine links so compression still fires alongside cycle-adjacent chains.
+        let mut order: Vec<u32> = (0..n).rev().filter_map(|i| u32::try_from(i).ok()).collect();
+        for i in (1..order.len()).rev() {
+            if rng.gen_range(4) == 0 {
+                let j = rng.gen_range(i.saturating_add(1));
+                order.swap(i, j);
+            }
+        }
+        for pair in order.windows(2) {
+            if let [u, v] = *pair
+                && rng.gen_range(5) != 0
+            {
+                push_edge_ok(
+                    &mut arena,
+                    GraphIdx(u),
+                    GraphIdx(v),
+                    DependencyKind::TokenFlow,
+                );
+            }
+        }
+        for a in 0..order.len() {
+            for b in a.saturating_add(2)..order.len() {
+                if rng.gen_range(100) < 25
+                    && let (Some(&u), Some(&v)) = (order.get(a), order.get(b))
+                {
+                    push_edge_ok(
+                        &mut arena,
+                        GraphIdx(u),
+                        GraphIdx(v),
+                        DependencyKind::SnapshotGuard,
+                    );
+                }
+            }
+        }
+        arena
+    }
+
+    fn build_multichain_multiwave_graph(rng: &mut XorShift64) -> FlowDagArena {
+        const CHAINS: [Chain; 4] = Chain::ALL;
+        let mut arena = FlowDagArena::new();
+        let n = 24usize;
+        for i in 0..n {
+            let chain = CHAINS.get(i % CHAINS.len()).copied().unwrap_or(Chain::Base);
+            let wave = u16::try_from((i / 8) % 3).unwrap_or(0);
+            let risk_key = ResourceKey::ProtocolRiskAccount {
+                chain,
+                owner: OWNER,
+                protocol: if i.is_multiple_of(3) {
+                    ProtocolId::MorphoBlue
+                } else {
+                    ProtocolId::AaveV3
+                },
+                market: if i.is_multiple_of(3) {
+                    B256::repeat_byte(0x07)
+                } else {
+                    B256::ZERO
+                },
+            };
+            let allow_key = ResourceKey::Allowance {
+                chain,
+                owner: OWNER,
+                token: BASE_USDC_ADDR,
+                spender: ROUTER,
+            };
+            let nonce_key = ResourceKey::NonceDomain {
+                chain,
+                sender: OWNER,
+            };
+            let mut v = build_random_vertex(i, rng, &[risk_key], &[allow_key]);
+            v.chain = chain;
+            v.wave = wave;
+            if rng.gen_range(3) == 0 {
+                v.resources.push(ResourceAccess {
+                    key: nonce_key,
+                    mode: AccessMode::Write,
+                });
+            }
+            let _ = arena.push_vertex(v).expect("push multichain vertex");
+        }
+        // Cross-chain bridge dependencies strictly flowing from lower wave/index to higher.
+        for u in 0..n {
+            for v in u.saturating_add(1)..n {
+                if rng.gen_range(100) < 18
+                    && let (Ok(u32_u), Ok(u32_v)) = (u32::try_from(u), u32::try_from(v))
+                {
+                    push_edge_ok(
+                        &mut arena,
+                        GraphIdx(u32_u),
+                        GraphIdx(u32_v),
+                        DependencyKind::AsyncBridgeArrival,
+                    );
+                }
+            }
+        }
+        arena
+    }
+
+    #[test]
+    fn pass4_full_reachability_matrix_parity_across_dense_sparse_diamond_cycle_adjacent_and_multichain()
+     {
+        let cfg = FlowPlannerConfig::new(test_usdc());
+        let mut rng = XorShift64::new(0x7100_FEED_FACE_CAFE);
+
+        // 1. Diamond graphs: wired diamond requires 100% exact N x N TC equality; free diamond
+        //    verifies full N x N containment (zero missing constraints) + exact bipartite TC.
+        assert_full_tc_matrix_parity(
+            "wired_diamond",
+            &build_diamond_graph(DiamondWiring::AllWired),
+            &cfg,
+            TcParityMode::ExactFullMatrix,
+        );
+        assert_full_tc_matrix_parity(
+            "free_diamond",
+            &build_diamond_graph(DiamondWiring::FreePeers),
+            &cfg,
+            TcParityMode::Containment,
+        );
+
+        // 2. 120 sparse & dense multi-bucket graphs verifying exact full N x N TC containment.
+        for i in 0..120usize {
+            let dag = build_random_multibucket_dag(&mut rng);
+            let label = format!("sparse_dense_{i}");
+            assert_full_tc_matrix_parity(&label, &dag, &cfg, TcParityMode::Containment);
+        }
+
+        // 3. 120 cycle-adjacent adversarial near-cycle graphs.
+        for i in 0..120usize {
+            let dag = build_cycle_adjacent_graph(&mut rng);
+            let label = format!("cycle_adjacent_{i}");
+            assert_full_tc_matrix_parity(&label, &dag, &cfg, TcParityMode::Containment);
+        }
+
+        // 4. 100 multi-chain (Ethereum/Base/Optimism/Arbitrum), multi-wave, cross-chain bridge +
+        //    NonceDomain graphs.
+        for i in 0..100usize {
+            let dag = build_multichain_multiwave_graph(&mut rng);
+            let label = format!("multichain_multiwave_{i}");
+            assert_full_tc_matrix_parity(&label, &dag, &cfg, TcParityMode::Containment);
+        }
+    }
 }
