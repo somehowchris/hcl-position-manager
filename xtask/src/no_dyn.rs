@@ -400,6 +400,10 @@ enum PrefilterHashState {
     ExpectAttrHead,
 }
 
+const fn is_ascii_rust_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
 const fn is_ascii_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
@@ -487,18 +491,30 @@ fn skip_escaped_char_literal(bytes: &[u8], quote: usize) -> Option<usize> {
     None
 }
 
+enum CharOrLifetime<'a> {
+    Char { next: usize },
+    Lifetime { next: usize, ident: &'a [u8] },
+}
+
 /// Skips a char literal (`'a'`, `'─'`, `'\''`, `'\u{...}'`) or lifetime (`'a`, `'static`, `'r#x`)
-/// starting at `quote`. Returns `None` on malformed quotes so the caller falls back to `syn`.
-fn skip_char_or_lifetime(src: &str, bytes: &[u8], quote: usize) -> Option<usize> {
+/// starting at `quote`. Returns `None` on malformed quotes or disallowed raw lifetimes so the
+/// caller falls back to `syn`.
+fn skip_char_or_lifetime<'a>(
+    src: &str,
+    bytes: &'a [u8],
+    quote: usize,
+) -> Option<CharOrLifetime<'a>> {
     let next = *bytes.get(quote.saturating_add(1))?;
     if next == b'\\' {
-        return skip_escaped_char_literal(bytes, quote);
+        return skip_escaped_char_literal(bytes, quote).map(|next| CharOrLifetime::Char { next });
     }
     if next != b'\'' && next != b'\n' && next != b'\r' {
         let ch = src.get(quote.saturating_add(1)..)?.chars().next()?;
         let after_ch = quote.saturating_add(1).saturating_add(ch.len_utf8());
         if bytes.get(after_ch) == Some(&b'\'') {
-            return Some(after_ch.saturating_add(1));
+            return Some(CharOrLifetime::Char {
+                next: after_ch.saturating_add(1),
+            });
         }
     }
     // Raw lifetime `'r#ident`
@@ -508,6 +524,7 @@ fn skip_char_or_lifetime(src: &str, bytes: &[u8], quote: usize) -> Option<usize>
             .get(quote.saturating_add(3))
             .is_some_and(|&b| is_ascii_ident_start(b))
     {
+        let ident_start = quote.saturating_add(3);
         let mut pos = quote.saturating_add(4);
         while bytes.get(pos).is_some_and(|&b| is_ascii_ident_continue(b)) {
             pos = pos.saturating_add(1);
@@ -515,10 +532,15 @@ fn skip_char_or_lifetime(src: &str, bytes: &[u8], quote: usize) -> Option<usize>
         if bytes.get(pos) == Some(&b'\'') || bytes.get(pos).is_some_and(|&b| b >= 0x80) {
             return None;
         }
-        return Some(pos);
+        let ident = bytes.get(ident_start..pos)?;
+        if matches!(ident, b"_" | b"self" | b"super" | b"crate" | b"Self") {
+            return None;
+        }
+        return Some(CharOrLifetime::Lifetime { next: pos, ident });
     }
     // Standard lifetime `'ident`
     if is_ascii_ident_start(next) {
+        let ident_start = quote.saturating_add(1);
         let mut pos = quote.saturating_add(2);
         while bytes.get(pos).is_some_and(|&b| is_ascii_ident_continue(b)) {
             pos = pos.saturating_add(1);
@@ -526,7 +548,8 @@ fn skip_char_or_lifetime(src: &str, bytes: &[u8], quote: usize) -> Option<usize>
         if bytes.get(pos) == Some(&b'\'') || bytes.get(pos).is_some_and(|&b| b >= 0x80) {
             return None;
         }
-        return Some(pos);
+        let ident = bytes.get(ident_start..pos)?;
+        return Some(CharOrLifetime::Lifetime { next: pos, ident });
     }
     None
 }
@@ -571,10 +594,7 @@ fn may_contain_violation(src: &str) -> bool {
     }
     if bytes.starts_with(b"#!") {
         let mut k = 2usize;
-        while bytes
-            .get(k)
-            .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
+        while bytes.get(k).is_some_and(|&b| is_ascii_rust_whitespace(b)) {
             k = k.saturating_add(1);
         }
         if bytes.get(k) != Some(&b'[') {
@@ -593,8 +613,9 @@ fn may_contain_violation(src: &str) -> bool {
     let mut saw_capital_any = false;
 
     while let Some(&b) = bytes.get(pos) {
-        // ASCII whitespace preserves token-pair state.
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+        // ASCII Rust whitespace (including `\x0b` vertical tab and `\x0c` form feed) preserves
+        // token-pair state; non-ASCII whitespace falls back to `syn` via `b >= 0x80` below.
+        if is_ascii_rust_whitespace(b) {
             pos = pos.saturating_add(1);
             continue;
         }
@@ -650,13 +671,43 @@ fn may_contain_violation(src: &str) -> bool {
 
         // Char literal or lifetime `'...`.
         if b == b'\'' {
-            let Some(next) = skip_char_or_lifetime(src, bytes, pos) else {
+            let Some(token) = skip_char_or_lifetime(src, bytes, pos) else {
                 return true;
             };
-            pos = next;
-            any_state = AnyPrefixState::None;
-            include_state = IncludeState::None;
-            hash_state = PrefilterHashState::None;
+            match token {
+                CharOrLifetime::Char { next } => {
+                    pos = next;
+                    any_state = AnyPrefixState::None;
+                    include_state = IncludeState::None;
+                    hash_state = PrefilterHashState::None;
+                }
+                CharOrLifetime::Lifetime { next, ident } => {
+                    // In macro token streams (`proc_macro2`), `'ident` and `'r#ident` tokenize as
+                    // `Punct('\'')` followed by `Ident`, so inspect the lifetime identifier before
+                    // skipping it.
+                    if is_forbidden_prefilter_ident(ident) {
+                        return true;
+                    }
+                    if ident == b"Any" {
+                        saw_capital_any = true;
+                    }
+                    if cfg_attr_bracket_depth.is_some() && ident == b"path" {
+                        return true;
+                    }
+                    pos = next;
+                    any_state = if ident == b"any" {
+                        AnyPrefixState::AnyIdent
+                    } else {
+                        AnyPrefixState::None
+                    };
+                    include_state = if ident == b"include" {
+                        IncludeState::AfterInclude
+                    } else {
+                        IncludeState::None
+                    };
+                    hash_state = PrefilterHashState::None;
+                }
+            }
             continue;
         }
 
@@ -1374,6 +1425,25 @@ mod tests {
             ),
             ("unmatched_delim", "pub fn broken( { }"),
             ("bad_multi_char_lit", "pub const C: char = 'dyn';"),
+            ("whitespace_ff_use_any", "use std::any::\x0cAny;"),
+            ("whitespace_vt_use_any", "use std::any::\x0bAny;"),
+            ("whitespace_ff_include", "include\x0c!(\"outside.rs\");"),
+            ("whitespace_vt_include", "include\x0b!(\"outside.rs\");"),
+            (
+                "whitespace_ff_inner_path_attr",
+                "#!\x0c[path = \"outside.rs\"]\nmod m;",
+            ),
+            ("whitespace_non_ascii_use_any", "use std::any::\u{0085}Any;"),
+            ("macro_lifetime_dyn", "m!('dyn);"),
+            ("macro_lifetime_as_any", "m!('as_any);"),
+            ("macro_lifetime_downcast", "m!('downcast);"),
+            ("macro_lifetime_raw_dyn", "m!('r#dyn);"),
+            ("macro_lifetime_any_path", "m!('any::Any);"),
+            ("macro_lifetime_include", "m!('include!(\"outside.rs\"));"),
+            (
+                "cfg_attr_lifetime_path",
+                "#[cfg_attr(all(), 'path)] pub fn f() {}",
+            ),
             (
                 "nested_cfg_attr_path",
                 r#"#[cfg_attr(all(), cfg_attr(any(), path = "outside.rs"))] mod m;"#,
@@ -1420,6 +1490,145 @@ pub const C: char = '─';
 "##
             ),
             "clean file with forbidden words only in comments/strings must take lexical fast path"
+        );
+    }
+
+    #[test]
+    fn prefilter_preserves_state_across_all_ascii_and_unicode_whitespace() {
+        let violation_cases = [
+            ("ff_use_any", "use std::any::\x0cAny;", "any_trait"),
+            ("vt_use_any", "use std::any::\x0bAny;", "any_trait"),
+            (
+                "ff_include",
+                "include\x0c!(\"outside.rs\");",
+                "include_macro",
+            ),
+            (
+                "vt_include",
+                "include\x0b!(\"outside.rs\");",
+                "include_macro",
+            ),
+            (
+                "ff_inner_path_attr",
+                "#!\x0c[path = \"outside.rs\"]\nmod m;",
+                "path_attribute",
+            ),
+            (
+                "non_ascii_nel_use_any",
+                "use std::any::\u{0085}Any;",
+                "any_trait",
+            ),
+        ];
+
+        for (label, src, expected_kind) in violation_cases {
+            assert!(
+                may_contain_violation(src),
+                "prefilter must not bypass syn on `{label}`"
+            );
+            let fast = check_source(Path::new("ws.rs"), src);
+            let reference = check_source_syn(Path::new("ws.rs"), src);
+            assert_eq!(
+                fast, reference,
+                "prefilter diverged from syn on whitespace case `{label}`"
+            );
+            let violations = fast.expect("valid Rust whitespace case must parse");
+            assert!(
+                violations.iter().any(|v| v.contains(expected_kind)),
+                "whitespace case `{label}` expected kind `{expected_kind}`, got {violations:?}"
+            );
+        }
+
+        let clean_ws = "pub fn\x0c clean()\x0b -> u32 {\x0c 1 \x0b}\n";
+        assert!(
+            !may_contain_violation(clean_ws),
+            "clean Rust with ASCII VT/FF whitespace must stay on lexical fast path"
+        );
+        assert_eq!(
+            check_source(Path::new("ws.rs"), clean_ws),
+            check_source_syn(Path::new("ws.rs"), clean_ws)
+        );
+    }
+
+    #[test]
+    fn prefilter_checks_lifetime_identifiers_in_macros() {
+        let violation_cases = [
+            ("macro_lifetime_dyn", "m!('dyn);", "dyn_in_macro"),
+            ("macro_lifetime_as_any", "m!('as_any);", "downcast_in_macro"),
+            (
+                "macro_lifetime_as_any_mut",
+                "m!('as_any_mut);",
+                "downcast_in_macro",
+            ),
+            (
+                "macro_lifetime_downcast",
+                "m!('downcast);",
+                "downcast_in_macro",
+            ),
+            (
+                "macro_lifetime_downcast_ref",
+                "m!('downcast_ref);",
+                "downcast_in_macro",
+            ),
+            (
+                "macro_lifetime_downcast_mut",
+                "m!('downcast_mut);",
+                "downcast_in_macro",
+            ),
+            ("macro_lifetime_any_path", "m!('any::Any);", "any_in_macro"),
+            (
+                "macro_lifetime_include",
+                "m!('include!(\"outside.rs\"));",
+                "include_in_macro",
+            ),
+            (
+                "cfg_attr_lifetime_path",
+                "#[cfg_attr(all(), 'path)] pub fn f() {}",
+                "path_attribute",
+            ),
+        ];
+
+        for (label, src, expected_kind) in violation_cases {
+            assert!(
+                may_contain_violation(src),
+                "prefilter must fall back to syn on lifetime case `{label}`"
+            );
+            let fast = check_source(Path::new("lt.rs"), src);
+            let reference = check_source_syn(Path::new("lt.rs"), src);
+            assert_eq!(
+                fast, reference,
+                "prefilter diverged from syn on lifetime case `{label}`"
+            );
+            let violations = fast.expect("macro lifetime case must parse");
+            assert!(
+                violations.iter().any(|v| v.contains(expected_kind)),
+                "lifetime case `{label}` expected kind `{expected_kind}`, got {violations:?}"
+            );
+        }
+
+        for (label, src) in [
+            ("macro_raw_lifetime_dyn", "m!('r#dyn);"),
+            ("macro_raw_lifetime_as_any", "m!('r#as_any);"),
+            ("macro_raw_lifetime_downcast", "m!('r#downcast);"),
+        ] {
+            assert!(
+                may_contain_violation(src),
+                "prefilter must fall back to syn on raw lifetime case `{label}`"
+            );
+            assert_eq!(
+                check_source(Path::new("lt.rs"), src),
+                check_source_syn(Path::new("lt.rs"), src),
+                "prefilter diverged from syn on raw lifetime case `{label}`"
+            );
+        }
+
+        let clean_lifetimes = "pub fn ok<'a, 'static_like>(x: &'a str) -> &'a str { x }\n";
+        assert!(
+            !may_contain_violation(clean_lifetimes),
+            "clean lifetimes must stay on lexical fast path"
+        );
+        assert_eq!(
+            check_source(Path::new("lt.rs"), clean_lifetimes),
+            check_source_syn(Path::new("lt.rs"), clean_lifetimes)
         );
     }
 
