@@ -2274,7 +2274,10 @@ impl AppCore {
                 if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
                     let now = self.snapshot.shell.now_unix_ms;
                     let last = now.saturating_sub(elapsed_secs.saturating_mul(1_000));
-                    self.snapshot.sentinel.last_heartbeat_unix_ms = last;
+                    if self.snapshot.sentinel.last_heartbeat_unix_ms != last {
+                        self.snapshot.sentinel.last_heartbeat_unix_ms = last;
+                        dirty.mark(DirtySlices::SENTINEL);
+                    }
                     self.evaluate_and_store_heartbeat(now, &mut dirty);
                 } else {
                     self.snapshot.shell.status_banner = Some(String::from(
@@ -2429,40 +2432,61 @@ impl AppCore {
         }
     }
 
-    fn refresh_signing_permissions(&mut self) {
+    fn refresh_signing_permissions(&mut self) -> bool {
         let mode = self.snapshot.shell.operating_mode;
-        let Some(active) = self.snapshot.signing_handoff.active_intent.as_ref() else {
-            self.snapshot.signing_handoff.can_retry = mode.allows_live_signing();
-            self.snapshot.signing_handoff.can_replace = false;
-            self.snapshot.signing_handoff.can_dismiss = true;
-            self.snapshot.signing_handoff.retry_block_reason = mode.lock_reason().map(String::from);
-            return;
-        };
-        let status = active.status;
-        let can_retry = mode.allows_live_signing() && status.is_safe_to_retry();
-        let can_replace = mode.allows_live_signing() && status.allows_same_nonce_replacement();
-        let can_dismiss =
-            !status.blocks_retry() || status == SigningIntentStatus::BroadcastConfirmed;
-        let block_reason = if can_retry {
-            None
-        } else if let Some(mode_lock) = mode.lock_reason() {
-            Some(String::from(mode_lock))
-        } else {
-            Some(format!(
-                "Intent `{}` (nonce #{}) is {} — reconcile on-chain before retrying.",
-                active.intent_id,
-                active.nonce,
-                status.plain_english_label()
-            ))
-        };
-        self.snapshot.signing_handoff.can_retry = can_retry;
-        self.snapshot.signing_handoff.can_replace = can_replace;
-        self.snapshot.signing_handoff.can_dismiss = can_dismiss;
-        self.snapshot.signing_handoff.retry_block_reason = block_reason;
+        let (can_retry, can_replace, can_dismiss, block_reason) = self
+            .snapshot
+            .signing_handoff
+            .active_intent
+            .as_ref()
+            .map_or_else(
+                || {
+                    (
+                        mode.allows_live_signing(),
+                        false,
+                        true,
+                        mode.lock_reason().map(String::from),
+                    )
+                },
+                |active| {
+                    let status = active.status;
+                    let can_retry = mode.allows_live_signing() && status.is_safe_to_retry();
+                    let can_replace =
+                        mode.allows_live_signing() && status.allows_same_nonce_replacement();
+                    let can_dismiss =
+                        !status.blocks_retry() || status == SigningIntentStatus::BroadcastConfirmed;
+                    let block_reason = if can_retry {
+                        None
+                    } else if let Some(mode_lock) = mode.lock_reason() {
+                        Some(String::from(mode_lock))
+                    } else {
+                        Some(format!(
+                            "Intent `{}` (nonce #{}) is {} — reconcile on-chain before retrying.",
+                            active.intent_id,
+                            active.nonce,
+                            status.plain_english_label()
+                        ))
+                    };
+                    (can_retry, can_replace, can_dismiss, block_reason)
+                },
+            );
+        let sh = &mut self.snapshot.signing_handoff;
+        let changed = sh.can_retry != can_retry
+            || sh.can_replace != can_replace
+            || sh.can_dismiss != can_dismiss
+            || sh.retry_block_reason != block_reason;
+        if changed {
+            sh.can_retry = can_retry;
+            sh.can_replace = can_replace;
+            sh.can_dismiss = can_dismiss;
+            sh.retry_block_reason = block_reason;
+        }
+        changed
     }
 
     fn handle_set_onboarding_stage(&mut self, stage: OnboardingStage, dirty: &mut DirtySlices) {
         let prev_mode = self.snapshot.shell.operating_mode;
+        let prev_fixture = self.snapshot.shell.fixture_mode;
         match stage {
             OnboardingStage::DemoPortfolio => {
                 self.handle_enter_demo_mode(dirty);
@@ -2492,9 +2516,14 @@ impl AppCore {
                 }
             }
         }
-        if self.snapshot.shell.onboarding_stage != stage {
+        let mode_changed = self.snapshot.shell.operating_mode != prev_mode
+            || self.snapshot.shell.fixture_mode != prev_fixture;
+        if self.snapshot.shell.onboarding_stage != stage || mode_changed {
             self.snapshot.shell.onboarding_stage = stage;
-            if self.snapshot.shell.operating_mode != prev_mode {
+            if mode_changed {
+                if self.refresh_signing_permissions() {
+                    dirty.mark(DirtySlices::SIGNING_HANDOFF);
+                }
                 self.recompute_review_gate(dirty);
             }
             dirty.mark(DirtySlices::SHELL);
@@ -3678,10 +3707,14 @@ impl AppCore {
             .into_iter()
             .filter(|i| i.status.is_pending())
             .collect();
+        let prev_count = self.snapshot.signing_handoff.pending_recovery_count;
         self.snapshot.signing_handoff.pending_recovery_count = pending.len();
         if pending.is_empty() {
             self.pending_recovery_intents.clear();
-            self.refresh_signing_permissions();
+            let perms_changed = self.refresh_signing_permissions();
+            if prev_count != 0 || perms_changed {
+                dirty.mark(DirtySlices::SIGNING_HANDOFF);
+            }
             self.recompute_review_gate(dirty);
             return;
         }
