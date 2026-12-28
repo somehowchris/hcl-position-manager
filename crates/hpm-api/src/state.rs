@@ -2198,6 +2198,133 @@ pub fn build_protocol_catalog(
     build_protocol_catalog_with_options(protocol_modules, contract_registry, &base_opts)
 }
 
+/// Per-module compilation summary collected independently per worker and folded in strict
+/// original-index order for deterministic catalog construction.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ModuleCompileSummary {
+    verified_contracts: usize,
+    protocol_slugs: Vec<String>,
+    first_error_code: Option<hpm_domain::DiagCode>,
+}
+
+fn compile_single_protocol_module(
+    path: &str,
+    src: &str,
+    contract_registry: &ContractRegistry,
+    base_opts: &CompileOptions,
+) -> ModuleCompileSummary {
+    let outcome = compile_str(path, src, Some(contract_registry), base_opts);
+    if outcome.diagnostics.has_errors() {
+        let first_error_code = outcome
+            .diagnostics
+            .diagnostics
+            .iter()
+            .find(|d| d.severity == hpm_domain::Severity::Error)
+            .map(|d| d.code);
+        return ModuleCompileSummary {
+            verified_contracts: 0,
+            protocol_slugs: Vec::new(),
+            first_error_code,
+        };
+    }
+    if let Some(compiled) = outcome.program {
+        let protocol_slugs = compiled
+            .protocols
+            .keys()
+            .map(|slug| String::from(slug.as_str()))
+            .collect();
+        ModuleCompileSummary {
+            verified_contracts: compiled.contracts.len(),
+            protocol_slugs,
+            first_error_code: None,
+        }
+    } else {
+        ModuleCompileSummary::default()
+    }
+}
+
+/// Compiles v1 HCL protocol modules in parallel across up to `max_workers` scoped threads using
+/// lock-free `AtomicUsize` work-stealing, returning summaries placed into pre-indexed slots
+/// (`0..work.len()`) for 100% deterministic catalog ordering and first-index error precedence.
+fn compile_protocol_modules_with_workers(
+    work: &[(&str, &str)],
+    contract_registry: &ContractRegistry,
+    base_opts: &CompileOptions,
+    max_workers: usize,
+) -> Vec<ModuleCompileSummary> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = max_workers.min(work.len()).min(8);
+    if work.len() <= 2 || worker_count <= 1 {
+        return work
+            .iter()
+            .map(|&(path, src)| {
+                compile_single_protocol_module(path, src, contract_registry, base_opts)
+            })
+            .collect();
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let next_idx_ref = &next_idx;
+    let mut ordered_slots: Vec<Option<ModuleCompileSummary>> =
+        (0..work.len()).map(|_| None).collect();
+
+    std::thread::scope(|scope| {
+        let extra_threads = worker_count.saturating_sub(1);
+        let mut handles = Vec::with_capacity(extra_threads);
+        for _ in 0..extra_threads {
+            handles.push(scope.spawn(move || {
+                let mut local: Vec<(usize, ModuleCompileSummary)> = Vec::new();
+                loop {
+                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(path, src)) = work.get(idx) else {
+                        break;
+                    };
+                    local.push((
+                        idx,
+                        compile_single_protocol_module(path, src, contract_registry, base_opts),
+                    ));
+                }
+                local
+            }));
+        }
+
+        // Main thread participates as worker 0 to avoid an idle caller thread.
+        loop {
+            let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+            let Some(&(path, src)) = work.get(idx) else {
+                break;
+            };
+            if let Some(slot) = ordered_slots.get_mut(idx) {
+                *slot = Some(compile_single_protocol_module(
+                    path,
+                    src,
+                    contract_registry,
+                    base_opts,
+                ));
+            }
+        }
+
+        for handle in handles {
+            if let Ok(worker_results) = handle.join() {
+                for (idx, summary) in worker_results {
+                    if let Some(slot) = ordered_slots.get_mut(idx) {
+                        *slot = Some(summary);
+                    }
+                }
+            }
+        }
+    });
+
+    ordered_slots
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
 fn build_protocol_catalog_with_options(
     protocol_modules: &ProtocolModuleRegistry,
     contract_registry: &ContractRegistry,
@@ -2209,7 +2336,7 @@ fn build_protocol_catalog_with_options(
     let mut catalog_module_count = 0usize;
     let mut protocol_slugs: BTreeSet<String> = BTreeSet::new();
     let mut depends_on_dag: Vec<ModuleDagEdgeDto> = Vec::new();
-    let mut verified_contract_bindings_count = 0usize;
+    let mut compile_work: Vec<(&str, &str)> = Vec::with_capacity(protocol_modules.len());
 
     for entry in protocol_modules.entries().values() {
         match entry.kind {
@@ -2239,18 +2366,27 @@ fn build_protocol_catalog_with_options(
         if entry.kind != ProtocolModuleKind::Provider
             && let Some(src) = protocol_modules.module_source(entry.path.as_str())
         {
-            let outcome = compile_str(entry.path.as_str(), src, Some(contract_registry), base_opts);
-            if !outcome.diagnostics.has_errors()
-                && let Some(compiled) = outcome.program
-            {
-                verified_contract_bindings_count =
-                    verified_contract_bindings_count.saturating_add(compiled.contracts.len());
-                for slug in compiled.protocols.keys() {
-                    let _ = protocol_slugs.insert(String::from(slug.as_str()));
-                }
-            }
+            compile_work.push((entry.path.as_str(), src));
         }
         modules.push(ProtocolModuleDto::from_entry(entry));
+    }
+
+    let max_workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8);
+    let summaries = compile_protocol_modules_with_workers(
+        &compile_work,
+        contract_registry,
+        base_opts,
+        max_workers,
+    );
+    let mut verified_contract_bindings_count = 0usize;
+    for summary in summaries {
+        verified_contract_bindings_count =
+            verified_contract_bindings_count.saturating_add(summary.verified_contracts);
+        for slug in summary.protocol_slugs {
+            let _ = protocol_slugs.insert(slug);
+        }
     }
 
     let contract_bindings: Vec<VerifiedContractBindingDto> = contract_registry
@@ -2284,6 +2420,126 @@ fn build_protocol_catalog_with_options(
         protocols,
         depends_on_dag,
         contract_bindings,
+    }
+}
+
+#[cfg(test)]
+mod protocol_catalog_parallel_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf()
+    }
+
+    #[test]
+    fn parallel_workspace_catalog_matches_sequential_bit_for_bit() {
+        let root = workspace_root();
+        let modules = ProtocolModuleRegistry::load_from_workspace(&root)
+            .expect("load workspace protocol modules");
+        let registry = ContractRegistry::load_from_dir(&root.join("contracts"))
+            .expect("load workspace contract registry");
+        let base_opts = modules.build_compile_options(CompileMode::Check);
+
+        let work: Vec<(&str, &str)> = modules
+            .entries()
+            .values()
+            .filter(|entry| entry.kind != ProtocolModuleKind::Provider)
+            .filter_map(|entry| {
+                modules
+                    .module_source(entry.path.as_str())
+                    .map(|src| (entry.path.as_str(), src))
+            })
+            .collect();
+        assert!(work.len() > 2, "workspace should have >2 v1 HCL modules");
+
+        let seq = compile_protocol_modules_with_workers(&work, &registry, &base_opts, 1);
+        let par4 = compile_protocol_modules_with_workers(&work, &registry, &base_opts, 4);
+        let par8 = compile_protocol_modules_with_workers(&work, &registry, &base_opts, 8);
+        assert_eq!(par4, seq, "4-worker parallel summary must match sequential");
+        assert_eq!(par8, seq, "8-worker parallel summary must match sequential");
+
+        // Also assert empty & <= 2 fast paths match sequential exactly.
+        assert_eq!(
+            compile_protocol_modules_with_workers(&[], &registry, &base_opts, 8),
+            Vec::new()
+        );
+        if let Some(two) = work.get(..2) {
+            assert_eq!(
+                compile_protocol_modules_with_workers(two, &registry, &base_opts, 8),
+                compile_protocol_modules_with_workers(two, &registry, &base_opts, 1),
+            );
+        }
+
+        // Full catalog JSON must be byte-exact across repeated builds.
+        let cat_a = build_protocol_catalog(&modules, &registry);
+        let cat_b = build_protocol_catalog(&modules, &registry);
+        let json_a = serde_json::to_vec(&cat_a).expect("serialize cat_a");
+        let json_b = serde_json::to_vec(&cat_b).expect("serialize cat_b");
+        assert_eq!(
+            json_a, json_b,
+            "parallel catalog JSON must be deterministic"
+        );
+    }
+
+    #[test]
+    fn parallel_preserves_deterministic_first_index_error_precedence() {
+        let root = workspace_root();
+        let modules = ProtocolModuleRegistry::load_from_workspace(&root)
+            .expect("load workspace protocol modules");
+        let registry = ContractRegistry::load_from_dir(&root.join("contracts"))
+            .expect("load workspace contract registry");
+        let base_opts = modules.build_compile_options(CompileMode::Check);
+
+        let valid_pair = modules
+            .entries()
+            .values()
+            .filter(|entry| entry.kind != ProtocolModuleKind::Provider)
+            .find_map(|entry| {
+                modules
+                    .module_source(entry.path.as_str())
+                    .map(|src| (entry.path.as_str(), src))
+            })
+            .expect("at least one v1 HCL module");
+
+        let invalid_syntax = "workspace \"broken\" { unclosed";
+        let invalid_unknown_attr = r#"
+workspace "bad_attr" {
+  schema_version  = "1.0.0"
+  default_backend = "multicall3"
+  async_strategy  = "parallel_pre_async"
+  base_currency   = asset.missing_asset
+  owner           = "0x7A93c4e28B1F6D045E39A7c12D84F06b91e52A38"
+}
+"#;
+        let mixed: Vec<(&str, &str)> = vec![
+            valid_pair,
+            ("bad_0.hcl", invalid_syntax),
+            valid_pair,
+            ("bad_1.hcl", invalid_unknown_attr),
+            valid_pair,
+            ("bad_2.hcl", invalid_syntax),
+        ];
+
+        let seq = compile_protocol_modules_with_workers(&mixed, &registry, &base_opts, 1);
+        let par = compile_protocol_modules_with_workers(&mixed, &registry, &base_opts, 8);
+        assert_eq!(par, seq, "mixed valid/invalid slot summaries must match");
+
+        let seq_first_err = seq
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.first_error_code.map(|c| (i, c)));
+        let par_first_err = par
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.first_error_code.map(|c| (i, c)));
+        assert_eq!(par_first_err, seq_first_err);
+        assert_eq!(par_first_err.map(|(i, _)| i), Some(1));
     }
 }
 
