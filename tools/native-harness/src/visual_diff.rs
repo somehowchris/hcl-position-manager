@@ -3,7 +3,9 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::thread;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +20,23 @@ const PAD_BG: Rgba = Rgba::rgb(24, 18, 28);
 
 /// Coarse grid cell side length (in pixels) for spatial change clustering.
 const CLUSTER_CELL_SIZE: u32 = 8;
+
+/// Minimum total pixel count before spawning parallel worker threads for diffing/blitting.
+const PARALLEL_PIXEL_THRESHOLD: u64 = 131_072;
+
+/// Upper bound on concurrent scoped worker threads for visual diff passes.
+const MAX_DIFF_WORKERS: usize = 24;
+
+fn diff_worker_count(width: u32, height: u32, work_units: usize) -> usize {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels < PARALLEL_PIXEL_THRESHOLD || work_units <= 1 {
+        return 1;
+    }
+    thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_DIFF_WORKERS)
+        .min(work_units)
+}
 
 /// Configuration for perceptual image comparison.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,7 +155,7 @@ impl VisualDiffOutput {
         let sbs_path = dir.join("side-by-side.png");
 
         if self.baseline_img == self.actual_img {
-            return std::thread::scope(|s| -> HarnessResult<()> {
+            return thread::scope(|s| -> HarnessResult<()> {
                 let h_pair = s.spawn(|| -> HarnessResult<()> {
                     let bytes = self.actual_img.encode_png_bytes()?;
                     fs::write(&baseline_path, &bytes)
@@ -155,7 +174,7 @@ impl VisualDiffOutput {
             });
         }
 
-        std::thread::scope(|s| -> HarnessResult<()> {
+        thread::scope(|s| -> HarnessResult<()> {
             let h_base = s.spawn(|| self.baseline_img.save_png(&baseline_path));
             let h_act = s.spawn(|| self.actual_img.save_png(&actual_path));
             let h_heat = s.spawn(|| self.heatmap_img.save_png(&heatmap_path));
@@ -181,7 +200,7 @@ impl VisualDiffOutput {
         let sbs_path = dir.join("side-by-side.png");
 
         if self.baseline_img == self.actual_img {
-            return std::thread::scope(|s| -> HarnessResult<EncodedVisualArtifacts> {
+            return thread::scope(|s| -> HarnessResult<EncodedVisualArtifacts> {
                 let h_pair = s.spawn(|| -> HarnessResult<Vec<u8>> {
                     let bytes = self.actual_img.encode_png_bytes()?;
                     fs::write(&baseline_path, &bytes)
@@ -206,7 +225,7 @@ impl VisualDiffOutput {
             });
         }
 
-        std::thread::scope(|s| -> HarnessResult<EncodedVisualArtifacts> {
+        thread::scope(|s| -> HarnessResult<EncodedVisualArtifacts> {
             let h_base = s.spawn(|| encode_and_write_png(&self.baseline_img, &baseline_path));
             let h_act = s.spawn(|| encode_and_write_png(&self.actual_img, &actual_path));
             let h_heat = s.spawn(|| encode_and_write_png(&self.heatmap_img, &heatmap_path));
@@ -231,7 +250,7 @@ fn encode_and_write_png(img: &RgbaImage, path: &Path) -> HarnessResult<Vec<u8>> 
 }
 
 fn join_png_thread<T>(
-    handle: std::thread::ScopedJoinHandle<'_, HarnessResult<T>>,
+    handle: thread::ScopedJoinHandle<'_, HarnessResult<T>>,
     path: &Path,
 ) -> HarnessResult<T> {
     handle.join().map_err(|_| HarnessError::PngEncode {
@@ -415,27 +434,36 @@ impl DiffScanState {
     #[allow(clippy::too_many_arguments)]
     fn evaluate_differing_pixel(
         &mut self,
-        base_padded: &RgbaImage,
-        act_padded: &RgbaImage,
+        base_bytes: &[u8],
+        act_bytes: &[u8],
+        base_rows: [&[[u8; 4]]; 3],
+        act_rows: [&[[u8; 4]]; 3],
+        width: u32,
+        height: u32,
+        row_bytes: usize,
         x: u32,
         y: u32,
-        bp: Rgba,
-        ap: Rgba,
+        x_idx: usize,
+        bp_raw: [u8; 4],
+        ap_raw: [u8; 4],
         yiq_sq_limit: f64,
         detect_anti_aliasing: bool,
     ) -> [u8; 4] {
         self.any_non_ignored_diff = true;
-        let sq_delta = yiq_delta_squared(bp, ap);
+        let sq_delta = yiq_delta_squared_raw(bp_raw, ap_raw);
         if sq_delta > self.max_yiq_sq {
             self.max_yiq_sq = sq_delta;
         }
         if sq_delta > yiq_sq_limit {
             let is_aa = detect_anti_aliasing
-                && (is_antialiased(base_padded, x, y, Some(act_padded))
-                    || is_antialiased(act_padded, x, y, Some(base_padded)));
+                && (is_antialiased_3rows(
+                    base_bytes, act_bytes, base_rows, width, height, row_bytes, x, y, x_idx, bp_raw,
+                ) || is_antialiased_3rows(
+                    act_bytes, base_bytes, act_rows, width, height, row_bytes, x, y, x_idx, ap_raw,
+                ));
             if is_aa {
                 self.anti_aliased_skipped = self.anti_aliased_skipped.saturating_add(1);
-                let dimmed = dim_desaturate(ap);
+                let dimmed = dim_desaturate(Rgba::new(ap_raw[0], ap_raw[1], ap_raw[2], ap_raw[3]));
                 let tinted = Rgba::new(224, 176, 64, 150).blend_over(dimmed);
                 [tinted.r, tinted.g, tinted.b, tinted.a]
             } else {
@@ -445,7 +473,114 @@ impl DiffScanState {
                 [hc.r, hc.g, hc.b, hc.a]
             }
         } else {
-            dim_desaturate_bytes(ap.r, ap.g, ap.b)
+            dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2])
+        }
+    }
+}
+
+struct DiffStripState {
+    diff_pixels: u32,
+    compared_pixels: u32,
+    ignored_pixels: u32,
+    anti_aliased_skipped: u32,
+    max_yiq_sq: f64,
+    any_non_ignored_diff: bool,
+    grid_w: u32,
+    band_start: u32,
+    strip_grid_len: usize,
+    cluster_grid: Option<Vec<ClusterCell>>,
+}
+
+impl DiffStripState {
+    fn new(grid_w: u32, band_start: u32, band_end: u32) -> Self {
+        let strip_gh = band_end.saturating_sub(band_start);
+        let strip_grid_len = usize::try_from(grid_w)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(strip_gh)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .unwrap_or(0);
+        Self {
+            diff_pixels: 0,
+            compared_pixels: 0,
+            ignored_pixels: 0,
+            anti_aliased_skipped: 0,
+            max_yiq_sq: 0.0,
+            any_non_ignored_diff: false,
+            grid_w,
+            band_start,
+            strip_grid_len,
+            cluster_grid: None,
+        }
+    }
+
+    #[inline]
+    fn record_diff_in_row(
+        &mut self,
+        row_cell_base: usize,
+        x: u32,
+        y: u32,
+        x_idx: usize,
+        norm_delta: f64,
+    ) {
+        self.diff_pixels = self.diff_pixels.saturating_add(1);
+        let gidx = row_cell_base.saturating_add(x_idx >> 3);
+        if let Some(cell) = self
+            .cluster_grid
+            .get_or_insert_with(|| vec![ClusterCell::EMPTY; self.strip_grid_len])
+            .get_mut(gidx)
+        {
+            cell.record(x, y, norm_delta);
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_differing_pixel(
+        &mut self,
+        base_bytes: &[u8],
+        act_bytes: &[u8],
+        base_rows: [&[[u8; 4]]; 3],
+        act_rows: [&[[u8; 4]]; 3],
+        width: u32,
+        height: u32,
+        row_bytes: usize,
+        row_cell_base: usize,
+        x: u32,
+        y: u32,
+        x_idx: usize,
+        bp_raw: [u8; 4],
+        ap_raw: [u8; 4],
+        yiq_sq_limit: f64,
+        detect_anti_aliasing: bool,
+    ) -> [u8; 4] {
+        self.any_non_ignored_diff = true;
+        let sq_delta = yiq_delta_squared_raw(bp_raw, ap_raw);
+        if sq_delta > self.max_yiq_sq {
+            self.max_yiq_sq = sq_delta;
+        }
+        if sq_delta > yiq_sq_limit {
+            let is_aa = detect_anti_aliasing
+                && (is_antialiased_3rows(
+                    base_bytes, act_bytes, base_rows, width, height, row_bytes, x, y, x_idx, bp_raw,
+                ) || is_antialiased_3rows(
+                    act_bytes, base_bytes, act_rows, width, height, row_bytes, x, y, x_idx, ap_raw,
+                ));
+            if is_aa {
+                self.anti_aliased_skipped = self.anti_aliased_skipped.saturating_add(1);
+                let dimmed = dim_desaturate(Rgba::new(ap_raw[0], ap_raw[1], ap_raw[2], ap_raw[3]));
+                let tinted = Rgba::new(224, 176, 64, 150).blend_over(dimmed);
+                [tinted.r, tinted.g, tinted.b, tinted.a]
+            } else {
+                let norm_delta = (sq_delta / MAX_YIQ_DELTA).sqrt().clamp(0.0, 1.0);
+                self.record_diff_in_row(row_cell_base, x, y, x_idx, norm_delta);
+                let hc = heat_color(norm_delta);
+                [hc.r, hc.g, hc.b, hc.a]
+            }
+        } else {
+            dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2])
         }
     }
 }
@@ -459,20 +594,31 @@ pub fn compare_images(
     actual: &RgbaImage,
     config: &VisualDiffConfig,
 ) -> HarnessResult<VisualDiffOutput> {
-    let (baseline_exists, dimensions_match, width, height, base_padded) =
+    let (baseline_exists, dimensions_match, width, height, base_owned, act_owned) =
         if let Some(img) = baseline {
             let dims_match = img.width() == actual.width() && img.height() == actual.height();
             let w = img.width().max(actual.width());
             let h = img.height().max(actual.height());
-            let padded = pad_to_size(img, w, h, PAD_BG)?;
-            (true, dims_match, w, h, padded)
+            if dims_match {
+                (true, true, w, h, None, None)
+            } else {
+                let padded_base = pad_to_size(img, w, h, PAD_BG)?;
+                let padded_act = pad_to_size(actual, w, h, PAD_BG)?;
+                (true, false, w, h, Some(padded_base), Some(padded_act))
+            }
         } else {
             let w = actual.width();
             let h = actual.height();
             let placeholder = render_missing_baseline_placeholder(w, h)?;
-            (false, true, w, h, placeholder)
+            (false, true, w, h, Some(placeholder), None)
         };
-    let act_padded = pad_to_size(actual, width, height, PAD_BG)?;
+
+    let base_ref = match (&base_owned, baseline) {
+        (Some(owned), _) => owned,
+        (None, Some(img)) => img,
+        (None, None) => actual,
+    };
+    let act_ref = act_owned.as_ref().unwrap_or(actual);
 
     let mut heatmap = RgbaImage::new_zeroed(width, height)?;
     let yiq_sq_limit = MAX_YIQ_DELTA * config.yiq_threshold * config.yiq_threshold;
@@ -480,11 +626,12 @@ pub fn compare_images(
 
     if let Some(row_bytes) = usize::try_from(width).ok().and_then(|w| w.checked_mul(4)) {
         scan_image_rows(
-            &base_padded,
-            &act_padded,
+            base_ref,
+            act_ref,
             heatmap.as_bytes_mut(),
             row_bytes,
             width,
+            height,
             yiq_sq_limit,
             config,
             &mut scan,
@@ -503,7 +650,7 @@ pub fn compare_images(
     } else if !scan.any_non_ignored_diff {
         1.0
     } else {
-        compute_windowed_ssim(&base_padded, &act_padded, &config.ignore_rects)
+        compute_windowed_ssim(base_ref, act_ref, &config.ignore_rects)
     };
 
     let clusters = match scan.cluster_grid {
@@ -551,12 +698,39 @@ pub fn compare_images(
         min_ssim_threshold: config.min_ssim,
     };
 
-    let side_by_side = build_side_by_side_composite(&base_padded, &act_padded, &heatmap, &metrics)?;
+    let mut baseline_clone = if base_owned.is_none() {
+        Some(RgbaImage::new_zeroed(width, height)?)
+    } else {
+        None
+    };
+    let mut actual_clone = if act_owned.is_none() {
+        Some(RgbaImage::new_zeroed(width, height)?)
+    } else {
+        None
+    };
+
+    let side_by_side = build_side_by_side_and_clones(
+        base_ref,
+        act_ref,
+        &heatmap,
+        &metrics,
+        baseline_clone.as_mut(),
+        actual_clone.as_mut(),
+    )?;
+
+    let baseline_img = match (base_owned, baseline_clone) {
+        (Some(owned), _) | (None, Some(owned)) => owned,
+        (None, None) => baseline.unwrap_or(actual).clone(),
+    };
+    let actual_img = match (act_owned, actual_clone) {
+        (Some(owned), _) | (None, Some(owned)) => owned,
+        (None, None) => actual.clone(),
+    };
 
     Ok(VisualDiffOutput {
         metrics,
-        baseline_img: base_padded,
-        actual_img: act_padded,
+        baseline_img,
+        actual_img,
         heatmap_img: heatmap,
         side_by_side_img: side_by_side,
     })
@@ -569,15 +743,172 @@ fn scan_image_rows(
     heat_bytes: &mut [u8],
     row_bytes: usize,
     width: u32,
+    height: u32,
+    yiq_sq_limit: f64,
+    config: &VisualDiffConfig,
+    scan: &mut DiffScanState,
+) {
+    let base_bytes = base_padded.as_bytes();
+    let act_bytes = act_padded.as_bytes();
+    let total_bands = usize::try_from(scan.grid_h).unwrap_or(0);
+    let workers = diff_worker_count(width, height, total_bands);
+
+    if workers <= 1 {
+        scan_row_range_single(
+            base_bytes,
+            act_bytes,
+            heat_bytes,
+            row_bytes,
+            width,
+            height,
+            yiq_sq_limit,
+            config,
+            scan,
+        );
+        return;
+    }
+
+    let bands_per_worker = scan
+        .grid_h
+        .div_ceil(u32::try_from(workers).unwrap_or(1))
+        .max(1);
+    let rows_per_worker = bands_per_worker.saturating_mul(CLUSTER_CELL_SIZE);
+    let Some(strip_bytes_cap) = usize::try_from(rows_per_worker)
+        .ok()
+        .and_then(|r| r.checked_mul(row_bytes))
+    else {
+        scan_row_range_single(
+            base_bytes,
+            act_bytes,
+            heat_bytes,
+            row_bytes,
+            width,
+            height,
+            yiq_sq_limit,
+            config,
+            scan,
+        );
+        return;
+    };
+
+    let strip_results: Vec<DiffStripState> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rem_heat = heat_bytes;
+        let mut y_start: u32 = 0;
+
+        while y_start < height && !rem_heat.is_empty() {
+            let y_end = y_start.saturating_add(rows_per_worker).min(height);
+            let strip_rows = y_end.saturating_sub(y_start);
+            let strip_len = usize::try_from(strip_rows)
+                .ok()
+                .and_then(|r| r.checked_mul(row_bytes))
+                .unwrap_or(strip_bytes_cap)
+                .min(rem_heat.len());
+            let (heat_strip, rest) = rem_heat.split_at_mut(strip_len);
+            rem_heat = rest;
+
+            let band_start = y_start / CLUSTER_CELL_SIZE;
+            let band_end = y_end.div_ceil(CLUSTER_CELL_SIZE);
+            let grid_w = scan.grid_w;
+
+            handles.push(scope.spawn(move || {
+                let mut strip_state = DiffStripState::new(grid_w, band_start, band_end);
+                scan_row_strip(
+                    base_bytes,
+                    act_bytes,
+                    heat_strip,
+                    row_bytes,
+                    width,
+                    height,
+                    y_start,
+                    y_end,
+                    yiq_sq_limit,
+                    config,
+                    &mut strip_state,
+                );
+                strip_state
+            }));
+
+            y_start = y_end;
+        }
+
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            if let Ok(st) = handle.join() {
+                out.push(st);
+            }
+        }
+        out
+    });
+
+    let mut any_cluster = false;
+    for st in &strip_results {
+        scan.diff_pixels = scan.diff_pixels.saturating_add(st.diff_pixels);
+        scan.compared_pixels = scan.compared_pixels.saturating_add(st.compared_pixels);
+        scan.ignored_pixels = scan.ignored_pixels.saturating_add(st.ignored_pixels);
+        scan.anti_aliased_skipped = scan
+            .anti_aliased_skipped
+            .saturating_add(st.anti_aliased_skipped);
+        if st.max_yiq_sq > scan.max_yiq_sq {
+            scan.max_yiq_sq = st.max_yiq_sq;
+        }
+        if st.any_non_ignored_diff {
+            scan.any_non_ignored_diff = true;
+        }
+        if st.cluster_grid.is_some() {
+            any_cluster = true;
+        }
+    }
+
+    if any_cluster {
+        let mut full_grid = vec![ClusterCell::EMPTY; scan.grid_len];
+        let gw_us = usize::try_from(scan.grid_w).unwrap_or(0);
+        for st in strip_results {
+            if let Some(strip_grid) = st.cluster_grid {
+                let start_off = usize::try_from(st.band_start)
+                    .ok()
+                    .and_then(|b| b.checked_mul(gw_us));
+                if let Some(off) = start_off
+                    && let Some(end) = off.checked_add(strip_grid.len())
+                    && let Some(dst_slice) = full_grid.get_mut(off..end)
+                {
+                    dst_slice.copy_from_slice(&strip_grid);
+                }
+            }
+        }
+        scan.cluster_grid = Some(full_grid);
+    }
+}
+
+#[inline]
+fn row_pixels(bytes: &[u8], row_bytes: usize, y: u32) -> &[[u8; 4]] {
+    usize::try_from(y)
+        .ok()
+        .and_then(|ry| ry.checked_mul(row_bytes))
+        .and_then(|off| {
+            off.checked_add(row_bytes)
+                .and_then(|end| bytes.get(off..end))
+        })
+        .map_or(&[], |row| row.as_chunks::<4>().0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_row_range_single(
+    base_bytes: &[u8],
+    act_bytes: &[u8],
+    heat_bytes: &mut [u8],
+    row_bytes: usize,
+    width: u32,
+    height: u32,
     yiq_sq_limit: f64,
     config: &VisualDiffConfig,
     scan: &mut DiffScanState,
 ) {
     let has_ignore_rects = !config.ignore_rects.is_empty();
-    for (y_idx, ((base_row, act_row), heat_row)) in base_padded
-        .as_bytes()
+    let last_y = height.saturating_sub(1);
+    for (y_idx, ((base_row, act_row), heat_row)) in base_bytes
         .chunks_exact(row_bytes)
-        .zip(act_padded.as_bytes().chunks_exact(row_bytes))
+        .zip(act_bytes.chunks_exact(row_bytes))
         .zip(heat_bytes.chunks_exact_mut(row_bytes))
         .enumerate()
     {
@@ -595,32 +926,63 @@ fn scan_image_rows(
             continue;
         }
 
+        let prev_y = y.saturating_sub(1);
+        let next_y = y.saturating_add(1).min(last_y);
+        let base_rows = [
+            if prev_y == y {
+                base_row.as_chunks::<4>().0
+            } else {
+                row_pixels(base_bytes, row_bytes, prev_y)
+            },
+            base_row.as_chunks::<4>().0,
+            if next_y == y {
+                base_row.as_chunks::<4>().0
+            } else {
+                row_pixels(base_bytes, row_bytes, next_y)
+            },
+        ];
+        let act_rows = [
+            if prev_y == y {
+                act_row.as_chunks::<4>().0
+            } else {
+                row_pixels(act_bytes, row_bytes, prev_y)
+            },
+            act_row.as_chunks::<4>().0,
+            if next_y == y {
+                act_row.as_chunks::<4>().0
+            } else {
+                row_pixels(act_bytes, row_bytes, next_y)
+            },
+        ];
+
         if !row_has_ignore {
             scan.compared_pixels = scan.compared_pixels.saturating_add(width);
-            for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_row
-                .as_chunks::<4>()
-                .0
+            for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_rows[1]
                 .iter()
-                .zip(act_row.as_chunks::<4>().0.iter())
+                .zip(act_rows[1].iter())
                 .zip(heat_row.as_chunks_mut::<4>().0.iter_mut())
                 .enumerate()
             {
-                let [ar, ag, ab, aa] = ap_raw;
                 if bp_raw == ap_raw {
-                    *hp = dim_desaturate_bytes(ar, ag, ab);
+                    *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
                     continue;
                 }
                 let Ok(x) = u32::try_from(x_idx) else {
                     break;
                 };
-                let [br, bg, bb, ba] = bp_raw;
                 *hp = scan.evaluate_differing_pixel(
-                    base_padded,
-                    act_padded,
+                    base_bytes,
+                    act_bytes,
+                    base_rows,
+                    act_rows,
+                    width,
+                    height,
+                    row_bytes,
                     x,
                     y,
-                    Rgba::new(br, bg, bb, ba),
-                    Rgba::new(ar, ag, ab, aa),
+                    x_idx,
+                    bp_raw,
+                    ap_raw,
                     yiq_sq_limit,
                     config.detect_anti_aliasing,
                 );
@@ -628,36 +990,203 @@ fn scan_image_rows(
             continue;
         }
 
-        for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_row
-            .as_chunks::<4>()
-            .0
+        for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_rows[1]
             .iter()
-            .zip(act_row.as_chunks::<4>().0.iter())
+            .zip(act_rows[1].iter())
             .zip(heat_row.as_chunks_mut::<4>().0.iter_mut())
             .enumerate()
         {
             let Ok(x) = u32::try_from(x_idx) else {
                 break;
             };
-            let [ar, ag, ab, aa] = ap_raw;
             if is_ignored(x, y, &config.ignore_rects) {
                 scan.ignored_pixels = scan.ignored_pixels.saturating_add(1);
-                *hp = dim_desaturate_bytes(ar, ag, ab);
+                *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
                 continue;
             }
             scan.compared_pixels = scan.compared_pixels.saturating_add(1);
             if bp_raw == ap_raw {
-                *hp = dim_desaturate_bytes(ar, ag, ab);
+                *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
                 continue;
             }
-            let [br, bg, bb, ba] = bp_raw;
             *hp = scan.evaluate_differing_pixel(
-                base_padded,
-                act_padded,
+                base_bytes,
+                act_bytes,
+                base_rows,
+                act_rows,
+                width,
+                height,
+                row_bytes,
                 x,
                 y,
-                Rgba::new(br, bg, bb, ba),
-                Rgba::new(ar, ag, ab, aa),
+                x_idx,
+                bp_raw,
+                ap_raw,
+                yiq_sq_limit,
+                config.detect_anti_aliasing,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_row_strip(
+    base_bytes: &[u8],
+    act_bytes: &[u8],
+    heat_strip: &mut [u8],
+    row_bytes: usize,
+    width: u32,
+    height: u32,
+    y_start: u32,
+    y_end: u32,
+    yiq_sq_limit: f64,
+    config: &VisualDiffConfig,
+    scan: &mut DiffStripState,
+) {
+    let Some(byte_start) = usize::try_from(y_start)
+        .ok()
+        .and_then(|y| y.checked_mul(row_bytes))
+    else {
+        return;
+    };
+    let Some(byte_end) = usize::try_from(y_end)
+        .ok()
+        .and_then(|y| y.checked_mul(row_bytes))
+    else {
+        return;
+    };
+    let (Some(base_strip), Some(act_strip)) = (
+        base_bytes.get(byte_start..byte_end),
+        act_bytes.get(byte_start..byte_end),
+    ) else {
+        return;
+    };
+
+    let has_ignore_rects = !config.ignore_rects.is_empty();
+    let last_y = height.saturating_sub(1);
+    let gw_us = usize::try_from(scan.grid_w).unwrap_or(0);
+    for (rel_y, ((base_row, act_row), heat_row)) in base_strip
+        .chunks_exact(row_bytes)
+        .zip(act_strip.chunks_exact(row_bytes))
+        .zip(heat_strip.chunks_exact_mut(row_bytes))
+        .enumerate()
+    {
+        let Ok(rel_y_u32) = u32::try_from(rel_y) else {
+            break;
+        };
+        let y = y_start.saturating_add(rel_y_u32);
+        let row_has_ignore = has_ignore_rects
+            && config.ignore_rects.iter().any(|r| {
+                r.width > 0 && r.x < width && y >= r.y && y < r.y.saturating_add(r.height)
+            });
+
+        if !row_has_ignore && base_row == act_row {
+            scan.compared_pixels = scan.compared_pixels.saturating_add(width);
+            fill_dim_desaturate_row(act_row, heat_row);
+            continue;
+        }
+
+        let prev_y = y.saturating_sub(1);
+        let next_y = y.saturating_add(1).min(last_y);
+        let base_rows = [
+            if prev_y == y {
+                base_row.as_chunks::<4>().0
+            } else {
+                row_pixels(base_bytes, row_bytes, prev_y)
+            },
+            base_row.as_chunks::<4>().0,
+            if next_y == y {
+                base_row.as_chunks::<4>().0
+            } else {
+                row_pixels(base_bytes, row_bytes, next_y)
+            },
+        ];
+        let act_rows = [
+            if prev_y == y {
+                act_row.as_chunks::<4>().0
+            } else {
+                row_pixels(act_bytes, row_bytes, prev_y)
+            },
+            act_row.as_chunks::<4>().0,
+            if next_y == y {
+                act_row.as_chunks::<4>().0
+            } else {
+                row_pixels(act_bytes, row_bytes, next_y)
+            },
+        ];
+        let local_gy =
+            usize::try_from((y / CLUSTER_CELL_SIZE).saturating_sub(scan.band_start)).unwrap_or(0);
+        let row_cell_base = local_gy.saturating_mul(gw_us);
+
+        if !row_has_ignore {
+            scan.compared_pixels = scan.compared_pixels.saturating_add(width);
+            for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_rows[1]
+                .iter()
+                .zip(act_rows[1].iter())
+                .zip(heat_row.as_chunks_mut::<4>().0.iter_mut())
+                .enumerate()
+            {
+                if bp_raw == ap_raw {
+                    *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
+                    continue;
+                }
+                let Ok(x) = u32::try_from(x_idx) else {
+                    break;
+                };
+                *hp = scan.evaluate_differing_pixel(
+                    base_bytes,
+                    act_bytes,
+                    base_rows,
+                    act_rows,
+                    width,
+                    height,
+                    row_bytes,
+                    row_cell_base,
+                    x,
+                    y,
+                    x_idx,
+                    bp_raw,
+                    ap_raw,
+                    yiq_sq_limit,
+                    config.detect_anti_aliasing,
+                );
+            }
+            continue;
+        }
+
+        for (x_idx, ((&bp_raw, &ap_raw), hp)) in base_rows[1]
+            .iter()
+            .zip(act_rows[1].iter())
+            .zip(heat_row.as_chunks_mut::<4>().0.iter_mut())
+            .enumerate()
+        {
+            let Ok(x) = u32::try_from(x_idx) else {
+                break;
+            };
+            if is_ignored(x, y, &config.ignore_rects) {
+                scan.ignored_pixels = scan.ignored_pixels.saturating_add(1);
+                *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
+                continue;
+            }
+            scan.compared_pixels = scan.compared_pixels.saturating_add(1);
+            if bp_raw == ap_raw {
+                *hp = dim_desaturate_bytes(ap_raw[0], ap_raw[1], ap_raw[2]);
+                continue;
+            }
+            *hp = scan.evaluate_differing_pixel(
+                base_bytes,
+                act_bytes,
+                base_rows,
+                act_rows,
+                width,
+                height,
+                row_bytes,
+                row_cell_base,
+                x,
+                y,
+                x_idx,
+                bp_raw,
+                ap_raw,
                 yiq_sq_limit,
                 config.detect_anti_aliasing,
             );
@@ -677,12 +1206,16 @@ fn fill_dim_desaturate_row(act_row: &[u8], heat_row: &mut [u8]) {
     }
 }
 
-/// Build an annotated `BASELINE | ACTUAL | DIFF HEATMAP` composite PNG.
-fn build_side_by_side_composite(
+/// Build an annotated `BASELINE | ACTUAL | DIFF HEATMAP` composite PNG, optionally populating
+/// owned `baseline_clone` / `actual_clone` buffers in the exact same parallel row-strip pass so
+/// each source row is read from memory once.
+fn build_side_by_side_and_clones(
     baseline: &RgbaImage,
     actual: &RgbaImage,
     heatmap: &RgbaImage,
     metrics: &VisualDiffMetrics,
+    mut baseline_clone: Option<&mut RgbaImage>,
+    mut actual_clone: Option<&mut RgbaImage>,
 ) -> HarnessResult<RgbaImage> {
     let header_h: u32 = 34;
     let gap: u32 = 8;
@@ -708,23 +1241,10 @@ fn build_side_by_side_composite(
     let x1 = x0.saturating_add(panel_w).saturating_add(gap);
     let x2 = x1.saturating_add(panel_w).saturating_add(gap);
 
-    // Fill only header, bottom margin, and the 4 narrow panel gutters (panels are blitted directly).
+    // Fill header and bottom margin; panel rows + vertical gutters are filled in parallel below.
     canvas.fill_rect(PixelRect::new(0, 0, total_w, header_h), bg);
     canvas.fill_rect(
         PixelRect::new(0, header_h.saturating_add(panel_h), total_w, gap),
-        bg,
-    );
-    canvas.fill_rect(PixelRect::new(0, header_h, gap, panel_h), bg);
-    canvas.fill_rect(
-        PixelRect::new(x0.saturating_add(panel_w), header_h, gap, panel_h),
-        bg,
-    );
-    canvas.fill_rect(
-        PixelRect::new(x1.saturating_add(panel_w), header_h, gap, panel_h),
-        bg,
-    );
-    canvas.fill_rect(
-        PixelRect::new(x2.saturating_add(panel_w), header_h, gap, panel_h),
         bg,
     );
 
@@ -746,9 +1266,137 @@ fn build_side_by_side_composite(
     let heat_label = format!("DIFF {diff_pct:.2}% SSIM {:.3}", metrics.ssim);
     canvas.draw_text(x2.saturating_add(4), text_y, &heat_label, 2, status_accent);
 
-    canvas.blit(baseline, x0, header_h);
-    canvas.blit(actual, x1, header_h);
-    canvas.blit(heatmap, x2, header_h);
+    let panel_rows_us = usize::try_from(panel_h).unwrap_or(0);
+    let workers = diff_worker_count(total_w, panel_h, panel_rows_us);
+    if workers > 1
+        && let (
+            Some(dst_stride),
+            Some(src_stride),
+            Some(mid_off),
+            Some(mid_bytes),
+            Some(x0_b),
+            Some(x1_b),
+            Some(x2_b),
+            Some(gap_b),
+        ) = (
+            usize::try_from(total_w).ok().and_then(|w| w.checked_mul(4)),
+            usize::try_from(panel_w).ok().and_then(|w| w.checked_mul(4)),
+            usize::try_from(header_h)
+                .ok()
+                .and_then(|h| usize::try_from(total_w).ok().and_then(|w| h.checked_mul(w)))
+                .and_then(|n| n.checked_mul(4)),
+            usize::try_from(panel_h)
+                .ok()
+                .and_then(|h| usize::try_from(total_w).ok().and_then(|w| h.checked_mul(w)))
+                .and_then(|n| n.checked_mul(4)),
+            usize::try_from(x0).ok().and_then(|x| x.checked_mul(4)),
+            usize::try_from(x1).ok().and_then(|x| x.checked_mul(4)),
+            usize::try_from(x2).ok().and_then(|x| x.checked_mul(4)),
+            usize::try_from(gap).ok().and_then(|g| g.checked_mul(4)),
+        )
+        && let Some(mid_end) = mid_off.checked_add(mid_bytes)
+        && let Some(dst_mid) = canvas.as_bytes_mut().get_mut(mid_off..mid_end)
+    {
+        let bg_rgba = [bg.r, bg.g, bg.b, bg.a];
+        let base_bytes = baseline.as_bytes();
+        let act_bytes = actual.as_bytes();
+        let heat_bytes = heatmap.as_bytes();
+        let rows_per_worker = panel_rows_us.div_ceil(workers);
+        let dst_chunk = rows_per_worker.saturating_mul(dst_stride);
+        let src_chunk = rows_per_worker.saturating_mul(src_stride);
+        if dst_chunk > 0 && src_chunk > 0 {
+            let mut rem_base_clone = baseline_clone.as_deref_mut().map(RgbaImage::as_bytes_mut);
+            let mut rem_act_clone = actual_clone.as_deref_mut().map(RgbaImage::as_bytes_mut);
+            thread::scope(|scope| {
+                for (((dst_strip, b_strip), a_strip), h_strip) in dst_mid
+                    .chunks_mut(dst_chunk)
+                    .zip(base_bytes.chunks(src_chunk))
+                    .zip(act_bytes.chunks(src_chunk))
+                    .zip(heat_bytes.chunks(src_chunk))
+                {
+                    let b_clone_strip = rem_base_clone.take().map(|slice| {
+                        let split = b_strip.len().min(slice.len());
+                        let (head, tail) = slice.split_at_mut(split);
+                        rem_base_clone = Some(tail);
+                        head
+                    });
+                    let a_clone_strip = rem_act_clone.take().map(|slice| {
+                        let split = a_strip.len().min(slice.len());
+                        let (head, tail) = slice.split_at_mut(split);
+                        rem_act_clone = Some(tail);
+                        head
+                    });
+                    scope.spawn(move || {
+                        if let Some(bc) = b_clone_strip
+                            && bc.len() == b_strip.len()
+                        {
+                            bc.copy_from_slice(b_strip);
+                        }
+                        if let Some(ac) = a_clone_strip
+                            && ac.len() == a_strip.len()
+                        {
+                            ac.copy_from_slice(a_strip);
+                        }
+                        let x0_end = x0_b.saturating_add(src_stride);
+                        let x1_end = x1_b.saturating_add(src_stride);
+                        let x2_end = x2_b.saturating_add(src_stride);
+                        let g3_end = x2_end.saturating_add(gap_b);
+                        for (((d_row, b_row), a_row), h_row) in dst_strip
+                            .chunks_exact_mut(dst_stride)
+                            .zip(b_strip.chunks_exact(src_stride))
+                            .zip(a_strip.chunks_exact(src_stride))
+                            .zip(h_strip.chunks_exact(src_stride))
+                        {
+                            if let Some(s) = d_row.get_mut(..x0_b) {
+                                s.as_chunks_mut::<4>().0.fill(bg_rgba);
+                            }
+                            if let Some(s) = d_row.get_mut(x0_b..x0_end) {
+                                s.copy_from_slice(b_row);
+                            }
+                            if let Some(s) = d_row.get_mut(x0_end..x1_b) {
+                                s.as_chunks_mut::<4>().0.fill(bg_rgba);
+                            }
+                            if let Some(s) = d_row.get_mut(x1_b..x1_end) {
+                                s.copy_from_slice(a_row);
+                            }
+                            if let Some(s) = d_row.get_mut(x1_end..x2_b) {
+                                s.as_chunks_mut::<4>().0.fill(bg_rgba);
+                            }
+                            if let Some(s) = d_row.get_mut(x2_b..x2_end) {
+                                s.copy_from_slice(h_row);
+                            }
+                            if let Some(s) = d_row.get_mut(x2_end..g3_end) {
+                                s.as_chunks_mut::<4>().0.fill(bg_rgba);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    } else {
+        if let Some(bc) = baseline_clone {
+            bc.as_bytes_mut().copy_from_slice(baseline.as_bytes());
+        }
+        if let Some(ac) = actual_clone {
+            ac.as_bytes_mut().copy_from_slice(actual.as_bytes());
+        }
+        canvas.fill_rect(PixelRect::new(0, header_h, gap, panel_h), bg);
+        canvas.fill_rect(
+            PixelRect::new(x0.saturating_add(panel_w), header_h, gap, panel_h),
+            bg,
+        );
+        canvas.fill_rect(
+            PixelRect::new(x1.saturating_add(panel_w), header_h, gap, panel_h),
+            bg,
+        );
+        canvas.fill_rect(
+            PixelRect::new(x2.saturating_add(panel_w), header_h, gap, panel_h),
+            bg,
+        );
+        canvas.blit(baseline, x0, header_h);
+        canvas.blit(actual, x1, header_h);
+        canvas.blit(heatmap, x2, header_h);
+    }
 
     // Subtle hairline borders around each panel
     let rule = Rgba::rgb(78, 66, 84);
@@ -803,65 +1451,118 @@ fn pad_to_size(src: &RgbaImage, width: u32, height: u32, bg: Rgba) -> HarnessRes
 /// Blend RGBA onto neutral white backdrop and compute Kotsarenko-Ramos YIQ squared distance.
 #[must_use]
 pub fn yiq_delta_squared(left: Rgba, right: Rgba) -> f64 {
+    yiq_delta_squared_raw(
+        [left.r, left.g, left.b, left.a],
+        [right.r, right.g, right.b, right.a],
+    )
+}
+
+#[inline]
+fn yiq_delta_squared_raw(left: [u8; 4], right: [u8; 4]) -> f64 {
     if left == right {
         return 0.0;
     }
-    let (ar, ag, ab) = blend_white(left);
-    let (br, bg, bb) = blend_white(right);
-    let dr = ar - br;
-    let dg = ag - bg;
-    let db = ab - bb;
+    let (dr, dg, db) = if left[3] == 255 && right[3] == 255 {
+        (
+            f64::from(left[0]) - f64::from(right[0]),
+            f64::from(left[1]) - f64::from(right[1]),
+            f64::from(left[2]) - f64::from(right[2]),
+        )
+    } else {
+        let (ar, ag, ab) = blend_white_raw(left);
+        let (br, bg, bb) = blend_white_raw(right);
+        (ar - br, ag - bg, ab - bb)
+    };
     let luma = 0.298_895_31 * dr + 0.586_622_47 * dg + 0.114_482_23 * db;
     let in_phase = 0.595_977_99 * dr - 0.274_176_10 * dg - 0.321_801_89 * db;
     let quad = 0.211_470_17 * dr - 0.522_617_11 * dg + 0.311_146_94 * db;
     0.5053 * luma * luma + 0.299 * in_phase * in_phase + 0.1957 * quad * quad
 }
 
-/// Signed luminance difference `Y(a) - Y(b)` for anti-aliasing gradient checks.
-fn y_only_delta(a: Rgba, b: Rgba) -> f64 {
-    let (ar, ag, ab) = blend_white(a);
-    let (br, bg, bb) = blend_white(b);
-    0.298_895_31 * (ar - br) + 0.586_622_47 * (ag - bg) + 0.114_482_23 * (ab - bb)
-}
-
-fn blend_white(c: Rgba) -> (f64, f64, f64) {
-    if c.a == 255 {
-        return (f64::from(c.r), f64::from(c.g), f64::from(c.b));
+#[inline]
+fn blend_white_raw(c: [u8; 4]) -> (f64, f64, f64) {
+    if c[3] == 255 {
+        return (f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
     }
-    let alpha = f64::from(c.a) / 255.0;
+    let alpha = f64::from(c[3]) / 255.0;
     let inv = 1.0 - alpha;
     (
-        f64::from(c.r) * alpha + 255.0 * inv,
-        f64::from(c.g) * alpha + 255.0 * inv,
-        f64::from(c.b) * alpha + 255.0 * inv,
+        f64::from(c[0]) * alpha + 255.0 * inv,
+        f64::from(c[1]) * alpha + 255.0 * inv,
+        f64::from(c[2]) * alpha + 255.0 * inv,
     )
 }
 
 /// Anti-aliasing pixel classifier adapted from Vysniauskas (2009) / pixelmatch.
-fn is_antialiased(img: &RgbaImage, x: u32, y: u32, counterpart: Option<&RgbaImage>) -> bool {
+///
+/// Uses pre-sliced `(prev, cur, next)` rows and an instant 4-byte neighbor equality check so
+/// flat interior pixels return `false` in 3 integer compares with zero floating-point math.
+#[allow(clippy::too_many_arguments)]
+fn is_antialiased_3rows(
+    img_bytes: &[u8],
+    other_bytes: &[u8],
+    rows: [&[[u8; 4]]; 3],
+    width: u32,
+    height: u32,
+    row_bytes: usize,
+    x: u32,
+    y: u32,
+    x_idx: usize,
+    center_raw: [u8; 4],
+) -> bool {
     let x0 = x.saturating_sub(1);
     let y0 = y.saturating_sub(1);
-    let x1 = x.saturating_add(1).min(img.width().saturating_sub(1));
-    let y1 = y.saturating_add(1).min(img.height().saturating_sub(1));
-    let Some(center) = img.get_pixel(x, y) else {
+    let x1 = x.saturating_add(1).min(width.saturating_sub(1));
+    let y1 = y.saturating_add(1).min(height.saturating_sub(1));
+
+    // Fast path for interior pixels (almost every pixel in a multi-megapixel frame):
+    // if the 3 neighbors on the previous row all match center, zeroes == 3 > 2 immediately.
+    if x > 0
+        && x < width.saturating_sub(1)
+        && y > 0
+        && y < height.saturating_sub(1)
+        && let Some(&[p0, p1, p2]) = rows[0].get(x_idx.saturating_sub(1)..=x_idx.saturating_add(1))
+        && p0 == center_raw
+        && p1 == center_raw
+        && p2 == center_raw
+    {
         return false;
-    };
+    }
 
     let mut zeroes = u32::from(x == x0 || x == x1 || y == y0 || y == y1);
     let mut min_delta: f64 = 0.0;
     let mut max_delta: f64 = 0.0;
     let mut min_pos = (x, y);
     let mut max_pos = (x, y);
+    let mut center_rgb: Option<(f64, f64, f64)> = None;
 
+    let col_lo = x_idx.saturating_sub(1);
+    let col_hi = usize::try_from(x1).unwrap_or(x_idx);
     for ny in y0..=y1 {
-        for nx in x0..=x1 {
+        let row_px = match ny.cmp(&y) {
+            std::cmp::Ordering::Less => rows[0],
+            std::cmp::Ordering::Equal => rows[1],
+            std::cmp::Ordering::Greater => rows[2],
+        };
+        let Some(span) = row_px.get(col_lo..=col_hi) else {
+            continue;
+        };
+        for (offset, &nb_raw) in span.iter().enumerate() {
+            let nx = x0.saturating_add(u32::try_from(offset).unwrap_or(0));
             if nx == x && ny == y {
                 continue;
             }
-            let Some(neighbor) = img.get_pixel(nx, ny) else {
+            if nb_raw == center_raw {
+                zeroes = zeroes.saturating_add(1);
+                if zeroes > 2 {
+                    return false;
+                }
                 continue;
-            };
-            let delta = y_only_delta(center, neighbor);
+            }
+            let (cr, cg, cb) = *center_rgb.get_or_insert_with(|| blend_white_raw(center_raw));
+            let (nr, ng, nb) = blend_white_raw(nb_raw);
+            let delta =
+                0.298_895_31 * (cr - nr) + 0.586_622_47 * (cg - ng) + 0.114_482_23 * (cb - nb);
             if delta.abs() < 1e-6 {
                 zeroes = zeroes.saturating_add(1);
                 if zeroes > 2 {
@@ -881,29 +1582,65 @@ fn is_antialiased(img: &RgbaImage, x: u32, y: u32, counterpart: Option<&RgbaImag
         return false;
     }
 
-    let Some(other) = counterpart else {
-        return false;
-    };
-    (has_many_siblings(img, min_pos.0, min_pos.1) && has_many_siblings(other, min_pos.0, min_pos.1))
-        || (has_many_siblings(img, max_pos.0, max_pos.1)
-            && has_many_siblings(other, max_pos.0, max_pos.1))
+    (has_many_siblings_bytes(img_bytes, width, height, row_bytes, min_pos.0, min_pos.1)
+        && has_many_siblings_bytes(other_bytes, width, height, row_bytes, min_pos.0, min_pos.1))
+        || (has_many_siblings_bytes(img_bytes, width, height, row_bytes, max_pos.0, max_pos.1)
+            && has_many_siblings_bytes(other_bytes, width, height, row_bytes, max_pos.0, max_pos.1))
 }
 
-fn has_many_siblings(img: &RgbaImage, x: u32, y: u32) -> bool {
+fn has_many_siblings_bytes(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    row_bytes: usize,
+    x: u32,
+    y: u32,
+) -> bool {
     let x0 = x.saturating_sub(1);
     let y0 = y.saturating_sub(1);
-    let x1 = x.saturating_add(1).min(img.width().saturating_sub(1));
-    let y1 = y.saturating_add(1).min(img.height().saturating_sub(1));
-    let Some(center) = img.get_pixel(x, y) else {
+    let x1 = x.saturating_add(1).min(width.saturating_sub(1));
+    let y1 = y.saturating_add(1).min(height.saturating_sub(1));
+
+    let (Ok(x_us), Ok(y_us)) = (usize::try_from(x), usize::try_from(y)) else {
         return false;
     };
+    let Some(c_off) = y_us
+        .checked_mul(row_bytes)
+        .and_then(|r| x_us.checked_mul(4).and_then(|o| r.checked_add(o)))
+    else {
+        return false;
+    };
+    let Some(c_end) = c_off.checked_add(4) else {
+        return false;
+    };
+    let Some(&[cr, cg, cb, ca]) = bytes.get(c_off..c_end) else {
+        return false;
+    };
+    let center_raw = [cr, cg, cb, ca];
+
     let mut same = u32::from(x == x0 || x == x1 || y == y0 || y == y1);
     for ny in y0..=y1 {
+        let Ok(row_idx) = usize::try_from(ny) else {
+            continue;
+        };
+        let Some(row_off) = row_idx.checked_mul(row_bytes) else {
+            continue;
+        };
+        let Some(row_end) = row_off.checked_add(row_bytes) else {
+            continue;
+        };
+        let Some(row) = bytes.get(row_off..row_end) else {
+            continue;
+        };
+        let row_px = row.as_chunks::<4>().0;
         for nx in x0..=x1 {
             if nx == x && ny == y {
                 continue;
             }
-            if img.get_pixel(nx, ny) == Some(center) {
+            let Ok(col_idx) = usize::try_from(nx) else {
+                continue;
+            };
+            if row_px.get(col_idx).copied() == Some(center_raw) {
                 same = same.saturating_add(1);
                 if same > 2 {
                     return true;
@@ -912,6 +1649,83 @@ fn has_many_siblings(img: &RgbaImage, x: u32, y: u32) -> bool {
         }
     }
     false
+}
+
+enum BandSsim {
+    AllIdentical(u32),
+    WindowScores(Vec<f64>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_ssim_band(
+    a_bytes: &[u8],
+    b_bytes: &[u8],
+    a_stride: usize,
+    b_stride: usize,
+    cmp_row_bytes: usize,
+    width: u32,
+    height: u32,
+    wy: u32,
+    ignore_rects: &[PixelRect],
+) -> BandSsim {
+    const WIN: u32 = 8;
+    let y_end = wy.saturating_add(WIN).min(height);
+    let row_windows = width.div_ceil(WIN);
+    let band_has_ignore = !ignore_rects.is_empty()
+        && ignore_rects
+            .iter()
+            .any(|r| rect_intersects(r, 0, wy, width, y_end));
+
+    if !band_has_ignore
+        && band_rows_equal(
+            a_bytes,
+            b_bytes,
+            a_stride,
+            b_stride,
+            wy,
+            y_end,
+            cmp_row_bytes,
+        )
+    {
+        return BandSsim::AllIdentical(row_windows);
+    }
+
+    let mut scores = Vec::with_capacity(usize::try_from(row_windows).unwrap_or(0));
+    let mut wx: u32 = 0;
+    while wx < width {
+        let x_end = wx.saturating_add(WIN).min(width);
+        let score = if !band_has_ignore
+            || !ignore_rects
+                .iter()
+                .any(|r| rect_intersects(r, wx, wy, x_end, y_end))
+        {
+            Some(window_ssim_unignored(
+                a_bytes, b_bytes, a_stride, b_stride, wx, x_end, wy, y_end,
+            ))
+        } else if ignore_rects
+            .iter()
+            .any(|r| rect_covers(r, wx, wy, x_end, y_end))
+        {
+            None
+        } else {
+            window_ssim_with_ignore(
+                a_bytes,
+                b_bytes,
+                a_stride,
+                b_stride,
+                wx,
+                x_end,
+                wy,
+                y_end,
+                ignore_rects,
+            )
+        };
+        if let Some(s) = score {
+            scores.push(s);
+        }
+        wx = wx.saturating_add(WIN);
+    }
+    BandSsim::WindowScores(scores)
 }
 
 /// Compute windowed Structural Similarity Index (SSIM, `8x8` blocks) over non-ignored regions.
@@ -942,72 +1756,96 @@ pub fn compute_windowed_ssim(a: &RgbaImage, b: &RgbaImage, ignore_rects: &[Pixel
 
     let a_bytes = a.as_bytes();
     let b_bytes = b.as_bytes();
-    let row_windows = width.div_ceil(WIN);
+    let total_bands = height.div_ceil(WIN);
+    let workers = diff_worker_count(width, height, usize::try_from(total_bands).unwrap_or(0));
+
     let mut ssim_sum = 0.0_f64;
     let mut windows: u32 = 0;
 
-    let mut wy: u32 = 0;
-    while wy < height {
-        let y_end = wy.saturating_add(WIN).min(height);
-        let band_has_ignore = !ignore_rects.is_empty()
-            && ignore_rects
-                .iter()
-                .any(|r| rect_intersects(r, 0, wy, width, y_end));
-
-        if !band_has_ignore
-            && band_rows_equal(
+    if workers <= 1 {
+        let mut wy: u32 = 0;
+        while wy < height {
+            match compute_ssim_band(
                 a_bytes,
                 b_bytes,
                 a_stride,
                 b_stride,
-                wy,
-                y_end,
                 cmp_row_bytes,
-            )
-        {
-            ssim_sum += f64::from(row_windows);
-            windows = windows.saturating_add(row_windows);
-            wy = wy.saturating_add(WIN);
-            continue;
-        }
-
-        let mut wx: u32 = 0;
-        while wx < width {
-            let x_end = wx.saturating_add(WIN).min(width);
-            let score = if !band_has_ignore
-                || !ignore_rects
-                    .iter()
-                    .any(|r| rect_intersects(r, wx, wy, x_end, y_end))
-            {
-                Some(window_ssim_unignored(
-                    a_bytes, b_bytes, a_stride, b_stride, wx, x_end, wy, y_end,
-                ))
-            } else if ignore_rects
-                .iter()
-                .any(|r| rect_covers(r, wx, wy, x_end, y_end))
-            {
-                None
-            } else {
-                window_ssim_with_ignore(
-                    a_bytes,
-                    b_bytes,
-                    a_stride,
-                    b_stride,
-                    wx,
-                    x_end,
-                    wy,
-                    y_end,
-                    ignore_rects,
-                )
-            };
-
-            if let Some(s) = score {
-                ssim_sum += s;
-                windows = windows.saturating_add(1);
+                width,
+                height,
+                wy,
+                ignore_rects,
+            ) {
+                BandSsim::AllIdentical(n) => {
+                    ssim_sum += f64::from(n);
+                    windows = windows.saturating_add(n);
+                }
+                BandSsim::WindowScores(scores) => {
+                    for s in scores {
+                        ssim_sum += s;
+                        windows = windows.saturating_add(1);
+                    }
+                }
             }
-            wx = wx.saturating_add(WIN);
+            wy = wy.saturating_add(WIN);
         }
-        wy = wy.saturating_add(WIN);
+    } else {
+        let bands_per_worker = total_bands
+            .div_ceil(u32::try_from(workers).unwrap_or(1))
+            .max(1);
+        let worker_batches: Vec<Vec<BandSsim>> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let mut band_start: u32 = 0;
+            while band_start < total_bands {
+                let band_end = band_start.saturating_add(bands_per_worker).min(total_bands);
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(
+                        usize::try_from(band_end.saturating_sub(band_start)).unwrap_or(0),
+                    );
+                    for band_idx in band_start..band_end {
+                        let wy = band_idx.saturating_mul(WIN);
+                        out.push(compute_ssim_band(
+                            a_bytes,
+                            b_bytes,
+                            a_stride,
+                            b_stride,
+                            cmp_row_bytes,
+                            width,
+                            height,
+                            wy,
+                            ignore_rects,
+                        ));
+                    }
+                    out
+                }));
+                band_start = band_end;
+            }
+            let mut collected = Vec::with_capacity(handles.len());
+            for handle in handles {
+                if let Ok(batch) = handle.join() {
+                    collected.push(batch);
+                }
+            }
+            collected
+        });
+
+        // Sum window scores in exact row-major `(wy, wx)` order for 0-ULP IEEE-754 parity.
+        for batch in worker_batches {
+            for band in batch {
+                match band {
+                    BandSsim::AllIdentical(n) => {
+                        ssim_sum += f64::from(n);
+                        windows = windows.saturating_add(n);
+                    }
+                    BandSsim::WindowScores(scores) => {
+                        for s in scores {
+                            ssim_sum += s;
+                            windows = windows.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if windows == 0 {
@@ -1294,7 +2132,7 @@ fn finalize_window_ssim(
 
 #[inline]
 fn luma_255(c: Rgba) -> f64 {
-    let (r, g, b) = blend_white(c);
+    let (r, g, b) = blend_white_raw([c.r, c.g, c.b, c.a]);
     0.298_895_31 * r + 0.586_622_47 * g + 0.114_482_23 * b
 }
 
@@ -1452,5 +2290,212 @@ mod tests {
         assert!(masked.metrics.passed);
         assert_eq!(masked.metrics.diff_pixels, 0);
         assert_eq!(masked.metrics.ignored_pixels, 800);
+    }
+
+    #[test]
+    fn parallel_retina_strip_scan_matches_single_threaded_semantics() {
+        let mut base =
+            RgbaImage::new_filled(640, 320, Rgba::rgb(245, 240, 232)).expect("alloc base");
+        let mut act = base.clone();
+        // Inject two separated regressions spanning strip boundaries and an ignore zone.
+        base.fill_rect(PixelRect::new(24, 24, 120, 40), Rgba::rgb(30, 34, 48));
+        act.fill_rect(PixelRect::new(28, 24, 120, 40), Rgba::rgb(190, 42, 64));
+        act.fill_rect(PixelRect::new(400, 200, 96, 60), Rgba::rgb(20, 120, 210));
+        // Ignored clock mutation
+        act.fill_rect(PixelRect::new(560, 8, 64, 24), Rgba::rgb(250, 10, 10));
+
+        let cfg = VisualDiffConfig {
+            ignore_rects: vec![PixelRect::new(556, 4, 72, 32)],
+            detect_anti_aliasing: true,
+            ..VisualDiffConfig::default()
+        };
+        let out = compare_images(Some(&base), &act, &cfg).expect("parallel diff succeeds");
+        assert!(!out.metrics.passed);
+        assert_eq!(out.metrics.ignored_pixels, 72 * 32);
+        assert_eq!(out.metrics.change_clusters.len(), 2);
+        assert!(out.metrics.diff_pixels > 8000);
+        assert!(out.metrics.ssim < 0.99);
+        assert_eq!(out.baseline_img.as_bytes(), base.as_bytes());
+        assert_eq!(out.actual_img.as_bytes(), act.as_bytes());
+        assert_eq!(out.side_by_side_img.width(), 640 * 3 + 32);
+    }
+
+    #[test]
+    fn odd_small_and_height_below_strip_count_match_single_threaded_bit_for_bit() {
+        // 1) Small and odd dimensions (including 1x1, 7x13, 15x9, mismatched, and missing baseline).
+        for &(w, h) in &[(1_u32, 1_u32), (2, 1), (1, 2), (7, 13), (15, 9)] {
+            let mut base = RgbaImage::new_filled(w, h, Rgba::rgb(240, 236, 228)).expect("alloc");
+            let mut act = base.clone();
+            act.set_pixel(
+                w.saturating_sub(1),
+                h.saturating_sub(1),
+                Rgba::rgb(200, 40, 70),
+            );
+            if w > 2 && h > 2 {
+                base.set_pixel(1, 1, Rgba::new(40, 80, 120, 180));
+                act.set_pixel(1, 1, Rgba::new(190, 110, 30, 140));
+            }
+            let cfg = VisualDiffConfig {
+                ignore_rects: if w > 4 && h > 4 {
+                    vec![PixelRect::new(2, 2, 2, 3)]
+                } else {
+                    Vec::new()
+                },
+                detect_anti_aliasing: true,
+                ..VisualDiffConfig::default()
+            };
+            let out = compare_images(Some(&base), &act, &cfg).expect("small compare");
+            assert_eq!(out.metrics.width, w);
+            assert_eq!(out.metrics.height, h);
+            assert_eq!(out.baseline_img.as_bytes(), base.as_bytes());
+            assert_eq!(out.actual_img.as_bytes(), act.as_bytes());
+            assert_eq!(out.side_by_side_img.width(), w * 3 + 32);
+            assert_eq!(out.side_by_side_img.height(), h + 42);
+
+            let no_base = compare_images(None, &act, &cfg).expect("missing baseline compare");
+            assert!(!no_base.metrics.baseline_exists);
+            assert_eq!(no_base.actual_img.as_bytes(), act.as_bytes());
+        }
+
+        // Mismatched odd dimensions (7x13 vs 15x9).
+        let base_mm = RgbaImage::new_filled(7, 13, Rgba::rgb(30, 40, 50)).expect("alloc");
+        let act_mm = RgbaImage::new_filled(15, 9, Rgba::rgb(60, 70, 80)).expect("alloc");
+        let mm_out = compare_images(Some(&base_mm), &act_mm, &VisualDiffConfig::default())
+            .expect("mismatched compare");
+        assert!(!mm_out.metrics.passed);
+        assert_eq!(mm_out.metrics.width, 15);
+        assert_eq!(mm_out.metrics.height, 13);
+
+        // 2) Parallel-threshold shapes with height < strip count (24) and odd non-8-aligned dims.
+        for &(w, h) in &[(50_000_u32, 3_u32), (16_384, 9), (16_384, 17), (515, 277)] {
+            let mut base = RgbaImage::new_filled(w, h, Rgba::rgb(245, 240, 232)).expect("alloc");
+            let mut act = base.clone();
+            // Place diffs across edges, strip boundaries, and alpha-blended regions.
+            base.fill_rect(PixelRect::new(0, 0, 12, h.min(11)), Rgba::rgb(30, 34, 48));
+            act.fill_rect(
+                PixelRect::new(1, 0, 12, h.min(11)),
+                Rgba::new(190, 42, 64, 200),
+            );
+            act.fill_rect(
+                PixelRect::new(w.saturating_sub(15), h.saturating_sub(2), 15, 2),
+                Rgba::rgb(25, 110, 215),
+            );
+            let ignore_rect = PixelRect::new(w / 2, 0, 23, h.min(10));
+            act.fill_rect(ignore_rect, Rgba::rgb(250, 15, 15));
+
+            let cfg = VisualDiffConfig {
+                ignore_rects: vec![ignore_rect],
+                detect_anti_aliasing: true,
+                ..VisualDiffConfig::default()
+            };
+            let parallel = compare_images(Some(&base), &act, &cfg).expect("parallel compare");
+
+            // Reference single-threaded scan + single-threaded SSIM in exact row-major order.
+            let mut ref_heat = RgbaImage::new_zeroed(w, h).expect("alloc ref heat");
+            let row_bytes = usize::try_from(w).expect("w").checked_mul(4).expect("row");
+            let yiq_sq_limit = super::MAX_YIQ_DELTA * cfg.yiq_threshold * cfg.yiq_threshold;
+            let mut ref_scan = super::DiffScanState::new(w, h);
+            super::scan_row_range_single(
+                base.as_bytes(),
+                act.as_bytes(),
+                ref_heat.as_bytes_mut(),
+                row_bytes,
+                w,
+                h,
+                yiq_sq_limit,
+                &cfg,
+                &mut ref_scan,
+            );
+            let ref_clusters = match ref_scan.cluster_grid {
+                Some(mut grid) => super::extract_change_clusters_from_grid(
+                    &mut grid,
+                    ref_scan.grid_w,
+                    ref_scan.grid_h,
+                ),
+                None => Vec::new(),
+            };
+            for rect in &cfg.ignore_rects {
+                ref_heat.draw_hatched_rect(
+                    *rect,
+                    Rgba::new(82, 198, 224, 110),
+                    Rgba::new(82, 198, 224, 220),
+                );
+            }
+            for cluster in &ref_clusters {
+                let padded_rect = PixelRect::new(
+                    cluster.x.saturating_sub(2),
+                    cluster.y.saturating_sub(2),
+                    cluster.width.saturating_add(4).min(w),
+                    cluster.height.saturating_add(4).min(h),
+                );
+                ref_heat.stroke_rect(padded_rect, 2, Rgba::rgb(255, 64, 88));
+            }
+            assert_eq!(
+                parallel.heatmap_img.as_bytes(),
+                ref_heat.as_bytes(),
+                "heatmap byte mismatch on {w}x{h}"
+            );
+            let mut ref_ssim_sum = 0.0_f64;
+            let mut ref_windows: u32 = 0;
+            let mut wy: u32 = 0;
+            while wy < h {
+                match super::compute_ssim_band(
+                    base.as_bytes(),
+                    act.as_bytes(),
+                    row_bytes,
+                    row_bytes,
+                    row_bytes,
+                    w,
+                    h,
+                    wy,
+                    &cfg.ignore_rects,
+                ) {
+                    super::BandSsim::AllIdentical(n) => {
+                        ref_ssim_sum += f64::from(n);
+                        ref_windows = ref_windows.saturating_add(n);
+                    }
+                    super::BandSsim::WindowScores(scores) => {
+                        for s in scores {
+                            ref_ssim_sum += s;
+                            ref_windows = ref_windows.saturating_add(1);
+                        }
+                    }
+                }
+                wy = wy.saturating_add(8);
+            }
+            let ref_ssim = if ref_windows == 0 {
+                1.0
+            } else {
+                (ref_ssim_sum / f64::from(ref_windows)).clamp(0.0, 1.0)
+            };
+
+            assert_eq!(
+                parallel.metrics.diff_pixels, ref_scan.diff_pixels,
+                "{w}x{h}"
+            );
+            assert_eq!(
+                parallel.metrics.compared_pixels, ref_scan.compared_pixels,
+                "{w}x{h}"
+            );
+            assert_eq!(
+                parallel.metrics.ignored_pixels, ref_scan.ignored_pixels,
+                "{w}x{h}"
+            );
+            assert_eq!(
+                parallel.metrics.anti_aliased_skipped, ref_scan.anti_aliased_skipped,
+                "{w}x{h}"
+            );
+            assert_eq!(
+                parallel.metrics.ssim.to_bits(),
+                ref_ssim.to_bits(),
+                "0-ULP SSIM mismatch on {w}x{h}"
+            );
+            assert_eq!(
+                parallel.metrics.change_clusters, ref_clusters,
+                "cluster mismatch on {w}x{h}"
+            );
+            assert_eq!(parallel.baseline_img.as_bytes(), base.as_bytes(), "{w}x{h}");
+            assert_eq!(parallel.actual_img.as_bytes(), act.as_bytes(), "{w}x{h}");
+        }
     }
 }
