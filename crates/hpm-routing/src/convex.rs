@@ -326,6 +326,12 @@ pub fn solve_clarabel_conic(
     solve_clarabel_conic_with_cache(view, subgraph, amount_in, budget, scratch, &mut hop_cache)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliceSolveMode {
+    TryComponentKkt,
+    ClarabelOnly,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Stage-2 clarabel problem setup + flow decomposition keeps token interning local"
@@ -425,129 +431,35 @@ pub(crate) fn solve_clarabel_conic_with_cache<'s>(
     let (compact_scales, compact_num_tokens, compact_src, compact_dst) =
         contract_series_cp_chains(&mut models, &token_scales, num_tokens, src_local, dst_local);
 
-    // 2b. Exact convex KKT dual-potential edge elimination:
-    // Any model whose maximum spot-rate path `max_from_src[u] * spot(e) * max_to_dst[v]` is
-    // strictly below the direct-edge 1D KKT shadow price lower bound `lambda_direct_lb` is
-    // mathematically provably zero (`x_e* == 0`) at the global conic optimum. Partition surviving
-    // models stably to `models[..active_len]` with ZERO clones so full unpruned fallback remains
-    // available if any numerical check or KKT optimality certificate ever fails.
-    let kkt_prune = prune_kkt_dominated_models(
-        &mut models,
-        &compact_scales,
-        compact_num_tokens,
-        compact_src,
-        compact_dst,
-        amount_in_f64,
-    );
-
-    let pruned_setup = if kkt_prune.active_len < models.len()
-        && kkt_prune.active_len > 0
-        && let Some(active_slice) = models.get_mut(..kkt_prune.active_len)
-    {
-        let mut saved: SmallVec<[SmallVec<[usize; 8]>; MAX_CANDIDATE_POOLS]> =
-            SmallVec::with_capacity(kkt_prune.active_len);
-        for m in active_slice.iter() {
-            saved.push(SmallVec::from_slice(&m.local_tokens));
-        }
-        let (p_scales, p_num, p_src, p_dst) = compact_model_tokens(
-            active_slice,
+    // 2a. Exact 1D / Single-Hub-Star Component KKT fast path BEFORE Bellman-Ford pruning or
+    //     Clarabel CSC matrix assembly: assigns column offsets once and solves pure
+    //     `Direct + SingleHubStar` graphs directly in `O(K)` with fail-closed fallback.
+    let mut full_next_col = 0usize;
+    for model in &mut models {
+        model.col_offset = full_next_col;
+        full_next_col = full_next_col
+            .checked_add(model.var_count())
+            .ok_or(RoutingError::MathOverflow)?;
+    }
+    let full_total_vars = full_next_col
+        .checked_add(2)
+        .ok_or(RoutingError::MathOverflow)?;
+    let direct_kkt_solved = if (2..=64).contains(&compact_num_tokens) {
+        solve_component_1d_kkt_conic(
+            &models,
             &compact_scales,
             compact_num_tokens,
             compact_src,
             compact_dst,
-        );
-        Some((kkt_prune.active_len, p_scales, p_num, p_src, p_dst, saved))
+            full_total_vars,
+            amount_in_f64,
+        )
     } else {
         None
     };
 
-    // 3. Solve either via exact 1D KKT closed-form (when `n_toks == 2`) or Clarabel on the
-    //    KKT-pruned model slice; verify the KKT optimality certificate and fall back cleanly
-    //    to the full unpruned model set if anything fails or is borderline.
-    let solve_slice = |slice: &mut [ConicPoolModel],
-                       scales: &[f64],
-                       n_toks: usize,
-                       s_tok: usize,
-                       d_tok: usize,
-                       scratch_pad: &mut RoutingScratchpad|
-     -> Result<(Vec<f64>, u32, f64), RoutingError> {
-        let mut next_col = 0usize;
-        for model in slice.iter_mut() {
-            model.col_offset = next_col;
-            next_col = next_col
-                .checked_add(model.var_count())
-                .ok_or(RoutingError::MathOverflow)?;
-        }
-        let psi_col_offset = next_col;
-        let total_vars = psi_col_offset
-            .checked_add(2)
-            .ok_or(RoutingError::MathOverflow)?;
-
-        if n_toks == 2
-            && let Some(direct_res) =
-                solve_1d_kkt_conic(slice, scales, s_tok, d_tok, total_vars, amount_in_f64)
-        {
-            return Ok(direct_res);
-        }
-
-        solve_conic_instance(
-            slice,
-            scales,
-            n_toks,
-            s_tok,
-            d_tok,
-            psi_col_offset,
-            total_vars,
-            budget,
-            scratch_pad,
-        )
-    };
-
-    let (used_len, used_scales, used_dst, solution_x, total_iters, obj_out_scaled) = if let Some(
-        (active_len, active_scales, active_num_tokens, active_src, active_dst, saved),
-    ) =
-        pruned_setup
-    {
-        let pruned_res = solve_slice(
-            models.get_mut(..active_len).unwrap_or(&mut []),
-            &active_scales,
-            active_num_tokens,
-            active_src,
-            active_dst,
-            scratch,
-        );
-        let dst_scale_pruned = active_scales.get(active_dst).copied().unwrap_or(1.0);
-        let cert_ok = pruned_res.as_ref().is_ok_and(|(sol_x, _, obj_s)| {
-            let obj_native = (*obj_s).max(0.0) * dst_scale_pruned;
-            obj_native >= kkt_prune.direct_1d_out * (1.0 - 1e-4)
-                && verify_kkt_pruning_certificate(
-                    models.get(..active_len).unwrap_or(&[]),
-                    sol_x,
-                    &active_scales,
-                    active_src,
-                    active_dst,
-                    kkt_prune.max_pruned_path_rate,
-                    kkt_prune.lambda_direct_lb,
-                )
-        });
-        if let Ok((sol_x, iters, obj_s)) = pruned_res
-            && cert_ok
-        {
-            (active_len, active_scales, active_dst, sol_x, iters, obj_s)
-        } else {
-            // Restore original compact token indices and solve full unpruned Clarabel instance.
-            for (m, orig) in models.iter_mut().take(active_len).zip(saved.iter()) {
-                m.local_tokens.clear();
-                m.local_tokens.extend_from_slice(orig);
-            }
-            let (sol_x, iters, obj_s) = solve_slice(
-                &mut models,
-                &compact_scales,
-                compact_num_tokens,
-                compact_src,
-                compact_dst,
-                scratch,
-            )?;
+    let (used_len, used_scales, used_dst, solution_x, total_iters, obj_out_scaled) =
+        if let Some((sol_x, iters, obj_s)) = direct_kkt_solved {
             (
                 models.len(),
                 compact_scales,
@@ -556,25 +468,176 @@ pub(crate) fn solve_clarabel_conic_with_cache<'s>(
                 iters,
                 obj_s,
             )
-        }
-    } else {
-        let (sol_x, iters, obj_s) = solve_slice(
-            &mut models,
-            &compact_scales,
-            compact_num_tokens,
-            compact_src,
-            compact_dst,
-            scratch,
-        )?;
-        (
-            models.len(),
-            compact_scales,
-            compact_dst,
-            sol_x,
-            iters,
-            obj_s,
-        )
-    };
+        } else {
+            // 2b. Exact convex KKT dual-potential edge elimination:
+            // Any model whose maximum spot-rate path `max_from_src[u] * spot(e) * max_to_dst[v]`
+            // is strictly below the direct-edge 1D KKT shadow price lower bound `lambda_direct_lb`
+            // is mathematically provably zero (`x_e* == 0`) at the global conic optimum. Partition
+            // surviving models stably to `models[..active_len]` with ZERO clones so full unpruned
+            // fallback remains available if any numerical check or KKT optimality certificate ever
+            // fails.
+            let kkt_prune = prune_kkt_dominated_models(
+                &mut models,
+                &compact_scales,
+                compact_num_tokens,
+                compact_src,
+                compact_dst,
+                amount_in_f64,
+            );
+
+            let pruned_setup = if kkt_prune.active_len < models.len()
+                && kkt_prune.active_len > 0
+                && let Some(active_slice) = models.get_mut(..kkt_prune.active_len)
+            {
+                let mut saved: SmallVec<[SmallVec<[usize; 8]>; MAX_CANDIDATE_POOLS]> =
+                    SmallVec::with_capacity(kkt_prune.active_len);
+                for m in active_slice.iter() {
+                    saved.push(SmallVec::from_slice(&m.local_tokens));
+                }
+                let (p_scales, p_num, p_src, p_dst) = compact_model_tokens(
+                    active_slice,
+                    &compact_scales,
+                    compact_num_tokens,
+                    compact_src,
+                    compact_dst,
+                );
+                Some((kkt_prune.active_len, p_scales, p_num, p_src, p_dst, saved))
+            } else {
+                None
+            };
+
+            // 3. Solve either via exact component 1D KKT (when pruning disconnected multi-hub
+            //    bridges into pure stars or 2-token direct graphs) or Clarabel on the KKT-pruned
+            //    model slice; verify the KKT optimality certificate and fall back cleanly to the
+            //    full unpruned Clarabel solve if anything fails or is borderline.
+            let solve_slice = |slice: &mut [ConicPoolModel],
+                               scales: &[f64],
+                               n_toks: usize,
+                               s_tok: usize,
+                               d_tok: usize,
+                               mode: SliceSolveMode,
+                               scratch_pad: &mut RoutingScratchpad|
+             -> Result<(Vec<f64>, u32, f64), RoutingError> {
+                let mut next_col = 0usize;
+                for model in slice.iter_mut() {
+                    model.col_offset = next_col;
+                    next_col = next_col
+                        .checked_add(model.var_count())
+                        .ok_or(RoutingError::MathOverflow)?;
+                }
+                let psi_col_offset = next_col;
+                let total_vars = psi_col_offset
+                    .checked_add(2)
+                    .ok_or(RoutingError::MathOverflow)?;
+
+                if mode == SliceSolveMode::TryComponentKkt
+                    && (2..=64).contains(&n_toks)
+                    && let Some(comp_res) = solve_component_1d_kkt_conic(
+                        slice,
+                        scales,
+                        n_toks,
+                        s_tok,
+                        d_tok,
+                        total_vars,
+                        amount_in_f64,
+                    )
+                {
+                    return Ok(comp_res);
+                }
+
+                solve_conic_instance(
+                    slice,
+                    scales,
+                    n_toks,
+                    s_tok,
+                    d_tok,
+                    psi_col_offset,
+                    total_vars,
+                    budget,
+                    scratch_pad,
+                )
+            };
+
+            if let Some((
+                active_len,
+                active_scales,
+                active_num_tokens,
+                active_src,
+                active_dst,
+                saved,
+            )) = pruned_setup
+            {
+                let pruned_res = solve_slice(
+                    models.get_mut(..active_len).unwrap_or(&mut []),
+                    &active_scales,
+                    active_num_tokens,
+                    active_src,
+                    active_dst,
+                    SliceSolveMode::TryComponentKkt,
+                    scratch,
+                );
+                let dst_scale_pruned = active_scales.get(active_dst).copied().unwrap_or(1.0);
+                let cert_ok = pruned_res.as_ref().is_ok_and(|(sol_x, _, obj_s)| {
+                    let obj_native = (*obj_s).max(0.0) * dst_scale_pruned;
+                    obj_native >= kkt_prune.direct_1d_out * (1.0 - 1e-4)
+                        && verify_kkt_pruning_certificate(
+                            models.get(..active_len).unwrap_or(&[]),
+                            sol_x,
+                            &active_scales,
+                            active_src,
+                            active_dst,
+                            kkt_prune.max_pruned_path_rate,
+                            kkt_prune.lambda_direct_lb,
+                        )
+                });
+                if let Ok((sol_x, iters, obj_s)) = pruned_res
+                    && cert_ok
+                {
+                    (active_len, active_scales, active_dst, sol_x, iters, obj_s)
+                } else {
+                    // Restore original compact token indices and solve full unpruned Clarabel instance.
+                    for (m, orig) in models.iter_mut().take(active_len).zip(saved.iter()) {
+                        m.local_tokens.clear();
+                        m.local_tokens.extend_from_slice(orig);
+                    }
+                    let (sol_x, iters, obj_s) = solve_slice(
+                        &mut models,
+                        &compact_scales,
+                        compact_num_tokens,
+                        compact_src,
+                        compact_dst,
+                        SliceSolveMode::ClarabelOnly,
+                        scratch,
+                    )?;
+                    (
+                        models.len(),
+                        compact_scales,
+                        compact_dst,
+                        sol_x,
+                        iters,
+                        obj_s,
+                    )
+                }
+            } else {
+                let (sol_x, iters, obj_s) = solve_slice(
+                    &mut models,
+                    &compact_scales,
+                    compact_num_tokens,
+                    compact_src,
+                    compact_dst,
+                    SliceSolveMode::ClarabelOnly,
+                    scratch,
+                )?;
+                (
+                    models.len(),
+                    compact_scales,
+                    compact_dst,
+                    sol_x,
+                    iters,
+                    obj_s,
+                )
+            }
+        };
 
     // 4. Extract per-pool native-unit flows and decompose into candidate paths!
     let dst_scale = used_scales.get(used_dst).copied().unwrap_or(1.0);
@@ -2795,9 +2858,40 @@ impl Stage3PathModelCache {
             return None;
         }
 
-        // Exact monotonic lower bound on lambda* from 1-hop CP paths alone (0 AMM quotes!):
-        // any non-CP path with `spot_rate <= lambda_lb` provably gets zero KKT allocation.
+        // Exact monotonic lower bound on lambda* from 1-hop CP paths alone (0 AMM quotes!).
+        // Check if the single highest-spot path's marginal rate at `total_f` already dominates
+        // every other path's spot rate; if so, it provably takes 100% of the budget in 1 iter
+        // without building 17-quote tables for dominated paths.
         let mut lo = cp_kkt_lower_bound(&cp_list, self.total_f);
+        let best_idx = spot_rates
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(idx, _)| idx);
+        if let (Some(&best_path), Some(&best_mid)) = (paths.get(best_idx), model_ids.get(best_idx))
+        {
+            let best_m = self.ensure_model_marginal_rate(
+                view,
+                best_mid,
+                best_path,
+                self.total_f * (1.0 - 1e-6),
+                hop_cache,
+            );
+            if best_m.is_finite() && best_m > 0.0 {
+                let single_lb = best_m * (1.0 - 1e-6);
+                let max_other_spot = spot_rates
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != best_idx)
+                    .map(|(_, &s)| s)
+                    .fold(0.0_f64, f64::max);
+                if max_other_spot <= single_lb {
+                    let mut out: IndexedWeights = SmallVec::new();
+                    out.push((best_idx, SPLIT_WEIGHT_SCALE));
+                    return Some((out, 1));
+                }
+            }
+        }
         let mut hi = max_rate;
         let mut allocs: SmallVec<[f64; MAX_CANDIDATE_PATHS]> = SmallVec::from_elem(0.0, k);
         let mut iters = 0u32;
@@ -5648,10 +5742,6 @@ struct DirectLinearSeg {
 }
 
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "inline SmallVec keeps hypograph segments stack-allocated with zero heap allocations inside 1D KKT solve"
-)]
 enum Direct1dEdgeKind {
     ConstantProduct {
         r_in: f64,
@@ -5667,7 +5757,7 @@ enum Direct1dEdgeKind {
         gamma: f64,
     },
     PiecewiseLinear {
-        segs: SmallVec<[DirectLinearSeg; 10]>,
+        segs: Box<[DirectLinearSeg]>,
         max_in: f64,
     },
 }
@@ -5953,10 +6043,225 @@ fn build_hypograph_envelope_segments(
     }
 }
 
+/// Extracts one directed 1D edge `(u -> v)` plus any opposite-direction spot rate `(v -> u)`
+/// from a 2-token `ConicPoolModel`.
+///
+/// Returns `Some((Some(edge), rev_spot))` for a supported `(u -> v)` edge, `Some((None, rev_spot))`
+/// for a reverse-only hypograph model with zero forward edges, or `None` when the model touches
+/// other tokens or cannot be represented cleanly as a 1D concave edge.
 #[expect(
     clippy::too_many_lines,
-    reason = "single-pass extraction of all three ConicPoolModel variants into 1D KKT direct edges"
+    reason = "single-pass extraction across ConstantProductSocp, WeightedPowerCone, and DirectedHypograph"
 )]
+fn extract_1d_edge_for_pair(
+    model: &ConicPoolModel,
+    u: usize,
+    v: usize,
+) -> Option<(Option<Direct1dEdge>, f64)> {
+    let n_i = model.local_tokens.len();
+    match &model.cone {
+        PoolConeSpec::ConstantProductSocp {
+            r0,
+            r1,
+            cap_out0,
+            cap_out1,
+            gamma0,
+            gamma1,
+            direction,
+        } => {
+            if n_i != 2 {
+                return None;
+            }
+            let (&lt0, &lt1) = (model.local_tokens.first()?, model.local_tokens.get(1)?);
+            let (col_in, col_out, r_in, r_out, cap_out, gamma, rev_spot) =
+                if lt0 == u && lt1 == v && *direction != SocpDirection::OneForZeroOnly {
+                    let (ci, co, rev) = match direction {
+                        SocpDirection::ZeroForOneOnly => {
+                            (model.col_offset, model.col_offset.saturating_add(1), 0.0)
+                        }
+                        SocpDirection::Bidirectional => (
+                            model.col_offset,
+                            model.col_offset.saturating_add(n_i).saturating_add(1),
+                            if *r1 > 0.0 && *cap_out0 > 0.0 {
+                                (*gamma1 * *r0) / *r1
+                            } else {
+                                0.0
+                            },
+                        ),
+                        SocpDirection::OneForZeroOnly => return None,
+                    };
+                    (ci, co, *r0, *r1, *cap_out1, *gamma0, rev)
+                } else if lt1 == u && lt0 == v && *direction != SocpDirection::ZeroForOneOnly {
+                    let (ci, co, rev) = match direction {
+                        SocpDirection::OneForZeroOnly => {
+                            (model.col_offset, model.col_offset.saturating_add(1), 0.0)
+                        }
+                        SocpDirection::Bidirectional => (
+                            model.col_offset.saturating_add(1),
+                            model.col_offset.saturating_add(n_i),
+                            if *r0 > 0.0 && *cap_out1 > 0.0 {
+                                (*gamma0 * *r1) / *r0
+                            } else {
+                                0.0
+                            },
+                        ),
+                        SocpDirection::ZeroForOneOnly => return None,
+                    };
+                    (ci, co, *r1, *r0, *cap_out0, *gamma1, rev)
+                } else {
+                    return None;
+                };
+            let max_in = if cap_out < r_out && cap_out > 0.0 {
+                let denom = gamma * (r_out - cap_out);
+                if denom > 0.0 {
+                    (r_in * cap_out) / denom
+                } else {
+                    f64::INFINITY
+                }
+            } else {
+                f64::INFINITY
+            };
+            let spot_rate = if r_in > 0.0 {
+                (gamma * r_out) / r_in
+            } else {
+                0.0
+            };
+            if !spot_rate.is_finite() || spot_rate <= 0.0 {
+                return None;
+            }
+            Some((
+                Some(Direct1dEdge {
+                    col_in,
+                    col_out,
+                    kind: Direct1dEdgeKind::ConstantProduct {
+                        r_in,
+                        r_out,
+                        gamma,
+                        max_in,
+                    },
+                    spot_rate,
+                }),
+                rev_spot,
+            ))
+        }
+        PoolConeSpec::WeightedPowerCone {
+            reserves,
+            weights,
+            gamma,
+            direction,
+        } => {
+            if n_i != 2 || reserves.len() != 2 || weights.len() != 2 {
+                return None;
+            }
+            let (&lt0, &lt1, &r0, &r1, &w0, &w1) = (
+                model.local_tokens.first()?,
+                model.local_tokens.get(1)?,
+                reserves.first()?,
+                reserves.get(1)?,
+                weights.first()?,
+                weights.get(1)?,
+            );
+            let (col_in, col_out, r_in, r_out, w_in, w_out, rev_spot) =
+                if lt0 == u && lt1 == v && *direction != SocpDirection::OneForZeroOnly {
+                    let (ci, co, rev) = match direction {
+                        SocpDirection::ZeroForOneOnly => {
+                            (model.col_offset, model.col_offset.saturating_add(1), 0.0)
+                        }
+                        SocpDirection::Bidirectional => (
+                            model.col_offset,
+                            model.col_offset.saturating_add(n_i).saturating_add(1),
+                            if r1 > 0.0 && w0 > 0.0 {
+                                (*gamma * r0 * w1) / (r1 * w0)
+                            } else {
+                                0.0
+                            },
+                        ),
+                        SocpDirection::OneForZeroOnly => return None,
+                    };
+                    (ci, co, r0, r1, w0, w1, rev)
+                } else if lt1 == u && lt0 == v && *direction != SocpDirection::ZeroForOneOnly {
+                    let (ci, co, rev) = match direction {
+                        SocpDirection::OneForZeroOnly => {
+                            (model.col_offset, model.col_offset.saturating_add(1), 0.0)
+                        }
+                        SocpDirection::Bidirectional => (
+                            model.col_offset.saturating_add(1),
+                            model.col_offset.saturating_add(n_i),
+                            if r0 > 0.0 && w1 > 0.0 {
+                                (*gamma * r1 * w0) / (r0 * w1)
+                            } else {
+                                0.0
+                            },
+                        ),
+                        SocpDirection::ZeroForOneOnly => return None,
+                    };
+                    (ci, co, r1, r0, w1, w0, rev)
+                } else {
+                    return None;
+                };
+            let spot_rate = if r_in > 0.0 && w_out > 0.0 {
+                (*gamma * r_out * w_in) / (r_in * w_out)
+            } else {
+                0.0
+            };
+            if !spot_rate.is_finite() || spot_rate <= 0.0 {
+                return None;
+            }
+            Some((
+                Some(Direct1dEdge {
+                    col_in,
+                    col_out,
+                    kind: Direct1dEdgeKind::Weighted2 {
+                        r_in,
+                        r_out,
+                        w_in,
+                        w_out,
+                        gamma: *gamma,
+                    },
+                    spot_rate,
+                }),
+                rev_spot,
+            ))
+        }
+        PoolConeSpec::DirectedHypograph { edges } => {
+            let mut fwd: Option<Direct1dEdge> = None;
+            let mut rev_spot = 0.0_f64;
+            for (edge_idx, he) in edges.iter().enumerate() {
+                let lt_in = model.local_tokens.get(he.slot_in).copied();
+                let lt_out = model.local_tokens.get(he.slot_out).copied();
+                if lt_in == Some(u) && lt_out == Some(v) {
+                    if fwd.is_some() {
+                        return None;
+                    }
+                    let (col_in, col_out) = model.direction_cols(edge_idx);
+                    let (segs, spot_rate) =
+                        build_hypograph_envelope_segments(&he.cuts, he.max_in, he.max_out)?;
+                    fwd = Some(Direct1dEdge {
+                        col_in,
+                        col_out,
+                        kind: Direct1dEdgeKind::PiecewiseLinear {
+                            segs: segs.into_vec().into_boxed_slice(),
+                            max_in: he.max_in,
+                        },
+                        spot_rate,
+                    });
+                } else if lt_in == Some(v) && lt_out == Some(u) {
+                    let s = he
+                        .cuts
+                        .iter()
+                        .map(|&(a, _)| a)
+                        .filter(|a| a.is_finite() && *a > 0.0)
+                        .fold(0.0_f64, f64::max);
+                    rev_spot = rev_spot.max(s);
+                } else {
+                    return None;
+                }
+            }
+            Some((fwd, rev_spot))
+        }
+    }
+}
+
 fn extract_direct_1d_edges(
     models: &[ConicPoolModel],
     src_local: usize,
@@ -5965,232 +6270,10 @@ fn extract_direct_1d_edges(
     let mut edges: SmallVec<[Direct1dEdge; 32]> = SmallVec::new();
     let mut all_supported = true;
     for model in models {
-        let n_i = model.local_tokens.len();
-        match &model.cone {
-            PoolConeSpec::ConstantProductSocp {
-                r0,
-                r1,
-                cap_out0,
-                cap_out1,
-                gamma0,
-                gamma1,
-                direction,
-            } => {
-                if n_i != 2 {
-                    all_supported = false;
-                    continue;
-                }
-                let (Some(&lt0), Some(&lt1)) =
-                    (model.local_tokens.first(), model.local_tokens.get(1))
-                else {
-                    all_supported = false;
-                    continue;
-                };
-                if lt0 == src_local
-                    && lt1 == dst_local
-                    && *direction != SocpDirection::OneForZeroOnly
-                {
-                    let (col_in, col_out) = match direction {
-                        SocpDirection::ZeroForOneOnly => {
-                            (model.col_offset, model.col_offset.saturating_add(1))
-                        }
-                        SocpDirection::Bidirectional => (
-                            model.col_offset,
-                            model.col_offset.saturating_add(n_i).saturating_add(1),
-                        ),
-                        SocpDirection::OneForZeroOnly => continue,
-                    };
-                    let max_in = if *cap_out1 < *r1 && *cap_out1 > 0.0 {
-                        let denom = *gamma0 * (*r1 - *cap_out1);
-                        if denom > 0.0 {
-                            (*r0 * *cap_out1) / denom
-                        } else {
-                            f64::INFINITY
-                        }
-                    } else {
-                        f64::INFINITY
-                    };
-                    let spot_rate = if *r0 > 0.0 {
-                        (*gamma0 * *r1) / *r0
-                    } else {
-                        0.0
-                    };
-                    if spot_rate.is_finite() && spot_rate > 0.0 {
-                        edges.push(Direct1dEdge {
-                            col_in,
-                            col_out,
-                            kind: Direct1dEdgeKind::ConstantProduct {
-                                r_in: *r0,
-                                r_out: *r1,
-                                gamma: *gamma0,
-                                max_in,
-                            },
-                            spot_rate,
-                        });
-                    }
-                } else if lt1 == src_local
-                    && lt0 == dst_local
-                    && *direction != SocpDirection::ZeroForOneOnly
-                {
-                    let (col_in, col_out) = match direction {
-                        SocpDirection::OneForZeroOnly => {
-                            (model.col_offset, model.col_offset.saturating_add(1))
-                        }
-                        SocpDirection::Bidirectional => (
-                            model.col_offset.saturating_add(1),
-                            model.col_offset.saturating_add(n_i),
-                        ),
-                        SocpDirection::ZeroForOneOnly => continue,
-                    };
-                    let max_in = if *cap_out0 < *r0 && *cap_out0 > 0.0 {
-                        let denom = *gamma1 * (*r0 - *cap_out0);
-                        if denom > 0.0 {
-                            (*r1 * *cap_out0) / denom
-                        } else {
-                            f64::INFINITY
-                        }
-                    } else {
-                        f64::INFINITY
-                    };
-                    let spot_rate = if *r1 > 0.0 {
-                        (*gamma1 * *r0) / *r1
-                    } else {
-                        0.0
-                    };
-                    if spot_rate.is_finite() && spot_rate > 0.0 {
-                        edges.push(Direct1dEdge {
-                            col_in,
-                            col_out,
-                            kind: Direct1dEdgeKind::ConstantProduct {
-                                r_in: *r1,
-                                r_out: *r0,
-                                gamma: *gamma1,
-                                max_in,
-                            },
-                            spot_rate,
-                        });
-                    }
-                } else {
-                    all_supported = false;
-                }
-            }
-            PoolConeSpec::WeightedPowerCone {
-                reserves,
-                weights,
-                gamma,
-                direction,
-            } => {
-                if n_i != 2 || reserves.len() != 2 || weights.len() != 2 {
-                    all_supported = false;
-                    continue;
-                }
-                let (Some(&lt0), Some(&lt1), Some(&r0), Some(&r1), Some(&w0), Some(&w1)) = (
-                    model.local_tokens.first(),
-                    model.local_tokens.get(1),
-                    reserves.first(),
-                    reserves.get(1),
-                    weights.first(),
-                    weights.get(1),
-                ) else {
-                    all_supported = false;
-                    continue;
-                };
-                if lt0 == src_local
-                    && lt1 == dst_local
-                    && *direction != SocpDirection::OneForZeroOnly
-                {
-                    let (col_in, col_out) = match direction {
-                        SocpDirection::ZeroForOneOnly => {
-                            (model.col_offset, model.col_offset.saturating_add(1))
-                        }
-                        SocpDirection::Bidirectional => (
-                            model.col_offset,
-                            model.col_offset.saturating_add(n_i).saturating_add(1),
-                        ),
-                        SocpDirection::OneForZeroOnly => continue,
-                    };
-                    let spot_rate = if r0 > 0.0 && w1 > 0.0 {
-                        (*gamma * r1 * w0) / (r0 * w1)
-                    } else {
-                        0.0
-                    };
-                    if spot_rate.is_finite() && spot_rate > 0.0 {
-                        edges.push(Direct1dEdge {
-                            col_in,
-                            col_out,
-                            kind: Direct1dEdgeKind::Weighted2 {
-                                r_in: r0,
-                                r_out: r1,
-                                w_in: w0,
-                                w_out: w1,
-                                gamma: *gamma,
-                            },
-                            spot_rate,
-                        });
-                    }
-                } else if lt1 == src_local
-                    && lt0 == dst_local
-                    && *direction != SocpDirection::ZeroForOneOnly
-                {
-                    let (col_in, col_out) = match direction {
-                        SocpDirection::OneForZeroOnly => {
-                            (model.col_offset, model.col_offset.saturating_add(1))
-                        }
-                        SocpDirection::Bidirectional => (
-                            model.col_offset.saturating_add(1),
-                            model.col_offset.saturating_add(n_i),
-                        ),
-                        SocpDirection::ZeroForOneOnly => continue,
-                    };
-                    let spot_rate = if r1 > 0.0 && w0 > 0.0 {
-                        (*gamma * r0 * w1) / (r1 * w0)
-                    } else {
-                        0.0
-                    };
-                    if spot_rate.is_finite() && spot_rate > 0.0 {
-                        edges.push(Direct1dEdge {
-                            col_in,
-                            col_out,
-                            kind: Direct1dEdgeKind::Weighted2 {
-                                r_in: r1,
-                                r_out: r0,
-                                w_in: w1,
-                                w_out: w0,
-                                gamma: *gamma,
-                            },
-                            spot_rate,
-                        });
-                    }
-                } else {
-                    all_supported = false;
-                }
-            }
-            PoolConeSpec::DirectedHypograph { edges: hyp_edges } => {
-                for (edge_idx, he) in hyp_edges.iter().enumerate() {
-                    let lt_in = model.local_tokens.get(he.slot_in).copied();
-                    let lt_out = model.local_tokens.get(he.slot_out).copied();
-                    if lt_in == Some(src_local) && lt_out == Some(dst_local) {
-                        let (col_in, col_out) = model.direction_cols(edge_idx);
-                        if let Some((segs, spot_rate)) =
-                            build_hypograph_envelope_segments(&he.cuts, he.max_in, he.max_out)
-                        {
-                            edges.push(Direct1dEdge {
-                                col_in,
-                                col_out,
-                                kind: Direct1dEdgeKind::PiecewiseLinear {
-                                    segs,
-                                    max_in: he.max_in,
-                                },
-                                spot_rate,
-                            });
-                        } else {
-                            all_supported = false;
-                        }
-                    } else if lt_in != Some(dst_local) || lt_out != Some(src_local) {
-                        all_supported = false;
-                    }
-                }
-            }
+        match extract_1d_edge_for_pair(model, src_local, dst_local) {
+            Some((Some(edge), _)) => edges.push(edge),
+            Some((None, _)) => {}
+            None => all_supported = false,
         }
     }
     (edges, all_supported)
@@ -6198,8 +6281,8 @@ fn extract_direct_1d_edges(
 
 /// Solves the 1D concave KKT allocation `max sum_e f_e(x_e)` s.t. `sum_e x_e <= amount_in`,
 /// returning `(lambda_star, allocs, total_out, iters)`.
-fn solve_1d_kkt_allocations(
-    edges: &[Direct1dEdge],
+fn solve_1d_kkt_allocations<E: core::borrow::Borrow<Direct1dEdge>>(
+    edges: &[E],
     amount_in: f64,
 ) -> Option<(f64, SmallVec<[f64; 32]>, f64, u32)> {
     if edges.is_empty() || !amount_in.is_finite() || amount_in <= 0.0 {
@@ -6207,11 +6290,12 @@ fn solve_1d_kkt_allocations(
     }
     let mut max_spot = 0.0_f64;
     let mut total_cap = 0.0_f64;
-    for e in edges {
+    for e_ref in edges {
+        let e = e_ref.borrow();
         if e.spot_rate > max_spot {
             max_spot = e.spot_rate;
         }
-        let (_, hi) = e.inv_marginal_range(0.0, amount_in);
+        let (_, hi) = e.inv_marginal_range(0.0, f64::INFINITY);
         total_cap += hi;
     }
     if max_spot <= 0.0 || !max_spot.is_finite() {
@@ -6221,7 +6305,8 @@ fn solve_1d_kkt_allocations(
         // Every direct edge saturates completely (`lambda* == 0.0`).
         let mut allocs: SmallVec<[f64; 32]> = SmallVec::with_capacity(edges.len());
         let mut total_out = 0.0_f64;
-        for e in edges {
+        for e_ref in edges {
+            let e = e_ref.borrow();
             let (_, hi) = e.inv_marginal_range(0.0, amount_in);
             allocs.push(hi);
             total_out += e.eval_out(hi);
@@ -6237,8 +6322,8 @@ fn solve_1d_kkt_allocations(
         let mid = f64::midpoint(lo, hi);
         let mut sum_lo = 0.0_f64;
         let mut sum_hi = 0.0_f64;
-        for e in edges {
-            let (el, eh) = e.inv_marginal_range(mid, amount_in);
+        for e_ref in edges {
+            let (el, eh) = e_ref.borrow().inv_marginal_range(mid, f64::INFINITY);
             sum_lo += el;
             sum_hi += eh;
         }
@@ -6256,11 +6341,14 @@ fn solve_1d_kkt_allocations(
         }
     }
     let lambda = f64::midpoint(lo, hi);
+    if !lambda.is_finite() || lambda <= 0.0 {
+        return None;
+    }
     let mut sum_lo = 0.0_f64;
     let mut sum_hi = 0.0_f64;
     let mut ranges: SmallVec<[(f64, f64); 32]> = SmallVec::with_capacity(edges.len());
-    for e in edges {
-        let r = e.inv_marginal_range(lambda, amount_in);
+    for e_ref in edges {
+        let r = e_ref.borrow().inv_marginal_range(lambda, f64::INFINITY);
         sum_lo += r.0;
         sum_hi += r.1;
         ranges.push(r);
@@ -6274,11 +6362,11 @@ fn solve_1d_kkt_allocations(
     let mut allocs: SmallVec<[f64; 32]> = SmallVec::with_capacity(edges.len());
     let mut alloc_sum = 0.0_f64;
     let mut total_out = 0.0_f64;
-    for (e, &(el, eh)) in edges.iter().zip(ranges.iter()) {
+    for (e_ref, &(el, eh)) in edges.iter().zip(ranges.iter()) {
         let x = t.mul_add(eh - el, el).max(0.0);
         allocs.push(x);
         alloc_sum += x;
-        total_out += e.eval_out(x);
+        total_out += e_ref.borrow().eval_out(x);
     }
     if (alloc_sum - amount_in).abs() > amount_in * 1e-5
         || !total_out.is_finite()
@@ -6287,6 +6375,736 @@ fn solve_1d_kkt_allocations(
         return None;
     }
     Some((lambda, allocs, total_out, iters))
+}
+
+/// Independent single-intermediate-token star component `src ==(in_edges)==> mid ==(out_edges)==> dst`
+/// isolated from all other intermediate tokens in `G \ {src, dst}`.
+///
+/// Exact concave composition `V_mid(x) = F_out(F_in(x))` solved in `O(|E_in| + |E_out|)` per
+/// monotone 1D bisection step on the intermediate shadow price `mu_out` with ZERO Clarabel IPM.
+#[derive(Debug)]
+struct SingleHubStar {
+    mid_local: usize,
+    in_edges: SmallVec<[Direct1dEdge; 2]>,
+    out_edges: SmallVec<[Direct1dEdge; 2]>,
+    max_spot_in: f64,
+    max_spot_out: f64,
+    spot_rate: f64,
+    max_rev_in_spot: f64,
+    max_rev_out_spot: f64,
+}
+
+impl SingleHubStar {
+    fn eval_y_balance(
+        &self,
+        lambda: f64,
+        mu_out: f64,
+        max_budget: f64,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let mu_in = lambda / mu_out.max(1e-30);
+        let mut lhs_lo = 0.0_f64;
+        let mut lhs_hi = 0.0_f64;
+        let mut x_lo_sum = 0.0_f64;
+        let mut x_hi_sum = 0.0_f64;
+        for e in &self.in_edges {
+            let (xl, xh) = e.inv_marginal_range(mu_in, max_budget);
+            x_lo_sum += xl;
+            x_hi_sum += xh;
+            lhs_lo += e.eval_out(xl);
+            lhs_hi += e.eval_out(xh);
+        }
+        let mut rhs_lo = 0.0_f64;
+        let mut rhs_hi = 0.0_f64;
+        for e in &self.out_edges {
+            let (yl, yh) = e.inv_marginal_range(mu_out, f64::INFINITY);
+            rhs_lo += yl;
+            rhs_hi += yh;
+        }
+        (lhs_lo, lhs_hi, rhs_lo, rhs_hi, x_lo_sum, x_hi_sum)
+    }
+
+    fn inv_marginal_range(&self, lambda: f64, max_budget: f64) -> (f64, f64) {
+        if !lambda.is_finite() || lambda < 0.0 || lambda > self.spot_rate * (1.0 + 1e-12) {
+            return (0.0, 0.0);
+        }
+        if lambda <= 0.0 {
+            let x_cap: f64 = self
+                .in_edges
+                .iter()
+                .map(|e| e.inv_marginal_range(0.0, max_budget).1)
+                .sum();
+            let c = x_cap.min(max_budget);
+            return (c, c);
+        }
+
+        // Exact monotone 1D root on `mu_out in [lambda / max_spot_in, max_spot_out]`:
+        // `LHS(mu_out)` is non-decreasing and `RHS(mu_out)` is non-increasing.
+        let mut mu_lo = (lambda / self.max_spot_in).max(1e-30);
+        let mut mu_hi = self.max_spot_out;
+        if mu_lo >= mu_hi * (1.0 + 1e-12) {
+            return (0.0, 0.0);
+        }
+        if mu_lo > mu_hi {
+            mu_lo = mu_hi;
+        }
+        for _ in 0..48u8 {
+            let mid = f64::midpoint(mu_lo, mu_hi);
+            let (lhs_lo, lhs_hi, rhs_lo, rhs_hi, _, _) =
+                self.eval_y_balance(lambda, mid, max_budget);
+            if lhs_hi < rhs_lo {
+                mu_lo = mid;
+            } else if lhs_lo > rhs_hi {
+                mu_hi = mid;
+            } else {
+                mu_lo = mid;
+                mu_hi = mid;
+                break;
+            }
+            if (mu_hi - mu_lo) <= mu_hi.abs() * 1e-12 {
+                break;
+            }
+        }
+        let mu_out = f64::midpoint(mu_lo, mu_hi);
+        let (lhs_lo, lhs_hi, rhs_lo, rhs_hi, x_lo, x_hi) =
+            self.eval_y_balance(lambda, mu_out, max_budget);
+        let y_lo = lhs_lo.max(rhs_lo);
+        let y_hi = lhs_hi.min(rhs_hi);
+        let (adj_lo, adj_hi) = if y_hi >= y_lo {
+            let span_y = lhs_hi - lhs_lo;
+            if span_y > 1e-18 * lhs_hi.max(1.0) {
+                let t_lo = ((y_lo - lhs_lo) / span_y).clamp(0.0, 1.0);
+                let t_hi = ((y_hi - lhs_lo) / span_y).clamp(0.0, 1.0);
+                (
+                    t_lo.mul_add(x_hi - x_lo, x_lo),
+                    t_hi.mul_add(x_hi - x_lo, x_lo),
+                )
+            } else {
+                (x_lo, x_hi)
+            }
+        } else {
+            let xm = f64::midpoint(x_lo, x_hi);
+            (xm, xm)
+        };
+        (adj_lo.clamp(0.0, max_budget), adj_hi.clamp(0.0, max_budget))
+    }
+
+    fn eval_out(&self, x_target: f64) -> Option<(f64, f64, f64)> {
+        if x_target <= 0.0 {
+            return Some((0.0, self.max_spot_in, self.max_spot_out));
+        }
+        let (mu_in, _, y_mid, _) = solve_1d_kkt_allocations(&self.in_edges, x_target)?;
+        let (mu_out, _, z_out, _) = solve_1d_kkt_allocations(&self.out_edges, y_mid)?;
+        Some((z_out, mu_in, mu_out))
+    }
+
+    fn populate_sol_x(
+        &self,
+        lambda: f64,
+        x_target: f64,
+        s_src: f64,
+        s_mid: f64,
+        s_dst: f64,
+        sol_x: &mut [f64],
+    ) -> Option<(f64, f64)> {
+        if x_target <= 0.0 {
+            if lambda <= 0.0 {
+                return None;
+            }
+            // Inactive star: valid dual price `nu[mid]` exists for all forward & reverse edges
+            // iff `max(max_spot_out, lambda * max_rev_in_spot) <= min(lambda / max_spot_in, 1 / max_rev_out_spot)`.
+            // The first three pairs hold via `x_target == 0` and intra-pair no-arb checks;
+            // the remaining reverse 2-hop no-arb condition is `lambda * rev_in * rev_out <= 1`.
+            if self.max_rev_in_spot > 0.0
+                && self.max_rev_out_spot > 0.0
+                && lambda * self.max_rev_in_spot * self.max_rev_out_spot > 1.0 - 1e-4
+            {
+                return None;
+            }
+            return Some((0.0, 0.0));
+        }
+        let (_, x_allocs, y_mid, _) = solve_1d_kkt_allocations(&self.in_edges, x_target)?;
+        let (mu_out, y_allocs, z_out, _) = solve_1d_kkt_allocations(&self.out_edges, y_mid)?;
+        if !y_mid.is_finite() || y_mid <= 0.0 || !z_out.is_finite() || z_out <= 0.0 {
+            return None;
+        }
+        // Reverse KKT dual feasibility on bidirectional pools:
+        // nu[src] = lambda [dst/src], nu[mid] = mu_out [dst/mid], nu[dst] = 1.
+        if self.max_rev_in_spot > 0.0 && lambda * self.max_rev_in_spot > mu_out * (1.0 + 1e-4) {
+            return None;
+        }
+        if self.max_rev_out_spot > 0.0 && mu_out * self.max_rev_out_spot > 1.0 + 1e-4 {
+            return None;
+        }
+        let mut used_in = 0.0_f64;
+        let mut mid_in_sum = 0.0_f64;
+        for (e, &x_native) in self.in_edges.iter().zip(x_allocs.iter()) {
+            if x_native <= 0.0 {
+                continue;
+            }
+            let y_native = e.eval_out(x_native);
+            if y_native <= 0.0 {
+                continue;
+            }
+            used_in += x_native;
+            mid_in_sum += y_native;
+            if let Some(slot) = sol_x.get_mut(e.col_in) {
+                *slot = x_native / s_src;
+            }
+            if let Some(slot) = sol_x.get_mut(e.col_out) {
+                *slot = y_native / s_mid;
+            }
+        }
+        let mut mid_out_sum = 0.0_f64;
+        let mut total_out = 0.0_f64;
+        for (e, &y_native) in self.out_edges.iter().zip(y_allocs.iter()) {
+            if y_native <= 0.0 {
+                continue;
+            }
+            let z_native = e.eval_out(y_native);
+            if z_native <= 0.0 {
+                continue;
+            }
+            mid_out_sum += y_native;
+            total_out += z_native;
+            if let Some(slot) = sol_x.get_mut(e.col_in) {
+                *slot = y_native / s_mid;
+            }
+            if let Some(slot) = sol_x.get_mut(e.col_out) {
+                *slot = z_native / s_dst;
+            }
+        }
+        if (mid_in_sum - mid_out_sum).abs() > mid_in_sum.max(1.0) * 1e-5 {
+            return None;
+        }
+        Some((used_in, total_out))
+    }
+}
+
+#[derive(Debug)]
+enum KktComponent {
+    Direct { edge: Direct1dEdge, rev_spot: f64 },
+    Star(Box<SingleHubStar>),
+}
+
+impl KktComponent {
+    const fn spot_rate(&self) -> f64 {
+        match self {
+            Self::Direct { edge, .. } => edge.spot_rate,
+            Self::Star(star) => star.spot_rate,
+        }
+    }
+
+    fn inv_marginal_range(&self, lambda: f64, max_budget: f64) -> (f64, f64) {
+        match self {
+            Self::Direct { edge, .. } => edge.inv_marginal_range(lambda, max_budget),
+            Self::Star(star) => star.inv_marginal_range(lambda, max_budget),
+        }
+    }
+
+    fn eval_out(&self, x: f64) -> Option<f64> {
+        match self {
+            Self::Direct { edge, .. } => Some(edge.eval_out(x)),
+            Self::Star(star) => star.eval_out(x).map(|(z, _, _)| z),
+        }
+    }
+}
+
+/// Decomposes `models` by connected components of `G \ {src_local, dst_local}` into exact
+/// independent `Direct` edges and `SingleHubStar` components.
+///
+/// Returns `(components, all_supported)` where `all_supported == true` iff EVERY model is
+/// covered by `components` (zero multi-hub bridges, zero unsupported models, zero intra-pair
+/// arbitrage cycles).
+#[expect(
+    clippy::too_many_lines,
+    reason = "union-find component partitioning and direct/star extraction over compact token graph"
+)]
+fn extract_kkt_components(
+    models: &[ConicPoolModel],
+    num_tokens: usize,
+    src_local: usize,
+    dst_local: usize,
+) -> (SmallVec<[KktComponent; 32]>, bool) {
+    if models.is_empty() || !(2..=64).contains(&num_tokens) {
+        return (SmallVec::new(), false);
+    }
+    let mut parent: SmallVec<[usize; 64]> = (0..num_tokens).collect();
+    let find_root = |parent: &mut [usize], mut x: usize| -> usize {
+        while let Some(&p) = parent.get(x) {
+            if p == x {
+                break;
+            }
+            if let Some(&gp) = parent.get(p)
+                && let Some(slot) = parent.get_mut(x)
+            {
+                *slot = gp;
+            }
+            x = p;
+        }
+        x
+    };
+
+    for model in models {
+        let mut first_mid: Option<usize> = None;
+        for &lt in &model.local_tokens {
+            if lt == src_local || lt == dst_local || lt >= num_tokens {
+                continue;
+            }
+            if let Some(fm) = first_mid {
+                let ra = find_root(&mut parent, fm);
+                let rb = find_root(&mut parent, lt);
+                if ra != rb
+                    && let Some(slot) = parent.get_mut(rb)
+                {
+                    *slot = ra;
+                }
+            } else {
+                first_mid = Some(lt);
+            }
+        }
+    }
+
+    let mut comp_tok_count: SmallVec<[u16; 64]> = SmallVec::from_elem(0, num_tokens);
+    for t in 0..num_tokens {
+        if t == src_local || t == dst_local {
+            continue;
+        }
+        let r = find_root(&mut parent, t);
+        if let Some(c) = comp_tok_count.get_mut(r) {
+            *c = c.saturating_add(1);
+        }
+    }
+
+    let mut components: SmallVec<[KktComponent; 32]> = SmallVec::new();
+    let mut all_supported = true;
+    let mut star_builders: SmallVec<[(usize, SingleHubStar); 16]> = SmallVec::new();
+    let mut star_invalid: SmallVec<[bool; 64]> = SmallVec::from_elem(false, num_tokens);
+
+    for model in models {
+        let mut mid_opt: Option<usize> = None;
+        let mut multi_mid = false;
+        for &lt in &model.local_tokens {
+            if lt == src_local || lt == dst_local {
+                continue;
+            }
+            if let Some(prev) = mid_opt {
+                if prev != lt {
+                    multi_mid = true;
+                }
+            } else {
+                mid_opt = Some(lt);
+            }
+        }
+        if multi_mid {
+            all_supported = false;
+            continue;
+        }
+
+        let Some(mid) = mid_opt else {
+            match extract_1d_edge_for_pair(model, src_local, dst_local) {
+                Some((Some(edge), rev_spot)) => {
+                    components.push(KktComponent::Direct { edge, rev_spot });
+                }
+                Some((None, rev_spot)) if rev_spot <= 0.0 => {}
+                Some((None, _)) | None => all_supported = false,
+            }
+            continue;
+        };
+
+        let root = find_root(&mut parent, mid);
+        if comp_tok_count.get(root).copied().unwrap_or(0) != 1
+            || star_invalid.get(mid).copied().unwrap_or(true)
+        {
+            all_supported = false;
+            continue;
+        }
+
+        let pos = star_builders
+            .iter()
+            .position(|(m, _)| *m == mid)
+            .unwrap_or_else(|| {
+                let p = star_builders.len();
+                star_builders.push((
+                    mid,
+                    SingleHubStar {
+                        mid_local: mid,
+                        in_edges: SmallVec::new(),
+                        out_edges: SmallVec::new(),
+                        max_spot_in: 0.0,
+                        max_spot_out: 0.0,
+                        spot_rate: 0.0,
+                        max_rev_in_spot: 0.0,
+                        max_rev_out_spot: 0.0,
+                    },
+                ));
+                p
+            });
+
+        let has_src = model.local_tokens.contains(&src_local);
+        let has_dst = model.local_tokens.contains(&dst_local);
+        if has_src && !has_dst {
+            if let Some((edge_opt, rev_spot)) = extract_1d_edge_for_pair(model, src_local, mid)
+                && let Some((_, star)) = star_builders.get_mut(pos)
+            {
+                star.max_rev_in_spot = star.max_rev_in_spot.max(rev_spot);
+                if let Some(edge) = edge_opt {
+                    star.max_spot_in = star.max_spot_in.max(edge.spot_rate);
+                    star.in_edges.push(edge);
+                }
+            } else {
+                if let Some(inv) = star_invalid.get_mut(mid) {
+                    *inv = true;
+                }
+                all_supported = false;
+            }
+        } else if has_dst && !has_src {
+            if let Some((edge_opt, rev_spot)) = extract_1d_edge_for_pair(model, mid, dst_local)
+                && let Some((_, star)) = star_builders.get_mut(pos)
+            {
+                star.max_rev_out_spot = star.max_rev_out_spot.max(rev_spot);
+                if let Some(edge) = edge_opt {
+                    star.max_spot_out = star.max_spot_out.max(edge.spot_rate);
+                    star.out_edges.push(edge);
+                }
+            } else {
+                if let Some(inv) = star_invalid.get_mut(mid) {
+                    *inv = true;
+                }
+                all_supported = false;
+            }
+        } else {
+            if let Some(inv) = star_invalid.get_mut(mid) {
+                *inv = true;
+            }
+            all_supported = false;
+        }
+    }
+
+    for (mid, mut star) in star_builders {
+        if star_invalid.get(mid).copied().unwrap_or(true) {
+            all_supported = false;
+            continue;
+        }
+        if star.in_edges.is_empty() || star.out_edges.is_empty() {
+            if star.max_rev_in_spot > 0.0 || star.max_rev_out_spot > 0.0 {
+                all_supported = false;
+            }
+            continue;
+        }
+        if star.max_spot_in * star.max_rev_in_spot > 1.0 + 1e-7
+            || star.max_spot_out * star.max_rev_out_spot > 1.0 + 1e-7
+        {
+            all_supported = false;
+            continue;
+        }
+        star.spot_rate = star.max_spot_in * star.max_spot_out;
+        if !star.spot_rate.is_finite() || star.spot_rate <= 0.0 {
+            all_supported = false;
+            continue;
+        }
+        components.push(KktComponent::Star(Box::new(star)));
+    }
+
+    (components, all_supported)
+}
+
+/// Solves 1D concave KKT allocation across independent `KktComponent`s (`Direct` + `Star`),
+/// returning `(lambda_star, allocs, total_out, iters)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "direct-first short-circuit, sup-convolution lower-bound tightening, and sorted-spot outer 1D KKT bisection"
+)]
+fn solve_component_kkt_allocations(
+    components: &[KktComponent],
+    amount_in: f64,
+) -> Option<(f64, SmallVec<[f64; 32]>, f64, u32)> {
+    if components.is_empty() || !amount_in.is_finite() || amount_in <= 0.0 {
+        return None;
+    }
+
+    let mut direct_edges: SmallVec<[&Direct1dEdge; 32]> = SmallVec::new();
+    let mut direct_indices: SmallVec<[usize; 32]> = SmallVec::new();
+    let mut direct_cap = 0.0_f64;
+    let mut max_direct_spot = 0.0_f64;
+    let mut max_star_spot = 0.0_f64;
+
+    for (idx, c) in components.iter().enumerate() {
+        match c {
+            KktComponent::Direct { edge, .. } => {
+                max_direct_spot = max_direct_spot.max(edge.spot_rate);
+                direct_cap += edge.inv_marginal_range(0.0, f64::INFINITY).1;
+                direct_edges.push(edge);
+                direct_indices.push(idx);
+            }
+            KktComponent::Star(star) => {
+                max_star_spot = max_star_spot.max(star.spot_rate);
+            }
+        }
+    }
+
+    let max_spot = max_direct_spot.max(max_star_spot);
+    if max_spot <= 0.0 || !max_spot.is_finite() {
+        return None;
+    }
+
+    let mut lo = 0.0_f64;
+    if !direct_edges.is_empty() && direct_cap > amount_in {
+        if let Some((lambda_direct, d_allocs, d_out, d_iters)) =
+            solve_1d_kkt_allocations(&direct_edges, amount_in)
+            && lambda_direct.is_finite()
+            && lambda_direct > 0.0
+        {
+            if max_star_spot <= lambda_direct * (1.0 - 1e-9) {
+                let mut allocs: SmallVec<[f64; 32]> = SmallVec::from_elem(0.0, components.len());
+                for (&orig_idx, &x) in direct_indices.iter().zip(d_allocs.iter()) {
+                    if let Some(slot) = allocs.get_mut(orig_idx) {
+                        *slot = x;
+                    }
+                }
+                return Some((lambda_direct, allocs, d_out, d_iters));
+            }
+            lo = (lambda_direct * (1.0 - 1e-9)).max(0.0);
+        }
+    } else {
+        let mut total_cap = 0.0_f64;
+        for c in components {
+            total_cap += c.inv_marginal_range(0.0, f64::INFINITY).1;
+        }
+        if total_cap <= amount_in {
+            // Saturated capacity-exhausted graph: fail closed to Clarabel for exact boundary handling.
+            return None;
+        }
+    }
+
+    // Single-component sup-convolution lower bound: if the highest-spot component alone covers
+    // `amount_in` (e.g. a deep `SingleHubStar` dominating a thin direct pool), its shadow price
+    // at `amount_in` is an exact lower bound `lambda_single <= lambda*`, either short-circuiting
+    // in 1 iteration or tightening `[lo, hi]` so outer bisection converges in ~6-8 iterations.
+    let mut best_cover: Option<(usize, f64)> = None;
+    for (idx, c) in components.iter().enumerate() {
+        let s = c.spot_rate();
+        if s > lo
+            && best_cover.is_none_or(|(_, bs)| s > bs)
+            && c.inv_marginal_range(0.0, f64::INFINITY).1 > amount_in
+        {
+            best_cover = Some((idx, s));
+        }
+    }
+    if let Some((best_idx, _)) = best_cover
+        && let Some(best_comp) = components.get(best_idx)
+    {
+        let max_other_spot = components
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != best_idx)
+            .map(|(_, c)| c.spot_rate())
+            .fold(0.0_f64, f64::max);
+        let single_res = match best_comp {
+            KktComponent::Direct { edge, .. } => {
+                let m = edge.marginal_at(amount_in);
+                let out = edge.eval_out(amount_in);
+                (m.is_finite() && m > 0.0 && out.is_finite() && out > 0.0).then_some((m, out))
+            }
+            KktComponent::Star(star) => {
+                star.eval_out(amount_in).and_then(|(out, mu_in, mu_out)| {
+                    let m = mu_in * mu_out;
+                    (m.is_finite() && m > 0.0 && out.is_finite() && out > 0.0).then_some((m, out))
+                })
+            }
+        };
+        if let Some((lambda_single, single_out)) = single_res {
+            if max_other_spot <= lambda_single * (1.0 - 1e-9) {
+                let mut allocs: SmallVec<[f64; 32]> = SmallVec::from_elem(0.0, components.len());
+                if let Some(slot) = allocs.get_mut(best_idx) {
+                    *slot = amount_in;
+                }
+                return Some((lambda_single, allocs, single_out, 1));
+            }
+            lo = lo.max(lambda_single * (1.0 - 1e-9));
+        }
+    }
+
+    let mut active_indices: SmallVec<[usize; 32]> = components
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| (c.spot_rate() > lo * (1.0 - 1e-12)).then_some(idx))
+        .collect();
+    if active_indices.is_empty() {
+        return None;
+    }
+    active_indices.sort_by(|&a, &b| {
+        let sa = components.get(a).map_or(0.0, KktComponent::spot_rate);
+        let sb = components.get(b).map_or(0.0, KktComponent::spot_rate);
+        sb.total_cmp(&sa).then_with(|| a.cmp(&b))
+    });
+
+    let mut hi = max_spot;
+    let mut iters = 0u32;
+    for _ in 0..52u8 {
+        iters = iters.saturating_add(1);
+        let mid = f64::midpoint(lo, hi);
+        let mut sum_lo = 0.0_f64;
+        let mut sum_hi = 0.0_f64;
+        for &idx in &active_indices {
+            let Some(c) = components.get(idx) else {
+                continue;
+            };
+            if c.spot_rate() <= mid {
+                break;
+            }
+            let (cl, ch) = c.inv_marginal_range(mid, f64::INFINITY);
+            sum_lo += cl;
+            sum_hi += ch;
+            if sum_lo > amount_in {
+                break;
+            }
+        }
+        if sum_lo > amount_in {
+            lo = mid;
+        } else if sum_hi < amount_in {
+            hi = mid;
+        } else {
+            lo = mid;
+            hi = mid;
+            break;
+        }
+        if (hi - lo) <= hi.abs() * 1e-12 {
+            break;
+        }
+    }
+    let lambda = f64::midpoint(lo, hi);
+    if !lambda.is_finite() || lambda <= 0.0 {
+        return None;
+    }
+    let mut sum_lo = 0.0_f64;
+    let mut sum_hi = 0.0_f64;
+    let mut ranges: SmallVec<[(usize, f64, f64); 32]> =
+        SmallVec::with_capacity(active_indices.len());
+    for &idx in &active_indices {
+        let Some(c) = components.get(idx) else {
+            continue;
+        };
+        if c.spot_rate() <= lambda {
+            break;
+        }
+        let (cl, ch) = c.inv_marginal_range(lambda, f64::INFINITY);
+        sum_lo += cl;
+        sum_hi += ch;
+        ranges.push((idx, cl, ch));
+    }
+    let span = sum_hi - sum_lo;
+    let t = if span > amount_in * 1e-15 && span > 0.0 {
+        ((amount_in - sum_lo) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut allocs: SmallVec<[f64; 32]> = SmallVec::from_elem(0.0, components.len());
+    let mut alloc_sum = 0.0_f64;
+    let mut total_out = 0.0_f64;
+    for &(idx, cl, ch) in &ranges {
+        let Some(c) = components.get(idx) else {
+            continue;
+        };
+        let x = t.mul_add(ch - cl, cl).max(0.0);
+        if let Some(slot) = allocs.get_mut(idx) {
+            *slot = x;
+        }
+        alloc_sum += x;
+        total_out += c.eval_out(x)?;
+    }
+    if (alloc_sum - amount_in).abs() > amount_in * 1e-5
+        || !total_out.is_finite()
+        || total_out <= 0.0
+    {
+        return None;
+    }
+    Some((lambda, allocs, total_out, iters))
+}
+
+/// Exact component-wise 1D KKT fast path solving graphs whose `G \ {src, dst}` connected
+/// components each have `<= 1` intermediate token (direct edges + single-hub stars), bypassing
+/// Clarabel's sparse LDL solver while failing closed on any multi-hub bridge, unsupported pool,
+/// or reverse-arbitrage dual violation.
+fn solve_component_1d_kkt_conic(
+    models: &[ConicPoolModel],
+    token_scales: &[f64],
+    num_tokens: usize,
+    src_local: usize,
+    dst_local: usize,
+    total_vars: usize,
+    amount_in: f64,
+) -> Option<(Vec<f64>, u32, f64)> {
+    if num_tokens == 2 {
+        return solve_1d_kkt_conic(
+            models,
+            token_scales,
+            src_local,
+            dst_local,
+            total_vars,
+            amount_in,
+        );
+    }
+    let (components, all_supported) =
+        extract_kkt_components(models, num_tokens, src_local, dst_local);
+    if !all_supported || components.is_empty() {
+        return None;
+    }
+    let (lambda, allocs, _, iters) = solve_component_kkt_allocations(&components, amount_in)?;
+    let s_src = token_scales.get(src_local).copied().unwrap_or(1.0);
+    let s_dst = token_scales.get(dst_local).copied().unwrap_or(1.0);
+    if !s_src.is_finite() || s_src <= 0.0 || !s_dst.is_finite() || s_dst <= 0.0 {
+        return None;
+    }
+    let mut sol_x = vec![0.0_f64; total_vars];
+    let mut used_in = 0.0_f64;
+    let mut total_out = 0.0_f64;
+    for (comp, &x_native) in components.iter().zip(allocs.iter()) {
+        match comp {
+            KktComponent::Direct { edge, rev_spot } => {
+                if *rev_spot > 0.0 && lambda * *rev_spot > 1.0 + 1e-4 {
+                    return None;
+                }
+                if x_native <= 0.0 {
+                    continue;
+                }
+                let y_native = edge.eval_out(x_native);
+                if y_native <= 0.0 {
+                    continue;
+                }
+                used_in += x_native;
+                total_out += y_native;
+                if let Some(slot) = sol_x.get_mut(edge.col_in) {
+                    *slot = x_native / s_src;
+                }
+                if let Some(slot) = sol_x.get_mut(edge.col_out) {
+                    *slot = y_native / s_dst;
+                }
+            }
+            KktComponent::Star(star) => {
+                let s_mid = token_scales.get(star.mid_local).copied().unwrap_or(1.0);
+                if !s_mid.is_finite() || s_mid <= 0.0 {
+                    return None;
+                }
+                let (c_in, c_out) =
+                    star.populate_sol_x(lambda, x_native, s_src, s_mid, s_dst, &mut sol_x)?;
+                used_in += c_in;
+                total_out += c_out;
+            }
+        }
+    }
+    if !total_out.is_finite() || total_out <= 0.0 || used_in <= 0.0 {
+        return None;
+    }
+    let psi_src_col = total_vars.saturating_sub(2);
+    let psi_dst_col = total_vars.saturating_sub(1);
+    if let Some(slot) = sol_x.get_mut(psi_src_col) {
+        *slot = -(used_in / s_src);
+    }
+    let obj_out_scaled = total_out / s_dst;
+    if let Some(slot) = sol_x.get_mut(psi_dst_col) {
+        *slot = obj_out_scaled;
+    }
+    Some((sol_x, iters, obj_out_scaled))
 }
 
 /// Exact 1D KKT closed-form conic fast path when `num_tokens == 2` (all surviving models are
@@ -9909,5 +10727,471 @@ mod tests {
                     .unwrap();
             assert_eq!(c_rep.total_amount_out, u_rep.total_amount_out);
         }
+    }
+
+    fn assign_test_model_cols(models: &mut [ConicPoolModel]) -> (usize, usize) {
+        let mut next_col = 0usize;
+        for m in models.iter_mut() {
+            m.col_offset = next_col;
+            next_col = next_col.saturating_add(m.var_count());
+        }
+        (next_col, next_col.saturating_add(2))
+    }
+
+    fn make_cp_model(
+        pid: u32,
+        t0: usize,
+        t1: usize,
+        r0: f64,
+        r1: f64,
+        gamma: f64,
+        direction: SocpDirection,
+    ) -> ConicPoolModel {
+        ConicPoolModel {
+            pool_id: PoolId(pid),
+            local_tokens: smallvec![t0, t1],
+            token_ids: smallvec![
+                TokenId(u32::try_from(t0).unwrap()),
+                TokenId(u32::try_from(t1).unwrap())
+            ],
+            col_offset: 0,
+            cone: PoolConeSpec::ConstantProductSocp {
+                r0,
+                r1,
+                cap_out0: r0 * 0.99,
+                cap_out1: r1 * 0.99,
+                gamma0: gamma,
+                gamma1: gamma,
+                direction,
+            },
+            series_hops: SmallVec::new(),
+        }
+    }
+
+    fn make_weighted_model(
+        pid: u32,
+        pair: (usize, usize),
+        r0: f64,
+        r1: f64,
+        w0: f64,
+        gamma: f64,
+        direction: SocpDirection,
+    ) -> ConicPoolModel {
+        let (t0, t1) = pair;
+        ConicPoolModel {
+            pool_id: PoolId(pid),
+            local_tokens: smallvec![t0, t1],
+            token_ids: smallvec![
+                TokenId(u32::try_from(t0).unwrap()),
+                TokenId(u32::try_from(t1).unwrap())
+            ],
+            col_offset: 0,
+            cone: PoolConeSpec::WeightedPowerCone {
+                reserves: smallvec![r0, r1],
+                weights: smallvec![w0, 1.0 - w0],
+                gamma,
+                direction,
+            },
+            series_hops: SmallVec::new(),
+        }
+    }
+
+    fn make_hypograph_model(
+        pid: u32,
+        t0: usize,
+        t1: usize,
+        max_in: f64,
+        spot: f64,
+        rev_spot: Option<f64>,
+    ) -> ConicPoolModel {
+        let s0 = spot;
+        let s1 = spot * 0.96;
+        let s2 = spot * 0.90;
+        let x1 = max_in * 0.35;
+        let y1 = s0 * x1;
+        let x2 = max_in * 0.70;
+        let y2 = s1.mul_add(x2 - x1, y1);
+        let max_out = s2.mul_add(max_in - x2, y2);
+        let mut edges = vec![HypographEdge {
+            slot_in: 0,
+            slot_out: 1,
+            max_in,
+            max_out,
+            cuts: vec![
+                (s0, 0.0),
+                (s1, s1.mul_add(-x1, y1)),
+                (s2, s2.mul_add(-x2, y2)),
+            ],
+        }];
+        if let Some(rs) = rev_spot {
+            edges.push(HypographEdge {
+                slot_in: 1,
+                slot_out: 0,
+                max_in: max_out,
+                max_out: max_out * rs,
+                cuts: vec![(rs, 0.0)],
+            });
+        }
+        ConicPoolModel {
+            pool_id: PoolId(pid),
+            local_tokens: smallvec![t0, t1],
+            token_ids: smallvec![
+                TokenId(u32::try_from(t0).unwrap()),
+                TokenId(u32::try_from(t1).unwrap())
+            ],
+            col_offset: 0,
+            cone: PoolConeSpec::DirectedHypograph { edges },
+            series_hops: SmallVec::new(),
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "50-graph mixed-protocol differential oracle comparing component 1D KKT against Clarabel IPM"
+    )]
+    fn single_hub_star_component_kkt_matches_clarabel_across_50_randomized_graphs() {
+        let mut state = 0x5EED_CAFE_1234_5678u64;
+        let mut next_f64 = |lo: f64, hi: f64| -> f64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = f64::from(u32::try_from(state >> 32).unwrap()) / f64::from(u32::MAX);
+            (hi - lo).mul_add(u, lo)
+        };
+
+        let mut scratch = RoutingScratchpad::new();
+        let budget = SolveBudget::Iterations {
+            conic: 120,
+            dual: 64,
+            active_sets: 32,
+        };
+
+        for case in 0..50usize {
+            let num_stars = 1 + (case % 4);
+            let num_tokens = 2 + num_stars;
+            let src = 0usize;
+            let dst = 1usize;
+            let amount_in = next_f64(25.0, 250.0);
+            let base_price = 3_000.0_f64; // dst per src
+            let mut scales = vec![amount_in, amount_in * base_price];
+            for _ in 0..num_stars {
+                scales.push(amount_in * next_f64(0.5, 500.0));
+            }
+
+            let mut models = Vec::new();
+            let mut pid = 0u32;
+
+            // Optional 0..=2 direct edges (mixed CP / Weighted / Hypograph).
+            let num_direct = case % 3;
+            for d in 0..num_direct {
+                let r_in = next_f64(100.0, 800.0);
+                let spread = next_f64(0.9985, 1.0005);
+                let r_out = r_in * base_price * spread;
+                let dir = if (case + d).is_multiple_of(2) {
+                    SocpDirection::Bidirectional
+                } else {
+                    SocpDirection::ZeroForOneOnly
+                };
+                match (case + d) % 3 {
+                    0 => models.push(make_cp_model(pid, src, dst, r_in, r_out, 0.997, dir)),
+                    1 => {
+                        let w0 = next_f64(0.25, 0.75);
+                        let r_out_w = r_in * base_price * spread * (1.0 - w0) / w0;
+                        models.push(make_weighted_model(
+                            pid,
+                            (src, dst),
+                            r_in,
+                            r_out_w,
+                            w0,
+                            0.997,
+                            dir,
+                        ));
+                    }
+                    _ => {
+                        let rev = (dir == SocpDirection::Bidirectional)
+                            .then_some(0.994 / (base_price * spread));
+                        models.push(make_hypograph_model(
+                            pid,
+                            src,
+                            dst,
+                            next_f64(150.0, 600.0),
+                            base_price * spread * 0.997,
+                            rev,
+                        ));
+                    }
+                }
+                pid += 1;
+            }
+
+            // 1..=4 independent SingleHubStar components, each with 1..=2 in-edges and 1..=2 out-edges.
+            for s_idx in 0..num_stars {
+                let mid = 2 + s_idx;
+                let mid_per_src = next_f64(0.5, 500.0);
+                let dst_per_mid = base_price / mid_per_src;
+                let n_in = 1 + ((case + s_idx) % 2);
+                let n_out = 1 + ((case + s_idx + 1) % 2);
+                for j in 0..n_in {
+                    let r_in = next_f64(120.0, 700.0);
+                    let spread = next_f64(0.9985, 1.0005);
+                    let r_mid = r_in * mid_per_src * spread;
+                    let dir = if (case + j).is_multiple_of(2) {
+                        SocpDirection::Bidirectional
+                    } else {
+                        SocpDirection::ZeroForOneOnly
+                    };
+                    match (case + s_idx + j) % 3 {
+                        0 => models.push(make_cp_model(pid, src, mid, r_in, r_mid, 0.997, dir)),
+                        1 => {
+                            let w0 = next_f64(0.3, 0.7);
+                            let r_mid_w = r_in * mid_per_src * spread * (1.0 - w0) / w0;
+                            models.push(make_weighted_model(
+                                pid,
+                                (src, mid),
+                                r_in,
+                                r_mid_w,
+                                w0,
+                                0.997,
+                                dir,
+                            ));
+                        }
+                        _ => {
+                            let rev = (dir == SocpDirection::Bidirectional)
+                                .then_some(0.994 / (mid_per_src * spread));
+                            models.push(make_hypograph_model(
+                                pid,
+                                src,
+                                mid,
+                                next_f64(180.0, 600.0),
+                                mid_per_src * spread * 0.997,
+                                rev,
+                            ));
+                        }
+                    }
+                    pid += 1;
+                }
+                for j in 0..n_out {
+                    let r_mid = next_f64(120.0, 700.0) * mid_per_src;
+                    let spread = next_f64(0.9985, 1.0005);
+                    let r_dst = r_mid * dst_per_mid * spread;
+                    let dir = if (case + j + 1).is_multiple_of(2) {
+                        SocpDirection::Bidirectional
+                    } else {
+                        SocpDirection::ZeroForOneOnly
+                    };
+                    match (case + s_idx + j + 1) % 3 {
+                        0 => models.push(make_cp_model(pid, mid, dst, r_mid, r_dst, 0.997, dir)),
+                        1 => {
+                            let w0 = next_f64(0.3, 0.7);
+                            let r_dst_w = r_mid * dst_per_mid * spread * (1.0 - w0) / w0;
+                            models.push(make_weighted_model(
+                                pid,
+                                (mid, dst),
+                                r_mid,
+                                r_dst_w,
+                                w0,
+                                0.997,
+                                dir,
+                            ));
+                        }
+                        _ => {
+                            let rev = (dir == SocpDirection::Bidirectional)
+                                .then_some(0.994 / (dst_per_mid * spread));
+                            models.push(make_hypograph_model(
+                                pid,
+                                mid,
+                                dst,
+                                next_f64(180.0, 600.0) * mid_per_src,
+                                dst_per_mid * spread * 0.997,
+                                rev,
+                            ));
+                        }
+                    }
+                    pid += 1;
+                }
+            }
+
+            let (psi_col, total_vars) = assign_test_model_cols(&mut models);
+            let kkt_res = solve_component_1d_kkt_conic(
+                &models, &scales, num_tokens, src, dst, total_vars, amount_in,
+            );
+            assert!(
+                kkt_res.is_some(),
+                "case {case}: component KKT unexpectedly returned None"
+            );
+            let (kkt_x, _, kkt_obj_s) = kkt_res.unwrap();
+
+            let clarabel_res = solve_conic_instance(
+                &models,
+                &scales,
+                num_tokens,
+                src,
+                dst,
+                psi_col,
+                total_vars,
+                budget,
+                &mut scratch,
+            );
+            assert!(
+                clarabel_res.is_ok(),
+                "case {case}: Clarabel failed: {:?}",
+                clarabel_res.err()
+            );
+            let (_, _, clarabel_obj_s) = clarabel_res.unwrap();
+
+            let dst_scale = scales.get(dst).copied().unwrap_or(1.0);
+            let src_scale = scales.get(src).copied().unwrap_or(1.0);
+            let kkt_obj = kkt_obj_s * dst_scale;
+            let clarabel_obj = clarabel_obj_s * dst_scale;
+            assert!(
+                kkt_obj >= clarabel_obj * (1.0 - 1e-5) && kkt_obj <= clarabel_obj * (1.0 + 1e-4),
+                "case {case}: obj mismatch kkt={kkt_obj:.6} clarabel={clarabel_obj:.6}"
+            );
+
+            // Verify budget feasibility and intermediate-hub flow conservation in `kkt_x`.
+            let psi_src = -kkt_x.get(psi_col).copied().unwrap_or(0.0) * src_scale;
+            assert!(
+                psi_src <= amount_in * (1.0 + 1e-5),
+                "case {case}: budget exceeded used={psi_src} budget={amount_in}"
+            );
+            for (mid, &mid_scale) in scales.iter().enumerate().take(num_tokens).skip(2) {
+                let mut net = 0.0_f64;
+                for m in &models {
+                    if let Some((Some(e), _)) = extract_1d_edge_for_pair(m, src, mid) {
+                        let out_val = kkt_x.get(e.col_out).copied().unwrap_or(0.0);
+                        net = out_val.mul_add(mid_scale, net);
+                    }
+                    if let Some((Some(e), _)) = extract_1d_edge_for_pair(m, mid, dst) {
+                        let in_val = kkt_x.get(e.col_in).copied().unwrap_or(0.0);
+                        net = in_val.mul_add(-mid_scale, net);
+                    }
+                }
+                assert!(
+                    net.abs() <= mid_scale.max(1.0) * 1e-5,
+                    "case {case} hub {mid}: net flow violation {net}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn component_kkt_fails_closed_on_multi_hub_bridges_and_arbitrage_cycles() {
+        let scales = [100.0, 100.0, 100.0, 100.0];
+        // 1. Multi-hub bridge (`mid0 <-> mid1`) must fail closed (`None`) to Clarabel.
+        let mut bridge_models = vec![
+            make_cp_model(
+                0,
+                0,
+                2,
+                1000.0,
+                1000.0,
+                0.997,
+                SocpDirection::ZeroForOneOnly,
+            ),
+            make_cp_model(
+                1,
+                2,
+                3,
+                1000.0,
+                1000.0,
+                0.997,
+                SocpDirection::ZeroForOneOnly,
+            ),
+            make_cp_model(
+                2,
+                3,
+                1,
+                1000.0,
+                1000.0,
+                0.997,
+                SocpDirection::ZeroForOneOnly,
+            ),
+        ];
+        let (_, tv_bridge) = assign_test_model_cols(&mut bridge_models);
+        assert!(
+            solve_component_1d_kkt_conic(&bridge_models, &scales, 4, 0, 1, tv_bridge, 50.0)
+                .is_none(),
+            "multi-hub bridge must fail closed to Clarabel"
+        );
+
+        // 2. Direct cross-pool arbitrage cycle (`fwd * rev > 1`) must fail closed (`None`).
+        let mut arb_direct = vec![
+            make_cp_model(0, 0, 1, 1000.0, 1200.0, 0.997, SocpDirection::Bidirectional),
+            make_cp_model(1, 0, 1, 1000.0, 900.0, 0.997, SocpDirection::Bidirectional),
+            make_cp_model(
+                2,
+                0,
+                2,
+                1000.0,
+                1000.0,
+                0.997,
+                SocpDirection::ZeroForOneOnly,
+            ),
+            make_cp_model(
+                3,
+                2,
+                1,
+                1000.0,
+                1000.0,
+                0.997,
+                SocpDirection::ZeroForOneOnly,
+            ),
+        ];
+        let (_, tv_direct) = assign_test_model_cols(&mut arb_direct);
+        assert!(
+            solve_component_1d_kkt_conic(&arb_direct, &scales[..3], 3, 0, 1, tv_direct, 50.0)
+                .is_none(),
+            "direct cross-pool arbitrage must fail closed to Clarabel"
+        );
+
+        // 3. Bidirectional star arbitrage cycle must fail closed (`None`).
+        let mut arb_star = vec![
+            make_cp_model(
+                0,
+                0,
+                1,
+                1000.0,
+                1500.0,
+                0.997,
+                SocpDirection::ZeroForOneOnly,
+            ),
+            make_cp_model(1, 0, 2, 1000.0, 1000.0, 0.997, SocpDirection::Bidirectional),
+            make_cp_model(2, 2, 1, 1000.0, 1000.0, 0.997, SocpDirection::Bidirectional),
+        ];
+        let (_, tv_star) = assign_test_model_cols(&mut arb_star);
+        assert!(
+            solve_component_1d_kkt_conic(&arb_star, &scales[..3], 3, 0, 1, tv_star, 10.0).is_none(),
+            "star reverse-arbitrage dual violation must fail closed to Clarabel"
+        );
+    }
+
+    #[test]
+    fn stage3_kkt_single_best_path_short_circuit_and_seed_full_out_exact() {
+        let (snap, paths) = build_non_cp_fw_test_graph(12);
+        let one_hop_paths: Vec<&CandidatePath> =
+            paths.iter().filter(|p| p.hops.len() == 1).take(3).collect();
+        assert!(one_hop_paths.len() >= 2);
+        let amount_in = U256::from(10_000u64) * U256::from(WAD);
+        let view = SnapshotView::base(&snap);
+
+        let mut hop_cache_ref = PreparedHopQuoteCache::new(&snap);
+        let mut unseeded = Stage3PathModelCache::new(amount_in);
+        let ref_cand = unseeded
+            .solve_fast_split_candidate(view, &one_hop_paths, &mut hop_cache_ref)
+            .unwrap();
+
+        let mut hop_cache = PreparedHopQuoteCache::new(&snap);
+        let mut cache = Stage3PathModelCache::new(amount_in);
+        for &p in &one_hop_paths {
+            let q = quote_path_readonly_u256_with_cache(&p.hops, amount_in, &mut hop_cache)
+                .unwrap_or(U256::ZERO);
+            let _ = cache.seed_full_out(p, q);
+        }
+        let cand = cache
+            .solve_fast_split_candidate(view, &one_hop_paths, &mut hop_cache)
+            .unwrap();
+        assert_eq!(cand.paths, ref_cand.paths);
+        assert_eq!(cand.weights, ref_cand.weights);
+        assert_eq!(cand.iterations, ref_cand.iterations);
     }
 }
