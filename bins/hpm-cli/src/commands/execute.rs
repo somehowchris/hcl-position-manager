@@ -166,8 +166,17 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
         ),
         None => None,
     };
+    let approve_digest_override = match &args.approve_digest {
+        Some(raw) => Some(B256::from_str(raw.trim()).map_err(|_| {
+            CliError::usage(format!(
+                "invalid --approve-digest '{raw}'; expected 0x-prefixed 32-byte hex digest"
+            ))
+        })?),
+        None => None,
+    };
 
-    let regs = WorkspaceRegistries::load(ctx.workspace_root)?;
+    let regs =
+        WorkspaceRegistries::load_for_strategy_source(ctx.workspace_root, source_text.as_str())?;
     let mut opts = regs.protocols.build_compile_options(CompileMode::Plan);
     opts.input_bindings = input_bindings;
 
@@ -271,8 +280,7 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
     }
 
     // 4. Explicit approval_digest verification (`INV-CLI-07`: ZERO blind `--yes`, NEVER self-approves!).
-    let approved_digest =
-        verify_explicit_approval(args.approve_digest.as_deref(), cert, ctx.interactive)?;
+    let approved_digest = verify_explicit_approval(approve_digest_override, cert, ctx.interactive)?;
 
     // 4b. Authoritative wall-clock certificate expiry gate (`FC-01` — applies to BOTH `--unsigned-out`
     //     and `--keystore` so an operator pausing past TTL cannot export or broadcast stale payloads!).
@@ -443,16 +451,11 @@ pub async fn run(args: &ExecuteArgs, ctx: ExecuteContext<'_>) -> Result<(), CliE
 }
 
 fn verify_explicit_approval(
-    cli_digest: Option<&str>,
+    supplied_digest: Option<B256>,
     cert: &SimulationCertificate,
     interactive: InteractivePolicy,
 ) -> Result<B256, CliError> {
-    if let Some(raw) = cli_digest {
-        let supplied = B256::from_str(raw.trim()).map_err(|_| {
-            CliError::usage(format!(
-                "invalid --approve-digest '{raw}'; expected 0x-prefixed 32-byte hex digest"
-            ))
-        })?;
+    if let Some(supplied) = supplied_digest {
         if supplied != cert.approval_digest {
             return Err(CliError::policy_blocked(format!(
                 "INV-CLI-07: --approve-digest ({supplied:#x}) does not match fresh SimulationCertificate.approval_digest ({:#x}); re-inspect `hpm simulate` output before approving",
@@ -752,6 +755,297 @@ mod tests {
                 return Err(format!(
                     "{label}: expected CliError::Usage containing `{expected_substr}` (exit 7), got {err:?} (exit {})",
                     err.exit_code_u8()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_fails_fast_on_malformed_approve_digest_without_touching_workspace()
+    -> Result<(), String> {
+        use std::fs;
+
+        use super::{ExecuteArgs, run};
+        use crate::ExecuteContext;
+        use crate::lowering_bridge::ExecutionOptions;
+        use crate::output::{CliTheme, ColorMode, OutputFormat, TerminalStyle};
+        use crate::tty::InteractivePolicy;
+
+        let broken_workspace = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let contracts_dir = broken_workspace.path().join("contracts");
+        fs::create_dir_all(&contracts_dir).map_err(|e| format!("mkdir contracts: {e}"))?;
+        fs::write(contracts_dir.join("manifest.toml"), "not valid toml {{{")
+            .map_err(|e| format!("write corrupt manifest: {e}"))?;
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").map_err(|e| format!("write minimal.hcl: {e}"))?;
+        let data_dir = broken_workspace.path().join(".hpm");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        let ctx = ExecuteContext {
+            workspace_root: Some(broken_workspace.path()),
+            data_dir: data_dir.as_path(),
+            erpc_base_url: "http://127.0.0.1:4000",
+            base_currency_raw: "USDC",
+            interactive: InteractivePolicy::NonInteractive,
+            global_format: OutputFormat::Human,
+            style,
+        };
+        let default_exec = || ExecutionOptions {
+            finalists: 5,
+            executor: None,
+            makina_context: None,
+            delta_math: None,
+        };
+
+        let too_short_62 = format!("0x{}", "a".repeat(62));
+        let too_long_66 = format!("0x{}", "a".repeat(66));
+        let non_hex_64 = format!("0x{}", "z".repeat(64));
+
+        for bad_digest in [
+            "",
+            "   ",
+            "not-a-digest",
+            "0x1234",
+            too_short_62.as_str(),
+            too_long_66.as_str(),
+            non_hex_64.as_str(),
+        ] {
+            let args = ExecuteArgs {
+                file: existing_file.clone(),
+                keystore: None,
+                passphrase_file: None,
+                unsigned_out: Some(broken_workspace.path().join("unsigned.json")),
+                approve_digest: Some(String::from(bad_digest)),
+                backend: Some(String::from("multicall3")),
+                execution: default_exec(),
+                sender: Some(String::from("0x1111111111111111111111111111111111111111")),
+                guard_address: Some(String::from("0x2222222222222222222222222222222222222222")),
+                rpc_url: None,
+                vars: Vec::new(),
+                json: false,
+            };
+            let Err(err) = Box::pin(run(&args, ctx)).await else {
+                return Err(format!(
+                    "malformed --approve-digest '{bad_digest}' must fail fast before workspace load"
+                ));
+            };
+            let expected = format!(
+                "invalid --approve-digest '{bad_digest}'; expected 0x-prefixed 32-byte hex digest"
+            );
+            if !matches!(err, CliError::Usage { ref detail } if detail == &expected)
+                || err.exit_code_u8() != 7
+            {
+                return Err(format!(
+                    "bad digest '{bad_digest}': expected CliError::Usage `{expected}` (exit 7), got {err:?} (exit {})",
+                    err.exit_code_u8()
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_valid_approve_digest_syntax_reaches_workspace_and_keeps_flag_precedence()
+    -> Result<(), String> {
+        use std::fs;
+
+        use super::{ExecuteArgs, run};
+        use crate::ExecuteContext;
+        use crate::lowering_bridge::ExecutionOptions;
+        use crate::output::{CliTheme, ColorMode, OutputFormat, TerminalStyle};
+        use crate::tty::InteractivePolicy;
+
+        let broken_workspace = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let contracts_dir = broken_workspace.path().join("contracts");
+        fs::create_dir_all(&contracts_dir).map_err(|e| format!("mkdir contracts: {e}"))?;
+        fs::write(contracts_dir.join("manifest.toml"), "not valid toml {{{")
+            .map_err(|e| format!("write corrupt manifest: {e}"))?;
+        let existing_file = broken_workspace.path().join("minimal.hcl");
+        fs::write(&existing_file, "# empty\n").map_err(|e| format!("write minimal.hcl: {e}"))?;
+        let data_dir = broken_workspace.path().join(".hpm");
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        let ctx = ExecuteContext {
+            workspace_root: Some(broken_workspace.path()),
+            data_dir: data_dir.as_path(),
+            erpc_base_url: "http://127.0.0.1:4000",
+            base_currency_raw: "USDC",
+            interactive: InteractivePolicy::NonInteractive,
+            global_format: OutputFormat::Human,
+            style,
+        };
+        let default_exec = || ExecutionOptions {
+            finalists: 5,
+            executor: None,
+            makina_context: None,
+            delta_math: None,
+        };
+
+        // Syntactically valid digests (with optional surrounding whitespace or bare 64-hex) must
+        // pass CLI parsing and proceed to workspace loading (hitting the broken manifest).
+        let valid_prefixed = format!("  0x{}  ", "11".repeat(32));
+        let valid_bare = "22".repeat(32);
+        for valid_digest in [valid_prefixed.as_str(), valid_bare.as_str()] {
+            let args = ExecuteArgs {
+                file: existing_file.clone(),
+                keystore: None,
+                passphrase_file: None,
+                unsigned_out: Some(broken_workspace.path().join("unsigned.json")),
+                approve_digest: Some(String::from(valid_digest)),
+                backend: None,
+                execution: default_exec(),
+                sender: None,
+                guard_address: None,
+                rpc_url: None,
+                vars: Vec::new(),
+                json: false,
+            };
+            let Err(err) = Box::pin(run(&args, ctx)).await else {
+                return Err(String::from(
+                    "broken workspace manifest must fail once valid digest passes syntax check",
+                ));
+            };
+            if matches!(err, CliError::Usage { ref detail } if detail.contains("--approve-digest"))
+            {
+                return Err(format!(
+                    "valid digest '{valid_digest}' was wrongly rejected by CLI syntax check: {err:?}"
+                ));
+            }
+        }
+
+        // Earlier flags (`--guard-address`) retain strict precedence ahead of `--approve-digest`.
+        let precedence_args = ExecuteArgs {
+            file: existing_file,
+            keystore: None,
+            passphrase_file: None,
+            unsigned_out: Some(broken_workspace.path().join("unsigned.json")),
+            approve_digest: Some(String::from("not-a-digest")),
+            backend: Some(String::from("multicall3")),
+            execution: default_exec(),
+            sender: Some(String::from("0x1111111111111111111111111111111111111111")),
+            guard_address: Some(String::from("not-a-guard")),
+            rpc_url: None,
+            vars: Vec::new(),
+            json: false,
+        };
+        let Err(prec_err) = Box::pin(run(&precedence_args, ctx)).await else {
+            return Err(String::from("bad --guard-address must fail fast"));
+        };
+        if !matches!(
+            prec_err,
+            CliError::Usage { ref detail } if detail.contains("invalid --guard-address 'not-a-guard'")
+        ) || prec_err.exit_code_u8() != 7
+        {
+            return Err(format!(
+                "expected --guard-address precedence ahead of --approve-digest, got {prec_err:?}"
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn execute_verify_explicit_approval_matches_and_rejects_mismatch() -> Result<(), String> {
+        use super::verify_explicit_approval;
+        use crate::tty::InteractivePolicy;
+
+        let expected = B256::repeat_byte(0xab);
+        let wrong = B256::repeat_byte(0xcd);
+        let cert = SimulationCertificate {
+            execution_id: B256::repeat_byte(0x11),
+            approval_digest: expected,
+            block_ref: BlockRef {
+                chain: Chain::Base,
+                number: 100,
+                hash: B256::repeat_byte(0x33),
+                parent_hash: B256::repeat_byte(0x44),
+                state_root: B256::ZERO,
+                timestamp: 1_760_000_000,
+            },
+            mandate_hash: B256::repeat_byte(0x55),
+            expires_at_unix_secs: 1_760_000_300,
+            simulation_outcome_digest: B256::repeat_byte(0x66),
+        };
+
+        let matched =
+            verify_explicit_approval(Some(expected), &cert, InteractivePolicy::NonInteractive)
+                .map_err(|e| format!("matching digest must pass: {e}"))?;
+        if matched != expected {
+            return Err(format!("expected {expected:#x}, got {matched:#x}"));
+        }
+
+        match verify_explicit_approval(Some(wrong), &cert, InteractivePolicy::NonInteractive) {
+            Err(CliError::PolicyBlocked { ref detail }) if detail.contains("INV-CLI-07") => {}
+            other => {
+                return Err(format!(
+                    "mismatched digest must fail with PolicyBlocked INV-CLI-07, got {other:?}"
+                ));
+            }
+        }
+
+        match verify_explicit_approval(None, &cert, InteractivePolicy::NonInteractive) {
+            Err(CliError::PolicyBlocked { ref detail }) if detail.contains("INV-CLI-07") => Ok(()),
+            other => Err(format!(
+                "missing digest in non-interactive mode must fail with PolicyBlocked INV-CLI-07, got {other:?}"
+            )),
+        }
+    }
+
+    #[test]
+    fn execute_lazy_protocol_loading_matches_full_registry_compile_parity() -> Result<(), String> {
+        use std::fs;
+        use std::path::PathBuf;
+
+        use hpm_domain::{FileId, SourceFile};
+        use hpm_hcl::{CompileMode, compile_source};
+
+        use crate::workspace::WorkspaceRegistries;
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let full = WorkspaceRegistries::load(Some(&repo_root))
+            .map_err(|e| format!("full WorkspaceRegistries::load failed: {e}"))?;
+        let full_opts = full.protocols.build_compile_options(CompileMode::Plan);
+
+        for rel in [
+            "examples/06-base-weth-concrete-revm-call.hcl",
+            "examples/01-aave-v3-lending.hcl",
+            "examples/desired-state/01-weth-wrap-v2.hcl",
+            "examples/desired-state/04-saero-revenue-split.hcl",
+        ] {
+            let path = repo_root.join(rel);
+            let src_text = fs::read_to_string(&path).map_err(|e| format!("read {rel}: {e}"))?;
+            let lazy =
+                WorkspaceRegistries::load_for_strategy_source(Some(&repo_root), src_text.as_str())
+                    .map_err(|e| format!("lazy load for {rel}: {e}"))?;
+            if lazy.protocols.len() >= full.protocols.len() {
+                return Err(format!(
+                    "{rel}: expected lazy module count ({}) < full ({})",
+                    lazy.protocols.len(),
+                    full.protocols.len()
+                ));
+            }
+            let src = SourceFile::new(FileId(0), rel, src_text.as_str())
+                .map_err(|e| format!("source {rel}: {e}"))?;
+            let lazy_opts = lazy.protocols.build_compile_options(CompileMode::Plan);
+            let out_full = compile_source(&src, Some(full.contracts.as_ref()), &full_opts);
+            let out_lazy = compile_source(&src, Some(lazy.contracts.as_ref()), &lazy_opts);
+            if out_full.diagnostics.has_errors() != out_lazy.diagnostics.has_errors() {
+                return Err(format!("{rel}: error presence mismatch"));
+            }
+            if out_full.diagnostics.diagnostics.len() != out_lazy.diagnostics.diagnostics.len() {
+                return Err(format!(
+                    "{rel}: diagnostic count mismatch ({} vs {})",
+                    out_full.diagnostics.diagnostics.len(),
+                    out_lazy.diagnostics.diagnostics.len()
+                ));
+            }
+            let p_full = out_full.program.as_ref().map(|p| p.program_id);
+            let p_lazy = out_lazy.program.as_ref().map(|p| p.program_id);
+            if p_full != p_lazy {
+                return Err(format!(
+                    "{rel}: compiled ProgramId mismatch ({p_full:?} vs {p_lazy:?})"
                 ));
             }
         }
