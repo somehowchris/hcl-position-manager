@@ -302,8 +302,8 @@ fn app_subscription(app: &HpmDesktopApp) -> Subscription<DesktopMessage> {
 /// Subscription identity key for the persistent `GET /v1/events` SSE stream.
 ///
 /// Intentionally hashes ONLY `(api_base_url, generation)` so advancing `last_event_id` never
-/// tears down the active streaming TCP connection, while still sharing the live cursor across
-/// reconnects and explicit resyncs.
+/// tears down the active streaming TCP connection. Reconnects share the cursor within a
+/// generation. An explicit resync gets a new cursor seeded with the last processed ID.
 struct SseSubscriptionKey {
     api_base_url: String,
     generation: u64,
@@ -321,6 +321,7 @@ fn sse_subscription_stream(
     key: &SseSubscriptionKey,
 ) -> impl iced_runtime::futures::futures::Stream<Item = DesktopMessage> + use<> {
     let base_url = key.api_base_url.clone();
+    let generation = key.generation;
     let cursor = Arc::clone(&key.last_event_id);
     iced_runtime::futures::stream::channel(64, async move |mut sender| {
         let (mut rx, _stop_guard) = backend::spawn_sse_stream_channel(
@@ -332,7 +333,7 @@ fn sse_subscription_stream(
         while let Some(signal) = rx.recv().await {
             if iced_runtime::futures::futures::SinkExt::send(
                 &mut sender,
-                DesktopMessage::SseSignal(signal),
+                DesktopMessage::SseSignal { generation, signal },
             )
             .await
             .is_err()
@@ -2010,13 +2011,17 @@ mod tests {
 
         // Persistent SSE signal persists Last-Event-ID and triggers RefreshPortfolioSnapshot on `portfolio.updated`!
         live_app.recorded_effects.clear();
+        let generation = live_app.sse_stream_generation;
         send(
             &mut live_app,
-            DesktopMessage::SseSignal(backend::SseStreamSignal::Event(backend::SseParsedEvent {
-                id: Some("evt-9001".to_owned()),
-                event: "portfolio.updated".to_owned(),
-                data: r#"{"chain_id":8453}"#.to_owned(),
-            })),
+            DesktopMessage::SseSignal {
+                generation,
+                signal: backend::SseStreamSignal::Event(backend::SseParsedEvent {
+                    id: Some("evt-9001".to_owned()),
+                    event: "portfolio.updated".to_owned(),
+                    data: r#"{"chain_id":8453}"#.to_owned(),
+                }),
+            },
         );
         assert_eq!(
             live_app.snapshot.shell.last_event_id.as_deref(),

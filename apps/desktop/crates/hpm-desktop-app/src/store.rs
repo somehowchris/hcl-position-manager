@@ -492,7 +492,12 @@ pub enum DesktopMessage {
     /// Advance deterministic/live clock tick (`1s` interval).
     ClockTick,
     /// Persistent streaming `GET /v1/events` SSE lifecycle signal.
-    SseSignal(SseStreamSignal),
+    SseSignal {
+        /// Subscription that received this signal, including any queued frames.
+        generation: u64,
+        /// Event or connection state from the reader.
+        signal: SseStreamSignal,
+    },
     /// Clear inline non-blocking status banner.
     ClearBanner,
 
@@ -786,8 +791,9 @@ pub struct HpmDesktopApp {
     fleet_row_source: FleetRowSource,
     /// Reject snapshot responses issued before a change of portfolio source.
     fleet_source_generation: u64,
-    /// Last successful positions request and its owner within this connection.
-    fleet_last_snapshot_seq: Option<u64>,
+    /// Latest completed positions request, including failures, on this connection.
+    fleet_last_reply_seq: Option<u64>,
+    /// Owner of the last successfully hydrated portfolio.
     fleet_owner: Option<[u8; 20]>,
     /// Full set of known chains across unfiltered Fleet rows (so filter chips never vanish!).
     pub all_known_chains: Vec<String>,
@@ -969,7 +975,7 @@ impl HpmDesktopApp {
             fleet_pending_sort: None,
             fleet_row_source: FleetRowSource::Live,
             fleet_source_generation: 0,
-            fleet_last_snapshot_seq: None,
+            fleet_last_reply_seq: None,
             fleet_owner: None,
             all_known_chains,
             fleet_selected_row_id: initial_fleet_row_id,
@@ -1557,6 +1563,10 @@ impl HpmDesktopApp {
         let resumed = hydrating && self.fleet_awaiting_snapshot();
         let privacy_changed = prev_shell_sig.privacy != self.snapshot.shell.privacy;
         if source_changed {
+            if connecting && let Some(base) = &self.snapshot.shell.api_base_url {
+                self.api_base_url.clone_from(base);
+                self.restart_sse_stream(None);
+            }
             self.reset_fleet_source(fleet_dirty);
         } else if resumed {
             // An identical first snapshot can legitimately leave the Fleet revision alone.
@@ -1645,7 +1655,7 @@ impl HpmDesktopApp {
                     }
                 }
                 AppEffect::RefreshPortfolioSnapshot { request_seq } => {
-                    if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
+                    if self.snapshot.shell.operating_mode != OperatingMode::Live {
                         continue;
                     }
                     let base = self.api_base_url.clone();
@@ -1784,11 +1794,9 @@ impl HpmDesktopApp {
                 }
                 AppEffect::ResyncSseStream { last_event_id } => {
                     if self.snapshot.shell.operating_mode == OperatingMode::Live {
-                        if let Some(id) = last_event_id {
-                            *self.sse_last_event_id.lock() = Some(id.clone());
-                            self.snapshot.shell.last_event_id = Some(id);
-                        }
-                        self.sse_stream_generation = self.sse_stream_generation.wrapping_add(1);
+                        let cursor =
+                            last_event_id.or_else(|| self.snapshot.shell.last_event_id.take());
+                        self.restart_sse_stream(cursor);
                     }
                 }
                 AppEffect::PersistSigningIntent(record) => {
@@ -2650,10 +2658,6 @@ impl HpmDesktopApp {
                     self.backend_probe_status = BackendProbeStatus::Unreachable(err.to_string());
                     return Task::none();
                 }
-                self.api_base_url.clone_from(&target);
-                *self.sse_last_event_id.lock() = None;
-                self.snapshot.shell.last_event_id = None;
-                self.sse_stream_generation = self.sse_stream_generation.wrapping_add(1);
                 self.show_onboarding = false;
                 self.link_qr_payload.clear();
                 self.link_qr_data = None;
@@ -2891,16 +2895,15 @@ impl HpmDesktopApp {
                 }
                 t
             }
-            // A queued event can outlive the live subscription after a mode switch.
-            DesktopMessage::SseSignal(_)
-                if self.snapshot.shell.operating_mode != OperatingMode::Live =>
-            {
+            DesktopMessage::SseSignal { generation, signal } => {
+                if generation == self.sse_stream_generation
+                    && self.snapshot.shell.operating_mode == OperatingMode::Live
+                    && let SseStreamSignal::Event(ev) = signal
+                {
+                    return self.handle_sse_event(ev);
+                }
                 Task::none()
             }
-            DesktopMessage::SseSignal(signal) => match signal {
-                SseStreamSignal::Event(ev) => self.handle_sse_event(ev),
-                SseStreamSignal::Connected | SseStreamSignal::Disconnected { .. } => Task::none(),
-            },
             DesktopMessage::ClearBanner => self.dispatch_core(AppCommand::ClearStatusBanner),
 
             // --- Async Effect Completions ---
@@ -2916,16 +2919,19 @@ impl HpmDesktopApp {
                 result,
             } => {
                 self.in_flight_requests.remove(&request_seq);
-                if source_generation != self.fleet_source_generation
+                if self.snapshot.shell.operating_mode != OperatingMode::Live
+                    || source_generation != self.fleet_source_generation
                     || self
-                        .fleet_last_snapshot_seq
+                        .fleet_last_reply_seq
                         .is_some_and(|last| request_seq <= last)
                 {
                     return Task::none();
                 }
+                // An older success must not undo a newer failure and mark stale data online.
+                self.fleet_last_reply_seq = Some(request_seq);
                 match result {
                     Ok(FetchedLiveSnapshot { owner, payload }) => {
-                        self.accept_fleet_owner(request_seq, owner);
+                        self.accept_fleet_owner(owner);
                         let server_ms = payload.server_now_unix_ms;
                         let mono_ms =
                             u64::try_from(self.monotonic_boot.elapsed().as_millis()).unwrap_or(0);
@@ -3725,6 +3731,14 @@ impl HpmDesktopApp {
         }
     }
 
+    fn restart_sse_stream(&mut self, cursor: Option<String>) {
+        // The retiring reader can write its cursor before its stop signal arrives.
+        // Give the next subscription a separate cell, even for a same-URL reconnect.
+        self.sse_last_event_id = Arc::new(Mutex::new(cursor.clone()));
+        self.snapshot.shell.last_event_id = cursor;
+        self.sse_stream_generation = self.sse_stream_generation.wrapping_add(1);
+    }
+
     fn handle_sse_event(&mut self, ev: SseParsedEvent) -> Task<DesktopMessage> {
         if let Some(id) = ev.id {
             *self.sse_last_event_id.lock() = Some(id.clone());
@@ -3804,7 +3818,7 @@ impl HpmDesktopApp {
 
     fn reset_fleet_source(&mut self, fleet_replaced: bool) {
         self.fleet_source_generation = self.fleet_source_generation.wrapping_add(1);
-        self.fleet_last_snapshot_seq = None;
+        self.fleet_last_reply_seq = None;
         self.fleet_owner = None;
         self.reset_fleet_view(if !fleet_replaced && self.snapshot.fleet.total_count != 0 {
             FleetRowSource::AwaitingSnapshot
@@ -3813,10 +3827,11 @@ impl HpmDesktopApp {
         });
     }
 
-    fn accept_fleet_owner(&mut self, request_seq: u64, owner: Option<[u8; 20]>) {
+    fn accept_fleet_owner(&mut self, owner: Option<[u8; 20]>) {
         // A single backend can serve a different portfolio without reconnecting.
         // Missing or masked addresses cannot establish continuity for frozen rows.
-        let owner_changed = self.fleet_last_snapshot_seq.is_some() && self.fleet_owner != owner;
+        let owner_changed = self.fleet_owner != owner
+            && (self.fleet_owner.is_some() || self.snapshot.fleet.total_count != 0);
         let unverified_freeze = self.fleet_owner.is_none()
             && matches!(
                 self.fleet_row_source,
@@ -3827,7 +3842,6 @@ impl HpmDesktopApp {
             // equal. Keep newer requests on this connection eligible to complete.
             self.reset_fleet_view(FleetRowSource::AwaitingSnapshot);
         }
-        self.fleet_last_snapshot_seq = Some(request_seq);
         self.fleet_owner = owner;
     }
 
@@ -6456,6 +6470,46 @@ mod fleet_freeze_tests {
     }
 
     #[test]
+    fn older_or_duplicate_success_cannot_undo_a_failed_refresh() {
+        let mut app = live();
+        let _ = app.update(DesktopMessage::TogglePrivacy);
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        complete(&mut app, 2, Some([1; 20]), snapshot("Pending", 310));
+        let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+            source_generation: app.fleet_source_generation,
+            request_seq: 4,
+            result: Err("offline".into()),
+        });
+        let revision = app.snapshot.revision;
+        complete(&mut app, 3, None, snapshot("Late", 60));
+        complete(&mut app, 4, Some([2; 20]), snapshot("Duplicate", 50));
+        assert_eq!(app.snapshot.revision, revision);
+        assert_eq!(
+            app.snapshot.shell.connectivity,
+            super::ConnectivityState::Offline503
+        );
+        assert_eq!(app.fleet_pending_moves, 1);
+        assert_eq!(
+            app.visible_fleet_rows().first().expect("frozen").label,
+            "Original"
+        );
+        assert_projection(&app);
+
+        complete(&mut app, 5, None, snapshot("Fresh", 40));
+        assert_eq!(
+            app.snapshot.shell.connectivity,
+            super::ConnectivityState::Online
+        );
+        assert!(!app.fleet_still_water_frozen);
+        assert_eq!(app.fleet_pending_sort, None);
+        let row = app.visible_fleet_rows().first().expect("fresh");
+        assert_eq!(row.label, "Fresh");
+        assert_eq!(row.ice_realizable.display, "•••• USDC");
+        assert_projection(&app);
+    }
+
+    #[test]
     fn thaw_replaces_the_map_even_when_the_row_count_and_id_match() {
         let mut app = live();
         let _ = app.update(DesktopMessage::SetFleetStillWater(true));
@@ -6589,6 +6643,59 @@ mod fleet_freeze_tests {
         assert_projection(&app);
     }
 
+    fn stream_event(generation: u64, id: &str, event: &str) -> DesktopMessage {
+        DesktopMessage::SseSignal {
+            generation,
+            signal: super::SseStreamSignal::Event(super::SseParsedEvent {
+                id: Some(id.to_owned()),
+                event: event.to_owned(),
+                data: String::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn backend_switch_and_resync_isolate_retired_streams_and_their_cursors() {
+        let mut app = live();
+        let previous = app.sse_stream_generation;
+        let previous_cursor = super::Arc::clone(&app.sse_last_event_id);
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let url = "http://127.0.0.1:9123";
+        let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
+            api_base_url: url.into(),
+        });
+        assert_eq!(app.api_base_url, url);
+        assert!(app.fleet_awaiting_snapshot());
+        app.recorded_effects.clear();
+
+        // The old worker can write before its queued frame reaches the reducer.
+        *previous_cursor.lock() = Some("old".into());
+        let _ = app.update(stream_event(previous, "old", "portfolio.updated"));
+        assert_eq!(app.recorded_effects.len(), 0);
+        assert_eq!(app.snapshot.shell.last_event_id, None);
+        assert_eq!(*app.sse_last_event_id.lock(), None);
+        assert_eq!(app.visible_fleet_rows(), []);
+
+        let active = app.sse_stream_generation;
+        let active_cursor = super::Arc::clone(&app.sse_last_event_id);
+        let _ = app.update(stream_event(active, "resume", "stream.resync_required"));
+        assert_ne!(app.sse_stream_generation, active);
+        *active_cursor.lock() = Some("retired".into());
+        let _ = app.update(stream_event(active, "retired", "portfolio.updated"));
+        assert_eq!(app.sse_last_event_id.lock().as_deref(), Some("resume"));
+        assert_eq!(app.snapshot.shell.last_event_id.as_deref(), Some("resume"));
+        let _ = app.update(stream_event(
+            app.sse_stream_generation,
+            "new",
+            "portfolio.updated",
+        ));
+        assert_eq!(app.sse_last_event_id.lock().as_deref(), Some("new"));
+        assert!(matches!(
+            app.recorded_effects.as_slice(),
+            [super::AppEffect::RefreshPortfolioSnapshot { .. }]
+        ));
+    }
+
     #[test]
     fn delayed_live_event_cannot_refresh_the_previous_portfolio_in_watch_mode() {
         let mut app = live();
@@ -6597,13 +6704,11 @@ mod fleet_freeze_tests {
             address: format!("0x{:040x}", 9),
         });
         app.recorded_effects.clear();
-        let _ = app.update(DesktopMessage::SseSignal(super::SseStreamSignal::Event(
-            super::SseParsedEvent {
-                id: Some("stale".into()),
-                event: "portfolio.updated".into(),
-                data: String::new(),
-            },
-        )));
+        let _ = app.update(stream_event(
+            app.sse_stream_generation,
+            "stale",
+            "portfolio.updated",
+        ));
         assert_eq!(app.recorded_effects.len(), 0);
         assert_eq!(app.snapshot.shell.last_event_id, None);
         assert_eq!(app.visible_fleet_rows(), []);
