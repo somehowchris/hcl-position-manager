@@ -613,12 +613,21 @@ function finishGraphLayout(
     positionedBoundaries.push({ boundary, x, y });
   }
 
-  // Pre-index positioned nodes per lane in ascending `x` order (already guaranteed by visual sort above)
-  // so horizontal skip-node obstruction checks run in O(log N + k) via binary search instead of O(N).
-  const nodesByLane: PositionedNode[][] = Array.from({ length: positionedLanes.length }, () => []);
+  // Visual order already sorts each lane by x. Bound every possible obstruction
+  // in the lane, including bundle brackets extending below their member nodes.
+  const routingByLane = positionedLanes.map(() => ({
+    nodes: new Array<PositionedNode>(),
+    maxBottom: 0,
+  }));
   for (let i = 0; i < positionedNodes.length; i++) {
     const pn = positionedNodes[i]!;
-    nodesByLane[pn.laneIndex]?.push(pn);
+    const lane = routingByLane[pn.laneIndex]!;
+    lane.nodes.push(pn);
+    lane.maxBottom = Math.max(
+      lane.maxBottom,
+      pn.y + pn.height,
+      maxBundleBottomByNodeId.get(pn.node.id) ?? 0,
+    );
   }
 
   // 9. Route edges (smooth Bezier within lane, crisp orthogonal drop across lanes)
@@ -659,8 +668,9 @@ function finishGraphLayout(
       let maxBottom = src.y + src.height;
 
       if (Math.abs(src.y - dst.y) < 1) {
-        const laneNodes = nodesByLane[src.laneIndex];
-        if (laneNodes && laneNodes.length > 0) {
+        const lane = routingByLane[src.laneIndex];
+        if (lane) {
+          const laneNodes = lane.nodes;
           // Uniform NODE_WIDTH lets us binary search for the first candidate with mid.x + NODE_WIDTH > sx + 2
           const minCandidateX = sx + 2 - NODE_WIDTH;
           let lo = 0;
@@ -692,6 +702,9 @@ function finishGraphLayout(
               if (bundleBottom !== undefined && bundleBottom > maxBottom) {
                 maxBottom = bundleBottom;
               }
+              // Only a hit requires a bypass. Once it reaches the lane maximum,
+              // no later obstruction can push the route any lower.
+              if (maxBottom === lane.maxBottom) break;
             }
           }
         }

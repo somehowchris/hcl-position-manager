@@ -439,6 +439,55 @@ function makeSyntheticNode(
   };
 }
 
+test("same-row routes clear only intervening nodes and their bundles, in input edge order", () => {
+  const graph: LiveGraphDto = {
+    ...MULTI_CHAIN_GRAPH,
+    nodes: [
+      makeSyntheticNode("start", "base", 0),
+      makeSyntheticNode("other", "arbitrum", 1),
+      makeSyntheticNode("first", "base", 2),
+      makeSyntheticNode("near", "base", 3),
+      makeSyntheticNode("last", "base", 4),
+      makeSyntheticNode("far", "base", 5),
+    ],
+    edges: ["far", "first", "near", "other"].map((to) => ({
+      ...MULTI_CHAIN_GRAPH.edges[0]!, id: to, from: "start", to,
+    })),
+    bundles: [],
+    boundaries: [],
+  };
+  const plain = computeGraphLayout(graph);
+  const [far, first, near, other] = plain.edges;
+  assert.ok(far && first && near && other);
+  assert.deepEqual(plain.edges.map((e) => e.edge.id), ["far", "first", "near", "other"]);
+  // The source already reaches the lane maximum, even on the unobstructed edge.
+  assert.match(first.path, / C /);
+  assert.ok(other.crossLane);
+  assert.match(near.path, / Q /);
+  assert.match(far.path, / Q /);
+  assert.equal(far.labelY, near.labelY);
+
+  // A later bracket can lower the far route after the first hit. The near
+  // route must not inherit that bracket's height from the lane maximum.
+  const bundled = computeGraphLayout({
+    ...graph,
+    bundles: [{ ...MULTI_CHAIN_GRAPH.bundles[0]!, wave: 4, node_ids: ["last"] }],
+  });
+  assert.deepEqual(bundled.edges.slice(1), plain.edges.slice(1));
+  const bracket = bundled.bundles[0]!;
+  assert.equal(bundled.edges[0]!.labelY, bracket.y + bracket.height + 14 + 13);
+
+  // Centering the single nodes against a two-node stack makes both rows
+  // overlap the route. The lower row must count even without a bundle.
+  const stacked = computeGraphLayout({
+    ...graph,
+    nodes: [...graph.nodes, makeSyntheticNode("lower", "base", 4)],
+  });
+  const lower = stacked.nodes.find((p) => p.node.id === "lower")!;
+  assert.equal(stacked.edges[0]!.labelY, lower.y + lower.height + 14 + 13);
+  assert.ok(stacked.edges[0]!.labelY > stacked.edges[2]!.labelY);
+});
+
 function referenceBellmanFordRanks(graph: LiveGraphDto): Map<string, number> {
   const waves = Array.from(new Set(graph.nodes.map((n) => n.wave))).sort((a, b) => a - b);
   const subCol = new Map<string, number>();
