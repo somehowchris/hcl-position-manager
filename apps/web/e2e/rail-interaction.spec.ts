@@ -1,5 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
-import { installFixtureRoutes } from "./fixtures/scenarios";
+import { buildReviewLatestFixture, installFixtureRoutes } from "./fixtures/scenarios";
+
+async function keepPlanStationary(page: Page) {
+  // Keep the plan stationary. Reconnecting the finite fixture stream can refit it mid-gesture.
+  await page.addInitScript(() => Object.defineProperty(window, "EventSource", { value: undefined }));
+}
 
 async function openRails(page: Page) {
   await installFixtureRoutes(page, { reviewKind: "clean" });
@@ -8,6 +13,7 @@ async function openRails(page: Page) {
 }
 
 test("keyboard navigation reveals a clipped step without turning wheel scroll into zoom", async ({ page }) => {
+  await keepPlanStationary(page);
   await openRails(page);
 
   const canvas = page.getByTestId("rail-map-canvas");
@@ -44,6 +50,56 @@ test("keyboard navigation reveals a clipped step without turning wheel scroll in
   await expect(zoom).toHaveText("200%");
 });
 
+test("a wide map keeps crossing edges, keyboard targets and detail during a drag", async ({ page }) => {
+  const review = buildReviewLatestFixture("clean");
+  const count = 180;
+  const nodes = Array.from({ length: count }, (_, idx) => ({
+    idx, chain: "base", kind: "deposit", label: `Deposit ${idx + 1}`,
+  }));
+  const edges = nodes.slice(1).map(({ idx }) => ({ from: idx - 1, to: idx, kind: "token_flow" }));
+  // At fit, the middle of this line is visible while both endpoints are clipped.
+  edges.push({ from: 1, to: count - 2, kind: "snapshot_guard" });
+  (review.plan as Record<string, unknown>).dag = { nodes, edges, atomic_bundles: [], async_boundaries: [] };
+  await keepPlanStationary(page);
+  await installFixtureRoutes(page);
+  await page.route("**/api/hpm/v1/review/latest", (route) => route.fulfill({ json: review }));
+  await page.goto("/rails", { waitUntil: "domcontentloaded" });
+
+  const canvas = page.getByTestId("rail-map-canvas");
+  const buttons = canvas.getByRole("button");
+  const zoom = page.getByTestId("rail-zoom-readout");
+  await expect(zoom).toHaveText("45%");
+  await expect(buttons).toHaveCount(count);
+  await expect(buttons.last()).toHaveAccessibleName(/Step 180 of 180, Deposit 180/);
+  await expect(canvas.locator('g[data-kind="guard"]')).toHaveCount(1);
+  await expect.poll(() => canvas.locator(".rail-edge").count()).toBeLessThan(count);
+
+  await page.getByTestId("rail-reset-view").click();
+  await expect(zoom).toHaveText("100%");
+  await canvas.scrollIntoViewIfNeeded();
+  const box = await canvas.boundingBox();
+  if (!box) throw new Error("No map bounds");
+  const full = canvas.locator('.rail-node[data-tier="full"]');
+  const initialLast = await full.last().getAttribute("id");
+  await page.mouse.move(box.x + box.width - 12, box.y + 16);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 12, box.y + 16, { steps: 8 });
+  await expect(canvas).toHaveAttribute("data-dragging", "true");
+  await expect.poll(() => full.last().getAttribute("id")).not.toBe(initialLast);
+  await page.mouse.up();
+
+  await buttons.first().press("End");
+  await expect(buttons.last()).toBeFocused();
+  await expect(buttons.last()).toBeInViewport();
+  await expect(buttons.last()).toContainText("Deposit 180");
+  await expect(canvas.locator('button[tabindex="0"]')).toBeFocused();
+  await expect(page.locator("#rail-selected-step")).toContainText("Deposit 180");
+  await page.keyboard.press("Home");
+  await expect(buttons.first()).toBeFocused();
+  await expect(buttons.first()).toBeInViewport();
+  await expect(buttons.first()).toContainText("Deposit 1");
+});
+
 test("the selected operation traces its direct dependencies and updates evidence", async ({ page }) => {
   await openRails(page);
 
@@ -68,6 +124,7 @@ test("the selected operation traces its direct dependencies and updates evidence
 });
 
 test("bundle labels restore position and visibility when panning back after a mid-pan step selection", async ({ page }) => {
+  await keepPlanStationary(page);
   await openRails(page);
 
   const canvas = page.getByTestId("rail-map-canvas");
