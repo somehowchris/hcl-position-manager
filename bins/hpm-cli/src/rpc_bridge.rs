@@ -493,7 +493,10 @@ async fn handle_relay_connection_with_config(
                 RelayReadOutcome::Closed => break,
             };
 
-        let is_broadcast = body_looks_like_send_raw_tx(body.as_ref());
+        // JSON can escape the letters of a method name. No read of ours has an escape, so any
+        // backslash counts as a broadcast rather than being decoded.
+        let is_broadcast =
+            body_looks_like_send_raw_tx(body.as_ref()) || body.as_ref().contains(&b'\\');
         let max_attempts: u32 = if is_broadcast { 1 } else { 6 };
         let mut attempt: u32 = 0;
 
@@ -638,6 +641,8 @@ struct Reply {
     #[serde(default)]
     result: ReplyResult,
     error: Option<serde_json::Value>,
+    /// Not part of JSON-RPC: a gateway's own reply, whatever else it contains.
+    message: Option<serde::de::IgnoredAny>,
 }
 
 /// Provably sound, zero-allocation branchless pre-scan returning `false` only when `body` contains
@@ -699,6 +704,9 @@ fn body_looks_like_rate_limit_parsed(body: &[u8]) -> bool {
         .ok()
         .and_then(|replies| {
             replies.iter().try_fold(false, |throttled, reply| {
+                if reply.message.is_some() {
+                    return None;
+                }
                 let this = match (reply.result, reply.error.as_ref()) {
                     (ReplyResult::Null | ReplyResult::Value, None) => false,
                     (ReplyResult::Absent | ReplyResult::Null, Some(error)) => {
@@ -710,7 +718,13 @@ fn body_looks_like_rate_limit_parsed(body: &[u8]) -> bool {
             })
         })
         .unwrap_or_else(|| {
-            let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+            // Parsing and printing again resolves escapes such as `\u0020`.
+            let text = serde_json::from_slice::<serde_json::Value>(body)
+                .map_or_else(
+                    |_| String::from_utf8_lossy(body).into_owned(),
+                    |v| v.to_string(),
+                )
+                .to_ascii_lowercase();
             names_throttling(&text) || text.contains("rate-limit") || text.contains("-32005")
         })
 }
@@ -729,7 +743,8 @@ fn names_throttling(lower: &str) -> bool {
 /// unless its message clearly says that the query is too large: giving up on a request that could
 /// still succeed ends the command, while an extra retry only costs time.
 fn is_throttle_error(error: &serde_json::Value) -> Option<bool> {
-    const QUERY_TOO_LARGE: [&str; 16] = [
+    const QUERY_TOO_LARGE: [&str; 17] = [
+        "query too large",
         "block range",
         "range too",
         "range is too",
@@ -748,7 +763,15 @@ fn is_throttle_error(error: &serde_json::Value) -> Option<bool> {
         "payload too large",
     ];
     // These can pass on the next try, even if the message also describes the query.
-    const TEMPORARY: [&str; 2] = ["timeout", "timed out"];
+    const TEMPORARY: [&str; 7] = [
+        "timeout",
+        "timed out",
+        "deadline",
+        "temporar",
+        "unavailable",
+        "try again",
+        "later",
+    ];
 
     let code = error.get("code")?.as_i64()?;
     let message = error.get("message")?.as_str()?.to_ascii_lowercase();
@@ -1011,6 +1034,13 @@ mod tests {
                 true,
             ),
             (-32005, "block range query timed out", true),
+            (-32005, "block range query deadline exceeded", true),
+            (
+                -32005,
+                "block range temporarily unavailable; retry later",
+                true,
+            ),
+            (-32005, "query too large", false),
             (-32005, "project ID request rate exceeded", true),
             (
                 -32005,
@@ -1101,6 +1131,17 @@ mod tests {
                 true,
             ),
             (r#"{"id":1,"error":{"message":"see -32005"}}"#, true),
+            // A gateway's own reply around a null result.
+            (r#"{"result":null,"message":"Too Many Requests"}"#, true),
+            // Escapes are resolved even if another member is malformed.
+            (
+                r#"[{},{"id":1,"error":{"code":-32603,"message":"Too many\u0020requests"}}]"#,
+                true,
+            ),
+            (
+                r#"{"id":1,"error":{"message":"Too many\u0020requests"}}"#,
+                true,
+            ),
             // A null result is a normal reply, and some nodes send one next to an error.
             (
                 r#"[{"id":1,"result":null},{"id":2,"error":{"code":-32005,"message":"query returned more than 10000 results"}}]"#,
@@ -1389,6 +1430,8 @@ mod tests {
         let read = r#"{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{}]}"#;
         let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{}]}]"#;
         let send = r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x"]}"#;
+        let escaped =
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_\u0073endRawTransaction","params":["0x"]}"#;
         let mixed = r#"[{"id":1,"method":"eth_chainId"},{"id":2,"method":"eth_sendRawTransaction","params":["0x"]}]"#;
         let too_large = reply_with_error(-32005, "query returned more than 10000 results");
         let throttled = reply_with_error(-32005, "rate-limit exceeded");
@@ -1402,6 +1445,7 @@ mod tests {
             (read, throttled.clone(), 6),
             (batch, format!("[{throttled}]"), 6),
             (send, throttled.clone(), 1),
+            (escaped, throttled.clone(), 1),
             (mixed, format!("[{throttled}]"), 1),
         ] {
             cases.spawn(async move {
