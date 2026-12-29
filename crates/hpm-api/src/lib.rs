@@ -184,10 +184,7 @@ where
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     tracing::info!(bind_addr = %local_addr, schema_version = API_SCHEMA_VERSION, "hpm_api_listening");
-    let served = serve_listener(listener, state.share(), shutdown).await;
-    // No request is left to wait on a detached analysis, so do not let one outlive the server.
-    state.analyze_jobs().abort_all();
-    served
+    serve_listener(listener, state, shutdown).await
 }
 
 async fn serve_listener(
@@ -195,6 +192,8 @@ async fn serve_listener(
     state: ApiState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    // Detached analyses stop with the last listener that shares this ApiState.
+    let _serving = state.analyze_jobs().serve();
     // Axum drains active bodies. Wake only this listener's SSE streams, even if another
     // listener shares the same ApiState. A late request also observes the closed channel.
     let (signal, stop_streams) = tokio::sync::watch::channel(());

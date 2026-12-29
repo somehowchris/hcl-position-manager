@@ -34,6 +34,9 @@ pub const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-trace-id");
 /// Canonical session authentication header (`SPEC-09`, `Major 1`).
 pub const SESSION_HEADER: HeaderName = HeaderName::from_static("x-hpm-session");
 
+/// Session key shared by all callers under `SessionAuthMode::ExplicitLoopbackOptOut`.
+const LOOPBACK_OPT_OUT_KEY: &str = "loopback-opt-out";
+
 /// Validated session scope attached to authenticated requests (stores a domain-separated BLAKE3
 /// digest of the session token — NEVER the raw secret token!).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,8 +84,13 @@ impl AuthenticatedSession {
     #[must_use]
     pub fn loopback_opt_out() -> Self {
         Self {
-            session_key: String::from("loopback-opt-out"),
+            session_key: String::from(LOOPBACK_OPT_OUT_KEY),
         }
+    }
+
+    /// Whether the session belongs to callers holding one token, not to everyone without one.
+    pub(crate) fn identifies_caller(&self) -> bool {
+        self.session_key != LOOPBACK_OPT_OUT_KEY
     }
 }
 

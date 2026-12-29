@@ -4286,7 +4286,14 @@
             "description": "eRPC or IndexerStore unavailable"
           },
           "504": {
-            "$ref": "#/components/responses/GatewayTimeout"
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            },
+            "description": "Request exceeded configured request_timeout_secs, or its analysis ran for 1 hour. After a request timeout the analysis can keep running: repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over."
           }
         },
         "security": [
