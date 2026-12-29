@@ -343,8 +343,10 @@ async fn short_log_scans_pipeline_only_after_a_limit_shrinks_the_window() {
     );
     assert!(mixed.posts <= 40 && mixed.items <= 120, "mixed: {mixed:?}");
     assert!(dense.posts <= 50 && dense.items <= 320, "dense: {dense:?}");
+    // The sequential scan used 69 RPC items. Batching alone hid 75 items when the
+    // scheduler assigned the tail before learning that a wider window succeeds.
     assert!(
-        factory.posts <= 32 && factory.items <= 90,
+        factory.posts <= 32 && factory.items <= 69,
         "factory: {factory:?}"
     );
 }
