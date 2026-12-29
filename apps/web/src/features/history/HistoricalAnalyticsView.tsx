@@ -536,7 +536,10 @@ export function HistoricalAnalyticsView({
                 <input
                   id="history-address"
                   ref={(element) => {
-                    if (element && focusEditedQuery.current) {
+                    if (!element) return;
+                    // The server renders the input before React can capture controlled edits.
+                    element.dataset.hydrated ??= "true";
+                    if (focusEditedQuery.current) {
                       focusEditedQuery.current = false;
                       element.focus({ preventScroll: true });
                     }
