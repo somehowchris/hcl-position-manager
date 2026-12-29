@@ -120,12 +120,13 @@ pub fn execution_outcome_to_bundle_diff(
     }
 
     for (address, acct) in sorted_accounts {
-        let has_storage_change = acct.status.was_destroyed()
-            || acct
+        if acct.status.is_not_modified()
+            && !acct.status.was_destroyed()
+            && !acct
                 .storage
                 .values()
-                .any(revm::database::states::StorageSlot::is_changed);
-        if acct.status.is_not_modified() && !has_storage_change {
+                .any(revm::database::states::StorageSlot::is_changed)
+        {
             continue;
         }
 
@@ -190,35 +191,33 @@ fn append_sorted_storage_diffs(
     if acct.storage.is_empty() {
         return;
     }
-    let mut sorted_slots: Vec<(U256, U256, U256)> = acct
-        .storage
-        .iter()
-        .filter(|(_, slot_val)| acct.status.was_destroyed() || slot_val.is_changed())
-        .map(|(&slot, slot_val)| {
-            (
+    let start = storage_diffs.len();
+    let was_destroyed = acct.status.was_destroyed();
+    if was_destroyed {
+        storage_diffs.reserve(acct.storage.len());
+    }
+    for (&slot, slot_val) in &acct.storage {
+        if was_destroyed || slot_val.is_changed() {
+            storage_diffs.push(StorageSlotDiff {
+                address,
                 slot,
-                slot_val.previous_or_original_value,
-                slot_val.present_value,
-            )
-        })
-        .collect();
-    sorted_slots.sort_unstable_by_key(|(slot, _, _)| *slot);
-
-    for (slot, prev_value, next_value) in sorted_slots {
-        storage_diffs.push(StorageSlotDiff {
-            address,
-            slot,
-            prev_value,
-            next_value,
-        });
+                prev_value: slot_val.previous_or_original_value,
+                next_value: slot_val.present_value,
+            });
+        }
+    }
+    if storage_diffs.len().saturating_sub(start) > 1
+        && let Some(slice) = storage_diffs.get_mut(start..)
+    {
+        slice.sort_unstable_by_key(|diff| diff.slot);
     }
 }
 
-fn collect_receipt_logs_for_block(
+fn append_receipt_logs_for_block(
     block: &RecoveredBlock<BaseBlock>,
     block_receipts: &[BaseReceipt],
-) -> Vec<CommittedReceiptLog> {
-    let mut receipt_logs = Vec::new();
+    receipt_logs: &mut Vec<CommittedReceiptLog>,
+) {
     let block_number = block.number();
     let mut log_index: u32 = 0;
     for (tx_idx, (tx_recovered, receipt)) in block
@@ -241,6 +240,17 @@ fn collect_receipt_logs_for_block(
             log_index = log_index.saturating_add(1);
         }
     }
+}
+
+fn collect_receipt_logs_for_block(
+    block: &RecoveredBlock<BaseBlock>,
+    block_receipts: &[BaseReceipt],
+) -> Vec<CommittedReceiptLog> {
+    let total_logs = block_receipts
+        .iter()
+        .fold(0usize, |acc, r| acc.saturating_add(r.logs().len()));
+    let mut receipt_logs = Vec::with_capacity(total_logs);
+    append_receipt_logs_for_block(block, block_receipts, &mut receipt_logs);
     receipt_logs
 }
 
@@ -248,9 +258,18 @@ fn collect_receipt_logs(
     outcome: &ExecutionOutcome<BaseReceipt>,
     blocks: &[&RecoveredBlock<BaseBlock>],
 ) -> Vec<CommittedReceiptLog> {
-    let mut receipt_logs = Vec::new();
+    let total_logs =
+        blocks
+            .iter()
+            .zip(outcome.receipts().iter())
+            .fold(0usize, |acc, (_, block_receipts)| {
+                block_receipts
+                    .iter()
+                    .fold(acc, |inner, r| inner.saturating_add(r.logs().len()))
+            });
+    let mut receipt_logs = Vec::with_capacity(total_logs);
     for (&block, block_receipts) in blocks.iter().zip(outcome.receipts().iter()) {
-        receipt_logs.extend(collect_receipt_logs_for_block(block, block_receipts));
+        append_receipt_logs_for_block(block, block_receipts, &mut receipt_logs);
     }
     receipt_logs
 }
@@ -385,11 +404,34 @@ impl<'a> SparseAccountView<'_, 'a> {
     }
 
     #[inline]
+    fn is_unmodified(&self) -> bool {
+        matches!(self.overlay, AccountOverlayState::Unmodified)
+    }
+
+    #[inline]
+    fn storage_len_hint(&self) -> usize {
+        match self.overlay {
+            AccountOverlayState::Deleted => 0,
+            AccountOverlayState::Overridden(ov) => {
+                let base_len = if ov.storage_wiped {
+                    0
+                } else {
+                    self.base_acct.map_or(0, |a| a.storage.len())
+                };
+                ov.storage_overrides.len().saturating_add(base_len)
+            }
+            AccountOverlayState::Unmodified => self.base_acct.map_or(0, |a| a.storage.len()),
+        }
+    }
+
+    #[inline]
     fn slot_value(&self, slot: U256) -> U256 {
         match self.overlay {
             AccountOverlayState::Deleted => U256::ZERO,
             AccountOverlayState::Overridden(ov) => {
-                if let Some(overridden) = ov.storage_overrides.get(&slot) {
+                if !ov.storage_overrides.is_empty()
+                    && let Some(overridden) = ov.storage_overrides.get(&slot)
+                {
                     return overridden.unwrap_or(U256::ZERO);
                 }
                 if ov.storage_wiped {
@@ -410,21 +452,32 @@ impl<'a> SparseAccountView<'_, 'a> {
         match self.overlay {
             AccountOverlayState::Deleted => {}
             AccountOverlayState::Overridden(ov) => {
-                for (&slot, &val_opt) in &ov.storage_overrides {
-                    if let Some(v) = val_opt
-                        && !v.is_zero()
-                    {
-                        f(slot, v);
+                let has_overrides = !ov.storage_overrides.is_empty();
+                if has_overrides {
+                    for (&slot, &val_opt) in &ov.storage_overrides {
+                        if let Some(v) = val_opt
+                            && !v.is_zero()
+                        {
+                            f(slot, v);
+                        }
                     }
                 }
                 if !ov.storage_wiped
                     && let Some(base_acct) = self.base_acct
                 {
-                    for (&slot, s_val) in &base_acct.storage {
-                        if !ov.storage_overrides.contains_key(&slot)
-                            && !s_val.present_value.is_zero()
-                        {
-                            f(slot, s_val.present_value);
+                    if has_overrides {
+                        for (&slot, s_val) in &base_acct.storage {
+                            if !ov.storage_overrides.contains_key(&slot)
+                                && !s_val.present_value.is_zero()
+                            {
+                                f(slot, s_val.present_value);
+                            }
+                        }
+                    } else {
+                        for (&slot, s_val) in &base_acct.storage {
+                            if !s_val.present_value.is_zero() {
+                                f(slot, s_val.present_value);
+                            }
                         }
                     }
                 }
@@ -513,6 +566,7 @@ impl<'a> SparseRevertOverlay<'a> {
             }
         }
 
+        ov.storage_overrides.reserve(revert.storage.len());
         for (&key, &rev_slot) in &revert.storage {
             match rev_slot {
                 RevertToSlot::Some(value) => {
@@ -566,8 +620,14 @@ fn decompose_per_block_diffs(
     // Track the earliest block index `< last_idx` where each address appears in `bundle.reverts`
     // so accounts never touched again in earlier blocks skip overlay materialization completely.
     let prefix_len = bundle.reverts.len().saturating_sub(1);
+    let prefix_entries = bundle
+        .reverts
+        .iter()
+        .take(prefix_len)
+        .fold(0usize, |acc, r| acc.saturating_add(r.len()));
     let mut earliest_revert_block: revm::primitives::HashMap<Address, usize> =
         revm::primitives::HashMap::default();
+    earliest_revert_block.reserve(prefix_entries.min(bundle.state.len().max(16)));
     for (idx, block_reverts) in bundle.reverts.iter().take(prefix_len).enumerate() {
         for (addr, _) in block_reverts {
             earliest_revert_block.entry(*addr).or_insert(idx);
@@ -865,10 +925,13 @@ fn extract_block_diff_from_sparse_overlay<'a>(
     }
     ordered_scratch.sort_by_key(|(addr, _)| *addr);
 
+    let est_storage_diffs = block_reverts.iter().fold(0usize, |acc, (_, rev)| {
+        acc.saturating_add(rev.storage.len())
+    });
     let mut buffers = PerBlockDiffBuffers {
         contracts_catalog,
         account_diffs: Vec::with_capacity(ordered_scratch.len()),
-        storage_diffs: Vec::new(),
+        storage_diffs: Vec::with_capacity(est_storage_diffs),
         codes_by_hash: BTreeMap::new(),
     };
 
@@ -948,36 +1011,51 @@ fn collect_per_block_account_diff_sparse<'a>(
             (info.nonce, info.balance, ch)
         });
 
-    let mut slots: SmallVec<[(U256, U256, U256); 4]> = SmallVec::new();
+    let storage_start = buffers.storage_diffs.len();
+    let emit_all_revert_slots = revert.wipe_storage || next_info.is_none();
+    let mut emitted_nonzero_from_revert: usize = 0;
     for (&slot, &rev_slot) in &revert.storage {
         let prev_val = match rev_slot {
             RevertToSlot::Some(v) => v,
             RevertToSlot::Destroyed => U256::ZERO,
         };
         let next_val = view.slot_value(slot);
-        if prev_val != next_val || revert.wipe_storage || next_info.is_none() {
-            slots.push((slot, prev_val, next_val));
+        if prev_val != next_val || emit_all_revert_slots {
+            if !next_val.is_zero() {
+                emitted_nonzero_from_revert = emitted_nonzero_from_revert.saturating_add(1);
+            }
+            buffers.storage_diffs.push(StorageSlotDiff {
+                address,
+                slot,
+                prev_value: prev_val,
+                next_value: next_val,
+            });
         }
     }
     if matches!(revert.account, AccountInfoRevert::DeleteIt) || revert.wipe_storage {
-        view.for_each_nonzero_slot(|slot, present_val| {
-            if !slots.iter().any(|(s, _, _)| *s == slot) {
-                slots.push((slot, U256::ZERO, present_val));
-            }
-        });
+        append_remaining_nonzero_storage_diffs(
+            address,
+            &view,
+            revert,
+            emitted_nonzero_from_revert,
+            &mut buffers.storage_diffs,
+        );
     }
 
+    let added_slots = buffers.storage_diffs.len().saturating_sub(storage_start);
     let acct_changed = prev_info.is_some() != next_info.is_some()
         || prev_nonce != next_nonce
         || prev_balance != next_balance
         || prev_codehash != next_codehash
         || revert.wipe_storage;
-    if !acct_changed && slots.is_empty() {
+    if !acct_changed && added_slots == 0 {
         return;
     }
 
-    if slots.len() > 1 {
-        slots.sort_unstable_by_key(|(slot, _, _)| *slot);
+    if added_slots > 1
+        && let Some(slice) = buffers.storage_diffs.get_mut(storage_start..)
+    {
+        slice.sort_unstable_by_key(|diff| diff.slot);
     }
 
     let status = classify_per_block_transition(prev_info, next_info, post_status, revert);
@@ -992,15 +1070,59 @@ fn collect_per_block_account_diff_sparse<'a>(
         prev_codehash,
         next_codehash,
     });
+}
 
-    for (slot, prev_value, next_value) in slots {
-        buffers.storage_diffs.push(StorageSlotDiff {
-            address,
-            slot,
-            prev_value,
-            next_value,
-        });
+#[inline]
+fn append_remaining_nonzero_storage_diffs(
+    address: Address,
+    view: &SparseAccountView<'_, '_>,
+    revert: &AccountRevert,
+    emitted_nonzero_from_revert: usize,
+    storage_diffs: &mut Vec<StorageSlotDiff>,
+) {
+    let storage_hint = view.storage_len_hint();
+    // When the view reads directly from `base_acct.storage` (`Unmodified`), every distinct
+    // non-zero `next_val` emitted from `revert.storage` is a key of `base_acct.storage`. By
+    // pigeonhole, matching `base_acct.storage.len()` proves zero additional non-zero slots remain.
+    if view.is_unmodified() && emitted_nonzero_from_revert == storage_hint {
+        return;
     }
+    let emit_all_revert_slots = revert.wipe_storage || view.info().is_none();
+    let extra_hint = storage_hint.saturating_sub(revert.storage.len());
+    if extra_hint > 0 {
+        storage_diffs.reserve(extra_hint);
+    }
+    if revert.storage.is_empty() {
+        view.for_each_nonzero_slot(|slot, present_val| {
+            storage_diffs.push(StorageSlotDiff {
+                address,
+                slot,
+                prev_value: U256::ZERO,
+                next_value: present_val,
+            });
+        });
+        return;
+    }
+    view.for_each_nonzero_slot(|slot, present_val| {
+        let already_emitted = revert.storage.get(&slot).is_some_and(|&rev_slot| {
+            if emit_all_revert_slots {
+                return true;
+            }
+            let prev_val = match rev_slot {
+                RevertToSlot::Some(v) => v,
+                RevertToSlot::Destroyed => U256::ZERO,
+            };
+            prev_val != present_val
+        });
+        if !already_emitted {
+            storage_diffs.push(StorageSlotDiff {
+                address,
+                slot,
+                prev_value: U256::ZERO,
+                next_value: present_val,
+            });
+        }
+    });
 }
 
 #[inline]
@@ -1160,5 +1282,378 @@ fn normalize_codehash(hash: B256) -> B256 {
         KECCAK256_EMPTY
     } else {
         hash
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{BlockBody, Eip658Value, Receipt, Signed, TxEip1559};
+    use alloy_primitives::{Log, LogData, Signature, TxKind, keccak256};
+    use reth_primitives_traits::SealedBlock;
+    use revm::database::states::reverts::Reverts;
+    use revm::database::states::{BundleAccount, StorageSlot};
+
+    fn test_blocks(
+        count: usize,
+        logs_per_block: usize,
+    ) -> (Vec<RecoveredBlock<BaseBlock>>, Vec<Vec<BaseReceipt>>) {
+        let mut blocks = Vec::with_capacity(count);
+        let mut receipts_all = Vec::with_capacity(count);
+        let mut parent = B256::repeat_byte(0x11);
+        for i in 0..count {
+            let number = u64::try_from(i).unwrap_or(0).saturating_add(1);
+            let tx = TxEip1559 {
+                chain_id: BASE_CHAIN.chain_id().0,
+                nonce: number,
+                gas_limit: 50_000,
+                max_fee_per_gas: 1_000_000_000,
+                max_priority_fee_per_gas: 1_000_000,
+                to: TxKind::Call(Address::repeat_byte(0x22)),
+                value: U256::ZERO,
+                access_list: alloy_eips::eip2930::AccessList::default(),
+                input: Bytes::new(),
+            };
+            let signed = Signed::new_unchecked(
+                tx,
+                Signature::test_signature(),
+                keccak256(number.to_le_bytes()),
+            );
+            let mut logs = Vec::with_capacity(logs_per_block);
+            for l in 0..logs_per_block {
+                let topic = B256::from(U256::from(u64::try_from(l).unwrap_or(0)));
+                logs.push(Log {
+                    address: Address::repeat_byte(0x33),
+                    data: LogData::new_unchecked(vec![topic], Bytes::from_static(&[0xab, 0xcd])),
+                });
+            }
+            let header = Header {
+                parent_hash: parent,
+                number,
+                timestamp: BASE_DENIM_TIMESTAMP.saturating_add(number),
+                base_fee_per_gas: Some(1_000_000),
+                ..Header::default()
+            };
+            let sealed = SealedBlock::seal_slow(BaseBlock {
+                header,
+                body: BlockBody {
+                    transactions: vec![BaseTxEnvelope::Eip1559(signed)],
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            });
+            parent = sealed.hash();
+            blocks.push(RecoveredBlock::new_sealed(
+                sealed,
+                vec![Address::repeat_byte(0x44)],
+            ));
+            receipts_all.push(vec![BaseReceipt::Eip1559(Receipt {
+                status: Eip658Value::Eip658(true),
+                cumulative_gas_used: 21_000,
+                logs,
+            })]);
+        }
+        (blocks, receipts_all)
+    }
+
+    fn storage_tuples(diff: &BundleDiffView) -> Vec<(Address, u64, u64, u64)> {
+        diff.storage_diffs
+            .iter()
+            .map(|s| {
+                (
+                    s.address,
+                    u64::try_from(s.slot).unwrap_or(u64::MAX),
+                    u64::try_from(s.prev_value).unwrap_or(u64::MAX),
+                    u64::try_from(s.next_value).unwrap_or(u64::MAX),
+                )
+            })
+            .collect()
+    }
+
+    fn test_account_info(balance: u64) -> AccountInfo {
+        AccountInfo::new(
+            U256::from(balance),
+            1,
+            KECCAK256_EMPTY,
+            revm::bytecode::Bytecode::default(),
+        )
+    }
+
+    fn slot_changed(prev: u64, next: u64) -> StorageSlot {
+        StorageSlot::new_changed(U256::from(prev), U256::from(next))
+    }
+
+    #[test]
+    fn delete_it_o_n_parity_unmodified_and_overridden_paths() {
+        let (blocks, receipts) = test_blocks(2, 2);
+        let mut bundle = BundleState::default();
+        let info_new = test_account_info(1);
+
+        // 1. DeleteIt with all slots in revert.storage on block 2 (Unmodified pigeonhole path).
+        let addr_unmod = Address::repeat_byte(0xa1);
+        let st1 = revm::primitives::HashMap::from_iter([
+            (U256::from(30u64), slot_changed(0, 31)),
+            (U256::from(10u64), slot_changed(0, 11)),
+            (U256::from(20u64), slot_changed(0, 21)),
+        ]);
+        let rev1 = revm::primitives::HashMap::from_iter([
+            (U256::from(30u64), RevertToSlot::Destroyed),
+            (U256::from(10u64), RevertToSlot::Destroyed),
+            (U256::from(20u64), RevertToSlot::Destroyed),
+        ]);
+        bundle.state.insert(
+            addr_unmod,
+            BundleAccount::new(
+                None,
+                Some(info_new.clone()),
+                st1,
+                AccountStatus::InMemoryChange,
+            ),
+        );
+
+        // 2. DeleteIt on block 1 with later override on block 2 + synthetic RevertToSlot::Some(present_val)
+        //    + extra slot absent from revert.storage.
+        let addr_overridden = Address::repeat_byte(0xa2);
+        let st2 = revm::primitives::HashMap::from_iter([
+            (U256::from(1u64), slot_changed(0, 99)),
+            (U256::from(2u64), slot_changed(0, 22)),
+            (U256::from(3u64), slot_changed(0, 33)),
+        ]);
+        bundle.state.insert(
+            addr_overridden,
+            BundleAccount::new(None, Some(info_new), st2, AccountStatus::InMemoryChange),
+        );
+
+        bundle.reverts = Reverts::new(vec![
+            vec![(
+                addr_overridden,
+                AccountRevert {
+                    account: AccountInfoRevert::DeleteIt,
+                    storage: revm::primitives::HashMap::from_iter([
+                        (U256::from(1u64), RevertToSlot::Destroyed),
+                        (U256::from(2u64), RevertToSlot::Some(U256::from(22u64))),
+                    ]),
+                    previous_status: AccountStatus::LoadedNotExisting,
+                    wipe_storage: false,
+                },
+            )],
+            vec![
+                (
+                    addr_unmod,
+                    AccountRevert {
+                        account: AccountInfoRevert::DeleteIt,
+                        storage: rev1,
+                        previous_status: AccountStatus::LoadedNotExisting,
+                        wipe_storage: false,
+                    },
+                ),
+                (
+                    addr_overridden,
+                    AccountRevert {
+                        account: AccountInfoRevert::DoNothing,
+                        storage: revm::primitives::HashMap::from_iter([(
+                            U256::from(1u64),
+                            RevertToSlot::Some(U256::from(11u64)),
+                        )]),
+                        previous_status: AccountStatus::InMemoryChange,
+                        wipe_storage: false,
+                    },
+                ),
+            ],
+        ]);
+
+        let outcome = ExecutionOutcome::new(bundle, receipts, 1, Vec::new());
+        let block_refs: Vec<&RecoveredBlock<BaseBlock>> = blocks.iter().collect();
+        let diffs = decompose_per_block_diffs(&outcome, &block_refs).unwrap_or_default();
+        assert_eq!(diffs.len(), 2);
+        assert_eq!(
+            diffs.first().map(storage_tuples),
+            Some(vec![
+                (addr_overridden, 1, 0, 11),
+                (addr_overridden, 2, 0, 22),
+                (addr_overridden, 3, 0, 33),
+            ])
+        );
+        assert_eq!(
+            diffs.get(1).map(storage_tuples),
+            Some(vec![
+                (addr_unmod, 10, 0, 11),
+                (addr_unmod, 20, 0, 21),
+                (addr_unmod, 30, 0, 31),
+                (addr_overridden, 1, 11, 99),
+            ])
+        );
+        assert_eq!(diffs.first().map(|d| d.receipt_logs.len()), Some(2));
+        assert_eq!(diffs.get(1).map(|d| d.receipt_logs.len()), Some(2));
+    }
+
+    #[test]
+    fn delete_it_empty_revert_and_wipe_storage_parity() {
+        let (blocks, receipts) = test_blocks(2, 1);
+        let mut bundle = BundleState::default();
+        let info_new = AccountInfo::new(
+            U256::from(1u64),
+            1,
+            KECCAK256_EMPTY,
+            revm::bytecode::Bytecode::default(),
+        );
+
+        let addr_empty_rev = Address::repeat_byte(0xa3);
+        let st3 = revm::primitives::HashMap::from_iter([
+            (
+                U256::from(9u64),
+                StorageSlot::new_changed(U256::ZERO, U256::from(90u64)),
+            ),
+            (
+                U256::from(4u64),
+                StorageSlot::new_changed(U256::ZERO, U256::from(40u64)),
+            ),
+        ]);
+        bundle.state.insert(
+            addr_empty_rev,
+            BundleAccount::new(
+                None,
+                Some(info_new.clone()),
+                st3,
+                AccountStatus::InMemoryChange,
+            ),
+        );
+
+        let addr_wiped = Address::repeat_byte(0xa4);
+        let st4 = revm::primitives::HashMap::from_iter([
+            (
+                U256::from(7u64),
+                StorageSlot::new_changed(U256::from(70u64), U256::from(70u64)),
+            ),
+            (
+                U256::from(5u64),
+                StorageSlot::new_changed(U256::ZERO, U256::from(50u64)),
+            ),
+        ]);
+        bundle.state.insert(
+            addr_wiped,
+            BundleAccount::new(
+                Some(info_new.clone()),
+                Some(info_new.clone()),
+                st4,
+                AccountStatus::DestroyedChanged,
+            ),
+        );
+
+        bundle.reverts = Reverts::new(vec![
+            vec![
+                (
+                    addr_empty_rev,
+                    AccountRevert {
+                        account: AccountInfoRevert::DeleteIt,
+                        storage: revm::primitives::HashMap::default(),
+                        previous_status: AccountStatus::LoadedNotExisting,
+                        wipe_storage: false,
+                    },
+                ),
+                (
+                    addr_wiped,
+                    AccountRevert {
+                        account: AccountInfoRevert::RevertTo(info_new),
+                        storage: revm::primitives::HashMap::from_iter([(
+                            U256::from(7u64),
+                            RevertToSlot::Some(U256::from(70u64)),
+                        )]),
+                        previous_status: AccountStatus::Loaded,
+                        wipe_storage: true,
+                    },
+                ),
+            ],
+            Vec::new(),
+        ]);
+
+        let outcome = ExecutionOutcome::new(bundle, receipts, 1, Vec::new());
+        let block_refs: Vec<&RecoveredBlock<BaseBlock>> = blocks.iter().collect();
+        let diffs = decompose_per_block_diffs(&outcome, &block_refs).unwrap_or_default();
+        assert_eq!(diffs.len(), 2);
+        assert_eq!(
+            diffs.first().map(storage_tuples),
+            Some(vec![
+                (addr_empty_rev, 4, 0, 40),
+                (addr_empty_rev, 9, 0, 90),
+                (addr_wiped, 5, 0, 50),
+                (addr_wiped, 7, 70, 70),
+            ])
+        );
+    }
+
+    #[test]
+    fn single_block_bundle_diff_filters_unmodified_and_sorts_in_place() {
+        let (blocks, receipts) = test_blocks(1, 3);
+        let mut bundle = BundleState::default();
+        let info = AccountInfo::new(
+            U256::from(5u64),
+            1,
+            KECCAK256_EMPTY,
+            revm::bytecode::Bytecode::default(),
+        );
+
+        let unchanged_addr = Address::repeat_byte(0xb1);
+        let unchanged_slots = revm::primitives::HashMap::from_iter([(
+            U256::from(1u64),
+            StorageSlot::new_changed(U256::from(7u64), U256::from(7u64)),
+        )]);
+        bundle.state.insert(
+            unchanged_addr,
+            BundleAccount::new(
+                Some(info.clone()),
+                Some(info.clone()),
+                unchanged_slots,
+                AccountStatus::Loaded,
+            ),
+        );
+
+        let changed_addr = Address::repeat_byte(0xb2);
+        let changed_slots = revm::primitives::HashMap::from_iter([
+            (
+                U256::from(50u64),
+                StorageSlot::new_changed(U256::from(1u64), U256::from(2u64)),
+            ),
+            (
+                U256::from(10u64),
+                StorageSlot::new_changed(U256::from(3u64), U256::from(4u64)),
+            ),
+            (
+                U256::from(30u64),
+                StorageSlot::new_changed(U256::from(5u64), U256::from(5u64)),
+            ),
+        ]);
+        bundle.state.insert(
+            changed_addr,
+            BundleAccount::new(
+                Some(info.clone()),
+                Some(info),
+                changed_slots,
+                AccountStatus::Changed,
+            ),
+        );
+
+        let outcome = ExecutionOutcome::new(bundle, receipts, 1, Vec::new());
+        let block_refs: Vec<&RecoveredBlock<BaseBlock>> = blocks.iter().collect();
+        let diff = execution_outcome_to_bundle_diff(&outcome, &block_refs);
+
+        assert_eq!(diff.account_diffs.len(), 1);
+        assert_eq!(
+            diff.account_diffs.first().map(|a| a.address),
+            Some(changed_addr)
+        );
+        let slots: Vec<(u64, u64, u64)> = diff
+            .storage_diffs
+            .iter()
+            .map(|s| {
+                (
+                    u64::try_from(s.slot).unwrap_or(u64::MAX),
+                    u64::try_from(s.prev_value).unwrap_or(u64::MAX),
+                    u64::try_from(s.next_value).unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        assert_eq!(slots, vec![(10, 3, 4), (50, 1, 2)]);
+        assert_eq!(diff.receipt_logs.len(), 3);
     }
 }
