@@ -12,6 +12,7 @@
 )]
 
 use rkyv::rancor::Error as RkyvError;
+use rkyv::ser::Serializer;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -122,6 +123,187 @@ pub const SIDECAR_HEALTH_REQ_ARCHIVED_LEN: usize = 8;
 
 /// Exact archived byte size of [`SidecarHealthResponse`] (`96` bytes).
 pub const SIDECAR_HEALTH_RESP_ARCHIVED_LEN: usize = 96;
+
+/// Exact archived byte size of an `rkyv` `ArchivedVec` header (`i32_le` relative offset +
+/// `u32_le` length).
+const ARCHIVED_VEC_HEADER_LEN: usize = 8;
+
+/// Byte length of [`TierAInferenceRequest::calldata_tokens`] in archived little-endian form.
+const TIER_A_CALLDATA_BYTES: usize = TIER_A_CALLDATA_LEN * 2;
+
+/// Byte length of [`TierAInferenceRequest::target_code_tokens`] in archived little-endian form.
+const TIER_A_CODE_BYTES: usize = TIER_A_CODE_LEN * 2;
+
+/// Byte length of one [`TierBInferenceRequest::frame_calldata_tokens`] row.
+const TIER_B_FRAME_CALLDATA_BYTES: usize = TIER_B_FRAME_CALLDATA_LEN * 2;
+
+/// Total byte length of [`TierBInferenceRequest::frame_calldata_tokens`].
+const TIER_B_ALL_CALLDATA_BYTES: usize = TIER_B_MAX_FRAMES * TIER_B_FRAME_CALLDATA_BYTES;
+
+/// Byte length of one [`TierBInferenceRequest::frame_meta`] row.
+const TIER_B_FRAME_META_BYTES: usize = TIER_B_FRAME_META_LEN * 4;
+
+/// Total byte length of [`TierBInferenceRequest::frame_meta`].
+const TIER_B_ALL_META_BYTES: usize = TIER_B_MAX_FRAMES * TIER_B_FRAME_META_BYTES;
+
+// Compile-time layout proofs locking our zero-realloc direct little-endian `rkyv` encoders
+// 1:1 with the `rkyv 0.8.18` `#[derive(Archive)]` struct layouts. Any field reorder, size
+// change, or alignment shift causes a compile-time failure.
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<rkyv::rend::u16_le>() == 2, "u16_le must be 2 B");
+    assert!(size_of::<rkyv::rend::i32_le>() == 4, "i32_le must be 4 B");
+
+    assert!(
+        size_of::<ArchivedTierAInferenceRequest>() == TIER_A_ARCHIVED_LEN,
+        "ArchivedTierAInferenceRequest size drift"
+    );
+    assert!(
+        align_of::<ArchivedTierAInferenceRequest>() == 4,
+        "ArchivedTierAInferenceRequest align drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierAInferenceRequest, calldata_tokens) == 0,
+        "ArchivedTierAInferenceRequest::calldata_tokens offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierAInferenceRequest, target_code_tokens) == TIER_A_CALLDATA_BYTES,
+        "ArchivedTierAInferenceRequest::target_code_tokens offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierAInferenceRequest, tier_a_meta)
+            == TIER_A_CALLDATA_BYTES + TIER_A_CODE_BYTES,
+        "ArchivedTierAInferenceRequest::tier_a_meta offset drift"
+    );
+
+    assert!(
+        size_of::<ArchivedTierBInferenceRequest>() == TIER_B_ARCHIVED_LEN,
+        "ArchivedTierBInferenceRequest size drift"
+    );
+    assert!(
+        align_of::<ArchivedTierBInferenceRequest>() == 4,
+        "ArchivedTierBInferenceRequest align drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierBInferenceRequest, frame_calldata_tokens) == 0,
+        "ArchivedTierBInferenceRequest::frame_calldata_tokens offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierBInferenceRequest, frame_meta) == TIER_B_ALL_CALLDATA_BYTES,
+        "ArchivedTierBInferenceRequest::frame_meta offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierBInferenceRequest, state_diff_features)
+            == TIER_B_ALL_CALLDATA_BYTES + TIER_B_ALL_META_BYTES,
+        "ArchivedTierBInferenceRequest::state_diff_features offset drift"
+    );
+
+    assert!(
+        size_of::<ArchivedOnnxVerdict>() == ONNX_VERDICT_ARCHIVED_LEN,
+        "ArchivedOnnxVerdict size drift"
+    );
+    assert!(
+        align_of::<ArchivedOnnxVerdict>() == 4,
+        "ArchivedOnnxVerdict align drift"
+    );
+    assert!(
+        offset_of!(ArchivedOnnxVerdict, class_probs_bps) == 0,
+        "ArchivedOnnxVerdict::class_probs_bps offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedOnnxVerdict, uncertainty_bps) == 16,
+        "ArchivedOnnxVerdict::uncertainty_bps offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedOnnxVerdict, top_frame_indices) == 18,
+        "ArchivedOnnxVerdict::top_frame_indices offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedOnnxVerdict, model_sha256) == 22,
+        "ArchivedOnnxVerdict::model_sha256 offset drift"
+    );
+    assert!(
+        offset_of!(ArchivedOnnxVerdict, inference_us) == 56,
+        "ArchivedOnnxVerdict::inference_us offset drift"
+    );
+
+    assert!(
+        size_of::<ArchivedTierABatchVerdictResponse>() == ARCHIVED_VEC_HEADER_LEN,
+        "ArchivedTierABatchVerdictResponse size drift"
+    );
+    assert!(
+        align_of::<ArchivedTierABatchVerdictResponse>() == 4,
+        "ArchivedTierABatchVerdictResponse align drift"
+    );
+    assert!(
+        offset_of!(ArchivedTierABatchVerdictResponse, verdicts) == 0,
+        "ArchivedTierABatchVerdictResponse::verdicts offset drift"
+    );
+};
+
+#[inline]
+fn write_u16_slice_le(dst: &mut [u8], src: &[u16]) {
+    let (chunks, _) = dst.as_chunks_mut::<2>();
+    for (slot, &val) in chunks.iter_mut().zip(src.iter()) {
+        *slot = val.to_le_bytes();
+    }
+}
+
+#[inline]
+fn write_i32_slice_le(dst: &mut [u8], src: &[i32]) {
+    let (chunks, _) = dst.as_chunks_mut::<4>();
+    for (slot, &val) in chunks.iter_mut().zip(src.iter()) {
+        *slot = val.to_le_bytes();
+    }
+}
+
+#[inline]
+fn extend_u16_array_le<const N: usize, const BYTES: usize>(
+    out: &mut AlignedVec<16>,
+    src: &[u16; N],
+) {
+    let mut buf = [0u8; BYTES];
+    write_u16_slice_le(&mut buf, src);
+    out.extend_from_slice(&buf);
+}
+
+#[inline]
+fn extend_i32_array_le<const N: usize, const BYTES: usize>(
+    out: &mut AlignedVec<16>,
+    src: &[i32; N],
+) {
+    let mut buf = [0u8; BYTES];
+    write_i32_slice_le(&mut buf, src);
+    out.extend_from_slice(&buf);
+}
+
+#[inline]
+fn encode_onnx_verdict_archived_le(verdict: &OnnxVerdict) -> [u8; ONNX_VERDICT_ARCHIVED_LEN] {
+    let mut buf = [0u8; ONNX_VERDICT_ARCHIVED_LEN];
+    if let Some((probs_dst, rest)) = buf.split_at_mut_checked(16)
+        && let Some((unc_dst, rest)) = rest.split_at_mut_checked(2)
+        && let Some((top_dst, rest)) = rest.split_at_mut_checked(4)
+        && let Some((sha_dst, rest)) = rest.split_at_mut_checked(32)
+        && let Some((_pad_dst, inf_dst)) = rest.split_at_mut_checked(2)
+    {
+        write_u16_slice_le(probs_dst, &verdict.class_probs_bps);
+        unc_dst.copy_from_slice(&verdict.uncertainty_bps.to_le_bytes());
+        top_dst.copy_from_slice(&verdict.top_frame_indices);
+        sha_dst.copy_from_slice(&verdict.model_sha256);
+        inf_dst.copy_from_slice(&verdict.inference_us.to_le_bytes());
+    }
+    buf
+}
+
+#[inline]
+fn archived_vec_bounds(count: usize, item_len: usize) -> Option<(usize, usize, i32, u32)> {
+    let payload_bytes = count.checked_mul(item_len)?;
+    let total_bytes = payload_bytes.checked_add(ARCHIVED_VEC_HEADER_LEN)?;
+    let rel_pos = i32::try_from(payload_bytes).ok()?.checked_neg()?;
+    let len_u32 = u32::try_from(count).ok()?;
+    Some((payload_bytes, total_bytes, rel_pos, len_u32))
+}
 
 /// Canonical eight-class `SPEC-14 §4.2` exploit taxonomy indexed 1:1 with
 /// [`OnnxVerdict::class_probs_bps`].
@@ -463,8 +645,20 @@ impl TierAInferenceRequest {
     ///
     /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierA: {err}")))
+        let mut out = AlignedVec::<16>::with_capacity(TIER_A_ARCHIVED_LEN);
+        extend_u16_array_le::<TIER_A_CALLDATA_LEN, TIER_A_CALLDATA_BYTES>(
+            &mut out,
+            &self.calldata_tokens,
+        );
+        extend_u16_array_le::<TIER_A_CODE_LEN, TIER_A_CODE_BYTES>(
+            &mut out,
+            &self.target_code_tokens,
+        );
+        extend_i32_array_le::<TIER_A_META_LEN, { TIER_A_META_LEN * 4 }>(
+            &mut out,
+            &self.tier_a_meta,
+        );
+        Ok(out)
     }
 }
 
@@ -517,6 +711,27 @@ impl TierBInferenceRequest {
     ///
     /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
+        let mut out = AlignedVec::<16>::with_capacity(TIER_B_ARCHIVED_LEN);
+        out.resize(TIER_B_ARCHIVED_LEN, 0);
+        if let Some((frames_dst, rest)) = out
+            .as_mut_slice()
+            .split_at_mut_checked(TIER_B_ALL_CALLDATA_BYTES)
+            && let Some((meta_dst, sdiff_dst)) = rest.split_at_mut_checked(TIER_B_ALL_META_BYTES)
+        {
+            let (frame_chunks, _) = frames_dst.as_chunks_mut::<TIER_B_FRAME_CALLDATA_BYTES>();
+            for (dst_frame, src_frame) in frame_chunks
+                .iter_mut()
+                .zip(self.frame_calldata_tokens.iter())
+            {
+                write_u16_slice_le(dst_frame, src_frame);
+            }
+            let (meta_chunks, _) = meta_dst.as_chunks_mut::<TIER_B_FRAME_META_BYTES>();
+            for (dst_meta, src_meta) in meta_chunks.iter_mut().zip(self.frame_meta.iter()) {
+                write_i32_slice_le(dst_meta, src_meta);
+            }
+            write_i32_slice_le(sdiff_dst, &self.state_diff_features);
+            return Ok(out);
+        }
         rkyv::to_bytes::<RkyvError>(self)
             .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierB: {err}")))
     }
@@ -608,8 +823,14 @@ impl OnnxVerdict {
     ///
     /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize OnnxVerdict: {err}")))
+        let mut serializer = Serializer::new(
+            AlignedVec::<16>::with_capacity(ONNX_VERDICT_ARCHIVED_LEN),
+            (),
+            (),
+        );
+        rkyv::api::serialize_using::<_, RkyvError>(self, &mut serializer)
+            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize OnnxVerdict: {err}")))?;
+        Ok(serializer.into_writer())
     }
 }
 
@@ -767,8 +988,21 @@ impl TierABatchVerdictResponse {
     ///
     /// Returns [`ExExCoreError::Bytecheck`] (`E9007`) if serialization fails.
     pub fn to_rkyv_bytes(&self) -> Result<AlignedVec<16>, ExExCoreError> {
-        rkyv::to_bytes::<RkyvError>(self)
-            .map_err(|err| ExExCoreError::Bytecheck(format!("serialize TierABatchVerdict: {err}")))
+        let Some((_payload_bytes, total_bytes, rel_pos, len_u32)) =
+            archived_vec_bounds(self.verdicts.len(), ONNX_VERDICT_ARCHIVED_LEN)
+        else {
+            return rkyv::to_bytes::<RkyvError>(self).map_err(|err| {
+                ExExCoreError::Bytecheck(format!("serialize TierABatchVerdict: {err}"))
+            });
+        };
+        let mut out = AlignedVec::<16>::with_capacity(total_bytes);
+        for verdict in &self.verdicts {
+            let encoded = encode_onnx_verdict_archived_le(verdict);
+            out.extend_from_slice(&encoded);
+        }
+        out.extend_from_slice(&rel_pos.to_le_bytes());
+        out.extend_from_slice(&len_u32.to_le_bytes());
+        Ok(out)
     }
 }
 
@@ -1282,5 +1516,137 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn direct_rkyv_verdict_and_batch_match_reference_byte_for_byte(
+            probs in prop::array::uniform8(0u16..=u16::MAX),
+            uncertainty_bps in any::<u16>(),
+            top_frame_indices in prop::array::uniform4(any::<u8>()),
+            model_sha256 in prop::array::uniform32(any::<u8>()),
+            inference_us in any::<u32>(),
+            batch_len in 0usize..=8,
+        ) {
+            let verdict = OnnxVerdict {
+                class_probs_bps: probs,
+                uncertainty_bps,
+                top_frame_indices,
+                model_sha256,
+                inference_us,
+            };
+            let fast = verdict.to_rkyv_bytes().expect("fast verdict");
+            let reference = rkyv::to_bytes::<RkyvError>(&verdict).expect("ref verdict");
+            prop_assert_eq!(fast.as_slice(), reference.as_slice());
+
+            let batch = TierABatchVerdictResponse {
+                verdicts: vec![verdict; batch_len],
+            };
+            let fast_batch = batch.to_rkyv_bytes().expect("fast batch verdict");
+            let ref_batch = rkyv::to_bytes::<RkyvError>(&batch).expect("ref batch verdict");
+            prop_assert_eq!(fast_batch.as_slice(), ref_batch.as_slice());
+        }
+    }
+
+    #[test]
+    fn direct_rkyv_tier_a_and_b_match_reference_byte_for_byte() {
+        // Non-trivial multi-byte endianness & signedness edge patterns.
+        let mut tier_a = TierAInferenceRequest::boxed_empty();
+        for (i, slot) in tier_a.calldata_tokens.iter_mut().enumerate() {
+            *slot = u16::try_from(i % usize::from(BYTE_VOCAB_SIZE)).unwrap_or(0)
+                ^ u16::try_from((i & 1) * 0x0100).unwrap_or(0);
+        }
+        for (i, slot) in tier_a.target_code_tokens.iter_mut().enumerate() {
+            *slot = u16::try_from((i.wrapping_mul(37)) & 0xFFFF).unwrap_or(0);
+        }
+        for (i, slot) in tier_a.tier_a_meta.iter_mut().enumerate() {
+            *slot = match i {
+                0 => i32::MIN,
+                1 => -1,
+                2 => 0,
+                3 => 1,
+                4 => i32::MAX,
+                _ => i32::try_from(i).unwrap_or(0).wrapping_mul(-12_345_679),
+            };
+        }
+        let encoded_a = tier_a.to_rkyv_bytes().expect("fast TierA");
+        let expected_a = rkyv::to_bytes::<RkyvError>(&*tier_a).expect("ref TierA");
+        assert_eq!(encoded_a.as_slice(), expected_a.as_slice());
+        assert_eq!(encoded_a.len(), TIER_A_ARCHIVED_LEN);
+
+        let mut tier_b = TierBInferenceRequest::boxed_empty();
+        for (f_idx, frame) in tier_b.frame_calldata_tokens.iter_mut().enumerate() {
+            for (t_idx, slot) in frame.iter_mut().enumerate() {
+                *slot = u16::try_from((f_idx * 257 + t_idx * 13) & 0xFFFF).unwrap_or(0);
+            }
+        }
+        for (f_idx, meta) in tier_b.frame_meta.iter_mut().enumerate() {
+            for (m_idx, slot) in meta.iter_mut().enumerate() {
+                *slot = if (f_idx + m_idx) % 2 == 0 {
+                    i32::MIN.wrapping_add(i32::try_from(f_idx * 31 + m_idx).unwrap_or(0))
+                } else {
+                    i32::MAX.wrapping_sub(i32::try_from(f_idx * 17 + m_idx).unwrap_or(0))
+                };
+            }
+        }
+        for (i, slot) in tier_b.state_diff_features.iter_mut().enumerate() {
+            *slot = i32::try_from(i)
+                .unwrap_or(0)
+                .wrapping_mul(0x0102_0304)
+                .wrapping_sub(0x55AA_00FF);
+        }
+        let encoded_b = tier_b.to_rkyv_bytes().expect("fast TierB");
+        let expected_b = rkyv::to_bytes::<RkyvError>(&*tier_b).expect("ref TierB");
+        assert_eq!(encoded_b.as_slice(), expected_b.as_slice());
+        assert_eq!(encoded_b.len(), TIER_B_ARCHIVED_LEN);
+    }
+
+    #[test]
+    fn direct_rkyv_batch_verdict_matches_reference_byte_for_byte_and_guards_overflow() {
+        // Batch sizes spanning 0 (empty), 1, 2, 7, 8, 31, 32 (max), and 33 (over-max).
+        for batch_len in [0usize, 1, 2, 7, 8, 31, MAX_TIER_A_BATCH_SIZE, 33] {
+            let verdicts: Vec<OnnxVerdict> = (0..batch_len)
+                .map(|idx| {
+                    let b = u8::try_from(idx & 0xFF).unwrap_or(0);
+                    OnnxVerdict {
+                        class_probs_bps: [
+                            10_000u16.saturating_sub(u16::from(b)),
+                            u16::from(b),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        uncertainty_bps: u16::from(b).wrapping_mul(37),
+                        top_frame_indices: [b, b.wrapping_add(1), b.wrapping_add(2), 0xFF],
+                        model_sha256: [b ^ 0xA5; 32],
+                        inference_us: u32::from(b).wrapping_mul(0x0101_0101) ^ 0xDEAD_BEEF,
+                    }
+                })
+                .collect();
+            let batch_resp = TierABatchVerdictResponse { verdicts };
+            let encoded = batch_resp.to_rkyv_bytes().expect("fast BatchVerdict");
+            let expected = rkyv::to_bytes::<RkyvError>(&batch_resp).expect("ref BatchVerdict");
+            assert_eq!(
+                encoded.as_slice(),
+                expected.as_slice(),
+                "TierABatchVerdictResponse mismatch at batch_len={batch_len}"
+            );
+            assert_eq!(
+                encoded.len(),
+                batch_len * ONNX_VERDICT_ARCHIVED_LEN + ARCHIVED_VEC_HEADER_LEN
+            );
+            let _ =
+                rkyv::access::<ArchivedTierABatchVerdictResponse, RkyvError>(encoded.as_slice())
+                    .expect("bytecheck BatchVerdict");
+        }
+
+        // Checked bounds helper fails closed cleanly on overflow instead of panicking or wrapping.
+        assert!(archived_vec_bounds(usize::MAX, ONNX_VERDICT_ARCHIVED_LEN).is_none());
+        assert!(archived_vec_bounds(1usize << 28, TIER_A_ARCHIVED_LEN).is_none());
+        assert_eq!(
+            archived_vec_bounds(0, ONNX_VERDICT_ARCHIVED_LEN),
+            Some((0, 8, 0, 0))
+        );
     }
 }
