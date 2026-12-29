@@ -25,7 +25,7 @@ use alloy_primitives::{
 };
 use alloy_sol_types::{SolCall, SolEvent};
 use hpm_domain::{AssetId, Chain, Known, ProtocolId, UnavailableReason};
-use hpm_indexer::abi_ext::{balancer_ext, rewards_ext, univ2_ext};
+use hpm_indexer::abi_ext::{balancer_ext, pancake_v3_ext, rewards_ext, univ2_ext};
 use hpm_indexer::{
     AssetBasePrice, CashflowDirection, CheckpointCadence, HistoricalPricingTable, IndexerError,
     IndexerStore, PositionActivityStatus, WalletDiscoveryRequest, WalletHistoryRequest,
@@ -554,6 +554,7 @@ async fn merged_three_scan_wallet_footprint_is_bit_identical_and_cuts_log_rpcs_b
     let gauge = address!("0000000000000000000000000000000000007002");
     let pool_v3 = address!("0000000000000000000000000000000000007003");
     let pool_solidly = address!("0000000000000000000000000000000000007004");
+    let pool_pancake = address!("0000000000000000000000000000000000007005");
     let clmm_nfpm = registry
         .iter_contracts()
         .find(|c| c.chain_id == Chain::Base.chain_id() && c.id.as_str().contains("nfpm"))
@@ -628,7 +629,7 @@ async fn merged_three_scan_wallet_footprint_is_bit_identical_and_cuts_log_rpcs_b
     }
     .encode_log_data();
     push_log(16_010, 6, vault, wdr.topics().to_vec(), wdr.data.to_vec());
-    // 4. Overlapping Topic1OrTopic2 + Topic2 signatures: SolidlyV2.Swap & UniswapV3.Swap.
+    // 4. Overlapping Topic1OrTopic2 + Topic2 signatures: SolidlyV2, UniswapV3 & PancakeSwapV3 Swap.
     let s2 = solidly_v2_abi::Swap {
         sender: WALLET,
         to: WALLET,
@@ -656,6 +657,25 @@ async fn merged_three_scan_wallet_footprint_is_bit_identical_and_cuts_log_rpcs_b
     }
     .encode_log_data();
     push_log(18_010, 8, pool_v3, v3.topics().to_vec(), v3.data.to_vec());
+    let pancake = pancake_v3_ext::Swap {
+        sender: EXTERNAL,
+        recipient: WALLET,
+        amount0: I256::try_from(200_i128).unwrap(),
+        amount1: I256::try_from(-198_i128).unwrap(),
+        sqrtPriceX96: Uint::<160, 3>::from(1_u128 << 96),
+        liquidity: 1_000,
+        tick: Signed::<24, 1>::ZERO,
+        protocolFeesToken0: 7,
+        protocolFeesToken1: 0,
+    }
+    .encode_log_data();
+    push_log(
+        18_510,
+        8,
+        pool_pancake,
+        pancake.topics().to_vec(),
+        pancake.data.to_vec(),
+    );
     // 5. Verified CLMM NFPM ERC-721 Transfer (same topic0 as ERC20.Transfer, 4 topics).
     push_log(
         19_010,
@@ -684,7 +704,7 @@ async fn merged_three_scan_wallet_footprint_is_bit_identical_and_cuts_log_rpcs_b
         (vault, erc4626_abi::assetCall {}.abi_encode()),
         erc4626_abi::assetCall::abi_encode_returns(&BASE_USDC),
     );
-    for pool in [pool_v3, pool_solidly] {
+    for pool in [pool_v3, pool_solidly, pool_pancake] {
         mock.calls.insert(
             (pool, univ2_ext::token0Call {}.abi_encode()),
             univ2_ext::token0Call::abi_encode_returns(&BASE_USDC),
@@ -740,19 +760,21 @@ async fn merged_three_scan_wallet_footprint_is_bit_identical_and_cuts_log_rpcs_b
     let unique_filters: BTreeSet<[Option<BTreeSet<B256>>; 4]> = filter_counts.into_keys().collect();
     assert_eq!(unique_filters.len(), 3);
 
-    // Every single one of the 10 wallet-scoped events (deduplicated on self-transfer & swaps)
-    // must appear in exact canonical chronological order, excluding the unrelated 11th log.
-    assert_eq!(rep.interactions.len(), 10);
+    // Every single one of the 11 wallet-scoped events (deduplicated on self-transfer & swaps)
+    // must appear in exact canonical chronological order, excluding the unrelated 12th log.
+    assert_eq!(rep.interactions.len(), 11);
     let observed_blocks: Vec<u64> = rep.interactions.iter().map(|i| i.block_number).collect();
     assert_eq!(
         observed_blocks,
         vec![
-            10_010, 11_010, 12_010, 13_010, 14_010, 15_010, 16_010, 17_010, 18_010, 19_010
+            10_010, 11_010, 12_010, 13_010, 14_010, 15_010, 16_010, 17_010, 18_010, 18_510, 19_010
         ]
     );
     assert_eq!(rep.interactions[2].event_name, "ERC20.Transfer");
-    assert_eq!(rep.interactions[9].event_name, "ERC721.Transfer");
-    assert_eq!(rep.interactions[9].token_id, Some(U256::from(42_u64)));
+    assert_eq!(rep.interactions[9].event_name, "PancakeSwapV3.Swap");
+    assert_eq!(rep.interactions[9].protocol, ProtocolId::PancakeSwapV3);
+    assert_eq!(rep.interactions[10].event_name, "ERC721.Transfer");
+    assert_eq!(rep.interactions[10].token_id, Some(U256::from(42_u64)));
 
     // Under a 1_000-block upstream hard cap (-32005 + AIMD convergence + JSON-RPC batching),
     // the 3 merged owner-slot scans must remain 100% bit-identical to the unbounded AIMD run.

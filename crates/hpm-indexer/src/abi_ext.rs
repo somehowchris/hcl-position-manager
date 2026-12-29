@@ -4,6 +4,69 @@
 //!
 //! Zero BUSL-1.1 source code is vendored (`ADR-017`).
 
+use alloy_primitives::{B256, LogData};
+use alloy_sol_types::{Result, SolEvent as _};
+use hpm_protocols::abi::uniswap_v3;
+
+/// `Swap` of Uniswap v3 style pools, as the registered forks emit it.
+///
+/// A fork that adds a field to an event gives it another `topic0`. Logs are requested by `topic0`,
+/// so an event missing here never arrives, and the pool silently keeps its old state.
+pub(crate) const V3_SWAP_TOPIC0S: [B256; 2] = [
+    uniswap_v3::Swap::SIGNATURE_HASH,
+    pancake_v3_ext::Swap::SIGNATURE_HASH,
+];
+
+/// `Mint` of Uniswap v3 style pools, like [`V3_SWAP_TOPIC0S`].
+pub(crate) const V3_MINT_TOPIC0S: [B256; 2] = [
+    univ3_ext::Mint::SIGNATURE_HASH,
+    ramses_v3_ext::Mint::SIGNATURE_HASH,
+];
+
+/// The swap that `log` reports, or `None` if it is another event.
+pub(crate) fn decode_v3_swap(log: &LogData) -> Option<Result<uniswap_v3::Swap>> {
+    let topic0 = *log.topics().first()?;
+    if topic0 == uniswap_v3::Swap::SIGNATURE_HASH {
+        Some(uniswap_v3::Swap::decode_log_data(log))
+    } else if topic0 == pancake_v3_ext::Swap::SIGNATURE_HASH {
+        Some(
+            pancake_v3_ext::Swap::decode_log_data(log).map(|swap| uniswap_v3::Swap {
+                sender: swap.sender,
+                recipient: swap.recipient,
+                amount0: swap.amount0,
+                amount1: swap.amount1,
+                sqrtPriceX96: swap.sqrtPriceX96,
+                liquidity: swap.liquidity,
+                tick: swap.tick,
+            }),
+        )
+    } else {
+        None
+    }
+}
+
+/// The mint that `log` reports, or `None` if it is another event.
+pub(crate) fn decode_v3_mint(log: &LogData) -> Option<Result<univ3_ext::Mint>> {
+    let topic0 = *log.topics().first()?;
+    if topic0 == univ3_ext::Mint::SIGNATURE_HASH {
+        Some(univ3_ext::Mint::decode_log_data(log))
+    } else if topic0 == ramses_v3_ext::Mint::SIGNATURE_HASH {
+        Some(
+            ramses_v3_ext::Mint::decode_log_data(log).map(|mint| univ3_ext::Mint {
+                sender: mint.sender,
+                owner: mint.owner,
+                tickLower: mint.tickLower,
+                tickUpper: mint.tickUpper,
+                amount: mint.amount,
+                amount0: mint.amount0,
+                amount1: mint.amount1,
+            }),
+        )
+    } else {
+        None
+    }
+}
+
 /// Additional ERC-20 metadata views for RPC-only token discovery.
 pub mod erc20_ext {
     use alloy_sol_types::sol;
@@ -128,6 +191,45 @@ pub mod univ3_ext {
         /// `UniswapV3Pool.Burn`.
         event Burn(
             address indexed owner,
+            int24 indexed tickLower,
+            int24 indexed tickUpper,
+            uint128 amount,
+            uint256 amount0,
+            uint256 amount1
+        );
+    }
+}
+
+/// `PancakeSwap` v3 pool event that differs from Uniswap v3. `Mint` and `Burn` are the same.
+pub mod pancake_v3_ext {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `PancakeV3Pool.Swap`: the event of Uniswap v3 with two protocol fee fields appended.
+        event Swap(
+            address indexed sender,
+            address indexed recipient,
+            int256 amount0,
+            int256 amount1,
+            uint160 sqrtPriceX96,
+            uint128 liquidity,
+            int24 tick,
+            uint128 protocolFeesToken0,
+            uint128 protocolFeesToken1
+        );
+    }
+}
+
+/// Ramses v3 CL pool event that differs from Uniswap v3. `Swap` and `Burn` are the same.
+pub mod ramses_v3_ext {
+    use alloy_sol_types::sol;
+
+    sol! {
+        /// `RamsesV3Pool.Mint`: the event of Uniswap v3 with the position index added.
+        event Mint(
+            address sender,
+            address indexed owner,
+            uint256 index,
             int24 indexed tickLower,
             int24 indexed tickUpper,
             uint128 amount,

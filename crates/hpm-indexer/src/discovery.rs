@@ -39,7 +39,10 @@ use hpm_rpc::{
     MulticallFailurePolicy, MulticallRequest, MulticallResult, RpcError, SnapshotHeader,
 };
 
-use crate::abi_ext::{balancer_ext, curve_ng_ext, rewards_ext, univ2_ext};
+use crate::abi_ext::{
+    V3_SWAP_TOPIC0S, balancer_ext, curve_ng_ext, decode_v3_swap, pancake_v3_ext, rewards_ext,
+    univ2_ext,
+};
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
 
@@ -1913,6 +1916,12 @@ fn append_extra_wallet_log_filters(filters: &mut Vec<LogTopicFilterSpec>) {
             owner_slot: OwnerTopicSlot::Topic1OrTopic2,
         },
         LogTopicFilterSpec {
+            protocol: ProtocolId::PancakeSwapV3,
+            event_name: "PancakeSwapV3.Swap",
+            topic0: pancake_v3_ext::Swap::SIGNATURE_HASH,
+            owner_slot: OwnerTopicSlot::Topic1OrTopic2,
+        },
+        LogTopicFilterSpec {
             protocol: ProtocolId::UniswapV4,
             event_name: "UniswapV4.Swap",
             topic0: uni_v4_abi::Swap::SIGNATURE_HASH,
@@ -2288,7 +2297,7 @@ fn decode_wallet_interaction(
 fn is_dex_swap_topic(topic0: B256) -> bool {
     topic0 == uni_v2_abi::Swap::SIGNATURE_HASH
         || topic0 == solidly_v2_abi::Swap::SIGNATURE_HASH
-        || topic0 == uni_v3_abi::Swap::SIGNATURE_HASH
+        || V3_SWAP_TOPIC0S.contains(&topic0)
         || topic0 == uni_v4_abi::Swap::SIGNATURE_HASH
         || topic0 == tier2_abi::TokenExchange::SIGNATURE_HASH
         || topic0 == curve_ng_ext::TokenExchangeUnderlying::SIGNATURE_HASH
@@ -2302,6 +2311,7 @@ fn is_dex_swap_event_name(name: &str) -> bool {
         "UniswapV2.Swap"
             | "SolidlyV2.Swap"
             | "UniswapV3.Swap"
+            | "PancakeSwapV3.Swap"
             | "UniswapV4.Swap"
             | "Curve.TokenExchange"
             | "Curve.TokenExchangeUnderlying"
@@ -2311,16 +2321,17 @@ fn is_dex_swap_event_name(name: &str) -> bool {
 }
 
 fn all_dex_swap_topic0s() -> Vec<B256> {
-    vec![
+    let mut topics = vec![
         uni_v2_abi::Swap::SIGNATURE_HASH,
         solidly_v2_abi::Swap::SIGNATURE_HASH,
-        uni_v3_abi::Swap::SIGNATURE_HASH,
         uni_v4_abi::Swap::SIGNATURE_HASH,
         tier2_abi::TokenExchange::SIGNATURE_HASH,
         curve_ng_ext::TokenExchangeUnderlying::SIGNATURE_HASH,
         balancer_ext::Swap::SIGNATURE_HASH,
         tier2_abi::Swap::SIGNATURE_HASH,
-    ]
+    ];
+    topics.extend(V3_SWAP_TOPIC0S);
+    topics
 }
 
 async fn resolve_erc4626_underlying_assets(
@@ -2400,7 +2411,7 @@ where
         let emitter = log.address();
         if topic0 == uni_v2_abi::Swap::SIGNATURE_HASH
             || topic0 == solidly_v2_abi::Swap::SIGNATURE_HASH
-            || topic0 == uni_v3_abi::Swap::SIGNATURE_HASH
+            || V3_SWAP_TOPIC0S.contains(&topic0)
         {
             pair_pools.insert(emitter);
         } else if topic0 == tier2_abi::TokenExchange::SIGNATURE_HASH
@@ -3019,9 +3030,7 @@ fn extract_v2_v3_swap(
             amount_out,
         });
     }
-    if topic0 == uni_v3_abi::Swap::SIGNATURE_HASH
-        && let Ok(ev) = uni_v3_abi::Swap::decode_log_data(data)
-    {
+    if let Some(Ok(ev)) = decode_v3_swap(data) {
         let &(token0, token1) = resolved.pair_tokens.get(&emitter)?;
         let sender = topic_to_address(log.topics().get(1).copied());
         let recipient = topic_to_address(log.topics().get(2).copied());
@@ -4078,6 +4087,7 @@ mod tests {
             uni_v2_abi::Swap::SIGNATURE_HASH,
             solidly_v2_abi::Swap::SIGNATURE_HASH,
             uni_v3_abi::Swap::SIGNATURE_HASH,
+            pancake_v3_ext::Swap::SIGNATURE_HASH,
         ] {
             assert_eq!(t1_topics.iter().filter(|&&t| t == sig).count(), 1);
             assert_eq!(t2_topics.iter().filter(|&&t| t == sig).count(), 1);

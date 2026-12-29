@@ -21,7 +21,8 @@ use alloy_primitives::{Address, B256, Bytes as AlloyBytes, I256, U256, address, 
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use hpm_domain::Chain;
 use hpm_indexer::abi_ext::{
-    balancer_ext, curve_ng_ext, pendle_ext, slipstream_ext, solidly_v2_ext, univ2_ext, univ3_ext,
+    balancer_ext, curve_ng_ext, pancake_v3_ext, pendle_ext, ramses_v3_ext, slipstream_ext,
+    solidly_v2_ext, univ2_ext, univ3_ext,
 };
 use hpm_indexer::{
     BalancerVaultBinding, DeltaSyncConfig, DeltaSyncEngine, HubTokenClass, HydrationConfig,
@@ -714,7 +715,9 @@ fn delta_sync_topic0s_cover_all_nine_families_and_factory_creations() {
         uni_v2_abi::Sync::SIGNATURE_HASH,
         solidly_v2_abi::Sync::SIGNATURE_HASH,
         uni_v3_abi::Swap::SIGNATURE_HASH,
+        pancake_v3_ext::Swap::SIGNATURE_HASH,
         univ3_ext::Mint::SIGNATURE_HASH,
+        ramses_v3_ext::Mint::SIGNATURE_HASH,
         univ3_ext::Burn::SIGNATURE_HASH,
         uni_v4_abi::Swap::SIGNATURE_HASH,
         uni_v4_abi::ModifyLiquidity::SIGNATURE_HASH,

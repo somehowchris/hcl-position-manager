@@ -36,8 +36,8 @@ use hpm_domain::{
     UnixMs, UnknownReason, ValuationCompleteness,
 };
 use hpm_indexer::abi_ext::{
-    balancer_ext, curve_ng_ext, pendle_ext, rewards_ext, slipstream_ext, solidly_v2_ext, univ2_ext,
-    univ3_ext,
+    balancer_ext, curve_ng_ext, pancake_v3_ext, pendle_ext, rewards_ext, slipstream_ext,
+    solidly_v2_ext, univ2_ext, univ3_ext,
 };
 use hpm_indexer::merkl::{
     ImportedMerklProof, MerklError, MerklRewardScope, observe_merkl_campaign,
@@ -9304,7 +9304,6 @@ async fn r3_m6_erc4626_asset_resolution_weth_event_and_dex_swap_corroboration_gu
     let h104 = *h_map.get(&104).unwrap();
     let h105 = *h_map.get(&105).unwrap();
     let h106 = *h_map.get(&106).unwrap();
-    let h107 = *h_map.get(&107).unwrap();
     let h110 = *h_map.get(&110).unwrap();
 
     // Pin `vault_ok.asset() -> usdc`, `v3_pool.token0()/token1() -> (usdc, dai)`, and revert `vault_bad_asset.asset()`!
@@ -9538,31 +9537,8 @@ async fn r3_m6_erc4626_asset_resolution_weth_event_and_dex_swap_corroboration_gu
         data: bal_swap_ev.data.to_vec(),
     });
 
-    // Tx 7 (block 107): Router-mediated UniswapV3.Swap (wallet -> v3_router, v3_pool -> wallet) ->
-    // decoded Swap corroborates BOTH legs & EXCLUDES them!
-    let tx7 = B256::repeat_byte(0xE7);
-    mock.logs.push(MockLogEntry {
-        block_number: 107,
-        block_hash: h107,
-        tx_hash: tx7,
-        tx_index: 0,
-        log_index: 0,
-        address: usdc,
-        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, wallet_t, v3_router_t],
-        data: U256::from(50_000_000u64).to_be_bytes::<32>().to_vec(),
-    });
-    mock.logs.push(MockLogEntry {
-        block_number: 107,
-        block_hash: h107,
-        tx_hash: tx7,
-        tx_index: 0,
-        log_index: 1,
-        address: dai,
-        topics: vec![erc20_abi::Transfer::SIGNATURE_HASH, v3_pool_t, wallet_t],
-        data: U256::from(50_000_000_000_000_000_000u128)
-            .to_be_bytes::<32>()
-            .to_vec(),
-    });
+    // Tx 7 & 8 (blocks 107 & 108): Router-mediated UniswapV3.Swap and PancakeSwapV3.Swap
+    // (wallet -> v3_router, v3_pool -> wallet) -> decoded Swap corroborates BOTH legs & EXCLUDES them!
     let v3_swap_ev = uni_v3_abi::Swap {
         sender: v3_router,
         recipient: wallet,
@@ -9571,18 +9547,48 @@ async fn r3_m6_erc4626_asset_resolution_weth_event_and_dex_swap_corroboration_gu
         sqrtPriceX96: Uint::<160, 3>::from(1u128 << 96),
         liquidity: 1_000_000u128,
         tick: Signed::<24, 1>::ZERO,
+    };
+    let pancake_swap_ev = pancake_v3_ext::Swap {
+        sender: v3_swap_ev.sender,
+        recipient: v3_swap_ev.recipient,
+        amount0: v3_swap_ev.amount0,
+        amount1: v3_swap_ev.amount1,
+        sqrtPriceX96: v3_swap_ev.sqrtPriceX96,
+        liquidity: v3_swap_ev.liquidity,
+        tick: v3_swap_ev.tick,
+        protocolFeesToken0: 5_000,
+        protocolFeesToken1: 0,
+    };
+    for (block_number, tx_hash, swap) in [
+        (107, B256::repeat_byte(0xE7), v3_swap_ev.encode_log_data()),
+        (
+            108,
+            B256::repeat_byte(0xE8),
+            pancake_swap_ev.encode_log_data(),
+        ),
+    ] {
+        let paid = U256::from(50_000_000u64).to_be_bytes::<32>().to_vec();
+        let received = U256::from(50_000_000_000_000_000_000u128)
+            .to_be_bytes::<32>()
+            .to_vec();
+        let transfer = erc20_abi::Transfer::SIGNATURE_HASH;
+        for (log_index, (address, topics, data)) in (0..).zip([
+            (usdc, vec![transfer, wallet_t, v3_router_t], paid),
+            (dai, vec![transfer, v3_pool_t, wallet_t], received),
+            (v3_pool, swap.topics().to_vec(), swap.data.to_vec()),
+        ]) {
+            mock.logs.push(MockLogEntry {
+                block_number,
+                block_hash: *h_map.get(&block_number).unwrap(),
+                tx_hash,
+                tx_index: 0,
+                log_index,
+                address,
+                topics,
+                data,
+            });
+        }
     }
-    .encode_log_data();
-    mock.logs.push(MockLogEntry {
-        block_number: 107,
-        block_hash: h107,
-        tx_hash: tx7,
-        tx_index: 0,
-        log_index: 2,
-        address: v3_pool,
-        topics: v3_swap_ev.topics().to_vec(),
-        data: v3_swap_ev.data.to_vec(),
-    });
 
     let bal_call = erc20_abi::balanceOfCall { account: wallet }.abi_encode();
     for bh in [h100, h110] {
