@@ -1395,6 +1395,70 @@ pub(crate) fn replace_fleet_row(
     ))
 }
 
+/// Find the first match in the order used by `sort_fleet_rows`. A second match
+/// makes the old slot ambiguous, even if the update would break the tie.
+fn unique_fleet_slot(
+    rows: &[FleetRowView],
+    before: &RawFleetRow,
+    sort_by: FleetSortBy,
+) -> Option<usize> {
+    let compare = |row: &FleetRowView| {
+        match sort_by {
+            FleetSortBy::RealizableDesc => before.ice_realizable_raw.cmp(&row.realizable_raw),
+            FleetSortBy::ExitGapDesc => before.exit_gap_bps.cmp(&row.exit_gap_bps),
+            FleetSortBy::HealthFactorAsc => row
+                .health_factor_bps
+                .unwrap_or(u32::MAX)
+                .cmp(&before.health_factor_bps.unwrap_or(u32::MAX)),
+            FleetSortBy::LabelAsc => row.label.cmp(&before.label),
+        }
+        .then_with(|| row.id.cmp(&before.id))
+    };
+    let index = rows.partition_point(|row| compare(row).is_lt());
+    let (candidate, rest) = rows.get(index..)?.split_first()?;
+    let unique = compare(candidate).is_eq() && rest.first().is_none_or(|r| !compare(r).is_eq());
+    unique.then_some(index)
+}
+
+/// Consume the old unfiltered projection. On any ambiguity the caller rebuilds
+/// from the incoming raw rows, so no partially updated view can escape.
+pub(crate) fn replace_sparse_fleet_rows<'a>(
+    mut rows: Vec<FleetRowView>,
+    sort_by: FleetSortBy,
+    changes: impl Iterator<Item = (&'a RawFleetRow, &'a RawFleetRow)>,
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> Option<FleetProjection> {
+    // Reject dense batches before doing any lookups or formatting. Cap the
+    // scratch space even for large fleets and stop at a quarter for small ones.
+    let mut replacements = [None; 32];
+    let mut slots = replacements.iter_mut().take(rows.len() / 4);
+    for (before, after) in changes {
+        let slot = slots.next()?;
+        if before.id != after.id {
+            return None;
+        }
+        *slot = Some((before, after, 0));
+    }
+    // Resolve all original slots before a replacement can move a sort key.
+    for (before, _, index) in replacements.iter_mut().flatten() {
+        *index = unique_fleet_slot(&rows, before, sort_by)?;
+    }
+
+    let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
+    let delta_spec = AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy);
+    for (_, row, index) in replacements.into_iter().flatten() {
+        *rows.get_mut(index)? = format_fleet_row_view(row, spec, delta_spec, locale, None);
+    }
+    sort_fleet_rows(&mut rows, sort_by);
+    // A fresh unstable sort from source order could permute any tie, including
+    // untouched rows. All sort keys end in ID, so tied IDs must be adjacent.
+    if rows.array_windows().any(|[a, b]| a.id == b.id) {
+        return None;
+    }
+    Some(FleetProjection::Reuse(rows, Vec::new()))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal slice projector taking owned filter, pin, transit, and formatting inputs"

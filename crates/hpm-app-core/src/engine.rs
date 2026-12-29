@@ -14,7 +14,8 @@ use crate::fixtures::{
     RawStrataRow, ReviewProjectionFlags, SagaTransitTotals, apply_fleet_filter_in_place,
     build_demo_bundle, build_demo_rail_map, build_empty_snapshot, compute_ttl_display,
     format_sentinel_at_risk_usdc, project_fleet_slice_partitioned, project_history_slice,
-    project_review_slice, project_strata_slice, replace_fleet_row, scenario_payload,
+    project_review_slice, project_strata_slice, replace_fleet_row, replace_sparse_fleet_rows,
+    scenario_payload,
 };
 use crate::format::{
     abbreviate_hex_id, format_grouped_u128, format_ttl_clock, is_valid_evm_address,
@@ -2726,15 +2727,28 @@ impl AppCore {
     }
 
     fn refresh_live_fleet(&mut self, incoming: Vec<RawFleetRow>) -> bool {
-        // Compare all fields in source order, including hidden rows. A second
-        // difference is enough to discard the old projection and stop comparing.
+        // Compare all fields in source order, including hidden rows.
         let mut partitions = None;
         if self.live_fleet_projected && self.raw_fleet.len() == incoming.len() {
             let mut changes = self.raw_fleet.iter().zip(&incoming).filter(|(a, b)| a != b);
             let Some((before, after)) = changes.next() else {
                 return false;
             };
-            if changes.next().is_none() {
+            if let Some(second) = changes.next() {
+                let fleet = &mut self.snapshot.fleet;
+                if self.hidden_fleet_rows.is_empty()
+                    && fleet.search_query.trim().is_empty()
+                    && fleet.chain_filter.is_none()
+                {
+                    partitions = replace_sparse_fleet_rows(
+                        std::mem::take(&mut fleet.rows),
+                        fleet.sort_by,
+                        [(before, after), second].into_iter().chain(changes),
+                        self.snapshot.shell.locale,
+                        self.snapshot.shell.privacy,
+                    );
+                }
+            } else {
                 partitions = replace_fleet_row(
                     &mut self.snapshot.fleet,
                     &mut self.hidden_fleet_rows,
@@ -4984,6 +4998,7 @@ fn rebuild_strata_index(raw_strata: &[RawStrataRow]) -> HashMap<String, usize> {
 #[cfg(test)]
 mod fleet_filter_tests {
     use super::*;
+    use crate::fixtures::{DEMO_BASE_BLOCK_HASH, DEMO_HOLDER_ADDRESS, demo_fleet_rows};
     use FleetSortBy::{ExitGapDesc, HealthFactorAsc, LabelAsc, RealizableDesc};
 
     fn hydrate(last_label: &str) -> AppCommand {
@@ -5081,5 +5096,166 @@ mod fleet_filter_tests {
             filter("", None, RealizableDesc),
             AppCommand::TogglePrivacyMode,
         ]);
+    }
+
+    fn payload(size: u32) -> LiveSnapshotPayload {
+        let template = demo_fleet_rows().pop().expect("demo position");
+        LiveSnapshotPayload {
+            server_now_unix_ms: crate::DEFAULT_FROZEN_CLOCK_MS,
+            chain_id: 8453,
+            chain_label: String::from("Base"),
+            block_number: 100,
+            block_hash: String::from(DEMO_BASE_BLOCK_HASH),
+            fleet_rows: (0..size)
+                .map(|i| LiveFleetRowInput {
+                    id: format!("pos-{i}"),
+                    label: format!("Vault {i}"),
+                    chain: String::from("base"),
+                    firn_mark_raw: i128::from(i),
+                    ice_realizable_raw: i128::from(i),
+                    delta_24h_raw: -i128::from(i),
+                    exit_gap_bps: i,
+                    health_factor_bps: Some(i),
+                    ..template.clone()
+                })
+                .collect(),
+            sagas: Vec::new(),
+        }
+    }
+
+    fn compare_rebuild(core: &mut AppCore, reference: &mut AppCore, command: AppCommand) {
+        // Force a fresh source-order projection only for changed inputs. An identical
+        // refresh must still leave the fleet revision alone on both sides.
+        if let AppCommand::HydrateLiveSnapshot(input) = &command
+            && input.fleet_rows != reference.raw_fleet
+        {
+            reference.live_fleet_projected = false;
+        }
+        assert_eq!(core.dispatch(command.clone()), reference.dispatch(command));
+        assert_eq!(core.snapshot(), reference.snapshot());
+        assert_eq!(core.hidden_fleet_rows, reference.hidden_fleet_rows);
+        assert_eq!(core.raw_fleet, reference.raw_fleet);
+    }
+
+    fn refresh(input: &LiveSnapshotPayload) -> AppCommand {
+        AppCommand::HydrateLiveSnapshot(Box::new(input.clone()))
+    }
+
+    #[test]
+    fn sparse_updates_reuse_untouched_views_and_match_full_dispatch() {
+        for sort_by in [RealizableDesc, ExitGapDesc, HealthFactorAsc, LabelAsc] {
+            let mut core = AppCore::new(TestHarnessConfig::default());
+            let mut reference = AppCore::new(TestHarnessConfig::default());
+            let mut input = payload(132);
+            for command in [
+                filter("", None, sort_by),
+                refresh(&input),
+                AppCommand::ToggleFleetPin {
+                    position_id: String::from("pos-0"),
+                },
+            ] {
+                compare_rebuild(&mut core, &mut reference, command);
+            }
+            for (count, locale) in [(2, Locale::DeCh), (32, Locale::Pseudo)] {
+                compare_rebuild(&mut core, &mut reference, AppCommand::SetLocale { locale });
+                let untouched = |app: &AppCore| {
+                    app.snapshot
+                        .fleet
+                        .rows
+                        .iter()
+                        .find(|r| r.id == "pos-100")
+                        .expect("unchanged row")
+                        .id
+                        .as_ptr()
+                };
+                let storage = untouched(&core);
+                for (i, row) in input.fleet_rows.iter_mut().take(count).enumerate() {
+                    row.label = format!("Ω-{count}-{i}");
+                    row.firn_mark_raw = if i == 0 { i128::MAX } else { 1 };
+                    row.ice_realizable_raw = if i == 0 { i128::MIN } else { i128::MAX };
+                    row.delta_24h_raw = if i == 0 { i128::MIN } else { -1 };
+                    row.health_factor_bps = if i == 0 { None } else { Some(u32::MAX) };
+                    row.exit_gap_bps = u32::MAX;
+                    row.needs_attention = true;
+                    row.attention_reason = Some(String::from("Review"));
+                }
+                compare_rebuild(&mut core, &mut reference, refresh(&input));
+                assert_eq!(untouched(&core), storage);
+                compare_rebuild(&mut core, &mut reference, refresh(&input));
+                compare_rebuild(&mut core, &mut reference, AppCommand::TogglePrivacyMode);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_ties_identity_changes_and_dense_batches_match_rebuild() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        let mut input = payload(132);
+        let first = input.fleet_rows.first_mut().expect("first");
+        first.id = String::from("pos-90");
+        first.ice_realizable_raw = 90;
+        compare_rebuild(&mut core, &mut reference, refresh(&input));
+        // An untouched tie, then breaking and reintroducing the tie. The two rows
+        // differ in other fields and must appear exactly as in a fresh unstable sort.
+        for (index, amount) in [(1, 500), (0, -1), (0, 90)] {
+            input
+                .fleet_rows
+                .get_mut(index)
+                .expect("changed")
+                .ice_realizable_raw = amount;
+            input.fleet_rows.last_mut().expect("last").delta_24h_raw += 1;
+            compare_rebuild(&mut core, &mut reference, refresh(&input));
+        }
+        input.fleet_rows.swap(0, 1);
+        compare_rebuild(&mut core, &mut reference, refresh(&input));
+        for (size, count) in [(132, 33), (7, 2), (20, 20)] {
+            let mut batch = payload(size);
+            compare_rebuild(&mut core, &mut reference, refresh(&batch));
+            for row in batch.fleet_rows.iter_mut().take(count) {
+                row.label.push('!');
+            }
+            compare_rebuild(&mut core, &mut reference, refresh(&batch));
+        }
+    }
+
+    #[test]
+    fn sparse_refresh_across_filters_disconnect_and_source_changes_matches_rebuild() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        let mut original = payload(20);
+        let mut changed = original.clone();
+        // Empty saga lists leave the previous transit totals intact until reset.
+        original.sagas = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default())
+            .snapshot
+            .saga
+            .sagas;
+        changed.fleet_rows.first_mut().expect("first").label = String::from("Hidden");
+        changed.fleet_rows.last_mut().expect("last").chain = String::from("ethereum");
+        for command in [
+            filter("vault", Some("BASE"), LabelAsc),
+            refresh(&original),
+            refresh(&changed),
+            refresh(&original),
+            filter("", None, RealizableDesc),
+            refresh(&original),
+            refresh(&changed),
+            AppCommand::DisconnectBackend {
+                reason: String::from("offline"),
+            },
+            AppCommand::SetWatchOnlyAddress {
+                address: String::from(DEMO_HOLDER_ADDRESS),
+            },
+            refresh(&changed),
+            refresh(&original),
+            AppCommand::EnterDemoMode,
+            refresh(&changed),
+            AppCommand::ConnectLiveBackend {
+                api_base_url: String::from("http://127.0.0.1:8787"),
+            },
+            refresh(&changed),
+        ] {
+            compare_rebuild(&mut core, &mut reference, command);
+        }
     }
 }
