@@ -1473,6 +1473,10 @@ impl HpmDesktopApp {
     /// emitted [`AppEffect`]s asynchronously via Iced [`Task`]s (`P0-01`).
     pub fn dispatch_core(&mut self, cmd: AppCommand) -> Task<DesktopMessage> {
         let is_tick = matches!(cmd, AppCommand::Tick { .. });
+        let score_navigation = matches!(
+            cmd,
+            AppCommand::MoveHclCursor { .. } | AppCommand::FocusScoreLine { .. }
+        );
         let prev_shell_sig = shell_a11y_signature(&self.snapshot.shell);
         let prev_review_sig = review_a11y_signature(&self.snapshot.review);
         let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
@@ -1481,7 +1485,7 @@ impl HpmDesktopApp {
             let mut guard = self.core.lock();
             let out = guard.dispatch(cmd);
             if !out.dirty.is_empty() {
-                sync_dirty_slices(&mut self.snapshot, guard.snapshot(), out.dirty);
+                sync_dirty_slices(&mut self.snapshot, guard.snapshot(), &out, score_navigation);
             }
             out
         };
@@ -5479,11 +5483,15 @@ pub fn project_fleet_gap_dots(
     }
 }
 
-/// Sync only the slices marked dirty in `dirty` from `src` into `dst`, avoiding deep-cloning
+/// Sync only the slices marked dirty by dispatch from `src` into `dst`, avoiding deep-cloning
 /// large untouched slices (`fleet`, `strata`, `history`, etc.) on 1 Hz `ClockTick`s.
-fn sync_dirty_slices(dst: &mut ViewModelSnapshot, src: &ViewModelSnapshot, dirty: DirtySlices) {
-    dst.revision = src.revision;
-    dst.slice_revs = src.slice_revs;
+fn sync_dirty_slices(
+    dst: &mut ViewModelSnapshot,
+    src: &ViewModelSnapshot,
+    output: &hpm_app_core::DispatchOutput,
+    score_navigation: bool,
+) {
+    let dirty = output.dirty;
     if dirty.contains(DirtySlices::REVIEW) {
         dst.review.clone_from(&src.review);
     }
@@ -5499,7 +5507,26 @@ fn sync_dirty_slices(dst: &mut ViewModelSnapshot, src: &ViewModelSnapshot, dirty
     if dirty.contains(DirtySlices::HISTORY) {
         dst.history.clone_from(&src.history);
     }
-    if dirty.contains(DirtySlices::SCORE) {
+    // Navigation changes only the caret and (on a move) possibly completions.
+    // A skipped dispatch or a saturated revision makes the previous state ambiguous.
+    if score_navigation
+        && dirty.mask == DirtySlices::SCORE
+        && output.effects.is_empty()
+        && src.revision != u64::MAX
+        && dst.revision.checked_add(1) == Some(src.revision)
+        && dst.slice_revs.score_rev.checked_add(1) == Some(src.slice_revs.score_rev)
+        && dst.score.document_version == src.score.document_version
+        && dst.score.file_path == src.score.file_path
+        && dst.score.analysis.source_blake3_hex == src.score.analysis.source_blake3_hex
+    {
+        dst.score.cursor_utf16 = src.score.cursor_utf16;
+        if dst.score.analysis.completions != src.score.analysis.completions {
+            dst.score
+                .analysis
+                .completions
+                .clone_from(&src.score.analysis.completions);
+        }
+    } else if dirty.contains(DirtySlices::SCORE) {
         dst.score.clone_from(&src.score);
     }
     if dirty.contains(DirtySlices::SENTINEL) {
@@ -5514,6 +5541,8 @@ fn sync_dirty_slices(dst: &mut ViewModelSnapshot, src: &ViewModelSnapshot, dirty
     if dirty.contains(DirtySlices::SHELL) {
         sync_shell_slice(&mut dst.shell, &src.shell);
     }
+    dst.revision = src.revision;
+    dst.slice_revs = src.slice_revs;
 }
 
 /// Zero-allocation in-place sync for [`hpm_app_core::ShellSlice`]: copies scalar fields directly
@@ -5942,6 +5971,119 @@ fn sanitize_id_segment(raw: &str) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod score_sync_tests {
+    use hpm_app_core::{DispatchOutput, ViewModelSnapshot};
+
+    use super::{
+        AppCommand, AppCore, AppEffect, DirtySlices, HpmDesktopApp, TestHarnessConfig,
+        sync_dirty_slices,
+    };
+
+    fn dispatch_and_compare(app: &mut HpmDesktopApp, cmd: AppCommand) {
+        let mut full = app.snapshot.clone();
+        let _ = app.dispatch_core(cmd);
+        let core = app.core.lock();
+        let src = core.snapshot();
+        let out = DispatchOutput {
+            dirty: app.last_dirty,
+            effects: Vec::new(),
+            revision: src.revision,
+        };
+        sync_dirty_slices(&mut full, src, &out, false);
+        assert_eq!(app.snapshot, full);
+        assert_eq!(app.snapshot.score, src.score);
+    }
+
+    #[test]
+    fn navigation_and_edits_match_full_snapshots() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        let source = "position \"p\" {\n  \n}\n# 🧊 notes\n";
+        let edit = AppCommand::EditHclBuffer {
+            buffer: source.to_owned(),
+            cursor_utf16: 0,
+        };
+        dispatch_and_compare(&mut app, edit.clone());
+        assert_ne!(app.snapshot.score.analysis.diagnostics, []);
+        let diagnostics = app.snapshot.score.analysis.diagnostics.as_ptr();
+        let top_level = app.snapshot.score.analysis.completions.clone();
+        let in_block = AppCommand::MoveHclCursor {
+            cursor_utf16: "position \"p\" {\n  ".len(),
+        };
+        dispatch_and_compare(&mut app, in_block.clone());
+        assert_ne!(app.snapshot.score.analysis.completions, top_level);
+        for cmd in [
+            in_block, // no-op
+            AppCommand::MoveHclCursor {
+                cursor_utf16: source.encode_utf16().count() - 1,
+            },
+            AppCommand::SelectHistoryPoint { index: Some(1) },
+            AppCommand::FocusScoreLine { line: 2 },
+            AppCommand::FocusScoreLine { line: u32::MAX },
+            AppCommand::FocusScoreLine { line: 0 },
+        ] {
+            dispatch_and_compare(&mut app, cmd);
+            assert_eq!(
+                app.snapshot.score.analysis.diagnostics.as_ptr(),
+                diagnostics
+            );
+        }
+        dispatch_and_compare(&mut app, edit); // Same text still advances the document version.
+        dispatch_and_compare(
+            &mut app,
+            AppCommand::EditHclBuffer {
+                buffer: hpm_app_core::fixtures::SAMPLE_HCL_STRATEGY.to_owned(),
+                cursor_utf16: 0,
+            },
+        );
+        assert_eq!(app.snapshot.score.analysis.diagnostics, []);
+        dispatch_and_compare(&mut app, AppCommand::FocusScoreLine { line: 3 });
+        dispatch_and_compare(&mut app, AppCommand::ExitDemoMode);
+    }
+
+    #[test]
+    fn stale_or_unexpected_dispatch_restores_the_full_score() {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let _ = core.dispatch(AppCommand::EditHclBuffer {
+            buffer: "position \"p\" {}".to_owned(),
+            cursor_utf16: 0,
+        });
+        let mut before = core.snapshot().clone();
+        let out = core.dispatch(AppCommand::FocusScoreLine { line: 2 });
+        let src = core.snapshot();
+        assert_ne!(src.score.analysis.diagnostics, []);
+        // Only a full copy can repair the missing diagnostics.
+        before.score.analysis.diagnostics.clear();
+        let check = |invalidate: fn(&mut ViewModelSnapshot, &mut DispatchOutput)| {
+            let mut dst = before.clone();
+            let mut output = out.clone();
+            invalidate(&mut dst, &mut output);
+            sync_dirty_slices(&mut dst, src, &output, true);
+            assert_eq!(&dst, src);
+        };
+        check(|dst, _| dst.revision = 0);
+        check(|dst, _| dst.slice_revs.score_rev = 0);
+        check(|dst, _| dst.score.document_version = 0);
+        check(|dst, _| dst.score.file_path.clear());
+        check(|dst, _| dst.score.analysis.source_blake3_hex.clear());
+        check(|_, out| {
+            out.effects
+                .push(AppEffect::CancelRequest { request_seq: 1 });
+        });
+        check(|_, out| out.dirty.mark(DirtySlices::HISTORY));
+
+        let mut saturated = src.clone();
+        saturated.revision = u64::MAX;
+        before.revision = u64::MAX - 1;
+        let out = DispatchOutput {
+            revision: u64::MAX,
+            ..out
+        };
+        sync_dirty_slices(&mut before, &saturated, &out, true);
+        assert_eq!(before, saturated);
+    }
 }
 
 #[cfg(test)]
