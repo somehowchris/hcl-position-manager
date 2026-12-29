@@ -1254,6 +1254,7 @@ fn format_fleet_row_view(
 pub(crate) fn apply_fleet_filter_in_place(
     fleet: &mut FleetSlice,
     hidden_rows: &mut Vec<FleetRowView>,
+    filter_only: &mut bool,
     search_query: String,
     chain_filter: Option<String>,
     sort_by: FleetSortBy,
@@ -1303,6 +1304,10 @@ pub(crate) fn apply_fleet_filter_in_place(
 
     if rows_mutated || sort_changed {
         sort_fleet_rows(&mut fleet.rows, sort_by);
+    } else {
+        // Equal-sized results can exchange rows. Only this branch guarantees
+        // the visible vector was untouched, including the order of sort ties.
+        *filter_only = true;
     }
 
     fleet.search_query = search_query;

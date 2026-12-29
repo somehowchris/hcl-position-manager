@@ -57,6 +57,9 @@ use crate::backend::{
 };
 use crate::journal;
 
+#[cfg(test)]
+mod fleet_filter_tests;
+
 /// Synthetic deterministic initiator transport key for offline `HPM-LINK/1` DEMO preview sessions
 /// ONLY (never used in Live/Unconfigured/WatchOnly mode; strictly transport auth, 0 EVM keys!).
 const DEMO_INITIATOR_PK: [u8; 32] = [0x2A; 32];
@@ -1477,13 +1480,28 @@ impl HpmDesktopApp {
         let prev_review_sig = review_a11y_signature(&self.snapshot.review);
         let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
 
-        let output = {
+        let (output, reused_fleet) = 'sync: {
             let mut guard = self.core.lock();
-            let out = guard.dispatch(cmd);
+            let (out, filter_only_from) = guard.dispatch_with_fleet_filter_delta(cmd);
+            // The core observed no moves or sort. Reuse only a current live
+            // projection, leaving the frozen view and stale caches to normal sync.
+            if filter_only_from == Some(self.snapshot.slice_revs.fleet_rev)
+                && out.dirty.mask == DirtySlices::FLEET
+                && !self.fleet_still_water_frozen
+                && self.cached_fleet_gap_projection().is_some()
+            {
+                let src = guard.snapshot();
+                let fleet = &mut self.snapshot.fleet;
+                fleet.search_query.clone_from(&src.fleet.search_query);
+                fleet.chain_filter.clone_from(&src.fleet.chain_filter);
+                self.snapshot.revision = src.revision;
+                self.snapshot.slice_revs = src.slice_revs;
+                break 'sync (out, true);
+            }
             if !out.dirty.is_empty() {
                 sync_dirty_slices(&mut self.snapshot, guard.snapshot(), out.dirty);
             }
-            out
+            (out, false)
         };
         self.last_dirty = output.dirty;
         if output.dirty.contains(DirtySlices::STRATA) {
@@ -1512,7 +1530,9 @@ impl HpmDesktopApp {
         {
             self.all_known_chains = extract_sorted_chains(&self.snapshot.fleet.rows);
         }
-        if fleet_dirty && !self.fleet_still_water_frozen {
+        if reused_fleet {
+            self.fleet_gap_cached_rev = self.snapshot.slice_revs.fleet_rev;
+        } else if fleet_dirty && !self.fleet_still_water_frozen {
             self.refresh_fleet_gap_dots_cache();
         }
         // Invalidate Hold-to-Arm if bound `(execution_id, approval_digest)` changed or gate disarmed.
