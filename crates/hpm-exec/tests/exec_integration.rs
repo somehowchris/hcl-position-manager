@@ -169,11 +169,36 @@ fn sample_raw_bundle(
     }
 }
 
+const MINIMAL_TEST_MANIFEST_JSON: &str = r#"{
+  "schema_version": "1.0.0",
+  "hash_algorithm": "sha256",
+  "codehash_algorithm": "keccak256",
+  "verification_policy": "minimal_exec_integration_test_manifest",
+  "verified_blocks": {},
+  "standards": [],
+  "contracts": []
+}"#;
+
+fn cached_deterministic_signer(seed_byte: u8) -> Result<&'static ExecutionSigner, ExecError> {
+    static CACHE: [OnceLock<ExecutionSigner>; 256] = [const { OnceLock::new() }; 256];
+    let normalized = seed_byte.max(1);
+    let slot = CACHE
+        .get(usize::from(normalized))
+        .ok_or(ExecError::SignerError(Cow::Borrowed(
+            "seed out of deterministic cache range",
+        )))?;
+    if let Some(existing) = slot.get() {
+        return Ok(existing);
+    }
+    let created = deterministic_signer(normalized)?;
+    Ok(slot.get_or_init(|| created))
+}
+
 fn test_registry() -> Result<&'static ContractRegistry, String> {
     static REGISTRY: OnceLock<Result<ContractRegistry, String>> = OnceLock::new();
     let res = REGISTRY.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&dir).map_err(|e| format!("load registry: {e}"))
+        ContractRegistry::from_in_memory(MINIMAL_TEST_MANIFEST_JSON, &BTreeMap::new())
+            .map_err(|e| format!("load minimal test registry: {e}"))
     });
     res.as_ref().map_err(Clone::clone)
 }
@@ -1044,7 +1069,7 @@ async fn setup_live_wave1_claim(
     })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn pre_broadcast_gate_enforces_wave1_store_backed_submission_claims() {
     let dir = TempDir::new().expect("create tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -1143,7 +1168,7 @@ async fn pre_broadcast_gate_enforces_wave1_store_backed_submission_claims() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn b1_boundary_gate_rejects_erc20_calldata_debit_exceeding_approved_spend() {
     let dir = TempDir::new().expect("create tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -1236,7 +1261,7 @@ async fn b1_boundary_gate_rejects_erc20_calldata_debit_exceeding_approved_spend(
     assert_eq!(ticket.execution_id(), exec_id);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn broadcaster_rejects_dry_run_and_missing_cert_before_rpc() {
     let dir = TempDir::new().expect("create tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -1352,7 +1377,7 @@ async fn submit_and_verify_ambiguous_send(
     .map_err(|err| err.to_string())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn broadcaster_journals_before_send_blocks_duplicate_nonce_recovers_and_handles_reorg() {
     let dir = TempDir::new().expect("create tempdir");
     let db_path = dir.path().join("exec_journal.redb");
@@ -1465,7 +1490,7 @@ async fn broadcaster_journals_before_send_blocks_duplicate_nonce_recovers_and_ha
     assert_eq!(lease.status, LeaseStatus::Active, "reorg re-locks lease");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn reconciliation_persists_reverted_status_and_rejects_mismatched_receipt_identity() {
     let dir = TempDir::new().expect("create tempdir");
     let db_path = dir.path().join("reconcile_revert.redb");
@@ -1564,7 +1589,7 @@ async fn reconciliation_persists_reverted_status_and_rejects_mismatched_receipt_
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn superseded_journal_entry_cannot_clobber_newer_nonce_lease() {
     let dir = TempDir::new().expect("create tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -1666,7 +1691,7 @@ async fn superseded_journal_entry_cannot_clobber_newer_nonce_lease() {
     assert_eq!(lease.status, LeaseStatus::Active, "lease remains Active");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn external_unsigned_wallet_export_and_tampered_signed_tx_rejection() {
     let dir = TempDir::new().expect("create tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -1773,7 +1798,7 @@ async fn external_unsigned_wallet_export_and_tampered_signed_tx_rejection() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[expect(
     clippy::too_many_lines,
     reason = "tests maxFee, priorityFee, self-replacement, and exact 12.5% boundary checks"
@@ -1955,7 +1980,7 @@ fn sample_two_tx_bundle(
     clippy::too_many_lines,
     reason = "verifies SystemWallClock, near-expiry safety margin, and chunk-boundary M1 rollovers end-to-end"
 )]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn m1_broadcaster_enforces_system_wall_clock_and_mid_bundle_expiry() {
     let dir = TempDir::new().expect("create tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -2091,7 +2116,7 @@ async fn m1_broadcaster_enforces_system_wall_clock_and_mid_bundle_expiry() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn m3_crash_before_send_resumes_persisted_raw_tx_without_stranding_nonce() {
     let dir = TempDir::new().expect("create tempdir");
     let db_path = dir.path().join("m3_resume.redb");
@@ -2364,7 +2389,7 @@ async fn verify_fresh_wave1_resume_succeeds(
     Ok(resumed.nonce)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r2_b1_recovery_enforces_persisted_deadlines_and_live_saga_claim() {
     let dir = TempDir::new().expect("tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -2468,7 +2493,7 @@ async fn r2_b1_recovery_enforces_persisted_deadlines_and_live_saga_claim() {
     assert_eq!(nonce, 18);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r2_b2_submission_claim_serialized_against_custody_hold_and_binds_outcome_digest() {
     let dir = TempDir::new().expect("tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -2633,7 +2658,7 @@ async fn assert_reverted_second_tx_blocks_settlement(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r2_m1_multi_envelope_settlement_rejects_partial_or_reverted_bundle() {
     let dir = TempDir::new().expect("tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -2718,7 +2743,7 @@ async fn r2_m1_multi_envelope_settlement_rejects_partial_or_reverted_bundle() {
     fx.store.verify_store_invariants().expect("invariants pass");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r2_m10_legacy_pending_journal_entry_backfills_only_with_authorized_matching_bytes() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("r2_m10_legacy.redb");
@@ -2918,7 +2943,7 @@ fn write_legacy_v1_broadcast_or_confirmed_entry_to_redb(
     write_txn.commit().map_err(|e| e.to_string())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r3_b2_bound_claim_refuses_release_and_rejects_concurrent_acquisition() {
     let dir = TempDir::new().expect("tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -3046,7 +3071,7 @@ fn seed_legacy_two_tx_wave1_rows(
     ))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r3_m10_legacy_broadcast_and_confirmed_wave1_backfill_settles_without_rebroadcast() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("r3_m10_j.redb");
@@ -3190,7 +3215,7 @@ fn assert_unrelated_signed_tx_rejected_by_claim_bind(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r4_m1_journal_precedes_claim_binding_and_unbound_resume_fails_closed() {
     let dir = TempDir::new().expect("tempdir");
     let state = Arc::new(MockRpcState::default());
@@ -3289,7 +3314,7 @@ async fn r4_m1_journal_precedes_claim_binding_and_unbound_resume_fails_closed() 
     assert_eq!(live_bound.bound_tx_hashes.len(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r4_m6_rejected_legacy_broadcast_backfill_leaves_saga_store_unmutated() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("r4_m6_j.redb");
@@ -3465,7 +3490,7 @@ async fn seed_crash_between_journal_and_bind(
     Ok(sid)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r5_m1_true_restart_drops_claim_handle_and_resumes_via_recovery_bundle() {
     let dir = TempDir::new().expect("tempdir");
     let journal_path = dir.path().join("r5_m1_journal.redb");
@@ -3667,7 +3692,7 @@ async fn assert_concurrent_replaced_backfill_race_is_atomic(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r5_m5_replaced_legacy_row_rejected_atomically_with_zero_saga_mutation() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("r5_m5_replaced_j.redb");
@@ -3770,7 +3795,7 @@ async fn r5_m5_replaced_legacy_row_rejected_atomically_with_zero_saga_mutation()
     .expect("concurrent race serialized atomically");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r6_m1_consumed_nonce_before_recovery_bind_leaves_claim_unbound_and_recoverable() {
     let dir = TempDir::new().expect("tempdir");
     let journal_path = dir.path().join("r6_m1_journal.redb");
@@ -4126,7 +4151,7 @@ fn assert_missing_second_boundary_backfill_leaves_b0_unbound(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r6_m2_multi_boundary_legacy_backfill_and_batch_bind_leave_zero_partial_commits() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("r6_m2_journal.redb");
@@ -4399,7 +4424,7 @@ async fn seed_mixed_state_two_boundary_recovery(
     Ok((crash_fx_a.saga_id, saga_b, vec![s1_0.tx_hash, s1_1.tx_hash]))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn r6_m2_mixed_state_recovery_conflicting_bound_claim_aborts_and_leaves_unbound_recoverable()
 {
     let dir = TempDir::new().expect("tempdir");
@@ -4502,11 +4527,106 @@ async fn r6_m2_mixed_state_recovery_conflicting_bound_claim_aborts_and_leaves_un
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared property assertion helper invoked by per-chain EIP-1559 proptest shards"
+)]
+fn assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+    chain: Chain,
+    seed: u8,
+    nonce: u64,
+    value_lo: u64,
+    priority_fee: u64,
+    fee_delta: u64,
+    gas_limit: u64,
+    calldata: Vec<u8>,
+    flip_pos: usize,
+) -> Result<(), TestCaseError> {
+    let key_signer = cached_deterministic_signer(seed)
+        .map_err(|err| TestCaseError::fail(format!("signer: {err}")))?;
+    let max_priority = u128::from(priority_fee);
+    let max_fee = max_priority.saturating_add(u128::from(fee_delta));
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: max_fee,
+        max_priority_fee_per_gas: max_priority,
+        gas_limit,
+    };
+    let sealed = SealedTxEnvelope {
+        to: address!("000000000000000000000000000000000000c0de"),
+        value: U256::from(value_lo),
+        nonce,
+        data: Bytes::from(calldata),
+    };
+
+    let signed = sign_sealed_tx_to_raw_rlp(key_signer, chain, &sealed, fees)
+        .map_err(|err| TestCaseError::fail(format!("valid EIP-1559 signing failed: {err}")))?;
+    let signed_eoa = sign_eoa_tx_to_raw_rlp(key_signer, &signed.tx)
+        .map_err(|err| TestCaseError::fail(format!("direct EOA signing failed: {err}")))?;
+    prop_assert_eq!(&signed.raw_eip2718, &signed_eoa.raw_eip2718);
+
+    let hash = verify_signed_tx_matches_sealed(
+        &signed.raw_eip2718,
+        0,
+        chain,
+        key_signer.address(),
+        &sealed,
+        fees,
+    )
+    .map_err(|err| TestCaseError::fail(format!("unmodified signed tx failed verify: {err}")))?;
+    prop_assert_eq!(hash, signed.tx_hash);
+
+    let mut mutated = signed.raw_eip2718.to_vec();
+    let idx = flip_pos % mutated.len();
+    if let Some(byte) = mutated.get_mut(idx) {
+        *byte ^= 0x01;
+    }
+    let tampered_res =
+        verify_signed_tx_matches_sealed(&mutated, 0, chain, key_signer.address(), &sealed, fees);
+    prop_assert!(
+        tampered_res.is_err(),
+        "single-bit flip at offset {idx} MUST be rejected fail-closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn cached_deterministic_signer_matches_fresh_signer_across_boundary_seeds() {
+    let sealed = SealedTxEnvelope {
+        to: address!("000000000000000000000000000000000000c0de"),
+        value: U256::from(123_456u64),
+        nonce: 7,
+        data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+    };
+    let fees = Eip1559FeeParams {
+        max_fee_per_gas: 20_000_000_000,
+        max_priority_fee_per_gas: 1_500_000_000,
+        gas_limit: 100_000,
+    };
+    for seed in [0u8, 1, 42, 125, 126, 250, 255] {
+        let fresh = deterministic_signer(seed).expect("fresh signer");
+        let cached_first = cached_deterministic_signer(seed).expect("cached signer 1");
+        let cached_second = cached_deterministic_signer(seed).expect("cached signer 2");
+        assert!(std::ptr::eq(cached_first, cached_second));
+        assert_eq!(fresh.address(), cached_first.address());
+        let tx_fresh =
+            sign_sealed_tx_to_raw_rlp(&fresh, Chain::Base, &sealed, fees).expect("sign with fresh");
+        let tx_cached = sign_sealed_tx_to_raw_rlp(cached_first, Chain::Base, &sealed, fees)
+            .expect("sign with cached");
+        assert_eq!(tx_fresh.raw_eip2718, tx_cached.raw_eip2718);
+        assert_eq!(tx_fresh.tx_hash, tx_cached.tx_hash);
+    }
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
     #[test]
-    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
-        seed in 1u8..=250u8,
-        chain_idx in 0usize..4usize,
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection_mainnet_lo(
+        seed in 1u8..=125u8,
         nonce in 0u64..100_000u64,
         value_lo in 0u64..1_000_000_000u64,
         priority_fee in 0u64..10_000_000_000u64,
@@ -4515,56 +4635,193 @@ proptest! {
         calldata in prop::collection::vec(any::<u8>(), 0..96),
         flip_pos in 0usize..256usize,
     ) {
-        let chain = Chain::ALL.get(chain_idx).copied().unwrap_or(Chain::Base);
-        let signer = deterministic_signer(seed).expect("signer");
-        let max_priority = u128::from(priority_fee);
-        let max_fee = max_priority.saturating_add(u128::from(fee_delta));
-        let fees = Eip1559FeeParams {
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: max_priority,
-            gas_limit,
-        };
-        let sealed = SealedTxEnvelope {
-            to: address!("000000000000000000000000000000000000c0de"),
-            value: U256::from(value_lo),
+        assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+            Chain::EthereumMainnet,
+            seed,
             nonce,
-            data: Bytes::from(calldata),
-        };
-
-        let signed = sign_sealed_tx_to_raw_rlp(&signer, chain, &sealed, fees)
-            .expect("valid EIP-1559 signing succeeds");
-        let signed_eoa = sign_eoa_tx_to_raw_rlp(&signer, &signed.tx)
-            .expect("direct EOA signing matches");
-        prop_assert_eq!(&signed.raw_eip2718, &signed_eoa.raw_eip2718);
-
-        let hash = verify_signed_tx_matches_sealed(
-            &signed.raw_eip2718,
-            0,
-            chain,
-            signer.address(),
-            &sealed,
-            fees,
-        ).expect("unmodified signed tx verifies cleanly");
-        prop_assert_eq!(hash, signed.tx_hash);
-
-        let mut mutated = signed.raw_eip2718.to_vec();
-        let idx = flip_pos % mutated.len();
-        if let Some(byte) = mutated.get_mut(idx) {
-            *byte ^= 0x01;
-        }
-        let tampered_res = verify_signed_tx_matches_sealed(
-            &mutated,
-            0,
-            chain,
-            signer.address(),
-            &sealed,
-            fees,
-        );
-        prop_assert!(
-            tampered_res.is_err(),
-            "single-bit flip at offset {idx} MUST be rejected fail-closed"
-        );
+            value_lo,
+            priority_fee,
+            fee_delta,
+            gas_limit,
+            calldata,
+            flip_pos,
+        )?;
     }
+
+    #[test]
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection_mainnet_hi(
+        seed in 126u8..=250u8,
+        nonce in 0u64..100_000u64,
+        value_lo in 0u64..1_000_000_000u64,
+        priority_fee in 0u64..10_000_000_000u64,
+        fee_delta in 0u64..50_000_000_000u64,
+        gas_limit in 21_000u64..5_000_000u64,
+        calldata in prop::collection::vec(any::<u8>(), 0..96),
+        flip_pos in 0usize..256usize,
+    ) {
+        assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+            Chain::EthereumMainnet,
+            seed,
+            nonce,
+            value_lo,
+            priority_fee,
+            fee_delta,
+            gas_limit,
+            calldata,
+            flip_pos,
+        )?;
+    }
+
+    #[test]
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection_optimism_lo(
+        seed in 1u8..=125u8,
+        nonce in 0u64..100_000u64,
+        value_lo in 0u64..1_000_000_000u64,
+        priority_fee in 0u64..10_000_000_000u64,
+        fee_delta in 0u64..50_000_000_000u64,
+        gas_limit in 21_000u64..5_000_000u64,
+        calldata in prop::collection::vec(any::<u8>(), 0..96),
+        flip_pos in 0usize..256usize,
+    ) {
+        assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+            Chain::Optimism,
+            seed,
+            nonce,
+            value_lo,
+            priority_fee,
+            fee_delta,
+            gas_limit,
+            calldata,
+            flip_pos,
+        )?;
+    }
+
+    #[test]
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection_optimism_hi(
+        seed in 126u8..=250u8,
+        nonce in 0u64..100_000u64,
+        value_lo in 0u64..1_000_000_000u64,
+        priority_fee in 0u64..10_000_000_000u64,
+        fee_delta in 0u64..50_000_000_000u64,
+        gas_limit in 21_000u64..5_000_000u64,
+        calldata in prop::collection::vec(any::<u8>(), 0..96),
+        flip_pos in 0usize..256usize,
+    ) {
+        assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+            Chain::Optimism,
+            seed,
+            nonce,
+            value_lo,
+            priority_fee,
+            fee_delta,
+            gas_limit,
+            calldata,
+            flip_pos,
+        )?;
+    }
+
+    #[test]
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection_base_lo(
+        seed in 1u8..=125u8,
+        nonce in 0u64..100_000u64,
+        value_lo in 0u64..1_000_000_000u64,
+        priority_fee in 0u64..10_000_000_000u64,
+        fee_delta in 0u64..50_000_000_000u64,
+        gas_limit in 21_000u64..5_000_000u64,
+        calldata in prop::collection::vec(any::<u8>(), 0..96),
+        flip_pos in 0usize..256usize,
+    ) {
+        assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+            Chain::Base,
+            seed,
+            nonce,
+            value_lo,
+            priority_fee,
+            fee_delta,
+            gas_limit,
+            calldata,
+            flip_pos,
+        )?;
+    }
+
+    #[test]
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection_base_hi(
+        seed in 126u8..=250u8,
+        nonce in 0u64..100_000u64,
+        value_lo in 0u64..1_000_000_000u64,
+        priority_fee in 0u64..10_000_000_000u64,
+        fee_delta in 0u64..50_000_000_000u64,
+        gas_limit in 21_000u64..5_000_000u64,
+        calldata in prop::collection::vec(any::<u8>(), 0..96),
+        flip_pos in 0usize..256usize,
+    ) {
+        assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+            Chain::Base,
+            seed,
+            nonce,
+            value_lo,
+            priority_fee,
+            fee_delta,
+            gas_limit,
+            calldata,
+            flip_pos,
+        )?;
+    }
+
+    #[test]
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection_arbitrum_lo(
+        seed in 1u8..=125u8,
+        nonce in 0u64..100_000u64,
+        value_lo in 0u64..1_000_000_000u64,
+        priority_fee in 0u64..10_000_000_000u64,
+        fee_delta in 0u64..50_000_000_000u64,
+        gas_limit in 21_000u64..5_000_000u64,
+        calldata in prop::collection::vec(any::<u8>(), 0..96),
+        flip_pos in 0usize..256usize,
+    ) {
+        assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+            Chain::ArbitrumOne,
+            seed,
+            nonce,
+            value_lo,
+            priority_fee,
+            fee_delta,
+            gas_limit,
+            calldata,
+            flip_pos,
+        )?;
+    }
+
+    #[test]
+    fn prop_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection_arbitrum_hi(
+        seed in 126u8..=250u8,
+        nonce in 0u64..100_000u64,
+        value_lo in 0u64..1_000_000_000u64,
+        priority_fee in 0u64..10_000_000_000u64,
+        fee_delta in 0u64..50_000_000_000u64,
+        gas_limit in 21_000u64..5_000_000u64,
+        calldata in prop::collection::vec(any::<u8>(), 0..96),
+        flip_pos in 0usize..256usize,
+    ) {
+        assert_eip1559_sign_decode_recover_roundtrip_and_bitflip_rejection(
+            Chain::ArbitrumOne,
+            seed,
+            nonce,
+            value_lo,
+            priority_fee,
+            fee_delta,
+            gas_limit,
+            calldata,
+            flip_pos,
+        )?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn prop_min_replacement_fee_bump_strictly_at_least_12_5_percent(
@@ -4824,7 +5081,7 @@ mod desired_state {
         format!("0x{}", hex::encode(signed.raw_eip2718()))
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn submit_executable_journals_one_row_with_the_signed_bytes_and_never_waits_for_a_receipt()
      {
         let run = V2Run::start(31).await;
@@ -4876,7 +5133,7 @@ mod desired_state {
         assert_eq!(run.state.send_calls.load(Ordering::SeqCst), 1, "{again}");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn submit_executable_refuses_unauthorised_bytes_a_stale_gate_and_an_expired_approval_before_journaling()
      {
         let run = V2Run::start(32).await;
@@ -4946,7 +5203,7 @@ mod desired_state {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn reprice_keeps_the_bytes_and_the_executable_id_within_the_ceiling() {
         let run = V2Run::start(33).await;
         let original = run.sign(V2_FEES);
@@ -5057,7 +5314,7 @@ mod desired_state {
         assert_eq!(lease.status, LeaseStatus::ReleasedConfirmed);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn cancel_submission_replaces_a_stuck_executable_once_the_approval_expired() {
         let run = V2Run::start(34).await;
         let original = run.sign(V2_FEES);
@@ -5157,7 +5414,7 @@ mod desired_state {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_held_reprice_never_replaces_a_sent_cancel() {
         let run = V2Run::start(38).await;
         let original = run.sign(V2_FEES);
@@ -5229,7 +5486,7 @@ mod desired_state {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn crash_between_reserve_and_send_resumes_from_the_journaled_bytes() {
         let mut run = V2Run::start(36).await;
         let signed = run.sign(V2_FEES);
@@ -5310,7 +5567,7 @@ mod desired_state {
         assert_eq!(resumed.tx_hash, cancel.tx_hash());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn migrated_v2_pending_row_still_resumes() {
         let dir = TempDir::new().expect("tempdir");
         let db_path = dir.path().join("v2.redb");
@@ -5399,7 +5656,7 @@ mod desired_state {
         assert_eq!(resumed.tx_hash, migrated.raw_tx_digest);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn reconcile_refuses_a_removed_or_foreign_receipt_log() {
         let run = V2Run::start(38).await;
         let signed = run.sign(V2_FEES);
@@ -5439,7 +5696,7 @@ mod desired_state {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_superseded_attempt_confirmed_then_reorged_is_confirmed_again() {
         let run = V2Run::start(39).await;
         let original = run.sign(V2_FEES);
@@ -5525,7 +5782,7 @@ mod desired_state {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn w3_resume_pending_broadcast_checks_superseded_attempt_receipts() {
         let run = V2Run::start(41).await;
         let original = run.sign(V2_FEES);
@@ -5572,7 +5829,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "covers reorg recovery via rebroadcast and fee-bumped replacement with active lease retention"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn w3_rebroadcast_and_replace_unconfirmed_entry_recovers_reorged_tx() {
         let dir = TempDir::new().expect("tempdir");
         let state = Arc::new(MockRpcState::default());
@@ -5703,7 +5960,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "Wave-5 regression test covering to/value/input/gas/ceiling/expiry binding before mutation or RPC send"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn w5_replace_unconfirmed_entry_rejects_payload_tampering_ceiling_and_expiry_before_send()
     {
         let dir = TempDir::new().expect("tempdir");
@@ -5914,7 +6171,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "Wave-5 regression test covering RPC failure recovery, active lease preservation, retry, and race-win confirmation"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn w5_replace_unconfirmed_entry_rpc_failure_keeps_pending_state_and_active_lease() {
         let dir = TempDir::new().expect("tempdir");
         let state = Arc::new(MockRpcState::default());
@@ -6094,7 +6351,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "Wave-6 P0 #4 regression test covering persisted approved_fee_ceiling, min(journal, caller) enforcement, and legacy fail-closed"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn w6_persisted_fee_ceiling_bounds_replacement_and_fails_closed_on_legacy_rows() {
         let dir = TempDir::new().expect("tempdir");
         let state = Arc::new(MockRpcState::default());
@@ -6327,7 +6584,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "Wave-6 P1 regression test covering Wave 1+ fee-bump claim binding, tamper rejection, and settlement"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn w6_wave1_fee_bump_replacement_binds_claim_and_settles_while_rejecting_tampered_payload()
      {
         let dir = TempDir::new().expect("tempdir");
@@ -6510,7 +6767,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "Wave-7 P1 regression test covering crash between Wave-1 journal fee-bump staging and saga binding across resume and replace retry"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn w7_wave1_fee_bump_crash_between_journal_stage_and_saga_bind_recovers_cleanly() {
         let dir = TempDir::new().expect("tempdir");
         let state = Arc::new(MockRpcState::default());
@@ -7053,7 +7310,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "verifies atomic rollback, batch confirmation, lease release, pending-index sync, and idempotency"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn mark_confirmed_batch_is_atomic_idempotent_and_syncs_pending_index() {
         let dir = TempDir::new().expect("tempdir");
         let state = Arc::new(BatchMockRpcState::default());
@@ -7202,7 +7459,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "exercises pending nonce deduplication plus all 6 mixed reconciliation outcomes in one bundle"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn reconcile_execution_batch_deduplicates_sender_nonces_and_handles_mixed_states() {
         let dir = TempDir::new().expect("tempdir");
         let state = Arc::new(BatchMockRpcState::default());
@@ -7410,7 +7667,7 @@ mod desired_state {
         clippy::too_many_lines,
         reason = "end-to-end Wave-1 post-async settlement test proving 2-RTT single-probe execution and R3-M1 enforcement"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn verify_and_settle_post_async_saga_uses_single_batched_probe_and_enforces_r3_m1() {
         let dir = TempDir::new().expect("tempdir");
         let state = Arc::new(BatchMockRpcState::default());
@@ -7903,7 +8160,7 @@ mod wave3_batch_broadcast_tests {
         bundle
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn partial_batch_broadcast_persists_succeeded_and_leaves_failed_pending_with_zero_retry()
     {
         let dir = TempDir::new().expect("tempdir");
@@ -8012,7 +8269,7 @@ mod wave3_batch_broadcast_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn ambiguous_http_failure_never_resends_and_leaves_all_rows_pending() {
         let dir = TempDir::new().expect("tempdir");
         let mock_state = Arc::new(BatchBroadcastMockState::default());
@@ -8069,7 +8326,7 @@ mod wave3_batch_broadcast_tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn batch_rpc_hash_mismatch_leaves_mismatched_tx_pending_while_committing_valid_siblings()
     {
         let dir = TempDir::new().expect("tempdir");
@@ -8135,7 +8392,7 @@ mod wave3_batch_broadcast_tests {
         clippy::too_many_lines,
         reason = "verifies KeystoreSigner::sign_bundle_envelopes, SecretFile passphrase, RFC 6979 parity, and batched broadcast end-to-end"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn keystore_file_multi_tx_bundle_parity_and_secret_file_support() {
         let dir = TempDir::new().expect("tempdir");
         let ks_path = dir.path().join("bundle_keystore.json");
@@ -8251,7 +8508,7 @@ mod wave3_batch_broadcast_tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn single_tx_bundle_uses_single_json_rpc_object_and_preserves_exact_receipt_parity() {
         let dir = TempDir::new().expect("tempdir");
         let mock_state = Arc::new(BatchBroadcastMockState::default());
@@ -8308,7 +8565,7 @@ mod wave3_batch_broadcast_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn mark_broadcasted_batch_atomic_commit_idempotency_and_rollback_on_mismatch() {
         let dir = TempDir::new().expect("tempdir");
         let mock_state = Arc::new(BatchBroadcastMockState::default());
@@ -8402,7 +8659,7 @@ mod wave3_batch_broadcast_tests {
         clippy::too_many_lines,
         reason = "verifies HTTP 400 and JSON-RPC -32600 non-batch gateways, cached fallback, and ErpcClient capability inheritance"
     )]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn non_batch_gateway_http_400_and_rpc_32600_fall_back_to_singletons_without_retrying_txs()
     {
         let now = 1_764_370_500;
@@ -8546,7 +8803,7 @@ mod wave3_batch_broadcast_tests {
         assert!(!mock_state.saw_send_array_payload.load(Ordering::SeqCst));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn batch_capable_gateway_caches_supported_and_uses_one_http_batch_on_subsequent_bundles()
     {
         let dir = TempDir::new().expect("tempdir");
