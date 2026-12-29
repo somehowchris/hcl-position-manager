@@ -15,11 +15,19 @@ use super::{
 };
 
 impl LiveWire {
-    pub(super) fn payload(&self, mut reply: Value) -> String {
+    pub(super) fn http_response(&self, request: &Value, mut reply: Value) -> String {
         if let Some(edit) = self.edit {
             edit(&mut reply);
         }
-        reply.to_string()
+        let payload = reply.to_string();
+        let status = self
+            .status
+            .filter(|_| request.is_array())
+            .unwrap_or("200 OK");
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+            payload.len()
+        )
     }
 
     pub(super) async fn record(&self, request: &Value, bypass: Option<&str>) {

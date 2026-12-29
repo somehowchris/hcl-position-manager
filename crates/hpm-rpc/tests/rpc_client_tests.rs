@@ -4488,16 +4488,7 @@ async fn handle_batch_fault_connection(
                 }
             },
         );
-        let payload = state.live.payload(resp_json);
-        let status = state
-            .live
-            .status
-            .filter(|_| req.is_array())
-            .unwrap_or("200 OK");
-        let http = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
-            payload.len()
-        );
+        let http = state.live.http_response(&req, resp_json);
         if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
             return;
         }
