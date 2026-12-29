@@ -531,6 +531,27 @@ pub struct AnalyzeWalletHistoryRequest {
     pub max_stale_blocks: Option<u64>,
 }
 
+impl AnalyzeWalletHistoryRequest {
+    fn validate(&self) -> Result<(), RuntimeError> {
+        if self.discovery.owner.is_zero() || self.history.owner.is_zero() {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "wallet owner address must be non-zero",
+            )));
+        }
+        if self.discovery.owner != self.history.owner {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "discovery.owner and history.owner must match",
+            )));
+        }
+        if self.discovery.chain != self.history.chain {
+            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
+                "discovery.chain and history.chain must match",
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Complete generalized arbitrary-wallet historical analytics bundle emitted by
 /// [`HpmRuntime::analyze_wallet_history`].
 #[derive(Clone, Debug)]
@@ -1775,6 +1796,7 @@ impl HpmRuntime {
         &self,
         req: &AnalyzeWalletHistoryRequest,
     ) -> Result<WalletAnalyticsBundle, RuntimeError> {
+        req.validate()?;
         let erpc = self
             .erpc
             .as_deref()
@@ -1794,21 +1816,7 @@ impl HpmRuntime {
         req: &AnalyzeWalletHistoryRequest,
         mark: PruningMark,
     ) -> Result<WalletAnalyticsBundle, RuntimeError> {
-        if req.discovery.owner.is_zero() || req.history.owner.is_zero() {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "wallet owner address must be non-zero",
-            )));
-        }
-        if req.discovery.owner != req.history.owner {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "discovery.owner and history.owner must match",
-            )));
-        }
-        if req.discovery.chain != req.history.chain {
-            return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
-                "discovery.chain and history.chain must match",
-            )));
-        }
+        req.validate()?;
 
         let erpc = self
             .erpc
@@ -2187,9 +2195,9 @@ const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option
     }
 }
 
-/// What to put before the other warnings of an analysis if the node reported states as pruned that it
-/// needed. Prices, balances and positions are missing in that case, and some of them leave no other
-/// trace.
+/// The first warning of an analysis if the node reported states as pruned that it needed.
+///
+/// Prices, balances and positions are missing in that case, and some of them leave no other trace.
 ///
 /// # Errors
 ///

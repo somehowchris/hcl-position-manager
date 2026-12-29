@@ -233,12 +233,18 @@ impl Pruning {
 /// How a node, or a gateway for all of its nodes, replied to one question of a survey.
 enum Reply {
     HasState,
-    /// All of them lack the state. Holds how many, if the reply tells.
-    Lacks(Option<u32>),
-    /// At least one of this many nodes gave no answer.
-    Silent(u32),
-    /// Nor did the endpoint.
+    /// Some lack the state and none is known to have it.
+    Lacks(Option<Nodes>),
+    /// None replied, nor did the endpoint.
     NoAnswer,
+}
+
+/// Counts in a reply by a gateway.
+#[derive(Clone, Copy)]
+struct Nodes {
+    lacking: u32,
+    /// Those and the ones that gave no answer.
+    asked: u32,
 }
 
 /// Why a state does not count as pruned.
@@ -307,8 +313,11 @@ impl ErpcClient {
         Ok(Endpoint::Gateway(lacking))
     }
 
-    /// Asks for the balances of [`QUESTIONS`] or more accounts at `header`. Returns how many nodes lack its
-    /// state, if the endpoint tells. Fails as soon as one has it or gave no answer.
+    /// Asks for the balances of [`QUESTIONS`] or more accounts at `header`. Returns how many nodes
+    /// lack its state, if the endpoint tells. Fails if one has it or never gave an answer.
+    ///
+    /// A gateway may hold back single requests to a node because of its rate limits. The node then
+    /// answers other questions.
     ///
     /// The accounts are random, since eRPC sends equal requests only once and caches results.
     ///
@@ -339,6 +348,7 @@ impl ErpcClient {
             })
             .buffer_unordered(QUESTIONS_AT_ONCE);
         let mut lacking = None;
+        let mut asked = 0;
         while let Some(reply) = replies.next().await {
             match reply {
                 Reply::HasState => {
@@ -347,13 +357,17 @@ impl ErpcClient {
                     found.is_mixed = true;
                     return Err(Doubt::MayExist);
                 }
-                Reply::Silent(nodes) => {
-                    pruning.note_silence(header.chain, nodes).await;
-                    return Err(Doubt::MayExist);
-                }
                 Reply::NoAnswer => return Err(Doubt::NoAnswer),
-                Reply::Lacks(nodes) => lacking = lacking.max(nodes),
+                Reply::Lacks(None) => {}
+                Reply::Lacks(Some(nodes)) => {
+                    lacking = lacking.max(Some(nodes.lacking));
+                    asked = asked.max(nodes.asked);
+                }
             }
+        }
+        if asked > lacking.unwrap_or(0) {
+            pruning.note_silence(header.chain, asked).await;
+            return Err(Doubt::MayExist);
         }
         Ok(lacking)
     }
@@ -453,18 +467,15 @@ async fn ask(
         if let Some(error) = error {
             let failed = FailedAttempt::new(header.chain, METHOD, &error);
             let tally = failed.tally().filter(|tally| tally.lacking > 0);
-            if let Some(tally) = tally {
-                let named = tally
+            let nodes = tally.map(|tally| Nodes {
+                lacking: tally.lacking,
+                asked: tally
                     .lacking
                     .saturating_add(tally.silent)
-                    .saturating_add(tally.settled);
-                let silent = tally.silent.saturating_add(asked.saturating_sub(named));
-                if silent > 0 {
-                    return Reply::Silent(tally.lacking.saturating_add(silent));
-                }
-            }
-            if failed.is_missing_state() {
-                return Reply::Lacks(tally.map(|tally| tally.lacking));
+                    .max(asked.saturating_sub(tally.settled)),
+            });
+            if nodes.is_some() || failed.is_missing_state() {
+                return Reply::Lacks(nodes);
             }
         }
         tokio::time::sleep(wait).await;

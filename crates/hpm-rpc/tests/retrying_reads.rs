@@ -770,9 +770,8 @@ async fn a_silent_node_is_missed_until_it_is_back() {
             assert_eq!(error.is_chain_answer(), is_pruned, "{later}: {error}");
         }
         let reads = node.reads.load(Ordering::SeqCst);
-        // Two calls got no answer, the third and a later one were told that the state is pruned.
-        let is_told_once = (SURVEY + 4..SURVEY + 8).contains(&reads);
-        assert_eq!(is_told_once, is_pruned, "{later}: {reads}");
+        // A node that is held back once answers the other questions of the same survey.
+        assert_eq!(reads == SURVEY + 2, is_pruned, "{later}: {reads}");
     }
 }
 

@@ -1343,12 +1343,12 @@
         "encode_aggregate3_call",
         "estimated_aggregate3_calldata_bytes",
         "excerpt",
+        "hide_credentials",
         "is_log_limit_error",
         "is_log_rate_limit_error",
         "partition_multicall_batches",
         "redact_url_for_debug",
-        "shortest_reply",
-        "validate_erpc_url"
+        "shortest_reply"
       ],
       "key_structs": [
         "AdaptiveRangeCursor",
@@ -1362,14 +1362,14 @@
         "MulticallResult",
         "PinnedGasQuote",
         "PrefetchedStateBatch",
-        "SnapshotHeader"
+        "PruningMark"
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
         "consts": 16,
         "enums": 6,
-        "functions": 12,
-        "structs": 12,
+        "functions": 13,
+        "structs": 13,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1423,7 +1423,7 @@
       "public_api_counts": {
         "consts": 11,
         "enums": 8,
-        "functions": 22,
+        "functions": 23,
         "structs": 26,
         "traits": 0,
         "type_aliases": 0
