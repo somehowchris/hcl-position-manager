@@ -860,17 +860,25 @@ struct PortfolioSnapshotWire {
 
 impl PortfolioSnapshotWire {
     fn owner_address(&self) -> Option<[u8; 20]> {
-        let owner = self.owner.as_deref()?.trim();
-        let digits = owner
-            .strip_prefix("0x")
-            .or_else(|| owner.strip_prefix("0X"))?;
-        hex::FromHex::from_hex(digits).ok()
+        parse_address(self.owner.as_deref()?)
     }
 }
 
+fn parse_address(value: &str) -> Option<[u8; 20]> {
+    let value = value.trim();
+    let digits = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))?;
+    hex::FromHex::from_hex(digits).ok()
+}
+
 #[derive(Deserialize)]
-struct SagaRecordWire {
+struct SagaRecordWire<'a> {
     saga_id: String,
+    #[serde(borrow)]
+    sender: Option<&'a str>,
+    #[serde(borrow)]
+    recipient: Option<&'a str>,
     #[serde(default)]
     protocol: String,
     #[serde(default)]
@@ -892,20 +900,43 @@ struct SagaRecordWire {
 }
 
 #[derive(Deserialize)]
-struct SagaListWire {
+struct SagaListWire<'a> {
     store_configured: bool,
-    sagas: Vec<SagaRecordWire>,
+    #[serde(borrow)]
+    sagas: Vec<SagaRecordWire<'a>>,
 }
 
 /// Only a complete response from a configured store can assert that no sagas remain.
 /// Serde also accepts positional arrays for structs, so require the API's named fields.
-fn parse_saga_list(status: u16, body: &[u8]) -> Option<Vec<BridgeSagaRecord>> {
+fn parse_saga_list(
+    status: u16,
+    body: &[u8],
+    owner: Option<[u8; 20]>,
+) -> Option<Vec<BridgeSagaRecord>> {
     if status != 200 || !body.trim_ascii_start().starts_with(b"{") {
         return None;
     }
-    let list = serde_json::from_slice::<SagaListWire>(body).ok()?;
-    list.store_configured
-        .then(|| list.sagas.into_iter().map(convert_saga_wire).collect())
+    let mut list = serde_json::from_slice::<SagaListWire<'_>>(body).ok()?;
+    if !list.store_configured {
+        return None;
+    }
+    if list.sagas.is_empty() {
+        return Some(Vec::new());
+    }
+    // The service lists the entire store. Its default zero-address portfolio
+    // is unscoped. For a named wallet require evidence of participation.
+    let owner = owner?;
+    if owner != [0; 20] {
+        list.sagas.retain(|saga| {
+            saga.sender.and_then(parse_address) == Some(owner)
+                || saga.recipient.and_then(parse_address) == Some(owner)
+        });
+        // Filtering a different wallet's list does not prove settlement.
+        if list.sagas.is_empty() {
+            return None;
+        }
+    }
+    Some(list.sagas.into_iter().map(convert_saga_wire).collect())
 }
 
 #[derive(Serialize)]
@@ -1172,7 +1203,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
 
     let sagas = sagas_res
         .ok()
-        .and_then(|sr| parse_saga_list(sr.status, &sr.body));
+        .and_then(|sr| parse_saga_list(sr.status, &sr.body, owner));
     let sagas_available = sagas.is_some();
 
     let (chain_id, chain_label, block_number, block_hash, observed_ms) =
@@ -2480,7 +2511,7 @@ fn flatten_positions(nodes: Vec<PositionNodeWire>, out: &mut Vec<LiveFleetRowInp
     }
 }
 
-fn convert_saga_wire(w: SagaRecordWire) -> BridgeSagaRecord {
+fn convert_saga_wire(w: SagaRecordWire<'_>) -> BridgeSagaRecord {
     let state = match w.state.as_str() {
         "created" | "wave0_pending" => BridgeSagaState::Wave0Pending,
         "dest_observed_unfinalized" => BridgeSagaState::DestObservedUnfinalized,
@@ -2592,9 +2623,11 @@ mod saga_wire_parity_tests {
         humanize_chain_short,
     };
 
-    fn make_wire(saga_id: &str, src_chain: &str, dst_chain: &str) -> SagaRecordWire {
+    fn make_wire(saga_id: &str, src_chain: &str, dst_chain: &str) -> SagaRecordWire<'static> {
         SagaRecordWire {
             saga_id: saga_id.to_owned(),
+            sender: None,
+            recipient: None,
             protocol: "across".to_owned(),
             state: "settled".to_owned(),
             src_chain: src_chain.to_owned(),
@@ -2734,11 +2767,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paired_fetch_does_not_use_another_wallet_sagas_as_active_or_confirmed_empty() {
+        let old = "11".repeat(20);
+        let current = "22".repeat(20);
+        let positions = format!(r#"{{"owner":"0x{current}","positions":[]}}"#);
+        let sagas = format!(
+            r#"{{"store_configured":true,"sagas":[{{"saga_id":"retired","sender":"0x{old}","recipient":"0x{old}","amount_in_raw":"123000000"}}]}}"#
+        );
+        let response = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (base_url, server) = spawn_one_shot_http_server(vec![
+            ("GET /v1/positions", response(&positions)),
+            ("GET /v1/sagas", response(&sagas)),
+        ]);
+        let snapshot = fetch_live_snapshot(&base_url).expect("positions");
+        server.join().expect("two requests");
+        assert_eq!(snapshot.owner, Some([0x22; 20]));
+        assert_eq!(snapshot.payload.sagas, []);
+        assert!(!snapshot.sagas_available);
+    }
+
+    #[test]
+    fn scoped_sagas_require_a_full_sender_or_recipient_match() {
+        let owner = "aB".repeat(20);
+        let other = "cd".repeat(20);
+        let mixed = format!(
+            r#"{{"store_configured":true,"sagas":[
+                {{"saga_id":"other","sender":"0x{other}","recipient":"0x{other}"}},
+                {{"saga_id":"out","sender":"0X{owner}","recipient":"0x{other}"}},
+                {{"saga_id":"in","sender":"0x{other}","recipient":"0x{owner}"}},
+                {{"saga_id":"short","sender":"0xab"}}
+            ]}}"#
+        );
+        let records = parse_saga_list(200, mixed.as_bytes(), Some([0xab; 20])).expect("owned");
+        assert_eq!(
+            records
+                .iter()
+                .map(|s| s.saga_id.as_str())
+                .collect::<Vec<_>>(),
+            ["out", "in"]
+        );
+        assert_eq!(parse_saga_list(200, mixed.as_bytes(), None), None);
+        assert_eq!(parse_saga_list(200, mixed.as_bytes(), Some([1; 20])), None);
+    }
+
+    #[test]
     fn only_complete_configured_saga_lists_can_confirm_an_empty_store() {
         let empty = br#" {"schema_version":"1.0.0","store_configured":true,"sagas":[]}"#;
-        assert_eq!(parse_saga_list(200, empty), Some(Vec::new()));
+        assert_eq!(parse_saga_list(200, empty, None), Some(Vec::new()));
         for status in [204, 206, 500] {
-            assert_eq!(parse_saga_list(status, empty), None);
+            assert_eq!(parse_saga_list(status, empty, None), None);
         }
         for body in [
             r#"{"store_configured":false,"sagas":[]}"#,
@@ -2750,10 +2832,10 @@ mod tests {
             r#"{"store_configured":true,"sagas":[]"#,
             "[true,[]]",
         ] {
-            assert_eq!(parse_saga_list(200, body.as_bytes()), None, "{body}");
+            assert_eq!(parse_saga_list(200, body.as_bytes(), None), None, "{body}");
         }
         let active = br#"{"store_configured":true,"sagas":[{"saga_id":"live"}]}"#;
-        let records = parse_saga_list(200, active).expect("configured store");
+        let records = parse_saga_list(200, active, Some([0; 20])).expect("configured store");
         assert_eq!(records.first().expect("one saga").saga_id, "live");
     }
 

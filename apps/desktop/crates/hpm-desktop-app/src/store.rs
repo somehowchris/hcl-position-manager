@@ -404,6 +404,13 @@ pub enum BackendProbeStatus {
     Unreachable(String),
 }
 
+/// The backend and portfolio observed when both snapshot requests were launched.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FleetSourceGeneration {
+    backend: u64,
+    owner: u64,
+}
+
 /// Closed static Elm message enum driving the desktop shell.
 #[derive(Clone, Debug)]
 pub enum DesktopMessage {
@@ -514,7 +521,7 @@ pub enum DesktopMessage {
     /// Live portfolio snapshot (`GET /v1/positions` + `/v1/sagas`) completed.
     LiveSnapshotLoaded {
         /// Portfolio source that requested this snapshot.
-        source_generation: u64,
+        source_generation: FleetSourceGeneration,
         /// Monotonic request sequence.
         request_seq: u64,
         /// Hydrated snapshot payload or error detail.
@@ -799,7 +806,7 @@ pub struct HpmDesktopApp {
     /// The snapshot owns the visible rows until a Fleet update would replace them.
     fleet_row_source: FleetRowSource,
     /// Reject snapshot responses issued before a change of portfolio source.
-    fleet_source_generation: u64,
+    fleet_source_generation: FleetSourceGeneration,
     /// Latest completed positions request, including failures, on this connection.
     fleet_last_reply_seq: Option<u64>,
     /// Owner of the last successfully hydrated portfolio.
@@ -987,7 +994,7 @@ impl HpmDesktopApp {
             fleet_pending_moves: 0,
             fleet_pending_sort: None,
             fleet_row_source: FleetRowSource::Live,
-            fleet_source_generation: 0,
+            fleet_source_generation: FleetSourceGeneration::default(),
             fleet_last_reply_seq: None,
             fleet_owner: None,
             saga_source_generation: 0,
@@ -2999,10 +3006,20 @@ impl HpmDesktopApp {
             } => {
                 self.in_flight_requests.remove(&request_seq);
                 if self.snapshot.shell.operating_mode != OperatingMode::Live
-                    || source_generation != self.fleet_source_generation
+                    || source_generation.backend != self.fleet_source_generation.backend
                     || self
                         .fleet_last_reply_seq
                         .is_some_and(|last| request_seq <= last)
+                {
+                    return Task::none();
+                }
+                // A higher sequence can still have started before an owner switch.
+                // Only positions explicitly naming the current owner can cross it.
+                let crossed_owner = source_generation.owner != self.fleet_source_generation.owner;
+                if crossed_owner
+                    && !result
+                        .as_ref()
+                        .is_ok_and(|reply| reply.owner.is_some() && reply.owner == self.fleet_owner)
                 {
                     return Task::none();
                 }
@@ -3012,12 +3029,16 @@ impl HpmDesktopApp {
                     Ok(FetchedLiveSnapshot {
                         owner,
                         sagas_available,
-                        payload,
+                        mut payload,
                     }) => {
                         self.accept_fleet_owner(owner);
-                        // Core treats an empty vector as a partial snapshot. An explicit
-                        // empty list also retires receipts for the same verified owner.
-                        if payload.sagas.is_empty() {
+                        if crossed_owner {
+                            // The independent saga read may predate the switch, even
+                            // when empty. Keep the current bridge state until a fresh pair.
+                            payload.sagas.clear();
+                        } else if payload.sagas.is_empty() {
+                            // Core treats an empty vector as a partial snapshot. An explicit
+                            // empty list also retires receipts for the same verified owner.
                             if sagas_available && !self.snapshot.saga.sagas.is_empty() {
                                 self.reset_saga_source(false);
                             }
@@ -3939,7 +3960,7 @@ impl HpmDesktopApp {
     }
 
     fn reset_fleet_source(&mut self, fleet_replaced: bool) {
-        self.fleet_source_generation = self.fleet_source_generation.wrapping_add(1);
+        self.fleet_source_generation.backend = self.fleet_source_generation.backend.wrapping_add(1);
         self.fleet_last_reply_seq = None;
         self.fleet_owner = None;
         // Even an empty live slice can have a previously selected row held by a freeze.
@@ -3968,6 +3989,7 @@ impl HpmDesktopApp {
             self.reset_fleet_view(FleetRowSource::AwaitingSnapshot);
         }
         if self.fleet_owner != owner || owner.is_none() {
+            self.fleet_source_generation.owner = self.fleet_source_generation.owner.wrapping_add(1);
             self.reset_saga_source(false);
         }
         self.fleet_owner = owner;
@@ -7047,7 +7069,7 @@ mod fleet_freeze_tests {
             }
 
             let source_generation = app.fleet_source_generation;
-            let empty = |request_seq| DesktopMessage::LiveSnapshotLoaded {
+            let empty = |source_generation, request_seq| DesktopMessage::LiveSnapshotLoaded {
                 source_generation,
                 request_seq,
                 result: Ok(FetchedLiveSnapshot {
@@ -7059,14 +7081,15 @@ mod fleet_freeze_tests {
             // A partial refresh is not evidence of settlement. An older empty list
             // cannot override it, even if it arrives on the current connection.
             complete(&mut app, 4, owner, replacement());
-            let _ = app.update(empty(3));
+            let _ = app.update(empty(source_generation, 3));
             if reconnect || owner != original {
                 assert_bridge_unavailable(&app);
             } else {
                 assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
             }
 
-            let _ = app.update(empty(5));
+            // Request 5 starts after the switch, unlike the stale request above.
+            let _ = app.update(empty(app.fleet_source_generation, 5));
             assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
             assert_eq!(
                 app.tray_model().active_saga_summary,
@@ -7087,6 +7110,103 @@ mod fleet_freeze_tests {
             assert_eq!(app.snapshot.revision, rev);
             assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
         }
+    }
+
+    #[test]
+    fn overlapping_pair_cannot_roll_back_an_owner_or_clear_new_bridge_data() {
+        let (current, id) = settled_bridge();
+        for result in [
+            Err("late failure".into()),
+            Ok(FetchedLiveSnapshot {
+                owner: Some([1; 20]),
+                sagas_available: true,
+                payload: snapshot("Retired", 20),
+            }),
+            Ok(FetchedLiveSnapshot {
+                owner: None,
+                sagas_available: true,
+                payload: snapshot("Unknown", 20),
+            }),
+        ] {
+            let mut app = live();
+            // Requests 2 and 3 started together. The positions half of 3 observed
+            // the old owner but its slower saga half finished after 2 switched owners.
+            let source_generation = app.fleet_source_generation;
+            complete(&mut app, 2, Some([2; 20]), current.clone());
+            let revision = app.snapshot.revision;
+            let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                source_generation,
+                request_seq: 3,
+                result,
+            });
+            assert_eq!(app.snapshot.revision, revision);
+            assert_replacement(&app);
+            assert_eq!(app.fleet_owner, Some([2; 20]));
+            assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            let _ = app.update(receipt(&id, app.saga_source_generation));
+            assert!(
+                app.snapshot
+                    .saga
+                    .sagas
+                    .first()
+                    .expect("active")
+                    .wave1_resim
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_pair_refreshes_matching_positions_and_preserves_current_sagas() {
+        let (current, _) = settled_bridge();
+        let mut app = live();
+        let source_generation = app.fleet_source_generation;
+        let owner = Some([2; 20]);
+        complete(&mut app, 2, owner, current);
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let empty = |source_generation, request_seq| DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq,
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                sagas_available: true,
+                payload: snapshot("Current position", 50),
+            }),
+        };
+        let _ = app.update(empty(source_generation, 3));
+        assert_eq!(
+            app.visible_fleet_rows().first().expect("position").label,
+            "Current position"
+        );
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
+        let _ = app.update(empty(app.fleet_source_generation, 4));
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC"; 2]);
+        assert_eq!(accessible_value(&app, "hpm.saga.bridge-checkpoint"), None);
+    }
+
+    #[test]
+    fn overlapping_pair_cannot_restore_a_transfer_after_an_owner_round_trip() {
+        let mut app = live();
+        let source_generation = app.fleet_source_generation;
+        let owner = Some([1; 20]);
+        complete(&mut app, 2, Some([2; 20]), replacement());
+        complete(&mut app, 3, owner, replacement());
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let (old, _) = settled_bridge();
+        let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+            source_generation,
+            request_seq: 4,
+            result: Ok(FetchedLiveSnapshot {
+                owner,
+                sagas_available: true,
+                payload: old.clone(),
+            }),
+        });
+        assert_bridge_unavailable(&app);
+        complete(&mut app, 5, owner, old);
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
     }
 
     #[test]
