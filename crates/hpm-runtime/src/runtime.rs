@@ -3849,10 +3849,13 @@ where
 
 #[cfg(test)]
 mod lot_reconciliation_tests {
+    use std::collections::BTreeMap;
+
     use alloy_primitives::{Address, B256, U256};
+    use hpm_accounting::{AcquisitionRequest, CashFlowKind, LotLedger, TaxLot};
     use hpm_domain::{
-        AssetId, BlockRef, Chain, CostBasisMethod, Known, ProtocolId, UnknownReason,
-        ValuationCompleteness, YieldComponentKind,
+        AssetId, BlockRef, Chain, CostBasisMethod, Known, PositionId, ProtocolId, UnixMs,
+        UnknownReason, ValuationCompleteness, YieldComponentKind,
     };
     use hpm_indexer::{
         CacheOrigin, CashflowDirection, DiscoveredPositionKind, ExternalCashflowRecord,
@@ -3860,7 +3863,7 @@ mod lot_reconciliation_tests {
         WalletHistoryReport,
     };
 
-    use super::{RuntimeError, populate_wallet_lot_ledger};
+    use super::{RuntimeError, populate_wallet_lot_ledger, reconcile_closing_checkpoint_lots};
 
     #[test]
     fn reconciles_opening_lots_relieves_disposals_and_rejects_specific_id() {
@@ -4136,6 +4139,249 @@ mod lot_reconciliation_tests {
             completeness,
             origin: CacheOrigin::RpcArchive,
         }
+    }
+
+    // The pre-optimization reconstruction, deliberately independent of queue totals.
+    fn listed_quantities(lots: &[&TaxLot]) -> BTreeMap<AssetId, U256> {
+        let mut totals = BTreeMap::<AssetId, U256>::new();
+        for lot in lots {
+            if !lot.remaining_quantity.is_zero() {
+                let total = totals.entry(lot.asset).or_default();
+                *total = total.saturating_add(lot.remaining_quantity);
+            }
+        }
+        totals
+    }
+
+    fn expected_mismatch(
+        listed: &BTreeMap<AssetId, U256>,
+        asset: AssetId,
+        observed: U256,
+    ) -> String {
+        let quantity = listed.get(&asset).copied().unwrap_or_default();
+        format!(
+            "closing tax-lot inventory mismatch for {asset} at block 2000: reconstructed open lots={quantity}, observed onchain closing balance={observed}; tax-lot inventory reconstruction is incomplete due to unrecorded internal swaps or protocol transfers"
+        )
+    }
+
+    fn empty_opening_report() -> WalletHistoryReport {
+        let opening = make_base_checkpoint(
+            1_000,
+            1_795_000_000,
+            0x11,
+            Vec::new(),
+            Known::Known(U256::ZERO),
+            ValuationCompleteness::Complete,
+        );
+        WalletHistoryReport {
+            chain: Chain::Base,
+            owner: Address::repeat_byte(0x55),
+            base_currency: AssetId::native(Chain::Base),
+            from_ts: opening.block_ref.timestamp,
+            to_ts: 1_795_010_000,
+            checkpoints: vec![opening],
+            all_cashflows: Vec::new(),
+            rpc_timestamp_resolutions: 2,
+            cached_timestamp_resolutions: 0,
+        }
+    }
+
+    fn closing_checkpoint(
+        balances: impl IntoIterator<Item = (Address, Known<U256>)>,
+    ) -> WalletHistoryCheckpoint {
+        let balances = balances
+            .into_iter()
+            .map(|(contract, qty)| {
+                make_token_entry(
+                    contract,
+                    PositionActivityStatus::Active,
+                    qty,
+                    Known::Unknown(UnknownReason::MissingOraclePrice),
+                )
+            })
+            .collect();
+        make_base_checkpoint(
+            2_000,
+            1_795_010_000,
+            0x21,
+            balances,
+            Known::Unknown(UnknownReason::MissingOraclePrice),
+            ValuationCompleteness::Unavailable,
+        )
+    }
+
+    fn partial_disposal_report(token: Address) -> WalletHistoryReport {
+        let mut report = empty_opening_report();
+        let flow = |block, direction, quantity: u64, value: u64| ExternalCashflowRecord {
+            block_number: block,
+            timestamp: 1_795_000_000u64.saturating_add(block),
+            tx_hash: B256::from(U256::from(block)),
+            log_index: 0,
+            protocol: ProtocolId::Weth,
+            asset: token,
+            direction,
+            amount_raw: U256::from(quantity),
+            amount_base: Known::Known(U256::from(value)),
+        };
+        report.all_cashflows = vec![
+            flow(1_100, CashflowDirection::Inflow, 10, 14),
+            flow(1_200, CashflowDirection::Inflow, 10, 43),
+            flow(1_300, CashflowDirection::Outflow, 3, 12),
+            ExternalCashflowRecord {
+                amount_base: Known::Unknown(UnknownReason::MissingOraclePrice),
+                ..flow(1_400, CashflowDirection::Inflow, 1, 0)
+            },
+        ];
+        report
+    }
+
+    #[test]
+    fn closing_replay_preserves_ordered_warnings_and_deferred_lot_basis() {
+        let token = Address::repeat_byte(0x21);
+        let extra = Address::repeat_byte(0x42);
+        let held = AssetId::erc20(Chain::Base, token);
+        let observed_only = AssetId::erc20(Chain::Base, extra);
+        let report = partial_disposal_report(token);
+        let mut closing = closing_checkpoint([
+            (extra, Known::Known(U256::ONE)),
+            (token, Known::Known(U256::from(8))),
+            (
+                token,
+                Known::Stale {
+                    value: U256::from(8),
+                    observed_at: UnixMs(1_795_009_000_000),
+                    older_than_blocks: 2,
+                },
+            ),
+        ]);
+        closing.native_balance = Known::Unknown(UnknownReason::NotYetObserved);
+        let mut history = report.clone();
+        history.checkpoints.push(closing);
+
+        // Weighted average relieves floor(57 * 3 / 20) = 8. The remaining 49 splits over
+        // 7 and 10 units, unlike FIFO where only the first lot's cost changes.
+        for (method, costs) in [
+            (CostBasisMethod::Fifo, [10u64, 43]),
+            (CostBasisMethod::WeightedAverage, [20, 29]),
+        ] {
+            // Omitting the closing checkpoint lets the reference read the lots first.
+            let (reference, prior) =
+                populate_wallet_lot_ledger(&report, method, 0).expect("replay");
+            assert_eq!(prior.len(), 1);
+            let lots = reference.open_lots();
+            let listed = listed_quantities(&lots);
+            assert_eq!(listed, BTreeMap::from([(held, U256::from(17))]));
+            assert_eq!(
+                lots.iter()
+                    .map(|lot| lot.remaining_cost_base)
+                    .collect::<Vec<_>>(),
+                costs.map(U256::from)
+            );
+            let basis = reference
+                .total_remaining_cost_basis()
+                .expect("reference basis");
+            for tolerance in [1, 2] {
+                let (actual, warnings) = populate_wallet_lot_ledger(&history, method, tolerance)
+                    .expect("closing replay");
+                let mut expected = prior.clone();
+                expected.push("closing native balance at block 2000 is unavailable; closing tax-lot inventory reconciliation incomplete".to_owned());
+                if tolerance == 1 {
+                    // An unavailable duplicate suppresses the mismatch for the whole asset.
+                    expected.push(format!("closing balance for contract 0x{token:x} at block 2000 is unavailable; closing tax-lot inventory reconciliation incomplete"));
+                } else {
+                    expected.push(expected_mismatch(&listed, held, U256::from(16)));
+                }
+                expected.push(expected_mismatch(&listed, observed_only, U256::ONE));
+                assert_eq!(warnings, expected, "{method:?}, tolerance {tolerance}");
+                assert_eq!(actual.saturating_open_quantities_by_asset(), listed);
+                assert_eq!(actual.journal(), reference.journal());
+                assert_eq!(
+                    actual.cumulative_realized_pnl(),
+                    reference.cumulative_realized_pnl()
+                );
+                assert_eq!(
+                    actual
+                        .total_remaining_cost_basis()
+                        .expect("basis before lookup"),
+                    basis
+                );
+                for &lot in &lots {
+                    assert_eq!(
+                        actual.open_lot_of(&lot.position_id, lot.asset, lot.acquisition_seq),
+                        Some(lot)
+                    );
+                }
+                assert_eq!(actual.open_lots(), lots);
+                assert_eq!(actual.saturating_open_quantities_by_asset(), listed);
+                assert_eq!(
+                    actual
+                        .total_remaining_cost_basis()
+                        .expect("basis after listing"),
+                    basis
+                );
+                let mut repeated = prior.clone();
+                reconcile_closing_checkpoint_lots(&history, &actual, tolerance, &mut repeated);
+                assert_eq!(repeated, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_inventory_saturates_within_and_across_positions() {
+        // Wallet replay creates only one position per asset. Exercise the closing check directly
+        // with a native queue wider than U256 and two individually representable token queues.
+        let mut history = empty_opening_report();
+        let native = history.base_currency;
+        let token = Address::repeat_byte(0x21);
+        let asset = AssetId::erc20(history.chain, token);
+        let mut ledger = LotLedger::new(native, CostBasisMethod::Fifo);
+        let almost_max = U256::MAX.saturating_sub(U256::ONE);
+        for (id, position, asset, quantity) in [
+            ("native-a", "wallet", native, almost_max),
+            ("native-b", "wallet", native, U256::from(2)),
+            ("token-a", "wallet", asset, almost_max),
+            ("token-b", "vault", asset, U256::from(2)),
+        ] {
+            ledger
+                .record_acquisition(AcquisitionRequest {
+                    lot_id: id.to_owned(),
+                    position_id: PositionId::new(position).expect("position"),
+                    asset,
+                    timestamp_unix_secs: history.from_ts,
+                    quantity,
+                    cost_base: U256::ONE,
+                    cash_flow_kind: CashFlowKind::ExternalDeposit,
+                })
+                .expect("acquire");
+        }
+        let listed = listed_quantities(&ledger.open_lots());
+        assert_eq!(
+            listed,
+            BTreeMap::from([(native, U256::MAX), (asset, U256::MAX)])
+        );
+        history.checkpoints.push(closing_checkpoint([]));
+        let mut warnings = Vec::new();
+        reconcile_closing_checkpoint_lots(&history, &ledger, 0, &mut warnings);
+        assert_eq!(
+            warnings,
+            [
+                expected_mismatch(&listed, native, U256::ZERO),
+                expected_mismatch(&listed, asset, U256::ZERO),
+            ]
+        );
+
+        let mut matched = closing_checkpoint([
+            (token, Known::Known(almost_max)),
+            (token, Known::Known(U256::from(2))),
+        ]);
+        matched.native_balance = Known::Known(U256::MAX);
+        *history.checkpoints.last_mut().expect("closing checkpoint") = matched;
+        warnings.clear();
+        reconcile_closing_checkpoint_lots(&history, &ledger, 0, &mut warnings);
+        assert!(
+            warnings.is_empty(),
+            "matching saturated totals: {warnings:?}"
+        );
     }
 
     #[test]
