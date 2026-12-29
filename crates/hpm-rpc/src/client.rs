@@ -963,89 +963,97 @@ impl ErpcClient {
         blocks: &[u64],
         fallback_budget: &Semaphore,
     ) -> Result<Vec<(u64, SnapshotHeader)>, BatchChunkError> {
-        let waiters = self
-            .dispatch_header_batch(chain, blocks, fallback_budget)
-            .await?;
-        self.collect_header_batch_waiters(chain, waiters, fallback_budget)
-            .await
-    }
-
-    async fn dispatch_header_batch(
-        &self,
-        chain: Chain,
-        blocks: &[u64],
-        fallback_budget: &Semaphore,
-    ) -> Result<Vec<(u64, Waiter<Option<Block>>)>, BatchChunkError> {
         const METHOD: &str = "eth_getBlockByNumber";
-        let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
-
         for attempt in 0_u32..=MAX_TRANSIENT_READ_RETRIES {
-            let mut batch = client.new_batch();
-            let mut waiters = Vec::with_capacity(blocks.len());
-            for &block in blocks {
-                let params = (BlockNumberOrTag::Number(block), false);
-                let waiter = batch
-                    .add_call::<_, Option<Block>>(METHOD, &params)
-                    .map_err(|err| {
-                        BatchChunkError::Rpc(RpcError::RpcCallFailed {
-                            chain,
-                            method: METHOD,
-                            detail: format_error_chain(&err),
-                        })
-                    })?;
-                waiters.push((block, waiter));
-            }
-
-            let send_res = {
-                let _budget_permit = fallback_budget.acquire().await.map_err(|e| {
-                    BatchChunkError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: METHOD,
-                        detail: format!("header batch concurrency semaphore closed: {e}"),
-                    })
-                })?;
-                let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
-                    BatchChunkError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: METHOD,
-                        detail: format!("rpc concurrency semaphore closed: {e}"),
-                    })
-                })?;
-                batch.send().await
-            };
-
-            if let Err(err) = send_res {
-                let detail = format_error_chain(&err);
-                if let Some(kind) = classify_transient_transport_detail(
-                    RpcFailureLayer::from_alloy_error(&err),
-                    &detail,
-                ) {
-                    if attempt < MAX_TRANSIENT_READ_RETRIES {
-                        let delay = self.transient_retry_delay(kind, attempt);
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                        continue;
-                    }
-                    if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
-                        // Repeated immediate socket drops on fresh connections for a JSON-RPC
-                        // array batch indicate an upstream/proxy that closes connections on array
-                        // payloads; fall back to single requests (which still fail closed if the
-                        // upstream is genuinely unreachable).
-                        return Err(BatchChunkError::BatchUnsupported);
-                    }
+            match self
+                .dispatch_header_batch(chain, blocks, fallback_budget)
+                .await
+            {
+                Ok(waiters) => {
+                    return self
+                        .collect_header_batch_waiters(chain, waiters, fallback_budget)
+                        .await;
                 }
-                return Err(classify_batch_send_error(chain, METHOD, detail));
+                Err(HeaderSendError::Rpc(error)) => return Err(BatchChunkError::Rpc(error)),
+                Err(HeaderSendError::Send(layer, detail)) => {
+                    if let Some(kind) = classify_transient_transport_detail(layer, &detail) {
+                        if attempt < MAX_TRANSIENT_READ_RETRIES {
+                            let delay = self.transient_retry_delay(kind, attempt);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        if matches!(kind, TransientRetryKind::ImmediateFirstEof) {
+                            // Repeated immediate socket drops on fresh connections for a JSON-RPC
+                            // array batch indicate an upstream/proxy that closes connections on array
+                            // payloads; fall back to single requests (which still fail closed if the
+                            // upstream is genuinely unreachable).
+                            return Err(BatchChunkError::BatchUnsupported);
+                        }
+                    }
+                    return Err(classify_batch_send_error(chain, METHOD, detail));
+                }
             }
-
-            return Ok(waiters);
         }
-
         Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
             chain,
             method: METHOD,
             detail: String::from("transient RPC batch retry loop exhausted"),
         }))
+    }
+
+    // Keep transport attempts separate from recovery. The ordered reader cannot decide
+    // to replay a chunk until all earlier headers have passed the caller's checks.
+    async fn dispatch_header_batch(
+        &self,
+        chain: Chain,
+        blocks: &[u64],
+        fallback_budget: &Semaphore,
+    ) -> Result<Vec<(u64, Waiter<Option<Block>>)>, HeaderSendError> {
+        const METHOD: &str = "eth_getBlockByNumber";
+        let client = self.client_for(chain).map_err(HeaderSendError::Rpc)?;
+        let mut batch = client.new_batch();
+        let mut waiters = Vec::with_capacity(blocks.len());
+        for &block in blocks {
+            let params = (BlockNumberOrTag::Number(block), false);
+            let waiter = batch
+                .add_call::<_, Option<Block>>(METHOD, &params)
+                .map_err(|err| {
+                    HeaderSendError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: METHOD,
+                        detail: format_error_chain(&err),
+                    })
+                })?;
+            waiters.push((block, waiter));
+        }
+
+        let send_res = {
+            let _budget_permit = fallback_budget.acquire().await.map_err(|e| {
+                HeaderSendError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: METHOD,
+                    detail: format!("header batch concurrency semaphore closed: {e}"),
+                })
+            })?;
+            let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
+                HeaderSendError::Rpc(RpcError::RpcCallFailed {
+                    chain,
+                    method: METHOD,
+                    detail: format!("rpc concurrency semaphore closed: {e}"),
+                })
+            })?;
+            batch.send().await
+        };
+
+        send_res.map_err(|err| {
+            HeaderSendError::Send(
+                RpcFailureLayer::from_alloy_error(&err),
+                format_error_chain(&err),
+            )
+        })?;
+        Ok(waiters)
     }
 
     async fn collect_header_batch_waiters(
@@ -5823,6 +5831,11 @@ enum AccountStateBatchOutcome {
         layer: RpcFailureLayer,
         detail: String,
     },
+}
+
+enum HeaderSendError {
+    Rpc(RpcError),
+    Send(RpcFailureLayer, String),
 }
 
 enum BatchChunkError {

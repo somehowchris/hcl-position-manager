@@ -9,6 +9,7 @@ pub(super) struct Gateway {
     posts: Vec<usize>,
     delay: Duration,
     drop_first: bool,
+    drop_after: Option<usize>,
     max_batch: Option<usize>,
     transactions: usize,
     batch_errors: BTreeMap<u64, (i64, &'static str)>,
@@ -24,6 +25,7 @@ impl Gateway {
         if drop_reply {
             self.drop_first = false;
         }
+        let drop_reply = drop_reply || self.drop_after.is_some_and(|n| self.posts.len() > n);
         let too_large = array.is_some_and(|items| self.max_batch.is_some_and(|n| items.len() > n));
         (self.delay, drop_reply, too_large)
     }
@@ -32,16 +34,19 @@ impl Gateway {
 impl TestRpc {
     pub(super) fn reply(&self, request: &Value) -> Value {
         if let Some(items) = request.as_array() {
-            return Value::Array(items.iter().rev().filter_map(|item| {
-                let height = u64::from_str_radix(item["params"][0].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+            let replies = items.iter().rev().filter_map(|item| {
+                let tag = item["params"][0].as_str().unwrap();
+                let height = u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap();
                 if self.gateway.omit == Some(height) {
                     return None;
                 }
                 if let Some((code, message)) = self.gateway.batch_errors.get(&height) {
-                    return Some(json!({"jsonrpc":"2.0", "id":item["id"], "error":{"code":code,"message":message}}));
+                    let error = json!({"code":code,"message":message});
+                    return Some(json!({"jsonrpc":"2.0", "id":item["id"], "error":error}));
                 }
                 Some(self.reply(item))
-            }).collect());
+            });
+            return Value::Array(replies.collect());
         }
         let method = request["method"].as_str().unwrap();
         let params = request["params"].as_array().unwrap();
@@ -384,4 +389,135 @@ async fn empty_and_extreme_ranges_do_not_preallocate_or_wrap() {
     assert_eq!(last.len(), 1);
     assert_eq!(last[0].block_number, u64::MAX);
     assert_eq!(rpc.read().gateway.posts, [16, 1]);
+}
+
+#[tokio::test]
+async fn failed_wave_does_not_multiply_retries_or_fall_back_to_singles() {
+    for successful_posts in [0, 6] {
+        let (mut rpc, base, _) = chain(700);
+        rpc.gateway.drop_after = Some(successful_posts);
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let err = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_700, base.hash)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            IndexerError::Rpc(RpcError::RpcCallFailed { .. })
+        ));
+        let rpc = rpc.read();
+        let failed = &rpc.gateway.posts[successful_posts..];
+        if successful_posts == 0 {
+            assert_eq!(failed, [16, 16]);
+        } else {
+            assert_eq!(failed, [50; 6]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn later_wave_size_limit_preserves_reorg_and_missing_id_order() {
+    for (broken, missing) in [(1_022, 1_043), (1_043, 1_022)] {
+        let (mut rpc, base, _) = chain(400);
+        let parent = rpc.blocks_by_num[&(broken - 1)].hash;
+        rpc.blocks_by_num.get_mut(&broken).unwrap().parent_hash = B256::ZERO;
+        rpc.gateway.max_batch = Some(20);
+        rpc.gateway.omit = Some(missing);
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let (snapshot, _) = build_five_family_snapshot(&base);
+        store.publish_snapshot(Chain::Base, snapshot).unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default())
+            .with_watched_factories(vec![WatchedFactory {
+                address: FACTORY_V2,
+                pool_kind: PoolKindTag::UniV2,
+            }]);
+        let err = engine.sync_to_block(Chain::Base, 1_400).await.unwrap_err();
+        if broken < missing {
+            assert!(matches!(err,
+                IndexerError::PoolState(hpm_pool_state::PoolStateError::ParentHashMismatch {
+                    block_number, expected_parent, ..
+                }) if block_number == broken && expected_parent.to_b256() == parent
+            ));
+        } else {
+            assert!(
+                matches!(err, IndexerError::Rpc(RpcError::RpcCallFailed { detail, .. })
+                    if detail.contains("missing response"))
+            );
+        }
+        assert_eq!(
+            store
+                .active_snapshot(Chain::Base)
+                .unwrap()
+                .header
+                .block_number,
+            base.number
+        );
+        assert_eq!(
+            store
+                .journal()
+                .latest_block(Chain::Base)
+                .unwrap()
+                .unwrap()
+                .block_number,
+            base.number
+        );
+        // A parent mismatch alone triggers exactly one rollback and recheck.
+        let attempts = if broken < missing { 2 } else { 1 };
+        assert!(rpc.read().gateway.posts.len() <= 12 * attempts);
+    }
+}
+
+#[tokio::test]
+async fn a_reorg_stops_recovery_of_later_oversized_members() {
+    let (mut rpc, base, _) = chain(400);
+    rpc.blocks_by_num.get_mut(&1_020).unwrap().parent_hash = B256::ZERO;
+    rpc.gateway
+        .batch_errors
+        .insert(1_040, (-32_005, "response size exceeded"));
+    rpc.gateway.omit = Some(1_080);
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (prefix, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_400, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(prefix.len(), 19);
+    assert_eq!(mismatch.unwrap().0, 1_020);
+    let rpc = rpc.read();
+    assert!(rpc.gateway.posts.len() <= 6);
+    assert!(rpc.gateway.posts.iter().all(|&n| n > 1));
+}
+
+#[tokio::test]
+async fn a_limit_code_cannot_mask_a_hard_error() {
+    let (mut rpc, base, _) = chain(256);
+    rpc.gateway
+        .batch_errors
+        .insert(1_017, (-32_005, "execution reverted"));
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let result = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_256, base.hash).await;
+    assert!(
+        matches!(result, Err(IndexerError::Rpc(RpcError::RpcCallFailed { detail, .. }))
+            if detail.contains("execution reverted"))
+    );
+    assert!(rpc.read().gateway.posts.len() <= 6);
+}
+
+#[tokio::test]
+async fn hash_heavy_probe_shrinks_subsequent_arrays() {
+    let (mut rpc, base, _) = chain(96);
+    rpc.gateway.transactions = 1_024;
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (headers, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_096, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(headers.len(), 96);
+    assert_eq!(rpc.read().gateway.posts, [16; 6]);
 }
