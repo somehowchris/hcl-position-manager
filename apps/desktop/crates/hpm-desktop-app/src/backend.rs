@@ -652,10 +652,11 @@ fn parse_status_code(line: &str) -> Option<u16> {
 
 fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, BackendError> {
     let mut out = Vec::new();
+    let mut line = String::new();
     loop {
-        let mut size_line = String::new();
+        line.clear();
         let n = reader
-            .read_line(&mut size_line)
+            .read_line(&mut line)
             .map_err(|err| BackendError::Protocol {
                 path: path.to_owned(),
                 detail: format!("chunk header read failed: {err}"),
@@ -663,7 +664,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, 
         if n == 0 {
             break;
         }
-        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        let hex_part = line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len =
             usize::from_str_radix(hex_part, 16).map_err(|_| BackendError::Protocol {
                 path: path.to_owned(),
@@ -672,31 +673,33 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, 
         if chunk_len == 0 {
             // Drain trailing headers & final CRLF cleanly so keep-alive framing stays aligned.
             loop {
-                let mut trailer = String::new();
-                match reader.read_line(&mut trailer) {
+                line.clear();
+                match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) if trailer == "\r\n" || trailer == "\n" => break,
+                    Ok(_) if line == "\r\n" || line == "\n" => break,
                     Ok(_) => {}
                 }
             }
             break;
         }
-        if out.len().saturating_add(chunk_len) > MAX_RESPONSE_BYTES {
+        let start = out.len();
+        let end = start.saturating_add(chunk_len);
+        if end > MAX_RESPONSE_BYTES {
             return Err(BackendError::Protocol {
                 path: path.to_owned(),
                 detail: format!("chunked response exceeds {MAX_RESPONSE_BYTES} byte limit"),
             });
         }
-        let mut chunk = vec![0_u8; chunk_len];
+        out.resize(end, 0);
+        let (_, chunk) = out.split_at_mut(start);
         reader
-            .read_exact(&mut chunk)
+            .read_exact(chunk)
             .map_err(|err| BackendError::Protocol {
                 path: path.to_owned(),
                 detail: format!("chunk body read failed: {err}"),
             })?;
-        out.extend_from_slice(&chunk);
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf);
+        line.clear();
+        let _ = reader.read_line(&mut line);
     }
     Ok(out)
 }
@@ -2747,6 +2750,43 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[test]
+    fn chunked_body_reads_fragments_and_leaves_the_next_response_intact() {
+        let next = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let wire = b"3;ext=yes\r\nab"
+            .as_slice()
+            .chain(b"c\r\n4\r\nd\r\n\xff\r\n0\r\nX-One: 1\r\nX-Two: 2\r\n\r\n".as_slice())
+            .chain(next.as_slice());
+        let mut reader = BufReader::with_capacity(2, wire);
+        let body = read_chunked_body(&mut reader, "/positions").expect("fragmented chunks");
+        assert_eq!(body, b"abcd\r\n\xff");
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).expect("next response");
+        assert_eq!(remaining, next);
+    }
+
+    #[test]
+    fn chunked_body_rejects_truncation_and_oversized_totals() {
+        let mut truncated = b"1\r\na\r\n3\r\nbc".as_slice();
+        assert!(matches!(
+            read_chunked_body(&mut truncated, "/positions"),
+            Err(BackendError::Protocol { path, detail })
+                if path == "/positions" && detail == "chunk body read failed: failed to fill whole buffer"
+        ));
+
+        for len in [MAX_RESPONSE_BYTES, usize::MAX] {
+            let wire = format!("1\r\na\r\n{len:x}\r\nunread");
+            let mut reader = wire.as_bytes();
+            assert!(matches!(
+                read_chunked_body(&mut reader, "/positions"),
+                Err(BackendError::Protocol { path, detail })
+                    if path == "/positions"
+                        && detail == format!("chunked response exceeds {MAX_RESPONSE_BYTES} byte limit")
+            ));
+            assert_eq!(reader, b"unread");
+        }
     }
 
     #[test]
