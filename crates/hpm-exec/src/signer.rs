@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use alloy_consensus::{SignableTransaction, Signed, TxEip1559};
 use alloy_eips::eip2930::AccessList;
@@ -1305,6 +1306,43 @@ fn verify_recovered_address(
     Ok(())
 }
 
+const PARALLEL_SIGN_MIN_TXS: usize = 4;
+const MAX_SIGN_WORKERS: usize = 8;
+
+static CACHED_SIGN_PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+#[inline]
+fn sign_worker_count(tx_count: usize) -> usize {
+    if tx_count < PARALLEL_SIGN_MIN_TXS {
+        return 1;
+    }
+    let cpus = *CACHED_SIGN_PARALLELISM.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    cpus.clamp(1, MAX_SIGN_WORKERS).min(tx_count >> 1).max(1)
+}
+
+fn sign_one_eip1559_with_ephemeral(
+    ephemeral: &PrivateKeySigner,
+    expected_sender: Address,
+    tx: TxEip1559,
+) -> Result<SignedEip1559Tx, ExecError> {
+    let signature_hash = tx.signature_hash();
+    let signature = ephemeral
+        .sign_hash_sync(&signature_hash)
+        .map_err(|_| ExecError::SignerError(Cow::Borrowed("ECDSA prehash signing failed")))?;
+    verify_recovered_address(&signature, &signature_hash, expected_sender)?;
+    assemble_signed_eip1559_prehashed(
+        tx,
+        signature_hash,
+        signature,
+        expected_sender,
+        RecoveryVerifyMode::AlreadyVerifiedBySigner,
+    )
+}
+
+type SignChunkResult = Result<Vec<SignedEip1559Tx>, ExecError>;
+
 fn sign_sealed_txs_with_ephemeral(
     ephemeral: &PrivateKeySigner,
     expected_sender: Address,
@@ -1312,21 +1350,63 @@ fn sign_sealed_txs_with_ephemeral(
     txs: &[SealedTxEnvelope],
     fees: Eip1559FeeParams,
 ) -> Result<Vec<SignedEip1559Tx>, ExecError> {
+    let workers = sign_worker_count(txs.len());
+    if workers <= 1 {
+        let mut signed = Vec::with_capacity(txs.len());
+        for sealed in txs {
+            let tx = build_eip1559_from_sealed(chain, sealed, fees);
+            signed.push(sign_one_eip1559_with_ephemeral(
+                ephemeral,
+                expected_sender,
+                tx,
+            )?);
+        }
+        return Ok(signed);
+    }
+
+    let chunk_size = txs.len().div_ceil(workers);
+    let mut chunks = txs.chunks(chunk_size);
+    let Some(first_chunk) = chunks.next() else {
+        return Ok(Vec::new());
+    };
+    let tail_chunks: Vec<&[SealedTxEnvelope]> = chunks.collect();
+
+    let sign_chunk = |chunk: &[SealedTxEnvelope]| -> Result<Vec<SignedEip1559Tx>, ExecError> {
+        let mut out = Vec::with_capacity(chunk.len());
+        for sealed in chunk {
+            let tx = build_eip1559_from_sealed(chain, sealed, fees);
+            out.push(sign_one_eip1559_with_ephemeral(
+                ephemeral,
+                expected_sender,
+                tx,
+            )?);
+        }
+        Ok(out)
+    };
+
+    let (first_res, tail_results): (SignChunkResult, Vec<SignChunkResult>) =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(tail_chunks.len());
+            for chunk in tail_chunks {
+                handles.push(scope.spawn(move || sign_chunk(chunk)));
+            }
+            let first = sign_chunk(first_chunk);
+            let mut rest = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let chunk_res = handle.join().unwrap_or_else(|_| {
+                    Err(ExecError::SignerError(Cow::Borrowed(
+                        "ECDSA signing worker panicked",
+                    )))
+                });
+                rest.push(chunk_res);
+            }
+            (first, rest)
+        });
+
     let mut signed = Vec::with_capacity(txs.len());
-    for sealed in txs {
-        let tx = build_eip1559_from_sealed(chain, sealed, fees);
-        let signature_hash = tx.signature_hash();
-        let signature = ephemeral
-            .sign_hash_sync(&signature_hash)
-            .map_err(|_| ExecError::SignerError(Cow::Borrowed("ECDSA prehash signing failed")))?;
-        verify_recovered_address(&signature, &signature_hash, expected_sender)?;
-        signed.push(assemble_signed_eip1559_prehashed(
-            tx,
-            signature_hash,
-            signature,
-            expected_sender,
-            RecoveryVerifyMode::AlreadyVerifiedBySigner,
-        )?);
+    signed.extend(first_res?);
+    for chunk_res in tail_results {
+        signed.extend(chunk_res?);
     }
     Ok(signed)
 }
@@ -1336,25 +1416,75 @@ fn sign_eoa_txs_with_ephemeral(
     expected_sender: Address,
     txs: Vec<TxEip1559>,
 ) -> Result<Vec<SignedEip1559Tx>, ExecError> {
-    let mut signed = Vec::with_capacity(txs.len());
-    for tx in txs {
+    // Validate all fee parameters sequentially up front so lowest-index fee errors always fire
+    // before any signing work (matching exact sequential error precedence).
+    for tx in &txs {
         validate_fee_params(Eip1559FeeParams {
             max_fee_per_gas: tx.max_fee_per_gas,
             max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
             gas_limit: tx.gas_limit,
         })?;
-        let signature_hash = tx.signature_hash();
-        let signature = ephemeral
-            .sign_hash_sync(&signature_hash)
-            .map_err(|_| ExecError::SignerError(Cow::Borrowed("ECDSA prehash signing failed")))?;
-        verify_recovered_address(&signature, &signature_hash, expected_sender)?;
-        signed.push(assemble_signed_eip1559_prehashed(
-            tx,
-            signature_hash,
-            signature,
-            expected_sender,
-            RecoveryVerifyMode::AlreadyVerifiedBySigner,
-        )?);
+    }
+
+    let total = txs.len();
+    let workers = sign_worker_count(total);
+    if workers <= 1 {
+        let mut signed = Vec::with_capacity(total);
+        for tx in txs {
+            signed.push(sign_one_eip1559_with_ephemeral(
+                ephemeral,
+                expected_sender,
+                tx,
+            )?);
+        }
+        return Ok(signed);
+    }
+
+    let chunk_size = total.div_ceil(workers);
+    let mut tx_slots: Vec<Option<TxEip1559>> = txs.into_iter().map(Some).collect();
+    let mut chunks = tx_slots.chunks_mut(chunk_size);
+    let Some(first_chunk) = chunks.next() else {
+        return Ok(Vec::new());
+    };
+    let tail_chunks: Vec<&mut [Option<TxEip1559>]> = chunks.collect();
+
+    let sign_chunk = |chunk: &mut [Option<TxEip1559>]| -> Result<Vec<SignedEip1559Tx>, ExecError> {
+        let mut out = Vec::with_capacity(chunk.len());
+        for slot in chunk {
+            if let Some(tx) = slot.take() {
+                out.push(sign_one_eip1559_with_ephemeral(
+                    ephemeral,
+                    expected_sender,
+                    tx,
+                )?);
+            }
+        }
+        Ok(out)
+    };
+
+    let (first_res, tail_results): (SignChunkResult, Vec<SignChunkResult>) =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(tail_chunks.len());
+            for chunk in tail_chunks {
+                handles.push(scope.spawn(move || sign_chunk(chunk)));
+            }
+            let first = sign_chunk(first_chunk);
+            let mut rest = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let chunk_res = handle.join().unwrap_or_else(|_| {
+                    Err(ExecError::SignerError(Cow::Borrowed(
+                        "ECDSA signing worker panicked",
+                    )))
+                });
+                rest.push(chunk_res);
+            }
+            (first, rest)
+        });
+
+    let mut signed = Vec::with_capacity(total);
+    signed.extend(first_res?);
+    for chunk_res in tail_results {
+        signed.extend(chunk_res?);
     }
     Ok(signed)
 }
@@ -1659,5 +1789,94 @@ pub(crate) mod tests {
             "{refused:?}"
         );
         assert!(!path.exists(), "no file is created");
+    }
+
+    #[test]
+    fn parallel_batch_signing_matches_single_tx_bit_for_bit_and_preserves_error_precedence() {
+        let mut scalar = [0_u8; 32];
+        if let Some(last) = scalar.last_mut() {
+            *last = 0x42;
+        }
+        let signer = LocalPrivateKeySigner::from_zeroized_bytes(&mut scalar).expect("valid scalar");
+        let fees = Eip1559FeeParams {
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 1_000_000,
+            gas_limit: 200_000,
+        };
+        let target = address!("0x1111111111111111111111111111111111111111");
+
+        for count in [0usize, 1, 3, 4, 7, 16, 33, 64] {
+            let sealed_txs: Vec<SealedTxEnvelope> = (0..count)
+                .map(|i| SealedTxEnvelope {
+                    to: target,
+                    value: U256::from(i),
+                    nonce: u64::try_from(i).expect("index fits u64"),
+                    data: Bytes::from(vec![
+                        0xa9,
+                        0x05,
+                        0x9c,
+                        0xbb,
+                        u8::try_from(i & 0xFF).expect("u8"),
+                    ]),
+                })
+                .collect();
+            let batch_sealed = signer
+                .sign_bundle_envelopes(Chain::Base, &sealed_txs, fees)
+                .expect("sealed batch signs");
+            assert_eq!(batch_sealed.len(), count);
+            for (i, got) in batch_sealed.iter().enumerate() {
+                let slice = sealed_txs.get(i..=i).expect("valid index");
+                let single = signer
+                    .sign_bundle_envelopes(Chain::Base, slice, fees)
+                    .expect("single sealed tx signs");
+                assert_eq!(
+                    Some(got),
+                    single.first(),
+                    "sealed mismatch at index {i} for N={count}"
+                );
+            }
+
+            let eoa_txs: Vec<TxEip1559> = sealed_txs
+                .iter()
+                .map(|s| build_eip1559_from_sealed(Chain::Base, s, fees))
+                .collect();
+            let batch_eoa = signer.sign_eoa_txs_batch(eoa_txs).expect("eoa batch signs");
+            assert_eq!(
+                batch_eoa, batch_sealed,
+                "eoa vs sealed mismatch for N={count}"
+            );
+        }
+
+        // Lowest-index fee validation error precedence must hold even on large parallel batches.
+        let mut invalid_batch: Vec<TxEip1559> = (0u64..16)
+            .map(|nonce| TxEip1559 {
+                chain_id: Chain::Base.chain_id().0,
+                nonce,
+                gas_limit: 90_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000,
+                to: TxKind::Call(target),
+                value: U256::ZERO,
+                access_list: AccessList::default(),
+                input: AlloyBytes::new(),
+            })
+            .collect();
+        if let Some(tx) = invalid_batch.get_mut(3) {
+            tx.max_priority_fee_per_gas = tx.max_fee_per_gas.saturating_add(1);
+        }
+        if let Some(tx) = invalid_batch.get_mut(11) {
+            tx.gas_limit = 0;
+        }
+        let err = signer
+            .sign_eoa_txs_batch(invalid_batch)
+            .expect_err("invalid priority fee at index 3 must fail");
+        assert!(
+            matches!(
+                err,
+                ExecError::SignerError(ref msg)
+                    if msg.contains("max_priority_fee_per_gas exceeds max_fee_per_gas")
+            ),
+            "expected priority-fee error from index 3 before gas_limit=0 at index 11, got {err:?}"
+        );
     }
 }
