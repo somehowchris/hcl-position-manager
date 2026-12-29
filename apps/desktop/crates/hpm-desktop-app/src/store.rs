@@ -3978,11 +3978,14 @@ impl HpmDesktopApp {
             && (self.fleet_owner.is_some()
                 || self.snapshot.fleet.total_count != 0
                 || !self.snapshot.saga.sagas.is_empty());
+        // Filtering or a privacy change can leave a freeze following an empty
+        // view. Preserve a first empty freeze only if there is no prior Fleet state.
         let unverified_freeze = self.fleet_owner.is_none()
-            && matches!(
-                self.fleet_row_source,
-                FleetRowSource::FrozenInSnapshot | FleetRowSource::Retained { .. }
-            );
+            && self.fleet_still_water_frozen
+            && (self.snapshot.fleet.total_count != 0
+                || !self.visible_fleet_rows().is_empty()
+                || self.fleet_selected_row_id.is_some()
+                || !self.all_known_chains.is_empty());
         if owner_changed || unverified_freeze {
             // Resume through the existing hydration path even when the rows compare
             // equal. Keep newer requests on this connection eligible to complete.
@@ -7321,6 +7324,68 @@ mod fleet_freeze_tests {
             let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
             assert_replacement(&app);
         }
+    }
+
+    #[test]
+    fn an_empty_view_cannot_carry_frozen_selection_between_unverified_portfolios() {
+        for (drained, rebind) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut app = live();
+            complete(&mut app, 2, None, snapshot("Original", 30));
+            let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
+            if drained {
+                let mut empty = replacement();
+                empty.fleet_rows.clear();
+                complete(&mut app, 3, None, empty);
+            }
+            if rebind {
+                let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            }
+            let _ = app.update(DesktopMessage::FleetSearchChanged("next".into()));
+            if rebind {
+                // Rebind the frozen projection to the now-empty masked rows.
+                let _ = app.update(DesktopMessage::TogglePrivacy);
+            } else {
+                let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            }
+            let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+            assert_eq!(app.visible_fleet_rows(), []);
+            assert!(app.fleet_still_water_frozen);
+
+            // The new portfolio uses the same ID for its second position.
+            let mut next = snapshot("Next position", 30);
+            let mut other = next.fleet_rows.first().expect("position").clone();
+            other.id = "first".into();
+            next.fleet_rows.push(other);
+            for row in &mut next.fleet_rows {
+                row.chain = "optimism".into();
+            }
+            complete(&mut app, 4, None, next);
+            assert_eq!(app.visible_fleet_rows().len(), 2);
+            assert_eq!(app.snapshot.fleet.search_query, "next");
+            assert_eq!(app.fleet_selected_row_id, None);
+            assert_eq!(app.fleet_gap_selected_idx, Some(0));
+            assert!(!app.fleet_still_water_frozen);
+            assert_eq!(app.fleet_pending_moves, 0);
+            assert_eq!(app.fleet_pending_sort, None);
+            assert!(!app.all_known_chains.iter().any(|chain| chain == "base"));
+            assert_projection(&app);
+        }
+    }
+
+    #[test]
+    fn an_initial_empty_freeze_can_follow_its_first_snapshot() {
+        let mut app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig::fixture_default(),
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
+        complete(&mut app, 1, None, replacement());
+        assert!(app.fleet_still_water_frozen);
+        assert_eq!(app.fleet_pending_sort, Some(FleetSortBy::LabelAsc));
+        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
+        assert_projection(&app);
     }
 
     #[test]
