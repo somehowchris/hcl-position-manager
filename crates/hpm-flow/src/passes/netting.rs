@@ -599,13 +599,139 @@ pub(crate) fn run_pass2_netting_tracked(
     Ok(mutated)
 }
 
+/// Reusable generation-stamped reachability cone (`O(visited)` per bucket, zero heap churn)
+/// used for `sup_anc` (backward cone from `sup_list`, invariant under all `s -> c` netting edges
+/// within the bucket) and `dem_cone` (`dem_reach ∩ sup_anc`).
+#[derive(Default)]
+struct EpochCone {
+    stamps: Vec<u32>,
+    epoch: u32,
+    queue: VecDeque<usize>,
+}
+
+impl EpochCone {
+    fn next_epoch(&mut self, n: usize) {
+        if self.stamps.len() < n {
+            self.stamps.resize(n, 0);
+        }
+        if self.epoch == u32::MAX {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch = self.epoch.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn is_marked(&self, idx: usize) -> bool {
+        self.stamps.get(idx).copied() == Some(self.epoch)
+    }
+
+    fn mark_multi_source_confined(
+        &mut self,
+        adj: &[smallvec::SmallVec<[usize; 4]>],
+        seeds: &[GraphIdx],
+        edge_flags: &[u8],
+        sup_anc: &ReachabilityScratch,
+    ) -> bool {
+        let any_seed = seeds.iter().any(|&idx| {
+            usize::try_from(idx.0).is_ok_and(|u| {
+                edge_flags
+                    .get(u)
+                    .copied()
+                    .is_some_and(|f| (f & EDGE_HAS_OUT) != 0)
+                    && sup_anc.is_aux_marked(u)
+            })
+        });
+        if !any_seed {
+            return false;
+        }
+        self.next_epoch(adj.len());
+        self.queue.clear();
+        for &idx in seeds {
+            if let Ok(u) = usize::try_from(idx.0)
+                && edge_flags
+                    .get(u)
+                    .copied()
+                    .is_some_and(|f| (f & EDGE_HAS_OUT) != 0)
+                && sup_anc.is_aux_marked(u)
+                && let Some(slot) = self.stamps.get_mut(u)
+                && *slot != self.epoch
+            {
+                *slot = self.epoch;
+                self.queue.push_back(u);
+            }
+        }
+        self.drain_confined(adj, sup_anc);
+        true
+    }
+
+    fn extend_confined(
+        &mut self,
+        adj: &[smallvec::SmallVec<[usize; 4]>],
+        start: usize,
+        sup_anc: &ReachabilityScratch,
+    ) {
+        if !sup_anc.is_aux_marked(start) {
+            return;
+        }
+        if self.stamps.len() < adj.len() {
+            self.stamps.resize(adj.len(), 0);
+        }
+        if let Some(slot) = self.stamps.get_mut(start)
+            && *slot != self.epoch
+        {
+            *slot = self.epoch;
+            self.queue.clear();
+            self.queue.push_back(start);
+            self.drain_confined(adj, sup_anc);
+        }
+    }
+
+    fn drain_confined(
+        &mut self,
+        adj: &[smallvec::SmallVec<[usize; 4]>],
+        sup_anc: &ReachabilityScratch,
+    ) {
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(nbrs) = adj.get(u) {
+                for &v in nbrs {
+                    if !sup_anc.is_aux_marked(v) {
+                        continue;
+                    }
+                    if let Some(slot) = self.stamps.get_mut(v)
+                        && *slot != self.epoch
+                    {
+                        *slot = self.epoch;
+                        self.queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AncExtResult {
+    /// `prev_s` is an ancestor of `start`: existing `anc_reach` stamps were preserved and extended
+    /// in-place, so monotonic `marked_cursor` remains valid without resetting to `d_cursor`.
+    Extended,
+    /// `prev_s` is not an ancestor of `start`: `anc_reach` was rebuilt cleanly for `start`, so
+    /// `marked_cursor` must reset to `d_cursor`.
+    Rebuilt,
+}
+
 /// Generation-stamped pruned reverse-ancestor BFS scratchpad that explores only predecessors
-/// known to be forward-reachable from the current bucket's demands (`dem_reach`).
+/// inside `dem_cone = dem_reach ∩ sup_anc` and supports arbitrary-hop incremental extension.
 #[derive(Default)]
 struct PrunedAncReach {
     stamps: Vec<u32>,
     epoch: u32,
     queue: VecDeque<usize>,
+    probe_stamps: Vec<u32>,
+    probe_epoch: u32,
+    newly_visited: Vec<usize>,
+    hit_boundary: Vec<usize>,
 }
 
 impl PrunedAncReach {
@@ -621,37 +747,25 @@ impl PrunedAncReach {
         }
     }
 
+    fn next_probe_epoch(&mut self, n: usize) {
+        if self.probe_stamps.len() < n {
+            self.probe_stamps.resize(n, 0);
+        }
+        if self.probe_epoch == u32::MAX {
+            self.probe_stamps.fill(0);
+            self.probe_epoch = 1;
+        } else {
+            self.probe_epoch = self.probe_epoch.saturating_add(1);
+        }
+    }
+
     fn mark_pruned(
         &mut self,
         in_adj: &[smallvec::SmallVec<[usize; 4]>],
         start: usize,
-        allowed: &ReachabilityScratch,
+        allowed: &EpochCone,
     ) {
         self.next_epoch(in_adj.len());
-        self.bfs_pruned(in_adj, start, allowed);
-    }
-
-    fn extend_pruned(
-        &mut self,
-        in_adj: &[smallvec::SmallVec<[usize; 4]>],
-        start: usize,
-        allowed: &ReachabilityScratch,
-    ) {
-        if self.stamps.len() < in_adj.len() {
-            self.stamps.resize(in_adj.len(), 0);
-        }
-        if self.stamps.get(start).copied() == Some(self.epoch) {
-            return;
-        }
-        self.bfs_pruned(in_adj, start, allowed);
-    }
-
-    fn bfs_pruned(
-        &mut self,
-        in_adj: &[smallvec::SmallVec<[usize; 4]>],
-        start: usize,
-        allowed: &ReachabilityScratch,
-    ) {
         if let Some(slot) = self.stamps.get_mut(start) {
             *slot = self.epoch;
         } else {
@@ -662,10 +776,122 @@ impl PrunedAncReach {
         }
         self.queue.clear();
         self.queue.push_back(start);
+        self.drain_reverse_pruned(in_adj, allowed);
+    }
+
+    /// Runs a stop-at-marked reverse BFS from `start` inside `allowed`:
+    /// - If `prev_s` is reached on the existing `anc_reach` boundary, every previously marked node
+    ///   is an ancestor of `start`, so we merge `newly_visited` into the current epoch in
+    ///   `O(|Anc(start) \ Anc(prev_s)|)` and preserve monotonic `marked_cursor`.
+    /// - Otherwise, we advance the epoch, reuse `newly_visited` directly without re-traversing it,
+    ///   and continue reverse BFS strictly from `hit_boundary`.
+    fn extend_or_mark_pruned(
+        &mut self,
+        in_adj: &[smallvec::SmallVec<[usize; 4]>],
+        start: usize,
+        prev_s: usize,
+        allowed: &EpochCone,
+    ) -> AncExtResult {
+        let n = in_adj.len();
+        if self.stamps.len() < n {
+            self.stamps.resize(n, 0);
+        }
+        if self.stamps.get(start).copied() == Some(self.epoch) {
+            self.mark_pruned(in_adj, start, allowed);
+            return AncExtResult::Rebuilt;
+        }
+        let hit_prev_s = self.probe_until_marked(in_adj, start, prev_s, allowed);
+        if hit_prev_s {
+            for &u in &self.newly_visited {
+                if let Some(slot) = self.stamps.get_mut(u) {
+                    *slot = self.epoch;
+                }
+            }
+            return AncExtResult::Extended;
+        }
+        self.next_epoch(n);
+        for &u in &self.newly_visited {
+            if let Some(slot) = self.stamps.get_mut(u) {
+                *slot = self.epoch;
+            }
+        }
+        self.queue.clear();
+        for &b in &self.hit_boundary {
+            if let Some(slot) = self.stamps.get_mut(b) {
+                *slot = self.epoch;
+            }
+            self.queue.push_back(b);
+        }
+        self.drain_reverse_pruned(in_adj, allowed);
+        AncExtResult::Rebuilt
+    }
+
+    fn probe_until_marked(
+        &mut self,
+        in_adj: &[smallvec::SmallVec<[usize; 4]>],
+        start: usize,
+        prev_s: usize,
+        allowed: &EpochCone,
+    ) -> bool {
+        self.next_probe_epoch(in_adj.len());
+        if self.newly_visited.capacity() == 0 {
+            self.newly_visited.reserve(32);
+        }
+        if self.hit_boundary.capacity() == 0 {
+            self.hit_boundary.reserve(16);
+        }
+        self.newly_visited.clear();
+        self.hit_boundary.clear();
+        self.queue.clear();
+        let Some(ps) = self.probe_stamps.get_mut(start) else {
+            return false;
+        };
+        *ps = self.probe_epoch;
+        self.newly_visited.push(start);
+        self.queue.push_back(start);
+
+        let mut hit_prev_s = false;
+        let old_epoch = self.epoch;
         while let Some(u) = self.queue.pop_front() {
             if let Some(preds) = in_adj.get(u) {
                 for &pred in preds {
-                    if !allowed.is_aux_marked(pred) {
+                    if !allowed.is_marked(pred) {
+                        continue;
+                    }
+                    if self.stamps.get(pred).copied() == Some(old_epoch) {
+                        if pred == prev_s {
+                            hit_prev_s = true;
+                        }
+                        if let Some(ps) = self.probe_stamps.get_mut(pred)
+                            && *ps != self.probe_epoch
+                        {
+                            *ps = self.probe_epoch;
+                            self.hit_boundary.push(pred);
+                        }
+                        continue;
+                    }
+                    if let Some(ps) = self.probe_stamps.get_mut(pred)
+                        && *ps != self.probe_epoch
+                    {
+                        *ps = self.probe_epoch;
+                        self.newly_visited.push(pred);
+                        self.queue.push_back(pred);
+                    }
+                }
+            }
+        }
+        hit_prev_s
+    }
+
+    fn drain_reverse_pruned(
+        &mut self,
+        in_adj: &[smallvec::SmallVec<[usize; 4]>],
+        allowed: &EpochCone,
+    ) {
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(preds) = in_adj.get(u) {
+                for &pred in preds {
+                    if !allowed.is_marked(pred) {
                         continue;
                     }
                     if let Some(stamp) = self.stamps.get_mut(pred)
@@ -685,45 +911,81 @@ impl PrunedAncReach {
     }
 }
 
+const EDGE_HAS_OUT: u8 = 1;
+const EDGE_HAS_IN: u8 = 2;
+
 /// Lazily initialized adjacency & reachability caches shared across all Pass 2 buckets.
 ///
-/// - `has_out_edge` is computed in O(E) so buckets whose demands have zero outgoing edges skip
-///   building `in_adj`/`out_adj` and perform zero ancestor traversals.
-/// - `scratch`'s auxiliary epoch buffer tracks the current bucket's forward-reachable demand
-///   cone (`dem_reach`), pruned and extended incrementally in O(V + E) total per bucket.
+/// - `edge_flags` tracks per-vertex `EDGE_HAS_OUT` and `EDGE_HAS_IN` bits in one O(E) scan so
+///   buckets whose demands have no outgoing edges OR whose supplies have no incoming edges skip
+///   building both `in_adj` and `out_adj` and perform zero reachability traversals.
+/// - `sup_anc` (in `scratch`'s aux buffer) computes the backward cone from `sup_list` over
+///   `in_adj` once per bucket; because every netting edge added in the bucket has the form
+///   `s -> c` with `s ∈ sup_list`, `sup_anc` is strictly invariant across the entire bucket.
+/// - `dem_cone` builds `out_adj` lazily and confines forward demand reachability to `sup_anc`;
+///   if zero demands lie in `sup_anc`, `out_adj` is not even needed (`DemReachMode::Inactive`).
 /// - `scratch`'s primary epoch buffer caches forward reachability from the active
 ///   `ScheduledOnchainCheckpoint` node (`cached_checkpoint_node`), turning `O(S * D * (V + E))`
 ///   checkpoint reachability checks into O(1) lookups with O(V + E) incremental edge updates.
 struct Pass2GraphState {
     forward: bool,
-    has_out_edge: Vec<bool>,
+    edge_flags: Vec<u8>,
     in_adj: Vec<smallvec::SmallVec<[usize; 4]>>,
     out_adj: Vec<smallvec::SmallVec<[usize; 4]>>,
     scratch: ReachabilityScratch,
+    dem_cone: EpochCone,
     anc_reach: PrunedAncReach,
     cached_checkpoint_node: Option<usize>,
 }
 
 impl Pass2GraphState {
     fn new(arena: &FlowDagArena) -> Self {
-        let mut has_out_edge = vec![false; arena.node_count()];
+        let mut edge_flags = vec![0_u8; arena.node_count()];
         let mut forward = true;
         for edge in arena.edges() {
             forward &= edge.from < edge.to;
             if let Ok(from) = usize::try_from(edge.from.0)
-                && let Some(slot) = has_out_edge.get_mut(from)
+                && let Some(slot) = edge_flags.get_mut(from)
             {
-                *slot = true;
+                *slot |= EDGE_HAS_OUT;
+            }
+            if let Ok(to) = usize::try_from(edge.to.0)
+                && let Some(slot) = edge_flags.get_mut(to)
+            {
+                *slot |= EDGE_HAS_IN;
             }
         }
         Self {
             forward,
-            has_out_edge,
+            edge_flags,
             in_adj: Vec::new(),
             out_adj: Vec::new(),
             scratch: ReachabilityScratch::default(),
+            dem_cone: EpochCone::default(),
             anc_reach: PrunedAncReach::default(),
             cached_checkpoint_node: None,
+        }
+    }
+
+    #[inline]
+    fn has_out(&self, idx: usize) -> bool {
+        self.edge_flags
+            .get(idx)
+            .copied()
+            .is_some_and(|f| (f & EDGE_HAS_OUT) != 0)
+    }
+
+    #[inline]
+    fn has_in(&self, idx: usize) -> bool {
+        self.edge_flags
+            .get(idx)
+            .copied()
+            .is_some_and(|f| (f & EDGE_HAS_IN) != 0)
+    }
+
+    fn ensure_in_adj(&mut self, arena: &FlowDagArena) {
+        if self.in_adj.is_empty() {
+            self.in_adj = arena.build_in_adjacency();
         }
     }
 
@@ -733,32 +995,44 @@ impl Pass2GraphState {
         }
     }
 
-    fn ensure_in_out_adj(&mut self, arena: &FlowDagArena) {
-        if self.in_adj.is_empty() {
-            self.in_adj = arena.build_in_adjacency();
-        }
-        if self.out_adj.is_empty() {
-            self.out_adj = arena.build_out_adjacency();
-        }
-    }
-
-    fn seed_dem_reach(&mut self, dem_list: &[GraphIdx]) -> bool {
-        let mut seeded = false;
-        for &c_idx in dem_list {
-            let Ok(c_i) = usize::try_from(c_idx.0) else {
+    fn seed_dem_cone(
+        &mut self,
+        arena: &FlowDagArena,
+        sup_list: &[GraphIdx],
+        dem_list: &[GraphIdx],
+    ) -> bool {
+        self.ensure_in_adj(arena);
+        let mut seeded_sup = false;
+        for &s_idx in sup_list {
+            let Ok(s_i) = usize::try_from(s_idx.0) else {
                 continue;
             };
-            if !self.has_out_edge.get(c_i).copied().unwrap_or(false) {
+            if !self.has_in(s_i) {
                 continue;
             }
-            if seeded {
-                self.scratch.extend_reachable_aux(&self.out_adj, c_i);
+            if seeded_sup {
+                self.scratch.extend_reachable_aux(&self.in_adj, s_i);
             } else {
-                self.scratch.mark_reachable_aux(&self.out_adj, c_i);
-                seeded = true;
+                self.scratch.mark_reachable_aux(&self.in_adj, s_i);
+                seeded_sup = true;
             }
         }
-        seeded
+        if !seeded_sup {
+            return false;
+        }
+        let any_dem_in_sup_anc = dem_list.iter().any(|&c_idx| {
+            usize::try_from(c_idx.0).is_ok_and(|u| self.has_out(u) && self.scratch.is_aux_marked(u))
+        });
+        if !any_dem_in_sup_anc {
+            return false;
+        }
+        self.ensure_out_adj(arena);
+        self.dem_cone.mark_multi_source_confined(
+            &self.out_adj,
+            dem_list,
+            &self.edge_flags,
+            &self.scratch,
+        )
     }
 
     fn checkpoint_reaches(&mut self, chk_i: usize, s_i: usize, c_i: usize) -> bool {
@@ -776,17 +1050,19 @@ impl Pass2GraphState {
     }
 
     /// Updates live adjacency and reachability caches after pushing `s_i -> c_i`, returning
-    /// [`TargetOutEdges::Present`] iff `c_i` already has outgoing edges (so downstream ancestor
-    /// caches must invalidate).
+    /// [`TargetOutEdges::Present`] iff `c_i` can reach a supply in the active bucket (i.e.
+    /// `has_out(c_i) && sup_anc(c_i)`), which is the exact condition under which `s_i -> c_i` can
+    /// alter ancestor sets of remaining supplies in this bucket.
     fn on_edge_added(&mut self, s_i: usize, c_i: usize, dem_reach: DemReachMode) -> TargetOutEdges {
         self.forward &= s_i < c_i;
-        let target_has_out = if self.has_out_edge.get(c_i).copied().unwrap_or(false) {
-            TargetOutEdges::Present
-        } else {
-            TargetOutEdges::None
-        };
-        if let Some(slot) = self.has_out_edge.get_mut(s_i) {
-            *slot = true;
+        let target_can_reach_supply = dem_reach == DemReachMode::Active
+            && self.has_out(c_i)
+            && self.scratch.is_aux_marked(c_i);
+        if let Some(slot) = self.edge_flags.get_mut(s_i) {
+            *slot |= EDGE_HAS_OUT;
+        }
+        if let Some(slot) = self.edge_flags.get_mut(c_i) {
+            *slot |= EDGE_HAS_IN;
         }
         if let Some(preds) = self.in_adj.get_mut(c_i) {
             preds.push(s_i);
@@ -800,13 +1076,16 @@ impl Pass2GraphState {
         {
             self.scratch.extend_reachable(&self.out_adj, c_i);
         }
-        if dem_reach == DemReachMode::Active
-            && self.scratch.is_aux_marked(s_i)
-            && !self.scratch.is_aux_marked(c_i)
+        if target_can_reach_supply && self.dem_cone.is_marked(s_i) && !self.dem_cone.is_marked(c_i)
         {
-            self.scratch.extend_reachable_aux(&self.out_adj, c_i);
+            self.dem_cone
+                .extend_confined(&self.out_adj, c_i, &self.scratch);
         }
-        target_has_out
+        if target_can_reach_supply {
+            TargetOutEdges::Present
+        } else {
+            TargetOutEdges::None
+        }
     }
 }
 
@@ -885,15 +1164,6 @@ fn net_compatible_bucket(
     let mut d_cursor: usize = 0;
     let mut mutated = TopologyChange::Unchanged;
 
-    let any_dem_has_out = dem_list.iter().any(|&c_idx| {
-        usize::try_from(c_idx.0)
-            .ok()
-            .and_then(|i| graph.has_out_edge.get(i).copied())
-            .unwrap_or(false)
-    });
-    if matches!(ctx.entitlement, EntitlementClass::RewardCheckpointed { .. }) {
-        graph.ensure_out_adj(arena);
-    }
     // With only forward edges and every supply before every demand, no demand
     // can reach a supply. All new edges in this sorted bucket preserve that order.
     let supplies_first = graph.forward
@@ -901,13 +1171,19 @@ fn net_compatible_bucket(
             .last()
             .zip(dem_list.first())
             .is_some_and(|(s, d)| s < d);
-    let dem_reach_mode = if any_dem_has_out && !supplies_first {
-        graph.ensure_in_out_adj(arena);
-        if graph.seed_dem_reach(dem_list) {
-            DemReachMode::Active
-        } else {
-            DemReachMode::Inactive
-        }
+    let any_dem_has_out = !supplies_first
+        && dem_list
+            .iter()
+            .any(|&c_idx| usize::try_from(c_idx.0).is_ok_and(|i| graph.has_out(i)));
+    let any_sup_has_in = any_dem_has_out
+        && sup_list
+            .iter()
+            .any(|&s_idx| usize::try_from(s_idx.0).is_ok_and(|i| graph.has_in(i)));
+    if matches!(ctx.entitlement, EntitlementClass::RewardCheckpointed { .. }) {
+        graph.ensure_out_adj(arena);
+    }
+    let dem_reach_mode = if any_sup_has_in && graph.seed_dem_cone(arena, sup_list, dem_list) {
+        DemReachMode::Active
     } else {
         DemReachMode::Inactive
     };
@@ -933,66 +1209,66 @@ fn net_compatible_bucket(
             continue;
         };
 
-        // Mark only ancestors of `s_i` that lie inside the bucket's forward-reachable demand cone
-        // (`dem_reach`). When no demand in `dem_list` has outgoing edges (`Inactive`), or `s_i` is
-        // outside `dem_reach`, zero demands can reach `s_i` -> O(1) `AncestorSet::Empty`.
-        let anc_set =
-            if dem_reach_mode == DemReachMode::Inactive || !graph.scratch.is_aux_marked(s_i) {
-                AncestorSet::Empty
-            } else {
-                let mut dem_pred_count: usize = 0;
-                let mut first_dem_pred: usize = 0;
-                if let Some(preds) = graph.in_adj.get(s_i) {
-                    for &p in preds {
-                        if graph.scratch.is_aux_marked(p) {
-                            if dem_pred_count == 0 {
-                                first_dem_pred = p;
-                            }
-                            dem_pred_count = dem_pred_count.saturating_add(1);
+        // Mark only ancestors of `s_i` that lie inside `dem_cone = dem_reach ∩ sup_anc`. When
+        // no demand lies in `sup_anc` (`Inactive`), or `s_i` is outside `dem_cone`, zero demands
+        // can reach `s_i` -> O(1) `AncestorSet::Empty`.
+        let anc_set = if dem_reach_mode == DemReachMode::Inactive || !graph.dem_cone.is_marked(s_i)
+        {
+            AncestorSet::Empty
+        } else {
+            let mut dem_pred_count: usize = 0;
+            let mut first_dem_pred: usize = 0;
+            if let Some(preds) = graph.in_adj.get(s_i) {
+                for &p in preds {
+                    if graph.dem_cone.is_marked(p) {
+                        if dem_pred_count == 0 {
+                            first_dem_pred = p;
                         }
+                        dem_pred_count = dem_pred_count.saturating_add(1);
                     }
                 }
-                if dem_pred_count == 0 {
-                    AncestorSet::Empty
-                } else if dem_pred_count == 1
-                    && last_marked_single_pred == Some((first_dem_pred, dem_out_edge_epoch))
-                {
-                    AncestorSet::MarkedInAncReach
-                } else if dem_pred_count >= 2
-                    && let Some((prev_exact, ep)) = last_marked_exact_preds
-                    && ep == dem_out_edge_epoch
-                    && graph.in_adj.get(s_i) == graph.in_adj.get(prev_exact)
-                {
-                    AncestorSet::MarkedInAncReach
-                } else if let Some((prev_s, ep)) = last_marked_sup
-                    && ep == dem_out_edge_epoch
-                    && graph
-                        .in_adj
-                        .get(s_i)
-                        .is_some_and(|ins| ins.contains(&prev_s))
-                    && !graph.anc_reach.is_marked(s_i)
-                {
-                    graph
-                        .anc_reach
-                        .extend_pruned(&graph.in_adj, s_i, &graph.scratch);
+            }
+            if dem_pred_count == 0 {
+                AncestorSet::Empty
+            } else if dem_pred_count == 1
+                && last_marked_single_pred == Some((first_dem_pred, dem_out_edge_epoch))
+            {
+                AncestorSet::MarkedInAncReach
+            } else if dem_pred_count >= 2
+                && let Some((prev_exact, ep)) = last_marked_exact_preds
+                && ep == dem_out_edge_epoch
+                && graph.in_adj.get(s_i) == graph.in_adj.get(prev_exact)
+            {
+                AncestorSet::MarkedInAncReach
+            } else if let Some((prev_s, ep)) = last_marked_sup
+                && ep == dem_out_edge_epoch
+            {
+                let ext = graph.anc_reach.extend_or_mark_pruned(
+                    &graph.in_adj,
+                    s_i,
+                    prev_s,
+                    &graph.dem_cone,
+                );
+                if ext == AncExtResult::Rebuilt {
                     marked_cursor = d_cursor;
-                    last_marked_sup = Some((s_i, dem_out_edge_epoch));
-                    last_marked_single_pred = (dem_pred_count == 1 && first_dem_pred == prev_s)
-                        .then_some((first_dem_pred, dem_out_edge_epoch));
-                    last_marked_exact_preds = Some((s_i, dem_out_edge_epoch));
-                    AncestorSet::MarkedInAncReach
-                } else {
-                    graph
-                        .anc_reach
-                        .mark_pruned(&graph.in_adj, s_i, &graph.scratch);
-                    marked_cursor = d_cursor;
-                    last_marked_sup = Some((s_i, dem_out_edge_epoch));
-                    last_marked_single_pred =
-                        (dem_pred_count == 1).then_some((first_dem_pred, dem_out_edge_epoch));
-                    last_marked_exact_preds = Some((s_i, dem_out_edge_epoch));
-                    AncestorSet::MarkedInAncReach
                 }
-            };
+                last_marked_sup = Some((s_i, dem_out_edge_epoch));
+                last_marked_single_pred =
+                    (dem_pred_count == 1).then_some((first_dem_pred, dem_out_edge_epoch));
+                last_marked_exact_preds = Some((s_i, dem_out_edge_epoch));
+                AncestorSet::MarkedInAncReach
+            } else {
+                graph
+                    .anc_reach
+                    .mark_pruned(&graph.in_adj, s_i, &graph.dem_cone);
+                marked_cursor = d_cursor;
+                last_marked_sup = Some((s_i, dem_out_edge_epoch));
+                last_marked_single_pred =
+                    (dem_pred_count == 1).then_some((first_dem_pred, dem_out_edge_epoch));
+                last_marked_exact_preds = Some((s_i, dem_out_edge_epoch));
+                AncestorSet::MarkedInAncReach
+            }
+        };
 
         // Only the two same-epoch mark reuse paths can inherit a blocked prefix. Stop at
         // the first live candidate even if its rewrite fails or leaves a partial demand.
@@ -2882,5 +3158,192 @@ mod pass2_reachability_tests {
         for seed in 1_u64..=40 {
             assert_pass2_parity(build_random_multi_bucket_dag(seed), &cfg);
         }
+    }
+
+    #[test]
+    fn multihop_supply_chain_and_branch_rebuild_match_bruteforce_oracle() {
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(usdc);
+        let mut arena = FlowDagArena::with_capacity(48, 64);
+        let mk_d = |arena: &mut FlowDagArena, label: &str, amt: u128| {
+            arena
+                .push_vertex(mk_obligation(
+                    label,
+                    usdc,
+                    FlowDirection::Demand,
+                    amt,
+                    amt / 2,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("demand")
+        };
+        let mk_s = |arena: &mut FlowDagArena, label: &str, amt: u128| {
+            arena
+                .push_vertex(mk_obligation(
+                    label,
+                    usdc,
+                    FlowDirection::Supply,
+                    amt,
+                    amt / 2,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("supply")
+        };
+        let mk_op = |arena: &mut FlowDagArena, label: &str| {
+            arena
+                .push_vertex(mk_node(
+                    label,
+                    FlowNodeKind::CompilePure,
+                    None,
+                    FlowNodePayload::Generic,
+                ))
+                .expect("op")
+        };
+
+        let d_up0 = mk_d(&mut arena, "d_up0", 100);
+        let d_up1 = mk_d(&mut arena, "d_up1", 100);
+        let d_side = mk_d(&mut arena, "d_side", 100);
+        let d_branch = mk_d(&mut arena, "d_branch", 100);
+        let hub = mk_op(&mut arena, "hub");
+        link(&mut arena, d_up0, hub);
+        link(&mut arena, d_up1, hub);
+
+        // Multi-hop chain: hub -> s0 -> hop1 -> s1 -> hop2 -> s2 (with extra side demand into hop2)
+        // followed by a sibling branch `hub -> b_hop -> s3` (forcing `AncExtResult::Rebuilt`).
+        let s0 = mk_s(&mut arena, "s0", 100);
+        let hop1 = mk_op(&mut arena, "hop1");
+        let s1 = mk_s(&mut arena, "s1", 100);
+        let hop2 = mk_op(&mut arena, "hop2");
+        let s2 = mk_s(&mut arena, "s2", 100);
+        let b_hop = mk_op(&mut arena, "b_hop");
+        let s3 = mk_s(&mut arena, "s3", 100);
+        link(&mut arena, hub, s0);
+        link(&mut arena, s0, hop1);
+        link(&mut arena, hop1, s1);
+        link(&mut arena, s1, hop2);
+        link(&mut arena, d_side, hop2);
+        link(&mut arena, hop2, s2);
+        link(&mut arena, hub, b_hop);
+        link(&mut arena, d_branch, b_hop);
+        link(&mut arena, b_hop, s3);
+
+        // Downstream independent demands + sink-edged demands.
+        let _d_indep0 = mk_d(&mut arena, "d_indep0", 150);
+        let d_sink = mk_d(&mut arena, "d_sink", 150);
+        let sink_dep = mk_op(&mut arena, "sink_dep");
+        link(&mut arena, d_sink, sink_dep);
+
+        assert_pass2_parity(arena, &cfg);
+    }
+
+    #[test]
+    fn sink_edged_demands_outside_sup_anc_match_bruteforce_oracle() {
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(usdc);
+        let mut arena = FlowDagArena::with_capacity(32, 48);
+        let sink = arena
+            .push_vertex(mk_node(
+                "sink",
+                FlowNodeKind::Deposit,
+                None,
+                FlowNodePayload::Generic,
+            ))
+            .expect("sink");
+        for i in 0_u32..6 {
+            let _s = arena
+                .push_vertex(mk_obligation(
+                    &format!("s{i}"),
+                    usdc,
+                    FlowDirection::Supply,
+                    100,
+                    50,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("s");
+            let d = arena
+                .push_vertex(mk_obligation(
+                    &format!("d{i}"),
+                    usdc,
+                    FlowDirection::Demand,
+                    100,
+                    50,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("d");
+            let mid = arena
+                .push_vertex(mk_node(
+                    &format!("mid{i}"),
+                    FlowNodeKind::CompilePure,
+                    None,
+                    FlowNodePayload::Generic,
+                ))
+                .expect("mid");
+            link(&mut arena, d, mid);
+            link(&mut arena, mid, sink);
+        }
+        assert_pass2_parity(arena, &cfg);
+    }
+
+    #[test]
+    fn mixed_sup_anc_netting_edge_invalidation_matches_bruteforce_oracle() {
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(usdc);
+        let mut arena = FlowDagArena::with_capacity(32, 48);
+        let mk_d = |arena: &mut FlowDagArena, label: &str, amt: u128| {
+            arena
+                .push_vertex(mk_obligation(
+                    label,
+                    usdc,
+                    FlowDirection::Demand,
+                    amt,
+                    amt / 2,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("demand")
+        };
+        let mk_s = |arena: &mut FlowDagArena, label: &str, amt: u128| {
+            arena
+                .push_vertex(mk_obligation(
+                    label,
+                    usdc,
+                    FlowDirection::Supply,
+                    amt,
+                    amt / 2,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("supply")
+        };
+        let mk_op = |arena: &mut FlowDagArena, label: &str| {
+            arena
+                .push_vertex(mk_node(
+                    label,
+                    FlowNodeKind::CompilePure,
+                    None,
+                    FlowNodePayload::Generic,
+                ))
+                .expect("op")
+        };
+
+        // `d_in_cone` feeds `s1`, so netting `s0 -> d_in_cone` creates `d0 -> s0 -> d_in_cone -> s1`
+        // and MUST invalidate `dem_out_edge_epoch` (preventing a cycle `s1 -> d0`!).
+        let d0 = mk_d(&mut arena, "d0", 200);
+        let d_in_cone = mk_d(&mut arena, "d_in_cone", 100);
+        let d_sink = mk_d(&mut arena, "d_sink", 100);
+        let sink = mk_op(&mut arena, "sink");
+        let s0 = mk_s(&mut arena, "s0", 150);
+        let hop = mk_op(&mut arena, "hop");
+        let s1 = mk_s(&mut arena, "s1", 200);
+        link(&mut arena, d0, s0);
+        link(&mut arena, d_in_cone, hop);
+        link(&mut arena, hop, s1);
+        link(&mut arena, d_sink, sink);
+
+        assert_pass2_parity(arena, &cfg);
     }
 }
