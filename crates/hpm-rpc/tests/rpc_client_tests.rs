@@ -4467,20 +4467,12 @@ fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
 /// speed the second vote then comes too late and the call fails, although two nodes would agree.
 #[test]
 fn shipped_gateways_wait_a_second_for_slower_votes() {
-    for (path, config) in [
-        (
-            "infra/erpc/erpc.yaml",
-            include_str!("../../../infra/erpc/erpc.yaml"),
-        ),
-        (
-            "infra/k8s/base/03-erpc.yaml",
-            include_str!("../../../infra/k8s/base/03-erpc.yaml"),
-        ),
-        (
-            "infra/helm/hpm-stack/templates/erpc.yaml",
-            include_str!("../../../infra/helm/hpm-stack/templates/erpc.yaml"),
-        ),
+    for path in [
+        "infra/erpc/erpc.yaml",
+        "infra/k8s/base/03-erpc.yaml",
+        "infra/helm/hpm-stack/templates/erpc.yaml",
     ] {
+        let config = shipped_config(path);
         // The local two-node smoke network in the Helm template has no slower third vote.
         let votes: Vec<&str> = config
             .split("maxParticipants: 3")
