@@ -71,6 +71,8 @@ struct Node {
     reads: AtomicUsize,
     /// Requests that `code` or `balance` replied to.
     checks: AtomicUsize,
+    /// Aggregates whose client closes the connection afterwards.
+    closing: AtomicUsize,
     /// Calls in each aggregate, or blocks in each log query, in order of arrival.
     batches: Mutex<Vec<usize>>,
 }
@@ -135,6 +137,7 @@ impl Default for Node {
             failures: AtomicUsize::new(usize::MAX),
             reads: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
+            closing: AtomicUsize::new(0),
             batches: Mutex::new(Vec::new()),
         }
     }
@@ -221,6 +224,7 @@ impl Node {
         loop {
             let mut length = 0_usize;
             let mut asked = String::new();
+            let mut closes = false;
             loop {
                 let mut line = String::new();
                 if stream.read_line(&mut line).await? == 0 {
@@ -233,6 +237,7 @@ impl Node {
                 if let Some(value) = line.strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap_or(0);
                 }
+                closes |= line == "connection: close";
                 if line.starts_with("get ") {
                     asked = line.replace("%3a", ":");
                 }
@@ -263,6 +268,9 @@ impl Node {
             let mut body = vec![0_u8; length];
             let _ = stream.read_exact(&mut body).await?;
             let request: Value = serde_json::from_slice(&body)?;
+            if closes && request["method"] == "eth_call" {
+                let _ = self.closing.fetch_add(1, Ordering::SeqCst);
+            }
             let read = self.reads.load(Ordering::SeqCst);
             if let Reply::Raw(status, header, body) =
                 self.script.0.get(read).copied().unwrap_or(self.script.1)
@@ -1162,7 +1170,8 @@ async fn only_few_questions_of_a_survey_may_get_no_reply() {
     assert!(!found.0, "{found:?}");
 }
 
-/// Each repeat of a read would need a survey otherwise.
+/// Each repeat of a read would need a survey otherwise. A load balancer may choose the node per
+/// connection, so the repeats must not keep theirs.
 #[tokio::test]
 async fn reads_share_that_a_survey_found_a_node_with_the_state() {
     const AT_ONCE: usize = 4;
@@ -1177,7 +1186,9 @@ async fn reads_share_that_a_survey_found_a_node_with_the_state() {
         .await
         .unwrap_err();
     assert!(!error.is_chain_answer(), "{error}");
-    assert!(node.reads.load(Ordering::SeqCst) > 2);
+    let reads = node.reads.load(Ordering::SeqCst);
+    assert!(reads > 2, "{reads}");
+    assert_eq!(node.closing.load(Ordering::SeqCst), reads - 1);
     assert!(node.checks.load(Ordering::SeqCst) <= AT_ONCE);
 }
 

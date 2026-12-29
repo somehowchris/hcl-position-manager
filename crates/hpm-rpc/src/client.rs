@@ -47,7 +47,7 @@ use crate::multicall::{
     verify_block_context,
 };
 use crate::retry::{Divisible, FailedAttempt, RetryPlan, Tally, Unread};
-use crate::transport::{excerpt, rpc_client};
+use crate::transport::{close_connection, excerpt, rpc_client};
 use crate::types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
@@ -782,7 +782,12 @@ impl ErpcClient {
                 detail: format!("rpc concurrency semaphore closed: {e}"),
             })
         })?;
-        match client.request(method, params).await {
+        let do_nodes_differ = self.evidence.pruning.was_state_found(chain).await;
+        let mut call = client.request(method, params);
+        if do_nodes_differ {
+            call = call.map_meta(close_connection);
+        }
+        match call.await {
             Ok(value) => Ok(value),
             Err(error) => {
                 let failed = FailedAttempt::new(chain, method, &error);

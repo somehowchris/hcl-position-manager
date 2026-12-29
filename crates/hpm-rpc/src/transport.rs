@@ -12,10 +12,11 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use alloy_json_rpc::{RequestPacket, ResponsePacket, SerializedRequest};
+use alloy_json_rpc::{RequestMeta, RequestPacket, ResponsePacket, SerializedRequest};
 use alloy_rpc_client::RpcClient;
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut, TransportResult};
 use alloy_transport_http::reqwest;
+use alloy_transport_http::reqwest::header::{CONNECTION, HeaderMap, HeaderValue};
 use tower::Service;
 use url::Url;
 
@@ -246,6 +247,15 @@ async fn read(
     Err(refused(String::from(excerpt(&body))))
 }
 
+/// Closes the connection after this request, so that a later one may reach another node behind a load
+/// balancer that chooses the node when a client connects.
+pub(crate) fn close_connection(mut meta: RequestMeta) -> RequestMeta {
+    let close = HeaderValue::from_static("close");
+    let headers = HeaderMap::from_iter([(CONNECTION, close)]);
+    let _ = meta.extensions_mut().insert(headers);
+    meta
+}
+
 /// Sends one request and closes its connection, so that the next one may reach another node behind a
 /// load balancer. Also returns how many nodes eRPC says it asked, or 0.
 pub(crate) async fn ask_once(
@@ -255,7 +265,7 @@ pub(crate) async fn ask_once(
 ) -> (TransportResult<ResponsePacket>, u32) {
     let sending = client
         .post(url.as_str())
-        .header(reqwest::header::CONNECTION, "close")
+        .header(CONNECTION, "close")
         .json(&RequestPacket::Single(request));
     let response = match sending.send().await {
         Ok(response) => response,

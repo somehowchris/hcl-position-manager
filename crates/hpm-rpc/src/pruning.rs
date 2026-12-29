@@ -250,6 +250,12 @@ impl Pruning {
         self.silent.contains_async(&chain).await
     }
 
+    /// Whether a survey just found a node with a state that another node lacked.
+    pub(crate) async fn was_state_found(&self, chain: Chain) -> bool {
+        let was_found = |_: &Chain, found: &Findings| found.is_found(u64::MAX);
+        self.findings.read_async(&chain, was_found).await == Some(true)
+    }
+
     /// The verdict about `header` if it needs no survey.
     async fn known_verdict(&self, header: &SnapshotHeader) -> Option<bool> {
         let mut found = self.findings.get_async(&header.chain).await?;
