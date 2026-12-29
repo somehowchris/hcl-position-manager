@@ -734,6 +734,7 @@ pub async fn fetch_canonical_block_pricing(
         base_currency,
         base_decimals,
         OracleReorgPolicy::Ignore,
+        None,
     )
     .await
     {
@@ -761,6 +762,7 @@ async fn fetch_canonical_block_pricing_inner(
     base_currency: AssetId,
     base_decimals: u8,
     reorg_policy: OracleReorgPolicy,
+    store: Option<&IndexerStore>,
 ) -> Result<(CanonicalPricingReport, BTreeMap<u64, AssetBasePrice>), IndexerError> {
     let mut table =
         HistoricalPricingTable::strict_canonical_aave_oracle(base_currency, base_decimals);
@@ -873,6 +875,16 @@ async fn fetch_canonical_block_pricing_inner(
         unique_headers.push(hdr);
     }
     blocks_queried = unique_headers.len();
+    let stored = match store {
+        Some(store) => StoredPrices::load(
+            store,
+            chain,
+            oracle_entry.address,
+            &token_specs,
+            &mut unique_headers,
+        )?,
+        None => StoredPrices::default(),
+    };
 
     let calls_ref = &calls;
     let per_block_results = run_bounded_indexed(
@@ -895,20 +907,37 @@ async fn fetch_canonical_block_pricing_inner(
     )
     .await?;
 
+    let mut observed = stored.found;
+    let mut new_rows: Vec<(B256, Vec<u8>)> = Vec::new();
     for (hdr, maybe_results) in unique_headers.into_iter().zip(per_block_results) {
         let Some(results) = maybe_results else {
             continue;
         };
+        let prices: Vec<U256> = results
+            .iter()
+            .map(|res| {
+                let word = res.return_data.get(0..32).filter(|_| res.succeeded);
+                word.map_or(U256::ZERO, U256::from_be_slice)
+            })
+            .collect();
+        // A price that a node lost on the way must not be stored as missing.
+        let is_answer = results
+            .iter()
+            .all(|res| !res.succeeded || res.return_data.len() == 32);
+        if is_answer && let Some(key) = stored.keys.get(&hdr.block_number) {
+            new_rows.extend(encode_block_prices(&prices).map(|row| (*key, row)));
+        }
+        let _ = observed.insert(hdr.block_number, prices);
+    }
+    if let Some(store) = store {
+        store.put_block_prices(chain, &new_rows)?;
+    }
 
+    for (block_number, prices) in observed {
         let mut usd_e8_by_token: BTreeMap<Address, (u8, U256)> = BTreeMap::new();
-        for (&(token_addr, decimals), res) in token_specs.iter().zip(results.iter()) {
-            if res.succeeded
-                && let Some(word) = res.return_data.get(0..32)
-            {
-                let usd_e8 = U256::from_be_slice(word);
-                if !usd_e8.is_zero() {
-                    let _ = usd_e8_by_token.insert(token_addr, (decimals, usd_e8));
-                }
+        for (&(token_addr, decimals), usd_e8) in token_specs.iter().zip(prices) {
+            if !usd_e8.is_zero() {
+                let _ = usd_e8_by_token.insert(token_addr, (decimals, usd_e8));
             }
         }
         if usd_e8_by_token.is_empty() {
@@ -917,7 +946,7 @@ async fn fetch_canonical_block_pricing_inner(
 
         let quotes_at_block = insert_canonical_block_oracle_quotes(
             &mut table,
-            hdr.block_number,
+            block_number,
             base_currency,
             weth_addr,
             base_unit_wad,
@@ -937,7 +966,7 @@ async fn fetch_canonical_block_pricing_inner(
             )
         {
             let _ = usd_e8_by_block.insert(
-                hdr.block_number,
+                block_number,
                 AssetBasePrice {
                     decimals: 8,
                     price_base_e18: usd_price_base_e18,
@@ -960,6 +989,74 @@ async fn fetch_canonical_block_pricing_inner(
         },
         usd_e8_by_block,
     ))
+}
+
+/// Oracle prices that an earlier analysis read, by block number.
+///
+/// Prices at a given block hash never change. Whether that block is still part of the chain is
+/// decided by the header, which every analysis verifies anew.
+#[derive(Default)]
+struct StoredPrices {
+    found: BTreeMap<u64, Vec<U256>>,
+    /// Keys to store the prices of the remaining blocks under.
+    keys: BTreeMap<u64, B256>,
+}
+
+impl StoredPrices {
+    /// Takes the headers whose prices are stored out of `headers`.
+    fn load(
+        store: &IndexerStore,
+        chain: Chain,
+        oracle: Address,
+        tokens: &[(Address, u8)],
+        headers: &mut Vec<SnapshotHeader>,
+    ) -> Result<Self, IndexerError> {
+        let mut question = blake3::Hasher::new();
+        question.update(b"hpm.indexer.block_prices.v1");
+        question.update(oracle.as_slice());
+        for (token, _) in tokens {
+            question.update(token.as_slice());
+        }
+        let keys: Vec<B256> = headers
+            .iter()
+            .map(|header| {
+                let mut hasher = question.clone();
+                hasher.update(header.block_hash.as_slice());
+                B256::from(*hasher.finalize().as_bytes())
+            })
+            .collect();
+        let rows = store.block_prices(chain, &keys)?;
+        let mut stored = Self::default();
+        for ((header, key), row) in headers.iter().zip(keys).zip(rows) {
+            if let Some(prices) = row.and_then(|row| decode_block_prices(&row, tokens.len())) {
+                let _ = stored.found.insert(header.block_number, prices);
+            } else {
+                let _ = stored.keys.insert(header.block_number, key);
+            }
+        }
+        headers.retain(|header| !stored.found.contains_key(&header.block_number));
+        Ok(stored)
+    }
+}
+
+/// One 32-byte word per token, zero if it has no price. Nothing if no token has one: then the
+/// oracle does not work at this block, or not on this node.
+fn encode_block_prices(prices: &[U256]) -> Option<Vec<u8>> {
+    let words = prices.iter().flat_map(U256::to_be_bytes::<32>);
+    prices
+        .iter()
+        .any(|price| !price.is_zero())
+        .then(|| words.collect())
+}
+
+fn decode_block_prices(row: &[u8], tokens: usize) -> Option<Vec<U256>> {
+    let (words, rest) = row.as_chunks::<32>();
+    (words.len() == tokens && rest.is_empty()).then(|| {
+        words
+            .iter()
+            .map(|word| U256::from_be_bytes(*word))
+            .collect()
+    })
 }
 
 /// Inserts canonical-block `AaveV3Oracle` quotes into `table` strictly when the denominator asset
@@ -2413,6 +2510,7 @@ async fn reconstruct_wallet_history_core(
                 req.pricing.canonical_oracle_mode,
                 &oracle_headers,
                 req.base_currency,
+                (req.cache_mode == CheckpointCacheMode::UseAndPopulateCache).then_some(store),
             ),
             run_cold_checkpoint_probes(client, &spec, req.extra_tokens.as_slice(), &cold_tasks),
             run_optional_shared_discovery_probes(client, &spec, disc_state.as_ref()),
@@ -3337,6 +3435,7 @@ async fn fetch_optional_oracle_pricing(
     mode: CanonicalOraclePricingMode,
     headers: &[SnapshotHeader],
     base_currency: AssetId,
+    store: Option<&IndexerStore>,
 ) -> Result<
     (
         Option<HistoricalPricingTable>,
@@ -3354,6 +3453,7 @@ async fn fetch_optional_oracle_pricing(
                 base_currency,
                 base_decimals,
                 OracleReorgPolicy::Propagate,
+                store,
             )
             .await?;
             Ok((Some(report.table), usd_map))

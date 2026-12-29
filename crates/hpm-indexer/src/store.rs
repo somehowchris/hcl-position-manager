@@ -53,6 +53,11 @@ const LOG_WATERMARK_TABLE: TableDefinition<'static, (u64, [u8; 20], [u8; 32]), u
 const HISTORICAL_CHECKPOINT_TABLE: TableDefinition<'static, (u64, [u8; 20], u64), &'static [u8]> =
     TableDefinition::new("historical_checkpoints");
 
+/// `(chain_id, key)` → oracle prices of one block. The key covers the block hash, so a reorg needs
+/// no removal: the prices of a replaced block are never asked for again.
+const BLOCK_PRICES_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
+    TableDefinition::new("block_prices");
+
 /// `(chain_id, pool_address) -> rkyv PoolRefreshMetaRecord` (Balancer Vault bindings & Pendle
 /// routers used during pinned `M10` delta refresh).
 const POOL_REFRESH_META_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
@@ -2438,6 +2443,11 @@ impl IndexerStore {
             )?;
             clear_meta_range_table(
                 &write_txn,
+                BLOCK_PRICES_TABLE,
+                (cid, [0u8; 32])..=(cid, [0xFFu8; 32]),
+            )?;
+            clear_meta_range_table(
+                &write_txn,
                 POOL_REFRESH_META_TABLE,
                 (cid, [0u8; 20])..=(cid, [0xFFu8; 20]),
             )?;
@@ -3210,6 +3220,56 @@ impl IndexerStore {
             }
         }
         self.commit_durable_meta_write(write_txn, "commit history cache batch write")
+    }
+
+    /// Reads the oracle prices stored under `keys`, in the order of `keys`.
+    pub(crate) fn block_prices(
+        &self,
+        chain: Chain,
+        keys: &[B256],
+    ) -> Result<Vec<Option<Vec<u8>>>, IndexerError> {
+        let failed = |e: redb::StorageError| {
+            IndexerError::Store(Cow::Owned(format!("read block prices: {e}")))
+        };
+        let read_txn = self
+            .meta_db
+            .begin_read()
+            .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin price read: {e}"))))?;
+        // Stores of earlier versions get the table with the first write.
+        let Some(table) = open_optional_read_table(&read_txn, BLOCK_PRICES_TABLE)? else {
+            return Ok(vec![None; keys.len()]);
+        };
+        let cid = chain.chain_id().0;
+        keys.iter()
+            .map(|key| {
+                let row = table.get((cid, key.0)).map_err(failed)?;
+                Ok(row.map(|row| row.value().to_vec()))
+            })
+            .collect()
+    }
+
+    /// Stores oracle prices with [`redb::Durability::None`], since the node can tell them again.
+    pub(crate) fn put_block_prices(
+        &self,
+        chain: Chain,
+        rows: &[(B256, Vec<u8>)],
+    ) -> Result<(), IndexerError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let cid = chain.chain_id().0;
+        let write_txn = self.begin_ephemeral_meta_write("begin price write")?;
+        {
+            let mut table = write_txn
+                .open_table(BLOCK_PRICES_TABLE)
+                .map_err(|e| IndexerError::Store(Cow::Owned(format!("open price table: {e}"))))?;
+            for (key, prices) in rows {
+                let _ = table
+                    .insert((cid, key.0), prices.as_slice())
+                    .map_err(|e| IndexerError::Store(Cow::Owned(format!("insert prices: {e}"))))?;
+            }
+        }
+        self.commit_ephemeral_meta_write(write_txn, "commit price write")
     }
 
     /// Reads raw serialized bytes for a cached historical checkpoint at `(chain, owner, block_number)`.
