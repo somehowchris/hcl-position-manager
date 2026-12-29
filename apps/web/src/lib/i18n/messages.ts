@@ -475,30 +475,57 @@ export function loadDeChCatalog(): Promise<MessageCatalog> {
   return pendingDeChMessages;
 }
 
-const PSEUDO_MAP: Record<string, string> = {
-  a: "å",
-  e: "é",
-  i: "î",
-  o: "ö",
-  u: "ú",
-  A: "Å",
-  E: "É",
-  I: "Î",
-  O: "Ö",
-  U: "Ú",
-  c: "ć",
-  n: "ñ",
-  s: "ś",
-  y: "ý",
-};
+const PSEUDO_LUT: readonly (string | undefined)[] = (() => {
+  const lut = Array.from<string | undefined>({ length: 128 });
+  lut[97] = "å"; // a
+  lut[101] = "é"; // e
+  lut[105] = "î"; // i
+  lut[111] = "ö"; // o
+  lut[117] = "ú"; // u
+  lut[65] = "Å"; // A
+  lut[69] = "É"; // E
+  lut[73] = "Î"; // I
+  lut[79] = "Ö"; // O
+  lut[85] = "Ú"; // U
+  lut[99] = "ć"; // c
+  lut[110] = "ñ"; // n
+  lut[115] = "ś"; // s
+  lut[121] = "ý"; // y
+  return lut;
+})();
+
+const PSEUDO_SUFFIX: readonly string[] = Array.from(
+  { length: 13 },
+  (_, len) => ` ${"·".repeat(len)}]`,
+);
+
+const cachedPseudoMessages: Record<string, string | undefined> = Object.create(null);
 
 export function pseudoLocalize(text: string): string {
-  const transformed = Array.from(text)
-    .map((ch) => PSEUDO_MAP[ch] ?? ch)
-    .join("");
-  const padLen = Math.max(3, Math.ceil(text.length * 0.3));
-  const tail = "·".repeat(Math.min(padLen, 12));
-  return `[${transformed} ${tail}]`;
+  const len = text.length;
+  const padLen = Math.ceil(len * 0.3);
+  const tailLen = padLen < 3 ? 3 : padLen > 12 ? 12 : padLen;
+  const suffix = PSEUDO_SUFFIX[tailLen]!;
+
+  let out = "";
+  let segStart = 0;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 128) {
+      const repl = PSEUDO_LUT[code];
+      if (repl !== undefined) {
+        out += i > segStart ? text.slice(segStart, i) + repl : repl;
+        segStart = i + 1;
+      }
+    }
+  }
+  if (segStart === 0) {
+    return `[${text}${suffix}`;
+  }
+  if (segStart < len) {
+    out += text.slice(segStart);
+  }
+  return `[${out}${suffix}`;
 }
 
 export function translate(
@@ -509,9 +536,14 @@ export function translate(
   if (locale === "de-CH") {
     return (deChCatalog ?? cachedDeChMessages)?.[key] ?? EN_MESSAGES[key];
   }
-  const base = EN_MESSAGES[key];
   if (locale === "pseudo") {
-    return pseudoLocalize(base);
+    const cached = cachedPseudoMessages[key];
+    if (cached !== undefined) return cached;
+    const base = EN_MESSAGES[key];
+    if (typeof base !== "string") return base;
+    const localized = pseudoLocalize(base);
+    cachedPseudoMessages[key] = localized;
+    return localized;
   }
-  return base;
+  return EN_MESSAGES[key];
 }
