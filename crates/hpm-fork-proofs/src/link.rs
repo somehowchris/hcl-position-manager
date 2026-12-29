@@ -41,6 +41,7 @@
 //! harness, its [`crate::ChainClock`] and the loopback gateway the harness hands out
 //! ([`crate::EphemeralAnvilHarness::rpc_url`]), which serves only the reads and the signed sends.
 
+#[cfg(test)]
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt;
@@ -295,7 +296,10 @@ pub enum LinkError {
 /// The harness's transport to the node it started (see the module docs).
 pub struct NodeLink {
     port: u16,
+    #[cfg(not(test))]
     child: Arc<NodeChild>,
+    #[cfg(test)]
+    child: Option<Arc<NodeChild>>,
     listener: OnceLock<Listener>,
     retired: watch::Sender<Option<Retirement>>,
     #[cfg(test)]
@@ -346,11 +350,42 @@ impl NodeLink {
     pub(crate) fn new(child: Arc<NodeChild>, port: u16) -> Self {
         Self {
             port,
+            #[cfg(not(test))]
             child,
+            #[cfg(test)]
+            child: Some(child),
             listener: OnceLock::new(),
             retired: watch::Sender::new(None),
             #[cfg(test)]
             pause_after_send: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Loopback test link bound to a socket owned by the current test process (verifying the
+    /// real `/proc/self/fd` listener check without launching an external `anvil` child).
+    #[cfg(all(test, target_os = "linux"))]
+    fn for_self_loopback_test(port: u16, listener: Listener) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(listener);
+        Self {
+            port,
+            child: None,
+            listener: cell,
+            retired: watch::Sender::new(None),
+            pause_after_send: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn child_pid(&self) -> u32 {
+        #[cfg(not(test))]
+        {
+            self.child.pid()
+        }
+        #[cfg(test)]
+        {
+            self.child
+                .as_ref()
+                .map_or_else(std::process::id, |child| child.pid())
         }
     }
 
@@ -362,13 +397,15 @@ impl NodeLink {
     /// Returns [`LinkError::NotListening`] if the listener cannot be verified among the child's
     /// descriptors.
     pub(crate) fn witness_listener(&self) -> Result<(), LinkError> {
-        let listener = listening_socket(self.child.pid(), self.port)
-            .ok()
-            .flatten()
-            .ok_or(LinkError::NotListening {
-                method: NodeMethod::BlockNumber,
-                pid: self.child.pid(),
-            })?;
+        let pid = self.child_pid();
+        let listener =
+            listening_socket(pid, self.port)
+                .ok()
+                .flatten()
+                .ok_or(LinkError::NotListening {
+                    method: NodeMethod::BlockNumber,
+                    pid,
+                })?;
         let _first = self.listener.set(listener);
         Ok(())
     }
@@ -442,8 +479,8 @@ impl NodeLink {
         });
         drop(params);
         async move {
-            let raw_http = self.send_wire(method, encoded?).await?;
-            decode_http_response(method, &raw_http)
+            let body = self.send_wire(method, encoded?).await?;
+            decode(method, body.as_slice())
         }
     }
 
@@ -458,8 +495,8 @@ impl NodeLink {
         let encoded = encode_http_rpc_request(self.port, method, id, &params)
             .map_err(|e| malformed(method, &e))?;
         drop(params);
-        let raw_http = self.send_wire(method, encoded).await?;
-        http_body_owned(raw_http).map_err(|detail| LinkError::Transport { method, detail })
+        let body = self.send_wire(method, encoded).await?;
+        Ok(body.into_vec())
     }
 
     /// One pre-framed HTTP/1.1 request on its own connection; see the module docs.
@@ -467,7 +504,7 @@ impl NodeLink {
         &self,
         method: NodeMethod,
         encoded: WireRequest,
-    ) -> Result<Vec<u8>, LinkError> {
+    ) -> Result<ValidatedHttpBody, LinkError> {
         let mut retired = self.retired.subscribe();
         let already = *retired.borrow_and_update();
         if let Some(reason) = already {
@@ -487,9 +524,14 @@ impl NodeLink {
         answer
     }
 
-    /// Connects, checks that the child still runs, writes `request`, and reads the whole raw HTTP
-    /// answer.
-    async fn exchange(&self, method: NodeMethod, request: &[u8]) -> Result<Vec<u8>, LinkError> {
+    /// Connects, checks that the child still runs, writes `request`, reads the whole raw HTTP
+    /// answer, and validates its HTTP/1.1 framing before returning so any framing failure on a
+    /// write falls inside [`Self::send_wire`]'s retirement boundary.
+    async fn exchange(
+        &self,
+        method: NodeMethod,
+        request: &[u8],
+    ) -> Result<ValidatedHttpBody, LinkError> {
         let transport = |e: io::Error| LinkError::Transport {
             method,
             detail: e.to_string(),
@@ -513,12 +555,12 @@ impl NodeLink {
             .read_to_end(&mut response)
             .await
             .map_err(transport)?;
-        Ok(response)
+        validate_http_response(response).map_err(|detail| LinkError::Transport { method, detail })
     }
 
     /// Refuses unless the child still holds its listening socket and is not reaped.
     fn require_child(&self, method: NodeMethod) -> Result<(), LinkError> {
-        let pid = self.child.pid();
+        let pid = self.child_pid();
         let gone = |state: String| LinkError::NodeExited { method, pid, state };
         let listener = self
             .listener
@@ -527,7 +569,14 @@ impl NodeLink {
         if !holds_listener(listener) {
             return Err(gone(String::from("no longer holds its listening socket")));
         }
-        match self.child.exit_status() {
+        #[cfg(not(test))]
+        let exit = self.child.exit_status();
+        #[cfg(test)]
+        let exit = self
+            .child
+            .as_ref()
+            .map_or_else(|| Ok(None), |child| child.exit_status());
+        match exit {
             Ok(None) => Ok(()),
             Ok(Some(status)) => Err(gone(format!("exited with {status}"))),
             Err(e) => Err(gone(format!("cannot be polled: {e}"))),
@@ -681,14 +730,61 @@ fn encode_http_rpc_request<I: Serialize, P: Serialize>(
     })
 }
 
-/// Strips HTTP/1.1 framing zero-copy and decodes the JSON-RPC response payload.
-fn decode_http_response<R: DeserializeOwned>(
-    method: NodeMethod,
-    raw_http: &[u8],
-) -> Result<R, LinkError> {
-    let body =
-        http_body_slice(raw_http).map_err(|detail| LinkError::Transport { method, detail })?;
-    decode(method, &body)
+/// An HTTP/1.1 `200` answer whose framing has been validated inside [`NodeLink::exchange`].
+///
+/// For `Content-Length`/unframed responses, the body stays zero-copy inside the receive buffer
+/// (`as_slice` borrows directly for [`NodeLink::request`], and `into_vec` shifts in-place for
+/// [`NodeLink::forward`] without a second allocation). Chunked responses are decoded and validated
+/// once inside [`NodeLink::exchange`].
+enum ValidatedHttpBody {
+    Slice {
+        raw: Vec<u8>,
+        start: usize,
+        end: usize,
+    },
+    Decoded(Vec<u8>),
+}
+
+impl ValidatedHttpBody {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Slice { raw, start, end } => raw.get(*start..*end).unwrap_or_default(),
+            Self::Decoded(body) => body.as_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Slice {
+                mut raw,
+                start,
+                end,
+            } => {
+                let len = end.saturating_sub(start);
+                if start > 0 && len > 0 {
+                    raw.copy_within(start..end, 0);
+                }
+                raw.truncate(len);
+                raw
+            }
+            Self::Decoded(body) => body,
+        }
+    }
+}
+
+/// Validates HTTP/1.1 `200` framing (head terminator, status, `Content-Length`, or full chunked
+/// transfer decoding) while retaining the single receive buffer for zero-copy decoding.
+fn validate_http_response(response: Vec<u8>) -> Result<ValidatedHttpBody, String> {
+    match locate_http_body(&response)? {
+        HttpBodySpan::Slice { start, end } => Ok(ValidatedHttpBody::Slice {
+            raw: response,
+            start,
+            end,
+        }),
+        HttpBodySpan::Chunked { start } => {
+            dechunk(response.get(start..).unwrap_or_default()).map(ValidatedHttpBody::Decoded)
+        }
+    }
 }
 
 /// Coalesces an HTTP/1.1 `POST /` header and JSON-RPC request body into one contiguous buffer so
@@ -1196,6 +1292,7 @@ fn parse_decimal_header_usize(bytes: &[u8]) -> Result<usize, String> {
 
 /// Borrows the body of an HTTP/1.1 `200` answer zero-copy for `Content-Length`/unframed
 /// responses, or allocates once to decode `Transfer-Encoding: chunked`.
+#[cfg(test)]
 fn http_body_slice(response: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     match locate_http_body(response)? {
         HttpBodySpan::Slice { start, end } => {
@@ -1209,18 +1306,9 @@ fn http_body_slice(response: &[u8]) -> Result<Cow<'_, [u8]>, String> {
 
 /// Extracts an owned body `Vec<u8>` in-place without a second allocation for
 /// `Content-Length`/unframed responses.
-fn http_body_owned(mut response: Vec<u8>) -> Result<Vec<u8>, String> {
-    match locate_http_body(&response)? {
-        HttpBodySpan::Slice { start, end } => {
-            let len = end.saturating_sub(start);
-            if start > 0 && len > 0 {
-                response.copy_within(start..end, 0);
-            }
-            response.truncate(len);
-            Ok(response)
-        }
-        HttpBodySpan::Chunked { start } => dechunk(response.get(start..).unwrap_or_default()),
-    }
+#[cfg(test)]
+fn http_body_owned(response: Vec<u8>) -> Result<Vec<u8>, String> {
+    validate_http_response(response).map(ValidatedHttpBody::into_vec)
 }
 
 /// The body of an HTTP/1.1 `200` answer read to its end (the connection was `close`), decoded
@@ -1624,5 +1712,183 @@ mod tests {
                 "expected owned error for {bad:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn spawn_raw_http_mock(
+        responses: Vec<&'static [u8]>,
+    ) -> (
+        NodeLink,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let listener = listening_socket(std::process::id(), port)
+            .unwrap()
+            .expect("self loopback listener must be witnessed in /proc");
+        let link = NodeLink::for_self_loopback_test(port, listener);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok((mut stream, _)) = tcp.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                if let Some(&reply) = responses.get(idx) {
+                    let _ = stream.write_all(reply).await;
+                    let _ = stream.flush().await;
+                }
+                let _ = stream.shutdown().await;
+                idx = idx.saturating_add(1);
+            }
+        });
+        (link, hits, handle)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_write_framing_retires_link(
+        link: &NodeLink,
+        hits: &std::sync::atomic::AtomicUsize,
+        method: NodeMethod,
+        label: &str,
+        err: LinkError,
+    ) {
+        use std::sync::atomic::Ordering;
+        assert!(
+            matches!(err, LinkError::Transport { method: m, .. } if m == method),
+            "{method} ({label}) must fail with Transport, got {err:?}"
+        );
+        let expected_reason = Retirement::WriteTransport { method };
+        assert_eq!(
+            link.retirement(),
+            Some(expected_reason),
+            "{method} ({label}) must retire link fail-closed"
+        );
+        let after_req = link
+            .request::<_, Value>(NodeMethod::BlockNumber, ())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            after_req,
+            LinkError::Retired {
+                method: NodeMethod::BlockNumber,
+                reason: expected_reason,
+            },
+            "request after retired {method} ({label}) must fail with Retired"
+        );
+        let after_fwd = link
+            .forward(
+                NodeMethod::BlockNumber,
+                &Value::from(2_u8),
+                serde_json::json!([]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            after_fwd,
+            LinkError::Retired {
+                method: NodeMethod::BlockNumber,
+                reason: expected_reason,
+            },
+            "forward after retired {method} ({label}) must fail with Retired"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "retired link ({label}) must not open a second connection to the node"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn write_http_framing_failures_retire_link_and_block_subsequent_requests_on_both_paths() {
+        use std::sync::atomic::Ordering;
+
+        let ok_reply = b"HTTP/1.1 200 OK\r\nContent-Length: 39\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}";
+        let broken_responses: &[(&str, &[u8])] = &[
+            (
+                "truncated Content-Length",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"jsonrpc\":\"2.0\"",
+            ),
+            (
+                "invalid chunk size",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+            ),
+            (
+                "truncated chunk body",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nhi",
+            ),
+            (
+                "incomplete HTTP head",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n",
+            ),
+            (
+                "non-200 HTTP status",
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            ),
+        ];
+
+        for &(label, broken) in broken_responses {
+            // 1. `NodeLink::forward` path (used by `writes::send_recorded` for `eth_sendRawTransaction`).
+            let (link, hits, server) = spawn_raw_http_mock(vec![broken, ok_reply]).await;
+            let err = link
+                .forward(
+                    NodeMethod::SendRawTransaction,
+                    &Value::from(1_u8),
+                    serde_json::json!(["0xdeadbeef"]),
+                )
+                .await
+                .unwrap_err();
+            assert_write_framing_retires_link(
+                &link,
+                &hits,
+                NodeMethod::SendRawTransaction,
+                label,
+                err,
+            )
+            .await;
+            server.abort();
+
+            // 2. `NodeLink::request` path (used by `ChainClock` for `evm_mine` / `evm_increaseTime`).
+            let (link, hits, server) = spawn_raw_http_mock(vec![broken, ok_reply]).await;
+            let err = link
+                .request::<_, Value>(NodeMethod::Mine, ())
+                .await
+                .unwrap_err();
+            assert_write_framing_retires_link(&link, &hits, NodeMethod::Mine, label, err).await;
+            server.abort();
+        }
+
+        // 3. Read-only HTTP framing failure returns Transport WITHOUT retiring the link.
+        let truncated_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"jsonrpc\":\"2.0\"";
+        let (link, hits, server) = spawn_raw_http_mock(vec![truncated_cl, ok_reply]).await;
+        let read_err = link
+            .request::<_, Value>(NodeMethod::BlockNumber, ())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            read_err,
+            LinkError::Transport {
+                method: NodeMethod::BlockNumber,
+                ..
+            }
+        ));
+        assert_eq!(
+            link.retirement(),
+            None,
+            "read framing failure must not retire link"
+        );
+        let recovered: String = link
+            .request(NodeMethod::BlockNumber, ())
+            .await
+            .expect("subsequent read must succeed on unretired link");
+        assert_eq!(recovered, "0x1");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 }
