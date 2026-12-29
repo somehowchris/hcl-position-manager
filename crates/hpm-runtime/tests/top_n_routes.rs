@@ -82,7 +82,7 @@ fn load_top_n_test_registry(
         let raw_toml =
             std::fs::read_to_string(contracts_dir.join("manifest.toml")).expect("manifest");
         let mut manifest = ManifestFile::from_toml_str(&raw_toml).expect("parse manifest");
-        // All nine tests in this suite only exercise the five Base UniV2 routers selected from
+        // This suite exercises only the five Base UniV2 routers selected from
         // `venues_for_chain(Chain::Base)`; retaining strictly those five entries avoids loading
         // and SHA-256 verifying 196 unrelated contracts & ABIs per `nextest` process while
         // keeping unmodified strict-manifest codehash verification 100% identical.
@@ -1097,6 +1097,85 @@ async fn desired_state_exact_out_records_measured_fees_in_flow_pricing() {
     assert!(
         pricing.total_fee_in_base_units > U256::ZERO,
         "flow pricing includes execution and DA"
+    );
+}
+
+#[tokio::test]
+async fn desired_state_prices_each_winning_trade_in_the_shared_output_token() {
+    use hpm_execution_ir::model::{
+        HolderRef, IntentIndex, RouteQuery, RouteQueryId, RouteQueryKind,
+    };
+    let mut fixture = Fixture::new([AMOUNT; 5]);
+    // Each pool pays a different gas weight, with three wei per output unit.
+    let snapshot = Arc::make_mut(&mut fixture.snapshot);
+    snapshot.tokens[2].base_price_hint_e18 = 3 * AMOUNT;
+    for id in 0..5 {
+        let mut venue = snapshot.venue_meta(PoolId(id)).expect("venue");
+        venue.base_gas_units = 100_000 + id * 10_000;
+        snapshot
+            .set_pool_venue_meta(PoolId(id), venue)
+            .expect("weight");
+    }
+    let lowering = fixture.lowering(ExecutionTarget::RawCalldata);
+    let route = fixture.route(TokenDemand::simple(IN, OUT, U256::from(AMOUNT), U256::ZERO));
+    // Exact-output queries remain separate trades even when the pair is identical.
+    let queries = [0, 1].map(|i| RouteQuery {
+        id: RouteQueryId(i),
+        holder: HolderRef {
+            chain: CHAIN,
+            holder: OWNER,
+        },
+        kind: RouteQueryKind::CoverDeficit {
+            asset_in: IN,
+            asset_out: OUT,
+            amount_out: U256::from(AMOUNT / 6),
+        },
+        demand: IntentIndex(i),
+    });
+    let input_ceilings = queries
+        .iter()
+        .map(|q| (q.id, U256::from(AMOUNT / 3)))
+        .collect();
+    let mut fill = hpm_flow::RouteFillConfig::new(ExecutionTarget::RawCalldata, OWNER);
+    let result = fixture
+        .runtime
+        .validate_desired_state_routes(hpm_runtime::DesiredRouteValidationRequest {
+            validation: fixture.request(route, &lowering),
+            queries: &queries,
+            input_ceilings: &input_ceilings,
+            fill: &mut fill,
+        })
+        .await
+        .expect("desired-state route simulation");
+    let winner = result.winner.expect("passing portfolio");
+    let gas = winner.simulation.report.gas_breakdown;
+    assert_ne!(
+        fill.route_pricing[&queries[0].id].total_fee_in_base_units,
+        fill.route_pricing[&queries[1].id].total_fee_in_base_units,
+        "the converter must handle distinct shares for a repeated output token"
+    );
+    let mut units = 0;
+    let mut wei = U256::ZERO;
+    for query in queries {
+        let pricing = &fill.route_pricing[&query.id];
+        units += pricing.total_gas_units;
+        wei += pricing.total_fee_in_base_units;
+        assert_eq!(
+            pricing.total_fee_in_output_units,
+            hpm_routing::convert_wei_fee_to_token_units_ceil(
+                &result.snapshot,
+                pricing.total_fee_in_base_units,
+                TokenId(2)
+            )
+            .expect("single conversion"),
+            "each trade pays its own rounded output fee"
+        );
+    }
+    assert_eq!(units, gas.tx_gas_used, "all measured gas is allocated");
+    assert_eq!(
+        wei.to_string(),
+        gas.total_native_fee_wei,
+        "all wei are allocated"
     );
 }
 

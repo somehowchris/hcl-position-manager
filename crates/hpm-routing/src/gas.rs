@@ -457,6 +457,26 @@ pub fn convert_wei_fee_to_token_units_ceil(
     wei_to_token_units_ceil(snapshot, total_fee_wei, native_info, output_token_id)
 }
 
+/// Builds a reusable version of [`convert_wei_fee_to_token_units_ceil`] for one pinned snapshot.
+///
+/// Each call takes a fee in wei and a target token ID. The converter reuses pool selection
+/// and reference quotes, but prices each distinct amount separately with the same rounding
+/// and errors as the single conversion. Dropping the closure releases all cached prices.
+pub fn wei_fee_converter(
+    snapshot: &PoolSnapshot,
+) -> impl FnMut(U256, TokenId) -> Result<U256, RoutingError> + '_ {
+    // Avoid a native-token scan when the caller only has zero fees or skips conversion.
+    let mut pricer = None;
+    move |wei: U256, token| {
+        if wei.is_zero() {
+            return Ok(U256::ZERO);
+        }
+        pricer
+            .get_or_insert_with(|| ResolvedGasPricer::new(snapshot))
+            .convert_wei_to_token_units_ceil(wei, token)
+    }
+}
+
 /// Applies singleton flash-accounting warm-gas discounts and computes wire-ABI L1 DA bytes.
 ///
 /// Updates each leg's `estimated_gas` in place. When `k >= 2` legs share a
@@ -4451,6 +4471,41 @@ mod gas_pool_stack_bitset_tests {
     }
 
     #[test]
+    fn wei_fee_converter_is_scoped_to_one_snapshot() {
+        let native = TokenId(0);
+        let token = TokenId(1);
+        let fee = U256::from(123_457);
+        let mut snap = make_gas_test_snapshot(&[(native, token, 1_000_000, true, true)], 3);
+        let meta = snap.tokens.first_mut().expect("native");
+        meta.custody_kind = CustodyKind::Native;
+        meta.base_price_hint_e18 = 0;
+        let unpriced = TokenId(2);
+        let first = {
+            let mut convert = wei_fee_converter(&snap);
+            assert!(
+                matches!(
+                    convert(fee, unpriced),
+                    Err(RoutingError::InvalidSnapshot(_))
+                ),
+                "no native price hint or direct pool"
+            );
+            convert(fee, token).expect("direct pool")
+        };
+
+        // Same token IDs and block, different price inputs. No rate survives the borrow.
+        snap.tokens.first_mut().expect("native").base_price_hint_e18 = WAD;
+        *snap.uni_v2.reserve1.first_mut().expect("reserve") = 2_000_000;
+        let mut convert = wei_fee_converter(&snap);
+        let second = convert(fee, token).expect("updated pool");
+        assert_ne!(first, second, "a fresh converter sees the new reserve");
+        assert_eq!(
+            second,
+            convert_wei_fee_to_token_units_ceil(&snap, fee, token).expect("quote")
+        );
+        assert_eq!(convert(fee, unpriced).expect("updated hints"), fee);
+    }
+
+    #[test]
     fn stack_bitset_dense_hub_tie_breaking_and_empty_intersection_parity() {
         let native = TokenId(0);
         let target = TokenId(1);
@@ -5801,11 +5856,14 @@ mod tests {
         assert!(graph_index.matches_snapshot_for_gas(&snap));
 
         let mut pricer = ResolvedGasPricer::new(&snap);
+        let mut convert = wei_fee_converter(&snap);
         let fee_samples = [
             U256::ZERO,
+            U256::ONE,
             U256::from(12_345_678_901_234u128),
             GAS_PROBE_REF_WEI,
             U256::from(5_000_000_000_000_000u128),
+            U256::MAX,
         ];
 
         // Query every token twice across all fee levels (exercising cold, inline, overflow,
@@ -5820,6 +5878,11 @@ mod tests {
                         Some(graph_index.as_ref()),
                     );
                     let expected = convert_wei_fee_to_token_units_ceil(&snap, fee_wei, tid);
+                    assert_eq!(
+                        convert(fee_wei, tid).map_err(|err| format!("{err:?}")),
+                        expected.as_ref().copied().map_err(|err| format!("{err:?}")),
+                        "batch conversion mismatch for token={t} fee={fee_wei}"
+                    );
                     assert_eq!(
                         got.is_ok(),
                         expected.is_ok(),

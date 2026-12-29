@@ -1620,13 +1620,24 @@ fn native_fee(raw: &str) -> Result<U256, RuntimeError> {
 }
 
 fn fee_in_asset(snapshot: &PoolSnapshot, fee: U256, asset: AssetId) -> Result<U256, RuntimeError> {
-    if asset.kind == AssetKind::Native {
+    fee_in_asset_with(snapshot, fee, asset, |wei, token| {
+        convert_wei_fee_to_token_units_ceil(snapshot, wei, token)
+    })
+}
+
+fn fee_in_asset_with(
+    snapshot: &PoolSnapshot,
+    fee: U256,
+    asset: AssetId,
+    convert: impl FnOnce(U256, hpm_pool_state::TokenId) -> Result<U256, hpm_routing::RoutingError>,
+) -> Result<U256, RuntimeError> {
+    let Some(addr) = erc20_asset_addr(asset) else {
         return Ok(fee);
-    }
-    let token = erc20_asset_addr(asset)
-        .and_then(|addr| snapshot.token_id(addr))
+    };
+    let token = snapshot
+        .token_id(addr)
         .ok_or_else(|| invalid("fee score asset is missing from the pinned snapshot"))?;
-    Ok(convert_wei_fee_to_token_units_ceil(snapshot, fee, token)?)
+    Ok(convert(fee, token)?)
 }
 
 type CandidateFailure = (CandidateValidationStatus, String);
@@ -3117,7 +3128,10 @@ impl RouteValidationOutput {
             .ok_or_else(|| invalid("winner has no routed trades"))?;
         let gas = &winner.simulation.report.gas_breakdown;
         let fee = native_fee(&gas.total_native_fee_wei)?;
-        let base_fee = fee_in_asset(&self.snapshot, fee, base)?;
+        // Trades can sell different inputs into the same token. Share price resolution
+        // only within this winner, still converting each trade's exact prorated wei.
+        let mut convert = hpm_routing::gas::wei_fee_converter(&self.snapshot);
+        let base_fee = fee_in_asset_with(&self.snapshot, fee, base, &mut convert)?;
         let total = finalist
             .trades
             .iter()
@@ -3155,7 +3169,7 @@ impl RouteValidationOutput {
                 trade,
                 gas_share,
                 base_share,
-                fee_in_asset(&self.snapshot, wei_share, trade.token_out)?,
+                fee_in_asset_with(&self.snapshot, wei_share, trade.token_out, &mut convert)?,
             )?;
         }
         Ok(())
