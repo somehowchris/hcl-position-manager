@@ -4367,6 +4367,15 @@ impl BatchFaultServerState {
         self.header_items.store(0, Ordering::SeqCst);
     }
 
+    fn reply_pinned_nonce(&self, id: &Value, params: &[Value]) -> Value {
+        assert!(
+            has_eip1898_canonical_pin(params),
+            "eth_getTransactionCount MUST preserve EIP-1898 canonical blockHash pin"
+        );
+        self.nonce_items.fetch_add(1, Ordering::SeqCst);
+        rpc_result(id, json!("0x2a"))
+    }
+
     fn set_fault(&self, kind: FaultScript, count: usize) {
         let code = match kind {
             FaultScript::None => 0,
@@ -4473,14 +4482,7 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
             );
             rpc_result(&id, json!("0x1234"))
         }
-        "eth_getTransactionCount" => {
-            assert!(
-                has_eip1898_canonical_pin(params),
-                "eth_getTransactionCount MUST preserve EIP-1898 canonical blockHash pin"
-            );
-            state.nonce_items.fetch_add(1, Ordering::SeqCst);
-            rpc_result(&id, json!("0x2a"))
-        }
+        "eth_getTransactionCount" => state.reply_pinned_nonce(&id, params),
         "eth_getStorageAt" => {
             let pin_ok = params
                 .get(2)
