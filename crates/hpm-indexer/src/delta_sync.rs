@@ -10597,6 +10597,8 @@ mod pool_address_lookup_tests {
     reason = "unit tests constructing deterministic mock-RPC delta-sync fixtures"
 )]
 mod pipeline_batch_tests {
+    mod catchup;
+
     use super::*;
     use crate::abi_ext::{solidly_v2_ext, univ2_ext};
     use alloy_primitives::aliases::{I24, U24, U112, U160};
@@ -10658,6 +10660,7 @@ mod pipeline_batch_tests {
         code: BTreeMap<Address, Vec<u8>>,
         calls: BTreeMap<(B256, Address, Vec<u8>), Vec<u8>>,
         logs: Vec<TestLog>,
+        gateway: catchup::Gateway,
     }
 
     impl TestRpc {
@@ -10866,23 +10869,20 @@ mod pipeline_batch_tests {
                         }
                     };
                     let val: Value = serde_json::from_str(&body).unwrap();
-                    let method = val.get("method").and_then(Value::as_str).unwrap();
-                    let params = val
-                        .get("params")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let id = val.get("id").cloned().unwrap_or_else(|| json!(1));
-                    let reply = rpc
-                        .read()
-                        .respond(method, &params)
-                        .map_or_else(
-                            || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": method } }),
-                            |result| json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                        )
-                        .to_string();
+                    let (delay, drop_reply, too_large) = rpc.write().gateway.accept(&val);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    if drop_reply {
+                        return;
+                    }
+                    let (status, reply) = if too_large {
+                        ("413 Payload Too Large", String::from("payload too large"))
+                    } else {
+                        ("200 OK", rpc.read().reply(&val).to_string())
+                    };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                         reply.len()
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
