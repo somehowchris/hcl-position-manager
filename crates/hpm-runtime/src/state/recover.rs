@@ -237,14 +237,21 @@ impl StateStore {
     ///
     /// Storage, decoding and version failures.
     pub fn mark_final(&self, chain: Chain, safe_block: u64) -> Result<(), StateError> {
+        if !self.mark_final_has_work(chain, safe_block)? {
+            return Ok(());
+        }
+
         self.write(|txn| {
             let mut meta = txn.open_table(META)?;
-            let known = final_entry(&meta, chain)?.map_or(0, |entry| entry.block);
-            let entry = FinalEntry {
-                schema_version: STORE_SCHEMA_VERSION,
-                block: known.max(safe_block),
-            };
-            put(&mut meta, Table::Meta, final_key(chain).as_str(), &entry)?;
+            let existing = final_entry(&meta, chain)?;
+            let known = existing.map_or(0, |entry| entry.block);
+            if existing.is_none() || safe_block > known {
+                let entry = FinalEntry {
+                    schema_version: STORE_SCHEMA_VERSION,
+                    block: known.max(safe_block),
+                };
+                put(&mut meta, Table::Meta, final_key(chain).as_str(), &entry)?;
+            }
             let mut bindings = txn.open_table(BINDINGS)?;
             let mut unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
             let prefix = chain_prefix(chain);
@@ -271,6 +278,35 @@ impl StateStore {
                 unsettled_bindings.remove(idx_key.as_slice())?;
             }
             Ok(())
+        })
+    }
+
+    /// Cheap read-only precheck mirroring [`Self::block_has_reorg_work`]: skips opening a durable
+    /// `redb` write transaction (and synchronous `fsync`) when `final:<chain>` is already at or
+    /// above `safe_block` and zero unsettled bindings on `chain` settle at or below `safe_block`.
+    fn mark_final_has_work(&self, chain: Chain, safe_block: u64) -> Result<bool, StateError> {
+        self.read(|txn| {
+            let meta = txn.open_table(META)?;
+            let Some(existing) = final_entry(&meta, chain)? else {
+                return Ok(true);
+            };
+            if safe_block > existing.block {
+                return Ok(true);
+            }
+            let unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+            let prefix = chain_prefix(chain);
+            for entry in unsettled_bindings.range(prefix.as_slice()..)? {
+                let (idx_key, block) = entry?;
+                if !idx_key.value().starts_with(&prefix) {
+                    break;
+                }
+                if block.value() <= safe_block
+                    && parse_unsettled_binding_key(idx_key.value()).is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 
@@ -772,5 +808,159 @@ impl Families {
             }),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod mark_final_tests {
+    use alloy_primitives::{Address, B256, Keccak256};
+    use hpm_domain::{Chain, ResourceAddress, ResourceTypeRef};
+    use hpm_execution_ir::model::{
+        BindingIdentity, BindingOrigin, BindingRecord, Finality, Management, RECORD_SCHEMA_VERSION,
+    };
+    use redb::ReadableTable;
+
+    use super::super::codec::final_key;
+    use super::super::tables::{BINDINGS, IDX_UNSETTLED_BINDINGS, META};
+    use super::{StateError, StateStore, final_entry};
+
+    fn test_binding(name: &str, finality: Finality) -> BindingRecord {
+        BindingRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            workspace: "suite".to_owned(),
+            address: ResourceAddress::new(name, None).expect("valid resource address"),
+            type_ref: ResourceTypeRef {
+                module_source: "protocols/weth/provider.hcl".to_owned(),
+                module_sha256: B256::repeat_byte(0xaa),
+                resource: "wrap".to_owned(),
+            },
+            chain: Chain::Base,
+            holder: Address::repeat_byte(0x11),
+            identity: BindingIdentity::Derived {
+                key_digest: B256::repeat_byte(0x44),
+            },
+            management: Management::Managed,
+            origin: BindingOrigin::Imported { block: 100 },
+            basis: None,
+            last_intent: None,
+            finality,
+            updated_at_block: 100,
+            operators: None,
+        }
+    }
+
+    fn store_digest(store: &StateStore) -> B256 {
+        store
+            .read(|txn| {
+                let mut hasher = Keccak256::new();
+                let meta = txn.open_table(META)?;
+                for entry in meta.iter()? {
+                    let (k, v) = entry?;
+                    hasher.update(b"M");
+                    hasher.update(k.value().as_bytes());
+                    hasher.update(v.value());
+                }
+                let bindings = txn.open_table(BINDINGS)?;
+                for entry in bindings.iter()? {
+                    let (k, v) = entry?;
+                    hasher.update(b"B");
+                    hasher.update(k.value());
+                    hasher.update(v.value());
+                }
+                let unsettled = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+                for entry in unsettled.iter()? {
+                    let (k, v) = entry?;
+                    hasher.update(b"U");
+                    hasher.update(k.value());
+                    hasher.update(v.value().to_be_bytes());
+                }
+                Ok(hasher.finalize())
+            })
+            .expect("digest read")
+    }
+
+    #[test]
+    fn mark_final_noop_fast_path_preserves_initial_zero_late_bindings_and_corrupt_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open store");
+
+        // 1. Absent META["final:base"] with safe_block == 0 MUST still write the initial entry.
+        assert!(store.mark_final_has_work(Chain::Base, 0).expect("precheck"));
+        store.mark_final(Chain::Base, 0).expect("initial mark 0");
+        assert!(
+            !store.mark_final_has_work(Chain::Base, 0).expect("noop"),
+            "second mark_final(0) must hit read-only fast path"
+        );
+        let d0 = store_digest(&store);
+        store.mark_final(Chain::Base, 0).expect("repeat mark 0");
+        assert_eq!(store_digest(&store), d0);
+
+        // 2. Advance safe_block to 100 with an unsettled binding at block 150 (above safe_block).
+        let above = test_binding(
+            "above",
+            Finality::Settled {
+                block: 150,
+                block_hash: B256::repeat_byte(0x01),
+            },
+        );
+        store.import_binding(&above).expect("import above");
+        assert!(
+            store
+                .mark_final_has_work(Chain::Base, 100)
+                .expect("advance check")
+        );
+        store.mark_final(Chain::Base, 100).expect("mark 100");
+        assert!(
+            !store.mark_final_has_work(Chain::Base, 100).expect("eq"),
+            "equal safe_block with only above-safe unsettled binding must skip write"
+        );
+        assert!(
+            !store.mark_final_has_work(Chain::Base, 50).expect("lower"),
+            "lower safe_block must skip write"
+        );
+        let d100 = store_digest(&store);
+        store.mark_final(Chain::Base, 100).expect("noop 100");
+        store.mark_final(Chain::Base, 50).expect("noop 50");
+        assert_eq!(store_digest(&store), d100);
+
+        // 3. Late-imported unsettled binding at block 80 <= known safe_block 100 MUST still finalize!
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x02),
+            },
+        );
+        store.import_binding(&late).expect("import late");
+        assert!(
+            store
+                .mark_final_has_work(Chain::Base, 100)
+                .expect("late binding needs work")
+        );
+        store.mark_final(Chain::Base, 100).expect("finalize late");
+        assert!(
+            !store
+                .mark_final_has_work(Chain::Base, 100)
+                .expect("post-late noop")
+        );
+        let recorded = store
+            .read(|txn| final_entry(&txn.open_table(META)?, Chain::Base))
+            .expect("read final entry")
+            .expect("final entry present");
+        assert_eq!(recorded.block, 100);
+        store.verify_invariants().expect("invariants hold");
+
+        // 4. Corrupt META entry propagates error identically through mark_final_has_work.
+        store
+            .write(|txn| {
+                let mut meta = txn.open_table(META)?;
+                meta.insert(final_key(Chain::Base).as_str(), b"{bad json".as_slice())?;
+                Ok(())
+            })
+            .expect("inject corrupt meta");
+        assert!(matches!(
+            store.mark_final(Chain::Base, 100),
+            Err(StateError::Corrupt { .. })
+        ));
     }
 }
