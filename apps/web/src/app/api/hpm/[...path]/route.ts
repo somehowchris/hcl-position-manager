@@ -556,7 +556,10 @@ async function handleProxy(
     const fetchInit: RequestInit = {
       method,
       headers,
-      signal: controller.signal,
+      // Hidden tabs drop their stream and large reads, often before the upstream has answered.
+      // Without `req.signal` such a stream stays open at the API until garbage collection. Only
+      // for GET: a simulation must finish even if the user moves on to Review meanwhile.
+      signal: method === "GET" ? AbortSignal.any([controller.signal, req.signal]) : controller.signal,
       cache: "no-store",
     };
     if (bodyBytes !== undefined) fetchInit.body = bodyBytes;
