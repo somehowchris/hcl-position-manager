@@ -6430,7 +6430,7 @@ mod fleet_freeze_tests {
             }),
         });
         assert_eq!(
-            app.fleet_gap_dots.first().expect("latest dot").label,
+            app.visible_fleet_rows().first().expect("latest row").label,
             "Latest"
         );
         assert_projection(&app);

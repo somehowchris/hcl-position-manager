@@ -1146,6 +1146,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
             detail: err.to_string(),
         })?;
 
+    let owner = snap.owner_address();
     let mut fleet_rows = Vec::new();
     flatten_positions(&snap.positions, &mut fleet_rows);
 
@@ -1194,10 +1195,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, Ba
         fleet_rows,
         sagas,
     };
-    Ok(FetchedLiveSnapshot {
-        owner: snap.owner_address(),
-        payload,
-    })
+    Ok(FetchedLiveSnapshot { owner, payload })
 }
 
 /// Run `POST /v1/simulate` (and when signable, `POST /v1/execute` for the verified unsigned
@@ -3037,8 +3035,10 @@ mod tests {
 
         let base_url = format!("http://127.0.0.1:{port}");
         for _ in 0..3 {
-            let snap = fetch_live_snapshot(&base_url).expect("snapshot fetch");
-            assert_eq!(snap.payload.block_number, 54_218_499);
+            let snap = fetch_live_snapshot(&base_url)
+                .expect("snapshot fetch")
+                .payload;
+            assert_eq!(snap.block_number, 54_218_499);
         }
         // 3 fetches = 6 HTTP requests, yet at most 2 TCP connections should be opened thanks to pooling!
         assert!(
