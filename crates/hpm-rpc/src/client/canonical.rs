@@ -65,7 +65,7 @@ impl ErpcClient {
             || headers.iter().any(|h| h.chain != chain)
         {
             return self
-                .verify_live_singles(headers.iter().copied().map(|h| (h, Single::Initial)))
+                .verify_live_singles(headers.iter().copied().map(|h| (h, Single::Initial)), 0)
                 .await;
         }
 
@@ -85,29 +85,57 @@ impl ErpcClient {
         let mut remaining = headers;
         let mut width = SINGLE_WINDOW;
         let mut previous_recovery = false;
+        let mut replay_available = true;
         while !remaining.is_empty() {
             let (wave, rest) = remaining.split_at(width.min(remaining.len()));
             let mut replies = FuturesOrdered::new();
             for chunk in wave.chunks(BATCH_SIZE) {
-                replies.push_back(batch.check(chunk));
+                let batch = &batch;
+                replies.push_back(async move { (chunk, batch.check(chunk).await) });
             }
-            // Inspect every batch before attempting *any* recovery. A successful single read
-            // must never overwrite a reorg, null or hard error observed in a mixed response.
+            // Inspect the entire wave before recovery. A later successful retry cannot
+            // overwrite a reorg, null or hard error already observed in a sibling.
             let mut pending = Vec::new();
-            while let Some(reply) = replies.next().await {
-                pending.extend(reply?);
+            let mut dropped = None;
+            while let Some((chunk, reply)) = replies.next().await {
+                let failed = reply?;
+                if failed.len() == chunk.len()
+                    && failed.iter().all(|(_, mode)| {
+                        matches!(mode, Single::Retry(TransientRetryKind::ImmediateFirstEof))
+                    })
+                {
+                    dropped = Some(chunk);
+                }
+                pending.extend(failed);
             }
+
+            // Replay one disconnected array per barrier only if all its siblings passed.
+            // Reuse the exact input slice, including repeated heights, in original order.
+            let attempts = if let Some(chunk) = dropped
+                && replay_available
+                && chunk.len() < wave.len()
+                && chunk.len() == pending.len()
+                && self.is_json_rpc_batch_supported(chain)
+            {
+                replay_available = false;
+                pending = batch.check_array(chunk).await?;
+                2
+            } else {
+                1
+            };
             let rejected = pending
                 .iter()
                 .any(|(_, mode)| matches!(mode, Single::RejectedBatch));
             let recovering = !pending.is_empty();
             let mut pending = pending.into_iter();
-            // If every POST in a multi-batch wave failed transiently, retry the first
-            // original slot alone before exposing a whole window of singles to the outage.
-            if !rejected && wave.len() > BATCH_SIZE && pending.len() == wave.len() {
-                self.verify_live_singles(pending.next()).await?;
+            // Probe one slot before exposing a full window of singles to an outage.
+            if recovering
+                && !rejected
+                && (attempts == 2 || (wave.len() > BATCH_SIZE && pending.len() == wave.len()))
+            {
+                self.verify_live_singles(pending.next(), attempts).await?;
             }
-            self.verify_live_singles(pending).await?;
+            self.verify_live_singles(pending, attempts).await?;
             // One clean array is required before widening again. Two consecutive failures
             // are enough to stop probing this schedule, without poisoning future calls.
             if rejected
@@ -115,7 +143,7 @@ impl ErpcClient {
                 || !self.is_json_rpc_batch_supported(chain)
             {
                 return self
-                    .verify_live_singles(rest.iter().copied().map(|h| (h, Single::Initial)))
+                    .verify_live_singles(rest.iter().copied().map(|h| (h, Single::Initial)), 0)
                     .await;
             }
             remaining = rest;
@@ -132,6 +160,7 @@ impl ErpcClient {
     async fn verify_live_singles(
         &self,
         pending: impl IntoIterator<Item = Recovery>,
+        attempts: u32,
     ) -> Result<(), RpcError> {
         let mut singles = stream::iter(pending)
             .map(|(header, retry)| async move {
@@ -139,7 +168,7 @@ impl ErpcClient {
                     return self.verify_header_canonical(&header).await;
                 }
                 if let Single::Retry(kind) = retry {
-                    let delay = self.transient_retry_delay(kind, 0);
+                    let delay = self.transient_retry_delay(kind, attempts.saturating_sub(1));
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -150,7 +179,7 @@ impl ErpcClient {
                         header.chain,
                         METHOD,
                         (block, false),
-                        PermitTier::LiveBatchRecovery,
+                        PermitTier::LiveBatchRecovery(attempts),
                     )
                     .await?;
                 self.check_live_block(&header, live).await
@@ -191,10 +220,16 @@ impl LiveBatch<'_> {
             self.client.verify_header_canonical(header).await?;
             return Ok(Vec::new());
         }
+        for _ in headers {
+            self.client.telemetry.inc_canonical_checks();
+        }
+        self.check_array(headers).await
+    }
+
+    async fn check_array(&self, headers: &[SnapshotHeader]) -> Result<Vec<Recovery>, RpcError> {
         let requests: Vec<_> = (0_u64..)
             .zip(headers)
             .map(|(id, h)| {
-                self.client.telemetry.inc_canonical_checks();
                 Request::new(
                     METHOD,
                     Id::Number(id),

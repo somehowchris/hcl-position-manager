@@ -2186,6 +2186,7 @@ fn batched_rpc_futures_are_send_for_axum_and_tokio_spawn_callers() {
         assert_send(client.get_account_state_pinned(header, Address::ZERO));
         assert_send(client.get_receipts_canonical_batch(Chain::Base, &[]));
         assert_send(client.fetch_headers_by_number_batch(Chain::Base, &[]));
+        assert_send(client.verify_headers_canonical(std::slice::from_ref(header)));
         assert_send(client.get_transaction_counts_pinned_batch(header, addrs));
         assert_send(client.fetch_snapshot_headers_batch(Chain::Base, &[1, 2, 3]));
         assert_send(client.multicall3_pinned(header, calls));
@@ -4196,7 +4197,8 @@ mod live_headers;
 #[derive(Default)]
 struct LiveWire {
     edit: Option<fn(&mut Value)>,
-    drop_when: Option<fn(&Value) -> bool>,
+    drop_when: Option<fn(&Value, usize) -> bool>,
+    throttle_singles: bool,
     dropped: AtomicUsize,
     status: Option<&'static str>,
     delay: std::time::Duration,
@@ -4447,8 +4449,7 @@ async fn handle_batch_fault_connection(
         };
         if state.live.edit.is_some() {
             state.live.record(&req, bypass.as_deref()).await;
-            if state.live.drop_when.is_some_and(|drop| drop(&req)) {
-                state.live.dropped.fetch_add(1, Ordering::SeqCst);
+            if state.live.should_drop(&req) {
                 return;
             }
         }

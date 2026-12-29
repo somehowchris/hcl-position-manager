@@ -15,7 +15,20 @@ use super::{
 };
 
 impl LiveWire {
+    pub(super) fn should_drop(&self, request: &Value) -> bool {
+        self.drop_when.is_some_and(|drop| {
+            self.dropped
+                .try_update(SeqCst, SeqCst, |n| drop(request, n).then_some(n + 1))
+                .is_ok()
+        })
+    }
+
     pub(super) fn http_response(&self, request: &Value, mut reply: Value) -> String {
+        if self.throttle_singles && !request.is_array() {
+            return super::fault_http_response(FaultScript::Http429Once)
+                .unwrap_or_default()
+                .to_owned();
+        }
         if let Some(edit) = self.edit {
             edit(&mut reply);
         }
@@ -325,7 +338,7 @@ async fn rejected_wave_then_disconnect_keeps_the_original_budget() {
     // 16 clean, then 200 rejected with HTTP 413. Only the first fallback stays down.
     config.max_batch_items.store(16, SeqCst);
     config.live.drop_when =
-        Some(|req| req.pointer("/params/0").and_then(Value::as_str) == Some(FIRST_WIDE_HEIGHT));
+        Some(|req, _| req.pointer("/params/0").and_then(Value::as_str) == Some(FIRST_WIDE_HEIGHT));
     let (client, state) = start(config).await.unwrap();
     assert!(matches!(
         client.verify_headers_canonical(&headers(512)).await,
@@ -344,7 +357,7 @@ async fn rejected_wave_then_disconnect_keeps_the_original_budget() {
 #[tokio::test]
 async fn repeated_array_disconnects_do_not_expand_to_the_whole_schedule() {
     let mut config = fixture(|_| {});
-    config.live.drop_when = Some(Value::is_array);
+    config.live.drop_when = Some(|req, _| req.is_array());
     let (client, state) = start(config).await.unwrap();
     client
         .verify_headers_canonical(&headers(512))
@@ -378,12 +391,106 @@ fn first_batch_height(req: &Value) -> Option<u64> {
     super::parse_hex_u64(req.pointer("/0/params/0")?.as_str()?).ok()
 }
 
+fn drop_middle_array() -> BatchFaultServerState {
+    let mut config = fixture(|reply| {
+        if let Some(batch) = reply.as_array_mut() {
+            batch.reverse();
+        }
+    });
+    // 512 descending anchors. The second array after 216 clean slots covers 345..=296.
+    config.live.drop_when = Some(|req, n| n == 0 && first_batch_height(req) == Some(345));
+    config
+}
+
+#[tokio::test]
+async fn isolated_disconnect_recovers_when_singles_are_throttled() {
+    let mut config = drop_middle_array();
+    config.live.throttle_singles = true;
+    config.live.delay = Duration::from_millis(5);
+    let (client, state) = start(config).await.unwrap();
+    let schedule = headers(512);
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.verify_headers_canonical(&schedule),
+    )
+    .await
+    .unwrap();
+    let (posts, batches, items) = counts(&state);
+    eprintln!(
+        "middle elapsed_us={} posts={posts} batches={batches} items={items} checks={} outcome={result:?}",
+        started.elapsed().as_micros(),
+        client.telemetry().canonical_checks
+    );
+    result.unwrap();
+    assert_eq!((posts, batches, items), (12, 12, 562));
+    assert_eq!(state.live.dropped.load(SeqCst), 1);
+    assert_eq!(client.telemetry().canonical_checks, 512);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+}
+
+#[tokio::test]
+async fn isolated_drop_cannot_mask_a_sibling_or_replayed_reorg() {
+    for (height, expected_counts) in [(196, (9, 9, 416)), (296, (10, 10, 466))] {
+        let mut config = drop_middle_array();
+        config.mismatch_block = height;
+        let (client, state) = start(config).await.unwrap();
+        let result = client.verify_headers_canonical(&headers(512)).await;
+        assert!(
+            matches!(result, Err(RpcError::ReorgDetected { expected, .. }) if expected == hash_for_block(height))
+        );
+        assert_eq!(counts(&state), expected_counts);
+        assert_eq!(client.telemetry().canonical_checks, 416);
+    }
+}
+
+#[tokio::test]
+async fn only_one_array_replay_is_allowed_across_waves() {
+    let mut config = drop_middle_array();
+    config.live.drop_when = Some(|req, n| {
+        matches!(
+            (n, first_batch_height(req)),
+            (0, Some(545)) | (1, Some(345))
+        )
+    });
+    let (client, state) = start(config).await.unwrap();
+    client
+        .verify_headers_canonical(&headers(512))
+        .await
+        .unwrap();
+    // First lost POST gets one replay. The second gets exactly 50 bounded singles.
+    assert_eq!(counts(&state), (63, 13, 612));
+    assert_eq!(state.live.dropped.load(SeqCst), 2);
+    assert_eq!(client.telemetry().canonical_checks, 512);
+}
+
+#[tokio::test]
+async fn second_disconnect_leaves_only_two_single_attempts() {
+    let mut config = drop_middle_array();
+    config.live.drop_when = Some(|req, _| first_batch_height(req) == Some(345));
+    config.live.throttle_singles = true;
+    let (client, state) = start(config).await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.verify_headers_canonical(&headers(512)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(RpcError::RpcCallFailed { detail, .. }) if detail.contains("429"))
+    );
+    assert_eq!(counts(&state), (12, 10, 468));
+    assert_eq!(state.live.dropped.load(SeqCst), 2);
+    assert_eq!(client.telemetry().canonical_checks, 416);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+}
+
 #[tokio::test]
 async fn fully_dropped_late_wave_recovers_every_slot_before_advancing() {
     for reorg in [false, true] {
         let mut config = fixture(|_| {});
         config.live.drop_when =
-            Some(|req| first_batch_height(req).is_some_and(|n| (196..=395).contains(&n)));
+            Some(|req, _| first_batch_height(req).is_some_and(|n| (196..=395).contains(&n)));
         if reorg {
             config.mismatch_block = 196;
         }
@@ -416,7 +523,7 @@ async fn later_batch_terminal_error_prevents_replaying_a_dropped_sibling() {
         // After 216 successes, the first three POSTs disconnect. The final slot of
         // the fourth POST must still win over recovery of all 150 missing replies.
         config.live.drop_when =
-            Some(|req| first_batch_height(req).is_some_and(|n| (246..=395).contains(&n)));
+            Some(|req, _| first_batch_height(req).is_some_and(|n| (246..=395).contains(&n)));
         if missing {
             config.missing_block = 196;
         } else {
