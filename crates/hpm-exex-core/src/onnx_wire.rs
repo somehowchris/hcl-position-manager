@@ -212,28 +212,21 @@ impl OnnxClass {
     }
 }
 
-/// Encodes `bytes` into a caller-provided static dual-window token buffer
-/// `[head || TRUNC_SEP || tail]` right-padded with [`BYTE_VOCAB_PAD`] (`256`), neutralizing
-/// middle-padding evasion (`SPEC-14 §4.2`, `STM-03`).
-///
-/// - When `bytes.len() <= dst.len()`: writes all raw bytes (`0..=255`) verbatim and right-pads
-///   remaining slots with [`BYTE_VOCAB_PAD`] (`256`).
-/// - When `bytes.len() > dst.len()`: writes `clamped_head` leading bytes, a single
-///   [`BYTE_VOCAB_TRUNC_SEP`] (`257`), and `clamped_tail` trailing bytes (right-padding any
-///   leftover slots with `256`).
-pub fn encode_head_tail_into(bytes: &[u8], head_len: usize, tail_len: usize, dst: &mut [u16]) {
+fn encode_head_tail_write_tokens(
+    bytes: &[u8],
+    head_len: usize,
+    tail_len: usize,
+    dst: &mut [u16],
+) -> usize {
     let total_len = dst.len();
     if total_len == 0 {
-        return;
+        return 0;
     }
     if bytes.len() <= total_len {
         for (slot, &byte) in dst.iter_mut().zip(bytes.iter()) {
             *slot = u16::from(byte);
         }
-        if let Some(pad_tail) = dst.get_mut(bytes.len()..) {
-            pad_tail.fill(BYTE_VOCAB_PAD);
-        }
-        return;
+        return bytes.len();
     }
 
     let clamped_head = head_len.min(total_len.saturating_sub(1));
@@ -259,7 +252,20 @@ pub fn encode_head_tail_into(bytes: &[u8], head_len: usize, tail_len: usize, dst
             }
         }
     }
-    let written = clamped_head.saturating_add(1).saturating_add(clamped_tail);
+    clamped_head.saturating_add(1).saturating_add(clamped_tail)
+}
+
+/// Encodes `bytes` into a caller-provided static dual-window token buffer
+/// `[head || TRUNC_SEP || tail]` right-padded with [`BYTE_VOCAB_PAD`] (`256`), neutralizing
+/// middle-padding evasion (`SPEC-14 §4.2`, `STM-03`).
+///
+/// - When `bytes.len() <= dst.len()`: writes all raw bytes (`0..=255`) verbatim and right-pads
+///   remaining slots with [`BYTE_VOCAB_PAD`] (`256`).
+/// - When `bytes.len() > dst.len()`: writes `clamped_head` leading bytes, a single
+///   [`BYTE_VOCAB_TRUNC_SEP`] (`257`), and `clamped_tail` trailing bytes (right-padding any
+///   leftover slots with `256`).
+pub fn encode_head_tail_into(bytes: &[u8], head_len: usize, tail_len: usize, dst: &mut [u16]) {
+    let written = encode_head_tail_write_tokens(bytes, head_len, tail_len, dst);
     if let Some(pad_tail) = dst.get_mut(written..) {
         pad_tail.fill(BYTE_VOCAB_PAD);
     }
@@ -274,8 +280,140 @@ pub fn encode_head_tail_tokens<const N: usize>(
     tail_len: usize,
 ) -> [u16; N] {
     let mut out = [BYTE_VOCAB_PAD; N];
-    encode_head_tail_into(bytes, head_len, tail_len, &mut out);
+    let _written = encode_head_tail_write_tokens(bytes, head_len, tail_len, &mut out);
     out
+}
+
+/// Maximum valid discrete byte-vocabulary token (`BYTE_VOCAB_SIZE - 1 = 257`).
+///
+/// For every `tok: u16`, `tok.saturating_sub(MAX_VALID_VOCAB_TOKEN) != 0` iff
+/// `tok >= BYTE_VOCAB_SIZE`. Reducing across slices via bitwise OR avoids early-exit branches
+/// inside the hot loop so LLVM auto-vectorizes to SSE2 `psubusw`+`por` / NEON `uqsub`+`orr`.
+const MAX_VALID_VOCAB_TOKEN: u16 = BYTE_VOCAB_SIZE - 1;
+
+#[inline]
+fn vocab_oob_acc_u16(tokens: &[u16]) -> u16 {
+    tokens.iter().copied().fold(0u16, |acc, tok| {
+        acc | tok.saturating_sub(MAX_VALID_VOCAB_TOKEN)
+    })
+}
+
+#[inline]
+fn vocab_oob_acc_archived(tokens: &[rkyv::rend::u16_le]) -> u16 {
+    tokens.iter().fold(0u16, |acc, tok| {
+        acc | tok.to_native().saturating_sub(MAX_VALID_VOCAB_TOKEN)
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn tier_a_vocab_oob_error(req: &TierAInferenceRequest) -> ExExCoreError {
+    for &tok in &req.calldata_tokens {
+        if tok >= BYTE_VOCAB_SIZE {
+            return ExExCoreError::OnnxProtocol(format!(
+                "TierA calldata token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+            ));
+        }
+    }
+    for &tok in &req.target_code_tokens {
+        if tok >= BYTE_VOCAB_SIZE {
+            return ExExCoreError::OnnxProtocol(format!(
+                "TierA target_code token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+            ));
+        }
+    }
+    ExExCoreError::OnnxProtocol(format!(
+        "TierA token out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn tier_b_vocab_oob_error(
+    frames: &[[u16; TIER_B_FRAME_CALLDATA_LEN]; TIER_B_MAX_FRAMES],
+) -> ExExCoreError {
+    for frame in frames {
+        for &tok in frame {
+            if tok >= BYTE_VOCAB_SIZE {
+                return ExExCoreError::OnnxProtocol(format!(
+                    "TierB frame calldata token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
+        }
+    }
+    ExExCoreError::OnnxProtocol(format!(
+        "TierB frame calldata token out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn archived_tier_a_vocab_oob_error(archived: &ArchivedTierAInferenceRequest) -> ExExCoreError {
+    for &tok in &archived.calldata_tokens {
+        let v = tok.to_native();
+        if v >= BYTE_VOCAB_SIZE {
+            return ExExCoreError::OnnxProtocol(format!(
+                "TierA calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+            ));
+        }
+    }
+    for &tok in &archived.target_code_tokens {
+        let v = tok.to_native();
+        if v >= BYTE_VOCAB_SIZE {
+            return ExExCoreError::OnnxProtocol(format!(
+                "TierA target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+            ));
+        }
+    }
+    ExExCoreError::OnnxProtocol(format!(
+        "TierA token out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn archived_tier_b_vocab_oob_error(archived: &ArchivedTierBInferenceRequest) -> ExExCoreError {
+    for frame in &archived.frame_calldata_tokens {
+        for &tok in frame {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return ExExCoreError::OnnxProtocol(format!(
+                    "TierB frame calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
+        }
+    }
+    ExExCoreError::OnnxProtocol(format!(
+        "TierB frame calldata token out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn archived_tier_a_batch_vocab_oob_error(
+    archived: &ArchivedTierABatchInferenceRequest,
+) -> ExExCoreError {
+    for (item_idx, item) in archived.requests.iter().enumerate() {
+        for &tok in &item.calldata_tokens {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return ExExCoreError::OnnxProtocol(format!(
+                    "TierABatch[{item_idx}] calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
+        }
+        for &tok in &item.target_code_tokens {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return ExExCoreError::OnnxProtocol(format!(
+                    "TierABatch[{item_idx}] target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
+        }
+    }
+    ExExCoreError::OnnxProtocol(format!(
+        "TierABatch token out of vocabulary 0..{BYTE_VOCAB_SIZE}"
+    ))
 }
 
 /// Fixed-layout `rkyv 0.8.18` Tier A pre-execution triage request (`6,272` bytes archived).
@@ -311,19 +449,10 @@ impl TierAInferenceRequest {
     ///
     /// Returns [`ExExCoreError::OnnxProtocol`] (`E9120`) if any token is out of vocabulary.
     pub fn validate_vocab(&self) -> Result<(), ExExCoreError> {
-        for &tok in &self.calldata_tokens {
-            if tok >= BYTE_VOCAB_SIZE {
-                return Err(ExExCoreError::OnnxProtocol(format!(
-                    "TierA calldata token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                )));
-            }
-        }
-        for &tok in &self.target_code_tokens {
-            if tok >= BYTE_VOCAB_SIZE {
-                return Err(ExExCoreError::OnnxProtocol(format!(
-                    "TierA target_code token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                )));
-            }
+        if (vocab_oob_acc_u16(&self.calldata_tokens) | vocab_oob_acc_u16(&self.target_code_tokens))
+            != 0
+        {
+            return Err(tier_a_vocab_oob_error(self));
         }
         Ok(())
     }
@@ -372,14 +501,12 @@ impl TierBInferenceRequest {
     ///
     /// Returns [`ExExCoreError::OnnxProtocol`] (`E9120`) if any token is out of vocabulary.
     pub fn validate_vocab(&self) -> Result<(), ExExCoreError> {
+        let mut oob = 0u16;
         for frame in &self.frame_calldata_tokens {
-            for &tok in frame {
-                if tok >= BYTE_VOCAB_SIZE {
-                    return Err(ExExCoreError::OnnxProtocol(format!(
-                        "TierB frame calldata token {tok} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                    )));
-                }
-            }
+            oob |= vocab_oob_acc_u16(frame);
+        }
+        if oob != 0 {
+            return Err(tier_b_vocab_oob_error(&self.frame_calldata_tokens));
         }
         Ok(())
     }
@@ -545,21 +672,11 @@ pub fn access_tier_a_request(
 ) -> Result<&ArchivedTierAInferenceRequest, ExExCoreError> {
     let archived = rkyv::access::<ArchivedTierAInferenceRequest, RkyvError>(payload.as_slice())
         .map_err(|err| ExExCoreError::Bytecheck(format!("TierA bytecheck failed: {err}")))?;
-    for &tok in &archived.calldata_tokens {
-        let v = tok.to_native();
-        if v >= BYTE_VOCAB_SIZE {
-            return Err(ExExCoreError::OnnxProtocol(format!(
-                "TierA calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-            )));
-        }
-    }
-    for &tok in &archived.target_code_tokens {
-        let v = tok.to_native();
-        if v >= BYTE_VOCAB_SIZE {
-            return Err(ExExCoreError::OnnxProtocol(format!(
-                "TierA target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-            )));
-        }
+    if (vocab_oob_acc_archived(&archived.calldata_tokens)
+        | vocab_oob_acc_archived(&archived.target_code_tokens))
+        != 0
+    {
+        return Err(archived_tier_a_vocab_oob_error(archived));
     }
     Ok(archived)
 }
@@ -575,15 +692,12 @@ pub fn access_tier_b_request(
 ) -> Result<&ArchivedTierBInferenceRequest, ExExCoreError> {
     let archived = rkyv::access::<ArchivedTierBInferenceRequest, RkyvError>(payload.as_slice())
         .map_err(|err| ExExCoreError::Bytecheck(format!("TierB bytecheck failed: {err}")))?;
+    let mut oob = 0u16;
     for frame in &archived.frame_calldata_tokens {
-        for &tok in frame {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return Err(ExExCoreError::OnnxProtocol(format!(
-                    "TierB frame calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                )));
-            }
-        }
+        oob |= vocab_oob_acc_archived(frame);
+    }
+    if oob != 0 {
+        return Err(archived_tier_b_vocab_oob_error(archived));
     }
     Ok(archived)
 }
@@ -613,8 +727,15 @@ impl TierABatchInferenceRequest {
                 "TierABatch length {len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
             )));
         }
+        let mut oob = 0u16;
         for req in &self.requests {
-            req.validate_vocab()?;
+            oob |= vocab_oob_acc_u16(&req.calldata_tokens)
+                | vocab_oob_acc_u16(&req.target_code_tokens);
+        }
+        if oob != 0 {
+            for req in &self.requests {
+                req.validate_vocab()?;
+            }
         }
         Ok(())
     }
@@ -670,23 +791,13 @@ pub fn access_tier_a_batch_request(
             "TierABatch length {len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
         )));
     }
-    for (item_idx, item) in archived.requests.iter().enumerate() {
-        for &tok in &item.calldata_tokens {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return Err(ExExCoreError::OnnxProtocol(format!(
-                    "TierABatch[{item_idx}] calldata token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                )));
-            }
-        }
-        for &tok in &item.target_code_tokens {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return Err(ExExCoreError::OnnxProtocol(format!(
-                    "TierABatch[{item_idx}] target_code token {v} out of vocabulary 0..{BYTE_VOCAB_SIZE}"
-                )));
-            }
-        }
+    let mut oob = 0u16;
+    for item in archived.requests.iter() {
+        oob |= vocab_oob_acc_archived(&item.calldata_tokens)
+            | vocab_oob_acc_archived(&item.target_code_tokens);
+    }
+    if oob != 0 {
+        return Err(archived_tier_a_batch_vocab_oob_error(archived));
     }
     Ok(archived)
 }
@@ -995,6 +1106,143 @@ mod tests {
             short
                 .get(3..)
                 .is_some_and(|pad| pad.iter().all(|&t| t == BYTE_VOCAB_PAD))
+        );
+
+        // Edge cases: N=0, head+1+tail < N, dirty reused dst buffer vs fresh encode_head_tail_tokens.
+        let empty_zero = encode_head_tail_tokens::<0>(&payload, 10, 5);
+        assert_eq!(empty_zero, [0u16; 0]);
+        let mut dirty = [999u16; 16];
+        encode_head_tail_into(&payload, 4, 3, &mut dirty);
+        let fresh = encode_head_tail_tokens::<16>(&payload, 4, 3);
+        assert_eq!(fresh, dirty);
+        assert!(
+            fresh
+                .get(8..)
+                .is_some_and(|pad| pad.iter().all(|&t| t == BYTE_VOCAB_PAD))
+        );
+    }
+
+    #[test]
+    fn vocab_oob_reduction_matches_exhaustive_u16_domain() {
+        // Exhaustively prove equivalence over all 65,536 u16 values for native and archived slices.
+        for tok in 0u16..=u16::MAX {
+            let expected_oob = tok >= BYTE_VOCAB_SIZE;
+            assert_eq!(
+                vocab_oob_acc_u16(&[tok]) != 0,
+                expected_oob,
+                "native vocab_oob_acc_u16 mismatch at token {tok}"
+            );
+            let arch = rkyv::rend::u16_le::from_native(tok);
+            assert_eq!(
+                vocab_oob_acc_archived(&[arch]) != 0,
+                expected_oob,
+                "archived vocab_oob_acc_archived mismatch at token {tok}"
+            );
+        }
+
+        // Max valid token (257 == BYTE_VOCAB_TRUNC_SEP) across every slot passes cleanly.
+        let mut max_valid_a = TierAInferenceRequest::boxed_empty();
+        max_valid_a.calldata_tokens.fill(MAX_VALID_VOCAB_TOKEN);
+        max_valid_a.target_code_tokens.fill(MAX_VALID_VOCAB_TOKEN);
+        assert!(max_valid_a.validate_vocab().is_ok());
+        let max_valid_a_bytes = max_valid_a.to_rkyv_bytes().expect("serialize max valid A");
+        assert!(access_tier_a_request(&max_valid_a_bytes).is_ok());
+    }
+
+    #[test]
+    fn vocab_oob_preserves_first_offender_order_across_tier_a_b_and_batch() {
+        // Single OOB token at boundary positions (lane edges and final slot) fails with exact msg.
+        for &(pos, bad_val) in &[
+            (0usize, BYTE_VOCAB_SIZE),
+            (1, 259),
+            (7, 512),
+            (8, 0x8000),
+            (TIER_A_CALLDATA_LEN - 1, u16::MAX),
+        ] {
+            let mut req = TierAInferenceRequest::boxed_empty();
+            if let Some(slot) = req.calldata_tokens.get_mut(pos) {
+                *slot = bad_val;
+            }
+            let expected_msg =
+                format!("TierA calldata token {bad_val} out of vocabulary 0..{BYTE_VOCAB_SIZE}");
+            assert!(
+                req.validate_vocab()
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&expected_msg),
+                "validate_vocab missing exact msg at pos={pos}"
+            );
+            let bytes = req.to_rkyv_bytes().expect("serialize");
+            let err = access_tier_a_request(&bytes).err().expect("must reject");
+            assert_eq!(err.diag_code(), DiagCode::E9120);
+            assert!(err.to_string().contains(&expected_msg));
+        }
+
+        // Multi-offender precedence: calldata OOB wins over target_code OOB.
+        let mut both_oob = TierAInferenceRequest::boxed_empty();
+        both_oob.calldata_tokens[TIER_A_CALLDATA_LEN - 1] = 300;
+        both_oob.target_code_tokens[0] = 400;
+        let expected_first =
+            format!("TierA calldata token 300 out of vocabulary 0..{BYTE_VOCAB_SIZE}");
+        assert!(
+            both_oob
+                .validate_vocab()
+                .unwrap_err()
+                .to_string()
+                .contains(&expected_first)
+        );
+        let both_bytes = both_oob.to_rkyv_bytes().expect("serialize both_oob");
+        assert!(
+            access_tier_a_request(&both_bytes)
+                .err()
+                .expect("reject both_oob")
+                .to_string()
+                .contains(&expected_first)
+        );
+
+        // TierB last frame last token OOB & first-offender precedence.
+        let mut bad_b = TierBInferenceRequest::boxed_empty();
+        bad_b.frame_calldata_tokens[TIER_B_MAX_FRAMES - 1][TIER_B_FRAME_CALLDATA_LEN - 1] = 777;
+        let b_msg =
+            format!("TierB frame calldata token 777 out of vocabulary 0..{BYTE_VOCAB_SIZE}");
+        assert!(
+            bad_b
+                .validate_vocab()
+                .unwrap_err()
+                .to_string()
+                .contains(&b_msg)
+        );
+        let b_bytes = bad_b.to_rkyv_bytes().expect("serialize bad_b");
+        assert!(
+            access_tier_b_request(&b_bytes)
+                .err()
+                .expect("reject bad_b")
+                .to_string()
+                .contains(&b_msg)
+        );
+
+        // TierABatch(32) exact index & field precedence across multiple offending items.
+        let mut batch = TierABatchInferenceRequest {
+            requests: vec![*TierAInferenceRequest::boxed_empty(); MAX_TIER_A_BATCH_SIZE],
+        };
+        if let Some(item19) = batch.requests.get_mut(19) {
+            item19.target_code_tokens[TIER_A_CODE_LEN - 1] = 513;
+        }
+        if let Some(item31) = batch.requests.get_mut(31) {
+            item31.calldata_tokens[0] = 999;
+        }
+        let batch_err_native = batch.validate_vocab().unwrap_err();
+        assert_eq!(batch_err_native.diag_code(), DiagCode::E9120);
+        assert!(batch_err_native.to_string().contains("513"));
+        let batch_bytes = batch.to_rkyv_bytes().expect("serialize bad batch");
+        let batch_err_arch = access_tier_a_batch_request(&batch_bytes)
+            .err()
+            .expect("reject bad batch");
+        assert_eq!(batch_err_arch.diag_code(), DiagCode::E9120);
+        assert!(
+            batch_err_arch
+                .to_string()
+                .contains("TierABatch[19] target_code token 513")
         );
     }
 

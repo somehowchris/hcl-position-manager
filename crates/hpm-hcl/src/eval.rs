@@ -792,6 +792,14 @@ impl ConstMapIndexCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn indexed_map_count(&self) -> usize {
+        self.inner
+            .borrow()
+            .as_ref()
+            .map_or(0, |inner| inner.maps.len())
+    }
+
     /// Invalidates all cached map indices (defensive hook on environment overwrite).
     pub(crate) fn clear(&self) {
         if let Ok(mut guard) = self.inner.try_borrow_mut()
