@@ -504,9 +504,9 @@ pub async fn post_plan(
                         trace_id,
                     });
                 };
-                Some(parsed)
+                parsed
             } else {
-                Some(program.workspace.default_backend)
+                program.workspace.default_backend
             };
 
             let async_strategy = if let Some(raw_async) = req.async_strategy.as_deref() {
@@ -523,11 +523,11 @@ pub async fn post_plan(
                     .default_owner
                     .unwrap_or(DEFAULT_SIM_SENDER)
             };
-            let executor = if target == Some(ExecutionTarget::RawCalldata) {
+            let executor = if target == ExecutionTarget::RawCalldata {
                 sender
             } else if let Some(raw_exec) = req.executor.as_deref() {
                 parse_evm_address(raw_exec, "executor", &instance, &trace_id)?
-            } else if target == Some(ExecutionTarget::Multicall3)
+            } else if target == ExecutionTarget::Multicall3
                 && program
                     .ir
                     .graph
@@ -563,35 +563,42 @@ pub async fn post_plan(
                 );
             }
 
+            // Both branches above use untouched compile_str output, either fresh or
+            // shared by the private compile cache. Reuse its ID only here. The public
+            // plan cache used by simulation can contain caller-supplied programs.
+            let plan_error = |err| {
+                map_runtime_error(
+                    err,
+                    String::from(instance.as_str()),
+                    String::from(trace_id.as_str()),
+                )
+            };
+            let mut arena = hpm_flow::FlowDagArena::from_action_graph(
+                &program.ir.graph,
+                target,
+                sender,
+                executor,
+            )
+            .map_err(|err| plan_error(err.into()))?;
+            // Match PlanInput::for_backend even for nodes with an explicit IR target.
+            for vertex in arena.vertices_mut() {
+                vertex.target = target;
+            }
+
             let has_compile_diagnostics = !initial_diagnostics.is_empty();
             let planned = state
                 .runtime()
                 .plan_and_route(PlanAndRouteRequest {
-                    input: PlanInput::for_backend(
-                        &program,
-                        target.unwrap_or(program.workspace.default_backend),
-                        sender,
-                        executor,
-                    )
-                    .map_err(|e| {
-                        map_runtime_error(
-                            e,
-                            String::from(instance.as_str()),
-                            String::from(trace_id.as_str()),
-                        )
-                    })?,
+                    input: PlanInput::Arena(arena.with_program_id(program.program_id)),
                     planner_config: Some(planner_cfg),
                     initial_diagnostics,
                     route_request: None,
                     pool_snapshot: None,
                 })
-                .map_err(|e| {
-                    map_runtime_error(
-                        e,
-                        String::from(instance.as_str()),
-                        String::from(trace_id.as_str()),
-                    )
-                })?;
+                .map_err(plan_error)?;
+
+            #[cfg(test)]
+            tests::assert_plan_program_id(&program, planned.plan.program_id);
 
             let preview_dv = DualValuationDto::from_domain(&DualValuation {
                 base_currency,
@@ -624,7 +631,6 @@ pub async fn post_plan(
             let bundle_count = response.dag.atomic_bundles.len();
             let boundary_count = response.dag.async_boundaries.len();
 
-            let default_backend = program.workspace.default_backend;
             state.cache_plan(
                 session_key.as_str(),
                 plan_id_str.as_str(),
@@ -634,7 +640,7 @@ pub async fn post_plan(
                     input_bindings,
                     sender,
                     executor,
-                    backend: target.unwrap_or(default_backend),
+                    backend: target,
                     async_strategy,
                     base_currency,
                     program: if has_compile_diagnostics {
@@ -5583,6 +5589,14 @@ fn resolve_simulation_mandate(
 mod tests {
     use super::*;
 
+    pub(super) fn assert_plan_program_id(program: &CompiledProgram, actual: hpm_domain::ProgramId) {
+        assert_eq!(
+            actual,
+            program.ir.compute_program_id(),
+            "the planner must bind the canonical ID of the unmodified compiler IR"
+        );
+    }
+
     #[test]
     fn canonical_weth_for_chain_matches_each_network_and_distinguishes_arbitrum() {
         assert_eq!(
@@ -5807,23 +5821,62 @@ call "wrap_eth" {
 "#;
 
     #[tokio::test]
+    async fn plan_keeps_the_compiler_id_across_backend_and_address_overrides() {
+        let token = "unit-plan-backend-token-0123456789abcdef0123456789abcdef";
+        let state = build_compile_cache_test_state(token);
+        let app = crate::build_router(state.share());
+        let session = AuthenticatedSession::from_token(token);
+        let sender = Address::repeat_byte(0x11);
+        let executor = Address::repeat_byte(0x22);
+        let mut first_program = None;
+        for backend in [
+            "weiroll",
+            "multicall3",
+            "raw_calldata",
+            "makina:makina_core_v2",
+            "makina:medici_v1",
+            "makina:makina_x",
+        ] {
+            let plan: PlanApiResponse = post_authed_json(
+                app.clone(),
+                token,
+                "/v1/plan",
+                serde_json::json!({
+                    "source": TEST_CACHED_PLAN_WETH_HCL, "backend": backend,
+                    "sender": sender, "executor": executor,
+                }),
+            )
+            .await;
+            let cached = state
+                .get_plan(&session.session_key, &plan.plan_id)
+                .expect("plan");
+            let program = cached.program.as_ref().expect("compiled program");
+            let first = first_program.get_or_insert_with(|| Arc::clone(program));
+            assert!(
+                Arc::ptr_eq(first, program),
+                "expected a compile hit after the first plan"
+            );
+            assert_eq!(
+                plan.program_id,
+                format!("{:#x}", program.ir.compute_program_id().0)
+            );
+            let bundle = plan.dag.atomic_bundles.first().expect("wrap bundle");
+            assert_eq!(bundle.target, backend);
+            assert_eq!(bundle.sender, sender.to_string());
+            let expected_executor = if backend == "raw_calldata" {
+                sender
+            } else {
+                executor
+            };
+            assert_eq!(bundle.executor, expected_executor.to_string());
+        }
+    }
+
+    #[tokio::test]
     async fn cached_plan_program_reused_on_simulate_plan_id_with_identical_digest_and_zero_recompile()
      {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crates dir")
-            .parent()
-            .expect("workspace root")
-            .to_path_buf();
         let token = "unit-cached-plan-token-0123456789abcdef0123456789abcdef";
-        let cfg = crate::ApiConfig {
-            session_auth_mode: crate::SessionAuthMode::Required,
-            session_token: String::from(token),
-            ..crate::ApiConfig::default()
-        };
-        let rt_cfg =
-            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
-        let state = ApiState::from_workspace(&root, cfg, rt_cfg).expect("ApiState");
+        let state = build_compile_cache_test_state(token);
         // Pin server clock so sequential `/v1/simulate` calls cannot cross a wall-clock second
         // boundary and mint differing `approval_digest` / certificate expiry values.
         state.set_clock_override_for_testing(Some(1_795_876_210));
@@ -5875,12 +5928,11 @@ call "wrap_eth" {
         //    source, while `program: None` falls back cleanly to compiling `cached.source`.
         let sentinel_id = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let fallback_id = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        // A caller can insert a program with a stale ID through the public plan cache.
+        let mut supplied = Arc::clone(&cached_program);
+        Arc::make_mut(&mut supplied).program_id = hpm_domain::ProgramId(B256::ZERO);
         for (id, src_text, prog_opt) in [
-            (
-                sentinel_id,
-                "not { valid hcl syntax !!!",
-                Some(Arc::clone(&cached_program)),
-            ),
+            (sentinel_id, "not { valid hcl syntax !!!", Some(supplied)),
             (fallback_id, source, None),
         ] {
             state.cache_plan(
@@ -5908,6 +5960,21 @@ call "wrap_eth" {
             .await;
             assert_eq!(sim.report.approval_digest, sim_plan.report.approval_digest);
         }
+
+        // Simulation must still derive the planner's ID from the actual IR.
+        let req = serde_json::from_value(serde_json::json!({
+            "plan_id": sentinel_id, "chain": "base"
+        }))
+        .expect("simulation request");
+        let prep = prepare_simulation_plan_blocking(
+            &state,
+            req,
+            state.get_plan(&session_key, sentinel_id),
+            String::from("/v1/simulate"),
+            String::from("stale-id"),
+        )
+        .expect("prepare caller-supplied program");
+        assert_eq!(prep.planned.plan.program_id, cached_program.program_id);
 
         state.set_clock_override_for_testing(None);
     }
