@@ -36,7 +36,8 @@ use hpm_execution_ir::model::{
 };
 use hpm_runtime::inventory::{HolderEarmarks, compute_inventory, derive_holds};
 use hpm_runtime::state::codec::{
-    SCHEMA_VERSION_KEY, binding_key, earmark_key, pending_key, run_key, workspace_key,
+    SCHEMA_VERSION_KEY, binding_key, binding_prefix, earmark_key, pending_key, run_key,
+    workspace_key,
 };
 use hpm_runtime::state::{
     ConservationBreach, PendingMove, PendingStateKind, PolicyRefusal, RecordRefusal, RunRefusal,
@@ -56,6 +57,8 @@ const LOCK_PROBE: &str = "HPM_STATE_STORE_LOCK_PROBE";
 const RAW_META: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("meta");
 const RAW_BINDINGS: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("bindings");
 const RAW_EARMARKS: TableDefinition<'_, &[u8; 48], &[u8]> = TableDefinition::new("earmarks");
+const RAW_ACTIVE_EARMARKS: TableDefinition<'_, &[u8; 76], ()> =
+    TableDefinition::new("idx_active_earmarks");
 
 // --- Fixtures -----------------------------------------------------------------------------
 
@@ -2376,6 +2379,93 @@ fn state_store_release_batch_reports_errors_in_op_order() {
 }
 
 #[test]
+fn state_store_release_batch_ignores_stale_active_index_entries() {
+    let (fixture, run) = release_fixture(4, 1);
+    let store = fixture.open();
+    let other = run_id(0x80);
+    let key = earmark_key_of(other, 0, 0, 0);
+    harvest(
+        &store,
+        other,
+        OTHER_HOLDER,
+        PLAN_BLOCK + 1,
+        vec![EarmarkRecord {
+            source: vault(0),
+            ..earmark(key, "compound", PLAN_BLOCK + 1, 500)
+        }],
+    );
+    let before = store
+        .snapshot(Chain::Base, OTHER_HOLDER)
+        .expect("other holder");
+    drop(store);
+
+    // Two stale entries under HOLDER: a foreign primary row and a missing one.
+    let db = redb::Database::open(&fixture.path).expect("raw open");
+    let txn = db.begin_write().expect("raw write");
+    for stale in [key, EarmarkKey { part: 1, ..key }] {
+        let index_key: [u8; 76] = [
+            binding_prefix(Chain::Base, HOLDER).as_slice(),
+            earmark_key(&stale).as_slice(),
+        ]
+        .concat()
+        .try_into()
+        .expect("holder index key");
+        txn.open_table(RAW_ACTIVE_EARMARKS)
+            .expect("active index")
+            .insert(&index_key, ())
+            .expect("stale entry");
+    }
+    txn.commit().expect("commit");
+    drop(db);
+
+    let ops = [0, 1, 2, 3].map(detach);
+    fixture
+        .open()
+        .apply_state_ops(run, &ops, &compound_v2())
+        .expect("release");
+    let reopened = fixture.open();
+    assert_eq!(
+        reopened
+            .snapshot(Chain::Base, OTHER_HOLDER)
+            .expect("other holder"),
+        before
+    );
+    for row in snapshot(&reopened).earmarks {
+        assert_eq!(row.spent.len(), 1);
+    }
+}
+
+#[test]
+fn state_store_release_batch_preserves_scan_errors_on_late_matches() {
+    let (fixture, run) = release_fixture(4, 1);
+    let store = fixture.open();
+    let mut early = earmark_of(&store, &earmark_key_of(run_id(1), 0, 1, 0));
+    let mut late = earmark_of(&store, &earmark_key_of(run_id(1), 0, 3, 0));
+    drop(store);
+    early.spent.push(spend(run, 0, PLAN_BLOCK + 2, 1_001));
+    late.schema_version = u16::MAX;
+    overwrite_earmark(&fixture, &early.key, &early);
+    overwrite_earmark(&fixture, &late.key, &late);
+
+    // Every operation decodes all active rows, but checks conservation only for
+    // its own matches. Changing the first target changes which error comes first.
+    let store = fixture.open();
+    let desired = compound_v2();
+    assert!(matches!(
+        store.apply_state_ops(run, &[1, 2, 0, 3].map(detach), &desired),
+        Err(StateError::Conservation { key, .. }) if key == early.key
+    ));
+    assert!(matches!(
+        store.apply_state_ops(run, &[2, 1, 0, 3].map(detach), &desired),
+        Err(StateError::VersionMismatch {
+            item: StoreItem::Record(Table::Earmarks),
+            found: u16::MAX,
+            ..
+        })
+    ));
+}
+
+#[test]
 #[ignore = "empirical release benchmark"]
 fn bench_state_store_release_batches() {
     for (sources, removed) in [(128, 1), (128, 4), (128, 64), (256, 64)] {
@@ -3698,8 +3788,6 @@ fn strip_secondary_indexes(path: &std::path::Path) {
         TableDefinition::new("idx_landed_pending");
     const IDX_HOLDER_EARMARKS: TableDefinition<'_, &[u8; 76], ()> =
         TableDefinition::new("idx_holder_earmarks");
-    const IDX_ACTIVE_EARMARKS: TableDefinition<'_, &[u8; 76], ()> =
-        TableDefinition::new("idx_active_earmarks");
     const IDX_RESERVED_EARMARKS: TableDefinition<'_, &[u8; 80], ()> =
         TableDefinition::new("idx_reserved_earmarks");
 
@@ -3740,7 +3828,7 @@ fn strip_secondary_indexes(path: &std::path::Path) {
         "idx_holder_earmarks must exist before legacy strip"
     );
     assert!(
-        txn.delete_table(IDX_ACTIVE_EARMARKS)
+        txn.delete_table(RAW_ACTIVE_EARMARKS)
             .expect("delete active earmarks idx"),
         "idx_active_earmarks must exist before legacy strip"
     );

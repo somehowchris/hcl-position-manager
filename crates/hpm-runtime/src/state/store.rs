@@ -2283,14 +2283,21 @@ fn try_release_batch(
                 let Some(keys) = ordered.get_mut(index) else {
                     return Ok(false);
                 };
-                match remaining(record) {
-                    Ok(0) => {}
-                    Ok(_) => keys.push(record.key),
-                    Err(_) => return Ok(false),
+                let Ok(left) = remaining(record) else {
+                    return Ok(false);
+                };
+                if left > 0 {
+                    // A single harvest can give each target just one key. Avoid
+                    // reserving several slots per target on the first push.
+                    if keys.is_empty() {
+                        keys.reserve_exact(1);
+                    }
+                    keys.push(record.key);
                 }
             }
         }
     }
+    drop(targets);
     for key in ordered.into_iter().flatten() {
         let row = holder_earmark(&earmarks.primary, scope.holder, &key)?;
         let left = remaining(&row.record)?;
