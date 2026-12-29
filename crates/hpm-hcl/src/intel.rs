@@ -10,7 +10,8 @@
 //! - Go-to-definition for local declarations and imported module templates ([`definition_at_cursor`])
 //! - AST fallback dependency graph for invalid/partial documents ([`extract_ast_fallback_graph`])
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use alloy_json_abi::Function;
@@ -1724,8 +1725,8 @@ pub fn build_diagnostics(
     if envelope.diagnostics.is_empty() {
         return Vec::new();
     }
-    let mut syms: Option<DocumentSymbols> = None;
-    let mut top_blocks_order: Option<TopBlocksOrder> = None;
+    let syms = LazyCell::new(|| DocumentSymbols::from_arena(arena));
+    let mut cache = QuickFixCache::default();
     let mut out = Vec::with_capacity(envelope.diagnostics.len());
 
     for (idx, diag) in envelope.diagnostics.iter().enumerate() {
@@ -1737,8 +1738,7 @@ pub fn build_diagnostics(
         let remapped_span = if raw_span.file_id == FileId(0) {
             raw_span
         } else {
-            let s = syms.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
-            remap_diagnostic_span(raw_span, &diag.message, s)
+            remap_diagnostic_span(raw_span, &diag.message, &syms)
         };
         let span_dto = mapper.span_to_dto(remapped_span);
 
@@ -1780,8 +1780,8 @@ pub fn build_diagnostics(
                 source,
                 mapper,
                 arena,
-                &mut syms,
-                &mut top_blocks_order,
+                || &syms,
+                &mut cache,
                 diag,
                 remapped_span,
                 catalog,
@@ -1834,6 +1834,41 @@ fn remap_diagnostic_span(span: SourceSpan, message: &str, syms: &DocumentSymbols
         .unwrap_or(SourceSpan::new(FileId(0), 0, 0))
 }
 
+#[derive(Default)]
+struct QuickFixCache<'a> {
+    top_blocks_order: Option<TopBlocksOrder>,
+    assets: RecentMatches<'a>,
+    positions: RecentMatches<'a>,
+}
+
+/// Borrow only the leaf and its best match (including misses) for this analysis.
+/// The prefix and edit span belong to the individual diagnostic.
+#[derive(Default)]
+struct RecentMatches<'a>(VecDeque<(&'a str, Option<&'a str>)>);
+
+impl<'a> RecentMatches<'a> {
+    const CAPACITY: usize = 16;
+
+    fn closest(
+        &mut self,
+        leaf: &'a str,
+        candidates: impl Iterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        if !matchable_needle(leaf) {
+            return None;
+        }
+        if let Some((_, best)) = self.0.iter().find(|(key, _)| *key == leaf) {
+            return *best;
+        }
+        let best = closest_match_iter(leaf, candidates, 3).map(|(name, _)| name);
+        if self.0.len() == Self::CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back((leaf, best));
+        best
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "quick-fix synthesis inspects source, AST, symbols, catalog, and registry without cloning"
@@ -1842,12 +1877,12 @@ fn remap_diagnostic_span(span: SourceSpan, message: &str, syms: &DocumentSymbols
     clippy::too_many_lines,
     reason = "single dispatch across diagnostic codes E1001/E1002/E1003/E2002/E2011/E3004"
 )]
-fn append_smart_quick_fixes(
-    source: &str,
+fn append_smart_quick_fixes<'a>(
+    source: &'a str,
     mapper: &Utf16Mapper<'_>,
     arena: &AstArena,
-    syms_slot: &mut Option<DocumentSymbols>,
-    top_blocks_order: &mut Option<TopBlocksOrder>,
+    symbols: impl Fn() -> &'a DocumentSymbols,
+    cache: &mut QuickFixCache<'a>,
     diag: &Diagnostic,
     span: SourceSpan,
     catalog: Option<&ProtocolCatalogIndex>,
@@ -1884,7 +1919,9 @@ fn append_smart_quick_fixes(
         }
         DiagCode::E1002 => {
             // Unknown attribute key inside a block -> match against enclosing block's allowed attrs.
-            let order = *top_blocks_order.get_or_insert_with(|| TopBlocksOrder::classify(arena));
+            let order = *cache
+                .top_blocks_order
+                .get_or_insert_with(|| TopBlocksOrder::classify(arena));
             if let Some(enclosing) = find_enclosing_block_with_order(arena, start, order) {
                 let allowed = allowed_attrs_for_block(enclosing.kind);
                 if let Some((best, dist)) = closest_match(bad_unquoted, allowed, 2) {
@@ -1905,7 +1942,9 @@ fn append_smart_quick_fixes(
         }
         DiagCode::E1003 => {
             // Missing required attribute -> insert scaffold inside enclosing block before `}`.
-            let order = *top_blocks_order.get_or_insert_with(|| TopBlocksOrder::classify(arena));
+            let order = *cache
+                .top_blocks_order
+                .get_or_insert_with(|| TopBlocksOrder::classify(arena));
             if let Some(enclosing) = find_enclosing_block_with_order(arena, start, order)
                 && let Some(missing_attr) = extract_backticked_after(&diag.message, "requires")
                     .or_else(|| extract_backticked_after(&diag.message, "missing"))
@@ -1928,7 +1967,7 @@ fn append_smart_quick_fixes(
         DiagCode::E2011 => {
             // Module SHA-256 mismatch -> exact catalog SHA-256 pin replacement!
             if let Some(cat) = catalog {
-                let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
+                let syms = symbols();
                 for m in syms.modules.values() {
                     let Some(src_path) = m.source.as_deref() else {
                         continue;
@@ -2002,7 +2041,7 @@ fn append_smart_quick_fixes(
             if diag.message.contains("template")
                 && let Some(cat) = catalog
             {
-                let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
+                let syms = symbols();
                 let mut candidates: Vec<String> = syms
                     .templates
                     .keys()
@@ -2032,10 +2071,10 @@ fn append_smart_quick_fixes(
                     });
                 }
             } else if diag.message.contains("asset") {
-                let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
                 let leaf = bad_unquoted.strip_prefix("asset.").unwrap_or(bad_unquoted);
-                if let Some((best, _)) =
-                    closest_match_iter(leaf, syms.assets.keys().map(String::as_str), 3)
+                if let Some(best) = cache
+                    .assets
+                    .closest(leaf, symbols().assets.keys().map(String::as_str))
                 {
                     let replacement = if bad_unquoted.starts_with("asset.") {
                         format!("asset.{best}")
@@ -2052,12 +2091,12 @@ fn append_smart_quick_fixes(
                     });
                 }
             } else if diag.message.contains("position") {
-                let syms = syms_slot.get_or_insert_with(|| DocumentSymbols::from_arena(arena));
                 let leaf = bad_unquoted
                     .strip_prefix("position.")
                     .unwrap_or(bad_unquoted);
-                if let Some((best, _)) =
-                    closest_match_iter(leaf, syms.positions.keys().map(String::as_str), 3)
+                if let Some(best) = cache
+                    .positions
+                    .closest(leaf, symbols().positions.keys().map(String::as_str))
                 {
                     let replacement = if bad_unquoted.starts_with("position.") {
                         format!("position.{best}")
@@ -6071,6 +6110,10 @@ fn closest_match<'a>(
     closest_match_iter(needle, candidates.iter().copied(), max_dist)
 }
 
+const fn matchable_needle(needle: &str) -> bool {
+    !needle.is_empty() && needle.len() <= 64
+}
+
 fn closest_match_iter<'a, I>(
     needle: &str,
     candidates: I,
@@ -6079,7 +6122,7 @@ fn closest_match_iter<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    if needle.is_empty() || needle.len() > 64 || max_dist == 0 {
+    if !matchable_needle(needle) || max_dist == 0 {
         return None;
     }
     if needle.is_ascii() {
@@ -6882,6 +6925,87 @@ use "wrap_eth" {{
             "expected usdc_base completion after `asset.`, got {:?}",
             comp.items
         );
+    }
+
+    #[test]
+    fn repeated_e2002_fixes_keep_namespace_prefix_and_individual_spans() {
+        let mut source = String::from(
+            "asset \"cab\" {}\nasset \"caa\" {}\nposition \"cat\" {}\nasset \"café\" {}\n# 📈",
+        );
+        // Supply explicit E2002 spans to exercise both bare and qualified forms of each leaf.
+        let cases = [
+            ("asset", "asset.cax", Some("asset.caa")),
+            ("position", "cax", Some("cat")),
+            ("asset", "asset.unknown", None),
+            ("asset", "cafe", Some("café")),
+            ("asset", "\"cax\"", Some("caa")),
+            ("position", "position.cax", Some("position.cat")),
+            ("asset", "unknown", None),
+            ("asset", "asset.cafe", Some("asset.café")),
+            ("position", "position.cafè", Some("position.cat")),
+        ];
+        let mut envelope = DiagnosticEnvelope::new();
+        for (kind, token, _) in cases {
+            source.push(' ');
+            let start = u32::try_from(source.len()).unwrap();
+            source.push_str(token);
+            let end = u32::try_from(source.len()).unwrap();
+            envelope.push(
+                Diagnostic::new(DiagCode::E2002, format!("unresolved {kind}"))
+                    .with_span(SourceSpan::new(FileId(0), start, end)),
+            );
+        }
+        let mapper = Utf16Mapper::new(&source);
+        let arena = parse_best_effort(&source, None);
+        let diagnostics = build_diagnostics(&source, &mapper, &arena, &envelope, None, None);
+        assert_eq!(diagnostics.len(), cases.len());
+        for ((kind, _, expected), (raw, diag)) in cases
+            .into_iter()
+            .zip(envelope.diagnostics.iter().zip(diagnostics))
+        {
+            let span = mapper.span_to_dto(raw.primary_span.unwrap());
+            assert_eq!(diag.span, span);
+            assert_eq!(diag.message, raw.message);
+            assert_eq!(diag.severity, DiagnosticSeverityDto::Error);
+            let Some(replacement) = expected else {
+                assert!(diag.quick_fixes.is_empty(), "no nearby symbol");
+                continue;
+            };
+            let best = replacement.rsplit('.').next().unwrap();
+            assert_eq!(
+                diag.quick_fixes,
+                [QuickFixDto {
+                    title: format!("Replace with `{kind}.{best}`"),
+                    applicability: QuickFixApplicability::MaybeIncorrect,
+                    edits: vec![QuickFixEditDto {
+                        span,
+                        replacement: replacement.to_owned()
+                    }],
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn recent_matches_reuse_misses_and_hits_until_eviction() {
+        let mut recent = RecentMatches::default();
+        let visits = std::cell::Cell::new(0);
+        let candidates = || std::iter::once("vault").inspect(|_| visits.set(visits.get() + 1));
+        for _ in 0..3 {
+            assert_eq!(recent.closest("valt", candidates()), Some("vault"));
+            assert_eq!(recent.closest("unrelated", candidates()), None);
+        }
+        assert_eq!(visits.get(), 2);
+
+        let distinct: Vec<_> = (0..RecentMatches::CAPACITY)
+            .map(|i| format!("unrelated_{i}"))
+            .collect();
+        for leaf in &distinct {
+            assert_eq!(recent.closest(leaf, candidates()), None);
+        }
+        assert_eq!(recent.closest("valt", candidates()), Some("vault"));
+        assert_eq!(recent.closest("unrelated", candidates()), None);
+        assert_eq!(visits.get(), RecentMatches::CAPACITY + 4);
     }
 
     #[test]
