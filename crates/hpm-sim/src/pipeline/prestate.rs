@@ -12,8 +12,10 @@ use hpm_registry::{
     COMPOUND_UNITROLLER_IMPL_SLOT, DiamondFacetPin, EIP1967_BEACON_SLOT,
     EIP1967_IMPLEMENTATION_SLOT, FACET_ADDRESS_SELECTOR, IMPLEMENTATION_SELECTOR,
     LiveContractObservation, LiveVerificationReceipt, MutableProxyPolicy, ObservedDiamondFacet,
-    ProxyVerificationMode, eip7702_designator_codehash, extract_eip7702_delegate,
-    verify::PrecompileClass, verify_eip7702_designator_bytes, verify_live_contract_with_hash,
+    ProxyVerificationMode, eip7702_designator_codehash, extract_eip1167_clone_target,
+    extract_eip7702_delegate, is_empty_or_zero_codehash,
+    scan_evm_bytecode_for_selfdestruct_with_hash, verify::PrecompileClass,
+    verify_eip7702_designator_bytes, verify_live_contract_with_hash,
 };
 use hpm_rpc::SnapshotHeader;
 
@@ -551,25 +553,70 @@ fn verify_eip1967_beacon_contract<D: SimStateRead>(
     let beacon_slot = U256::from_be_bytes(EIP1967_BEACON_SLOT.0);
     let beacon_val = state.storage_at(proxy_address, beacon_slot)?;
     let actual_beacon = Address::from_word(B256::from(beacon_val.to_be_bytes::<32>()));
-    let (beacon_code, _) = read_account_bytecode_and_hash(state, actual_beacon)?;
-    let actual_beacon_hash = hpm_registry::verify_beacon_runtime_bytecode(
-        proxy_address,
+    let (beacon_code, cached_beacon_hash) = read_account_bytecode_and_hash(state, actual_beacon)?;
+    let beacon_bytes = beacon_code.original_byte_slice();
+    let actual_beacon_hash = if let Some(verified_hash) = try_verify_beacon_with_cached_hash(
         actual_beacon,
         exp_beacon,
         exp_beacon_hash,
-        beacon_code.original_byte_slice(),
+        beacon_bytes,
+        cached_beacon_hash,
         req.mandate.metamorphic,
-    )
-    .map_err(|e| SimError::VerificationFailed {
-        code: DiagCode::E3032,
-        address: proxy_address,
-        detail: e.to_string(),
-    })?;
+    ) {
+        verified_hash
+    } else {
+        hpm_registry::verify_beacon_runtime_bytecode(
+            proxy_address,
+            actual_beacon,
+            exp_beacon,
+            exp_beacon_hash,
+            beacon_bytes,
+            req.mandate.metamorphic,
+        )
+        .map_err(|e| SimError::VerificationFailed {
+            code: DiagCode::E3032,
+            address: proxy_address,
+            detail: e.to_string(),
+        })?
+    };
     let verified = (actual_beacon, actual_beacon_hash);
     if let Some(cache) = batch_cache {
         cache.insert_beacon(cache_key, verified);
     }
     Ok(verified)
+}
+
+#[inline]
+fn metamorphic_clean(bytes: &[u8], code_hash: B256, policy: MetamorphicPolicy) -> bool {
+    policy != MetamorphicPolicy::RejectSelfDestruct
+        || !scan_evm_bytecode_for_selfdestruct_with_hash(bytes, code_hash)
+}
+
+/// Happy-path verifier for an EIP-1967 Beacon contract reusing the `SimBytecode`-verified
+/// `actual_beacon_hash` (avoids re-running `keccak256` on up to 24 KiB of beacon runtime code).
+/// Returns `None` on any guard failure so the caller delegates to `verify_beacon_runtime_bytecode`
+/// for exact canonical `DiagCode` and error messages.
+#[inline]
+fn try_verify_beacon_with_cached_hash(
+    actual_beacon: Address,
+    exp_beacon: Address,
+    exp_beacon_hash: B256,
+    beacon_bytes: &[u8],
+    actual_beacon_hash: B256,
+    metamorphic: MetamorphicPolicy,
+) -> Option<B256> {
+    if exp_beacon.is_zero()
+        || actual_beacon.is_zero()
+        || actual_beacon != exp_beacon
+        || is_empty_or_zero_codehash(exp_beacon_hash)
+        || beacon_bytes.is_empty()
+        || extract_eip7702_delegate(beacon_bytes).is_some()
+        || !metamorphic_clean(beacon_bytes, actual_beacon_hash, metamorphic)
+        || actual_beacon_hash != exp_beacon_hash
+    {
+        return None;
+    }
+    Some(actual_beacon_hash)
 }
 
 fn verify_sealed_code_pin(
@@ -1051,7 +1098,7 @@ fn verify_remaining_bundle_pins(
 
 struct ProxyProbeResult {
     observed_impl: Option<Address>,
-    impl_code: Option<SimBytecode>,
+    impl_code: Option<(SimBytecode, B256)>,
     unitroller_slot2: Option<Address>,
     diamond_facets: Vec<ObservedDiamondFacet>,
 }
@@ -1087,8 +1134,9 @@ fn probe_proxy_state(
             let impl_addr = Address::from_word(B256::from(slot_val.to_be_bytes::<32>()));
             res.observed_impl = Some(impl_addr);
             if !impl_addr.is_zero() {
-                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), impl_addr)?;
-                res.impl_code = Some(code);
+                let code_and_hash =
+                    read_account_bytecode_and_hash(&session.state_view(), impl_addr)?;
+                res.impl_code = Some(code_and_hash);
             }
         }
         ProxyVerificationMode::Eip1967Beacon { .. } => {
@@ -1104,25 +1152,26 @@ fn probe_proxy_state(
                     static_view_address(session, beacon_addr, &IMPLEMENTATION_SELECTOR)?;
                 res.observed_impl = Some(impl_addr);
                 if !impl_addr.is_zero() {
-                    let (code, _) =
+                    let code_and_hash =
                         read_account_bytecode_and_hash(&session.state_view(), impl_addr)?;
-                    res.impl_code = Some(code);
+                    res.impl_code = Some(code_and_hash);
                 }
             }
         }
         ProxyVerificationMode::Eip1167Clone { .. } => {
-            if let Some(target) = hpm_registry::extract_eip1167_clone_target(runtime_bytes) {
+            if let Some(target) = extract_eip1167_clone_target(runtime_bytes) {
                 res.observed_impl = Some(target);
-                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), target)?;
-                res.impl_code = Some(code);
+                let code_and_hash = read_account_bytecode_and_hash(&session.state_view(), target)?;
+                res.impl_code = Some(code_and_hash);
             }
         }
         ProxyVerificationMode::CompoundMTokenDelegator { .. } => {
             let impl_addr = static_view_address(session, spec.address, &IMPLEMENTATION_SELECTOR)?;
             res.observed_impl = Some(impl_addr);
             if !impl_addr.is_zero() {
-                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), impl_addr)?;
-                res.impl_code = Some(code);
+                let code_and_hash =
+                    read_account_bytecode_and_hash(&session.state_view(), impl_addr)?;
+                res.impl_code = Some(code_and_hash);
             }
         }
         ProxyVerificationMode::CompoundUnitroller { .. } => {
@@ -1137,8 +1186,9 @@ fn probe_proxy_state(
             )?;
             res.observed_impl = Some(call_addr);
             if !call_addr.is_zero() {
-                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), call_addr)?;
-                res.impl_code = Some(code);
+                let code_and_hash =
+                    read_account_bytecode_and_hash(&session.state_view(), call_addr)?;
+                res.impl_code = Some(code_and_hash);
             }
         }
         ProxyVerificationMode::Eip2535Diamond { selector_facets } => {
@@ -1157,12 +1207,174 @@ fn probe_proxy_state(
         ProxyVerificationMode::Eip7702DelegatedEoa { .. } => {
             if let Some(delegate) = extract_eip7702_delegate(runtime_bytes) {
                 res.observed_impl = Some(delegate);
-                let (code, _) = read_account_bytecode_and_hash(&session.state_view(), delegate)?;
-                res.impl_code = Some(code);
+                let code_and_hash =
+                    read_account_bytecode_and_hash(&session.state_view(), delegate)?;
+                res.impl_code = Some(code_and_hash);
             }
         }
     }
     Ok(res)
+}
+
+fn try_verify_single_impl_cached(
+    spec: &ContractVerificationSpec,
+    actual_codehash: B256,
+    expected_impl_codehash: B256,
+    probe: &ProxyProbeResult,
+    metamorphic: MetamorphicPolicy,
+) -> Option<LiveVerificationReceipt> {
+    if is_empty_or_zero_codehash(expected_impl_codehash) {
+        return None;
+    }
+    let impl_addr = probe.observed_impl?;
+    if impl_addr.is_zero() {
+        return None;
+    }
+    let (impl_code, actual_impl_hash) = probe.impl_code.as_ref()?;
+    let impl_bytes = impl_code.original_byte_slice();
+    if impl_bytes.is_empty()
+        || extract_eip7702_delegate(impl_bytes).is_some()
+        || !metamorphic_clean(impl_bytes, *actual_impl_hash, metamorphic)
+    {
+        return None;
+    }
+    let drifted = *actual_impl_hash != expected_impl_codehash;
+    if drifted && spec.proxy_policy == MutableProxyPolicy::PinImplementationStrict {
+        return None;
+    }
+    Some(LiveVerificationReceipt {
+        address: spec.address,
+        verified_codehash: actual_codehash,
+        verified_implementation: Some(impl_addr),
+        verified_impl_codehash: Some(*actual_impl_hash),
+        verified_facets: Vec::new(),
+        requires_reapproval: drifted,
+    })
+}
+
+fn try_verify_eip7702_cached(
+    spec: &ContractVerificationSpec,
+    observed_codehash: B256,
+    delegate: Address,
+    probe: &ProxyProbeResult,
+    metamorphic: MetamorphicPolicy,
+) -> Option<LiveVerificationReceipt> {
+    let ProxyVerificationMode::Eip7702DelegatedEoa {
+        expected_delegate_codehash,
+    } = &spec.mode
+    else {
+        return None;
+    };
+    if delegate.is_zero()
+        || observed_codehash != spec.expected_codehash
+        || probe
+            .observed_impl
+            .is_some_and(|obs_impl| obs_impl != delegate)
+        || is_empty_or_zero_codehash(*expected_delegate_codehash)
+    {
+        return None;
+    }
+    let (impl_code, actual_impl_hash) = probe.impl_code.as_ref()?;
+    let impl_bytes = impl_code.original_byte_slice();
+    if impl_bytes.is_empty()
+        || extract_eip7702_delegate(impl_bytes).is_some()
+        || !metamorphic_clean(impl_bytes, *actual_impl_hash, metamorphic)
+        || *actual_impl_hash != *expected_delegate_codehash
+    {
+        return None;
+    }
+    Some(LiveVerificationReceipt {
+        address: spec.address,
+        verified_codehash: observed_codehash,
+        verified_implementation: Some(delegate),
+        verified_impl_codehash: Some(*actual_impl_hash),
+        verified_facets: Vec::new(),
+        requires_reapproval: false,
+    })
+}
+
+/// Happy-path verifier for all 6 single-implementation / EIP-7702 proxy modes reusing the
+/// `SimBytecode`-verified `observed_codehash` and `probe.impl_code` hash (zero redundant
+/// `keccak256` on up to 24 KiB implementation bytecodes). Returns `None` on any guard failure so
+/// callers fall back to [`verify_live_contract_with_hash`] for exact canonical diagnostics.
+fn try_verify_proxy_with_cached_hashes(
+    spec: &ContractVerificationSpec,
+    runtime_bytes: &[u8],
+    observed_codehash: B256,
+    probe: &ProxyProbeResult,
+    metamorphic: MetamorphicPolicy,
+) -> Option<LiveVerificationReceipt> {
+    if runtime_bytes.is_empty() || is_empty_or_zero_codehash(spec.expected_codehash) {
+        return None;
+    }
+    if let Some(delegate) = extract_eip7702_delegate(runtime_bytes) {
+        return try_verify_eip7702_cached(spec, observed_codehash, delegate, probe, metamorphic);
+    }
+    if matches!(spec.mode, ProxyVerificationMode::Eip7702DelegatedEoa { .. })
+        || !metamorphic_clean(runtime_bytes, observed_codehash, metamorphic)
+        || observed_codehash != spec.expected_codehash
+    {
+        return None;
+    }
+    match &spec.mode {
+        ProxyVerificationMode::Eip1967 {
+            expected_impl_codehash,
+        }
+        | ProxyVerificationMode::Eip1967Beacon {
+            expected_impl_codehash,
+        }
+        | ProxyVerificationMode::CompoundMTokenDelegator {
+            expected_impl_codehash,
+        } => try_verify_single_impl_cached(
+            spec,
+            observed_codehash,
+            *expected_impl_codehash,
+            probe,
+            metamorphic,
+        ),
+        ProxyVerificationMode::CompoundUnitroller {
+            expected_impl_codehash,
+        } => {
+            let slot2_impl = probe.unitroller_slot2?;
+            if slot2_impl.is_zero()
+                || probe
+                    .observed_impl
+                    .is_some_and(|call_impl| call_impl != slot2_impl)
+            {
+                return None;
+            }
+            try_verify_single_impl_cached(
+                spec,
+                observed_codehash,
+                *expected_impl_codehash,
+                probe,
+                metamorphic,
+            )
+        }
+        ProxyVerificationMode::Eip1167Clone {
+            expected_impl_codehash,
+        } => {
+            let parsed_target = extract_eip1167_clone_target(runtime_bytes)?;
+            if parsed_target.is_zero()
+                || probe
+                    .observed_impl
+                    .is_some_and(|obs_impl| obs_impl != parsed_target)
+            {
+                return None;
+            }
+            try_verify_single_impl_cached(
+                spec,
+                observed_codehash,
+                *expected_impl_codehash,
+                probe,
+                metamorphic,
+            )
+        }
+        ProxyVerificationMode::None
+        | ProxyVerificationMode::NativePrecompile { .. }
+        | ProxyVerificationMode::Eip2535Diamond { .. }
+        | ProxyVerificationMode::Eip7702DelegatedEoa { .. } => None,
+    }
 }
 
 const fn metamorphic_tag(policy: MetamorphicPolicy) -> u8 {
@@ -1311,7 +1523,7 @@ fn run_single_contract_verification(
         read_account_bytecode_and_hash(&session.state_view(), spec.address)?;
     let runtime_bytes = runtime_code.original_byte_slice();
     let receipt = if let ProxyVerificationMode::Eip2535Diamond { selector_facets } = &spec.mode
-        && selector_facets.len() > 1
+        && !selector_facets.is_empty()
     {
         verify_diamond_contract_deduped(
             session,
@@ -1323,26 +1535,36 @@ fn run_single_contract_verification(
         )?
     } else {
         let probe = probe_proxy_state(session, spec, runtime_bytes, resolved_beacon)?;
-        let obs = LiveContractObservation {
-            address: spec.address,
-            expected_codehash: spec.expected_codehash,
-            runtime_bytecode: runtime_bytes,
-            observed_implementation: probe.observed_impl,
-            implementation_runtime_bytecode: probe
-                .impl_code
-                .as_ref()
-                .map(SimBytecode::original_byte_slice),
-            unitroller_slot2_address: probe.unitroller_slot2,
-            diamond_facets: &probe.diamond_facets,
-        };
-        verify_live_contract_with_hash(
-            &spec.mode,
-            &obs,
+        if let Some(fast_receipt) = try_verify_proxy_with_cached_hashes(
+            spec,
+            runtime_bytes,
             observed_codehash,
+            &probe,
             req.mandate.metamorphic,
-            spec.proxy_policy,
-        )
-        .map_err(|err| map_registry_verify_err(spec.address, err))?
+        ) {
+            fast_receipt
+        } else {
+            let obs = LiveContractObservation {
+                address: spec.address,
+                expected_codehash: spec.expected_codehash,
+                runtime_bytecode: runtime_bytes,
+                observed_implementation: probe.observed_impl,
+                implementation_runtime_bytecode: probe
+                    .impl_code
+                    .as_ref()
+                    .map(|(code, _)| code.original_byte_slice()),
+                unitroller_slot2_address: probe.unitroller_slot2,
+                diamond_facets: &probe.diamond_facets,
+            };
+            verify_live_contract_with_hash(
+                &spec.mode,
+                &obs,
+                observed_codehash,
+                req.mandate.metamorphic,
+                spec.proxy_policy,
+            )
+            .map_err(|err| map_registry_verify_err(spec.address, err))?
+        }
     };
     local_receipts.insert(cache_key, CachedReceipt::from_receipt(&receipt));
     if let Some(cache) = batch_cache {
@@ -1391,36 +1613,34 @@ fn verify_diamond_contract_deduped(
     let mut facet_cache: HashMap<Address, (SimBytecode, B256)> = HashMap::new();
     let mut resolved: Vec<(DiamondFacetPin, Address, B256)> =
         Vec::with_capacity(selector_facets.len());
-    let mut seen_selectors: HashMap<[u8; 4], (Address, B256)> =
+    let mut seen_selectors: HashMap<[u8; 4], (Address, B256, bool)> =
         HashMap::with_capacity(selector_facets.len());
     let mut needs_full_fallback = false;
     let mut any_drifted = false;
 
     for pin in selector_facets {
-        let calldata = encode_facet_address_calldata(pin.selector);
-        let facet_addr = static_view_address(session, spec.address, &calldata)?;
-        let (code_is_empty, observed_hash) =
-            if let Some((cached_code, cached_hash)) = facet_cache.get(&facet_addr) {
-                (cached_code.original_byte_slice().is_empty(), *cached_hash)
+        let (facet_addr, observed_hash, code_is_empty) =
+            if let Some(&(prev_addr, prev_hash, prev_empty)) = seen_selectors.get(&pin.selector) {
+                (prev_addr, prev_hash, prev_empty)
             } else {
-                let (facet_code, facet_hash) =
-                    read_account_bytecode_and_hash(&session.state_view(), facet_addr)?;
-                let is_empty = facet_code.original_byte_slice().is_empty();
-                facet_cache.insert(facet_addr, (facet_code, facet_hash));
-                (is_empty, facet_hash)
+                let calldata = encode_facet_address_calldata(pin.selector);
+                let facet_addr = static_view_address(session, spec.address, &calldata)?;
+                let (code_is_empty, observed_hash) =
+                    if let Some((cached_code, cached_hash)) = facet_cache.get(&facet_addr) {
+                        (cached_code.original_byte_slice().is_empty(), *cached_hash)
+                    } else {
+                        let (facet_code, facet_hash) =
+                            read_account_bytecode_and_hash(&session.state_view(), facet_addr)?;
+                        let is_empty = facet_code.original_byte_slice().is_empty();
+                        facet_cache.insert(facet_addr, (facet_code, facet_hash));
+                        (is_empty, facet_hash)
+                    };
+                seen_selectors.insert(pin.selector, (facet_addr, observed_hash, code_is_empty));
+                (facet_addr, observed_hash, code_is_empty)
             };
 
-        if let Some(&(prev_addr, prev_hash)) = seen_selectors.get(&pin.selector) {
-            if prev_addr != facet_addr || prev_hash != observed_hash {
-                needs_full_fallback = true;
-            }
-        } else {
-            seen_selectors.insert(pin.selector, (facet_addr, observed_hash));
-        }
-
         if pin.expected_facet_address.is_zero()
-            || pin.expected_facet_codehash.is_zero()
-            || pin.expected_facet_codehash == KECCAK256_EMPTY
+            || is_empty_or_zero_codehash(pin.expected_facet_codehash)
             || facet_addr.is_zero()
             || code_is_empty
         {
@@ -1437,15 +1657,16 @@ fn verify_diamond_contract_deduped(
         resolved.push((*pin, facet_addr, observed_hash));
     }
 
-    if !needs_full_fallback {
-        let mut receipt = finish_diamond_deduped_verification(
+    if !needs_full_fallback
+        && let Some(mut receipt) = try_finish_diamond_with_cached_hashes(
             spec,
             runtime_bytes,
             observed_codehash,
             metamorphic,
             &facet_cache,
-            resolved,
-        )?;
+            &resolved,
+        )
+    {
         receipt.requires_reapproval |= any_drifted;
         return Ok(receipt);
     }
@@ -1482,60 +1703,52 @@ fn verify_diamond_contract_deduped(
     .map_err(|err| map_registry_verify_err(spec.address, err))
 }
 
-fn finish_diamond_deduped_verification(
+/// Zero-copy, zero-rehash EIP-2535 Diamond verifier validating proxy shell + every unique facet
+/// directly from `facet_cache` `(SimBytecode, B256)` entries. Returns `None` on any guard failure
+/// so [`verify_diamond_contract_deduped`] delegates to [`verify_live_contract_with_hash`] for
+/// exact canonical diagnostics.
+fn try_finish_diamond_with_cached_hashes(
     spec: &ContractVerificationSpec,
     runtime_bytes: &[u8],
     observed_codehash: B256,
     metamorphic: MetamorphicPolicy,
     facet_cache: &HashMap<Address, (SimBytecode, B256)>,
-    resolved: Vec<(DiamondFacetPin, Address, B256)>,
-) -> Result<LiveVerificationReceipt, SimError> {
-    let unique_count = facet_cache.len();
-    let mut seen_facets: hashbrown::HashSet<Address> =
-        hashbrown::HashSet::with_capacity(unique_count);
-    let mut unique_pins = Vec::with_capacity(unique_count);
-    let mut unique_obs = Vec::with_capacity(unique_count);
-    for &(pin, facet_addr, _) in &resolved {
-        if seen_facets.insert(facet_addr)
-            && let Some((code, _)) = facet_cache.get(&facet_addr)
+    resolved: &[(DiamondFacetPin, Address, B256)],
+) -> Option<LiveVerificationReceipt> {
+    if runtime_bytes.is_empty()
+        || is_empty_or_zero_codehash(spec.expected_codehash)
+        || extract_eip7702_delegate(runtime_bytes).is_some()
+        || !metamorphic_clean(runtime_bytes, observed_codehash, metamorphic)
+        || observed_codehash != spec.expected_codehash
+    {
+        return None;
+    }
+    for (&facet_addr, (facet_code, facet_hash)) in facet_cache {
+        let facet_bytes = facet_code.original_byte_slice();
+        if facet_addr.is_zero()
+            || facet_bytes.is_empty()
+            || extract_eip7702_delegate(facet_bytes).is_some()
+            || !metamorphic_clean(facet_bytes, *facet_hash, metamorphic)
         {
-            unique_pins.push(pin);
-            unique_obs.push(ObservedDiamondFacet {
-                selector: pin.selector,
-                facet_address: facet_addr,
-                facet_runtime_bytecode: code.original_byte_slice().to_vec(),
-            });
+            return None;
         }
     }
-    let dedup_mode = ProxyVerificationMode::Eip2535Diamond {
-        selector_facets: unique_pins,
-    };
-    let obs = LiveContractObservation {
-        address: spec.address,
-        expected_codehash: spec.expected_codehash,
-        runtime_bytecode: runtime_bytes,
-        observed_implementation: None,
-        implementation_runtime_bytecode: None,
-        unitroller_slot2_address: None,
-        diamond_facets: &unique_obs,
-    };
-    let mut receipt = verify_live_contract_with_hash(
-        &dedup_mode,
-        &obs,
-        observed_codehash,
-        metamorphic,
-        spec.proxy_policy,
-    )
-    .map_err(|err| map_registry_verify_err(spec.address, err))?;
-    receipt.verified_facets = resolved
-        .into_iter()
-        .map(|(pin, facet_addr, observed_hash)| DiamondFacetPin {
+    let verified_facets = resolved
+        .iter()
+        .map(|&(pin, facet_addr, observed_hash)| DiamondFacetPin {
             selector: pin.selector,
             expected_facet_address: facet_addr,
             expected_facet_codehash: observed_hash,
         })
         .collect();
-    Ok(receipt)
+    Some(LiveVerificationReceipt {
+        address: spec.address,
+        verified_codehash: observed_codehash,
+        verified_implementation: None,
+        verified_impl_codehash: None,
+        verified_facets,
+        requires_reapproval: false,
+    })
 }
 
 fn read_account_bytecode_and_hash<D: SimStateRead>(
@@ -1837,7 +2050,7 @@ mod tests {
             implementation_runtime_bytecode: probe
                 .impl_code
                 .as_ref()
-                .map(SimBytecode::original_byte_slice),
+                .map(|(code, _)| code.original_byte_slice()),
             unitroller_slot2_address: probe.unitroller_slot2,
             diamond_facets: &probe.diamond_facets,
         };
@@ -2245,5 +2458,397 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn make_eip1167_runtime(target: Address) -> Vec<u8> {
+        let mut out = Vec::with_capacity(45);
+        out.extend_from_slice(&[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73]);
+        out.extend_from_slice(target.as_slice());
+        out.extend_from_slice(&[
+            0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b,
+            0xf3,
+        ]);
+        out
+    }
+
+    fn make_return_address_runtime(addr: Address) -> Vec<u8> {
+        let mut code = Vec::with_capacity(32);
+        code.push(0x73); // PUSH20
+        code.extend_from_slice(addr.as_slice());
+        code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+        code
+    }
+
+    fn verify_proxy_reference(
+        session: &mut Evm2ReplaySession<'_, SimBackendDb>,
+        spec: &ContractVerificationSpec,
+        metamorphic: MetamorphicPolicy,
+        resolved_beacon: Option<Address>,
+    ) -> Result<LiveVerificationReceipt, SimError> {
+        let (runtime_code, observed_codehash) =
+            read_account_bytecode_and_hash(&session.state_view(), spec.address)?;
+        let runtime_bytes = runtime_code.original_byte_slice();
+        let probe = probe_proxy_state(session, spec, runtime_bytes, resolved_beacon)?;
+        let obs = LiveContractObservation {
+            address: spec.address,
+            expected_codehash: spec.expected_codehash,
+            runtime_bytecode: runtime_bytes,
+            observed_implementation: probe.observed_impl,
+            implementation_runtime_bytecode: probe
+                .impl_code
+                .as_ref()
+                .map(|(code, _)| code.original_byte_slice()),
+            unitroller_slot2_address: probe.unitroller_slot2,
+            diamond_facets: &probe.diamond_facets,
+        };
+        verify_live_contract_with_hash(
+            &spec.mode,
+            &obs,
+            observed_codehash,
+            metamorphic,
+            spec.proxy_policy,
+        )
+        .map_err(|err| map_registry_verify_err(spec.address, err))
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parity test covers all 6 proxy modes, beacon verification, and 1-selector diamond"
+    )]
+    fn cached_hash_proxy_beacon_and_single_selector_diamond_match_reference() {
+        let hdr = test_header();
+        let beneficiary = address!("0x9999000000000000000000000000000000000010");
+        let prevrandao = B256::repeat_byte(0x77);
+        let impl_ok = address!("0x4000000000000000000000000000000000000001");
+        let impl_alt = address!("0x4000000000000000000000000000000000000002");
+        let beacon_addr = address!("0x4000000000000000000000000000000000000003");
+        let p_1967 = address!("0x4000000000000000000000000000000000000011");
+        let p_beacon = address!("0x4000000000000000000000000000000000000012");
+        let p_1167 = address!("0x4000000000000000000000000000000000000013");
+        let p_mtoken = address!("0x4000000000000000000000000000000000000014");
+        let p_unitroller = address!("0x4000000000000000000000000000000000000015");
+        let p_7702 = address!("0x4000000000000000000000000000000000000016");
+        let p_diamond1 = address!("0x4000000000000000000000000000000000000017");
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let h_impl = snap.insert_contract(impl_ok, &[0x60u8, 0x01, 0x00], U256::ZERO, 1);
+        let h_alt = snap.insert_contract(impl_alt, &[0x60u8, 0x02, 0x00], U256::ZERO, 1);
+        let beacon_code = make_return_address_runtime(impl_ok);
+        let h_beacon = snap.insert_contract(beacon_addr, &beacon_code, U256::ZERO, 1);
+        let h_1967 = snap.insert_contract(p_1967, &[0x60u8, 0x10, 0x00], U256::ZERO, 1);
+        snap.insert_storage(
+            p_1967,
+            U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
+            U256::from_be_bytes(B256::left_padding_from(impl_ok.as_slice()).0),
+        );
+        let h_proxy_beacon = snap.insert_contract(p_beacon, &[0x60u8, 0x11, 0x00], U256::ZERO, 1);
+        snap.insert_storage(
+            p_beacon,
+            U256::from_be_bytes(EIP1967_BEACON_SLOT.0),
+            U256::from_be_bytes(B256::left_padding_from(beacon_addr.as_slice()).0),
+        );
+        let c_1167 = make_eip1167_runtime(impl_ok);
+        let h_1167 = snap.insert_contract(p_1167, &c_1167, U256::ZERO, 1);
+        let c_ret_impl = make_return_address_runtime(impl_ok);
+        let h_mtoken = snap.insert_contract(p_mtoken, &c_ret_impl, U256::ZERO, 1);
+        let h_unitroller = snap.insert_contract(p_unitroller, &c_ret_impl, U256::ZERO, 1);
+        snap.insert_storage(
+            p_unitroller,
+            U256::from_be_bytes(COMPOUND_UNITROLLER_IMPL_SLOT.0),
+            U256::from_be_bytes(B256::left_padding_from(impl_ok.as_slice()).0),
+        );
+        let c_7702 = hpm_registry::eip7702_designator_bytes(impl_ok);
+        let h_7702 = snap.insert_contract(p_7702, &c_7702, U256::ZERO, 1);
+        let sel1 = [0x11, 0x22, 0x33, 0x44];
+        let h_diamond1 = snap.insert_contract(p_diamond1, &DIAMOND_MOCK_RUNTIME, U256::ZERO, 1);
+        snap.insert_storage(
+            p_diamond1,
+            diamond_selector_slot(sel1),
+            U256::from_be_bytes(B256::left_padding_from(impl_ok.as_slice()).0),
+        );
+
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let req = test_request(hdr, beneficiary, prevrandao);
+
+        // Verify beacon cached-hash fast path matches reference.
+        let s_beacon = build_session(hdr, beneficiary, prevrandao, &backend);
+        let (obs_b_addr, obs_b_hash) = verify_eip1967_beacon_contract(
+            &s_beacon.state_view(),
+            hdr.chain.chain_id(),
+            p_beacon,
+            Some(beacon_addr),
+            Some(h_beacon),
+            &req,
+            None,
+        )
+        .expect("beacon must pass");
+        assert_eq!((obs_b_addr, obs_b_hash), (beacon_addr, h_beacon));
+
+        let specs = [
+            ContractVerificationSpec {
+                address: p_1967,
+                expected_codehash: h_1967,
+                mode: ProxyVerificationMode::Eip1967 {
+                    expected_impl_codehash: h_impl,
+                },
+                proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            },
+            ContractVerificationSpec {
+                address: p_1967,
+                expected_codehash: h_1967,
+                mode: ProxyVerificationMode::Eip1967 {
+                    expected_impl_codehash: h_alt,
+                },
+                proxy_policy: MutableProxyPolicy::AllowUpgradedWithReapproval,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            },
+            ContractVerificationSpec {
+                address: p_beacon,
+                expected_codehash: h_proxy_beacon,
+                mode: ProxyVerificationMode::Eip1967Beacon {
+                    expected_impl_codehash: h_impl,
+                },
+                proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                expected_beacon_address: Some(beacon_addr),
+                expected_beacon_codehash: Some(h_beacon),
+            },
+            ContractVerificationSpec {
+                address: p_1167,
+                expected_codehash: h_1167,
+                mode: ProxyVerificationMode::Eip1167Clone {
+                    expected_impl_codehash: h_impl,
+                },
+                proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            },
+            ContractVerificationSpec {
+                address: p_mtoken,
+                expected_codehash: h_mtoken,
+                mode: ProxyVerificationMode::CompoundMTokenDelegator {
+                    expected_impl_codehash: h_impl,
+                },
+                proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            },
+            ContractVerificationSpec {
+                address: p_unitroller,
+                expected_codehash: h_unitroller,
+                mode: ProxyVerificationMode::CompoundUnitroller {
+                    expected_impl_codehash: h_impl,
+                },
+                proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            },
+            ContractVerificationSpec {
+                address: p_7702,
+                expected_codehash: h_7702,
+                mode: ProxyVerificationMode::Eip7702DelegatedEoa {
+                    expected_delegate_codehash: h_impl,
+                },
+                proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            },
+            ContractVerificationSpec {
+                address: p_diamond1,
+                expected_codehash: h_diamond1,
+                mode: ProxyVerificationMode::Eip2535Diamond {
+                    selector_facets: vec![DiamondFacetPin {
+                        selector: sel1,
+                        expected_facet_address: impl_ok,
+                        expected_facet_codehash: h_impl,
+                    }],
+                },
+                proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                expected_beacon_address: None,
+                expected_beacon_codehash: None,
+            },
+        ];
+
+        for spec in &specs {
+            let mut s_fast = build_session(hdr, beneficiary, prevrandao, &backend);
+            let mut local = HashMap::new();
+            let fast = run_single_contract_verification(
+                &mut s_fast,
+                spec,
+                &req,
+                spec.expected_beacon_address,
+                &mut local,
+                None,
+            )
+            .expect("cached-hash fast path must pass");
+
+            let mut s_ref = build_session(hdr, beneficiary, prevrandao, &backend);
+            let reference = if matches!(spec.mode, ProxyVerificationMode::Eip2535Diamond { .. }) {
+                verify_diamond_reference(&mut s_ref, spec, req.mandate.metamorphic)
+                    .expect("diamond reference must pass")
+            } else {
+                verify_proxy_reference(
+                    &mut s_ref,
+                    spec,
+                    req.mandate.metamorphic,
+                    spec.expected_beacon_address,
+                )
+                .expect("proxy reference must pass")
+            };
+            assert_eq!(fast, reference, "receipt mismatch on {:?}", spec.mode);
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "negative parity test covers E3032, E3033, and E3034 across proxies and beacons"
+    )]
+    fn cached_hash_proxy_and_beacon_negative_guards_fail_closed_with_exact_errors() {
+        let hdr = test_header();
+        let beneficiary = address!("0x9999000000000000000000000000000000000011");
+        let prevrandao = B256::repeat_byte(0x88);
+        let impl_sd = address!("0x5000000000000000000000000000000000000001");
+        let impl_7702 = address!("0x5000000000000000000000000000000000000002");
+        let impl_ok = address!("0x5000000000000000000000000000000000000003");
+        let p_sd = address!("0x5000000000000000000000000000000000000011");
+        let p_7702_impl = address!("0x5000000000000000000000000000000000000012");
+        let p_unitroller_bad = address!("0x5000000000000000000000000000000000000013");
+        let p_7702_drift = address!("0x5000000000000000000000000000000000000014");
+
+        let mut snap = OfflineWitnessSnapshot::pinned_to(hdr);
+        let h_sd = snap.insert_contract(impl_sd, &[0x60u8, 0x00, 0xff], U256::ZERO, 1);
+        let nested_7702 = hpm_registry::eip7702_designator_bytes(impl_ok);
+        let h_nested_7702 = snap.insert_contract(impl_7702, &nested_7702, U256::ZERO, 1);
+        let h_ok = snap.insert_contract(impl_ok, &[0x60u8, 0x05, 0x00], U256::ZERO, 1);
+
+        let h_p_sd = snap.insert_contract(p_sd, &[0x60u8, 0x20, 0x00], U256::ZERO, 1);
+        snap.insert_storage(
+            p_sd,
+            U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
+            U256::from_be_bytes(B256::left_padding_from(impl_sd.as_slice()).0),
+        );
+        snap.insert_storage(
+            p_sd,
+            U256::from_be_bytes(EIP1967_BEACON_SLOT.0),
+            U256::from_be_bytes(B256::left_padding_from(impl_sd.as_slice()).0),
+        );
+        let h_p_7702_impl = snap.insert_contract(p_7702_impl, &[0x60u8, 0x21, 0x00], U256::ZERO, 1);
+        snap.insert_storage(
+            p_7702_impl,
+            U256::from_be_bytes(EIP1967_IMPLEMENTATION_SLOT.0),
+            U256::from_be_bytes(B256::left_padding_from(impl_7702.as_slice()).0),
+        );
+        let c_ret_ok = make_return_address_runtime(impl_ok);
+        let h_unitroller = snap.insert_contract(p_unitroller_bad, &c_ret_ok, U256::ZERO, 1);
+        snap.insert_storage(
+            p_unitroller_bad,
+            U256::from_be_bytes(COMPOUND_UNITROLLER_IMPL_SLOT.0),
+            U256::from_be_bytes(B256::left_padding_from(impl_sd.as_slice()).0),
+        );
+        let c_7702 = hpm_registry::eip7702_designator_bytes(impl_ok);
+        let h_p_7702 = snap.insert_contract(p_7702_drift, &c_7702, U256::ZERO, 1);
+
+        let backend = SimBackendDb::OfflineWitness(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let req = test_request(hdr, beneficiary, prevrandao);
+
+        let bad_cases = [
+            // E3033: SELFDESTRUCT in EIP-1967 impl even under AllowUpgradedWithReapproval.
+            (
+                ContractVerificationSpec {
+                    address: p_sd,
+                    expected_codehash: h_p_sd,
+                    mode: ProxyVerificationMode::Eip1967 {
+                        expected_impl_codehash: h_sd,
+                    },
+                    proxy_policy: MutableProxyPolicy::AllowUpgradedWithReapproval,
+                    expected_beacon_address: None,
+                    expected_beacon_codehash: None,
+                },
+                DiagCode::E3033,
+            ),
+            // E3034: EIP-7702 designator as EIP-1967 impl.
+            (
+                ContractVerificationSpec {
+                    address: p_7702_impl,
+                    expected_codehash: h_p_7702_impl,
+                    mode: ProxyVerificationMode::Eip1967 {
+                        expected_impl_codehash: h_nested_7702,
+                    },
+                    proxy_policy: MutableProxyPolicy::AllowUpgradedWithReapproval,
+                    expected_beacon_address: None,
+                    expected_beacon_codehash: None,
+                },
+                DiagCode::E3034,
+            ),
+            // E3032: Unitroller slot-2 disagrees with comptrollerImplementation().
+            (
+                ContractVerificationSpec {
+                    address: p_unitroller_bad,
+                    expected_codehash: h_unitroller,
+                    mode: ProxyVerificationMode::CompoundUnitroller {
+                        expected_impl_codehash: h_ok,
+                    },
+                    proxy_policy: MutableProxyPolicy::PinImplementationStrict,
+                    expected_beacon_address: None,
+                    expected_beacon_codehash: None,
+                },
+                DiagCode::E3032,
+            ),
+            // E3034: EIP-7702 delegate drift must fail closed even under AllowUpgradedWithReapproval.
+            (
+                ContractVerificationSpec {
+                    address: p_7702_drift,
+                    expected_codehash: h_p_7702,
+                    mode: ProxyVerificationMode::Eip7702DelegatedEoa {
+                        expected_delegate_codehash: h_sd,
+                    },
+                    proxy_policy: MutableProxyPolicy::AllowUpgradedWithReapproval,
+                    expected_beacon_address: None,
+                    expected_beacon_codehash: None,
+                },
+                DiagCode::E3034,
+            ),
+        ];
+
+        for (spec, expected_code) in &bad_cases {
+            let mut s_fast = build_session(hdr, beneficiary, prevrandao, &backend);
+            let mut local = HashMap::new();
+            let fast_err =
+                run_single_contract_verification(&mut s_fast, spec, &req, None, &mut local, None)
+                    .expect_err("negative case must fail closed");
+            let mut s_ref = build_session(hdr, beneficiary, prevrandao, &backend);
+            let ref_err = verify_proxy_reference(&mut s_ref, spec, req.mandate.metamorphic, None)
+                .expect_err("reference must also fail closed");
+            assert_eq!(fast_err.to_string(), ref_err.to_string());
+            assert!(
+                matches!(fast_err, SimError::VerificationFailed { code, .. } if code == *expected_code),
+                "expected {expected_code:?}, got {fast_err:?}"
+            );
+        }
+
+        // Beacon SELFDESTRUCT must also fall through and fail closed.
+        let s_b = build_session(hdr, beneficiary, prevrandao, &backend);
+        assert!(
+            verify_eip1967_beacon_contract(
+                &s_b.state_view(),
+                hdr.chain.chain_id(),
+                p_sd,
+                Some(impl_sd),
+                Some(h_sd),
+                &req,
+                None,
+            )
+            .is_err()
+        );
     }
 }

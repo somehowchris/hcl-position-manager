@@ -22,10 +22,12 @@ pub mod rpc_bridge;
 pub mod tty;
 pub mod workspace;
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use tokio::runtime::Builder;
 
 use crate::commands::{
     analyze::AnalyzeArgs, check::CheckArgs, diff::DiffArgs, execute::ExecuteArgs, index::IndexArgs,
@@ -351,11 +353,29 @@ pub async fn dispatch(cli: Cli) -> Result<(), CliError> {
     Box::pin(dispatch_async_prepared(prepared)).await
 }
 
+fn cli_runtime_builder(command: &Command, worker_threads_env: Option<&OsStr>) -> Builder {
+    // Index status returns before connecting. Diff and simulate require an explicit
+    // --rpc-url for live reads, and simulate rejects routed swaps without one.
+    // Live fork reads can block while a loopback relay needs a separate worker.
+    let offline = matches!(
+        command,
+        Command::Index(IndexArgs { status: true, .. })
+            | Command::Diff(DiffArgs { rpc_url: None, .. })
+            | Command::Simulate(SimulateArgs { rpc_url: None, .. })
+    );
+    if offline && worker_threads_env.is_none() {
+        Builder::new_current_thread()
+    } else {
+        // Leave any explicit worker count and its validation to Tokio.
+        Builder::new_multi_thread()
+    }
+}
+
 /// Executes a parsed [`Cli`] command synchronously when possible.
 ///
-/// Runs `Init`, `Check`, `Protocols`, and `Status` with zero Tokio worker threads, constructing a
-/// multi-thread Tokio runtime only for async subcommands (`Index`, `Plan`, `Simulate`, `Diff`,
-/// `Execute`, `Serve`, `Analyze`).
+/// `Init`, `Check`, `Protocols`, and `Status` run without Tokio. By default, `index --status`
+/// and offline `diff` and `simulate` run on the calling thread. Other async commands and
+/// explicit `TOKIO_WORKER_THREADS` settings use Tokio's multi-thread runtime.
 ///
 /// # Errors
 ///
@@ -365,7 +385,8 @@ pub fn dispatch_sync(cli: Cli) -> Result<(), CliError> {
     if let Some(sync_res) = try_dispatch_sync_command(&prepared) {
         return sync_res;
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let worker_threads = std::env::var_os("TOKIO_WORKER_THREADS");
+    let runtime = cli_runtime_builder(&prepared.command, worker_threads.as_deref())
         .enable_all()
         .build()
         .map_err(|err| CliError::io("initialize async runtime", err))?;
@@ -437,4 +458,48 @@ fn init_tracing(verbosity: TracingVerbosity) {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::runtime::RuntimeFlavor::{CurrentThread, MultiThread};
+
+    use super::*;
+
+    #[test]
+    fn only_local_commands_default_to_the_current_thread() {
+        for (args, default) in [
+            ("hpm index --status", CurrentThread),
+            (
+                "hpm index --status --rpc-url http://localhost",
+                CurrentThread,
+            ),
+            ("hpm diff file.hcl", CurrentThread),
+            ("hpm simulate file.hcl", CurrentThread),
+            ("hpm index", MultiThread),
+            ("hpm diff file.hcl --rpc-url http://localhost", MultiThread),
+            (
+                "hpm simulate file.hcl --rpc-url http://localhost",
+                MultiThread,
+            ),
+            ("hpm plan file.hcl", MultiThread),
+            ("hpm execute file.hcl --unsigned-out out", MultiThread),
+            ("hpm serve", MultiThread),
+            ("hpm analyze --address 0x0 --from 1 --to 2", MultiThread),
+        ] {
+            let cli = Cli::try_parse_from(args.split_whitespace()).expect("valid command");
+            for (setting, expected) in [(None, default), (Some(OsStr::new("1")), MultiThread)] {
+                // Bound the test's pool size. This has no effect on a current-thread runtime.
+                let rt = cli_runtime_builder(&cli.command, setting)
+                    .worker_threads(1)
+                    .build()
+                    .expect("build CLI runtime");
+                assert_eq!(
+                    rt.handle().runtime_flavor(),
+                    expected,
+                    "{args:?} {setting:?}"
+                );
+            }
+        }
+    }
 }
