@@ -720,7 +720,10 @@ fn body_looks_like_rate_limit_parsed(body: &[u8]) -> bool {
         .unwrap_or_else(|| {
             let throttled = |text: &str| {
                 let text = text.to_ascii_lowercase();
-                names_throttling(&text) || text.contains("rate-limit") || text.contains("-32005")
+                names_throttling(&text)
+                    || ["rate-limit", "ratelimit", "-32005"]
+                        .iter()
+                        .any(|marker| text.contains(marker))
             };
             // Parsing and printing again resolves escapes such as `\u0020`.
             throttled(&String::from_utf8_lossy(body))
@@ -1115,6 +1118,7 @@ mod tests {
             // Not JSON-RPC: a gateway's own answer.
             ("<html>429 Too Many Requests</html>", true),
             (r#"{"message":"rate limit exceeded"}"#, true),
+            (r#"{"message":"ratelimit exceeded"}"#, true),
             (r#"{"error":"Too Many Requests"}"#, true),
             (r#"[{"message":"Too many requests"}]"#, true),
             // The data describes the query; the message says why it was refused.
