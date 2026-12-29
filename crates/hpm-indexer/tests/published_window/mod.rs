@@ -12,9 +12,11 @@
     reason = "the mock chain is local to one integration test binary"
 )]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write as _;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use alloy_primitives::aliases::{I24, U24, U160};
 use alloy_primitives::{Address, B256, Bytes, I256, U256, address, keccak256};
@@ -193,7 +195,7 @@ pub(crate) struct Block {
     pub(crate) header: SnapshotHeader,
     pub(crate) state: State,
     logs: Vec<MockLog>,
-    answers: HashMap<(Address, Vec<u8>), Vec<u8>>,
+    answers: HashMap<(Address, Bytes), Bytes>,
 }
 
 fn pool_address(family: u8, index: u64) -> Address {
@@ -532,10 +534,10 @@ impl State {
         }
     }
 
-    fn answers(&self) -> HashMap<(Address, Vec<u8>), Vec<u8>> {
+    fn answers(&self) -> HashMap<(Address, Bytes), Bytes> {
         let mut out = HashMap::new();
         let mut put = |target: Address, call: Vec<u8>, output: Vec<u8>| {
-            out.insert((target, call), output);
+            out.insert((target, Bytes::from(call)), Bytes::from(output));
         };
         for (pool, solidly) in self
             .uni_v2
@@ -863,15 +865,36 @@ pub(crate) struct Faults {
 }
 
 #[derive(Default)]
-struct Chainstate {
+struct BlockStore {
     blocks: HashMap<B256, Block>,
-    canonical: BTreeMap<u64, B256>,
+    dead: HashSet<Address>,
+}
+
+/// An [`ErpcClient`] paired with its mock TCP accept loop, aborted cleanly on drop.
+pub(crate) struct ClientHandle {
+    client: ErpcClient,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Deref for ClientHandle {
+    type Target = ErpcClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl Drop for ClientHandle {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
 }
 
 /// The mock node.
 #[derive(Default)]
 pub(crate) struct Net {
-    chain: RwLock<Chainstate>,
+    store: Arc<RwLock<BlockStore>>,
+    canonical: RwLock<BTreeMap<u64, B256>>,
     faults: Mutex<Faults>,
     requests: AtomicU64,
     /// Blocks that pinned calls named since the last [`Self::arm`].
@@ -884,7 +907,9 @@ impl Net {
         let net = Arc::new(Self::default());
         let hash = keccak256(b"genesis");
         let answers = genesis.answers();
-        net.chain.write().blocks.insert(
+        let mut store = net.store.write();
+        store.dead.extend(genesis.dead.iter().copied());
+        store.blocks.insert(
             hash,
             Block {
                 header: header(BASE_BLOCK, hash, B256::repeat_byte(9)),
@@ -893,7 +918,22 @@ impl Net {
                 answers,
             },
         );
+        drop(store);
         (net, hash)
+    }
+
+    /// Creates a lightweight mock node sharing the block store with independent canonical head,
+    /// fault schedule, request counter, and hang notifier.
+    pub(crate) fn fork_view(&self) -> Arc<Self> {
+        let canonical = self.canonical.read().clone();
+        Arc::new(Self {
+            store: Arc::clone(&self.store),
+            canonical: RwLock::new(canonical),
+            faults: Mutex::new(Faults::default()),
+            requests: AtomicU64::new(0),
+            pinned: Mutex::new(BTreeSet::new()),
+            hung: Notify::new(),
+        })
     }
 
     /// Mines `count` blocks on top of `parent` and returns their hashes. `fork` separates siblings.
@@ -904,11 +944,11 @@ impl Net {
         fork: u64,
         creation_percent: u64,
     ) -> Vec<B256> {
-        let mut chain = self.chain.write();
-        let mut hashes = Vec::new();
+        let mut store = self.store.write();
+        let mut hashes = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         let mut parent = parent;
         for _ in 0..count {
-            let previous = &chain.blocks[&parent];
+            let previous = &store.blocks[&parent];
             let number = previous.header.block_number + 1;
             let mut state = previous.state.clone();
             let hash = keccak256((parent, U256::from(fork)).abi_encode());
@@ -920,7 +960,8 @@ impl Net {
                 created += 1;
             }
             let answers = state.answers();
-            chain.blocks.insert(
+            store.dead.extend(state.dead.iter().copied());
+            store.blocks.insert(
                 hash,
                 Block {
                     header: header(number, hash, parent),
@@ -932,21 +973,31 @@ impl Net {
             hashes.push(hash);
             parent = hash;
         }
-        drop(chain);
+        drop(store);
         hashes
+    }
+
+    fn adopt_path(&self, path: &[B256]) {
+        let store = self.store.read();
+        let next: BTreeMap<u64, B256> = path
+            .iter()
+            .map(|hash| (store.blocks[hash].header.block_number, *hash))
+            .collect();
+        drop(store);
+        *self.canonical.write() = next;
     }
 
     /// Makes the ancestors of `tip` and `tip` itself the canonical chain.
     pub(crate) fn set_head(&self, tip: B256) {
         let path = self.path_to(tip);
-        self.chain.write().adopt(&path);
+        self.adopt_path(&path);
     }
 
     pub(crate) fn path_to(&self, tip: B256) -> Vec<B256> {
-        let chain = self.chain.read();
+        let store = self.store.read();
         let mut path = vec![tip];
-        while let Some(block) = chain.blocks.get(&path[path.len() - 1]) {
-            if !chain.blocks.contains_key(&block.header.parent_hash) {
+        while let Some(block) = store.blocks.get(&path[path.len() - 1]) {
+            if !store.blocks.contains_key(&block.header.parent_hash) {
                 break;
             }
             path.push(block.header.parent_hash);
@@ -956,11 +1007,11 @@ impl Net {
     }
 
     pub(crate) fn header(&self, hash: B256) -> SnapshotHeader {
-        self.chain.read().blocks[&hash].header
+        self.store.read().blocks[&hash].header
     }
 
     pub(crate) fn state(&self, hash: B256) -> State {
-        self.chain.read().blocks[&hash].state.clone()
+        self.store.read().blocks[&hash].state.clone()
     }
 
     /// Replaces the faults and restarts the request count.
@@ -978,11 +1029,11 @@ impl Net {
         self.requests.load(Ordering::SeqCst)
     }
 
-    pub(crate) async fn client(self: &Arc<Self>) -> ErpcClient {
+    pub(crate) async fn client(self: &Arc<Self>) -> ClientHandle {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let net = Arc::clone(self);
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(Box::pin(Arc::clone(&net).answer(stream)));
             }
@@ -997,77 +1048,99 @@ impl Net {
             PathValidationMode::RequireErpcChainPath,
         )
         .unwrap();
-        ErpcClient::new(config).unwrap()
+        let client = ErpcClient::new(config).unwrap();
+        ClientHandle { client, server }
     }
 
     async fn answer(self: Arc<Self>, mut stream: TcpStream) {
-        let Some(body) = read_body(&mut stream).await else {
-            return;
-        };
-        let request: Value = serde_json::from_slice(&body).unwrap();
-        let number = self.requests.fetch_add(1, Ordering::SeqCst);
-        let (reorg, fail, hang) = {
-            let mut faults = self.faults.lock();
-            (
-                faults.reorg_at.take_if(|(at, _)| number >= *at),
-                faults.fail_request == Some(number),
-                faults.hang_request == Some(number),
-            )
-        };
-        // `respond` locks `chain`, then `faults`: never wait for `chain` while holding `faults`.
-        if let Some((_, path)) = reorg {
-            self.chain.write().adopt(&path);
-        }
-        if hang {
-            self.hung.notify_one();
-            std::future::pending::<()>().await;
-        }
-        let method = request["method"].as_str().unwrap();
-        let result = if fail {
-            Err("injected failure".to_owned())
-        } else {
-            self.respond(method, request["params"].as_array().unwrap())
-        };
-        let id = &request["id"];
-        let reply = match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(message) => {
-                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": message } })
+        let _ = stream.set_nodelay(true);
+        let mut read_buf = Vec::with_capacity(4_096);
+        let mut body_buf = Vec::with_capacity(1_024);
+        let mut resp_buf = Vec::with_capacity(4_096);
+        let mut chunk = [0u8; 16_384];
+        loop {
+            let Some(close_after) =
+                read_next_body(&mut stream, &mut read_buf, &mut chunk, &mut body_buf).await
+            else {
+                return;
+            };
+            let request: Value = serde_json::from_slice(&body_buf).unwrap();
+            let number = self.requests.fetch_add(1, Ordering::SeqCst);
+            let (reorg, fail, hang) = {
+                let mut faults = self.faults.lock();
+                (
+                    faults.reorg_at.take_if(|(at, _)| number >= *at),
+                    faults.fail_request == Some(number),
+                    faults.hang_request == Some(number),
+                )
+            };
+            // `respond` locks `store` -> `canonical` -> `faults`: never lock chain state while
+            // holding `faults`.
+            if let Some((_, path)) = reorg {
+                self.adopt_path(&path);
+            }
+            if hang {
+                self.hung.notify_one();
+                let mut discard = [0u8; 64];
+                while matches!(stream.read(&mut discard).await, Ok(n) if n > 0) {}
+                return;
+            }
+            let method = request["method"].as_str().unwrap();
+            let result = if fail {
+                Err("injected failure".to_owned())
+            } else {
+                self.respond(method, request["params"].as_array().unwrap())
+            };
+            let id = &request["id"];
+            let reply = match result {
+                Ok(result) => {
+                    serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                        .unwrap()
+                }
+                Err(message) => serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": message }
+                }))
+                .unwrap(),
+            };
+            resp_buf.clear();
+            let conn = if close_after { "close" } else { "keep-alive" };
+            let _ = write!(
+                resp_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
+                reply.len()
+            );
+            resp_buf.extend_from_slice(&reply);
+            if stream.write_all(&resp_buf).await.is_err() || close_after {
+                return;
             }
         }
-        .to_string();
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-            reply.len()
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
     }
 
     fn respond(&self, method: &str, params: &[Value]) -> Result<Value, String> {
-        let chain = self.chain.read();
+        let store = self.store.read();
+        let canonical = self.canonical.read();
         match method {
             "eth_getBlockByNumber" => {
                 let tag = params[0].as_str().unwrap();
                 let hash = if tag == "latest" {
-                    chain.canonical.values().next_back()
+                    canonical.values().next_back()
                 } else {
-                    chain.canonical.get(&parse_number(tag))
+                    canonical.get(&parse_number(tag))
                 };
-                Ok(hash.map_or(Value::Null, |hash| block_json(&chain.blocks[hash].header)))
+                Ok(hash.map_or(Value::Null, |hash| block_json(&store.blocks[hash].header)))
             }
             "eth_getBlockByHash" => {
                 let hash: B256 = params[0].as_str().unwrap().parse().unwrap();
-                Ok(chain
+                Ok(store
                     .blocks
                     .get(&hash)
                     .map_or(Value::Null, |block| block_json(&block.header)))
             }
             "eth_getCode" => {
                 let address: Address = params[0].as_str().unwrap().parse().unwrap();
-                let dead = chain
-                    .blocks
-                    .values()
-                    .any(|block| block.state.dead.contains(&address));
+                let dead = store.dead.contains(&address);
                 Ok(json!(if dead { "0x" } else { "0x608060405200" }))
             }
             "eth_call" => {
@@ -1076,14 +1149,14 @@ impl Net {
                     .ok_or("unpinned call")?
                     .parse()
                     .unwrap();
-                let block = chain.blocks.get(&hash).ok_or("missing block")?;
+                let block = store.blocks.get(&hash).ok_or("missing block")?;
                 self.pinned.lock().insert(block.header.block_number);
                 let faults = self.faults.lock();
                 if faults.unreadable_blocks.contains(&hash) {
                     return Err("injected unreadable block".to_owned());
                 }
-                let canonical = chain.canonical.get(&block.header.block_number) == Some(&hash);
-                if !canonical && !faults.serves_orphans {
+                let is_canonical = canonical.get(&block.header.block_number) == Some(&hash);
+                if !is_canonical && !faults.serves_orphans {
                     return Err("block is not canonical".to_owned());
                 }
                 let input = params[0]
@@ -1100,11 +1173,11 @@ impl Net {
                     .into_iter()
                     .map(|call| {
                         let output = (!faults.reverting.contains(&(hash, call.target)))
-                            .then(|| block.answers.get(&(call.target, call.callData.to_vec())))
+                            .then(|| block.answers.get(&(call.target, call.callData)))
                             .flatten();
                         Result3 {
                             success: output.is_some(),
-                            returnData: output.cloned().unwrap_or_default().into(),
+                            returnData: output.cloned().unwrap_or_default(),
                         }
                     })
                     .collect();
@@ -1113,62 +1186,56 @@ impl Net {
                     &results
                 ))))
             }
-            "eth_getLogs" => Ok(chain.logs(&params[0])),
+            "eth_getLogs" => Ok(logs_for(&store.blocks, &canonical, &params[0])),
             _ => Err(format!("unsupported method {method}")),
         }
     }
 }
 
-impl Chainstate {
-    fn adopt(&mut self, path: &[B256]) {
-        self.canonical = path
+fn logs_for(
+    blocks: &HashMap<B256, Block>,
+    canonical: &BTreeMap<u64, B256>,
+    filter: &Value,
+) -> Value {
+    let bound = |key: &str| parse_number(filter[key].as_str().unwrap());
+    let addresses: Vec<Address> = filter["address"].as_array().map_or_default(|items| {
+        items
             .iter()
-            .map(|hash| (self.blocks[hash].header.block_number, *hash))
-            .collect();
-    }
-
-    fn logs(&self, filter: &Value) -> Value {
-        let bound = |key: &str| parse_number(filter[key].as_str().unwrap());
-        let list = |value: &Value| -> Vec<String> {
-            value.as_array().map_or_default(|items| {
-                items
-                    .iter()
-                    .map(|item| item.as_str().unwrap().to_ascii_lowercase())
-                    .collect()
-            })
-        };
-        let addresses = list(&filter["address"]);
-        let topics = list(&filter["topics"][0]);
-        let mut out = Vec::new();
-        for hash in self
-            .canonical
-            .range(bound("fromBlock")..=bound("toBlock"))
-            .map(|(_, hash)| hash)
-        {
-            let block = &self.blocks[hash];
-            for (index, log) in block.logs.iter().enumerate() {
-                let address = format!("{:#x}", log.address);
-                let topic = format!("{:#x}", log.topics[0]);
-                if (!addresses.is_empty() && !addresses.contains(&address))
-                    || (!topics.is_empty() && !topics.contains(&topic))
-                {
-                    continue;
-                }
-                out.push(json!({
-                    "address": address,
-                    "topics": log.topics,
-                    "data": Bytes::from(log.data.clone()),
-                    "blockNumber": format!("{:#x}", block.header.block_number),
-                    "blockHash": hash,
-                    "transactionHash": keccak256((*hash, U256::from(index)).abi_encode()),
-                    "transactionIndex": "0x0",
-                    "logIndex": format!("{index:#x}"),
-                    "removed": false
-                }));
+            .map(|item| item.as_str().unwrap().parse().unwrap())
+            .collect()
+    });
+    let topics: Vec<B256> = filter["topics"][0].as_array().map_or_default(|items| {
+        items
+            .iter()
+            .map(|item| item.as_str().unwrap().parse().unwrap())
+            .collect()
+    });
+    let mut out = Vec::new();
+    for hash in canonical
+        .range(bound("fromBlock")..=bound("toBlock"))
+        .map(|(_, hash)| hash)
+    {
+        let block = &blocks[hash];
+        for (index, log) in block.logs.iter().enumerate() {
+            if (!addresses.is_empty() && !addresses.contains(&log.address))
+                || (!topics.is_empty() && !topics.contains(&log.topics[0]))
+            {
+                continue;
             }
+            out.push(json!({
+                "address": log.address,
+                "topics": log.topics,
+                "data": Bytes::from(log.data.clone()),
+                "blockNumber": format!("{:#x}", block.header.block_number),
+                "blockHash": hash,
+                "transactionHash": keccak256((*hash, U256::from(index)).abi_encode()),
+                "transactionIndex": "0x0",
+                "logIndex": format!("{index:#x}"),
+                "removed": false
+            }));
         }
-        Value::Array(out)
     }
+    Value::Array(out)
 }
 
 const fn header(number: u64, hash: B256, parent: B256) -> SnapshotHeader {
@@ -1189,6 +1256,8 @@ fn parse_number(hex: &str) -> u64 {
     u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
 }
 
+static ZERO_LOGS_BLOOM: LazyLock<String> = LazyLock::new(|| format!("0x{}", "00".repeat(256)));
+
 fn block_json(header: &SnapshotHeader) -> Value {
     let zero = B256::ZERO;
     json!({
@@ -1200,7 +1269,7 @@ fn block_json(header: &SnapshotHeader) -> Value {
         "baseFeePerGas": "0x3b9aca00",
         "nonce": "0x0000000000000000",
         "sha3Uncles": zero,
-        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "logsBloom": ZERO_LOGS_BLOOM.as_str(),
         "transactionsRoot": zero,
         "receiptsRoot": zero,
         "miner": Address::ZERO,
@@ -1213,24 +1282,47 @@ fn block_json(header: &SnapshotHeader) -> Value {
     })
 }
 
-async fn read_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut request = Vec::new();
-    let mut chunk = [0u8; 16_384];
+async fn read_next_body(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    chunk: &mut [u8; 16_384],
+    body_out: &mut Vec<u8>,
+) -> Option<bool> {
     loop {
-        let read = stream.read(&mut chunk).await.ok()?;
+        if let Some(split) = buf.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            let (length, close_after) = parse_http_headers(&buf[..split])?;
+            let msg_end = split + 4 + length;
+            if buf.len() >= msg_end {
+                body_out.clear();
+                body_out.extend_from_slice(&buf[split + 4..msg_end]);
+                buf.drain(..msg_end);
+                return Some(close_after);
+            }
+        }
+        let read = stream.read(chunk).await.ok()?;
         if read == 0 {
             return None;
         }
-        request.extend_from_slice(&chunk[..read]);
-        let Some(split) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+        buf.extend_from_slice(&chunk[..read]);
+    }
+}
+
+fn parse_http_headers(headers: &[u8]) -> Option<(usize, bool)> {
+    let mut content_length = None;
+    let mut close_after = false;
+    for line in headers.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
-        let length: usize = String::from_utf8_lossy(&request[..split])
-            .to_ascii_lowercase()
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())?;
-        if request.len() >= split + 4 + length {
-            return Some(request[split + 4..split + 4 + length].to_vec());
+        let name = &line[..colon];
+        let value = line[colon + 1..].trim_ascii();
+        if name.eq_ignore_ascii_case(b"content-length") {
+            let text = std::str::from_utf8(value).ok()?;
+            content_length = Some(text.parse::<usize>().ok()?);
+        } else if name.eq_ignore_ascii_case(b"connection") && value.eq_ignore_ascii_case(b"close") {
+            close_after = true;
         }
     }
+    Some((content_length?, close_after))
 }
