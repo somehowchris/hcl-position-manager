@@ -370,6 +370,9 @@ projects:
         type: evm
         endpoint: https://eth.drpc.org
         rateLimitBudget: drpc-archive-budget
+        # The free plan refuses every batch of more than 3 requests.
+        jsonRpc:
+          supportsBatch: false
         evm:
           chainId: 1
           statePollerInterval: 6s
@@ -460,6 +463,9 @@ projects:
         type: evm
         endpoint: https://base.drpc.org
         rateLimitBudget: drpc-archive-budget
+        # The free plan refuses every batch of more than 3 requests.
+        jsonRpc:
+          supportsBatch: false
         evm:
           chainId: 8453
           getLogsMaxAllowedRange: 1000
@@ -514,6 +520,9 @@ projects:
         type: evm
         endpoint: https://optimism.drpc.org
         rateLimitBudget: drpc-archive-budget
+        # The free plan refuses every batch of more than 3 requests.
+        jsonRpc:
+          supportsBatch: false
         evm:
           chainId: 10
           getLogsMaxAllowedRange: 1000
@@ -564,6 +573,9 @@ projects:
         type: evm
         endpoint: https://arbitrum.drpc.org
         rateLimitBudget: drpc-archive-budget
+        # The free plan refuses every batch of more than 3 requests.
+        jsonRpc:
+          supportsBatch: false
         evm:
           chainId: 42161
           maxAvailableRecentBlocks: 128
