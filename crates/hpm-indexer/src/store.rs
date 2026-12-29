@@ -10,7 +10,7 @@
 //!   resumable `eth_getLogs` watermarks, and historical wallet checkpoints.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1748,17 +1748,18 @@ pub struct CachedTimestampBracket {
 /// Route-local index of matching redb keys. Each list follows the seed table's
 /// iteration order. Never retain a payload or a row matching only the union.
 pub(crate) struct RouteSeedScan {
-    union: BTreeSet<[u8; 20]>,
-    keys: BTreeMap<BTreeSet<[u8; 20]>, Vec<[u8; 32]>>,
+    union: std::collections::BTreeSet<[u8; 20]>,
+    keys: BTreeMap<std::collections::BTreeSet<[u8; 20]>, Vec<[u8; 32]>>,
     generation: Option<(Chain, u64, Arc<()>)>,
 }
 
 impl RouteSeedScan {
-    pub(crate) fn new(scopes: impl Iterator<Item = BTreeSet<Address>>) -> Self {
-        let mut union = BTreeSet::new();
+    pub(crate) fn new(scopes: impl Iterator<Item = std::collections::BTreeSet<Address>>) -> Self {
+        let mut union = std::collections::BTreeSet::new();
         let mut keys = BTreeMap::new();
         for scope in scopes {
-            let tokens: BTreeSet<_> = scope.into_iter().map(Address::into_array).collect();
+            let tokens: std::collections::BTreeSet<_> =
+                scope.into_iter().map(Address::into_array).collect();
             union.extend(&tokens);
             keys.insert(tokens, Vec::new());
         }
@@ -2210,7 +2211,8 @@ impl IndexerStore {
     ) {
         let cid = chain.chain_id().0;
         let prefix = format!("chain-{cid}-block-");
-        let mut pinned_names: BTreeSet<String> = BTreeSet::new();
+        let mut pinned_names: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         if let Some(name) = newly_written_path.file_name().and_then(|n| n.to_str()) {
             pinned_names.insert(name.to_owned());
         }
@@ -4096,7 +4098,7 @@ impl IndexerStore {
     pub(crate) fn load_discovered_tokens_by_addresses(
         &self,
         chain: Chain,
-        addresses: &BTreeSet<Address>,
+        addresses: &std::collections::BTreeSet<Address>,
     ) -> Result<Vec<PersistedDiscoveredToken>, IndexerError> {
         if addresses.is_empty() {
             return Ok(Vec::new());
@@ -4132,7 +4134,7 @@ impl IndexerStore {
     /// distinct token addresses present in `target_tokens`.
     fn archived_seed_touches_pair(
         payload: &archived_seed_payload::ArchivedArchivedPoolSeedPayload,
-        target_tokens: &BTreeSet<[u8; 20]>,
+        target_tokens: &std::collections::BTreeSet<[u8; 20]>,
     ) -> bool {
         use archived_seed_payload::ArchivedArchivedPoolSeedPayload as ArchivedSeed;
 
@@ -4207,13 +4209,13 @@ impl IndexerStore {
         &self,
         chain: Chain,
         max_block: u64,
-        target_tokens: &BTreeSet<Address>,
+        target_tokens: &std::collections::BTreeSet<Address>,
         scan: Option<&SyncMutex<RouteSeedScan>>,
     ) -> Result<Vec<PersistedDiscoveredPool>, IndexerError> {
         if target_tokens.len() < 2 {
             return Ok(Vec::new());
         }
-        let target_bytes: BTreeSet<[u8; 20]> =
+        let target_bytes: std::collections::BTreeSet<[u8; 20]> =
             target_tokens.iter().map(|addr| addr.into_array()).collect();
         let cid = chain.chain_id().0;
         // Couple the generation to this exact read transaction. Release the
@@ -6592,9 +6594,10 @@ mod cursor_tests {
     #[test]
     fn route_seed_keys_follow_writes_rewinds_and_failed_scans() {
         use super::{
-            ArchivedPoolSeedPayload, BTreeSet, IndexerError, PersistedDiscoveredPool,
-            RouteSeedScan, SyncMutex,
+            ArchivedPoolSeedPayload, IndexerError, PersistedDiscoveredPool, RouteSeedScan,
+            SyncMutex,
         };
+        use std::collections::BTreeSet;
 
         let store = IndexerStore::open_in_memory().unwrap();
         let chain = Chain::Base;
