@@ -352,6 +352,64 @@ async fn short_log_scans_pipeline_only_after_a_limit_shrinks_the_window() {
 }
 
 #[tokio::test]
+async fn repeated_halving_does_not_trigger_probes_for_a_partial_fifth_window() {
+    // The indexer's coalesced counterparty scan spans 100 swaps spaced ten blocks apart.
+    // Two refusals shrink 991 blocks to 495 and then 247, leaving four windows plus 3 blocks.
+    let chain = Chain::Base;
+    let items = Arc::new(AtomicUsize::new(0));
+    let url = spawn_batch_capable_mock(chain, {
+        let items = Arc::clone(&items);
+        move |req| {
+            let items = Arc::clone(&items);
+            async move {
+                let respond = |item: &Value| {
+                    items.fetch_add(1, Ordering::SeqCst);
+                    let id = item.get("id").cloned().unwrap_or(Value::Null);
+                    let (from, to) = extract_filter_range(item);
+                    let logs: Vec<_> = (from.next_multiple_of(10)..=to)
+                        .step_by(10)
+                        .map(|block| synthetic_log(block, 0))
+                        .collect();
+                    if logs.len() > 30 {
+                        return rpc_err(&id, -32005, "query returned more than max results");
+                    }
+                    rpc_ok(&id, &Value::Array(logs))
+                };
+                req.as_array().map_or_else(
+                    || respond(&req),
+                    |batch| Value::Array(batch.iter().map(respond).collect()),
+                )
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let mut scan = LogScanRequest::new(chain, 30_000, 30_990);
+    scan.initial_chunk_size = 991;
+    let logs = client.get_logs_adaptive(&scan).await.unwrap();
+    let expected: Vec<_> = (0..100).map(|i| (30_000 + i * 10, 0)).collect();
+    assert_exact_log_pairs(&logs, &expected);
+    let count = items.load(Ordering::SeqCst);
+    assert!(count <= 8, "expected at most eight RPC items, got {count}");
+}
+
+#[tokio::test]
+async fn short_scans_still_pipeline_a_dense_start_and_sustained_density() {
+    // The first refusal can use lookahead beyond the dense prefix even if the
+    // reduced width leaves only a partial fifth window.
+    let mixed = scan_dense_prefix(2_001, 1_000, 1_000, None, 0, 0)
+        .await
+        .unwrap();
+    assert!(mixed.items <= 100, "missed sparse tail: {mixed:?}");
+
+    // At the same 991-block span as the counterparty case, a third refusal
+    // leaves enough full windows for the pipeline to pay off.
+    let dense = scan_dense_prefix(991, 991, 991, None, 0, 0).await.unwrap();
+    assert!(dense.posts <= 45, "stayed sequential: {dense:?}");
+}
+
+#[tokio::test]
 async fn promotion_keeps_the_prefix_and_previous_hard_cap_through_u64_max() {
     let chain = Chain::Base;
     let base = u64::MAX - 191;

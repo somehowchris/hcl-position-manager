@@ -5171,13 +5171,12 @@ impl ErpcClient {
         mut cursor: AdaptiveRangeCursor,
     ) -> Result<Vec<Log>, RpcError> {
         let mut logs = Vec::new();
-        let initial_limit = loop {
+        let mut initial_limit = None;
+        let mut pipeline = cursor.needs_pipeline_at(cursor.current_chunk_size());
+        while !pipeline {
             let Some((from, to)) = cursor.next_window() else {
                 return Ok(logs);
             };
-            if cursor.needs_pipeline() {
-                break None;
-            }
             filter.block_option = FilterBlockOption::Range {
                 from_block: Some(BlockNumberOrTag::Number(from)),
                 to_block: Some(BlockNumberOrTag::Number(to)),
@@ -5193,14 +5192,16 @@ impl ErpcClient {
                     // so its lookahead starts past the burst without repeating this request.
                     let mut reduced = cursor;
                     reduced.on_limit_exceeded(detail.clone())?;
-                    if reduced.needs_pipeline() && !is_block_range_hard_cap_error(&detail) {
-                        break Some(detail);
+                    pipeline = cursor.needs_pipeline_at(reduced.current_chunk_size());
+                    if pipeline && !is_block_range_hard_cap_error(&detail) {
+                        initial_limit = Some(detail);
+                        break;
                     }
                     cursor = reduced;
                 }
                 Err(error) => return Err(error),
             }
-        };
+        }
         let scheduler = LogScanScheduler::from_cursor(
             cursor,
             initial_limit,

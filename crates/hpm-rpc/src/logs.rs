@@ -269,13 +269,20 @@ impl AdaptiveRangeCursor {
         Some((self.next_start, chunk_end))
     }
 
-    /// Single-block and short scans stay sequential until the remaining range needs
-    /// more than four windows at the current width.
-    pub(crate) const fn needs_pipeline(&self) -> bool {
-        self.to_block
+    /// Keep the usual four-window cutoff for a fresh scan and its first refusal.
+    /// After repeated halving, ignore a partial fifth window: integer rounding alone
+    /// can leave a few blocks past four full windows and trigger a costly probe wave.
+    pub(crate) const fn needs_pipeline_at(&self, width: u64) -> bool {
+        let remaining = self
+            .to_block
             .saturating_sub(self.next_start)
-            .saturating_add(1)
-            > self.chunk_size.saturating_mul(4)
+            .saturating_add(1);
+        let windows = if self.soft_cap.is_some() {
+            remaining / width
+        } else {
+            remaining.div_ceil(width)
+        };
+        windows > 4
     }
 
     /// Current active chunk size in blocks.
