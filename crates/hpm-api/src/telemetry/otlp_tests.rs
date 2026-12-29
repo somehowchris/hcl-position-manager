@@ -60,6 +60,7 @@ async fn receive(listener: &TcpListener, expected: &[CompletedHttpSpan]) -> TcpS
 
 // Optionally hold a single-span request open while filling the queue. Enqueue the final
 // spans and close the sender during the next POST. An empty reply drops the connection.
+#[cfg(test)]
 async fn check_drain(
     primer: Option<CompletedHttpSpan>,
     queued: &[CompletedHttpSpan],

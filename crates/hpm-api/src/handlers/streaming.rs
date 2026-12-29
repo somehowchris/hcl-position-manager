@@ -598,7 +598,7 @@ async fn handle_ws_check_hcl(
     if let Some(ref key) = cache_key
         && let Some(cached) = state.get_cached_compile(key)
     {
-        let frame = cached.check_result.clone().ok_or(())?;
+        let frame = axum::extract::ws::Utf8Bytes::clone(cached.check_result.as_ref().ok_or(())?);
         return sender.send(Message::Text(frame)).await.map_err(|_| ());
     }
     let Some(permit) = state.acquire_cpu_permit().await else {
@@ -642,9 +642,10 @@ async fn handle_ws_check_hcl(
             0,
             MietteRenderMode::Disabled,
         ));
-        let frame = artifact.check_result.clone();
-        let _ = worker_state.insert_cached_compile(key, artifact);
-        frame
+        let _ = worker_state.insert_cached_compile(key, Arc::clone(&artifact));
+        Some(axum::extract::ws::Utf8Bytes::clone(
+            artifact.check_result.as_ref()?,
+        ))
     })
     .await
     else {

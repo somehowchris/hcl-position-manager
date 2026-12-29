@@ -3,7 +3,7 @@
 //! Scans non-test production source files across `crates/*/src/**/*.rs` and `bins/*/src/**/*.rs`
 //! using a single-pass zero-allocation Rust lexical scanner (skipping `#[cfg(test)]`
 //! modules/items/constructs, `#[test]` / `#[tokio::test]` functions, comments, string/raw-string
-//! literals, and zero-cost `Arc::clone` / `Rc::clone` / `Bytes::clone` refcount bumps) for both
+//! literals, and zero-cost `Arc::clone` / `Rc::clone` / `Bytes::clone` / `Utf8Bytes::clone` refcount bumps) for both
 //! method-call AND fully-qualified UFCS/type-associated forms:
 //! - `.clone()` / `Foo::clone(...)` / `Clone::clone(...)` / `<T as Clone>::clone(...)`
 //! - `.cloned()` / `Iterator::cloned(...)`
@@ -446,7 +446,7 @@ const fn is_ident_continue(b: u8) -> bool {
 }
 
 const fn is_zero_cost_refcount_bytes(ident: &[u8]) -> bool {
-    matches!(ident, b"Arc" | b"Rc" | b"Bytes")
+    matches!(ident, b"Arc" | b"Rc" | b"Bytes" | b"Utf8Bytes")
 }
 
 const fn is_tracked_method(ident: &[u8]) -> bool {
@@ -1596,6 +1596,7 @@ mod tests {
                 let _r = Rc::clone(r);
                 let _b = Bytes::clone(b);
                 let _b2 = bytes::Bytes::clone(b);
+                let _u = axum::extract::ws::Utf8Bytes::clone(u);
                 let _mb = vec![Arc::clone(a), bytes::Bytes::clone(b)];
 
                 // Qualified value/trait clones & conversions MUST be counted in AST:
