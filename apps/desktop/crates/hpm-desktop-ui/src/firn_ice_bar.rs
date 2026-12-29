@@ -20,7 +20,9 @@ use hpm_desktop_theme::{DesktopTheme, GlacierPalette, GlacierSymbol};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, LineDash, Path, Stroke, Text};
 use iced::widget::{column, container, row, text};
-use iced::{Alignment, Background, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{
+    Alignment, Background, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme,
+};
 
 use crate::color::{font_mono, font_sans, font_sans_medium, to_iced};
 use crate::glyph::status_glyph;
@@ -98,7 +100,7 @@ fn log_exit_gap_ruler_inner<'a, Message: 'a>(
     };
 
     let canvas = Canvas::new(LogGapRulerProgram {
-        palette: *p,
+        colors: LogGapRulerColors::from_palette(p),
         gap_bps,
         mandate_cap_bps,
         compact: false,
@@ -144,7 +146,7 @@ pub fn log_exit_gap_ruler_inline<'a, Message: 'a>(
     width_px: f32,
 ) -> Element<'a, Message> {
     Canvas::new(LogGapRulerProgram {
-        palette: theme.palette,
+        colors: LogGapRulerColors::from_palette(&theme.palette),
         gap_bps,
         mandate_cap_bps,
         compact: true,
@@ -241,7 +243,7 @@ pub fn firn_ice_bar_with_staleness<'a, Message: 'a>(
     };
 
     let bar_canvas = Canvas::new(FirnIceCanvasProgram {
-        palette: *p,
+        colors: FirnIceColors::from_palette(p),
         is_dark: theme.is_dark(),
         gap_bps: props.gap_bps.min(10_000),
         exit_available: props.exit_available,
@@ -327,24 +329,51 @@ struct CachedFirnCanvasState {
     last_key: Cell<Option<u64>>,
 }
 
-fn hash_firn_palette(p: &GlacierPalette, h: &mut DefaultHasher) {
-    p.config.hash(h);
-    p.canvas.hex.hash(h);
-    p.well.hex.hash(h);
-    p.ink_2.hex.hash(h);
-    p.ink_3.hex.hash(h);
-    p.line_control.hex.hash(h);
-    p.lagoon_mark.hex.hash(h);
-    p.lagoon_ink.hex.hash(h);
-    p.saffron_mark.hex.hash(h);
-    p.saffron_ink.hex.hash(h);
-    p.garnet_mark.hex.hash(h);
-    p.garnet_ink.hex.hash(h);
+#[derive(Debug, Clone, Copy)]
+struct LogGapRulerColors {
+    palette_key: u64,
+    line_control: Color,
+    ink_3: Color,
+    saffron_ink: Color,
+    saffron_mark: Color,
+    garnet_mark: Color,
+    garnet_ink: Color,
+    lagoon_mark: Color,
+    lagoon_ink: Color,
+}
+
+impl LogGapRulerColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.line_control.argb_u32,
+            p.ink_3.argb_u32,
+            p.saffron_ink.argb_u32,
+            p.saffron_mark.argb_u32,
+            p.garnet_mark.argb_u32,
+            p.garnet_ink.argb_u32,
+            p.lagoon_mark.argb_u32,
+            p.lagoon_ink.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            line_control: to_iced(p.line_control),
+            ink_3: to_iced(p.ink_3),
+            saffron_ink: to_iced(p.saffron_ink),
+            saffron_mark: to_iced(p.saffron_mark),
+            garnet_mark: to_iced(p.garnet_mark),
+            garnet_ink: to_iced(p.garnet_ink),
+            lagoon_mark: to_iced(p.lagoon_mark),
+            lagoon_ink: to_iced(p.lagoon_ink),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct LogGapRulerProgram {
-    palette: GlacierPalette,
+    colors: LogGapRulerColors,
     gap_bps: u32,
     mandate_cap_bps: u32,
     compact: bool,
@@ -358,7 +387,7 @@ impl LogGapRulerProgram {
         self.mandate_cap_bps.hash(&mut h);
         self.compact.hash(&mut h);
         self.dimmed.hash(&mut h);
-        hash_firn_palette(&self.palette, &mut h);
+        self.colors.palette_key.hash(&mut h);
         h.finish()
     }
 }
@@ -381,7 +410,7 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
         }
 
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
             let w = bounds.width.max(48.0);
             let h = bounds.height.max(14.0);
             let pad_x = if self.compact { 6.0 } else { 14.0 };
@@ -392,7 +421,7 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
             frame.stroke(
                 &Path::line(Point::new(pad_x, axis_y), Point::new(pad_x + span, axis_y)),
                 Stroke::default()
-                    .with_color(to_iced(p.line_control))
+                    .with_color(c.line_control)
                     .with_width(if self.compact { 1.0 } else { 1.5 }),
             );
 
@@ -414,9 +443,7 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
             });
             frame.stroke(
                 &ticks_path,
-                Stroke::default()
-                    .with_color(to_iced(p.line_control))
-                    .with_width(1.0),
+                Stroke::default().with_color(c.line_control).with_width(1.0),
             );
             if !self.compact {
                 for (idx, &(bps, lbl)) in decades.iter().enumerate() {
@@ -431,7 +458,7 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
                     frame.fill_text(Text {
                         content: lbl.to_owned(),
                         position: Point::new(lx, axis_y + 10.0),
-                        color: to_iced(p.ink_3),
+                        color: c.ink_3,
                         size: 11.0.into(),
                         font: font_mono(),
                         ..Text::default()
@@ -441,11 +468,7 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
 
             // Dashed `╎` risk_mandate cap tick via native LineDash
             let cap_x = pad_x + span * log_ruler_unit_x(self.mandate_cap_bps.max(1));
-            let cap_color = if self.dimmed {
-                to_iced(p.ink_3)
-            } else {
-                to_iced(p.saffron_ink)
-            };
+            let cap_color = if self.dimmed { c.ink_3 } else { c.saffron_ink };
             let cap_top = if self.compact { 1.5 } else { 16.0 };
             let cap_bot = if self.compact { h - 1.5 } else { axis_y + 8.0 };
             frame.stroke(
@@ -481,13 +504,13 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
             // Filled active bar from 1 bps origin to gap dot
             let gap_x = pad_x + span * log_ruler_unit_x(self.gap_bps.max(1));
             let (dot_fill, dot_stroke) = if self.dimmed {
-                (to_iced(p.ink_3).scale_alpha(0.55), to_iced(p.ink_3))
+                (c.ink_3.scale_alpha(0.55), c.ink_3)
             } else if self.gap_bps > self.mandate_cap_bps {
-                (to_iced(p.garnet_mark), to_iced(p.garnet_ink))
+                (c.garnet_mark, c.garnet_ink)
             } else if self.gap_bps >= self.mandate_cap_bps.saturating_mul(75) / 100 {
-                (to_iced(p.saffron_mark), to_iced(p.saffron_ink))
+                (c.saffron_mark, c.saffron_ink)
             } else {
-                (to_iced(p.lagoon_mark), to_iced(p.lagoon_ink))
+                (c.lagoon_mark, c.lagoon_ink)
             };
             if gap_x > pad_x {
                 frame.stroke(
@@ -524,8 +547,47 @@ impl<Message> canvas::Program<Message> for LogGapRulerProgram {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct FirnIceColors {
+    palette_key: u64,
+    canvas: Color,
+    well: Color,
+    ink_2: Color,
+    ink_3: Color,
+    line_control: Color,
+    lagoon_mark: Color,
+    lagoon_ink: Color,
+}
+
+impl FirnIceColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.canvas.argb_u32,
+            p.well.argb_u32,
+            p.ink_2.argb_u32,
+            p.ink_3.argb_u32,
+            p.line_control.argb_u32,
+            p.lagoon_mark.argb_u32,
+            p.lagoon_ink.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            canvas: to_iced(p.canvas),
+            well: to_iced(p.well),
+            ink_2: to_iced(p.ink_2),
+            ink_3: to_iced(p.ink_3),
+            line_control: to_iced(p.line_control),
+            lagoon_mark: to_iced(p.lagoon_mark),
+            lagoon_ink: to_iced(p.lagoon_ink),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct FirnIceCanvasProgram {
-    palette: GlacierPalette,
+    colors: FirnIceColors,
     is_dark: bool,
     gap_bps: u32,
     exit_available: bool,
@@ -539,7 +601,7 @@ impl FirnIceCanvasProgram {
         self.gap_bps.hash(&mut h);
         self.exit_available.hash(&mut h);
         self.dimmed.hash(&mut h);
-        hash_firn_palette(&self.palette, &mut h);
+        self.colors.palette_key.hash(&mut h);
         h.finish()
     }
 }
@@ -562,20 +624,16 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
         }
 
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
             let w = bounds.width.max(1.0);
 
             let firn_y = 2.0;
             let bar_h = 20.0;
-            frame.fill_rectangle(
-                Point::new(0.0, firn_y),
-                Size::new(w, bar_h),
-                to_iced(p.canvas),
-            );
+            frame.fill_rectangle(Point::new(0.0, firn_y), Size::new(w, bar_h), c.canvas);
             let dot_alpha_1 = if self.is_dark { 0.82 } else { 0.48 };
             let dot_alpha_2 = if self.is_dark { 0.72 } else { 0.38 };
-            let dot_c1 = to_iced(p.ink_2).scale_alpha(dot_alpha_1);
-            let dot_c2 = to_iced(p.ink_3).scale_alpha(dot_alpha_2);
+            let dot_c1 = c.ink_2.scale_alpha(dot_alpha_1);
+            let dot_c2 = c.ink_3.scale_alpha(dot_alpha_2);
 
             // Render crisp 1–2px Firn stipple grain with fast non-AA pixel rects (zero Bézier
             // flattening / scanline AA overhead; cached cleanly inside `canvas::Cache`!)
@@ -604,9 +662,7 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
                     Point::new(0.5, firn_y + 0.5),
                     Size::new(w - 1.0, bar_h - 1.0),
                 ),
-                Stroke::default()
-                    .with_color(to_iced(p.line_control))
-                    .with_width(1.0),
+                Stroke::default().with_color(c.line_control).with_width(1.0),
             );
 
             let ice_y = firn_y + bar_h + 7.0;
@@ -617,9 +673,9 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
                 let gap_w = (w - ice_w).max(0.0);
 
                 let (ice_fill, ice_stroke) = if self.dimmed {
-                    (to_iced(p.ink_3).scale_alpha(0.32), to_iced(p.line_control))
+                    (c.ink_3.scale_alpha(0.32), c.line_control)
                 } else {
-                    (to_iced(p.lagoon_mark), to_iced(p.lagoon_ink))
+                    (c.lagoon_mark, c.lagoon_ink)
                 };
                 frame.fill_rectangle(Point::new(0.0, ice_y), Size::new(ice_w, bar_h), ice_fill);
                 frame.stroke(
@@ -631,11 +687,7 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
                 );
 
                 if gap_w >= 1.5 {
-                    frame.fill_rectangle(
-                        Point::new(ice_w, ice_y),
-                        Size::new(gap_w, bar_h),
-                        to_iced(p.well),
-                    );
+                    frame.fill_rectangle(Point::new(ice_w, ice_y), Size::new(gap_w, bar_h), c.well);
                     let hatch_path = Path::new(|b| {
                         let mut hx = ice_w - bar_h;
                         while hx < w + bar_h {
@@ -652,9 +704,7 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
                     });
                     frame.stroke(
                         &hatch_path,
-                        Stroke::default()
-                            .with_color(to_iced(p.ink_3))
-                            .with_width(1.25),
+                        Stroke::default().with_color(c.ink_3).with_width(1.25),
                     );
                 }
 
@@ -672,20 +722,16 @@ impl<Message> canvas::Program<Message> for FirnIceCanvasProgram {
                 });
                 frame.stroke(
                     &ticks_path,
-                    Stroke::default()
-                        .with_color(to_iced(p.line_control))
-                        .with_width(1.0),
+                    Stroke::default().with_color(c.line_control).with_width(1.0),
                 );
             } else {
-                frame.fill_rectangle(Point::new(0.0, ice_y), Size::new(w, bar_h), to_iced(p.well));
+                frame.fill_rectangle(Point::new(0.0, ice_y), Size::new(w, bar_h), c.well);
                 frame.stroke(
                     &Path::rectangle(
                         Point::new(0.5, ice_y + 0.5),
                         Size::new(w - 1.0, bar_h - 1.0),
                     ),
-                    Stroke::default()
-                        .with_color(to_iced(p.line_control))
-                        .with_width(1.0),
+                    Stroke::default().with_color(c.line_control).with_width(1.0),
                 );
             }
         });
@@ -700,10 +746,20 @@ mod tests {
         ContrastPreference, CvdPreference, GlacierAppearance, GlacierPalette, ThemeConfig,
     };
 
-    use super::{FirnIceCanvasProgram, LogGapRulerProgram};
+    use super::{FirnIceCanvasProgram, FirnIceColors, LogGapRulerColors, LogGapRulerProgram};
 
     #[test]
     fn firn_ice_and_log_ruler_cache_keys_invalidate_on_cvd_and_contrast_toggles() {
+        assert!(
+            std::mem::size_of::<LogGapRulerProgram>() <= 200,
+            "LogGapRulerProgram must never embed GlacierPalette (got {} B)",
+            std::mem::size_of::<LogGapRulerProgram>()
+        );
+        assert!(
+            std::mem::size_of::<FirnIceCanvasProgram>() <= 200,
+            "FirnIceCanvasProgram must never embed GlacierPalette (got {} B)",
+            std::mem::size_of::<FirnIceCanvasProgram>()
+        );
         for appearance in [GlacierAppearance::Light, GlacierAppearance::Dark] {
             let is_dark = appearance == GlacierAppearance::Dark;
             let base_cfg = ThemeConfig {
@@ -726,7 +782,7 @@ mod tests {
             let hc_p = GlacierPalette::resolve(hc_cfg);
 
             let bar_base = FirnIceCanvasProgram {
-                palette: base_p,
+                colors: FirnIceColors::from_palette(&base_p),
                 is_dark,
                 gap_bps: 120,
                 exit_available: true,
@@ -734,7 +790,7 @@ mod tests {
             }
             .cache_key();
             let bar_cvd = FirnIceCanvasProgram {
-                palette: cvd_p,
+                colors: FirnIceColors::from_palette(&cvd_p),
                 is_dark,
                 gap_bps: 120,
                 exit_available: true,
@@ -742,7 +798,7 @@ mod tests {
             }
             .cache_key();
             let bar_hc = FirnIceCanvasProgram {
-                palette: hc_p,
+                colors: FirnIceColors::from_palette(&hc_p),
                 is_dark,
                 gap_bps: 120,
                 exit_available: true,
@@ -753,7 +809,7 @@ mod tests {
             assert_ne!(bar_base, bar_hc);
 
             let ruler_base = LogGapRulerProgram {
-                palette: base_p,
+                colors: LogGapRulerColors::from_palette(&base_p),
                 gap_bps: 120,
                 mandate_cap_bps: 250,
                 compact: false,
@@ -761,7 +817,7 @@ mod tests {
             }
             .cache_key();
             let ruler_cvd = LogGapRulerProgram {
-                palette: cvd_p,
+                colors: LogGapRulerColors::from_palette(&cvd_p),
                 gap_bps: 120,
                 mandate_cap_bps: 250,
                 compact: false,
@@ -769,7 +825,7 @@ mod tests {
             }
             .cache_key();
             let ruler_hc = LogGapRulerProgram {
-                palette: hc_p,
+                colors: LogGapRulerColors::from_palette(&hc_p),
                 gap_bps: 120,
                 mandate_cap_bps: 250,
                 compact: false,

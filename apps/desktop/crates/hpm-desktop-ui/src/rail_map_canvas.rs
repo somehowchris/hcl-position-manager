@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use hpm_desktop_theme::{DesktopTheme, GlacierPalette, GlacierSymbol};
 use iced::mouse;
@@ -72,6 +73,163 @@ pub struct RailMapProps {
     pub zoom: f32,
 }
 
+/// Pre-hashed, `Arc`-shareable Rail Map DAG graph for `120 Hz` canvas redraws.
+///
+/// Shared across frames so zoom, hover, selection, and table paging perform `O(1)` cloning and
+/// `O(1)` `canvas::Cache` key checks instead of re-cloning and re-hashing every node and edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedRailMapGraph {
+    lanes: Vec<String>,
+    layout_hash: String,
+    nodes: Vec<RailNodeItem>,
+    edges: Vec<RailEdgeItem>,
+    col_count: usize,
+    graph_hash: u64,
+}
+
+impl SharedRailMapGraph {
+    /// Construct a pre-hashed [`SharedRailMapGraph`] from projected swimlanes, nodes, and edges.
+    #[must_use]
+    pub fn new(
+        lanes: Vec<String>,
+        layout_hash: String,
+        nodes: Vec<RailNodeItem>,
+        edges: Vec<RailEdgeItem>,
+    ) -> Self {
+        let col_count = compute_col_count(&nodes);
+        let mut h = DefaultHasher::new();
+        layout_hash.hash(&mut h);
+        lanes.hash(&mut h);
+        nodes.len().hash(&mut h);
+        edges.len().hash(&mut h);
+        for node in &nodes {
+            node.id.hash(&mut h);
+            node.title.hash(&mut h);
+            node.subtitle.hash(&mut h);
+            node.lane.hash(&mut h);
+            node.column.hash(&mut h);
+            node.is_bridge.hash(&mut h);
+            node.is_live_glow.hash(&mut h);
+            node.bundle_id.hash(&mut h);
+            std::mem::discriminant(&node.symbol).hash(&mut h);
+        }
+        for edge in &edges {
+            edge.from_id.hash(&mut h);
+            edge.to_id.hash(&mut h);
+            edge.label.hash(&mut h);
+            edge.is_async.hash(&mut h);
+        }
+        let graph_hash = h.finish();
+        Self {
+            lanes,
+            layout_hash,
+            nodes,
+            edges,
+            col_count,
+            graph_hash,
+        }
+    }
+
+    /// Borrow the ordered chain swimlane titles.
+    #[must_use]
+    pub fn lanes(&self) -> &[String] {
+        &self.lanes
+    }
+
+    /// Borrow the content-addressed DAG layout hash.
+    #[must_use]
+    pub fn layout_hash(&self) -> &str {
+        &self.layout_hash
+    }
+
+    /// Borrow the projected execution nodes.
+    #[must_use]
+    pub fn nodes(&self) -> &[RailNodeItem] {
+        &self.nodes
+    }
+
+    /// Borrow the projected directed edges.
+    #[must_use]
+    pub fn edges(&self) -> &[RailEdgeItem] {
+        &self.edges
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RailMapColors {
+    palette_key: u64,
+    surface: Color,
+    raised: Color,
+    lane_tint_a: Color,
+    lane_tint_b: Color,
+    ink: Color,
+    ink_2: Color,
+    ink_3: Color,
+    line_hair: Color,
+    line_control: Color,
+    glacier: Color,
+    signal_core: Color,
+    signal_ink: Color,
+    signal_wash: Color,
+    lagoon_mark: Color,
+    saffron_mark: Color,
+    ember_mark: Color,
+    garnet_mark: Color,
+    garnet_wash: Color,
+    garnet_ink: Color,
+}
+
+impl RailMapColors {
+    fn from_palette(p: &GlacierPalette) -> Self {
+        let mut h = DefaultHasher::new();
+        p.config.hash(&mut h);
+        [
+            p.surface.argb_u32,
+            p.raised.argb_u32,
+            p.lane_tint_a.argb_u32,
+            p.lane_tint_b.argb_u32,
+            p.ink.argb_u32,
+            p.ink_2.argb_u32,
+            p.ink_3.argb_u32,
+            p.line_hair.argb_u32,
+            p.line_control.argb_u32,
+            p.glacier.argb_u32,
+            p.signal_core.argb_u32,
+            p.signal_ink.argb_u32,
+            p.signal_wash.argb_u32,
+            p.lagoon_mark.argb_u32,
+            p.saffron_mark.argb_u32,
+            p.ember_mark.argb_u32,
+            p.garnet_mark.argb_u32,
+            p.garnet_wash.argb_u32,
+            p.garnet_ink.argb_u32,
+        ]
+        .hash(&mut h);
+        Self {
+            palette_key: h.finish(),
+            surface: to_iced(p.surface),
+            raised: to_iced(p.raised),
+            lane_tint_a: to_iced(p.lane_tint_a),
+            lane_tint_b: to_iced(p.lane_tint_b),
+            ink: to_iced(p.ink),
+            ink_2: to_iced(p.ink_2),
+            ink_3: to_iced(p.ink_3),
+            line_hair: to_iced(p.line_hair),
+            line_control: to_iced(p.line_control),
+            glacier: to_iced(p.glacier),
+            signal_core: to_iced(p.signal_core),
+            signal_ink: to_iced(p.signal_ink),
+            signal_wash: to_iced(p.signal_wash),
+            lagoon_mark: to_iced(p.lagoon_mark),
+            saffron_mark: to_iced(p.saffron_mark),
+            ember_mark: to_iced(p.ember_mark),
+            garnet_mark: to_iced(p.garnet_mark),
+            garnet_wash: to_iced(p.garnet_wash),
+            garnet_ink: to_iced(p.garnet_ink),
+        }
+    }
+}
+
 /// Render the interactive Lonser Rail Map DAG (`hpm.railmap.canvas`).
 #[must_use]
 pub fn rail_map_canvas<'a, Message: Clone + 'a>(
@@ -79,9 +237,35 @@ pub fn rail_map_canvas<'a, Message: Clone + 'a>(
     theme: &DesktopTheme,
     on_select: fn(String) -> Message,
 ) -> Element<'a, Message> {
+    let graph = Arc::new(SharedRailMapGraph::new(
+        props.lanes.clone(),
+        props.layout_hash.clone(),
+        props.nodes.clone(),
+        props.edges.clone(),
+    ));
+    rail_map_canvas_shared(
+        graph,
+        props.selected_id.clone(),
+        props.zoom,
+        theme,
+        on_select,
+    )
+}
+
+/// Zero-copy `O(1)` Lonser Rail Map DAG canvas backed by a cached [`SharedRailMapGraph`].
+#[must_use]
+pub fn rail_map_canvas_shared<'a, Message: Clone + 'a>(
+    graph: Arc<SharedRailMapGraph>,
+    selected_id: Option<String>,
+    zoom: f32,
+    theme: &DesktopTheme,
+    on_select: fn(String) -> Message,
+) -> Element<'a, Message> {
     Canvas::new(RailMapProgram {
-        props: props.clone(),
-        palette: theme.palette,
+        graph,
+        selected_id,
+        zoom,
+        colors: RailMapColors::from_palette(&theme.palette),
         on_select,
     })
     .width(Length::Fill)
@@ -90,8 +274,10 @@ pub fn rail_map_canvas<'a, Message: Clone + 'a>(
 }
 
 struct RailMapProgram<Message> {
-    props: RailMapProps,
-    palette: GlacierPalette,
+    graph: Arc<SharedRailMapGraph>,
+    selected_id: Option<String>,
+    zoom: f32,
+    colors: RailMapColors,
     on_select: fn(String) -> Message,
 }
 
@@ -167,55 +353,12 @@ struct CachedRailMapState {
 impl<Message> RailMapProgram<Message> {
     fn cache_key(&self) -> u64 {
         let mut h = DefaultHasher::new();
-        self.props.layout_hash.hash(&mut h);
-        self.props.zoom.to_bits().hash(&mut h);
-        self.props.selected_id.hash(&mut h);
-        self.props.lanes.hash(&mut h);
-        self.props.nodes.len().hash(&mut h);
-        self.props.edges.len().hash(&mut h);
-        for node in &self.props.nodes {
-            node.id.hash(&mut h);
-            node.title.hash(&mut h);
-            node.subtitle.hash(&mut h);
-            node.lane.hash(&mut h);
-            node.column.hash(&mut h);
-            node.is_bridge.hash(&mut h);
-            node.is_live_glow.hash(&mut h);
-            node.bundle_id.hash(&mut h);
-            std::mem::discriminant(&node.symbol).hash(&mut h);
-        }
-        for edge in &self.props.edges {
-            edge.from_id.hash(&mut h);
-            edge.to_id.hash(&mut h);
-            edge.label.hash(&mut h);
-            edge.is_async.hash(&mut h);
-        }
-        hash_rail_map_palette(&self.palette, &mut h);
+        self.graph.graph_hash.hash(&mut h);
+        self.zoom.to_bits().hash(&mut h);
+        self.selected_id.hash(&mut h);
+        self.colors.palette_key.hash(&mut h);
         h.finish()
     }
-}
-
-fn hash_rail_map_palette(p: &GlacierPalette, h: &mut DefaultHasher) {
-    p.config.hash(h);
-    p.surface.hex.hash(h);
-    p.raised.hex.hash(h);
-    p.lane_tint_a.hex.hash(h);
-    p.lane_tint_b.hex.hash(h);
-    p.ink.hex.hash(h);
-    p.ink_2.hex.hash(h);
-    p.ink_3.hex.hash(h);
-    p.line_hair.hex.hash(h);
-    p.line_control.hex.hash(h);
-    p.glacier.hex.hash(h);
-    p.signal_core.hex.hash(h);
-    p.signal_ink.hex.hash(h);
-    p.signal_wash.hex.hash(h);
-    p.lagoon_mark.hex.hash(h);
-    p.saffron_mark.hex.hash(h);
-    p.ember_mark.hex.hash(h);
-    p.garnet_mark.hex.hash(h);
-    p.garnet_wash.hex.hash(h);
-    p.garnet_ink.hex.hash(h);
 }
 
 fn intersects_viewport(min_x: f32, min_y: f32, max_x: f32, max_y: f32, w: f32, h: f32) -> bool {
@@ -263,17 +406,34 @@ pub struct RailMapLayout<'a> {
 
 /// Build the pre-indexed `O(N + E)` node, bundle, and edge layout for [`RailMapProps`].
 #[must_use]
-pub fn build_rail_map_layout<'a>(props: &'a RailMapProps, bounds: Rectangle) -> RailMapLayout<'a> {
-    let col_count = compute_col_count(&props.nodes);
-    let lane_count = props.lanes.len().max(1);
-    let metrics = NodeLayoutMetrics::new(col_count, lane_count, props.zoom, bounds);
+pub fn build_rail_map_layout(props: &RailMapProps, bounds: Rectangle) -> RailMapLayout<'_> {
+    build_rail_map_layout_slices(
+        &props.lanes,
+        &props.nodes,
+        &props.edges,
+        compute_col_count(&props.nodes),
+        props.zoom,
+        bounds,
+    )
+}
 
-    let mut node_rects = Vec::with_capacity(props.nodes.len());
-    let mut id_to_idx: HashMap<&'a str, usize> = HashMap::with_capacity(props.nodes.len());
+fn build_rail_map_layout_slices<'a>(
+    lanes: &[String],
+    nodes: &'a [RailNodeItem],
+    edges: &[RailEdgeItem],
+    col_count: usize,
+    zoom: f32,
+    bounds: Rectangle,
+) -> RailMapLayout<'a> {
+    let lane_count = lanes.len().max(1);
+    let metrics = NodeLayoutMetrics::new(col_count, lane_count, zoom, bounds);
+
+    let mut node_rects = Vec::with_capacity(nodes.len());
+    let mut id_to_idx: HashMap<&'a str, usize> = HashMap::with_capacity(nodes.len());
     let mut bundle_to_slot: HashMap<&'a str, usize> = HashMap::new();
     let mut bundles: Vec<BundleBounds<'a>> = Vec::new();
 
-    for (idx, node) in props.nodes.iter().enumerate() {
+    for (idx, node) in nodes.iter().enumerate() {
         let r = metrics.rect_for(node.column, node.lane);
         node_rects.push(r);
         id_to_idx.entry(node.id.as_str()).or_insert(idx);
@@ -304,8 +464,8 @@ pub fn build_rail_map_layout<'a>(props: &'a RailMapProps, bounds: Rectangle) -> 
         }
     }
 
-    let mut resolved_edges = Vec::with_capacity(props.edges.len());
-    for (edge_idx, edge) in props.edges.iter().enumerate() {
+    let mut resolved_edges = Vec::with_capacity(edges.len());
+    for (edge_idx, edge) in edges.iter().enumerate() {
         if let (Some(&src_idx), Some(&dst_idx)) = (
             id_to_idx.get(edge.from_id.as_str()),
             id_to_idx.get(edge.to_id.as_str()),
@@ -324,10 +484,26 @@ pub fn build_rail_map_layout<'a>(props: &'a RailMapProps, bounds: Rectangle) -> 
 /// Zero-allocation `O(N)` hit-test finding the first node rectangle containing `pos`.
 #[must_use]
 pub fn hit_test_rail_map(props: &RailMapProps, bounds: Rectangle, pos: Point) -> Option<&str> {
-    let col_count = compute_col_count(&props.nodes);
-    let lane_count = props.lanes.len().max(1);
-    let metrics = NodeLayoutMetrics::new(col_count, lane_count, props.zoom, bounds);
-    for node in &props.nodes {
+    hit_test_rail_map_slices(
+        props.lanes.len().max(1),
+        &props.nodes,
+        compute_col_count(&props.nodes),
+        props.zoom,
+        bounds,
+        pos,
+    )
+}
+
+fn hit_test_rail_map_slices(
+    lane_count: usize,
+    nodes: &[RailNodeItem],
+    col_count: usize,
+    zoom: f32,
+    bounds: Rectangle,
+    pos: Point,
+) -> Option<&str> {
+    let metrics = NodeLayoutMetrics::new(col_count, lane_count, zoom, bounds);
+    for node in nodes {
         if metrics.rect_for(node.column, node.lane).contains(pos) {
             return Some(node.id.as_str());
         }
@@ -349,7 +525,14 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             event,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
         ) && let Some(pos) = cursor.position_in(bounds)
-            && let Some(node_id) = hit_test_rail_map(&self.props, bounds, pos)
+            && let Some(node_id) = hit_test_rail_map_slices(
+                self.graph.lanes.len().max(1),
+                &self.graph.nodes,
+                self.graph.col_count,
+                self.zoom,
+                bounds,
+                pos,
+            )
         {
             return Some(
                 canvas::Action::publish((self.on_select)(node_id.to_owned())).and_capture(),
@@ -373,26 +556,33 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
         }
 
         let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
-            let p = &self.palette;
+            let c = self.colors;
             let w = bounds.width.max(1.0);
             let h = bounds.height.max(1.0);
-            let show_labels = self.props.zoom >= 0.5;
-            let lane_count = self.props.lanes.len().max(1);
-            let layout = build_rail_map_layout(&self.props, bounds);
+            let show_labels = self.zoom >= 0.5;
+            let lane_count = self.graph.lanes.len().max(1);
+            let layout = build_rail_map_layout_slices(
+                &self.graph.lanes,
+                &self.graph.nodes,
+                &self.graph.edges,
+                self.graph.col_count,
+                self.zoom,
+                bounds,
+            );
 
             // Opaque Layer B canvas ground
-            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), to_iced(p.surface));
+            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), c.surface);
 
             // 1. Chain swimlanes (`lane_tint_a` / `lane_tint_b` alternating)
             let lane_count_f = f32::from(u16::try_from(lane_count).unwrap_or(1));
             let lane_h = h / lane_count_f;
             let mut divider_ys: Vec<f32> = Vec::new();
-            for (i, lane_name) in self.props.lanes.iter().enumerate() {
+            for (i, lane_name) in self.graph.lanes.iter().enumerate() {
                 let y = f32::from(u16::try_from(i).unwrap_or(0)) * lane_h;
                 let tint = if i % 2 == 0 {
-                    to_iced(p.lane_tint_a)
+                    c.lane_tint_a
                 } else {
-                    to_iced(p.lane_tint_b)
+                    c.lane_tint_b
                 };
                 frame.fill_rectangle(Point::new(0.0, y), Size::new(w, lane_h), tint);
                 if i > 0 {
@@ -401,7 +591,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                 frame.fill_text(Text {
                     content: lane_name.clone(),
                     position: Point::new(14.0, y + 14.0),
-                    color: to_iced(p.ink_2),
+                    color: c.ink_2,
                     size: 12.0.into(),
                     font: font_sans_medium(),
                     ..Text::default()
@@ -416,9 +606,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                 });
                 frame.stroke(
                     &dividers,
-                    Stroke::default()
-                        .with_color(to_iced(p.line_hair))
-                        .with_width(1.0),
+                    Stroke::default().with_color(c.line_hair).with_width(1.0),
                 );
             }
 
@@ -456,10 +644,10 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                                 Point::new(max_x, max_y - tick),
                             ),
                         ];
-                        for (a, b_pt, c) in corners {
+                        for (a, b_pt, c_pt) in corners {
                             pb.move_to(a);
                             pb.line_to(b_pt);
-                            pb.line_to(c);
+                            pb.line_to(c_pt);
                         }
                         if show_labels {
                             visible_bundle_labels.push((
@@ -474,15 +662,13 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             if has_visible_brackets {
                 frame.stroke(
                     &brackets_path,
-                    Stroke::default()
-                        .with_color(to_iced(p.line_control))
-                        .with_width(1.4),
+                    Stroke::default().with_color(c.line_control).with_width(1.4),
                 );
                 for (lx, ly, bid) in visible_bundle_labels {
                     frame.fill_text(Text {
                         content: format!("ATOMIC · {bid}"),
                         position: Point::new(lx, ly),
-                        color: to_iced(p.ink_3),
+                        color: c.ink_3,
                         size: 11.0.into(), // semantic floor >= 11px
                         font: font_mono(),
                         ..Text::default()
@@ -497,7 +683,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
 
             for &(edge_idx, src_idx, dst_idx) in &layout.resolved_edges {
                 let (Some(edge), Some(&rs), Some(&rd)) = (
-                    self.props.edges.get(edge_idx),
+                    self.graph.edges.get(edge_idx),
                     layout.node_rects.get(src_idx),
                     layout.node_rects.get(dst_idx),
                 ) else {
@@ -535,7 +721,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             }
 
             if !normal_edges.is_empty() {
-                let edge_color = to_iced(p.line_control);
+                let edge_color = c.line_control;
                 let lines = Path::new(|b| {
                     for &(p0, mid_x, p1) in &normal_edges {
                         b.move_to(p0);
@@ -558,7 +744,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             }
 
             if !async_edges.is_empty() {
-                let edge_color = to_iced(p.signal_ink);
+                let edge_color = c.signal_ink;
                 let lines = Path::new(|b| {
                     for &(p0, mid_x, p1) in &async_edges {
                         b.move_to(p0);
@@ -588,14 +774,14 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                     Stroke::default().with_color(edge_color).with_width(1.4),
                 );
                 frame.fill(&dots, edge_color);
-                frame.fill(&diamonds, to_iced(p.signal_wash));
+                frame.fill(&diamonds, c.signal_wash);
                 frame.stroke(
                     &diamonds,
                     Stroke::default().with_color(edge_color).with_width(1.4),
                 );
             }
 
-            let suppress_dense_edge_labels = self.props.edges.len() > 24;
+            let suppress_dense_edge_labels = self.graph.edges.len() > 24;
             let mut placed_edge_labels: Vec<(f32, f32)> = Vec::new();
             for (lx, ly, short_edge) in edge_labels {
                 if suppress_dense_edge_labels
@@ -609,7 +795,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                 frame.fill_text(Text {
                     content: short_edge,
                     position: Point::new(lx, ly),
-                    color: to_iced(p.ink_3),
+                    color: c.ink_3,
                     size: 11.0.into(),
                     font: font_mono(),
                     ..Text::default()
@@ -617,12 +803,12 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             }
 
             // 4. Pill nodes (`12px` radius), precomputed O(N) rects + strictly viewport-culled!
-            for (node, &r) in self.props.nodes.iter().zip(layout.node_rects.iter()) {
+            for (node, &r) in self.graph.nodes.iter().zip(layout.node_rects.iter()) {
                 if !intersects_viewport(r.x, r.y, r.x + r.width, r.y + r.height, w, h) {
                     continue;
                 }
-                let selected = self.props.selected_id.as_deref() == Some(node.id.as_str());
-                let (fill, border_c, border_w) = node_colors(p, node, selected);
+                let selected = self.selected_id.as_deref() == Some(node.id.as_str());
+                let (fill, border_c, border_w) = node_colors(&c, node, selected);
 
                 // Optional rationed single glow halo (`<= 1` globally via GlowArbitrator)
                 if node.is_live_glow {
@@ -634,7 +820,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                     frame.stroke(
                         &halo,
                         Stroke::default()
-                            .with_color(to_iced(p.signal_core).scale_alpha(0.55))
+                            .with_color(c.signal_core.scale_alpha(0.55))
                             .with_width(3.0),
                     );
                 }
@@ -652,7 +838,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
 
                 // Status indicator dot / diamond on leading edge
                 let dot_pt = Point::new(r.x + 14.0, r.y + r.height * 0.5);
-                let dot_color = status_dot_color(p, node.symbol);
+                let dot_color = status_dot_color(&c, node.symbol);
                 if node.is_bridge {
                     let d = Path::new(|b| {
                         b.move_to(Point::new(dot_pt.x, dot_pt.y - 5.0));
@@ -675,7 +861,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                     frame.fill_text(Text {
                         content: short_title,
                         position: Point::new(r.x + 26.0, r.y + 12.0),
-                        color: to_iced(p.ink),
+                        color: c.ink,
                         size: 12.0.into(),
                         font: font_sans_medium(),
                         ..Text::default()
@@ -683,7 +869,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                     frame.fill_text(Text {
                         content: short_sub,
                         position: Point::new(r.x + 26.0, r.y + 32.0),
-                        color: to_iced(p.ink_3),
+                        color: c.ink_3,
                         size: 11.0.into(), // Semantic zoom floor >= 11px
                         font: font_mono(),
                         ..Text::default()
@@ -692,11 +878,11 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             }
 
             // Bottom-right layout hash stamp (`0px` shift guarantee)
-            let short_hash = truncate_label(&self.props.layout_hash, 12);
+            let short_hash = truncate_label(&self.graph.layout_hash, 12);
             frame.fill_text(Text {
-                content: format!("DAG {short_hash} · {:.0}%", self.props.zoom * 100.0),
+                content: format!("DAG {short_hash} · {:.0}%", self.zoom * 100.0),
                 position: Point::new((w - 188.0).max(12.0), h - 20.0),
-                color: to_iced(p.ink_3),
+                color: c.ink_3,
                 size: 11.0.into(),
                 font: font_mono(),
                 ..Text::default()
@@ -705,9 +891,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             // Outer frame hairline
             frame.stroke(
                 &Path::rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0)),
-                Stroke::default()
-                    .with_color(to_iced(p.line_hair))
-                    .with_width(1.0),
+                Stroke::default().with_color(c.line_hair).with_width(1.0),
             );
         });
 
@@ -716,33 +900,33 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
 }
 
 const fn node_colors(
-    p: &GlacierPalette,
+    c: &RailMapColors,
     node: &RailNodeItem,
     selected: bool,
 ) -> (Color, Color, f32) {
     if matches!(node.symbol, GlacierSymbol::Critical) {
-        (to_iced(p.garnet_wash), to_iced(p.garnet_ink), 2.0)
+        (c.garnet_wash, c.garnet_ink, 2.0)
     } else if selected {
-        (to_iced(p.signal_wash), to_iced(p.signal_ink), 2.0)
+        (c.signal_wash, c.signal_ink, 2.0)
     } else if node.is_live_glow {
-        (to_iced(p.raised), to_iced(p.glacier), 1.8)
+        (c.raised, c.glacier, 1.8)
     } else {
-        (to_iced(p.raised), to_iced(p.line_control), 1.2)
+        (c.raised, c.line_control, 1.2)
     }
 }
 
-const fn status_dot_color(p: &GlacierPalette, symbol: GlacierSymbol) -> Color {
+const fn status_dot_color(c: &RailMapColors, symbol: GlacierSymbol) -> Color {
     match symbol {
         GlacierSymbol::Succeeded | GlacierSymbol::FinalSealed | GlacierSymbol::BridgeFinalized => {
-            to_iced(p.lagoon_mark)
+            c.lagoon_mark
         }
         GlacierSymbol::Live | GlacierSymbol::AwaitingApproval | GlacierSymbol::BridgeAttested => {
-            to_iced(p.signal_core)
+            c.signal_core
         }
-        GlacierSymbol::Caution => to_iced(p.saffron_mark),
-        GlacierSymbol::Failed => to_iced(p.ember_mark),
-        GlacierSymbol::Critical => to_iced(p.garnet_mark),
-        _ => to_iced(p.ink_3),
+        GlacierSymbol::Caution => c.saffron_mark,
+        GlacierSymbol::Failed => c.ember_mark,
+        GlacierSymbol::Critical => c.garnet_mark,
+        _ => c.ink_3,
     }
 }
 
@@ -770,15 +954,17 @@ fn truncate_label(raw: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use hpm_desktop_theme::{
         ContrastPreference, CvdPreference, GlacierAppearance, GlacierPalette, GlacierSymbol,
         ThemeConfig,
     };
 
     use super::{
-        Point, RailEdgeItem, RailMapProgram, RailMapProps, RailNodeItem, Rectangle,
-        build_rail_map_layout, chars_for_width, compute_col_count, compute_node_rect,
-        hit_test_rail_map,
+        Point, RailEdgeItem, RailMapColors, RailMapProgram, RailMapProps, RailNodeItem, Rectangle,
+        SharedRailMapGraph, build_rail_map_layout, chars_for_width, compute_col_count,
+        compute_node_rect, hit_test_rail_map,
     };
 
     #[test]
@@ -976,10 +1162,25 @@ mod tests {
             layout_hash: "abc123def456".to_owned(),
         };
 
-        let make_key = |cfg: ThemeConfig| {
+        let shared_graph = Arc::new(SharedRailMapGraph::new(
+            props.lanes,
+            props.layout_hash,
+            props.nodes,
+            props.edges,
+        ));
+        assert!(
+            std::mem::size_of::<RailMapProgram<String>>() <= 384,
+            "RailMapProgram must stay compact without embedding GlacierPalette (got {} B)",
+            std::mem::size_of::<RailMapProgram<String>>()
+        );
+
+        let make_key = |cfg: ThemeConfig, selected: Option<String>, zoom: f32| {
+            let palette = GlacierPalette::resolve(cfg);
             let program = RailMapProgram {
-                props: props.clone(),
-                palette: GlacierPalette::resolve(cfg),
+                graph: Arc::clone(&shared_graph),
+                selected_id: selected,
+                zoom,
+                colors: RailMapColors::from_palette(&palette),
                 on_select: |id: String| id,
             };
             program.cache_key()
@@ -1001,9 +1202,11 @@ mod tests {
                 ..base_cfg
             };
 
-            let base_key = make_key(base_cfg);
-            let cvd_key = make_key(cvd_cfg);
-            let hc_key = make_key(hc_cfg);
+            let base_key = make_key(base_cfg, None, 1.0);
+            let cvd_key = make_key(cvd_cfg, None, 1.0);
+            let hc_key = make_key(hc_cfg, None, 1.0);
+            let sel_key = make_key(base_cfg, Some("n0".to_owned()), 1.0);
+            let zoom_key = make_key(base_cfg, None, 1.25);
             assert_ne!(
                 base_key, cvd_key,
                 "toggling CVD+ must invalidate RailMap canvas::Cache in {appearance:?}"
@@ -1011,6 +1214,14 @@ mod tests {
             assert_ne!(
                 base_key, hc_key,
                 "toggling ContrastPreference::More must invalidate RailMap canvas::Cache in {appearance:?}"
+            );
+            assert_ne!(
+                base_key, sel_key,
+                "changing selected_id must invalidate RailMap canvas::Cache in {appearance:?}"
+            );
+            assert_ne!(
+                base_key, zoom_key,
+                "changing zoom must invalidate RailMap canvas::Cache in {appearance:?}"
             );
         }
     }
