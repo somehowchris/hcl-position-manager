@@ -1919,13 +1919,26 @@ fn state_store_adjacent_spends_refuse_the_first_error_and_roll_back() {
     let (fixture, run) = bucket_spend_fixture(2, 100, 40);
     let reference = Fixture::new();
     std::fs::copy(&fixture.path, &reference.path).expect("original store");
-    let first = bucket_spend(run, 0, 0, 40);
-    let too_much = bucket_spend(run, 0, 1, 61);
-    let foreign = bucket_spend(run_id(0xff), 0, 2, 1);
+    let too_much = bucket_spend(run, 0, 4, 61);
+    let foreign = bucket_spend(run_id(0xff), 0, 5, 1);
     let attempt = |second, third| {
         let receipt = SettleOutcome {
-            // The first key is already written in this transaction when the second fails.
-            spends: vec![bucket_spend(run, 1, 3, 40), first.clone(), second, third],
+            // The receipt has already created a row and exhausted one key.
+            // The next key has two staged debits when the first error occurs.
+            earmarks: vec![earmark(
+                earmark_key_of(run, 0, 6, 0),
+                "compound",
+                step_number(0),
+                1,
+            )],
+            spends: vec![
+                bucket_spend(run, 1, 0, 40),
+                bucket_spend(run, 1, 1, 60),
+                bucket_spend(run, 0, 2, 15),
+                bucket_spend(run, 0, 3, 25),
+                second,
+                third,
+            ],
             ..outcome(step_number(0))
         };
         let result = fixture.open().settle(executable_id(run, 0), &receipt);
@@ -1935,14 +1948,17 @@ fn state_store_adjacent_spends_refuse_the_first_error_and_roll_back() {
     };
     assert!(matches!(
         attempt(too_much.clone(), foreign.clone()),
-        Err(StateError::EarmarkOvercommitted { key, wanted: 61, available: 60 }) if key == first.0
+        Err(StateError::EarmarkOvercommitted { key, wanted: 61, available: 60 }) if key == bucket_key(0)
     ));
-    assert!(matches!(
-        attempt(foreign, too_much),
-        Err(StateError::InvalidRecord {
-            reason: RecordRefusal::SpendNotOwned
-        })
-    ));
+    // Ownership wins before even a missing-key lookup.
+    for invalid in [foreign, bucket_spend(run_id(0xff), 9, 5, 1)] {
+        assert!(matches!(
+            attempt(invalid, too_much.clone()),
+            Err(StateError::InvalidRecord {
+                reason: RecordRefusal::SpendNotOwned
+            })
+        ));
+    }
 }
 
 #[test]
