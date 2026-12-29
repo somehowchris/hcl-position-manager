@@ -55,9 +55,8 @@ test("keyboard navigation reveals a clipped step without turning wheel scroll in
   await expect(zoom).toHaveText("200%");
 });
 
-test("a wide map keeps crossing edges, keyboard targets and detail during a drag", async ({ page }) => {
+async function openWideRails(page: Page, count: number) {
   const review = buildReviewLatestFixture("clean");
-  const count = 180;
   const nodes = Array.from({ length: count }, (_, idx) => ({
     idx, chain: "base", kind: "deposit", label: `Deposit ${idx + 1}`,
   }));
@@ -69,7 +68,49 @@ test("a wide map keeps crossing edges, keyboard targets and detail during a drag
   await installFixtureRoutes(page);
   await page.route("**/api/hpm/v1/review/latest", (route) => route.fulfill({ json: review }));
   await page.goto("/rails", { waitUntil: "domcontentloaded" });
+}
 
+test("a keyboard reveal before measurement survives the first fit", async ({ page }) => {
+  await page.addInitScript(() => {
+    const pending: (() => void)[] = [];
+    let hold = true;
+    window.addEventListener("measure-rails", () => {
+      hold = false;
+      for (const deliver of pending) deliver();
+    }, { once: true });
+    window.ResizeObserver = class extends ResizeObserver {
+      constructor(callback: ResizeObserverCallback) {
+        super((entries, observer) => {
+          if (hold && entries.some((entry) => entry.target.matches(".rail-stage"))) {
+            pending.push(() => callback(entries, observer));
+          } else {
+            callback(entries, observer);
+          }
+        });
+      }
+    };
+  });
+  await openWideRails(page, 180);
+  const canvas = page.getByTestId("rail-map-canvas");
+  const buttons = canvas.getByRole("button");
+  await expect(buttons.first()).toHaveAttribute("data-tier", "full");
+  await expect(buttons.last()).toHaveAccessibleName(/Step 180 of 180, Deposit 180/);
+  await expect(canvas.locator('g[data-kind="data"]').first()).toBeInViewport();
+  await buttons.first().press("End");
+  await expect(buttons.last()).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new Event("measure-rails")));
+  await expect(buttons.nth(178)).toHaveAttribute("data-tier", "full");
+  await expect(buttons.last()).toBeInViewport();
+  await expect(buttons.last()).toBeFocused();
+  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+  await page.getByTestId("rail-fit-bounds").click();
+  await expect(page.getByTestId("rail-zoom-readout")).toHaveText("45%");
+  await expect(buttons.nth(90)).toBeInViewport();
+});
+
+test("a wide map keeps crossing edges, keyboard targets and detail during a drag", async ({ page }) => {
+  const count = 180;
+  await openWideRails(page, count);
   const canvas = page.getByTestId("rail-map-canvas");
   const buttons = canvas.getByRole("button");
   const zoom = page.getByTestId("rail-zoom-readout");
