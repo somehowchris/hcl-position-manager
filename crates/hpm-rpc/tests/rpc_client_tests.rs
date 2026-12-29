@@ -1438,50 +1438,159 @@ async fn strict_erpc_http_client_enforces_request_timeout_and_redacts_unparsed_u
     assert!(start.elapsed() < std::time::Duration::from_secs(2));
 }
 
-#[tokio::test]
-async fn eth_call_pinned_coalescer_handles_concurrent_failure_without_evicting_next_leader() {
+#[tokio::test(start_paused = true)]
+async fn eth_call_pinned_leaves_ambiguous_failures_to_one_caller() {
     let chain = Chain::EthereumMainnet;
-    let attempt = Arc::new(AtomicUsize::new(0));
-    let (url, _) = spawn_scripted_erpc(chain, {
-        let attempt = Arc::clone(&attempt);
+    for (code, message, attempts) in [
+        (-32000, "temporary upstream failure", 1),
+        (-32000, "failed checking whether execution reverted", 1),
+        (3, "temporary upstream failure", 1),
+        (-32000, "reorg check timed out", 1),
+        // Preserve the existing initial read and three retries for header lag.
+        (-32000, "unknown block", 4),
+        (3, "execution reverted: header not found", 4),
+    ] {
+        let (url, requests) = spawn_scripted_erpc(chain, {
+            let calls = AtomicUsize::new(0);
+            move |id, method, params| match method {
+                "eth_call" if calls.fetch_add(1, Ordering::SeqCst) < attempts => {
+                    rpc_error(id, code, message)
+                }
+                "eth_call" => rpc_result(id, json!("0x2a")),
+                _ => build_mock_rpc_response(id, method, params),
+            }
+        })
+        .await
+        .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+            .await
+            .unwrap();
+        requests.store(0, Ordering::SeqCst);
+        let call = || client.eth_call_pinned(&header, Address::ZERO, Bytes::new());
+        let results = futures_util::future::join_all((0..32).map(|_| call())).await;
+        assert_eq!(
+            results.iter().filter(|r| r.is_err()).count(),
+            1,
+            "{message}"
+        );
+        for bytes in results.into_iter().flatten() {
+            assert_eq!(bytes.as_ref(), [42]);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), attempts + 1, "{message}");
+
+        let (first, second) = tokio::join!(call(), call());
+        assert_eq!(first.unwrap().as_ref(), [42]);
+        assert_eq!(second.unwrap().as_ref(), [42]);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            attempts + 2,
+            "fresh group after recovery"
+        );
+    }
+}
+
+#[tokio::test]
+async fn eth_call_pinned_keeps_chain_hash_target_and_calldata_distinct() {
+    let chain = Chain::EthereumMainnet;
+    let target = Address::repeat_byte(0x42);
+    let (url, requests) = spawn_scripted_erpc(chain, move |id, method, params| {
+        if method != "eth_call" {
+            return build_mock_rpc_response(id, method, params);
+        }
+        assert!(has_eip1898_canonical_pin(params));
+        if let [tx, pin] = params
+            && tx["to"] == json!(target)
+            && tx["input"] == "0x01"
+            && pin["blockHash"] == json!(B256::repeat_byte(0x11))
+        {
+            return rpc_error(id, 3, "execution reverted");
+        }
+        rpc_result(id, json!("0x2a"))
+    })
+    .await
+    .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let other_block = SnapshotHeader {
+        block_hash: B256::repeat_byte(0xab),
+        ..header
+    };
+    let other_chain = SnapshotHeader {
+        chain: Chain::Base,
+        ..header
+    };
+    let data = Bytes::from_static(&[1]);
+    requests.store(0, Ordering::SeqCst);
+    let (first, duplicate, block, address, input, unconfigured) = tokio::join!(
+        client.eth_call_pinned(&header, target, data.clone()),
+        client.eth_call_pinned(&header, target, data.clone()),
+        client.eth_call_pinned(&other_block, target, data.clone()),
+        client.eth_call_pinned(&header, Address::ZERO, data.clone()),
+        client.eth_call_pinned(&header, target, Bytes::from_static(&[2])),
+        client.eth_call_pinned(&other_chain, target, data),
+    );
+    for result in [first, duplicate] {
+        assert!(
+            matches!(result, Err(RpcError::RpcCallFailed { method: "eth_call", detail, .. })
+            if detail.contains("execution reverted"))
+        );
+    }
+    for result in [block, address, input] {
+        assert_eq!(result.unwrap().as_ref(), [42]);
+    }
+    assert!(matches!(
+        unconfigured,
+        Err(RpcError::UnconfiguredChain(Chain::Base))
+    ));
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn eth_call_pinned_cancelled_leader_releases_waiters_and_detaches_group() {
+    let chain = Chain::EthereumMainnet;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (url, requests) = spawn_scripted_erpc(chain, {
+        let started = Arc::clone(&started);
         move |id, method, params| {
             if method == "eth_call" {
-                let n = attempt.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    return rpc_error(id, -32000, "temporary upstream failure");
-                }
-                return rpc_result(
-                    id,
-                    json!("0x000000000000000000000000000000000000000000000000000000000000002a"),
-                );
+                started.notify_one();
+                return rpc_error(id, 3, "execution reverted");
             }
             build_mock_rpc_response(id, method, params)
         }
     })
     .await
     .unwrap();
-    let client = Arc::new(test_client(chain, url).unwrap());
+    let client = test_client(chain, url).unwrap();
     let header = client
         .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
         .await
         .unwrap();
-    let target = Address::repeat_byte(0x42);
-    let calldata = Bytes::from_static(&[0x18, 0x16, 0x0d, 0xdd]);
+    requests.store(0, Ordering::SeqCst);
+    let call = || client.eth_call_pinned(&header, Address::ZERO, Bytes::new());
+    let mut leader = Box::pin(call());
+    let in_flight = tokio::select! {
+        biased;
+        () = started.notified() => true,
+        _ = &mut leader => false,
+    };
+    assert!(in_flight, "leader completed before cancellation");
+    let mut waiter = Box::pin(call());
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    drop(leader);
 
-    // First call fails and cleans up its entry cleanly.
-    assert!(
-        client
-            .eth_call_pinned(&header, target, Bytes::clone(&calldata))
-            .await
-            .is_err()
-    );
-    // Subsequent concurrent calls succeed and coalesce properly.
-    let (r1, r2) = tokio::join!(
-        client.eth_call_pinned(&header, target, Bytes::clone(&calldata)),
-        client.eth_call_pinned(&header, target, Bytes::clone(&calldata)),
-    );
-    assert_eq!(U256::from_be_slice(&r1.unwrap()), U256::from(42u64));
-    assert_eq!(U256::from_be_slice(&r2.unwrap()), U256::from(42u64));
+    // The old waiter must make progress on its detached cell. New calls share a fresh one.
+    let results: [_; 3] = tokio::join!(waiter, call(), call()).into();
+    for result in results {
+        assert!(matches!(result, Err(RpcError::RpcCallFailed { detail, .. })
+            if detail.contains("execution reverted")));
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -4339,6 +4448,7 @@ struct BatchFaultServerState {
     fault_kind: AtomicUsize,
     fault_remaining: AtomicUsize,
     force_non_canonical: AtomicBool,
+    revert_calls: AtomicBool,
 }
 
 impl BatchFaultServerState {
@@ -4357,6 +4467,7 @@ impl BatchFaultServerState {
             fault_kind: AtomicUsize::new(0),
             fault_remaining: AtomicUsize::new(0),
             force_non_canonical: AtomicBool::new(false),
+            revert_calls: AtomicBool::new(false),
         }
     }
 
@@ -4500,6 +4611,9 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
                 has_eip1898_canonical_pin(params),
                 "eth_call MUST preserve EIP-1898 canonical blockHash pin"
             );
+            if state.revert_calls.load(Ordering::SeqCst) {
+                return rpc_error(&id, 3, "execution reverted: absent method");
+            }
             rpc_result(
                 &id,
                 json!("0x000000000000000000000000000000000000000000000000000000000000002a"),
@@ -4638,6 +4752,59 @@ async fn spawn_batch_fault_server(
         chain.chain_id().0
     ))
     .map_err(|err| err.to_string())
+}
+
+#[tokio::test]
+async fn eth_call_pinned_shares_definite_failures_only_in_flight() {
+    let chain = Chain::EthereumMainnet;
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = client
+        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+        .await
+        .unwrap();
+    let call = || {
+        client.eth_call_pinned(
+            &header,
+            Address::repeat_byte(0x42),
+            Bytes::from_static(&[0x18, 0x16, 0x0d, 0xdd]),
+        )
+    };
+    for (count, fault, failure) in [
+        (32, FaultScript::None, &state.revert_calls),
+        (32, FaultScript::None, &state.force_non_canonical),
+        (32, FaultScript::DropSocketOnce, &state.revert_calls),
+        (128, FaultScript::None, &state.revert_calls),
+    ] {
+        state.reset_counters();
+        failure.store(true, Ordering::SeqCst);
+        state.set_fault(fault, 1);
+        let results = futures_util::future::join_all((0..count).map(|_| call())).await;
+        for result in results {
+            if state.force_non_canonical.load(Ordering::SeqCst) {
+                assert!(
+                    matches!(result, Err(RpcError::ReorgDetected { chain: c, expected, observed })
+                    if c == chain && expected == header.block_hash && observed == B256::ZERO)
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(RpcError::RpcCallFailed { chain: c, method: "eth_call", detail })
+                    if c == chain && detail.contains("execution reverted: absent method"))
+                );
+            }
+        }
+        let posts = state.http_posts.load(Ordering::SeqCst);
+        failure.store(false, Ordering::SeqCst);
+        assert_eq!(
+            U256::from_be_slice(&call().await.unwrap()),
+            U256::from(42u64)
+        );
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), posts + 1);
+        assert_eq!(posts, 1 + usize::from(fault == FaultScript::DropSocketOnce));
+    }
 }
 
 fn numbered_address(idx: u16) -> Address {

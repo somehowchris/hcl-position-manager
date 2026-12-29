@@ -90,6 +90,38 @@ struct CoalesceReadKey {
     calldata: Bytes,
 }
 
+/// Only a decoded node response can establish a shared failure. Transport errors and
+/// arbitrary diagnostics can also contain revert or reorg text.
+fn is_definite_call_failure(response: &alloy_json_rpc::ErrorPayload) -> bool {
+    let message = response.message.as_ref();
+    match response.code {
+        3 => message == "execution reverted" || message.starts_with("execution reverted:"),
+        -32000 => matches!(
+            message,
+            "block is not canonical" | "block is not currently canonical"
+        ),
+        _ => false,
+    }
+}
+
+struct RequestFailure {
+    error: RpcError,
+    definite_call_failure: bool,
+}
+
+impl From<RpcError> for RequestFailure {
+    fn from(error: RpcError) -> Self {
+        Self {
+            error,
+            definite_call_failure: false,
+        }
+    }
+}
+
+/// Completed in-flight calls hold bytes or the original node diagnostic. Other errors
+/// leave the cell uninitialized so the next waiter can try again.
+type CallFlight = Arc<OnceCell<Result<Bytes, String>>>;
+
 /// Default maximum concurrent `eth_getCode` misses issued by [`ErpcClient::get_codes_pinned_batch`].
 pub const DEFAULT_CODE_BATCH_CONCURRENCY: usize = 24;
 
@@ -267,9 +299,9 @@ impl ClientTelemetryCounters {
 /// cancelled before normal async cleanup runs, comparing `Arc::ptr_eq` to prevent ABA deletion of
 /// a newer leader's cell.
 struct CoalesceCleanupGuard<'a> {
-    map: &'a scc::HashMap<CoalesceReadKey, Arc<OnceCell<Bytes>>>,
+    map: &'a scc::HashMap<CoalesceReadKey, CallFlight>,
     key: Option<CoalesceReadKey>,
-    cell: Arc<OnceCell<Bytes>>,
+    cell: CallFlight,
 }
 
 impl Drop for CoalesceCleanupGuard<'_> {
@@ -407,7 +439,7 @@ pub struct ErpcClient {
     code_cache_evicting: AtomicBool,
     max_code_cache_entries: usize,
     code_coalescer: Arc<scc::HashMap<CodeCacheKey, Arc<watch::Sender<CodeFlightState>>>>,
-    read_coalescer: scc::HashMap<CoalesceReadKey, Arc<OnceCell<Bytes>>>,
+    read_coalescer: scc::HashMap<CoalesceReadKey, CallFlight>,
     rpc_semaphore: Arc<Semaphore>,
     log_scan_semaphore: Arc<Semaphore>,
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
@@ -622,7 +654,7 @@ impl ErpcClient {
         method: &'static str,
         params: P,
         tier: PermitTier,
-    ) -> Result<R, RpcError> {
+    ) -> Result<R, RequestFailure> {
         let allow_retry = is_idempotent_read_method(method);
         let mut attempt = 0_u32;
         loop {
@@ -674,10 +706,14 @@ impl ErpcClient {
                         );
                         delay
                     } else {
-                        return Err(RpcError::RpcCallFailed {
-                            chain,
-                            method,
-                            detail,
+                        return Err(RequestFailure {
+                            error: RpcError::RpcCallFailed {
+                                chain,
+                                method,
+                                detail,
+                            },
+                            definite_call_failure: method == "eth_call"
+                                && error.as_error_resp().is_some_and(is_definite_call_failure),
                         });
                     }
                 }
@@ -699,6 +735,7 @@ impl ErpcClient {
         let client = self.client_for(chain)?;
         self.request_with_client_and_permit(&client, chain, method, params, tier)
             .await
+            .map_err(|failure| failure.error)
     }
 
     async fn request<P: RpcSend, R: RpcRecv>(
@@ -720,6 +757,7 @@ impl ErpcClient {
         let client = self.uncached_client_for(chain)?;
         self.request_with_client_and_permit(&client, chain, method, params, PermitTier::Standard)
             .await
+            .map_err(|failure| failure.error)
     }
 
     /// Fetches and pins a [`SnapshotHeader`] via `eth_getBlockByNumber(block, false)`.
@@ -4539,8 +4577,9 @@ impl ErpcClient {
         }
     }
 
-    /// Executes an EIP-1898 block-hash-pinned `eth_call` with async-safe `scc::HashMap` in-flight
-    /// coalescing so concurrent identical view calls issue at most ONE RPC request.
+    /// Executes an EIP-1898 block-hash-pinned `eth_call`. Identical in-flight calls share
+    /// successes, explicit execution reverts and definite noncanonical responses. Other
+    /// failures let the next waiter retry. Completed results are never cached.
     ///
     /// # Errors
     ///
@@ -4591,31 +4630,67 @@ impl ErpcClient {
 
         let result = cell
             .get_or_try_init(|| async {
-                self.raw_eth_call(header.chain, target, calldata, header.eip1898_block_id())
-                    .await
+                let result = self.read_call_flight(header, target, calldata).await;
+                // Detach before publishing to waiters. Keep the drop guard armed across
+                // this await in case the initializer is cancelled during removal.
+                let _ = self
+                    .read_coalescer
+                    .remove_if_async(&key, |v| Arc::ptr_eq(v, &cell))
+                    .await;
+                result
             })
             .await;
 
         if let Some(guard) = cleanup_guard.as_mut() {
             let _ = guard.key.take();
-            let _ = self
-                .read_coalescer
-                .remove_if_async(&key, |v| Arc::ptr_eq(v, &cell))
-                .await;
         }
 
-        match result {
-            Ok(bytes) => Ok(Bytes::clone(bytes)),
-            Err(err) => {
-                if cleanup_guard.is_none() {
-                    let _ = self
-                        .read_coalescer
-                        .remove_if_async(&key, |v| Arc::ptr_eq(v, &cell))
-                        .await;
+        result
+            .and_then(|outcome| {
+                outcome.clone().map_err(|detail| RpcError::RpcCallFailed {
+                    chain: header.chain,
+                    method: "eth_call",
+                    detail,
+                })
+            })
+            .map_err(|err| err.map_pinned_canonicality(header.chain, header.block_hash))
+    }
+
+    async fn read_call_flight(
+        &self,
+        header: &SnapshotHeader,
+        target: Address,
+        calldata: Bytes,
+    ) -> Result<Result<Bytes, String>, RpcError> {
+        let params = (
+            call_transaction(target, calldata),
+            header.eip1898_block_id(),
+        );
+        let client = self.client_for(header.chain)?;
+        retry_pinned_read(|| async {
+            match self
+                .request_with_client_and_permit::<_, AlloyBytes>(
+                    &client,
+                    header.chain,
+                    "eth_call",
+                    &params,
+                    PermitTier::Standard,
+                )
+                .await
+            {
+                Ok(bytes) => Ok(Ok(bytes.0)),
+                Err(failure) => {
+                    if failure.definite_call_failure
+                        && !failure.error.can_retry_pinned_read()
+                        && let RpcError::RpcCallFailed { detail, .. } = failure.error
+                    {
+                        return Ok(Err(detail));
+                    }
+                    Err(failure.error)
                 }
-                Err(err)
             }
-        }
+        })
+        .await
     }
 
     /// Executes a call with its full transaction context at a canonical block hash.
@@ -5630,10 +5705,7 @@ impl ErpcClient {
         calldata: Bytes,
         block_id: BlockId,
     ) -> Result<Bytes, RpcError> {
-        let tx = TransactionRequest::default()
-            .to(target)
-            .input(TransactionInput::new(AlloyBytes::from(calldata)));
-        let params = (tx, block_id);
+        let params = (call_transaction(target, calldata), block_id);
         let read = async || {
             self.request::<_, AlloyBytes>(chain, "eth_call", &params)
                 .await
@@ -5647,6 +5719,12 @@ impl ErpcClient {
         };
         Ok(bytes.0)
     }
+}
+
+fn call_transaction(target: Address, calldata: Bytes) -> TransactionRequest {
+    TransactionRequest::default()
+        .to(target)
+        .input(TransactionInput::new(AlloyBytes::from(calldata)))
 }
 
 #[derive(Clone, Copy)]
