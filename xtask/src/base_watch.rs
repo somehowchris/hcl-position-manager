@@ -829,6 +829,16 @@ fn is_valid_lockfile_version(val: &str) -> bool {
         && is_toml_trailing_ws_or_comment(rest)
 }
 
+/// Strips a trailing LF or CRLF from one `split_inclusive('\n')` segment when the file contains
+/// `\r`, rejecting any standalone `\r` (mid-line or at EOF without a following `\n`) so
+/// `toml::from_str` handles the malformed input.
+fn strip_toml_eol_cr(raw_line: &str) -> Option<&str> {
+    let stripped = raw_line.strip_suffix('\n').map_or(raw_line, |without_lf| {
+        without_lf.strip_suffix('\r').unwrap_or(without_lf)
+    });
+    (!stripped.as_bytes().contains(&b'\r')).then_some(stripped)
+}
+
 /// Strict single-pass zero-copy scanner for canonical Cargo-emitted `Cargo.lock` files.
 ///
 /// Accepts ONLY a provably valid canonical subset of TOML (`version = <uint>`, `[[package]]`
@@ -848,15 +858,11 @@ fn try_scan_canonical_lockfile(text: &str) -> Option<Vec<LockPackageRef<'_>>> {
     let mut seen_mask: u8 = 0;
 
     let has_cr = text.as_bytes().contains(&b'\r');
-    for raw_line in text.split('\n') {
+    for raw_line in text.split_inclusive('\n') {
         let line = if has_cr {
-            let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if stripped.as_bytes().contains(&b'\r') {
-                return None;
-            }
-            stripped
+            strip_toml_eol_cr(raw_line)?
         } else {
-            raw_line
+            raw_line.strip_suffix('\n').unwrap_or(raw_line)
         };
         let trimmed = trim_toml_ws(line);
         if trimmed.is_empty() {
@@ -1755,7 +1761,7 @@ mod tests {
             "version = 4\n# bad {} bell\n[[package]]\nname = \"a\"\n",
             char::from(7u8)
         );
-        let fallback_cases: [&str; 13] = [
+        let fallback_cases: [&str; 15] = [
             // Escaped string (valid TOML, must fall back so escapes decode)
             "version = 4\n[[package]]\nname = \"base-common-precompiles\"\nversion = \"0.0.0\"\nsource = \"git+https://github.com/base/base.git?rev=1\\n\"\n",
             // Single-quoted literal string (valid TOML)
@@ -1774,8 +1780,12 @@ mod tests {
             "version = 4\n[[package]]\nname = \"a\" junk\n",
             // Forbidden control character in comment (INVALID TOML!)
             bell_case.as_str(),
-            // Standalone CR (INVALID TOML!)
+            // Standalone CR mid-line (INVALID TOML!)
             "version = 4\n[[package]]\nname = \"a\"\rversion = \"1\"\n",
+            // Standalone CR at EOF after valid newline-terminated content (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\"\n\r",
+            // Standalone CR at EOF terminating final line without LF (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\"\r",
             // UTF-8 BOM (must fall back)
             "\u{feff}version = 4\n[[package]]\nname = \"a\"\n",
             // Non-string version (valid TOML, must fall back)
@@ -1795,6 +1805,56 @@ mod tests {
                 matches!(prov, Err(WatchError::Toml { .. })),
                 is_toml_err,
                 "case #{idx} Toml error parity mismatch: prov={prov:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_lockfile_scanner_rejects_trailing_standalone_cr_on_pinned_lockfile() {
+        let valid = pinned_lock();
+        assert!(
+            provenance(&build(&valid, ANVIL_MANIFEST, &[])).is_ok(),
+            "baseline pinned lockfile must pass"
+        );
+        // Valid CRLF pinned lockfile must still hit the fast scanner and succeed.
+        let valid_crlf = valid.replace('\n', "\r\n");
+        assert!(
+            super::try_scan_canonical_lockfile(&valid_crlf).is_some(),
+            "CRLF pinned lockfile must hit canonical fast scanner"
+        );
+        assert!(
+            provenance(&build(&valid_crlf, ANVIL_MANIFEST, &[])).is_ok(),
+            "CRLF pinned lockfile must pass provenance"
+        );
+
+        // Truncated CRLF / standalone trailing `\r` at EOF MUST return None from the fast scanner
+        // and fail closed with WatchError::Toml, matching `toml::from_str`.
+        let truncated_crlf = format!("{valid_crlf}\r");
+        let trailing_cr_after_lf = format!("{valid}\r");
+        let trailing_cr_on_value = format!("{}\r", valid.trim_end_matches('\n'));
+        let trailing_cr_on_comment = format!("{valid}# eof comment\r");
+        for (label, malformed) in [
+            ("truncated CRLF at EOF", truncated_crlf),
+            ("standalone CR after LF at EOF", trailing_cr_after_lf),
+            ("standalone CR replacing final LF", trailing_cr_on_value),
+            (
+                "standalone CR after trailing comment",
+                trailing_cr_on_comment,
+            ),
+        ] {
+            assert!(
+                super::parse_toml("Cargo.lock", &malformed).is_err(),
+                "{label}: toml::from_str must reject standalone CR"
+            );
+            assert!(
+                super::try_scan_canonical_lockfile(&malformed).is_none(),
+                "{label}: fast scanner must reject standalone CR and fall back"
+            );
+            let err = provenance(&build(&malformed, ANVIL_MANIFEST, &[]))
+                .expect_err("provenance must reject standalone CR at EOF");
+            assert!(
+                matches!(err, WatchError::Toml { .. }),
+                "{label}: expected WatchError::Toml, got {err:?}"
             );
         }
     }
