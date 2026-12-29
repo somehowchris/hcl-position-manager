@@ -3685,8 +3685,12 @@ fn extract_aave_v4_legs(
     }
 }
 
-/// Pin only the active window. Return successes in input order and stop at the first
-/// observed error, leaving the rest of the input unconsumed.
+/// Construct and pin up to `concurrency.max(1)` jobs now, then pull one replacement
+/// per success. Return values in input order and stop at the first error polled.
+///
+/// Do required preparation before calling this function. Iterator callbacks for
+/// the remaining tail may never run. Dropping the dispatch releases pending jobs,
+/// buffered successes and the iterator without polling or admitting more work.
 pub(crate) fn run_bounded_indexed<F, T>(
     concurrency: usize,
     futures: impl IntoIterator<Item = F, IntoIter: Send>,
@@ -3728,6 +3732,8 @@ where
                 }
                 return Poll::Pending;
             };
+            // The last active job takes this slot before the replacement joins the
+            // end. This order determines which error wins when several are ready.
             let (idx, _) = active.swap_remove(pos);
             completed.push((idx, res?));
             if let Some(next_item) = queued.next() {
@@ -3797,6 +3803,95 @@ mod tests {
             matches!(result, std::task::Poll::Ready(Ok(values)) if values == [0, 1, 2, 3, 4, 5]),
             "results must follow input order"
         );
+    }
+
+    #[test]
+    fn bounded_indexed_nested_fallback_preserves_poll_order_and_drops_partial_results() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Clone, Copy)]
+        enum Finish {
+            Cancel,
+            Fail,
+            Complete,
+        }
+
+        for finish in [Finish::Cancel, Finish::Fail, Finish::Complete] {
+            // Model factory groups falling back to individual scans. Only group 1
+            // and member 21 of group 2 can finish before the second poll.
+            let groups = [vec![0, 1, 2], vec![10], vec![20, 21, 22, 23], vec![30]];
+            let released = &AtomicBool::new(false);
+            let polls = &parking_lot::Mutex::new(Vec::new());
+            let live = &Arc::new(());
+            let scan = |id| {
+                let guard = Arc::clone(live);
+                async move {
+                    std::future::poll_fn(|cx| {
+                        polls.lock().push(id);
+                        if released.load(Ordering::Relaxed) || matches!(id, 10 | 21) {
+                            Poll::Ready(())
+                        } else {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    if matches!(finish, Finish::Fail) && id == 20 {
+                        return Err(IndexerError::Overflow("member 20"));
+                    }
+                    Ok((id, guard))
+                }
+            };
+            let mut admitted = 0;
+            let jobs = groups.into_iter().map(|members| {
+                admitted += 1;
+                async move { run_bounded_indexed(2, members.into_iter().map(scan)).await }
+            });
+            let mut task = Box::pin(run_bounded_indexed(2, jobs));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(task.as_mut().poll(&mut cx).is_pending(), "siblings blocked");
+            // Traces from the eager scheduler. Four scans are pending, and two
+            // results are held at different levels. No input past either window.
+            assert_eq!(
+                std::mem::take(&mut *polls.lock()),
+                [0, 1, 10, 0, 1, 20, 21, 20, 22]
+            );
+            assert_eq!(Arc::strong_count(live), 1 + 4 + 2);
+            released.store(true, Ordering::Relaxed);
+            match finish {
+                Finish::Cancel => {}
+                Finish::Fail => {
+                    assert!(
+                        matches!(
+                            task.as_mut().poll(&mut cx),
+                            Poll::Ready(Err(IndexerError::Overflow("member 20")))
+                        ),
+                        "inner error must stop both levels"
+                    );
+                    assert_eq!(*polls.lock(), [0, 1, 2, 20]);
+                }
+                Finish::Complete => {
+                    let result = task.as_mut().poll(&mut cx).map_ok(|rows| {
+                        rows.into_iter()
+                            .flatten()
+                            .map(|(id, _)| id)
+                            .collect::<Vec<_>>()
+                    });
+                    assert_eq!(*polls.lock(), [0, 1, 2, 20, 22, 23, 30]);
+                    assert!(
+                        matches!(result, Poll::Ready(Ok(ids)) if ids == [0, 1, 2, 10, 20, 21, 22, 23, 30]),
+                        "both levels must restore input order"
+                    );
+                }
+            }
+            drop(task);
+            if matches!(finish, Finish::Cancel) {
+                assert_eq!(admitted, 3);
+                assert!(polls.lock().is_empty(), "cancellation polled a job");
+            }
+            assert_eq!(Arc::strong_count(live), 1);
+        }
     }
 
     #[tokio::test]

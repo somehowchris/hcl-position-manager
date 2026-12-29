@@ -10012,12 +10012,35 @@ mod tests {
 
         // 2. Partial failure path: when `f_bad` triggers `RpcCallFailed` in the coalesced request,
         //    per-factory fallback isolates `f_bad` (`Err(())`) while `f1` and `f2` still succeed!
+        // Seven groups and seven members in the failing group force both six-slot
+        // windows to refill. Each distinct scan start creates another group.
+        let extra: Vec<_> = (1..=10)
+            .map(|id| mk_venue(Address::repeat_byte(id)))
+            .collect();
+        let starts = std::iter::repeat_n(49_500, 4).chain(49_501..=49_506);
+        let mut plans = plans;
+        for (venue, scan_from) in extra.iter().zip(starts) {
+            plans.push(ActiveVenuePlan {
+                venue,
+                persisted_wm: None,
+                scan_from,
+                index_start: None,
+                effective_state_view: None,
+            });
+        }
         log_calls.store(0, Ordering::SeqCst);
         reject_bad.store(true, Ordering::SeqCst);
         let routed_fb =
             prefetch_coalesced_factory_logs(&client, Chain::Base, 50_000, 1_000, &plans)
                 .await
                 .unwrap();
+        assert_eq!(routed_fb.len(), plans.len());
+        for venue in &extra {
+            assert!(
+                matches!(routed_fb.get(&(venue.factory_or_vault, topic)), Some(Ok(rows)) if rows.is_empty()),
+                "healthy factories without events must still receive an empty result"
+            );
+        }
         assert_eq!(
             routed_fb.get(&(f1, topic)).unwrap().as_ref().unwrap().len(),
             1
