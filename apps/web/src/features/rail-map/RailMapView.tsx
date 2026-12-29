@@ -1867,11 +1867,73 @@ const RailSelectionBar = React.memo(function RailSelectionBar({
   );
 });
 
-interface RailNodeButtonProps {
+interface RailStepControlProps {
   readonly node: RailNodeData;
   readonly index: number;
-  readonly tier: SemanticZoomTier;
   readonly isSelected: boolean;
+  readonly onSelectStep: (node: RailNodeData) => void;
+  readonly onStepKeys: (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
+}
+
+interface RailStepRowProps extends RailStepControlProps {
+  readonly display: NodeDisplayData | undefined;
+  readonly locale: AppLocale;
+  readonly t: Translator;
+}
+
+// Pass each row its own selection bit so only the old and new rows change on navigation.
+const RailStepRow = React.memo(function RailStepRow({
+  node,
+  index,
+  isSelected,
+  display,
+  locale,
+  t,
+  onSelectStep,
+  onStepKeys,
+}: RailStepRowProps) {
+  return (
+    <tr aria-selected={isSelected} className="rail-step-row">
+      <td className="relative py-3 ps-4 pe-3 type-caption text-ink-2" data-ui-number="true">
+        #{node.stepIndex}
+      </td>
+      <td className="min-w-0 py-1 pe-3">
+        <button
+          type="button"
+          id={stepControlId(node.id)}
+          tabIndex={isSelected ? 0 : -1}
+          onClick={() => onSelectStep(node)}
+          onKeyDown={(ev) => onStepKeys(ev, index)}
+          aria-pressed={isSelected}
+          className="min-h-11 w-full text-start hover:underline"
+        >
+          <span className="block type-body-sm font-medium text-ink">
+            {display?.softLabel ?? softBreakLabel(node.label)}
+          </span>
+          <span className="block type-caption text-ink-2 xl:hidden">
+            {node.chain} · {t("rails.wave")} {node.wave}
+          </span>
+        </button>
+      </td>
+      <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
+        {node.chain} · {t("rails.wave")} {node.wave}
+      </td>
+      <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">{node.bundleId ?? "—"}</td>
+      <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
+        {node.dependsOn.length > 0 ? node.dependsOn.join(" · ") : t("rails.root")}
+      </td>
+      <td className="py-3 pe-3">
+        <StatusGlyph state={node.status} />
+      </td>
+      <td className="hidden py-3 pe-4 text-end type-body-sm text-ink whitespace-nowrap sm:table-cell" data-ui-number="true">
+        {display?.formattedValue ?? formatNodeValue(node, locale)}
+      </td>
+    </tr>
+  );
+});
+
+interface RailNodeButtonProps extends RailStepControlProps {
+  readonly tier: SemanticZoomTier;
   readonly relation: "selected" | "inbound" | "outbound" | "remote";
   readonly isGlowing: boolean;
   readonly nodeW: number;
@@ -1881,8 +1943,6 @@ interface RailNodeButtonProps {
   readonly display: NodeDisplayData;
   readonly outLabel: string;
   readonly valueLabel: string;
-  readonly onSelectStep: (node: RailNodeData) => void;
-  readonly onStepKeys: (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
 }
 
 const RailNodeButton = React.memo(function RailNodeButton({
@@ -4146,51 +4206,19 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-rule">
-                    {activeNodes.map((node, index) => {
-                      const active = selectedNode.id === node.id;
-                      return (
-                        <tr
-                          key={node.id}
-                          aria-selected={active}
-                          className="rail-step-row"
-                        >
-                          <td className="relative py-3 ps-4 pe-3 type-caption text-ink-2" data-ui-number="true">
-                            #{node.stepIndex}
-                          </td>
-                          <td className="min-w-0 py-1 pe-3">
-                            <button
-                              type="button"
-                              id={stepControlId(node.id)}
-                              tabIndex={active ? 0 : -1}
-                              onClick={() => selectStep(node)}
-                              onKeyDown={(ev) => onStepKeys(ev, index)}
-                              aria-pressed={active}
-                              className="min-h-11 w-full text-start hover:underline"
-                            >
-                              <span className="block type-body-sm font-medium text-ink">
-                                {nodeDisplayMap.get(node.id)?.softLabel ?? softBreakLabel(node.label)}
-                              </span>
-                              <span className="block type-caption text-ink-2 xl:hidden">
-                                {node.chain} · {t("rails.wave")} {node.wave}
-                              </span>
-                            </button>
-                          </td>
-                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
-                            {node.chain} · {t("rails.wave")} {node.wave}
-                          </td>
-                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">{node.bundleId ?? "—"}</td>
-                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
-                            {node.dependsOn.length > 0 ? node.dependsOn.join(" · ") : t("rails.root")}
-                          </td>
-                          <td className="py-3 pe-3">
-                            <StatusGlyph state={node.status} />
-                          </td>
-                          <td className="hidden py-3 pe-4 text-end type-body-sm text-ink whitespace-nowrap sm:table-cell" data-ui-number="true">
-                            {nodeDisplayMap.get(node.id)?.formattedValue ?? formatNodeValue(node, locale)}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {activeNodes.map((node, index) => (
+                      <RailStepRow
+                        key={node.id}
+                        node={node}
+                        index={index}
+                        isSelected={selectedNode.id === node.id}
+                        display={nodeDisplayMap.get(node.id)}
+                        locale={locale}
+                        t={t}
+                        onSelectStep={selectStep}
+                        onStepKeys={onStepKeys}
+                      />
+                    ))}
                   </tbody>
                 </table>
               </div>
