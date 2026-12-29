@@ -2127,9 +2127,13 @@ fn evaluate_unique_bytecodes_parallel(unique_codes: &[Bytes]) -> Option<Vec<Byte
             let spawn_count = workers.saturating_sub(1);
             let mut handles = Vec::with_capacity(spawn_count);
             for _ in 0..spawn_count {
-                handles.push(scope.spawn(run_worker));
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    handles.push(handle);
+                } else {
+                    break;
+                }
             }
-            let mut all = Vec::with_capacity(workers);
+            let mut all = Vec::with_capacity(handles.len().saturating_add(1));
             all.push(run_worker());
             for handle in handles {
                 let Ok(local) = handle.join() else {
