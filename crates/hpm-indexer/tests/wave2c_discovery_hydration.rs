@@ -3395,6 +3395,15 @@ async fn native_singleton_pages_and_pinned_delta_survive_reorg() {
     );
     assert!(!lazy.bitmaps.active_pools.contains(ekubo.0));
     assert!(lazy.needs_route_pages(ekubo));
+    // Loading a snapshot derives eligibility again. A first read is already right: this pool lacks
+    // its pages, not its liquidity, and has to stay in the liquid tier to be offered for them.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("first-read.rkyv");
+    lazy.write_rkyv_file(&path).unwrap();
+    let loaded = IndexerStore::load_snapshot_file(&path).unwrap();
+    assert!(loaded.bitmaps.liquid_tier_pools.contains(ekubo.0));
+    assert_eq!(loaded.bitmaps, lazy.bitmaps);
+    assert_eq!(loaded.csr.pool_locator, lazy.csr.pool_locator);
     hydrate_candidate_pages_for_snapshot(&client, &mut lazy, &[ekubo], &LazyPageCache::new(), 4, 0)
         .await
         .unwrap();

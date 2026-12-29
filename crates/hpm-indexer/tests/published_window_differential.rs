@@ -33,8 +33,9 @@ use hpm_indexer::{
     compute_univ4_pool_id, hydrate_pool_snapshot_with_store,
 };
 use hpm_pool_state::{
-    AddressBytes, CustodyKind, HookPolicy, PoolKindTag, PoolSnapshot, PoolVenueMeta, ShiftedFlavor,
-    SolidlyCurveKind, TokenFlags, VaultPauseState,
+    AddressBytes, CustodyKind, HookPolicy, PoolFlags, PoolId, PoolKindTag, PoolSnapshot,
+    PoolVenueMeta, ShiftedFlavor, SolidlyCurveKind, SubgraphFilterFlags, TokenFlags,
+    VaultPauseState,
 };
 use hpm_protocols::amm_registry::venues_for_pool_kind;
 use hpm_registry::ContractRegistry;
@@ -274,6 +275,53 @@ fn canonical(snapshot: &PoolSnapshot) -> Vec<u8> {
     snapshot.to_rkyv_bytes().unwrap().into_vec()
 }
 
+/// What a new data directory reads at `block`: every pool, from its contracts.
+async fn hydrate(net: &Net, client: &ErpcClient, block: B256) -> PoolSnapshot {
+    let mut state = net.state(block);
+    // An empty Pendle market is rejected.
+    state.pendle.retain(|market| market.total_pt > 0);
+    let (seeds, metas) = seeds(&state);
+    let fee_caps = seeds
+        .iter()
+        .map(|seed| (seed.fee_cap_address().unwrap(), 20_000))
+        .collect();
+    let tokens = [
+        (world::T0, CustodyKind::FungibleErc20),
+        (world::T1, CustodyKind::FungibleErc20),
+        (world::SHARE, CustodyKind::VaultShare),
+    ]
+    .map(|(address, custody_kind)| TokenSeed {
+        address,
+        decimals: 18,
+        flags: TokenFlags::NONE,
+        custody_kind,
+        base_price_hint_e18: 1_000_000_000_000_000_000,
+        hub_class: HubTokenClass::Hub,
+    });
+    let request = HydrationRequest {
+        config: HydrationConfig {
+            tick_mode: TickHydrationMode::HeaderOnly,
+            ..HydrationConfig::new(CHAIN)
+        },
+        strictness: HydrationStrictness::FailClosed,
+        tokens: &tokens,
+        pools: &seeds,
+        fee_caps: &fee_caps,
+        registry: None,
+    };
+    let header = net.header(block);
+    let report = hydrate_pool_snapshot_with_store(client, &header, &request, None, Some(&metas))
+        .await
+        .unwrap();
+    assert_eq!(
+        report.hydrated_pools,
+        seeds.len(),
+        "{:?}",
+        report.rejected_pools
+    );
+    Arc::unwrap_or_clone(report.snapshot)
+}
+
 struct Fixture {
     net: Arc<Net>,
     client: ClientHandle,
@@ -289,58 +337,18 @@ struct Fixture {
 
 impl Fixture {
     async fn new(seed: u64, logged: u64, pinned: u64) -> Self {
-        Self::with_state(State::genesis(&mut Rng::new(seed), logged, pinned)).await
+        let mut state = State::genesis(&mut Rng::new(seed), logged, pinned);
+        // In every other history, pools are emptied, refilled and created empty.
+        state.drain_percent = seed % 2 * 15;
+        Self::with_state(state).await
     }
 
     async fn with_state(state: State) -> Self {
-        let (seeds, metas) = seeds(&state);
         let (net, genesis) = Net::new(state);
         net.set_head(genesis);
         let client = net.client().await;
-        let fee_caps = seeds
-            .iter()
-            .map(|seed| (seed.fee_cap_address().unwrap(), 20_000))
-            .collect();
-        let tokens = [
-            (world::T0, CustodyKind::FungibleErc20),
-            (world::T1, CustodyKind::FungibleErc20),
-            (world::SHARE, CustodyKind::VaultShare),
-        ]
-        .map(|(address, custody_kind)| TokenSeed {
-            address,
-            decimals: 18,
-            flags: TokenFlags::NONE,
-            custody_kind,
-            base_price_hint_e18: 1_000_000_000_000_000_000,
-            hub_class: HubTokenClass::Hub,
-        });
-        let request = HydrationRequest {
-            config: HydrationConfig {
-                tick_mode: TickHydrationMode::HeaderOnly,
-                ..HydrationConfig::new(CHAIN)
-            },
-            strictness: HydrationStrictness::FailClosed,
-            tokens: &tokens,
-            pools: &seeds,
-            fee_caps: &fee_caps,
-            registry: None,
-        };
-        let report = hydrate_pool_snapshot_with_store(
-            &client,
-            &net.header(genesis),
-            &request,
-            None,
-            Some(&metas),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            report.hydrated_pools,
-            seeds.len(),
-            "{:?}",
-            report.rejected_pools
-        );
-        let initial = Arc::unwrap_or_clone(report.snapshot);
+        let (seeds, _) = seeds(&net.state(genesis));
+        let initial = hydrate(&net, &client, genesis).await;
         let reference = HashMap::from([(genesis, canonical(&initial))]);
         Self {
             net,
@@ -739,10 +747,12 @@ fn assert_matches_chain(snapshot: &PoolSnapshot, state: &State) {
     }
 }
 
-/// Whether each pool of [`State::liquid_pools`] is switched on in `snapshot`.
-fn switches(snapshot: &PoolSnapshot, state: &State) -> BTreeMap<Address, bool> {
+fn pool_ids(snapshot: &PoolSnapshot) -> HashMap<Address, PoolId> {
     let mut ids = HashMap::new();
     for (addresses, pools) in [
+        (&snapshot.uni_v2.addresses, &snapshot.uni_v2.pool_ids),
+        (&snapshot.uni_v3.addresses, &snapshot.uni_v3.pool_ids),
+        (&snapshot.pendle.addresses, &snapshot.pendle.pool_ids),
         (&snapshot.aero_v2.addresses, &snapshot.aero_v2.pool_ids),
         (&snapshot.aero_cl.addresses, &snapshot.aero_cl.pool_ids),
         (&snapshot.curve_ng.addresses, &snapshot.curve_ng.pool_ids),
@@ -765,6 +775,12 @@ fn switches(snapshot: &PoolSnapshot, state: &State) -> BTreeMap<Address, bool> {
         keys.map(|key| world::v4_key(compute_univ4_pool_id(key).unwrap()))
             .zip(v4.clmm.pool_ids.iter().copied()),
     );
+    ids
+}
+
+/// Whether each pool of [`State::liquid_pools`] is switched on in `snapshot`.
+fn switches(snapshot: &PoolSnapshot, state: &State) -> BTreeMap<Address, bool> {
+    let ids = pool_ids(snapshot);
     let is_on = |pool: &Address| snapshot.bitmaps.active_pools.contains(ids[pool].0);
     state
         .liquid_pools()
@@ -813,6 +829,17 @@ fn random_histories_end_on_the_per_block_snapshot_at_every_tick() {
                 );
                 fixture.assert_reference(&report.snapshot, &context);
                 fixture.assert_reference(&expected.snapshot, &context);
+                let fresh = hydrate(
+                    &fixture.net,
+                    &fixture.client,
+                    chain[usize::try_from(tip - BASE_BLOCK - 1).unwrap()],
+                )
+                .await;
+                assert_eq!(
+                    eligibility(&report.snapshot),
+                    eligibility(&fresh),
+                    "{context}"
+                );
                 assert_eq!(node.discovery(), per_block.discovery(), "{context}");
                 node = fixture.assert_durable(node, &context);
                 per_block = per_block.reopen();
@@ -893,7 +920,12 @@ impl Tick {
         let report = node.sync(client, self.target()).await.unwrap();
         assert_eq!(report.snapshot.header.block_hash.to_b256(), self.tip);
         self.fixture.assert_reference(&report.snapshot, context);
-        assert_eq!(node.discovery(), self.discovery, "{context}");
+        // After a failed read, a new pool may start from a later block than it did in the reference.
+        assert_eq!(
+            without_first_fee(&node.discovery()),
+            without_first_fee(&self.discovery),
+            "{context}"
+        );
         self.fixture.assert_durable(node, context);
     }
 
@@ -1085,7 +1117,8 @@ fn cancelling_at_any_request_publishes_nothing_stale_and_the_next_tick_recovers(
 fn a_reorg_at_any_offset_ends_on_the_per_block_snapshot() {
     for seed in cases(1) {
         let (mut fixture, genesis, old) = block_on_local(async {
-            let mut fixture = Fixture::new(300 + seed, 1, 1).await;
+            // An odd seed, so that pools are drained and funded below, at and above the fork.
+            let mut fixture = Fixture::new(301 + 2 * seed, 1, 1).await;
             let genesis = fixture.genesis;
             let old = fixture.extend_recording_ancestors(genesis, 11, 0, 20).await;
             (fixture, genesis, old)
@@ -1580,6 +1613,83 @@ async fn check_drained_and_unreadable_pools(seed: u64) -> [u32; 3] {
     [empty, unreadable, read_again]
 }
 
+/// Per pool: whether a default route request may use it, and whether its `ACTIVE` flag is set. Pools
+/// that are out by both are left out, because a new data directory does not read all of them.
+fn eligibility(snapshot: &PoolSnapshot) -> BTreeMap<Address, (PoolKindTag, bool, bool)> {
+    let on = (snapshot.bitmaps).eligible_pools(u16::MAX, SubgraphFilterFlags::DEFAULT_ROUTING);
+    pool_ids(snapshot)
+        .into_iter()
+        .map(|(address, pool)| {
+            let locator = snapshot.csr.locator(pool).unwrap();
+            let flag = locator.flags.contains(PoolFlags::ACTIVE);
+            (address, (locator.protocol_tag, on.contains(pool.0), flag))
+        })
+        .filter(|(_, (_, is_routed, flag))| *is_routed || *flag)
+        .collect()
+}
+
+/// Pools that were empty when they were first read are routed once they are funded, and no longer
+/// once they are empty again, exactly like in a data directory that starts at that block.
+#[tokio::test]
+async fn a_pool_that_is_funded_after_its_first_read_is_routed() {
+    for (mode, cadence) in [
+        (EveryBlock, 32),
+        (PublishedBlockOnly, 32),
+        (PublishedBlockOnly, 64),
+    ] {
+        let mut state = State::genesis(&mut Rng::new(1), 1, 1);
+        state.empty_pools();
+        // Every block funds all empty pools and empties all others.
+        state.drain_percent = 100;
+        let fixture = Fixture::with_state(state).await;
+        let mut node = Node::new(&fixture, mode, cadence);
+        assert_eq!(eligibility(&node.active()), BTreeMap::new());
+        let chain = fixture.net.mine(fixture.genesis, 8, 0, 0);
+        fixture.net.set_head(*chain.last().unwrap());
+        for (index, on) in [(0, true), (3, false), (6, true), (7, false)] {
+            let expected = hydrate(&fixture.net, &fixture.client, chain[index]).await;
+            let target = fixture.number(chain[index]);
+            let report = node.sync(&fixture.client, target).await.unwrap();
+            let expected = eligibility(&expected);
+            assert!((expected.values()).all(|pool| pool.1 == on), "{expected:?}");
+            let context = format!("{mode:?}, block {target}");
+            assert_eq!(eligibility(&report.snapshot), expected, "{context}");
+            node = node.reopen();
+            let context = format!("{context}, reopened");
+            assert_eq!(eligibility(&node.active()), expected, "{context}");
+        }
+    }
+}
+
+/// Older versions only set the `ACTIVE` flag and the liquid tier at the first read. Opening such a
+/// data directory puts them right, without a request.
+#[tokio::test]
+async fn marks_that_an_older_version_left_are_put_right() {
+    let mut fixture = Fixture::new(2, 1, 1).await;
+    let expected = eligibility(&fixture.initial);
+    let routed = fixture.initial.bitmaps.liquid_tier_pools.clone();
+    for pool in &routed {
+        let index = usize::try_from(pool).unwrap();
+        let flags = &mut fixture.initial.csr.pool_locator[index].flags;
+        *flags = PoolFlags::new(flags.bits() & !PoolFlags::ACTIVE);
+    }
+    fixture.initial.bitmaps.liquid_tier_pools.clear();
+    let log_only = [
+        &fixture.initial.uni_v2.pool_ids,
+        &fixture.initial.uni_v3.pool_ids,
+        &fixture.initial.pendle.pool_ids,
+    ];
+    for pool in log_only.into_iter().flatten() {
+        fixture.initial.bitmaps.active_pools.remove(pool.0);
+    }
+    let node = Node::new(&fixture, PublishedBlockOnly, 64);
+    assert_eq!(eligibility(&node.active()), BTreeMap::new());
+    let requests = fixture.net.requests();
+    let node = node.reopen();
+    assert_eq!(eligibility(&node.active()), expected);
+    assert_eq!(fixture.net.requests(), requests);
+}
+
 /// One unreadable block must not hold up a worker that is far behind while the target moves on,
 /// even if the plan ends the first window at that block every time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1697,9 +1807,8 @@ fn before_two_curve_blocks(fixture: &Fixture) -> u64 {
 }
 
 /// A block that creates a pool may be unreadable too. The pool then starts from a later block of the
-/// same window. What is published and recorded is the same, except for the few things that are only
-/// ever set at a pool's first read: the first `AeroV2` fee in the discovery records and, for a pool
-/// that is empty at one of the two blocks (none here), its `ACTIVE` flag and liquid tier.
+/// same window. What is published and recorded is the same, except for what is only ever set at a
+/// pool's first read: the first `AeroV2` fee in the discovery records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_block_that_creates_pools_does_not_stall_a_catch_up() {
     let mut kinds = BTreeSet::new();
@@ -1755,7 +1864,7 @@ async fn an_unreadable_block_that_creates_pools_does_not_stall_a_catch_up() {
             }
         }
     }
-    for kind in ["UniV2", "AeroV2", "CurveNg", "Pendle"] {
+    for kind in ["UniV2", "UniV3", "AeroV2", "CurveNg", "Pendle"] {
         assert!(kinds.contains(kind), "no {kind} in {kinds:?}");
     }
 }

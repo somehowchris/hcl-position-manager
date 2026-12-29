@@ -42,6 +42,7 @@ mod published_window;
 
 use crate::abi_ext::{balancer_ext, curve_ng_ext, pendle_ext, univ3_ext};
 use crate::error::IndexerError;
+use crate::hydration::eligibility::{settle_all_eligibility, settle_eligibility};
 use crate::hydration::{
     BalancerVaultBinding, BytecodeCheckPolicy, DEFAULT_ACTIVE_TICK_WINDOW_WORDS, ExtendedPoolDelta,
     HubTokenClass, HydrationConfig, HydrationRequest, HydrationStrictness, PoolSeed,
@@ -1166,6 +1167,7 @@ impl<'a> DeltaSyncEngine<'a> {
             )?;
         #[cfg(test)]
         self.store.storage_step()?;
+        settle_all_eligibility(working);
 
         // Update `latest-chain-{cid}.rkyv` immediately after rollback AND purge reorged
         // history/timestamp/checkpoint/watermark caches from `ancestor_block + 1`!
@@ -2592,8 +2594,10 @@ fn apply_block(
     working.header.parent_hash = B256Bytes::from(header.parent_hash);
     working.header.state_root = B256Bytes::from(header.state_root);
     working.header.timestamp = header.timestamp;
+    let touched = collect_touched_pool_ids(working, delta, aux);
+    let refreshed = aux.extended_pool_deltas.iter().map(ExtendedPoolDelta::pool);
+    settle_eligibility(working, touched.iter().copied().chain(refreshed));
     if aux.clmm_tick_net_deltas.is_empty() && aux.extended_pool_deltas.is_empty() {
-        let touched = collect_touched_pool_ids(working, delta, aux);
         working.validate_incremental_reserve_mutation(&touched)?;
     } else {
         working.validate_invariants()?;
@@ -7746,7 +7750,7 @@ fn apply_structural_swap_forward(
     // The swap that closes a `PublishedBlockOnly` window starts from the window's base block, and the
     // rows in between change nothing: there `working` must equal the base in every table.
     let continues_base = working.header.block_number > pre_snap.header.block_number
-        && snapshot_tables_equal(working, &pre_snap);
+        && matches_archive(working, &pre_snap);
     if !continues_base
         && (working.header.block_number != pre_snap.header.block_number
             || working.header.block_hash != pre_snap.header.block_hash)
@@ -7786,7 +7790,7 @@ fn apply_structural_swap_reverse(
             )),
         ));
     }
-    if !snapshot_tables_equal(working, &post_snap) {
+    if !matches_archive(working, &post_snap) {
         return Err(IndexerError::PoolState(
             hpm_pool_state::PoolStateError::JournalIntegrity(format!(
                 "structural swap post-state mismatch rolling back block {}",
@@ -8008,6 +8012,19 @@ struct LiveFactoryHydrationResult {
     hydrated_pool_seeds: Vec<PoolSeed>,
     new_watch_addresses: Vec<Address>,
     unhydrated_factories: BTreeSet<Address>,
+}
+
+/// Whether `working` has the tables of an archived snapshot, whose `ACTIVE` flags it takes over.
+///
+/// The flag follows from the rest of the state. Rollback and replay derive it once, after their last
+/// row, and older versions archived the value of a pool's first read, so it may differ here.
+fn matches_archive(working: &mut PoolSnapshot, archive: &PoolSnapshot) -> bool {
+    let archived = archive.csr.pool_locator.iter();
+    for (locator, archived) in working.csr.pool_locator.iter_mut().zip(archived) {
+        let others = locator.flags.bits() & !PoolFlags::ACTIVE;
+        locator.flags = PoolFlags::new(others | (archived.flags.bits() & PoolFlags::ACTIVE));
+    }
+    snapshot_tables_equal(working, archive)
 }
 
 fn snapshot_tables_equal(lhs: &PoolSnapshot, rhs: &PoolSnapshot) -> bool {
@@ -12164,6 +12181,59 @@ mod pipeline_batch_tests {
         assert_eq!(rec.unwound_blocks, 5);
         assert_eq!(reorg_rep.synced_to_block, 1_001);
         assert_eq!(reorg_rep.snapshot.uni_v2.addresses.len(), 1);
+    }
+
+    /// Older versions archived the `ACTIVE` flag of a pool's first read around a block that creates
+    /// pools. Such a row can still be unwound and replayed. Any other difference is refused.
+    #[test]
+    fn an_archived_active_flag_does_not_block_a_rollback_or_a_replay() {
+        let blk0 = TestBlock {
+            number: 1_000,
+            hash: keccak256(b"flag_1000"),
+            parent_hash: keccak256(b"flag_999"),
+            timestamp: 1_750_000_000,
+        };
+        let (pre, _) = build_five_family_snapshot(&blk0);
+        let mut post = pre.clone();
+        post.header.block_number = 1_001;
+        post.header.parent_hash = pre.header.block_hash;
+        post.header.block_hash = B256Bytes::from(keccak256(b"flag_1001"));
+        post.uni_v2.reserve0[0] += 1;
+        let stale = |snapshot: &PoolSnapshot| {
+            let mut snapshot = snapshot.clone();
+            let flags = &mut snapshot.csr.pool_locator[0].flags;
+            *flags = PoolFlags::new(flags.bits() ^ PoolFlags::ACTIVE);
+            snapshot.to_rkyv_bytes().unwrap().into_vec()
+        };
+        let swap = StructuralSnapshotSwap {
+            pre_block_snapshot_rkyv: stale(&pre),
+            post_block_snapshot_rkyv: stale(&post),
+        };
+        let aux = ReversibleAuxiliaryDelta {
+            block_number: 1_001,
+            block_hash: post.header.block_hash,
+            aero_v2_deltas: Vec::new(),
+            erc4626_deltas: Vec::new(),
+            clmm_tick_net_deltas: Vec::new(),
+            curve_ng_deltas: Vec::new(),
+            balancer_deltas: Vec::new(),
+            pendle_deltas: Vec::new(),
+            extended_pool_deltas: Vec::new(),
+            structural_swap: None,
+        };
+
+        let mut working = post.clone();
+        apply_structural_swap_reverse(&mut working, &aux, &swap).unwrap();
+        settle_all_eligibility(&mut working);
+        assert_eq!(working.csr, pre.csr);
+        // As after a window that recorded one row for all of its blocks.
+        working.header.block_number = 1_002;
+        apply_structural_swap_forward(&mut working, &aux, &swap).unwrap();
+        settle_all_eligibility(&mut working);
+        assert_eq!(working.csr, post.csr);
+
+        working.uni_v2.reserve0[0] += 1;
+        apply_structural_swap_reverse(&mut working, &aux, &swap).unwrap_err();
     }
 
     #[test]

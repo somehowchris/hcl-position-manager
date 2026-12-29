@@ -35,6 +35,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::IndexerError;
 use crate::hydration::ExtendedPoolDelta;
+use crate::hydration::eligibility::settle_all_eligibility;
 use crate::hydration::{BalancerVaultBinding, HubTokenClass, PoolSeed, TokenSeed};
 
 /// `(chain_id, block_number) -> rkyv CachedHeaderRecord` for archive binary-search reuse.
@@ -2758,7 +2759,10 @@ impl IndexerStore {
     /// Returns [`IndexerError::PoolState`] on I/O, alignment, or invariant validation failure.
     pub fn load_snapshot_file(path: &Path) -> Result<PoolSnapshot, IndexerError> {
         let aligned = PoolSnapshot::read_aligned_file(path)?;
-        Ok(PoolSnapshot::from_rkyv_bytes(aligned.as_slice())?)
+        let mut snapshot = PoolSnapshot::from_rkyv_bytes(aligned.as_slice())?;
+        // Older versions never updated all marks, and a rollback writes its file before it does.
+        settle_all_eligibility(&mut snapshot);
+        Ok(snapshot)
     }
 
     /// Persists a fetched archive [`SnapshotHeader`] into the strictly ephemeral RPC-reconstructible
@@ -5486,6 +5490,7 @@ impl IndexerStore {
         working.header.parent_hash = final_hdr.parent_hash;
         working.header.state_root = final_hdr.state_root;
         working.header.timestamp = final_hdr.timestamp;
+        settle_all_eligibility(&mut working);
         if !last_block_fully_validated {
             working.validate_invariants()?;
         }
