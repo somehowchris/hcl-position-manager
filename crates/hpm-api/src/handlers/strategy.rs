@@ -40,7 +40,7 @@ use hpm_flow::{
 use hpm_hcl::{
     CompileMode, CompiledCallArgValue, CompiledProgram, RenderTheme, compile_str, render_envelope,
 };
-use hpm_indexer::history::fetch_canonical_block_pricing;
+use hpm_indexer::history::SIMULATION_PRICING_TIMEOUT;
 use hpm_lowering::{
     ArgMutability, AtomicityRequirement, CallArg, CallArgRole, CallFailureMode, CallKind,
     CallerContextRequirement, CodehashCheck, LoweringCall, LoweringPolicy, LoweringRequest,
@@ -50,6 +50,7 @@ use hpm_registry::ContractRegistry;
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, PinnedGasQuote, SnapshotHeader,
 };
+use hpm_runtime::simulation_prices::{SimulationPrices, fetch_simulation_prices};
 use hpm_runtime::{
     HpmRuntime, LowerAndSimulateRequest, PlanAndRouteRequest, PlanInput, SimulationContextInput,
 };
@@ -64,9 +65,9 @@ use url::Url;
 
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
-    ClaimGraphSummaryDto, CompileRequest, CompileResponse, DiagnosticEnvelopeDto, DiffRequest,
-    DiffResponse, DualValuationDto, ExecuteRequest, ExecuteUnsignedResponse, GuardPinReceiptDto,
-    LatestReviewResponse, ObservedPositionInput, PlanApiResponse, PlanRequest,
+    AnomalyAlertDto, ClaimGraphSummaryDto, CompileRequest, CompileResponse, DiagnosticEnvelopeDto,
+    DiffRequest, DiffResponse, DualValuationDto, ExecuteRequest, ExecuteUnsignedResponse,
+    GuardPinReceiptDto, LatestReviewResponse, ObservedPositionInput, PlanApiResponse, PlanRequest,
     PositionDiffEntryDto, SimulateRequest, SimulateResponse, SimulationCertificateDto,
     SimulationReportDto, UnsignedEip1559TxDto, parse_chain_param, parse_execution_target_label,
 };
@@ -1431,7 +1432,8 @@ pub async fn post_simulate(
         // AaveV3Oracle quotes fetched at the pinned block (`sim_env.canonical_prices`). NEVER assign
         // arbitrary tracked ERC-20 targets a fabricated `1:1` price in base currency!
         let weth_for_chain = canonical_weth_for_chain(prep.sim_chain);
-        let mut asset_prices = sim_env.canonical_prices;
+        let prices_unanswered = sim_env.canonical_prices.unanswered;
+        let mut asset_prices = sim_env.canonical_prices.by_asset;
         let _ = asset_prices.insert(prep.base_currency, AssetBasePrice::one());
         if prep.base_currency == AssetId::erc20(prep.sim_chain, weth_for_chain) {
             let _ = asset_prices
@@ -1607,6 +1609,18 @@ pub async fn post_simulate(
                     },
                 ))
                 .map_err(runtime_error)?;
+            if prices_unanswered && validated.winner.is_none() {
+                return Err(ApiError::ServiceUnavailable {
+                    diag_code: DiagCode::E6002,
+                    title: "Oracle Prices Not Answered",
+                    detail: format!(
+                        "no route could be validated. {}",
+                        unanswered_prices_note()
+                    ),
+                    instance: String::from(instance.as_str()),
+                    trace_id: String::from(trace_id.as_str()),
+                });
+            }
             validated
                 .into_winner(&mut planned.plan, now_secs)
                 .map_err(runtime_error)?
@@ -1728,7 +1742,10 @@ pub async fn post_simulate(
             .certificate
             .as_ref()
             .map(SimulationCertificateDto::from_domain);
-        let report_dto = SimulationReportDto::from_domain(&sim_out.simulation.report);
+        let mut report_dto = SimulationReportDto::from_domain(&sim_out.simulation.report);
+        if prices_unanswered {
+            mark_unanswered_prices(&mut report_dto.risk_alerts);
+        }
         let claim_graph_dto = sim_out.nav_summary.as_ref().map_or_else(
             || {
                 let observed_mark = dual_val_dto.onchain_mark_base.as_deref().unwrap_or("0");
@@ -3359,7 +3376,7 @@ struct FetchedLiveRpcData {
     fee_settlement_addrs: BTreeSet<Address>,
     has_base_oracle: bool,
     guard_matches_onchain: bool,
-    canonical_prices: BTreeMap<AssetId, AssetBasePrice>,
+    canonical_prices: SimulationPrices,
     gas_quote_res: Option<Result<PinnedGasQuote, hpm_rpc::RpcError>>,
 }
 
@@ -3371,10 +3388,33 @@ struct PreparedSimEnv {
     sealed_code_pins: Vec<SealedCodePin>,
     guard_code_checks: Vec<CodehashCheck>,
     base_l1_fee_config: BaseL1FeeConfig,
-    canonical_prices: BTreeMap<AssetId, AssetBasePrice>,
+    canonical_prices: SimulationPrices,
     gas_quote: Option<PinnedGasQuote>,
     simulation_mode: &'static str,
     guard_verified_onchain: bool,
+}
+
+/// Says that a missing price is the RPC's silence, not a missing oracle.
+fn unanswered_prices_note() -> String {
+    format!(
+        "The oracle prices could not be read: the RPC gave no usable answer within {}s. This does not mean that the asset has no oracle. Repeat the simulation.",
+        SIMULATION_PRICING_TIMEOUT.as_secs()
+    )
+}
+
+fn mark_unanswered_prices(alerts: &mut [AnomalyAlertDto]) {
+    for alert in alerts {
+        if !alert.alert_id.starts_with("E5010-UNPRICED") {
+            continue;
+        }
+        alert.summary = format!("{}. {}", alert.summary, unanswered_prices_note());
+        if let Some(details) = alert.details.as_object_mut() {
+            let _ = details.insert(
+                String::from("price_read"),
+                serde_json::Value::from("unanswered"),
+            );
+        }
+    }
 }
 
 fn map_core_account_fetch_error(
@@ -3598,8 +3638,8 @@ async fn fetch_live_sim_rpc_data(
         async {
             // Fetch verified canonical-block onchain AaveV3Oracle prices at `live_header` (`B1`).
             // Unpriced tokens are strictly omitted so REVM leaves them honestly `Known::Unknown`.
-            Ok::<BTreeMap<AssetId, AssetBasePrice>, ApiError>(
-                fetch_pinned_block_asset_prices(
+            Ok::<SimulationPrices, ApiError>(
+                fetch_simulation_prices(
                     erpc,
                     params.registry,
                     live_header,
@@ -5054,65 +5094,6 @@ swap "seed_swap" {
     }
 }
 
-async fn fetch_pinned_block_asset_prices(
-    erpc: &ErpcClient,
-    registry: &ContractRegistry,
-    header: SnapshotHeader,
-    base_currency: AssetId,
-    base_decimals: u8,
-) -> BTreeMap<AssetId, AssetBasePrice> {
-    let report = match fetch_canonical_block_pricing(
-        erpc,
-        registry,
-        &[header],
-        base_currency,
-        base_decimals,
-    )
-    .await
-    {
-        Ok(report) => report,
-        Err(error) => {
-            let error = error.to_string();
-            tracing::warn!(block = header.block_number, error = %hpm_rpc::excerpt(&error), "simulating without oracle prices");
-            return BTreeMap::new();
-        }
-    };
-    let wad = U256::from(1_000_000_000_000_000_000u128);
-    let mut prices = BTreeMap::new();
-    for (&(blk, token_addr), price_known) in &report.table.by_block_and_token {
-        if blk == header.block_number
-            && let Known::Known(quote) = price_known
-            && let Some(token_unit) = U256::from(10u64).checked_pow(U256::from(quote.decimals))
-            && let Some(den) = token_unit.checked_mul(wad)
-            && !den.is_zero()
-            && !quote.price_base_e18.is_zero()
-        {
-            let _ = prices.insert(
-                AssetId::erc20(header.chain, token_addr),
-                AssetBasePrice {
-                    num: quote.price_base_e18,
-                    den,
-                },
-            );
-        }
-    }
-    if let Some(Known::Known(native_quote)) = report.table.native_by_block.get(&header.block_number)
-        && let Some(native_unit) = U256::from(10u64).checked_pow(U256::from(native_quote.decimals))
-        && let Some(den) = native_unit.checked_mul(wad)
-        && !den.is_zero()
-        && !native_quote.price_base_e18.is_zero()
-    {
-        let _ = prices.insert(
-            AssetId::native(header.chain),
-            AssetBasePrice {
-                num: native_quote.price_base_e18,
-                den,
-            },
-        );
-    }
-    prices
-}
-
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -5127,7 +5108,7 @@ fn assemble_live_fork_env(
     prefetch_accounts: BTreeMap<Address, FetchedAccountState>,
     fee_settlement_addrs: &BTreeSet<Address>,
     base_l1_fee_config: BaseL1FeeConfig,
-    canonical_prices: BTreeMap<AssetId, AssetBasePrice>,
+    canonical_prices: SimulationPrices,
     gas_quote: Option<PinnedGasQuote>,
 ) -> Result<PreparedSimEnv, ApiError> {
     let mut verified_codehashes = BTreeMap::new();
@@ -5285,7 +5266,7 @@ fn assemble_live_fallback_offline_env(
     live_nonce: u64,
     mc3_code: &[u8],
     fetched_targets: &mut BTreeMap<Address, Vec<u8>>,
-    canonical_prices: BTreeMap<AssetId, AssetBasePrice>,
+    canonical_prices: SimulationPrices,
 ) -> Result<PreparedSimEnv, ApiError> {
     // Live guard not deployed onchain (or Multicall3 / target missing bytecode):
     // execute strictly as non-signable `offline_witness` (NEVER cached for POST /v1/execute!).
@@ -5445,7 +5426,7 @@ fn prepare_offline_witness_env(params: &SimEnvParams<'_>) -> Result<PreparedSimE
         base_l1_fee_config: BaseL1FeeConfig::realistic_offline_post_jovian(
             offline_header.block_number,
         ),
-        canonical_prices: BTreeMap::new(),
+        canonical_prices: SimulationPrices::default(),
         gas_quote: None,
         simulation_mode: "offline_witness",
         guard_verified_onchain: false,
@@ -7468,7 +7449,7 @@ output "o9" { value = input.chunk }
                 expectedHash: hash,
             });
         }
-        let seq_prices = fetch_pinned_block_asset_prices(
+        let seq_prices = fetch_simulation_prices(
             &seq_erpc,
             state.runtime().registry(),
             seq_header,
@@ -7499,7 +7480,7 @@ output "o9" { value = input.chunk }
             .base_fee_per_gas
             .saturating_mul(2)
             .saturating_add(max_priority);
-        let mut asset_prices = seq_prices;
+        let mut asset_prices = seq_prices.by_asset;
         asset_prices.insert(prep.base_currency, AssetBasePrice::one());
         let mut allowed_recipients = BTreeSet::new();
         allowed_recipients.insert(prep.sender);
@@ -7679,7 +7660,7 @@ output "o9" { value = input.chunk }
             BTreeMap::new(),
             &empty_set,
             BaseL1FeeConfig::realistic_offline_post_jovian(seq_header.block_number),
-            BTreeMap::new(),
+            SimulationPrices::default(),
             None,
         );
         assert!(

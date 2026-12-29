@@ -80,7 +80,8 @@ async function parseErrorResult(res: Response): Promise<ApiResult<never>> {
   }
   return {
     ok: false,
-    offline: res.status === 503 || code === "HPM-API-OFFLINE",
+    // The API has its own 503s (no answer from the RPC in time); only the proxy says "offline".
+    offline: code === "HPM-API-OFFLINE",
     status: res.status,
     code,
     title,

@@ -734,7 +734,7 @@ pub async fn get_saga_by_id(
         (status = 200, description = "Historical wallet analytics + CSV/JSON reconciliation export", body = AnalyzeResponse),
         (status = 400, description = "Invalid wallet address, chain, or time window", body = ProblemDetailsDto),
         (status = 422, description = "Historical reconstruction produced no checkpoints", body = ProblemDetailsDto),
-        (status = 503, description = "eRPC or IndexerStore unavailable", body = ProblemDetailsDto),
+        (status = 503, description = "eRPC or IndexerStore unavailable, or no result within the N seconds of the header `Prefer: wait=N`. The analysis can then keep running as after a 504.", body = ProblemDetailsDto),
         (status = 504, description = "Request exceeded configured request_timeout_secs, for example because the RPC node did not answer in time, or its analysis ran for 1 hour. After a request timeout the analysis can keep running: repeat the identical request with the same X-HPM-Session token to wait for it again, or to get its result within 2 minutes after it finished. It stops once no request has waited for it for 2 minutes. Requests without a token, or beyond the limit on parallel analyses, start over.", body = ProblemDetailsDto, content_type = "application/problem+json")
     )
 )]

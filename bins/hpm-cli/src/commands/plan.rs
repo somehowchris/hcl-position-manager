@@ -21,7 +21,7 @@ use hpm_domain::{
 use hpm_execution_ir::{IrOp, SealedCodePin, SealedProxyExpectation};
 use hpm_hcl::{CompileMode, CompiledProgram, compile_source, render_envelope};
 use hpm_indexer::IndexerStore;
-use hpm_indexer::history::fetch_canonical_block_pricing;
+use hpm_indexer::history::SIMULATION_PRICING_TIMEOUT;
 use hpm_lowering::{
     AtomicityRequirement, CallFailureMode, CallKind, CallerContextRequirement, LoweringCall,
     LoweringPolicy, LoweringRequest, PostConditionGuardPolicy, ReturnCaptureMode,
@@ -33,6 +33,7 @@ use hpm_lowering::{
     SwapOutputFloor, SwapVenueEncoding,
 };
 use hpm_pool_state::PoolSnapshot;
+use hpm_runtime::simulation_prices::{SimulationPrices, fetch_simulation_prices};
 
 use hpm_routing::{
     ExternalQuoteComparison, ExternalQuoteOptIn, ExternalQuoteSubmission, RevmVerificationState,
@@ -358,7 +359,10 @@ pub async fn run(
             erpc.fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
                 .await?
         };
-        let result = Box::pin(validate_plan_routes(ValidatePlanRoutes {
+        let ValidatedPlanRoutes {
+            output: result,
+            prices_unanswered,
+        } = Box::pin(validate_plan_routes(ValidatePlanRoutes {
             args,
             program: &program,
             runtime: &runtime,
@@ -377,10 +381,7 @@ pub async fn run(
         if result.winner.is_none()
             && (result.cow_netting.is_empty() || !result.routing.trades.is_empty())
         {
-            return Err(CliError::policy_blocked(format!(
-                "all routed finalists failed validation: {:?}",
-                result.validations
-            )));
+            return Err(no_valid_route_error(&result.validations, prices_unanswered));
         }
         planned.route = result.legacy_route();
         Some(result)
@@ -520,13 +521,30 @@ struct ValidatePlanRoutes<'a> {
     plan_id: hpm_domain::PlanId,
 }
 
+fn no_valid_route_error(validations: &impl core::fmt::Debug, prices_unanswered: bool) -> CliError {
+    if prices_unanswered {
+        return CliError::rpc_or_index(format!(
+            "no route passed validation, and the oracle prices could not be read: the RPC gave no usable answer within {}s. This does not mean that the assets have no oracle. Run the command again: {validations:?}",
+            SIMULATION_PRICING_TIMEOUT.as_secs(),
+        ));
+    }
+    CliError::policy_blocked(format!(
+        "all routed finalists failed validation: {validations:?}"
+    ))
+}
+
+struct ValidatedPlanRoutes {
+    output: hpm_runtime::RouteValidationOutput,
+    prices_unanswered: bool,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "initializes pinned execution and routing metadata"
 )]
 async fn validate_plan_routes(
     ctx: ValidatePlanRoutes<'_>,
-) -> Result<hpm_runtime::RouteValidationOutput, CliError> {
+) -> Result<ValidatedPlanRoutes, CliError> {
     let chain = ctx.header.chain;
     let executor = ctx.args.execution.executor.unwrap_or(ctx.sender);
     let guard = ctx
@@ -561,6 +579,10 @@ async fn validate_plan_routes(
         ),
     );
     let nonce = nonce_res?;
+    let SimulationPrices {
+        by_asset: asset_prices,
+        unanswered: prices_unanswered,
+    } = asset_prices;
     let lowering = LoweringRequest {
         bundle_id: ctx.bundle.map_or(0, |bundle| bundle.bundle_id),
         program_id: ctx.program.program_id,
@@ -624,7 +646,7 @@ async fn validate_plan_routes(
         expected_outputs: Vec::new(),
         max_call_frames: None,
     };
-    Ok(ctx
+    let output = ctx
         .runtime
         .validate_live_routes(hpm_runtime::LiveRouteRequest {
             program: ctx.program,
@@ -642,7 +664,11 @@ async fn validate_plan_routes(
             simulation: &simulation,
             limit: ctx.args.execution.finalist_limit()?,
         })
-        .await?)
+        .await?;
+    Ok(ValidatedPlanRoutes {
+        output,
+        prices_unanswered,
+    })
 }
 
 struct OneInchCompareCtx<'a> {
@@ -1017,7 +1043,7 @@ pub(crate) async fn fetch_compare_one_inch_pinned_context(
         erpc.get_transaction_count_pinned(&header, sender),
         erpc.fetch_pinned_gas_quote(&header),
         async {
-            Ok::<BTreeMap<AssetId, AssetBasePrice>, hpm_rpc::RpcError>(
+            Ok::<SimulationPrices, hpm_rpc::RpcError>(
                 fetch_pinned_block_asset_prices(
                     erpc,
                     contracts,
@@ -1044,79 +1070,33 @@ pub(crate) async fn fetch_compare_one_inch_pinned_context(
         router_codehash,
         nonce,
         gas_quote,
-        asset_prices,
+        asset_prices: asset_prices.by_asset,
     })
 }
 
+/// Oracle prices at `header` plus the identities that need no oracle (base currency, ETH/WETH).
 async fn fetch_pinned_block_asset_prices(
     erpc: &hpm_rpc::ErpcClient,
     registry: &hpm_registry::ContractRegistry,
     header: hpm_rpc::SnapshotHeader,
     base_currency: AssetId,
     base_decimals: u8,
-) -> BTreeMap<AssetId, AssetBasePrice> {
-    let report = match fetch_canonical_block_pricing(
-        erpc,
-        registry,
-        &[header],
-        base_currency,
-        base_decimals,
-    )
-    .await
-    {
-        Ok(report) => report,
-        Err(error) => {
-            let error = error.to_string();
-            tracing::warn!(block = header.block_number, error = %hpm_rpc::excerpt(&error), "simulating without oracle prices");
-            return BTreeMap::new();
-        }
-    };
-    let wad = U256::from(1_000_000_000_000_000_000u128);
-    let mut prices = BTreeMap::new();
-    for (&(blk, token_addr), price_known) in &report.table.by_block_and_token {
-        if blk != header.block_number {
-            continue;
-        }
-        let Known::Known(quote) = price_known else {
-            continue;
-        };
-        let Some(token_unit) = U256::from(10u64).checked_pow(U256::from(quote.decimals)) else {
-            continue;
-        };
-        let Some(den) = token_unit.checked_mul(wad) else {
-            continue;
-        };
-        if !den.is_zero() && !quote.price_base_e18.is_zero() {
-            let _ = prices.insert(
-                AssetId::erc20(header.chain, token_addr),
-                AssetBasePrice {
-                    num: quote.price_base_e18,
-                    den,
-                },
-            );
-        }
+) -> SimulationPrices {
+    let mut prices =
+        fetch_simulation_prices(erpc, registry, header, base_currency, base_decimals).await;
+    if prices.unanswered {
+        return prices;
     }
-    if let Some(Known::Known(native_quote)) = report.table.native_by_block.get(&header.block_number)
-        && let Some(native_unit) = U256::from(10u64).checked_pow(U256::from(native_quote.decimals))
-        && let Some(den) = native_unit.checked_mul(wad)
-        && !den.is_zero()
-        && !native_quote.price_base_e18.is_zero()
-    {
-        let _ = prices.insert(
-            AssetId::native(header.chain),
-            AssetBasePrice {
-                num: native_quote.price_base_e18,
-                den,
-            },
-        );
-    }
-    let _ = prices.insert(base_currency, AssetBasePrice::one());
+    let by_asset = &mut prices.by_asset;
+    let _ = by_asset.insert(base_currency, AssetBasePrice::one());
     let weth_asset = AssetId::erc20(header.chain, weth_for_chain(header.chain));
     let native_asset = AssetId::native(header.chain);
     if base_currency == native_asset {
-        let _ = prices.entry(weth_asset).or_insert_with(AssetBasePrice::one);
+        let _ = by_asset
+            .entry(weth_asset)
+            .or_insert_with(AssetBasePrice::one);
     } else if base_currency == weth_asset {
-        let _ = prices
+        let _ = by_asset
             .entry(native_asset)
             .or_insert_with(AssetBasePrice::one);
     }
@@ -1641,6 +1621,16 @@ mod tests {
         validate_external_quote_url,
     };
     use crate::error::CliError;
+
+    #[test]
+    fn a_plan_without_price_answers_does_not_blame_the_routes_or_a_missing_oracle() {
+        let unread = super::no_valid_route_error(&["r1"], true);
+        assert!(matches!(unread, CliError::RpcOrIndex { .. }));
+        assert!(unread.to_string().contains("no usable answer within 5s"));
+        let failed = super::no_valid_route_error(&["r1"], false);
+        assert!(matches!(failed, CliError::PolicyBlocked { .. }));
+        assert!(!failed.to_string().contains("oracle"));
+    }
 
     #[test]
     fn external_quote_url_enforces_https_or_loopback_and_blocks_banned_vendors()

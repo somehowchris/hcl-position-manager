@@ -1885,6 +1885,46 @@ async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_o
 }
 
 #[tokio::test]
+async fn a_caller_that_waits_less_gets_a_503_in_time_and_the_analysis_goes_on() {
+    let node = AnalyzeNode::start_held();
+    let (state, _dir) = node.api_state(ApiConfig {
+        request_timeout_secs: 2,
+        ..test_api_config()
+    });
+    let app = build_router(state);
+    let window = analyze_window();
+    // The header cannot extend the configured timeout.
+    for (prefer, status, detail) in [
+        (
+            "wait=1",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no result within the 1s",
+        ),
+        (
+            "respond-async, wait=9",
+            StatusCode::GATEWAY_TIMEOUT,
+            "request exceeded configured timeout of 2s",
+        ),
+    ] {
+        let mut request = authed_post("/v1/analyze", window.clone());
+        let _ = request
+            .headers_mut()
+            .insert("prefer", HeaderValue::from_static(prefer));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{prefer}");
+        let problem: ProblemDetailsDto =
+            serde_json::from_slice(&read_body_bytes(response).await).unwrap();
+        assert!(problem.detail.starts_with(detail), "{}", problem.detail);
+        assert_eq!(problem.diag_code, "E6002");
+    }
+
+    node.ctl.open.store(true, Ordering::SeqCst);
+    let (status, _) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(node.analyses(), 1, "one run served all three");
+}
+
+#[tokio::test]
 async fn analyze_retry_after_a_reorg_or_a_lower_head_runs_again() {
     let node = AnalyzeNode::start();
     let (state, _dir) = node.api_state(test_api_config());

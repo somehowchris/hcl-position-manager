@@ -14,6 +14,7 @@
 use core::cmp::Reverse;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, address};
@@ -737,6 +738,36 @@ pub async fn fetch_canonical_block_pricing(
     )
     .await?;
     Ok(report)
+}
+
+/// Longest time a simulation waits for its oracle prices, over all attempts.
+///
+/// The prices are optional there: a simulation without them still ends, unsignable, so it must not
+/// use up the time that the caller has for the whole request.
+pub const SIMULATION_PRICING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Reads the oracle prices at `header` for a caller that can go on without them.
+///
+/// Returns `None` if the read got no usable answer within [`SIMULATION_PRICING_TIMEOUT`], which
+/// does not say that there is no price. Analyses use [`fetch_canonical_block_pricing`], which
+/// retries for longer and fails instead.
+pub async fn fetch_optional_block_pricing(
+    client: &ErpcClient,
+    registry: &ContractRegistry,
+    header: SnapshotHeader,
+    base_currency: AssetId,
+    base_decimals: u8,
+) -> Option<CanonicalPricingReport> {
+    let headers = [header];
+    let read =
+        fetch_canonical_block_pricing(client, registry, &headers, base_currency, base_decimals);
+    let error = match tokio::time::timeout(SIMULATION_PRICING_TIMEOUT, read).await {
+        Ok(Ok(report)) => return Some(report),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => format!("no answer within {}s", SIMULATION_PRICING_TIMEOUT.as_secs()),
+    };
+    tracing::warn!(block = header.block_number, error = %hpm_rpc::excerpt(&error), "simulating without oracle prices");
+    None
 }
 
 #[expect(

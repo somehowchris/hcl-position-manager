@@ -117,6 +117,26 @@ test("History keeps the last result during a failure and reconnects with the sam
   expect(attempts[1]).toEqual(attempts[0]);
 });
 
+test("History shows the API's own 503, and calls only a missing API offline", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await openHistory(page);
+  await runAnalysis(page);
+  const detail = "no result within the 9s that the caller waits";
+  const answers = [
+    { code: "HPM-E6002", title: "No Result In Time", detail },
+    { code: "HPM-API-OFFLINE", title: "Backend offline", detail: "proxy text" },
+  ];
+  await page.route(ANALYZE, (route) => route.fulfill({ status: 503, json: answers.shift() }));
+  await page.getByTestId("history-edit-query-btn").click();
+  await page.getByTestId("history-run-btn").click();
+  await expect(page.getByText(detail)).toBeVisible();
+  await expect(page.getByText("History service unavailable")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Retry query" }).click();
+  await expect(page.getByText("History service unavailable")).toBeVisible();
+  await expect(page.getByText(detail)).toHaveCount(0);
+});
+
 test("History validates real calendar dates and sends inclusive UTC endpoints", async ({ page }) => {
   await installFixtureRoutes(page);
   const requests: unknown[] = [];

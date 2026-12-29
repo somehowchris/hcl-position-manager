@@ -49,7 +49,18 @@ const TEST_WETH9_RUNTIME_HEX: &str = "60806040526004361061009d575f3560e01c806331
 
 const TEST_MULTICALL3_RUNTIME_HEX: &str = "608060405260043610610033575f3560e01c8063174dea71146100375780634d2301cc1461006057806382ad56cb14610095575b5f80fd5b61004a610045366004610446565b6100a8565b6040516100579190610485565b60405180910390f35b34801561006b575f80fd5b5061008761007a366004610531565b6001600160a01b03163190565b604051908152602001610057565b61004a6100a3366004610446565b610288565b60605f828067ffffffffffffffff8111156100c5576100c561055e565b60405190808252806020026020018201604052801561010a57816020015b604080518082019091525f8152606060208201528152602001906001900390816100e35790505b5092505f5b8181101561022c573686868381811061012a5761012a610572565b905060200281019061013c9190610586565b6040810135948501949091505f806101576020850185610531565b6001600160a01b03168361016e60608701876105a4565b60405161017c9291906105e7565b5f6040518083038185875af1925050503d805f81146101b6576040519150601f19603f3d011682016040523d82523d5f602084013e6101bb565b606091505b5090925090506101d160408501602086016105f6565b1580156101dc575081155b156101e957805160208201fd5b604051806040016040528083151581526020018281525088868151811061021257610212610572565b60200260200101819052508460010194505050505061010f565b508134146102805760405162461bcd60e51b815260206004820152601a60248201527f4d756c746963616c6c333a2076616c7565206d69736d61746368000000000000604482015260640160405180910390fd5b505092915050565b6060818067ffffffffffffffff8111156102a4576102a461055e565b6040519080825280602002602001820160405280156102e957816020015b604080518082019091525f8152606060208201528152602001906001900390816102c25790505b5091505f5b81811015610280573685858381811061030957610309610572565b905060200281019061031b9190610615565b90505f8061032c6020840184610531565b6001600160a01b031661034260408501856105a4565b6040516103509291906105e7565b5f604051808303815f865af19150503d805f8114610389576040519150601f19603f3d011682016040523d82523d5f602084013e61038e565b606091505b5090925090506103a460408401602085016105f6565b1580156103af575081155b156103bc57805160208201fd5b60405180604001604052808315158152602001828152508685815181106103e5576103e5610572565b60200260200101819052508360010193505050506102ee565b5f8083601f84011261040e575f80fd5b50813567ffffffffffffffff811115610425575f80fd5b6020830191508360208260051b850101111561043f575f80fd5b9250929050565b5f8060208385031215610457575f80fd5b823567ffffffffffffffff81111561046d575f80fd5b610479858286016103fe565b90969095509350505050565b5f60208083018184528085518083526040925060408601915060408160051b8701018488015f5b8381101561052357888303603f19018552815180511515845287015187840187905280518785018190525f5b818110156104f4578281018a01518682016060015289016104d8565b505f85820160609081019190915296890196601f909101601f19169094019093019250908601906001016104ac565b509098975050505050505050565b5f60208284031215610541575f80fd5b81356001600160a01b0381168114610557575f80fd5b9392505050565b634e487b7160e01b5f52604160045260245ffd5b634e487b7160e01b5f52603260045260245ffd5b5f8235607e1983360301811261059a575f80fd5b9190910192915050565b5f808335601e198436030181126105b9575f80fd5b83018035915067ffffffffffffffff8211156105d3575f80fd5b60200191503681900382131561043f575f80fd5b818382375f9101908152919050565b5f60208284031215610606575f80fd5b81358015158114610557575f80fd5b5f8235605e1983360301811261059a575f80fdfea2646970667358221220880ab64ae54a3b6fd3b6834c95034089f28135202cca1e76d809086240921d5864736f6c63430008180033";
 
+/// What the node does with a read of oracle prices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceRead {
+    Quoted,
+    /// The oracle answers that it has no price.
+    NoPrice,
+    Refused,
+    Hangs,
+}
+
 struct MockRpcState {
+    price_read: Mutex<PriceRead>,
     rtt_ms: AtomicU64,
     eth_call_delay_ms: AtomicU64,
     reject_batches: AtomicBool,
@@ -86,6 +97,7 @@ impl MockRpcState {
             *last ^= 0x01;
         }
         Self {
+            price_read: Mutex::new(PriceRead::Quoted),
             rtt_ms: AtomicU64::new(0),
             eth_call_delay_ms: AtomicU64::new(0),
             reject_batches: AtomicBool::new(false),
@@ -328,12 +340,23 @@ impl MockRpcState {
                     .or_else(|| tx_obj["data"].as_str())
                     .unwrap_or("0x");
                 let raw = hex::decode(data_hex.trim_start_matches("0x")).unwrap_or_default();
+                let price_read = *self.price_read.lock();
+                if asks_for_prices(req_v) && price_read == PriceRead::Refused {
+                    return serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32005, "message": "all upstream attempts failed" }
+                    });
+                }
                 if to == self.mc3_lower && raw.len() >= 4 && raw[..4] == [0x82, 0xad, 0x56, 0xcb] {
                     let out = mock_multicall3_aggregate3_with_calldata(&raw, |_target, inner| {
                         if let Some(output) = mock_pinned_op_stack_fee(inner) {
                             return (true, output);
                         }
-                        if inner.len() >= 36 && inner[..4] == [0xb3, 0x59, 0x6f, 0x07] {
+                        if price_read == PriceRead::Quoted
+                            && inner.len() >= 36
+                            && inner[..4] == [0xb3, 0x59, 0x6f, 0x07]
+                        {
                             let token_hex = format!("0x{}", hex::encode(&inner[16..36]));
                             if token_hex.eq_ignore_ascii_case(&self.weth_lower) {
                                 return (true, U256::from(320_000_000_000u64).to_be_bytes());
@@ -364,11 +387,19 @@ impl MockRpcState {
     }
 }
 
+fn asks_for_prices(request: &serde_json::Value) -> bool {
+    request.to_string().contains("b3596f07")
+}
+
 async fn rpc_handler(
     State(state): State<Arc<MockRpcState>>,
     Json(req_v): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
     state.http_reqs.fetch_add(1, Ordering::SeqCst);
+    let hangs = *state.price_read.lock() == PriceRead::Hangs && asks_for_prices(&req_v);
+    if hangs {
+        std::future::pending::<()>().await;
+    }
     let rtt = state.rtt_ms.load(Ordering::SeqCst);
     if rtt > 0 {
         tokio::time::sleep(Duration::from_millis(rtt)).await;
@@ -1178,5 +1209,70 @@ async fn parallel_pin_read_failures_and_mismatches_fail_closed_without_partial_c
             "{label}: names no upstream: {}",
             prob.detail
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_prices_end_a_simulation_soon_and_are_not_called_missing() {
+    let (rpc_url, rpc_state) = spawn_mock_rpc().await;
+    let state = build_state();
+    let body = serde_json::json!({
+        "source": valid_4layer_strategy_hcl(state.protocol_modules()),
+        "chain": "base",
+        "rpc_url": rpc_url,
+        "guard_address": TEST_LIVE_GUARD.to_checksum(None),
+        "validity_secs": 300
+    });
+    let app = build_router(state);
+    for (price_read, unanswered) in [
+        (PriceRead::NoPrice, false),
+        (PriceRead::Refused, true),
+        (PriceRead::Hangs, true),
+    ] {
+        *rpc_state.price_read.lock() = price_read;
+        let started = tokio::time::Instant::now();
+        let response = app
+            .clone()
+            .oneshot(authed_post("/v1/simulate", body.clone()))
+            .await
+            .unwrap();
+        let waited = started.elapsed();
+        assert_eq!(response.status(), StatusCode::OK, "{price_read:?}");
+        assert!(
+            waited < Duration::from_secs(6),
+            "{price_read:?}: {waited:?}"
+        );
+        assert_eq!(
+            waited >= Duration::from_secs(5),
+            unanswered,
+            "{price_read:?}"
+        );
+
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        let simulated: SimulateResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            !simulated.signable && !simulated.can_approve,
+            "{price_read:?}"
+        );
+        assert!(simulated.certificate.is_none(), "{price_read:?}");
+        let unpriced: Vec<_> = simulated
+            .report
+            .risk_alerts
+            .iter()
+            .filter(|alert| alert.alert_id.starts_with("E5010-UNPRICED"))
+            .collect();
+        assert!(!unpriced.is_empty(), "{price_read:?}");
+        for alert in unpriced {
+            assert!(alert.blocks_approval, "{price_read:?}");
+            let marker = alert.details.get("price_read");
+            let marker = marker.and_then(serde_json::Value::as_str);
+            assert_eq!(marker, unanswered.then_some("unanswered"), "{price_read:?}");
+            let says_so = alert
+                .summary
+                .contains("does not mean that the asset has no oracle");
+            assert_eq!(says_so, unanswered, "{price_read:?}: {}", alert.summary);
+        }
     }
 }
