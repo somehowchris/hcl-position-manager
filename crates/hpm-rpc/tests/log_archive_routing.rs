@@ -379,7 +379,7 @@ async fn a_mixed_batch_repeats_only_its_refused_old_windows() -> Check {
 }
 
 #[tokio::test]
-async fn a_failing_repeat_ends_with_the_first_error_after_two_requests() -> Check {
+async fn a_failing_repeat_names_both_errors_after_two_requests() -> Check {
     let gateway = gateway(|call| {
         Err(if call.skips_recent {
             json!({"code": -32603, "message": "all upstream attempts failed"})
@@ -392,8 +392,13 @@ async fn a_failing_repeat_ends_with_the_first_error_after_two_requests() -> Chec
         Err(error) => error.to_string(),
         Ok(logs) => return Err(format!("unexpected logs: {logs:?}")),
     };
-    if !error.contains("ErrUpstreamBlockUnavailable") {
-        return Err(format!("the first error is lost: {error}"));
+    for part in [
+        "ErrUpstreamBlockUnavailable",
+        "all upstream attempts failed",
+    ] {
+        if !error.contains(part) {
+            return Err(format!("{part} is lost: {error}"));
+        }
     }
     expect("requests", &gateway.take().await.len(), &2)
 }

@@ -103,7 +103,7 @@ impl LogRouteMemo {
                 self.skip_recent.store(true, Ordering::Relaxed);
                 repeat
             }
-            LogRoute::AnyNode => Err(first),
+            LogRoute::AnyNode => Err(name_both(first, repeat.err())),
             LogRoute::SkipRecentNodes => {
                 if repeat.is_ok() {
                     self.skip_recent.store(false, Ordering::Relaxed);
@@ -134,6 +134,25 @@ pub(crate) fn batch_error(chain: Chain, detail: &str) -> RpcError {
         chain,
         method: "eth_getLogs",
         detail: String::from(detail),
+    }
+}
+
+/// Adds to a refusal why its repeat failed as well.
+fn name_both(first: RpcError, repeat: Option<RpcError>) -> RpcError {
+    match (first, repeat) {
+        (
+            RpcError::RpcCallFailed {
+                chain,
+                method,
+                detail,
+            },
+            Some(RpcError::RpcCallFailed { detail: again, .. }),
+        ) => RpcError::RpcCallFailed {
+            chain,
+            method,
+            detail: format!("{detail}; without the recent nodes: {again}"),
+        },
+        (first, _) => first,
     }
 }
 
