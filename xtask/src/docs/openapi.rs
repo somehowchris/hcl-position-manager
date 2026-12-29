@@ -2,13 +2,10 @@
 //! cycle-bounded `apps/docs/openapi/openapi.vocs.json` for Vocs native `OpenAPI` rendering, and
 //! the `docs/pages/api/` override pages that turn off Ask AI on every `OpenAPI` route.
 
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-
-use serde_json::{Map, Value, json};
 
 use super::{GeneratedFiles, SearchIndexing, insert_unique, mdx_escape_cell, page_frontmatter};
 
@@ -21,6 +18,693 @@ const ROUTE_TAG_EXTENSIONS: [&str; 3] = ["x-traitTag", "x-displayName", "x-pageP
 /// Directory of the override pages, relative to `apps/docs/`.
 pub(super) const OVERRIDE_DIR: &str = "docs/pages/api";
 
+const MAX_JSON_DEPTH: usize = 128;
+const REMOVED_NODE: u32 = u32::MAX;
+const COMMA_INDENT_NL: &str = ",\n                                                                ";
+const STR_LEN_MASK: u32 = (1u32 << 30) - 1;
+const STR_TAG_RAW: u32 = 0 << 30;
+const STR_TAG_ESC_RAW: u32 = 1 << 30;
+const STR_TAG_OWNED: u32 = 2 << 30;
+const CONTAINER_HAS_REF_BIT: u32 = 1u32 << 31;
+const OBJ_DIRECT_REF_BIT: u32 = 1u32 << 30;
+const CONTAINER_LEN_MASK: u32 = (1u32 << 30) - 1;
+
+/// 8-byte borrow-free SWAR scan finding the first `"`, `\`, or control byte `< 0x20`.
+#[inline]
+fn find_json_str_stop(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (idx, &arr) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(arr);
+        let ctrl = !((w | HI).wrapping_sub(0x2020_2020_2020_2020)) & !w & HI;
+        let (xq, xb) = (w ^ 0x2222_2222_2222_2222, w ^ 0x5c5c_5c5c_5c5c_5c5c);
+        let hit = ctrl | (xq.wrapping_sub(LO) & !xq & HI) | (xb.wrapping_sub(LO) & !xb & HI);
+        if hit != 0 {
+            let lane = usize::try_from(hit.trailing_zeros() >> 3).unwrap_or(0);
+            return Some(idx.saturating_mul(8).saturating_add(lane));
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    rem.iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        .map(|r| base.saturating_add(r))
+}
+
+/// Compact 8-byte `Copy` string reference (`RAW`, `ESC_RAW`, or `OWNED` index into `arena.owned`).
+#[derive(Clone, Copy, Debug)]
+struct StrRef(u32, u32);
+
+impl StrRef {
+    const fn tag(self) -> u32 {
+        self.1 & !STR_LEN_MASK
+    }
+    fn span(self) -> (usize, usize) {
+        let a = usize::try_from(self.0).unwrap_or(0);
+        let l = usize::try_from(self.1 & STR_LEN_MASK).unwrap_or(0);
+        (a, a.saturating_add(l))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum JsonNode {
+    Null,
+    Bool(bool),
+    LoopbackServers,
+    CycleStub(u32),
+    Num(StrRef),
+    Str(StrRef),
+    Array { start: u32, len: u32 },
+    Object { start: u32, len: u32 },
+}
+
+#[derive(Clone, Copy)]
+enum KeyOrVal {
+    Key,
+    Val,
+}
+
+/// Flat `Copy`-node arena holding an entire JSON document in contiguous `Vec`s.
+struct JsonArena<'a> {
+    src: &'a str,
+    nodes: Vec<JsonNode>,
+    pairs: Vec<(StrRef, u32)>,
+    elems: Vec<u32>,
+    owned: Vec<String>,
+    root: u32,
+}
+
+struct JsonParser<'a> {
+    arena: JsonArena<'a>,
+    bytes: &'a [u8],
+    pos: usize,
+    scratch_pairs: Vec<(&'a [u8], StrRef, u32)>,
+    scratch_elems: Vec<u32>,
+    err: Option<&'static str>,
+}
+
+#[inline]
+fn str_ref_as_plain<'a>(sr: StrRef, src: &'a str, owned: &'a [String]) -> &'a str {
+    let (a, end) = sr.span();
+    match sr.tag() {
+        STR_TAG_RAW => src.get(a..end).unwrap_or(""),
+        STR_TAG_OWNED => owned.get(a).map_or("", String::as_str),
+        _ => "",
+    }
+}
+
+impl<'a> JsonArena<'a> {
+    fn parse(src: &'a str) -> Result<Self, String> {
+        if src.len() > usize::try_from(STR_LEN_MASK).unwrap_or(usize::MAX) {
+            return Err(String::from("JSON input exceeds arena limit"));
+        }
+        let mut p = JsonParser {
+            arena: Self {
+                src,
+                nodes: Vec::with_capacity((src.len() / 40).max(32)),
+                pairs: Vec::with_capacity((src.len() / 50).max(32)),
+                elems: Vec::with_capacity((src.len() / 200).max(16)),
+                owned: Vec::with_capacity(32),
+                root: 0,
+            },
+            bytes: src.as_bytes(),
+            pos: 0,
+            scratch_pairs: Vec::with_capacity(128),
+            scratch_elems: Vec::with_capacity(64),
+            err: None,
+        };
+        p.skip_ws();
+        let Some(tagged) = p.parse_value(0) else {
+            return Err(String::from(p.err.unwrap_or("invalid JSON")));
+        };
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing JSON bytes at offset {}", p.pos));
+        }
+        p.arena.root = tagged & !CONTAINER_HAS_REF_BIT;
+        Ok(p.arena)
+    }
+
+    #[inline]
+    fn push_node(&mut self, node: JsonNode) -> Option<u32> {
+        let id = u32::try_from(self.nodes.len())
+            .ok()
+            .filter(|&n| n <= CONTAINER_LEN_MASK)?;
+        self.nodes.push(node);
+        Some(id)
+    }
+
+    fn push_owned_str(&mut self, s: String) -> Option<StrRef> {
+        let id = u32::try_from(self.owned.len()).ok()?;
+        self.owned.push(s);
+        Some(StrRef(id, STR_TAG_OWNED))
+    }
+
+    fn set_str(&mut self, id: u32, s: String) {
+        if let Some(sr) = self.push_owned_str(s)
+            && let Some(slot) = usize::try_from(id).ok().and_then(|i| self.nodes.get_mut(i))
+        {
+            *slot = JsonNode::Str(sr);
+        }
+    }
+
+    #[inline]
+    fn node(&self, id: u32) -> Option<JsonNode> {
+        self.nodes.get(usize::try_from(id).ok()?).copied()
+    }
+
+    #[inline]
+    fn key_str(&self, sr: StrRef) -> &str {
+        str_ref_as_plain(sr, self.src, &self.owned)
+    }
+
+    fn read_str_cow(&self, id: u32) -> Option<Cow<'_, str>> {
+        let JsonNode::Str(sr) = self.node(id)? else {
+            return None;
+        };
+        if sr.tag() != STR_TAG_ESC_RAW {
+            return Some(Cow::Borrowed(self.key_str(sr)));
+        }
+        let (a, end) = sr.span();
+        let q = self.src.get(a.checked_sub(1)?..end.saturating_add(1))?;
+        serde_json::from_str::<String>(q).ok().map(Cow::Owned)
+    }
+
+    #[inline]
+    fn obj_range(&self, id: u32) -> Option<(usize, usize)> {
+        let JsonNode::Object { start, len } = self.node(id)? else {
+            return None;
+        };
+        let (s, l) = (
+            usize::try_from(start).ok()?,
+            usize::try_from(len & CONTAINER_LEN_MASK).ok()?,
+        );
+        Some((s, s.saturating_add(l)))
+    }
+
+    #[inline]
+    fn arr_slice(&self, id: u32) -> Option<&[u32]> {
+        let JsonNode::Array { start, len } = self.node(id)? else {
+            return None;
+        };
+        let (s, l) = (
+            usize::try_from(start).ok()?,
+            usize::try_from(len & CONTAINER_LEN_MASK).ok()?,
+        );
+        self.elems.get(s..s.saturating_add(l))
+    }
+
+    #[inline]
+    fn obj_find_pair(&self, id: u32, key: &str) -> Option<usize> {
+        let (s, e) = self.obj_range(id)?;
+        let rel = self
+            .pairs
+            .get(s..e)?
+            .binary_search_by(|(k, _)| self.key_str(*k).cmp(key))
+            .ok()?;
+        Some(s.saturating_add(rel))
+    }
+
+    #[inline]
+    fn obj_get(&self, id: u32, key: &str) -> Option<u32> {
+        let &(_, val) = self.pairs.get(self.obj_find_pair(id, key)?)?;
+        (val != REMOVED_NODE).then_some(val)
+    }
+
+    fn obj_remove(&mut self, id: u32, key: &str) {
+        if let Some(idx) = self.obj_find_pair(id, key)
+            && let Some(entry) = self.pairs.get_mut(idx)
+        {
+            entry.1 = REMOVED_NODE;
+        }
+    }
+
+    fn obj_set_owned(&mut self, id: u32, key: &str, val: u32) -> Result<(), String> {
+        let (s, e) = self.obj_range(id).ok_or("cannot set key on non-object")?;
+        let slice = self.pairs.get(s..e).ok_or("invalid object range")?;
+        match slice.binary_search_by(|(k, _)| self.key_str(*k).cmp(key)) {
+            Ok(rel) => {
+                if let Some(p) = self.pairs.get_mut(s.saturating_add(rel)) {
+                    p.1 = val;
+                }
+            }
+            Err(rel) => {
+                let ksr = self.push_owned_str(key.to_owned()).ok_or("overflow")?;
+                let ns = u32::try_from(self.pairs.len()).map_err(|_| "overflow")?;
+                let sp = s.saturating_add(rel);
+                self.pairs.extend_from_within(s..sp);
+                self.pairs.push((ksr, val));
+                self.pairs.extend_from_within(sp..e);
+                let nl =
+                    u32::try_from(e.saturating_sub(s).saturating_add(1)).map_err(|_| "overflow")?;
+                if let Some(n) = usize::try_from(id).ok().and_then(|i| self.nodes.get_mut(i)) {
+                    *n = JsonNode::Object { start: ns, len: nl };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_pretty(&self, out: &mut String) {
+        if let Some(root) = self.node(self.root) {
+            self.emit_node_val(root, 0, out);
+        }
+    }
+
+    #[inline]
+    fn emit_str_ref(&self, sr: StrRef, out: &mut String) {
+        let (a, end) = sr.span();
+        if sr.tag() == STR_TAG_OWNED {
+            if let Some(t) = self.owned.get(a)
+                && let Ok(esc) = serde_json::to_string(t)
+            {
+                out.push_str(&esc);
+            }
+        } else if let Some(qs) = a.checked_sub(1)
+            && let Some(q) = self.src.get(qs..end.saturating_add(1))
+        {
+            out.push_str(q);
+        }
+    }
+
+    #[inline]
+    fn emit_key_and_val(&self, k: StrRef, v: JsonNode, depth: usize, out: &mut String) {
+        let (ka, kend) = k.span();
+        let k_qend = kend.saturating_add(1);
+        let colon_end = k_qend.saturating_add(2);
+        if k.tag() != STR_TAG_OWNED
+            && let Some(k_qstart) = ka.checked_sub(1)
+            && self.src.as_bytes().get(k_qend..colon_end) == Some(b": ")
+        {
+            let fused_end = match v {
+                JsonNode::Str(vsr) if vsr.tag() != STR_TAG_OWNED => {
+                    let (va, vend) = vsr.span();
+                    (va == colon_end.saturating_add(1)).then(|| vend.saturating_add(1))
+                }
+                JsonNode::Num(vsr) if vsr.tag() == STR_TAG_RAW => {
+                    let (va, vend) = vsr.span();
+                    (va == colon_end).then_some(vend)
+                }
+                _ => None,
+            };
+            if let Some(end) = fused_end
+                && let Some(slice) = self.src.get(k_qstart..end)
+            {
+                out.push_str(slice);
+                return;
+            }
+            if let Some(kc) = self.src.get(k_qstart..colon_end) {
+                out.push_str(kc);
+                self.emit_node_val(v, depth, out);
+                return;
+            }
+        }
+        self.emit_str_ref(k, out);
+        out.push_str(": ");
+        self.emit_node_val(v, depth, out);
+    }
+
+    fn emit_node_val(&self, node: JsonNode, depth: usize, out: &mut String) {
+        let cd = depth.saturating_add(1);
+        match node {
+            JsonNode::Null => out.push_str("null"),
+            JsonNode::Bool(true) => out.push_str("true"),
+            JsonNode::Bool(false) => out.push_str("false"),
+            JsonNode::LoopbackServers => {
+                out.push_str("[\n    {\n      \"url\": \"http://127.0.0.1:8080\"\n    }\n  ]");
+            }
+            JsonNode::CycleStub(idx) => {
+                out.push('{');
+                push_sep_nl_indent(out, cd, 0);
+                out.push_str("\"description\": ");
+                self.emit_str_ref(StrRef(idx, STR_TAG_OWNED), out);
+                push_sep_nl_indent(out, cd, 1);
+                out.push_str("\"type\": \"object\"");
+                push_sep_nl_indent(out, depth, 0);
+                out.push('}');
+            }
+            JsonNode::Num(sr) => out.push_str(self.key_str(sr)),
+            JsonNode::Str(sr) => self.emit_str_ref(sr, out),
+            JsonNode::Array { start, len } => {
+                let s = usize::try_from(start).unwrap_or(0);
+                let l = usize::try_from(len & CONTAINER_LEN_MASK).unwrap_or(0);
+                let items = self.elems.get(s..s.saturating_add(l)).unwrap_or(&[]);
+                if items.is_empty() {
+                    return out.push_str("[]");
+                }
+                out.push('[');
+                for (i, &child) in items.iter().enumerate() {
+                    push_sep_nl_indent(out, cd, i);
+                    if let Some(cn) = self.node(child) {
+                        self.emit_node_val(cn, cd, out);
+                    }
+                }
+                push_sep_nl_indent(out, depth, 0);
+                out.push(']');
+            }
+            JsonNode::Object { start, len } => {
+                let s = usize::try_from(start).unwrap_or(0);
+                let l = usize::try_from(len & CONTAINER_LEN_MASK).unwrap_or(0);
+                let mut wrote = 0usize;
+                for &(k, v) in self.pairs.get(s..s.saturating_add(l)).unwrap_or(&[]) {
+                    if let Some(vn) = (v != REMOVED_NODE).then(|| self.node(v)).flatten() {
+                        if wrote == 0 {
+                            out.push('{');
+                        }
+                        push_sep_nl_indent(out, cd, wrote);
+                        wrote = wrote.saturating_add(1);
+                        self.emit_key_and_val(k, vn, cd, out);
+                    }
+                }
+                if wrote == 0 {
+                    out.push_str("{}");
+                } else {
+                    push_sep_nl_indent(out, depth, 0);
+                    out.push('}');
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn push_sep_nl_indent(out: &mut String, depth: usize, item_idx: usize) {
+    let (start, end) = (
+        usize::from(item_idx == 0),
+        depth.saturating_mul(2).saturating_add(2),
+    );
+    if let Some(chunk) = COMMA_INDENT_NL.get(start..end) {
+        return out.push_str(chunk);
+    }
+    out.push_str(COMMA_INDENT_NL.get(start..).unwrap_or(""));
+    let mut rem = end.saturating_sub(COMMA_INDENT_NL.len());
+    while rem > 0 {
+        let take = rem.min(COMMA_INDENT_NL.len().saturating_sub(2));
+        out.push_str(COMMA_INDENT_NL.get(2..take.saturating_add(2)).unwrap_or(""));
+        rem = rem.saturating_sub(take);
+    }
+}
+
+impl<'a> JsonParser<'a> {
+    #[cold]
+    const fn fail<T>(&mut self, msg: &'static str) -> Option<T> {
+        self.err = Some(msg);
+        None
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        let mut p = self.pos;
+        while let Some(&b) = self.bytes.get(p) {
+            if b == b'\n' {
+                p = p.saturating_add(1);
+                while self.bytes.get(p..p.saturating_add(8)) == Some(b"        ") {
+                    p = p.saturating_add(8);
+                }
+            } else if matches!(b, b' ' | b'\r' | b'\t') {
+                p = p.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.pos = p;
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<u32> {
+        if depth > MAX_JSON_DEPTH {
+            return self.fail("JSON recursion depth limit exceeded");
+        }
+        match self.bytes.get(self.pos).copied() {
+            Some(b'{') => self.parse_object(depth.saturating_add(1)),
+            Some(b'[') => self.parse_array(depth.saturating_add(1)),
+            Some(b'"') => {
+                let sr = self.parse_string(KeyOrVal::Val)?;
+                self.arena.push_node(JsonNode::Str(sr))
+            }
+            Some(b't') => self.parse_literal(b"true", JsonNode::Bool(true)),
+            Some(b'f') => self.parse_literal(b"false", JsonNode::Bool(false)),
+            Some(b'n') => self.parse_literal(b"null", JsonNode::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(_) => self.fail("unexpected JSON token"),
+            None => self.fail("unexpected EOF in JSON"),
+        }
+    }
+
+    #[inline]
+    fn parse_literal(&mut self, lit: &[u8], node: JsonNode) -> Option<u32> {
+        let end = self.pos.saturating_add(lit.len());
+        if self.bytes.get(self.pos..end) != Some(lit) {
+            return self.fail("invalid JSON literal");
+        }
+        self.pos = end;
+        self.arena.push_node(node)
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<u32> {
+        self.pos = self.pos.saturating_add(1);
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos = self.pos.saturating_add(1);
+            return self.arena.push_node(JsonNode::Object { start: 0, len: 0 });
+        }
+        let (base, mut flags, mut ref_bits, mut prev_raw) =
+            (self.scratch_pairs.len(), 3u8, 0u32, &b""[..]);
+        loop {
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return self.fail("expected JSON object key");
+            }
+            let key = self.parse_string(KeyOrVal::Key)?;
+            let raw_key: &'a [u8] = if key.tag() == STR_TAG_RAW {
+                let (s, e) = key.span();
+                self.bytes.get(s..e).unwrap_or(&[])
+            } else {
+                flags &= !2;
+                &[]
+            };
+            if (key.tag() == STR_TAG_RAW && raw_key == b"$ref")
+                || (key.tag() != STR_TAG_RAW && self.arena.key_str(key) == "$ref")
+            {
+                ref_bits |= OBJ_DIRECT_REF_BIT | CONTAINER_HAS_REF_BIT;
+            }
+            if self.bytes.get(self.pos) != Some(&b':') {
+                self.skip_ws();
+                if self.bytes.get(self.pos) != Some(&b':') {
+                    return self.fail("expected ':' in JSON object");
+                }
+            }
+            self.pos = self.pos.saturating_add(1);
+            self.pos = self
+                .pos
+                .saturating_add(usize::from(self.bytes.get(self.pos) == Some(&b' ')));
+            if self.bytes.get(self.pos).is_some_and(|&b| b <= b' ') {
+                self.skip_ws();
+            }
+            let tagged = self.parse_value(depth)?;
+            ref_bits |= tagged & CONTAINER_HAS_REF_BIT;
+            if (flags & 1) != 0 && self.scratch_pairs.len() > base {
+                let ord = if (flags & 2) != 0 {
+                    prev_raw < raw_key
+                } else {
+                    self.scratch_pairs
+                        .last()
+                        .is_some_and(|&(_, p, _)| self.arena.key_str(p) < self.arena.key_str(key))
+                };
+                if !ord {
+                    flags &= !1;
+                }
+            }
+            prev_raw = raw_key;
+            self.scratch_pairs
+                .push((raw_key, key, tagged & !CONTAINER_HAS_REF_BIT));
+            if !self.step_delim(b'}')? {
+                break;
+            }
+        }
+        Some(self.finalize_object(base, ref_bits, flags)? | (ref_bits & CONTAINER_HAS_REF_BIT))
+    }
+
+    #[inline]
+    fn step_delim(&mut self, close: u8) -> Option<bool> {
+        if self.bytes.get(self.pos).is_some_and(|&b| b <= b' ') {
+            self.skip_ws();
+        }
+        match self.bytes.get(self.pos).copied() {
+            Some(b',') => {
+                self.pos = self.pos.saturating_add(1);
+                self.skip_ws();
+                Some(true)
+            }
+            Some(b) if b == close => {
+                self.pos = self.pos.saturating_add(1);
+                Some(false)
+            }
+            _ => self.fail("expected ',' or closing delimiter"),
+        }
+    }
+
+    fn finalize_object(&mut self, base: usize, ref_bits: u32, flags: u8) -> Option<u32> {
+        let start = u32::try_from(self.arena.pairs.len()).ok()?;
+        let (src, owned) = (self.arena.src, self.arena.owned.as_slice());
+        if let Some(slice) = self.scratch_pairs.get_mut(base..) {
+            self.arena.pairs.reserve(slice.len());
+            if (flags & 1) != 0 {
+                self.arena
+                    .pairs
+                    .extend(slice.iter().map(|&(_, k, v)| (k, v)));
+            } else {
+                let raw = (flags & 2) != 0;
+                if raw {
+                    slice.sort_by(|a, b| a.0.cmp(b.0));
+                } else {
+                    slice.sort_by(|a, b| {
+                        str_ref_as_plain(a.1, src, owned).cmp(str_ref_as_plain(b.1, src, owned))
+                    });
+                }
+                for (i, &(ks, k, v)) in slice.iter().enumerate() {
+                    let dup = slice.get(i.saturating_add(1)).is_some_and(|&(nk, nkr, _)| {
+                        if raw {
+                            nk == ks
+                        } else {
+                            str_ref_as_plain(nkr, src, owned) == str_ref_as_plain(k, src, owned)
+                        }
+                    });
+                    if !dup {
+                        self.arena.pairs.push((k, v));
+                    }
+                }
+            }
+        }
+        self.scratch_pairs.truncate(base);
+        let cnt = self
+            .arena
+            .pairs
+            .len()
+            .saturating_sub(usize::try_from(start).unwrap_or(0));
+        let raw_len = u32::try_from(cnt)
+            .ok()
+            .filter(|&n| n <= CONTAINER_LEN_MASK)?;
+        self.arena.push_node(JsonNode::Object {
+            start,
+            len: raw_len | ref_bits,
+        })
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<u32> {
+        self.pos = self.pos.saturating_add(1);
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos = self.pos.saturating_add(1);
+            return self.arena.push_node(JsonNode::Array { start: 0, len: 0 });
+        }
+        let (base, mut ref_bit) = (self.scratch_elems.len(), 0u32);
+        loop {
+            let tagged = self.parse_value(depth)?;
+            ref_bit |= tagged & CONTAINER_HAS_REF_BIT;
+            self.scratch_elems.push(tagged & !CONTAINER_HAS_REF_BIT);
+            if !self.step_delim(b']')? {
+                break;
+            }
+        }
+        let start = u32::try_from(self.arena.elems.len()).ok()?;
+        let cnt = self.scratch_elems.len().saturating_sub(base);
+        let raw_len = u32::try_from(cnt)
+            .ok()
+            .filter(|&n| n <= CONTAINER_LEN_MASK)?;
+        self.arena
+            .elems
+            .extend_from_slice(self.scratch_elems.get(base..).unwrap_or(&[]));
+        self.scratch_elems.truncate(base);
+        Some(
+            self.arena.push_node(JsonNode::Array {
+                start,
+                len: raw_len | ref_bit,
+            })? | ref_bit,
+        )
+    }
+
+    #[inline]
+    fn parse_string(&mut self, role: KeyOrVal) -> Option<StrRef> {
+        let start = self.pos.saturating_add(1);
+        let rel = self.bytes.get(start..).and_then(find_json_str_stop)?;
+        let stop = start.saturating_add(rel);
+        match self.bytes.get(stop).copied().unwrap_or(0) {
+            b'"' => {
+                self.pos = stop.saturating_add(1);
+                let (s, l) = (u32::try_from(start).ok()?, u32::try_from(rel).ok()?);
+                Some(StrRef(s, STR_TAG_RAW | l))
+            }
+            b'\\' => self.parse_escaped_string(start, stop, role),
+            _ => self.fail("unescaped control byte in JSON string"),
+        }
+    }
+
+    fn parse_escaped_string(&mut self, start: usize, esc: usize, role: KeyOrVal) -> Option<StrRef> {
+        let (mut i, mut verbatim) = (esc, matches!(role, KeyOrVal::Val));
+        let end_quote = loop {
+            match self.bytes.get(i).copied() {
+                Some(b'"') => break i,
+                Some(b'\\') => match self.bytes.get(i.saturating_add(1)).copied() {
+                    Some(b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                        i = i.saturating_add(2);
+                    }
+                    Some(b'/' | b'u') => {
+                        verbatim = false;
+                        i = i.saturating_add(2);
+                    }
+                    _ => return self.fail("invalid JSON escape"),
+                },
+                Some(0..=0x1f) => return self.fail("unescaped control byte in JSON string"),
+                Some(_) => i = i.saturating_add(self.bytes.get(i..).and_then(find_json_str_stop)?),
+                None => return self.fail("unterminated JSON string"),
+            }
+        };
+        self.pos = end_quote.saturating_add(1);
+        if verbatim {
+            let s = u32::try_from(start).ok()?;
+            let l = u32::try_from(end_quote.saturating_sub(start)).ok()?;
+            return Some(StrRef(s, STR_TAG_ESC_RAW | l));
+        }
+        let quoted = self.arena.src.get(start.checked_sub(1)?..=end_quote)?;
+        let Ok(decoded) = serde_json::from_str::<String>(quoted) else {
+            return self.fail("invalid JSON string escape");
+        };
+        self.arena.push_owned_str(decoded)
+    }
+
+    fn parse_number(&mut self) -> Option<u32> {
+        let start = self.pos;
+        let mut i = start.saturating_add(usize::from(self.bytes.get(start) == Some(&b'-')));
+        let (d0, mut int_ok) = (i, true);
+        while let Some(&b) = self.bytes.get(i) {
+            if !b.is_ascii_digit() {
+                if !matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                    break;
+                }
+                int_ok = false;
+            }
+            i = i.saturating_add(1);
+        }
+        let raw = self.arena.src.get(start..i)?;
+        self.pos = i;
+        let lead0 = i.saturating_sub(d0) > 1 && self.bytes.get(d0) == Some(&b'0');
+        let plain = int_ok
+            && !lead0
+            && raw != "-0"
+            && (raw.parse::<u64>().is_ok() || raw.parse::<i64>().is_ok());
+        let sr = if plain {
+            let (s, l) = (u32::try_from(start).ok()?, u32::try_from(raw.len()).ok()?);
+            StrRef(s, STR_TAG_RAW | l)
+        } else {
+            let Ok(num) = serde_json::from_str::<serde_json::Number>(raw) else {
+                return self.fail("invalid JSON number");
+            };
+            self.arena
+                .push_owned_str(serde_json::to_string(&num).ok()?)?
+        };
+        self.arena.push_node(JsonNode::Num(sr))
+    }
+}
+
 pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Result<(), String> {
     let fixture_path = workspace_root
         .join("fixtures")
@@ -28,94 +712,97 @@ pub(super) fn generate(workspace_root: &Path, files: &mut GeneratedFiles) -> Res
         .join("openapi.json");
     let canonical_raw = fs::read_to_string(&fixture_path)
         .map_err(|e| format!("failed reading {}: {e}", fixture_path.display()))?;
-
-    // 1. Parse canonical OpenAPI before moving `canonical_raw` directly into GeneratedFiles
-    //    (avoiding a 168 KB clone), then emit cycle-bounded `openapi.vocs.json`.
-    let mut parsed: Value = serde_json::from_str(&canonical_raw)
-        .map_err(|e| format!("failed parsing {}: {e}", fixture_path.display()))?;
-
-    // Byte-identical canonical OpenAPI 3.1.0 for clients & agents.
+    let vocs_json = (|| -> Result<String, String> {
+        let mut arena = JsonArena::parse(&canonical_raw)?;
+        prepare_paths_and_pin_server_arena(&mut arena)?;
+        break_schema_cycles_arena(&mut arena);
+        emit_override_pages_arena(&arena, files)?;
+        let mut out = String::with_capacity(canonical_raw.len().saturating_add(4096));
+        arena.emit_pretty(&mut out);
+        out.push('\n');
+        Ok(out)
+    })()
+    .map_err(|e| format!("failed parsing {}: {e}", fixture_path.display()))?;
     insert_unique(
         files,
         String::from("docs/public/data/openapi.json"),
         canonical_raw,
     )?;
-
-    // 2. Cycle-bounded OpenAPI spec for Vocs (`@scalar/openapi-parser` creates JS object cycles
-    //    on self-referential `$ref` like `PositionNodeDto.properties.children`, crashing
-    //    `JSON.stringify` during production `vocs build`).
-
-    pin_playground_server(&mut parsed)?;
-    break_schema_cycles(&mut parsed);
-    clean_vocs_operation_summaries(&mut parsed);
-    clean_vocs_operation_descriptions(&mut parsed);
-    emit_override_pages(&parsed, files)?;
-
-    let mut vocs_json = serde_json::to_string_pretty(&parsed)
-        .map_err(|e| format!("failed encoding openapi.vocs.json: {e}"))?;
-    vocs_json.push('\n');
     insert_unique(files, String::from("openapi/openapi.vocs.json"), vocs_json)?;
-
     Ok(())
 }
 
-/// Keep Vocs samples on loopback even if the live client is re-enabled. Path and
-/// operation servers take precedence over the document server in `OpenAPI`.
-fn pin_playground_server(spec: &mut Value) -> Result<(), String> {
-    let paths = spec
-        .get_mut("paths")
-        .and_then(Value::as_object_mut)
+/// Fused single `/paths` pass: pins playground servers to loopback and cleans operation summaries
+/// and descriptions for Vocs rendering without touching `/data/openapi.json`.
+fn prepare_paths_and_pin_server_arena(arena: &mut JsonArena<'_>) -> Result<(), String> {
+    let paths_id = arena
+        .obj_get(arena.root, "paths")
         .ok_or("missing OpenAPI paths")?;
-    for (path, item) in paths {
-        if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
-            return Err(format!("invalid local API path {path}"));
+    let (p_start, p_end) = arena.obj_range(paths_id).ok_or("missing OpenAPI paths")?;
+    let mut scratch = OpTextScratch::default();
+    for p_idx in p_start..p_end {
+        let Some(&(path_sr, item_id)) = arena.pairs.get(p_idx) else {
+            continue;
+        };
+        if item_id == REMOVED_NODE {
+            continue;
         }
-        let item = item.as_object_mut().ok_or("invalid OpenAPI path item")?;
-        item.remove("servers");
-        for method in VOCS_METHODS {
-            if let Some(operation) = item.get_mut(method).and_then(Value::as_object_mut) {
-                operation.remove("servers");
+        let path_key = arena.key_str(path_sr);
+        if !path_key.starts_with('/') || path_key.starts_with("//") || path_key.contains('\\') {
+            return Err(format!("invalid local API path {path_key}"));
+        }
+        let (o_start, o_end) = arena
+            .obj_range(item_id)
+            .ok_or("invalid OpenAPI path item")?;
+        arena.obj_remove(item_id, "servers");
+        for o_idx in o_start..o_end {
+            let Some(&(msr, op_id)) = arena.pairs.get(o_idx) else {
+                continue;
+            };
+            if op_id == REMOVED_NODE || arena.obj_range(op_id).is_none() {
+                continue;
             }
+            if VOCS_METHODS.contains(&arena.key_str(msr)) {
+                arena.obj_remove(op_id, "servers");
+            }
+            clean_operation_summary(arena, op_id, &mut scratch);
+            clean_operation_description(arena, op_id, &mut scratch);
         }
     }
-    spec["servers"] = json!([{ "url": "http://127.0.0.1:8080" }]);
-    Ok(())
+    let srv_node = arena
+        .push_node(JsonNode::LoopbackServers)
+        .ok_or("arena overflow")?;
+    arena.obj_set_owned(arena.root, "servers", srv_node)
 }
 
-/// One `OpenAPI` group as Vocs 2.14.1 builds it: the operations sharing a first tag.
 #[derive(Debug)]
 struct ApiGroup<'a> {
-    name: &'a str,
-    description: Option<&'a str>,
+    name: Cow<'a, str>,
+    description: Option<Cow<'a, str>>,
 }
 
-/// A group while operations are still being assigned to it.
 struct GroupDraft<'a> {
     group: ApiGroup<'a>,
     operations: usize,
 }
 
-/// Override pages exist only to carry `showAskAi: false` (Vocs reads `OpenAPI` page frontmatter
-/// only from a page at the exact route). They render the group header with Vocs'
-/// `# title [subtitle]` syntax, the index re-adds `<OpenApi.Endpoints />`, and
-/// `searchPriority: 0` keeps them out of search.
-///
-/// Vocs assigns the group fragment to the intro wrapper. The heading's API label gives it a
-/// distinct slug while keeping that group fragment stable.
-fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), String> {
-    let title = info_text(spec, "title")?;
-    let description = info_text(spec, "description")?;
-
-    let mut index = page_frontmatter(frontmatter_scalar(title)?, None, SearchIndexing::Unindexed);
+/// Emits Vocs override pages carrying `showAskAi: false` and `searchPriority: 0`.
+fn emit_override_pages_arena(
+    arena: &JsonArena<'_>,
+    files: &mut GeneratedFiles,
+) -> Result<(), String> {
+    let title = info_text_arena(arena, "title")?;
+    let description = info_text_arena(arena, "description")?;
+    let mut index = page_frontmatter(frontmatter_scalar(&title)?, None, SearchIndexing::Unindexed);
     let _ = write!(
         index,
         "import {{ OpenApi }} from 'vocs'\n\n# {} [{}]\n\n<OpenApi.Endpoints />\n",
-        subheading(title)?,
-        subheading(description)?
+        subheading(&title)?,
+        subheading(&description)?
     );
     insert_unique(files, format!("{OVERRIDE_DIR}/index.mdx"), index)?;
 
-    for group in api_groups(spec)? {
+    for group in api_groups_arena(arena)? {
         let page_title = format!("{} · {title}", group.name);
         let mut page = page_frontmatter(
             frontmatter_scalar(&page_title)?,
@@ -124,7 +811,7 @@ fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), S
         );
         let _ = write!(page, "# {} API", group.name);
         if let Some(text) = group.description {
-            let _ = write!(page, " [{}]", subheading(text)?);
+            let _ = write!(page, " [{}]", subheading(&text)?);
         }
         page.push('\n');
         insert_unique(files, format!("{OVERRIDE_DIR}/{}.mdx", group.name), page)?;
@@ -137,9 +824,7 @@ pub(super) fn strip_ts_comments(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
-    let mut copy_start = 0_usize;
-    let mut i = 0_usize;
-
+    let (mut copy_start, mut i) = (0_usize, 0_usize);
     while let Some(rest) = bytes.get(i..) {
         let Some(offset) = rest
             .iter()
@@ -148,12 +833,8 @@ pub(super) fn strip_ts_comments(source: &str) -> String {
             break;
         };
         i = i.saturating_add(offset);
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
-        match b {
-            b'"' | b'\'' | b'`' => {
-                let open = b;
+        match bytes.get(i).copied() {
+            Some(open @ (b'"' | b'\'' | b'`')) => {
                 i = i.saturating_add(1);
                 while let Some(qrest) = bytes.get(i..) {
                     let Some(qoff) = qrest.iter().position(|&c| c == open || c == b'\\') else {
@@ -169,50 +850,37 @@ pub(super) fn strip_ts_comments(source: &str) -> String {
                     }
                 }
             }
-            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'/') => {
-                if let Some(chunk) = source.get(copy_start..i) {
-                    out.push_str(chunk);
-                }
-                let body_start = i.saturating_add(2);
-                if let Some(rel_nl) = source.get(body_start..).and_then(|s| s.find('\n')) {
-                    let nl = body_start.saturating_add(rel_nl);
-                    copy_start = nl;
-                    i = nl.saturating_add(1);
+            Some(b'/') if bytes.get(i.saturating_add(1)) == Some(&b'/') => {
+                out.push_str(source.get(copy_start..i).unwrap_or(""));
+                let body = i.saturating_add(2);
+                if let Some(rel_nl) = source.get(body..).and_then(|s| s.find('\n')) {
+                    copy_start = body.saturating_add(rel_nl);
+                    i = copy_start.saturating_add(1);
                 } else {
                     copy_start = len;
                     break;
                 }
             }
-            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'*') => {
-                if let Some(chunk) = source.get(copy_start..i) {
-                    out.push_str(chunk);
-                }
+            Some(b'/') if bytes.get(i.saturating_add(1)) == Some(&b'*') => {
+                out.push_str(source.get(copy_start..i).unwrap_or(""));
                 out.push(' ');
-                let body_start = i.saturating_add(2);
-                if let Some(rel_end) = source.get(body_start..).and_then(|s| s.find("*/")) {
-                    i = body_start.saturating_add(rel_end).saturating_add(2);
+                let body = i.saturating_add(2);
+                if let Some(rel_end) = source.get(body..).and_then(|s| s.find("*/")) {
+                    i = body.saturating_add(rel_end).saturating_add(2);
                     copy_start = i;
                 } else {
                     copy_start = len;
                     break;
                 }
             }
-            _ => {
-                i = i.saturating_add(1);
-            }
+            _ => i = i.saturating_add(1),
         }
     }
-
-    if let Some(tail) = source.get(copy_start..) {
-        out.push_str(tail);
-    }
+    out.push_str(source.get(copy_start..).unwrap_or(""));
     out
 }
 
-/// What [`api_groups`] assumes about the `openapi` entry of `vocs.config.ts`: exactly one spec,
-/// mounted at `/api` (where the override pages live), without an `exclude` filter. Vocs drops the
-/// excluded operations before it builds its groups, so an override page could lose its group and
-/// mount as a guide page.
+/// Validates what [`api_groups_arena`] assumes about the `openapi` entry of `vocs.config.ts`.
 pub(super) fn vocs_config_violations(vocs_config: &str) -> Vec<String> {
     let stripped = strip_ts_comments(vocs_config);
     let vocs_config = stripped.as_str();
@@ -250,10 +918,10 @@ pub(super) fn vocs_config_violations(vocs_config: &str) -> Vec<String> {
         ));
     }
     let has_exclude = entries.match_indices("exclude").any(|(idx, _)| {
-        let before = entries.get(..idx).and_then(|text| text.chars().next_back());
+        let before = entries.get(..idx).and_then(|t| t.chars().next_back());
         let after = entries
-            .get(idx.saturating_add("exclude".len())..)
-            .and_then(|text| text.chars().next());
+            .get(idx.saturating_add(7)..)
+            .and_then(|t| t.chars().next());
         !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
             && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
     });
@@ -265,155 +933,155 @@ pub(super) fn vocs_config_violations(vocs_config: &str) -> Vec<String> {
     violations
 }
 
-/// The required string `info.{field}` of the spec.
-fn info_text<'a>(spec: &'a Value, field: &str) -> Result<&'a str, String> {
-    spec.get("info")
-        .and_then(|info| info.get(field))
-        .and_then(Value::as_str)
+fn info_text_arena<'a>(arena: &'a JsonArena<'_>, field: &str) -> Result<Cow<'a, str>, String> {
+    arena
+        .obj_get(arena.root, "info")
+        .and_then(|info| arena.obj_get(info, field))
+        .and_then(|v| arena.read_str_cow(v))
         .ok_or_else(|| format!("openapi.json: `info.{field}` must be a string"))
 }
 
-/// The `OpenAPI` groups Vocs 2.14.1 mounts: declared tags first, in order, then undeclared first
-/// tags; each operation joins the group of its first tag (or `default`), and groups without
-/// operations are dropped. Vocs walks `paths` in document order, but `serde_json` (built without
-/// `preserve_order`) yields them sorted by key here. That changes only the order of undeclared
-/// groups and of error reports, never the output: pages are keyed by group name, and every id
-/// collision fails closed in any order. Fails closed on everything that would give a group a
-/// different route or id than its name.
-fn api_groups(spec: &Value) -> Result<Vec<ApiGroup<'_>>, String> {
-    if spec.get("webhooks").is_some() {
+fn api_groups_arena<'a>(arena: &'a JsonArena<'_>) -> Result<Vec<ApiGroup<'a>>, String> {
+    if arena.obj_get(arena.root, "webhooks").is_some() {
         return Err(String::from(
             "openapi.json: top-level `webhooks` add Vocs groups this derivation does not model; extend `api_groups`",
         ));
     }
-    let (mut drafts, mut group_index) = declared_groups(spec)?;
-    let operation_ids = assign_operations(spec, &mut drafts, &mut group_index)?;
-    drafts.retain(|draft| draft.operations > 0);
-    let groups: Vec<ApiGroup<'_>> = drafts.into_iter().map(|draft| draft.group).collect();
+    let mut drafts = declared_groups_arena(arena)?;
+    let operation_ids = assign_operations_arena(arena, &mut drafts)?;
+    drafts.retain(|d| d.operations > 0);
+    let groups: Vec<ApiGroup<'a>> = drafts.into_iter().map(|d| d.group).collect();
     check_vocs_ids(&groups, &operation_ids)?;
     Ok(groups)
 }
 
-/// Groups seeded from the document-level `tags`, in order. A tag without a name is skipped.
-fn declared_groups(spec: &Value) -> Result<(Vec<GroupDraft<'_>>, HashMap<&'_ str, usize>), String> {
-    let tags = spec
-        .get("tags")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let mut drafts: Vec<GroupDraft<'_>> = Vec::with_capacity(tags.len());
-    let mut group_index: HashMap<&'_ str, usize> = HashMap::with_capacity(tags.len());
-    for tag in tags {
-        let Some(name) = tag
-            .get("name")
-            .and_then(Value::as_str)
+fn declared_groups_arena<'a>(arena: &'a JsonArena<'_>) -> Result<Vec<GroupDraft<'a>>, String> {
+    let tags = arena
+        .obj_get(arena.root, "tags")
+        .and_then(|id| arena.arr_slice(id))
+        .unwrap_or(&[]);
+    let mut drafts: Vec<GroupDraft<'a>> = Vec::with_capacity(tags.len());
+    for &tag_id in tags {
+        let Some(name) = arena
+            .obj_get(tag_id, "name")
+            .and_then(|i| arena.read_str_cow(i))
             .filter(|n| !n.is_empty())
         else {
             continue;
         };
-        if let Some(extension) = ROUTE_TAG_EXTENSIONS
+        if let Some(ext) = ROUTE_TAG_EXTENSIONS
             .iter()
-            .find(|ext| tag.get(**ext).is_some())
+            .find(|e| arena.obj_get(tag_id, e).is_some())
         {
             return Err(format!(
-                "openapi.json: tag `{name}` sets `{extension}`, which changes its Vocs route; extend `api_groups`"
+                "openapi.json: tag `{name}` sets `{ext}`, which changes its Vocs route; extend `api_groups`"
             ));
         }
-        if let Entry::Vacant(entry) = group_index.entry(name) {
-            entry.insert(drafts.len());
+        if !drafts.iter().any(|d| d.group.name == name) {
+            let description = arena
+                .obj_get(tag_id, "description")
+                .and_then(|i| arena.read_str_cow(i))
+                .filter(|d| !d.trim().is_empty());
             drafts.push(GroupDraft {
-                group: ApiGroup {
-                    name,
-                    description: tag
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .filter(|d| !d.trim().is_empty()),
-                },
+                group: ApiGroup { name, description },
                 operations: 0,
             });
         }
     }
-    Ok((drafts, group_index))
+    Ok(drafts)
 }
 
-/// Assigns every operation to the group of its first tag and returns the operation ids, with
-/// `paths` in key order (see [`api_groups`]).
-fn assign_operations<'a>(
-    spec: &'a Value,
+fn assign_operations_arena<'a>(
+    arena: &'a JsonArena<'_>,
     drafts: &mut Vec<GroupDraft<'a>>,
-    group_index: &mut HashMap<&'a str, usize>,
-) -> Result<Vec<&'a str>, String> {
-    let mut operation_ids = Vec::new();
-    let Some(paths) = spec.get("paths").and_then(Value::as_object) else {
-        return Ok(operation_ids);
+) -> Result<Vec<Cow<'a, str>>, String> {
+    let Some((ps, pe)) = arena
+        .obj_get(arena.root, "paths")
+        .and_then(|i| arena.obj_range(i))
+    else {
+        return Ok(Vec::new());
     };
-    operation_ids.reserve(paths.len());
-    for (pathname, item) in paths {
-        if item.get("$ref").is_some() {
+    let paths = arena.pairs.get(ps..pe).unwrap_or(&[]);
+    let mut operation_ids = Vec::with_capacity(paths.len());
+    for &(path_sr, item_id) in paths {
+        if item_id == REMOVED_NODE {
+            continue;
+        }
+        let pathname = arena.key_str(path_sr);
+        if arena.obj_get(item_id, "$ref").is_some() {
             return Err(format!(
                 "openapi.json: path `{pathname}` is a `$ref` path item, which Vocs dereferences before grouping and this derivation does not; extend `api_groups`"
             ));
         }
         for method in VOCS_METHODS {
-            let Some(operation) = item.get(method).filter(|op| !op.is_null()) else {
-                continue;
-            };
-            let format_label = || format!("{} {pathname}", method.to_ascii_uppercase());
-            if operation.get("x-openrpc").is_some() {
-                return Err(format!(
-                    "openapi.json: {} sets `x-openrpc`, which expands into Vocs operations this derivation does not model; extend `api_groups`",
-                    format_label()
-                ));
-            }
-            let id = operation
-                .get("operationId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    format!(
-                        "openapi.json: {} has no `operationId`, so its Vocs id is derived from the path; extend `api_groups`",
-                        format_label()
-                    )
-                })?;
-            operation_ids.push(id);
-            let group = match operation
-                .get("tags")
-                .and_then(Value::as_array)
-                .and_then(|tags| tags.first())
+            if let Some(op_id) = arena
+                .obj_get(item_id, method)
+                .filter(|&i| !matches!(arena.node(i), Some(JsonNode::Null)))
             {
-                None => "default",
-                Some(first) => first.as_str().ok_or_else(|| {
-                    format!(
-                        "openapi.json: {} has a first tag that is not a string",
-                        format_label()
-                    )
-                })?,
-            };
-            if let Some(&idx) = group_index.get(group) {
-                if let Some(draft) = drafts.get_mut(idx) {
-                    draft.operations = draft.operations.saturating_add(1);
-                }
-            } else {
-                group_index.insert(group, drafts.len());
-                drafts.push(GroupDraft {
-                    group: ApiGroup {
-                        name: group,
-                        description: None,
-                    },
-                    operations: 1,
-                });
+                record_operation_arena(arena, pathname, method, op_id, drafts, &mut operation_ids)?;
             }
         }
     }
     Ok(operation_ids)
 }
 
-/// Vocs slugs every operation id, then every group name, with one shared github-slugger. Its
-/// group id (and so the route `/api/{name}`) equals the name only when every operation id matches
-/// `[a-z0-9_-]+`, every group name matches `[a-z0-9-]+`, and all of them are distinct.
-fn check_vocs_ids(groups: &[ApiGroup<'_>], operation_ids: &[&str]) -> Result<(), String> {
+fn record_operation_arena<'a>(
+    arena: &'a JsonArena<'_>,
+    pathname: &str,
+    method: &str,
+    op_id: u32,
+    drafts: &mut Vec<GroupDraft<'a>>,
+    operation_ids: &mut Vec<Cow<'a, str>>,
+) -> Result<(), String> {
+    let label = || format!("{} {pathname}", method.to_ascii_uppercase());
+    if arena.obj_get(op_id, "x-openrpc").is_some() {
+        return Err(format!(
+            "openapi.json: {} sets `x-openrpc`, which expands into Vocs operations this derivation does not model; extend `api_groups`",
+            label()
+        ));
+    }
+    let id = arena.obj_get(op_id, "operationId").and_then(|v| arena.read_str_cow(v)).ok_or_else(|| {
+        format!(
+            "openapi.json: {} has no `operationId`, so its Vocs id is derived from the path; extend `api_groups`",
+            label()
+        )
+    })?;
+    operation_ids.push(id);
+    let first_tag = arena
+        .obj_get(op_id, "tags")
+        .and_then(|t| arena.arr_slice(t))
+        .and_then(|s| s.first().copied());
+    let group = match first_tag {
+        None => Cow::Borrowed("default"),
+        Some(f) => arena.read_str_cow(f).ok_or_else(|| {
+            format!(
+                "openapi.json: {} has a first tag that is not a string",
+                label()
+            )
+        })?,
+    };
+    if let Some(draft) = drafts.iter_mut().find(|d| d.group.name == group) {
+        draft.operations = draft.operations.saturating_add(1);
+    } else {
+        drafts.push(GroupDraft {
+            group: ApiGroup {
+                name: group,
+                description: None,
+            },
+            operations: 1,
+        });
+    }
+    Ok(())
+}
+
+fn check_vocs_ids(groups: &[ApiGroup<'_>], operation_ids: &[Cow<'_, str>]) -> Result<(), String> {
     let is_slug = |text: &str, underscore: bool| {
         !text.is_empty()
-            && text.chars().all(|c| {
-                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || (underscore && c == '_')
+            && text.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'-'
+                    || (underscore && b == b'_')
             })
     };
     if let Some(id) = operation_ids.iter().find(|id| !is_slug(id, true)) {
@@ -421,29 +1089,28 @@ fn check_vocs_ids(groups: &[ApiGroup<'_>], operation_ids: &[&str]) -> Result<(),
             "openapi.json: operationId `{id}` is not a github-slugger fixed point ([a-z0-9_-]+); extend `api_groups`"
         ));
     }
-    if let Some(group) = groups.iter().find(|group| !is_slug(group.name, false)) {
+    if let Some(group) = groups.iter().find(|g| !is_slug(&g.name, false)) {
         return Err(format!(
             "openapi.json: tag `{}` is not a github-slugger fixed point ([a-z0-9-]+), so its Vocs route differs from its name; extend `api_groups`",
             group.name
         ));
     }
-    let mut seen = HashSet::with_capacity(operation_ids.len().saturating_add(groups.len()));
+    let mut seen: Vec<&str> = Vec::with_capacity(operation_ids.len().saturating_add(groups.len()));
     for name in operation_ids
         .iter()
-        .copied()
-        .chain(groups.iter().map(|group| group.name))
+        .map(Cow::as_ref)
+        .chain(groups.iter().map(|g| g.name.as_ref()))
     {
-        if !seen.insert(name) {
+        if seen.contains(&name) {
             return Err(format!(
                 "openapi.json: `{name}` is used twice among operation ids and tags, so Vocs suffixes its slug; extend `api_groups`"
             ));
         }
+        seen.push(name);
     }
     Ok(())
 }
 
-/// Spec text for a Vocs `# title [subtitle]` heading, MDX-escaped. Brackets and line breaks would
-/// end the subtitle early, so they are rejected.
 fn subheading(text: &str) -> Result<String, String> {
     if text.contains(['[', ']', '\n', '\r']) {
         return Err(format!(
@@ -453,20 +1120,19 @@ fn subheading(text: &str) -> Result<String, String> {
     Ok(mdx_escape_cell(text))
 }
 
-/// `text` when it is safe as an unquoted YAML scalar on a `title:` line.
 fn frontmatter_scalar(text: &str) -> Result<&str, String> {
-    const YAML_INDICATORS: &[char] = &[
+    const INDICATORS: &[char] = &[
         '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@',
         '`',
     ];
-    let unsafe_scalar = text.trim().is_empty()
+    let bad = text.trim().is_empty()
         || text.trim() != text
-        || text.starts_with(YAML_INDICATORS)
+        || text.starts_with(INDICATORS)
         || text.ends_with(':')
         || text.contains(": ")
         || text.contains(" #")
         || text.contains(['\'', '"', '\n', '\r']);
-    if unsafe_scalar {
+    if bad {
         return Err(format!(
             "openapi.json: `{text}` is not a plain YAML scalar for a page title"
         ));
@@ -474,190 +1140,155 @@ fn frontmatter_scalar(text: &str) -> Result<&str, String> {
     Ok(text)
 }
 
-/// Shortens verbose utoipa summaries (normalizing newlines, stripping trailing `(METHOD /...)`
-/// parentheticals, backticks, and rustdoc intra-doc brackets) for crisp sidebar labels in Vocs's
-/// `OpenAPI` nav without altering `/data/openapi.json`.
-fn clean_vocs_operation_summaries(doc: &mut Value) {
-    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
-        return;
-    };
-    let mut norm_buf = String::new();
-    let mut no_ticks_buf = String::new();
-    let mut strip_buf = String::new();
-    for path_item in paths.values_mut() {
-        let Some(ops) = path_item.as_object_mut() else {
-            continue;
-        };
-        for op in ops.values_mut() {
-            let Some(summary_val) = op.get_mut("summary") else {
-                continue;
-            };
-            let Some(raw) = summary_val.as_str() else {
-                continue;
-            };
-            norm_buf.clear();
-            for (idx, word) in raw.split_whitespace().enumerate() {
-                if idx > 0 {
-                    norm_buf.push(' ');
-                }
-                norm_buf.push_str(word);
-            }
-            let before_paren = norm_buf
-                .split(" (`")
-                .next()
-                .unwrap_or(&norm_buf)
-                .split(" (")
-                .next()
-                .unwrap_or(&norm_buf);
-            let no_ticks = if before_paren.contains('`') {
-                no_ticks_buf.clear();
-                for part in before_paren.split('`') {
-                    no_ticks_buf.push_str(part);
-                }
-                no_ticks_buf.as_str()
-            } else {
-                before_paren
-            };
-            let stripped = if no_ticks.contains('[') {
-                strip_buf.clear();
-                strip_rustdoc_brackets_into(no_ticks, &mut strip_buf);
-                strip_buf.as_str()
-            } else {
-                no_ticks
-            };
-            let clean = stripped.trim().trim_end_matches('.');
-            if clean != raw {
-                *summary_val = Value::String(clean.to_owned());
-            }
-        }
-    }
-}
-
 #[derive(Default)]
-struct DescriptionScratch {
-    buf_demote: String,
-    buf_links: String,
-    buf_tags: String,
+struct OpTextScratch {
+    a: String,
+    b: String,
+    c: String,
     out: String,
 }
 
-/// Sanitizes Rustdoc-derived operation descriptions for public Vocs rendering (`#580 §4`):
-/// - Converts Rustdoc intra-doc brackets `[`Type`]` / `[hpm_api::Type]` -> `` `Type` `` (preserving
-///   genuine Markdown links `[label](url)`).
-/// - Demotes H1 headings (`# Errors`, `# Panics`, etc.) -> `#### Errors` so they never render
-///   larger than endpoint titles.
-/// - Strips internal audit/spec parenthetical tags like `(SPEC-09)`, `(Minor 2)`, `(Major 1)`.
-/// - Normalizes stale `REVM 42` references to `REVM 43`.
-fn clean_vocs_operation_descriptions(doc: &mut Value) {
-    let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) else {
+fn clean_operation_summary(arena: &mut JsonArena<'_>, op_id: u32, s: &mut OpTextScratch) {
+    let Some(sum_id) = arena.obj_get(op_id, "summary") else {
         return;
     };
-    let mut scratch = DescriptionScratch::default();
-    for path_item in paths.values_mut() {
-        let Some(ops) = path_item.as_object_mut() else {
-            continue;
-        };
-        for op in ops.values_mut() {
-            if let Some(desc_val) = op.get_mut("description")
-                && let Some(raw) = desc_val.as_str()
-            {
-                let clean = sanitize_vocs_description_into(raw, &mut scratch);
-                if clean != raw {
-                    *desc_val = Value::String(clean.to_owned());
-                }
-            }
+    let Some(raw_cow) = arena.read_str_cow(sum_id) else {
+        return;
+    };
+    let raw = raw_cow.as_ref();
+    if !raw.contains(['\n', '\r', '\t', '`', '['])
+        && !raw.contains("  ")
+        && !raw.contains(" (")
+        && !raw.ends_with('.')
+        && raw.trim() == raw
+    {
+        return;
+    }
+    s.a.clear();
+    for (idx, word) in raw.split_whitespace().enumerate() {
+        if idx > 0 {
+            s.a.push(' ');
         }
+        s.a.push_str(word);
+    }
+    let before =
+        s.a.split(" (`")
+            .next()
+            .unwrap_or(&s.a)
+            .split(" (")
+            .next()
+            .unwrap_or(&s.a);
+    let no_ticks = if before.contains('`') {
+        s.b.clear();
+        s.b.extend(before.split('`'));
+        s.b.as_str()
+    } else {
+        before
+    };
+    let stripped = if no_ticks.contains('[') {
+        s.c.clear();
+        strip_rustdoc_brackets_into(no_ticks, &mut s.c);
+        s.c.as_str()
+    } else {
+        no_ticks
+    };
+    let clean = stripped.trim().trim_end_matches('.');
+    if clean != raw {
+        let owned = clean.to_owned();
+        drop(raw_cow);
+        arena.set_str(sum_id, owned);
     }
 }
 
-#[cfg(test)]
-fn sanitize_vocs_description(raw: &str) -> String {
-    let mut scratch = DescriptionScratch::default();
-    sanitize_vocs_description_into(raw, &mut scratch).to_owned()
+fn clean_operation_description(arena: &mut JsonArena<'_>, op_id: u32, s: &mut OpTextScratch) {
+    let Some(desc_id) = arena.obj_get(op_id, "description") else {
+        return;
+    };
+    let Some(raw_cow) = arena.read_str_cow(desc_id) else {
+        return;
+    };
+    let raw = raw_cow.as_ref();
+    if !raw.contains(['#', '[', '(']) && !raw.contains("REVM 42") && raw.trim() == raw {
+        return;
+    }
+    let clean = sanitize_vocs_description_into(raw, s);
+    if clean != raw {
+        let owned = clean.to_owned();
+        drop(raw_cow);
+        arena.set_str(desc_id, owned);
+    }
 }
 
-fn sanitize_vocs_description_into<'a>(raw: &str, scratch: &'a mut DescriptionScratch) -> &'a str {
-    scratch.out.clear();
-    scratch.out.reserve(raw.len());
-    for (line_idx, line) in raw.lines().enumerate() {
-        if line_idx > 0 {
-            scratch.out.push('\n');
+fn sanitize_vocs_description_into<'a>(raw: &str, s: &'a mut OpTextScratch) -> &'a str {
+    s.out.clear();
+    s.out.reserve(raw.len());
+    for (idx, line) in raw.lines().enumerate() {
+        if idx > 0 {
+            s.out.push('\n');
         }
         let trimmed = line.trim_start();
-        let step_a = if let Some(heading) = trimmed
+        let a = if let Some(h) = trimmed
             .strip_prefix("# ")
             .or_else(|| trimmed.strip_prefix("## "))
         {
-            scratch.buf_demote.clear();
-            scratch.buf_demote.push_str("#### ");
-            scratch.buf_demote.push_str(heading);
-            scratch.buf_demote.as_str()
+            s.a.clear();
+            s.a.push_str("#### ");
+            s.a.push_str(h);
+            s.a.as_str()
         } else {
             line
         };
-        let step_b = if step_a.contains('[') {
-            scratch.buf_links.clear();
-            sanitize_rustdoc_links_to_code_into(step_a, &mut scratch.buf_links);
-            scratch.buf_links.as_str()
+        let b = if a.contains('[') {
+            s.b.clear();
+            sanitize_rustdoc_links_to_code_into(a, &mut s.b);
+            s.b.as_str()
         } else {
-            step_a
+            a
         };
-        let step_c = if step_b.contains('(') {
-            scratch.buf_tags.clear();
-            strip_internal_audit_tags_into(step_b, &mut scratch.buf_tags);
-            scratch.buf_tags.as_str()
+        let c = if b.contains('(') {
+            s.c.clear();
+            strip_internal_audit_tags_into(b, &mut s.c);
+            s.c.as_str()
         } else {
-            step_b
+            b
         };
-        if step_c.contains("REVM 42") {
-            let mut first = true;
-            for segment in step_c.split("REVM 42") {
-                if !first {
-                    scratch.out.push_str("REVM 43");
+        if c.contains("REVM 42") {
+            for (i, seg) in c.split("REVM 42").enumerate() {
+                if i > 0 {
+                    s.out.push_str("REVM 43");
                 }
-                scratch.out.push_str(segment);
-                first = false;
+                s.out.push_str(seg);
             }
         } else {
-            scratch.out.push_str(step_c);
+            s.out.push_str(c);
         }
     }
-    scratch.out.trim()
+    s.out.trim()
 }
 
-/// Converts Rustdoc intra-doc links ``[`Foo::Bar`]`` or `[Foo::Bar]` into `` `Bar` `` while leaving
-/// real Markdown links `[text](https://...)` untouched.
 fn sanitize_rustdoc_links_to_code_into(input: &str, out: &mut String) {
     out.reserve(input.len());
     let mut rest = input;
     while let Some(open) = rest.find('[') {
-        if let Some(prefix) = rest.get(..open) {
-            out.push_str(prefix);
-        }
+        out.push_str(rest.get(..open).unwrap_or(""));
         let after_open = rest.get(open.saturating_add(1)..).unwrap_or("");
         if let Some(close) = after_open.find(']') {
             let inner = after_open.get(..close).unwrap_or("");
             let after_close = after_open.get(close.saturating_add(1)..).unwrap_or("");
-            let is_md_link = after_close.starts_with('(');
-            if is_md_link || inner.is_empty() {
+            let unq = inner.trim().trim_matches('`');
+            let ident = !after_close.starts_with('(')
+                && !inner.is_empty()
+                && unq
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'));
+            if ident {
+                out.push('`');
+                out.push_str(unq.rsplit("::").next().unwrap_or(unq));
+                out.push('`');
+            } else {
                 out.push('[');
                 out.push_str(inner);
                 out.push(']');
-            } else {
-                let unquoted = inner.trim().trim_matches('`');
-                let looks_like_ident = unquoted
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'));
-                if looks_like_ident {
-                    let short = unquoted.rsplit("::").next().unwrap_or(unquoted);
-                    out.push('`');
-                    out.push_str(short);
-                    out.push('`');
-                } else {
-                    out.push('[');
-                    out.push_str(inner);
-                    out.push(']');
-                }
             }
             rest = after_close;
         } else {
@@ -668,60 +1299,57 @@ fn sanitize_rustdoc_links_to_code_into(input: &str, out: &mut String) {
     out.push_str(rest);
 }
 
-/// Strips internal specification/review tags such as `(SPEC-09)`, `(SPEC-09 §4.1)`, `(Minor 2)`,
-/// `(New Major 1)`, `(Blocker 1)` from public `OpenAPI` descriptions.
 fn strip_internal_audit_tags_into(input: &str, out: &mut String) {
+    const PFX: [&str; 9] = [
+        "SPEC-",
+        "Minor ",
+        "Major ",
+        "New Major ",
+        "Blocker ",
+        "R2-",
+        "R3-",
+        "R4-",
+        "R5-",
+    ];
     out.reserve(input.len());
     let mut rest = input;
     while let Some(open) = rest.find('(') {
         let after_open = rest.get(open.saturating_add(1)..).unwrap_or("");
         if let Some(close) = after_open.find(')') {
-            let inner = after_open.get(..close).unwrap_or("").trim();
-            let unquoted = inner.trim_matches('`');
-            let is_internal = unquoted.starts_with("SPEC-")
-                || unquoted.starts_with("Minor ")
-                || unquoted.starts_with("Major ")
-                || unquoted.starts_with("New Major ")
-                || unquoted.starts_with("Blocker ")
-                || unquoted.starts_with("R2-")
-                || unquoted.starts_with("R3-")
-                || unquoted.starts_with("R4-")
-                || unquoted.starts_with("R5-");
-            if is_internal {
+            let unq = after_open
+                .get(..close)
+                .unwrap_or("")
+                .trim()
+                .trim_matches('`');
+            if PFX.iter().any(|p| unq.starts_with(p)) {
                 let before = rest.get(..open).unwrap_or("");
                 let after = after_open.get(close.saturating_add(1)..).unwrap_or("");
-                if before.ends_with(' ')
-                    && (after.is_empty() || after.starts_with([' ', '.', ',', ';', ':']))
-                {
-                    out.push_str(before.trim_end_matches(' '));
+                let sp = before.ends_with(' ')
+                    && (after.is_empty() || after.starts_with([' ', '.', ',', ';', ':']));
+                out.push_str(if sp {
+                    before.trim_end_matches(' ')
                 } else {
-                    out.push_str(before);
-                }
+                    before
+                });
                 rest = after;
                 continue;
             }
         }
-        if let Some(prefix) = rest.get(..open.saturating_add(1)) {
-            out.push_str(prefix);
-        }
+        out.push_str(rest.get(..open.saturating_add(1)).unwrap_or(""));
         rest = after_open;
     }
     out.push_str(rest);
 }
 
-/// Replaces rustdoc intra-doc links like `[hpm_bridge::CrossChainSagaStore]` with `CrossChainSagaStore`.
 fn strip_rustdoc_brackets_into(input: &str, out: &mut String) {
     out.reserve(input.len());
     let mut rest = input;
     while let Some(open) = rest.find('[') {
-        if let Some(prefix) = rest.get(..open) {
-            out.push_str(prefix);
-        }
+        out.push_str(rest.get(..open).unwrap_or(""));
         let after_open = rest.get(open.saturating_add(1)..).unwrap_or("");
         if let Some(close) = after_open.find(']') {
             let inner = after_open.get(..close).unwrap_or("");
-            let short = inner.rsplit("::").next().unwrap_or(inner);
-            out.push_str(short);
+            out.push_str(inner.rsplit("::").next().unwrap_or(inner));
             rest = after_open.get(close.saturating_add(1)..).unwrap_or("");
         } else {
             out.push('[');
@@ -738,111 +1366,252 @@ enum SchemaVisitState {
     Visited,
 }
 
-/// Breaks both direct (`A -> A`) and indirect mutual (`A -> B -> A`) `$ref` cycles in
-/// `/components/schemas` via a single in-place DFS (`visiting` + `visited`), mutating the live
-/// schema map rather than a discarded clone (`#582` #12).
-fn break_schema_cycles(doc: &mut Value) {
-    let Some(schemas_val) = doc
-        .pointer_mut("/components/schemas")
-        .and_then(Value::as_object_mut)
+/// Breaks direct (`A -> A`) and indirect (`A -> B -> A`) `$ref` cycles in `/components/schemas`.
+fn break_schema_cycles_arena(arena: &mut JsonArena<'_>) {
+    let Some(schemas_id) = arena
+        .obj_get(arena.root, "components")
+        .and_then(|c| arena.obj_get(c, "schemas"))
     else {
         return;
     };
-
-    let schema_names: Vec<String> = schemas_val.keys().cloned().collect();
-    let mut index_by_name: HashMap<&str, usize> = HashMap::with_capacity(schema_names.len());
-    for (idx, name) in schema_names.iter().enumerate() {
-        index_by_name.insert(name.as_str(), idx);
-    }
-    let mut states = vec![SchemaVisitState::Unvisited; schema_names.len()];
-
-    for (idx, name) in schema_names.iter().enumerate() {
-        if states.get(idx) == Some(&SchemaVisitState::Unvisited) {
-            dfs_break_schema_cycles(idx, name, schemas_val, &index_by_name, &mut states);
-        }
-    }
-}
-
-fn dfs_break_schema_cycles(
-    idx: usize,
-    schema_name: &str,
-    schemas: &mut Map<String, Value>,
-    index_by_name: &HashMap<&str, usize>,
-    states: &mut [SchemaVisitState],
-) {
-    let Some((key, mut schema)) = schemas.remove_entry(schema_name) else {
+    let Some((s_start, s_end)) = arena.obj_range(schemas_id) else {
         return;
     };
-    if let Some(slot) = states.get_mut(idx) {
-        *slot = SchemaVisitState::Visiting;
+    let mut states = vec![SchemaVisitState::Unvisited; s_end.saturating_sub(s_start)];
+    for rel in 0..states.len() {
+        if states.get(rel) == Some(&SchemaVisitState::Unvisited) {
+            dfs_schema_cycles((schemas_id, s_start), rel, &mut states, arena);
+        }
     }
-    rewrite_cyclic_refs_in_place(&mut schema, schemas, index_by_name, states);
-    if let Some(slot) = states.get_mut(idx) {
-        *slot = SchemaVisitState::Visited;
-    }
-    schemas.insert(key, schema);
 }
 
-fn rewrite_cyclic_refs_in_place(
-    node: &mut Value,
-    schemas: &mut Map<String, Value>,
-    index_by_name: &HashMap<&str, usize>,
+fn dfs_schema_cycles(
+    schemas: (u32, usize),
+    rel: usize,
     states: &mut [SchemaVisitState],
+    arena: &mut JsonArena<'_>,
 ) {
-    match node {
-        Value::Object(map) => {
-            if let Some(target_name) = map
-                .get("$ref")
-                .and_then(Value::as_str)
-                .and_then(|s| s.strip_prefix("#/components/schemas/"))
-            {
-                if let Some(&target_idx) = index_by_name.get(target_name) {
-                    match states.get(target_idx).copied() {
-                        Some(SchemaVisitState::Visiting) => {
-                            let desc = format!(
-                                "Recursive `{target_name}` layer (cycle-bounded for static docs rendering; see canonical `/data/openapi.json` for unbounded OpenAPI 3.1 schema)."
-                            );
-                            *node = json!({
-                                "type": "object",
-                                "description": desc,
-                            });
-                        }
-                        Some(SchemaVisitState::Unvisited) => {
-                            dfs_break_schema_cycles(
-                                target_idx,
-                                target_name,
-                                schemas,
-                                index_by_name,
-                                states,
-                            );
-                        }
-                        Some(SchemaVisitState::Visited) | None => {}
-                    }
-                }
-                return;
-            }
+    let Some(&(_, root)) = arena.pairs.get(schemas.1.saturating_add(rel)) else {
+        return;
+    };
+    if root != REMOVED_NODE {
+        if let Some(s) = states.get_mut(rel) {
+            *s = SchemaVisitState::Visiting;
+        }
+        rewrite_cyclic_refs(root, schemas, states, arena);
+        if let Some(s) = states.get_mut(rel) {
+            *s = SchemaVisitState::Visited;
+        }
+    }
+}
 
-            for child in map.values_mut() {
-                rewrite_cyclic_refs_in_place(child, schemas, index_by_name, states);
+fn rewrite_cyclic_refs(
+    node_id: u32,
+    schemas: (u32, usize),
+    states: &mut [SchemaVisitState],
+    arena: &mut JsonArena<'_>,
+) {
+    match arena.node(node_id) {
+        Some(JsonNode::Object { start, len }) if (len & CONTAINER_HAS_REF_BIT) != 0 => {
+            let s = usize::try_from(start).unwrap_or(0);
+            if (len & OBJ_DIRECT_REF_BIT) != 0 {
+                let rv = arena
+                    .pairs
+                    .get(s)
+                    .filter(|&&(k, v)| v != REMOVED_NODE && arena.key_str(k) == "$ref")
+                    .map(|&(_, v)| v)
+                    .or_else(|| arena.obj_get(node_id, "$ref"));
+                if let Some(v) = rv
+                    && let Some(rc) = arena.read_str_cow(v)
+                    && let Some(target) = rc.strip_prefix("#/components/schemas/")
+                {
+                    if let Some(rel) = arena
+                        .obj_find_pair(schemas.0, target)
+                        .and_then(|p| p.checked_sub(schemas.1))
+                    {
+                        match states.get(rel).copied() {
+                            Some(SchemaVisitState::Visiting) => {
+                                let desc = format!(
+                                    "Recursive `{target}` layer (cycle-bounded for static docs rendering; see canonical `/data/openapi.json` for unbounded OpenAPI 3.1 schema)."
+                                );
+                                drop(rc);
+                                if let Some(sr) = arena.push_owned_str(desc)
+                                    && let Some(slot) = usize::try_from(node_id)
+                                        .ok()
+                                        .and_then(|i| arena.nodes.get_mut(i))
+                                {
+                                    *slot = JsonNode::CycleStub(sr.0);
+                                }
+                            }
+                            Some(SchemaVisitState::Unvisited) => {
+                                drop(rc);
+                                dfs_schema_cycles(schemas, rel, states, arena);
+                            }
+                            Some(SchemaVisitState::Visited) | None => {}
+                        }
+                    }
+                    return;
+                }
+            }
+            let e = s.saturating_add(usize::try_from(len & CONTAINER_LEN_MASK).unwrap_or(0));
+            for i in s..e {
+                if let Some(&(_, c)) = arena.pairs.get(i)
+                    && c != REMOVED_NODE
+                {
+                    rewrite_cyclic_refs(c, schemas, states, arena);
+                }
             }
         }
-        Value::Array(items) => {
-            for item in items {
-                rewrite_cyclic_refs_in_place(item, schemas, index_by_name, states);
+        Some(JsonNode::Array { start, len }) if (len & CONTAINER_HAS_REF_BIT) != 0 => {
+            let s = usize::try_from(start).unwrap_or(0);
+            let e = s.saturating_add(usize::try_from(len & CONTAINER_LEN_MASK).unwrap_or(0));
+            for i in s..e {
+                if let Some(&c) = arena.elems.get(i) {
+                    rewrite_cyclic_refs(c, schemas, states, arena);
+                }
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        _ => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use std::borrow::Cow;
 
     use super::{
-        GeneratedFiles, api_groups, emit_override_pages, frontmatter_scalar, mdx_escape_cell,
-        subheading, vocs_config_violations,
+        GeneratedFiles, JsonArena, JsonNode, OpTextScratch, REMOVED_NODE, VOCS_METHODS,
+        api_groups_arena, break_schema_cycles_arena, clean_operation_description,
+        clean_operation_summary, emit_override_pages_arena, frontmatter_scalar, mdx_escape_cell,
+        sanitize_vocs_description_into, subheading, vocs_config_violations,
     };
+
+    fn pin_playground_server(spec: &mut Value) -> Result<(), String> {
+        let raw = serde_json::to_string(spec).map_err(|e| e.to_string())?;
+        let mut arena = JsonArena::parse(&raw)?;
+        let paths_id = arena
+            .obj_get(arena.root, "paths")
+            .ok_or("missing OpenAPI paths")?;
+        let (p_start, p_end) = arena.obj_range(paths_id).ok_or("missing OpenAPI paths")?;
+        for p_idx in p_start..p_end {
+            let Some(&(path_sr, item_id)) = arena.pairs.get(p_idx) else {
+                continue;
+            };
+            let path_key = arena.key_str(path_sr);
+            if !path_key.starts_with('/') || path_key.starts_with("//") || path_key.contains('\\') {
+                return Err(format!("invalid local API path {path_key}"));
+            }
+            let (o_start, o_end) = arena
+                .obj_range(item_id)
+                .ok_or("invalid OpenAPI path item")?;
+            arena.obj_remove(item_id, "servers");
+            for o_idx in o_start..o_end {
+                if let Some(&(msr, op_id)) = arena.pairs.get(o_idx)
+                    && op_id != REMOVED_NODE
+                    && VOCS_METHODS.contains(&arena.key_str(msr))
+                    && arena.obj_range(op_id).is_some()
+                {
+                    arena.obj_remove(op_id, "servers");
+                }
+            }
+        }
+        let srv_node = arena
+            .push_node(JsonNode::LoopbackServers)
+            .ok_or("arena overflow")?;
+        arena.obj_set_owned(arena.root, "servers", srv_node)?;
+        let mut out = String::new();
+        arena.emit_pretty(&mut out);
+        *spec = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn emit_override_pages(spec: &Value, files: &mut GeneratedFiles) -> Result<(), String> {
+        let raw = serde_json::to_string(spec).map_err(|e| e.to_string())?;
+        let arena = JsonArena::parse(&raw)?;
+        emit_override_pages_arena(&arena, files)
+    }
+
+    fn api_groups(spec: &Value) -> Result<Vec<(String, Option<String>)>, String> {
+        let raw = serde_json::to_string(spec).map_err(|e| e.to_string())?;
+        let arena = JsonArena::parse(&raw)?;
+        Ok(api_groups_arena(&arena)?
+            .into_iter()
+            .map(|g| (g.name.into_owned(), g.description.map(Cow::into_owned)))
+            .collect())
+    }
+
+    fn clean_vocs_operation_summaries(doc: &mut Value) {
+        if let Ok(raw) = serde_json::to_string(doc)
+            && let Ok(mut arena) = JsonArena::parse(&raw)
+            && let Some((ps, pe)) = arena
+                .obj_get(arena.root, "paths")
+                .and_then(|i| arena.obj_range(i))
+        {
+            let mut scratch = OpTextScratch::default();
+            for pi in ps..pe {
+                if let Some(&(_, item_id)) = arena.pairs.get(pi)
+                    && let Some((os, oe)) = arena.obj_range(item_id)
+                {
+                    for oi in os..oe {
+                        if let Some(&(_, op_id)) = arena.pairs.get(oi) {
+                            clean_operation_summary(&mut arena, op_id, &mut scratch);
+                        }
+                    }
+                }
+            }
+            let mut out = String::new();
+            arena.emit_pretty(&mut out);
+            if let Ok(v) = serde_json::from_str(&out) {
+                *doc = v;
+            }
+        }
+    }
+
+    fn clean_vocs_operation_descriptions(doc: &mut Value) {
+        if let Ok(raw) = serde_json::to_string(doc)
+            && let Ok(mut arena) = JsonArena::parse(&raw)
+            && let Some((ps, pe)) = arena
+                .obj_get(arena.root, "paths")
+                .and_then(|i| arena.obj_range(i))
+        {
+            let mut scratch = OpTextScratch::default();
+            for pi in ps..pe {
+                if let Some(&(_, item_id)) = arena.pairs.get(pi)
+                    && let Some((os, oe)) = arena.obj_range(item_id)
+                {
+                    for oi in os..oe {
+                        if let Some(&(_, op_id)) = arena.pairs.get(oi) {
+                            clean_operation_description(&mut arena, op_id, &mut scratch);
+                        }
+                    }
+                }
+            }
+            let mut out = String::new();
+            arena.emit_pretty(&mut out);
+            if let Ok(v) = serde_json::from_str(&out) {
+                *doc = v;
+            }
+        }
+    }
+
+    fn sanitize_vocs_description(raw: &str) -> String {
+        let mut scratch = OpTextScratch::default();
+        sanitize_vocs_description_into(raw, &mut scratch).to_owned()
+    }
+
+    fn break_schema_cycles(doc: &mut Value) {
+        if let Ok(raw) = serde_json::to_string(doc)
+            && let Ok(mut arena) = JsonArena::parse(&raw)
+        {
+            break_schema_cycles_arena(&mut arena);
+            let mut out = String::new();
+            arena.emit_pretty(&mut out);
+            if let Ok(v) = serde_json::from_str(&out) {
+                *doc = v;
+            }
+        }
+    }
 
     fn spec(tags: &Value, paths: &Value) -> Value {
         json!({
@@ -862,7 +1631,7 @@ mod tests {
                 "post": {"servers": [{"url": "https://example.org"}], "security": [{"session": []}]}
             }}
         });
-        let res = super::pin_playground_server(&mut doc);
+        let res = pin_playground_server(&mut doc);
         assert!(res.is_ok(), "pin_playground_server failed: {res:?}");
         assert_eq!(
             doc.get("servers"),
@@ -872,9 +1641,7 @@ mod tests {
             doc.get("paths").and_then(|p| p.get("/v1/compile")),
             Some(&json!({"post": {"security": [{"session": []}]}}))
         );
-        assert!(
-            super::pin_playground_server(&mut json!({"paths": {"//example.org": {}}})).is_err()
-        );
+        assert!(pin_playground_server(&mut json!({"paths": {"//example.org": {}}})).is_err());
     }
 
     fn sample() -> Value {
@@ -1038,16 +1805,14 @@ mod tests {
     fn frontmatter_scalar_and_subheading_fail_closed() {
         assert_eq!(
             frontmatter_scalar("alpha · Demo API (demo)").ok(),
-            Some("alpha · Demo API (demo)"),
-            "a plain title passes"
+            Some("alpha · Demo API (demo)")
         );
         for bad in ["a: b", "a #b", "'a'", "-a", "[a]", "a:", " a", ""] {
             assert!(frontmatter_scalar(bad).is_err(), "`{bad}` rejected");
         }
         assert_eq!(
             subheading("a <b> {c}").ok().as_deref(),
-            Some("a &lt;b&gt; \\{c\\}"),
-            "MDX-escaped"
+            Some("a &lt;b&gt; \\{c\\}")
         );
         assert!(subheading("a [b]").is_err(), "brackets rejected");
         assert!(subheading("a\nb").is_err(), "line breaks rejected");
@@ -1071,22 +1836,16 @@ mod tests {
         );
         assert_eq!(
             vocs_config_violations(&ok.replace("'/api'", "'/reference/api'")).len(),
-            1,
-            "another mount path"
+            1
         );
         assert_eq!(
             vocs_config_violations(
                 &ok.replace("},\n  ],", "},\n    { spec: 'b.json', path: '/b' },\n  ],")
             )
             .len(),
-            1,
-            "a second spec"
+            1
         );
-        assert_eq!(
-            vocs_config_violations("export default {}").len(),
-            1,
-            "no entry"
-        );
+        assert_eq!(vocs_config_violations("export default {}").len(), 1);
     }
 
     #[test]
@@ -1094,56 +1853,45 @@ mod tests {
         let mut doc = json!({
             "components": {
                 "schemas": {
-                    "Alpha": {
-                        "type": "object",
-                        "properties": {
-                            "beta": { "$ref": "#/components/schemas/Beta" }
-                        }
-                    },
-                    "Beta": {
-                        "type": "object",
-                        "properties": {
-                            "alpha": { "$ref": "#/components/schemas/Alpha" }
-                        }
-                    }
+                    "Alpha": { "type": "object", "properties": { "beta": { "$ref": "#/components/schemas/Beta" } } },
+                    "Beta": { "type": "object", "properties": { "alpha": { "$ref": "#/components/schemas/Alpha" } } }
                 }
             }
         });
-        super::break_schema_cycles(&mut doc);
-        let beta_alpha_ref = doc.pointer("/components/schemas/Beta/properties/alpha/$ref");
+        break_schema_cycles(&mut doc);
         assert!(
-            beta_alpha_ref.is_none(),
-            "mutual cycle A -> B -> A must break back-edge in place: {doc}"
+            doc.pointer("/components/schemas/Beta/properties/alpha/$ref")
+                .is_none()
         );
         let desc = doc
             .pointer("/components/schemas/Beta/properties/alpha/description")
             .and_then(Value::as_str)
             .unwrap_or("");
-        assert!(
-            desc.contains("Recursive `Alpha`"),
-            "broken cycle must describe Alpha: {desc}"
-        );
+        assert!(desc.contains("Recursive `Alpha`"), "{desc}");
     }
 
     #[test]
     fn sanitize_vocs_description_cleans_rustdoc_brackets_headings_and_internal_tags() {
-        let raw = "Runs local REVM 42 simulation (SPEC-09 §4.1) and returns [`SimulateResponse`].\n\n\
-                   # Errors\n\n\
-                   Returns [ApiError::BadRequest] on invalid input (Minor 2). See [guide](https://example.com).";
-        let clean = super::sanitize_vocs_description(raw);
-        assert!(clean.contains("REVM 43"), "{clean}");
-        assert!(!clean.contains("REVM 42"), "{clean}");
-        assert!(!clean.contains("SPEC-09"), "{clean}");
-        assert!(!clean.contains("Minor 2"), "{clean}");
-        assert!(clean.contains("`SimulateResponse`"), "{clean}");
-        assert!(clean.contains("`BadRequest`"), "{clean}");
-        assert!(!clean.contains("[ApiError::BadRequest]"), "{clean}");
-        assert!(clean.contains("#### Errors"), "{clean}");
-        assert!(!clean.contains("\n# Errors"), "{clean}");
+        let raw = "Runs local REVM 42 simulation (SPEC-09 §4.1) and returns [`SimulateResponse`].\n\n# Errors\n\nReturns [ApiError::BadRequest] on invalid input (Minor 2). See [guide](https://example.com).";
+        let clean = sanitize_vocs_description(raw);
         assert!(
-            clean.contains("[guide](https://example.com)"),
-            "real Markdown links must stay intact: {clean}"
+            clean.contains("REVM 43") && !clean.contains("REVM 42"),
+            "{clean}"
         );
+        assert!(
+            !clean.contains("SPEC-09") && !clean.contains("Minor 2"),
+            "{clean}"
+        );
+        assert!(
+            clean.contains("`SimulateResponse`") && clean.contains("`BadRequest`"),
+            "{clean}"
+        );
+        assert!(!clean.contains("[ApiError::BadRequest]"), "{clean}");
+        assert!(
+            clean.contains("#### Errors") && !clean.contains("\n# Errors"),
+            "{clean}"
+        );
+        assert!(clean.contains("[guide](https://example.com)"), "{clean}");
     }
 
     fn reference_strip_ts_comments(source: &str) -> String {
@@ -1197,48 +1945,24 @@ mod tests {
         json!({
             "components": {
                 "schemas": {
-                    "Diamond": {
-                        "type": "object",
-                        "properties": {
-                            "left": { "$ref": "#/components/schemas/Leaf" },
-                            "right": { "$ref": "#/components/schemas/Leaf" }
-                        }
-                    },
-                    "Leaf": {
-                        "type": "object",
-                        "properties": {
-                            "external": { "$ref": "#/components/parameters/SkipMe" },
-                            "missing": { "$ref": "#/components/schemas/DoesNotExist" }
-                        }
-                    },
-                    "RingA": {
-                        "type": "object",
-                        "properties": { "b": { "$ref": "#/components/schemas/RingB" } }
-                    },
-                    "RingB": {
-                        "type": "object",
-                        "properties": { "c": { "$ref": "#/components/schemas/RingC" } }
-                    },
-                    "RingC": {
-                        "type": "object",
-                        "properties": {
-                            "back": { "$ref": "#/components/schemas/RingA" },
-                            "self_items": {
-                                "type": "array",
-                                "items": { "$ref": "#/components/schemas/RingC" }
-                            }
-                        }
-                    },
-                    "User": {
-                        "type": "object",
-                        "properties": {
-                            "ring_b": { "$ref": "#/components/schemas/RingB" },
-                            "children": {
-                                "type": "array",
-                                "items": { "$ref": "#/components/schemas/User" }
-                            }
-                        }
-                    }
+                    "Diamond": { "type": "object", "properties": {
+                        "left": { "$ref": "#/components/schemas/Leaf" },
+                        "right": { "$ref": "#/components/schemas/Leaf" }
+                    }},
+                    "Leaf": { "type": "object", "properties": {
+                        "external": { "$ref": "#/components/parameters/SkipMe" },
+                        "missing": { "$ref": "#/components/schemas/DoesNotExist" }
+                    }},
+                    "RingA": { "type": "object", "properties": { "b": { "$ref": "#/components/schemas/RingB" } } },
+                    "RingB": { "type": "object", "properties": { "c": { "$ref": "#/components/schemas/RingC" } } },
+                    "RingC": { "type": "object", "properties": {
+                        "back": { "$ref": "#/components/schemas/RingA" },
+                        "self_items": { "type": "array", "items": { "$ref": "#/components/schemas/RingC" } }
+                    }},
+                    "User": { "type": "object", "properties": {
+                        "ring_b": { "$ref": "#/components/schemas/RingB" },
+                        "children": { "type": "array", "items": { "$ref": "#/components/schemas/User" } }
+                    }}
                 }
             }
         })
@@ -1247,68 +1971,53 @@ mod tests {
     #[test]
     fn break_schema_cycles_handles_direct_indirect_diamonds_arrays_and_dangling_refs() {
         let mut doc = cyclic_schema_fixture();
-        super::break_schema_cycles(&mut doc);
-
-        // Non-cyclic diamond preserves both `$ref` edges to `Leaf`.
+        break_schema_cycles(&mut doc);
         assert_eq!(
             doc.pointer("/components/schemas/Diamond/properties/left/$ref")
                 .and_then(Value::as_str),
-            Some("#/components/schemas/Leaf"),
-            "first diamond branch stays a $ref"
+            Some("#/components/schemas/Leaf")
         );
         assert_eq!(
             doc.pointer("/components/schemas/Diamond/properties/right/$ref")
                 .and_then(Value::as_str),
-            Some("#/components/schemas/Leaf"),
-            "second diamond branch stays a $ref (visited != visiting)"
+            Some("#/components/schemas/Leaf")
         );
-        // External and missing refs stay untouched.
         assert_eq!(
             doc.pointer("/components/schemas/Leaf/properties/external/$ref")
                 .and_then(Value::as_str),
-            Some("#/components/parameters/SkipMe"),
-            "non-schema $ref stays intact"
+            Some("#/components/parameters/SkipMe")
         );
         assert_eq!(
             doc.pointer("/components/schemas/Leaf/properties/missing/$ref")
                 .and_then(Value::as_str),
-            Some("#/components/schemas/DoesNotExist"),
-            "dangling schema $ref stays intact"
+            Some("#/components/schemas/DoesNotExist")
         );
-        // 3-node cycle breaks RingC -> RingA back-edge and RingC -> RingC self-edge in array.
         assert!(
             doc.pointer("/components/schemas/RingC/properties/back/$ref")
-                .is_none(),
-            "RingC -> RingA back-edge broken: {doc}"
+                .is_none()
         );
         assert!(
             doc.pointer("/components/schemas/RingC/properties/back/description")
                 .and_then(Value::as_str)
-                .is_some_and(|d| d.contains("Recursive `RingA`")),
-            "RingC -> RingA description names RingA"
+                .is_some_and(|d| d.contains("Recursive `RingA`"))
         );
         assert!(
             doc.pointer("/components/schemas/RingC/properties/self_items/items/$ref")
-                .is_none(),
-            "RingC -> RingC array self-cycle broken"
+                .is_none()
         );
         assert!(
             doc.pointer("/components/schemas/RingC/properties/self_items/items/description")
                 .and_then(Value::as_str)
-                .is_some_and(|d| d.contains("Recursive `RingC`")),
-            "RingC self-cycle description names RingC"
+                .is_some_and(|d| d.contains("Recursive `RingC`"))
         );
-        // Already-visited RingB referenced from User remains a $ref, while User -> User breaks.
         assert_eq!(
             doc.pointer("/components/schemas/User/properties/ring_b/$ref")
                 .and_then(Value::as_str),
-            Some("#/components/schemas/RingB"),
-            "non-cyclic ref to already-broken RingB remains intact"
+            Some("#/components/schemas/RingB")
         );
         assert!(
             doc.pointer("/components/schemas/User/properties/children/items/$ref")
-                .is_none(),
-            "User self-cycle in array broken"
+                .is_none()
         );
     }
 
@@ -1332,17 +2041,15 @@ mod tests {
             assert_eq!(
                 super::strip_ts_comments(case),
                 reference_strip_ts_comments(case),
-                "bulk strip_ts_comments must match char-by-char reference on: {case:?}"
+                "{case:?}"
             );
         }
-
         let vocs_path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/docs/vocs.config.ts");
         let vocs_src = std::fs::read_to_string(vocs_path).expect("vocs.config.ts readable");
         assert_eq!(
             super::strip_ts_comments(&vocs_src),
-            reference_strip_ts_comments(&vocs_src),
-            "real vocs.config.ts comment stripping must be byte-exact"
+            reference_strip_ts_comments(&vocs_src)
         );
     }
 
@@ -1364,32 +2071,68 @@ mod tests {
                 }
             }
         });
-        super::clean_vocs_operation_summaries(&mut doc);
-        super::clean_vocs_operation_descriptions(&mut doc);
-
+        clean_vocs_operation_summaries(&mut doc);
+        clean_vocs_operation_descriptions(&mut doc);
         assert_eq!(
             doc.pointer("/paths/~1v1~1first/post/summary")
                 .and_then(Value::as_str),
-            Some("Run Sim check"),
-            "first summary cleaned"
+            Some("Run Sim check")
         );
         assert_eq!(
             doc.pointer("/paths/~1v1~1second/get/summary")
                 .and_then(Value::as_str),
-            Some("Already clean summary"),
-            "second summary untouched without scratch bleed"
+            Some("Already clean summary")
         );
         assert_eq!(
             doc.pointer("/paths/~1v1~1first/post/description")
                 .and_then(Value::as_str),
-            Some("Uses REVM 43 with `SimReq`.\n\n#### Errors\n\nReturns `Bad`."),
-            "first description sanitized"
+            Some("Uses REVM 43 with `SimReq`.\n\n#### Errors\n\nReturns `Bad`.")
         );
         assert_eq!(
             doc.pointer("/paths/~1v1~1second/get/description")
                 .and_then(Value::as_str),
-            Some("Plain unchanged description with [docs](https://example.com)."),
-            "second description untouched without scratch bleed"
+            Some("Plain unchanged description with [docs](https://example.com).")
+        );
+    }
+
+    #[test]
+    fn json_arena_matches_serde_json_pretty_across_edge_cases_and_real_fixture() {
+        let ascii_esc = format!(r#"{{"ascii":"\u00{:02x}"}}"#, b'A');
+        let cases = [
+            r#"{"z":1,"a":2,"a":3,"b":{"d":[],"c":{}}}"#,
+            r#"{"k":"hello \"world\" \\ \n\t\r\b\f","slash":"a\/b","uni":"\u00e9\uD83D\uDE80","em":"a — b — c — d — e"}"#,
+            r#"{"nums":[0,-0,42,-9223372036854775808,18446744073709551615,1.5,-3.25e+2,1e-4]}"#,
+            r#"{"esc\nkey":"val","a":true,"b":false,"c":null}"#,
+            ascii_esc.as_str(),
+        ];
+        for raw in cases {
+            let expected =
+                serde_json::to_string_pretty(&serde_json::from_str::<Value>(raw).expect("valid"))
+                    .expect("pretty");
+            let arena = JsonArena::parse(raw).expect("arena parse");
+            let mut actual = String::new();
+            arena.emit_pretty(&mut actual);
+            assert_eq!(actual, expected, "mismatch on {raw}");
+        }
+        let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
+        for bad in [
+            r#"{"a":01}"#,
+            r#"{"a":"\uD800"}"#,
+            "{\"a\":\"raw\nctrl\"}",
+            r"{} trailing",
+            deep.as_str(),
+        ] {
+            assert!(JsonArena::parse(bad).is_err(), "must reject {bad:?}");
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = GeneratedFiles::new();
+        super::generate(&root, &mut files).expect("generate real openapi");
+        let committed = std::fs::read_to_string(root.join("apps/docs/openapi/openapi.vocs.json"))
+            .expect("committed vocs json");
+        assert_eq!(
+            files.get("openapi/openapi.vocs.json").map(String::as_str),
+            Some(committed.as_str()),
+            "arena output must match committed openapi.vocs.json byte-for-byte"
         );
     }
 }
