@@ -7841,34 +7841,34 @@ enum SeedLookupMode {
     LazyHash,
 }
 
-struct LazyColumnSet<K: Eq + std::hash::Hash + Copy> {
-    set: Option<HashSet<K>>,
-}
-
-impl<K: Eq + std::hash::Hash + Copy> Default for LazyColumnSet<K> {
-    fn default() -> Self {
-        Self { set: None }
-    }
+#[derive(Default)]
+enum LazyColumnSet<K> {
+    #[default]
+    Unprobed,
+    Scanned,
+    Indexed(HashSet<K>),
 }
 
 impl<K: Eq + std::hash::Hash + Copy> LazyColumnSet<K> {
-    #[cfg(test)]
-    fn clear(&mut self) {
-        self.set = None;
-    }
-
     fn contains_slice(&mut self, mode: SeedLookupMode, col: &[K], needle: K) -> bool {
         if mode == SeedLookupMode::Linear || col.len() < SEED_INDEX_MIN_COLUMN_LEN {
             return col.contains(&needle);
         }
-        let set = self.set.get_or_insert_with(|| {
-            let mut s = HashSet::with_capacity(col.len());
-            for &item in col {
-                s.insert(item);
+        // The hint covers all columns, and a pending creation can end a factory's
+        // search on the first probe. Only index a column if it is queried again.
+        match self {
+            Self::Unprobed => {
+                *self = Self::Scanned;
+                col.contains(&needle)
             }
-            s
-        });
-        set.contains(&needle)
+            Self::Scanned => {
+                let set: HashSet<_> = col.iter().copied().collect();
+                let found = set.contains(&needle);
+                *self = Self::Indexed(set);
+                found
+            }
+            Self::Indexed(set) => set.contains(&needle),
+        }
     }
 }
 
@@ -7931,23 +7931,7 @@ impl SnapshotSeedIndex {
 
     #[cfg(test)]
     fn clear(&mut self) {
-        self.uni_v2.clear();
-        self.aero_v2.clear();
-        self.uni_v3.clear();
-        self.uni_v3_pool_key_id.clear();
-        self.aero_cl.clear();
-        self.uni_v4_ids = None;
-        self.curve_ng.clear();
-        self.balancer.clear();
-        self.pendle.clear();
-        self.erc4626.clear();
-        self.convex_booster = None;
-        self.curve_crypto.clear();
-        self.gyro.clear();
-        self.discrete_bin.clear();
-        self.discrete_bin_pool_key_id.clear();
-        self.proactive_pmm.clear();
-        self.shifted_cp.clear();
+        *self = Self::with_mode(self.mode);
     }
 
     fn contains_convex_booster(
@@ -10017,14 +10001,54 @@ mod seed_index_tests {
             }
 
             assert!(tiny_idx.uni_v4_ids.is_none());
+            assert!(matches!(tiny_idx.uni_v2, LazyColumnSet::Unprobed));
             if rows_per_family >= 32 {
                 assert!(hash_idx.uni_v4_ids.is_some());
                 assert!(hinted_idx.uni_v4_ids.is_some());
+                assert!(matches!(hinted_idx.uni_v2, LazyColumnSet::Indexed(_)));
             } else {
                 assert!(hash_idx.uni_v4_ids.is_none());
                 assert!(hinted_idx.uni_v4_ids.is_none());
+                assert!(matches!(hinted_idx.uni_v2, LazyColumnSet::Unprobed));
             }
         }
+    }
+
+    #[test]
+    fn pending_creation_indexes_on_second_in_range_probe() {
+        let mut snapshot = empty_snapshot();
+        snapshot.uni_v2.addresses = (0..40).map(|i| synthetic_addr(0x01, i).into()).collect();
+        let present = synthetic_addr(0x01, 39);
+        let missing = synthetic_addr(0x01, 40);
+        let creation = |block, pool| {
+            make_creation_record(
+                block,
+                0,
+                synthetic_addr(0xf2, 1),
+                PoolKindTag::UniV2,
+                pool,
+                None,
+            )
+        };
+        let events = [
+            creation(1_001, missing),
+            creation(1_002, present),
+            creation(1_003, missing),
+        ];
+        let events = events.iter().collect::<Vec<_>>();
+        let pending = |index: &mut SnapshotSeedIndex, floor, tip| {
+            has_pending_creation(&snapshot, index, &events, floor, tip).expect("valid creations")
+        };
+        let mut index = SnapshotSeedIndex::with_query_hint(SEED_INDEX_MIN_QUERIES);
+
+        assert!(pending(&mut index, 1_000, 1_003));
+        assert!(matches!(index.uni_v2, LazyColumnSet::Scanned));
+
+        index.clear();
+        assert!(!pending(&mut index, 1_001, 1_002));
+        assert!(matches!(index.uni_v2, LazyColumnSet::Scanned));
+        assert!(pending(&mut index, 1_001, 1_003));
+        assert!(matches!(index.uni_v2, LazyColumnSet::Indexed(_)));
     }
 
     fn assert_safe_watermark_regime(client: &ErpcClient, pool_count: u32, v4_creations: u32) {
@@ -10036,6 +10060,7 @@ mod seed_index_tests {
         }
         let (fac_v4_ok, fac_v4_missing) = (synthetic_addr(0xf4, 1), synthetic_addr(0xf4, 2));
         let (fac_v3_ok, fac_bin_ok) = (synthetic_addr(0xf3, 1), synthetic_addr(0xf5, 1));
+        let fac_v3_missing = synthetic_addr(0xf3, 2);
         let fac_v2_unhyd_block = synthetic_addr(0xf2, 9);
 
         let mut creations = Vec::new();
@@ -10068,14 +10093,19 @@ mod seed_index_tests {
             fac_v4_missing,
             Some(B256::repeat_byte(0xdd)),
         ));
-        creations.push(make_creation_record(
-            1_002,
-            log_idx + 1,
-            fac_v3_ok,
-            PoolKindTag::UniV3,
-            synthetic_addr(0x03, pool_count - 1),
-            None,
-        ));
+        for (offset, factory, row) in [
+            (1, fac_v3_missing, pool_count),
+            (2, fac_v3_ok, pool_count - 1),
+        ] {
+            creations.push(make_creation_record(
+                1_002,
+                log_idx + offset,
+                factory,
+                PoolKindTag::UniV3,
+                synthetic_addr(0x03, row),
+                None,
+            ));
+        }
         let bin_id = snapshot
             .discrete_bin
             .pool_key_id
@@ -10084,7 +10114,7 @@ mod seed_index_tests {
             .expect("bin id");
         creations.push(make_creation_record(
             1_002,
-            log_idx + 2,
+            log_idx + 3,
             fac_bin_ok,
             PoolKindTag::DiscreteBin,
             fac_bin_ok,
@@ -10100,6 +10130,8 @@ mod seed_index_tests {
         let watched = [
             (fac_v4_ok, PoolKindTag::UniV4),
             (fac_v4_missing, PoolKindTag::UniV4),
+            // The first V3 probe blocks only this factory. The second can advance.
+            (fac_v3_missing, PoolKindTag::UniV3),
             (fac_v3_ok, PoolKindTag::UniV3),
             (fac_bin_ok, PoolKindTag::DiscreteBin),
             (fac_v2_unhyd_block, PoolKindTag::UniV2),
@@ -10156,13 +10188,14 @@ mod seed_index_tests {
         let new_seeds = make_all_family_seeds(777);
         let mut seed_index = SnapshotSeedIndex::with_mode(SeedLookupMode::LazyHash);
 
-        // Warm every column cache while `777` is absent.
-        for seed in &new_seeds {
+        // Probe twice to warm every column cache while `777` is absent.
+        for seed in new_seeds.iter().chain(&new_seeds) {
             assert!(
                 !seed_index.is_seed_indexed(&snapshot, seed).expect("before"),
                 "new seed must initially be absent"
             );
         }
+        assert!(matches!(seed_index.uni_v2, LazyColumnSet::Indexed(_)));
         assert!(seed_index.uni_v4_ids.is_some());
         assert!(seed_index.convex_booster.is_some());
 
@@ -10171,6 +10204,7 @@ mod seed_index_tests {
             insert_seed_into_snapshot(&mut snapshot, seed);
         }
         seed_index.clear();
+        assert!(matches!(seed_index.uni_v2, LazyColumnSet::Unprobed));
         assert!(seed_index.uni_v4_ids.is_none());
         assert!(seed_index.convex_booster.is_none());
 
