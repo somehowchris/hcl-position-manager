@@ -16,6 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hpm_domain::Chain;
+use hpm_rpc::guard::{
+    ERPC_SKIP_CACHE_READ, ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_RECENT_NODES,
+    ERPC_USE_UPSTREAM_HEADER,
+};
 use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -470,9 +474,13 @@ async fn handle_relay_connection_with_config(
     let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
-        let (body, keep_alive) =
+        let (body, keep_alive, directives) =
             match read_http_request(&mut stream, &mut read_buf, idle_timeout).await? {
-                RelayReadOutcome::Request { body, keep_alive } => (body, keep_alive),
+                RelayReadOutcome::Request {
+                    body,
+                    keep_alive,
+                    directives,
+                } => (body, keep_alive, directives),
                 RelayReadOutcome::Reject {
                     status_code,
                     reason,
@@ -499,12 +507,16 @@ async fn handle_relay_connection_with_config(
 
         let (status_code, resp_bytes) = loop {
             attempt = attempt.saturating_add(1);
-            let send_res = http
+            let mut request = http
                 .post(upstream.as_str())
-                .header("content-type", "application/json")
-                .body(bytes::Bytes::clone(&body))
-                .send()
-                .await;
+                .header("content-type", "application/json");
+            if directives.skip_cache_read {
+                request = request.header(ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_CACHE_READ);
+            }
+            if directives.skip_recent_nodes {
+                request = request.header(ERPC_USE_UPSTREAM_HEADER, ERPC_SKIP_RECENT_NODES);
+            }
+            let send_res = request.body(bytes::Bytes::clone(&body)).send().await;
 
             match send_res {
                 Ok(resp) => {
@@ -730,10 +742,33 @@ fn is_throttle_error(error: &str) -> bool {
     names_any(&THROTTLED) || (lower.contains("-32005") && !names_any(&QUERY_TOO_LARGE))
 }
 
+/// The eRPC headers that `hpm-rpc` sends. The relay passes on these with their known values and
+/// drops every other header.
+#[derive(Clone, Copy, Default)]
+struct ErpcDirectives {
+    skip_cache_read: bool,
+    skip_recent_nodes: bool,
+}
+
+impl ErpcDirectives {
+    fn parse(headers: &str) -> Self {
+        let mut found = Self::default();
+        for (name, value) in headers.lines().filter_map(|line| line.split_once(':')) {
+            let is = |want_name: &str, want_value: &str| {
+                name.trim().eq_ignore_ascii_case(want_name) && value.trim() == want_value
+            };
+            found.skip_cache_read |= is(ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_CACHE_READ);
+            found.skip_recent_nodes |= is(ERPC_USE_UPSTREAM_HEADER, ERPC_SKIP_RECENT_NODES);
+        }
+        found
+    }
+}
+
 enum RelayReadOutcome {
     Request {
         body: bytes::Bytes,
         keep_alive: bool,
+        directives: ErpcDirectives,
     },
     Reject {
         status_code: u16,
@@ -774,10 +809,13 @@ async fn read_http_request(
         }
     };
 
-    let parsed_headers = {
+    let (parsed_headers, directives) = {
         let header_bytes = read_buf.get(..header_end).unwrap_or(&[]);
         let header_str = String::from_utf8_lossy(header_bytes);
-        parse_relay_request_headers(&header_str)
+        (
+            parse_relay_request_headers(&header_str),
+            ErpcDirectives::parse(&header_str),
+        )
     };
     let (content_length, keep_alive) = match parsed_headers {
         Ok(vals) => vals,
@@ -816,7 +854,11 @@ async fn read_http_request(
         let _ = read_buf.drain(..target_len);
     }
 
-    Ok(RelayReadOutcome::Request { body, keep_alive })
+    Ok(RelayReadOutcome::Request {
+        body,
+        keep_alive,
+        directives,
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

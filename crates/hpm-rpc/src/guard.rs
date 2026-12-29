@@ -35,15 +35,37 @@ const MAX_CACHED_HTTP_CLIENTS: usize = 16;
 
 /// eRPC HTTP directive header instructing the gateway to bypass its read cache and query live
 /// upstreams directly (`X-ERPC-Skip-Cache-Read: true`).
-pub(crate) const ERPC_SKIP_CACHE_READ_HEADER: &str = "x-erpc-skip-cache-read";
+pub const ERPC_SKIP_CACHE_READ_HEADER: &str = "x-erpc-skip-cache-read";
 
-/// Controls whether a hardened eRPC HTTP client attaches `X-ERPC-Skip-Cache-Read: true`.
+/// The only value sent in [`ERPC_SKIP_CACHE_READ_HEADER`].
+pub const ERPC_SKIP_CACHE_READ: &str = "true";
+
+/// eRPC HTTP directive header limiting which upstreams may answer a request.
+pub const ERPC_USE_UPSTREAM_HEADER: &str = "x-erpc-use-upstream";
+
+/// The only value sent in [`ERPC_USE_UPSTREAM_HEADER`]: every upstream except those with "recent"
+/// in their id. The shipped gateway configs name the nodes that keep only the newest blocks so.
+pub const ERPC_SKIP_RECENT_NODES: &str = "!*recent*";
+
+/// Controls which directive header a hardened eRPC HTTP client attaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CacheReadMode {
     /// Normal eRPC caching behavior (default for pinned EIP-1898 reads).
     AllowCache,
     /// Attach `X-ERPC-Skip-Cache-Read: true` on every request for live canonicality / uncached reads.
     SkipCacheRead,
+    /// Allow cache reads and attach `X-ERPC-Use-Upstream: !*recent*` for logs of old blocks.
+    SkipRecentNodes,
+}
+
+impl CacheReadMode {
+    const fn directive(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::AllowCache => None,
+            Self::SkipCacheRead => Some((ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_CACHE_READ)),
+            Self::SkipRecentNodes => Some((ERPC_USE_UPSTREAM_HEADER, ERPC_SKIP_RECENT_NODES)),
+        }
+    }
 }
 
 type CacheKey = (RuntimeId, Duration, Duration, CacheReadMode);
@@ -164,11 +186,11 @@ fn construct_strict_erpc_http_client(
         .pool_idle_timeout(DEFAULT_ERPC_POOL_IDLE_TIMEOUT)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout);
-    if cache_mode == CacheReadMode::SkipCacheRead {
+    if let Some((name, value)) = cache_mode.directive() {
         let mut headers = reqwest::header::HeaderMap::new();
         let _ = headers.insert(
-            reqwest::header::HeaderName::from_static(ERPC_SKIP_CACHE_READ_HEADER),
-            reqwest::header::HeaderValue::from_static("true"),
+            reqwest::header::HeaderName::from_static(name),
+            reqwest::header::HeaderValue::from_static(value),
         );
         builder = builder.default_headers(headers);
     }
@@ -257,6 +279,24 @@ pub(crate) fn build_strict_erpc_http_client_skip_cache_read(
         connect_timeout,
         request_timeout,
         CacheReadMode::SkipCacheRead,
+    )
+}
+
+/// Builds (or returns a runtime-scoped cached handle to) a hardened `reqwest::Client` identical to
+/// [`build_strict_erpc_http_client_with_timeouts`] that attaches `X-ERPC-Use-Upstream: !*recent*`
+/// on every request, so that the gateway leaves out nodes that keep only the newest blocks.
+///
+/// # Errors
+///
+/// Returns [`RpcError::TransportBuild`] if either timeout is zero or client initialization fails.
+pub(crate) fn build_strict_erpc_http_client_skip_recent_nodes(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, RpcError> {
+    build_strict_erpc_http_client_inner(
+        connect_timeout,
+        request_timeout,
+        CacheReadMode::SkipRecentNodes,
     )
 }
 

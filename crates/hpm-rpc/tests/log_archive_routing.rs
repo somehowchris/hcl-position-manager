@@ -2,6 +2,7 @@
 //! which header, and how often. Refusals are copied from eRPC 0.5.0 and 0.7.0.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hpm_domain::Chain;
@@ -166,9 +167,11 @@ where
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let posts = Arc::new(Mutex::new(Vec::new()));
     let (seen, handler) = (Arc::clone(&posts), Arc::new(handler));
+    let count = Arc::new(AtomicUsize::new(0));
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (seen, handler) = (Arc::clone(&seen), Arc::clone(&handler));
+            let count = Arc::clone(&count);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stream);
                 while let Some((skips_recent, body)) = read_post(&mut reader).await {
@@ -184,15 +187,14 @@ where
                             (bound("fromBlock"), bound("toBlock"))
                         })
                         .collect();
-                    let post = {
-                        let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-                        seen.push(Post {
+                    let post = count.fetch_add(1, Ordering::SeqCst);
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(Post {
                             skips_recent,
                             is_batch,
                             windows: windows.clone(),
                         });
-                        seen.len() - 1
-                    };
                     let mut replies: Vec<Value> = items
                         .iter()
                         .zip(windows)
