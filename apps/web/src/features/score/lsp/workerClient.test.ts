@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { HclAnalyzeResponse, LspWorkerRequest, LspWorkerResponse } from "./types";
+import type { HclAnalyzeResponse, LiveGraphDto, LspWorkerRequest, LspWorkerResponse } from "./types";
 import { HclLspWorkerClient } from "./workerClient";
 
 function makeFullResponse(version: number, activeNodeId: string | null): HclAnalyzeResponse {
@@ -70,7 +70,7 @@ function makeFullResponse(version: number, activeNodeId: string | null): HclAnal
 }
 
 function withMockBrowserWorker(
-  handler: (req: LspWorkerRequest) => LspWorkerResponse,
+  handler: (req: LspWorkerRequest) => LspWorkerResponse | Promise<LspWorkerResponse>,
   fn: (sent: LspWorkerRequest[]) => Promise<void>,
 ): Promise<void> {
   const sent: LspWorkerRequest[] = [];
@@ -83,8 +83,7 @@ function withMockBrowserWorker(
     public onmessageerror: (() => void) | null = null;
     public postMessage(req: LspWorkerRequest): void {
       sent.push(req);
-      const reply = handler(req);
-      queueMicrotask(() => {
+      void Promise.resolve(handler(req)).then((reply) => {
         this.onmessage?.({ data: reply } as MessageEvent<LspWorkerResponse>);
       });
     }
@@ -204,6 +203,121 @@ test("HclLspWorkerClient uses compact cursor RPC on DOC_CACHE hit and preserves 
       assert.ok(res4);
       assert.equal(sent[5]?.type, "analyze");
 
+      client.dispose();
+    },
+  );
+});
+
+test("a full edit can reuse the graph while replacing diagnostics, validity and cursor state", async () => {
+  const first = makeFullResponse(1, "pos:pos_a");
+  const edited = {
+    ...makeFullResponse(2, null),
+    ok: false,
+    program_id: null,
+    diagnostics: [
+      {
+        id: "E1002:1:1:0",
+        code: "E1002",
+        hpm_code: "HPM-E1002",
+        severity: "error",
+        span: first.graph.nodes[0]!.span!,
+        message: "Invalid input",
+        help: null,
+        quick_fixes: [],
+      },
+    ],
+  } satisfies HclAnalyzeResponse;
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { version } = payload as { version: number };
+      const data =
+        type === "cursor"
+          ? { unchanged: true, version, doc_version: 12, active_node_id: "pos:pos_a" }
+          : { ...(version === 1 ? first : edited), doc_version: 10 + version };
+      return { id, ok: true, data };
+    },
+    async (sent) => {
+      const client = new HclLspWorkerClient();
+      const source = 'position "pos_a" {}';
+      const before = await client.analyze({ version: 1, source });
+      const after = await client.analyze({ version: 2, source: source + " !" });
+      assert.deepEqual(after, edited);
+      assert.equal(after.graph, before?.graph);
+      assert.equal(after.diagnostics, edited.diagnostics);
+
+      const cursor = await client.analyze({ version: 3, source: source + " !", cursor_utf16: 4 });
+      assert.equal(sent[3]?.type, "cursor");
+      assert.deepEqual(cursor, { ...edited, version: 3, active_node_id: "pos:pos_a" });
+      assert.equal(cursor.graph, before?.graph);
+      client.dispose();
+    },
+  );
+});
+
+test("same plan and counts cannot hide a changed graph field", async () => {
+  const { graph: initial } = makeFullResponse(1, null);
+  const node = initial.nodes[0]!;
+  const edge = {
+    id: "e:0",
+    from: node.id,
+    to: node.id,
+    kind: "asset_flow",
+    label: null,
+    asset: "ETH",
+    amount_display: "1 ETH",
+  } as const;
+  const graph = { ...initial, edges: [edge], summary: { ...initial.summary, edge_count: 1 } };
+  const changes: LiveGraphDto[] = [
+    { ...graph, nodes: [{ ...node, span: { ...node.span!, start_byte: 1 } }] },
+    { ...graph, nodes: [{ ...node, diagnostic_severity: "warning", diagnostic_count: 1 }] },
+    { ...graph, nodes: [{ ...node, inputs: ["1 ETH"] }] },
+    { ...graph, edges: [{ ...edge, amount_display: "2 ETH" }] },
+    { ...graph, summary: { ...graph.summary, pooled_reads: 1 } },
+    { ...graph, async_strategy: "sequential_source_first" },
+  ];
+  const graphs = changes.flatMap((changed) => [graph, changed]);
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { version } = payload as { version: number };
+      return { id, ok: true, data: { ...makeFullResponse(version, null), graph: graphs[version - 1] } };
+    },
+    async () => {
+      const client = new HclLspWorkerClient();
+      for (const [i, expected] of graphs.entries()) {
+        const result = await client.analyze({ version: i + 1, source: `# edit ${i}` });
+        assert.equal(result?.graph, expected);
+      }
+      client.dispose();
+    },
+  );
+});
+
+test("a late full response cannot replace the last accepted graph", async () => {
+  const slow = Promise.withResolvers<LspWorkerResponse>();
+  const sent = Promise.withResolvers<number>();
+  await withMockBrowserWorker(
+    ({ id, type, payload }) => {
+      if (type === "init") return { id, ok: true, data: { ok: true } };
+      const { version } = payload as { version: number };
+      if (version === 1) {
+        sent.resolve(id);
+        return slow.promise;
+      }
+      return { id, ok: true, data: makeFullResponse(version, null) };
+    },
+    async () => {
+      const client = new HclLspWorkerClient();
+      const older = client.analyze({ version: 1, source: "old" });
+      const id = await sent.promise;
+      const current = await client.analyze({ version: 2, source: "current" });
+      const stale = makeFullResponse(1, "pos:pos_a");
+      slow.resolve({ id, ok: true, data: { ...stale, graph: { ...stale.graph, plan_id: "old" } } });
+      assert.equal(await older, null);
+      const edited = await client.analyze({ version: 3, source: "current # edit" });
+      assert.ok(current);
+      assert.equal(edited?.graph, current.graph);
       client.dispose();
     },
   );
