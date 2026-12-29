@@ -98,8 +98,8 @@ fn node_failure(cause: &str) -> Value {
     })
 }
 
-/// No node of the gateway keeps the block.
-fn no_archive() -> Value {
+/// Two pruned nodes were picked and agree that they lack the block.
+fn two_pruned_voters() -> Value {
     json!({
         "code": -32014,
         "message": "block not available: block not found for eth_getLogs",
@@ -265,7 +265,11 @@ fn picks_a_pruned_voter(call: Call) -> Result<(), Value> {
 #[tokio::test]
 async fn a_refused_old_read_is_repeated_once_without_recent_nodes() -> Check {
     let (from, to) = (HEAD - 50_000, HEAD - 49_900);
-    for refusal in [pruned_voter, pruned_voter_and_429_in_a_hash] {
+    for refusal in [
+        pruned_voter,
+        pruned_voter_and_429_in_a_hash,
+        two_pruned_voters,
+    ] {
         let gateway = gateway(move |call| {
             if call.skips_recent {
                 Ok(())
@@ -473,16 +477,24 @@ async fn a_failed_node_is_avoided_for_old_windows_only() -> Check {
 }
 
 #[tokio::test]
-async fn a_gateway_without_archives_gets_no_second_request() -> Check {
-    let gateway = gateway(|_| Err(no_archive())).await?;
-    if gateway
-        .scan(HEAD - 50_000, HEAD - 49_000, 2_000)
-        .await
-        .is_ok()
-    {
-        return Err(String::from("unexpected logs"));
+async fn errors_that_no_other_node_can_cure_get_no_second_request() -> Check {
+    for (code, message) in [
+        (-32602, "invalid params"),
+        // Not from eRPC: a direct provider without the block.
+        (-32000, "missing trie node"),
+        (-32000, "block range extends beyond current head block"),
+    ] {
+        let gateway = gateway(move |_| Err(json!({"code": code, "message": message}))).await?;
+        if gateway
+            .scan(HEAD - 50_000, HEAD - 50_000, 2_000)
+            .await
+            .is_ok()
+        {
+            return Err(String::from("unexpected logs"));
+        }
+        expect(message, &gateway.take().len(), &1)?;
     }
-    expect("requests", &gateway.take().len(), &1)
+    Ok(())
 }
 
 /// The header leaves out nodes by name, so the shipped names have to say which nodes are pruned.

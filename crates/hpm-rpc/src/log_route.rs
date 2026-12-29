@@ -145,12 +145,10 @@ fn is_handled_by_scan(error: &RpcError) -> bool {
             || is_log_transient_timeout_error(detail))
 }
 
-/// The gateway counted a node without the block as a voter and had too few answers left.
+/// The gateway picked a node that lacks the block as a voter. It names that inside
+/// `ErrConsensusLowParticipants`, or alone if two such nodes were picked and so agree.
 fn is_pruned_voter(error: &RpcError) -> bool {
-    names_all(
-        error,
-        &["ErrConsensusLowParticipants", "ErrUpstreamBlockUnavailable"],
-    )
+    names_all(error, &["ErrUpstreamBlockUnavailable"])
 }
 
 /// The gateway passed on the failure of a single node. It does so if one voter is pruned and
