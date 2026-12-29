@@ -1258,14 +1258,22 @@ pub(crate) fn apply_fleet_filter_in_place(
     chain_filter: Option<String>,
     sort_by: FleetSortBy,
 ) {
-    let filter_changed = fleet.search_query != search_query || fleet.chain_filter != chain_filter;
+    let needle = search_query.trim();
+    let previous = fleet.search_query.trim();
+    let chain_changed = fleet.chain_filter != chain_filter;
+    let filter_changed = chain_changed || !needle.eq_ignore_ascii_case(previous);
     let sort_changed = fleet.sort_by != sort_by;
     let mut rows_mutated = false;
 
     if filter_changed {
-        let needle = search_query.trim();
         let chain = chain_filter.as_deref();
-        let prev_hidden_len = hidden_rows.len();
+        // A match for a longer needle also matched its prefix in the same field.
+        // With the same chain filter, no previously hidden row can return.
+        let extends_query = !chain_changed
+            && needle
+                .get(..previous.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(previous));
+        let mut scan_end = if extends_query { 0 } else { hidden_rows.len() };
 
         let mut i = 0usize;
         while i < fleet.rows.len() {
@@ -1283,7 +1291,6 @@ pub(crate) fn apply_fleet_filter_in_place(
         }
 
         let mut j = 0usize;
-        let mut scan_end = prev_hidden_len;
         while j < scan_end {
             let restore = hidden_rows
                 .get(j)

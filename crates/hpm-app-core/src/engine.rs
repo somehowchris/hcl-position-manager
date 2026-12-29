@@ -4937,3 +4937,106 @@ fn rebuild_strata_index(raw_strata: &[RawStrataRow]) -> HashMap<String, usize> {
     }
     index
 }
+
+#[cfg(test)]
+mod fleet_filter_tests {
+    use super::*;
+    use FleetSortBy::{ExitGapDesc, HealthFactorAsc, LabelAsc, RealizableDesc};
+
+    fn hydrate(last_label: &str) -> AppCommand {
+        // Identical IDs and sort keys, with distinct amounts to expose any reordering.
+        let fleet_rows = ["WETH", "WBTC", "WET", "WETH", "Éther", "éther", last_label]
+            .into_iter()
+            .zip(1_i128..)
+            .map(|(label, index)| LiveFleetRowInput {
+                id: String::from("shared"),
+                label: String::from(label),
+                protocol: String::from("Pool"),
+                chain: String::from(if index % 2 == 0 { "base" } else { "ethereum" }),
+                firn_mark_raw: index * 1_000_000,
+                ice_realizable_raw: 900_000,
+                delta_24h_raw: 0,
+                exit_gap_bps: 3,
+                health_factor_bps: None,
+                needs_attention: false,
+                attention_reason: None,
+                tone: StatusTone::Lagoon,
+            })
+            .collect();
+        AppCommand::HydrateLiveSnapshot(Box::new(LiveSnapshotPayload {
+            server_now_unix_ms: 1_760_000_000_000,
+            chain_id: 8453,
+            chain_label: String::from("Base"),
+            block_number: 1000,
+            block_hash: format!("0x{:064x}", 1000),
+            fleet_rows,
+            sagas: Vec::new(),
+        }))
+    }
+
+    fn filter(query: &str, chain: Option<&str>, sort_by: FleetSortBy) -> AppCommand {
+        AppCommand::UpdateFleetFilter {
+            search_query: String::from(query),
+            chain_filter: chain.map(String::from),
+            sort_by,
+        }
+    }
+
+    fn compare_full_scan(commands: impl IntoIterator<Item = AppCommand>) {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        for (step, command) in commands.into_iter().enumerate() {
+            if let AppCommand::UpdateFleetFilter { search_query, .. } = &command {
+                // Force a backspace (full scan) without disturbing either row partition.
+                reference.snapshot.fleet.search_query = format!("{search_query}!");
+            }
+            let expected = reference.dispatch(command.clone());
+            assert_eq!(core.dispatch(command), expected, "dispatch at {step}");
+            assert_eq!(core.snapshot(), reference.snapshot(), "snapshot at {step}");
+            assert_eq!(
+                core.hidden_fleet_rows, reference.hidden_fleet_rows,
+                "hidden at {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_and_restoring_tied_rows_matches_full_scan() {
+        compare_full_scan([
+            hydrate("USDC"),
+            filter("w", None, RealizableDesc),
+            filter(" WE\u{2003}", None, RealizableDesc),
+            filter("wet", None, RealizableDesc),
+            filter("weth", None, RealizableDesc),
+            filter("weth ", None, LabelAsc),
+            filter("we", Some("BASE"), LabelAsc),
+            filter("wet", Some("ethereum"), HealthFactorAsc),
+            filter("weth", None, ExitGapDesc),
+            filter("w", None, RealizableDesc),
+            filter("É", None, RealizableDesc),
+            filter("Ét", None, RealizableDesc),
+            filter("ét", None, RealizableDesc),
+            filter("éth!", None, RealizableDesc),
+            filter("éth!!", None, RealizableDesc),
+            filter(" ", None, RealizableDesc),
+        ]);
+    }
+
+    #[test]
+    fn narrowing_across_refresh_and_display_changes_matches_full_scan() {
+        compare_full_scan([
+            hydrate("USDC"),
+            filter("w", Some("ethereum"), RealizableDesc),
+            AppCommand::TogglePrivacyMode,
+            filter("we", Some("ethereum"), RealizableDesc),
+            hydrate("WETH"),
+            filter("wet", Some("ethereum"), ExitGapDesc),
+            AppCommand::SetLocale {
+                locale: Locale::DeCh,
+            },
+            filter("weth", Some("ethereum"), ExitGapDesc),
+            filter("", None, RealizableDesc),
+            AppCommand::TogglePrivacyMode,
+        ]);
+    }
+}
