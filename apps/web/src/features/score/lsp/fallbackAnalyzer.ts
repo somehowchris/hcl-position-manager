@@ -445,27 +445,45 @@ interface ParsedBlock {
   readonly paramsAttrs: readonly ParsedAttr[];
 }
 
-function levenshtein(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  if (m === 0) return n;
-  if (n === 0) return m;
-  let prev: number[] = Array.from({ length: n + 1 }, (_, j) => j);
-  let curr: number[] = Array.from({ length: n + 1 }, () => 0);
-  for (let i = 1; i <= m; i++) {
-    curr[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
-      const del = (prev[j] ?? 0) + 1;
-      const ins = (curr[j - 1] ?? 0) + 1;
-      const sub = (prev[j - 1] ?? 0) + cost;
-      curr[j] = Math.min(del, ins, sub);
-    }
-    const tmp = prev;
-    prev = curr;
-    curr = tmp;
+/** Exact UTF-16 edit distance up to limit. Larger distances only need to exceed it. */
+function levenshtein(a: string, b: string, limit: number, row: Uint8Array): number {
+  if (limit === 0) return a === b ? 0 : 1;
+
+  // Equal ends cost no edits. Keep offsets to avoid allocating substrings.
+  let start = 0;
+  let m = a.length;
+  let n = b.length;
+  while (start < m && start < n && a.charCodeAt(start) === b.charCodeAt(start)) start++;
+  while (m > start && n > start && a.charCodeAt(m - 1) === b.charCodeAt(n - 1)) {
+    m--;
+    n--;
   }
-  return prev[n] ?? Math.max(m, n);
+  m -= start;
+  n -= start;
+  if (m === 0 || n === 0) return m + n;
+
+  // Outside |i - j| <= limit, the length difference alone rules out a match.
+  // Initialize the whole row so newly reached right edges already exceed limit.
+  const miss = limit + 1;
+  for (let j = 0; j <= n; j++) row[j] = j;
+  for (let i = 1; i <= m; i++) {
+    const from = Math.max(1, i - limit);
+    const to = Math.min(n, i + limit);
+    let diagonal = row[from - 1]!;
+    row[from - 1] = from === 1 ? i : miss;
+    let rowMin = miss;
+    const code = a.charCodeAt(start + i - 1);
+    for (let j = from; j <= to; j++) {
+      const above = row[j]!;
+      const cost = code === b.charCodeAt(start + j - 1) ? 0 : 1;
+      const value = Math.min(above + 1, row[j - 1]! + 1, diagonal + cost);
+      row[j] = value;
+      diagonal = above;
+      rowMin = Math.min(rowMin, value);
+    }
+    if (rowMin > limit) return miss;
+  }
+  return row[n]!;
 }
 
 const MAX_LEVENSHTEIN_LEN = 64;
@@ -477,11 +495,14 @@ function findClosest(target: string, candidates: readonly string[], maxDist = 2)
   }
   let best: string | null = null;
   let bestDist = maxDist + 1;
+  const row = new Uint8Array(MAX_LEVENSHTEIN_LEN + 1);
   for (const cand of candidates) {
-    if (cand.length > MAX_LEVENSHTEIN_LEN || Math.abs(target.length - cand.length) > maxDist) {
+    // Ties keep the first candidate, so only look for strict improvements.
+    if (cand.length > MAX_LEVENSHTEIN_LEN || Math.abs(target.length - cand.length) >= bestDist) {
       continue;
     }
-    const d = levenshtein(target, cand);
+    const d = levenshtein(target, cand, bestDist - 1, row);
+    if (d === 0) return cand;
     if (d < bestDist) {
       bestDist = d;
       best = cand;
