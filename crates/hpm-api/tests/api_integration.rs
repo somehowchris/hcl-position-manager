@@ -2143,9 +2143,51 @@ async fn live_loopback_websocket_replay_preserves_session_gaps_and_resync_order(
     let _ = shutdown.send(());
 }
 
+async fn assert_ws_going_away(stream: &mut TcpStream) {
+    let mut frame = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut frame))
+        .await
+        .expect("shutdown should close the connection without waiting for a reply")
+        .unwrap();
+    assert!(frame.len() >= 4, "missing WebSocket close status");
+    assert_eq!(frame[0], 0x88, "expected a final close frame");
+    assert_eq!(usize::from(frame[1]) + 2, frame.len(), "expected one frame");
+    assert_eq!(
+        u16::from_be_bytes([frame[2], frame[3]]),
+        1001,
+        "expected Going Away"
+    );
+}
+
 #[tokio::test]
-async fn live_loopback_websocket_slow_replay_disconnect_releases_client() {
+async fn websocket_shutdown_is_local_to_one_listener_even_with_shared_state() {
     let state = build_test_state(test_api_config());
+    let (first, stop_first) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let (second, stop_second) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let mut leaving = connect_ws(first, 0).await;
+    let mut peer = connect_ws(second, 0).await;
+    let metrics = || state.metrics().render_prometheus();
+
+    stop_first.send(()).unwrap();
+    assert_ws_going_away(&mut leaving).await;
+    assert!(metrics().contains("hpm_ws_active_clients 1\n"));
+
+    state.publish_event("indexer.progress", None, None, serde_json::json!({}));
+    assert_eq!(read_ws_json(&mut peer).await["envelope"]["seq"], 1);
+    write_masked_ws_text_frame(&mut peer, r#"{"op":"ping"}"#).await;
+    assert_eq!(read_ws_json(&mut peer).await["type"], "pong");
+    drop(stop_second);
+    assert_ws_going_away(&mut peer).await;
+    assert!(metrics().contains("hpm_ws_active_clients 0\n"));
+}
+
+async fn start_stalled_ws_replay(
+    state: &ApiState,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    TcpStream,
+) {
     // Exceed the socket write buffer many times, then stop consuming mid-replay.
     for _ in 0..64 {
         state.publish_event(
@@ -2158,7 +2200,35 @@ async fn live_loopback_websocket_slow_replay_disconnect_releases_client() {
     let (addr, shutdown) = spawn_ephemeral_server(state.share()).await.unwrap();
     let mut slow = connect_ws(addr, 64).await;
     write_masked_ws_text_frame(&mut slow, r#"{"op":"replay","since_seq":0}"#).await;
-    assert_eq!(read_ws_json(&mut slow).await["envelope"]["seq"], 1);
+    assert_eq!(
+        read_ws_json(&mut slow).await["envelope"]["seq"],
+        1,
+        "wait for replay to start before stalling the reader"
+    );
+    (addr, shutdown, slow)
+}
+
+#[tokio::test]
+async fn websocket_shutdown_releases_state_during_a_stalled_replay() {
+    let state = build_test_state(test_api_config());
+    let snapshot = Arc::downgrade(&state.portfolio());
+    let (_, shutdown, slow) = start_stalled_ws_replay(&state).await;
+    drop(state);
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while snapshot.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("shutdown should release state before the peer reads or disconnects");
+    drop(slow);
+}
+
+#[tokio::test]
+async fn live_loopback_websocket_slow_replay_disconnect_releases_client() {
+    let state = build_test_state(test_api_config());
+    let (addr, shutdown, mut slow) = start_stalled_ws_replay(&state).await;
 
     let mut peer = connect_ws(addr, 64).await;
     write_masked_ws_text_frame(&mut peer, r#"{"op":"ping"}"#).await;
