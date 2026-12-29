@@ -23,6 +23,9 @@ pub(super) const EXACT_GRID_CEILING: u128 = 300;
 const SAMPLED_LEVELS: u128 = 16;
 const MAX_GRID_NODES: u32 = 65_536;
 
+type Rate = (U256, u128);
+type GridLegs = SmallVec<[(usize, u128); 6]>;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CoverTarget {
     pub(super) demand_index: usize,
@@ -68,31 +71,52 @@ struct Point {
     output: ProbeOutput,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PathGasModel {
-    /// Execution gas depends only on topology, never on per-leg amounts.
-    Constant,
-    /// Step/tick-crossing pools whose swap gas can vary with per-leg amounts.
-    StepDependent,
+#[derive(Clone, Copy, Default)]
+struct TopoPrefix {
+    start: usize,
+    min_in: u128,
+    max_floor: U256,
+    max_amt: U256,
 }
 
-#[inline]
-fn rate_gt(a: (U256, u128), b: (U256, u128)) -> bool {
-    !a.0.is_zero()
-        && (b.0.is_zero()
-            || U512::from(a.0).saturating_mul(U512::from(b.1))
-                > U512::from(b.0).saturating_mul(U512::from(a.1)))
+struct TopoCoverState {
+    const_gas: bool,
+    spent_cap: u128,
+    best_const: Option<(u128, ProbeOutput, GridLegs)>,
 }
 
-#[inline]
-fn rate_cmp_desc(a: (U256, u128), b: (U256, u128)) -> core::cmp::Ordering {
-    if rate_gt(a, b) {
-        core::cmp::Ordering::Less
-    } else if rate_gt(b, a) {
-        core::cmp::Ordering::Greater
-    } else {
-        core::cmp::Ordering::Equal
+impl TopoCoverState {
+    fn update_const(&mut self, spent: u128, out: ProbeOutput, legs: &GridLegs) {
+        let key = (spent, core::cmp::Reverse(out.floor));
+        if self
+            .best_const
+            .as_ref()
+            .is_none_or(|b| key < (b.0, core::cmp::Reverse(b.1.floor)))
+        {
+            self.best_const = Some((spent, out, GridLegs::from_slice(legs)));
+            self.spent_cap = self.spent_cap.min(spent);
+        }
     }
+}
+
+#[inline]
+fn add_probe(a: ProbeOutput, b: ProbeOutput) -> Option<ProbeOutput> {
+    Some(ProbeOutput {
+        amount: a.amount.checked_add(b.amount)?,
+        floor: a.floor.checked_add(b.floor)?,
+    })
+}
+
+#[inline]
+fn rate_cmp_desc(a: Rate, b: Rate) -> core::cmp::Ordering {
+    U512::from(b.0)
+        .saturating_mul(U512::from(a.1))
+        .cmp(&U512::from(a.0).saturating_mul(U512::from(b.1)))
+}
+
+#[inline]
+fn rate_gt(a: Rate, b: Rate) -> bool {
+    rate_cmp_desc(a, b).is_lt()
 }
 
 #[derive(Debug)]
@@ -104,122 +128,99 @@ struct PathPoints<'a> {
     max_amount: U256,
     max_amount_input: u128,
     max_floor: U256,
-    best_amount_rate: (U256, u128),
+    best_amount_rate: Rate,
     eff_amount_cap: u128,
-    best_floor_rate: (U256, u128),
+    best_floor_rate: Rate,
     is_monotone: bool,
-    gas_model: PathGasModel,
+    const_gas: bool,
 }
 
 impl<'a> PathPoints<'a> {
-    fn from_raw(
-        orig_index: usize,
-        path: &'a CandidatePath,
-        mut raw_points: Vec<Point>,
-        gas_model: PathGasModel,
-    ) -> Option<Self> {
-        if raw_points.is_empty() {
+    fn from_raw(orig_index: usize, path: &'a CandidatePath, mut pts: Vec<Point>) -> Option<Self> {
+        if pts.is_empty() {
             return None;
         }
-        let is_monotone = raw_points.windows(2).all(|w| {
-            w.first().zip(w.get(1)).is_some_and(|(a, b)| {
-                b.input > a.input
-                    && b.output.amount >= a.output.amount
-                    && b.output.floor >= a.output.floor
-            })
+        let is_monotone = pts.windows(2).all(|w| {
+            matches!(w, [a, b] if b.input > a.input
+                && b.output.amount >= a.output.amount
+                && b.output.floor >= a.output.floor)
         });
         if is_monotone {
-            let mut write = 0usize;
-            for read in 0..raw_points.len() {
-                let Some(&pt) = raw_points.get(read) else {
-                    continue;
-                };
-                let dom = write
-                    .checked_sub(1)
-                    .and_then(|i| raw_points.get(i))
-                    .is_some_and(|p| {
-                        pt.output.amount <= p.output.amount && pt.output.floor <= p.output.floor
-                    });
-                if !dom {
-                    if let Some(slot) = raw_points.get_mut(write) {
-                        *slot = pt;
-                    }
-                    write = write.saturating_add(1);
+            let mut prev: Option<ProbeOutput> = None;
+            pts.retain(|pt| {
+                let keep =
+                    prev.is_none_or(|p| pt.output.amount > p.amount || pt.output.floor > p.floor);
+                if keep {
+                    prev = Some(pt.output);
                 }
-            }
-            raw_points.truncate(write);
+                keep
+            });
         }
-        let points = raw_points;
-
-        let (mut min_input, mut max_amount, mut max_amount_input, mut max_floor) =
+        let (mut min_in, mut max_amt, mut max_amt_in, mut max_flr) =
             (u128::MAX, U256::ZERO, 0u128, U256::ZERO);
-        let (mut best_amount_rate, mut best_floor_rate) =
-            ((U256::ZERO, 1u128), (U256::ZERO, 1u128));
-        for &pt in &points {
-            min_input = min_input.min(pt.input);
-            if pt.output.amount > max_amount {
-                max_amount = pt.output.amount;
-                max_amount_input = pt.input;
+        let (mut amt_rate, mut flr_rate) = ((U256::ZERO, 1u128), (U256::ZERO, 1u128));
+        for &pt in &pts {
+            min_in = min_in.min(pt.input);
+            max_flr = max_flr.max(pt.output.floor);
+            if pt.output.amount > max_amt {
+                (max_amt, max_amt_in) = (pt.output.amount, pt.input);
             }
-            max_floor = max_floor.max(pt.output.floor);
             if pt.input > 0 {
-                if rate_gt((pt.output.amount, pt.input), best_amount_rate) {
-                    best_amount_rate = (pt.output.amount, pt.input);
+                let (ar, fr) = ((pt.output.amount, pt.input), (pt.output.floor, pt.input));
+                if rate_gt(ar, amt_rate) {
+                    amt_rate = ar;
                 }
-                if rate_gt((pt.output.floor, pt.input), best_floor_rate) {
-                    best_floor_rate = (pt.output.floor, pt.input);
+                if rate_gt(fr, flr_rate) {
+                    flr_rate = fr;
                 }
             }
         }
-        let eff_amount_cap = if best_amount_rate.0.is_zero() {
-            0
-        } else {
-            u256_mul_div_floor(
-                max_amount,
-                U256::from(best_amount_rate.1),
-                best_amount_rate.0,
-            )
+        let eff_cap = u256_mul_div_floor(max_amt, U256::from(amt_rate.1), amt_rate.0)
             .ok()
             .and_then(|v| u128::try_from(v).ok())
-            .unwrap_or(max_amount_input)
-            .min(max_amount_input)
-        };
+            .map_or(0, |v| v.min(max_amt_in));
         Some(Self {
             orig_index,
             path,
-            points,
-            min_input,
-            max_amount,
-            max_amount_input,
-            max_floor,
-            best_amount_rate,
-            eff_amount_cap,
-            best_floor_rate,
+            points: pts,
+            min_input: min_in,
+            max_amount: max_amt,
+            max_amount_input: max_amt_in,
+            max_floor: max_flr,
+            best_amount_rate: amt_rate,
+            eff_amount_cap: eff_cap,
+            best_floor_rate: flr_rate,
             is_monotone,
-            gas_model,
+            const_gas: true,
         })
+    }
+
+    #[inline]
+    fn best_amount_at(&self, rem: u128) -> Option<(u128, U256)> {
+        if self.max_amount_input > 0 && self.max_amount_input <= rem {
+            return Some((self.max_amount_input, self.max_amount));
+        }
+        let pt = if self.is_monotone {
+            let idx = self.points.partition_point(|p| p.input <= rem);
+            idx.checked_sub(1).and_then(|i| self.points.get(i))
+        } else {
+            self.points
+                .iter()
+                .filter(|p| p.input <= rem)
+                .max_by_key(|p| p.output.amount)
+        }?;
+        Some((pt.input, pt.output.amount))
     }
 }
 
-fn path_gas_model(view: SnapshotView<'_>, path: &CandidatePath) -> PathGasModel {
-    let snap = view.snapshot();
-    let is_const = !path.hops.is_empty()
-        && path.hops.iter().all(|hop| {
-            snap.csr.locator(hop.pool_id).is_some_and(|loc| {
-                !matches!(
-                    loc.protocol_tag,
-                    PoolKindTag::UniV3
-                        | PoolKindTag::AeroCl
-                        | PoolKindTag::UniV4
-                        | PoolKindTag::DiscreteBin
-                )
-            })
-        });
-    if is_const {
-        PathGasModel::Constant
-    } else {
-        PathGasModel::StepDependent
-    }
+fn path_has_constant_gas(view: SnapshotView<'_>, path: &CandidatePath) -> bool {
+    use PoolKindTag::{AeroCl, DiscreteBin, UniV3, UniV4};
+    let csr = &view.snapshot().csr;
+    !path.hops.is_empty()
+        && path.hops.iter().all(|h| {
+            csr.locator(h.pool_id)
+                .is_some_and(|l| !matches!(l.protocol_tag, UniV3 | AeroCl | UniV4 | DiscreteBin))
+        })
 }
 
 pub(super) struct GridOutcome {
@@ -232,82 +233,41 @@ pub(super) struct GridOutcome {
 struct SuffixBounds {
     max_splits: usize,
     stride: usize,
-    /// Flat `[start * stride + r]` pairs of `(top_floor_sum, top_amount_sum)`.
     top_sums: SmallVec<[(U256, U256); 96]>,
-    best_floor_rate: SmallVec<[(U256, u128); 49]>,
-    conflict_masks: SmallVec<[u64; 48]>,
-    use_bitmask: bool,
+    best_floor_rate: SmallVec<[Rate; 49]>,
 }
 
 impl SuffixBounds {
-    fn build(candidates: &[PathPoints<'_>], max_splits: usize) -> Self {
-        let n = candidates.len();
-        let cap_r = max_splits.min(n);
+    fn build(cands: &[PathPoints<'_>], max_splits: usize) -> Self {
+        let (n, cap_r) = (cands.len(), max_splits.min(cands.len()));
         let stride = cap_r.saturating_add(1);
-        let table_len = n.saturating_add(1).saturating_mul(stride);
-        let mut top_sums: SmallVec<[(U256, U256); 96]> =
-            SmallVec::from_elem((U256::ZERO, U256::ZERO), table_len);
-        let mut best_floor_rate: SmallVec<[(U256, u128); 49]> =
-            SmallVec::from_elem((U256::ZERO, 1u128), n.saturating_add(1));
-        let mut floors_desc: SmallVec<[U256; 48]> = SmallVec::with_capacity(n);
-        let mut amounts_desc: SmallVec<[U256; 48]> = SmallVec::with_capacity(n);
-        let mut cur_floor_rate = (U256::ZERO, 1u128);
-
-        for start in (0..n).rev() {
-            let Some(row) = candidates.get(start) else {
-                continue;
-            };
-            let f_pos = floors_desc.partition_point(|&v| v > row.max_floor);
-            floors_desc.insert(f_pos, row.max_floor);
-            let a_pos = amounts_desc.partition_point(|&v| v > row.max_amount);
-            amounts_desc.insert(a_pos, row.max_amount);
-            if rate_gt(row.best_floor_rate, cur_floor_rate) {
-                cur_floor_rate = row.best_floor_rate;
+        let mut top_sums = SmallVec::from_elem(
+            (U256::ZERO, U256::ZERO),
+            n.saturating_add(1).saturating_mul(stride),
+        );
+        let mut best_floor_rate = SmallVec::from_elem((U256::ZERO, 1u128), n.saturating_add(1));
+        let (mut flrs, mut amts): (SmallVec<[U256; 16]>, SmallVec<[U256; 16]>) = Default::default();
+        let mut cur_rate = (U256::ZERO, 1u128);
+        for (start, row) in cands.iter().enumerate().rev() {
+            flrs.insert(flrs.partition_point(|&v| v > row.max_floor), row.max_floor);
+            amts.insert(
+                amts.partition_point(|&v| v > row.max_amount),
+                row.max_amount,
+            );
+            flrs.truncate(cap_r);
+            amts.truncate(cap_r);
+            if rate_gt(row.best_floor_rate, cur_rate) {
+                cur_rate = row.best_floor_rate;
             }
-            if let Some(slot) = best_floor_rate.get_mut(start) {
-                *slot = cur_floor_rate;
+            if let Some(s) = best_floor_rate.get_mut(start) {
+                *s = cur_rate;
             }
-            let base = start.saturating_mul(stride);
-            let (mut f_acc, mut a_acc) = (U256::ZERO, U256::ZERO);
-            for r in 1..=cap_r {
-                f_acc = f_acc.saturating_add(
-                    floors_desc
-                        .get(r.saturating_sub(1))
-                        .copied()
-                        .unwrap_or(U256::ZERO),
-                );
-                a_acc = a_acc.saturating_add(
-                    amounts_desc
-                        .get(r.saturating_sub(1))
-                        .copied()
-                        .unwrap_or(U256::ZERO),
-                );
-                if let Some(slot) = top_sums.get_mut(base.saturating_add(r)) {
-                    *slot = (f_acc, a_acc);
-                }
-            }
-        }
-
-        let use_bitmask = n <= 64;
-        let mut conflict_masks: SmallVec<[u64; 48]> = SmallVec::new();
-        if use_bitmask {
-            conflict_masks.resize(n, 0u64);
-            for i in 0..n {
-                let Some(ci) = candidates.get(i) else {
-                    continue;
-                };
-                let mut mask = 1u64.wrapping_shl(u32::try_from(i).unwrap_or(0));
-                for j in 0..n {
-                    if i != j
-                        && candidates
-                            .get(j)
-                            .is_some_and(|cj| !pool_disjoint(ci.path, cj.path))
-                    {
-                        mask |= 1u64.wrapping_shl(u32::try_from(j).unwrap_or(0));
-                    }
-                }
-                if let Some(slot) = conflict_masks.get_mut(i) {
-                    *slot = mask;
+            let (base, mut fa, mut aa) = (start.saturating_mul(stride), U256::ZERO, U256::ZERO);
+            for (k, r) in (1..=cap_r).enumerate() {
+                fa = fa.saturating_add(flrs.get(k).copied().unwrap_or(U256::ZERO));
+                aa = aa.saturating_add(amts.get(k).copied().unwrap_or(U256::ZERO));
+                if let Some(s) = top_sums.get_mut(base.saturating_add(r)) {
+                    *s = (fa, aa);
                 }
             }
         }
@@ -316,102 +276,75 @@ impl SuffixBounds {
             stride,
             top_sums,
             best_floor_rate,
-            conflict_masks,
-            use_bitmask,
         }
     }
 
     #[inline]
-    fn suffix_floor(&self, start: usize, rem: usize) -> U256 {
+    fn suffix_pair(&self, start: usize, rem: usize) -> (U256, U256) {
         self.top_sums
             .get(
                 start
                     .saturating_mul(self.stride)
                     .saturating_add(rem.min(self.max_splits)),
             )
-            .map_or(U256::ZERO, |&(f, _)| f)
+            .copied()
+            .unwrap_or((U256::ZERO, U256::ZERO))
     }
 
     #[inline]
-    fn suffix_amount(&self, start: usize, rem: usize) -> U256 {
-        self.top_sums
-            .get(
-                start
-                    .saturating_mul(self.stride)
-                    .saturating_add(rem.min(self.max_splits)),
-            )
-            .map_or(U256::ZERO, |&(_, a)| a)
-    }
-
-    #[inline]
-    fn min_extra_input_for_floor(&self, start: usize, need_floor: U256) -> Option<u128> {
-        if need_floor.is_zero() {
+    fn min_extra_input(&self, start: usize, need: U256) -> Option<u128> {
+        if need.is_zero() {
             return Some(0);
         }
-        let &(rate_floor, rate_in) = self.best_floor_rate.get(start)?;
-        if rate_floor.is_zero() {
-            return None;
-        }
-        u128::try_from(u256_mul_div_floor(need_floor, U256::from(rate_in), rate_floor).ok()?).ok()
+        let &(rf, ri) = self.best_floor_rate.get(start)?;
+        u256_mul_div_floor(need, U256::from(ri), rf)
+            .ok()
+            .and_then(|v| u128::try_from(v).ok())
     }
 }
 
-/// Exact Dantzig LP step: every `(x, y)` on `row` satisfies `y <= min(max_amount, x * r)`.
-/// Crediting `max_amount` while deducting `eff_amount_cap = floor(max_amount / r)` and ceiling the
-/// final fractional item strictly upper-bounds the real LP relaxation and every integer split.
 #[inline]
-fn dantzig_step(row: &PathPoints<'_>, rem_b: &mut u128, acc: &mut U256) -> bool {
-    if *rem_b == 0 || row.best_amount_rate.0.is_zero() {
+fn conflicts_with(cands: &[PathPoints<'_>], idx: usize, active: &[usize]) -> bool {
+    let Some(row) = cands.get(idx) else {
         return true;
-    }
-    if *rem_b >= row.eff_amount_cap {
-        *rem_b = rem_b.saturating_sub(row.eff_amount_cap);
-        *acc = acc.saturating_add(row.max_amount);
-        *rem_b == 0
-    } else {
-        let part = u256_mul_div_ceil(
-            U256::from(*rem_b),
-            row.best_amount_rate.0,
-            U256::from(row.best_amount_rate.1),
-        )
-        .unwrap_or(U256::MAX)
-        .min(row.max_amount);
-        *acc = acc.saturating_add(part);
-        *rem_b = 0;
-        true
-    }
+    };
+    active.iter().any(|&i| {
+        cands
+            .get(i)
+            .is_none_or(|a| !pool_disjoint(row.path, a.path))
+    })
 }
 
+/// Exact Dantzig LP upper bound on `amount` over `topo` followed by optional suffix `cands[suffix..]`.
 #[inline]
-fn subset_dantzig_amount_ub(cands: &[PathPoints<'_>], topo: &[usize], rem_budget: u128) -> U256 {
-    let (mut rem_b, mut acc) = (rem_budget, U256::ZERO);
-    for &idx in topo {
-        if let Some(row) = cands.get(idx)
-            && dantzig_step(row, &mut rem_b, &mut acc)
-        {
-            break;
-        }
-    }
-    acc
-}
-
-#[inline]
-fn merged_dantzig_amount_ub(
+fn dantzig_amount_ub(
     cands: &[PathPoints<'_>],
     topo: &[usize],
-    start: usize,
-    rem_budget: u128,
+    suffix: Option<usize>,
+    mut rem_b: u128,
 ) -> U256 {
-    let (mut rem_b, mut acc) = (rem_budget, U256::ZERO);
-    for &idx in topo {
-        if let Some(row) = cands.get(idx)
-            && dantzig_step(row, &mut rem_b, &mut acc)
-        {
-            return acc;
+    let mut acc = U256::ZERO;
+    let iter = topo.iter().filter_map(|&i| cands.get(i)).chain(
+        suffix
+            .into_iter()
+            .flat_map(|s| cands.get(s..).unwrap_or_default()),
+    );
+    for row in iter {
+        if rem_b == 0 || row.best_amount_rate.0.is_zero() {
+            break;
         }
-    }
-    for row in cands.get(start..).unwrap_or_default() {
-        if dantzig_step(row, &mut rem_b, &mut acc) {
+        if rem_b >= row.eff_amount_cap {
+            rem_b = rem_b.saturating_sub(row.eff_amount_cap);
+            acc = acc.saturating_add(row.max_amount);
+        } else {
+            let part = u256_mul_div_ceil(
+                U256::from(rem_b),
+                row.best_amount_rate.0,
+                U256::from(row.best_amount_rate.1),
+            )
+            .unwrap_or(U256::MAX)
+            .min(row.max_amount);
+            acc = acc.saturating_add(part);
             break;
         }
     }
@@ -421,12 +354,9 @@ fn merged_dantzig_amount_ub(
 #[inline]
 fn sort_by_floor_rate_desc(cands: &[PathPoints<'_>], topo: &[usize]) -> SmallVec<[usize; 6]> {
     let mut order: SmallVec<[usize; 6]> = SmallVec::from_slice(topo);
+    let rate = |i: usize| cands.get(i).map_or((U256::ZERO, 1), |r| r.best_floor_rate);
     if order.len() > 1 {
-        order.sort_by(|&a, &b| {
-            let ra = cands.get(a).map_or((U256::ZERO, 1), |r| r.best_floor_rate);
-            let rb = cands.get(b).map_or((U256::ZERO, 1), |r| r.best_floor_rate);
-            rate_cmp_desc(ra, rb)
-        });
+        order.sort_by(|&a, &b| rate_cmp_desc(rate(a), rate(b)));
     }
     order
 }
@@ -450,12 +380,8 @@ fn sorted_min_input_for_floor(
         if take_f.is_zero() || row.best_floor_rate.0.is_zero() {
             return None;
         }
-        let lb = u256_mul_div_floor(
-            take_f,
-            U256::from(row.best_floor_rate.1),
-            row.best_floor_rate.0,
-        )
-        .ok()?;
+        let r = row.best_floor_rate;
+        let lb = u256_mul_div_floor(take_f, U256::from(r.1), r.0).ok()?;
         lp_lb = lp_lb.checked_add(u128::try_from(lb).ok()?)?;
         rem_f = rem_f.saturating_sub(take_f);
     }
@@ -464,33 +390,15 @@ fn sorted_min_input_for_floor(
 
 #[inline]
 fn rest_summary(cands: &[PathPoints<'_>], rest: &[usize]) -> (u128, U256, U256) {
-    let (mut min_in, mut max_floor, mut max_amt) = (0u128, U256::ZERO, U256::ZERO);
-    for &idx in rest {
-        if let Some(r) = cands.get(idx) {
+    let (mut min_in, mut max_flr, mut max_amt) = (0u128, U256::ZERO, U256::ZERO);
+    for &i in rest {
+        if let Some(r) = cands.get(i) {
             min_in = min_in.saturating_add(r.min_input);
-            max_floor = max_floor.saturating_add(r.max_floor);
+            max_flr = max_flr.saturating_add(r.max_floor);
             max_amt = max_amt.saturating_add(r.max_amount);
         }
     }
-    (min_in, max_floor, max_amt)
-}
-
-#[inline]
-fn leaf_cover_slice<'a>(
-    row: &'a PathPoints<'_>,
-    rem_budget: u128,
-    need_floor: U256,
-) -> &'a [Point] {
-    if row.is_monotone {
-        let hi = row.points.partition_point(|p| p.input <= rem_budget);
-        let lo = row
-            .points
-            .get(..hi)
-            .map_or(hi, |s| s.partition_point(|p| p.output.floor < need_floor));
-        row.points.get(lo..hi).unwrap_or_default()
-    } else {
-        row.points.as_slice()
-    }
+    (min_in, max_flr, max_amt)
 }
 
 fn sample_path_points(
@@ -500,65 +408,61 @@ fn sample_path_points(
     samples: u128,
     slippage_bps: u16,
 ) -> Vec<Point> {
-    let mut raw_points = Vec::with_capacity(usize::try_from(samples).unwrap_or_default());
-    let direct_step = samples == high;
-    let step_input = |step: u128| {
-        if direct_step {
-            U256::from(step)
+    let mut raw = Vec::with_capacity(usize::try_from(samples).unwrap_or_default());
+    let step_in = |s: u128| {
+        if samples == high {
+            U256::from(s)
         } else {
-            u256_mul_div_floor(U256::from(high), U256::from(step), U256::from(samples))
+            u256_mul_div_floor(U256::from(high), U256::from(s), U256::from(samples))
                 .unwrap_or(U256::ZERO)
         }
     };
     if let [hop] = path.hops.as_slice()
         && pool_address_in_snapshot(view.snapshot(), hop.pool_id).is_ok()
-        && let Ok(mut prepared) =
-            view.prepare_for_execution(hop.pool_id, hop.token_in, hop.token_out)
+        && let Ok(mut prep) = view.prepare_for_execution(hop.pool_id, hop.token_in, hop.token_out)
     {
-        for step in 1..=samples {
-            let input_u256 = step_input(step);
-            match prepared.quote(input_u256) {
+        for s in 1..=samples {
+            let inp_u = step_in(s);
+            match prep.quote(inp_u) {
                 Ok(q) if !q.amount_out.is_zero() => {
-                    if let Ok(input) = u128::try_from(input_u256)
-                        && let Ok(floor) = if slippage_bps == 0 {
-                            Ok(q.amount_out)
-                        } else {
-                            apply_slippage_floor(q.amount_out, slippage_bps)
-                        }
-                    {
-                        raw_points.push(Point {
-                            input,
-                            output: ProbeOutput {
-                                amount: q.amount_out,
-                                floor,
-                            },
-                        });
+                    let flr = if slippage_bps == 0 {
+                        Ok(q.amount_out)
+                    } else {
+                        apply_slippage_floor(q.amount_out, slippage_bps)
+                    };
+                    if let (Ok(input), Ok(floor)) = (u128::try_from(inp_u), flr) {
+                        let output = ProbeOutput {
+                            amount: q.amount_out,
+                            floor,
+                        };
+                        raw.push(Point { input, output });
                     }
                 }
                 Err(
                     ProtocolError::CapacityCapExceeded { .. } | ProtocolError::PoolPaused { .. },
-                ) => break,
+                ) => {
+                    break;
+                }
                 _ => {}
             }
         }
-        return raw_points;
+        return raw;
     }
-
     let shape = SplitShape {
-        paths: core::iter::once(path.clone()).collect(),
+        paths: smallvec::smallvec![path.clone()],
         weights: smallvec::smallvec![1],
     };
     let mut probe = ShapeProbe::new_in_view(view, &shape).with_hop_slippage(slippage_bps);
-    for step in 1..=samples {
-        let input = step_input(step);
-        if let Ok(output) = probe.quote(input, slippage_bps)
+    for s in 1..=samples {
+        let inp_u = step_in(s);
+        if let Ok(output) = probe.quote(inp_u, slippage_bps)
             && !output.amount.is_zero()
-            && let Ok(input) = u128::try_from(input)
+            && let Ok(input) = u128::try_from(inp_u)
         {
-            raw_points.push(Point { input, output });
+            raw.push(Point { input, output });
         }
     }
-    raw_points
+    raw
 }
 
 pub(super) fn search_cover_splits(
@@ -578,22 +482,19 @@ pub(super) fn search_cover_splits(
             limit
         } else {
             cap.and_then(|v| u128::try_from(v).ok())
-                .unwrap_or(limit)
-                .min(limit)
+                .map_or(limit, |v| v.min(limit))
         };
         let samples = if exact_grid {
             high
         } else {
             high.min(SAMPLED_LEVELS)
         };
-        let raw_points = sample_path_points(view, path, high, samples, target.slippage_bps);
-        if let Some(row) =
-            PathPoints::from_raw(orig_index, path, raw_points, path_gas_model(view, path))
-        {
+        let pts = sample_path_points(view, path, high, samples, target.slippage_bps);
+        if let Some(mut row) = PathPoints::from_raw(orig_index, path, pts) {
+            row.const_gas = path_has_constant_gas(view, path);
             candidates.push(row);
         }
     }
-
     let disjoint = paths.iter().enumerate().all(|(i, p)| {
         paths
             .iter()
@@ -625,490 +526,105 @@ struct GridSearchConfig {
 
 fn run_grid_search(
     candidates: &mut [PathPoints<'_>],
-    target: CoverTarget,
+    mut target: CoverTarget,
     cfg: GridSearchConfig,
     input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
 ) -> Result<GridOutcome, RoutingError> {
-    let GridSearchConfig {
-        limit,
-        exact_grid,
-        disjoint,
-        max_splits,
-        finalist_limit,
-    } = cfg;
-    if candidates.is_empty() || max_splits == 0 {
-        return Ok(GridOutcome {
-            covers: Vec::new(),
-            max_out: U256::ZERO,
-            complete: exact_grid && disjoint,
-            price_breach: None,
-        });
-    }
-
     candidates.sort_by(|a, b| {
         rate_cmp_desc(a.best_amount_rate, b.best_amount_rate)
             .then_with(|| rate_cmp_desc(a.best_floor_rate, b.best_floor_rate))
             .then_with(|| b.max_amount.cmp(&a.max_amount))
             .then_with(|| a.orig_index.cmp(&b.orig_index))
     });
-    let bounds = SuffixBounds::build(candidates, max_splits);
-
-    let global_ub = bounds
-        .suffix_amount(0, max_splits)
-        .min(merged_dantzig_amount_ub(candidates, &[], 0, limit));
-    if global_ub < target.output {
-        let (max_out, complete_max) = compute_max_out(candidates, &bounds, limit, max_splits);
-        return Ok(GridOutcome {
-            covers: Vec::new(),
-            max_out,
-            complete: exact_grid && disjoint && complete_max,
-            price_breach: None,
-        });
+    let max_k = cfg.max_splits.min(candidates.len());
+    let bounds = SuffixBounds::build(candidates, max_k);
+    let global_ub =
+        bounds
+            .suffix_pair(0, max_k)
+            .1
+            .min(dantzig_amount_ub(candidates, &[], Some(0), cfg.limit));
+    let seeded_max = greedy_seed_max_out(candidates, cfg.limit, max_k);
+    let unreachable = global_ub < target.output;
+    if unreachable {
+        target.reference_floor = U256::ZERO;
     }
-
     let mut search = GridSearch {
         candidates,
         bounds: &bounds,
         target,
-        limit,
+        unreachable,
+        limit: cfg.limit,
         nodes_left: MAX_GRID_NODES,
         best: Vec::new(),
-        finalist_limit,
-        max_out: greedy_seed_max_out(candidates, &bounds, limit, max_splits),
+        finalist_limit: cfg.finalist_limit,
+        max_out: seeded_max,
         price_breach: None,
     };
     let mut topo: SmallVec<[usize; 6]> = SmallVec::new();
-    for target_k in 1..=max_splits.min(candidates.len()) {
-        if search.nodes_left == 0 {
-            break;
+    let zero_p = TopoPrefix::default();
+    if !unreachable {
+        for k in 1..=max_k {
+            search.visit_topologies(k, zero_p, &mut topo, input_cost)?;
         }
-        search.visit_topologies(
-            target_k,
-            0,
-            0,
-            U256::ZERO,
-            U256::ZERO,
-            0,
-            &mut topo,
-            input_cost,
-        )?;
+    } else if seeded_max < global_ub {
+        for k in (1..=max_k).rev() {
+            search.visit_topologies(k, zero_p, &mut topo, input_cost)?;
+        }
     }
-
     Ok(GridOutcome {
         covers: search
             .best
             .into_iter()
-            .map(|entry| {
-                let (paths, weights) = entry
+            .map(|e| {
+                let (paths, weights) = e
                     .legs
                     .into_iter()
                     .filter_map(|(i, inp)| candidates.get(i).map(|r| (r.path.clone(), inp)))
                     .unzip();
-                (SplitShape { paths, weights }, U256::from(entry.spent))
+                (SplitShape { paths, weights }, U256::from(e.spent))
             })
             .collect(),
         max_out: search.max_out,
-        complete: exact_grid && disjoint && search.nodes_left != 0,
+        complete: cfg.exact_grid && cfg.disjoint && search.nodes_left != 0,
         price_breach: search.price_breach,
     })
 }
 
-fn eval_greedy_order(
-    cands: &[PathPoints<'_>],
-    bounds: &SuffixBounds,
-    limit: u128,
-    max_splits: usize,
-    order: &[usize],
-) -> U256 {
-    let (mut spent, mut out, mut mask) = (0u128, U256::ZERO, 0u64);
-    let mut chosen: SmallVec<[usize; 6]> = SmallVec::new();
-    for &idx in order {
-        if chosen.len() >= max_splits {
-            break;
-        }
-        let Some(row) = cands.get(idx) else {
-            continue;
-        };
-        if conflicts_with(cands, bounds, idx, mask, &chosen) {
-            continue;
-        }
-        let rem = limit.saturating_sub(spent);
-        if rem == 0 {
-            break;
-        }
-        let pick = if row.max_amount_input <= rem && row.max_amount_input > 0 {
-            Some((row.max_amount_input, row.max_amount))
-        } else if row.is_monotone {
-            row.points
-                .partition_point(|p| p.input <= rem)
-                .checked_sub(1)
-                .and_then(|i| row.points.get(i))
-                .map(|p| (p.input, p.output.amount))
-        } else {
-            row.points
-                .iter()
-                .filter(|p| p.input <= rem)
-                .max_by_key(|p| p.output.amount)
-                .map(|p| (p.input, p.output.amount))
-        };
-        if let Some((inp, amt)) = pick {
-            spent = spent.saturating_add(inp);
-            out = out.saturating_add(amt);
-            chosen.push(idx);
-            if bounds.use_bitmask {
-                mask |= 1u64.wrapping_shl(u32::try_from(idx).unwrap_or(0));
-            }
-        }
-    }
-    out
-}
-
-fn greedy_seed_max_out(
-    cands: &[PathPoints<'_>],
-    bounds: &SuffixBounds,
-    limit: u128,
-    max_splits: usize,
-) -> U256 {
-    if cands.is_empty() || max_splits == 0 {
-        return U256::ZERO;
-    }
-    let mut order: SmallVec<[usize; 48]> = (0..cands.len()).collect();
-    let rate_out = eval_greedy_order(cands, bounds, limit, max_splits, &order);
-    order.sort_by(|&a, &b| {
-        let aa = cands.get(a).map_or(U256::ZERO, |c| c.max_amount);
-        let ab = cands.get(b).map_or(U256::ZERO, |c| c.max_amount);
-        ab.cmp(&aa).then_with(|| a.cmp(&b))
-    });
-    rate_out.max(eval_greedy_order(cands, bounds, limit, max_splits, &order))
-}
-
-fn compute_max_out(
-    cands: &[PathPoints<'_>],
-    bounds: &SuffixBounds,
-    limit: u128,
-    max_splits: usize,
-) -> (U256, bool) {
-    if cands.is_empty() || max_splits == 0 {
-        return (U256::ZERO, true);
-    }
-    let mut order: SmallVec<[usize; 48]> = (0..cands.len()).collect();
-    order.sort_by(|&a, &b| {
-        let aa = cands.get(a).map_or(U256::ZERO, |c| c.max_amount);
-        let ab = cands.get(b).map_or(U256::ZERO, |c| c.max_amount);
-        ab.cmp(&aa).then_with(|| a.cmp(&b))
-    });
-    let (mut spent, mut out, mut mask, mut all_fit) = (0u128, U256::ZERO, 0u64, true);
-    let mut chosen: SmallVec<[usize; 6]> = SmallVec::new();
-    for &idx in order.iter().take(max_splits) {
-        let Some(row) = cands.get(idx) else {
-            continue;
-        };
-        if conflicts_with(cands, bounds, idx, mask, &chosen)
-            || spent
-                .checked_add(row.max_amount_input)
-                .is_none_or(|s| s > limit)
-        {
-            all_fit = false;
-            break;
-        }
-        spent = spent.saturating_add(row.max_amount_input);
-        out = out.saturating_add(row.max_amount);
-        chosen.push(idx);
-        if bounds.use_bitmask {
-            mask |= 1u64.wrapping_shl(u32::try_from(idx).unwrap_or(0));
-        }
-    }
-    if all_fit {
-        return (out, true);
-    }
-
-    let mut best = greedy_seed_max_out(cands, bounds, limit, max_splits);
-    let mut nodes_left = MAX_GRID_NODES;
-    let mut topo: SmallVec<[usize; 6]> = SmallVec::new();
-    for target_k in (1..=max_splits.min(cands.len())).rev() {
-        if nodes_left == 0 {
-            break;
-        }
-        visit_max_out_topologies(
-            cands,
-            bounds,
-            limit,
-            target_k,
-            0,
-            U256::ZERO,
-            0,
-            &mut topo,
-            &mut best,
-            &mut nodes_left,
-        );
-    }
-    (best, nodes_left != 0)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "topology-level branch-and-bound helper for exact max_out"
-)]
-fn visit_max_out_topologies(
-    cands: &[PathPoints<'_>],
-    bounds: &SuffixBounds,
-    limit: u128,
-    target_k: usize,
-    start: usize,
-    prefix_max_amt: U256,
-    active_mask: u64,
-    topo: &mut SmallVec<[usize; 6]>,
-    best: &mut U256,
-    nodes_left: &mut u32,
-) {
-    if topo.len() == target_k {
-        if *nodes_left == 0
-            || prefix_max_amt <= *best
-            || subset_dantzig_amount_ub(cands, topo, limit) <= *best
-        {
-            return;
-        }
-        *nodes_left = nodes_left.saturating_sub(1);
-        solve_topo_max_out(cands, topo, limit, best, nodes_left);
-        return;
-    }
-
-    let rem = target_k.saturating_sub(topo.len());
-    if start.saturating_add(rem) > cands.len()
-        || prefix_max_amt.saturating_add(bounds.suffix_amount(start, rem)) <= *best
-        || merged_dantzig_amount_ub(cands, topo, start, limit) <= *best
-    {
-        return;
-    }
-
-    for idx in start..=cands.len().saturating_sub(rem) {
-        if *nodes_left == 0 {
-            return;
-        }
-        let Some(row) = cands.get(idx) else {
-            continue;
-        };
-        if conflicts_with(cands, bounds, idx, active_mask, topo) {
-            continue;
-        }
-        let next_mask = if bounds.use_bitmask {
-            active_mask | 1u64.wrapping_shl(u32::try_from(idx).unwrap_or(0))
-        } else {
-            0
-        };
-        topo.push(idx);
-        visit_max_out_topologies(
-            cands,
-            bounds,
-            limit,
-            target_k,
-            idx.saturating_add(1),
-            prefix_max_amt.saturating_add(row.max_amount),
-            next_mask,
-            topo,
-            best,
-            nodes_left,
-        );
-        topo.pop();
-    }
-}
-
-fn solve_topo_max_out(
-    cands: &[PathPoints<'_>],
-    topo: &[usize],
-    limit: u128,
-    best: &mut U256,
-    nodes_left: &mut u32,
-) {
-    let (mut sum_in, mut sum_amt, mut all_fit) = (0u128, U256::ZERO, true);
-    for &idx in topo {
-        let Some(row) = cands.get(idx) else {
-            all_fit = false;
-            break;
-        };
-        if sum_in
-            .checked_add(row.max_amount_input)
-            .is_none_or(|s| s > limit)
-        {
-            all_fit = false;
-            break;
-        }
-        sum_in = sum_in.saturating_add(row.max_amount_input);
-        sum_amt = sum_amt.saturating_add(row.max_amount);
-    }
-    if all_fit {
-        *best = (*best).max(sum_amt);
-        return;
-    }
-    solve_topo_max_out_rec(cands, topo, 0, limit, U256::ZERO, best, nodes_left);
-}
-
-fn solve_topo_max_out_rec(
-    cands: &[PathPoints<'_>],
-    topo: &[usize],
-    spent: u128,
-    limit: u128,
-    amount: U256,
-    best: &mut U256,
-    nodes_left: &mut u32,
-) {
-    let rem_budget = limit.saturating_sub(spent);
-    match topo {
-        [] => *best = (*best).max(amount),
-        &[idx] => {
-            let Some(row) = cands.get(idx) else {
-                return;
-            };
-            if row.is_monotone {
-                if let Some(pt) = row
-                    .points
-                    .partition_point(|p| p.input <= rem_budget)
-                    .checked_sub(1)
-                    .and_then(|i| row.points.get(i))
-                {
-                    *best = (*best).max(amount.saturating_add(pt.output.amount));
-                }
-            } else {
-                for pt in &row.points {
-                    if pt.input <= rem_budget {
-                        *best = (*best).max(amount.saturating_add(pt.output.amount));
-                    }
-                }
-            }
-        }
-        &[ia, ib] => {
-            let (Some(ra), Some(rb)) = (cands.get(ia), cands.get(ib)) else {
-                return;
-            };
-            if ra.is_monotone && rb.is_monotone {
-                let hi_a = ra.points.partition_point(|p| p.input <= rem_budget);
-                let mut j = rb.points.len();
-                for pt_a in ra.points.get(..hi_a).unwrap_or_default() {
-                    let rem_b = rem_budget.saturating_sub(pt_a.input);
-                    while j > 0
-                        && rb
-                            .points
-                            .get(j.saturating_sub(1))
-                            .is_some_and(|p| p.input > rem_b)
-                    {
-                        j = j.saturating_sub(1);
-                    }
-                    if let Some(pt_b) = j.checked_sub(1).and_then(|k| rb.points.get(k)) {
-                        *best = (*best).max(
-                            amount
-                                .saturating_add(pt_a.output.amount)
-                                .saturating_add(pt_b.output.amount),
-                        );
-                    }
-                }
-                return;
-            }
-            recurse_max_out_leg(cands, ra, &[ib], spent, limit, amount, best, nodes_left);
-        }
-        [first, rest @ ..] => {
-            if let Some(row) = cands.get(*first) {
-                recurse_max_out_leg(cands, row, rest, spent, limit, amount, best, nodes_left);
-            }
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "inner leg recursion for exact per-topology max_out"
-)]
-fn recurse_max_out_leg(
-    cands: &[PathPoints<'_>],
-    row: &PathPoints<'_>,
-    rest: &[usize],
-    spent: u128,
-    limit: u128,
-    amount: U256,
-    best: &mut U256,
-    nodes_left: &mut u32,
-) {
-    let (rest_min_in, _, rest_max_amt) = rest_summary(cands, rest);
-    let max_in_here = limit.saturating_sub(spent).saturating_sub(rest_min_in);
-    for pt in row.points.iter().rev() {
-        if pt.input > max_in_here {
-            continue;
-        }
-        let next_amt = amount.saturating_add(pt.output.amount);
-        if next_amt.saturating_add(rest_max_amt) <= *best {
-            if row.is_monotone {
+fn greedy_seed_max_out(cands: &[PathPoints<'_>], limit: u128, max_splits: usize) -> U256 {
+    let eval = |order: &[usize]| -> U256 {
+        let (mut spent, mut out, mut chosen) = (0u128, U256::ZERO, SmallVec::<[usize; 6]>::new());
+        for &idx in order {
+            let rem = limit.saturating_sub(spent);
+            if chosen.len() >= max_splits || rem == 0 {
                 break;
             }
-            continue;
+            if !conflicts_with(cands, idx, &chosen)
+                && let Some((inp, amt)) = cands.get(idx).and_then(|r| r.best_amount_at(rem))
+            {
+                (spent, out) = (spent.saturating_add(inp), out.saturating_add(amt));
+                chosen.push(idx);
+            }
         }
-        let next_spent = spent.saturating_add(pt.input);
-        let rem_b = limit.saturating_sub(next_spent);
-        if next_amt.saturating_add(subset_dantzig_amount_ub(cands, rest, rem_b)) <= *best {
-            continue;
-        }
-        if *nodes_left == 0 {
-            return;
-        }
-        *nodes_left = nodes_left.saturating_sub(1);
-        solve_topo_max_out_rec(cands, rest, next_spent, limit, next_amt, best, nodes_left);
-    }
+        out
+    };
+    let mut order: SmallVec<[usize; 48]> = (0..cands.len()).collect();
+    let rate_out = eval(&order);
+    let max_a = |i: usize| cands.get(i).map_or(U256::ZERO, |c| c.max_amount);
+    order.sort_by(|&a, &b| max_a(b).cmp(&max_a(a)).then_with(|| a.cmp(&b)));
+    rate_out.max(eval(&order))
 }
-
-#[inline]
-fn conflicts_with(
-    cands: &[PathPoints<'_>],
-    bounds: &SuffixBounds,
-    cand_idx: usize,
-    active_mask: u64,
-    active_indices: &[usize],
-) -> bool {
-    if bounds.use_bitmask {
-        (active_mask & bounds.conflict_masks.get(cand_idx).copied().unwrap_or(0)) != 0
-    } else {
-        cands.get(cand_idx).is_none_or(|row| {
-            active_indices.iter().any(|&i| {
-                cands
-                    .get(i)
-                    .is_none_or(|a| !pool_disjoint(row.path, a.path))
-            })
-        })
-    }
-}
-
-type GridLegs = SmallVec<[(usize, u128); 6]>;
 
 struct BestCover {
     spent: u128,
     cost: U256,
     floor: U256,
-    topo_mask: u64,
     legs: GridLegs,
 }
 
-struct BestTopoSplit {
-    spent: u128,
-    output: ProbeOutput,
-    legs: GridLegs,
-}
-
-#[inline]
-fn update_best_topo_split(
-    best_split: &mut Option<BestTopoSplit>,
-    spent: u128,
-    output: ProbeOutput,
-    prefix: &GridLegs,
-    extra: &[(usize, u128)],
-) {
-    if best_split
-        .as_ref()
-        .is_none_or(|b| spent < b.spent || (spent == b.spent && output.floor > b.output.floor))
-    {
-        let mut legs = GridLegs::from_slice(prefix);
-        legs.extend_from_slice(extra);
-        *best_split = Some(BestTopoSplit {
-            spent,
-            output,
-            legs,
-        });
+impl BestCover {
+    #[inline]
+    const fn key(&self) -> (U256, core::cmp::Reverse<U256>) {
+        (self.cost, core::cmp::Reverse(self.floor))
     }
 }
 
@@ -1116,6 +632,7 @@ struct GridSearch<'a, 'p> {
     candidates: &'a [PathPoints<'p>],
     bounds: &'a SuffixBounds,
     target: CoverTarget,
+    unreachable: bool,
     limit: u128,
     nodes_left: u32,
     best: Vec<BestCover>,
@@ -1127,70 +644,65 @@ struct GridSearch<'a, 'p> {
 impl GridSearch<'_, '_> {
     #[inline]
     fn cost_budget_cap(&self) -> u128 {
-        if self.best.len() >= self.finalist_limit
-            && let Some(worst) = self.best.last()
-        {
-            u128::try_from(worst.cost)
-                .unwrap_or(self.limit)
-                .min(self.limit)
-        } else {
-            self.limit
-        }
+        (self.best.len() >= self.finalist_limit)
+            .then(|| self.best.last())
+            .flatten()
+            .map_or(self.limit, |w| {
+                u128::try_from(w.cost).unwrap_or(self.limit).min(self.limit)
+            })
+    }
+
+    #[inline]
+    fn need_breach(&self) -> bool {
+        !self.target.reference_floor.is_zero()
+            && self.best.is_empty()
+            && self.price_breach.is_none()
+    }
+
+    #[inline]
+    fn want_max_out(&self, amt_ub: U256) -> bool {
+        self.best.is_empty()
+            && (amt_ub > self.max_out || (self.need_breach() && amt_ub >= self.target.output))
     }
 
     fn record_cover(
         &mut self,
         spent: u128,
         output: ProbeOutput,
-        active_mask: u64,
         legs: &GridLegs,
         input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
     ) -> Result<bool, RoutingError> {
         self.max_out = self.max_out.max(output.amount);
-        let input = U256::from(spent);
-        let existing = if self.bounds.use_bitmask {
-            self.best.iter().position(|p| p.topo_mask == active_mask)
-        } else {
-            self.best.iter().position(|p| {
-                p.legs.len() == legs.len()
-                    && p.legs.iter().zip(legs.iter()).all(|(&(ai, _), &(bi, _))| {
-                        self.candidates
-                            .get(ai)
-                            .zip(self.candidates.get(bi))
-                            .is_some_and(|(a, b)| a.path.hops == b.path.hops)
-                    })
-            })
-        };
-        let would_improve = match existing.and_then(|i| self.best.get(i)) {
-            Some(prev) => input < prev.cost || (input == prev.cost && output.floor > prev.floor),
-            None => {
-                self.best.len() < self.finalist_limit
-                    || self.best.last().is_none_or(|w| {
-                        input < w.cost || (input == w.cost && output.floor > w.floor)
-                    })
-            }
-        };
-        if !would_improve {
+        let existing = self.best.iter().position(|p| {
+            p.legs.len() == legs.len()
+                && p.legs.iter().zip(legs.iter()).all(|(&(ai, _), &(bi, _))| {
+                    self.candidates
+                        .get(ai)
+                        .zip(self.candidates.get(bi))
+                        .is_some_and(|(a, b)| a.path.hops == b.path.hops)
+                })
+        });
+        let existing_key = existing.and_then(|i| self.best.get(i)).map(BestCover::key);
+        let lb = (U256::from(spent), core::cmp::Reverse(output.floor));
+        let bound = existing_key.or_else(|| {
+            (self.best.len() >= self.finalist_limit)
+                .then(|| self.best.last().map(BestCover::key))
+                .flatten()
+        });
+        if bound.is_some_and(|b| lb >= b) {
             return Ok(true);
         }
-        let mut paths: SmallVec<[&CandidatePath; 6]> = SmallVec::with_capacity(legs.len());
-        let mut amounts: SmallVec<[U256; 6]> = SmallVec::with_capacity(legs.len());
-        for &(i, amt) in legs {
-            if let Some(row) = self.candidates.get(i) {
-                paths.push(row.path);
-                amounts.push(U256::from(amt));
-            }
-        }
+        let (paths, amounts): (SmallVec<[&CandidatePath; 6]>, SmallVec<[U256; 6]>) = legs
+            .iter()
+            .filter_map(|&(i, a)| self.candidates.get(i).map(|r| (r.path, U256::from(a))))
+            .unzip();
         let cost = match input_cost(&paths, &amounts) {
             Ok(c) => c,
             Err(e) if e.is_trade_local() => return Ok(false),
             Err(e) => return Err(e),
         };
-        let key = (cost, core::cmp::Reverse(output.floor));
-        if existing
-            .and_then(|i| self.best.get(i))
-            .is_none_or(|p| key < (p.cost, core::cmp::Reverse(p.floor)))
-        {
+        let actual = (cost, core::cmp::Reverse(output.floor));
+        if existing_key.is_none_or(|k| actual < k) {
             if let Some(i) = existing {
                 self.best.remove(i);
             }
@@ -1198,111 +710,76 @@ impl GridSearch<'_, '_> {
                 spent,
                 cost,
                 floor: output.floor,
-                topo_mask: active_mask,
                 legs: GridLegs::from_slice(legs),
             });
-            self.best
-                .sort_by_key(|e| (e.cost, core::cmp::Reverse(e.floor)));
+            self.best.sort_by_key(BestCover::key);
             self.best.truncate(self.finalist_limit);
         }
         Ok(true)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "topology-level branch-and-bound DFS enumerating exact k-leg disjoint topologies"
-    )]
     fn visit_topologies(
         &mut self,
         target_k: usize,
-        start: usize,
-        prefix_min_in: u128,
-        prefix_max_floor: U256,
-        prefix_max_amt: U256,
-        active_mask: u64,
+        p: TopoPrefix,
         topo: &mut SmallVec<[usize; 6]>,
         input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
     ) -> Result<(), RoutingError> {
-        if topo.len() == target_k {
-            return self.evaluate_topology(
-                topo,
-                prefix_max_floor,
-                prefix_max_amt,
-                active_mask,
-                input_cost,
-            );
-        }
-
-        let rem = target_k.saturating_sub(topo.len());
-        if start.saturating_add(rem) > self.candidates.len() {
+        if self.nodes_left == 0 {
             return Ok(());
         }
+        if topo.len() == target_k {
+            return self.evaluate_topology(topo, p.max_floor, p.max_amt, input_cost);
+        }
+        let rem = target_k.saturating_sub(topo.len());
+        if p.start.saturating_add(rem) > self.candidates.len() {
+            return Ok(());
+        }
+        let (suf_floor, suf_amt) = self.bounds.suffix_pair(p.start, rem);
         let cost_cap = self.cost_budget_cap();
-        let can_cover = prefix_max_floor.saturating_add(self.bounds.suffix_floor(start, rem))
-            >= self.target.output
-            && prefix_min_in <= cost_cap
+        let can_cover = !self.unreachable
+            && p.max_floor.saturating_add(suf_floor) >= self.target.output
+            && p.min_in <= cost_cap
             && self
                 .bounds
-                .min_extra_input_for_floor(
-                    start,
-                    self.target.output.saturating_sub(prefix_max_floor),
-                )
-                .is_some_and(|lb| prefix_min_in.checked_add(lb).is_some_and(|t| t <= cost_cap));
-        let suffix_amt_ub = if self.best.is_empty() {
-            prefix_max_amt
-                .saturating_add(self.bounds.suffix_amount(start, rem))
-                .min(merged_dantzig_amount_ub(
-                    self.candidates,
-                    topo,
-                    start,
-                    self.limit,
-                ))
-        } else {
-            U256::ZERO
-        };
-        let need_max = self.best.is_empty() && suffix_amt_ub > self.max_out;
-        let need_breach = self.best.is_empty()
-            && self.price_breach.is_none()
-            && suffix_amt_ub >= self.target.output;
-        if !can_cover && !need_max && !need_breach {
+                .min_extra_input(p.start, self.target.output.saturating_sub(p.max_floor))
+                .is_some_and(|lb| p.min_in.checked_add(lb).is_some_and(|t| t <= cost_cap));
+        let keep_amt = self.best.is_empty()
+            && self.want_max_out(p.max_amt.saturating_add(suf_amt).min(dantzig_amount_ub(
+                self.candidates,
+                topo,
+                Some(p.start),
+                self.limit,
+            )));
+        if !can_cover && !keep_amt {
             return Ok(());
         }
-
-        for idx in start..=self.candidates.len().saturating_sub(rem) {
+        for idx in p.start..=self.candidates.len().saturating_sub(rem) {
             if self.nodes_left == 0 {
                 return Ok(());
             }
-            let Some(row) = self.candidates.get(idx) else {
-                continue;
-            };
-            if conflicts_with(self.candidates, self.bounds, idx, active_mask, topo) {
-                continue;
+            if let Some(row) = self.candidates.get(idx)
+                && let Some(min_in) = p.min_in.checked_add(row.min_input)
+                && min_in <= self.limit
+                && !conflicts_with(self.candidates, idx, topo)
+            {
+                topo.push(idx);
+                let next = TopoPrefix {
+                    start: idx.saturating_add(1),
+                    min_in,
+                    max_floor: p.max_floor.saturating_add(row.max_floor),
+                    max_amt: p.max_amt.saturating_add(row.max_amount),
+                };
+                self.visit_topologies(target_k, next, topo, input_cost)?;
+                topo.pop();
             }
-            let Some(next_min_in) = prefix_min_in.checked_add(row.min_input) else {
-                continue;
-            };
-            if next_min_in > self.limit {
-                continue;
-            }
-            let next_mask = if self.bounds.use_bitmask {
-                active_mask | 1u64.wrapping_shl(u32::try_from(idx).unwrap_or(0))
-            } else {
-                0
-            };
-            topo.push(idx);
-            self.visit_topologies(
-                target_k,
-                idx.saturating_add(1),
-                next_min_in,
-                prefix_max_floor.saturating_add(row.max_floor),
-                prefix_max_amt.saturating_add(row.max_amount),
-                next_mask,
-                topo,
-                input_cost,
-            )?;
-            topo.pop();
         }
         Ok(())
+    }
+
+    #[inline]
+    fn live_cap(&self, state: &TopoCoverState) -> u128 {
+        self.cost_budget_cap().min(state.spent_cap)
     }
 
     fn evaluate_topology(
@@ -1310,14 +787,11 @@ impl GridSearch<'_, '_> {
         topo: &[usize],
         topo_max_floor: U256,
         topo_max_amt: U256,
-        active_mask: u64,
         input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
     ) -> Result<(), RoutingError> {
-        if self.nodes_left == 0 {
-            return Ok(());
-        }
         let cost_cap = self.cost_budget_cap();
-        let can_cover = topo_max_floor >= self.target.output
+        let can_cover = !self.unreachable
+            && topo_max_floor >= self.target.output
             && sorted_min_input_for_floor(
                 self.candidates,
                 &sort_by_floor_rate_desc(self.candidates, topo),
@@ -1325,462 +799,77 @@ impl GridSearch<'_, '_> {
             )
             .is_some_and(|lb| lb <= cost_cap);
         let amt_ub = if self.best.is_empty() {
-            topo_max_amt.min(subset_dantzig_amount_ub(self.candidates, topo, self.limit))
+            topo_max_amt.min(dantzig_amount_ub(self.candidates, topo, None, self.limit))
         } else {
             U256::ZERO
         };
-        let need_max = self.best.is_empty() && amt_ub > self.max_out;
-        let need_breach =
-            self.best.is_empty() && self.price_breach.is_none() && amt_ub >= self.target.output;
-        if !can_cover && !need_max && !need_breach {
+        if !can_cover && !self.want_max_out(amt_ub) {
             return Ok(());
         }
         self.nodes_left = self.nodes_left.saturating_sub(1);
-
         if can_cover {
-            let all_const_gas = topo.iter().all(|&i| {
-                self.candidates
-                    .get(i)
-                    .is_some_and(|r| r.gas_model == PathGasModel::Constant)
-            });
+            let const_gas = topo
+                .iter()
+                .all(|&i| self.candidates.get(i).is_some_and(|r| r.const_gas));
+            let mut state = TopoCoverState {
+                const_gas,
+                spent_cap: cost_cap,
+                best_const: None,
+            };
             let mut legs = GridLegs::new();
-            if all_const_gas {
-                let mut best_split: Option<BestTopoSplit> = None;
-                self.solve_const_gas_topo(
+            loop {
+                self.solve_topo_cover(
                     topo,
                     0,
                     ProbeOutput::default(),
-                    cost_cap,
-                    &mut legs,
-                    &mut best_split,
-                );
-                if let Some(split) = best_split
-                    && !self.record_cover(
-                        split.spent,
-                        split.output,
-                        active_mask,
-                        &split.legs,
-                        input_cost,
-                    )?
-                {
-                    legs.clear();
-                    self.solve_general_topo(
-                        topo,
-                        0,
-                        ProbeOutput::default(),
-                        active_mask,
-                        &mut legs,
-                        input_cost,
-                    )?;
-                }
-            } else {
-                self.solve_general_topo(
-                    topo,
-                    0,
-                    ProbeOutput::default(),
-                    active_mask,
+                    &mut state,
                     &mut legs,
                     input_cost,
                 )?;
+                if state.const_gas
+                    && let Some((spent, out, best_legs)) = state.best_const.take()
+                    && !self.record_cover(spent, out, &best_legs, input_cost)?
+                {
+                    (state.const_gas, state.spent_cap) = (false, self.cost_budget_cap());
+                    continue;
+                }
+                break;
             }
         }
-
-        if self.best.is_empty() {
-            if amt_ub > self.max_out {
-                solve_topo_max_out(
-                    self.candidates,
-                    topo,
-                    self.limit,
-                    &mut self.max_out,
-                    &mut self.nodes_left,
-                );
-            }
-            if !self.target.reference_floor.is_zero()
-                && self.price_breach.is_none()
-                && amt_ub >= self.target.output
+        if self.want_max_out(amt_ub) {
+            if !self.need_breach()
+                && let Some((_, sum_amt)) =
+                    topo.iter().try_fold((0u128, U256::ZERO), |(s, a), &idx| {
+                        let r = self.candidates.get(idx)?;
+                        let next = s.checked_add(r.max_amount_input)?;
+                        (next <= self.limit).then_some((next, a.saturating_add(r.max_amount)))
+                    })
             {
-                self.check_topo_price_breach(topo, 0, ProbeOutput::default());
+                self.max_out = self.max_out.max(sum_amt);
+            } else {
+                self.solve_topo_max_out_rec(topo, 0, ProbeOutput::default());
             }
         }
         Ok(())
     }
 
-    fn solve_const_gas_topo(
-        &mut self,
-        topo: &[usize],
-        spent: u128,
-        output: ProbeOutput,
-        budget_cap: u128,
-        legs: &mut GridLegs,
-        best_split: &mut Option<BestTopoSplit>,
-    ) {
-        let cur_cap = best_split
-            .as_ref()
-            .map_or(budget_cap, |b| b.spent.min(budget_cap));
-        let need_floor = self.target.output.saturating_sub(output.floor);
-
-        match topo {
-            [] => {}
-            &[idx] => {
-                let Some(row) = self.candidates.get(idx) else {
-                    return;
-                };
-                let rem_budget = cur_cap.saturating_sub(spent);
-                for pt in leaf_cover_slice(row, rem_budget, need_floor) {
-                    if pt.input > rem_budget {
-                        continue;
-                    }
-                    let Some(total) = spent.checked_add(pt.input) else {
-                        break;
-                    };
-                    if total > best_split.as_ref().map_or(cur_cap, |b| b.spent) {
-                        if row.is_monotone {
-                            break;
-                        }
-                        continue;
-                    }
-                    let (Some(amount), Some(floor)) = (
-                        output.amount.checked_add(pt.output.amount),
-                        output.floor.checked_add(pt.output.floor),
-                    ) else {
-                        continue;
-                    };
-                    let comb = ProbeOutput { amount, floor };
-                    if self.target.admits(U256::from(total), comb) {
-                        update_best_topo_split(best_split, total, comb, legs, &[(idx, pt.input)]);
-                        if row.is_monotone {
-                            break;
-                        }
-                    } else if self.price_breach.is_none() {
-                        self.price_breach = self.target.price_breach(U256::from(total), comb);
-                    }
-                }
-            }
-            &[ia, ib] => {
-                let (Some(ra), Some(rb)) = (self.candidates.get(ia), self.candidates.get(ib))
-                else {
-                    return;
-                };
-                if ra.is_monotone && rb.is_monotone {
-                    self.two_pointer_const_gas_pair(
-                        ia, ra, ib, rb, spent, output, cur_cap, need_floor, legs, best_split,
-                    );
-                    return;
-                }
-                self.recurse_const_gas_leg(ia, ra, &[ib], spent, output, cur_cap, legs, best_split);
-            }
-            [first, rest @ ..] => {
-                if let Some(row) = self.candidates.get(*first) {
-                    self.recurse_const_gas_leg(
-                        *first, row, rest, spent, output, cur_cap, legs, best_split,
-                    );
-                }
-            }
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "exact O(P_a + P_b) two-pointer solver for final two monotone constant-gas legs"
-    )]
-    fn two_pointer_const_gas_pair(
-        &mut self,
-        ia: usize,
-        ra: &PathPoints<'_>,
-        ib: usize,
-        rb: &PathPoints<'_>,
-        spent: u128,
-        output: ProbeOutput,
-        budget_cap: u128,
-        need_floor: U256,
-        legs: &GridLegs,
-        best_split: &mut Option<BestTopoSplit>,
-    ) {
-        let min_floor_a = need_floor.saturating_sub(rb.max_floor);
-        let lo_a = ra.points.partition_point(|p| p.output.floor < min_floor_a);
-        let max_in_a = budget_cap
-            .saturating_sub(spent)
-            .saturating_sub(rb.min_input);
-        let hi_a = ra.points.partition_point(|p| p.input <= max_in_a);
-        if lo_a >= hi_a {
-            return;
-        }
-        let max_in_b = budget_cap
-            .saturating_sub(spent)
-            .saturating_sub(ra.min_input);
-        let mut j = rb.points.partition_point(|p| p.input <= max_in_b);
-        let has_ref_floor = !self.target.reference_floor.is_zero();
-
-        for pt_a in ra.points.get(lo_a..hi_a).unwrap_or_default() {
-            let cur_best_spent = best_split.as_ref().map_or(budget_cap, |b| b.spent);
-            let Some(spent_a) = spent.checked_add(pt_a.input) else {
-                break;
-            };
-            if spent_a.saturating_add(rb.min_input) > cur_best_spent {
-                break;
-            }
-            let need_b = need_floor.saturating_sub(pt_a.output.floor);
-            while j > 0
-                && rb
-                    .points
-                    .get(j.saturating_sub(1))
-                    .is_some_and(|p| p.output.floor >= need_b)
-            {
-                j = j.saturating_sub(1);
-            }
-            let scan_end = if has_ref_floor {
-                rb.points.len()
-            } else {
-                j.saturating_add(1).min(rb.points.len())
-            };
-            for pt_b in rb.points.get(j..scan_end).unwrap_or_default() {
-                let Some(total) = spent_a.checked_add(pt_b.input) else {
-                    break;
-                };
-                if total > cur_best_spent {
-                    break;
-                }
-                let (Some(amount), Some(floor)) = (
-                    output
-                        .amount
-                        .checked_add(pt_a.output.amount)
-                        .and_then(|a| a.checked_add(pt_b.output.amount)),
-                    output
-                        .floor
-                        .checked_add(pt_a.output.floor)
-                        .and_then(|f| f.checked_add(pt_b.output.floor)),
-                ) else {
-                    continue;
-                };
-                let comb = ProbeOutput { amount, floor };
-                if self.target.admits(U256::from(total), comb) {
-                    update_best_topo_split(
-                        best_split,
-                        total,
-                        comb,
-                        legs,
-                        &[(ia, pt_a.input), (ib, pt_b.input)],
-                    );
-                    break;
-                } else if self.price_breach.is_none() {
-                    self.price_breach = self.target.price_breach(U256::from(total), comb);
-                }
-            }
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "branch-and-bound leg recursion for constant-gas topology"
-    )]
-    fn recurse_const_gas_leg(
-        &mut self,
-        idx: usize,
-        row: &PathPoints<'_>,
-        rest: &[usize],
-        spent: u128,
-        output: ProbeOutput,
-        budget_cap: u128,
-        legs: &mut GridLegs,
-        best_split: &mut Option<BestTopoSplit>,
-    ) {
-        let rest_sorted = sort_by_floor_rate_desc(self.candidates, rest);
-        let (rest_min_in, rest_max_floor, _) = rest_summary(self.candidates, rest);
-        let top_rate = rest_sorted
-            .first()
-            .and_then(|&i| self.candidates.get(i))
-            .map_or((U256::ZERO, 1u128), |r| r.best_floor_rate);
-
-        for pt in row.points.iter().rev() {
-            let cur_cap = best_split
-                .as_ref()
-                .map_or(budget_cap, |b| b.spent.min(budget_cap));
-            let Some(total) = spent.checked_add(pt.input) else {
-                continue;
-            };
-            if total.saturating_add(rest_min_in) > cur_cap {
-                continue;
-            }
-            let (Some(amount), Some(floor)) = (
-                output.amount.checked_add(pt.output.amount),
-                output.floor.checked_add(pt.output.floor),
-            ) else {
-                continue;
-            };
-            if floor.saturating_add(rest_max_floor) < self.target.output {
-                if row.is_monotone {
-                    break;
-                }
-                continue;
-            }
-            let child_need = self.target.output.saturating_sub(floor);
-            let rem_cap = cur_cap.saturating_sub(total);
-            if !child_need.is_zero() {
-                if top_rate.0.is_zero()
-                    || U512::from(child_need).saturating_mul(U512::from(top_rate.1))
-                        >= U512::from(rem_cap.saturating_add(1))
-                            .saturating_mul(U512::from(top_rate.0))
-                {
-                    continue;
-                }
-                if sorted_min_input_for_floor(self.candidates, &rest_sorted, child_need)
-                    .is_none_or(|lb| lb > rem_cap)
-                {
-                    continue;
-                }
-            }
-            if self.nodes_left == 0 {
-                return;
-            }
-            self.nodes_left = self.nodes_left.saturating_sub(1);
-            legs.push((idx, pt.input));
-            self.solve_const_gas_topo(
-                rest,
-                total,
-                ProbeOutput { amount, floor },
-                cur_cap,
-                legs,
-                best_split,
-            );
-            legs.pop();
-        }
-    }
-
-    fn solve_general_topo(
-        &mut self,
-        topo: &[usize],
-        spent: u128,
-        output: ProbeOutput,
-        active_mask: u64,
-        legs: &mut GridLegs,
-        input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
-    ) -> Result<(), RoutingError> {
-        let cur_cap = self.cost_budget_cap();
-        let need_floor = self.target.output.saturating_sub(output.floor);
-
-        match topo {
-            [] => Ok(()),
-            &[idx] => {
-                let Some(row) = self.candidates.get(idx) else {
-                    return Ok(());
-                };
-                for pt in leaf_cover_slice(row, cur_cap.saturating_sub(spent), need_floor) {
-                    let Some(total) = spent.checked_add(pt.input) else {
-                        break;
-                    };
-                    if total > self.cost_budget_cap() {
-                        if row.is_monotone {
-                            break;
-                        }
-                        continue;
-                    }
-                    let (Some(amount), Some(floor)) = (
-                        output.amount.checked_add(pt.output.amount),
-                        output.floor.checked_add(pt.output.floor),
-                    ) else {
-                        continue;
-                    };
-                    let comb = ProbeOutput { amount, floor };
-                    let total_u = U256::from(total);
-                    if self.target.admits(total_u, comb) {
-                        legs.push((idx, pt.input));
-                        let ok = self.record_cover(total, comb, active_mask, legs, input_cost)?;
-                        legs.pop();
-                        if ok && row.is_monotone {
-                            break;
-                        }
-                    } else if self.price_breach.is_none() {
-                        self.price_breach = self.target.price_breach(total_u, comb);
-                    }
-                }
-                Ok(())
-            }
-            [first, rest @ ..] => {
-                let Some(row) = self.candidates.get(*first) else {
-                    return Ok(());
-                };
-                let rest_sorted = sort_by_floor_rate_desc(self.candidates, rest);
-                let (rest_min_in, rest_max_floor, _) = rest_summary(self.candidates, rest);
-                for pt in row.points.iter().rev() {
-                    let cap = self.cost_budget_cap();
-                    let Some(total) = spent.checked_add(pt.input) else {
-                        continue;
-                    };
-                    if total.saturating_add(rest_min_in) > cap {
-                        continue;
-                    }
-                    let (Some(amount), Some(floor)) = (
-                        output.amount.checked_add(pt.output.amount),
-                        output.floor.checked_add(pt.output.floor),
-                    ) else {
-                        continue;
-                    };
-                    if floor.saturating_add(rest_max_floor) < self.target.output {
-                        if row.is_monotone {
-                            break;
-                        }
-                        continue;
-                    }
-                    let child_need = self.target.output.saturating_sub(floor);
-                    if sorted_min_input_for_floor(self.candidates, &rest_sorted, child_need)
-                        .and_then(|lb| total.checked_add(lb))
-                        .is_none_or(|t| t > cap)
-                    {
-                        continue;
-                    }
-                    if self.nodes_left == 0 {
-                        return Ok(());
-                    }
-                    self.nodes_left = self.nodes_left.saturating_sub(1);
-                    legs.push((*first, pt.input));
-                    self.solve_general_topo(
-                        rest,
-                        total,
-                        ProbeOutput { amount, floor },
-                        active_mask,
-                        legs,
-                        input_cost,
-                    )?;
-                    legs.pop();
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn check_topo_price_breach(&mut self, topo: &[usize], spent: u128, output: ProbeOutput) {
-        if self.price_breach.is_some() || self.nodes_left == 0 {
-            return;
-        }
+    fn solve_topo_max_out_rec(&mut self, topo: &[usize], spent: u128, out: ProbeOutput) {
         let rem_budget = self.limit.saturating_sub(spent);
+        let need_b = self.need_breach();
         match topo {
-            [] => self.price_breach = self.target.price_breach(U256::from(spent), output),
-            &[idx] => {
-                let Some(row) = self.candidates.get(idx) else {
-                    return;
-                };
-                let need_amt = self.target.output.saturating_sub(output.amount);
-                for pt in row.points.iter().rev() {
-                    if pt.input > rem_budget {
-                        continue;
-                    }
-                    if pt.output.amount < need_amt {
-                        if row.is_monotone {
-                            break;
-                        }
-                        continue;
-                    }
-                    let comb = ProbeOutput {
-                        amount: output.amount.saturating_add(pt.output.amount),
-                        floor: output.floor.saturating_add(pt.output.floor),
-                    };
-                    if let Some(err) = self
-                        .target
-                        .price_breach(U256::from(spent.saturating_add(pt.input)), comb)
-                    {
-                        self.price_breach = Some(err);
-                        return;
-                    }
+            [] => {
+                self.max_out = self.max_out.max(out.amount);
+                if need_b {
+                    self.price_breach = self.target.price_breach(U256::from(spent), out);
+                }
+            }
+            &[idx] if !need_b => {
+                if let Some((_, amt)) = self
+                    .candidates
+                    .get(idx)
+                    .and_then(|r| r.best_amount_at(rem_budget))
+                {
+                    self.max_out = self.max_out.max(out.amount.saturating_add(amt));
                 }
             }
             [first, rest @ ..] => {
@@ -1788,45 +877,208 @@ impl GridSearch<'_, '_> {
                     return;
                 };
                 let (rest_min_in, _, rest_max_amt) = rest_summary(self.candidates, rest);
+                let max_in = rem_budget.saturating_sub(rest_min_in);
                 for pt in row.points.iter().rev() {
-                    if pt.input.saturating_add(rest_min_in) > rem_budget {
+                    if pt.input > max_in {
                         continue;
                     }
-                    let next_amt = output.amount.saturating_add(pt.output.amount);
-                    if next_amt.saturating_add(rest_max_amt) < self.target.output {
+                    let next_amt = out.amount.saturating_add(pt.output.amount);
+                    if !self.want_max_out(next_amt.saturating_add(rest_max_amt)) {
                         if row.is_monotone {
                             break;
                         }
                         continue;
                     }
                     let next_spent = spent.saturating_add(pt.input);
-                    let child_rem = self.limit.saturating_sub(next_spent);
-                    if next_amt.saturating_add(subset_dantzig_amount_ub(
-                        self.candidates,
-                        rest,
-                        child_rem,
-                    )) < self.target.output
-                    {
-                        continue;
+                    if !rest.is_empty() {
+                        let ub = next_amt.saturating_add(dantzig_amount_ub(
+                            self.candidates,
+                            rest,
+                            None,
+                            self.limit.saturating_sub(next_spent),
+                        ));
+                        if !self.want_max_out(ub) {
+                            continue;
+                        }
+                        if self.nodes_left == 0 {
+                            return;
+                        }
+                        self.nodes_left = self.nodes_left.saturating_sub(1);
                     }
-                    if self.nodes_left == 0 {
-                        return;
-                    }
-                    self.nodes_left = self.nodes_left.saturating_sub(1);
-                    self.check_topo_price_breach(
-                        rest,
-                        next_spent,
-                        ProbeOutput {
-                            amount: next_amt,
-                            floor: output.floor.saturating_add(pt.output.floor),
-                        },
-                    );
-                    if self.price_breach.is_some() {
-                        return;
-                    }
+                    let comb = ProbeOutput {
+                        amount: next_amt,
+                        floor: out.floor.saturating_add(pt.output.floor),
+                    };
+                    self.solve_topo_max_out_rec(rest, next_spent, comb);
                 }
             }
         }
+    }
+
+    fn solve_topo_cover_leaf(
+        &mut self,
+        idx: usize,
+        spent: u128,
+        output: ProbeOutput,
+        state: &mut TopoCoverState,
+        legs: &mut GridLegs,
+        input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
+    ) -> Result<(), RoutingError> {
+        let Some(row) = self.candidates.get(idx) else {
+            return Ok(());
+        };
+        let need_floor = self.target.output.saturating_sub(output.floor);
+        let rem_b = self.live_cap(state).saturating_sub(spent);
+        let slice = if row.is_monotone {
+            let hi = row.points.partition_point(|p| p.input <= rem_b);
+            let lo = row
+                .points
+                .get(..hi)
+                .map_or(hi, |s| s.partition_point(|p| p.output.floor < need_floor));
+            row.points.get(lo..hi).unwrap_or_default()
+        } else {
+            row.points.as_slice()
+        };
+        for pt in slice {
+            let Some(total) = spent.checked_add(pt.input) else {
+                break;
+            };
+            if total > self.live_cap(state) {
+                if row.is_monotone {
+                    break;
+                }
+                continue;
+            }
+            let Some(comb) = add_probe(output, pt.output) else {
+                continue;
+            };
+            let total_u = U256::from(total);
+            if self.target.admits(total_u, comb) {
+                legs.push((idx, pt.input));
+                let ok = if state.const_gas {
+                    self.max_out = self.max_out.max(comb.amount);
+                    state.update_const(total, comb, legs);
+                    true
+                } else {
+                    self.record_cover(total, comb, legs, input_cost)?
+                };
+                legs.pop();
+                if ok && row.is_monotone {
+                    break;
+                }
+            } else if self.price_breach.is_none() {
+                self.price_breach = self.target.price_breach(total_u, comb);
+            }
+        }
+        Ok(())
+    }
+
+    fn solve_const_monotone_pair(
+        &mut self,
+        (ia, ib): (usize, usize),
+        spent: u128,
+        output: ProbeOutput,
+        state: &mut TopoCoverState,
+        legs: &mut GridLegs,
+    ) {
+        let (Some(ra), Some(rb)) = (self.candidates.get(ia), self.candidates.get(ib)) else {
+            return;
+        };
+        let need_floor = self.target.output.saturating_sub(output.floor);
+        let mut j = rb.points.len();
+        for pt_a in &ra.points {
+            let live_cap = self.live_cap(state);
+            let Some(sa) = spent.checked_add(pt_a.input) else {
+                break;
+            };
+            if sa.saturating_add(rb.min_input) > live_cap {
+                break;
+            }
+            while j > 0
+                && rb.points.get(j.saturating_sub(1)).is_some_and(|pb| {
+                    pt_a.output.floor.saturating_add(pb.output.floor) >= need_floor
+                })
+            {
+                j = j.saturating_sub(1);
+            }
+            if let Some(pt_b) = rb.points.get(j)
+                && let Some(total) = sa.checked_add(pt_b.input)
+                && total <= live_cap
+                && let Some(comb) =
+                    add_probe(output, pt_a.output).and_then(|c| add_probe(c, pt_b.output))
+            {
+                self.max_out = self.max_out.max(comb.amount);
+                let saved = legs.len();
+                legs.extend_from_slice(&[(ia, pt_a.input), (ib, pt_b.input)]);
+                state.update_const(total, comb, legs);
+                legs.truncate(saved);
+            }
+        }
+    }
+
+    fn solve_topo_cover(
+        &mut self,
+        topo: &[usize],
+        spent: u128,
+        output: ProbeOutput,
+        state: &mut TopoCoverState,
+        legs: &mut GridLegs,
+        input_cost: &mut impl FnMut(&[&CandidatePath], &[U256]) -> Result<U256, RoutingError>,
+    ) -> Result<(), RoutingError> {
+        let [first, rest @ ..] = topo else {
+            return Ok(());
+        };
+        if rest.is_empty() {
+            return self.solve_topo_cover_leaf(*first, spent, output, state, legs, input_cost);
+        }
+        if let &[ib] = rest
+            && state.const_gas
+            && self.target.reference_floor.is_zero()
+            && self.candidates.get(*first).is_some_and(|r| r.is_monotone)
+            && self.candidates.get(ib).is_some_and(|r| r.is_monotone)
+        {
+            self.solve_const_monotone_pair((*first, ib), spent, output, state, legs);
+            return Ok(());
+        }
+        let Some(row) = self.candidates.get(*first) else {
+            return Ok(());
+        };
+        let rest_sorted = sort_by_floor_rate_desc(self.candidates, rest);
+        let (rest_min_in, rest_max_floor, _) = rest_summary(self.candidates, rest);
+        for pt in row.points.iter().rev() {
+            let live_cap = self.live_cap(state);
+            let Some(total) = spent
+                .checked_add(pt.input)
+                .filter(|&t| t.saturating_add(rest_min_in) <= live_cap)
+            else {
+                continue;
+            };
+            let Some(comb) = add_probe(output, pt.output) else {
+                continue;
+            };
+            if comb.floor.saturating_add(rest_max_floor) < self.target.output {
+                if row.is_monotone {
+                    break;
+                }
+                continue;
+            }
+            let child_need = self.target.output.saturating_sub(comb.floor);
+            let rem_cap = live_cap.saturating_sub(total);
+            if !child_need.is_zero()
+                && sorted_min_input_for_floor(self.candidates, &rest_sorted, child_need)
+                    .is_none_or(|lb| lb > rem_cap)
+            {
+                continue;
+            }
+            if self.nodes_left == 0 {
+                return Ok(());
+            }
+            self.nodes_left = self.nodes_left.saturating_sub(1);
+            legs.push((*first, pt.input));
+            self.solve_topo_cover(rest, total, comb, state, legs, input_cost)?;
+            legs.pop();
+        }
+        Ok(())
     }
 }
 
@@ -2058,12 +1310,8 @@ mod tests {
                         },
                     });
                 }
-                let gas_model = if const_gas {
-                    PathGasModel::Constant
-                } else {
-                    PathGasModel::StepDependent
-                };
-                if let Some(row) = PathPoints::from_raw(idx, p, pts, gas_model) {
+                if let Some(mut row) = PathPoints::from_raw(idx, p, pts) {
+                    row.const_gas = const_gas;
                     raw_cands.push(row);
                 }
             }
@@ -2184,7 +1432,6 @@ mod tests {
                         },
                     },
                 ],
-                PathGasModel::Constant,
             )
             .unwrap()
         };
@@ -2262,7 +1509,7 @@ mod tests {
                     }
                 })
                 .collect();
-            cands.push(PathPoints::from_raw(i, p, pts, PathGasModel::Constant).unwrap());
+            cands.push(PathPoints::from_raw(i, p, pts).unwrap());
         }
         let target = CoverTarget {
             demand_index: 0,
