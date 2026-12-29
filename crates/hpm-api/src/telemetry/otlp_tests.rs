@@ -7,13 +7,15 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::{
-    ApiMetrics, CompletedHttpSpan, OTLP_MAX_BODY_BYTES, OTLP_QUEUE_CAPACITY, OtlpSpanExporter,
+    ApiMetrics, CompletedHttpSpan, OTLP_MAX_BATCH_BYTES, OTLP_QUEUE_CAPACITY, OtlpSpanExporter,
     encode_otlp_json_batch, export_otlp_queue,
 };
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const TOO_LARGE: &[u8] =
     b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const UNAVAILABLE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 fn span(id: usize) -> CompletedHttpSpan {
     CompletedHttpSpan {
@@ -46,7 +48,10 @@ async fn receive(listener: &TcpListener, expected: &[CompletedHttpSpan]) -> TcpS
     }
     let json = serde_json::to_vec(&encode_otlp_json_batch(expected)).expect("expected body");
     assert_eq!(length, Some(json.len()), "unexpected POST size");
-    assert!(json.len() <= OTLP_MAX_BODY_BYTES, "oversized POST");
+    assert!(
+        expected.len() == 1 || json.len() <= OTLP_MAX_BATCH_BYTES,
+        "oversized multi-span POST"
+    );
     let mut body = vec![0; json.len()];
     reader.read_exact(&mut body).await.expect("read body");
     assert_eq!(body, json, "spans must arrive intact and in order");
@@ -127,10 +132,37 @@ async fn slow_collector_gets_one_ordered_post_for_a_full_queue() {
 }
 
 #[tokio::test]
-async fn dropped_reply_fails_once_without_replaying_spans() {
+async fn dropped_reply_reduces_the_next_batch_and_successes_restore_capacity_without_replay() {
     let queued: Vec<_> = (2..=257).map(span).collect();
-    let tail = [span(258)];
-    check_drain(&queued, &tail, &[(&queued, b""), (&tail, OK)], 2, 1).await;
+    let later: Vec<_> = (258..=513).map(span).collect();
+    let (failed, tail) = later.split_at(16);
+    let (small, tail) = tail.split_at(16);
+    let (medium, tail) = tail.split_at(32);
+    let (large, rest) = tail.split_at(64);
+    check_drain(
+        &queued,
+        &later,
+        &[
+            (&queued, b""),
+            (failed, UNAVAILABLE),
+            (small, OK),
+            (medium, OK),
+            (large, OK),
+            (rest, OK),
+        ],
+        241,
+        2,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn continuing_outage_keeps_subsequent_posts_at_sixteen_without_retries() {
+    let queued: Vec<_> = (2..=257).map(span).collect();
+    let later: Vec<_> = (258..=513).map(span).collect();
+    let mut replies = vec![(queued.as_slice(), UNAVAILABLE)];
+    replies.extend(later.chunks(16).map(|chunk| (chunk, UNAVAILABLE)));
+    check_drain(&queued, &later, &replies, 1, 17).await;
 }
 
 #[tokio::test]
@@ -158,16 +190,25 @@ async fn size_rejection_falls_back_once_even_if_smaller_post_is_rejected() {
 }
 
 #[tokio::test]
-async fn escaped_paths_split_locally_and_only_an_oversized_singleton_is_lost() {
+async fn oversized_escaped_paths_are_sent_alone_and_counted_by_response() {
     let mut long = span(2);
     long.path = "\0".repeat(6_000);
     let mut second = span(3);
     second.path.clone_from(&long.path);
-    let mut too_big = span(4);
-    too_big.path = "\0".repeat(12_000);
-    let queued = [long, second, too_big, span(5)];
+    let mut oversized = span(4);
+    oversized.path = "\0".repeat(12_000);
+    let queued = [long, second, oversized, span(5)];
     let (a, tail) = queued.split_at(1);
     let (b, tail) = tail.split_at(1);
-    let (_, c) = tail.split_at(1);
-    check_drain(&queued, &[], &[(a, OK), (b, OK), (c, OK)], 4, 1).await;
+    let (singleton, last) = tail.split_at(1);
+    for (reply, successes, failures) in [(OK, 5, 0), (TOO_LARGE, 4, 1)] {
+        check_drain(
+            &queued,
+            &[],
+            &[(a, OK), (b, OK), (singleton, reply), (last, OK)],
+            successes,
+            failures,
+        )
+        .await;
+    }
 }

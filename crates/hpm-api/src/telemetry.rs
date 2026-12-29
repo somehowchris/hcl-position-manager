@@ -314,7 +314,7 @@ pub struct OtlpSpanExporter {
 }
 
 const OTLP_QUEUE_CAPACITY: usize = 256;
-const OTLP_MAX_BODY_BYTES: usize = 128 * 1024;
+const OTLP_MAX_BATCH_BYTES: usize = 128 * 1024;
 const OTLP_FALLBACK_BATCH: usize = 16;
 
 impl OtlpSpanExporter {
@@ -329,10 +329,11 @@ impl OtlpSpanExporter {
     /// Gracefully returns a no-op exporter if no Tokio runtime handle is active or `endpoint` is
     /// `None` / empty.
     ///
-    /// Each best-effort POST carries up to 256 queued spans and 128 KiB of JSON. An individual
-    /// span exceeding that limit counts as one export failure. A failed POST can lose the whole
-    /// batch. Only explicit HTTP 413 rejections of larger batches trigger a split into groups
-    /// of at most 16, which also limits future batches for this exporter.
+    /// Each best-effort POST carries up to 256 queued spans. Multi-span bodies are capped at
+    /// 128 KiB of JSON. Larger individual spans are sent alone. A failed POST can lose the
+    /// whole batch. After a failure the worker sends at most 16 spans, doubling the limit
+    /// with each success. Only explicit HTTP 413 rejections of batches larger than 16 trigger
+    /// a split and a permanent 16-span ceiling for this exporter.
     #[must_use]
     pub fn start_optional(endpoint: Option<&str>, metrics: Arc<ApiMetrics>) -> Self {
         let Some(raw_endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -379,7 +380,8 @@ async fn export_otlp_queue(
     metrics: Arc<ApiMetrics>,
 ) {
     let mut batch = Vec::new();
-    let mut limit = OTLP_QUEUE_CAPACITY;
+    let mut ceiling = OTLP_QUEUE_CAPACITY;
+    let mut limit = ceiling;
     // recv_many waits for the first span only, including when draining a closed queue.
     while rx.recv_many(&mut batch, limit).await != 0 {
         let mut pending = batch.as_slice();
@@ -405,14 +407,15 @@ async fn export_otlp_queue(
             if status.is_some_and(|s| s.is_success()) {
                 let count = u64::try_from(size).unwrap_or(1);
                 metrics.record_otlp_exported(count);
+                limit = limit.saturating_mul(2).min(ceiling);
             } else {
                 metrics.record_otlp_failure();
+                // Bound subsequent losses during an outage, including the rest of this drain.
+                limit = OTLP_FALLBACK_BATCH;
                 // Only an explicit size rejection permits replay. Never resend after
                 // an ambiguous transport failure, or recursively retry small requests.
-                if status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE)
-                    && size > OTLP_FALLBACK_BATCH
-                {
-                    limit = OTLP_FALLBACK_BATCH;
+                if status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE) && size > limit {
+                    ceiling = limit;
                     size = limit;
                     continue;
                 }
@@ -668,8 +671,8 @@ impl Serialize for OtlpSpanSeq<'_> {
     }
 }
 
-/// Stream the same JSON as `encode_otlp_json_batch`, returning `None` if the encoded
-/// request (including the envelope and JSON escaping) exceeds the worker's byte limit.
+/// Limit the serialized batch including its envelope and escaping. Once a span is alone
+/// there is nothing left to split, so preserve the original single-span encoding.
 fn encode_otlp_json_bytes(spans: &[CompletedHttpSpan]) -> Option<Vec<u8>> {
     use bytes::BufMut;
 
@@ -700,8 +703,12 @@ fn encode_otlp_json_bytes(spans: &[CompletedHttpSpan]) -> Option<Vec<u8>> {
         }],
     };
     let capacity = 256_usize.saturating_add(spans.len().saturating_mul(440));
-    let mut out = Vec::with_capacity(capacity.min(OTLP_MAX_BODY_BYTES));
-    serde_json::to_writer((&mut out).limit(OTLP_MAX_BODY_BYTES).writer(), &payload).ok()?;
+    let mut out = Vec::with_capacity(capacity.min(OTLP_MAX_BATCH_BYTES));
+    if spans.len() == 1 {
+        serde_json::to_writer(&mut out, &payload).ok()?;
+    } else {
+        serde_json::to_writer((&mut out).limit(OTLP_MAX_BATCH_BYTES).writer(), &payload).ok()?;
+    }
     Some(out)
 }
 
