@@ -108,7 +108,13 @@ impl LogRouteMemo {
                 if repeat.is_ok() {
                     self.skip_recent.store(false, Ordering::Relaxed);
                 }
-                repeat
+                // The recent nodes only repeat that they lack the block. The first error says what
+                // went wrong, and the scan may ask again after it.
+                if repeat.as_ref().is_err_and(is_pruned_voter) {
+                    Err(first)
+                } else {
+                    repeat
+                }
             }
         }
     }

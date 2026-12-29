@@ -427,6 +427,27 @@ async fn limits_and_throttling_on_the_repeat_are_handled_as_usual() -> Check {
 }
 
 #[tokio::test]
+async fn recent_nodes_that_lack_the_block_do_not_hide_the_first_error() -> Check {
+    // From the third request on, an archive is down.
+    let gateway = gateway(|call| match (call.post, call.skips_recent) {
+        (_, false) => Err(two_pruned_voters()),
+        (2.., true) => Err(node_failure("ErrEndpointTransportFailure")),
+        _ => Ok(()),
+    })
+    .await?;
+    let (from, to) = (HEAD - 50_000, HEAD - 49_000);
+    let logs = gateway
+        .scan(from, to, 2_000)
+        .await
+        .map_err(|e| e.to_string())?;
+    expect("logs", &logs, &vec![from])?;
+    match gateway.scan(from, to, 2_000).await {
+        Err(error) if error.to_string().contains("ErrEndpointTransportFailure") => Ok(()),
+        other => Err(format!("the archive's failure is lost: {other:?}")),
+    }
+}
+
+#[tokio::test]
 async fn a_read_that_fails_without_recent_nodes_still_gets_the_usual_try() -> Check {
     // From the third request on, too few archives are left.
     let gateway = gateway(|call| match (call.post, call.skips_recent) {
