@@ -3685,82 +3685,56 @@ fn extract_aave_v4_legs(
     }
 }
 
-struct BoundedIndexed<F, T> {
-    queued: std::collections::VecDeque<(usize, std::pin::Pin<Box<F>>)>,
-    active: Vec<(usize, std::pin::Pin<Box<F>>)>,
-    completed: Vec<(usize, T)>,
-}
-
-impl<F, T> Future for BoundedIndexed<F, T>
+/// Pin only the active window. Return successes in input order and stop at the first
+/// observed error, leaving the rest of the input unconsumed.
+pub(crate) fn run_bounded_indexed<F, T>(
+    concurrency: usize,
+    futures: impl IntoIterator<Item = F, IntoIter: Send>,
+) -> impl Future<Output = Result<Vec<T>, IndexerError>> + Send
 where
-    T: Unpin,
-    F: Future<Output = Result<T, IndexerError>>,
+    T: Send,
+    F: Future<Output = Result<T, IndexerError>> + Send,
 {
-    type Output = Result<Vec<T>, IndexerError>;
+    use std::task::Poll;
 
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = self.as_mut().get_mut();
+    let mut queued = futures
+        .into_iter()
+        .enumerate()
+        .map(|(idx, fut)| (idx, Box::pin(fut)))
+        .fuse();
+    // Reserve at most the usual history window. Larger limits grow on actual items,
+    // independently of the iterator's size hint.
+    let limit = concurrency.max(1);
+    let mut active = Vec::with_capacity(limit.min(16));
+    for item in queued.by_ref().take(limit) {
+        active.push(item);
+    }
+    let mut completed = Vec::with_capacity(active.len());
+
+    std::future::poll_fn(move |cx| {
         loop {
-            let mut ready_item: Option<(usize, Result<T, IndexerError>)> = None;
-            for (pos, (_, fut)) in this.active.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+            let mut ready_item = None;
+            for (pos, (_, fut)) in active.iter_mut().enumerate() {
+                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
                     ready_item = Some((pos, res));
                     break;
                 }
             }
             let Some((pos, res)) = ready_item else {
-                if this.active.is_empty() {
-                    let mut done = std::mem::take(&mut this.completed);
+                if active.is_empty() {
+                    let mut done = std::mem::take(&mut completed);
                     done.sort_unstable_by_key(|(idx, _)| *idx);
-                    return std::task::Poll::Ready(Ok(done
-                        .into_iter()
-                        .map(|(_, val)| val)
-                        .collect()));
+                    return Poll::Ready(Ok(done.into_iter().map(|(_, val)| val).collect()));
                 }
-                return std::task::Poll::Pending;
+                return Poll::Pending;
             };
-            let (idx, _) = this.active.swap_remove(pos);
-            match res {
-                Ok(val) => this.completed.push((idx, val)),
-                Err(err) => return std::task::Poll::Ready(Err(err)),
-            }
-            if let Some(next_item) = this.queued.pop_front() {
-                this.active.push(next_item);
+            let (idx, _) = active.swap_remove(pos);
+            completed.push((idx, res?));
+            if let Some(next_item) = queued.next() {
+                active.push(next_item);
             }
         }
-    }
-}
-
-pub(crate) fn run_bounded_indexed<F, T>(
-    concurrency: usize,
-    futures: impl IntoIterator<Item = F>,
-) -> impl Future<Output = Result<Vec<T>, IndexerError>>
-where
-    T: Unpin,
-    F: Future<Output = Result<T, IndexerError>>,
-{
-    let limit = concurrency.max(1);
-    let mut queued: std::collections::VecDeque<(usize, std::pin::Pin<Box<F>>)> = futures
-        .into_iter()
-        .enumerate()
-        .map(|(idx, fut)| (idx, Box::pin(fut)))
-        .collect();
-    let active_cap = limit.min(queued.len());
-    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(active_cap);
-    for _ in 0..active_cap {
-        if let Some(item) = queued.pop_front() {
-            active.push(item);
-        }
-    }
-    let total = active.len().saturating_add(queued.len());
-    BoundedIndexed {
-        queued,
-        active,
-        completed: Vec::with_capacity(total),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -3768,6 +3742,108 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use hpm_protocols::discovery::all_position_log_filters;
+    use std::sync::Arc;
+
+    #[test]
+    fn bounded_indexed_stalls_at_the_limit_and_cancels_on_drop() {
+        fn assert_send(_: &impl Send) {}
+
+        for (limit, window) in [(0, 1), (16, 16)] {
+            let live = Arc::new(());
+            // This exact size hint would overflow any eager queue or result allocation.
+            let jobs = (0..usize::MAX).map(|_| {
+                assert!(Arc::strong_count(&live) <= window, "pulled past the window");
+                let guard = Arc::clone(&live);
+                async move {
+                    std::future::pending::<()>().await;
+                    Ok(guard)
+                }
+            });
+            let mut task = Box::pin(run_bounded_indexed(limit, jobs));
+            assert_send(&task);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for _ in 0..2 {
+                assert!(task.as_mut().poll(&mut cx).is_pending(), "all jobs stalled");
+                assert_eq!(Arc::strong_count(&live), window + 1);
+            }
+            drop(task);
+            assert_eq!(Arc::strong_count(&live), 1);
+        }
+    }
+
+    #[test]
+    fn bounded_indexed_refills_around_a_slow_job_and_restores_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let release = &tokio::sync::Notify::new();
+        let finished = &AtomicUsize::new(0);
+        let jobs = (0..6).map(|idx| async move {
+            if idx == 0 {
+                release.notified().await;
+            }
+            finished.fetch_add(1, Ordering::Relaxed);
+            Ok(idx)
+        });
+        let mut task = std::pin::pin!(run_bounded_indexed(2, jobs));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            task.as_mut().poll(&mut cx).is_pending(),
+            "first job blocked"
+        );
+        assert_eq!(finished.load(Ordering::Relaxed), 5);
+        release.notify_one();
+        let result = task.as_mut().poll(&mut cx);
+        assert!(
+            matches!(result, std::task::Poll::Ready(Ok(values)) if values == [0, 1, 2, 3, 4, 5]),
+            "results must follow input order"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_indexed_stops_at_the_first_polled_error_without_refilling() {
+        // Removing the first success swaps job 2 ahead of job 1 in the active window.
+        for (first_fails, expected, pulled) in [(true, "first", 3), (false, "third", 4)] {
+            let live = Arc::new(());
+            let mut constructed = 0;
+            let jobs = (0..10).map(|idx| {
+                constructed += 1;
+                let guard = Arc::clone(&live);
+                async move {
+                    match idx {
+                        0 if first_fails => Err(IndexerError::Overflow("first")),
+                        0 => Ok(guard),
+                        1 => Err(IndexerError::Overflow("second")),
+                        2 => Err(IndexerError::Overflow("third")),
+                        _ => std::future::pending().await,
+                    }
+                }
+            });
+            let result = run_bounded_indexed(3, jobs).await;
+            assert!(
+                matches!(result, Err(IndexerError::Overflow(msg)) if msg == expected),
+                "poll order changed"
+            );
+            assert_eq!(constructed, pulled);
+            assert_eq!(Arc::strong_count(&live), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_indexed_stops_at_first_none_even_with_an_unbounded_limit() {
+        let mut items = [Some(1), None, Some(2)].into_iter();
+        let jobs = std::iter::from_fn(|| items.next().flatten()).map(|i| std::future::ready(Ok(i)));
+        assert_eq!(run_bounded_indexed(usize::MAX, jobs).await.unwrap(), [1]);
+        assert_eq!(items.next(), Some(Some(2)));
+
+        let empty = std::iter::empty::<std::future::Ready<Result<(), IndexerError>>>();
+        assert!(
+            run_bounded_indexed(usize::MAX, empty)
+                .await
+                .unwrap()
+                .is_empty(),
+            "empty input"
+        );
+    }
 
     #[test]
     fn aave_v4_spoke_account_data_unscales_ray_debt_ceil() {
