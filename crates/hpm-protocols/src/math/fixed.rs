@@ -1007,8 +1007,8 @@ const fn div_5_u128_small(n: u128) -> u128 {
     n / 5
 }
 
-/// Exact `floor((a * b) / 10^24)` via `10^24 = 2^24 * 5^24` for any `(a * b) >> 152 < 2^54`
-/// (covers all `a, b < 2^103`, far above `10^24 < 2^80`).
+/// Exact `floor((a * b) / 10^24)` via `10^24 = 2^24 * 5^24` for any `a * b < 10^24 * 2^128`
+/// (i.e., every `(a, b)` whose quotient fits in `u128`, covering all `a, b < 2^103`).
 #[expect(
     clippy::inline_always,
     reason = "hot inner-loop fixed-point e24 multiply-shift"
@@ -1032,17 +1032,6 @@ const fn mul_div_e24_u128(a: u128, b: u128) -> u128 {
         (hi_n.wrapping_mul(Q_2_128_DIV_5POW24), s)
     };
     q_hi.wrapping_add(div_5pow24_u128(rem))
-}
-
-/// Branchless exact `floor((a * b) / 10^24)` when `a * b < 2^152` (so `(a * b) >> 24 < 2^128`).
-#[expect(
-    clippy::inline_always,
-    reason = "branchless inner-loop fixed-point e24 multiply-shift"
-)]
-#[inline(always)]
-const fn mul_div_e24_u128_narrow(a: u128, b: u128) -> u128 {
-    let (hi, lo) = wide_mul_u128(a, b);
-    div_5pow24_u128((lo >> 24) | (hi << 104))
 }
 
 /// Exact `floor(x * 2^128 / 10^24)` for any `x < 10^24` (zero overflow, single `div_5pow24_u128`).
@@ -1070,13 +1059,14 @@ const fn mul_2pow128_div_e24(x: u128) -> u128 {
 #[cold]
 #[inline(never)]
 fn mul_div_e24_div_n_cold(term: u128, x: u128, div_n: u64) -> u128 {
-    mul_div_e24_u128_narrow(term, x) / u128::from(div_n)
+    mul_div_e24_u128(term, x) / u128::from(div_n)
 }
 
 /// Certified bit-exact `floor(term * x / (div_n * 10^24))` using precomputed
 /// `x_q128 = floor(x * 2^128 / (div_n * 10^24))`.
 ///
-/// Miss rate is `term / 2^128 <= 2^-49`; on the rare boundary miss, falls back to exact `div_5pow24`.
+/// Miss rate is `term / 2^128 <= 2^-49`; on the rare boundary miss, falls back to exact wide
+/// [`mul_div_e24_u128`] (handling products `>= 2^152` without truncation).
 #[expect(
     clippy::inline_always,
     reason = "certified Q128 series step replacing division with a single wide_mul"
@@ -1094,7 +1084,8 @@ fn mul_q128_certified(term: u128, x_q128: u128, x: u128, div_n: u64) -> u128 {
 #[cold]
 #[inline(never)]
 fn mul_div_e24_u64_div_n_cold(t: u64, x_lo: u64, x_hi: u64, div_n: u64) -> u64 {
-    mul_div_e24_u64_u128(t, x_lo, x_hi) / div_n
+    let q = mul_div_e24_u128(u128::from(t), u128_from_limbs(x_lo, x_hi)) / u128::from(div_n);
+    split_u128(q).0
 }
 
 /// Two-`mulq` certified bit-exact `floor(t * x / (div_n * 10^24))` for `t: u64`.
@@ -1133,18 +1124,6 @@ fn mul_u64_q64_certified(t: u64, x_q64: u64, x_lo: u64, x_hi: u64, div_n: u64) -
     } else {
         mul_div_e24_u64_div_n_cold(t, x_lo, x_hi, div_n)
     }
-}
-
-/// Two-multiply exact `floor((a * (b_hi * 2^64 + b_lo)) / 10^24)` for `a: u64`, `b < 2^80`
-/// where the quotient fits in `u64` (used as cold fallback for certified Q64/Q128 tail steps).
-#[inline]
-fn mul_div_e24_u64_u128(a: u64, b_lo: u64, b_hi: u64) -> u64 {
-    let a128 = u128::from(a);
-    let p0 = a128.wrapping_mul(u128::from(b_lo));
-    let p1 = a128.wrapping_mul(u128::from(b_hi));
-    let shifted = (p1 << 40).wrapping_add(p0 >> 24);
-    let (q_lo, _) = split_u128(div_5pow24_u128(shifted));
-    q_lo
 }
 
 /// O(1) `bit_len()` range reduction promoting `x_wad` (`1e18`) into `(m, k)` where `m` is in
@@ -5389,5 +5368,287 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn codex_p1_5080301727_exp_wad_lut_miss_and_wide_cold_fallback_parity() {
+        use super::{
+            HALF_LN2_E24_U128, exp_e24_to_wad_i128_certified, mul_div_e24_div_n_cold,
+            mul_div_e24_u64_div_n_cold, split_u128,
+        };
+
+        // 1. Exact Codex P1 reproducer (finding 5080301727): misses the exp LUT guard (rem == 16
+        //    on exact series / rem == 19 on LUT fast path) AND triggers mul_q128_certified fallback
+        //    at n = 2 with term * x = (7.6497e22)^2 > 2^152.
+        let p1_x_i128 = 76_497_000_000_000_000_i128;
+        let p1_x = i128_to_i256(p1_x_i128);
+        assert!(
+            exp_e24_to_wad_i128_certified(
+                p1_x_i128 * i128::from(E24_TO_WAD_DIV),
+                0,
+                Rounding::Down,
+            )
+            .is_none(),
+            "P1 input must exercise the cold exact-series fallback"
+        );
+        assert_eq!(
+            exp_wad(p1_x, Rounding::Down).unwrap(),
+            U256::from(1_079_498_951_835_452_241u128),
+            "exp_wad(76_497_000_000_000_000, Down) must match exact reference series"
+        );
+        assert_eq!(
+            exp_wad(p1_x, Rounding::Up).unwrap(),
+            U256::from(1_079_498_951_835_452_242u128),
+            "exp_wad(76_497_000_000_000_000, Up) must match exact reference series"
+        );
+        for x_i128 in [p1_x_i128, -p1_x_i128] {
+            let x = i128_to_i256(x_i128);
+            for rounding in [Rounding::Down, Rounding::Up] {
+                assert_eq!(
+                    res_key(exp_wad(x, rounding)),
+                    res_key(ref_exp_wad(x, rounding)),
+                    "exp_wad P1 parity mismatch for x={x_i128}, rounding={rounding:?}"
+                );
+            }
+        }
+
+        // 2. Direct unit verification of cold helpers above 2^152 product bound.
+        let e24 = U256::from(SCALE_E24_U128);
+        let wide_operands = [
+            76_497_000_000_000_000_000_000_u128,
+            1u128 << 76,
+            (1u128 << 76) + 123_456_789,
+            100_000_000_000_000_000_000_000_u128,
+            250_000_000_000_000_000_000_000_u128,
+            HALF_LN2_E24_U128,
+            SCALE_E24_U128 - 1,
+        ];
+        for &term in &wide_operands {
+            for &x in &wide_operands {
+                for div_n in [1u64, 2, 3, 4, 5, 6, 7, 11, 17] {
+                    let got = U256::from(mul_div_e24_div_n_cold(term, x, div_n));
+                    let want = (U256::from(term) * U256::from(x)) / (e24 * U256::from(div_n));
+                    assert_eq!(
+                        got, want,
+                        "mul_div_e24_div_n_cold mismatch for term={term}, x={x}, div_n={div_n}"
+                    );
+                }
+            }
+        }
+        for &t in &[1u64, 1_000_000_000_000, 2_414_000_000_000_000_000, u64::MAX] {
+            for &x in &wide_operands {
+                let (x_lo, x_hi) = split_u128(x);
+                for div_n in [1u64, 7, 8, 9, 13, 17] {
+                    let got = U256::from(mul_div_e24_u64_div_n_cold(t, x_lo, x_hi, div_n));
+                    let want = (U256::from(t) * U256::from(x)) / (e24 * U256::from(div_n));
+                    assert_eq!(
+                        got, want,
+                        "mul_div_e24_u64_div_n_cold mismatch for t={t}, x={x}, div_n={div_n}"
+                    );
+                }
+            }
+        }
+
+        // 3. Sweep clean decimal multiples across [0.075 WAD .. 0.3465 WAD] where r^2 >= 2^152 AND
+        //    r^2 / (2 * 10^24) is exact so mul_q128_certified misses whenever the LUT guard misses.
+        let mut exp_lut_misses: u32 = 0;
+        let mut step_val: i128 = 75_000;
+        while step_val <= 346_500 {
+            let x_wad_i128 = step_val * 1_000_000_000_000_i128;
+            let x_e24 = x_wad_i128 * i128::from(E24_TO_WAD_DIV);
+            if exp_e24_to_wad_i128_certified(x_e24, 0, Rounding::Down).is_none() {
+                exp_lut_misses += 1;
+                for signed_x in [x_wad_i128, -x_wad_i128] {
+                    let x = i128_to_i256(signed_x);
+                    for rounding in [Rounding::Down, Rounding::Up] {
+                        assert_eq!(
+                            res_key(exp_wad(x, rounding)),
+                            res_key(ref_exp_wad(x, rounding)),
+                            "exp_wad LUT-miss parity mismatch at x={signed_x}, rounding={rounding:?}"
+                        );
+                    }
+                }
+            }
+            step_val += 1;
+        }
+        assert!(
+            exp_lut_misses >= 10,
+            "expected >= 10 exp_wad LUT-guard misses across clean decimals, observed {exp_lut_misses}"
+        );
+    }
+
+    #[test]
+    fn lut_interval_error_bounds_exhaustive_zero_wei_proof() {
+        use super::{
+            EXP_LUT_ERR_GUARD, EXP_LUT_HALF_STEP, EXP_LUT_OFFSET, EXP_LUT_STEP_SHIFT, LN_LUT,
+            LN_LUT_STEP_SHIFT, fast_exp_r_e24, fast_ln_m_e24,
+        };
+
+        let e24 = U256::from(SCALE_E24_U128);
+
+        // 1. Verify EXP_LUT_Q127 + Estrin Taylor error strictly <= EXP_LUT_ERR_GUARD across all
+        //    149 buckets (33 points per bucket) against exact U256 24-term series.
+        for i in 0i128..149i128 {
+            let ri = (i - EXP_LUT_OFFSET) << EXP_LUT_STEP_SHIFT;
+            for step in 0i128..=32i128 {
+                let offset = -EXP_LUT_HALF_STEP + ((EXP_LUT_HALF_STEP * 2) * step) / 32;
+                let r = ri + offset;
+                if r.abs() > HALF_LN2_E24_I128 {
+                    continue;
+                }
+                let r_abs = U256::from(r.unsigned_abs());
+                let mut ref_sum = e24;
+                let mut term = e24;
+                for n in 1u64..=24u64 {
+                    term = (term * r_abs) / (e24 * U256::from(n));
+                    if term.is_zero() {
+                        break;
+                    }
+                    if r < 0 && (n & 1) == 1 {
+                        ref_sum -= term;
+                    } else {
+                        ref_sum += term;
+                    }
+                }
+                let ref_u128 = u128::try_from(ref_sum).unwrap();
+                let fast_u128 = fast_exp_r_e24(r);
+                let err = fast_u128.abs_diff(ref_u128);
+                assert!(
+                    err <= EXP_LUT_ERR_GUARD,
+                    "fast_exp_r_e24 exceeded EXP_LUT_ERR_GUARD ({EXP_LUT_ERR_GUARD}) at bucket={i}, step={step}: err={err}"
+                );
+            }
+        }
+
+        // 2. Verify LN_LUT + Estrin Taylor error strictly <= LN_LUT[i].2 across all 150 buckets
+        //    (33 points per bucket) against exact U256 odd hyperbolic series.
+        for (idx, &(_, _, bnd)) in LN_LUT.iter().enumerate() {
+            let m_lo = INV_SQRT2_E24_U128 + (u128::try_from(idx).unwrap() << LN_LUT_STEP_SHIFT);
+            let m_hi = (m_lo + (1u128 << LN_LUT_STEP_SHIFT) - 1).min(SQRT2_E24_U128);
+            for step in 0u128..=32u128 {
+                let m = m_lo + ((m_hi - m_lo) * step) / 32;
+                let m_u = U256::from(m);
+                let z_neg = m < SCALE_E24_U128;
+                let num = m_u.abs_diff(e24);
+                let den = m_u + e24;
+                let z = (num * e24) / den;
+                let z2 = (z * z) / e24;
+                let mut term = z;
+                let mut sum = U256::ZERO;
+                for j in 0u64..12u64 {
+                    sum += term / U256::from(2 * j + 1);
+                    term = (term * z2) / e24;
+                    if term.is_zero() {
+                        break;
+                    }
+                }
+                let ref_mag = i128::try_from(sum * U256::from(2u64)).unwrap();
+                let ref_ln = if z_neg { -ref_mag } else { ref_mag };
+                let (fast_ln, fast_bnd) = fast_ln_m_e24(m);
+                assert_eq!(fast_bnd, bnd);
+                let err = fast_ln.abs_diff(ref_ln);
+                assert!(
+                    err <= u128::from(bnd),
+                    "fast_ln_m_e24 exceeded LN_LUT[{idx}].2 ({bnd}) at step={step}: err={err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lut_guard_miss_sweeps_for_ln_and_pow_zero_wei_parity() {
+        use super::{exp_e24_to_wad_i128_certified, fast_ln_m_e24, reduce_ln_mantissa_e24_inner};
+
+        // 1. Hunt ln_wad LUT-guard misses across [0.71 WAD .. 1.41 WAD] and verify 0-wei parity.
+        let mut ln_lut_misses: u32 = 0;
+        let mut x_raw: u64 = 710_000_000_000_000_000;
+        while x_raw <= 1_410_000_000_000_000_000 {
+            let x = U256::from(x_raw);
+            let (m, _) = reduce_ln_mantissa_e24_inner(x).unwrap();
+            let (ln_fast, bnd) = fast_ln_m_e24(m);
+            let rem = ln_fast.unsigned_abs() % u128::from(E24_TO_WAD_DIV);
+            let b = u128::from(bnd);
+            if rem <= b || rem >= u128::from(E24_TO_WAD_DIV) - b {
+                ln_lut_misses += 1;
+                assert_eq!(
+                    res_key(ln_wad(x)),
+                    res_key(ref_ln_wad(x)),
+                    "ln_wad LUT-miss parity mismatch at x={x_raw}"
+                );
+            }
+            x_raw += 37_000_000_000_003;
+        }
+        assert!(
+            ln_lut_misses >= 5,
+            "expected >= 5 ln_wad LUT-guard misses, observed {ln_lut_misses}"
+        );
+
+        // 2. Verify pow_wad_up & pow_wad_down across inputs whose ln(base) * exp / WAD triggers
+        //    pow_wad_general_exact_cold (including P1's 0.076497 target and worst-case bnd_m=6117).
+        let target_bases = [
+            U256::from(1_079_498_951_835_452_241u128), // exp(0.076497)
+            U256::from(1_079_498_951_835_452_242u128),
+            U256::from(707_106_781_186_547_525u128), // bucket 0 (worst-case bnd_m = 6117)
+            U256::from(1_414_213_562_373_095_048u128), // bucket 149 (worst-case bnd_m = 6117)
+            U256::from(1_250_000_000_000_000_000u128),
+            U256::from(750_000_000_000_000_000u128),
+        ];
+        let mut pow_lut_misses: u32 = 0;
+        for &base in &target_bases {
+            let ln_ref = ref_ln_wad_to_e24(base).unwrap();
+            let ln_abs = ln_ref.unsigned_abs();
+            let (m, _) = reduce_ln_mantissa_e24_inner(base).unwrap();
+            let (_, bnd_m) = fast_ln_m_e24(m);
+            let exp_p1 =
+                (U256::from(76_497_000_000_000_000u128) * U256::from(E24_TO_WAD_DIV) * WAD)
+                    / ln_abs;
+            for delta in 0u64..8u64 {
+                let exp = exp_p1 + U256::from(delta);
+                let prod_up = mul_i256_by_u256_div_wad(ln_ref, exp, Rounding::Up).unwrap();
+                let exp_u128 = u128::try_from(exp).unwrap();
+                let e_prod = u128::from(bnd_m) * ((exp_u128 >> 60) + (exp_u128 >> 62) + 2) + 2;
+                if let Ok(prod_i128) = i128::try_from(prod_up)
+                    && exp_e24_to_wad_i128_certified(prod_i128, e_prod, Rounding::Up).is_none()
+                {
+                    pow_lut_misses += 1;
+                }
+                assert_eq!(
+                    res_key(pow_wad_up(base, exp)),
+                    res_key(ref_pow_wad_up(base, exp)),
+                    "pow_wad_up P1-target parity mismatch for base={base}, exp={exp}"
+                );
+                assert_eq!(
+                    res_key(pow_wad_down(base, exp)),
+                    res_key(ref_pow_wad_down(base, exp)),
+                    "pow_wad_down P1-target parity mismatch for base={base}, exp={exp}"
+                );
+            }
+            for k in 1u64..=120u64 {
+                let exp =
+                    U256::from(k) * U256::from(167_000_000_000_000_000u64) + U256::from(997u64);
+                let prod_up = mul_i256_by_u256_div_wad(ln_ref, exp, Rounding::Up).unwrap();
+                let exp_u128 = u128::try_from(exp).unwrap();
+                let e_prod = u128::from(bnd_m) * ((exp_u128 >> 60) + (exp_u128 >> 62) + 2) + 2;
+                if let Ok(prod_i128) = i128::try_from(prod_up)
+                    && exp_e24_to_wad_i128_certified(prod_i128, e_prod, Rounding::Up).is_none()
+                {
+                    pow_lut_misses += 1;
+                    assert_eq!(
+                        res_key(pow_wad_up(base, exp)),
+                        res_key(ref_pow_wad_up(base, exp)),
+                        "pow_wad_up LUT-miss parity mismatch for base={base}, exp={exp}"
+                    );
+                    assert_eq!(
+                        res_key(pow_wad_down(base, exp)),
+                        res_key(ref_pow_wad_down(base, exp)),
+                        "pow_wad_down LUT-miss parity mismatch for base={base}, exp={exp}"
+                    );
+                }
+            }
+        }
+        assert!(
+            pow_lut_misses >= 10,
+            "expected >= 10 pow_wad LUT-guard misses, observed {pow_lut_misses}"
+        );
     }
 }
