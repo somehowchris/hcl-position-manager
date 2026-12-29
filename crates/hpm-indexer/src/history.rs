@@ -41,7 +41,7 @@ use crate::discovery::{
     InteractionDirection, LendingAccountObservation, PositionActivityStatus, TxLogKey,
     WalletDiscoveryReport, WalletDiscoveryRequest, WalletLogFootprint, WalletLogScanBounds,
     discover_wallet_positions, execute_pinned_discovery_probes, interaction_tx_key,
-    run_bounded_indexed, run_bounded_indexed_lazy, scan_wallet_log_footprint,
+    run_bounded_indexed, scan_wallet_log_footprint,
 };
 use crate::error::IndexerError;
 use crate::store::IndexerStore;
@@ -3603,6 +3603,47 @@ impl<'a> ColdCheckpointPlan<'a> {
     }
 }
 
+/// Materialize a probe input on the first poll of its slot, even if the
+/// dispatcher constructs the entire queue of futures up front.
+async fn run_cold_checkpoint_tasks<T, F>(
+    tasks: impl ExactSizeIterator<Item = ColdCheckpointTask> + Send,
+    probe: impl Fn(ColdCheckpointTask) -> F + Send + Sync,
+) -> Result<Vec<T>, IndexerError>
+where
+    T: Send + Unpin,
+    F: Future<Output = Result<T, IndexerError>> + Send,
+{
+    let count = tasks.len();
+    let mut remaining = tasks.enumerate();
+    let mut skipped = BTreeMap::new();
+    // A fast completion can move the last active slot ahead of unpolled
+    // siblings. Advance in ledger order and save those siblings' inputs.
+    // Every skipped slot is already active, so this stays within the RPC limit.
+    let take = &parking_lot::Mutex::new(move |slot| {
+        if let Some(task) = skipped.remove(&slot) {
+            return Some(task);
+        }
+        for (index, task) in remaining.by_ref() {
+            if index == slot {
+                return Some(task);
+            }
+            skipped.insert(index, task);
+        }
+        None
+    });
+    let probe = &probe;
+    run_bounded_indexed(
+        HISTORY_RPC_CONCURRENCY,
+        (0..count).map(|slot| async move {
+            let task = take.lock()(slot).ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "missing cold checkpoint input",
+            )))?;
+            probe(task).await
+        }),
+    )
+    .await
+}
+
 async fn run_cold_checkpoint_probes(
     client: &ErpcClient,
     spec: &hpm_protocols::discovery::DiscoveryProbeSpec,
@@ -3612,22 +3653,17 @@ async fn run_cold_checkpoint_probes(
     let Some(plan) = plan else {
         return Ok(Vec::new());
     };
-    run_bounded_indexed_lazy(
-        HISTORY_RPC_CONCURRENCY,
-        plan.into_tasks().map(|task| {
-            Box::pin(async move {
-                let (nat, pos, _failed) = execute_pinned_discovery_probes(
-                    client,
-                    &task.header,
-                    spec,
-                    &task.footprint,
-                    extra_tokens,
-                )
-                .await?;
-                Ok((task.header, task.cp_fingerprint, nat, pos))
-            })
-        }),
-    )
+    run_cold_checkpoint_tasks(plan.into_tasks(), |task| async move {
+        let (nat, pos, _failed) = execute_pinned_discovery_probes(
+            client,
+            &task.header,
+            spec,
+            &task.footprint,
+            extra_tokens,
+        )
+        .await?;
+        Ok((task.header, task.cp_fingerprint, nat, pos))
+    })
     .await
 }
 
@@ -4784,15 +4820,13 @@ mod tests {
                 Ok(std::hint::black_box(task).cp_fingerprint)
             };
             let start = Instant::now();
-            let eager = run_bounded_indexed(HISTORY_RPC_CONCURRENCY, tasks().map(probe))
+            let eager_jobs: Vec<_> = tasks().map(probe).collect();
+            let eager = run_bounded_indexed(HISTORY_RPC_CONCURRENCY, eager_jobs)
                 .await
                 .unwrap();
             let eager_time = start.elapsed();
             let start = Instant::now();
-            let bounded =
-                run_bounded_indexed_lazy(HISTORY_RPC_CONCURRENCY, tasks().map(probe).map(Box::pin))
-                    .await
-                    .unwrap();
+            let bounded = run_cold_checkpoint_tasks(tasks(), probe).await.unwrap();
             let bounded_time = start.elapsed();
             assert_eq!(eager, bounded);
             println!(
@@ -4805,8 +4839,8 @@ mod tests {
     async fn checkpoint_footprints_admit_one_window_and_stop_on_reorg() {
         use std::sync::{Arc, Weak};
 
-        // A different map at every checkpoint. Hold the first probe back so
-        // completion order differs from both sweep order and result order.
+        // A different map at every checkpoint. A synchronous first success
+        // makes the dispatcher poll the last active slot before its siblings.
         let mut fp = WalletLogFootprint::default();
         for block in 0..64 {
             fp.interactions.push(checkpoint_interaction(
@@ -4829,36 +4863,37 @@ mod tests {
             let mut live: Vec<Weak<WalletLogFootprint>> = Vec::new();
             let mut admitted = 0;
             let mut peak = 0;
-            let result = run_bounded_indexed_lazy(
-                HISTORY_RPC_CONCURRENCY,
-                plan.into_tasks().map(|task| {
-                    let block = task.header.block_number;
-                    assert_eq!(block, admitted, "admit in schedule order");
-                    admitted += 1;
-                    live.retain(|snapshot| snapshot.strong_count() != 0);
-                    live.push(Arc::downgrade(&task.footprint));
-                    peak = peak.max(live.len());
-                    let expected = fp.for_discovery_range(0, block);
-                    assert_eq!(
-                        task.cp_fingerprint,
-                        compute_checkpoint_probe_fingerprint([7; 32], 0, &expected)
-                    );
-                    Box::pin(async move {
-                        if block == 0 {
-                            tokio::task::yield_now().await;
-                        }
-                        if reorg && block == 1 {
-                            return Err(IndexerError::Rpc(RpcError::ReorgDetected {
-                                chain: Chain::Base,
-                                expected: task.header.block_hash,
-                                observed: B256::repeat_byte(2),
-                            }));
-                        }
-                        assert_eq!(task.footprint.touched_contracts, expected.touched_contracts);
-                        Ok(block)
-                    })
-                }),
-            )
+            let tasks = plan.into_tasks().inspect(|task| {
+                assert_eq!(
+                    task.header.block_number, admitted,
+                    "sweep in schedule order"
+                );
+                admitted += 1;
+                live.retain(|snapshot| snapshot.strong_count() != 0);
+                live.push(Arc::downgrade(&task.footprint));
+                peak = peak.max(live.len());
+            });
+            let source = &fp;
+            let result = run_cold_checkpoint_tasks(tasks, |task| async move {
+                let block = task.header.block_number;
+                if reorg || block != 0 {
+                    tokio::task::yield_now().await;
+                }
+                if reorg && block == 0 {
+                    return Err(IndexerError::Rpc(RpcError::ReorgDetected {
+                        chain: Chain::Base,
+                        expected: task.header.block_hash,
+                        observed: B256::repeat_byte(2),
+                    }));
+                }
+                let expected = source.for_discovery_range(0, block);
+                assert_eq!(
+                    task.cp_fingerprint,
+                    compute_checkpoint_probe_fingerprint([7; 32], 0, &expected)
+                );
+                assert_eq!(task.footprint.touched_contracts, expected.touched_contracts);
+                Ok(block)
+            })
             .await;
             assert_eq!(peak, HISTORY_RPC_CONCURRENCY);
             assert!(
