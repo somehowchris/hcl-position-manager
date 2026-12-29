@@ -100,6 +100,9 @@ const MAX_JSON_RPC_BATCH_ITEMS: usize = 100;
 /// Confirm that singleton header reads are recovering before widening a failed batch.
 const RECEIPT_RETRY_PROBES: usize = 2;
 
+/// Leave room for a new caller's probes even when earlier batches stall after widening.
+const RECEIPT_BULK_RETRIES: usize = DEFAULT_CODE_BATCH_CONCURRENCY - RECEIPT_RETRY_PROBES;
+
 /// Upper bound on concurrent `eth_getCode` misses issued by [`ErpcClient::get_codes_pinned_batch`].
 pub const MAX_CODE_BATCH_CONCURRENCY: usize = 32;
 
@@ -415,6 +418,7 @@ pub struct ErpcClient {
     rpc_semaphore: Arc<Semaphore>,
     log_scan_semaphore: Arc<Semaphore>,
     receipt_retry_semaphore: Semaphore,
+    receipt_bulk_semaphore: Semaphore,
     batch_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     access_list_supported: [AtomicBool; CHAIN_SLOT_COUNT],
     retry_jitter_seq: AtomicU64,
@@ -484,6 +488,7 @@ impl ErpcClient {
             rpc_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_RPCS)),
             log_scan_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_LOG_SCANS)),
             receipt_retry_semaphore: Semaphore::new(DEFAULT_CODE_BATCH_CONCURRENCY),
+            receipt_bulk_semaphore: Semaphore::new(RECEIPT_BULK_RETRIES),
             batch_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             access_list_supported: [const { AtomicBool::new(true) }; CHAIN_SLOT_COUNT],
             retry_jitter_seq: AtomicU64::new(0),
@@ -1939,7 +1944,7 @@ impl ErpcClient {
             while failure.is_none() && next < end {
                 let Some(&hash) = hashes.get(next) else { break };
                 let idx = next;
-                let (read, cancel) = abortable(self.retry_receipt_header(chain, hash));
+                let (read, cancel) = abortable(self.retry_receipt_header(chain, hash, idx));
                 active.insert(idx, cancel);
                 pending.push(async move { (idx, read.await) });
                 next += 1;
@@ -1970,18 +1975,30 @@ impl ErpcClient {
         &self,
         chain: Chain,
         hash: B256,
+        idx: usize,
     ) -> Result<SnapshotHeader, RpcError> {
-        // Count the entire retry sequence across callers, including backoff. Each
-        // transport attempt still acquires and releases its own general RPC permit.
+        let closed = |err| RpcError::RpcCallFailed {
+            chain,
+            method: "eth_getBlockByHash",
+            detail: format!("receipt header retry semaphore closed: {err}"),
+        };
+        // Queue bulk reads outside the shared limit so they cannot occupy the probe
+        // slots while waiting. Both permits cover the entire read, including backoff.
+        let _bulk = if idx < RECEIPT_RETRY_PROBES {
+            None
+        } else {
+            Some(
+                self.receipt_bulk_semaphore
+                    .acquire()
+                    .await
+                    .map_err(closed)?,
+            )
+        };
         let _permit = self
             .receipt_retry_semaphore
             .acquire()
             .await
-            .map_err(|err| RpcError::RpcCallFailed {
-                chain,
-                method: "eth_getBlockByHash",
-                detail: format!("receipt header retry semaphore closed: {err}"),
-            })?;
+            .map_err(closed)?;
         self.fetch_block_by_hash(chain, hash).await
     }
 
@@ -8483,6 +8500,81 @@ mod tests {
                 })
                 .collect(),
         ))
+    }
+
+    #[tokio::test]
+    async fn receipt_header_retries_leave_room_for_competing_probes_during_a_stall() {
+        let chain = Chain::Base;
+        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let (url, posts) = spawn_unit_erpc_post(chain, {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let dropped = Arc::new(AtomicBool::new(false));
+            let probes = Arc::new(tokio::sync::Barrier::new(2));
+            move |request| {
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                let dropped = Arc::clone(&dropped);
+                let probes = Arc::clone(&probes);
+                async move {
+                    if let Some(batch) = request.as_array() {
+                        return missing_header_batch(batch);
+                    }
+                    let id = request.get("id").unwrap();
+                    let n = parse_hex_block(request.pointer("/params/0")).unwrap();
+                    if n == 101 && !dropped.swap(true, Ordering::SeqCst) {
+                        return PostResponse::DropSocket;
+                    }
+                    if matches!(n, 101 | 102) {
+                        probes.wait().await;
+                        return PostResponse::Json(unit_rpc_result(id, &Value::Null));
+                    }
+                    // Let both larger batches pass their probes, then stall all other reads.
+                    started.add_permits(1);
+                    if !matches!(n, 1 | 2 | 25 | 26) {
+                        let _released = release.acquire().await.unwrap();
+                    }
+                    PostResponse::Json(unit_rpc_result(id, &mock_receipt_block_json(n, hash(n))))
+                }
+            }
+        })
+        .await;
+
+        let client = unit_client(chain, url);
+        let hashes: Vec<_> = (1..=48).map(hash).collect();
+        let (a, b) = hashes.split_at(24);
+        let competitor = async {
+            let slots = super::RECEIPT_BULK_RETRIES + 2 * super::RECEIPT_RETRY_PROBES;
+            let _started = started
+                .acquire_many(u32::try_from(slots).unwrap())
+                .await
+                .unwrap();
+            // The smaller call must recover the dropped first read and report its
+            // error before either larger batch can finish.
+            let err = client
+                .fetch_canonical_block_pairs_batch(chain, &[hash(101), hash(102)], &[])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, RpcError::BlockNotFound { selector, .. } if selector == &hash(101).to_string()),
+                "wrong competing retry error: {err:?}"
+            );
+            release.add_permits(super::RECEIPT_BULK_RETRIES);
+        };
+        let (first, second, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client.fetch_canonical_block_pairs_batch(chain, a, &[]),
+                client.fetch_canonical_block_pairs_batch(chain, b, &[]),
+                competitor
+            )
+        })
+        .await
+        .expect("stalled bulk retries must not block another caller's probes");
+        assert_eq!(first.unwrap().0.len(), a.len());
+        assert_eq!(second.unwrap().0.len(), b.len());
+        assert_eq!(posts.load(Ordering::SeqCst), 3 + hashes.len() + 2 + 1);
     }
 
     #[tokio::test]
