@@ -9,14 +9,17 @@
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use alloy_json_rpc::{RequestPacket, ResponsePacket};
+use alloy_json_rpc::{RequestPacket, ResponsePacket, SerializedRequest};
 use alloy_rpc_client::RpcClient;
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut, TransportResult};
 use alloy_transport_http::reqwest;
 use tower::Service;
 use url::Url;
+
+use crate::logs::is_log_limit_error;
 
 /// Longest part of a refused or malformed reply that an error keeps.
 const MAX_EXCERPT: usize = 512;
@@ -124,6 +127,18 @@ const fn is_refusal(status: u16) -> bool {
     matches!(status, 401 | 403 | 408 | 413 | 425 | 429 | 500..=599)
 }
 
+/// Whether each error says that the range or the result of a log query is too large. eRPC sends 429 if
+/// any node was rate limited, while the text gives the refusal of the others, and waiting does not
+/// cure that. The code is no evidence: nodes send `-32005` for a rate limit too. Other reads ask for
+/// less at once only if there was no rate limit.
+fn asks_for_a_shorter_range(packet: &ResponsePacket) -> bool {
+    let mut messages = packet.iter_errors().map(|error| match error.code {
+        -32005 => error.message.to_string(),
+        code => format!("error code {code}: {}", error.message),
+    });
+    packet.is_error() && messages.all(|message| is_log_limit_error(&message))
+}
+
 /// The delay in seconds that a refusal asks for. The form with a date is not supported.
 fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
@@ -131,12 +146,45 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(seconds))
 }
 
+/// What a request reads, as far as that decides what a refusal means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    Logs,
+    Other,
+}
+
+impl Reads {
+    fn of(request: &RequestPacket) -> Self {
+        if request
+            .requests()
+            .iter()
+            .all(|one| one.method() == "eth_getLogs")
+        {
+            Self::Logs
+        } else {
+            Self::Other
+        }
+    }
+}
+
 async fn receive(
     sending: impl Future<Output = reqwest::Result<reqwest::Response>>,
     url: Arc<Url>,
+    reads: Reads,
 ) -> TransportResult<ResponsePacket> {
-    let lost = |error: reqwest::Error| TransportErrorKind::custom(error.without_url());
     let response = sending.await.map_err(lost)?;
+    read(response, &url, reads).await
+}
+
+fn lost(error: reqwest::Error) -> TransportError {
+    TransportErrorKind::custom(error.without_url())
+}
+
+async fn read(
+    response: reqwest::Response,
+    url: &Url,
+    reads: Reads,
+) -> TransportResult<ResponsePacket> {
     let (status, wait) = (response.status(), retry_after(&response));
     let refused =
         |body| TransportErrorKind::http_error_with_retry_after(status.as_u16(), body, wait);
@@ -147,25 +195,52 @@ async fn receive(
     };
     if status.is_success() {
         let packet = serde_json::from_slice::<ResponsePacket>(&body).map_err(|error| {
-            TransportError::deser_err(error, excerpt(&hide_credentials(&url, &body)))
+            TransportError::deser_err(error, excerpt(&hide_credentials(url, &body)))
         })?;
         return Ok(if packet.is_error() {
             // Hiding a credential cannot break the JSON around it.
-            serde_json::from_str(&hide_credentials(&url, &body)).unwrap_or(packet)
+            serde_json::from_str(&hide_credentials(url, &body)).unwrap_or(packet)
         } else {
             packet
         });
     }
+    let body = hide_credentials(url, &body);
     // Nodes may send a revert with a client error status.
-    if !is_refusal(status.as_u16())
-        && let Ok(packet) = serde_json::from_str::<ResponsePacket>(&hide_credentials(&url, &body))
+    if let Ok(packet) = serde_json::from_str::<ResponsePacket>(&body)
         && packet.is_error()
+        && (!is_refusal(status.as_u16())
+            || status.as_u16() == 429 && reads == Reads::Logs && asks_for_a_shorter_range(&packet))
     {
         return Ok(packet);
     }
-    Err(refused(String::from(excerpt(&hide_credentials(
-        &url, &body,
-    )))))
+    Err(refused(String::from(excerpt(&body))))
+}
+
+/// Sends one request and closes its connection, so that the next one may reach another node behind a
+/// load balancer. Also returns how many nodes eRPC says it asked, or 0.
+pub(crate) async fn ask_once(
+    client: &reqwest::Client,
+    url: &Url,
+    request: SerializedRequest,
+) -> (TransportResult<ResponsePacket>, u32) {
+    let sending = client
+        .post(url.as_str())
+        .header(reqwest::header::CONNECTION, "close")
+        .json(&RequestPacket::Single(request));
+    let response = match sending.send().await {
+        Ok(response) => response,
+        Err(error) => return (Err(lost(error)), 0),
+    };
+    // One entry per attempt, such as `node-1=primary:missing_data:2ms;node-2=...`.
+    let attempts = response.headers().get("x-erpc-upstreams");
+    let attempts = attempts.and_then(|names| names.to_str().ok());
+    let nodes: BTreeSet<&str> = attempts
+        .into_iter()
+        .flat_map(|attempts| attempts.split(';'))
+        .filter_map(|attempt| Some(attempt.split_once('=')?.0.trim()))
+        .collect();
+    let asked = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+    (read(response, url, Reads::Other).await, asked)
 }
 
 /// Asks the health check of eRPC whether each of its nodes answers now. That includes the nodes that
@@ -211,12 +286,13 @@ impl Service<RequestPacket> for StatusTransport {
     }
 
     fn call(&mut self, request: RequestPacket) -> Self::Future {
+        let reads = Reads::of(&request);
         let sending = self
             .client
             .post(self.url.as_str())
             .json(&request)
             .headers(request.headers());
-        Box::pin(receive(sending.send(), Arc::clone(&self.url)))
+        Box::pin(receive(sending.send(), Arc::clone(&self.url), reads))
     }
 }
 
@@ -238,6 +314,41 @@ mod tests {
             ("/v2/ and short", "/v2/ and short"),
         ] {
             assert_eq!(hide_credentials(&url, body.as_bytes()), shown);
+        }
+    }
+
+    #[test]
+    fn only_a_text_about_ranges_or_results_asks_for_a_shorter_range() {
+        let reply = |errors: &[(i64, &str)]| {
+            let errors = errors.iter().map(|(code, message)| {
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": message}
+                })
+            });
+            serde_json::from_value(errors.collect()).unwrap()
+        };
+        let results = (-32005, "query returned more than 10000 results");
+        let range = (-32600, "eth_getLogs is limited to a block range of 1000");
+        let cap = "getLogs request exceeded max allowed range";
+        for errors in [
+            &[results][..],
+            &[range],
+            &[(-32012, cap)],
+            &[results, range],
+        ] {
+            assert!(asks_for_a_shorter_range(&reply(errors)), "{errors:?}");
+        }
+        for throttled in [
+            (-32005, "limit exceeded"),
+            (-32005, "daily request count exceeded, request rate limited"),
+            (429, "Too Many Requests"),
+            (-32000, ""),
+        ] {
+            assert!(
+                !asks_for_a_shorter_range(&reply(&[throttled])),
+                "{throttled:?}"
+            );
+            assert!(!asks_for_a_shorter_range(&reply(&[results, throttled])));
         }
     }
 }

@@ -978,7 +978,7 @@ pub async fn unary_timeout_middleware(
                     diag_code: DiagCode::E6002,
                     title: "No Result In Time",
                     detail: format!(
-                        "no result within the {secs}s that the caller waits, for example because the RPC node did not answer. Repeat the request; a running analysis can continue in the meantime"
+                        "no result within the {secs}s that the caller waits, for example because the RPC node did not answer. Repeat the request. An analysis continues in the meantime, unless too many were already running"
                     ),
                     instance,
                     trace_id,

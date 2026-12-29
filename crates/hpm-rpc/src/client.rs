@@ -226,10 +226,10 @@ const DEFAULT_MAX_IN_FLIGHT_RPCS: usize = 64;
 /// `eth_call` / `Multicall3` free to use the remaining `rpc_semaphore` capacity.
 const DEFAULT_MAX_IN_FLIGHT_LOG_SCANS: usize = 24;
 
-const CHAIN_SLOT_COUNT: usize = 4;
+pub(crate) const CHAIN_SLOT_COUNT: usize = 4;
 
 #[inline]
-const fn chain_slot(chain: Chain) -> usize {
+pub(crate) const fn chain_slot(chain: Chain) -> usize {
     match chain {
         Chain::EthereumMainnet => 0,
         Chain::Base => 1,
@@ -786,11 +786,13 @@ impl ErpcClient {
             Ok(value) => Ok(value),
             Err(error) => {
                 let failed = FailedAttempt::new(chain, method, &error);
-                if let Some(Tally { lacking, silent }) = failed.tally()
+                if let Some(Tally {
+                    lacking, silent, ..
+                }) = failed.tally()
                     && silent > 0
                 {
                     let nodes = lacking.saturating_add(silent);
-                    self.evidence.note_silence(chain, nodes).await;
+                    self.evidence.pruning.note_silence(chain, nodes).await;
                 }
                 Err(failed)
             }

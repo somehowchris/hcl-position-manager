@@ -31,7 +31,8 @@ use crate::types::{
 /// Default time during which an unanswered read is repeated, counted from its first failure.
 ///
 /// Gateway budgets refill every second, so this spans many windows, while one dead gateway still
-/// fails a run in well under a minute.
+/// fails a run within half a minute. The first attempt may take the request timeout before that, so a
+/// node that never replies is given up on after about 50 seconds.
 pub const DEFAULT_READ_RETRY_WINDOW: Duration = Duration::from_secs(20);
 
 /// Upper bound of the wait before the second attempt. It doubles up to [`MAX_WAIT`].
@@ -131,7 +132,8 @@ fn classify_refusal(refusal: &HttpError) -> Failure {
     }
 }
 
-/// How many of the upstreams that eRPC asked lack the state, and how many gave no answer.
+/// How many of the upstreams that eRPC asked lack the state, how many gave no answer, and how many it
+/// left out for good reason.
 ///
 /// eRPC relays one error for all of them, the most frequent one, and may add a tally such as
 /// `(2 upstream missing data, 1 upstream timeout)`. A silent upstream may hold the state that the
@@ -140,6 +142,7 @@ fn classify_refusal(refusal: &HttpError) -> Failure {
 pub(crate) struct Tally {
     pub(crate) lacking: u32,
     pub(crate) silent: u32,
+    pub(crate) settled: u32,
 }
 
 impl Tally {
@@ -167,6 +170,7 @@ impl Tally {
         let mut tally = Self {
             lacking: 0,
             silent: 0,
+            settled: 0,
         };
         for entry in entries.split(", ") {
             let count = entry
@@ -175,7 +179,9 @@ impl Tally {
             let count: u32 = count.unwrap_or(1);
             if entry.ends_with("upstream missing data") {
                 tally.lacking = tally.lacking.saturating_add(count);
-            } else if !SETTLED.iter().any(|reason| entry.ends_with(reason)) {
+            } else if SETTLED.iter().any(|reason| entry.ends_with(reason)) {
+                tally.settled = tally.settled.saturating_add(count);
+            } else {
                 tally.silent = tally.silent.saturating_add(count);
             }
         }
@@ -357,7 +363,10 @@ impl ErpcClient {
                 retry_after,
                 ..
             } = match outcome {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.evidence().pruning.note_state(header).await;
+                    return Ok(value);
+                }
                 Err(failed) => failed,
             };
             let answer = match failure {

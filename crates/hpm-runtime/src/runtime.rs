@@ -80,7 +80,7 @@ use hpm_routing::{
     RouteCandidate, RouteRequest, RoutingError, RoutingResult, SwapLeg,
     compute_external_calldata_hash,
 };
-use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, SnapshotHeader};
+use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PruningMark, SnapshotHeader};
 use hpm_sim::{
     AssetBasePrice, BaseL1FeeConfig, ContractVerificationSpec, ErpcForkDb, ExpectedOutputCheck,
     HealthReading, PostConditionEnforcement, ProtocolHealthProbe, RegistryEnforcement,
@@ -1775,6 +1775,25 @@ impl HpmRuntime {
         &self,
         req: &AnalyzeWalletHistoryRequest,
     ) -> Result<WalletAnalyticsBundle, RuntimeError> {
+        let erpc = self
+            .erpc
+            .as_deref()
+            .ok_or(RuntimeError::MissingComponent("erpc"))?;
+        let mark = erpc.pruning_mark(req.history.chain).await;
+        self.analyze_wallet_history_since(req, mark).await
+    }
+
+    /// As [`Self::analyze_wallet_history`], for a caller that itself read state after `mark`. The
+    /// warning about pruned state then covers those reads too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::analyze_wallet_history`].
+    pub async fn analyze_wallet_history_since(
+        &self,
+        req: &AnalyzeWalletHistoryRequest,
+        mark: PruningMark,
+    ) -> Result<WalletAnalyticsBundle, RuntimeError> {
         if req.discovery.owner.is_zero() || req.history.owner.is_zero() {
             return Err(RuntimeError::InvalidRequest(Cow::Borrowed(
                 "wallet owner address must be non-zero",
@@ -1804,6 +1823,7 @@ impl HpmRuntime {
             .history
             .reconstruct_with_discovery(erpc, self.registry.as_ref(), store, &req.discovery)
             .await?;
+        let pruned = warn_of_pruned_state(erpc, req, mark).await?;
 
         let max_stale_blocks = req.max_stale_blocks.unwrap_or(self.config.max_stale_blocks);
         let accounting_checkpoints = history.to_accounting_checkpoints(max_stale_blocks);
@@ -1814,8 +1834,9 @@ impl HpmRuntime {
         let cost_basis_method = req
             .cost_basis_method
             .unwrap_or(self.config.cost_basis_method);
-        let (lot_ledger, lot_accounting_warnings) =
+        let (lot_ledger, mut lot_accounting_warnings) =
             populate_wallet_lot_ledger(&history, cost_basis_method, max_stale_blocks)?;
+        lot_accounting_warnings.splice(0..0, pruned);
         let export = build_historical_analytics_export(
             req.history.owner,
             req.history.base_currency,
@@ -2164,6 +2185,30 @@ const fn known_u256_accepted(val: &Known<U256>, max_stale_blocks: u64) -> Option
         } if *older_than_blocks <= max_stale_blocks => Some(*value),
         _ => None,
     }
+}
+
+/// What to put before the other warnings of an analysis if the node reported states as pruned that it
+/// needed. Prices, balances and positions are missing in that case, and some of them leave no other
+/// trace.
+///
+/// # Errors
+///
+/// Returns [`RuntimeError::Rpc`] if a node has or may have such a state after all, since the values
+/// are then missing by mistake.
+pub async fn warn_of_pruned_state(
+    client: &ErpcClient,
+    req: &AnalyzeWalletHistoryRequest,
+    mark: PruningMark,
+) -> Result<Option<String>, RuntimeError> {
+    let from_block = req.history.search_low_block.min(req.discovery.from_block);
+    let newest = client
+        .newest_pruned_since(req.history.chain, mark, from_block)
+        .await?;
+    Ok(newest.map(|block| {
+        format!(
+            "the RPC node reports the state of block {block} and older blocks as pruned: prices, balances and positions there are missing, and results that need them are incomplete; use an archive node"
+        )
+    }))
 }
 
 /// Populates a deterministic [`LotLedger`] from a reconstructed [`WalletHistoryReport`] (`Major 7`).

@@ -1569,6 +1569,8 @@ struct AnalyzeNodeCtl {
     open: AtomicBool,
     /// Every request gets a JSON-RPC error.
     broken: AtomicBool,
+    /// How many of the next state reads reach a node without that state.
+    pruned: AtomicUsize,
     head: AtomicU64,
     /// What happens to the chain right after this block was read past the cache.
     on_read: OnceLock<(u64, ChainEvent)>,
@@ -1609,6 +1611,7 @@ impl AnalyzeNode {
             stop: AtomicBool::new(false),
             open: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            pruned: AtomicUsize::new(0),
             head: AtomicU64::new(200),
             on_read: OnceLock::new(),
             fork_at: AtomicU64::new(u64::MAX),
@@ -1711,6 +1714,20 @@ impl AnalyzeNodeCtl {
                 "jsonrpc": "2.0",
                 "id": call["id"],
                 "error": {"code": -32_000, "message": "node is broken"}
+            });
+        }
+        let reads_state = matches!(call["method"].as_str(), Some("eth_getBalance" | "eth_call"));
+        let one_less = |left: usize| left.checked_sub(1);
+        if reads_state
+            && self
+                .pruned
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+                .is_ok()
+        {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "error": {"code": -32_000, "message": "missing trie node 0b1e (path ) state 0xab is not available"}
             });
         }
         let result = match call["method"].as_str().unwrap_or("") {
@@ -1885,6 +1902,44 @@ async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_o
 }
 
 #[tokio::test]
+async fn an_analysis_without_pruned_state_says_so_first_or_fails_if_the_state_exists() {
+    for with_rpc_url in [false, true] {
+        // A verdict takes 21 of these replies.
+        for (pruned, status) in [
+            (0, StatusCode::OK),
+            (usize::MAX, StatusCode::OK),
+            (40, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let node = AnalyzeNode::start();
+            node.ctl.pruned.store(pruned, Ordering::SeqCst);
+            let (state, _dir) = node.api_state(ApiConfig {
+                rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+                ..test_api_config()
+            });
+            let mut window = analyze_window();
+            if with_rpc_url {
+                window["rpc_url"] = serde_json::json!(node.url());
+            }
+            let app = build_router(state);
+            let (answered, body) = analyze_until_done(&app, TEST_SESSION_TOKEN, &window).await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(answered, status, "{pruned}: {text}");
+            if status != StatusCode::OK {
+                assert!(text.contains("got no answer"), "{text}");
+                continue;
+            }
+            let analysis: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
+            let warning = "the RPC node reports the state of block 120 and older blocks as pruned";
+            let warnings = &analysis.lot_accounting_warnings;
+            let is_first = warnings
+                .first()
+                .is_some_and(|first| first.starts_with(warning));
+            assert_eq!(is_first, pruned > 0, "{warnings:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_caller_that_waits_less_gets_a_503_in_time_and_the_analysis_goes_on() {
     let node = AnalyzeNode::start_held();
     let (state, _dir) = node.api_state(ApiConfig {
@@ -1916,6 +1971,12 @@ async fn a_caller_that_waits_less_gets_a_503_in_time_and_the_analysis_goes_on() 
             serde_json::from_slice(&read_body_bytes(response).await).unwrap();
         assert!(problem.detail.starts_with(detail), "{}", problem.detail);
         assert_eq!(problem.diag_code, "E6002");
+        // More than two analyses of a session at once end with their request.
+        let promises = problem.detail.contains("continues in the meantime");
+        let limits = problem
+            .detail
+            .ends_with("unless too many were already running");
+        assert_eq!(promises, limits, "{}", problem.detail);
     }
 
     node.ctl.open.store(true, Ordering::SeqCst);

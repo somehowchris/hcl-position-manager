@@ -272,6 +272,7 @@ pub async fn run(
     } else {
         vec![start_res.header, end_res.header]
     };
+    let mark = erpc.pruning_mark(chain).await;
     let boundary_pricing = fetch_canonical_block_pricing(
         erpc.as_ref(),
         regs.contracts.as_ref(),
@@ -318,14 +319,13 @@ pub async fn run(
         .with_erpc(Arc::clone(&erpc))
         .with_indexer_store(Arc::clone(&store));
 
-    let bundle = runtime
-        .analyze_wallet_history(&AnalyzeWalletHistoryRequest {
-            discovery: discovery_req,
-            history: history_req,
-            cost_basis_method: Some(cost_basis),
-            max_stale_blocks: Some(0),
-        })
-        .await?;
+    let request = AnalyzeWalletHistoryRequest {
+        discovery: discovery_req,
+        history: history_req,
+        cost_basis_method: Some(cost_basis),
+        max_stale_blocks: Some(0),
+    };
+    let bundle = runtime.analyze_wallet_history_since(&request, mark).await?;
 
     // Consume `bundle.lot_ledger` & `bundle.lot_accounting_warnings` directly from `hpm-runtime`
     // (opening carry-in lots reconciled from start checkpoint; zero errors silently discarded!).

@@ -38,7 +38,7 @@ use hpm_indexer::{
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError, SnapshotHeader,
 };
-use hpm_runtime::runtime::populate_wallet_lot_ledger;
+use hpm_runtime::runtime::{populate_wallet_lot_ledger, warn_of_pruned_state};
 use hpm_runtime::{AnalyzeWalletHistoryRequest, WalletAnalyticsBundle};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -1624,11 +1624,13 @@ async fn run_analyze_with_loopback_rpc(
     state.metrics().record_erpc_request();
     let registry = state.runtime().registry();
     let outcome: Result<WalletAnalyticsBundle, hpm_runtime::RuntimeError> = async {
+        let mark = erpc.pruning_mark(chain).await;
         let discovery =
             discover_wallet_positions(&erpc, registry, Some(&store), &runtime_req.discovery)
                 .await?;
         let history =
             reconstruct_wallet_history(&erpc, registry, &store, &runtime_req.history).await?;
+        let pruned = warn_of_pruned_state(&erpc, &runtime_req, mark).await?;
         let max_stale = runtime_req
             .max_stale_blocks
             .unwrap_or_else(|| state.runtime().config().max_stale_blocks);
@@ -1639,8 +1641,9 @@ async fn run_analyze_with_loopback_rpc(
         let method = runtime_req
             .cost_basis_method
             .unwrap_or_else(|| state.runtime().config().cost_basis_method);
-        let (lot_ledger, lot_accounting_warnings) =
+        let (lot_ledger, mut lot_accounting_warnings) =
             populate_wallet_lot_ledger(&history, method, max_stale)?;
+        lot_accounting_warnings.splice(0..0, pruned);
         let export = build_historical_analytics_export(
             runtime_req.history.owner,
             runtime_req.history.base_currency,
