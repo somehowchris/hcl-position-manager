@@ -1673,6 +1673,133 @@ async fn analyze_requests_sharing_a_failed_run_each_keep_their_own_trace_id() {
 }
 
 #[tokio::test]
+async fn sse_shutdown_is_local_to_one_listener_even_with_shared_state() {
+    let state = build_test_state(ApiConfig {
+        sse_heartbeat_secs: 60,
+        ..test_api_config()
+    });
+    let (first, stop_first) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let (second, stop_second) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let router = build_router(state.share());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let subscribe = |addr, query: &str| {
+        client
+            .get(format!("http://{addr}/v1/events{query}"))
+            .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+            .send()
+    };
+
+    let has_clients = |count| {
+        state
+            .metrics()
+            .render_prometheus()
+            .contains(&format!("hpm_sse_active_clients {count}\n"))
+    };
+    let idle = subscribe(first, "").await.unwrap();
+    assert_eq!(idle.status(), StatusCode::OK);
+    let waiting = subscribe(first, "?last_event_id=0&max_events=1")
+        .await
+        .unwrap();
+    assert_eq!(waiting.status(), StatusCode::OK);
+    let live = subscribe(second, "?max_events=2").await.unwrap();
+    let independent = router
+        .clone()
+        .oneshot(authed_get_with_session(
+            "/v1/events?last_event_id=0&max_events=1",
+            TEST_SESSION_TOKEN,
+        ))
+        .await
+        .unwrap();
+
+    let dropped = router
+        .oneshot(authed_get_with_session("/v1/events", TEST_SESSION_TOKEN))
+        .await
+        .unwrap();
+    assert!(has_clients(5));
+    drop(dropped);
+    assert!(has_clients(4));
+
+    // Both open responses must reach clean HTTP EOF without waiting for another heartbeat.
+    stop_first.send(()).unwrap();
+    assert!(idle.text().await.unwrap().contains("event: heartbeat\n"));
+    assert!(waiting.bytes().await.unwrap().is_empty());
+    assert!(has_clients(2));
+
+    let _ = state.publish_event("indexer.progress", None, None, serde_json::json!({}));
+    let body = tokio::time::timeout(Duration::from_secs(5), read_body_bytes(independent))
+        .await
+        .unwrap();
+    assert!(body.starts_with(b"id: 1\nevent: indexer.progress\n"));
+    assert!(
+        live.text()
+            .await
+            .unwrap()
+            .contains("id: 1\nevent: indexer.progress\n")
+    );
+
+    let fresh = subscribe(second, "").await.unwrap();
+    drop(stop_second);
+    assert!(
+        fresh
+            .text()
+            .await
+            .unwrap()
+            .contains("id: 1\nevent: heartbeat\n")
+    );
+    assert!(has_clients(0));
+}
+
+#[tokio::test]
+async fn sse_shutdown_still_drains_an_in_flight_compile() {
+    let state = build_test_state(test_api_config());
+    let source = valid_4layer_strategy_hcl(state.protocol_modules());
+    let body = serde_json::json!({"source": source, "render_miette": false}).to_string();
+    let (addr, stop) = spawn_ephemeral_server(state).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let stream = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/v1/events"))
+            .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        // Hold the request after the server has accepted its headers, without a timing race.
+        let mut post = TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST /v1/compile HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        post.write_all(headers.as_bytes()).await.unwrap();
+        let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+        post.read_exact(&mut interim).await.unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stop.send(()).unwrap();
+        assert!(stream.text().await.unwrap().contains("event: heartbeat\n"));
+
+        post.write_all(body.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        post.read_to_string(&mut response).await.unwrap();
+        let (status, json) = response.split_once("\r\n\r\n").unwrap();
+        assert!(status.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            serde_json::from_str::<CompileResponse>(json)
+                .unwrap()
+                .success
+        );
+    })
+    .await
+    .expect("shutdown must end SSE while allowing the accepted POST to finish");
+}
+
+#[tokio::test]
 async fn live_loopback_sse_last_event_id_replay_and_resync_required() {
     let cfg = ApiConfig {
         sse_buffer_capacity: 16,
@@ -5952,8 +6079,18 @@ async fn live_loopback_sse_stalled_clients_never_block_fast_readers_and_keepaliv
         "idle SSE stream must emit heartbeat event:\n{idle_text}"
     );
 
-    drop(stalled_clients);
-    let _ = shutdown.send(());
+    // The stalled readers resume only after shutdown. Each must see a complete chunked body.
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for mut client in stalled_clients {
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).await.unwrap();
+            assert!(wire.starts_with(b"HTTP/1.1 200 OK"));
+            assert!(wire.ends_with(b"0\r\n\r\n"));
+        }
+    })
+    .await
+    .expect("stalled readers must reach EOF when they resume");
 }
 
 // Keep AssetId import used across address checks if needed
