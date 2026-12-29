@@ -241,6 +241,41 @@ test("bundle labels restore position and visibility when panning back after a mi
 test.describe("touch Rails", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
+  test("Steps keeps one keyboard target and updates unselected rows when the schedule changes", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce", forcedColors: "active" });
+    await openRails(page);
+    const grid = page.getByRole("grid", { name: /execution steps/i });
+    const rows = grid.locator("tbody tr");
+    const selected = grid.getByRole("row", { selected: true });
+    const claim = rows.filter({ hasText: "Claim AERO" });
+    const claimNumber = claim.locator("td").first();
+
+    await expect(selected).toContainText("Across v3");
+    await selected.getByRole("button").press("ArrowDown");
+    await expect(selected).toContainText("Claim AERO");
+    await expect(claim.getByRole("button")).toBeFocused();
+    await expect(grid.locator('button[tabindex="0"]')).toBeFocused();
+    await expect(grid.getByRole("button", { pressed: true })).toBeFocused();
+    await expect(claimNumber).toHaveCSS("visibility", "visible", { pseudo: "before" });
+    await expect(claimNumber).toHaveCSS("border-inline-start-width", "3px", { pseudo: "before" });
+
+    await page.keyboard.press("End");
+    await expect(rows.last().getByRole("button")).toBeFocused();
+    await page.keyboard.press("Home");
+    await expect(rows.first().getByRole("button")).toBeFocused();
+    await expect(rows.first()).toHaveAttribute("aria-selected", "true");
+    await expect(claimNumber).toHaveCSS("visibility", "hidden", { pseudo: "before" });
+
+    // The claim keeps the same ID and stays unselected while its wave changes.
+    await expect(claim.getByRole("button")).toContainText("Wave 0");
+    await page.getByTestId("async-mode-sequential").tap();
+    await expect(claim.getByRole("button")).toContainText("Wave 1");
+    await claim.getByRole("button").tap();
+    await expect(page.locator("#rail-selected-step")).toContainText("Claim AERO");
+    await page.getByTestId("async-mode-parallel").tap();
+    await expect(selected.getByRole("button")).toContainText("Wave 0");
+  });
+
   test("steps fit the screen and the selected inspector keeps a return path", async ({ page }) => {
     await openRails(page);
     const steps = page.getByRole("grid", { name: /execution steps/i });
