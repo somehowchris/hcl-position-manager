@@ -1763,14 +1763,9 @@ impl AppCore {
             }
             AppCommand::FocusScoreLine { line } => {
                 let target_line = usize::try_from(line.saturating_sub(1)).unwrap_or(0);
-                let mut offset_utf16 = 0usize;
-                for (idx, seg) in self.snapshot.score.buffer.split_inclusive('\n').enumerate() {
-                    if idx >= target_line {
-                        break;
-                    }
-                    offset_utf16 = offset_utf16.saturating_add(seg.encode_utf16().count());
-                }
-                self.snapshot.score.cursor_utf16 = offset_utf16;
+                self.snapshot.score.cursor_utf16 = self
+                    .intel_cache
+                    .score_line_start_utf16(&self.snapshot.score, target_line);
                 dirty.mark(DirtySlices::SCORE);
             }
 
