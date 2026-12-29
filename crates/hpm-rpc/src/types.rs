@@ -311,6 +311,23 @@ impl RpcError {
         }
     }
 
+    /// The failure without anything that an upstream sent. Such text may name internal hosts, and
+    /// is of any length, so services should show this to their clients instead of [`Display`].
+    ///
+    /// [`Display`]: core::fmt::Display
+    #[must_use]
+    pub fn public_message(&self) -> String {
+        match self {
+            Self::RpcCallFailed { chain, method, .. } => {
+                format!("eRPC call '{method}' on {chain} failed")
+            }
+            Self::ChunkLimitExhausted { block, .. } => {
+                format!("adaptive eth_getLogs exhausted minimum 1-block chunk at block {block}")
+            }
+            _ => self.to_string(),
+        }
+    }
+
     /// Classifies a failed node observation for callers that preserve unavailable values.
     #[must_use]
     pub fn unavailable_reason(&self) -> Option<UnavailableReason> {

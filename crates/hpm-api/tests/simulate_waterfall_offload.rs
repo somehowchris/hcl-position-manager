@@ -1173,5 +1173,10 @@ async fn parallel_pin_read_failures_and_mismatches_fail_closed_without_partial_c
             "{label}: expected canonical diagnostic code {expected_code}, got {}",
             prob.code
         );
+        assert!(
+            !prob.detail.contains("injected"),
+            "{label}: names no upstream: {}",
+            prob.detail
+        );
     }
 }
