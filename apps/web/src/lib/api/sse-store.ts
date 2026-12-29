@@ -5,7 +5,7 @@
  *
  * - Maintains ONE shared `EventSource` per browser tab targeting `/api/hpm/v1/events`.
  * - Subscribes to BOTH default `onmessage` AND all named Rust `hpm-api` SSE event types.
- * - Tracks monotonic `Last-Event-ID` cursor and coalesces bursts with `requestAnimationFrame`.
+ * - Tracks the replay cursor on receipt and coalesces UI updates with `requestAnimationFrame`.
  * - Strictly honest offline state: never fabricates fake blocks when `hpm-api` returns `503`.
  * - On disconnect (`onerror`), immediately notifies disconnect listeners (so client caches evict
  *   and bypass warm entries while disconnected) and schedules bounded exponential-backoff
@@ -36,6 +36,15 @@ export const SSE_INITIAL_RECONNECT_MS = 1_000;
 export const SSE_MAX_RECONNECT_MS = 30_000;
 const SSE_STABLE_OPEN_MS = 5_000;
 
+// EventsQuery.last_event_id is a u64. The native SSE ID is lossless even
+// when the JSON sequence is too large to represent as a JavaScript number.
+function replaySequence(id: unknown): bigint | null {
+  if (typeof id === "number") return Number.isSafeInteger(id) && id >= 0 ? BigInt(id) : null;
+  if (typeof id !== "string" || !/^\d{1,20}$/.test(id)) return null;
+  const seq = BigInt(id);
+  return seq <= 0xffff_ffff_ffff_ffffn ? seq : null;
+}
+
 export interface SseStoreSnapshot {
   readonly connected: boolean;
   readonly mode: "live" | "offline";
@@ -63,8 +72,9 @@ class GlacierSseStore {
   private reconnectListeners = new Set<() => void>();
   private listeners = new Set<() => void>();
   private eventSource: EventSource | null = null;
+  private replayCursor: bigint | null = null;
   private pendingEvents: SseTelemetryEvent[] = [];
-  private rafScheduled = false;
+  private pendingFrame: number | null = null;
   private started = false;
   private hadDisconnect = false;
   private reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
@@ -134,13 +144,14 @@ class GlacierSseStore {
     }
     this.started = false;
     this.reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
+    this.replayCursor = null;
+    // Deliver outstanding invalidations to the tab cache before retiring the subscription.
+    this.flushPending();
+    this.snapshot = INITIAL_SNAPSHOT;
   }
 
   public resetForTest = (): void => {
     this.stop();
-    this.snapshot = INITIAL_SNAPSHOT;
-    this.pendingEvents = [];
-    this.rafScheduled = false;
     this.hadDisconnect = false;
     this.listeners.clear();
     this.topicListeners.clear();
@@ -169,6 +180,8 @@ class GlacierSseStore {
 
   private handleDisconnect(): void {
     this.clearTimers();
+    this.eventSource?.close();
+    this.eventSource = null;
     this.hadDisconnect = true;
     this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
     this.emit();
@@ -179,15 +192,17 @@ class GlacierSseStore {
   }
 
   private scheduleFlush(): void {
-    if (this.rafScheduled || typeof requestAnimationFrame === "undefined") return;
-    this.rafScheduled = true;
-    requestAnimationFrame(this.flushPending);
+    if (this.pendingFrame !== null || typeof requestAnimationFrame === "undefined") return;
+    const frame = requestAnimationFrame(() => {
+      if (this.pendingFrame === frame) this.flushPending();
+    });
+    this.pendingFrame = frame;
   }
 
   // A hidden tab can suspend animation frames. Drain the same batch on
   // foregrounding, before a view starts its replacement read.
   public flushPending = (): void => {
-    this.rafScheduled = false;
+    this.pendingFrame = null;
     if (this.pendingEvents.length === 0) return;
     const batch = this.pendingEvents.splice(0, this.pendingEvents.length);
     const last = batch[batch.length - 1]!;
@@ -220,14 +235,24 @@ class GlacierSseStore {
         timestamp_unix_secs?: number;
         seq?: number;
       };
-      const eventId =
-        ev.lastEventId ||
-        parsed.id ||
-        (parsed.seq !== undefined ? String(parsed.seq) : `sse-${this.snapshot.eventCount + 1}`);
+      const id = ev.lastEventId || (parsed.id ?? parsed.seq);
       const topic =
         explicitTopic ?? parsed.topic ?? parsed.event ?? parsed.event_type ?? "telemetry";
+      // A hidden tab can reconnect repeatedly before the next frame.
+      const previous = this.replayCursor;
+      const seq = replaySequence(id);
+      this.replayCursor = seq ?? previous;
+      // After an API restart the old cursor filters out live events on
+      // this connection. Reopen from the new head using normal backoff.
+      if (topic === "heartbeat" && seq !== null && previous !== null && seq < previous) {
+        this.pendingEvents = [];
+        this.pendingFrame = null;
+        this.snapshot = INITIAL_SNAPSHOT;
+        this.handleDisconnect();
+        return;
+      }
       this.pendingEvents.push({
-        id: eventId,
+        id: id !== undefined ? String(id) : `sse-${this.snapshot.eventCount + 1}`,
         topic,
         timestampUnixSecs:
           parsed.timestampUnixSecs ??
@@ -249,9 +274,7 @@ class GlacierSseStore {
     if (typeof EventSource === "undefined") return;
 
     try {
-      const qs = this.snapshot.lastEventId
-        ? `?last_event_id=${encodeURIComponent(this.snapshot.lastEventId)}`
-        : "";
+      const qs = this.replayCursor === null ? "" : `?last_event_id=${this.replayCursor}`;
       const es = new EventSource(`/api/hpm/v1/events${qs}`);
       this.eventSource = es;
 
@@ -288,12 +311,9 @@ class GlacierSseStore {
 
       es.onerror = () => {
         if (this.eventSource !== es) return;
-        es.close();
-        this.eventSource = null;
         this.handleDisconnect();
       };
     } catch {
-      this.eventSource = null;
       this.handleDisconnect();
     }
   }
