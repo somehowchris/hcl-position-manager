@@ -6,6 +6,44 @@ async function openPortfolio(page: Page, route: "/fleet" | "/positions") {
   await page.locator('[data-app-ready="true"]').waitFor();
 }
 
+test("Fleet selection skips IDs outside the virtual window", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    // Reuse one snapshot across SSE refreshes. Pre-normalized rows retain the ID getter.
+    const fleetRows = Array.from({ length: 500 }, (_, index) => ({
+      get positionId() {
+        if (index === 250) performance.mark("middle-id-read");
+        return `id-${index}`;
+      },
+      label: `Position ${index}`, chain: "Base", protocol: "aave_v3", archetype: "lending", strategy: "yield",
+      markBase: 1000, exitBase: 1000, markOutcome: "valued", unwindOutcome: "valued",
+      principalBase: 1000, yieldBase: 0, incentivesBase: 0, feesBase: 0, debtBase: 0,
+      gapBps: 0, accruedYieldBps: 0, healthFactorBps: null, riskBand: "nominal",
+      status: "succeeded", reasonCodes: [], exceptionNote: null,
+    }));
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return fetch(...args);
+      const response = new Response();
+      response.json = async () => ({ base_currency: "USDC", fleetRows });
+      return response;
+    };
+  });
+  await openPortfolio(page, "/fleet");
+  const grid = page.getByTestId("fleet-virtual-list");
+  const selected = grid.getByRole("row", { selected: true });
+  // Warm up keyboard focus before measuring a selection-only update.
+  await expect(selected).toHaveAttribute("aria-rowindex", "2");
+  await grid.press("ArrowDown");
+  await expect(selected).toHaveAttribute("aria-rowindex", "3");
+  const reads = () => page.evaluate(() => performance.getEntriesByName("middle-id-read").length);
+  expect(await reads()).toBeGreaterThan(0);
+  await page.evaluate(() => performance.clearMarks("middle-id-read"));
+  await grid.press("ArrowDown");
+  await expect(selected).toHaveAttribute("aria-rowindex", "4");
+  expect(await reads()).toBe(0);
+});
+
 test("Fleet preserves the position ID through sorting, filtering and keyboard jumps", async ({ page }) => {
   await installFixtureRoutes(page, { positionsKind: "fleet" });
   await openPortfolio(page, "/fleet");
@@ -39,6 +77,20 @@ test("Fleet preserves the position ID through sorting, filtering and keyboard ju
   if (!last) throw new Error("The end key must mount its target row");
   await expect(grid).toHaveAttribute("aria-activedescendant", last);
   await expect(selected).toBeInViewport();
+
+  // Keep the virtual focus target mounted even when scrolling away and remeasuring.
+  await grid.evaluate(element => { element.scrollTop = 0; });
+  await expect(grid.locator('[data-index="0"]')).toBeInViewport();
+  const scrollHeight = () => grid.evaluate(element => element.scrollHeight);
+  const desktopHeight = await scrollHeight();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(scrollHeight).toBeGreaterThan(desktopHeight * 2);
+  await expect(selected).toHaveAttribute("id", last);
+  await expect(grid).toHaveAttribute("aria-activedescendant", last);
+  await expect(grid).toBeFocused();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(scrollHeight).toBe(desktopHeight);
+  await expect(selected).toHaveAttribute("id", last);
 });
 
 test.describe("Touch portfolio controls", () => {
