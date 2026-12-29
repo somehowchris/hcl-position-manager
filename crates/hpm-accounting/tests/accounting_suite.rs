@@ -4442,6 +4442,7 @@ proptest! {
         let mut ledger = LotLedger::new(BASE_CURRENCY, method);
         for (step, &(kind, amount)) in steps.iter().enumerate() {
             book_extreme(&mut ledger, step, kind, amount);
+            assert_portfolio_basis(&ledger, ledger.open_lots(), end_nav);
         }
         assert_eq!(ledger.verify_pnl_conservation(U256::ZERO, end_nav), Ok(true));
         assert_eq!(
@@ -5081,6 +5082,32 @@ impl AcquisitionSeqTestExt for AcquisitionSeq {
     }
 }
 
+/// Independent checked sum, including a read error when the open basis exceeds 256 bits.
+fn assert_portfolio_basis<'a>(
+    ledger: &LotLedger,
+    lots: impl IntoIterator<Item = &'a TaxLot>,
+    nav: U256,
+) {
+    let basis = lots
+        .into_iter()
+        .try_fold(U256::ZERO, |sum, lot| {
+            sum.checked_add(lot.remaining_cost_base)
+        })
+        .ok_or(AccountingError::Math(KernelMathError::Overflow));
+    assert_eq!(
+        ledger.total_remaining_cost_basis(),
+        basis,
+        "{:?} portfolio basis differs from open lots",
+        ledger.method()
+    );
+    assert_eq!(
+        ledger.unrealized_pnl_base(nav),
+        basis.map(|cost| SignedU256::from_diff(nav, cost)),
+        "{:?} unrealized PnL differs from NAV less open basis",
+        ledger.method()
+    );
+}
+
 fn assert_ledger_matches_eager_ref(actual: &LotLedger, expected: &EagerRefLedger, context: &str) {
     let actual_lots: Vec<TaxLot> = actual.open_lots().into_iter().cloned().collect();
     let expected_lots = expected.open_lots_sorted();
@@ -5099,6 +5126,7 @@ fn assert_ledger_matches_eager_ref(actual: &LotLedger, expected: &EagerRefLedger
         );
     }
     let cloned = actual.clone();
+    assert_portfolio_basis(&cloned, &expected_lots, U256::MAX);
     let cloned_lots: Vec<TaxLot> = cloned.open_lots().into_iter().cloned().collect();
     assert_eq!(
         cloned_lots, expected_lots,
@@ -5262,6 +5290,12 @@ fn run_differential_ledger_fuzz(method: CostBasisMethod, seed: u64, positions: &
             );
         }
 
+        // Read the running total without materializing any pending weighted-average spread.
+        assert_portfolio_basis(
+            &actual,
+            expected.queues.values().flatten(),
+            U256::from(10_000),
+        );
         if step.is_multiple_of(3) || step == 179 {
             assert_ledger_matches_eager_ref(&actual, &expected, &format!("{method:?} step {step}"));
         }
@@ -5286,6 +5320,158 @@ fn differential_lazy_weighted_average_and_indexed_storage_match_eager_reference_
         (CostBasisMethod::SpecificId, 0x99ab_cdef_1020_3040),
     ] {
         run_differential_ledger_fuzz(method, seed, &positions);
+    }
+}
+
+#[test]
+fn portfolio_basis_overflow_is_repeatable_and_recoverable() {
+    let a = PositionId::new("principal").expect("id");
+    let b = PositionId::new("income").expect("id");
+    for method in COST_BASIS_METHODS {
+        let mut ledger = LotLedger::new(BASE_CURRENCY, method);
+        ledger
+            .record_acquisition(AcquisitionRequest {
+                lot_id: "principal".to_owned(),
+                position_id: a.clone(),
+                asset: REWARD,
+                timestamp_unix_secs: CLAIMED_AT,
+                quantity: U256::from(1),
+                cost_base: U256::MAX,
+                cash_flow_kind: CashFlowKind::ExternalDeposit,
+            })
+            .expect("full-width deposit");
+        for id in ["first", "second"] {
+            let claim = AcquisitionRequest {
+                lot_id: id.to_owned(),
+                position_id: b.clone(),
+                asset: REWARD,
+                timestamp_unix_secs: CLAIMED_AT,
+                quantity: U256::from(2),
+                cost_base: U256::from(2),
+                cash_flow_kind: CashFlowKind::YieldOrIncentiveClaim,
+            };
+            ledger.record_acquisition(claim.clone()).expect("wide sum");
+            assert!(matches!(
+                ledger.record_acquisition(claim),
+                Err(AccountingError::DuplicateLotId { .. })
+            ));
+            for _ in 0..2 {
+                assert_portfolio_basis(&ledger, ledger.open_lots(), U256::MAX);
+                assert_eq!(
+                    ledger.total_remaining_cost_basis(),
+                    Err(AccountingError::Math(KernelMathError::Overflow))
+                );
+            }
+            assert_eq!(
+                ledger.verify_pnl_conservation(U256::ZERO, U256::MAX),
+                Ok(true)
+            );
+
+            // In a discarded branch the entire wide basis lands in one queue. Only
+            // weighted average must narrow that pool before relieving the first lot.
+            let mut merged = ledger.clone();
+            move_reward(&mut merged, "merge", (&b, &a), 2, specific_lot(method, id));
+            assert_portfolio_basis(&merged, merged.open_lots(), U256::MAX);
+            let payout = merged.record_distribution(DistributionRequest {
+                specific_lot_id: specific_lot(method, "principal"),
+                ..reward_distribution("pay", &a, 1, 1)
+            });
+            if method == CostBasisMethod::WeightedAverage {
+                assert_eq!(
+                    payout,
+                    Err(AccountingError::Math(KernelMathError::Overflow))
+                );
+            } else {
+                assert_eq!(payout.expect("first lot").relieved_cost_base, U256::MAX);
+                assert_eq!(merged.total_remaining_cost_basis(), Ok(U256::from(2)));
+            }
+            assert_portfolio_basis(&merged, merged.open_lots(), U256::ZERO);
+            drop(merged);
+
+            ledger
+                .record_distribution(DistributionRequest {
+                    specific_lot_id: specific_lot(method, id),
+                    ..reward_distribution(id, &b, 1, 1)
+                })
+                .expect("partial payout while wide");
+            assert_portfolio_basis(&ledger, ledger.open_lots(), U256::ZERO);
+            sell_reward(&mut ledger, &b, 1, 1, specific_lot(method, id));
+            assert_eq!(ledger.total_remaining_cost_basis(), Ok(U256::MAX));
+            assert_eq!(ledger.unrealized_pnl_base(U256::MAX), Ok(SignedU256::ZERO));
+        }
+    }
+}
+
+#[test]
+fn sparse_portfolio_reads_follow_the_ledger_across_clones_and_moves() {
+    let a = PositionId::new("source").expect("id");
+    let b = PositionId::new("destination").expect("id");
+    for method in COST_BASIS_METHODS {
+        let mut ledger = LotLedger::new(BASE_CURRENCY, method);
+        for i in 0..32 {
+            acquire_reward_at(&mut ledger, &a, &format!("lot-{i}"), i, 10, 101 + i);
+        }
+        book_lot(
+            &mut ledger,
+            &a,
+            ("cash", BASE_CURRENCY),
+            5,
+            5,
+            CashFlowKind::InternalRebalance,
+        );
+        move_reward(
+            &mut ledger,
+            "out",
+            (&a, &b),
+            3,
+            specific_lot(method, "lot-0"),
+        );
+        move_reward(
+            &mut ledger,
+            "back",
+            (&b, &a),
+            3,
+            specific_lot(method, "out/lot-0"),
+        );
+
+        let mut branch = ledger.clone();
+        for kind in [
+            CashFlowKind::FeeOrGasPayment,
+            CashFlowKind::BorrowInterestPayment,
+        ] {
+            let fee = DisposalRequest {
+                position_id: a.clone(),
+                asset: REWARD,
+                timestamp_unix_secs: CLAIMED_AT,
+                quantity: U256::from(2),
+                proceeds_base: U256::ZERO,
+                specific_lot_id: specific_lot(method, "lot-0"),
+                cash_flow_kind: kind,
+            };
+            branch.record_disposal(&fee).expect("fee");
+            assert!(matches!(
+                branch.record_disposal(&DisposalRequest {
+                    quantity: U256::MAX,
+                    ..fee
+                }),
+                Err(AccountingError::InsufficientLotQuantity { .. })
+            ));
+        }
+        assert!(matches!(
+            branch.record_distribution(reward_distribution("out", &a, 1, 1)),
+            Err(AccountingError::DuplicateEntryId(_))
+        ));
+        assert!(matches!(
+            branch.record_internal_transfer(reward_transfer("self", &a, &a, 1)),
+            Err(AccountingError::SelfTransfer(_))
+        ));
+        std::mem::swap(&mut ledger, &mut branch);
+        assert_portfolio_basis(&ledger, ledger.open_lots(), U256::ZERO);
+        assert_portfolio_basis(&branch, branch.open_lots(), U256::ZERO);
+        assert_ne!(
+            ledger.total_remaining_cost_basis(),
+            branch.total_remaining_cost_basis()
+        );
     }
 }
 
