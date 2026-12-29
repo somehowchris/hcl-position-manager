@@ -31,6 +31,8 @@ pub enum RenderTheme {
 
 /// Width passed to `miette::GraphicalReportHandler::with_width`.
 const MIETTE_RENDER_WIDTH: usize = 120;
+/// Tab stops start at column zero of the source text, after the gutter.
+const MIETTE_TAB_WIDTH: usize = 4;
 /// Conservative safe upper bound for printable ASCII message lines so `textwrap` is identity.
 const FAST_MAX_MESSAGE_LEN: usize = 108;
 /// Conservative safe upper bound for printable ASCII help / fix-it lines so `textwrap` is identity.
@@ -171,7 +173,9 @@ fn make_handler(theme: RenderTheme) -> GraphicalReportHandler {
         RenderTheme::AsciiNoColor => GraphicalTheme::none(),
         RenderTheme::UnicodeColor => GraphicalTheme::unicode(),
     };
-    GraphicalReportHandler::new_themed(graphical_theme).with_width(MIETTE_RENDER_WIDTH)
+    GraphicalReportHandler::new_themed(graphical_theme)
+        .with_width(MIETTE_RENDER_WIDTH)
+        .tab_width(MIETTE_TAB_WIDTH)
 }
 
 fn build_help_text(diag: &Diagnostic) -> Option<String> {
@@ -660,8 +664,14 @@ fn plan_fast_snippet<'a>(
         return None;
     }
 
-    // The first highlighted line and its context were checked above.
-    if li != end_li && !highlighted.lines().skip(1).all(line_safe) {
+    // Later lines have only a gutter, so no underline or column depends on
+    // character width. After leading tabs, miette copies the rest verbatim
+    // unless another tab needs a visual column calculation.
+    let continuation_safe = |line: &str| {
+        let text = line.trim_start_matches('\t');
+        line_safe(text) || (!text.is_ascii() && !text.contains(char::is_control))
+    };
+    if li != end_li && !highlighted.lines().skip(1).all(continuation_safe) {
         return None;
     }
 
@@ -767,7 +777,7 @@ fn write_numbered_source_line(
     plan: &FastSnippetPlan<'_>,
     line_no: usize,
     lineno_w: usize,
-    content: &str,
+    mut content: &str,
 ) {
     let glyphs = plan.glyphs;
     let _ = write!(
@@ -798,6 +808,11 @@ fn write_numbered_source_line(
             let _ = write!(out, "{on}{}{off}   ", glyphs.vbar);
         } else {
             out.push_str("    ");
+        }
+        // Each leading tab starts exactly on a tab stop.
+        while let Some(rest) = content.strip_prefix('\t') {
+            push_spaces(out, MIETTE_TAB_WIDTH);
+            content = rest;
         }
     }
     out.push_str(content);
@@ -1354,6 +1369,17 @@ mod tests {
         for (before, block, after) in [
             ("", "{\n}", ""),
             ("", "asset \"x\" {\r\n}", "\r\n"),
+            (
+                "",
+                "asset \"x\" {\n\tchain = \"base\" # €\n\tnative = true\n}",
+                "",
+            ),
+            ("", "{\nπ\n}", " # 🐱東京"),
+            (
+                "before\r\n  ",
+                "x {\r\n\t\t\r\n\t  # café\n\t}",
+                "\r\nafter",
+            ),
             ("\n  ", "use \"x\" {\n\n    a = 1\r\n  }", " # end\n\n"),
             ("café\nprevious\n", "x {\r\n  y\r\n}", "\r\nnext"),
             // The following context grows the gutter from one to two digits.
@@ -1397,12 +1423,36 @@ mod tests {
     }
 
     #[test]
+    fn multiline_end_inside_utf8_after_leading_tabs_matches_miette() {
+        let text = "before\r\n  asset {\r\n\t\t# e\u{301} 東京\r\n\t🐱 }\r\nafter";
+        let src = SourceFile::new(FileId(0), "utf8.hcl", text).expect("source");
+        let start = u32::try_from(text.find("asset").expect("start")).expect("offset");
+        let emoji = text.find('🐱').expect("emoji");
+        let mut env = DiagnosticEnvelope::default();
+        for bytes in 1..='🐱'.len_utf8() {
+            let end = u32::try_from(emoji + bytes).expect("offset");
+            env.push(
+                Diagnostic::new(DiagCode::E1004, "invalid asset").with_span(SourceSpan::new(
+                    FileId(0),
+                    start,
+                    end,
+                )),
+            );
+        }
+        assert_multiline_parity(&src, &env, Layout::Indexed);
+    }
+
+    #[test]
     fn uncertain_multiline_layouts_decline_without_touching_output() {
         for (text, start, end, label) in [
             ("\t{\n}", 1, 4, "tab before start"),
-            ("{\n\tx\n}", 0, 6, "tab"),
-            ("{\nπ\n}", 0, 6, "unicode"),
-            ("{\n}π", 0, 3, "unicode after end"),
+            ("π{\n}", 2, 5, "unicode before start"),
+            ("{\n \tx\n}", 0, 7, "tab after space"),
+            ("{\n\tx\t}", 0, 6, "tab after text"),
+            ("{\nπ\t\n}", 0, 7, "tab after unicode"),
+            ("{\n\tπ\x1b\n}", 0, 8, "escape"),
+            ("{\n\u{85}\n}", 0, 6, "C1 control"),
+            ("{\n}\x7f", 0, 3, "control after end"),
             ("{\n}\nπ", 0, 3, "context"),
             ("{\r}", 0, 3, "bare CR"),
             ("{\r\nx\r\n}", 1, 7, "starts on CR"),
