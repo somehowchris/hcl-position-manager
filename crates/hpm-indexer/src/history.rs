@@ -3603,8 +3603,58 @@ impl<'a> ColdCheckpointPlan<'a> {
     }
 }
 
-/// Materialize a probe input on the first poll of its slot, even if the
-/// dispatcher constructs the entire queue of futures up front.
+/// Slots are numbered over cold checkpoints only. A completed probe admits
+/// one more slot, even when a much earlier probe is still pending.
+struct ColdCheckpointWindow<I> {
+    remaining: I,
+    skipped: BTreeMap<usize, ColdCheckpointTask>,
+    next: usize,
+    admitted: usize,
+}
+
+impl<I: Iterator<Item = ColdCheckpointTask>> ColdCheckpointWindow<I> {
+    const fn new(remaining: I) -> Self {
+        Self {
+            remaining,
+            skipped: BTreeMap::new(),
+            next: 0,
+            admitted: HISTORY_RPC_CONCURRENCY,
+        }
+    }
+
+    fn claim(&mut self, slot: usize) -> Result<ColdCheckpointTask, IndexerError> {
+        // Check before advancing. An unexpected poll must never materialize an
+        // arbitrary prefix of the ledger or consume a different slot's input.
+        if slot >= self.admitted {
+            return Err(IndexerError::InvalidInput(Cow::Borrowed(
+                "cold checkpoint slot outside the active window",
+            )));
+        }
+        // A synchronous completion can move the last active slot ahead of
+        // unpolled siblings. Keep their inputs in the same 16-slot budget.
+        while self.next <= slot {
+            let Some(task) = self.remaining.next() else {
+                break;
+            };
+            let index = self.next;
+            self.next += 1;
+            if index == slot {
+                return Ok(task);
+            }
+            self.skipped.insert(index, task);
+        }
+        self.skipped
+            .remove(&slot)
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "missing cold checkpoint input",
+            )))
+    }
+
+    const fn complete(&mut self) {
+        self.admitted = self.admitted.saturating_add(1);
+    }
+}
+
 async fn run_cold_checkpoint_tasks<T, F>(
     tasks: impl ExactSizeIterator<Item = ColdCheckpointTask> + Send,
     probe: impl Fn(ColdCheckpointTask) -> F + Send + Sync,
@@ -3614,31 +3664,17 @@ where
     F: Future<Output = Result<T, IndexerError>> + Send,
 {
     let count = tasks.len();
-    let mut remaining = tasks.enumerate();
-    let mut skipped = BTreeMap::new();
-    // A fast completion can move the last active slot ahead of unpolled
-    // siblings. Advance in ledger order and save those siblings' inputs.
-    // Every skipped slot is already active, so this stays within the RPC limit.
-    let take = &parking_lot::Mutex::new(move |slot| {
-        if let Some(task) = skipped.remove(&slot) {
-            return Some(task);
-        }
-        for (index, task) in remaining.by_ref() {
-            if index == slot {
-                return Some(task);
-            }
-            skipped.insert(index, task);
-        }
-        None
-    });
+    let window = &parking_lot::Mutex::new(ColdCheckpointWindow::new(tasks));
     let probe = &probe;
     run_bounded_indexed(
         HISTORY_RPC_CONCURRENCY,
         (0..count).map(|slot| async move {
-            let task = take.lock()(slot).ok_or(IndexerError::InvalidInput(Cow::Borrowed(
-                "missing cold checkpoint input",
-            )))?;
-            probe(task).await
+            let task = window.lock().claim(slot)?;
+            // The dispatcher may queue every slot up front. Allocate the
+            // much larger RPC future only when its slot is first polled.
+            let value = Box::pin(probe(task)).await?;
+            window.lock().complete();
+            Ok(value)
         }),
     )
     .await
@@ -4983,6 +5019,138 @@ mod tests {
             } else {
                 assert_eq!(result.unwrap(), (0..64).collect::<Vec<_>>());
             }
+        }
+    }
+
+    #[test]
+    fn checkpoint_window_rejects_unadmitted_or_duplicate_slots_without_advancing() {
+        let fp = WalletLogFootprint::default();
+        let plan = ColdCheckpointPlan {
+            sweep: fp.checkpoint_footprints(),
+            headers: (0..64).map(|b| (checkpoint_header(b), None)).collect(),
+            probe_fingerprint: [7; 32],
+            scan_from: 0,
+        };
+        let mut window = ColdCheckpointWindow::new(plan.into_tasks());
+        let last = HISTORY_RPC_CONCURRENCY - 1;
+        assert!(window.claim(usize::MAX).is_err(), "reject distant slot");
+        assert_eq!(window.remaining.len(), 64);
+        let task = window.claim(last).unwrap();
+        assert_eq!(task.header.block_number, u64::try_from(last).unwrap());
+        let remaining = window.remaining.len();
+        assert!(window.claim(last).is_err(), "reject duplicate slot");
+        assert!(window.claim(last + 1).is_err(), "no completed probe yet");
+        assert_eq!(window.remaining.len(), remaining);
+        drop(task);
+        window.complete();
+        assert_eq!(
+            window.claim(last + 1).unwrap().header.block_number,
+            u64::try_from(last + 1).unwrap()
+        );
+        for slot in (0..last).rev() {
+            assert_eq!(
+                window.claim(slot).unwrap().header.block_number,
+                u64::try_from(slot).unwrap()
+            );
+        }
+        assert!(window.skipped.is_empty(), "all earlier slots were claimed");
+    }
+
+    #[test]
+    fn checkpoint_window_refills_around_a_stalled_first_miss_and_releases_on_cancel() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        // Every other height is warm. The first cold probe remains pending
+        // while several windows of later cold probes complete synchronously.
+        let mut fp = WalletLogFootprint::default();
+        for block in 0..128 {
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                test_addr(block + 1),
+                ProtocolId::Weth,
+                "ERC20.Transfer",
+                None,
+            ));
+        }
+        for cancel in [true, false] {
+            let mut cache = fp.checkpoint_footprints();
+            cache.for_fingerprint(0);
+            let mut plan = ColdCheckpointPlan {
+                sweep: cache.clone(),
+                headers: Vec::new(),
+                probe_fingerprint: [7; 32],
+                scan_from: 0,
+            };
+            for block in 1..128 {
+                if block % 2 == 0 {
+                    cache.for_fingerprint(block);
+                } else {
+                    plan.headers.push((checkpoint_header(block), None));
+                }
+            }
+            drop(cache);
+            let count = plan.headers.len();
+            let cutoff = count - HISTORY_RPC_CONCURRENCY + 1;
+            let started = &AtomicUsize::new(0);
+            let released = &AtomicBool::new(false);
+            let active = &Arc::new(());
+            let mut snapshots = Vec::new();
+            let tasks = plan.into_tasks().inspect(|task| {
+                snapshots.push(Arc::downgrade(&task.footprint));
+                assert!(
+                    snapshots.iter().filter(|s| s.strong_count() != 0).count()
+                        <= HISTORY_RPC_CONCURRENCY,
+                    "too many live input maps"
+                );
+            });
+            let mut job = Box::pin(run_cold_checkpoint_tasks(tasks, |task| async move {
+                let guard = Arc::clone(active);
+                assert!(
+                    Arc::strong_count(active) <= HISTORY_RPC_CONCURRENCY + 1,
+                    "too many live probes"
+                );
+                started.fetch_add(1, Ordering::Relaxed);
+                let block = task.header.block_number;
+                if block == 1 || usize::try_from(block / 2).unwrap() >= cutoff {
+                    std::future::poll_fn(|_| {
+                        if released.load(Ordering::Relaxed) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                assert_eq!(
+                    task.footprint.touched_contracts.len(),
+                    usize::try_from(block + 1).unwrap()
+                );
+                drop(guard);
+                Ok(block)
+            }));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                job.as_mut().poll(&mut cx).is_pending(),
+                "first and final probes held"
+            );
+            assert_eq!(started.load(Ordering::Relaxed), count);
+            assert_eq!(Arc::strong_count(active), HISTORY_RPC_CONCURRENCY + 1);
+            if !cancel {
+                released.store(true, Ordering::Relaxed);
+                let result = job.as_mut().poll(&mut cx);
+                assert!(
+                    matches!(result, Poll::Ready(Ok(rows)) if rows == (1..128).step_by(2).collect::<Vec<_>>()),
+                    "restore cold order"
+                );
+            }
+            drop(job);
+            assert_eq!(Arc::strong_count(active), 1);
+            assert!(
+                snapshots.iter().all(|s| s.strong_count() == 0),
+                "all snapshots released"
+            );
         }
     }
 
