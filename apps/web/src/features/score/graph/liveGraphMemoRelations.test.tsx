@@ -697,6 +697,83 @@ const TEST_PREFS = {
   baseCurrency: "USDC" as const,
 };
 
+test("List defers graph geometry and preserves mixed-cycle reading order across toggles and edits", async () => {
+  await withFakeDom((doc, container) => {
+    let bundleReads = 0;
+    let labelReads = 0;
+    const graph = makeSimpleGraph(
+      ["B", "C", "A"].map((id) => makeSimpleNode(id, 0, 0)),
+      ["AB", "BC", "CB"].map((id) => ({
+        id, from: id[0]!, to: id[1]!, kind: "order", asset: null, amount_display: null,
+        get label() {
+          labelReads++;
+          return id;
+        },
+      })),
+      ["A", "B", "C"],
+    );
+    const observed = {
+      ...graph,
+      get bundles() {
+        bundleReads++;
+        return graph.bundles;
+      },
+    };
+    const root = createRoot(container as unknown as Element);
+    const render = (snapshot: LiveGraphDto) => flushSync(() => {
+      root.render(
+        <PreferencesProvider initial={TEST_PREFS}>
+          <LiveDependencyGraph
+            graph={snapshot}
+            engineMode="wasm"
+            activeNodeId="A"
+            isStale={false}
+            staleErrorLine={null}
+            staleErrorCol={null}
+            initialViewMode="list"
+            onSelectNode={() => {}}
+          />
+        </PreferencesProvider>,
+      );
+    });
+    const find = (id: string) => container.querySelector(`[data-testid="score-graph-${id}"]`);
+    const toggle = (mode: "graph" | "list") => flushSync(() => {
+      find(`view-${mode}`)!.dispatchEvent({ type: "click" });
+    });
+
+    try {
+      render(observed);
+      // Wave ranks put the cycle in C, B order, despite the incoming B, C, A sequence.
+      flushSync(() => {
+        find("node-A")!.dispatchEvent({ type: "keydown", key: "ArrowDown" });
+      });
+      assert.equal(doc.activeElement, find("node-C"));
+      assert.equal(find("node-C")!.getAttribute("aria-current"), "true");
+      assert.equal(bundleReads, 0);
+      assert.equal(labelReads, 0);
+
+      toggle("graph");
+      assert.ok(bundleReads > 0 && labelReads > 0);
+      assert.equal(find("node-C")!.tabIndex, 0);
+      assert.equal(find("bundle-0")!.getAttribute("data-selected"), "true");
+      const firstReads = bundleReads;
+      toggle("list");
+      toggle("graph");
+      assert.equal(bundleReads, firstReads, "unchanged graph should reuse its geometry");
+
+      toggle("list");
+      render(makeSimpleGraph([makeSimpleNode("A", 0, null)], [], []));
+      assert.equal(find("node-A")!.tabIndex, 0);
+      toggle("graph");
+      assert.equal(find("node-C"), null);
+      assert.equal(find("bundle-0"), null);
+      assert.equal(find("node-A")!.getAttribute("aria-current"), "true");
+    } finally {
+      flushSync(() => root.unmount());
+    }
+  });
+});
+
 test("LiveDependencyGraph invalidates local selection after external activeNodeId transitions (A -> local B -> caret B -> caret A)", async () => {
   await withFakeDom((_doc, container) => {
     const graph = makeSimpleGraph(
