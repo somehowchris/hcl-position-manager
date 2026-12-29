@@ -33,7 +33,7 @@ import {
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
-import { createFleetOrder, type IndexedFleetRow } from "./fleetOrder";
+import { createFleetOrder, selectExceptionPreview, type IndexedFleetRow } from "./fleetOrder";
 import { useStableLedger } from "./useStableLedger";
 import { VirtualizedFleetGrid, type LedgerSortKey } from "./VirtualizedFleetGrid";
 import { fetchPortfolioPositions } from "@/lib/api/client";
@@ -55,14 +55,6 @@ type RiskBand = FleetPositionRow["riskBand"];
 const EXCEPTION_TOKEN = "needs:review";
 const SSE_COALESCE_WINDOW_MS = 600;
 const SSE_TRAILING_DEBOUNCE_MS = 220;
-
-const SEVERITY_RANK: Record<RiskBand, number> = {
-  critical: 0,
-  elevated: 1,
-  caution: 2,
-  nominal: 3,
-  unassessed: 4,
-};
 
 const BAND_KEYS: Record<RiskBand, MessageKey> = {
   nominal: "fleet.band.nominal",
@@ -309,20 +301,10 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     [allRows],
   );
 
-  // Count EVERY exception first; the queue only previews the most severe four.
-  const allExceptions = useMemo(
-    () =>
-      allRows
-        .filter(isException)
-        .sort(
-          (a, b) =>
-            SEVERITY_RANK[a.riskBand] - SEVERITY_RANK[b.riskBand] ||
-            (b.gapBps ?? -1) - (a.gapBps ?? -1) ||
-            (b.exitBase ?? -1) - (a.exitBase ?? -1),
-        ),
-    [allRows],
+  const { exceptionTotal, queuePreview } = useMemo(
+    () => selectExceptionPreview(indexedRows),
+    [indexedRows],
   );
-  const queuePreview = allExceptions.slice(0, 4);
 
   const parsedSearch = useMemo(() => parseCommandQuery(search), [search]);
   const labelCollator = useMemo(
@@ -469,7 +451,6 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
     valuation.markBase !== null && valuation.exitBase !== null
       ? `${formatDecimalString(Number((Number(valuation.exitBase) - Number(valuation.markBase)).toFixed(6)).toString(), { locale, signed: true })} ${baseCurrency}`
       : t("fleet.fig.gapUnassessed");
-  const exceptionTotal = allExceptions.length;
   const isExceptionFilter = search.trim().toLowerCase() === EXCEPTION_TOKEN;
   const bandInkClass = (band: RiskBand) =>
     band === "critical"
@@ -498,7 +479,7 @@ export function LedgerWallView({ initialResult }: LedgerWallViewProps) {
             { id: "gap", label: t("fleet.fig.gap"), detail: gapDetail,
               value: valuation.gapBps === null ? "—" : formatBps(valuation.gapBps, locale, { decimals: 1 }) },
             { id: "risk", label: t("fleet.kpiRisk"), value: <bdi dir="ltr">
-              {minHf === null ? "—" : formatDecimalString((minHf / 10000).toFixed(2), { locale })} / {formatInteger(allExceptions.length, locale)}
+              {minHf === null ? "—" : formatDecimalString((minHf / 10000).toFixed(2), { locale })} / {formatInteger(exceptionTotal, locale)}
             </bdi> },
           ]} />
         </div>

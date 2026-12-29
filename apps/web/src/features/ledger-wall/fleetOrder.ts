@@ -11,6 +11,43 @@ export interface IndexedFleetRow {
   readonly isExc: boolean;
 }
 
+const PREVIEW_LIMIT = 4;
+const SEVERITY_RANK: Record<FleetPositionRow["riskBand"], number> = {
+  critical: 0,
+  elevated: 1,
+  caution: 2,
+  nominal: 3,
+  unassessed: 4,
+};
+
+function compareExceptions(a: FleetPositionRow, b: FleetPositionRow): number {
+  return (
+    SEVERITY_RANK[a.riskBand] - SEVERITY_RANK[b.riskBand] ||
+    (b.gapBps ?? -1) - (a.gapBps ?? -1) ||
+    (b.exitBase ?? -1) - (a.exitBase ?? -1)
+  );
+}
+
+/** Count every exception in the snapshot, keeping only the four visible rows in order. */
+export function selectExceptionPreview(entries: readonly IndexedFleetRow[]) {
+  let exceptionTotal = 0;
+  const queuePreview: FleetPositionRow[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (!entry.isExc) continue;
+    exceptionTotal += 1;
+
+    // Insert after equal rows to preserve snapshot order, including at the cutoff.
+    const row = entry.row;
+    let index = queuePreview.length;
+    while (index > 0 && compareExceptions(row, queuePreview[index - 1]!) < 0) index -= 1;
+    if (index === PREVIEW_LIMIT) continue;
+    if (queuePreview.length === PREVIEW_LIMIT) queuePreview.pop();
+    queuePreview.splice(index, 0, row);
+  }
+  return { exceptionTotal, queuePreview };
+}
+
 /**
  * One snapshot and sort setting. Filter in snapshot order for locality and stable ties.
  * A new order starts with just the matches, so sorting or refreshing a narrow search
