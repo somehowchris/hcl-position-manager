@@ -1807,14 +1807,12 @@ impl<'a> DeltaSyncEngine<'a> {
         if eligible.is_empty() {
             return Ok(Vec::new());
         }
-        let (watermarks, persisted_creations) = self
-            .store
-            .load_watermarks_and_creations_after_min(chain, &eligible)?;
-        let creations_by_factory = group_creations_by_factory(&persisted_creations);
-        let mut seed_index = SnapshotSeedIndex::with_query_hint(persisted_creations.len());
+        let scan = self.store.load_factory_watermark_scan(chain, &eligible)?;
+        let creations_by_factory = group_creations_by_factory(&scan.creations);
+        let mut seed_index = SnapshotSeedIndex::with_query_hint(scan.scanned_rows);
         let mut updates: Vec<(Address, u64)> = Vec::with_capacity(eligible.len());
         for factory in eligible {
-            let floor = watermarks.get(&factory).copied().unwrap_or(0);
+            let floor = scan.watermarks.get(&factory).copied().unwrap_or(0);
             let events = creations_by_factory
                 .get(&factory)
                 .map_or(&[][..], Vec::as_slice);
@@ -10237,8 +10235,7 @@ mod seed_index_tests {
         );
     }
 
-    #[test]
-    fn compute_safe_factory_watermark_updates_parity_across_tiny_and_indexed_regimes() {
+    fn watermark_client() -> ErpcClient {
         use hpm_rpc::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
 
         let url = url::Url::parse("http://127.0.0.1:4000/main/evm/1").expect("valid url");
@@ -10248,11 +10245,68 @@ mod seed_index_tests {
             PathValidationMode::RequireErpcChainPath,
         )
         .expect("valid erpc config");
-        let client = ErpcClient::new(cfg).expect("erpc client");
+        ErpcClient::new(cfg).expect("erpc client")
+    }
 
+    #[test]
+    fn compute_safe_factory_watermark_updates_parity_across_tiny_and_indexed_regimes() {
+        let client = watermark_client();
         for (pool_count, v4_creations) in [(6_u32, 2_u32), (48_u32, 12_u32)] {
             assert_safe_watermark_regime(&client, pool_count, v4_creations);
         }
+    }
+
+    #[test]
+    fn filtered_creations_still_count_for_univ4_key_validation() {
+        let chain = Chain::EthereumMainnet;
+        let client = watermark_client();
+        let store = IndexerStore::open_in_memory().unwrap();
+        let engine = DeltaSyncEngine::new(&client, &store, DeltaSyncConfig::default());
+        let mut snapshot = empty_snapshot();
+        let key = UniV4PoolKey {
+            currency0: synthetic_addr(0xe0, 0).into(),
+            currency1: synthetic_addr(0xe1, 0).into(),
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks: Address::ZERO.into(),
+        };
+        snapshot.uni_v4.pool_keys = vec![key; SEED_INDEX_MIN_COLUMN_LEN - 1];
+        snapshot.uni_v4.pool_keys.push(UniV4PoolKey {
+            fee: u32::MAX,
+            ..key
+        });
+        let id = compute_univ4_pool_id(&key).unwrap();
+        let factory = synthetic_addr(0xf4, 1);
+        let watched = [WatchedFactory {
+            address: factory,
+            pool_kind: PoolKindTag::UniV4,
+        }];
+        let check = || {
+            engine.compute_safe_factory_watermark_updates(
+                chain,
+                &snapshot,
+                1_000,
+                &BTreeSet::new(),
+                &watched,
+            )
+        };
+        let event = |log, address| {
+            make_creation_record(999, log, address, PoolKindTag::UniV4, address, Some(id))
+        };
+        store
+            .record_factory_creations(chain, &[event(0, factory)])
+            .unwrap();
+        // A linear probe stops on the first match. Crossing the original scan threshold
+        // must still surface the bad final key, even with just one watched event.
+        assert_eq!(check().unwrap(), [(factory, 1_000)]);
+        let unrelated: Vec<_> = (1..u64::try_from(SEED_INDEX_MIN_QUERIES).unwrap())
+            .map(|log| event(log, synthetic_addr(0xf4, 2)))
+            .collect();
+        store.record_factory_creations(chain, &unrelated).unwrap();
+        assert!(matches!(
+            check(),
+            Err(IndexerError::Overflow("UniV4 fee exceeds uint24"))
+        ));
     }
 
     #[test]

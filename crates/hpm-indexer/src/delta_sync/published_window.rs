@@ -312,15 +312,15 @@ impl DeltaSyncEngine<'_> {
             .iter()
             .map(|watch| watch.address)
             .collect();
-        let (floors, creations) = self
+        let scan = self
             .store
-            .load_watermarks_and_creations_after_min(sync.chain, &factories)?;
-        let mut seed_index = SnapshotSeedIndex::with_query_hint(creations.len());
-        let creations = group_creations_by_factory(&creations);
+            .load_factory_watermark_scan(sync.chain, &factories)?;
+        let mut seed_index = SnapshotSeedIndex::with_query_hint(scan.scanned_rows);
+        let creations = group_creations_by_factory(&scan.creations);
         let end_block = sync.working.header.block_number;
         let mut updates = Vec::with_capacity(factories.len());
         for factory in factories {
-            let floor = floors.get(&factory).copied().unwrap_or(0);
+            let floor = scan.watermarks.get(&factory).copied().unwrap_or(0);
             let events = creations.get(&factory).map_or(&[][..], Vec::as_slice);
             let mut reached = floor;
             let mut advance = |block: u64| -> Result<(), IndexerError> {
