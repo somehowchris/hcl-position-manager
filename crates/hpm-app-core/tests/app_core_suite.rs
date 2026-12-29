@@ -3410,6 +3410,129 @@ fn live_fleet_restores_source_order_for_tied_duplicates_and_preserves_display_ch
 }
 
 #[test]
+fn live_fleet_single_replacement_matches_source_order_totals_and_a_fresh_sort() {
+    for sort_by in [
+        FleetSortBy::RealizableDesc,
+        FleetSortBy::HealthFactorAsc,
+        FleetSortBy::LabelAsc,
+        FleetSortBy::ExitGapDesc,
+    ] {
+        let mut payload = live_fleet_payload();
+        let template = payload.fleet_rows.pop().expect("template");
+        payload.fleet_rows = [i128::MAX, 1, -1, i128::MIN, 5]
+            .into_iter()
+            .enumerate()
+            .map(|(index, amount)| LiveFleetRowInput {
+                id: format!("pos-{index}"),
+                label: format!("Vault {index}"),
+                firn_mark_raw: amount,
+                delta_24h_raw: amount,
+                ..template.clone()
+            })
+            .collect();
+        let filter = AppCommand::UpdateFleetFilter {
+            search_query: String::new(),
+            chain_filter: None,
+            sort_by,
+        };
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let _ = core.dispatch(filter.clone());
+        let _ = hydrate_and_check_parity(&mut core, &payload);
+        for index in [0, 2, 4] {
+            let row = payload.fleet_rows.get_mut(index).expect("position");
+            row.label = format!("A-{index}");
+            row.firn_mark_raw = 99;
+            row.ice_realizable_raw = i128::MAX;
+            row.delta_24h_raw = i128::MIN;
+            row.health_factor_bps = None;
+            row.exit_gap_bps = 10_000;
+            row.needs_attention = true;
+            row.attention_reason = Some(String::from("Review"));
+            row.tone = StatusTone::Saffron;
+            let storage = core.snapshot().fleet.rows.as_ptr();
+            let update = hydrate_and_check_parity(&mut core, &payload);
+            assert!(update.dirty.contains(DirtySlices::FLEET));
+            assert_eq!(core.snapshot().fleet.rows.as_ptr(), storage);
+            let mut cold = AppCore::new(TestHarnessConfig::default());
+            let _ = cold.dispatch(filter.clone());
+            let _ = hydrate_and_check_parity(&mut cold, &payload);
+            assert_eq!(
+                core.snapshot().fleet,
+                cold.snapshot().fleet,
+                "{sort_by:?} row {index}"
+            );
+            let repeat = hydrate_and_check_parity(&mut core, &payload);
+            assert!(!repeat.dirty.contains(DirtySlices::FLEET));
+        }
+    }
+}
+
+#[test]
+fn live_fleet_rebuilds_for_ambiguous_slots_filter_crossings_and_multiple_changes() {
+    let mut payload = live_fleet_payload();
+    let template = payload.fleet_rows.first().expect("template").clone();
+    payload.fleet_rows.push(LiveFleetRowInput {
+        label: String::from("Second"),
+        ..template.clone()
+    });
+    payload.fleet_rows.push(LiveFleetRowInput {
+        id: String::from("other"),
+        ..template
+    });
+    let filter = AppCommand::UpdateFleetFilter {
+        search_query: String::new(),
+        chain_filter: Some(String::from("BASE")),
+        sort_by: FleetSortBy::RealizableDesc,
+    };
+    let mut core = AppCore::new(TestHarnessConfig::default());
+    let _ = core.dispatch(filter.clone());
+    let _ = hydrate_and_check_parity(&mut core, &payload);
+    let mut check = |payload: &LiveSnapshotPayload| {
+        let update = hydrate_and_check_parity(&mut core, payload);
+        assert!(update.dirty.contains(DirtySlices::FLEET));
+        let mut cold = AppCore::new(TestHarnessConfig::default());
+        let _ = cold.dispatch(filter.clone());
+        let _ = hydrate_and_check_parity(&mut cold, payload);
+        assert_eq!(core.snapshot().fleet, cold.snapshot().fleet);
+    };
+    // The changed ID is unique but two unrelated visible rows tie.
+    payload
+        .fleet_rows
+        .last_mut()
+        .expect("other")
+        .ice_realizable_raw = i128::MAX;
+    check(&payload);
+    payload
+        .fleet_rows
+        .get_mut(1)
+        .expect("duplicate")
+        .ice_realizable_raw = 42;
+    check(&payload);
+    payload
+        .fleet_rows
+        .first_mut()
+        .expect("first")
+        .label
+        .push('!');
+    check(&payload);
+    payload.fleet_rows.last_mut().expect("other").chain = String::from("op");
+    check(&payload);
+    payload.fleet_rows.last_mut().expect("other").chain = String::from("base");
+    check(&payload);
+    payload
+        .fleet_rows
+        .first_mut()
+        .expect("first")
+        .needs_attention = true;
+    payload
+        .fleet_rows
+        .last_mut()
+        .expect("other")
+        .attention_reason = Some(String::from("Check"));
+    check(&payload);
+}
+
+#[test]
 fn live_fleet_saga_replacement_only_dirties_changed_transit_displays() {
     let mut core = AppCore::new(TestHarnessConfig::default());
     let mut payload = live_fleet_payload();

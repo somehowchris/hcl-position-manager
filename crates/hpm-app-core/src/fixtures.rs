@@ -1296,6 +1296,64 @@ pub(crate) fn apply_fleet_filter_in_place(
     fleet.sort_by = sort_by;
 }
 
+pub(crate) type FleetPartitions = (Vec<FleetRowView>, Vec<FleetRowView>);
+
+/// Reuse the formatted partitions only when one replacement has an unambiguous slot.
+pub(crate) fn replace_fleet_row(
+    fleet: &mut FleetSlice,
+    hidden: &mut Vec<FleetRowView>,
+    before: &RawFleetRow,
+    after: &RawFleetRow,
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> Option<FleetPartitions> {
+    let visible = |row: &RawFleetRow| {
+        matches_fleet_fields(
+            &row.id,
+            &row.label,
+            &row.protocol,
+            &row.chain,
+            fleet.search_query.trim(),
+            fleet.chain_filter.as_deref(),
+        )
+    };
+    let was_visible = visible(before);
+    if before.id != after.id || was_visible != visible(after) {
+        return None;
+    }
+    let sort_by = fleet.sort_by;
+    let rows = if was_visible {
+        &mut fleet.rows
+    } else {
+        &mut *hidden
+    };
+    // Every sort ends with the ID. Tied rows must therefore be adjacent with
+    // the same ID. Rebuild if a fresh unstable sort could permute any tie, or
+    // if the changed ID does not identify a unique slot in this partition.
+    let mut previous_id = None;
+    let mut slot = None;
+    for (index, row) in rows.iter().enumerate() {
+        if was_visible && previous_id == Some(&row.id) {
+            return None;
+        }
+        previous_id = Some(&row.id);
+        if row.id == before.id && slot.replace(index).is_some() {
+            return None;
+        }
+    }
+    let slot = rows.get_mut(slot?)?;
+    *slot = format_fleet_row_view(
+        after,
+        AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
+        AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy),
+        locale,
+    );
+    if was_visible {
+        sort_fleet_rows(rows, sort_by);
+    }
+    Some((std::mem::take(&mut fleet.rows), std::mem::take(hidden)))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal slice projector taking owned filter, pin, transit, and formatting inputs"
@@ -1309,9 +1367,9 @@ pub(crate) fn project_fleet_slice_partitioned(
     transit: SagaTransitTotals,
     locale: Locale,
     privacy: PrivacyMode,
+    partitions: Option<FleetPartitions>,
 ) -> (FleetSlice, Vec<FleetRowView>) {
-    let needle = search_query.trim();
-    let chain = chain_filter.as_deref();
+    // Recompute even after a single replacement. Saturating sums depend on source order.
     let mut total_mark: i128 = 0;
     let mut total_real: i128 = 0;
     let mut total_delta: i128 = 0;
@@ -1342,20 +1400,26 @@ pub(crate) fn project_fleet_slice_partitioned(
     let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
     let delta_spec = AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy);
 
-    let unfiltered = needle.is_empty() && chain.is_none();
-    let mut rows = Vec::with_capacity(if unfiltered { raw_rows.len() } else { 0 });
-    let mut hidden_rows = Vec::new();
+    let (rows, hidden_rows) = partitions.unwrap_or_else(|| {
+        let needle = search_query.trim();
+        let chain = chain_filter.as_deref();
+        let unfiltered = needle.is_empty() && chain.is_none();
+        let mut rows = Vec::with_capacity(if unfiltered { raw_rows.len() } else { 0 });
+        let mut hidden_rows = Vec::new();
 
-    for row in raw_rows {
-        let view = format_fleet_row_view(row, spec, delta_spec, locale);
-        if unfiltered || matches_fleet_filter_view(&view, needle, chain) {
-            rows.push(view);
-        } else {
-            hidden_rows.push(view);
+        for row in raw_rows {
+            let view = format_fleet_row_view(row, spec, delta_spec, locale);
+            if unfiltered || matches_fleet_filter_view(&view, needle, chain) {
+                rows.push(view);
+            } else {
+                hidden_rows.push(view);
+            }
         }
-    }
 
-    sort_fleet_rows(&mut rows, sort_by);
+        sort_fleet_rows(&mut rows, sort_by);
+
+        (rows, hidden_rows)
+    });
 
     let (in_transit_usdc_display, awaiting_wave1_usdc_display) =
         transit.format_displays(locale, privacy);
@@ -1405,6 +1469,7 @@ pub(crate) fn project_fleet_slice(
         transit,
         locale,
         privacy,
+        None,
     )
     .0
 }
