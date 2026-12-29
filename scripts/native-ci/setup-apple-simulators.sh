@@ -9,7 +9,8 @@
 #                             [--content-size L]
 #                             [--increase-contrast disabled|enabled]
 #                             [--reduce-motion 1|0]
-#                             [--pair-watch]
+#                             [--no-pair-watch]
+#                             [--select-only | --ios-only | --watch-only]
 #                             [--state-dir /tmp/hpm-apple-sim]
 #                             [--shutdown] [--dry-run]
 set -euo pipefail
@@ -21,6 +22,7 @@ CONTENT_SIZE="${HPM_APPLE_CONTENT_SIZE:-L}"
 INCREASE_CONTRAST="${HPM_APPLE_INCREASE_CONTRAST:-disabled}"
 REDUCE_MOTION="${HPM_APPLE_REDUCE_MOTION:-1}"
 PAIR_WATCH=1
+PHASE="all"
 DRY_RUN=0
 SHUTDOWN_ONLY=0
 STATE_DIR="${HPM_APPLE_SIM_STATE_DIR:-/tmp/hpm-apple-sim}"
@@ -37,6 +39,9 @@ Options:
   --increase-contrast <MODE>   enabled|disabled (default: disabled)
   --reduce-motion <0|1>        Deterministic Reduce Motion toggle (default: 1)
   --no-pair-watch              Skip watchOS companion simulator pairing
+  --select-only                Select & pair UDIDs and export env/state without booting any simulator
+  --ios-only                   Boot and configure only the iOS Simulator (leaves watchOS shutdown)
+  --watch-only                 Boot and configure only the watchOS companion Simulator
   --state-dir <DIR>            Directory for simulator state metadata (default: /tmp/hpm-apple-sim)
   --shutdown                   Shut down simulators recorded in state-dir
   --dry-run                    Validate arguments & print deterministic simctl plan without booting
@@ -65,6 +70,9 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "ERROR: --reduce-motion requires a value" >&2; exit 2; }
       REDUCE_MOTION="$2"; shift 2 ;;
     --no-pair-watch) PAIR_WATCH=0; shift ;;
+    --select-only) PHASE="select-only"; shift ;;
+    --ios-only) PHASE="ios-only"; shift ;;
+    --watch-only) PHASE="watch-only"; shift ;;
     --state-dir)
       [[ $# -ge 2 ]] || { echo "ERROR: --state-dir requires a value" >&2; exit 2; }
       STATE_DIR="$2"; shift 2 ;;
@@ -118,6 +126,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   cat <<EOF
 [dry-run] Apple Simulator deterministic configuration plan:
   host_os: $(uname -s)
+  phase: ${PHASE}
   ios_device_preferred: ${IOS_DEVICE_PREFERRED}
   watch_device_preferred: ${WATCH_DEVICE_PREFERRED}
   pair_watch: ${PAIR_WATCH}
@@ -156,7 +165,6 @@ if ! command -v xcrun >/dev/null 2>&1 || ! xcrun simctl help >/dev/null 2>&1; th
 fi
 
 mkdir -p "${STATE_DIR}"
-: > "${STATE_DIR}/apple-simulators.env"
 
 export_env_var() {
   local key="$1"
@@ -168,11 +176,30 @@ export_env_var() {
   fi
 }
 
-# Pick best available iOS & watchOS simulator UDIDs deterministically using python3 stdlib.
-DEVICES_JSON="${STATE_DIR}/simctl-devices.json"
-xcrun simctl list devices available -j > "${DEVICES_JSON}"
+REUSED_STATE=0
+if [[ "${PHASE}" == "ios-only" || "${PHASE}" == "watch-only" ]] && [[ -f "${STATE_DIR}/apple-simulators.env" ]]; then
+  # shellcheck disable=SC1091
+  source "${STATE_DIR}/apple-simulators.env"
+  IOS_UDID="${HPM_IOS_SIM_UDID:-}"
+  IOS_NAME="${HPM_IOS_SIM_NAME:-}"
+  IOS_RUNTIME="${HPM_IOS_SIM_RUNTIME:-}"
+  WATCH_UDID="${HPM_WATCH_SIM_UDID:-}"
+  WATCH_NAME="${HPM_WATCH_SIM_NAME:-}"
+  WATCH_RUNTIME="${HPM_WATCH_SIM_RUNTIME:-}"
+  WATCH_PAIRED="${HPM_WATCH_SIM_PAIRED:-false}"
+  if [[ -n "${IOS_UDID}" ]]; then
+    REUSED_STATE=1
+  fi
+fi
 
-SELECTION="$(python3 - "${DEVICES_JSON}" "${IOS_DEVICE_PREFERRED}" "${WATCH_DEVICE_PREFERRED}" <<'PYEOF'
+if [[ "${REUSED_STATE}" -eq 0 ]]; then
+  : > "${STATE_DIR}/apple-simulators.env"
+
+  # Pick best available iOS & watchOS simulator UDIDs deterministically using python3 stdlib.
+  DEVICES_JSON="${STATE_DIR}/simctl-devices.json"
+  xcrun simctl list devices available -j > "${DEVICES_JSON}"
+
+  SELECTION="$(python3 - "${DEVICES_JSON}" "${IOS_DEVICE_PREFERRED}" "${WATCH_DEVICE_PREFERRED}" <<'PYEOF'
 import json, sys
 
 devices_path, ios_pref, watch_pref = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -211,31 +238,30 @@ for field in (ios_udid, ios_name, ios_rt, watch_udid, watch_name, watch_rt, "_")
 PYEOF
 )"
 
-{
-  IFS= read -r IOS_UDID
-  IFS= read -r IOS_NAME
-  IFS= read -r IOS_RUNTIME
-  IFS= read -r WATCH_UDID
-  IFS= read -r WATCH_NAME
-  IFS= read -r WATCH_RUNTIME
-} <<< "${SELECTION}"
+  {
+    IFS= read -r IOS_UDID
+    IFS= read -r IOS_NAME
+    IFS= read -r IOS_RUNTIME
+    IFS= read -r WATCH_UDID
+    IFS= read -r WATCH_NAME
+    IFS= read -r WATCH_RUNTIME
+  } <<< "${SELECTION}"
 
-if [[ -z "${IOS_UDID}" ]]; then
-  echo "ERROR: No available iOS Simulator runtime/device found on this macOS runner." >&2
-  exit 1
-fi
+  if [[ -z "${IOS_UDID}" ]]; then
+    echo "ERROR: No available iOS Simulator runtime/device found on this macOS runner." >&2
+    exit 1
+  fi
 
-echo "Selected iOS Simulator: ${IOS_NAME} (${IOS_UDID}, ${IOS_RUNTIME})"
+  echo "Selected iOS Simulator: ${IOS_NAME} (${IOS_UDID}, ${IOS_RUNTIME})"
 
-WATCH_PAIRED=false
-BOOT_WATCH=0
-if [[ "${PAIR_WATCH}" -eq 1 ]] && [[ -n "${WATCH_UDID}" ]]; then
-  echo "Selected watchOS Simulator: ${WATCH_NAME} (${WATCH_UDID}, ${WATCH_RUNTIME})"
-  if xcrun simctl pair "${WATCH_UDID}" "${IOS_UDID}" 2>/dev/null; then
-    WATCH_PAIRED=true
-  else
-    # Already paired or active pair exists — check pairs list
-    if xcrun simctl list pairs -j | python3 -c '
+  WATCH_PAIRED=false
+  if [[ "${PAIR_WATCH}" -eq 1 ]] && [[ -n "${WATCH_UDID}" ]]; then
+    echo "Selected watchOS Simulator: ${WATCH_NAME} (${WATCH_UDID}, ${WATCH_RUNTIME})"
+    if xcrun simctl pair "${WATCH_UDID}" "${IOS_UDID}" 2>/dev/null; then
+      WATCH_PAIRED=true
+    else
+      # Already paired or active pair exists — check pairs list
+      if xcrun simctl list pairs -j | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 watch_id, ios_id = sys.argv[1], sys.argv[2]
@@ -244,81 +270,44 @@ for pair in data.get("pairs", {}).values():
         sys.exit(0)
 sys.exit(1)
 ' "${WATCH_UDID}" "${IOS_UDID}"; then
-      WATCH_PAIRED=true
-    else
-      echo "WARN: Could not pair watchOS simulator ${WATCH_UDID} with ${IOS_UDID}; booting standalone watch simulator." >&2
+        WATCH_PAIRED=true
+      else
+        echo "WARN: Could not pair watchOS simulator ${WATCH_UDID} with ${IOS_UDID}; booting standalone watch simulator." >&2
+      fi
     fi
+  else
+    echo "NOTICE: watchOS simulator runtime unavailable or pairing disabled; continuing with iOS simulator only."
   fi
-  BOOT_WATCH=1
-else
-  echo "NOTICE: watchOS simulator runtime unavailable or pairing disabled; continuing with iOS simulator only."
-fi
 
-# Kick off both iOS and watchOS boots before blocking on bootstatus so cold simulator boots overlap.
-xcrun simctl boot "${IOS_UDID}" 2>/dev/null || true
-if [[ "${BOOT_WATCH}" -eq 1 ]]; then
-  xcrun simctl boot "${WATCH_UDID}" 2>/dev/null || true
-fi
+  export_env_var "HPM_IOS_SIM_UDID" "${IOS_UDID}"
+  export_env_var "HPM_IOS_SIM_NAME" "${IOS_NAME}"
+  export_env_var "HPM_IOS_SIM_RUNTIME" "${IOS_RUNTIME}"
+  export_env_var "HPM_WATCH_SIM_UDID" "${WATCH_UDID}"
+  export_env_var "HPM_WATCH_SIM_NAME" "${WATCH_NAME}"
+  export_env_var "HPM_WATCH_SIM_RUNTIME" "${WATCH_RUNTIME}"
+  export_env_var "HPM_WATCH_SIM_PAIRED" "${WATCH_PAIRED}"
+  export_env_var "HPM_APPLE_APPEARANCE" "${APPEARANCE}"
+  export_env_var "HPM_APPLE_CONTENT_SIZE" "${CONTENT_SIZE}"
+  HPM_CONTRAST_MODE="standard"
+  [[ "${INCREASE_CONTRAST}" == "enabled" ]] && HPM_CONTRAST_MODE="more"
+  HPM_DYN_TYPE="default"
+  case "${CONTENT_SIZE}" in
+    XS|extra-small) HPM_DYN_TYPE="xSmall" ;;
+    L|large) HPM_DYN_TYPE="default" ;;
+    AX1|AX2|AX3|AX4|AX5) HPM_DYN_TYPE="${CONTENT_SIZE}" ;;
+    *) HPM_DYN_TYPE="${CONTENT_SIZE}" ;;
+  esac
+  # ADR-031 §5 & SPEC-16 §7.1 shared hpm-app-core::test_hooks::TestHarnessConfig env contract
+  export_env_var "HPM_TEST_FROZEN_CLOCK_MS" "1768470060000"
+  export_env_var "HPM_TEST_DISABLE_MOTION" "${REDUCE_MOTION}"
+  export_env_var "HPM_TEST_THEME" "${APPEARANCE}"
+  export_env_var "HPM_TEST_CONTRAST" "${HPM_CONTRAST_MODE}"
+  export_env_var "HPM_TEST_CVD" "off"
+  export_env_var "HPM_TEST_LOCALE" "en-US"
+  export_env_var "HPM_TEST_DYNAMIC_TYPE" "${HPM_DYN_TYPE}"
+  export_env_var "HPM_TEST_FIXTURE_MODE" "1"
 
-xcrun simctl bootstatus "${IOS_UDID}" -b
-
-# Freeze iOS status bar for pixel-stable visual snapshots (Apple canonical 9:41, 100% battery, full signal)
-xcrun simctl status_bar "${IOS_UDID}" override \
-  --time "9:41" \
-  --dataNetwork wifi \
-  --wifiMode active \
-  --wifiBars 3 \
-  --cellularMode active \
-  --cellularBars 4 \
-  --operatorName "" \
-  --batteryState charged \
-  --batteryLevel 100
-
-# Deterministic appearance, contrast, Dynamic Type, Reduce Motion, and keyboard banners
-xcrun simctl ui "${IOS_UDID}" appearance "${APPEARANCE}" || true
-xcrun simctl ui "${IOS_UDID}" increase_contrast "${INCREASE_CONTRAST}" || true
-xcrun simctl ui "${IOS_UDID}" content_size "${SIMCTL_CONTENT_SIZE}" || true
-xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Accessibility ReduceMotionEnabled -int "${REDUCE_MOTION}" || true
-xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences KeyboardAutocorrection -bool NO || true
-xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences KeyboardPrediction -bool NO || true
-xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences DidShowContinuousPathIntroduction -bool YES || true
-
-if [[ "${BOOT_WATCH}" -eq 1 ]]; then
-  xcrun simctl bootstatus "${WATCH_UDID}" -b || true
-  xcrun simctl status_bar "${WATCH_UDID}" override \
-    --time "9:41" \
-    --batteryState charged \
-    --batteryLevel 100 2>/dev/null || true
-fi
-
-export_env_var "HPM_IOS_SIM_UDID" "${IOS_UDID}"
-export_env_var "HPM_IOS_SIM_NAME" "${IOS_NAME}"
-export_env_var "HPM_IOS_SIM_RUNTIME" "${IOS_RUNTIME}"
-export_env_var "HPM_WATCH_SIM_UDID" "${WATCH_UDID}"
-export_env_var "HPM_WATCH_SIM_NAME" "${WATCH_NAME}"
-export_env_var "HPM_WATCH_SIM_PAIRED" "${WATCH_PAIRED}"
-export_env_var "HPM_APPLE_APPEARANCE" "${APPEARANCE}"
-export_env_var "HPM_APPLE_CONTENT_SIZE" "${CONTENT_SIZE}"
-HPM_CONTRAST_MODE="standard"
-[[ "${INCREASE_CONTRAST}" == "enabled" ]] && HPM_CONTRAST_MODE="more"
-HPM_DYN_TYPE="default"
-case "${CONTENT_SIZE}" in
-  XS|extra-small) HPM_DYN_TYPE="xSmall" ;;
-  L|large) HPM_DYN_TYPE="default" ;;
-  AX1|AX2|AX3|AX4|AX5) HPM_DYN_TYPE="${CONTENT_SIZE}" ;;
-  *) HPM_DYN_TYPE="${CONTENT_SIZE}" ;;
-esac
-# ADR-031 §5 & SPEC-16 §7.1 shared hpm-app-core::test_hooks::TestHarnessConfig env contract
-export_env_var "HPM_TEST_FROZEN_CLOCK_MS" "1768470060000"
-export_env_var "HPM_TEST_DISABLE_MOTION" "${REDUCE_MOTION}"
-export_env_var "HPM_TEST_THEME" "${APPEARANCE}"
-export_env_var "HPM_TEST_CONTRAST" "${HPM_CONTRAST_MODE}"
-export_env_var "HPM_TEST_CVD" "off"
-export_env_var "HPM_TEST_LOCALE" "en-US"
-export_env_var "HPM_TEST_DYNAMIC_TYPE" "${HPM_DYN_TYPE}"
-export_env_var "HPM_TEST_FIXTURE_MODE" "1"
-
-python3 - "${STATE_DIR}/apple-simulators.json" "${IOS_UDID}" "${IOS_NAME}" "${IOS_RUNTIME}" "${WATCH_UDID}" "${WATCH_NAME}" "${WATCH_RUNTIME}" "${WATCH_PAIRED}" "${APPEARANCE}" "${CONTENT_SIZE}" <<'PYEOF'
+  python3 - "${STATE_DIR}/apple-simulators.json" "${IOS_UDID}" "${IOS_NAME}" "${IOS_RUNTIME}" "${WATCH_UDID}" "${WATCH_NAME}" "${WATCH_RUNTIME}" "${WATCH_PAIRED}" "${APPEARANCE}" "${CONTENT_SIZE}" <<'PYEOF'
 import json, sys
 out, ios_u, ios_n, ios_rt, w_u, w_n, w_rt, paired, app, cs = sys.argv[1:]
 payload = {
@@ -332,5 +321,61 @@ with open(out, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2)
     fh.write("\n")
 PYEOF
+fi
 
-echo "Apple simulator bootstrap complete: iOS=${IOS_NAME} (${IOS_UDID}), watchOS=${WATCH_NAME:-none} (paired=${WATCH_PAIRED})."
+if [[ "${PHASE}" == "select-only" ]]; then
+  echo "Apple simulator selection complete (zero simulators booted): iOS=${IOS_NAME} (${IOS_UDID}), watchOS=${WATCH_NAME:-none} (paired=${WATCH_PAIRED})."
+  exit 0
+fi
+
+BOOT_IOS=0
+BOOT_WATCH=0
+if [[ "${PHASE}" == "all" || "${PHASE}" == "ios-only" ]]; then
+  BOOT_IOS=1
+fi
+if [[ "${PHASE}" == "all" || "${PHASE}" == "watch-only" ]] && [[ "${PAIR_WATCH}" -eq 1 ]] && [[ -n "${WATCH_UDID}" ]]; then
+  BOOT_WATCH=1
+fi
+
+# Kick off requested boots before blocking on bootstatus so dual boots overlap when PHASE=all.
+if [[ "${BOOT_IOS}" -eq 1 ]]; then
+  xcrun simctl boot "${IOS_UDID}" 2>/dev/null || true
+fi
+if [[ "${BOOT_WATCH}" -eq 1 ]]; then
+  xcrun simctl boot "${WATCH_UDID}" 2>/dev/null || true
+fi
+
+if [[ "${BOOT_IOS}" -eq 1 ]]; then
+  xcrun simctl bootstatus "${IOS_UDID}" -b
+
+  # Freeze iOS status bar for pixel-stable visual snapshots (Apple canonical 9:41, 100% battery, full signal)
+  xcrun simctl status_bar "${IOS_UDID}" override \
+    --time "9:41" \
+    --dataNetwork wifi \
+    --wifiMode active \
+    --wifiBars 3 \
+    --cellularMode active \
+    --cellularBars 4 \
+    --operatorName "" \
+    --batteryState charged \
+    --batteryLevel 100
+
+  # Deterministic appearance, contrast, Dynamic Type, Reduce Motion, and keyboard banners
+  xcrun simctl ui "${IOS_UDID}" appearance "${APPEARANCE}" || true
+  xcrun simctl ui "${IOS_UDID}" increase_contrast "${INCREASE_CONTRAST}" || true
+  xcrun simctl ui "${IOS_UDID}" content_size "${SIMCTL_CONTENT_SIZE}" || true
+  xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Accessibility ReduceMotionEnabled -int "${REDUCE_MOTION}" || true
+  xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences KeyboardAutocorrection -bool NO || true
+  xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences KeyboardPrediction -bool NO || true
+  xcrun simctl spawn "${IOS_UDID}" defaults write com.apple.Preferences DidShowContinuousPathIntroduction -bool YES || true
+fi
+
+if [[ "${BOOT_WATCH}" -eq 1 ]]; then
+  xcrun simctl bootstatus "${WATCH_UDID}" -b || true
+  xcrun simctl status_bar "${WATCH_UDID}" override \
+    --time "9:41" \
+    --batteryState charged \
+    --batteryLevel 100 2>/dev/null || true
+fi
+
+echo "Apple simulator bootstrap complete (phase=${PHASE}): iOS=${IOS_NAME} (${IOS_UDID}), watchOS=${WATCH_NAME:-none} (paired=${WATCH_PAIRED})."
