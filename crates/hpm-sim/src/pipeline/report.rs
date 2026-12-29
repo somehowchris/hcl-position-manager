@@ -209,8 +209,9 @@ fn evaluate_custody_base_values(
     // M14 defense-in-depth: ANY non-zero outbound ERC-20 transfer from a managed custody account
     // whose token lacks a price MUST also trigger `E5010-UNPRICED`, even on non-standard tokens
     // whose `balanceOf` returns 0.
+    let custody = FastAddressSet::from_btree(custody_accounts);
     for xfer in erc20_transfers {
-        if !xfer.amount.is_zero() && custody_accounts.contains(&xfer.from) {
+        if !xfer.amount.is_zero() && custody.contains(xfer.from) {
             let asset = AssetId::erc20(bundle.chain, xfer.token);
             if asset != req.base_currency && !req.asset_prices.contains_key(&asset) {
                 unpriced_set.insert(asset);
@@ -674,8 +675,8 @@ fn extract_abi_address_arg(input: &[u8], word_index: usize) -> Option<Address> {
 
 fn collect_custody_approval_frame_queries(
     call_frames: &[CallFrame],
-    custody_accounts: &BTreeSet<Address>,
-    reconciled: &BTreeMap<TrackedAllowanceQuery, (U256, U256)>,
+    custody: &FastAddressSet<'_>,
+    pre_allowances: &BTreeMap<TrackedAllowanceQuery, U256>,
     untracked_custody: &mut BTreeMap<TrackedAllowanceQuery, Option<U256>>,
 ) {
     const ERC20_APPROVE_SEL: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
@@ -691,7 +692,7 @@ fn collect_custody_approval_frame_queries(
             continue;
         };
         let maybe_triple = if sel == ERC20_APPROVE_SEL || sel == ERC20_INCREASE_ALLOWANCE_SEL {
-            if custody_accounts.contains(&frame.caller) {
+            if custody.contains(frame.caller) {
                 extract_abi_address_arg(frame.input.as_ref(), 0).map(|spender| {
                     TrackedAllowanceQuery {
                         owner: frame.caller,
@@ -707,7 +708,7 @@ fn collect_custody_approval_frame_queries(
                 extract_abi_address_arg(frame.input.as_ref(), 0),
                 extract_abi_address_arg(frame.input.as_ref(), 1),
             ) {
-                (Some(owner), Some(spender)) if custody_accounts.contains(&owner) => {
+                (Some(owner), Some(spender)) if custody.contains(owner) => {
                     Some(TrackedAllowanceQuery {
                         owner,
                         token: frame.target,
@@ -720,11 +721,72 @@ fn collect_custody_approval_frame_queries(
             None
         };
         if let Some(q) = maybe_triple
-            && !reconciled.contains_key(&q)
+            && !pre_allowances.contains_key(&q)
         {
             untracked_custody.entry(q).or_insert(None);
         }
     }
+}
+
+#[inline]
+fn push_approval_delta_if_active(
+    chain: Chain,
+    q: TrackedAllowanceQuery,
+    before: U256,
+    after: U256,
+    deltas: &mut Vec<ApprovalDeltaDto>,
+    next_values: &mut Vec<U256>,
+) {
+    if before != after || !after.is_zero() {
+        deltas.push(ApprovalDeltaDto {
+            token: AssetId::erc20(chain, q.token),
+            owner: q.owner,
+            spender: q.spender,
+            previous_raw: format_u256_decimal(before),
+            next_raw: format_u256_decimal(after),
+        });
+        next_values.push(after);
+    }
+}
+
+/// Emits `(deltas, next_values)` in canonical ascending [`TrackedAllowanceQuery`] order via a
+/// zero-allocation lockstep merge over `pre_allowances`, `post_allowances`, and the disjoint
+/// `extra` (untracked) approvals map.
+fn emit_approval_deltas_lockstep(
+    chain: Chain,
+    pre_allowances: &BTreeMap<TrackedAllowanceQuery, U256>,
+    post_allowances: &BTreeMap<TrackedAllowanceQuery, U256>,
+    extra: BTreeMap<TrackedAllowanceQuery, (U256, U256)>,
+) -> (Vec<ApprovalDeltaDto>, Vec<U256>) {
+    let mut deltas = Vec::new();
+    let mut next_values = Vec::new();
+    let mut post_it = post_allowances.iter().peekable();
+    let mut extra_it = extra.into_iter().peekable();
+
+    for (&q, &before) in pre_allowances {
+        while extra_it.peek().is_some_and(|&(ek, _)| ek < q) {
+            if let Some((ek, (eb, ea))) = extra_it.next() {
+                push_approval_delta_if_active(chain, ek, eb, ea, &mut deltas, &mut next_values);
+            }
+        }
+        while post_it.peek().is_some_and(|&(pk, _)| *pk < q) {
+            let _ = post_it.next();
+        }
+        let after = match post_it.peek() {
+            Some(&(&pk, &pv)) if pk == q => {
+                let _ = post_it.next();
+                pv
+            }
+            _ => U256::ZERO,
+        };
+        push_approval_delta_if_active(chain, q, before, after, &mut deltas, &mut next_values);
+    }
+
+    for (ek, (eb, ea)) in extra_it {
+        push_approval_delta_if_active(chain, ek, eb, ea, &mut deltas, &mut next_values);
+    }
+
+    (deltas, next_values)
 }
 
 #[expect(
@@ -742,30 +804,21 @@ fn reconcile_approval_deltas(
     committed_approvals: &[crate::decode::DecodedErc20Approval],
     call_frames: &[CallFrame],
 ) -> ReconciledApprovals {
-    let mut reconciled: BTreeMap<TrackedAllowanceQuery, (U256, U256)> = BTreeMap::new();
+    let custody = FastAddressSet::from_btree(custody_accounts);
     let mut failures: Vec<AllowanceFailure> = Vec::new();
-    for (&q, &before) in &observed.pre.allowances {
-        let after = observed
-            .post
-            .allowances
-            .get(&q)
-            .copied()
-            .unwrap_or(U256::ZERO);
-        reconciled.insert(q, (before, after));
-    }
-
     let mut untracked_custody: BTreeMap<TrackedAllowanceQuery, Option<U256>> = BTreeMap::new();
     let mut untracked_third_party: BTreeMap<TrackedAllowanceQuery, U256> = BTreeMap::new();
+
     for ev in committed_approvals {
         let q = TrackedAllowanceQuery {
             owner: ev.owner,
             token: ev.token,
             spender: ev.spender,
         };
-        if reconciled.contains_key(&q) {
+        if observed.pre.allowances.contains_key(&q) {
             continue;
         }
-        if custody_accounts.contains(&q.owner) {
+        if custody.contains(q.owner) {
             untracked_custody.insert(q, Some(ev.amount));
         } else {
             untracked_third_party.insert(q, ev.amount);
@@ -773,10 +826,12 @@ fn reconcile_approval_deltas(
     }
     collect_custody_approval_frame_queries(
         call_frames,
-        custody_accounts,
-        &reconciled,
+        &custody,
+        &observed.pre.allowances,
         &mut untracked_custody,
     );
+
+    let mut extra: BTreeMap<TrackedAllowanceQuery, (U256, U256)> = BTreeMap::new();
 
     // Fail closed for every custody `(owner, token, spender)` triple: NEVER trust a reverting or
     // malformed `allowance()` call (always record a blocking `allowance_failure`, while also
@@ -792,12 +847,12 @@ fn reconcile_approval_deltas(
         let post_q = static_view_u256(post_session, q.token, &calldata);
         match (pre_q, post_q) {
             (Ok(before), Ok(after)) => {
-                reconciled.insert(q, (before, after));
+                extra.insert(q, (before, after));
             }
             (Err(pre_err), _) => {
                 failures.push((q.owner, q.token, q.spender, format!("pre-state: {pre_err}")));
                 if let Some(logged_amount) = last_logged {
-                    reconciled.insert(q, (U256::ZERO, logged_amount));
+                    extra.insert(q, (U256::ZERO, logged_amount));
                 }
             }
             (Ok(before), Err(post_err)) => {
@@ -808,7 +863,7 @@ fn reconcile_approval_deltas(
                     format!("post-state: {post_err}"),
                 ));
                 if let Some(logged_amount) = last_logged {
-                    reconciled.insert(q, (before, logged_amount));
+                    extra.insert(q, (before, logged_amount));
                 }
             }
         }
@@ -820,28 +875,155 @@ fn reconcile_approval_deltas(
             .observe_pre_erc20_allowance(post_session.chain_sim(), block_hash, q, l0_cache)
             .unwrap_or(U256::ZERO);
         let after = static_view_u256(post_session, q.token, &calldata).unwrap_or(last_logged);
-        reconciled.insert(q, (before, after));
+        extra.insert(q, (before, after));
     }
 
-    let mut deltas = Vec::new();
-    let mut next_values = Vec::new();
-    for (q, (before, after)) in reconciled {
-        if before != after || !after.is_zero() {
-            deltas.push(ApprovalDeltaDto {
-                token: AssetId::erc20(chain, q.token),
-                owner: q.owner,
-                spender: q.spender,
-                previous_raw: format_u256_decimal(before),
-                next_raw: format_u256_decimal(after),
-            });
-            next_values.push(after);
-        }
-    }
+    let (deltas, next_values) = emit_approval_deltas_lockstep(
+        chain,
+        &observed.pre.allowances,
+        &observed.post.allowances,
+        extra,
+    );
     ReconciledApprovals {
         deltas,
         next_values,
         failures,
     }
+}
+
+/// Zero-allocation stack-array sparse reconciliation for `transfers.len() <= 8`
+/// (each transfer touches at most 2 distinct `(account, token)` keys -> `<= 16` slots).
+fn build_reconciliations_sparse_small(
+    chain: Chain,
+    pre_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
+    post_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
+    transfers: &[DecodedErc20Transfer],
+) -> Vec<BalanceReconciliationEntry> {
+    const EMPTY_ENTRY: (TrackedBalanceQuery, U256, U256, U256) = (
+        TrackedBalanceQuery {
+            account: Address::ZERO,
+            token: Address::ZERO,
+        },
+        U256::ZERO,
+        U256::ZERO,
+        U256::ZERO,
+    );
+    let mut buf = [EMPTY_ENTRY; 16];
+    let mut len: usize = 0;
+
+    for xfer in transfers {
+        let to_key = TrackedBalanceQuery {
+            account: xfer.to,
+            token: xfer.token,
+        };
+        if let Some(&pre) = pre_erc20.get(&to_key) {
+            let mut found = false;
+            if let Some(active) = buf.get_mut(..len) {
+                for slot in active {
+                    if slot.0 == to_key {
+                        slot.2 = slot.2.saturating_add(xfer.amount);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found && let Some(slot) = buf.get_mut(len) {
+                *slot = (to_key, pre, xfer.amount, U256::ZERO);
+                len = len.saturating_add(1);
+            }
+        }
+
+        let from_key = TrackedBalanceQuery {
+            account: xfer.from,
+            token: xfer.token,
+        };
+        if let Some(&pre) = pre_erc20.get(&from_key) {
+            let mut found = false;
+            if let Some(active) = buf.get_mut(..len) {
+                for slot in active {
+                    if slot.0 == from_key {
+                        slot.3 = slot.3.saturating_add(xfer.amount);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found && let Some(slot) = buf.get_mut(len) {
+                *slot = (from_key, pre, U256::ZERO, xfer.amount);
+                len = len.saturating_add(1);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(active) = buf.get_mut(..len) {
+        active.sort_unstable_by_key(|&(q, _, _, _)| q);
+        for &(q, pre, l_in, l_out) in active.iter() {
+            if l_in > l_out {
+                let post = post_erc20.get(&q).copied().unwrap_or(U256::ZERO);
+                out.push(BalanceReconciliationEntry {
+                    account: q.account,
+                    asset: AssetId::erc20(chain, q.token),
+                    logged_net_in: l_in.saturating_sub(l_out),
+                    actual_net_in: post.saturating_sub(pre),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Sparse-transfer fast path when `transfers.len() * 4 < pre_erc20.len()`: probes `pre_erc20`
+/// directly for only the endpoints touched by `transfers`, avoiding allocating and pre-populating
+/// a `HashMap` over all `pre_erc20.len()` tracked balances.
+fn build_reconciliations_sparse(
+    chain: Chain,
+    pre_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
+    post_erc20: &BTreeMap<TrackedBalanceQuery, U256>,
+    transfers: &[DecodedErc20Transfer],
+) -> Vec<BalanceReconciliationEntry> {
+    if transfers.len() <= 8 {
+        return build_reconciliations_sparse_small(chain, pre_erc20, post_erc20, transfers);
+    }
+
+    let mut matched: BTreeMap<TrackedBalanceQuery, (U256, U256, U256)> = BTreeMap::new();
+    for xfer in transfers {
+        let to_key = TrackedBalanceQuery {
+            account: xfer.to,
+            token: xfer.token,
+        };
+        if let Some(&pre) = pre_erc20.get(&to_key) {
+            let entry = matched
+                .entry(to_key)
+                .or_insert((pre, U256::ZERO, U256::ZERO));
+            entry.1 = entry.1.saturating_add(xfer.amount);
+        }
+
+        let from_key = TrackedBalanceQuery {
+            account: xfer.from,
+            token: xfer.token,
+        };
+        if let Some(&pre) = pre_erc20.get(&from_key) {
+            let entry = matched
+                .entry(from_key)
+                .or_insert((pre, U256::ZERO, U256::ZERO));
+            entry.2 = entry.2.saturating_add(xfer.amount);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (q, (pre, l_in, l_out)) in matched {
+        if l_in > l_out {
+            let post = post_erc20.get(&q).copied().unwrap_or(U256::ZERO);
+            out.push(BalanceReconciliationEntry {
+                account: q.account,
+                asset: AssetId::erc20(chain, q.token),
+                logged_net_in: l_in.saturating_sub(l_out),
+                actual_net_in: post.saturating_sub(pre),
+            });
+        }
+    }
+    out
 }
 
 fn build_reconciliations_inline(
@@ -918,6 +1100,9 @@ fn build_reconciliations(
     let tracked_len = pre_erc20.len();
     if tracked_len <= 8 {
         return build_reconciliations_inline(chain, pre_erc20, post_erc20, transfers);
+    }
+    if transfers.len().saturating_mul(4) < tracked_len {
+        return build_reconciliations_sparse(chain, pre_erc20, post_erc20, transfers);
     }
 
     let mut logged_totals: HashMap<TrackedBalanceQuery, (U256, U256)> =
@@ -1448,12 +1633,13 @@ mod report_fast_path_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use alloy_primitives::{Address, U256};
-    use hpm_domain::{AssetId, Chain, TokenDeltaDto};
+    use hpm_domain::{ApprovalDeltaDto, AssetId, Chain, TokenDeltaDto};
 
     use super::{
-        AssetBasePrice, BalanceReconciliationEntry, TrackedBalanceQuery, build_reconciliations,
-        build_token_deltas, compute_portfolio_base_u128, format_u128_decimal, format_u256_decimal,
-        format_u256_diff, format_u256_diff_with_suffix,
+        AssetBasePrice, BalanceReconciliationEntry, TrackedAllowanceQuery, TrackedBalanceQuery,
+        build_reconciliations, build_token_deltas, compute_portfolio_base_u128,
+        emit_approval_deltas_lockstep, format_u128_decimal, format_u256_decimal, format_u256_diff,
+        format_u256_diff_with_suffix,
     };
     use crate::decode::DecodedErc20Transfer;
     use crate::error::SimError;
@@ -1850,5 +2036,167 @@ mod report_fast_path_tests {
             ),
             "total > u128::MAX must fail with Overflow"
         );
+    }
+
+    #[test]
+    fn lockstep_approval_deltas_match_reference() {
+        let mk_addr = Address::repeat_byte;
+        let q_allow = |o: u8, t: u8, s: u8| TrackedAllowanceQuery {
+            owner: mk_addr(o),
+            token: mk_addr(t),
+            spender: mk_addr(s),
+        };
+
+        let mut pre = BTreeMap::new();
+        let mut post = BTreeMap::new();
+        for i in 1_u8..=40 {
+            let q = q_allow(1, i, 2);
+            match i % 5 {
+                0 => {
+                    pre.insert(q, U256::ZERO);
+                    post.insert(q, U256::ZERO);
+                }
+                1 => {
+                    pre.insert(q, U256::ZERO);
+                    post.insert(q, U256::from(u64::from(i).saturating_mul(100)));
+                }
+                2 => {
+                    pre.insert(q, U256::from(u64::from(i).saturating_mul(50)));
+                    post.insert(q, U256::ZERO);
+                }
+                3 => {
+                    pre.insert(q, U256::from(u64::from(i).saturating_mul(10)));
+                    post.insert(q, U256::from(u64::from(i).saturating_mul(10)));
+                }
+                _ => {
+                    pre.insert(q, U256::from(u64::from(i).saturating_mul(7)));
+                }
+            }
+        }
+        post.insert(q_allow(1, 0, 2), U256::from(999_u64));
+        post.insert(q_allow(1, 200, 2), U256::from(888_u64));
+
+        let mut extra = BTreeMap::new();
+        extra.insert(q_allow(0, 1, 1), (U256::ZERO, U256::from(55_u64)));
+        extra.insert(q_allow(1, 12, 3), (U256::from(10_u64), U256::from(20_u64)));
+        extra.insert(q_allow(1, 25, 3), (U256::ZERO, U256::ZERO));
+        extra.insert(q_allow(2, 1, 1), (U256::from(77_u64), U256::ZERO));
+
+        for extra_case in [BTreeMap::new(), extra] {
+            let mut ref_map: BTreeMap<TrackedAllowanceQuery, (U256, U256)> = BTreeMap::new();
+            for (&q, &before) in &pre {
+                let after = post.get(&q).copied().unwrap_or(U256::ZERO);
+                ref_map.insert(q, (before, after));
+            }
+            for (&q, &pair) in &extra_case {
+                ref_map.insert(q, pair);
+            }
+            let mut ref_deltas = Vec::new();
+            let mut ref_next = Vec::new();
+            for (q, (before, after)) in ref_map {
+                if before != after || !after.is_zero() {
+                    ref_deltas.push(ApprovalDeltaDto {
+                        token: AssetId::erc20(Chain::Base, q.token),
+                        owner: q.owner,
+                        spender: q.spender,
+                        previous_raw: format_u256_decimal(before),
+                        next_raw: format_u256_decimal(after),
+                    });
+                    ref_next.push(after);
+                }
+            }
+            let (got_deltas, got_next) =
+                emit_approval_deltas_lockstep(Chain::Base, &pre, &post, extra_case);
+            assert_eq!(got_deltas, ref_deltas, "lockstep approval deltas mismatch");
+            assert_eq!(got_next, ref_next, "lockstep approval next_values mismatch");
+        }
+    }
+
+    #[test]
+    fn sparse_and_dense_reconciliations_match_reference() {
+        let mk_addr = Address::repeat_byte;
+        let q_bal = |a: u8, t: u8| TrackedBalanceQuery {
+            account: mk_addr(a),
+            token: mk_addr(t),
+        };
+        let reference_reconciliations = |pre_m: &BTreeMap<TrackedBalanceQuery, U256>,
+                                         post_m: &BTreeMap<TrackedBalanceQuery, U256>,
+                                         xfers: &[DecodedErc20Transfer]|
+         -> Vec<BalanceReconciliationEntry> {
+            let mut totals: BTreeMap<TrackedBalanceQuery, (U256, U256)> = pre_m
+                .keys()
+                .map(|&k| (k, (U256::ZERO, U256::ZERO)))
+                .collect();
+            for x in xfers {
+                if let Some(e) = totals.get_mut(&TrackedBalanceQuery {
+                    account: x.to,
+                    token: x.token,
+                }) {
+                    e.0 = e.0.saturating_add(x.amount);
+                }
+                if let Some(e) = totals.get_mut(&TrackedBalanceQuery {
+                    account: x.from,
+                    token: x.token,
+                }) {
+                    e.1 = e.1.saturating_add(x.amount);
+                }
+            }
+            let mut out = Vec::new();
+            for (&q, &pre_v) in pre_m {
+                if let Some(&(l_in, l_out)) = totals.get(&q)
+                    && l_in > l_out
+                {
+                    let post_v = post_m.get(&q).copied().unwrap_or(U256::ZERO);
+                    out.push(BalanceReconciliationEntry {
+                        account: q.account,
+                        asset: AssetId::erc20(Chain::Base, q.token),
+                        logged_net_in: l_in.saturating_sub(l_out),
+                        actual_net_in: post_v.saturating_sub(pre_v),
+                    });
+                }
+            }
+            out
+        };
+
+        for (k_count, t_count) in [(8_u8, 4_usize), (64, 4), (64, 12), (64, 24)] {
+            let mut pre_m = BTreeMap::new();
+            let mut post_m = BTreeMap::new();
+            for i in 1_u8..=k_count {
+                let q = q_bal(i, (i % 7).saturating_add(1));
+                pre_m.insert(q, U256::from(u64::from(i).saturating_mul(1_000)));
+                if i % 9 != 0 {
+                    post_m.insert(
+                        q,
+                        U256::from(u64::from(i).saturating_mul(1_000).saturating_add(500)),
+                    );
+                }
+            }
+            let mut xfers = Vec::with_capacity(t_count.saturating_add(1));
+            for idx in 0..t_count {
+                let k_us = usize::from(k_count);
+                let to_i = u8::try_from((idx % k_us).saturating_add(1)).unwrap_or(1);
+                let from_i =
+                    u8::try_from((idx.saturating_add(3) % k_us).saturating_add(1)).unwrap_or(2);
+                xfers.push(DecodedErc20Transfer {
+                    token: mk_addr((to_i % 7).saturating_add(1)),
+                    from: mk_addr(from_i),
+                    to: mk_addr(to_i),
+                    amount: U256::from(250_u64),
+                });
+            }
+            xfers.push(DecodedErc20Transfer {
+                token: mk_addr(2),
+                from: mk_addr(1),
+                to: mk_addr(1),
+                amount: U256::MAX,
+            });
+
+            let expected = reference_reconciliations(&pre_m, &post_m, &xfers);
+            let actual = build_reconciliations(Chain::Base, &pre_m, &post_m, &xfers);
+            assert_eq!(
+                actual, expected,
+                "reconciliation mismatch for K={k_count}, T={t_count}"
+            );
+        }
     }
 }
