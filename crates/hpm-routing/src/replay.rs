@@ -15,6 +15,7 @@
 use alloy_primitives::{Address, U256, U512};
 use hashbrown::HashMap;
 use hpm_domain::{AssetId, AssetKind, Chain};
+use hpm_kernel::{Rounding, checked_mul_div_u128};
 use hpm_pool_state::{PoolId, PoolKindTag, PoolSnapshot, TokenId};
 use hpm_protocols::ProtocolError;
 use hpm_protocols::math::{
@@ -1085,6 +1086,10 @@ pub fn quantize_split_amounts_u256<W: Copy + Into<u128>>(
     Ok(amounts)
 }
 
+/// Minimum positive-leg count at which remainder seating switches from a flat scan to an
+/// in-place binary max-heap (`O(K + R log K)` instead of `O(K * R)`).
+const HEAP_SEAT_THRESHOLD: usize = 10;
+
 /// [`quantize_split_amounts_u256`] into a reused buffer: highest-averages allocation of
 /// `total` over `weights`, ties to `tie_first` and then to the lower index.
 pub(crate) fn allocate_monotone_into<W: Copy + Into<u128>>(
@@ -1099,23 +1104,275 @@ pub(crate) fn allocate_monotone_into<W: Copy + Into<u128>>(
             "cannot quantize empty split weights or zero input",
         ));
     }
+
+    let mut sum_u128: u128 = 0;
+    let mut sum_overflowed = false;
     let mut weight_sum = U256::ZERO;
-    for &w in weights {
-        weight_sum = weight_sum
-            .checked_add(U256::from(w.into()))
-            .ok_or(RoutingError::MathOverflow)?;
+    let mut max_weight: u128 = 0;
+    let mut positive_count: usize = 0;
+    let mut only_positive_idx: usize = 0;
+
+    for (idx, &raw_w) in weights.iter().enumerate() {
+        let w: u128 = raw_w.into();
+        if w == 0 {
+            continue;
+        }
+        positive_count = positive_count.saturating_add(1);
+        only_positive_idx = idx;
+        if w > max_weight {
+            max_weight = w;
+        }
+        if sum_overflowed {
+            weight_sum = weight_sum
+                .checked_add(U256::from(w))
+                .ok_or(RoutingError::MathOverflow)?;
+        } else if let Some(next) = sum_u128.checked_add(w) {
+            sum_u128 = next;
+        } else {
+            sum_overflowed = true;
+            weight_sum = U256::from(sum_u128)
+                .checked_add(U256::from(w))
+                .ok_or(RoutingError::MathOverflow)?;
+        }
     }
-    if weight_sum.is_zero() {
+    if positive_count == 0 {
         return Err(RoutingError::InvalidRequest(
             "split weights must have positive sum",
         ));
     }
 
-    // Floor quotas: exactly the seats whose average is at least `weight_sum / total`. Each is at
-    // most `total` (a weight is at most the sum), so the 512-bit product never overflows.
+    // Single positive leg takes 100% of `total` with zero divisions or seating loops.
+    if positive_count == 1 {
+        amounts.resize(weights.len(), U256::ZERO);
+        if let Some(slot) = amounts.get_mut(only_positive_idx) {
+            *slot = total;
+        }
+        return Ok(());
+    }
+
+    let [t0, t1, t2, t3] = *total.as_limbs();
+    if !sum_overflowed
+        && t1 == 0
+        && t2 == 0
+        && t3 == 0
+        && t0 < u64::MAX
+        && let Ok(max_w64) = u64::try_from(max_weight)
+    {
+        return allocate_monotone_u64(
+            t0,
+            weights,
+            sum_u128,
+            max_w64,
+            positive_count,
+            tie_first,
+            amounts,
+        );
+    }
+
+    let sum_u128_opt = (!sum_overflowed).then_some(sum_u128);
+    if !sum_overflowed {
+        weight_sum = U256::from(sum_u128);
+    }
+
+    if t2 == 0 && t3 == 0 {
+        let total_u128 = (u128::from(t1) << 64) | u128::from(t0);
+        if total_u128 < u128::MAX {
+            return allocate_monotone_u128(
+                total,
+                total_u128,
+                weights,
+                weight_sum,
+                sum_u128_opt,
+                positive_count,
+                tie_first,
+                amounts,
+            );
+        }
+    }
+
+    allocate_monotone_u256(
+        total,
+        weights,
+        weight_sum,
+        positive_count,
+        tie_first,
+        amounts,
+    )
+}
+
+/// Exact fast path for `total < u64::MAX` and all `weights <= u64::MAX` (`held + 1 <= u64::MAX`,
+/// cross-products fit in `u128` without overflow).
+fn allocate_monotone_u64<W: Copy + Into<u128>>(
+    total: u64,
+    weights: &[W],
+    sum_u128: u128,
+    max_w64: u64,
+    positive_count: usize,
+    tie_first: usize,
+    amounts: &mut SmallVec<[U256; 8]>,
+) -> Result<(), RoutingError> {
+    let mut held: SmallVec<[u64; 32]> = SmallVec::with_capacity(weights.len());
+    let mut allocated: u64 = 0;
+
+    if let Some(sum64) = u64::try_from(sum_u128)
+        .ok()
+        .filter(|_| total.checked_mul(max_w64).is_some())
+    {
+        for &raw_w in weights {
+            let w = u64::try_from(raw_w.into()).map_err(|_| RoutingError::MathOverflow)?;
+            let quota = if w == 0 {
+                0
+            } else {
+                total.wrapping_mul(w).checked_div(sum64).ok_or(UNSEATED)?
+            };
+            allocated = allocated
+                .checked_add(quota)
+                .ok_or(RoutingError::MathOverflow)?;
+            held.push(quota);
+        }
+    } else {
+        let total_wide = u128::from(total);
+        for &raw_w in weights {
+            let w: u128 = raw_w.into();
+            let quota = if w == 0 {
+                0
+            } else {
+                let q = total_wide
+                    .wrapping_mul(w)
+                    .checked_div(sum_u128)
+                    .ok_or(UNSEATED)?;
+                u64::try_from(q).map_err(|_| RoutingError::MathOverflow)?
+            };
+            allocated = allocated
+                .checked_add(quota)
+                .ok_or(RoutingError::MathOverflow)?;
+            held.push(quota);
+        }
+    }
+
+    let remainder = total
+        .checked_sub(allocated)
+        .ok_or(RoutingError::MathOverflow)?;
+    let rem_usize = usize::try_from(remainder).map_err(|_| UNSEATED)?;
+    if rem_usize >= weights.len() {
+        return Err(UNSEATED);
+    }
+
+    if rem_usize > 0 {
+        seat_remainder_by_order(
+            weights,
+            &mut held,
+            rem_usize,
+            positive_count,
+            tie_first,
+            |h| h.checked_add(1).ok_or(UNSEATED),
+            |wa, ha, wb, hb| {
+                let lhs = wa.wrapping_mul(u128::from(hb.wrapping_add(1)));
+                let rhs = wb.wrapping_mul(u128::from(ha.wrapping_add(1)));
+                lhs.cmp(&rhs)
+            },
+        )?;
+    }
+
+    amounts.reserve(held.len());
+    for h in held {
+        amounts.push(U256::from(h));
+    }
+    Ok(())
+}
+
+/// Exact fast path for `total < u128::MAX` (`held + 1 <= u128::MAX`, cross-products fit in
+/// 256-bit `(u128, u128)` via `mul_u128_wide` without `U512`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries pre-scanned totals to avoid a second pass over weights"
+)]
+fn allocate_monotone_u128<W: Copy + Into<u128>>(
+    total: U256,
+    total_u128: u128,
+    weights: &[W],
+    weight_sum: U256,
+    sum_u128: Option<u128>,
+    positive_count: usize,
+    tie_first: usize,
+    amounts: &mut SmallVec<[U256; 8]>,
+) -> Result<(), RoutingError> {
+    let mut held: SmallVec<[u128; 32]> = SmallVec::with_capacity(weights.len());
+    let mut allocated: u128 = 0;
+
+    if let Some(sum) = sum_u128 {
+        for &raw_w in weights {
+            let w: u128 = raw_w.into();
+            let quota = if w == 0 {
+                0
+            } else {
+                checked_mul_div_u128(total_u128, w, sum, Rounding::Down)?
+            };
+            allocated = allocated
+                .checked_add(quota)
+                .ok_or(RoutingError::MathOverflow)?;
+            held.push(quota);
+        }
+    } else {
+        for &raw_w in weights {
+            let w: u128 = raw_w.into();
+            let quota = if w == 0 {
+                0
+            } else {
+                let q = u256_mul_div_floor(total, U256::from(w), weight_sum)?;
+                u128::try_from(q).map_err(|_| RoutingError::MathOverflow)?
+            };
+            allocated = allocated
+                .checked_add(quota)
+                .ok_or(RoutingError::MathOverflow)?;
+            held.push(quota);
+        }
+    }
+
+    let remainder = total_u128
+        .checked_sub(allocated)
+        .ok_or(RoutingError::MathOverflow)?;
+    let rem_usize = usize::try_from(remainder).map_err(|_| UNSEATED)?;
+    if rem_usize >= weights.len() {
+        return Err(UNSEATED);
+    }
+
+    if rem_usize > 0 {
+        seat_remainder_by_order(
+            weights,
+            &mut held,
+            rem_usize,
+            positive_count,
+            tie_first,
+            |h| h.checked_add(1).ok_or(UNSEATED),
+            |wa, ha, wb, hb| {
+                let lhs = mul_u128_wide(wa, hb.wrapping_add(1));
+                let rhs = mul_u128_wide(wb, ha.wrapping_add(1));
+                lhs.cmp(&rhs)
+            },
+        )?;
+    }
+
+    amounts.reserve(held.len());
+    for h in held {
+        amounts.push(U256::from(h));
+    }
+    Ok(())
+}
+
+/// Full-width 256-bit path for `total >= u128::MAX` using exact 2x4 -> 6-limb 384-bit products
+/// (`w: u128` times `held + 1 <= U256::MAX`) with zero `U512::checked_mul`.
+fn allocate_monotone_u256<W: Copy + Into<u128>>(
+    total: U256,
+    weights: &[W],
+    weight_sum: U256,
+    positive_count: usize,
+    tie_first: usize,
+    amounts: &mut SmallVec<[U256; 8]>,
+) -> Result<(), RoutingError> {
     let mut allocated = U256::ZERO;
-    for &w in weights {
-        let w: u128 = w.into();
+    for &raw_w in weights {
+        let w: u128 = raw_w.into();
         let quota = if w == 0 {
             U256::ZERO
         } else {
@@ -1127,70 +1384,234 @@ pub(crate) fn allocate_monotone_into<W: Copy + Into<u128>>(
         amounts.push(quota);
     }
 
-    // Fewer than K units remain; each goes to the best next seat.
-    let mut remainder = total
+    let remainder = total
         .checked_sub(allocated)
         .ok_or(RoutingError::MathOverflow)?;
-    for _ in 0..weights.len() {
-        if remainder.is_zero() {
-            break;
+    let rem_usize = usize::try_from(remainder).map_err(|_| UNSEATED)?;
+    if rem_usize >= weights.len() {
+        return Err(UNSEATED);
+    }
+
+    if rem_usize > 0 {
+        // Since `remainder > 0`, every `held <= allocated < total <= U256::MAX`, so `held + 1`
+        // strictly fits in `U256` without overflow.
+        seat_remainder_by_order(
+            weights,
+            amounts,
+            rem_usize,
+            positive_count,
+            tie_first,
+            |h| h.checked_add(U256::from(1u64)).ok_or(UNSEATED),
+            |wa, ha, wb, hb| {
+                let da = ha.wrapping_add(U256::from(1u64));
+                let db = hb.wrapping_add(U256::from(1u64));
+                cmp_u384(mul_u128_u256_exact(wa, db), mul_u128_u256_exact(wb, da))
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Seats `remainder` units (`1 <= remainder < weights.len()`) by highest averages using the exact
+/// caller-supplied ratio comparator `cmp_ratio(wa, ha, wb, hb) == cmp(wa/(ha+1), wb/(hb+1))`.
+/// Uses a zero-allocation flat scan for small split counts and an in-place binary max-heap
+/// (`O(K + R log K)`) when `positive_count > HEAP_SEAT_THRESHOLD && remainder > 1`.
+#[inline]
+fn seat_remainder_by_order<W, T, Inc, Cmp>(
+    weights: &[W],
+    held: &mut [T],
+    remainder: usize,
+    positive_count: usize,
+    tie_first: usize,
+    mut inc: Inc,
+    mut cmp_ratio: Cmp,
+) -> Result<(), RoutingError>
+where
+    W: Copy + Into<u128>,
+    T: Copy,
+    Inc: FnMut(T) -> Result<T, RoutingError>,
+    Cmp: FnMut(u128, T, u128, T) -> core::cmp::Ordering,
+{
+    let beats =
+        |idx_a: usize, wa: u128, ha: T, idx_b: usize, wb: u128, hb: T, cmp: &mut Cmp| -> bool {
+            match cmp(wa, ha, wb, hb) {
+                core::cmp::Ordering::Greater => true,
+                core::cmp::Ordering::Less => false,
+                core::cmp::Ordering::Equal => {
+                    tie_rank(idx_a, tie_first) < tie_rank(idx_b, tie_first)
+                }
+            }
+        };
+
+    if positive_count <= HEAP_SEAT_THRESHOLD || remainder <= 1 {
+        for _ in 0..remainder {
+            let mut best: Option<(usize, u128, T)> = None;
+            for (idx, (&raw_w, &h)) in weights.iter().zip(held.iter()).enumerate() {
+                let w: u128 = raw_w.into();
+                if w == 0 {
+                    continue;
+                }
+                let wins = match best {
+                    None => true,
+                    Some((best_idx, best_w, best_h)) => {
+                        beats(idx, w, h, best_idx, best_w, best_h, &mut cmp_ratio)
+                    }
+                };
+                if wins {
+                    best = Some((idx, w, h));
+                }
+            }
+            let (winner, _, cur) = best.ok_or(UNSEATED)?;
+            let slot = held.get_mut(winner).ok_or(UNSEATED)?;
+            *slot = inc(cur)?;
         }
-        let winner = best_next_seat(weights, amounts, tie_first)?;
-        let slot = amounts.get_mut(winner).ok_or(UNSEATED)?;
-        *slot = slot.checked_add(U256::from(1u64)).ok_or(UNSEATED)?;
-        remainder = remainder.checked_sub(U256::from(1u64)).ok_or(UNSEATED)?;
+        return Ok(());
     }
-    if remainder.is_zero() {
-        Ok(())
-    } else {
-        Err(UNSEATED)
+
+    // Build an in-place binary max-heap of `(idx, weight)` over all positive legs (Floyd O(K)).
+    let mut heap: SmallVec<[(usize, u128); 32]> = SmallVec::with_capacity(positive_count);
+    for (idx, &raw_w) in weights.iter().enumerate() {
+        let w: u128 = raw_w.into();
+        if w > 0 {
+            heap.push((idx, w));
+        }
     }
+    let heap_len = heap.len();
+    let sift_down = |heap: &mut [(usize, u128)], held: &[T], mut pos: usize, cmp: &mut Cmp| {
+        let len = heap.len();
+        loop {
+            let left = pos.saturating_mul(2).saturating_add(1);
+            if left >= len {
+                break;
+            }
+            let right = left.saturating_add(1);
+            let mut best = pos;
+            if let (Some(&(b_idx, b_w)), Some(&(l_idx, l_w))) = (heap.get(best), heap.get(left))
+                && let (Some(&b_h), Some(&l_h)) = (held.get(b_idx), held.get(l_idx))
+                && beats(l_idx, l_w, l_h, b_idx, b_w, b_h, cmp)
+            {
+                best = left;
+            }
+            if right < len
+                && let (Some(&(b_idx, b_w)), Some(&(r_idx, r_w))) =
+                    (heap.get(best), heap.get(right))
+                && let (Some(&b_h), Some(&r_h)) = (held.get(b_idx), held.get(r_idx))
+                && beats(r_idx, r_w, r_h, b_idx, b_w, b_h, cmp)
+            {
+                best = right;
+            }
+            if best == pos {
+                break;
+            }
+            heap.swap(pos, best);
+            pos = best;
+        }
+    };
+
+    for start in (0..heap_len / 2).rev() {
+        sift_down(&mut heap, held, start, &mut cmp_ratio);
+    }
+
+    for step in 0..remainder {
+        let &(winner, _) = heap.first().ok_or(UNSEATED)?;
+        let slot = held.get_mut(winner).ok_or(UNSEATED)?;
+        *slot = inc(*slot)?;
+        if step.saturating_add(1) < remainder {
+            sift_down(&mut heap, held, 0, &mut cmp_ratio);
+        }
+    }
+
+    Ok(())
+}
+
+/// Exact 256-bit product `(hi, lo)` of two `u128` operands (`<= (2^128 - 1)^2 < 2^256`).
+#[inline]
+const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let mask = 0xFFFF_FFFF_FFFF_FFFF_u128;
+    let a_lo = a & mask;
+    let a_hi = a >> 64;
+    let b_lo = b & mask;
+    let b_hi = b >> 64;
+
+    let lo_lo = a_lo.wrapping_mul(b_lo);
+    let hi_lo = a_hi.wrapping_mul(b_lo);
+    let lo_hi = a_lo.wrapping_mul(b_hi);
+    let hi_hi = a_hi.wrapping_mul(b_hi);
+
+    let cross = (lo_lo >> 64)
+        .wrapping_add(hi_lo & mask)
+        .wrapping_add(lo_hi & mask);
+    let lo = (lo_lo & mask) | (cross << 64);
+    let hi = hi_hi
+        .wrapping_add(hi_lo >> 64)
+        .wrapping_add(lo_hi >> 64)
+        .wrapping_add(cross >> 64);
+    (hi, lo)
+}
+
+/// Exact 384-bit product `w * d` for `w: u128` and `d: U256` (`<= (2^128 - 1) * (2^256 - 1) < 2^384`).
+#[inline]
+fn mul_u128_u256_exact(w: u128, d: U256) -> [u64; 6] {
+    let mask = u128::from(u64::MAX);
+    let w0 = u64::try_from(w & mask).unwrap_or(0);
+    let w1 = u64::try_from(w >> 64).unwrap_or(0);
+    let [d0, d1, d2, d3] = *d.as_limbs();
+
+    let p0 = u128::from(w0).wrapping_mul(u128::from(d0));
+    let r0 = u64::try_from(p0 & mask).unwrap_or(0);
+    let p1 = u128::from(w0)
+        .wrapping_mul(u128::from(d1))
+        .wrapping_add(p0 >> 64);
+    let r1 = u64::try_from(p1 & mask).unwrap_or(0);
+    let p2 = u128::from(w0)
+        .wrapping_mul(u128::from(d2))
+        .wrapping_add(p1 >> 64);
+    let r2 = u64::try_from(p2 & mask).unwrap_or(0);
+    let p3 = u128::from(w0)
+        .wrapping_mul(u128::from(d3))
+        .wrapping_add(p2 >> 64);
+    let r3 = u64::try_from(p3 & mask).unwrap_or(0);
+    let r4 = u64::try_from(p3 >> 64).unwrap_or(0);
+    if w1 == 0 {
+        return [r0, r1, r2, r3, r4, 0];
+    }
+
+    let q1 = u128::from(w1)
+        .wrapping_mul(u128::from(d0))
+        .wrapping_add(u128::from(r1));
+    let o1 = u64::try_from(q1 & mask).unwrap_or(0);
+    let q2 = u128::from(w1)
+        .wrapping_mul(u128::from(d1))
+        .wrapping_add(u128::from(r2))
+        .wrapping_add(q1 >> 64);
+    let o2 = u64::try_from(q2 & mask).unwrap_or(0);
+    let q3 = u128::from(w1)
+        .wrapping_mul(u128::from(d2))
+        .wrapping_add(u128::from(r3))
+        .wrapping_add(q2 >> 64);
+    let o3 = u64::try_from(q3 & mask).unwrap_or(0);
+    let q4 = u128::from(w1)
+        .wrapping_mul(u128::from(d3))
+        .wrapping_add(u128::from(r4))
+        .wrapping_add(q3 >> 64);
+    let o4 = u64::try_from(q4 & mask).unwrap_or(0);
+    let o5 = u64::try_from(q4 >> 64).unwrap_or(0);
+    [r0, o1, o2, o3, o4, o5]
+}
+
+/// Lexicographical comparison of little-endian 384-bit limb arrays `[u64; 6]`.
+#[inline]
+fn cmp_u384(a: [u64; 6], b: [u64; 6]) -> core::cmp::Ordering {
+    let [a0, a1, a2, a3, a4, a5] = a;
+    let [b0, b1, b2, b3, b4, b5] = b;
+    (a5, a4, a3, a2, a1, a0).cmp(&(b5, b4, b3, b2, b1, b0))
 }
 
 /// The highest-averages allocation left a unit unseated or seated it outside the legs: it seats
 /// fewer than `K` units after the floor quotas, so this cannot happen.
 const UNSEATED: RoutingError =
     RoutingError::InvariantViolated("split allocation left part of its input unseated");
-
-/// Index of the positive weight whose next seat has the highest average `w / (seats + 1)`:
-/// cross-multiplied in 512 bits, ties to `tie_first` and then to the lower index.
-fn best_next_seat<W: Copy + Into<u128>>(
-    weights: &[W],
-    seats: &[U256],
-    tie_first: usize,
-) -> Result<usize, RoutingError> {
-    let next_divisor = |seats: U256| widen(seats).checked_add(U512::from(1u64));
-    let mut best: Option<(usize, U512, U512)> = None;
-    for (idx, (&w, &held)) in weights.iter().zip(seats).enumerate() {
-        let w: u128 = w.into();
-        if w == 0 {
-            continue;
-        }
-        let weight = U512::from(w);
-        let divisor = next_divisor(held).ok_or(RoutingError::MathOverflow)?;
-        let wins = match best {
-            None => true,
-            Some((best_idx, best_weight, best_divisor)) => {
-                // w / divisor > best_weight / best_divisor, without division.
-                let mine = weight
-                    .checked_mul(best_divisor)
-                    .ok_or(RoutingError::MathOverflow)?;
-                let theirs = best_weight
-                    .checked_mul(divisor)
-                    .ok_or(RoutingError::MathOverflow)?;
-                mine > theirs
-                    || (mine == theirs && tie_rank(idx, tie_first) < tie_rank(best_idx, tie_first))
-            }
-        };
-        if wins {
-            best = Some((idx, weight, divisor));
-        }
-    }
-    best.map(|(idx, ..)| idx)
-        .ok_or(RoutingError::InvalidRequest(
-            "split weights must have positive sum",
-        ))
-}
 
 /// Tie order of the highest-averages allocation: `tie_first`, then ascending index.
 const fn tie_rank(idx: usize, tie_first: usize) -> (bool, usize) {
@@ -1947,6 +2368,157 @@ mod tests {
             Err(proptest::test_runner::TestCaseError::reject(
                 "no positive weight",
             ))
+        }
+    }
+
+    /// Independent `U512` D'Hondt reference oracle for differential verification across all
+    /// bit-width tiers (`u64`, `u128`, `U256`) and split counts (`K = 1..=48`).
+    fn dhondt_reference_u512(
+        total: U256,
+        weights: &[u128],
+        tie_first: usize,
+    ) -> Result<Vec<U256>, RoutingError> {
+        if weights.is_empty() || total.is_zero() {
+            return Err(RoutingError::InvalidRequest("empty or zero"));
+        }
+        let mut weight_sum = U256::ZERO;
+        for &w in weights {
+            weight_sum = weight_sum
+                .checked_add(U256::from(w))
+                .ok_or(RoutingError::MathOverflow)?;
+        }
+        if weight_sum.is_zero() {
+            return Err(RoutingError::InvalidRequest("zero sum"));
+        }
+        let mut amounts = Vec::with_capacity(weights.len());
+        let mut allocated = U256::ZERO;
+        for &w in weights {
+            let quota = if w == 0 {
+                U256::ZERO
+            } else {
+                u256_mul_div_floor(total, U256::from(w), weight_sum)?
+            };
+            allocated = allocated
+                .checked_add(quota)
+                .ok_or(RoutingError::MathOverflow)?;
+            amounts.push(quota);
+        }
+        let mut remainder = total
+            .checked_sub(allocated)
+            .ok_or(RoutingError::MathOverflow)?;
+        while !remainder.is_zero() {
+            let mut best: Option<(usize, U512, U512)> = None;
+            for (idx, (&w, &held)) in weights.iter().zip(&amounts).enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                let weight = U512::from(w);
+                let divisor = widen(held)
+                    .checked_add(U512::from(1u64))
+                    .ok_or(RoutingError::MathOverflow)?;
+                let wins = match best {
+                    None => true,
+                    Some((best_idx, best_weight, best_divisor)) => {
+                        let mine = weight
+                            .checked_mul(best_divisor)
+                            .ok_or(RoutingError::MathOverflow)?;
+                        let theirs = best_weight
+                            .checked_mul(divisor)
+                            .ok_or(RoutingError::MathOverflow)?;
+                        mine > theirs
+                            || (mine == theirs
+                                && tie_rank(idx, tie_first) < tie_rank(best_idx, tie_first))
+                    }
+                };
+                if wins {
+                    best = Some((idx, weight, divisor));
+                }
+            }
+            let (winner, ..) = best.ok_or(UNSEATED)?;
+            if let Some(slot) = amounts.get_mut(winner) {
+                *slot = slot.checked_add(U256::from(1u64)).ok_or(UNSEATED)?;
+            }
+            remainder = remainder.checked_sub(U256::from(1u64)).ok_or(UNSEATED)?;
+        }
+        Ok(amounts)
+    }
+
+    #[test]
+    fn split_allocation_tiered_fast_paths_and_heap_match_u512_reference_across_boundaries() {
+        // Error shapes
+        let empty_weights: &[u64] = &[];
+        assert!(quantize_split_amounts_u256(U256::ZERO, &[1u64, 2], 0).is_err());
+        assert!(quantize_split_amounts_u256(U256::from(10u64), empty_weights, 0).is_err());
+        assert!(quantize_split_amounts_u256(U256::from(10u64), &[0u128, 0, 0], 0).is_err());
+
+        let boundary_totals = [
+            U256::from(1u64),
+            U256::from(2u64),
+            U256::from(7u64),
+            U256::from(u64::MAX - 1),
+            U256::from(u64::MAX),
+            U256::from(u64::MAX) + U256::from(1u64),
+            U256::from(u128::MAX - 1),
+            U256::from(u128::MAX),
+            U256::from(u128::MAX) + U256::from(1u64),
+            U256::MAX - U256::from(1u64),
+            U256::MAX,
+        ];
+        let boundary_weight_sets: [Vec<u128>; 9] = [
+            // Single positive weight with zeros around it
+            vec![0, 42, 0],
+            // Equal weights forcing exact ties across every remainder seat
+            vec![1, 1, 1, 1, 1],
+            // Sum overflows u64 while each weight fits u64
+            vec![u128::from(u64::MAX), u128::from(u64::MAX), 1],
+            // Weight just above u64::MAX
+            vec![u128::from(u64::MAX) + 1, 1, 0, u128::from(u64::MAX)],
+            // Sum overflows u128 (`weight_sum > u128::MAX`)
+            vec![u128::MAX, u128::MAX, u128::MAX - 1, 1],
+            // Exact heap boundary K = 10 (flat scan)
+            vec![10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+            // Exact heap boundary K = 11 (binary max-heap)
+            vec![11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+            // Large K = 24 with ties, zeros, and skewed weights (same leg wins multiple seats)
+            vec![
+                500, 0, 100, 100, 100, 50, 50, 25, 25, 25, 10, 10, 0, 7, 7, 3, 3, 2, 1, 1, 1, 1, 1,
+                1,
+            ],
+            // Large K = 40 exceeding inline SmallVec<[_; 32]> heap capacity with u128::MAX weights
+            (0u128..40)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        0
+                    } else if i % 5 == 0 {
+                        u128::MAX - i
+                    } else {
+                        (i + 1) * 1_000_000_000_000_000_007
+                    }
+                })
+                .collect(),
+        ];
+
+        for weights in &boundary_weight_sets {
+            for &total in &boundary_totals {
+                for tie_first in [
+                    0usize,
+                    1,
+                    weights.len() / 2,
+                    weights.len() - 1,
+                    weights.len() + 5,
+                ] {
+                    let actual =
+                        quantize_split_amounts_u256(total, weights, tie_first).expect("actual");
+                    let expected =
+                        dhondt_reference_u512(total, weights, tie_first).expect("reference");
+                    assert_eq!(
+                        actual.as_slice(),
+                        expected.as_slice(),
+                        "mismatch for total={total}, k={}, tie_first={tie_first}",
+                        weights.len()
+                    );
+                }
+            }
         }
     }
 }
