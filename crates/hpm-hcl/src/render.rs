@@ -1,10 +1,9 @@
 //! Zero-`dyn` `miette` graphical diagnostic renderer for [`Diagnostic`] and
 //! [`DiagnosticEnvelope`] (`SPEC-01 §8.3`).
 //!
-//! An `O(N)` pre-indexed `LineTable` lets single-line ASCII diagnostics locate their
-//! snippets in `O(log L)` and scan only the lines they print, across all themes.
-//! More complex layouts lazily share an `Arc<NamedSource<Arc<str>>>` and a single
-//! `miette::GraphicalReportHandler` per render pass.
+//! A shared `LineTable` locates printable ASCII snippets in `O(log L)` and lets
+//! single-label diagnostics scan only the lines they display, across all themes.
+//! Other layouts lazily share a `NamedSource` and a `GraphicalReportHandler` per pass.
 
 use core::fmt::Write as _;
 use std::sync::Arc;
@@ -106,7 +105,7 @@ fn render_single_into(
     theme: RenderTheme,
     fallback: &mut Option<SharedMietteFallback>,
 ) {
-    if try_render_fast_single_line(out, diag, source, table, theme) {
+    if try_render_fast_snippet(out, diag, source, table, theme) {
         return;
     }
     let shared = fallback.get_or_insert_with(|| SharedMietteFallback::new(source, theme));
@@ -640,9 +639,10 @@ fn plan_fast_single_line<'a>(
 
     // miette wraps messages and help, but prints source lines in full. For printable
     // ASCII each byte occupies one column, even past the report width.
-    if !is_printable_ascii(cur_line)
-        || before_line.is_some_and(|s| !is_printable_ascii(s))
-        || after_line.is_some_and(|s| !is_printable_ascii(s))
+    let line_safe = is_printable_ascii;
+    if !line_safe(cur_line)
+        || before_line.is_some_and(|s| !line_safe(s))
+        || after_line.is_some_and(|s| !line_safe(s))
     {
         return None;
     }
@@ -713,13 +713,9 @@ fn write_cached_miette_footer(
     true
 }
 
-/// Single-line renderer producing output byte-for-byte identical to
-/// `miette::GraphicalReportHandler` for printable ASCII single-label / single-line diagnostics
-/// across all [`RenderTheme`] variants (`UnicodeNoColor`, `AsciiNoColor`, and `UnicodeColor`).
-///
-/// Returns `false` (leaving `out` completely untouched) for any diagnostic that requires full
-/// `miette` layout (e.g. multi-label or multi-line spans, tabs, bare CR, or wrapped messages).
-fn try_render_fast_single_line(
+/// Render one printable ASCII highlight with the same layout as miette.
+/// Returns `false` without changing `out` when the full handler is needed.
+fn try_render_fast_snippet(
     out: &mut String,
     diag: &Diagnostic,
     source: &SourceFile,
@@ -896,7 +892,7 @@ mod tests {
 
     use super::{
         LineTable, RenderTheme, diagnostic_to_miette_report, make_handler, render_diagnostic,
-        render_envelope, try_render_fast_single_line,
+        render_envelope, try_render_fast_snippet,
     };
 
     fn reference_render_envelope(
@@ -1037,7 +1033,7 @@ mod tests {
                 {
                     let mut probe = String::new();
                     assert!(
-                        try_render_fast_single_line(&mut probe, diag, &src, &table, theme),
+                        try_render_fast_snippet(&mut probe, diag, &src, &table, theme),
                         "expected fast path on idx={i} theme={theme:?}"
                     );
                 }
@@ -1142,7 +1138,7 @@ mod tests {
                 for diag in &env.diagnostics {
                     let mut out = String::new();
                     assert!(
-                        try_render_fast_single_line(&mut out, diag, &src, &table, theme),
+                        try_render_fast_snippet(&mut out, diag, &src, &table, theme),
                         "expected fast path for width {width}, {theme:?}, {:?}",
                         diag.primary_span
                     );
@@ -1184,7 +1180,7 @@ mod tests {
             for theme in THEMES {
                 let mut out = String::new();
                 assert!(
-                    !try_render_fast_single_line(&mut out, &diag, &src, &table, theme),
+                    !try_render_fast_snippet(&mut out, &diag, &src, &table, theme),
                     "expected fallback for {text:?}, {theme:?}"
                 );
                 assert!(out.is_empty(), "fallback must leave the buffer untouched");
@@ -1484,7 +1480,7 @@ mod tests {
                         );
                         let mut probe = String::new();
                         assert!(
-                            try_render_fast_single_line(
+                            try_render_fast_snippet(
                                 &mut probe,
                                 &diag,
                                 &src,
@@ -1535,7 +1531,7 @@ mod tests {
                 )
                 .with_help(help);
                 let mut probe = String::new();
-                let hit_fast = try_render_fast_single_line(
+                let hit_fast = try_render_fast_snippet(
                     &mut probe,
                     &diag,
                     &src,
@@ -1613,7 +1609,7 @@ mod tests {
         );
         let mut probe = String::new();
         assert!(
-            !try_render_fast_single_line(
+            !try_render_fast_snippet(
                 &mut probe,
                 &bare_cr_diag,
                 &bare_cr_src,
@@ -1686,7 +1682,7 @@ mod tests {
             for (i, diag) in env.diagnostics.iter().enumerate() {
                 let mut probe = String::new();
                 assert!(
-                    try_render_fast_single_line(&mut probe, diag, &src, &table, theme),
+                    try_render_fast_snippet(&mut probe, diag, &src, &table, theme),
                     "expected fast path hit on long OS path + wrapped help (idx={i}, theme={theme:?})"
                 );
             }
