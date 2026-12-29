@@ -137,6 +137,9 @@ test("stream loss checks an idle snapshot once, then waits for reconnect", async
   s.tick(0);
   await s.reads[0]!.finish(null);
   s.disconnect();
+  s.visibilityChanged(true);
+  s.elapseWithoutRunningTimers(900);
+  s.visibilityChanged(false);
   s.tick(1000);
   assert.equal(s.reads.length, 1);
   s.reconnect();
@@ -184,7 +187,10 @@ test("cleanup drops timers and detaches from a shared read across StrictMode eff
 test("a warm mount catches eviction before subscription, including StrictMode replay", async (t) => {
   const s = setup(t);
   s.mount(false);
-  s.tick(0);
+  s.visibilityChanged(true);
+  s.elapseWithoutRunningTimers(60_000);
+  s.visibilityChanged(false);
+  s.tick(1000);
   assert.equal(s.reads.length, 0);
   s.reset();
   s.evict();
@@ -328,6 +334,69 @@ test("a short switch preserves a valid read, but a late hidden success is discar
   s.visibilityChanged(false);
   await s.reads[2]!.finish("fresh");
   assert.deepEqual(s.applied, ["valid", "fresh"]);
+});
+
+test("a pre-hide response cannot supply interim progress after a foreground event", async (t) => {
+  const s = setup(t, "cache");
+  s.mount(true);
+  await s.reads[0]!.finish("valid");
+  s.tick(100);
+  s.event();
+  s.tick(0);
+  s.tick(100);
+  s.event();
+  s.tick(0);
+  s.visibilityChanged(true);
+  s.elapseWithoutRunningTimers(900);
+  s.visibilityChanged(false);
+  assert.equal(s.reads[2]!.signal.aborted, false);
+  assert.equal(s.reads.length, 3);
+  s.event();
+  await s.reads[2]!.finish("pre-hide");
+  assert.deepEqual(s.applied, ["valid"]);
+  s.tick(0);
+  await s.reads[3]!.finish("current");
+  await s.reads[1]!.finish("late");
+  s.tick(1000);
+  assert.equal(s.reads.length, 4);
+  assert.deepEqual(s.applied, ["valid", "current"]);
+});
+
+test("a later event cannot bridge a silent review eviction during a sustained burst", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(100);
+  s.event();
+  s.tick(0);
+  for (let i = 0; i < 8; ++i) {
+    s.tick(100);
+    s.event();
+  }
+  s.evict();
+  s.event();
+  await s.reads[1]!.finish("old session");
+  s.tick(0);
+  assert.equal(s.reads[2]!.version, 12);
+  await s.reads[2]!.finish("current");
+  assert.deepEqual(s.applied, ["current"]);
+});
+
+test("each silent eviction around resume gets one fresh read without a later event", async (t) => {
+  const s = setup(t);
+  s.mount(true);
+  s.visibilityChanged(true);
+  s.evict();
+  s.visibilityChanged(false);
+  s.visibilityChanged(false);
+  assert.deepEqual(s.reads.map((r) => r.version), [0, 1]);
+  await s.reads[0]!.finish("before resume");
+  s.evict();
+  await s.reads[1]!.finish("after resume");
+  s.tick(0);
+  await s.reads[2]!.finish("current");
+  s.tick(1000);
+  assert.deepEqual(s.reads.map((r) => r.version), [0, 1, 2]);
+  assert.deepEqual(s.applied, ["current"]);
 });
 
 test("slow reads progress during sustained invalidations, then catch up to the final generation", async (t) => {
