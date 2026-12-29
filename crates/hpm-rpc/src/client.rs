@@ -608,6 +608,31 @@ impl ErpcClient {
         }
     }
 
+    fn read_retry_delay(
+        &self,
+        chain: Chain,
+        method: &'static str,
+        attempt: u32,
+        layer: RpcFailureLayer,
+        detail: &str,
+    ) -> Option<Duration> {
+        if attempt >= MAX_TRANSIENT_READ_RETRIES {
+            return None;
+        }
+        let kind = classify_transient_transport_detail(layer, detail)?;
+        let delay = self.transient_retry_delay(kind, attempt);
+        tracing::debug!(
+            %chain,
+            method,
+            attempt = attempt + 1,
+            delay_ms = delay.as_millis(),
+            ?kind,
+            reason = %detail,
+            "retrying idempotent read-only RPC after transient transport fault"
+        );
+        Some(delay)
+    }
+
     async fn request_with_client_and_permit<P: RpcSend, R: RpcRecv>(
         &self,
         client: &RpcClient,
@@ -649,22 +674,14 @@ impl ErpcClient {
                 Err(error) => {
                     let detail = format_error_chain(&error);
                     if allow_retry
-                        && attempt < MAX_TRANSIENT_READ_RETRIES
-                        && let Some(kind) = classify_transient_transport_detail(
+                        && let Some(delay) = self.read_retry_delay(
+                            chain,
+                            method,
+                            attempt,
                             RpcFailureLayer::from_alloy_error(&error),
                             &detail,
                         )
                     {
-                        let delay = self.transient_retry_delay(kind, attempt);
-                        tracing::debug!(
-                            %chain,
-                            method,
-                            attempt = attempt + 1,
-                            delay_ms = delay.as_millis(),
-                            ?kind,
-                            reason = %detail,
-                            "retrying idempotent read-only RPC after transient transport fault"
-                        );
                         delay
                     } else {
                         return Err(RpcError::RpcCallFailed {
@@ -2914,17 +2931,13 @@ impl ErpcClient {
                 let Ok(_budget_permit) = call_budget.permits.acquire().await else {
                     return Ok(CodeBatchOutcome::Stopped);
                 };
-                let Some(permit) = call_budget.while_open(self.rpc_semaphore.acquire()).await
+                let Some(_permit) = call_budget
+                    .rpc_permit(&self.rpc_semaphore, chain)
+                    .await
+                    .map_err(BatchChunkError::Rpc)?
                 else {
                     return Ok(CodeBatchOutcome::Stopped);
                 };
-                let _permit = permit.map_err(|e| {
-                    BatchChunkError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: METHOD,
-                        detail: format!("rpc concurrency semaphore closed: {e}"),
-                    })
-                })?;
                 batch.send().await
             };
 
@@ -2939,12 +2952,7 @@ impl ErpcClient {
                     }
                     if attempt < MAX_TRANSIENT_READ_RETRIES {
                         let delay = self.transient_retry_delay(kind, attempt);
-                        if !delay.is_zero()
-                            && call_budget
-                                .while_open(tokio::time::sleep(delay))
-                                .await
-                                .is_none()
-                        {
+                        if !call_budget.wait_to_retry(delay).await {
                             return Ok(CodeBatchOutcome::Stopped);
                         }
                         continue;
@@ -3099,9 +3107,13 @@ impl ErpcClient {
                     let Ok(_budget_permit) = call_budget.permits.acquire().await else {
                         return None;
                     };
+                    let result = self
+                        .read_code_batch_single(header, key.address, call_budget)
+                        .await
+                        .transpose()?;
                     Some((
                         key.address,
-                        self.resolve_code_leader(header, key, guard).await,
+                        self.finish_code_leader(header, key, guard, result).await,
                     ))
                 })
                 .buffer_unordered(concurrency);
@@ -3116,6 +3128,62 @@ impl ErpcClient {
             }
         }
         failure.map_or(Ok(out), |(_, err)| Err(err))
+    }
+
+    // Unlike a standalone read, a singleton may lose its retry budget when a sibling
+    // fails. Stop only between attempts. A reply on the wire can still report a reorg.
+    async fn read_code_batch_single(
+        &self,
+        header: &SnapshotHeader,
+        address: Address,
+        budget: &CodeBatchBudget,
+    ) -> Result<Option<Bytes>, RpcError> {
+        const METHOD: &str = "eth_getCode";
+        let chain = header.chain;
+        let client = self.uncached_client_for(chain)?;
+        let params = (address, header.eip1898_block_id());
+        let mut pinned_delays = pinned_read_delays();
+        let mut attempt = 0;
+        self.telemetry.inc_code_cache_misses();
+        loop {
+            let Some(permit) = budget.rpc_permit(&self.rpc_semaphore, chain).await? else {
+                return Ok(None);
+            };
+            let result = client.request::<_, AlloyBytes>(METHOD, &params).await;
+            drop(permit);
+            let error = match result {
+                Ok(bytes) => return Ok(Some(bytes.0)),
+                Err(error) => error,
+            };
+            let detail = format_error_chain(&error);
+            let delay = if let Some(delay) = self.read_retry_delay(
+                chain,
+                METHOD,
+                attempt,
+                RpcFailureLayer::from_alloy_error(&error),
+                &detail,
+            ) {
+                attempt += 1;
+                delay
+            } else {
+                let err = RpcError::RpcCallFailed {
+                    chain,
+                    method: METHOD,
+                    detail,
+                }
+                .map_pinned_canonicality(chain, header.block_hash);
+                let Some(delay) = pinned_delays.next().filter(|_| err.can_retry_pinned_read())
+                else {
+                    return Err(err);
+                };
+                // Each new header-lag attempt has its own transport retry allowance.
+                attempt = 0;
+                delay
+            };
+            if !budget.wait_to_retry(delay).await {
+                return Ok(None);
+            }
+        }
     }
 
     async fn await_code_followers(
@@ -3154,13 +3222,14 @@ impl ErpcClient {
         Ok(out)
     }
 
-    async fn resolve_code_leader(
+    async fn finish_code_leader(
         &self,
         header: &SnapshotHeader,
         key: CodeCacheKey,
         guard: CodeCoalesceCleanupGuard,
+        result: Result<Bytes, RpcError>,
     ) -> Result<Bytes, RpcError> {
-        match self.get_code_pinned_uncached(header, key.address).await {
+        match result {
             Ok(bytes) => {
                 self.insert_cached_code(key, Bytes::clone(&bytes)).await;
                 guard
@@ -3190,7 +3259,8 @@ impl ErpcClient {
             match self.claim_code_flight(key).await {
                 CodeFlightClaim::Cached(code) => return Ok(code),
                 CodeFlightClaim::Leader(guard) => {
-                    return self.resolve_code_leader(header, key, guard).await;
+                    let result = self.get_code_pinned_uncached(header, key.address).await;
+                    return self.finish_code_leader(header, key, guard, result).await;
                 }
                 CodeFlightClaim::Follower(mut rx) => {
                     if let Ok(state_ref) = rx
@@ -5864,6 +5934,28 @@ impl CodeBatchBudget {
         self.stopped.notify_waiters();
     }
 
+    async fn rpc_permit<'a>(
+        &self,
+        slots: &'a Semaphore,
+        chain: Chain,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'a>>, RpcError> {
+        self.while_open(slots.acquire())
+            .await
+            .transpose()
+            .map_err(|err| RpcError::RpcCallFailed {
+                chain,
+                method: "eth_getCode",
+                detail: format!("rpc concurrency semaphore closed: {err}"),
+            })
+    }
+
+    async fn wait_to_retry(&self, delay: Duration) -> bool {
+        if delay.is_zero() {
+            return !self.is_closed();
+        }
+        self.while_open(tokio::time::sleep(delay)).await.is_some()
+    }
+
     // A permit wait or retry delay cannot reveal a reorg. Only race those waits
     // against shutdown, never the request or its response once dispatched.
     async fn while_open<F: Future>(&self, wait: F) -> Option<F::Output> {
@@ -6787,14 +6879,18 @@ fn snapshot_header(chain: Chain, header: &Header) -> SnapshotHeader {
     }
 }
 
+fn pinned_read_delays() -> impl Iterator<Item = Duration> {
+    (1_u64..=3).map(|attempt| Duration::from_millis(250 * attempt))
+}
+
 async fn retry_pinned_read<T, Read>(mut read: impl FnMut() -> Read) -> Result<T, RpcError>
 where
     Read: Future<Output = Result<T, RpcError>> + Send,
 {
-    for attempt in 1_u64..=3 {
+    for delay in pinned_read_delays() {
         match read().await {
             Err(error) if error.can_retry_pinned_read() => {
-                tokio::time::sleep(Duration::from_millis(250 * attempt)).await;
+                tokio::time::sleep(delay).await;
             }
             result => return result,
         }
@@ -7742,6 +7838,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn code_batch_single_gets_fresh_transport_attempts_after_header_lag() {
+        let chain = Chain::EthereumMainnet;
+        let attempt = AtomicUsize::new(0);
+        let (url, count) = spawn_unit_erpc(chain, move |id, method, _| {
+            let n = attempt.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(method, "eth_getCode");
+                match n {
+                    0..=2 | 4..=6 => unit_rpc_error(&id, -32000, "rate limit"),
+                    3 => unit_rpc_error(&id, -32000, "header not found"),
+                    _ => unit_rpc_result(&id, &json!("0x6001")),
+                }
+            }
+        })
+        .await;
+        let client = unit_client(chain, url);
+        let header = super::snapshot_header(chain, &alloy_rpc_types_eth::Header::default());
+        let budget = super::CodeBatchBudget::new(1);
+        let code = client
+            .read_code_batch_single(&header, Address::ZERO, &budget)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code.as_ref(), &[0x60, 0x01]);
+        assert_eq!(count.load(Ordering::SeqCst), 8);
+        assert_eq!(client.telemetry().code_cache_misses, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn code_batch_failure_wakes_retry_and_rpc_permit_waiters() {
         let chain = Chain::EthereumMainnet;
         let url = Url::parse("http://127.0.0.1:4000/main/evm/1").unwrap();
@@ -7777,15 +7902,17 @@ mod tests {
         };
         let waits = async {
             tokio::join!(
-                budget.while_open(tokio::time::sleep(Duration::from_millis(200))),
+                budget.wait_to_retry(Duration::from_millis(200)),
                 client.fetch_code_batch_chunk(&header, chunk, 2, &budget),
+                client.read_code_batch_single(&header, Address::ZERO, &budget),
                 stop,
             )
         };
-        let (retry, outcome, ()) = tokio::time::timeout(Duration::from_secs(1), waits)
+        let (retry, outcome, single, ()) = tokio::time::timeout(Duration::from_secs(1), waits)
             .await
             .unwrap();
-        assert!(retry.is_none());
+        assert!(!retry);
+        assert!(single.unwrap().is_none());
         assert!(matches!(outcome, Ok(super::CodeBatchOutcome::Stopped)));
         assert!(client.code_coalescer.is_empty());
         assert_eq!(start.elapsed(), Duration::from_millis(5));

@@ -4573,6 +4573,7 @@ async fn get_codes_pinned_batch_bounds_split_siblings_and_retries_only_the_dropp
     // (addresses, upstream cap, concurrency, peak, drop a socket, POSTs including canonicality)
     for (n, cap, limit, peak, drop_once, posts) in [
         (4, 100, 4, 1, false, 2), // clean small batch
+        (2, 1, 2, 2, true, 5),    // a dropped singleton still retries while admission is open
         (4, 2, 1, 1, true, 5),
         (4, 2, 2, 2, true, 5),    // retry one child while its sibling succeeds
         (32, 2, 4, 4, false, 32), // four sibling batches from a single root must overlap
@@ -4763,6 +4764,70 @@ async fn get_codes_pinned_batch_split_prefers_reorg_then_address_order_over_arri
             assert_eq!(client.telemetry().code_cache_misses, misses + 1);
         } else {
             let expected = late_error.unwrap_or("right failed");
+            assert!(
+                matches!(err, RpcError::RpcCallFailed { detail, .. } if detail.contains(expected))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn get_codes_pinned_batch_checks_late_singletons_without_retrying_after_failure() {
+    let chain = Chain::EthereumMainnet;
+    let [first, second, last] = [1, 2, 3].map(numbered_address);
+    for (late_error, expected) in [
+        ("header not found", "right failed"),
+        ("rate limit", "right failed"),
+        ("left failed", "left failed"),
+        ("block is not canonical", "reorg"),
+    ] {
+        // The 413 splits into one single read and a two-item array. Hold the
+        // single until the array has published its success and failed.
+        let mut state = BatchFaultServerState::gated_code(2);
+        state.code_gate.as_mut().unwrap().hold_first = Some(first);
+        state.code_errors.insert(first, late_error);
+        state.code_errors.insert(last, "right failed");
+        let state = Arc::new(state);
+        let gate = state.code_gate.as_ref().unwrap();
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let header = client
+            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+            .await
+            .unwrap();
+        state.reset_counters();
+
+        let release = async {
+            gate.arrived.acquire().await.unwrap().forget();
+            // One miss at singleton dispatch, the other at array item resolution.
+            while client.telemetry().code_cache_misses < 2 {
+                tokio::task::yield_now().await;
+            }
+            gate.resume.add_permits(1);
+        };
+        let addresses = [last, second, first];
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                client.get_codes_pinned_batch(&header, &addresses, 2),
+                release
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 4, "{late_error}");
+        let err = result.unwrap_err();
+        if expected == "reorg" {
+            assert!(
+                matches!(err, RpcError::ReorgDetected { expected, .. } if expected == header.block_hash)
+            );
+            client
+                .get_code_pinned_assumed_canonical(&header, second)
+                .await
+                .unwrap();
+            assert_eq!(state.http_posts.load(Ordering::SeqCst), 5);
+        } else {
             assert!(
                 matches!(err, RpcError::RpcCallFailed { detail, .. } if detail.contains(expected))
             );
