@@ -4425,9 +4425,9 @@ fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
     }
 }
 
-fn shipped_config(path: &str) -> String {
+fn shipped_config(path: &str) -> std::io::Result<String> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::read_to_string(root.join(path)).expect("shipped eRPC config readable")
+    std::fs::read_to_string(root.join(path))
 }
 
 /// eRPC gives each vote to one node before it checks whether that node has the block. By default it
@@ -4439,7 +4439,7 @@ fn shipped_gateways_pick_voters_among_nodes_that_have_the_block() {
         "infra/k8s/base/03-erpc.yaml",
         "infra/helm/hpm-stack/templates/erpc.yaml",
     ] {
-        let config = shipped_config(path);
+        let config = shipped_config(path).expect("shipped eRPC config readable");
         assert!(config.contains("maxAvailableRecentBlocks:"), "{path}");
         let policy: Vec<&str> = config
             .lines()
@@ -4471,7 +4471,7 @@ fn kubernetes_gateways_stop_asking_after_two_attempts() {
         "infra/k8s/base/03-erpc.yaml",
         "infra/helm/hpm-stack/templates/erpc.yaml",
     ] {
-        let config = shipped_config(path);
+        let config = shipped_config(path).expect("shipped eRPC config readable");
         let attempts: Vec<&str> = config
             .lines()
             .map(str::trim)
