@@ -533,10 +533,9 @@ async fn errors_that_no_other_node_can_cure_get_no_second_request() -> Check {
 /// The header leaves out nodes by name, so the shipped names have to say which nodes are pruned.
 #[test]
 fn shipped_gateways_call_exactly_their_pruned_nodes_recent() -> Check {
-    for config in [
-        include_str!("../../../infra/erpc/erpc.yaml"),
-        include_str!("../../../infra/k8s/base/03-erpc.yaml"),
-    ] {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for path in ["infra/erpc/erpc.yaml", "infra/k8s/base/03-erpc.yaml"] {
+        let config = std::fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?;
         let mut kept_blocks: BTreeMap<&str, Option<u64>> = BTreeMap::new();
         let mut node = "";
         for line in config.lines().map(str::trim) {
