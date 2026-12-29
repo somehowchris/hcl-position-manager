@@ -2566,7 +2566,7 @@ async fn reconstruct_wallet_history_core(
                 let expected = compute_checkpoint_probe_fingerprint(
                     probe_fingerprint,
                     scan_from,
-                    &cache_sweep.at_block(block_num),
+                    &cache_sweep.for_fingerprint(block_num),
                 );
                 checked_fingerprint = Some(expected);
                 (cached.probe_fingerprint == expected).then_some(cached)
@@ -4785,6 +4785,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checkpoint_footprints_skip_only_repeat_keys_and_catch_up_before_probing() {
+        use std::sync::Arc;
+
+        use crate::discovery::NftTransferRecord;
+
+        let token = test_addr(1);
+        let later = test_addr(2);
+        let transfer = |block_number, held_after| NftTransferRecord {
+            block_number,
+            nfpm: test_addr(3),
+            token_id: U256::from(1),
+            protocol: ProtocolId::UniswapV3,
+            held_after,
+        };
+        let mut fp = WalletLogFootprint {
+            interactions: [token, token, later, token, later, token]
+                .into_iter()
+                .zip(1..)
+                .map(|(addr, block)| {
+                    checkpoint_interaction(block, addr, ProtocolId::Weth, "ERC20.Transfer", None)
+                })
+                .collect(),
+            nft_transfers: vec![transfer(1, true), transfer(5, false)],
+            ..WalletLogFootprint::default()
+        };
+        // Without a trusted count, even a repeated address must advance the full cursor.
+        let mut unindexed = fp.checkpoint_footprints();
+        unindexed.for_fingerprint(1);
+        assert_eq!(
+            unindexed.for_fingerprint(2).touched_contracts,
+            fp.at_block(2).touched_contracts
+        );
+        fp.retain_block_range(1, 6);
+        let ledger = fp.into_checkpoint_ledger();
+        let mut cache = ledger.checkpoint_footprints();
+        let early = cache.for_fingerprint(1);
+        assert!(
+            !early.touched_contracts.contains_key(&later),
+            "no future key"
+        );
+        let complete = cache.for_fingerprint(3);
+        let repeated = cache.for_fingerprint(4);
+        assert!(
+            Arc::ptr_eq(&complete, &repeated),
+            "no new key or NFT transfer"
+        );
+        let mut cold = cache.clone();
+        for block in [5, 6, 2, 6] {
+            let actual = cache.for_fingerprint(block);
+            let expected = ledger.at_block(block);
+            assert_eq!(actual.nft_holdings, expected.nft_holdings);
+            assert_eq!(
+                compute_checkpoint_probe_fingerprint([9; 32], 1, &actual),
+                compute_checkpoint_probe_fingerprint([9; 32], 1, &expected)
+            );
+        }
+        for block in [4, 5, 6] {
+            let actual = cold.at_block(block);
+            let expected = ledger.at_block(block);
+            assert_eq!(actual.touched_contracts, expected.touched_contracts);
+            assert_eq!(actual.nft_holdings, expected.nft_holdings);
+        }
+    }
+
     fn checkpoint_header(block_number: u64) -> SnapshotHeader {
         SnapshotHeader {
             chain: Chain::Base,
@@ -4851,7 +4916,10 @@ mod tests {
                 None,
             ));
         }
-        for reorg in [true, false] {
+        // Reject either after the whole window starts, or immediately in
+        // the moved slot while its unpolled siblings' inputs are still held.
+        let last_slot = u64::try_from(HISTORY_RPC_CONCURRENCY - 1).unwrap();
+        for reorg_at in [Some(0), Some(last_slot), None] {
             let plan = ColdCheckpointPlan {
                 sweep: fp.checkpoint_footprints(),
                 headers: (0..64)
@@ -4876,10 +4944,10 @@ mod tests {
             let source = &fp;
             let result = run_cold_checkpoint_tasks(tasks, |task| async move {
                 let block = task.header.block_number;
-                if reorg || block != 0 {
+                if reorg_at == Some(0) || (block != 0 && reorg_at != Some(block)) {
                     tokio::task::yield_now().await;
                 }
-                if reorg && block == 0 {
+                if reorg_at == Some(block) {
                     return Err(IndexerError::Rpc(RpcError::ReorgDetected {
                         chain: Chain::Base,
                         expected: task.header.block_hash,
@@ -4895,12 +4963,15 @@ mod tests {
                 Ok(block)
             })
             .await;
-            assert_eq!(peak, HISTORY_RPC_CONCURRENCY);
+            assert!(peak <= HISTORY_RPC_CONCURRENCY, "retained {peak} maps");
+            if reorg_at != Some(last_slot) {
+                assert_eq!(peak, HISTORY_RPC_CONCURRENCY);
+            }
             assert!(
                 live.iter().all(|snapshot| snapshot.strong_count() == 0),
                 "release on completion or error"
             );
-            if reorg {
+            if reorg_at.is_some() {
                 assert!(
                     matches!(
                         result,
@@ -4966,6 +5037,7 @@ mod tests {
                 if matches!(seed % 8, 2 | 3) {
                     source.nft_transfers.reverse();
                 }
+                source.retain_block_range(100, 131);
                 let mut sweep = source.checkpoint_footprints();
                 let mut cold = None;
                 let check = |block, actual: &WalletLogFootprint| {
@@ -4985,7 +5057,13 @@ mod tests {
                 for high in 100..=132 {
                     for block in [high, high - next() % 12, high] {
                         if next() % 2 == 0 {
-                            check(block, &sweep.at_block(block));
+                            let cached = sweep.for_fingerprint(block);
+                            let expected = source.for_discovery_range(0, block);
+                            assert_eq!(
+                                compute_checkpoint_probe_fingerprint([9; 32], 100, &cached),
+                                compute_checkpoint_probe_fingerprint([9; 32], 100, &expected),
+                                "seed {seed}, attempt {attempt}, block {block}"
+                            );
                         } else {
                             let plan = cold.get_or_insert_with(|| ColdCheckpointPlan {
                                 sweep: sweep.clone(),

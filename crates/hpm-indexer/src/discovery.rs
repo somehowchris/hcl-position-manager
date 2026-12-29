@@ -451,6 +451,8 @@ pub(crate) struct WalletLogFootprint {
     pub(crate) interactions: Vec<DiscoveredInteraction>,
     /// Contracts touched by wallet logs mapped to `(protocol, first_block, last_block)`.
     pub(crate) touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)>,
+    /// Exact number of eligible emitters, when established by the log scan.
+    pub(crate) checkpoint_contract_count: Option<usize>,
     /// ERC-721 NFT positions `(nfpm_address, token_id) -> currently_held_by_owner`.
     pub(crate) nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)>,
     /// Chronological ERC-721 transfer ledger enabling causal point-in-time slicing at any block.
@@ -477,7 +479,20 @@ pub(crate) struct CheckpointFootprints<'a> {
 }
 
 impl CheckpointFootprints<'_> {
+    /// The footprint fingerprint depends only on contract membership and NFT
+    /// ownership. After all emitters appear, keep repeat touches pending for
+    /// future probes and continue advancing the NFT transfer ledger.
+    pub(crate) fn for_fingerprint(&mut self, block: u64) -> Arc<WalletLogFootprint> {
+        let complete =
+            self.source.checkpoint_contract_count == Some(self.current.touched_contracts.len());
+        self.advance(block, (!complete).then_some(block))
+    }
+
     pub(crate) fn at_block(&mut self, block: u64) -> Arc<WalletLogFootprint> {
+        self.advance(block, Some(block))
+    }
+
+    fn advance(&mut self, block: u64, contract_limit: Option<u64>) -> Arc<WalletLogFootprint> {
         // Keep the forward cursor intact for subsequent checkpoints. A prefix is
         // only causal for ordered ledgers and cannot answer an earlier query.
         if !self.ordered || block < self.through {
@@ -486,10 +501,12 @@ impl CheckpointFootprints<'_> {
 
         // Only fork a queued snapshot if probe evidence changes. A new last-seen
         // height matters even when the cache fingerprint stays the same.
-        let mut touches =
-            std::iter::from_fn(|| self.interactions.next_if(|i| i.block_number <= block))
-                .filter(|i| i.is_contract_touch())
-                .peekable();
+        let mut touches = std::iter::from_fn(|| {
+            let limit = contract_limit?;
+            self.interactions.next_if(|i| i.block_number <= limit)
+        })
+        .filter(|i| i.is_contract_touch())
+        .peekable();
         let mut transfers =
             std::iter::from_fn(|| self.transfers.next_if(|ev| ev.block_number <= block)).peekable();
         if touches.peek().is_some() || transfers.peek().is_some() {
@@ -513,6 +530,7 @@ impl WalletLogFootprint {
         Self {
             interactions: self.interactions,
             nft_transfers: self.nft_transfers,
+            checkpoint_contract_count: self.checkpoint_contract_count,
             ..Self::default()
         }
     }
@@ -586,6 +604,8 @@ impl WalletLogFootprint {
                 })
                 .or_insert((inter.protocol, inter.block_number, inter.block_number));
         }
+
+        self.checkpoint_contract_count = Some(self.touched_contracts.len());
 
         self.nft_transfers
             .retain(|ev| ev.block_number >= from_block && ev.block_number <= to_block);
@@ -662,6 +682,7 @@ impl WalletLogFootprint {
 
         Self {
             interactions,
+            checkpoint_contract_count: Some(touched_contracts.len()),
             touched_contracts,
             nft_holdings,
             nft_transfers,
@@ -829,6 +850,7 @@ pub(crate) async fn scan_wallet_log_footprint(
     }
 
     let mut footprint = WalletLogFootprint::default();
+    let mut contract_index_matches = true;
     let chain_id = spec.chain.chain_id();
 
     for ((blk, tx_idx, log_idx), log) in deduped {
@@ -893,7 +915,7 @@ pub(crate) async fn scan_wallet_log_footprint(
         // `registry` (preventing arbitrary non-CLMM ERC-721s like ENS/veNFT/spam NFTs from being
         // probed with `UniV3.positions(tokenId)` and poisoning portfolio valuation!). Never insert
         // pure DEX Swap emitters or ERC-721 NFT contracts as fake ERC-20 `touched_contracts`.
-        if topic0 == erc721_abi::Transfer::SIGNATURE_HASH
+        let indexed = if topic0 == erc721_abi::Transfer::SIGNATURE_HASH
             && log.topics().len() == 4
             && let Some(token_id) = interaction.token_id
         {
@@ -918,6 +940,7 @@ pub(crate) async fn scan_wallet_log_footprint(
                     })
                     .or_insert((protocol, held_now, blk, blk));
             }
+            false
         } else if !is_dex_swap {
             footprint
                 .touched_contracts
@@ -927,9 +950,18 @@ pub(crate) async fn scan_wallet_log_footprint(
                     entry.2 = entry.2.max(blk);
                 })
                 .or_insert((protocol, blk, blk));
-        }
+            true
+        } else {
+            false
+        };
 
+        // Discovery uses topics, whereas checkpoint slicing uses decoded event
+        // names. A disagreement disables the membership shortcut for this scan.
+        contract_index_matches &= indexed == interaction.is_contract_touch();
         footprint.interactions.push(interaction);
+    }
+    if contract_index_matches {
+        footprint.checkpoint_contract_count = Some(footprint.touched_contracts.len());
     }
 
     // Coalesced compact-span lookup for non-wallet-indexed DEX `Swap` events (e.g. Balancer V2/V3
