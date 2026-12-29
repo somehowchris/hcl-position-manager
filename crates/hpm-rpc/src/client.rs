@@ -756,8 +756,9 @@ impl ErpcClient {
                 Some(pace) => Some((pace, wait_for_turn(pace, chain, method).await?)),
                 None => None,
             };
-            let result =
-                {
+            // The block keeps the reply out of the future while it waits below.
+            let retry_delay = {
+                let result = {
                     let log_permit = if matches!(tier, PermitTier::LogScan) {
                         Some(self.log_scan_semaphore.acquire().await.map_err(|err| {
                             RpcError::RpcCallFailed {
@@ -781,60 +782,61 @@ impl ErpcClient {
                     drop(log_permit);
                     res
                 };
-            let detail = result.as_ref().err().map(format_error_chain);
-            if let Some((pace, ticket)) = ticket {
-                // Holding back all calls does not bring back a lost vote, so the queue is not told.
-                let has_lost_vote = lost_votes < MAX_LOST_VOTES_PER_CALL
-                    && detail.as_deref().is_some_and(lacks_votes);
-                let is_refused = !has_lost_vote && detail.as_deref().is_some_and(is_refusal);
-                let transport = result
-                    .as_ref()
-                    .err()
-                    .and_then(alloy_json_rpc::RpcError::as_transport_err);
-                let reply = match transport {
-                    _ if !is_refused => Reply::Granted,
-                    Some(error) => Reply::Refused {
-                        retry_after: error.retry_after(),
-                    },
-                    None => Reply::Refused { retry_after: None },
-                };
-                let answer = pace.report(ticket, reply);
-                if has_lost_vote {
-                    lost_votes = lost_votes.saturating_add(1);
-                    continue;
-                }
-                if is_refused {
-                    refusals = refusals.saturating_add(1);
-                    if answer.is_err() || refusals >= MAX_REFUSALS_PER_CALL {
-                        return Err(gave_up(chain, method, detail.as_deref()).into());
+                let detail = result.as_ref().err().map(format_error_chain);
+                if let Some((pace, ticket)) = ticket {
+                    // Holding back all calls does not bring back a lost vote, so the queue is not told.
+                    let has_lost_vote = lost_votes < MAX_LOST_VOTES_PER_CALL
+                        && detail.as_deref().is_some_and(lacks_votes);
+                    let is_refused = !has_lost_vote && detail.as_deref().is_some_and(is_refusal);
+                    let transport = result
+                        .as_ref()
+                        .err()
+                        .and_then(alloy_json_rpc::RpcError::as_transport_err);
+                    let reply = match transport {
+                        _ if !is_refused => Reply::Granted,
+                        Some(error) => Reply::Refused {
+                            retry_after: error.retry_after(),
+                        },
+                        None => Reply::Refused { retry_after: None },
+                    };
+                    let answer = pace.report(ticket, reply);
+                    if has_lost_vote {
+                        lost_votes = lost_votes.saturating_add(1);
+                        continue;
                     }
-                    continue;
+                    if is_refused {
+                        refusals = refusals.saturating_add(1);
+                        if answer.is_err() || refusals >= MAX_REFUSALS_PER_CALL {
+                            return Err(gave_up(chain, method, detail.as_deref()).into());
+                        }
+                        continue;
+                    }
                 }
-            }
-            let retry_delay = match result {
-                Ok(val) => return Ok(val),
-                Err(error) => {
-                    let detail = detail.unwrap_or_default();
-                    if allow_retry
-                        && let Some(delay) = self.read_retry_delay(
-                            chain,
-                            method,
-                            attempt,
-                            RpcFailureLayer::from_alloy_error(&error),
-                            &detail,
-                        )
-                    {
-                        delay
-                    } else {
-                        return Err(RequestFailure {
-                            error: RpcError::RpcCallFailed {
+                match result {
+                    Ok(val) => return Ok(val),
+                    Err(error) => {
+                        let detail = detail.unwrap_or_default();
+                        if allow_retry
+                            && let Some(delay) = self.read_retry_delay(
                                 chain,
                                 method,
-                                detail,
-                            },
-                            definite_call_failure: method == "eth_call"
-                                && error.as_error_resp().is_some_and(is_definite_call_failure),
-                        });
+                                attempt,
+                                RpcFailureLayer::from_alloy_error(&error),
+                                &detail,
+                            )
+                        {
+                            delay
+                        } else {
+                            return Err(RequestFailure {
+                                error: RpcError::RpcCallFailed {
+                                    chain,
+                                    method,
+                                    detail,
+                                },
+                                definite_call_failure: method == "eth_call"
+                                    && error.as_error_resp().is_some_and(is_definite_call_failure),
+                            });
+                        }
                     }
                 }
             };

@@ -148,6 +148,11 @@ impl Pace {
         if !self.is_active() {
             return Ok(Ticket(None));
         }
+        // On the heap, since this future is part of every read, and few of them ever wait here.
+        Box::pin(self.wait_in_line()).await
+    }
+
+    async fn wait_in_line(&self) -> Result<Ticket, Exhausted> {
         let mut changes = self.state.subscribe();
         let give_ups = changes.borrow_and_update().give_ups;
         let _turn = self.turn.acquire().await;
