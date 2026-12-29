@@ -1028,7 +1028,7 @@ impl<Message> canvas::Program<Message> for PearlChainProgram {
 /// Fleet Exit-Friction Gap Map scatter dot (whole USD size & `bps` exit gap on true `log10` axes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GapMapDot {
-    /// Short ticker / position tag.
+    /// Callout text. May be empty outside the first [`GAP_MAP_CALLOUT_LIMIT`] critical dots.
     pub label: String,
     /// Whole realizable size in base currency units (e.g. `124_450` for `124,450.00 USDC`).
     pub size_usd_whole: u64,
@@ -1041,6 +1041,9 @@ pub struct GapMapDot {
     /// True if currently selected row.
     pub is_selected: bool,
 }
+
+/// Number of critical dots labeled in input order on the Fleet scatter plot.
+pub const GAP_MAP_CALLOUT_LIMIT: usize = 2;
 
 /// Minimum domain anchor for the Fleet scatter `log10` X axis (`2,000 USDC`).
 pub const SCATTER_X_MIN_USD: u64 = 2_000;
@@ -1113,13 +1116,13 @@ fn build_gap_map_program(
     palette: &GlacierPalette,
 ) -> GapMapProgram {
     let mut compact = Vec::with_capacity(dots.len());
-    let mut outliers: Vec<(u64, u32, String)> = Vec::with_capacity(2);
+    let mut outliers = Vec::with_capacity(GAP_MAP_CALLOUT_LIMIT);
     let mut hasher = DefaultHasher::new();
     dots.len().hash(&mut hasher);
     privacy_redacted.hash(&mut hasher);
     for d in dots {
-        let is_crit = d.is_critical || d.gap_bps >= 250;
-        if is_crit && outliers.len() < 2 {
+        let is_crit = d.is_critical || d.gap_bps >= crate::DEFAULT_MANDATE_CAP_BPS;
+        if is_crit && outliers.len() < GAP_MAP_CALLOUT_LIMIT {
             d.label.hash(&mut hasher);
             outliers.push((
                 d.size_usd_whole,
@@ -1326,7 +1329,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             for dot in &self.dots {
                 let x = x_for_usd(dot.size_usd_whole);
                 let y = y_for_bps(dot.gap_bps);
-                let is_crit = dot.is_critical || dot.gap_bps >= 250;
+                let is_crit = dot.is_critical || dot.gap_bps >= crate::DEFAULT_MANDATE_CAP_BPS;
                 if dot.is_selected {
                     selected_pts.push(Point::new(x, y));
                 }
@@ -1413,7 +1416,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 );
             }
 
-            // Direct callout labels for up to 2 largest critical outliers above the cap
+            // Direct callouts for the first critical dots in Fleet order.
             for (idx, (usd_whole, gap_bps, caption)) in self.outliers.iter().enumerate() {
                 let ox = x_for_usd(*usd_whole);
                 let oy = y_for_bps(*gap_bps);
@@ -1599,6 +1602,39 @@ mod tests {
         assert!(y36 < y52 && y52 < y250);
         // Log spacing gives at least 8% vertical separation between 36 bps and 52 bps
         assert!(y52 - y36 > 0.08);
+    }
+
+    #[test]
+    fn gap_map_ignores_labels_outside_the_first_two_critical_dots() {
+        let dot = |label: &str, gap_bps, is_critical, is_selected| GapMapDot {
+            label: label.to_owned(),
+            size_usd_whole: 10_000,
+            gap_bps,
+            needs_attention: true,
+            is_critical,
+            is_selected,
+        };
+        let mut dots = [
+            dot("Caution", 249, false, false),
+            dot("Health", 40, true, false),
+            dot("Cap", 250, false, false),
+            dot("Selected", 900, true, true),
+        ];
+        let palette = DesktopTheme::light().palette;
+        let full = build_gap_map_program(&dots, false, &palette);
+        let [caution, _, _, selected] = &mut dots;
+        caution.label.clear();
+        selected.label.clear();
+        let sparse = build_gap_map_program(&dots, false, &palette);
+        assert_eq!(sparse.cache_key, full.cache_key);
+        assert_eq!(sparse.outliers, full.outliers);
+        assert_eq!(
+            sparse.outliers,
+            [
+                (10_000, 40, "Health · 40 bps".to_owned()),
+                (10_000, 250, "Cap · 250 bps".to_owned())
+            ]
+        );
     }
 
     #[test]

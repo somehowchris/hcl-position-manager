@@ -1765,6 +1765,72 @@ mod tests {
     }
 
     #[test]
+    fn fleet_gap_labels_follow_critical_order_without_losing_selection_or_accessibility() {
+        let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        send(&mut app, DesktopMessage::Navigate(Route::Fleet));
+        let template = app.visible_fleet_rows().first().expect("demo row").clone();
+        app.snapshot.fleet.rows = (0..1_024)
+            .map(|i| hpm_app_core::FleetRowView {
+                id: format!("p{i}"),
+                label: format!("Position {i}"),
+                exit_gap_bps: match i {
+                    501 => 250,
+                    1_023 => 900,
+                    _ => 249,
+                },
+                tone: if i == 300 {
+                    StatusTone::Garnet
+                } else {
+                    StatusTone::Lagoon
+                },
+                needs_attention: matches!(i, 1 | 300 | 501 | 1_023),
+                ..template.clone()
+            })
+            .collect();
+        app.refresh_fleet_gap_dots_cache();
+        send(&mut app, DesktopMessage::SelectFleetRow("p1023".to_owned()));
+        let proj = app.cached_fleet_gap_projection().expect("cached dots");
+        assert_eq!(proj.dots.len(), 1_024);
+        assert_eq!(proj.counts.critical, 3);
+        assert_eq!(proj.counts.caution, 1);
+        assert_eq!(proj.counts.nominal, 1_020);
+        assert_eq!(proj.selected_idx, Some(1_023));
+        assert!(
+            proj.dots
+                .last()
+                .is_some_and(|d| d.is_selected && d.is_critical)
+        );
+        for (i, dot) in proj.dots.iter().enumerate() {
+            assert_eq!(
+                dot.label,
+                match i {
+                    300 => "Position 300",
+                    501 => "Position 501",
+                    _ => "",
+                }
+            );
+        }
+        let (tree, _) = app.build_a11y_snapshot("fleet", 1280.0, 800.0);
+        assert!(tree.nodes.iter().any(|node| {
+            node.role == "row" && node.state.focused && node.label.starts_with("Position 1023 (")
+        }));
+
+        // A formerly unlabeled critical dot becomes the first callout after a reorder.
+        app.snapshot.fleet.rows.reverse();
+        app.refresh_fleet_gap_dots_cache();
+        let proj = app.cached_fleet_gap_projection().expect("refreshed dots");
+        assert_eq!(proj.selected_idx, Some(0));
+        assert_eq!(
+            proj.dots
+                .iter()
+                .filter(|d| !d.label.is_empty())
+                .map(|d| d.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Position 1023", "Position 501"]
+        );
+    }
+
+    #[test]
     fn production_scroll_keyboard_selection_and_accesskit_actions_advance_a11y_windows() {
         use crate::store::{
             DEFAULT_A11Y_WINDOW_ROWS, compute_scroll_window_start, slide_window_to_include,
