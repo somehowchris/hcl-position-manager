@@ -1806,7 +1806,7 @@ thread_local! {
 
 /// Borrow the cached Command Palette catalog without per-frame heap allocations on steady-state
 /// renders (keystrokes, arrow navigation, hover, and 1 Hz ticks).
-fn with_cached_palette_entries<R>(
+pub fn with_cached_palette_entries<R>(
     app: &HpmDesktopApp,
     f: impl FnOnce(&[PaletteEntry<DesktopMessage>]) -> R,
 ) -> R {
