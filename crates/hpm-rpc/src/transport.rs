@@ -121,6 +121,39 @@ async fn receive(
     Err(refused(String::from(excerpt(&hide(&url, &body)))))
 }
 
+/// Asks the health check of eRPC whether each of its nodes answers now. That includes the nodes that
+/// it stopped asking and, by the first check, those that never answered since it started.
+///
+/// A lost reply counts as a no. `None` if the server does not know this check. eRPC 0.5.0 and 0.7.0
+/// do. eRPC fails a check that it does not know.
+pub(crate) async fn do_all_nodes_answer(client: &reqwest::Client, url: &Url) -> Option<bool> {
+    for check in ["all:activeUpstreams", "all:evm:eth_chainId"] {
+        let mut request = client.get(url.as_str()).build().ok()?;
+        let url = request.url_mut();
+        let _ = url
+            .path_segments_mut()
+            .ok()?
+            .pop_if_empty()
+            .push("healthcheck");
+        let _ = url.query_pairs_mut().append_pair("eval", check);
+        let Ok(response) = client.execute(request).await else {
+            return Some(false);
+        };
+        let has_failed = response.status().is_server_error();
+        let Ok(reply) = response.bytes().await else {
+            return Some(false);
+        };
+        let reply = String::from_utf8_lossy(&reply);
+        if has_failed || reply.contains(r#""state":"ERROR""#) {
+            return Some(false);
+        }
+        if !reply.contains(r#""state":"OK""#) {
+            return None;
+        }
+    }
+    Some(true)
+}
+
 impl Service<RequestPacket> for StatusTransport {
     type Response = ResponsePacket;
     type Error = TransportError;

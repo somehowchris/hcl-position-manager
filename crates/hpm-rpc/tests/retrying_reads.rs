@@ -62,6 +62,10 @@ struct Node {
     code: Reply,
     /// Reply to every `eth_getBalance`, unless the script is for that method.
     balance: Option<Reply>,
+    /// Status and body for the health checks whose name contains the text. The others succeed.
+    health: (&'static str, u16, &'static str),
+    /// How often this happens before that health check succeeds as well.
+    failures: AtomicUsize,
     reads: AtomicUsize,
     /// Requests that `code` or `balance` replied to.
     checks: AtomicUsize,
@@ -120,6 +124,8 @@ impl Default for Node {
             live: header().block_hash,
             code: NO_CODE,
             balance: None,
+            health: ("all:", 404, "not found"),
+            failures: AtomicUsize::new(usize::MAX),
             reads: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
             batches: Mutex::new(Vec::new()),
@@ -200,6 +206,7 @@ impl Node {
         let mut stream = BufReader::new(stream);
         loop {
             let mut length = 0_usize;
+            let mut asked = String::new();
             loop {
                 let mut line = String::new();
                 if stream.read_line(&mut line).await? == 0 {
@@ -212,6 +219,32 @@ impl Node {
                 if let Some(value) = line.strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap_or(0);
                 }
+                if line.starts_with("get ") {
+                    asked = line.replace("%3a", ":");
+                }
+            }
+            if !asked.is_empty() {
+                assert!(
+                    asked.starts_with("get /main/evm/8453/healthcheck?eval=all:"),
+                    "{asked}"
+                );
+                let (check, status, body) = self.health;
+                let once_less = |left: usize| left.checked_sub(1);
+                let fails = asked.contains(check)
+                    && self
+                        .failures
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, once_less)
+                        .is_ok();
+                let (status, body) = if fails {
+                    (status, body)
+                } else {
+                    (200, r#"{"main":[{"id":"evm:8453","state":"OK"}]}"#)
+                };
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}", body.len());
+                stream
+                    .write_all(format!("{head}\r\n\r\n{body}").as_bytes())
+                    .await?;
+                continue;
             }
             let mut body = vec![0_u8; length];
             let _ = stream.read_exact(&mut body).await?;
@@ -648,7 +681,8 @@ async fn missing_state_is_an_answer_only_if_no_other_node_may_have_it() {
         Reply::MissingState("2 upstream missing data, 1 upstream transport errors");
     const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
     let hanging = Reply::Slow(Duration::from_secs(8));
-    for balance in [Reply::Good, SILENT, hanging] {
+    let limited = Reply::Rpc(-32005, "rate limited");
+    for balance in [Reply::Good, SILENT, limited, hanging] {
         for script in [Script(&[], MISSING), Script(&[MISSING; 2], Reply::Good)] {
             let recovers = !script.0.is_empty() && balance != hanging;
             let mixed = Node {
@@ -663,6 +697,11 @@ async fn missing_state_is_an_answer_only_if_no_other_node_may_have_it() {
             assert_eq!(read.is_ok(), recovers, "{balance:?}: {read:?}");
             if let Err(error) = read {
                 assert!(!error.is_chain_answer(), "{balance:?}: {error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("a node that may have this state")
+                );
             }
         }
     }
@@ -694,9 +733,10 @@ async fn missing_state_is_an_answer_only_if_no_other_node_may_have_it() {
 /// eRPC stops asking a failing node after some seconds and then no longer counts it.
 #[tokio::test]
 async fn a_silent_node_is_missed_until_it_is_back() {
-    const SILENT: &[Reply] = &[Reply::MissingState(
-        "2 upstream missing data, 1 upstream rate limited",
-    )];
+    const SILENT: &[Reply] = &[
+        Reply::Rpc(-32014, PRUNED),
+        Reply::MissingState("2 upstream missing data, 1 upstream rate limited"),
+    ];
     for (later, is_pruned) in [
         ("2 upstream missing data", false),
         ("2 upstream missing data, 1 upstream skipped", false),
@@ -711,7 +751,47 @@ async fn a_silent_node_is_missed_until_it_is_back() {
             assert_eq!(error.is_chain_answer(), is_pruned, "{later}: {error}");
         }
         let reads = node.reads.load(Ordering::SeqCst);
-        assert_eq!(reads == 3, is_pruned, "{later}: {reads}");
+        assert_eq!(reads == 5, is_pruned, "{later}: {reads}");
+    }
+}
+
+/// eRPC may have stopped asking a node before this client existed. Its health check then tells.
+#[tokio::test]
+async fn missing_state_is_no_answer_while_the_gateway_finds_a_node_that_does_not_answer() {
+    const FAILED: &str = r#"{"main":[{"id":"evm:8453","state":"ERROR"}]}"#;
+    for (health, failures, is_pruned) in [
+        (("activeupstreams", 502, FAILED), usize::MAX, false),
+        (("eth_chainid", 502, FAILED), usize::MAX, false),
+        // One lost reply of a node fails the check too.
+        (("eth_chainid", 502, FAILED), 1, true),
+        // eRPC asks a node again only some seconds after its health check finds it.
+        (("eth_chainid", 502, FAILED), 3, false),
+        (("all:", 502, FAILED), 0, true),
+        // The gateway or a proxy in front of it cannot tell now.
+        (("all:", 503, ""), usize::MAX, false),
+        // Not eRPC.
+        (("all:", 404, "not found"), usize::MAX, true),
+    ] {
+        let gateway = Node {
+            script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+            balance: Some(Reply::MissingState("3 upstream missing data")),
+            health,
+            failures: AtomicUsize::new(failures),
+            ..Node::default()
+        };
+        // Long enough for a repeat after the last failed check.
+        let window = if failures == 3 { SHORT * 4 } else { SHORT };
+        let (client, _) = client_of(gateway, window).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap_err();
+        let case = format!("{health:?}, {failures} times: {error}");
+        assert_eq!(error.is_chain_answer(), is_pruned, "{case}");
+        let is_noted = error
+            .to_string()
+            .contains("a node that may have this state");
+        assert_eq!(is_noted, !is_pruned, "{case}");
     }
 }
 

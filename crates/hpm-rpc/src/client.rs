@@ -46,7 +46,7 @@ use crate::multicall::{
     decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
     verify_block_context,
 };
-use crate::retry::{Divisible, FailedAttempt, RetryPlan, Unread};
+use crate::retry::{Divisible, FailedAttempt, RetryPlan, Tally, Unread};
 use crate::transport::{excerpt, rpc_client};
 use crate::types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
@@ -786,7 +786,13 @@ impl ErpcClient {
             Ok(value) => Ok(value),
             Err(error) => {
                 let failed = FailedAttempt::new(chain, method, &error);
-                Err(self.evidence.weigh(chain, failed).await)
+                if let Some(Tally { lacking, silent }) = failed.tally()
+                    && silent > 0
+                {
+                    let nodes = lacking.saturating_add(silent);
+                    self.evidence.note_silence(chain, nodes).await;
+                }
+                Err(failed)
             }
         }
     }

@@ -53,10 +53,9 @@ const CODES_BAD_REQUEST: [i64; 3] = [-32600, -32601, -32602];
 pub(crate) enum Failure {
     /// The node answered: the call reverts there.
     Reverted,
-    /// The node answered: it does not hold the state of that block, and no other node was silent.
+    /// The node answered: it does not hold the state of that block. No other node is known to be
+    /// silent, see [`ErpcClient::is_state_pruned`].
     MissingState,
-    /// As [`Self::MissingState`], but the reply does not say what the other nodes answered.
-    MissingStateSomewhere,
     /// The node answered: there is no contract at the called address.
     NoContract,
     /// Nothing is known about the value. This includes every error not recognised here.
@@ -104,9 +103,8 @@ fn classify(error: &TransportError) -> Failure {
     }
     if code == CODE_PRUNED_HISTORY || names_missing_state(&lower) {
         return match Tally::of(error) {
-            Some(Tally { silent: 0, .. }) => Failure::MissingState,
-            Some(_) => Failure::NoAnswer,
-            None => Failure::MissingStateSomewhere,
+            Some(Tally { silent: 1.., .. }) => Failure::NoAnswer,
+            _ => Failure::MissingState,
         };
     }
     if is_canonicality_failure(&lower) || is_absent_block(&lower) {
@@ -197,13 +195,7 @@ pub(crate) struct FailedAttempt {
 impl FailedAttempt {
     pub(crate) fn new(chain: Chain, method: &'static str, error: &TransportError) -> Self {
         Self {
-            // This method is asked about the other nodes, so its own reply has to do.
-            failure: match classify(error) {
-                Failure::MissingStateSomewhere if method == "eth_getBalance" => {
-                    Failure::MissingState
-                }
-                failure => failure,
-            },
+            failure: classify(error),
             tally: Tally::of(error),
             retry_after: error
                 .as_transport_err()
@@ -360,7 +352,7 @@ impl ErpcClient {
         };
         loop {
             let FailedAttempt {
-                error,
+                mut error,
                 failure,
                 retry_after,
                 ..
@@ -370,16 +362,20 @@ impl ErpcClient {
             };
             let answer = match failure {
                 Failure::Reverted => Some(UnavailableReason::ViewCallReverted),
-                Failure::MissingState => Some(UnavailableReason::ArchiveUnavailable),
                 Failure::NoContract => return Err(Unread::Final(error)),
                 Failure::TooLarge if divisible == Divisible::Yes => {
                     return Err(Unread::TooLarge(error));
                 }
                 Failure::Rejected => return Err(Unread::Final(error.into_unanswered(attempts))),
-                Failure::MissingStateSomewhere => {
+                Failure::MissingState => {
                     let check = self.is_state_pruned(header);
                     let is_pruned = tokio::time::timeout_at(budget.give_up_at(), check).await;
-                    (is_pruned == Ok(true)).then_some(UnavailableReason::ArchiveUnavailable)
+                    if is_pruned == Ok(true) {
+                        Some(UnavailableReason::ArchiveUnavailable)
+                    } else {
+                        error.note("a node that may have this state gave no usable answer; ");
+                        None
+                    }
                 }
                 Failure::NoAnswer | Failure::BlockInDoubt | Failure::TooLarge => None,
             };

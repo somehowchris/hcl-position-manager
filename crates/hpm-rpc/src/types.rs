@@ -369,6 +369,13 @@ impl RpcError {
         }
     }
 
+    /// Puts `text` before what the upstream sent.
+    pub(crate) fn note(&mut self, text: &str) {
+        if let Self::RpcCallFailed { detail, .. } = self {
+            detail.insert_str(0, text);
+        }
+    }
+
     pub(crate) fn into_answer(self, reason: UnavailableReason) -> Self {
         match self {
             Self::RpcCallFailed {
