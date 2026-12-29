@@ -1197,6 +1197,73 @@ fn historical_summary_matches_export_including_intermediate_errors() {
     assert_eq!(summary.total_pnl_base_raw, None);
     assert_eq!(summary.cumulative_twr_bps, None);
     assert_eq!(summary.cumulative_mwr_bps, None);
+
+    // An unpriced deposit breaks TWR, but net cashflows must still be checked.
+    let mut sparse = vec![
+        cp(1, Some(U256::ONE)),
+        make_mwr_cp(2, 2, None, SignedU256::positive(U256::MAX)),
+        make_mwr_cp(3, 3, None, SignedU256::positive(U256::ONE)),
+    ];
+    assert_eq!(
+        compare(&sparse),
+        Err(AccountingError::Math(KernelMathError::Overflow))
+    );
+    sparse.push(cp(2, None));
+    assert_eq!(
+        compare(&sparse),
+        Err(AccountingError::NonMonotonicTimestamp {
+            previous: 3,
+            current: 2
+        })
+    );
+}
+
+#[test]
+fn historical_summary_tracks_each_sparse_prefix() {
+    // Without a flow a missing price leaves the last linked return intact.
+    // With a flow it invalidates that return even after prices recover.
+    let mut window = Vec::new();
+    for (time, mark, swap, deposit, twr, pnl) in [
+        (1, Some(100u64), Some(90u64), 0u64, None, Some("0")),
+        (2, None, Some(80), 0, Some(-2000), Some("-20")),
+        (2, None, None, 0, Some(-2000), None),
+        (3, Some(100), None, 0, Some(0), Some("0")),
+        (4, None, None, 25, None, None),
+        (5, Some(125), None, 0, None, Some("0")),
+    ] {
+        let mut cp = make_mwr_cp(
+            time,
+            time,
+            mark.map(U256::from),
+            SignedU256::positive(U256::from(deposit)),
+        );
+        cp.swap_realizable_base = swap.map(U256::from);
+        if mark.is_none() {
+            cp.completeness = if swap.is_some() {
+                ValuationCompleteness::Partial
+            } else {
+                ValuationCompleteness::Unavailable
+            };
+        }
+        window.push(cp);
+        let full = build_historical_analytics_export(
+            OWNER,
+            AssetId::native(Chain::Base),
+            CostBasisMethod::Fifo,
+            &window,
+        )
+        .expect("sparse export");
+        let summary =
+            hpm_accounting::build_historical_performance_summary(&window).expect("sparse summary");
+        assert_eq!((full.from_unix_secs, full.to_unix_secs), (1, time));
+        assert_eq!(summary, full.summary);
+        assert_eq!(summary.cumulative_twr_bps, twr);
+        assert_eq!(summary.total_pnl_base_raw.as_deref(), pnl);
+        assert_eq!(summary.max_drawdown_bps, if time == 1 { 0 } else { 2000 });
+        let terminal = full.series.last().expect("terminal portfolio row");
+        assert_eq!(terminal.cumulative_twr_bps, twr);
+        assert_eq!(terminal.cumulative_mwr_bps, summary.cumulative_mwr_bps);
+    }
 }
 
 #[test]
@@ -1973,6 +2040,10 @@ fn historical_export_preserves_missing_endpoint_nav_and_omits_fabricated_pnl() {
         exp_open.summary.total_pnl_base_raw, None,
         "missing opening NAV MUST NOT fabricate +500 gain P&L"
     );
+    assert_eq!(
+        hpm_accounting::build_historical_performance_summary(&missing_open),
+        Ok(exp_open.summary)
+    );
 
     // Missing closing NAV -> end_nav_base_raw and total_pnl_base_raw MUST be None (never -500!).
     let missing_close = vec![
@@ -2017,6 +2088,10 @@ fn historical_export_preserves_missing_endpoint_nav_and_omits_fabricated_pnl() {
     assert_eq!(
         exp_close.summary.total_pnl_base_raw, None,
         "missing closing NAV MUST NOT fabricate -500 loss P&L"
+    );
+    assert_eq!(
+        hpm_accounting::build_historical_performance_summary(&missing_close),
+        Ok(exp_close.summary)
     );
 }
 

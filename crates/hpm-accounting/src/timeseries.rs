@@ -256,6 +256,12 @@ pub struct HistoricalCheckpointInput {
     pub position_layers: Vec<HistoricalPositionCheckpoint>,
 }
 
+impl HistoricalCheckpointInput {
+    fn performance_nav(&self) -> Option<U256> {
+        self.onchain_mark_base.or(self.swap_realizable_base)
+    }
+}
+
 /// Selects whether MWR is computed as cumulative return over the observed window `[t_0, t_M]` or
 /// annualized XIRR over a 365-day year (`31_536_000` seconds).
 #[expect(clippy::exhaustive_enums, reason = "closed MWR horizon basis ontology")]
@@ -349,8 +355,8 @@ impl SeriesAcc {
         idx: usize,
         cp: &HistoricalCheckpointInput,
         mut rows: Option<&mut Vec<HistoricalCheckpointRow>>,
-    ) -> Result<(), AccountingError> {
-        let nav_opt = cp.onchain_mark_base.or(cp.swap_realizable_base);
+    ) -> Result<Option<i64>, AccountingError> {
+        let nav_opt = cp.performance_nav();
         let cf = cp.external_cashflow_base;
 
         if idx == 0 {
@@ -402,7 +408,7 @@ impl SeriesAcc {
                 rows.push(build_layer_row(cp, layer, spread));
             }
         }
-        Ok(())
+        Ok(row_twr_bps)
     }
 
     fn update_twr_and_drawdown(
@@ -544,11 +550,11 @@ pub fn build_historical_analytics_export(
     checkpoints: &[HistoricalCheckpointInput],
 ) -> Result<HistoricalAnalyticsExport, AccountingError> {
     let mut series = Vec::new();
-    let summary = historical_performance(checkpoints, Some(&mut series))?;
-    let first = checkpoints.first().ok_or(AccountingError::EmptySeries)?;
-    let last = checkpoints.last().ok_or(AccountingError::EmptySeries)?;
-    let from_unix_secs = first.block_ref.timestamp;
-    let to_unix_secs = last.block_ref.timestamp;
+    let PerformanceWindow {
+        from_unix_secs,
+        to_unix_secs,
+        summary,
+    } = historical_performance(checkpoints, Some(&mut series))?;
 
     // Deterministic canonical sort by (timestamp_unix_secs, chain, position_id) (`SPEC-04 §4.4`).
     series.sort_by(|a, b| {
@@ -590,32 +596,34 @@ pub fn build_historical_analytics_export(
 pub fn build_historical_performance_summary(
     checkpoints: &[HistoricalCheckpointInput],
 ) -> Result<HistoricalPerformanceSummary, AccountingError> {
-    historical_performance(checkpoints, None)
+    Ok(historical_performance(checkpoints, None)?.summary)
+}
+
+struct PerformanceWindow {
+    from_unix_secs: u64,
+    to_unix_secs: u64,
+    summary: HistoricalPerformanceSummary,
 }
 
 fn historical_performance(
     checkpoints: &[HistoricalCheckpointInput],
     mut rows: Option<&mut Vec<HistoricalCheckpointRow>>,
-) -> Result<HistoricalPerformanceSummary, AccountingError> {
-    if checkpoints.is_empty() {
-        return Err(AccountingError::EmptySeries);
-    }
-
-    let mut prev_ts: Option<u64> = None;
-    for cp in checkpoints {
-        if let Some(prev) = prev_ts
-            && cp.block_ref.timestamp < prev
-        {
+) -> Result<PerformanceWindow, AccountingError> {
+    // A timestamp error anywhere in the window takes precedence over arithmetic
+    // errors, including an overflowing prefix before the out-of-order checkpoint.
+    let (first, rest) = checkpoints
+        .split_first()
+        .ok_or(AccountingError::EmptySeries)?;
+    let mut last = first;
+    for cp in rest {
+        if cp.block_ref.timestamp < last.block_ref.timestamp {
             return Err(AccountingError::NonMonotonicTimestamp {
-                previous: prev,
+                previous: last.block_ref.timestamp,
                 current: cp.block_ref.timestamp,
             });
         }
-        prev_ts = Some(cp.block_ref.timestamp);
+        last = cp;
     }
-
-    let first = checkpoints.first().ok_or(AccountingError::EmptySeries)?;
-    let last = checkpoints.last().ok_or(AccountingError::EmptySeries)?;
     let to_unix_secs = last.block_ref.timestamp;
 
     if let Some(rows) = &mut rows {
@@ -625,12 +633,14 @@ fn historical_performance(
         rows.reserve_exact(total_rows);
     }
     let mut acc = SeriesAcc::new(checkpoints.len());
+    let mut window_twr_bps = None;
     for (idx, cp) in checkpoints.iter().enumerate() {
-        acc.process_checkpoint(idx, cp, rows.as_deref_mut())?;
+        // Keep the exact final prefix, even if an unpriced flow made it unavailable.
+        window_twr_bps = acc.process_checkpoint(idx, cp, rows.as_deref_mut())?;
     }
 
-    let first_nav_opt = first.onchain_mark_base.or(first.swap_realizable_base);
-    let last_nav_opt = last.onchain_mark_base.or(last.swap_realizable_base);
+    let first_nav_opt = first.performance_nav();
+    let last_nav_opt = last.performance_nav();
     // Preserve missing opening/closing endpoint NAVs as `None` instead of substituting `0` and
     // fabricating fake gain/loss P&L (`SPEC-04 §4.4` / Codex P2 #2).
     let total_pnl_opt = match (first_nav_opt, last_nav_opt) {
@@ -638,11 +648,6 @@ fn historical_performance(
             Some(SignedU256::from_diff(end_nav, start_nav).checked_sub(acc.net_external_cf)?)
         }
         _ => None,
-    };
-
-    let window_twr_bps = match acc.twr_state {
-        TwrState::Active => Some(wealth_index_to_return_bps(acc.twr_wealth)?),
-        TwrState::Uninitialized | TwrState::Incomplete => None,
     };
 
     let window_money_weighted_bps = if checkpoints.len() > 1
@@ -664,7 +669,7 @@ fn historical_performance(
         None
     };
 
-    Ok(HistoricalPerformanceSummary {
+    let summary = HistoricalPerformanceSummary {
         start_nav_base_raw: first_nav_opt.map(format_u256_raw),
         end_nav_base_raw: last_nav_opt.map(format_u256_raw),
         net_external_cashflow_base_raw: acc.net_external_cf.to_raw_signed_string(),
@@ -672,6 +677,11 @@ fn historical_performance(
         cumulative_twr_bps: window_twr_bps,
         cumulative_mwr_bps: window_money_weighted_bps,
         max_drawdown_bps: acc.max_drawdown_bps,
+    };
+    Ok(PerformanceWindow {
+        from_unix_secs: first.block_ref.timestamp,
+        to_unix_secs,
+        summary,
     })
 }
 
@@ -694,7 +704,7 @@ pub fn compute_prefix_mwr_series(
     let mut warm = RolleWarmState::new(horizon);
 
     for (idx, cp) in checkpoints.iter().enumerate() {
-        let nav_opt = cp.onchain_mark_base.or(cp.swap_realizable_base);
+        let nav_opt = cp.performance_nav();
         if idx == 0 {
             if let Some(start_nav) = nav_opt {
                 has_start_nav = true;
