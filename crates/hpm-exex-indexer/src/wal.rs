@@ -33,10 +33,20 @@ use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use crate::bridges::{BridgeBlockUndo, BridgeIndexerStateSnapshot};
-use crate::discovery::{DiscoveryBlockUndo, DiscoveryStateSnapshot};
+use crate::bridges::{
+    BridgeBlockUndo, BridgeCorridorState, BridgeIndexerStateSnapshot, BridgeMetaSnapshot,
+    InFlightBridgeMessage,
+};
+use crate::discovery::{
+    DiscoveredEntityRecord, DiscoveryBlockUndo, DiscoveryMetaSnapshot, DiscoveryStateSnapshot,
+    RejectedContractRecord,
+};
 use crate::error::ExExIndexerError;
-use crate::protocols::{ProtocolBlockUndo, ProtocolIndexerStateSnapshot};
+use crate::protocols::{
+    LendingMarketState, OracleFeedState, ProtocolBlockUndo, ProtocolIndexerStateSnapshot,
+    ProtocolMetaSnapshot, StakingGaugeState, TimelockOperationState, VaultProtocolState,
+    lending_key, oracle_key, timelock_key,
+};
 
 /// Canonical rolling reversible undo window in blocks (`SPEC-15 §4.3`, `ADR-030`).
 pub const DEFAULT_EXEX_UNDO_DEPTH: u64 = 256;
@@ -61,9 +71,34 @@ const EXEX_CHECKPOINTS_TABLE: TableDefinition<'static, u64, &'static [u8]> =
 
 /// `chain_id -> rkyv ExExSubsystemStateSnapshot` persisted atomically alongside `exex_checkpoints`
 /// so warm restarts restore dynamic factories, proxy bindings, bridge corridors/transfers, and
-/// extended protocol/oracle baselines intact (`D1-05`).
+/// extended protocol/oracle baselines intact (`D1-05`). Kept as backwards-compatible read fallback
+/// when reading legacy single-blob WAL databases.
 const EXEX_SUBSYSTEM_STATE_TABLE: TableDefinition<'static, u64, &'static [u8]> =
     TableDefinition::new("exex_subsystem_state");
+
+/// `chain_id -> rkyv ExExSubsystemMetaSnapshot` holding small subsystem config/metadata while
+/// large entity/bridge/protocol maps live in O(delta) keyed tables below.
+const EXEX_SUBSYSTEM_META_TABLE: TableDefinition<'static, u64, &'static [u8]> =
+    TableDefinition::new("exex_subsystem_meta");
+
+const EXEX_DISC_ENTITIES_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
+    TableDefinition::new("exex_disc_entities");
+const EXEX_DISC_REJECTED_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
+    TableDefinition::new("exex_disc_rejected");
+const EXEX_BRIDGE_CORRIDORS_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
+    TableDefinition::new("exex_bridge_corridors");
+const EXEX_BRIDGE_MESSAGES_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
+    TableDefinition::new("exex_bridge_messages");
+const EXEX_PROTO_LENDING_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
+    TableDefinition::new("exex_proto_lending");
+const EXEX_PROTO_VAULTS_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
+    TableDefinition::new("exex_proto_vaults");
+const EXEX_PROTO_GAUGES_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
+    TableDefinition::new("exex_proto_gauges");
+const EXEX_PROTO_ORACLES_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
+    TableDefinition::new("exex_proto_oracles");
+const EXEX_PROTO_TIMELOCKS_TABLE: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]> =
+    TableDefinition::new("exex_proto_timelocks");
 
 /// Magic prefix for the 32-byte header of a unified [`EXEX_BLOCK_WAL_TABLE`] record.
 const WAL_BUNDLE_MAGIC: [u8; 4] = *b"HPMW";
@@ -152,6 +187,55 @@ impl FinishedHeightBarrier {
     pub const fn wal_generation(self) -> u64 {
         self.wal_generation
     }
+}
+
+/// Compact metadata companion for keyed subsystem tables (`EXEX_SUBSYSTEM_META_TABLE`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(crate) struct ExExSubsystemMetaSnapshot {
+    pub(crate) chain_id: u64,
+    pub(crate) block_number: u64,
+    pub(crate) block_hash: B256Bytes,
+    pub(crate) discovery: DiscoveryMetaSnapshot,
+    pub(crate) bridges: BridgeMetaSnapshot,
+    pub(crate) protocols: ProtocolMetaSnapshot,
+}
+
+/// Borrowed O(delta) incremental keyed subsystem patch applied atomically inside a WAL transaction.
+#[derive(Debug, Default)]
+pub(crate) struct WalSubsystemDelta<'a> {
+    pub(crate) meta: Option<ExExSubsystemMetaSnapshot>,
+    pub(crate) disc_entities_upserts: Vec<([u8; 32], &'a DiscoveredEntityRecord)>,
+    pub(crate) disc_entities_deletes: Vec<[u8; 32]>,
+    pub(crate) disc_rejected_upserts: Vec<([u8; 20], &'a RejectedContractRecord)>,
+    pub(crate) disc_rejected_deletes: Vec<[u8; 20]>,
+    pub(crate) bridge_corridors_upserts: Vec<([u8; 32], BridgeCorridorState)>,
+    pub(crate) bridge_corridors_deletes: Vec<[u8; 32]>,
+    pub(crate) bridge_messages_upserts: Vec<([u8; 32], InFlightBridgeMessage)>,
+    pub(crate) bridge_messages_deletes: Vec<[u8; 32]>,
+    pub(crate) proto_lending_upserts: Vec<([u8; 32], LendingMarketState)>,
+    pub(crate) proto_lending_deletes: Vec<[u8; 32]>,
+    pub(crate) proto_vaults_upserts: Vec<([u8; 20], VaultProtocolState)>,
+    pub(crate) proto_vaults_deletes: Vec<[u8; 20]>,
+    pub(crate) proto_gauges_upserts: Vec<([u8; 20], StakingGaugeState)>,
+    pub(crate) proto_gauges_deletes: Vec<[u8; 20]>,
+    pub(crate) proto_oracles_upserts: Vec<([u8; 32], OracleFeedState)>,
+    pub(crate) proto_oracles_deletes: Vec<[u8; 32]>,
+    pub(crate) proto_timelocks_upserts: Vec<([u8; 32], TimelockOperationState)>,
+    pub(crate) proto_timelocks_deletes: Vec<[u8; 32]>,
+}
+
+/// Subsystem state write mode passed to internal WAL commit/flush/revert paths.
+#[derive(Debug)]
+pub(crate) enum WalSubsystemWrite<'a> {
+    /// Legacy single-blob write into `EXEX_SUBSYSTEM_STATE_TABLE` (public API compatibility).
+    LegacyBlob(&'a ExExSubsystemStateSnapshot),
+    /// Full authoritative replacement into keyed tables (genesis, legacy migration, out-of-band).
+    FullKeyed {
+        full: &'a ExExSubsystemStateSnapshot,
+        meta: &'a ExExSubsystemMetaSnapshot,
+    },
+    /// O(delta) incremental keyed patch against already-synced keyed tables.
+    Incremental(&'a WalSubsystemDelta<'a>),
 }
 
 /// Complete serializable snapshot of discovery, bridge, and extended protocol indexer state
@@ -355,6 +439,36 @@ impl ExExUndoWal {
             let _ = write_txn
                 .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
                 .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_SUBSYSTEM_META_TABLE)
+                .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_DISC_ENTITIES_TABLE)
+                .map_err(|e| wal_err("open exex_disc_entities", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_DISC_REJECTED_TABLE)
+                .map_err(|e| wal_err("open exex_disc_rejected", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_BRIDGE_CORRIDORS_TABLE)
+                .map_err(|e| wal_err("open exex_bridge_corridors", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_BRIDGE_MESSAGES_TABLE)
+                .map_err(|e| wal_err("open exex_bridge_messages", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_PROTO_LENDING_TABLE)
+                .map_err(|e| wal_err("open exex_proto_lending", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_PROTO_VAULTS_TABLE)
+                .map_err(|e| wal_err("open exex_proto_vaults", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_PROTO_GAUGES_TABLE)
+                .map_err(|e| wal_err("open exex_proto_gauges", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_PROTO_ORACLES_TABLE)
+                .map_err(|e| wal_err("open exex_proto_oracles", &e))?;
+            let _ = write_txn
+                .open_table(EXEX_PROTO_TIMELOCKS_TABLE)
+                .map_err(|e| wal_err("open exex_proto_timelocks", &e))?;
         }
         write_txn
             .commit()
@@ -601,6 +715,25 @@ impl ExExUndoWal {
             .db
             .begin_read()
             .map_err(|e| wal_err("begin read subsystem state", &e))?;
+        let meta_tbl = read_txn
+            .open_table(EXEX_SUBSYSTEM_META_TABLE)
+            .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+        if let Some(meta_guard) = meta_tbl
+            .get(cid)
+            .map_err(|e| wal_err("get exex_subsystem_meta", &e))?
+        {
+            let meta: ExExSubsystemMetaSnapshot =
+                decode_rkyv(meta_guard.value(), "ExExSubsystemMetaSnapshot")?;
+            if meta.chain_id != cid {
+                return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "subsystem meta chain_id {} != requested {cid}",
+                    meta.chain_id
+                )));
+            }
+            let state = load_keyed_subsystem_state(&read_txn, cid, meta)?;
+            return Ok(Some(state));
+        }
+
         let table = read_txn
             .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
             .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
@@ -619,6 +752,44 @@ impl ExExUndoWal {
             )));
         }
         Ok(Some(state))
+    }
+
+    /// Returns `true` iff `chain` currently stores its persisted subsystem state in the O(delta)
+    /// keyed tables (`EXEX_SUBSYSTEM_META_TABLE`), vs legacy single-blob or absent state.
+    pub(crate) fn has_keyed_subsystem_state(&self, chain: Chain) -> Result<bool, ExExIndexerError> {
+        let cid = chain.chain_id().0;
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| wal_err("begin read subsystem meta check", &e))?;
+        let meta_tbl = read_txn
+            .open_table(EXEX_SUBSYSTEM_META_TABLE)
+            .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+        Ok(meta_tbl
+            .get(cid)
+            .map_err(|e| wal_err("get exex_subsystem_meta", &e))?
+            .is_some())
+    }
+
+    /// Returns `true` iff the next policy-governed block commit on `chain` will execute a
+    /// durable `Durability::Immediate` `redb` write transaction (vs buffering in memory under
+    /// `GroupCommit`).
+    #[must_use]
+    pub(crate) fn will_flush_next_policy_commit(&self, chain: Chain) -> bool {
+        match self.durability_policy {
+            WalDurabilityPolicy::Immediate => true,
+            WalDurabilityPolicy::GroupCommit { fsync_every_blocks } => {
+                let cid = chain.chain_id().0;
+                let rt = self.runtime.lock();
+                let pending_after = rt
+                    .unflushed_commits
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                pending_after >= fsync_every_blocks.max(1)
+            }
+        }
     }
 
     /// Loads the stored canonical [`BlockHeaderRecord`] at exact `(chain, block_number)`.
@@ -819,6 +990,24 @@ impl ExExUndoWal {
         watchlist_revision: u64,
         subsystem_state: Option<&ExExSubsystemStateSnapshot>,
     ) -> Result<(ExExCheckpoint, FinishedHeightBarrier), ExExIndexerError> {
+        let write = subsystem_state.map(WalSubsystemWrite::LegacyBlob);
+        self.commit_genesis_checkpoint_with_subsystem_write(
+            chain,
+            anchor_header,
+            rkyv_snapshot_file,
+            watchlist_revision,
+            write.as_ref(),
+        )
+    }
+
+    pub(crate) fn commit_genesis_checkpoint_with_subsystem_write(
+        &self,
+        chain: Chain,
+        anchor_header: BlockHeaderRecord,
+        rkyv_snapshot_file: &str,
+        watchlist_revision: u64,
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
+    ) -> Result<(ExExCheckpoint, FinishedHeightBarrier), ExExIndexerError> {
         let cid = chain.chain_id().0;
         let checkpoint = ExExCheckpoint {
             chain_id: cid,
@@ -845,13 +1034,6 @@ impl ExExUndoWal {
             None,
         )?;
         encode_rkyv_into(&checkpoint, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
-        if let Some(sub_state) = subsystem_state {
-            encode_rkyv_into(
-                sub_state,
-                "ExExSubsystemStateSnapshot",
-                &mut rt.subsystem_scratch,
-            )?;
-        }
 
         let mut write_txn = self
             .db
@@ -883,15 +1065,15 @@ impl ExExUndoWal {
             ckpts
                 .insert(cid, rt.ckpt_scratch.as_slice())
                 .map_err(|e| wal_err("insert genesis checkpoint", &e))?;
-
-            if subsystem_state.is_some() {
-                let mut sub_tbl = write_txn
-                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
-                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
-                sub_tbl
-                    .insert(cid, rt.subsystem_scratch.as_slice())
-                    .map_err(|e| wal_err("insert genesis subsystem state", &e))?;
-            }
+        }
+        if let Some(sub_write) = subsystem_write {
+            apply_subsystem_write_to_txn(
+                &write_txn,
+                cid,
+                sub_write,
+                &mut rt.section_scratch,
+                &mut rt.subsystem_scratch,
+            )?;
         }
         write_txn
             .commit()
@@ -968,7 +1150,16 @@ impl ExExUndoWal {
         input: &WalBlockCommitInput<'_>,
         subsystem_state: Option<&ExExSubsystemStateSnapshot>,
     ) -> Result<(ExExCheckpoint, Option<FinishedHeightBarrier>), ExExIndexerError> {
-        self.commit_block_internal(input, CommitDurabilityOverride::UsePolicy, subsystem_state)
+        let write = subsystem_state.map(WalSubsystemWrite::LegacyBlob);
+        self.commit_block_internal(input, CommitDurabilityOverride::UsePolicy, write.as_ref())
+    }
+
+    pub(crate) fn commit_block_with_policy_and_subsystem_write(
+        &self,
+        input: &WalBlockCommitInput<'_>,
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
+    ) -> Result<(ExExCheckpoint, Option<FinishedHeightBarrier>), ExExIndexerError> {
+        self.commit_block_internal(input, CommitDurabilityOverride::UsePolicy, subsystem_write)
     }
 
     /// Atomically commits one block forcing [`Durability::Immediate`] (`fdatasync`) and optionally
@@ -984,10 +1175,19 @@ impl ExExUndoWal {
         input: &WalBlockCommitInput<'_>,
         subsystem_state: Option<&ExExSubsystemStateSnapshot>,
     ) -> Result<(ExExCheckpoint, FinishedHeightBarrier), ExExIndexerError> {
+        let write = subsystem_state.map(WalSubsystemWrite::LegacyBlob);
+        self.commit_block_atomic_with_subsystem_write(input, write.as_ref())
+    }
+
+    pub(crate) fn commit_block_atomic_with_subsystem_write(
+        &self,
+        input: &WalBlockCommitInput<'_>,
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
+    ) -> Result<(ExExCheckpoint, FinishedHeightBarrier), ExExIndexerError> {
         let (ckpt, barrier_opt) = self.commit_block_internal(
             input,
             CommitDurabilityOverride::ForceImmediate,
-            subsystem_state,
+            subsystem_write,
         )?;
         let barrier = barrier_opt.ok_or_else(|| {
             ExExIndexerError::WalOrCheckpointCorrupt(
@@ -1102,6 +1302,14 @@ impl ExExUndoWal {
         &self,
         chain: Chain,
     ) -> Result<Option<(ExExCheckpoint, FinishedHeightBarrier)>, ExExIndexerError> {
+        self.flush_durable_with_subsystem_write(chain, None)
+    }
+
+    pub(crate) fn flush_durable_with_subsystem_write(
+        &self,
+        chain: Chain,
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
+    ) -> Result<Option<(ExExCheckpoint, FinishedHeightBarrier)>, ExExIndexerError> {
         let cid = chain.chain_id().0;
         let mut rt_guard = self.runtime.lock();
         let rt = &mut *rt_guard;
@@ -1111,7 +1319,11 @@ impl ExExUndoWal {
         let mut flushed = copy_checkpoint(existing);
         let unflushed = rt.unflushed_commits.get(&cid).copied().unwrap_or(0);
         let has_pending = rt.pending_blocks.get(&cid).is_some_and(|v| !v.is_empty());
-        if unflushed == 0 && !has_pending && flushed.finished_height == flushed.block_number {
+        if unflushed == 0
+            && !has_pending
+            && flushed.finished_height == flushed.block_number
+            && subsystem_write.is_none()
+        {
             let barrier = FinishedHeightBarrier {
                 chain_id: cid,
                 block_number: flushed.finished_height,
@@ -1124,7 +1336,13 @@ impl ExExUndoWal {
         flushed.finished_height = flushed.block_number;
         flushed.wal_generation = flushed.wal_generation.saturating_add(1);
 
-        let prune_rec = self.commit_flushed_checkpoint_txn(rt, cid, &flushed, "flush_durable")?;
+        let prune_rec = self.commit_flushed_checkpoint_txn(
+            rt,
+            cid,
+            &flushed,
+            "flush_durable",
+            subsystem_write,
+        )?;
         finalize_flushed_chain_runtime(rt, cid, &flushed, prune_rec);
 
         let barrier = FinishedHeightBarrier {
@@ -1142,6 +1360,7 @@ impl ExExUndoWal {
         cid: u64,
         ckpt: &ExExCheckpoint,
         label: &str,
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
     ) -> Result<Option<(u64, bool)>, ExExIndexerError> {
         let mut write_txn = self
             .db
@@ -1174,6 +1393,15 @@ impl ExExUndoWal {
                 &mut sub_tbl,
             )?
         };
+        if let Some(sub_write) = subsystem_write {
+            apply_subsystem_write_to_txn(
+                &write_txn,
+                cid,
+                sub_write,
+                &mut rt.section_scratch,
+                &mut rt.subsystem_scratch,
+            )?;
+        }
         write_txn
             .commit()
             .map_err(|e| wal_err(&format!("commit {label} txn"), &e))?;
@@ -1182,13 +1410,13 @@ impl ExExUndoWal {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "single atomic ACID 4-table redb commit with cached checkpoint continuity check, direct single-key pruning, and GroupCommit barrier safety"
+        reason = "single atomic ACID redb commit with cached checkpoint continuity check, direct single-key pruning, keyed subsystem writes, and GroupCommit barrier safety"
     )]
     fn commit_block_internal(
         &self,
         input: &WalBlockCommitInput<'_>,
         durability_override: CommitDurabilityOverride,
-        subsystem_state: Option<&ExExSubsystemStateSnapshot>,
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
     ) -> Result<(ExExCheckpoint, Option<FinishedHeightBarrier>), ExExIndexerError> {
         let cid = input.chain.chain_id().0;
         let h = input.header.block_number;
@@ -1299,13 +1527,6 @@ impl ExExUndoWal {
             bridge_opt,
             proto_opt,
         )?;
-        if let Some(sub_state) = subsystem_state {
-            encode_rkyv_into(
-                sub_state,
-                "ExExSubsystemStateSnapshot",
-                &mut rt.subsystem_scratch,
-            )?;
-        }
 
         if !is_durable_commit {
             // Bounded GroupCommit fast path: buffer in-memory with zero `redb` write amplification
@@ -1320,7 +1541,12 @@ impl ExExUndoWal {
                     timestamp: input.header.timestamp,
                     bundle_bytes,
                 });
-            if subsystem_state.is_some() {
+            if let Some(WalSubsystemWrite::LegacyBlob(sub_state)) = subsystem_write {
+                encode_rkyv_into(
+                    *sub_state,
+                    "ExExSubsystemStateSnapshot",
+                    &mut rt.subsystem_scratch,
+                )?;
                 let sub_bytes = rt.subsystem_scratch.as_slice().to_vec();
                 rt.pending_subsystem_state.insert(cid, sub_bytes);
             }
@@ -1379,20 +1605,21 @@ impl ExExUndoWal {
             ckpts
                 .insert(cid, rt.ckpt_scratch.as_slice())
                 .map_err(|e| wal_err("insert exex_checkpoints", &e))?;
-            if subsystem_state.is_some() {
-                let mut sub_tbl = write_txn
-                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
-                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
-                sub_tbl
-                    .insert(cid, rt.subsystem_scratch.as_slice())
-                    .map_err(|e| wal_err("insert exex_subsystem_state", &e))?;
-            } else if let Some(pending_sub) = rt.pending_subsystem_state.get(&cid) {
+            if subsystem_write.is_none()
+                && let Some(pending_sub) = rt.pending_subsystem_state.get(&cid)
+            {
                 let mut sub_tbl = write_txn
                     .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
                     .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
                 sub_tbl
                     .insert(cid, pending_sub.as_slice())
                     .map_err(|e| wal_err("insert buffered exex_subsystem_state", &e))?;
+                let mut meta_tbl = write_txn
+                    .open_table(EXEX_SUBSYSTEM_META_TABLE)
+                    .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+                let _ = meta_tbl
+                    .remove(cid)
+                    .map_err(|e| wal_err("clear exex_subsystem_meta", &e))?;
             }
 
             if let Some(prune_floor) = prune_floor_opt {
@@ -1411,6 +1638,15 @@ impl ExExUndoWal {
                 )?;
                 ran_initial_prune = need_initial_range_prune;
             }
+        }
+        if let Some(sub_write) = subsystem_write {
+            apply_subsystem_write_to_txn(
+                &write_txn,
+                cid,
+                sub_write,
+                &mut rt.section_scratch,
+                &mut rt.subsystem_scratch,
+            )?;
         }
 
         // Durability barrier: FinishedHeightBarrier is minted strictly AFTER commit() succeeds on
@@ -1455,14 +1691,23 @@ impl ExExUndoWal {
     ///
     /// Returns [`ExExIndexerError`] on empty batch, continuity mismatch (`E9003`), missing aux
     /// delta (`E9204`), or WAL storage errors (`E9001`).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single atomic multi-block ACID 4-table redb commit with upfront fail-closed continuity validation and single-txn pruning"
-    )]
     pub fn commit_blocks_batch_atomic_with_subsystem_state(
         &self,
         inputs: &[WalBlockCommitInput<'_>],
         subsystem_state: Option<&ExExSubsystemStateSnapshot>,
+    ) -> Result<(ExExCheckpoint, FinishedHeightBarrier), ExExIndexerError> {
+        let write = subsystem_state.map(WalSubsystemWrite::LegacyBlob);
+        self.commit_blocks_batch_atomic_with_subsystem_write(inputs, write.as_ref())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single atomic multi-block ACID redb commit with upfront fail-closed continuity validation, keyed subsystem writes, and single-txn pruning"
+    )]
+    pub(crate) fn commit_blocks_batch_atomic_with_subsystem_write(
+        &self,
+        inputs: &[WalBlockCommitInput<'_>],
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
     ) -> Result<(ExExCheckpoint, FinishedHeightBarrier), ExExIndexerError> {
         let Some(first) = inputs.first() else {
             return Err(ExExIndexerError::WalOrCheckpointCorrupt(
@@ -1474,7 +1719,7 @@ impl ExExUndoWal {
             let (ckpt, barrier_opt) = self.commit_block_internal(
                 first,
                 CommitDurabilityOverride::ForceImmediate,
-                subsystem_state,
+                subsystem_write,
             )?;
             let barrier = barrier_opt.ok_or_else(|| {
                 ExExIndexerError::WalOrCheckpointCorrupt(
@@ -1566,13 +1811,6 @@ impl ExExUndoWal {
         };
 
         encode_rkyv_into(&next_ckpt, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
-        if let Some(sub_state) = subsystem_state {
-            encode_rkyv_into(
-                sub_state,
-                "ExExSubsystemStateSnapshot",
-                &mut rt.subsystem_scratch,
-            )?;
-        }
 
         let mut write_txn = self
             .db
@@ -1648,20 +1886,21 @@ impl ExExUndoWal {
             ckpts
                 .insert(cid, rt.ckpt_scratch.as_slice())
                 .map_err(|e| wal_err("insert exex_checkpoints batch", &e))?;
-            if subsystem_state.is_some() {
-                let mut sub_tbl = write_txn
-                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
-                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
-                sub_tbl
-                    .insert(cid, rt.subsystem_scratch.as_slice())
-                    .map_err(|e| wal_err("insert exex_subsystem_state batch", &e))?;
-            } else if let Some(pending_sub) = rt.pending_subsystem_state.get(&cid) {
+            if subsystem_write.is_none()
+                && let Some(pending_sub) = rt.pending_subsystem_state.get(&cid)
+            {
                 let mut sub_tbl = write_txn
                     .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
                     .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
                 sub_tbl
                     .insert(cid, pending_sub.as_slice())
                     .map_err(|e| wal_err("insert buffered exex_subsystem_state batch", &e))?;
+                let mut meta_tbl = write_txn
+                    .open_table(EXEX_SUBSYSTEM_META_TABLE)
+                    .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+                let _ = meta_tbl
+                    .remove(cid)
+                    .map_err(|e| wal_err("clear exex_subsystem_meta batch", &e))?;
             }
 
             if let Some(prune_floor) = prune_floor_opt {
@@ -1680,6 +1919,15 @@ impl ExExUndoWal {
                 )?;
                 ran_initial_prune = need_initial_range_prune;
             }
+        }
+        if let Some(sub_write) = subsystem_write {
+            apply_subsystem_write_to_txn(
+                &write_txn,
+                cid,
+                sub_write,
+                &mut rt.section_scratch,
+                &mut rt.subsystem_scratch,
+            )?;
         }
 
         write_txn
@@ -1723,6 +1971,15 @@ impl ExExUndoWal {
         chain: Chain,
         watchlist_revision: u64,
     ) -> Result<ExExCheckpoint, ExExIndexerError> {
+        self.persist_watchlist_revision_with_subsystem_write(chain, watchlist_revision, None)
+    }
+
+    pub(crate) fn persist_watchlist_revision_with_subsystem_write(
+        &self,
+        chain: Chain,
+        watchlist_revision: u64,
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
+    ) -> Result<ExExCheckpoint, ExExIndexerError> {
         let cid = chain.chain_id().0;
         let mut rt_guard = self.runtime.lock();
         let rt = &mut *rt_guard;
@@ -1737,7 +1994,13 @@ impl ExExUndoWal {
             })?;
         ckpt.watchlist_revision = watchlist_revision;
         ckpt.wal_generation = ckpt.wal_generation.saturating_add(1);
-        let prune_rec = self.commit_flushed_checkpoint_txn(rt, cid, &ckpt, "watchlist_revision")?;
+        let prune_rec = self.commit_flushed_checkpoint_txn(
+            rt,
+            cid,
+            &ckpt,
+            "watchlist_revision",
+            subsystem_write,
+        )?;
         finalize_flushed_chain_runtime(rt, cid, &ckpt, prune_rec);
         Ok(ckpt)
     }
@@ -1769,7 +2032,7 @@ impl ExExUndoWal {
             })?;
         rkyv_snapshot_file.clone_into(&mut ckpt.rkyv_snapshot_file);
         let prune_rec =
-            self.commit_flushed_checkpoint_txn(rt, cid, &ckpt, "persist_snapshot_file")?;
+            self.commit_flushed_checkpoint_txn(rt, cid, &ckpt, "persist_snapshot_file", None)?;
         finalize_flushed_chain_runtime(rt, cid, &ckpt, prune_rec);
         Ok(ckpt)
     }
@@ -2132,6 +2395,12 @@ impl ExExUndoWal {
                 sub_tbl
                     .insert(cid, rt.subsystem_scratch.as_slice())
                     .map_err(|e| wal_err("update reverted exex_subsystem_state", &e))?;
+                let mut meta_tbl = write_txn
+                    .open_table(EXEX_SUBSYSTEM_META_TABLE)
+                    .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+                let _ = meta_tbl
+                    .remove(cid)
+                    .map_err(|e| wal_err("clear exex_subsystem_meta revert", &e))?;
             }
 
             WalRevertBundle {
@@ -2155,6 +2424,155 @@ impl ExExUndoWal {
         rt.checkpoints
             .insert(cid, copy_checkpoint(&bundle.checkpoint));
         Ok(bundle)
+    }
+
+    /// Commits Phase 4 of a crash-atomic revert directly from an already-validated
+    /// [`WalRevertPlan`] without re-reading or re-decoding every reverted WAL bundle, while
+    /// applying an O(delta) keyed subsystem patch in the same `Durability::Immediate` transaction.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single atomic Durability::Immediate revert commit reusing validated WalRevertPlan and keyed subsystem delta"
+    )]
+    pub(crate) fn commit_prepared_revert_with_subsystem_write(
+        &self,
+        chain: Chain,
+        plan: &WalRevertPlan,
+        expected_target_hash: B256,
+        rkyv_snapshot_file: &str,
+        subsystem_write: Option<&WalSubsystemWrite<'_>>,
+    ) -> Result<ExExCheckpoint, ExExIndexerError> {
+        let cid = chain.chain_id().0;
+        let target_block_number = plan.restored_header.block_number;
+        if plan.restored_header.block_hash.to_b256() != expected_target_hash {
+            return Err(ExExIndexerError::OverlayPinContinuityMismatch {
+                chain,
+                expected_block: target_block_number,
+                observed_block: target_block_number,
+                expected_parent: plan.restored_header.block_hash.to_b256(),
+                observed_parent: expected_target_hash,
+            });
+        }
+
+        let mut rt_guard = self.runtime.lock();
+        let rt = &mut *rt_guard;
+        let prev_ckpt = rt
+            .checkpoints
+            .get(&cid)
+            .map(copy_checkpoint)
+            .ok_or_else(|| {
+                ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                    "missing checkpoint for {chain} during prepared revert"
+                ))
+            })?;
+        if prev_ckpt != plan.prev_checkpoint {
+            return Err(ExExIndexerError::WalOrCheckpointCorrupt(format!(
+                "checkpoint diverged between prepare_revert_blocks and commit for {chain}"
+            )));
+        }
+
+        let next_ckpt = ExExCheckpoint {
+            chain_id: cid,
+            block_number: plan.restored_header.block_number,
+            block_hash: plan.restored_header.block_hash,
+            parent_hash: plan.restored_header.parent_hash,
+            state_root: plan.restored_header.state_root,
+            reorg_epoch: prev_ckpt.reorg_epoch.saturating_add(1),
+            wal_generation: prev_ckpt.wal_generation.saturating_add(1),
+            finished_height: prev_ckpt
+                .finished_height
+                .min(plan.restored_header.block_number),
+            rkyv_snapshot_file: rkyv_snapshot_file.to_owned(),
+            watchlist_revision: prev_ckpt.watchlist_revision,
+        };
+        encode_rkyv_into(&next_ckpt, "ExExCheckpoint", &mut rt.ckpt_scratch)?;
+
+        let mut write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| wal_err("begin prepared revert txn", &e))?;
+        write_txn
+            .set_durability(Durability::Immediate)
+            .map_err(|e| wal_err("set immediate durability", &e))?;
+
+        {
+            let mut ckpts = write_txn
+                .open_table(EXEX_CHECKPOINTS_TABLE)
+                .map_err(|e| wal_err("open exex_checkpoints", &e))?;
+            let mut wal_tbl = write_txn
+                .open_table(EXEX_BLOCK_WAL_TABLE)
+                .map_err(|e| wal_err("open exex_block_wal", &e))?;
+            let mut ts_tbl = write_txn
+                .open_table(EXEX_TS_TO_BLOCK_TABLE)
+                .map_err(|e| wal_err("open exex_ts_to_block", &e))?;
+
+            let surviving_anchor_floor = target_block_number.checked_sub(self.max_undo_depth);
+            if let Some(pending) = rt.pending_blocks.get(&cid) {
+                for blk in pending {
+                    if blk.block_number <= target_block_number
+                        && surviving_anchor_floor.is_none_or(|f| blk.block_number >= f)
+                    {
+                        wal_tbl
+                            .insert((cid, blk.block_number), blk.bundle_bytes.as_slice())
+                            .map_err(|e| wal_err("persist surviving buffered wal bundle", &e))?;
+                        ts_tbl
+                            .insert((cid, blk.timestamp), blk.block_number)
+                            .map_err(|e| wal_err("persist surviving buffered ts_to_block", &e))?;
+                    }
+                }
+            }
+
+            for entry in &plan.entries_desc {
+                if rt.find_pending_block(cid, entry.block_number).is_none() {
+                    let _ = wal_tbl
+                        .remove((cid, entry.block_number))
+                        .map_err(|e| wal_err("remove reverted exex_block_wal", &e))?;
+                }
+            }
+            for entry in &plan.entries_desc {
+                let ts = entry.header.timestamp;
+                let should_remove = ts_tbl
+                    .get((cid, ts))
+                    .map_err(|e| wal_err("get reverted ts_to_block", &e))?
+                    .is_some_and(|blk_guard| blk_guard.value() > target_block_number);
+                if should_remove {
+                    let _ = ts_tbl
+                        .remove((cid, ts))
+                        .map_err(|e| wal_err("remove reverted ts_to_block", &e))?;
+                }
+            }
+            ts_tbl
+                .insert(
+                    (cid, plan.restored_header.timestamp),
+                    plan.restored_header.block_number,
+                )
+                .map_err(|e| wal_err("restore ancestor ts_to_block", &e))?;
+            ckpts
+                .insert(cid, rt.ckpt_scratch.as_slice())
+                .map_err(|e| wal_err("update reverted exex_checkpoints", &e))?;
+        }
+        if let Some(sub_write) = subsystem_write {
+            apply_subsystem_write_to_txn(
+                &write_txn,
+                cid,
+                sub_write,
+                &mut rt.section_scratch,
+                &mut rt.subsystem_scratch,
+            )?;
+        }
+
+        write_txn
+            .commit()
+            .map_err(|e| wal_err("commit prepared revert txn", &e))?;
+
+        if let Some(pending) = rt.pending_blocks.remove(&cid) {
+            rt.recycle_pending_blocks(pending);
+        }
+        rt.pending_subsystem_state.remove(&cid);
+        rt.durable_finished_heights
+            .insert(cid, next_ckpt.finished_height);
+        rt.unflushed_commits.insert(cid, 0);
+        rt.checkpoints.insert(cid, copy_checkpoint(&next_ckpt));
+        Ok(next_ckpt)
     }
 }
 
@@ -2765,6 +3183,563 @@ pub const fn block_header_to_snapshot_header(
         state_root: header.state_root,
         timestamp: header.timestamp,
     }
+}
+
+fn clear_chain_keyed_table_32(
+    write_txn: &redb::WriteTransaction,
+    def: TableDefinition<'static, (u64, [u8; 32]), &'static [u8]>,
+    cid: u64,
+    label: &str,
+) -> Result<(), ExExIndexerError> {
+    let mut tbl = write_txn
+        .open_table(def)
+        .map_err(|e| wal_err(&format!("open {label}"), &e))?;
+    let mut keys = Vec::new();
+    {
+        let range = tbl
+            .range((cid, [0u8; 32])..=(cid, [0xffu8; 32]))
+            .map_err(|e| wal_err(&format!("range {label}"), &e))?;
+        for item in range {
+            let (k, _) = item.map_err(|e| wal_err(&format!("iter {label}"), &e))?;
+            keys.push(k.value());
+        }
+    }
+    for k in keys {
+        let _ = tbl
+            .remove(k)
+            .map_err(|e| wal_err(&format!("clear {label}"), &e))?;
+    }
+    Ok(())
+}
+
+fn clear_chain_keyed_table_20(
+    write_txn: &redb::WriteTransaction,
+    def: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]>,
+    cid: u64,
+    label: &str,
+) -> Result<(), ExExIndexerError> {
+    let mut tbl = write_txn
+        .open_table(def)
+        .map_err(|e| wal_err(&format!("open {label}"), &e))?;
+    let mut keys = Vec::new();
+    {
+        let range = tbl
+            .range((cid, [0u8; 20])..=(cid, [0xffu8; 20]))
+            .map_err(|e| wal_err(&format!("range {label}"), &e))?;
+        for item in range {
+            let (k, _) = item.map_err(|e| wal_err(&format!("iter {label}"), &e))?;
+            keys.push(k.value());
+        }
+    }
+    for k in keys {
+        let _ = tbl
+            .remove(k)
+            .map_err(|e| wal_err(&format!("clear {label}"), &e))?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "applies legacy blob, full keyed replacement, or O(delta) incremental keyed subsystem writes in one ACID redb transaction"
+)]
+fn apply_subsystem_write_to_txn(
+    write_txn: &redb::WriteTransaction,
+    cid: u64,
+    write: &WalSubsystemWrite<'_>,
+    section_scratch: &mut AlignedVec<16>,
+    subsystem_scratch: &mut AlignedVec<16>,
+) -> Result<(), ExExIndexerError> {
+    match write {
+        WalSubsystemWrite::LegacyBlob(snap) => {
+            encode_rkyv_into(*snap, "ExExSubsystemStateSnapshot", subsystem_scratch)?;
+            let mut sub_tbl = write_txn
+                .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
+                .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
+            sub_tbl
+                .insert(cid, subsystem_scratch.as_slice())
+                .map_err(|e| wal_err("insert exex_subsystem_state", &e))?;
+            let mut meta_tbl = write_txn
+                .open_table(EXEX_SUBSYSTEM_META_TABLE)
+                .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+            let _ = meta_tbl
+                .remove(cid)
+                .map_err(|e| wal_err("remove exex_subsystem_meta", &e))?;
+            Ok(())
+        }
+        WalSubsystemWrite::FullKeyed { full: snap, meta } => {
+            encode_rkyv_into(*meta, "ExExSubsystemMetaSnapshot", subsystem_scratch)?;
+            {
+                let mut meta_tbl = write_txn
+                    .open_table(EXEX_SUBSYSTEM_META_TABLE)
+                    .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+                meta_tbl
+                    .insert(cid, subsystem_scratch.as_slice())
+                    .map_err(|e| wal_err("insert exex_subsystem_meta", &e))?;
+                let mut legacy_tbl = write_txn
+                    .open_table(EXEX_SUBSYSTEM_STATE_TABLE)
+                    .map_err(|e| wal_err("open exex_subsystem_state", &e))?;
+                let _ = legacy_tbl
+                    .remove(cid)
+                    .map_err(|e| wal_err("remove legacy exex_subsystem_state", &e))?;
+            }
+
+            clear_chain_keyed_table_32(write_txn, EXEX_DISC_ENTITIES_TABLE, cid, "disc_entities")?;
+            clear_chain_keyed_table_20(write_txn, EXEX_DISC_REJECTED_TABLE, cid, "disc_rejected")?;
+            clear_chain_keyed_table_32(
+                write_txn,
+                EXEX_BRIDGE_CORRIDORS_TABLE,
+                cid,
+                "bridge_corridors",
+            )?;
+            clear_chain_keyed_table_32(
+                write_txn,
+                EXEX_BRIDGE_MESSAGES_TABLE,
+                cid,
+                "bridge_messages",
+            )?;
+            clear_chain_keyed_table_32(write_txn, EXEX_PROTO_LENDING_TABLE, cid, "proto_lending")?;
+            clear_chain_keyed_table_20(write_txn, EXEX_PROTO_VAULTS_TABLE, cid, "proto_vaults")?;
+            clear_chain_keyed_table_20(write_txn, EXEX_PROTO_GAUGES_TABLE, cid, "proto_gauges")?;
+            clear_chain_keyed_table_32(write_txn, EXEX_PROTO_ORACLES_TABLE, cid, "proto_oracles")?;
+            clear_chain_keyed_table_32(
+                write_txn,
+                EXEX_PROTO_TIMELOCKS_TABLE,
+                cid,
+                "proto_timelocks",
+            )?;
+
+            if !snap.discovery.entities.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_DISC_ENTITIES_TABLE)
+                    .map_err(|e| wal_err("open exex_disc_entities", &e))?;
+                for (k, rec) in &snap.discovery.entities {
+                    encode_rkyv_into(rec, "DiscoveredEntityRecord", section_scratch)?;
+                    tbl.insert((cid, k.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_disc_entities", &e))?;
+                }
+            }
+            if !snap.discovery.rejected.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_DISC_REJECTED_TABLE)
+                    .map_err(|e| wal_err("open exex_disc_rejected", &e))?;
+                for rec in &snap.discovery.rejected {
+                    encode_rkyv_into(rec, "RejectedContractRecord", section_scratch)?;
+                    tbl.insert((cid, rec.address.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_disc_rejected", &e))?;
+                }
+            }
+            if !snap.bridges.corridors.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_BRIDGE_CORRIDORS_TABLE)
+                    .map_err(|e| wal_err("open exex_bridge_corridors", &e))?;
+                for (k, val) in &snap.bridges.corridors {
+                    encode_rkyv_into(val, "BridgeCorridorState", section_scratch)?;
+                    tbl.insert((cid, k.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_bridge_corridors", &e))?;
+                }
+            }
+            if !snap.bridges.messages.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_BRIDGE_MESSAGES_TABLE)
+                    .map_err(|e| wal_err("open exex_bridge_messages", &e))?;
+                for (k, val) in &snap.bridges.messages {
+                    encode_rkyv_into(val, "InFlightBridgeMessage", section_scratch)?;
+                    tbl.insert((cid, k.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_bridge_messages", &e))?;
+                }
+            }
+            if !snap.protocols.lending_markets.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_LENDING_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_lending", &e))?;
+                for val in &snap.protocols.lending_markets {
+                    let k = lending_key(
+                        val.market_address.to_address(),
+                        val.market_id.map(B256Bytes::to_b256),
+                        val.asset.to_address(),
+                    );
+                    encode_rkyv_into(val, "LendingMarketState", section_scratch)?;
+                    tbl.insert((cid, k.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_proto_lending", &e))?;
+                }
+            }
+            if !snap.protocols.vaults.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_VAULTS_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_vaults", &e))?;
+                for val in &snap.protocols.vaults {
+                    encode_rkyv_into(val, "VaultProtocolState", section_scratch)?;
+                    tbl.insert((cid, val.vault.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_proto_vaults", &e))?;
+                }
+            }
+            if !snap.protocols.staking_gauges.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_GAUGES_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_gauges", &e))?;
+                for val in &snap.protocols.staking_gauges {
+                    encode_rkyv_into(val, "StakingGaugeState", section_scratch)?;
+                    tbl.insert((cid, val.gauge_or_escrow.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_proto_gauges", &e))?;
+                }
+            }
+            if !snap.protocols.oracles.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_ORACLES_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_oracles", &e))?;
+                for val in &snap.protocols.oracles {
+                    let k = oracle_key(
+                        val.contract.to_address(),
+                        val.feed_id.map(B256Bytes::to_b256),
+                    );
+                    encode_rkyv_into(val, "OracleFeedState", section_scratch)?;
+                    tbl.insert((cid, k.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_proto_oracles", &e))?;
+                }
+            }
+            if !snap.protocols.timelock_ops.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_TIMELOCKS_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_timelocks", &e))?;
+                for val in &snap.protocols.timelock_ops {
+                    let k = timelock_key(val.timelock.to_address(), val.op_id.to_b256());
+                    encode_rkyv_into(val, "TimelockOperationState", section_scratch)?;
+                    tbl.insert((cid, k.0), section_scratch.as_slice())
+                        .map_err(|e| wal_err("insert exex_proto_timelocks", &e))?;
+                }
+            }
+            Ok(())
+        }
+        WalSubsystemWrite::Incremental(delta) => {
+            if let Some(meta) = delta.meta.as_ref() {
+                encode_rkyv_into(meta, "ExExSubsystemMetaSnapshot", subsystem_scratch)?;
+                let mut meta_tbl = write_txn
+                    .open_table(EXEX_SUBSYSTEM_META_TABLE)
+                    .map_err(|e| wal_err("open exex_subsystem_meta", &e))?;
+                meta_tbl
+                    .insert(cid, subsystem_scratch.as_slice())
+                    .map_err(|e| wal_err("update exex_subsystem_meta", &e))?;
+            }
+            if !delta.disc_entities_upserts.is_empty() || !delta.disc_entities_deletes.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_DISC_ENTITIES_TABLE)
+                    .map_err(|e| wal_err("open exex_disc_entities", &e))?;
+                for &(k, rec) in &delta.disc_entities_upserts {
+                    encode_rkyv_into(rec, "DiscoveredEntityRecord", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_disc_entities", &e))?;
+                }
+                for &k in &delta.disc_entities_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_disc_entities", &e))?;
+                }
+            }
+            if !delta.disc_rejected_upserts.is_empty() || !delta.disc_rejected_deletes.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_DISC_REJECTED_TABLE)
+                    .map_err(|e| wal_err("open exex_disc_rejected", &e))?;
+                for &(k, rec) in &delta.disc_rejected_upserts {
+                    encode_rkyv_into(rec, "RejectedContractRecord", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_disc_rejected", &e))?;
+                }
+                for &k in &delta.disc_rejected_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_disc_rejected", &e))?;
+                }
+            }
+            if !delta.bridge_corridors_upserts.is_empty()
+                || !delta.bridge_corridors_deletes.is_empty()
+            {
+                let mut tbl = write_txn
+                    .open_table(EXEX_BRIDGE_CORRIDORS_TABLE)
+                    .map_err(|e| wal_err("open exex_bridge_corridors", &e))?;
+                for &(k, ref val) in &delta.bridge_corridors_upserts {
+                    encode_rkyv_into(val, "BridgeCorridorState", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_bridge_corridors", &e))?;
+                }
+                for &k in &delta.bridge_corridors_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_bridge_corridors", &e))?;
+                }
+            }
+            if !delta.bridge_messages_upserts.is_empty()
+                || !delta.bridge_messages_deletes.is_empty()
+            {
+                let mut tbl = write_txn
+                    .open_table(EXEX_BRIDGE_MESSAGES_TABLE)
+                    .map_err(|e| wal_err("open exex_bridge_messages", &e))?;
+                for &(k, ref val) in &delta.bridge_messages_upserts {
+                    encode_rkyv_into(val, "InFlightBridgeMessage", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_bridge_messages", &e))?;
+                }
+                for &k in &delta.bridge_messages_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_bridge_messages", &e))?;
+                }
+            }
+            if !delta.proto_lending_upserts.is_empty() || !delta.proto_lending_deletes.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_LENDING_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_lending", &e))?;
+                for &(k, ref val) in &delta.proto_lending_upserts {
+                    encode_rkyv_into(val, "LendingMarketState", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_proto_lending", &e))?;
+                }
+                for &k in &delta.proto_lending_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_proto_lending", &e))?;
+                }
+            }
+            if !delta.proto_vaults_upserts.is_empty() || !delta.proto_vaults_deletes.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_VAULTS_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_vaults", &e))?;
+                for &(k, ref val) in &delta.proto_vaults_upserts {
+                    encode_rkyv_into(val, "VaultProtocolState", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_proto_vaults", &e))?;
+                }
+                for &k in &delta.proto_vaults_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_proto_vaults", &e))?;
+                }
+            }
+            if !delta.proto_gauges_upserts.is_empty() || !delta.proto_gauges_deletes.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_GAUGES_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_gauges", &e))?;
+                for &(k, ref val) in &delta.proto_gauges_upserts {
+                    encode_rkyv_into(val, "StakingGaugeState", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_proto_gauges", &e))?;
+                }
+                for &k in &delta.proto_gauges_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_proto_gauges", &e))?;
+                }
+            }
+            if !delta.proto_oracles_upserts.is_empty() || !delta.proto_oracles_deletes.is_empty() {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_ORACLES_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_oracles", &e))?;
+                for &(k, ref val) in &delta.proto_oracles_upserts {
+                    encode_rkyv_into(val, "OracleFeedState", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_proto_oracles", &e))?;
+                }
+                for &k in &delta.proto_oracles_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_proto_oracles", &e))?;
+                }
+            }
+            if !delta.proto_timelocks_upserts.is_empty()
+                || !delta.proto_timelocks_deletes.is_empty()
+            {
+                let mut tbl = write_txn
+                    .open_table(EXEX_PROTO_TIMELOCKS_TABLE)
+                    .map_err(|e| wal_err("open exex_proto_timelocks", &e))?;
+                for &(k, ref val) in &delta.proto_timelocks_upserts {
+                    encode_rkyv_into(val, "TimelockOperationState", section_scratch)?;
+                    tbl.insert((cid, k), section_scratch.as_slice())
+                        .map_err(|e| wal_err("upsert exex_proto_timelocks", &e))?;
+                }
+                for &k in &delta.proto_timelocks_deletes {
+                    let _ = tbl
+                        .remove((cid, k))
+                        .map_err(|e| wal_err("delete exex_proto_timelocks", &e))?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "reconstructs exact ExExSubsystemStateSnapshot from keyed redb tables during warm restart"
+)]
+fn load_keyed_subsystem_state(
+    read_txn: &redb::ReadTransaction,
+    cid: u64,
+    meta: ExExSubsystemMetaSnapshot,
+) -> Result<ExExSubsystemStateSnapshot, ExExIndexerError> {
+    let mut entities = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_DISC_ENTITIES_TABLE)
+            .map_err(|e| wal_err("open exex_disc_entities", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 32])..=(cid, [0xffu8; 32]))
+            .map_err(|e| wal_err("range exex_disc_entities", &e))?;
+        for item in range {
+            let (k, v) = item.map_err(|e| wal_err("iter exex_disc_entities", &e))?;
+            let rec: DiscoveredEntityRecord = decode_rkyv(v.value(), "DiscoveredEntityRecord")?;
+            entities.push((B256Bytes(k.value().1), rec));
+        }
+    }
+    let mut rejected = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_DISC_REJECTED_TABLE)
+            .map_err(|e| wal_err("open exex_disc_rejected", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 20])..=(cid, [0xffu8; 20]))
+            .map_err(|e| wal_err("range exex_disc_rejected", &e))?;
+        for item in range {
+            let (_k, v) = item.map_err(|e| wal_err("iter exex_disc_rejected", &e))?;
+            let rec: RejectedContractRecord = decode_rkyv(v.value(), "RejectedContractRecord")?;
+            rejected.push(rec);
+        }
+    }
+    let mut corridors = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_BRIDGE_CORRIDORS_TABLE)
+            .map_err(|e| wal_err("open exex_bridge_corridors", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 32])..=(cid, [0xffu8; 32]))
+            .map_err(|e| wal_err("range exex_bridge_corridors", &e))?;
+        for item in range {
+            let (k, v) = item.map_err(|e| wal_err("iter exex_bridge_corridors", &e))?;
+            let val: BridgeCorridorState = decode_rkyv(v.value(), "BridgeCorridorState")?;
+            corridors.push((B256Bytes(k.value().1), val));
+        }
+    }
+    let mut messages = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_BRIDGE_MESSAGES_TABLE)
+            .map_err(|e| wal_err("open exex_bridge_messages", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 32])..=(cid, [0xffu8; 32]))
+            .map_err(|e| wal_err("range exex_bridge_messages", &e))?;
+        for item in range {
+            let (k, v) = item.map_err(|e| wal_err("iter exex_bridge_messages", &e))?;
+            let val: InFlightBridgeMessage = decode_rkyv(v.value(), "InFlightBridgeMessage")?;
+            messages.push((B256Bytes(k.value().1), val));
+        }
+    }
+    let mut lending_markets = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_PROTO_LENDING_TABLE)
+            .map_err(|e| wal_err("open exex_proto_lending", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 32])..=(cid, [0xffu8; 32]))
+            .map_err(|e| wal_err("range exex_proto_lending", &e))?;
+        for item in range {
+            let (_k, v) = item.map_err(|e| wal_err("iter exex_proto_lending", &e))?;
+            let val: LendingMarketState = decode_rkyv(v.value(), "LendingMarketState")?;
+            lending_markets.push(val);
+        }
+    }
+    let mut vaults = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_PROTO_VAULTS_TABLE)
+            .map_err(|e| wal_err("open exex_proto_vaults", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 20])..=(cid, [0xffu8; 20]))
+            .map_err(|e| wal_err("range exex_proto_vaults", &e))?;
+        for item in range {
+            let (_k, v) = item.map_err(|e| wal_err("iter exex_proto_vaults", &e))?;
+            let val: VaultProtocolState = decode_rkyv(v.value(), "VaultProtocolState")?;
+            vaults.push(val);
+        }
+    }
+    let mut staking_gauges = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_PROTO_GAUGES_TABLE)
+            .map_err(|e| wal_err("open exex_proto_gauges", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 20])..=(cid, [0xffu8; 20]))
+            .map_err(|e| wal_err("range exex_proto_gauges", &e))?;
+        for item in range {
+            let (_k, v) = item.map_err(|e| wal_err("iter exex_proto_gauges", &e))?;
+            let val: StakingGaugeState = decode_rkyv(v.value(), "StakingGaugeState")?;
+            staking_gauges.push(val);
+        }
+    }
+    let mut oracles = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_PROTO_ORACLES_TABLE)
+            .map_err(|e| wal_err("open exex_proto_oracles", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 32])..=(cid, [0xffu8; 32]))
+            .map_err(|e| wal_err("range exex_proto_oracles", &e))?;
+        for item in range {
+            let (_k, v) = item.map_err(|e| wal_err("iter exex_proto_oracles", &e))?;
+            let val: OracleFeedState = decode_rkyv(v.value(), "OracleFeedState")?;
+            oracles.push(val);
+        }
+    }
+    let mut timelock_ops = Vec::new();
+    {
+        let tbl = read_txn
+            .open_table(EXEX_PROTO_TIMELOCKS_TABLE)
+            .map_err(|e| wal_err("open exex_proto_timelocks", &e))?;
+        let range = tbl
+            .range((cid, [0u8; 32])..=(cid, [0xffu8; 32]))
+            .map_err(|e| wal_err("range exex_proto_timelocks", &e))?;
+        for item in range {
+            let (_k, v) = item.map_err(|e| wal_err("iter exex_proto_timelocks", &e))?;
+            let val: TimelockOperationState = decode_rkyv(v.value(), "TimelockOperationState")?;
+            timelock_ops.push(val);
+        }
+    }
+
+    Ok(ExExSubsystemStateSnapshot {
+        chain_id: meta.chain_id,
+        block_number: meta.block_number,
+        block_hash: meta.block_hash,
+        discovery: DiscoveryStateSnapshot {
+            chain_id: meta.discovery.chain_id,
+            factories: meta.discovery.factories,
+            entities,
+            rejected,
+            proxy_impl_bindings: meta.discovery.proxy_impl_bindings,
+            beacon_reverse_index: meta.discovery.beacon_reverse_index,
+            explicitly_allowlisted_pools: meta.discovery.explicitly_allowlisted_pools,
+            authorized_solidly_registries: meta.discovery.authorized_solidly_registries,
+            authorized_curve_registries: meta.discovery.authorized_curve_registries,
+            verified_codehashes: meta.discovery.verified_codehashes,
+        },
+        bridges: BridgeIndexerStateSnapshot {
+            chain_id: meta.bridges.chain_id,
+            block_number: meta.bridges.block_number,
+            block_hash: meta.bridges.block_hash,
+            contract_protocols: meta.bridges.contract_protocols,
+            corridors,
+            messages,
+            reserved_receipts: meta.bridges.reserved_receipts,
+        },
+        protocols: ProtocolIndexerStateSnapshot {
+            chain_id: meta.protocols.chain_id,
+            block_number: meta.protocols.block_number,
+            block_hash: meta.protocols.block_hash,
+            lending_markets,
+            vaults,
+            staking_gauges,
+            oracles,
+            timelock_ops,
+            morpho_watched_markets: meta.protocols.morpho_watched_markets,
+        },
+    })
 }
 
 /// Converts a [`PoolSnapshotHeader`] into a [`BlockHeaderRecord`].
