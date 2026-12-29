@@ -4327,6 +4327,76 @@ mod lot_reconciliation_tests {
     }
 
     #[test]
+    fn closing_replay_distinguishes_a_one_unit_shortfall_from_saturation() {
+        let token = Address::repeat_byte(0x21);
+        let asset = AssetId::erc20(Chain::Base, token);
+        let mut history = empty_opening_report();
+        let opening = history.checkpoints.first_mut().expect("opening checkpoint");
+        opening.total_mark_base = Known::Known(U256::from(10));
+        opening.balances.push(make_token_entry(
+            token,
+            PositionActivityStatus::Active,
+            Known::Known(U256::MAX.saturating_sub(U256::from(2))),
+            opening.total_mark_base.clone(),
+        ));
+        history
+            .checkpoints
+            .push(closing_checkpoint([(token, Known::Known(U256::MAX))]));
+        let flow = |block, direction, quantity: u64| ExternalCashflowRecord {
+            block_number: block,
+            timestamp: history.from_ts.saturating_add(block),
+            tx_hash: B256::from(U256::from(block)),
+            log_index: 0,
+            protocol: ProtocolId::Weth,
+            asset: token,
+            direction,
+            amount_raw: U256::from(quantity),
+            amount_base: Known::Known(U256::from(3)),
+        };
+
+        // Reach MAX, sell two units, then buy one, two or three. Only the first case
+        // should warn against a closing balance of MAX. The last buy is outside the
+        // weighted-average spread left pending by the sale.
+        for (buy, expected) in [
+            (1, U256::MAX.saturating_sub(U256::ONE)),
+            (2, U256::MAX),
+            (3, U256::MAX),
+        ] {
+            history.all_cashflows = vec![
+                flow(1_100, CashflowDirection::Inflow, 2),
+                flow(1_200, CashflowDirection::Outflow, 2),
+                flow(1_300, CashflowDirection::Inflow, buy),
+            ];
+            for (method, costs) in [
+                (CostBasisMethod::Fifo, [10u64, 3, 3]),
+                (CostBasisMethod::WeightedAverage, [12, 1, 3]),
+            ] {
+                let (ledger, warnings) =
+                    populate_wallet_lot_ledger(&history, method, 0).expect("replay");
+                let totals = ledger.saturating_open_quantities_by_asset();
+                let lots = ledger.open_lots();
+                let listed = listed_quantities(&lots);
+                assert_eq!(listed, BTreeMap::from([(asset, expected)]));
+                assert_eq!(totals, listed, "{method:?}, final buy {buy}");
+                assert_eq!(
+                    lots.iter()
+                        .map(|lot| lot.remaining_cost_base)
+                        .collect::<Vec<_>>(),
+                    costs.map(U256::from)
+                );
+                if buy == 1 {
+                    assert_eq!(warnings, [expected_mismatch(&listed, asset, U256::MAX)]);
+                } else {
+                    assert!(
+                        warnings.is_empty(),
+                        "{method:?}, final buy {buy}: {warnings:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn closing_inventory_saturates_within_and_across_positions() {
         // Wallet replay creates only one position per asset. Exercise the closing check directly
         // with a native queue wider than U256 and two individually representable token queues.
