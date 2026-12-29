@@ -6,17 +6,369 @@
 //! deterministic DAG-hash layout (`0px` shift on status ticks), and `>= 11px` semantic zoom floor.
 
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use hpm_desktop_theme::{DesktopTheme, GlacierPalette, GlacierSymbol};
+use hpm_desktop_theme::{
+    ContrastPreference, CvdPreference, DesktopTheme, GlacierAppearance, GlacierPalette,
+    GlacierSymbol, ThemeConfig, TransparencyPreference,
+};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Event, Geometry, Path, Stroke, Text};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::color::{font_mono, font_sans_medium, to_iced};
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+const EMPTY_SLOT: u32 = u32::MAX;
+
+#[inline]
+const fn mix_u64(state: u64, word: u64) -> u64 {
+    (state.rotate_left(5) ^ word).wrapping_mul(FX_K)
+}
+
+#[inline]
+fn mix_u32_pair(state: u64, lo: u32, hi: u32) -> u64 {
+    mix_u64(state, u64::from(lo) | (u64::from(hi) << 32))
+}
+
+#[inline]
+fn mix_bytes(mut state: u64, bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    if len <= 16 {
+        if let (Some(head), Some(tail)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+            state = mix_u64(state, u64::from_le_bytes(*head));
+            if len > 8 {
+                state = mix_u64(state, u64::from_le_bytes(*tail));
+            }
+            return mix_u64(state, u64::try_from(len).unwrap_or(u64::MAX));
+        }
+        let mut word = 0u64;
+        if let Some((&[b0, b1, b2, b3], rest)) = bytes.split_first_chunk::<4>() {
+            word = u64::from(u32::from_le_bytes([b0, b1, b2, b3]));
+            for (idx, &byte) in rest.iter().enumerate() {
+                let shift = u32::try_from(idx.saturating_mul(8).saturating_add(32)).unwrap_or(32);
+                word |= u64::from(byte) << shift;
+            }
+        } else {
+            for (idx, &byte) in bytes.iter().enumerate() {
+                let shift = u32::try_from(idx.saturating_mul(8)).unwrap_or(0);
+                word |= u64::from(byte) << shift;
+            }
+        }
+        state = mix_u64(state, word);
+        return mix_u64(state, u64::try_from(len).unwrap_or(u64::MAX));
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        state = mix_u64(state, u64::from_le_bytes(*chunk));
+    }
+    if !tail.is_empty()
+        && let Some(last8) = bytes.last_chunk::<8>()
+    {
+        state = mix_u64(state, u64::from_le_bytes(*last8));
+    }
+    mix_u64(state, u64::try_from(len).unwrap_or(u64::MAX))
+}
+
+#[inline]
+fn hash_str_u64(s: &str) -> u64 {
+    mix_bytes(0x9e37_79b9_7f4a_7c15, s.as_bytes())
+}
+
+#[inline]
+fn fold_hash_u32(h: u64) -> u32 {
+    let folded = h ^ (h >> 32);
+    u32::try_from(folded & 0xFFFF_FFFF).unwrap_or(0)
+}
+
+#[inline]
+fn hash_str_u32(s: &str) -> u32 {
+    fold_hash_u32(hash_str_u64(s))
+}
+
+#[inline]
+const fn theme_config_bits(cfg: ThemeConfig) -> u64 {
+    let b0: u64 = match cfg.appearance {
+        GlacierAppearance::Dark => 1,
+        _ => 0,
+    };
+    let b1: u64 = match cfg.contrast {
+        ContrastPreference::More => 2,
+        _ => 0,
+    };
+    let b2: u64 = match cfg.cvd {
+        CvdPreference::Plus => 4,
+        _ => 0,
+    };
+    let b3: u64 = match cfg.transparency {
+        TransparencyPreference::Reduce => 8,
+        _ => 0,
+    };
+    b0 | b1 | b2 | b3
+}
+
+#[inline]
+const fn symbol_tag(symbol: GlacierSymbol) -> u64 {
+    match symbol {
+        GlacierSymbol::NotStarted => 1,
+        GlacierSymbol::Simulated => 2,
+        GlacierSymbol::Queued => 3,
+        GlacierSymbol::Live => 4,
+        GlacierSymbol::AwaitingApproval => 5,
+        GlacierSymbol::Succeeded => 6,
+        GlacierSymbol::FinalSealed => 7,
+        GlacierSymbol::Caution => 8,
+        GlacierSymbol::Failed => 9,
+        GlacierSymbol::Critical => 10,
+        GlacierSymbol::Incomplete => 11,
+        GlacierSymbol::Skipped => 12,
+        GlacierSymbol::BridgePending => 13,
+        GlacierSymbol::BridgeAttested => 14,
+        GlacierSymbol::BridgeFinalized => 15,
+        GlacierSymbol::AtomicBundle => 16,
+        GlacierSymbol::AlpinePeak => 17,
+        _ => 18,
+    }
+}
+
+/// Compact power-of-two open-addressed string index storing `(hash32, index)` pairs (8 B/slot)
+/// with zero `RandomState` syscall overhead.
+struct StrSlotTable {
+    slots: Vec<(u32, u32)>,
+    mask: usize,
+    len: usize,
+}
+
+impl StrSlotTable {
+    fn with_capacity(expected_items: usize) -> Self {
+        let cap = expected_items
+            .saturating_mul(2)
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap_or(1 << 20);
+        Self {
+            slots: vec![(0, EMPTY_SLOT); cap],
+            mask: cap.saturating_sub(1),
+            len: 0,
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = self.slots.len().saturating_mul(2).max(16);
+        let new_mask = new_cap.saturating_sub(1);
+        let mut new_slots = vec![(0u32, EMPTY_SLOT); new_cap];
+        for &(slot_h, slot_v) in &self.slots {
+            if slot_v == EMPTY_SLOT {
+                continue;
+            }
+            let mut idx = usize::try_from(slot_h).unwrap_or(0) & new_mask;
+            for _ in 0..=new_mask {
+                if let Some(dst) = new_slots.get_mut(idx)
+                    && dst.1 == EMPTY_SLOT
+                {
+                    *dst = (slot_h, slot_v);
+                    break;
+                }
+                idx = idx.wrapping_add(1) & new_mask;
+            }
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn insert_first(&mut self, key: &str, value: u32, matches_key: impl Fn(u32) -> bool) {
+        let _ = self.get_or_insert_hashed(hash_str_u32(key), value, matches_key);
+    }
+
+    #[inline]
+    fn insert_first_hashed(&mut self, hash: u32, value: u32, matches_key: impl Fn(u32) -> bool) {
+        let _ = self.get_or_insert_hashed(hash, value, matches_key);
+    }
+
+    #[inline]
+    fn get_or_insert(
+        &mut self,
+        key: &str,
+        next_value: u32,
+        matches_key: impl Fn(u32) -> bool,
+    ) -> (u32, bool) {
+        self.get_or_insert_hashed(hash_str_u32(key), next_value, matches_key)
+    }
+
+    #[inline]
+    fn get_or_insert_hashed(
+        &mut self,
+        hash: u32,
+        next_value: u32,
+        matches_key: impl Fn(u32) -> bool,
+    ) -> (u32, bool) {
+        if self.len.saturating_mul(2) >= self.slots.len() {
+            self.grow();
+        }
+        let mut idx = usize::try_from(hash).unwrap_or(0) & self.mask;
+        for _ in 0..=self.mask {
+            let Some(&(slot_h, slot_v)) = self.slots.get(idx) else {
+                return (next_value, false);
+            };
+            if slot_v == EMPTY_SLOT {
+                if let Some(dst) = self.slots.get_mut(idx) {
+                    *dst = (hash, next_value);
+                    self.len = self.len.saturating_add(1);
+                }
+                return (next_value, true);
+            }
+            if slot_h == hash && matches_key(slot_v) {
+                return (slot_v, false);
+            }
+            idx = idx.wrapping_add(1) & self.mask;
+        }
+        (next_value, false)
+    }
+
+    #[inline]
+    fn get(&self, key: &str, matches_key: impl Fn(u32) -> bool) -> Option<usize> {
+        self.get_hashed(hash_str_u32(key), matches_key)
+    }
+
+    #[inline]
+    fn get_hashed(&self, hash: u32, matches_key: impl Fn(u32) -> bool) -> Option<usize> {
+        let mut idx = usize::try_from(hash).unwrap_or(0) & self.mask;
+        for _ in 0..=self.mask {
+            let &(slot_h, slot_v) = self.slots.get(idx)?;
+            if slot_v == EMPTY_SLOT {
+                return None;
+            }
+            if slot_h == hash && matches_key(slot_v) {
+                return usize::try_from(slot_v).ok();
+            }
+            idx = idx.wrapping_add(1) & self.mask;
+        }
+        None
+    }
+}
+
+#[inline]
+fn node_id_eq(nodes: &[RailNodeItem], ni: u32, key: &str) -> bool {
+    usize::try_from(ni)
+        .ok()
+        .and_then(|u| nodes.get(u))
+        .is_some_and(|n| n.id.as_str() == key)
+}
+
+/// Compact power-of-two `(column, lane) -> first_node_idx` table (8 B/slot) for `O(1)` hit-testing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GridHitIndex {
+    /// Each slot stores `(packed_u16_col_lane, node_idx)` (`EMPTY_SLOT` when unoccupied).
+    slots: Vec<(u32, u32)>,
+    mask: usize,
+    complete: bool,
+}
+
+impl GridHitIndex {
+    #[inline]
+    fn pack_key(column: usize, lane: usize) -> Option<u32> {
+        let col_u16 = u16::try_from(column).ok()?;
+        let lane_u16 = u16::try_from(lane).ok()?;
+        Some(u32::from(col_u16) | (u32::from(lane_u16) << 16))
+    }
+
+    #[inline]
+    fn slot_pos(packed: u32, mask: usize) -> usize {
+        let mixed = packed.wrapping_mul(0x9e37_79b1);
+        let spread = mixed ^ (mixed >> 16);
+        usize::try_from(spread).unwrap_or(0) & mask
+    }
+
+    fn build(nodes: &[RailNodeItem]) -> Self {
+        if nodes.is_empty() {
+            return Self {
+                slots: Vec::new(),
+                mask: 0,
+                complete: true,
+            };
+        }
+        let cap = nodes
+            .len()
+            .saturating_mul(2)
+            .max(8)
+            .checked_next_power_of_two()
+            .unwrap_or(1 << 20);
+        let mask = cap.saturating_sub(1);
+        let mut slots = vec![(0u32, EMPTY_SLOT); cap];
+        let mut complete = true;
+        for (i, node) in nodes.iter().enumerate() {
+            let (Some(packed), Ok(idx_u32)) =
+                (Self::pack_key(node.column, node.lane), u32::try_from(i))
+            else {
+                complete = false;
+                continue;
+            };
+            let mut pos = Self::slot_pos(packed, mask);
+            for _ in 0..=mask {
+                let Some(&(slot_k, slot_v)) = slots.get(pos) else {
+                    break;
+                };
+                if slot_v == EMPTY_SLOT {
+                    if let Some(dst) = slots.get_mut(pos) {
+                        *dst = (packed, idx_u32);
+                    }
+                    break;
+                }
+                if slot_k == packed {
+                    break;
+                }
+                pos = pos.wrapping_add(1) & mask;
+            }
+        }
+        Self {
+            slots,
+            mask,
+            complete,
+        }
+    }
+
+    #[inline]
+    fn get(&self, column: usize, lane: usize) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let packed = Self::pack_key(column, lane)?;
+        let mut pos = Self::slot_pos(packed, self.mask);
+        for _ in 0..=self.mask {
+            let &(slot_k, slot_v) = self.slots.get(pos)?;
+            if slot_v == EMPTY_SLOT {
+                return None;
+            }
+            if slot_k == packed {
+                return usize::try_from(slot_v).ok();
+            }
+            pos = pos.wrapping_add(1) & self.mask;
+        }
+        None
+    }
+}
+
+fn f32_to_usize_floor(val: f32) -> usize {
+    if !val.is_finite() || val <= 0.0 {
+        return 0;
+    }
+    let bits = val.to_bits();
+    let exp_raw = (bits >> 23) & 0xFF;
+    let Some(unbiased) = exp_raw.checked_sub(127) else {
+        return 0;
+    };
+    let mantissa = (bits & 0x007F_FFFF) | 0x0080_0000;
+    let raw_u32 = if unbiased <= 23 {
+        mantissa >> (23 - unbiased)
+    } else if unbiased < 31 {
+        mantissa << (unbiased - 23)
+    } else {
+        u32::MAX
+    };
+    usize::try_from(raw_u32).unwrap_or(usize::MAX)
+}
 
 /// Single execution DAG node positioned in deterministic `(lane_index, column_index)` space.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,10 +437,19 @@ pub struct SharedRailMapGraph {
     edges: Vec<RailEdgeItem>,
     col_count: usize,
     graph_hash: u64,
+    /// Precomputed `(edge_index, src_node_index, dst_node_index)` triples (independent of zoom/bounds).
+    resolved_edges: Vec<(usize, usize, usize)>,
+    /// Index of the first node carrying each distinct `bundle_id` in first-appearance order.
+    bundle_first_node: Vec<usize>,
+    /// Per-node bundle slot (`EMPTY_SLOT` when unbundled).
+    node_bundle_slot: Vec<u32>,
+    /// Precomputed `O(1)` `(column, lane) -> first_node_idx` table for canvas click hit-testing.
+    grid_index: GridHitIndex,
 }
 
 impl SharedRailMapGraph {
-    /// Construct a pre-hashed [`SharedRailMapGraph`] from projected swimlanes, nodes, and edges.
+    /// Construct a pre-hashed and pre-indexed [`SharedRailMapGraph`] from projected swimlanes,
+    /// nodes, and edges.
     #[must_use]
     pub fn new(
         lanes: Vec<String>,
@@ -96,37 +457,129 @@ impl SharedRailMapGraph {
         nodes: Vec<RailNodeItem>,
         edges: Vec<RailEdgeItem>,
     ) -> Self {
-        let col_count = compute_col_count(&nodes);
-        let mut h = DefaultHasher::new();
-        layout_hash.hash(&mut h);
-        lanes.hash(&mut h);
-        nodes.len().hash(&mut h);
-        edges.len().hash(&mut h);
-        for node in &nodes {
-            node.id.hash(&mut h);
-            node.title.hash(&mut h);
-            node.subtitle.hash(&mut h);
-            node.lane.hash(&mut h);
-            node.column.hash(&mut h);
-            node.is_bridge.hash(&mut h);
-            node.is_live_glow.hash(&mut h);
-            node.bundle_id.hash(&mut h);
-            std::mem::discriminant(&node.symbol).hash(&mut h);
+        let mut max_col = 0usize;
+        let mut h = mix_bytes(0x9e37_79b9_7f4a_7c15, layout_hash.as_bytes());
+        h = mix_u64(h, u64::try_from(lanes.len()).unwrap_or(u64::MAX));
+        for lane in &lanes {
+            h = mix_bytes(h, lane.as_bytes());
         }
-        for edge in &edges {
-            edge.from_id.hash(&mut h);
-            edge.to_id.hash(&mut h);
-            edge.label.hash(&mut h);
-            edge.is_async.hash(&mut h);
+        h = mix_u64(h, u64::try_from(nodes.len()).unwrap_or(u64::MAX));
+        h = mix_u64(h, u64::try_from(edges.len()).unwrap_or(u64::MAX));
+
+        let mut id_table = StrSlotTable::with_capacity(nodes.len());
+        let mut bundle_table: Option<StrSlotTable> = None;
+        let mut bundle_first_node: Vec<usize> = Vec::new();
+        let mut node_bundle_slot = vec![EMPTY_SLOT; nodes.len()];
+        let mut last_bundle: Option<(&str, u32)> = None;
+
+        for (idx, node) in nodes.iter().enumerate() {
+            if node.column > max_col {
+                max_col = node.column;
+            }
+            let id_h = hash_str_u64(node.id.as_str());
+            h = mix_u64(h, id_h);
+            h = mix_bytes(h, node.title.as_bytes());
+            h = mix_bytes(h, node.subtitle.as_bytes());
+            let pos_word = (u64::try_from(node.lane).unwrap_or(u64::MAX) << 32)
+                | (u64::try_from(node.column).unwrap_or(u64::MAX) & 0xFFFF_FFFF);
+            let flag_word = symbol_tag(node.symbol)
+                | (u64::from(node.is_bridge) << 8)
+                | (u64::from(node.is_live_glow) << 9);
+            h = mix_u64(h, pos_word);
+            h = mix_u64(h, flag_word);
+            if let Some(bid) = node.bundle_id.as_deref() {
+                let bid_h = hash_str_u64(bid);
+                h = mix_u64(h, bid_h);
+                let slot = match last_bundle {
+                    Some((cached_bid, cached_slot)) if cached_bid == bid => cached_slot,
+                    _ => {
+                        let next_slot =
+                            u32::try_from(bundle_first_node.len()).unwrap_or(EMPTY_SLOT);
+                        if next_slot == EMPTY_SLOT {
+                            EMPTY_SLOT
+                        } else {
+                            let table =
+                                bundle_table.get_or_insert_with(|| StrSlotTable::with_capacity(16));
+                            let (resolved, inserted) =
+                                table.get_or_insert_hashed(fold_hash_u32(bid_h), next_slot, |s| {
+                                    usize::try_from(s)
+                                        .ok()
+                                        .and_then(|si| bundle_first_node.get(si).copied())
+                                        .and_then(|ni| nodes.get(ni))
+                                        .and_then(|n| n.bundle_id.as_deref())
+                                        == Some(bid)
+                                });
+                            if inserted {
+                                bundle_first_node.push(idx);
+                            }
+                            last_bundle = Some((bid, resolved));
+                            resolved
+                        }
+                    }
+                };
+                if let Some(dst) = node_bundle_slot.get_mut(idx) {
+                    *dst = slot;
+                }
+            } else {
+                h = mix_u64(h, 0);
+            }
+            if let Ok(idx_u32) = u32::try_from(idx) {
+                id_table.insert_first_hashed(fold_hash_u32(id_h), idx_u32, |ni| {
+                    node_id_eq(&nodes, ni, node.id.as_str())
+                });
+            }
         }
-        let graph_hash = h.finish();
+
+        let col_count = if nodes.is_empty() {
+            1
+        } else {
+            max_col.saturating_add(1)
+        };
+
+        let mut resolved_edges = Vec::with_capacity(edges.len());
+        let mut last_src: Option<(&str, usize, u64)> = None;
+        let mut last_dst: Option<(&str, usize, u64)> = None;
+        for (edge_idx, edge) in edges.iter().enumerate() {
+            let from_s = edge.from_id.as_str();
+            let (from_h, src_opt) = match (last_src, last_dst) {
+                (Some((cs, ci, ch)), _) if cs == from_s => (ch, Some(ci)),
+                (_, Some((cd, ci, ch))) if cd == from_s => (ch, Some(ci)),
+                _ => {
+                    let fh = hash_str_u64(from_s);
+                    let found =
+                        id_table.get_hashed(fold_hash_u32(fh), |ni| node_id_eq(&nodes, ni, from_s));
+                    (fh, found)
+                }
+            };
+            let to_s = edge.to_id.as_str();
+            let to_h = hash_str_u64(to_s);
+            h = mix_u64(h, from_h);
+            h = mix_u64(h, to_h);
+            h = mix_bytes(h, edge.label.as_bytes());
+            h = mix_u64(h, u64::from(edge.is_async));
+            if let Some(src_idx) = src_opt
+                && let Some(dst_idx) =
+                    id_table.get_hashed(fold_hash_u32(to_h), |ni| node_id_eq(&nodes, ni, to_s))
+            {
+                resolved_edges.push((edge_idx, src_idx, dst_idx));
+                last_src = Some((from_s, src_idx, from_h));
+                last_dst = Some((to_s, dst_idx, to_h));
+            }
+        }
+
+        let grid_index = GridHitIndex::build(&nodes);
+
         Self {
             lanes,
             layout_hash,
             nodes,
             edges,
             col_count,
-            graph_hash,
+            graph_hash: h,
+            resolved_edges,
+            bundle_first_node,
+            node_bundle_slot,
+            grid_index,
         }
     }
 
@@ -181,32 +634,19 @@ struct RailMapColors {
 
 impl RailMapColors {
     fn from_palette(p: &GlacierPalette) -> Self {
-        let mut h = DefaultHasher::new();
-        p.config.hash(&mut h);
-        [
-            p.surface.argb_u32,
-            p.raised.argb_u32,
-            p.lane_tint_a.argb_u32,
-            p.lane_tint_b.argb_u32,
-            p.ink.argb_u32,
-            p.ink_2.argb_u32,
-            p.ink_3.argb_u32,
-            p.line_hair.argb_u32,
-            p.line_control.argb_u32,
-            p.glacier.argb_u32,
-            p.signal_core.argb_u32,
-            p.signal_ink.argb_u32,
-            p.signal_wash.argb_u32,
-            p.lagoon_mark.argb_u32,
-            p.saffron_mark.argb_u32,
-            p.ember_mark.argb_u32,
-            p.garnet_mark.argb_u32,
-            p.garnet_wash.argb_u32,
-            p.garnet_ink.argb_u32,
-        ]
-        .hash(&mut h);
+        let mut h = mix_u64(0x517c_c1b7_2722_0a95, theme_config_bits(p.config));
+        h = mix_u32_pair(h, p.surface.argb_u32, p.raised.argb_u32);
+        h = mix_u32_pair(h, p.lane_tint_a.argb_u32, p.lane_tint_b.argb_u32);
+        h = mix_u32_pair(h, p.ink.argb_u32, p.ink_2.argb_u32);
+        h = mix_u32_pair(h, p.ink_3.argb_u32, p.line_hair.argb_u32);
+        h = mix_u32_pair(h, p.line_control.argb_u32, p.glacier.argb_u32);
+        h = mix_u32_pair(h, p.signal_core.argb_u32, p.signal_ink.argb_u32);
+        h = mix_u32_pair(h, p.signal_wash.argb_u32, p.lagoon_mark.argb_u32);
+        h = mix_u32_pair(h, p.saffron_mark.argb_u32, p.ember_mark.argb_u32);
+        h = mix_u32_pair(h, p.garnet_mark.argb_u32, p.garnet_wash.argb_u32);
+        h = mix_u64(h, u64::from(p.garnet_ink.argb_u32));
         Self {
-            palette_key: h.finish(),
+            palette_key: h,
             surface: to_iced(p.surface),
             raised: to_iced(p.raised),
             lane_tint_a: to_iced(p.lane_tint_a),
@@ -351,31 +791,22 @@ struct CachedRailMapState {
 }
 
 impl<Message> RailMapProgram<Message> {
+    #[inline]
     fn cache_key(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.graph.graph_hash.hash(&mut h);
-        self.zoom.to_bits().hash(&mut h);
-        self.selected_id.hash(&mut h);
-        self.colors.palette_key.hash(&mut h);
-        h.finish()
+        let mut h = mix_u64(self.colors.palette_key, self.graph.graph_hash);
+        h = mix_u64(h, u64::from(self.zoom.to_bits()));
+        if let Some(sel) = self.selected_id.as_deref() {
+            h = mix_bytes(h, sel.as_bytes());
+        } else {
+            h = mix_u64(h, 0);
+        }
+        h
     }
 }
 
 fn intersects_viewport(min_x: f32, min_y: f32, max_x: f32, max_y: f32, w: f32, h: f32) -> bool {
     const MARGIN: f32 = 24.0;
     max_x >= -MARGIN && min_x <= w + MARGIN && max_y >= -MARGIN && min_y <= h + MARGIN
-}
-
-#[cfg(test)]
-fn compute_node_rect(
-    column: usize,
-    lane: usize,
-    col_count: usize,
-    lane_count: usize,
-    zoom: f32,
-    bounds: Rectangle,
-) -> Rectangle {
-    NodeLayoutMetrics::new(col_count, lane_count, zoom, bounds).rect_for(column, lane)
 }
 
 /// Precomputed atomic bundle corner-tick bounding box in first-appearance order.
@@ -429,48 +860,89 @@ fn build_rail_map_layout_slices<'a>(
     let metrics = NodeLayoutMetrics::new(col_count, lane_count, zoom, bounds);
 
     let mut node_rects = Vec::with_capacity(nodes.len());
-    let mut id_to_idx: HashMap<&'a str, usize> = HashMap::with_capacity(nodes.len());
-    let mut bundle_to_slot: HashMap<&'a str, usize> = HashMap::new();
+    let mut id_table = StrSlotTable::with_capacity(nodes.len());
+    let mut bundle_table: Option<StrSlotTable> = None;
     let mut bundles: Vec<BundleBounds<'a>> = Vec::new();
+    let mut last_bundle: Option<(&str, usize)> = None;
 
     for (idx, node) in nodes.iter().enumerate() {
         let r = metrics.rect_for(node.column, node.lane);
         node_rects.push(r);
-        id_to_idx.entry(node.id.as_str()).or_insert(idx);
+        if let Ok(idx_u32) = u32::try_from(idx) {
+            id_table.insert_first(node.id.as_str(), idx_u32, |ni| {
+                node_id_eq(nodes, ni, node.id.as_str())
+            });
+        }
 
         if let Some(bid) = node.bundle_id.as_deref() {
-            let b_min_x = r.x - 10.0;
-            let b_min_y = r.y - 16.0;
-            let b_max_x = r.x + r.width + 10.0;
-            let b_max_y = r.y + r.height + 10.0;
-            if let Some(&slot) = bundle_to_slot.get(bid) {
-                if let Some(entry) = bundles.get_mut(slot) {
+            let (b_min_x, b_min_y, b_max_x, b_max_y) = (
+                r.x - 10.0,
+                r.y - 16.0,
+                r.x + r.width + 10.0,
+                r.y + r.height + 10.0,
+            );
+            if let Some((cached_bid, cached_slot)) = last_bundle
+                && cached_bid == bid
+                && let Some(entry) = bundles.get_mut(cached_slot)
+            {
+                entry.min_x = entry.min_x.min(b_min_x);
+                entry.min_y = entry.min_y.min(b_min_y);
+                entry.max_x = entry.max_x.max(b_max_x);
+                entry.max_y = entry.max_y.max(b_max_y);
+            } else if let Ok(next_slot) = u32::try_from(bundles.len())
+                && next_slot != EMPTY_SLOT
+            {
+                let table = bundle_table.get_or_insert_with(|| StrSlotTable::with_capacity(16));
+                let (slot_u32, inserted) = table.get_or_insert(bid, next_slot, |s| {
+                    usize::try_from(s)
+                        .ok()
+                        .and_then(|si| bundles.get(si))
+                        .is_some_and(|b| b.bundle_id == bid)
+                });
+                if inserted {
+                    if bundles.is_empty() {
+                        bundles.reserve(16);
+                    }
+                    let slot_idx = bundles.len();
+                    bundles.push(BundleBounds {
+                        bundle_id: bid,
+                        min_x: f32::MAX.min(b_min_x),
+                        min_y: f32::MAX.min(b_min_y),
+                        max_x: f32::MIN.max(b_max_x),
+                        max_y: f32::MIN.max(b_max_y),
+                    });
+                    last_bundle = Some((bid, slot_idx));
+                } else if let Ok(slot) = usize::try_from(slot_u32)
+                    && let Some(entry) = bundles.get_mut(slot)
+                {
                     entry.min_x = entry.min_x.min(b_min_x);
                     entry.min_y = entry.min_y.min(b_min_y);
                     entry.max_x = entry.max_x.max(b_max_x);
                     entry.max_y = entry.max_y.max(b_max_y);
+                    last_bundle = Some((bid, slot));
                 }
-            } else {
-                let slot = bundles.len();
-                bundle_to_slot.insert(bid, slot);
-                bundles.push(BundleBounds {
-                    bundle_id: bid,
-                    min_x: f32::MAX.min(b_min_x),
-                    min_y: f32::MAX.min(b_min_y),
-                    max_x: f32::MIN.max(b_max_x),
-                    max_y: f32::MIN.max(b_max_y),
-                });
             }
         }
     }
 
     let mut resolved_edges = Vec::with_capacity(edges.len());
+    let mut last_src: Option<(&str, usize)> = None;
+    let mut last_dst: Option<(&str, usize)> = None;
     for (edge_idx, edge) in edges.iter().enumerate() {
-        if let (Some(&src_idx), Some(&dst_idx)) = (
-            id_to_idx.get(edge.from_id.as_str()),
-            id_to_idx.get(edge.to_id.as_str()),
-        ) {
+        let from_s = edge.from_id.as_str();
+        let src_opt = match (last_src, last_dst) {
+            (Some((cs, ci)), _) if cs == from_s => Some(ci),
+            (_, Some((cd, ci))) if cd == from_s => Some(ci),
+            _ => id_table.get(from_s, |ni| node_id_eq(nodes, ni, from_s)),
+        };
+        if let Some(src_idx) = src_opt
+            && let Some(dst_idx) = id_table.get(edge.to_id.as_str(), |ni| {
+                node_id_eq(nodes, ni, edge.to_id.as_str())
+            })
+        {
             resolved_edges.push((edge_idx, src_idx, dst_idx));
+            last_src = Some((from_s, src_idx));
+            last_dst = Some((edge.to_id.as_str(), dst_idx));
         }
     }
 
@@ -481,11 +953,84 @@ fn build_rail_map_layout_slices<'a>(
     }
 }
 
-/// Zero-allocation `O(N)` hit-test finding the first node rectangle containing `pos`.
+/// Resolves the unique grid cell `(column, lane)` whose exact `metrics.rect_for` contains `pos`,
+/// returning `None` in `O(1)` whenever `pos` falls in margins or inter-node gaps.
+#[inline]
+fn hit_test_grid_cell(
+    metrics: NodeLayoutMetrics,
+    col_count: usize,
+    pos: Point,
+) -> Option<(usize, usize)> {
+    if pos.x < metrics.pad_left || pos.y < 0.0 || metrics.col_step <= 0.0 || metrics.lane_h <= 0.0 {
+        return None;
+    }
+    let rel_x = pos.x - metrics.pad_left;
+    let cand_col = f32_to_usize_floor(rel_x / metrics.col_step);
+    let cand_lane = f32_to_usize_floor(pos.y / metrics.lane_h);
+    if cand_col < col_count && metrics.rect_for(cand_col, cand_lane).contains(pos) {
+        return Some((cand_col, cand_lane));
+    }
+    // Check adjacent cells only when floating-point rounding places `pos` on a cell boundary.
+    let col_lo = cand_col.saturating_sub(1);
+    let col_hi = cand_col.saturating_add(1).min(col_count.saturating_sub(1));
+    let lane_lo = cand_lane.saturating_sub(1);
+    let lane_hi = cand_lane.saturating_add(1);
+    for col in col_lo..=col_hi {
+        for lane in lane_lo..=lane_hi {
+            if (col != cand_col || lane != cand_lane) && metrics.rect_for(col, lane).contains(pos) {
+                return Some((col, lane));
+            }
+        }
+    }
+    None
+}
+
+/// `O(1)` column-independent vertical-gap & left-margin screen before scanning `props.nodes`.
+#[inline]
+fn precheck_hit_vertical_and_margin(
+    lane_count: usize,
+    zoom: f32,
+    bounds: Rectangle,
+    pos: Point,
+) -> bool {
+    let z = zoom.clamp(0.4, 2.0);
+    let pad_left = 108.0 * z.min(1.05);
+    if pos.x < pad_left || pos.y < 0.0 {
+        return false;
+    }
+    let lane_count_f = f32::from(u16::try_from(lane_count.max(1)).unwrap_or(1));
+    let lane_h = (bounds.height / lane_count_f).max(96.0);
+    let node_h = (58.0 * z).clamp(32.0, 74.0);
+    let pad_y = (lane_h - node_h) * 0.5;
+    let cand_lane = f32_to_usize_floor(pos.y / lane_h);
+    let lane_f = f32::from(u16::try_from(cand_lane).unwrap_or(0));
+    let y0 = lane_f * lane_h + pad_y;
+    if pos.y >= y0 && pos.y <= y0 + node_h {
+        return true;
+    }
+    // Guard boundary rounding on adjacent lanes.
+    let lo = cand_lane.saturating_sub(1);
+    let hi = cand_lane.saturating_add(1);
+    for lane in [lo, hi] {
+        let lf = f32::from(u16::try_from(lane).unwrap_or(0));
+        let ly = lf * lane_h + pad_y;
+        if pos.y >= ly && pos.y <= ly + node_h {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-allocation hit-test finding the first node rectangle containing `pos` with `O(1)` gap and
+/// margin rejection.
 #[must_use]
 pub fn hit_test_rail_map(props: &RailMapProps, bounds: Rectangle, pos: Point) -> Option<&str> {
+    let lane_count = props.lanes.len().max(1);
+    if !precheck_hit_vertical_and_margin(lane_count, props.zoom, bounds, pos) {
+        return None;
+    }
     hit_test_rail_map_slices(
-        props.lanes.len().max(1),
+        lane_count,
         &props.nodes,
         compute_col_count(&props.nodes),
         props.zoom,
@@ -503,12 +1048,37 @@ fn hit_test_rail_map_slices(
     pos: Point,
 ) -> Option<&str> {
     let metrics = NodeLayoutMetrics::new(col_count, lane_count, zoom, bounds);
+    if u16::try_from(col_count).is_ok() {
+        let (hit_col, hit_lane) = hit_test_grid_cell(metrics, col_count, pos)?;
+        for node in nodes {
+            if node.column == hit_col && node.lane == hit_lane {
+                return Some(node.id.as_str());
+            }
+        }
+        return None;
+    }
     for node in nodes {
         if metrics.rect_for(node.column, node.lane).contains(pos) {
             return Some(node.id.as_str());
         }
     }
     None
+}
+
+fn hit_test_shared_graph(
+    graph: &SharedRailMapGraph,
+    zoom: f32,
+    bounds: Rectangle,
+    pos: Point,
+) -> Option<&str> {
+    let lane_count = graph.lanes.len().max(1);
+    let metrics = NodeLayoutMetrics::new(graph.col_count, lane_count, zoom, bounds);
+    if graph.grid_index.complete && u16::try_from(graph.col_count).is_ok() {
+        let (hit_col, hit_lane) = hit_test_grid_cell(metrics, graph.col_count, pos)?;
+        let node_idx = graph.grid_index.get(hit_col, hit_lane)?;
+        return graph.nodes.get(node_idx).map(|n| n.id.as_str());
+    }
+    hit_test_rail_map_slices(lane_count, &graph.nodes, graph.col_count, zoom, bounds, pos)
 }
 
 impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
@@ -525,14 +1095,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             event,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
         ) && let Some(pos) = cursor.position_in(bounds)
-            && let Some(node_id) = hit_test_rail_map_slices(
-                self.graph.lanes.len().max(1),
-                &self.graph.nodes,
-                self.graph.col_count,
-                self.zoom,
-                bounds,
-                pos,
-            )
+            && let Some(node_id) = hit_test_shared_graph(&self.graph, self.zoom, bounds, pos)
         {
             return Some(
                 canvas::Action::publish((self.on_select)(node_id.to_owned())).and_capture(),
@@ -561,14 +1124,32 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             let h = bounds.height.max(1.0);
             let show_labels = self.zoom >= 0.5;
             let lane_count = self.graph.lanes.len().max(1);
-            let layout = build_rail_map_layout_slices(
-                &self.graph.lanes,
-                &self.graph.nodes,
-                &self.graph.edges,
-                self.graph.col_count,
-                self.zoom,
-                bounds,
-            );
+            let metrics =
+                NodeLayoutMetrics::new(self.graph.col_count, lane_count, self.zoom, bounds);
+
+            // Compute node rectangles and bundle bounding boxes in O(N) using pre-indexed topology
+            // (zero HashMap allocations on zoom, selection, or resize!).
+            let mut node_rects = Vec::with_capacity(self.graph.nodes.len());
+            let mut bundle_boxes: Vec<(f32, f32, f32, f32)> =
+                vec![(f32::MAX, f32::MAX, f32::MIN, f32::MIN); self.graph.bundle_first_node.len()];
+            for (node, &slot_u32) in self
+                .graph
+                .nodes
+                .iter()
+                .zip(self.graph.node_bundle_slot.iter())
+            {
+                let r = metrics.rect_for(node.column, node.lane);
+                node_rects.push(r);
+                if slot_u32 != EMPTY_SLOT
+                    && let Ok(slot) = usize::try_from(slot_u32)
+                    && let Some(bb) = bundle_boxes.get_mut(slot)
+                {
+                    bb.0 = bb.0.min(r.x - 10.0);
+                    bb.1 = bb.1.min(r.y - 16.0);
+                    bb.2 = bb.2.max(r.x + r.width + 10.0);
+                    bb.3 = bb.3.max(r.y + r.height + 10.0);
+                }
+            }
 
             // Opaque Layer B canvas ground
             frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), c.surface);
@@ -576,7 +1157,6 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             // 1. Chain swimlanes (`lane_tint_a` / `lane_tint_b` alternating)
             let lane_count_f = f32::from(u16::try_from(lane_count).unwrap_or(1));
             let lane_h = h / lane_count_f;
-            let mut divider_ys: Vec<f32> = Vec::new();
             for (i, lane_name) in self.graph.lanes.iter().enumerate() {
                 let y = f32::from(u16::try_from(i).unwrap_or(0)) * lane_h;
                 let tint = if i % 2 == 0 {
@@ -585,9 +1165,6 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                     c.lane_tint_b
                 };
                 frame.fill_rectangle(Point::new(0.0, y), Size::new(w, lane_h), tint);
-                if i > 0 {
-                    divider_ys.push(y);
-                }
                 frame.fill_text(Text {
                     content: lane_name.clone(),
                     position: Point::new(14.0, y + 14.0),
@@ -597,9 +1174,10 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                     ..Text::default()
                 });
             }
-            if !divider_ys.is_empty() {
+            if self.graph.lanes.len() > 1 {
                 let dividers = Path::new(|b| {
-                    for &y in &divider_ys {
+                    for i in 1..self.graph.lanes.len() {
+                        let y = f32::from(u16::try_from(i).unwrap_or(0)) * lane_h;
                         b.move_to(Point::new(0.0, y));
                         b.line_to(Point::new(w, y));
                     }
@@ -615,11 +1193,9 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             let mut has_visible_brackets = false;
             let brackets_path = Path::new(|pb| {
                 let tick = 10.0;
-                for bundle in &layout.bundles {
-                    let min_x = bundle.min_x;
-                    let min_y = bundle.min_y;
-                    let max_x = bundle.max_x;
-                    let max_y = bundle.max_y;
+                for (&(min_x, min_y, max_x, max_y), &first_node_idx) in
+                    bundle_boxes.iter().zip(self.graph.bundle_first_node.iter())
+                {
                     if max_x > min_x && intersects_viewport(min_x, min_y, max_x, max_y, w, h) {
                         has_visible_brackets = true;
                         let corners = [
@@ -649,12 +1225,14 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                             pb.line_to(b_pt);
                             pb.line_to(c_pt);
                         }
-                        if show_labels {
-                            visible_bundle_labels.push((
-                                min_x + 14.0,
-                                min_y - 2.0,
-                                bundle.bundle_id,
-                            ));
+                        if show_labels
+                            && let Some(bid) = self
+                                .graph
+                                .nodes
+                                .get(first_node_idx)
+                                .and_then(|n| n.bundle_id.as_deref())
+                        {
+                            visible_bundle_labels.push((min_x + 14.0, min_y - 2.0, bid));
                         }
                     }
                 }
@@ -665,8 +1243,11 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                     Stroke::default().with_color(c.line_control).with_width(1.4),
                 );
                 for (lx, ly, bid) in visible_bundle_labels {
+                    let mut content = String::with_capacity(11usize.saturating_add(bid.len()));
+                    content.push_str("ATOMIC · ");
+                    content.push_str(bid);
                     frame.fill_text(Text {
-                        content: format!("ATOMIC · {bid}"),
+                        content,
                         position: Point::new(lx, ly),
                         color: c.ink_3,
                         size: 11.0.into(), // semantic floor >= 11px
@@ -679,13 +1260,13 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             // 3. Edges (90°/45° elbow paths + circular port dots), O(E) pre-indexed + viewport-culled + batched!
             let mut normal_edges: Vec<(Point, f32, Point)> = Vec::new();
             let mut async_edges: Vec<(Point, f32, Point)> = Vec::new();
-            let mut edge_labels: Vec<(f32, f32, String)> = Vec::new();
+            let mut edge_label_candidates: Vec<(f32, f32, &str)> = Vec::new();
 
-            for &(edge_idx, src_idx, dst_idx) in &layout.resolved_edges {
+            for &(edge_idx, src_idx, dst_idx) in &self.graph.resolved_edges {
                 let (Some(edge), Some(&rs), Some(&rd)) = (
                     self.graph.edges.get(edge_idx),
-                    layout.node_rects.get(src_idx),
-                    layout.node_rects.get(dst_idx),
+                    node_rects.get(src_idx),
+                    node_rects.get(dst_idx),
                 ) else {
                     continue;
                 };
@@ -710,55 +1291,20 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                     && mid_x >= -40.0
                     && mid_x <= w + 40.0
                 {
-                    let short_edge = truncate_label(&edge.label, 30);
                     let cy = f32::midpoint(p0.y, p1.y);
-                    let approx_edge_w =
-                        f32::from(u16::try_from(short_edge.chars().count().min(30)).unwrap_or(16))
-                            * 6.4;
+                    let display_chars = truncated_char_len(&edge.label, 30);
+                    let approx_edge_w = f32::from(u16::try_from(display_chars).unwrap_or(16)) * 6.4;
                     let label_x = (mid_x + 12.0).min((w - approx_edge_w - 12.0).max(12.0));
-                    edge_labels.push((label_x, cy - 7.0, short_edge));
+                    edge_label_candidates.push((label_x, cy - 7.0, edge.label.as_str()));
                 }
             }
 
             if !normal_edges.is_empty() {
-                let edge_color = c.line_control;
-                let lines = Path::new(|b| {
-                    for &(p0, mid_x, p1) in &normal_edges {
-                        b.move_to(p0);
-                        b.line_to(Point::new(mid_x, p0.y));
-                        b.line_to(Point::new(mid_x, p1.y));
-                        b.line_to(p1);
-                    }
-                });
-                let dots = Path::new(|b| {
-                    for &(p0, _, p1) in &normal_edges {
-                        b.circle(p0, 3.0);
-                        b.circle(p1, 3.0);
-                    }
-                });
-                frame.stroke(
-                    &lines,
-                    Stroke::default().with_color(edge_color).with_width(1.4),
-                );
-                frame.fill(&dots, edge_color);
+                draw_edge_batch(frame, &normal_edges, c.line_control);
             }
 
             if !async_edges.is_empty() {
-                let edge_color = c.signal_ink;
-                let lines = Path::new(|b| {
-                    for &(p0, mid_x, p1) in &async_edges {
-                        b.move_to(p0);
-                        b.line_to(Point::new(mid_x, p0.y));
-                        b.line_to(Point::new(mid_x, p1.y));
-                        b.line_to(p1);
-                    }
-                });
-                let dots = Path::new(|b| {
-                    for &(p0, _, p1) in &async_edges {
-                        b.circle(p0, 3.0);
-                        b.circle(p1, 3.0);
-                    }
-                });
+                draw_edge_batch(frame, &async_edges, c.signal_ink);
                 let diamonds = Path::new(|b| {
                     for &(p0, mid_x, p1) in &async_edges {
                         let cy = f32::midpoint(p0.y, p1.y);
@@ -769,21 +1315,16 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                         b.close();
                     }
                 });
-                frame.stroke(
-                    &lines,
-                    Stroke::default().with_color(edge_color).with_width(1.4),
-                );
-                frame.fill(&dots, edge_color);
                 frame.fill(&diamonds, c.signal_wash);
                 frame.stroke(
                     &diamonds,
-                    Stroke::default().with_color(edge_color).with_width(1.4),
+                    Stroke::default().with_color(c.signal_ink).with_width(1.4),
                 );
             }
 
             let suppress_dense_edge_labels = self.graph.edges.len() > 24;
             let mut placed_edge_labels: Vec<(f32, f32)> = Vec::new();
-            for (lx, ly, short_edge) in edge_labels {
+            for (lx, ly, raw_label) in edge_label_candidates {
                 if suppress_dense_edge_labels
                     && placed_edge_labels
                         .iter()
@@ -793,7 +1334,7 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                 }
                 placed_edge_labels.push((lx, ly));
                 frame.fill_text(Text {
-                    content: short_edge,
+                    content: truncate_label(raw_label, 30),
                     position: Point::new(lx, ly),
                     color: c.ink_3,
                     size: 11.0.into(),
@@ -803,7 +1344,20 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
             }
 
             // 4. Pill nodes (`12px` radius), precomputed O(N) rects + strictly viewport-culled!
-            for (node, &r) in self.graph.nodes.iter().zip(layout.node_rects.iter()) {
+            // Hoist per-node text character budgets once outside the loop (all pills share `metrics.node_w`).
+            let text_avail = (metrics.node_w - 38.0).max(32.0);
+            let title_max = if show_labels {
+                chars_for_width(text_avail, 6.6, 10, 56)
+            } else {
+                0
+            };
+            let sub_max = if show_labels {
+                chars_for_width(text_avail, 6.5, 10, 60)
+            } else {
+                0
+            };
+
+            for (node, &r) in self.graph.nodes.iter().zip(node_rects.iter()) {
                 if !intersects_viewport(r.x, r.y, r.x + r.width, r.y + r.height, w, h) {
                     continue;
                 }
@@ -853,9 +1407,6 @@ impl<Message: Clone> canvas::Program<Message> for RailMapProgram<Message> {
                 }
 
                 if show_labels {
-                    let text_avail = (r.width - 38.0).max(32.0);
-                    let title_max = chars_for_width(text_avail, 6.6, 10, 56);
-                    let sub_max = chars_for_width(text_avail, 6.5, 10, 60);
                     let short_title = truncate_label(&node.title, title_max);
                     let short_sub = truncate_label(&node.subtitle, sub_max);
                     frame.fill_text(Text {
@@ -943,11 +1494,58 @@ fn chars_for_width(avail_px: f32, char_w_px: f32, min_chars: usize, max_chars: u
     count
 }
 
-fn truncate_label(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        return raw.to_owned();
+fn draw_edge_batch(frame: &mut canvas::Frame, edges: &[(Point, f32, Point)], color: Color) {
+    let lines = Path::new(|b| {
+        for &(p0, mid_x, p1) in edges {
+            b.move_to(p0);
+            b.line_to(Point::new(mid_x, p0.y));
+            b.line_to(Point::new(mid_x, p1.y));
+            b.line_to(p1);
+        }
+    });
+    let dots = Path::new(|b| {
+        for &(p0, _, p1) in edges {
+            b.circle(p0, 3.0);
+            b.circle(p1, 3.0);
+        }
+    });
+    frame.stroke(&lines, Stroke::default().with_color(color).with_width(1.4));
+    frame.fill(&dots, color);
+}
+
+#[inline]
+fn truncated_char_len(raw: &str, max_chars: usize) -> usize {
+    if raw.is_ascii() {
+        raw.len().min(max_chars)
+    } else {
+        raw.chars().take(max_chars).count()
     }
-    let mut out: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+}
+
+fn truncate_label(raw: &str, max_chars: usize) -> String {
+    let keep = max_chars.saturating_sub(1);
+    let cut_byte = if raw.is_ascii() {
+        if raw.len() <= max_chars {
+            return String::from(raw);
+        }
+        keep
+    } else {
+        let mut chars = raw.char_indices();
+        let mut cut = raw.len();
+        for i in 0..=max_chars {
+            let Some((byte_idx, _)) = chars.next() else {
+                return String::from(raw);
+            };
+            if i == keep {
+                cut = byte_idx;
+            }
+        }
+        cut
+    };
+    let mut out = String::with_capacity(cut_byte.saturating_add('…'.len_utf8()));
+    if let Some(prefix) = raw.get(..cut_byte) {
+        out.push_str(prefix);
+    }
     out.push('…');
     out
 }
@@ -962,10 +1560,21 @@ mod tests {
     };
 
     use super::{
-        Point, RailEdgeItem, RailMapColors, RailMapProgram, RailMapProps, RailNodeItem, Rectangle,
-        SharedRailMapGraph, build_rail_map_layout, chars_for_width, compute_col_count,
-        compute_node_rect, hit_test_rail_map,
+        NodeLayoutMetrics, Point, RailEdgeItem, RailMapColors, RailMapProgram, RailMapProps,
+        RailNodeItem, Rectangle, SharedRailMapGraph, build_rail_map_layout, chars_for_width,
+        compute_col_count, hit_test_rail_map,
     };
+
+    fn compute_node_rect(
+        column: usize,
+        lane: usize,
+        col_count: usize,
+        lane_count: usize,
+        zoom: f32,
+        bounds: Rectangle,
+    ) -> Rectangle {
+        NodeLayoutMetrics::new(col_count, lane_count, zoom, bounds).rect_for(column, lane)
+    }
 
     #[test]
     fn node_rects_fill_wide_canvas_proportionally_without_overlap() {
@@ -1223,6 +1832,107 @@ mod tests {
                 base_key, zoom_key,
                 "changing zoom must invalidate RailMap canvas::Cache in {appearance:?}"
             );
+        }
+    }
+
+    #[test]
+    fn shared_graph_hit_test_and_large_bundle_count_match_naive_reference() {
+        let lanes = vec![
+            "Ethereum".to_owned(),
+            "Base".to_owned(),
+            "Arbitrum".to_owned(),
+            "Optimism".to_owned(),
+        ];
+        let mut nodes = Vec::new();
+        for i in 0..160usize {
+            nodes.push(RailNodeItem {
+                id: format!("node-{i}"),
+                title: format!("Action {i}"),
+                subtitle: "exec()".to_owned(),
+                chain: lanes.get(i % 4).cloned().unwrap_or_default(),
+                lane: i % 4,
+                column: i / 4,
+                symbol: GlacierSymbol::Live,
+                is_bridge: i % 7 == 0,
+                bundle_id: Some(format!("unique-bundle-{i}")),
+                is_live_glow: false,
+            });
+        }
+        // Duplicate (col=0, lane=0) later in slice: hit-test must still return first node ("node-0").
+        nodes.push(RailNodeItem {
+            id: "dup-later".to_owned(),
+            title: "Dup".to_owned(),
+            subtitle: "dup()".to_owned(),
+            chain: "Ethereum".to_owned(),
+            lane: 0,
+            column: 0,
+            symbol: GlacierSymbol::Caution,
+            is_bridge: false,
+            bundle_id: None,
+            is_live_glow: false,
+        });
+        let props = RailMapProps {
+            lanes: lanes.clone(),
+            layout_hash: "cafebabe".to_owned(),
+            nodes: nodes.clone(),
+            edges: Vec::new(),
+            selected_id: None,
+            zoom: 1.0,
+        };
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1_240.0,
+            height: 400.0,
+        };
+        let layout = build_rail_map_layout(&props, bounds);
+        assert_eq!(layout.bundles.len(), 160);
+        let shared = SharedRailMapGraph::new(lanes, "cafebabe".to_owned(), nodes, Vec::new());
+
+        for (idx, r) in layout.node_rects.iter().enumerate().take(40) {
+            let center = Point::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+            let expected = props.nodes.get(idx).map(|n| n.id.as_str());
+            assert_eq!(hit_test_rail_map(&props, bounds, center), expected);
+            assert_eq!(
+                super::hit_test_shared_graph(&shared, 1.0, bounds, center),
+                expected
+            );
+            // Click in vertical gap below node must return None.
+            let gap_pt = Point::new(r.x + r.width * 0.5, r.y + r.height + 4.0);
+            assert_eq!(hit_test_rail_map(&props, bounds, gap_pt), None);
+            assert_eq!(
+                super::hit_test_shared_graph(&shared, 1.0, bounds, gap_pt),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_label_matches_reference_for_ascii_and_utf8() {
+        let accented = char::from_u32(0x00E9).unwrap_or('e');
+        let cjk = char::from_u32(0x4E2D).unwrap_or('c');
+        let samples = [
+            "",
+            "short",
+            "exactly_ten",
+            "this_is_a_very_long_ascii_label_that_truncates",
+            &format!("{accented}{cjk}abcdef{accented}{cjk}1234567890"),
+        ];
+        for raw in samples {
+            for max_chars in [1usize, 4, 10, 12, 30] {
+                let expected = if raw.chars().count() <= max_chars {
+                    raw.to_owned()
+                } else {
+                    let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+                    s.push('…');
+                    s
+                };
+                assert_eq!(super::truncate_label(raw, max_chars), expected);
+                assert_eq!(
+                    super::truncated_char_len(raw, max_chars),
+                    expected.chars().count().min(max_chars)
+                );
+            }
         }
     }
 }
