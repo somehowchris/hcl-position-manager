@@ -117,11 +117,15 @@ pub enum SseStreamSignal {
 #[derive(Debug)]
 pub struct SseStreamStopHandle {
     stop: Arc<AtomicBool>,
+    worker: Option<std::thread::Thread>,
 }
 
 impl Drop for SseStreamStopHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.unpark();
+        }
     }
 }
 
@@ -1742,24 +1746,29 @@ fn spawn_sse_stream_channel_with_idle_timeout(
                 &stop_worker,
             );
         });
-    if let Err(err) = spawn_res {
-        let _ = tx.send(SseStreamSignal::Disconnected {
-            reason: format!("failed to spawn SSE worker thread: {err}"),
-            backoff_ms: max_ms,
-        });
-    }
+    let worker = match spawn_res {
+        Ok(handle) => Some(handle.thread().clone()),
+        Err(err) => {
+            let _ = tx.send(SseStreamSignal::Disconnected {
+                reason: format!("failed to spawn SSE worker thread: {err}"),
+                backoff_ms: max_ms,
+            });
+            None
+        }
+    };
 
-    (rx, SseStreamStopHandle { stop })
+    (rx, SseStreamStopHandle { stop, worker })
 }
 
 fn sleep_interruptible(total_ms: u64, stop: &AtomicBool) -> bool {
     let deadline = Instant::now() + Duration::from_millis(total_ms);
-    while Instant::now() < deadline {
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         if stop.load(Ordering::Acquire) {
             return true;
         }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(rem.min(Duration::from_millis(25)));
+        // An unpark between the stop check and park leaves a token for this worker.
+        // Recheck the original deadline on spurious wakes.
+        std::thread::park_timeout(remaining);
     }
     stop.load(Ordering::Acquire)
 }
@@ -3167,6 +3176,64 @@ mod tests {
         );
         done.store(true, Ordering::Release);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn sse_backoff_checks_cancellation_before_parking() {
+        let stop = Arc::new(AtomicBool::new(false));
+        drop(SseStreamStopHandle {
+            stop: Arc::clone(&stop),
+            worker: None,
+        });
+        let start = Instant::now();
+        assert!(sleep_interruptible(SSE_RECONNECT_MAX_BACKOFF_MS, &stop));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sse_backoff_ignores_an_unrelated_unpark() {
+        let start = Instant::now();
+        thread::current().unpark();
+        assert!(!sleep_interruptible(30, &AtomicBool::new(false)));
+        assert!(start.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn dropping_sse_handle_interrupts_offline_backoff() {
+        let (url, server) = spawn_one_shot_http_server(vec![(
+            "GET /v1/events",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        )]);
+        let (mut rx, stop) = spawn_sse_stream_channel(
+            url,
+            Arc::new(Mutex::new(None)),
+            SSE_RECONNECT_MAX_BACKOFF_MS,
+            SSE_RECONNECT_MAX_BACKOFF_MS,
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let signal = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("waiting for failed connection");
+            assert!(matches!(
+                signal,
+                Some(SseStreamSignal::Disconnected {
+                    reason,
+                    backoff_ms: SSE_RECONNECT_MAX_BACKOFF_MS,
+                }) if reason.contains("503")
+            ));
+            // Give the worker time to park after publishing the disconnect.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(stop);
+            let next = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("worker must exit before the 10s backoff expires");
+            assert_eq!(next, None);
+        });
+        server.join().expect("server thread");
     }
 
     #[test]
