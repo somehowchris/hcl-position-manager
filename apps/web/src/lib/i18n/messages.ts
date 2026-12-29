@@ -262,6 +262,8 @@ const CORE_EN = {
   "review.export.downloaded": "Downloaded the verified unsigned JSON.",
   "review.export.refused": "Export refused",
   "review.export.invalid": "The backend response did not contain a verified unsigned transaction. Nothing was exported.",
+  "review.export.unconfirmed": "Export stopped: could not check that this is still the latest review. Try again.",
+  "review.export.changed": "Export stopped: this review has just changed. Check it again before you export.",
   "review.sealed.title": "Unsigned payload exported",
   "review.sealed.fallbackTitle": "Payload verified — copy or download below",
   "review.sealed.hwInstruction":
