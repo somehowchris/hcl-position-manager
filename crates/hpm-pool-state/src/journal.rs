@@ -2,6 +2,7 @@
 //! and reversible per-block pool deltas for instant L1/L2 reorg rollback (`SPEC-06 §3.5`).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hpm_domain::Chain;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -14,7 +15,7 @@ use crate::snapshot::PoolSnapshot;
 
 mod retention;
 
-pub use retention::JournalRetention;
+pub use retention::{JournalRetention, SnapshotCleanup};
 
 /// `(chain_id, block_number) -> rkyv BlockHeaderRecord`.
 const BLOCKS_TABLE: TableDefinition<'static, (u64, u64), &'static [u8]> =
@@ -147,6 +148,11 @@ pub struct ReversibleBlockDelta {
 #[derive(Debug)]
 pub struct RedbJournal {
     db: Database,
+    // A scan samples finished resets before reading its pin, then compares against
+    // started resets under the writer slot. This also rejects scans begun mid-commit.
+    // No scan outlives the open journal, so neither counter needs to be persisted.
+    resets_started: AtomicU64,
+    resets_finished: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +209,11 @@ impl RedbJournal {
         write_txn
             .commit()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            resets_started: AtomicU64::new(0),
+            resets_finished: AtomicU64::new(0),
+        })
     }
 
     /// Returns the latest committed recoverable [`JournalGeneration`] for `chain`, if any.
@@ -842,10 +852,12 @@ impl RedbJournal {
             .begin_write()
             .map_err(|e| PoolStateError::Journal(e.to_string()))?;
         Self::reset_chain_in_txn(&write_txn, chain)?;
-        write_txn
-            .commit()
-            .map_err(|e| PoolStateError::Journal(e.to_string()))?;
-        Ok(())
+        // Invalidate scans before releasing the writer slot, even if the next rollbacks
+        // recreate the very same generation number, block height and hash.
+        self.resets_started.fetch_add(1, Ordering::Release);
+        let result = write_txn.commit();
+        self.resets_finished.fetch_add(1, Ordering::Release);
+        result.map_err(|e| PoolStateError::Journal(e.to_string()))
     }
 
     #[expect(

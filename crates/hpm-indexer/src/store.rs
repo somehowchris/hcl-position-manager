@@ -2147,7 +2147,7 @@ impl IndexerStore {
         let cid = chain.chain_id().0;
         let prefix = format!("chain-{cid}-block-");
         let gen_prefix = format!("snapshot-chain-{cid}-gen-");
-        let Ok(generation) = self.journal.current_generation(chain) else {
+        let Ok(mut cleanup) = self.journal.snapshot_cleanup(chain, &self.snapshot_dir) else {
             return;
         };
         let mut pinned_names: std::collections::BTreeSet<String> =
@@ -2155,8 +2155,8 @@ impl IndexerStore {
         if let Some(name) = newly_written_path.file_name().and_then(|n| n.to_str()) {
             pinned_names.insert(name.to_owned());
         }
-        if let Some(pin) = &generation {
-            pinned_names.insert(pin.snapshot_file.clone());
+        if let Some(scan) = &cleanup {
+            pinned_names.insert(scan.pinned_file().to_owned());
         }
         if let Some(active) = self.active_snapshot(chain) {
             let hash_hex = format!("{:x}", active.header.block_hash.to_b256());
@@ -2171,7 +2171,6 @@ impl IndexerStore {
             return;
         };
         let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
-        let mut generations = Vec::new();
         for entry in entries {
             let Ok(entry) = entry else {
                 return;
@@ -2192,13 +2191,11 @@ impl IndexerStore {
             if !kind.is_file() {
                 continue;
             }
-            if let Some(pin) = &generation
+            if let Some(scan) = &mut cleanup
                 && let Some(digits) = stem.strip_prefix(&gen_prefix)
                 && let Some(n) = snapshot_number(digits)
-                && n > 0
-                && n < pin.generation
             {
-                generations.push(n);
+                scan.consider(n);
             } else if let Some(rest) = stem.strip_prefix(&prefix)
                 && let Some((digits, hash)) = rest.split_once('-')
                 && let Some(block) = snapshot_number(digits)
@@ -2211,14 +2208,8 @@ impl IndexerStore {
             }
         }
 
-        if let Some(pin) = &generation
-            && generations.len() > max_unpinned
-        {
-            generations.sort_unstable();
-            generations.dedup();
-            generations.truncate(generations.len().saturating_sub(max_unpinned));
-            self.journal
-                .prune_snapshot_generations(chain, &self.snapshot_dir, pin, &generations);
+        if let Some(scan) = cleanup {
+            scan.prune();
         }
 
         if candidates.len() <= max_unpinned {
@@ -6074,8 +6065,8 @@ fn write_versioned_and_latest_files(
     Ok(())
 }
 
-/// Default number of unpinned historical versioned snapshots retained per chain. The same
-/// limit applies independently to rollback files older than the journal's committed generation.
+/// Default number of unpinned historical versioned snapshots retained per chain.
+/// The journal manages rollback generations independently.
 pub const DEFAULT_RETAINED_SNAPSHOT_GENERATIONS: usize = 4;
 
 /// Match only the decimal spelling emitted by the snapshot writers.

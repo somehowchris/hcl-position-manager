@@ -1,15 +1,25 @@
 //! Bounded per-chain retention for [`RedbJournal`]: expired rows are deleted in the same `redb`
 //! write transaction as the append that expires them (`SPEC-06 §3.5`).
 
+use std::collections::BTreeSet;
+use std::fs::{File, Metadata};
+use std::io::{Read, Seek, SeekFrom};
+use std::mem::offset_of;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use redb::ReadableTable;
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::Align;
 
 use super::{
     AUX_DELTAS_TABLE, BLOCKS_TABLE, BlockHeaderRecord, DELTAS_TABLE, JournalGeneration,
     RedbJournal, ReversibleBlockDelta, TS_TO_BLOCK_TABLE, decode_header,
 };
 use crate::ids::{B256Bytes, PoolStateError};
+use crate::snapshot::{
+    ArchivedPoolSnapshotArchive, ArchivedPoolSnapshotHeader, PoolSnapshot, PoolSnapshotHeader,
+};
 use hpm_domain::Chain;
 
 /// Deepest reorgs in a row that the retained rows cover.
@@ -69,47 +79,164 @@ impl JournalRetention {
     }
 }
 
-impl RedbJournal {
-    /// Best-effort removal of expired rollback files in this journal's exclusive snapshot
-    /// directory. `observed` is the committed generation seen before collecting `expired`.
-    /// Skips a busy journal, a changed or missing pin, and anything except regular files.
-    pub fn prune_snapshot_generations(
-        &self,
-        chain: Chain,
-        snapshot_dir: &Path,
-        observed: &JournalGeneration,
-        expired: &[u64],
-    ) {
-        if !snapshot_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            return;
+/// One new rollback can arrive per publication. Four attempts leave room to drain
+/// a backlog without unlinking an entire directory under the global journal writer.
+const MAX_UNLINKS: usize = 4;
+const KEEP_OLDER: usize = 4;
+
+/// One scan of the journal's exclusive snapshot directory, tied to the open journal.
+///
+/// Collect regular files with [`Self::consider`] and call [`Self::prune`] only after a
+/// complete scan under the chain's publish lock.
+#[derive(Debug)]
+pub struct SnapshotCleanup<'a> {
+    journal: &'a RedbJournal,
+    directory: &'a Path,
+    chain: Chain,
+    completed_resets: u64,
+    observed: JournalGeneration,
+    newest: BTreeSet<u64>,
+}
+
+impl SnapshotCleanup<'_> {
+    /// Filename pinned by the journal at the start of the scan.
+    #[must_use]
+    pub fn pinned_file(&self) -> &str {
+        &self.observed.snapshot_file
+    }
+
+    /// Record a generation number from a canonical filename for this chain. Keep only
+    /// the newest eight, so unreadable old files cannot block cleanup of new rollbacks.
+    pub fn consider(&mut self, generation: u64) {
+        if generation > 0 && generation < self.observed.generation {
+            self.newest.insert(generation);
+            if self.newest.len() > KEEP_OLDER + MAX_UNLINKS {
+                self.newest.pop_first();
+            }
         }
-        // Rollback takes the writer slot before publishing its file. Reset also needs it to
-        // clear the generation counter. Hold it from the pin recheck through the last unlink
-        // so a reset cannot turn an old name into a pending or committed generation 1.
-        // Dropping this empty transaction releases the slot without committing anything.
-        let Ok(_writer) = self.db.try_begin_write() else {
-            return;
-        };
-        let Ok(Some(current)) = self.current_generation(chain) else {
-            return;
-        };
-        let cid = chain.chain_id().0;
-        let filename = |n: u64| format!("snapshot-chain-{cid}-gen-{n}.rkyv");
-        let regular = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_file());
-        if current != *observed
-            || current.snapshot_file != filename(current.generation)
-            || !regular(&snapshot_dir.join(&current.snapshot_file))
+    }
+
+    /// Best-effort cleanup. Skip contention, resets, changed pins and uncertain files.
+    pub fn prune(self) {
+        if self.newest.len() <= KEEP_OLDER
+            || !self.directory.symlink_metadata().is_ok_and(|m| m.is_dir())
         {
             return;
         }
-        for &n in expired {
-            if n > 0 && n < current.generation {
-                let path = snapshot_dir.join(filename(n));
-                if regular(&path) {
-                    let _ = std::fs::remove_file(path);
-                }
+        let cid = self.chain.chain_id().0;
+        let filename = |n: u64| format!("snapshot-chain-{cid}-gen-{n}.rkyv");
+        if self.observed.snapshot_file != filename(self.observed.generation) {
+            return;
+        }
+        let pin = self.directory.join(&self.observed.snapshot_file);
+        let Some((header, pinned_file)) = snapshot_header(&pin, cid) else {
+            return;
+        };
+        if header.block_number != self.observed.tip_block_number
+            || header.block_hash != self.observed.tip_block_hash
+        {
+            return;
+        }
+        // Read only fixed-size headers outside the writer slot. Invalid files cannot
+        // displace one of the four newer snapshots we must actually have on disk.
+        let expired: Vec<_> = self
+            .newest
+            .iter()
+            .rev()
+            .map(|&n| self.directory.join(filename(n)))
+            .filter_map(|path| snapshot_header(&path, cid).map(|(_, file)| (path, file)))
+            .skip(KEEP_OLDER)
+            .take(MAX_UNLINKS)
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+
+        // Reset and rollback both need this slot before reusing a generation number.
+        // Dropping this empty transaction releases the slot without a database commit.
+        let Ok(_writer) = self.journal.db.try_begin_write() else {
+            return;
+        };
+        if self.journal.resets_started.load(Ordering::Acquire) != self.completed_resets
+            || !matches!(self.journal.current_generation(self.chain), Ok(Some(pin)) if pin == self.observed)
+            || !unchanged(&pin, &pinned_file)
+        {
+            return;
+        }
+        for (path, file) in expired {
+            if unchanged(&path, &file) {
+                let _ = std::fs::remove_file(path);
             }
         }
+    }
+}
+
+fn unchanged(path: &Path, previous: &Metadata) -> bool {
+    let Some(current) = regular_file(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (current.dev(), current.ino()) != (previous.dev(), previous.ino()) {
+            return false;
+        }
+    }
+    current.len() == previous.len()
+        && matches!((current.modified(), previous.modified()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn regular_file(path: &Path) -> Option<Metadata> {
+    let metadata = path.symlink_metadata().ok()?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+        return None;
+    }
+    metadata.is_file().then_some(metadata)
+}
+
+/// Check the fixed-size header at the start of the archive root at EOF. Recovery
+/// still validates the entire snapshot.
+fn snapshot_header(path: &Path, cid: u64) -> Option<(PoolSnapshotHeader, Metadata)> {
+    const HEADER: usize = offset_of!(ArchivedPoolSnapshotArchive, header);
+    const VERSION: usize = offset_of!(ArchivedPoolSnapshotArchive, format_version);
+    let size = u64::try_from(size_of::<ArchivedPoolSnapshotArchive>()).ok()?;
+    let metadata = regular_file(path)?;
+    let root = metadata.len().checked_sub(size)?;
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(root)).ok()?;
+    let mut bytes = Align([0; HEADER + size_of::<ArchivedPoolSnapshotHeader>()]);
+    file.read_exact(&mut bytes.0).ok()?;
+    let version =
+        rkyv::api::high::access_pos::<rkyv::Archived<u32>, RkyvError>(&bytes.0, VERSION).ok()?;
+    let header = rkyv::from_bytes::<PoolSnapshotHeader, RkyvError>(bytes.0.get(HEADER..)?).ok()?;
+    (version.to_native() == PoolSnapshot::FORMAT_VERSION && header.chain_id == cid)
+        .then_some((header, metadata))
+}
+
+impl RedbJournal {
+    /// Start collecting rollback files before scanning this journal's exclusive snapshot
+    /// directory. A reset on any chain invalidates the scan, even if the pin repeats.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`Self::current_generation`] if the pin cannot be read.
+    pub fn snapshot_cleanup<'a>(
+        &'a self,
+        chain: Chain,
+        directory: &'a Path,
+    ) -> Result<Option<SnapshotCleanup<'a>>, PoolStateError> {
+        let completed_resets = self.resets_finished.load(Ordering::Acquire);
+        Ok(self
+            .current_generation(chain)?
+            .map(|observed| SnapshotCleanup {
+                journal: self,
+                directory,
+                chain,
+                completed_resets,
+                observed,
+                newest: BTreeSet::new(),
+            }))
     }
 
     /// [`Self::append_block_delta_with_aux`], also deleting rows expired under `retention` in the

@@ -499,6 +499,18 @@ async fn rollback_history_keeps_the_pin_and_four_older_files_across_restart() {
     for name in untouched {
         assert_eq!(std::fs::read(snapshots.join(name)).unwrap(), b"untouched");
     }
+    // The block-versioned history still keeps the four highest unpinned blocks
+    // independently of the newly published and still-active versions.
+    let versioned = |block| {
+        let hex = format!("{:x}", hash(block, u64::MAX));
+        snapshots.join(format!("chain-8453-block-{block}-{hex:.16}.rkyv"))
+    };
+    for offset in 0..=12 {
+        assert_eq!(
+            versioned(tip - offset).is_file(),
+            !(4..11).contains(&offset)
+        );
+    }
     let latest = snapshots.join("latest-chain-8453.rkyv");
     drop(store);
 
@@ -551,7 +563,7 @@ fn unreadable_generation_metadata_skips_cleanup() {
     }
     let journal = RedbJournal::open(&path).unwrap();
     assert!(journal.current_generation(CHAIN).is_err());
-    journal.prune_snapshot_generations(CHAIN, &snapshots, &observed, &[1]);
+    assert!(journal.snapshot_cleanup(CHAIN, &snapshots).is_err());
     assert!(snapshots.join(first.snapshot_file).is_file());
     assert!(snapshots.join(observed.snapshot_file).is_file());
 }
@@ -563,69 +575,167 @@ fn a_busy_writer_or_a_reset_invalidates_generation_cleanup() {
     let snapshots = store.snapshot_dir();
     let journal = store.journal();
     let tip = START + 10;
-    append(&store, START, tip).unwrap();
-    let first = rollback_one(&store, tip).unwrap();
-    let old_pin = rollback_one(&store, tip - 1).unwrap();
-    let reused = snapshots.join(first.snapshot_file);
-    let stale_cleanup = || journal.prune_snapshot_generations(CHAIN, snapshots, &old_pin, &[1]);
+    let populate = || {
+        append(&store, START, tip).unwrap();
+        for n in 0..6 {
+            rollback_one(&store, tip - n).unwrap();
+        }
+        journal.current_generation(CHAIN).unwrap().unwrap()
+    };
+    let scan = || {
+        let mut scan = journal.snapshot_cleanup(CHAIN, snapshots).unwrap().unwrap();
+        for n in 0..=8 {
+            scan.consider(n);
+        }
+        scan
+    };
+    let old_pin = populate();
+    let reused = snapshots.join("snapshot-chain-8453-gen-1.rkyv");
+    let before_write = scan();
+    let before_commit = scan();
+    let before_reset = scan();
+    let before_reuse = scan();
 
-    // A rollback holds the exclusive journal writer throughout this callback. Even though
-    // the committed pin still matches, another thread must skip without waiting or unlinking.
+    // The old pin still matches, but the callback is inside an exclusive rollback.
     journal
         .rollback_snapshot_to_block_with_aux(
             CHAIN,
-            &mut snapshot_at(tip - 2).unwrap(),
-            tip - 3,
-            B256Bytes::from(hash(tip - 3, u64::MAX)),
+            &mut snapshot_at(tip - 6).unwrap(),
+            tip - 7,
+            B256Bytes::from(hash(tip - 7, u64::MAX)),
             snapshots,
             |_, _| {
                 std::thread::scope(|scope| {
-                    scope.spawn(stale_cleanup);
+                    scope.spawn(|| before_write.prune());
                 });
                 assert!(reused.is_file());
                 Ok(())
             },
         )
         .unwrap();
-    stale_cleanup();
-    assert!(
-        reused.is_file(),
-        "a different committed pin invalidates the scan"
-    );
+    before_commit.prune();
+    assert!(reused.is_file(), "a changed pin invalidates the scan");
 
     store.reset_chain_state_for_rehydrate(CHAIN).unwrap();
-    stale_cleanup();
+    before_reset.prune();
     assert!(reused.is_file(), "no pin after reset");
-    append(&store, START, START + 2).unwrap();
-    let new_pin = rollback_one(&store, START + 2).unwrap();
-    assert_eq!(new_pin.generation, 1);
-    stale_cleanup();
     assert_eq!(
-        IndexerStore::load_snapshot_file(&reused)
-            .unwrap()
-            .header
-            .block_number,
-        START + 1
+        populate(),
+        old_pin,
+        "recreate the exact generation, height and hash"
     );
-    let second = rollback_one(&store, START + 1).unwrap();
-    assert_eq!(second.generation, old_pin.generation);
-    stale_cleanup();
-    assert!(reused.is_file(), "same number, different tip");
-    let pinned = snapshots.join(&second.snapshot_file);
+    before_reuse.prune();
+    assert!(
+        reused.is_file(),
+        "the old scan cannot delete the new generation 1"
+    );
+
+    let pinned = snapshots.join(&old_pin.snapshot_file);
     let moved = snapshots.join("missing-pin");
     std::fs::rename(&pinned, &moved).unwrap();
-    journal.prune_snapshot_generations(CHAIN, snapshots, &second, &[1]);
+    scan().prune();
     assert!(reused.is_file(), "missing pin must prevent cleanup");
+    snapshot_at(tip).unwrap().write_rkyv_file(&pinned).unwrap();
+    scan().prune();
+    assert!(reused.is_file(), "the pinned header must match the journal");
     std::fs::rename(moved, &pinned).unwrap();
-    journal.prune_snapshot_generations(CHAIN, snapshots, &second, &[1, 2, 3]);
-    assert!(!reused.exists());
+    scan().prune();
+    assert!(!reused.exists(), "a fresh scan can delete the expired file");
     assert!(pinned.is_file());
     drop(store);
     let reopened = open(dir.path()).unwrap();
     assert_eq!(
         reopened.active_snapshot(CHAIN).unwrap().header.block_number,
-        START
+        tip - 6
     );
+}
+
+#[tokio::test]
+async fn each_publication_drains_at_most_four_generations_even_after_restart() {
+    let dir = TempDir::new().unwrap();
+    let tip = START + 400;
+    let store = pruned_store(dir.path(), tip).unwrap();
+    // Simulate a backlog predating cleanup. A crash left the next generation uncommitted.
+    for n in 0..16 {
+        rollback_one(&store, tip - n).unwrap();
+    }
+    let generation = |n: u64| {
+        dir.path()
+            .join(format!("snapshots/snapshot-chain-8453-gen-{n}.rkyv"))
+    };
+    snapshot_at(START)
+        .unwrap()
+        .write_rkyv_file(&generation(25))
+        .unwrap();
+    drop(store);
+
+    for (n, backlog) in [(17, 8), (18, 5), (19, 2), (20, 0), (21, 0)] {
+        let store = open(dir.path()).unwrap();
+        assert_eq!(
+            store.active_snapshot(CHAIN).unwrap().header.block_number,
+            tip - n + 1
+        );
+        let node = forked_node(tip - n, tip - n).await.unwrap();
+        let engine = DeltaSyncEngine::new(&node, &store, config(16));
+        let report = engine.sync_to_head(CHAIN).await.unwrap();
+        assert_eq!(report.reorg_recovery.unwrap().generation.generation, n);
+        for id in 1..=n {
+            assert_eq!(
+                generation(id).exists(),
+                id <= backlog || id >= n - 4,
+                "pass {n}, file {id}"
+            );
+        }
+        assert!(generation(25).is_file());
+    }
+}
+
+#[test]
+fn uncertain_files_are_neither_unlinked_nor_counted_as_retained() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).unwrap();
+    let tip = START + 12;
+    append(&store, START, tip).unwrap();
+    for n in 0..9 {
+        rollback_one(&store, tip - n).unwrap();
+    }
+    let generation = |n: u64| {
+        store
+            .snapshot_dir()
+            .join(format!("snapshot-chain-8453-gen-{n}.rkyv"))
+    };
+    let mut scan = store
+        .journal()
+        .snapshot_cleanup(CHAIN, store.snapshot_dir())
+        .unwrap()
+        .unwrap();
+    for n in 1..=10 {
+        scan.consider(n);
+        scan.consider(n);
+    }
+    // A malformed newer file must not count toward the four retained generations.
+    std::fs::write(generation(7), b"not a snapshot").unwrap();
+    snapshot_on(OTHER_CHAIN, START)
+        .unwrap()
+        .write_rkyv_file(&generation(2))
+        .unwrap();
+    #[cfg(unix)]
+    std::fs::hard_link(generation(3), dir.path().join("another-link")).unwrap();
+    scan.prune();
+    assert_eq!(std::fs::read(generation(7)).unwrap(), b"not a snapshot");
+    assert_eq!(
+        IndexerStore::load_snapshot_file(&generation(2))
+            .unwrap()
+            .header
+            .chain_id,
+        OTHER_CHAIN.chain_id().0
+    );
+    #[cfg(unix)]
+    assert!(generation(3).exists());
+    assert!(!generation(1).exists());
+    for n in [4, 5, 6, 8, 9] {
+        assert!(generation(n).is_file());
+    }
 }
 
 /// A sync writes disk checkpoints as it goes but moves the in-memory snapshot only when it ends.
