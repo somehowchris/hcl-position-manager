@@ -3191,8 +3191,13 @@ fn match_protocol_legs_indexed<K, FC, FL>(
         }
     }
 
+    // Matches are unlinked, but every leg can revisit the same unrelated prefix.
+    // Allow four full scans (at least 128 misses for small batches) and finish
+    // the current leg before paying for more specific indexes.
+    let miss_limit = candidates.len().saturating_mul(4).max(128);
+    let mut misses = 0usize;
     for target_rank in [2u8, 1u8] {
-        for &leg in proto_legs {
+        for (leg_idx, &leg) in proto_legs.iter().enumerate() {
             if leg.specificity_rank() != target_rank || leg.amount.is_zero() {
                 continue;
             }
@@ -3202,6 +3207,16 @@ fn match_protocol_legs_indexed<K, FC, FL>(
             let Some((head, _)) = buckets.get_mut(&key) else {
                 continue;
             };
+            if misses > miss_limit {
+                // Only switch between legs. The lower rank starts at the beginning.
+                drop(buckets);
+                drop(next_in_bucket);
+                match_protocol_rank_by_constraint(proto_legs, candidates, target_rank, leg_idx);
+                if target_rank == 2 {
+                    match_protocol_rank_by_constraint(proto_legs, candidates, 1, 0);
+                }
+                return;
+            }
             let mut prev: Option<usize> = None;
             let mut cur = *head;
             while cur != NO_NEXT_CANDIDATE {
@@ -3226,9 +3241,86 @@ fn match_protocol_legs_indexed<K, FC, FL>(
                         break;
                     }
                 }
+                misses += 1;
                 prev = Some(cur);
                 cur = next;
             }
+        }
+    }
+}
+
+/// Rank 2 indexes both token and counterparty. Rank 1 can interleave token-only
+/// and counterparty-only legs, so build those two indexes independently on demand.
+#[inline(never)]
+fn match_protocol_rank_by_constraint(
+    proto_legs: &[crate::discovery::ProtocolLifecycleLeg],
+    candidates: &mut [Erc20LegCandidate],
+    rank: u8,
+    start: usize,
+) {
+    use std::hash::BuildHasher;
+
+    let hasher = hashbrown::DefaultHashBuilder::default();
+    let mut by_counterparty = None;
+    let mut by_token = None;
+    for &leg in proto_legs.iter().skip(start) {
+        if leg.specificity_rank() != rank || leg.amount.is_zero() {
+            continue;
+        }
+        let index = if leg.counterparty.is_some() {
+            &mut by_counterparty
+        } else {
+            &mut by_token
+        };
+        // Store a fixed candidate index for key comparisons and a moving head per
+        // chain. Only suppression changes, so the key stays valid even after a match.
+        let key_at = |idx: usize| {
+            candidates.get(idx).map(|cand| {
+                let token = leg.token.map(|_| &cand.token);
+                let cp = leg.counterparty.and(cand.counterparty.as_ref());
+                (cand.direction, &cand.amount, token, cp)
+            })
+        };
+        let (heads, next) = index.get_or_insert_with(|| {
+            let mut heads = hashbrown::HashTable::with_capacity(candidates.len());
+            let mut next = vec![NO_NEXT_CANDIDATE; candidates.len()];
+            // Prepend in reverse so each chain is in transfer order.
+            for (idx, (cand, link)) in candidates.iter().zip(&mut next).enumerate().rev() {
+                if cand.suppressed || (leg.counterparty.is_some() && cand.counterparty.is_none()) {
+                    continue;
+                }
+                let key = key_at(idx);
+                let (_, head) = heads
+                    .entry(
+                        hasher.hash_one(key),
+                        |&(i, _)| key_at(i) == key,
+                        |&(i, _)| hasher.hash_one(key_at(i)),
+                    )
+                    .or_insert((idx, NO_NEXT_CANDIDATE))
+                    .into_mut();
+                *link = std::mem::replace(head, idx);
+            }
+            (heads, next)
+        });
+
+        // A wildcard leg may have consumed the head through the other index.
+        let mut earliest = |cp| {
+            let key = Some((leg.direction, &leg.amount, leg.token.as_ref(), cp));
+            let (_, head) = heads.find_mut(hasher.hash_one(key), |&(i, _)| key_at(i) == key)?;
+            while candidates.get(*head)?.suppressed {
+                *head = *next.get(*head)?;
+            }
+            Some(*head)
+        };
+        let primary = earliest(leg.counterparty.as_ref());
+        let alt = leg
+            .counterparty
+            .and(leg.alt_counterparty.as_ref())
+            .and_then(|cp| earliest(Some(cp)));
+        if let Some(idx) = primary.into_iter().chain(alt).min()
+            && let Some(cand) = candidates.get_mut(idx)
+        {
+            cand.suppressed = true;
         }
     }
 }
@@ -4981,7 +5073,69 @@ mod tests {
         assert_eq!(actual, vec![0, 1, 4, 7]);
     }
 
-    fn build_fuzz_footprint(seed: u64, rng: &mut u64) -> WalletLogFootprint {
+    #[test]
+    fn cashflow_matching_repeated_misses_preserve_order_and_quotas() {
+        let (a, b) = (test_addr(1), test_addr(2));
+        let (vault, router) = (Some(test_addr(3)), Some(test_addr(4)));
+        let zero = Some(Address::ZERO);
+        let direction = InteractionDirection::Outflow;
+        let amount = U256::from(100u64);
+        let mut fp = WalletLogFootprint::default();
+        for (idx, (token, cp)) in [
+            (a, zero),
+            (a, zero),
+            (a, vault),
+            (a, router),
+            (a, vault),
+            (b, vault),
+            (b, router),
+            (b, vault),
+            (b, None),
+            (b, vault),
+            (b, zero),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let loc = (30_001, 0, u64::try_from(idx).unwrap());
+            push_test_erc20_transfer(&mut fp, loc, direction, token, cp, amount);
+        }
+        let key = interaction_tx_key(fp.interactions.first().unwrap());
+        let leg = |token, counterparty, alt_counterparty| ProtocolLifecycleLeg {
+            direction,
+            token,
+            counterparty,
+            alt_counterparty,
+            amount,
+        };
+        let by_vault = leg(None, vault, None);
+        let by_b = leg(Some(b), None, router);
+        // Force the switch in either rank, after one leg of that rank has matched.
+        for token in [Some(a), None] {
+            let mut legs = vec![leg(Some(a), zero, None), by_vault];
+            legs.extend([leg(token, Some(test_addr(5)), None); 20]);
+            legs.extend([
+                // Exact before wildcard, earlier alternative (2) before primary (3).
+                leg(Some(a), router, vault),
+                // Alternate wildcard kinds. Both indexes must skip consumed heads,
+                // and token-only legs can take a transfer without metadata (8).
+                by_b,
+                by_vault,
+                by_b,
+                by_b,
+                leg(None, None, vault),
+            ]);
+            fp.protocol_legs.insert(key, legs);
+            let actual = select_external_cashflow_indices(&fp);
+            assert_eq!(
+                actual,
+                reference_naive_select_external_cashflow_indices(&fp)
+            );
+            assert_eq!(actual, vec![1, 3, 9, 10]);
+        }
+    }
+
+    fn build_fuzz_footprint(seed: u64, rng: &mut u64, scale: usize) -> WalletLogFootprint {
         let mut next = || -> u64 {
             *rng ^= *rng << 13;
             *rng ^= *rng >> 7;
@@ -5003,8 +5157,8 @@ mod tests {
             U256::from(300u64),
         ];
         let mut fp = WalletLogFootprint::default();
-        let n_xfers = usize::try_from(1 + (next() % 28)).unwrap();
-        let n_legs = usize::try_from(next() % 10).unwrap();
+        let n_xfers = usize::try_from(1 + (next() % 28)).unwrap() * scale;
+        let n_legs = usize::try_from(next() % 10).unwrap() * scale;
         let n_swaps = usize::try_from(next() % 12).unwrap();
 
         for i in 0..n_xfers {
@@ -5074,13 +5228,16 @@ mod tests {
     #[test]
     fn cashflow_matching_deterministic_differential_fuzz_matches_naive() {
         let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
-        for seed in 0..64u64 {
-            let fp = build_fuzz_footprint(seed, &mut rng);
-            assert_eq!(
-                select_external_cashflow_indices(&fp),
-                reference_naive_select_external_cashflow_indices(&fp),
-                "differential mismatch on seed {seed}"
-            );
+        // Keep the same small token and amount sets as the transaction grows.
+        for scale in [1, 16] {
+            for seed in 0..64u64 {
+                let fp = build_fuzz_footprint(seed, &mut rng, scale);
+                assert_eq!(
+                    select_external_cashflow_indices(&fp),
+                    reference_naive_select_external_cashflow_indices(&fp),
+                    "differential mismatch on seed {seed}, scale {scale}"
+                );
+            }
         }
     }
 
