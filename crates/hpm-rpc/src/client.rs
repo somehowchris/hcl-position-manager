@@ -3,6 +3,8 @@
 //! Provides EIP-1898 block-hash pinning, `scc` async-safe coalescing & code caching, `Multicall3`
 //! batching, adaptive `eth_getLogs`, and archive-tier historical reads.
 
+mod canonical;
+
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::{fmt, future::Future};
@@ -622,9 +624,9 @@ impl ErpcClient {
         method: &'static str,
         params: P,
         tier: PermitTier,
+        mut attempt: u32,
     ) -> Result<R, RpcError> {
         let allow_retry = is_idempotent_read_method(method);
-        let mut attempt = 0_u32;
         loop {
             let result =
                 {
@@ -697,7 +699,7 @@ impl ErpcClient {
         tier: PermitTier,
     ) -> Result<R, RpcError> {
         let client = self.client_for(chain)?;
-        self.request_with_client_and_permit(&client, chain, method, params, tier)
+        self.request_with_client_and_permit(&client, chain, method, params, tier, 0)
             .await
     }
 
@@ -718,7 +720,7 @@ impl ErpcClient {
         params: P,
     ) -> Result<R, RpcError> {
         let client = self.uncached_client_for(chain)?;
-        self.request_with_client_and_permit(&client, chain, method, params, PermitTier::Standard)
+        self.request_with_client_and_permit(&client, chain, method, params, PermitTier::Standard, 0)
             .await
     }
 

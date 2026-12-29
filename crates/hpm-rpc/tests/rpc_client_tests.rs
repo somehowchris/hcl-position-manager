@@ -4201,7 +4201,20 @@ enum FaultScript {
     Http429Once,
 }
 
+#[path = "rpc_client_tests/live_headers.rs"]
+mod live_headers;
+
+#[derive(Default)]
+struct LiveWire {
+    edit: Option<fn(&mut Value)>,
+    delay: std::time::Duration,
+    items: AtomicUsize,
+    batches: AtomicUsize,
+    invalid: AtomicUsize,
+}
+
 struct BatchFaultServerState {
+    live: LiveWire,
     batch_supported: AtomicBool,
     max_batch_items: AtomicUsize,
     http_posts: AtomicUsize,
@@ -4216,8 +4229,9 @@ struct BatchFaultServerState {
 }
 
 impl BatchFaultServerState {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
+            live: LiveWire::default(),
             batch_supported: AtomicBool::new(true),
             max_batch_items: AtomicUsize::new(usize::MAX),
             http_posts: AtomicUsize::new(0),
@@ -4398,6 +4412,7 @@ async fn handle_batch_fault_connection(
     loop {
         let mut line = String::new();
         let mut content_length = None;
+        let mut bypass = None;
         loop {
             line.clear();
             match reader.read_line(&mut line).await {
@@ -4406,10 +4421,12 @@ async fn handle_batch_fault_connection(
                     if line == "\r\n" {
                         break;
                     }
-                    if let Some((name, val)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = val.trim().parse::<usize>().ok();
+                    if let Some((name, val)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = val.trim().parse::<usize>().ok();
+                        } else if name.eq_ignore_ascii_case("x-erpc-skip-cache-read") {
+                            bypass = Some(val.trim().to_owned());
+                        }
                     }
                 }
             }
@@ -4423,6 +4440,12 @@ async fn handle_batch_fault_connection(
         }
         state.http_posts.fetch_add(1, Ordering::SeqCst);
 
+        let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+            return;
+        };
+        if state.live.edit.is_some() {
+            state.live.record(&req, bypass.as_deref()).await;
+        }
         let fault = state.take_fault();
         if fault == FaultScript::DropSocketOnce {
             drop(reader);
@@ -4435,9 +4458,6 @@ async fn handle_batch_fault_connection(
             continue;
         }
 
-        let Ok(req) = serde_json::from_slice::<Value>(&body) else {
-            return;
-        };
         if let Some(arr) = req.as_array()
             && state.batch_supported.load(Ordering::SeqCst)
             && arr.len() > state.max_batch_items.load(Ordering::SeqCst)
@@ -4448,7 +4468,7 @@ async fn handle_batch_fault_connection(
             }
             continue;
         }
-        let resp_json = req.as_array().map_or_else(
+        let mut resp_json = req.as_array().map_or_else(
             || reply_batch_fault_item(&state, &req),
             |arr| {
                 if state.batch_supported.load(Ordering::SeqCst) {
@@ -4462,6 +4482,9 @@ async fn handle_batch_fault_connection(
                 }
             },
         );
+        if let Some(edit) = state.live.edit {
+            edit(&mut resp_json);
+        }
         let payload = resp_json.to_string();
         let http = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",

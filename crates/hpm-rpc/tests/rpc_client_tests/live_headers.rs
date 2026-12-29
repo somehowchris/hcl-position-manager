@@ -1,0 +1,391 @@
+//! End-to-end live history barrier against the same HTTP fault server as ordinary header reads.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
+
+use alloy_primitives::B256;
+use hpm_domain::Chain;
+use hpm_rpc::{ErpcClient, ErpcConfig, RpcError, SnapshotHeader};
+use serde_json::{Value, json};
+
+use super::{
+    BatchFaultServerState, FaultScript, LiveWire, hash_for_block, rpc_error, set_block_field,
+    spawn_batch_fault_server, test_client,
+};
+
+impl LiveWire {
+    pub(super) async fn record(&self, request: &Value, bypass: Option<&str>) {
+        let items = request.as_array().map_or_else(
+            || std::slice::from_ref(request),
+            |batch| {
+                self.batches.fetch_add(1, SeqCst);
+                batch.as_slice()
+            },
+        );
+        if bypass != Some("true")
+            || items.len() > 50
+            || items.iter().any(|q| {
+                q.get("method").and_then(Value::as_str) != Some("eth_getBlockByNumber")
+                    || q.pointer("/params/1").and_then(Value::as_bool) != Some(false)
+            })
+        {
+            self.invalid.fetch_add(1, SeqCst);
+        }
+        self.items.fetch_add(items.len(), SeqCst);
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+    }
+}
+
+fn fixture(edit: fn(&mut Value)) -> BatchFaultServerState {
+    BatchFaultServerState {
+        live: LiveWire {
+            edit: Some(edit),
+            ..LiveWire::default()
+        },
+        ..BatchFaultServerState::new()
+    }
+}
+
+async fn start(
+    state: BatchFaultServerState,
+) -> Result<(ErpcClient, Arc<BatchFaultServerState>), String> {
+    let state = Arc::new(state);
+    let url = spawn_batch_fault_server(Chain::Base, Arc::clone(&state)).await?;
+    Ok((
+        test_client(Chain::Base, url).map_err(|err| err.to_string())?,
+        state,
+    ))
+}
+
+fn counts(state: &BatchFaultServerState) -> (usize, usize, usize) {
+    let wire = &state.live;
+    assert_eq!(
+        wire.invalid.load(SeqCst),
+        0,
+        "wrong method, size, transaction flag or bypass"
+    );
+    (
+        state.http_posts.load(SeqCst),
+        wire.batches.load(SeqCst),
+        wire.items.load(SeqCst),
+    )
+}
+
+fn headers(n: u64) -> Vec<SnapshotHeader> {
+    (100..100 + n)
+        .rev()
+        .map(|height| SnapshotHeader {
+            chain: Chain::Base,
+            block_number: height,
+            block_hash: hash_for_block(height),
+            parent_hash: hash_for_block(height - 1),
+            state_root: B256::repeat_byte(0x33),
+            timestamp: 1_700_000_000 + height * 12,
+            base_fee_per_gas: 1_000_000_000,
+            excess_blob_gas: None,
+            prevrandao: Some(B256::repeat_byte(0x44)),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reordered_repeated_and_mixed_chain_inputs_keep_every_live_check() {
+    let (client, state) = start(fixture(|reply| {
+        if let Some(batch) = reply.as_array_mut() {
+            batch.reverse();
+        }
+    }))
+    .await
+    .unwrap();
+    for n in [0, 1, 16] {
+        client.verify_headers_canonical(&headers(n)).await.unwrap();
+    }
+    assert_eq!(counts(&state), (17, 0, 17));
+    let mut schedule = headers(512);
+    let mut pin = *schedule.first().unwrap();
+    pin.prevrandao = None;
+    schedule.push(pin);
+    client.verify_headers_canonical(&schedule).await.unwrap();
+    assert_eq!(counts(&state), (28, 11, 530));
+    assert_eq!(client.telemetry().canonical_checks, 530);
+    schedule.last_mut().unwrap().timestamp += 1;
+    assert!(matches!(
+        client.verify_headers_canonical(&schedule).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+
+    let base = Arc::new(fixture(|_| {}));
+    let optimism = Arc::new(fixture(|_| {}));
+    let urls = [
+        (
+            Chain::Base,
+            spawn_batch_fault_server(Chain::Base, Arc::clone(&base))
+                .await
+                .unwrap(),
+        ),
+        (
+            Chain::Optimism,
+            spawn_batch_fault_server(Chain::Optimism, Arc::clone(&optimism))
+                .await
+                .unwrap(),
+        ),
+    ];
+    let client = ErpcClient::new(
+        ErpcConfig::from_endpoints(
+            urls.into(),
+            super::ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            super::PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut mixed = headers(20);
+    mixed.last_mut().unwrap().chain = Chain::Optimism;
+    client.verify_headers_canonical(&mixed).await.unwrap();
+    assert_eq!(counts(&base), (19, 0, 19));
+    assert_eq!(counts(&optimism), (1, 0, 1));
+}
+
+#[tokio::test]
+async fn canonical_fields_and_nulls_match_single_read_errors() {
+    for field in [
+        "hash",
+        "number",
+        "parentHash",
+        "timestamp",
+        "stateRoot",
+        "mixHash",
+    ] {
+        let mut config = fixture(|_| {});
+        let mut schedule = headers(20);
+        let header = schedule.first_mut().unwrap();
+        match field {
+            "hash" => header.block_hash = B256::ZERO,
+            "number" => config.mismatch_block = header.block_number,
+            "parentHash" => header.parent_hash = B256::ZERO,
+            "timestamp" => header.timestamp += 1,
+            "stateRoot" => header.state_root = B256::ZERO,
+            _ => header.prevrandao = Some(B256::ZERO),
+        }
+        let (client, state) = start(config).await.unwrap();
+        let single = client.verify_header_canonical(header).await.unwrap_err();
+        let batch = client
+            .verify_headers_canonical(&schedule)
+            .await
+            .unwrap_err();
+        assert!(matches!(batch, RpcError::ReorgDetected { .. }), "{field}");
+        assert_eq!(single.to_string(), batch.to_string());
+        assert_eq!(counts(&state), (2, 1, 17));
+    }
+    let mut config = fixture(|_| {});
+    config.missing_block = 119;
+    let (client, _) = start(config).await.unwrap();
+    let schedule = headers(20);
+    let single = client
+        .verify_header_canonical(schedule.first().unwrap())
+        .await
+        .unwrap_err();
+    let batch = client
+        .verify_headers_canonical(&schedule)
+        .await
+        .unwrap_err();
+    assert!(matches!(batch, RpcError::BlockNotFound { .. }));
+    assert_eq!(single.to_string(), batch.to_string());
+}
+
+#[tokio::test]
+async fn batch_reorg_evicts_the_same_pinned_code_as_a_single_read() {
+    let (client, state) = start(fixture(|_| {})).await.unwrap();
+    let mut schedule = headers(20);
+    let header = *schedule.first().unwrap();
+    let address = super::numbered_address(1);
+    client.get_code_pinned(&header, address).await.unwrap();
+    schedule.first_mut().unwrap().state_root = B256::ZERO;
+    assert!(matches!(
+        client.verify_headers_canonical(&schedule).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+    client.get_code_pinned(&header, address).await.unwrap();
+    assert_eq!(
+        state.code_items.load(SeqCst),
+        2,
+        "reorg must evict the original pin"
+    );
+}
+
+#[tokio::test]
+async fn no_replay_can_hide_mixed_errors_or_incomplete_envelopes() {
+    let cases: [fn(&mut Value); 7] = [
+        |r| {
+            r.as_array_mut().unwrap().pop();
+        },
+        |r| *r.pointer_mut("/0/id").unwrap() = json!(1),
+        |r| *r.pointer_mut("/0/id").unwrap() = json!(9999),
+        |r| *r.pointer_mut("/0/result").unwrap() = json!({"malformed": true}),
+        |r| *r = rpc_error(&Value::Null, -32000, "denied"),
+        |r| {
+            r[0] = rpc_error(&json!(0), -32005, "response too large");
+            r[2] = rpc_error(&json!(2), -32000, "batch internal error");
+        },
+        |r| {
+            r[0] = rpc_error(&json!(0), 429, "rate limit");
+            r[2] = rpc_error(&json!(2), -32000, "not canonical");
+        },
+    ];
+    for edit in cases {
+        let (client, state) = start(fixture(edit)).await.unwrap();
+        assert!(matches!(
+            client.verify_headers_canonical(&headers(20)).await,
+            Err(RpcError::RpcCallFailed { .. })
+        ));
+        assert_eq!(counts(&state), (1, 1, 16));
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    }
+    let (client, state) = start(fixture(|r| {
+        r[0] = rpc_error(&json!(0), -32005, "response too large");
+        *r.pointer_mut("/1/result/stateRoot").unwrap() = json!(B256::ZERO);
+        *r.pointer_mut("/2/result").unwrap() = Value::Null;
+        r.as_array_mut().unwrap().reverse();
+    }))
+    .await
+    .unwrap();
+    assert!(
+        matches!(client.verify_headers_canonical(&headers(20)).await, Err(RpcError::ReorgDetected{expected,..}) if expected == hash_for_block(118))
+    );
+    assert_eq!(counts(&state), (1, 1, 16));
+}
+
+#[tokio::test]
+async fn dropped_and_rate_limited_posts_have_one_shared_retry_budget() {
+    for fault in [
+        FaultScript::DropSocketOnce,
+        FaultScript::Http429Once,
+        FaultScript::Http503Once,
+    ] {
+        let (client, state) = start(fixture(|_| {})).await.unwrap();
+        state.set_fault(fault, 1);
+        client.verify_headers_canonical(&headers(99)).await.unwrap();
+        assert_eq!(counts(&state), (19, 3, 115));
+        assert_eq!(client.telemetry().canonical_checks, 99);
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+
+        let (client, state) = start(fixture(|_| {})).await.unwrap();
+        state.set_fault(fault, usize::MAX);
+        assert!(matches!(
+            client.verify_headers_canonical(&headers(512)).await,
+            Err(RpcError::RpcCallFailed { .. })
+        ));
+        let (posts, batches, items) = counts(&state);
+        assert_eq!(batches, 1);
+        assert!(
+            (4..=49).contains(&posts) && items <= 64,
+            "posts={posts} items={items}"
+        );
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    }
+    let (client, state) = start(fixture(|r| {
+        if r.is_array() {
+            r[0] = rpc_error(&json!(0), 429, "rate limit");
+        }
+    }))
+    .await
+    .unwrap();
+    client.verify_headers_canonical(&headers(20)).await.unwrap();
+    assert_eq!(counts(&state), (4, 2, 22));
+    assert_eq!(client.telemetry().canonical_checks, 20);
+}
+
+#[tokio::test]
+async fn payload_limits_do_not_poison_batch_support_or_skip_live_verification() {
+    let (client, state) = start(fixture(|reply| {
+        if reply.is_array() {
+            *reply = rpc_error(&Value::Null, -32600, "batch too large");
+        }
+    }))
+    .await
+    .unwrap();
+    client.verify_headers_canonical(&headers(99)).await.unwrap();
+    assert_eq!(counts(&state), (100, 1, 115));
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    for supported in [true, false] {
+        let (client, state) = start(fixture(|_| {})).await.unwrap();
+        state.batch_supported.store(supported, SeqCst);
+        state.max_batch_items.store(8, SeqCst);
+        client.verify_headers_canonical(&headers(99)).await.unwrap();
+        assert_eq!(counts(&state), (100, 1, 115));
+        assert_eq!(client.telemetry().canonical_checks, 99);
+        assert_eq!(client.is_json_rpc_batch_supported(Chain::Base), supported);
+        state.max_batch_items.store(50, SeqCst);
+        client.verify_headers_canonical(&headers(99)).await.unwrap();
+        assert_eq!(
+            counts(&state),
+            if supported {
+                (103, 4, 214)
+            } else {
+                (199, 1, 214)
+            }
+        );
+    }
+}
+
+fn add_transactions(response: &mut Value, count: usize) {
+    let txs = json!(vec![B256::repeat_byte(0x77); count]);
+    if let Some(items) = response.as_array_mut() {
+        for item in items {
+            set_block_field(item, "transactions", txs.clone());
+        }
+    } else {
+        set_block_field(response, "transactions", txs);
+    }
+}
+
+#[tokio::test]
+async fn transaction_heavy_blocks_fit_and_oversize_arrays_are_bounded() {
+    let (client, state) = start(fixture(|r| add_transactions(r, 300))).await.unwrap();
+    client.verify_headers_canonical(&headers(66)).await.unwrap();
+    assert_eq!(counts(&state), (2, 2, 66));
+    let (client, state) = start(fixture(|r| add_transactions(r, 700))).await.unwrap();
+    client.verify_headers_canonical(&headers(66)).await.unwrap();
+    assert_eq!(counts(&state), (52, 2, 116));
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+}
+
+/// Loopback timing control for the final barrier only. Alternate order to reduce warm-up bias.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "wall-clock probe with injected per-POST latency"]
+async fn live_barrier_probe() {
+    use futures_util::stream::{self, StreamExt};
+
+    let schedule = headers(512);
+    for (ms, drops) in [(35, 0), (35, 1), (100, 1), (0, 0)] {
+        for round in 0..5 {
+            for batched in [round % 2 == 1, round % 2 == 0] {
+                let mut config = fixture(|r| add_transactions(r, 100));
+                config.live.delay = Duration::from_millis(ms);
+                config.set_fault(FaultScript::DropSocketOnce, drops);
+                let (client, state) = start(config).await.unwrap();
+                let started = std::time::Instant::now();
+                if batched {
+                    client.verify_headers_canonical(&schedule).await.unwrap();
+                } else {
+                    let mut singles = stream::iter(&schedule)
+                        .map(|h| client.verify_header_canonical(h))
+                        .buffer_unordered(16);
+                    while let Some(result) = singles.next().await {
+                        result.unwrap();
+                    }
+                }
+                let elapsed = started.elapsed();
+                let (posts, _, items) = counts(&state);
+                assert_eq!(client.telemetry().canonical_checks, 512);
+                eprintln!(
+                    "ms={ms} drops={drops} batched={batched} elapsed_us={} posts={posts} items={items}",
+                    elapsed.as_micros()
+                );
+            }
+        }
+    }
+}

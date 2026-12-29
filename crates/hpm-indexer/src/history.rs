@@ -2944,26 +2944,10 @@ async fn verify_headers_canonical_live(
     client: &ErpcClient,
     headers: &[SnapshotHeader],
 ) -> Result<(), IndexerError> {
-    if headers.is_empty() {
-        return Ok(());
-    }
-    if let [single] = headers {
-        return client
-            .verify_header_canonical(single)
-            .await
-            .map_err(IndexerError::Rpc);
-    }
-    let _ = run_bounded_indexed(
-        HISTORY_RPC_CONCURRENCY,
-        headers.iter().copied().map(|hdr| async move {
-            client
-                .verify_header_canonical(&hdr)
-                .await
-                .map_err(IndexerError::Rpc)
-        }),
-    )
-    .await?;
-    Ok(())
+    client
+        .verify_headers_canonical(headers)
+        .await
+        .map_err(IndexerError::Rpc)
 }
 
 /// Candidate non-zero wallet `ERC20.Transfer` leg evaluated for exact 1:1 internal-leg matching.
