@@ -45,7 +45,7 @@ use crate::multicall::{
     decode_aggregate3_output_bytes, encode_with_suffix, partition_with_suffix,
     verify_block_context,
 };
-use crate::pace::{Exhausted, GIVE_UP_AFTER, Pace, Reply};
+use crate::pace::{Exhausted, GIVE_UP_AFTER, Pace, Reply, Ticket};
 use crate::types::{
     CanonicalReceipt, PinnedCallOutcome, PinnedGasQuote, PrefetchedStateBatch, RollupDaModel,
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
@@ -161,6 +161,9 @@ const PACED_SCAN_CONCURRENCY: usize = 4;
 
 /// Bound on the repeats of one refused call while the node keeps granting others.
 const MAX_REFUSALS_PER_CALL: u8 = 32;
+
+/// Bound on the immediate repeats of one call that got too few votes without a named cause.
+const MAX_LOST_VOTES_PER_CALL: u8 = 6;
 
 /// Hard ceiling (milliseconds) on per-attempt deterministic backoff during transient read retries.
 const MAX_TRANSIENT_BACKOFF_MS: u64 = 500;
@@ -746,15 +749,11 @@ impl ErpcClient {
         let allow_retry = is_idempotent_read_method(method);
         let pace = self.pace(chain, tier);
         let mut refusals = 0_u8;
+        let mut lost_votes = 0_u8;
         let mut attempt = 0_u32;
         loop {
             let ticket = match pace {
-                Some(pace) => Some((
-                    pace,
-                    pace.admit()
-                        .await
-                        .map_err(|Exhausted| gave_up(chain, method, None))?,
-                )),
+                Some(pace) => Some((pace, wait_for_turn(pace, chain, method).await?)),
                 None => None,
             };
             let result =
@@ -784,7 +783,10 @@ impl ErpcClient {
                 };
             let detail = result.as_ref().err().map(format_error_chain);
             if let Some((pace, ticket)) = ticket {
-                let is_refused = detail.as_deref().is_some_and(is_refusal);
+                // Holding back all calls does not bring back a lost vote, so the queue is not told.
+                let has_lost_vote = lost_votes < MAX_LOST_VOTES_PER_CALL
+                    && detail.as_deref().is_some_and(lacks_votes);
+                let is_refused = !has_lost_vote && detail.as_deref().is_some_and(is_refusal);
                 let transport = result
                     .as_ref()
                     .err()
@@ -797,6 +799,10 @@ impl ErpcClient {
                     None => Reply::Refused { retry_after: None },
                 };
                 let answer = pace.report(ticket, reply);
+                if has_lost_vote {
+                    lost_votes = lost_votes.saturating_add(1);
+                    continue;
+                }
                 if is_refused {
                     refusals = refusals.saturating_add(1);
                     if answer.is_err() || refusals >= MAX_REFUSALS_PER_CALL {
@@ -5803,6 +5809,7 @@ impl ErpcClient {
         let mut unit_err = UnitErrorFlag::Clean;
         let mut rate_limited = Vec::new();
         let mut rate_detail = String::new();
+        let mut is_throttled = false;
         let mut timed_out = Vec::new();
         let mut timeout_detail = String::new();
 
@@ -5820,6 +5827,7 @@ impl ErpcClient {
                     if matches!(was_batch, LogUnitBatchKind::Batch) && is_refusal(&detail) =>
                 {
                     unit_err = UnitErrorFlag::HadError;
+                    is_throttled |= !lacks_votes(&detail);
                     rate_detail = detail;
                     rate_limited.push(w);
                 }
@@ -5844,7 +5852,9 @@ impl ErpcClient {
         scheduler.on_unit_finished(unit_err);
         let mut backoff_ms = 0_u64;
         if !rate_limited.is_empty() {
-            self.hold_back_logs(chain);
+            if is_throttled {
+                self.hold_back_logs(chain);
+            }
             backoff_ms =
                 backoff_ms.max(scheduler.on_rate_limit(chain, rate_limited, rate_detail)?);
         }
@@ -6424,12 +6434,32 @@ fn push_balanced_multicall_splits(
 /// it a consensus with too few participants, and older versions do not name the cause. Any named
 /// cause but a rate limit, such as nodes that lack the block, is no matter of waiting.
 fn is_refusal(detail: &str) -> bool {
-    is_log_rate_limit_error(detail)
-        || (detail.contains("not enough participants")
-            && detail
-                .split("Err")
-                .skip(1)
-                .all(|name| name.starts_with("ConsensusLowParticipants")))
+    is_log_rate_limit_error(detail) || has_too_few_votes(detail, &["ConsensusLowParticipants"])
+}
+
+/// Whether too few nodes answered and nobody says why. eRPC waits for the slower ones only about as
+/// long as a call usually takes, so the same call often works right away.
+fn lacks_votes(detail: &str) -> bool {
+    !is_log_rate_limit_error(detail)
+        && has_too_few_votes(detail, &["ConsensusLowParticipants", "UpstreamsExhausted"])
+}
+
+/// Whether a consensus failed for lack of answers, with no other error named than `known`.
+fn has_too_few_votes(detail: &str, known: &[&str]) -> bool {
+    detail.contains("not enough participants")
+        && detail
+            .split("Err")
+            .skip(1)
+            .all(|name| known.iter().any(|known| name.starts_with(known)))
+}
+
+async fn wait_for_turn(
+    pace: &Pace,
+    chain: Chain,
+    method: &'static str,
+) -> Result<Ticket, RpcError> {
+    let admitted = pace.admit().await;
+    admitted.map_err(|Exhausted| gave_up(chain, method, None))
 }
 
 /// The node kept refusing a call, so that repeating it makes no sense.
@@ -7347,8 +7377,8 @@ mod tests {
     use super::{
         CodeCacheKey, ErpcClient, MAX_CODE_JSON_RPC_BATCH_SIZE, NONCE_CONCURRENT_PROBE_COUNT,
         TIMESTAMP_NARROW_MIDPOINT_PROBES, TIMESTAMP_WIDE_MIDPOINT_PROBES, TimestampProbeStrategy,
-        is_refusal, k_ary_midpoint_timestamp_probes, k_ary_nonce_probes, next_timestamp_probe,
-        push_balanced_multicall_splits, split_owned_chunks,
+        is_refusal, k_ary_midpoint_timestamp_probes, k_ary_nonce_probes, lacks_votes,
+        next_timestamp_probe, push_balanced_multicall_splits, split_owned_chunks,
     };
     use crate::guard::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
     use crate::types::RpcError;
@@ -7369,6 +7399,10 @@ mod tests {
         ] {
             assert!(!is_refusal(other), "{other}");
         }
+        let lost = "not enough participants: [n/a = ErrUpstreamsExhausted, node-a = 9dc1]";
+        assert!(lacks_votes(lost), "{lost}");
+        let pruned = "not enough participants: [n/a = ErrUpstreamBlockUnavailable]";
+        assert!(!lacks_votes(pruned), "{pruned}");
     }
 
     fn unit_hash(height: u64) -> B256 {

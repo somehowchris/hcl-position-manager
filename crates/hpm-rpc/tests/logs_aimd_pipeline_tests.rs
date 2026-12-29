@@ -1374,3 +1374,34 @@ async fn concurrent_scans_wait_for_a_shared_rate_limit() {
         assert_exact_log_pairs(&logs, &[(from, 0)]);
     }
 }
+
+#[tokio::test]
+async fn a_scan_that_lost_votes_asks_again_without_holding_back() {
+    let chain = Chain::Base;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let url = spawn_batch_capable_mock(chain, move |req| {
+        let call = seen.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            if call < 6 {
+                return rpc_err(&id, -32603, "not enough participants: [node-a = 9dc1]");
+            }
+            let (from, _) = extract_filter_range(&req);
+            rpc_ok(&id, &json!([synthetic_log(from, 0)]))
+        }
+    })
+    .await
+    .unwrap();
+
+    let client = test_client(chain, url).unwrap();
+    let started = tokio::time::Instant::now();
+    let logs = client
+        .get_logs_adaptive(&LogScanRequest::new(chain, 1_000, 1_099))
+        .await
+        .unwrap();
+    assert_exact_log_pairs(&logs, &[(1_000, 0)]);
+    assert_eq!(calls.load(Ordering::Relaxed), 7);
+    // Six waits for a test would take over three seconds.
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
