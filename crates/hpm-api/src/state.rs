@@ -917,13 +917,13 @@ impl CompileCacheKey {
 pub(crate) struct CachedCompileArtifact {
     /// Compiled program if Stage-1 compilation succeeded with zero errors.
     pub(crate) program: Option<Arc<CompiledProgram>>,
-    /// `true` iff compilation emitted at least one error diagnostic.
-    pub(crate) has_errors: bool,
     /// `true` iff compilation emitted any diagnostic (error, warning, or info).
     pub(crate) has_diagnostics: bool,
-    /// Pre-built `CompileResponse` with `rendered_diagnostics: None`.
-    pub(crate) response_no_miette: Arc<CompileResponse>,
-    /// Pre-serialized JSON wire bytes for `POST /v1/compile` with `render_miette == false`.
+    /// Only diff needs typed diagnostics, and only alongside a successful program.
+    diff_response: Option<Arc<CompileResponse>>,
+    /// Pre-serialized `check_hcl` reply. Serialization failure still closes the socket.
+    pub(crate) check_result: Option<axum::extract::ws::Utf8Bytes>,
+    /// HTTP body sharing the frame allocation, or the existing `{}` fallback on error.
     pub(crate) response_no_miette_json: Bytes,
     /// Base accounted retained byte footprint (struct overhead + source + input bindings +
     /// retained `CompileResponse` DTO + pre-serialized JSON wire bytes + retained `CompiledProgram`).
@@ -934,6 +934,30 @@ pub(crate) struct CachedCompileArtifact {
 }
 
 impl CachedCompileArtifact {
+    /// Write the unrendered response once. The HTTP body is a slice of the WebSocket
+    /// frame, so both transports can send shared bytes without re-encoding on hits.
+    fn wire_bytes(response: &CompileResponse) -> (Bytes, Option<axum::extract::ws::Utf8Bytes>) {
+        const PREFIX: &[u8] = br#"{"type":"check_result","result":"#;
+        let mut frame = Vec::with_capacity(256);
+        frame.extend_from_slice(PREFIX);
+        if serde_json::to_writer(&mut frame, response).is_err() {
+            return (Bytes::from_static(b"{}"), None);
+        }
+        let end = frame.len();
+        frame.push(b'}');
+        // Discard spare capacity so the charged length covers the entire buffer.
+        let bytes = Bytes::from(frame.into_boxed_slice());
+        (bytes.slice(PREFIX.len()..end), bytes.try_into().ok())
+    }
+
+    /// Rendered responses have a separate budget charge, also based on buffer length.
+    pub(crate) fn miette_bytes(response: &CompileResponse) -> Bytes {
+        serde_json::to_vec(response).map_or_else(
+            |_| Bytes::from_static(b"{}"),
+            |buf| Bytes::from(buf.into_boxed_slice()),
+        )
+    }
+
     /// Builds a shared artifact from a freshly computed [`CompileOutcome`], accounting for all
     /// retained program, DTO, binding, and wire-JSON allocations in [`Self::accounted_bytes`].
     #[must_use]
@@ -946,9 +970,12 @@ impl CachedCompileArtifact {
     ) -> Self {
         let has_errors = outcome.diagnostics.has_errors();
         let has_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
-        let response_no_miette = Arc::new(CompileResponse::from_outcome(&outcome, source, None));
-        let response_no_miette_json = serde_json::to_vec(response_no_miette.as_ref())
-            .map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
+        let response = CompileResponse::from_outcome(&outcome, source, None);
+        let (response_no_miette_json, check_result) = Self::wire_bytes(&response);
+        let wire_len = check_result
+            .as_ref()
+            .map_or(response_no_miette_json.len(), |frame| frame.len());
+        let diff_response = (!has_errors && outcome.program.is_some()).then(|| Arc::new(response));
         let response_miette_json = OnceLock::new();
         if !has_diagnostics {
             let _ = response_miette_json.set(Bytes::clone(&response_no_miette_json));
@@ -957,16 +984,16 @@ impl CachedCompileArtifact {
                 .ok()
                 .map(|sf| render_envelope(&outcome.diagnostics, &sf, RenderTheme::UnicodeNoColor));
             let resp_m = CompileResponse::from_outcome(&outcome, source, rendered);
-            let bytes =
-                serde_json::to_vec(&resp_m).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
-            let _ = response_miette_json.set(bytes);
+            let _ = response_miette_json.set(Self::miette_bytes(&resp_m));
         }
         let program = if has_errors {
             None
         } else {
             outcome.program.map(Arc::new)
         };
-        let dto_bytes = estimate_compile_response_dto_bytes(response_no_miette.as_ref());
+        let dto_bytes = diff_response
+            .as_deref()
+            .map_or(0, estimate_compile_response_dto_bytes);
         let program_bytes = program
             .as_deref()
             .map_or(0, estimate_compiled_program_bytes);
@@ -975,17 +1002,25 @@ impl CachedCompileArtifact {
             .saturating_add(source.len())
             .saturating_add(bindings_bytes)
             .saturating_add(dto_bytes)
-            .saturating_add(response_no_miette_json.len())
+            .saturating_add(wire_len)
             .saturating_add(program_bytes);
         Self {
             program,
-            has_errors,
             has_diagnostics,
-            response_no_miette,
+            diff_response,
+            check_result,
             response_no_miette_json,
             base_bytes,
             response_miette_json,
         }
+    }
+
+    /// Failed compiles have only wire bytes. Diff recompiles them for domain errors.
+    pub(crate) fn diff_inputs(&self) -> Option<(Arc<CompiledProgram>, Arc<CompileResponse>)> {
+        Some((
+            Arc::clone(self.program.as_ref()?),
+            Arc::clone(self.diff_response.as_ref()?),
+        ))
     }
 
     /// Returns cached JSON bytes for `render_miette: true` if already rendered (O(1) `Bytes::clone`).
@@ -3287,23 +3322,6 @@ mod compile_cache_tests {
         diags: SyntheticDiags,
     ) -> Arc<CachedCompileArtifact> {
         let has_diagnostics = diags == SyntheticDiags::WithWarning;
-        let response_no_miette = Arc::new(CompileResponse {
-            schema_version: String::from(SCHEMA_VERSION),
-            success: true,
-            program_id: None,
-            diagnostics: crate::dto::DiagnosticEnvelopeDto {
-                schema_version: String::from(SCHEMA_VERSION),
-                error_count: 0,
-                warning_count: usize::from(has_diagnostics),
-                diagnostics: Vec::new(),
-            },
-            rendered_diagnostics: None,
-            workspace: None,
-            positions: Vec::new(),
-            actions: Vec::new(),
-            contract_calls: Vec::new(),
-            protocols_used: Vec::new(),
-        });
         let response_no_miette_json = Bytes::from(vec![b'x'; json_len]);
         let response_miette_json = OnceLock::new();
         if !has_diagnostics {
@@ -3311,13 +3329,55 @@ mod compile_cache_tests {
         }
         Arc::new(CachedCompileArtifact {
             program: None,
-            has_errors: false,
             has_diagnostics,
-            response_no_miette,
+            diff_response: None,
+            check_result: None,
             response_no_miette_json,
             base_bytes: source_len.saturating_add(json_len),
             response_miette_json,
         })
+    }
+
+    #[test]
+    fn failed_compile_charges_one_shared_frame_and_evicts_at_the_byte_limit() {
+        let source = r#"posiiton "café" {}"#;
+        let path = "edit.hcl";
+        let outcome = compile_str(path, source, None, &CompileOptions::default());
+        assert!(outcome.diagnostics.has_errors());
+        let response = CompileResponse::from_outcome(&outcome, source, None);
+        let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+            outcome,
+            path,
+            source,
+            0,
+            MietteRenderMode::Disabled,
+        ));
+        assert!(artifact.program.is_none() && artifact.diff_response.is_none());
+        let frame = artifact.check_result.as_ref().expect("check result");
+        let body = &artifact.response_no_miette_json;
+        assert!(frame.as_bytes().as_ptr_range().contains(&body.as_ptr()));
+        assert_eq!(body.as_ref(), serde_json::to_vec(&response).expect("body"));
+        let message = crate::handlers::streaming::WsServerMessage::CheckResult {
+            result: Box::new(response),
+        };
+        assert_eq!(
+            frame.as_str(),
+            serde_json::to_string(&message).expect("frame")
+        );
+
+        let budget = size_of::<CachedCompileArtifact>()
+            + size_of::<CompileCacheKey>()
+            + source.len()
+            + frame.len();
+        assert_eq!(artifact.accounted_bytes(), budget);
+        let mut cache = BoundedCompileCache::new(2, budget, budget);
+        let first = CompileCacheKey([1; 32]);
+        let second = CompileCacheKey([2; 32]);
+        assert!(cache.insert(first, Arc::clone(&artifact)).0);
+        assert!(cache.insert(second, artifact).0);
+        assert!(cache.get(&first).is_none());
+        assert!(cache.get(&second).is_some());
+        assert_eq!(cache.total_bytes, budget);
     }
 
     #[test]
