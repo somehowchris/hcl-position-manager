@@ -5700,6 +5700,17 @@ impl ErpcClient {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HeaderLookupKey {
+    ByHash(B256),
+    ByNumber(u64),
+}
+
+enum BatchCallError {
+    BatchUnsupported,
+    Rpc(RpcError),
+}
+
 /// Declare demand before the first probe so even a batch between phases has
 /// reserved capacity. The last such batch restores probe-only admission on drop.
 struct ReceiptRetryBatch<'a> {
@@ -5773,17 +5784,6 @@ impl Drop for ReceiptRetryBatch<'_> {
                 .fetch_sub(1, Ordering::SeqCst);
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum HeaderLookupKey {
-    ByHash(B256),
-    ByNumber(u64),
-}
-
-enum BatchCallError {
-    BatchUnsupported,
-    Rpc(RpcError),
 }
 
 type ValidatedReceiptBatch = (
