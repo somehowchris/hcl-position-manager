@@ -300,32 +300,25 @@ struct CodeCoalesceCleanupGuard {
 }
 
 impl CodeCoalesceCleanupGuard {
-    async fn finish_ready(mut self, code: Bytes) {
-        let _ = self.tx.send_replace(CodeFlightState::Ready(code));
-        if let Some(key) = self.key.take() {
+    async fn finish(mut self, state: CodeFlightState) {
+        // Keep Drop armed across the await. A cancelled removal must not strand the
+        // channel in the map, and a woken follower must be able to claim a new flight.
+        if let Some(key) = self.key {
             let _ = self
                 .map
                 .remove_if_async(&key, |v| Arc::ptr_eq(v, &self.tx))
                 .await;
+            self.key = None;
         }
-    }
-
-    async fn finish_failed(mut self) {
-        let _ = self.tx.send_replace(CodeFlightState::Failed);
-        if let Some(key) = self.key.take() {
-            let _ = self
-                .map
-                .remove_if_async(&key, |v| Arc::ptr_eq(v, &self.tx))
-                .await;
-        }
+        let _ = self.tx.send_replace(state);
     }
 }
 
 impl Drop for CodeCoalesceCleanupGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let _ = self.tx.send_replace(CodeFlightState::Failed);
             let _ = self.map.remove_if_sync(&key, |v| Arc::ptr_eq(v, &self.tx));
+            let _ = self.tx.send_replace(CodeFlightState::Failed);
         }
     }
 }
@@ -2692,6 +2685,9 @@ impl ErpcClient {
     ///   dispatched up to `max_concurrency.clamp(1, MAX_CODE_BATCH_CONCURRENCY)` in flight,
     ///   preserving singleflight coalescing across concurrent overlapping callers and falling back
     ///   cleanly if the upstream rejects JSON-RPC array batches.
+    /// - On a terminal chunk failure, stops scheduling new chunks and checks outstanding
+    ///   replies for a reorg. A reorg takes precedence over other chunk errors. Otherwise
+    ///   the first failing chunk in address order among those dispatched wins.
     ///
     /// # Errors
     ///
@@ -2785,7 +2781,9 @@ impl ErpcClient {
                     tx,
                 };
                 if let Some(code) = self.read_cached_code(&key).await {
-                    guard.finish_ready(Bytes::clone(&code)).await;
+                    guard
+                        .finish(CodeFlightState::Ready(Bytes::clone(&code)))
+                        .await;
                     self.telemetry.inc_code_cache_hits();
                     return CodeFlightClaim::Cached(code);
                 }
@@ -2822,29 +2820,35 @@ impl ErpcClient {
         let mut pending = VecDeque::from(split_owned_chunks(leaders, MAX_CODE_JSON_RPC_BATCH_SIZE));
         let mut in_flight = FuturesUnordered::new();
         let mut out = Vec::new();
+        let mut failure: Option<(Address, RpcError)> = None;
         loop {
-            while in_flight.len() < concurrency {
+            while !call_budget.is_closed() && in_flight.len() < concurrency {
                 let Some(chunk) = pending.pop_front() else {
                     break;
                 };
-                in_flight.push(self.fetch_code_batch_chunk(
-                    header,
-                    chunk,
-                    concurrency,
-                    &call_budget,
-                ));
+                let Some((key, _)) = chunk.first() else {
+                    continue;
+                };
+                let first = key.address;
+                let fetch = self.fetch_code_batch_chunk(header, chunk, concurrency, &call_budget);
+                in_flight.push(async move { fetch.await.map_err(|err| (first, err)) });
             }
             let Some(result) = in_flight.next().await else {
-                return Ok(out);
+                return failure.map_or(Ok(out), |(_, err)| Err(err));
             };
-            match result? {
-                CodeBatchOutcome::Resolved(mut pairs) => out.append(&mut pairs),
-                CodeBatchOutcome::Split(mut chunk) => {
+            match result {
+                Err((first, err)) => {
+                    record_code_failure(&call_budget, &mut failure, first, err)?;
+                    pending.clear();
+                }
+                Ok(CodeBatchOutcome::Resolved(mut pairs)) => out.append(&mut pairs),
+                Ok(CodeBatchOutcome::Split(mut chunk)) if !call_budget.is_closed() => {
                     // Preserve depth-first, left-before-right traversal at concurrency one.
                     let right = chunk.split_off(chunk.len() / 2);
                     pending.push_front(right);
                     pending.push_front(chunk);
                 }
+                Ok(CodeBatchOutcome::Split(_) | CodeBatchOutcome::Stopped) => {}
             }
         }
     }
@@ -2861,7 +2865,7 @@ impl ErpcClient {
                 .send_code_json_rpc_batch(header, &mut chunk, fallback_concurrency, call_budget)
                 .await
             {
-                Ok(pairs) => return Ok(CodeBatchOutcome::Resolved(pairs)),
+                Ok(outcome) => return Ok(outcome),
                 Err(BatchChunkError::BatchUnsupported) => {
                     self.disable_json_rpc_batch(header.chain);
                 }
@@ -2883,7 +2887,7 @@ impl ErpcClient {
         chunk: &mut Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>,
         fallback_concurrency: usize,
         call_budget: &Semaphore,
-    ) -> Result<Vec<(Address, Bytes)>, BatchChunkError> {
+    ) -> Result<CodeBatchOutcome, BatchChunkError> {
         const METHOD: &str = "eth_getCode";
         let chain = header.chain;
         let client = self.client_for(chain).map_err(BatchChunkError::Rpc)?;
@@ -2907,13 +2911,9 @@ impl ErpcClient {
             }
 
             let send_res = {
-                let _budget_permit = call_budget.acquire().await.map_err(|e| {
-                    BatchChunkError::Rpc(RpcError::RpcCallFailed {
-                        chain,
-                        method: METHOD,
-                        detail: format!("code batch concurrency semaphore closed: {e}"),
-                    })
-                })?;
+                let Ok(_budget_permit) = call_budget.acquire().await else {
+                    return Ok(CodeBatchOutcome::Stopped);
+                };
                 let _permit = self.rpc_semaphore.acquire().await.map_err(|e| {
                     BatchChunkError::Rpc(RpcError::RpcCallFailed {
                         chain,
@@ -2921,6 +2921,9 @@ impl ErpcClient {
                         detail: format!("rpc concurrency semaphore closed: {e}"),
                     })
                 })?;
+                if call_budget.is_closed() {
+                    return Ok(CodeBatchOutcome::Stopped);
+                }
                 batch.send().await
             };
 
@@ -2930,6 +2933,9 @@ impl ErpcClient {
                     RpcFailureLayer::from_alloy_error(&err),
                     &detail,
                 ) {
+                    if call_budget.is_closed() {
+                        return Ok(CodeBatchOutcome::Stopped);
+                    }
                     if attempt < MAX_TRANSIENT_READ_RETRIES {
                         let delay = self.transient_retry_delay(kind, attempt);
                         if !delay.is_zero() {
@@ -2958,7 +2964,8 @@ impl ErpcClient {
                     fallback_concurrency,
                     call_budget,
                 )
-                .await;
+                .await
+                .map(CodeBatchOutcome::Resolved);
         }
 
         Err(BatchChunkError::Rpc(RpcError::RpcCallFailed {
@@ -2982,60 +2989,79 @@ impl ErpcClient {
         let mut resolved = Vec::with_capacity(owned_chunk.len());
         let mut single_fallbacks = Vec::new();
         let mut pairs = owned_chunk.into_iter().zip(waiters);
+        let mut terminal = None;
+        let map_error = |detail| {
+            RpcError::RpcCallFailed {
+                chain,
+                method: METHOD,
+                detail,
+            }
+            .map_pinned_canonicality(chain, header.block_hash)
+        };
 
-        while let Some(((key, guard), waiter)) = pairs.next() {
+        for ((key, guard), waiter) in pairs.by_ref() {
             match waiter.await {
+                Ok(_) if call_budget.is_closed() => {}
                 Ok(code_bytes) => {
                     let bytes = code_bytes.0;
                     self.telemetry.inc_code_cache_misses();
                     self.insert_cached_code(key, Bytes::clone(&bytes)).await;
-                    guard.finish_ready(Bytes::clone(&bytes)).await;
+                    guard
+                        .finish(CodeFlightState::Ready(Bytes::clone(&bytes)))
+                        .await;
                     resolved.push((key.address, bytes));
                 }
                 Err(err) => {
-                    let detail = format_error_chain(&err);
-                    if is_batch_payload_limit(&detail) {
-                        if resolved.is_empty() {
-                            chunk.append(&mut single_fallbacks);
-                            chunk.push((key, guard));
-                            for (rem_entry, _) in pairs {
-                                chunk.push(rem_entry);
-                            }
-                            return Err(BatchChunkError::PayloadTooLarge);
-                        }
+                    let rpc_err = map_error(format_error_chain(&err));
+                    let RpcError::RpcCallFailed { ref detail, .. } = rpc_err else {
+                        return Err(BatchChunkError::Rpc(rpc_err));
+                    };
+                    if is_batch_payload_limit(detail) {
                         single_fallbacks.push((key, guard));
+                        if resolved.is_empty() {
+                            terminal = Some(BatchChunkError::PayloadTooLarge);
+                            break;
+                        }
                         continue;
                     }
-                    if is_json_rpc_batch_unsupported_error(&detail) {
+                    if is_json_rpc_batch_unsupported_error(detail) {
                         self.disable_json_rpc_batch(chain);
                         single_fallbacks.push((key, guard));
-                        for (rem_entry, _) in pairs {
-                            single_fallbacks.push(rem_entry);
-                        }
                         break;
                     }
                     let is_transient = classify_transient_transport_detail(
                         RpcFailureLayer::from_alloy_error(&err),
-                        &detail,
+                        detail,
                     )
                     .is_some();
-                    let rpc_err = RpcError::RpcCallFailed {
-                        chain,
-                        method: METHOD,
-                        detail,
-                    };
                     if rpc_err.can_retry_pinned_read() || is_transient {
                         single_fallbacks.push((key, guard));
                         continue;
                     }
-                    let mapped = rpc_err.map_pinned_canonicality(chain, header.block_hash);
-                    guard.finish_failed().await;
-                    return Err(BatchChunkError::Rpc(mapped));
+                    terminal = Some(BatchChunkError::Rpc(rpc_err));
+                    guard.finish(CodeFlightState::Failed).await;
+                    break;
                 }
             }
         }
 
-        if !single_fallbacks.is_empty() {
+        // Even when a split or fallback is required, don't discard canonicality
+        // evidence already delivered in the rest of this HTTP response.
+        for (entry, waiter) in pairs {
+            if let Err(err) = waiter.await
+                && let reorg @ RpcError::ReorgDetected { .. } = map_error(format_error_chain(&err))
+            {
+                return Err(BatchChunkError::Rpc(reorg));
+            }
+            single_fallbacks.push(entry);
+        }
+        if let Some(err) = terminal {
+            if matches!(err, BatchChunkError::PayloadTooLarge) {
+                *chunk = single_fallbacks;
+            }
+            return Err(err);
+        }
+        if !single_fallbacks.is_empty() && !call_budget.is_closed() {
             let mut recovered = self
                 .fetch_code_leaders_single(
                     header,
@@ -3058,32 +3084,32 @@ impl ErpcClient {
         call_budget: &Semaphore,
     ) -> Result<Vec<(Address, Bytes)>, RpcError> {
         let mut out = Vec::with_capacity(leaders.len());
-        let mut fetches = stream::iter(leaders)
-            .map(|(key, guard)| async move {
-                let _budget_permit =
-                    call_budget
-                        .acquire()
-                        .await
-                        .map_err(|err| RpcError::RpcCallFailed {
-                            chain: header.chain,
-                            method: "eth_getCode",
-                            detail: format!("code batch fallback semaphore closed: {err}"),
-                        })?;
-                let code = self.resolve_code_leader(header, key, guard).await?;
-                Ok::<(Address, Bytes), RpcError>((key.address, code))
-            })
-            .buffer_unordered(concurrency);
+        let mut failure = None;
+        let mut fetches =
+            stream::iter(leaders.into_iter().take_while(|_| !call_budget.is_closed()))
+                .map(|(key, guard)| async move {
+                    // The scheduler closes admission only when it already has a terminal
+                    // error. A skipped fallback must not mask it with a semaphore error.
+                    let Ok(_budget_permit) = call_budget.acquire().await else {
+                        return None;
+                    };
+                    Some((
+                        key.address,
+                        self.resolve_code_leader(header, key, guard).await,
+                    ))
+                })
+                .buffer_unordered(concurrency);
 
         while let Some(item) = fetches.next().await {
             match item {
-                Ok(pair) => out.push(pair),
-                Err(err) => {
-                    drop(fetches);
-                    return Err(err);
+                Some((address, Ok(code))) => out.push((address, code)),
+                Some((address, Err(err))) => {
+                    record_code_failure(call_budget, &mut failure, address, err)?;
                 }
+                None => {}
             }
         }
-        Ok(out)
+        failure.map_or(Ok(out), |(_, err)| Err(err))
     }
 
     async fn await_code_followers(
@@ -3131,17 +3157,19 @@ impl ErpcClient {
         match self.get_code_pinned_uncached(header, key.address).await {
             Ok(bytes) => {
                 self.insert_cached_code(key, Bytes::clone(&bytes)).await;
-                guard.finish_ready(Bytes::clone(&bytes)).await;
+                guard
+                    .finish(CodeFlightState::Ready(Bytes::clone(&bytes)))
+                    .await;
                 Ok(bytes)
             }
             Err(err @ RpcError::ReorgDetected { .. }) => {
                 self.invalidate_block_cache(header.chain, header.block_hash)
                     .await;
-                guard.finish_failed().await;
+                guard.finish(CodeFlightState::Failed).await;
                 Err(err)
             }
             Err(err) => {
-                guard.finish_failed().await;
+                guard.finish(CodeFlightState::Failed).await;
                 Err(err)
             }
         }
@@ -5805,6 +5833,26 @@ enum BatchChunkError {
 enum CodeBatchOutcome {
     Resolved(Vec<(Address, Bytes)>),
     Split(Vec<(CodeCacheKey, CodeCoalesceCleanupGuard)>),
+    Stopped,
+}
+
+// Stop admission on the first failure. Only a reorg can end the drain early.
+// Disjoint chunks are sorted by address, so their first keys give a stable order
+// even when the corresponding HTTP requests finish in the opposite order.
+fn record_code_failure(
+    budget: &Semaphore,
+    failure: &mut Option<(Address, RpcError)>,
+    first: Address,
+    err: RpcError,
+) -> Result<(), RpcError> {
+    if matches!(err, RpcError::ReorgDetected { .. }) {
+        return Err(err);
+    }
+    budget.close();
+    if failure.as_ref().is_none_or(|(prev, _)| first < *prev) {
+        *failure = Some((first, err));
+    }
+    Ok(())
 }
 
 enum MulticallWaveOutcome {
@@ -7648,6 +7696,38 @@ mod tests {
             TimestampProbeStrategy::Secant,
         );
         assert_eq!(huge, (u64::MAX - 1) / 4);
+    }
+
+    #[test]
+    fn cancelling_code_flight_during_removal_releases_its_key_and_wakes_followers() {
+        use std::task::{Context, Waker};
+
+        let key = CodeCacheKey {
+            chain: Chain::EthereumMainnet,
+            block_hash: B256::repeat_byte(0x11),
+            address: Address::repeat_byte(1),
+        };
+        let map = Arc::new(scc::HashMap::new());
+        let (tx, rx) = tokio::sync::watch::channel(super::CodeFlightState::Pending);
+        let tx = Arc::new(tx);
+        assert!(map.insert_sync(key, Arc::clone(&tx)).is_ok());
+        let guard = super::CodeCoalesceCleanupGuard {
+            map: Arc::clone(&map),
+            key: Some(key),
+            tx,
+        };
+        let mut finish = Box::pin(guard.finish(super::CodeFlightState::Failed));
+
+        // Suspend removal on the occupied entry. Cancel before polling it a second time.
+        let locked = map.get_sync(&key).unwrap();
+        let pending = finish
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        drop(locked);
+        assert!(pending.is_pending());
+        drop(finish);
+        assert!(map.is_empty());
+        assert!(matches!(*rx.borrow(), super::CodeFlightState::Failed));
     }
 
     #[tokio::test]
