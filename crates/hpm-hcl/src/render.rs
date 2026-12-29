@@ -1502,6 +1502,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unicode_not_nfc,
+        reason = "the fixture must exercise a combining accent separately from the preceding e"
+    )]
     fn single_line_tabs_and_unmarked_utf8_match_miette() {
         let wide_context = format!("\n{}é", "x".repeat(128));
         for (before, marked, after) in [
@@ -1510,12 +1514,7 @@ mod tests {
             ("\t   ", "abc", "東京"),
             ("  decimals = ", "missing_0", " # 東京\n}"),
             ("", "here", wide_context.as_str()),
-            (
-                "\t# 🐱\r\n\t\t  decimals = ",
-                "missing",
-                // Keep the combining acute accent separate from the preceding e.
-                " # é\r\n\t# π",
-            ),
+            ("\t# 🐱\r\n\t\t  decimals = ", "missing", " # é\r\n\t# π"),
             ("\n\n\n\n\n\n\n\t\t\n\t", "x", "\n\t# €\n"),
         ] {
             let text = format!("{before}{marked}{after}");
