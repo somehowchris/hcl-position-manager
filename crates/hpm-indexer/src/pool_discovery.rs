@@ -1450,25 +1450,25 @@ async fn discover_pair(
             })
             .collect();
         if !matched_cached.is_empty() {
-            let cached_metas = st.load_discovered_venue_meta(chain)?;
-            for mut rec in matched_cached {
+            let addresses = matched_cached
+                .iter()
+                .map(|rec| reconstruct_seed_ref(&rec.seed).fee_cap_address());
+            let cached_metas = st.load_pair_venue_meta(chain, addresses)?;
+            for (mut rec, cached_meta) in matched_cached.into_iter().zip(cached_metas) {
                 let key = rec.seed.storage_key_hash();
                 if let std::collections::btree_map::Entry::Vacant(slot) = seed_records.entry(key) {
                     ensure_clmm_tick_window(&mut rec.seed, tick_window);
-                    let seed_val = reconstruct_seed_ref(&rec.seed);
-                    let meta = seed_val
-                        .fee_cap_address()
-                        .and_then(|a| cached_metas.get(&a).copied())
-                        .or_else(|| {
-                            venues_for_pool_kind(chain, seed_val.kind_tag())
-                                .find(|venue| {
-                                    venue.factory_or_vault == rec.factory_address.to_address()
-                                })
-                                .map(AmmVenueDescriptor::to_pool_venue_meta)
-                        })
-                        .or_else(|| {
-                            crate::hydration::resolve_pool_venue_meta(chain, &seed_val, None)
-                        });
+                    let meta = cached_meta.or_else(|| {
+                        let seed_val = reconstruct_seed_ref(&rec.seed);
+                        venues_for_pool_kind(chain, seed_val.kind_tag())
+                            .find(|venue| {
+                                venue.factory_or_vault == rec.factory_address.to_address()
+                            })
+                            .map(AmmVenueDescriptor::to_pool_venue_meta)
+                            .or_else(|| {
+                                crate::hydration::resolve_pool_venue_meta(chain, &seed_val, None)
+                            })
+                    });
                     slot.insert((rec, meta));
                     cached_pools_loaded = cached_pools_loaded.saturating_add(1);
                 }
@@ -8823,9 +8823,7 @@ mod tests {
         let client = serve_discovery_mock(Arc::new(RwLock::new(rpc)), bh).await;
         let req = PairDiscoveryRequest::new(chain, tok_a, tok_b);
 
-        // 1. Store contains an unrelated cached pool AND a deliberately corrupt venue-meta row.
-        //    Because 0 cached pools touch (tok_a, tok_b), `discover_pools_for_pair` MUST skip
-        //    `load_discovered_venue_meta` and succeed cleanly.
+        // 1. No cached pool touches (tok_a, tok_b), so skip venue metadata entirely.
         let dir = TempDir::new().unwrap();
         let store = IndexerStore::open(dir.path()).unwrap();
         let unrelated = PersistedDiscoveredPool {
@@ -8849,7 +8847,7 @@ mod tests {
 
         let miss_report = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
             .await
-            .expect("0 matching cached pools must skip load_discovered_venue_meta");
+            .expect("0 matching cached pools must skip the venue scan");
         assert_eq!(miss_report.cached_pools_loaded, 0);
         assert!(
             !miss_report
@@ -8858,14 +8856,16 @@ mod tests {
                 .any(|p| p.fee_cap_address() == Some(unrelated_pool_addr))
         );
 
-        // 2. Adding a cached pool matching (tok_a, tok_b) MUST trigger `load_discovered_venue_meta`
-        //    and therefore fail closed on the corrupt venue-meta row.
-        let matching = PersistedDiscoveredPool {
+        // 2. The requested metadata is valid, but a later, unrelated row is corrupt.
+        let venue = super::venues_for_pool_kind(chain, PoolKindTag::UniV2)
+            .next()
+            .unwrap();
+        let matching_pool = |address: Address| PersistedDiscoveredPool {
             discovered_block: 29_999_950,
-            factory_address: AddressBytes::from(Address::repeat_byte(0xF2)),
+            factory_address: AddressBytes::from(venue.factory_or_vault),
             fee_cap_ppm: 2_500,
             seed: ArchivedPoolSeedPayload::UniV2 {
-                address: AddressBytes::from(cached_pool_addr),
+                address: AddressBytes::from(address),
                 token0: AddressBytes::from(tok_a),
                 token1: AddressBytes::from(tok_b),
                 fee_bps: 25,
@@ -8873,21 +8873,10 @@ mod tests {
                 expected_codehash: None,
             },
         };
+        let matching = matching_pool(cached_pool_addr);
         store
             .upsert_discovered_pools(chain, std::slice::from_ref(&matching))
             .unwrap();
-        let hit_corrupt_err = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(hit_corrupt_err, IndexerError::Archive(_)),
-            "matching cached pool must invoke load_discovered_venue_meta and fail closed: {hit_corrupt_err:?}"
-        );
-
-        // 3. On a clean store with valid cached venue metadata + matching cached pool,
-        //    `discover_pools_for_pair` loads and attaches the exact cached `PoolVenueMeta`.
-        let clean_dir = TempDir::new().unwrap();
-        let clean_store = IndexerStore::open(clean_dir.path()).unwrap();
         let expected_meta = PoolVenueMeta {
             protocol_id: ProtocolId::SushiSwapV2,
             version: ProtocolVersion::V2,
@@ -8897,21 +8886,38 @@ mod tests {
             per_step_gas_units: 0,
             singleton_group: 0,
         };
+        let metadata = BTreeMap::from([(cached_pool_addr, expected_meta)]);
+        store
+            .upsert_discovered_venue_meta(chain, &metadata)
+            .unwrap();
+        let hit_corrupt_err = discover_pools_for_pair(&client, &hdr, &registry, Some(&store), &req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(hit_corrupt_err, IndexerError::Archive(_)),
+            "matching cached pool must validate even later rows: {hit_corrupt_err:?}"
+        );
+
+        // 3. The cached override and a second pool's factory fallback must stay paired.
+        let clean_dir = TempDir::new().unwrap();
+        let clean_store = IndexerStore::open(clean_dir.path()).unwrap();
+        let fallback_addr = Address::repeat_byte(0xE4);
         clean_store
-            .upsert_discovered_pools(chain, &[matching])
+            .upsert_discovered_pools(chain, &[matching, matching_pool(fallback_addr)])
             .unwrap();
         clean_store
-            .upsert_discovered_venue_meta(
-                chain,
-                &BTreeMap::from([(cached_pool_addr, expected_meta)]),
-            )
+            .upsert_discovered_venue_meta(chain, &metadata)
             .unwrap();
 
         let hit_report =
             discover_pools_for_pair(&client, &hdr, &registry, Some(&clean_store), &req)
                 .await
                 .unwrap();
-        assert_eq!(hit_report.cached_pools_loaded, 1);
+        assert_eq!(hit_report.cached_pools_loaded, 2);
+        assert_eq!(
+            hit_report.venue_meta.get(&fallback_addr),
+            Some(&venue.to_pool_venue_meta())
+        );
         assert!(
             hit_report
                 .pools

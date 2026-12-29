@@ -91,8 +91,16 @@ const VERIFIED_CODEHASHES_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'sta
 
 /// `(chain_id, pool_key_address) -> rkyv PoolVenueMeta` for durable 29-protocol venue metadata
 /// discovered alongside pool seeds (archived using `ProtocolIdRkyv`).
+const DISCOVERED_VENUE_META_NAME: &str = "discovered_venue_meta";
 const DISCOVERED_VENUE_META_TABLE: TableDefinition<'static, (u64, [u8; 20]), &'static [u8]> =
-    TableDefinition::new("discovered_venue_meta");
+    TableDefinition::new(DISCOVERED_VENUE_META_NAME);
+// redb gives &[u8; N] the same encoding and ordering as [u8; N]. Borrow the key
+// during scans to avoid allocating a temporary Vec for every owned array decode.
+const DISCOVERED_VENUE_META_SCAN: TableDefinition<
+    'static,
+    (u64, &'static [u8; 20]),
+    &'static [u8],
+> = TableDefinition::new(DISCOVERED_VENUE_META_NAME);
 
 /// `meta_key -> u32` schema/format version metadata for snapshot migration.
 const STORE_SCHEMA_META_TABLE: TableDefinition<'static, &'static str, u32> =
@@ -4575,25 +4583,64 @@ impl IndexerStore {
         &self,
         chain: Chain,
     ) -> Result<BTreeMap<Address, PoolVenueMeta>, IndexerError> {
+        let mut out = BTreeMap::new();
+        self.scan_discovered_venue_meta(chain, |addr, meta| {
+            out.insert(addr, meta);
+        })?;
+        Ok(out)
+    }
+
+    /// Returns one metadata slot per cached seed, preserving misses and duplicate addresses.
+    /// Even if no seed has a fee-cap address, a cache hit must validate the entire chain.
+    pub(crate) fn load_pair_venue_meta(
+        &self,
+        chain: Chain,
+        addresses: impl ExactSizeIterator<Item = Option<Address>>,
+    ) -> Result<Vec<Option<PoolVenueMeta>>, IndexerError> {
+        let mut out = vec![None; addresses.len()];
+        let mut requested = Vec::with_capacity(addresses.len());
+        for (address, slot) in addresses.zip(&mut out) {
+            if let Some(addr) = address {
+                requested.push((addr, slot));
+            }
+        }
+        // Merge the sorted requests with redb's (chain, address) range in a single pass.
+        requested.sort_unstable_by_key(|&(addr, _)| addr);
+        let mut pending = requested.into_iter().peekable();
+        self.scan_discovered_venue_meta(chain, |addr, meta| {
+            while let Some((wanted, slot)) = pending.next_if(|&(wanted, _)| wanted <= addr) {
+                if wanted == addr {
+                    *slot = Some(meta);
+                }
+            }
+        })?;
+        Ok(out)
+    }
+
+    fn scan_discovered_venue_meta(
+        &self,
+        chain: Chain,
+        mut visit: impl FnMut(Address, PoolVenueMeta),
+    ) -> Result<(), IndexerError> {
         let cid = chain.chain_id().0;
         let read_txn = self
             .meta_db
             .begin_read()
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("begin venue meta read: {e}"))))?;
         let table = read_txn
-            .open_table(DISCOVERED_VENUE_META_TABLE)
+            .open_table(DISCOVERED_VENUE_META_SCAN)
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("open venue meta table: {e}"))))?;
-        let mut out = BTreeMap::new();
+        let mut aligned = AlignedVec::<16>::new();
         for entry in table
-            .range((cid, [0u8; 20])..=(cid, [0xFFu8; 20]))
+            .range((cid, &[0u8; 20])..=(cid, &[0xFFu8; 20]))
             .map_err(|e| IndexerError::Store(Cow::Owned(format!("range venue meta: {e}"))))?
         {
             let (k, v) = entry
                 .map_err(|e| IndexerError::Store(Cow::Owned(format!("iter venue meta: {e}"))))?;
-            let addr = Address::new(k.value().1);
-            out.insert(addr, decode_venue_meta(v.value())?);
+            let addr = Address::new(*k.value().1);
+            visit(addr, decode_venue_meta(v.value(), &mut aligned)?);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Loads all persisted factory pool-creation events for `chain` in canonical block/log order.
@@ -6419,8 +6466,11 @@ fn decode_codehash_record(raw: &[u8]) -> Result<PersistedCodehashRecord, Indexer
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode codehash record: {e}"))))
 }
 
-fn decode_venue_meta(raw: &[u8]) -> Result<PoolVenueMeta, IndexerError> {
-    let mut aligned = AlignedVec::<16>::with_capacity(raw.len());
+fn decode_venue_meta(
+    raw: &[u8],
+    aligned: &mut AlignedVec<16>,
+) -> Result<PoolVenueMeta, IndexerError> {
+    aligned.clear();
     aligned.extend_from_slice(raw);
     rkyv::from_bytes::<PoolVenueMeta, RkyvError>(aligned.as_slice())
         .map_err(|e| IndexerError::Archive(Cow::Owned(format!("decode venue meta: {e}"))))
@@ -7528,6 +7578,95 @@ mod cursor_tests {
             Some(v4_view)
         );
         assert!(!meta.contains_key(&other_chain_pool));
+    }
+
+    #[test]
+    fn pair_venue_meta_preserves_seed_order_duplicates_misses_and_chain_bounds() {
+        use hpm_domain::{ProtocolId, ProtocolVersion, SwapWireAbi};
+        use hpm_pool_state::{AddressBytes, PoolVenueMeta};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let chain = Chain::Base;
+        let other = Chain::EthereumMainnet;
+        let addr = Address::repeat_byte;
+        let meta = |i: u8| PoolVenueMeta {
+            protocol_id: ProtocolId::UniswapV2,
+            version: ProtocolVersion::V2,
+            wire_abi: SwapWireAbi::UniV2,
+            venue_anchor: AddressBytes::from(addr(i)),
+            base_gas_units: 95_000 + u32::from(i),
+            per_step_gas_units: 0,
+            singleton_group: 0,
+        };
+        let rows = (0..=u8::MAX)
+            .filter(|&i| i != 17)
+            .map(|i| (addr(i), meta(i)))
+            .collect::<BTreeMap<_, _>>();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        store.upsert_discovered_venue_meta(chain, &rows).unwrap();
+        store
+            .upsert_discovered_venue_meta(other, &BTreeMap::from([(addr(0), meta(1))]))
+            .unwrap();
+        drop(store);
+
+        let store = IndexerStore::open(dir.path()).unwrap();
+        assert_eq!(store.load_discovered_venue_meta(chain).unwrap(), rows);
+        let requests = [
+            Some(addr(255)),
+            None,
+            Some(addr(17)),
+            Some(addr(0)),
+            Some(addr(255)),
+        ];
+        assert_eq!(
+            store
+                .load_pair_venue_meta(chain, requests.into_iter())
+                .unwrap(),
+            [Some(meta(255)), None, None, Some(meta(0)), Some(meta(255))]
+        );
+        assert_eq!(
+            store
+                .load_pair_venue_meta(other, requests.into_iter())
+                .unwrap(),
+            [None, None, None, Some(meta(1)), None]
+        );
+        let dense = rows.keys().rev().copied().map(Some);
+        assert_eq!(
+            store.load_pair_venue_meta(chain, dense).unwrap(),
+            rows.values().rev().copied().map(Some).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pair_venue_meta_reports_the_first_bad_archive_even_outside_the_request() {
+        use super::IndexerError;
+
+        let store = IndexerStore::open_in_memory().unwrap();
+        let chain = Chain::Base;
+        let first = Address::repeat_byte(1);
+        let second = Address::repeat_byte(2);
+        // An invalid protocol discriminant precedes a truncated requested row.
+        store
+            .insert_raw_discovered_venue_meta_for_test(chain, first, &[0xFF; 32])
+            .unwrap();
+        let expected = store.load_discovered_venue_meta(chain).unwrap_err();
+        assert!(matches!(expected, IndexerError::Archive(_)));
+        store
+            .insert_raw_discovered_venue_meta_for_test(chain, second, &[0xDE, 0xAD])
+            .unwrap();
+        for request in [Some(Address::ZERO), Some(first), Some(second), None] {
+            let error = store
+                .load_pair_venue_meta(chain, std::iter::once(request))
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+        assert_eq!(
+            store
+                .load_pair_venue_meta(Chain::EthereumMainnet, std::iter::once(Some(first)))
+                .unwrap(),
+            [None]
+        );
     }
 
     #[test]
