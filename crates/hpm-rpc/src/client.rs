@@ -3906,9 +3906,9 @@ impl ErpcClient {
     /// EIP-1898 `block_hash` (`requireCanonical: true`).
     ///
     /// Packs requests into JSON-RPC array batches chunked at 256 calls with up to 8 concurrent
-    /// in-flight batches and per-item partial retry for transient lagging-replica errors. If the
-    /// upstream rejects JSON-RPC array batches, batching is cleanly disabled for `header.chain`
-    /// and remaining items transparently fall back to bounded concurrent single pinned reads.
+    /// in-flight batches and per-item partial retry for transient lagging-replica errors.
+    /// Oversized batches fall back to bounded concurrent single pinned reads for unresolved
+    /// items. Only an upstream rejection of array batching disables it for `header.chain`.
     ///
     /// # Errors
     ///
@@ -3963,8 +3963,14 @@ impl ErpcClient {
             while let Some(chunk_res) = stream.next().await {
                 match chunk_res {
                     Ok(PrefetchChunkOutcome::Completed(part)) => acc.merge(part),
-                    Ok(PrefetchChunkOutcome::BatchUnsupported { partial, remaining }) => {
-                        self.disable_json_rpc_batch(header.chain);
+                    Ok(PrefetchChunkOutcome::SingleFallback {
+                        reason,
+                        partial,
+                        remaining,
+                    }) => {
+                        if matches!(reason, PrefetchFallback::BatchUnsupported) {
+                            self.disable_json_rpc_batch(header.chain);
+                        }
                         acc.merge(partial);
                         fallback_items.extend(remaining);
                     }
@@ -4151,8 +4157,9 @@ impl ErpcClient {
                 .send_batch_with_permit(chain, "prefetch_accounts_and_storage_pinned", batch)
                 .await
             {
-                if is_batch_fallback_error(&rpc_err) {
-                    return Ok(PrefetchChunkOutcome::BatchUnsupported {
+                if let Some(reason) = prefetch_fallback(&rpc_err) {
+                    return Ok(PrefetchChunkOutcome::SingleFallback {
+                        reason,
                         partial: collected,
                         remaining: pending,
                     });
@@ -4176,12 +4183,13 @@ impl ErpcClient {
                 else {
                     continue;
                 };
-                if is_batch_fallback_error(&rpc_err) {
+                if let Some(reason) = prefetch_fallback(&rpc_err) {
                     let mut remaining = retry_next;
                     if let Some(rest) = pending.get(pos..) {
                         remaining.extend_from_slice(rest);
                     }
-                    return Ok(PrefetchChunkOutcome::BatchUnsupported {
+                    return Ok(PrefetchChunkOutcome::SingleFallback {
+                        reason,
                         partial: collected,
                         remaining,
                     });
@@ -5968,10 +5976,30 @@ impl PrefetchChunkResults {
 
 enum PrefetchChunkOutcome {
     Completed(PrefetchChunkResults),
-    BatchUnsupported {
+    SingleFallback {
+        reason: PrefetchFallback,
         partial: PrefetchChunkResults,
         remaining: Vec<PrefetchRpcItem>,
     },
+}
+
+enum PrefetchFallback {
+    PayloadLimit,
+    BatchUnsupported,
+}
+
+fn prefetch_fallback(err: &RpcError) -> Option<PrefetchFallback> {
+    if !is_batch_fallback_error(err) {
+        return None;
+    }
+    // The unsupported-array heuristic also matches "batch too large" and "max batch size".
+    if err.is_payload_limit()
+        || matches!(err, RpcError::RpcCallFailed { detail, .. } if is_batch_payload_limit(detail))
+    {
+        Some(PrefetchFallback::PayloadLimit)
+    } else {
+        Some(PrefetchFallback::BatchUnsupported)
+    }
 }
 
 enum PrefetchSingleValue {

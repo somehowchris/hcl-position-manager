@@ -3914,6 +3914,130 @@ async fn spawn_batch_capable_mock(flags: Arc<BatchMockFlags>) -> Result<Url, Str
 }
 
 #[tokio::test]
+async fn prefetch_http_413_keeps_later_nonce_reads_batched() {
+    let chain = Chain::EthereumMainnet;
+    let state = Arc::new(BatchFaultServerState::new());
+    state.max_batch_items.store(50, Ordering::SeqCst);
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = gas_quote_header(chain);
+    let accounts: Vec<_> = (1..=48).map(numbered_address).collect();
+    let storage: Vec<_> = (1_u64..=51)
+        .map(|slot| (numbered_address(1), U256::from(slot)))
+        .collect();
+
+    let before = client
+        .get_transaction_counts_pinned_batch(&header, &accounts)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 48);
+    assert_eq!(state.nonce_items.load(Ordering::SeqCst), 48);
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 1);
+
+    state.reset_counters();
+    let batch = client
+        .prefetch_accounts_and_storage_pinned(&header, &[], &storage)
+        .await
+        .unwrap();
+    assert_eq!(batch.storage.len(), storage.len());
+    assert!(
+        storage
+            .iter()
+            .all(|key| batch.storage.get(key) == Some(&B256::repeat_byte(0x5a)))
+    );
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 52);
+
+    state.reset_counters();
+    let after = client
+        .get_transaction_counts_pinned_batch(&header, &accounts)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    assert_eq!(state.nonce_items.load(Ordering::SeqCst), 48);
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 1);
+    assert!(client.is_json_rpc_batch_supported(chain));
+}
+
+#[tokio::test]
+async fn prefetch_item_limit_preserves_partial_results_and_pending_retries() {
+    let chain = Chain::EthereumMainnet;
+    let header = gas_quote_header(chain);
+    let address = numbered_address(1);
+    for limit in [
+        (-32005, "payload too large"),
+        (-32600, "max batch size exceeded"),
+    ] {
+        let state = Arc::new(BatchFaultServerState {
+            prefetch_item_limit: Some(limit),
+            ..BatchFaultServerState::new()
+        });
+        let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+            .await
+            .unwrap();
+        let client = test_client(chain, url).unwrap();
+        let slot = (address, U256::ZERO);
+        let batch = client
+            .prefetch_accounts_and_storage_pinned(&header, &[address], &[slot])
+            .await
+            .unwrap();
+        // Keep the balance, retry the lagging code and recover the nonce and remaining storage.
+        assert_eq!(
+            batch.accounts.get(&address),
+            Some(&(
+                U256::from(0x1234),
+                Bytes::from_static(&[0x60, 0x80, 0, 1]),
+                42
+            ))
+        );
+        assert_eq!(batch.storage.get(&slot), Some(&B256::repeat_byte(0x5a)));
+        assert_eq!(state.http_posts.load(Ordering::SeqCst), 4);
+        assert!(client.is_json_rpc_batch_supported(chain));
+    }
+}
+
+#[tokio::test]
+async fn prefetch_disables_batching_only_on_unsupported_arrays() {
+    let chain = Chain::EthereumMainnet;
+    let state = Arc::new(BatchFaultServerState::new());
+    let url = spawn_batch_fault_server(chain, Arc::clone(&state))
+        .await
+        .unwrap();
+    let client = test_client(chain, url).unwrap();
+    let header = gas_quote_header(chain);
+    let accounts = [numbered_address(1)];
+
+    state.set_fault(FaultScript::Http502Once, 1);
+    let err = client
+        .prefetch_accounts_and_storage_pinned(&header, &accounts, &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::RpcCallFailed { .. }));
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 1);
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    state.force_non_canonical.store(true, Ordering::SeqCst);
+    let err = client
+        .prefetch_accounts_and_storage_pinned(&header, &accounts, &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::ReorgDetected { .. }));
+    assert!(client.is_json_rpc_batch_supported(chain));
+
+    state.force_non_canonical.store(false, Ordering::SeqCst);
+    state.batch_supported.store(false, Ordering::SeqCst);
+    state.reset_counters();
+    let batch = client
+        .prefetch_accounts_and_storage_pinned(&header, &accounts, &[])
+        .await
+        .unwrap();
+    assert_eq!(batch.accounts.len(), 1);
+    assert_eq!(state.http_posts.load(Ordering::SeqCst), 4);
+    assert!(!client.is_json_rpc_batch_supported(chain));
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "integration test exercises 256-call chunking, partial fault retries, access-list fallback, header batching, batch rejection, and reorg fail-closed"
@@ -4204,7 +4328,9 @@ enum FaultScript {
 struct BatchFaultServerState {
     batch_supported: AtomicBool,
     max_batch_items: AtomicUsize,
+    prefetch_item_limit: Option<(i64, &'static str)>,
     http_posts: AtomicUsize,
+    nonce_items: AtomicUsize,
     code_items: AtomicUsize,
     header_items: AtomicUsize,
     reorg_code_addr: Address,
@@ -4220,7 +4346,9 @@ impl BatchFaultServerState {
         Self {
             batch_supported: AtomicBool::new(true),
             max_batch_items: AtomicUsize::new(usize::MAX),
+            prefetch_item_limit: None,
             http_posts: AtomicUsize::new(0),
+            nonce_items: AtomicUsize::new(0),
             code_items: AtomicUsize::new(0),
             header_items: AtomicUsize::new(0),
             reorg_code_addr: Address::repeat_byte(0xfb),
@@ -4234,8 +4362,18 @@ impl BatchFaultServerState {
 
     fn reset_counters(&self) {
         self.http_posts.store(0, Ordering::SeqCst);
+        self.nonce_items.store(0, Ordering::SeqCst);
         self.code_items.store(0, Ordering::SeqCst);
         self.header_items.store(0, Ordering::SeqCst);
+    }
+
+    fn reply_pinned_nonce(&self, id: &Value, params: &[Value]) -> Value {
+        assert!(
+            has_eip1898_canonical_pin(params),
+            "eth_getTransactionCount MUST preserve EIP-1898 canonical blockHash pin"
+        );
+        self.nonce_items.fetch_add(1, Ordering::SeqCst);
+        rpc_result(id, json!("0x2a"))
     }
 
     fn set_fault(&self, kind: FaultScript, count: usize) {
@@ -4344,6 +4482,7 @@ fn reply_batch_fault_item(state: &BatchFaultServerState, item: &Value) -> Value 
             );
             rpc_result(&id, json!("0x1234"))
         }
+        "eth_getTransactionCount" => state.reply_pinned_nonce(&id, params),
         "eth_getStorageAt" => {
             let pin_ok = params
                 .get(2)
@@ -4454,7 +4593,15 @@ async fn handle_batch_fault_connection(
                 if state.batch_supported.load(Ordering::SeqCst) {
                     Value::Array(
                         arr.iter()
-                            .map(|item| reply_batch_fault_item(&state, item))
+                            .enumerate()
+                            .map(|(index, item)| {
+                                let id = item.get("id").unwrap_or(&Value::Null);
+                                match (state.prefetch_item_limit, index) {
+                                    (Some(_), 1) => rpc_error(id, -32000, "header not found"),
+                                    (Some((code, message)), 2) => rpc_error(id, code, message),
+                                    _ => reply_batch_fault_item(&state, item),
+                                }
+                            })
                             .collect(),
                     )
                 } else {
