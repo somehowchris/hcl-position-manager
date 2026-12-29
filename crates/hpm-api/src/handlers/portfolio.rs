@@ -813,7 +813,7 @@ async fn analysis_still_ends_at(
         .map_err(|err| ApiError::ServiceUnavailable {
             diag_code: DiagCode::E6002,
             title: "Failed Confirming Finished Analysis Against Chain",
-            detail: format!("{err}"),
+            detail: describe_rpc_error(&err, trace_id),
             instance: String::from(instance),
             trace_id: String::from(trace_id),
         })
@@ -2493,5 +2493,55 @@ mod view_tests {
             "non-monotonic start_block > end_block must fail closed with 422 E6002"
         );
         mock.server.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiConfig;
+
+    /// A repeated request for a finished analysis asks the node whether the window still ends there.
+    #[tokio::test]
+    async fn a_failed_confirmation_does_not_repeat_what_the_node_said() {
+        let node = axum::Router::new().fallback(|| {
+            std::future::ready(
+                r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"node-7.internal"}}"#,
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move { axum::serve(listener, node).await });
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let registry =
+            hpm_registry::ContractRegistry::load_from_dir(&root.join("contracts")).unwrap();
+        let modules = hpm_protocols::ProtocolModuleRegistry::load_from_workspace(&root).unwrap();
+        let base = crate::default_base_usdc();
+        let config = hpm_runtime::RuntimeConfig::strict_defaults(base).unwrap();
+        let runtime = hpm_runtime::HpmRuntime::new(config, Arc::new(registry));
+        let api = ApiConfig {
+            rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+            ..ApiConfig::default()
+        };
+        let state = ApiState::new(api, runtime, modules);
+        let request = serde_json::from_value(serde_json::json!({
+            "address": "0x7a93c4e28b1f6d045e39a7c12d84f06b91e52a38",
+            "chain": "base",
+            "from_unix_secs": 1_795_001_200_u64,
+            "to_unix_secs": 1_795_001_440_u64,
+            "rpc_url": format!("http://127.0.0.1:{port}"),
+        }))
+        .unwrap();
+        let end = EndBlock {
+            number: 7,
+            hash: alloy_primitives::B256::ZERO,
+        };
+        let error = analysis_still_ends_at(&state, &request, end, "trace")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("eth_getBlockByNumber"), "{error}");
+        assert!(!error.contains("node-7"), "{error}");
     }
 }

@@ -520,7 +520,7 @@ async fn handle_relay_connection_with_config(
                         }
                         continue;
                     }
-                    break (code, bytes);
+                    break (code, without_credentials(&upstream, code, bytes));
                 }
                 Err(err) => {
                     if attempt < max_attempts {
@@ -565,6 +565,20 @@ async fn handle_relay_connection_with_config(
     }
 
     Ok(())
+}
+
+/// The client only knows the relay's address, so it cannot hide the credentials of `upstream`
+/// itself. Results pass unchanged.
+fn without_credentials(upstream: &Url, status: u16, reply: bytes::Bytes) -> bytes::Bytes {
+    let is_result = status == 200
+        && matches!(reply.trim_ascii_start().first(), Some(b'{' | b'['))
+        && !reply.windows(7).any(|part| part == b"\"error\"");
+    if is_result {
+        return reply;
+    }
+    hpm_rpc::hide_credentials(upstream, &reply)
+        .into_owned()
+        .into()
 }
 
 async fn write_combined_http_response(
@@ -1270,7 +1284,8 @@ mod tests {
                 }
             }
         });
-        let upstream = url::Url::parse(&format!("http://{addr}")).map_err(|e| format!("{e}"))?;
+        let upstream = url::Url::parse(&format!("http://{addr}/v2/PATHSECRET%2F1234"))
+            .map_err(|e| format!("{e}"))?;
         let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let idle = std::time::Duration::from_secs(60);
         let (port, stop) = spawn_instrumented_relay_with_retry_base(
@@ -1305,6 +1320,37 @@ mod tests {
             super::relay_retry_backoff(std::time::Duration::ZERO, 5),
             std::time::Duration::ZERO
         );
+    }
+
+    #[tokio::test]
+    async fn relay_hides_the_key_that_an_upstream_repeats() -> Result<(), String> {
+        let read = r#"{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[]}"#;
+        let error = reply_with_error(-32000, "no app /v2/PATHSECRET%2F1234");
+        let decoded = reply_with_error(-32000, r"no app \/v2\/PATHSECRET\/1234");
+        let page = String::from("<html>/v2/PATHSECRET%2F1234</html>");
+        let result = String::from(r#"{"jsonrpc":"2.0","id":1,"result":"PATHSECRET%2F1234"}"#);
+        for (status, reply, is_shown) in [
+            ("200 OK", &error, false),
+            ("200 OK", &decoded, false),
+            ("403 Forbidden", &error, false),
+            ("200 OK", &page, false),
+            ("200 OK", &result, true),
+        ] {
+            let wire = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            // The client reads as many bytes as the relay's `Content-Length` says.
+            let (got, _) = relay_to_fixed_upstream(read, wire).await?;
+            let hidden = reply
+                .replace("PATHSECRET%2F1234", "<redacted>")
+                .replace(r"PATHSECRET\/1234", "<redacted>");
+            let expected = if is_shown { reply } else { &hidden };
+            if &got != expected {
+                return Err(format!("{status} {reply}: {got}"));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
