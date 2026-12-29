@@ -186,6 +186,9 @@ impl ConvexRouter {
 
     /// Screens the residual trade paths for pools with missing tick or bin pages.
     ///
+    /// After editing CSR locators in place, call [`PoolSnapshot::bump_venue_meta_revision`]
+    /// before reusing this router. Page coverage is read from the snapshot on every call.
+    ///
     /// # Errors
     ///
     /// Returns a routing error if the request is inconsistent with the snapshot.
@@ -219,7 +222,8 @@ impl ConvexRouter {
                     .without(hpm_pool_state::SubgraphFilterFlags::REQUIRE_ACTIVE),
                 request.allowed_pools.as_ref(),
             );
-            eligible.extend(pending.into_iter().filter(|&id| {
+            let candidates = self.scratch.route_page_candidates(snapshot, &pending);
+            eligible.extend(candidates.iter().filter(|&id| {
                 let pool = PoolId(id);
                 snapshot.csr.locator(pool).is_some_and(|loc| {
                     loc.protocol_tag == PoolKindTag::UniV3
@@ -235,7 +239,9 @@ impl ConvexRouter {
             self.scratch
                 .retain_executable_venues(snapshot, &mut eligible);
         }
-        if !eligible
+        if !self
+            .scratch
+            .route_page_candidates(snapshot, &eligible)
             .iter()
             .any(|id| snapshot.needs_route_pages(PoolId(id)))
         {
@@ -3975,6 +3981,24 @@ mod tests {
     use crate::subgraph::filter_eligible_pools;
     use crate::types::{ProtocolMask, TokenDemand};
 
+    fn header_only_ekubo(pool: PoolId) -> hpm_pool_state::ClmmSoA {
+        hpm_pool_state::ClmmSoA {
+            pool_ids: vec![pool],
+            addresses: vec![Address::repeat_byte(0xf1).into()],
+            sqrt_price_x96: vec![U256Bytes::from(U256::ONE.wrapping_shl(128))],
+            tick: vec![0],
+            liquidity: vec![1_000_000_000_000_000_000],
+            fee_ppm: vec![0],
+            tick_spacing: vec![100],
+            tick_page_range: vec![hpm_pool_state::RangeU32::default()],
+            hydrated_word_bounds: vec![hpm_pool_state::TickWordCoverage::None],
+            flavor: vec![hpm_pool_state::ClmmFlavor::EkuboQ128],
+            ekubo_fee_q64: vec![Some(0)],
+            ekubo_extension: vec![AddressBytes::default()],
+            ..hpm_pool_state::ClmmSoA::default()
+        }
+    }
+
     #[test]
     fn header_only_ekubo_is_a_candidate_for_hydration_before_routing() {
         let (template, block, [asset_in, asset_out]) = two_pools(EVEN_POOLS).unwrap();
@@ -3992,21 +4016,7 @@ mod tests {
         let mut bitmaps = PoolBitmaps::from_csr(&csr);
         bitmaps.liquid_tier_pools.insert(pool.0);
         let mut snapshot = PoolSnapshot::new(template.header, template.tokens, csr, bitmaps);
-        snapshot.uni_v3 = hpm_pool_state::ClmmSoA {
-            pool_ids: vec![pool],
-            addresses: vec![Address::repeat_byte(0xf1).into()],
-            sqrt_price_x96: vec![U256Bytes::from(U256::ONE << 128usize)],
-            tick: vec![0],
-            liquidity: vec![1_000_000_000_000_000_000],
-            fee_ppm: vec![0],
-            tick_spacing: vec![100],
-            tick_page_range: vec![hpm_pool_state::RangeU32::default()],
-            hydrated_word_bounds: vec![hpm_pool_state::TickWordCoverage::None],
-            flavor: vec![hpm_pool_state::ClmmFlavor::EkuboQ128],
-            ekubo_fee_q64: vec![Some(0)],
-            ekubo_extension: vec![AddressBytes::default()],
-            ..hpm_pool_state::ClmmSoA::default()
-        };
+        snapshot.uni_v3 = header_only_ekubo(pool);
         let mut request = RouteRequest::single_swap(
             block,
             TokenDemand::simple(asset_in, asset_out, U256::from(100), U256::ONE),
@@ -4031,6 +4041,138 @@ mod tests {
                 .unwrap(),
             Vec::<PoolId>::new(),
         );
+    }
+
+    #[test]
+    fn hydration_preserves_connectors_and_request_error_order() {
+        use hpm_pool_state::TickWordCoverage;
+
+        let (mut snapshot, block, [src, dst]) = two_pools(EVEN_POOLS).unwrap();
+        let mut request = RouteRequest::single_swap(
+            block,
+            TokenDemand::simple(src, dst, U256::from(100), U256::ONE),
+            dst,
+            0,
+        );
+        let mut router = ConvexRouter::new();
+        let mut probe = |snapshot: &PoolSnapshot, request: &RouteRequest| {
+            router.candidate_pools_for_hydration(snapshot, request)
+        };
+        request.max_hops = 0;
+        assert!(matches!(
+            probe(&snapshot, &request),
+            Err(RoutingError::InvalidRequest(
+                "max_hops must be within 1..=4"
+            ))
+        ));
+        request.max_hops = 2;
+        assert_eq!(probe(&snapshot, &request).unwrap(), Vec::<PoolId>::new());
+
+        // The only path to pool 2 is through one of the two non-paged V2 pools.
+        let mut locators = snapshot.csr.pool_locator.clone();
+        locators.push(PoolLocator {
+            protocol_tag: PoolKindTag::UniV3,
+            row_index: 0,
+            flags: PoolFlags::new(PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE),
+        });
+        let connector = [TokenId(0), TokenId(2)];
+        snapshot.csr = PoolGraphCsr::build(
+            3,
+            &[&connector, &connector, &[TokenId(2), TokenId(1)]],
+            locators,
+        )
+        .unwrap();
+        snapshot.bitmaps = PoolBitmaps::from_csr(&snapshot.csr);
+        snapshot.bitmaps.liquid_tier_pools.insert_range(0..3);
+        snapshot.uni_v3 = header_only_ekubo(PoolId(2));
+        snapshot.bump_venue_meta_revision();
+        snapshot.validate_invariants().unwrap();
+        assert_eq!(probe(&snapshot, &request).unwrap(), [PoolId(2)]);
+        request.exclude_protocols = ProtocolMask::NONE.with(PoolKindTag::UniV2);
+        assert_eq!(probe(&snapshot, &request).unwrap(), Vec::<PoolId>::new());
+        request.exclude_protocols = ProtocolMask::NONE;
+        request.demands.first_mut().unwrap().token_out =
+            AssetId::erc20(Chain::Base, Address::repeat_byte(0xf2));
+        assert!(matches!(
+            probe(&snapshot, &request),
+            Err(RoutingError::InvalidRequest(
+                "token not present in snapshot"
+            ))
+        ));
+        request.allowed_pools = Some(RoaringBitmap::from_iter([0, 1]));
+        assert_eq!(probe(&snapshot, &request).unwrap(), Vec::<PoolId>::new());
+        request.allowed_pools = None;
+        request.exclude_protocol_ids =
+            hpm_domain::ProtocolIdMask::from_protocol(hpm_domain::ProtocolId::UniswapV3);
+        assert_eq!(probe(&snapshot, &request).unwrap(), Vec::<PoolId>::new());
+        request.exclude_protocol_ids = hpm_domain::ProtocolIdMask::NONE;
+        snapshot
+            .uni_v3
+            .hydrated_word_bounds
+            .fill(TickWordCoverage::inclusive(-1, 1));
+        snapshot.bump_state_revision();
+        assert_eq!(probe(&snapshot, &request).unwrap(), Vec::<PoolId>::new());
+    }
+
+    #[test]
+    fn hydration_probe_matches_full_scan_with_stale_partitions_and_sparse_ids() {
+        use hpm_pool_state::{ClmmFlavor, RangeU32, TickWordCoverage};
+
+        let (mut snapshot, _, _) = two_pools(EVEN_POOLS).unwrap();
+        let mut scratch = RoutingScratchpad::new();
+        // Deliberately leave the original V2 protocol bitmaps and SoA IDs in place.
+        // The old probe used only the locators, including when a row was absent.
+        snapshot.csr.pool_locator = PoolKindTag::ALL
+            .into_iter()
+            .map(|protocol_tag| PoolLocator {
+                protocol_tag,
+                row_index: 0,
+                flags: PoolFlags::default(),
+            })
+            .collect();
+        snapshot
+            .discrete_bin
+            .bin_page_range
+            .push(RangeU32::default());
+        let mut dense = RoaringBitmap::from_iter(0..u32::try_from(PoolKindTag::COUNT).unwrap());
+        dense.insert(u32::MAX);
+        let sparse = RoaringBitmap::from_iter(
+            [PoolKindTag::UniV3, PoolKindTag::DiscreteBin]
+                .map(|kind| u32::try_from(kind.index()).unwrap()),
+        );
+        let filtered = &dense - &sparse;
+        let mut check = |snapshot: &PoolSnapshot| {
+            for eligible in [&dense, &filtered, &sparse] {
+                let candidates = scratch.route_page_candidates(snapshot, eligible);
+                let missing = |&id: &u32| snapshot.needs_route_pages(PoolId(id));
+                assert!(
+                    candidates
+                        .iter()
+                        .filter(missing)
+                        .eq(eligible.iter().filter(missing))
+                );
+            }
+        };
+        check(&snapshot);
+        snapshot.uni_v3.flavor.push(ClmmFlavor::AmbientL);
+        snapshot
+            .aero_cl
+            .hydrated_word_bounds
+            .push(TickWordCoverage::inclusive(-2, 2));
+        snapshot
+            .discrete_bin
+            .bin_page_range
+            .first_mut()
+            .unwrap()
+            .len = 1;
+        snapshot.bump_state_revision();
+        check(&snapshot);
+        snapshot
+            .csr
+            .pool_locator
+            .swap(0, PoolKindTag::UniV4.index());
+        snapshot.bump_venue_meta_revision();
+        check(&snapshot);
     }
 
     /// The pools of [`two_pools`].
