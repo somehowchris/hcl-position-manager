@@ -18,7 +18,8 @@
 //!    explicit `batch_id`s, carrying real producer `BoundaryId`s onto every dependent bundle, and
 //!    verifying contracted bundle-graph acyclicity via `hpm_kernel::verify_topo_order`!
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 
 use alloy_primitives::{Address, B256, U256};
@@ -41,7 +42,7 @@ use crate::dag::{
     PreAsyncSafetyFlags, ReachabilityScratch,
 };
 use crate::error::FlowGraphError;
-use crate::passes::pooling::ContractionState;
+use crate::passes::pooling::{ContractionState, FixedRepIndependentCache};
 use crate::passes::{
     AvailabilityKey, BundleGuardRequirement, CustodyKeyRef, FlowPlannerConfig,
     OptimizationAccumulator, PlannedBundle, PreAsyncDecision, RewriteWitness, TopologyChange,
@@ -128,8 +129,10 @@ fn eliminate_round_trip_bridges(
         return Ok(());
     }
 
-    let mut scratch = ReachabilityScratch::with_nodes(n);
     let mut bfs = RoundTripBfsScratch::with_nodes(n);
+    let mut write_tracker = InterveningWriteTracker::with_nodes(n);
+    let mut cleared_boundaries: Vec<BoundaryId> = Vec::new();
+    let mut blocked_sole_next: HashSet<(usize, NonZeroU32)> = HashSet::new();
 
     for &(b1, recip_tag) in &plan.ordered_sources {
         let Ok(b1_i) = usize::try_from(b1.0) else {
@@ -146,31 +149,137 @@ fn eliminate_round_trip_bridges(
             continue;
         }
 
-        bfs.collect_reachable_targets(arena, &out_adj, &plan.bucket_of_node, b1_i, recip_tag);
-        if bfs.targets.is_empty() {
+        // Exact O(1) negative-result reuse across in-degree-0 sources sharing the same single
+        // outgoing neighbor and reciprocal bucket (invalidated whenever any cancellation occurs).
+        let sole_next_key = if in_adj.get(b1_i).is_some_and(SmallVec::is_empty)
+            && let Some(&[sole_next]) = out_adj.get(b1_i).map(SmallVec::as_slice)
+        {
+            Some((sole_next, recip_tag))
+        } else {
+            None
+        };
+        if let Some(key) = sole_next_key
+            && blocked_sole_next.contains(&key)
+        {
             continue;
         }
 
-        for &b2 in &bfs.targets {
-            let Ok(b2_i) = usize::try_from(b2.0) else {
-                continue;
-            };
-            let Some(leg1) = extract_bridge_info(arena, b1) else {
-                break;
-            };
-            let Some(leg2) = extract_bridge_info(arena, b2) else {
-                continue;
-            };
-            if !bridge_pair_is_cancellable(&leg1, &leg2)
-                || scratch.has_intervening_write(arena, &out_adj, &in_adj, b1_i, b2_i)
-            {
-                continue;
+        bfs.collect_reachable_targets(arena, &out_adj, &plan.bucket_of_node, b1_i, recip_tag);
+        if bfs.targets.is_empty() {
+            if let Some(key) = sole_next_key {
+                blocked_sole_next.insert(key);
             }
+            continue;
+        }
 
-            let _ = try_cancel_bridge_pair(arena, b1, b2, BridgeCancellationMode::RoundTrip, acc)?;
+        let outcome = cancel_round_trip_targets_for_source(
+            arena,
+            b1,
+            b1_i,
+            &out_adj,
+            &in_adj,
+            &bfs,
+            &mut write_tracker,
+            &mut cleared_boundaries,
+            acc,
+        )?;
+        match outcome {
+            RoundTripSourceOutcome::Cancelled => {
+                blocked_sole_next.clear();
+            }
+            RoundTripSourceOutcome::AllBlocked => {
+                if let Some(key) = sole_next_key {
+                    blocked_sole_next.insert(key);
+                }
+            }
+            RoundTripSourceOutcome::UnblockedNoCancel => {}
         }
     }
+    clear_boundaries_batch(arena, &mut cleared_boundaries);
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoundTripSourceOutcome {
+    Cancelled,
+    AllBlocked,
+    UnblockedNoCancel,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Pass 5A-1 source-target cancellation loop threading static adjacency and scratch"
+)]
+fn cancel_round_trip_targets_for_source(
+    arena: &mut FlowDagArena,
+    b1: GraphIdx,
+    b1_i: usize,
+    out_adj: &[SmallVec<[usize; 4]>],
+    in_adj: &[SmallVec<[usize; 4]>],
+    bfs: &RoundTripBfsScratch,
+    write_tracker: &mut InterveningWriteTracker,
+    cleared_boundaries: &mut Vec<BoundaryId>,
+    acc: &mut OptimizationAccumulator,
+) -> Result<RoundTripSourceOutcome, FlowGraphError> {
+    let mut cancelled_any = false;
+    let mut any_unblocked = false;
+    let multi_target = bfs.targets.len() >= 2;
+    let mut tracker_ready = false;
+
+    for &b2 in &bfs.targets {
+        let Ok(b2_i) = usize::try_from(b2.0) else {
+            continue;
+        };
+        let Some(leg1) = extract_bridge_info(arena, b1) else {
+            break;
+        };
+        let Some(leg2) = extract_bridge_info(arena, b2) else {
+            continue;
+        };
+        if !bridge_pair_is_cancellable(&leg1, &leg2) {
+            continue;
+        }
+        let has_write = if multi_target {
+            if !tracker_ready {
+                write_tracker.compute(arena, out_adj, &bfs.reachable_writes);
+                tracker_ready = true;
+            }
+            write_tracker.has_intervening_write(b2_i)
+        } else {
+            bfs.has_intervening_write_single(arena, in_adj, write_tracker, b1_i, b2_i)
+        };
+        if has_write {
+            continue;
+        }
+        any_unblocked = true;
+
+        if try_cancel_bridge_pair_deferred(
+            arena,
+            b1,
+            b2,
+            BridgeCancellationMode::RoundTrip,
+            acc,
+            cleared_boundaries,
+        )?
+        .is_some()
+        {
+            cancelled_any = true;
+            if multi_target
+                && arena.get(b2).is_none_or(|v| !v.is_active())
+                && out_adj.get(b2_i).is_some_and(|nbrs| !nbrs.is_empty())
+            {
+                tracker_ready = false;
+            }
+        }
+    }
+
+    if cancelled_any {
+        Ok(RoundTripSourceOutcome::Cancelled)
+    } else if !any_unblocked {
+        Ok(RoundTripSourceOutcome::AllBlocked)
+    } else {
+        Ok(RoundTripSourceOutcome::UnblockedNoCancel)
+    }
 }
 
 type RoundTripKey<'a> = (
@@ -320,11 +429,104 @@ fn build_round_trip_plan(arena: &FlowDagArena) -> Result<Option<RoundTripPlan>, 
     }))
 }
 
+const MULTIPLE_WRITERS: usize = usize::MAX;
+
+/// Exact 2-source writer-propagation tracker solving `has_intervening_write(b1, b2)` for ALL
+/// reachable targets `b2` of `b1` in a single `O(V + E)` forward pass (exact on both DAGs and
+/// cyclic graphs).
+///
+/// Propagates at most two distinct writer labels per vertex (`Single(w)` and `MULTIPLE_WRITERS`),
+/// so `b2` has an active intervening write `w` (`w != b1, w != b2, b1 ->+ w ->+ b2`) iff
+/// `epochs[b2] == epoch && writer[b2] != b2`.
+struct InterveningWriteTracker {
+    epochs: Vec<u32>,
+    writer: Vec<usize>,
+    epoch: u32,
+    queue: VecDeque<(usize, usize)>,
+}
+
+impl InterveningWriteTracker {
+    fn with_nodes(n: usize) -> Self {
+        Self {
+            epochs: vec![0u32; n],
+            writer: vec![0usize; n],
+            epoch: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn next_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epochs.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    fn compute(
+        &mut self,
+        arena: &FlowDagArena,
+        out_adj: &[SmallVec<[usize; 4]>],
+        reachable_writes: &[usize],
+    ) {
+        self.next_epoch();
+        self.queue.clear();
+        for &w in reachable_writes {
+            if !arena
+                .vertices()
+                .get(w)
+                .is_some_and(|v| v.is_active() && v.is_onchain_write())
+            {
+                continue;
+            }
+            if let Some(nbrs) = out_adj.get(w) {
+                for &next in nbrs {
+                    self.push_label(next, w);
+                }
+            }
+        }
+        while let Some((u, src)) = self.queue.pop_front() {
+            if let Some(nbrs) = out_adj.get(u) {
+                for &v in nbrs {
+                    self.push_label(v, src);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn push_label(&mut self, node: usize, src: usize) {
+        let Some(ep) = self.epochs.get_mut(node) else {
+            return;
+        };
+        if *ep != self.epoch {
+            *ep = self.epoch;
+            if let Some(slot) = self.writer.get_mut(node) {
+                *slot = src;
+            }
+            self.queue.push_back((node, src));
+        } else if let Some(slot) = self.writer.get_mut(node)
+            && *slot != MULTIPLE_WRITERS
+            && *slot != src
+        {
+            *slot = MULTIPLE_WRITERS;
+            self.queue.push_back((node, MULTIPLE_WRITERS));
+        }
+    }
+
+    #[inline]
+    fn has_intervening_write(&self, target: usize) -> bool {
+        self.epochs.get(target).copied() == Some(self.epoch)
+            && self.writer.get(target).copied() != Some(target)
+    }
+}
+
 struct RoundTripBfsScratch {
     stamps: Vec<u32>,
     epoch: u32,
     queue: VecDeque<usize>,
     targets: Vec<GraphIdx>,
+    reachable_writes: Vec<usize>,
 }
 
 impl RoundTripBfsScratch {
@@ -334,6 +536,7 @@ impl RoundTripBfsScratch {
             epoch: 0,
             queue: VecDeque::new(),
             targets: Vec::new(),
+            reachable_writes: Vec::new(),
         }
     }
 
@@ -346,6 +549,7 @@ impl RoundTripBfsScratch {
         recip_tag: NonZeroU32,
     ) {
         self.targets.clear();
+        self.reachable_writes.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.stamps.fill(0);
@@ -367,11 +571,15 @@ impl RoundTripBfsScratch {
                     {
                         *stamp = self.epoch;
                         if next != start
-                            && bucket_of_node.get(next).copied().flatten() == Some(recip_tag)
                             && let Some(vertex) = arena.vertices().get(next)
                             && vertex.is_active()
                         {
-                            self.targets.push(vertex.idx);
+                            if vertex.is_onchain_write() {
+                                self.reachable_writes.push(next);
+                            }
+                            if bucket_of_node.get(next).copied().flatten() == Some(recip_tag) {
+                                self.targets.push(vertex.idx);
+                            }
                         }
                         self.queue.push_back(next);
                     }
@@ -380,6 +588,56 @@ impl RoundTripBfsScratch {
         }
         // Preserve ascending GraphIdx evaluation order verbatim.
         self.targets.sort_unstable();
+    }
+
+    /// Single-target intervening-write check reusing the already-marked forward cone `self.stamps`
+    /// via a single cone-pruned backward BFS from `end`.
+    fn has_intervening_write_single(
+        &self,
+        arena: &FlowDagArena,
+        in_adj: &[SmallVec<[usize; 4]>],
+        tracker: &mut InterveningWriteTracker,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        if self.reachable_writes.is_empty()
+            || (self.reachable_writes.len() == 1 && self.reachable_writes.first() == Some(&end))
+        {
+            return false;
+        }
+        tracker.next_epoch();
+        tracker.queue.clear();
+        if let Some(ep) = tracker.epochs.get_mut(end) {
+            *ep = tracker.epoch;
+        } else {
+            return false;
+        }
+        tracker.queue.push_back((end, 0));
+        while let Some((u, _)) = tracker.queue.pop_front() {
+            if let Some(preds) = in_adj.get(u) {
+                for &p in preds {
+                    if self.stamps.get(p).copied() != Some(self.epoch) {
+                        continue;
+                    }
+                    if let Some(ep) = tracker.epochs.get_mut(p)
+                        && *ep != tracker.epoch
+                    {
+                        *ep = tracker.epoch;
+                        if p != start
+                            && p != end
+                            && arena
+                                .vertices()
+                                .get(p)
+                                .is_some_and(|v| v.is_active() && v.is_onchain_write())
+                        {
+                            return true;
+                        }
+                        tracker.queue.push_back((p, 0));
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -466,7 +724,8 @@ fn cancel_bidirectional_bridges(
 
     let out_adj = arena.build_out_adjacency();
     let in_adj = arena.build_in_adjacency();
-    let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
+    let mut reach_cache = BidirReachCache::with_nodes(arena.node_count());
+    let mut cleared_boundaries: Vec<BoundaryId> = Vec::new();
 
     for (fwd_nodes, rev_nodes) in matched_groups {
         cancel_bidirectional_group(
@@ -475,20 +734,105 @@ fn cancel_bidirectional_bridges(
             &rev_nodes,
             &out_adj,
             &in_adj,
-            &mut scratch,
+            &mut reach_cache,
+            &mut cleared_boundaries,
             acc,
         )?;
     }
+    clear_boundaries_batch(arena, &mut cleared_boundaries);
     Ok(())
 }
 
+/// Amortized per-forward-bridge reachability cache over static `out_adj`/`in_adj` during Pass
+/// 5A-2, reusing single-neighbor markings (`out_adj[f] == [u]` / `in_adj[f] == [p]`) across hub
+/// fan-in/fan-out bridges so `O(S * R * (V + E))` pairwise checks collapse to `O(1)` lookups.
+struct BidirReachCache {
+    scratch: ReachabilityScratch,
+    fwd_key: Option<usize>,
+    bwd_key: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BidirQueryMode {
+    SingleRev,
+    MultiRev,
+}
+
+impl BidirReachCache {
+    fn with_nodes(n: usize) -> Self {
+        Self {
+            scratch: ReachabilityScratch::with_nodes(n),
+            fwd_key: None,
+            bwd_key: None,
+        }
+    }
+
+    fn has_causal_path(
+        &mut self,
+        out_adj: &[SmallVec<[usize; 4]>],
+        in_adj: &[SmallVec<[usize; 4]>],
+        f_i: usize,
+        r_i: usize,
+        mode: BidirQueryMode,
+    ) -> bool {
+        let f_has_out = out_adj.get(f_i).is_some_and(|n| !n.is_empty());
+        let f_has_in = in_adj.get(f_i).is_some_and(|n| !n.is_empty());
+        if !f_has_out && !f_has_in {
+            return false;
+        }
+        if mode == BidirQueryMode::SingleRev {
+            self.fwd_key = None;
+            self.bwd_key = None;
+            return self.scratch.has_path_bidir(out_adj, in_adj, f_i, r_i)
+                || self.scratch.has_path_bidir(out_adj, in_adj, r_i, f_i);
+        }
+
+        if f_has_out {
+            // Because `f_i != r_i` strictly (disjoint source/dest chains), `out_adj[f_i] == [u]`
+            // implies `has_path(f_i, r_i) <=> has_path(u, r_i)`, letting all fan-in bridges reuse
+            // one shared `mark_reachable(out_adj, u)`.
+            let target_fwd = match out_adj.get(f_i).map(SmallVec::as_slice) {
+                Some(&[sole_next]) => sole_next,
+                _ => f_i,
+            };
+            if self.fwd_key != Some(target_fwd) {
+                self.scratch.mark_reachable(out_adj, target_fwd);
+                self.fwd_key = Some(target_fwd);
+            }
+            if self.scratch.is_marked(r_i) {
+                return true;
+            }
+        }
+
+        if f_has_in {
+            let target_bwd = match in_adj.get(f_i).map(SmallVec::as_slice) {
+                Some(&[sole_prev]) => sole_prev,
+                _ => f_i,
+            };
+            if self.bwd_key != Some(target_bwd) {
+                self.scratch.mark_reachable_aux(in_adj, target_bwd);
+                self.bwd_key = Some(target_bwd);
+            }
+            if self.scratch.is_aux_marked(r_i) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Pass 5A-2 helper threading static adjacency, reach cache, and deferred boundary clears"
+)]
 fn cancel_bidirectional_group(
     arena: &mut FlowDagArena,
     fwd_nodes: &[GraphIdx],
     rev_nodes: &[GraphIdx],
     out_adj: &[SmallVec<[usize; 4]>],
     in_adj: &[SmallVec<[usize; 4]>],
-    scratch: &mut ReachabilityScratch,
+    reach_cache: &mut BidirReachCache,
+    cleared_boundaries: &mut Vec<BoundaryId>,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
     let mut rev_cursor: usize = 0;
@@ -516,6 +860,11 @@ fn cancel_bidirectional_group(
             continue;
         }
 
+        let query_mode = if active_revs.len() >= 2 {
+            BidirQueryMode::MultiRev
+        } else {
+            BidirQueryMode::SingleRev
+        };
         for &r_idx in active_revs {
             let Ok(r_i) = usize::try_from(r_idx.0) else {
                 continue;
@@ -536,17 +885,16 @@ fn cancel_bidirectional_group(
             }
             // Causally dependent opposing bridges are round-trips handled by 5A-1; never
             // cancel across an intervening destination write or required yield hop.
-            if scratch.has_path_bidir(out_adj, in_adj, f_i, r_i)
-                || scratch.has_path_bidir(out_adj, in_adj, r_i, f_i)
-            {
+            if reach_cache.has_causal_path(out_adj, in_adj, f_i, r_i, query_mode) {
                 continue;
             }
-            let _ = try_cancel_bridge_pair(
+            let _ = try_cancel_bridge_pair_deferred(
                 arena,
                 f_idx,
                 r_idx,
                 BridgeCancellationMode::Bidirectional,
                 acc,
+                cleared_boundaries,
             )?;
         }
     }
@@ -672,14 +1020,19 @@ fn consolidate_bridge_group(
     };
 
     let mut merged = Vec::new();
-    for &cand in indices.iter().skip(1) {
+    let tail = indices.get(1..).unwrap_or_default();
+    let mut rep_cache = FixedRepIndependentCache::new();
+    for (pos, &cand) in tail.iter().enumerate() {
+        let remaining_after = tail.len().saturating_sub(pos.saturating_add(1));
         // Require identical receipt entitlements so merging never conflates distinct entitlement
         // classes or silently drops an entitlement attached to `cand`.
         let entitlements_compatible = match (arena.get(rep), arena.get(cand)) {
             (Some(r), Some(c)) => r.entitlements == c.entitlements,
             _ => false,
         };
-        if !entitlements_compatible || !state.can_contract_independent(rep, cand) {
+        if !entitlements_compatible
+            || !rep_cache.can_contract_independent(state, rep, cand, remaining_after)
+        {
             continue;
         }
         if let Some(node) = arena.get(cand)
@@ -695,7 +1048,9 @@ fn consolidate_bridge_group(
             total_min_dest = total_min_dest
                 .checked_add(min_dest_amount)
                 .ok_or(FlowGraphError::CapacityExceeded)?;
+            let cand_edges = state.incident_edges(cand);
             state.record_contraction(rep, cand);
+            rep_cache.on_contracted(cand_edges);
             merged.push(cand);
         }
     }
@@ -704,6 +1059,33 @@ fn consolidate_bridge_group(
         return Ok(false);
     }
 
+    apply_bridge_group_consolidation(
+        arena,
+        rep,
+        &merged,
+        total_amount,
+        total_min_dest,
+        all_replacements,
+        all_boundary_remaps,
+        acc,
+    );
+    Ok(true)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper committing consolidated bridge totals, boundaries, and resources"
+)]
+fn apply_bridge_group_consolidation(
+    arena: &mut FlowDagArena,
+    rep: GraphIdx,
+    merged: &[GraphIdx],
+    total_amount: u128,
+    total_min_dest: u128,
+    all_replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
+    all_boundary_remaps: &mut BTreeMap<BoundaryId, BoundaryId>,
+    acc: &mut OptimizationAccumulator,
+) {
     if let Some(rep_node) = arena.get_mut(rep)
         && let FlowNodePayload::BridgeLeg {
             amount,
@@ -718,7 +1100,7 @@ fn consolidate_bridge_group(
     let mut rep_boundary = arena.get(rep).and_then(|n| n.produced_boundary);
     let mut extra_required_boundaries: Vec<BoundaryId> = Vec::new();
     let mut extra_resources = Vec::new();
-    for dup in merged {
+    for &dup in merged {
         let dup_boundary = arena.get(dup).and_then(|n| n.produced_boundary);
         if let Some(dup_b) = dup_boundary {
             if let Some(rep_b) = rep_boundary {
@@ -756,7 +1138,6 @@ fn consolidate_bridge_group(
             }
         }
     }
-    Ok(true)
 }
 
 /// Applies all Pass 5A-3 consolidated boundary remaps in a single linear pass over the arena,
@@ -797,8 +1178,44 @@ fn remap_boundaries_batch(arena: &mut FlowDagArena, remaps: &BTreeMap<BoundaryId
     }
 }
 
+/// Clears all cancelled bridge `BoundaryId`s across `arena` in a single `O(V * log C)` pass,
+/// replacing `O(B * V)` per-cancellation rescans while preserving identical `required_boundaries`
+/// and `Availability::AfterReceipt` fallback semantics.
+fn clear_boundaries_batch(arena: &mut FlowDagArena, cleared: &mut Vec<BoundaryId>) {
+    if cleared.is_empty() {
+        return;
+    }
+    cleared.sort_unstable();
+    cleared.dedup();
+    let is_cleared = |b: BoundaryId| -> bool {
+        if let &[only] = cleared.as_slice() {
+            b == only
+        } else if cleared.len() <= 8 {
+            cleared.contains(&b)
+        } else {
+            cleared.binary_search(&b).is_ok()
+        }
+    };
+    for vertex in arena.vertices_mut() {
+        if !vertex.required_boundaries.is_empty() {
+            vertex.required_boundaries.retain(|b| !is_cleared(*b));
+        }
+        if let Availability::AfterReceipt(old_b) = vertex.availability
+            && is_cleared(old_b)
+        {
+            vertex.availability = vertex
+                .required_boundaries
+                .first()
+                .copied()
+                .map_or(Availability::InTx(BatchId(0)), Availability::AfterReceipt);
+        }
+    }
+    cleared.clear();
+}
+
 /// Rewrites every vertex referencing `old_boundary` either to `Some(new_boundary)` (on Pass 5A-3
 /// bridge consolidation) or removes it (`None`, when a cancelled bridge is satisfied locally).
+#[cfg(test)]
 fn remap_or_clear_boundary(
     arena: &mut FlowDagArena,
     old_boundary: BoundaryId,
@@ -2277,9 +2694,8 @@ fn materialize_bundles_and_boundaries(
     let mut pred_arena = PredBundleArena::new();
     let mut open_bundle_for_key: BTreeMap<BundleKey, u32> = BTreeMap::new();
     let mut bundle_members: Vec<(BundleKey, Vec<GraphIdx>)> = Vec::new();
-    let mut bundle_out_adj: Vec<SmallVec<[usize; 4]>> = Vec::new();
+    let mut bundle_dag = BundleDagBuilder::new();
     let mut pred_buf: SmallVec<[u32; 4]> = SmallVec::new();
-    let mut bundle_scratch = ReachabilityScratch::default();
 
     for &idx in topo {
         let Ok(u_i) = usize::try_from(idx.0) else {
@@ -2329,21 +2745,17 @@ fn materialize_bundles_and_boundaries(
             vertex.batch_id,
         );
 
-        let chosen_bundle = if let Some(&candidate_id) = open_bundle_for_key.get(&key)
-            && !would_bundle_merge_cycle(
-                &bundle_out_adj,
-                &mut bundle_scratch,
-                candidate_id,
-                pred_slice,
-            ) {
-            candidate_id
+        let (chosen_bundle, placement) = if let Some(&candidate_id) = open_bundle_for_key.get(&key)
+            && !bundle_dag.would_merge_cycle(candidate_id, pred_slice)
+        {
+            (candidate_id, BundlePlacement::Existing)
         } else {
             let new_id = u32::try_from(bundle_members.len())
                 .map_err(|_| FlowGraphError::CapacityExceeded)?;
             bundle_members.push((key, Vec::new()));
-            bundle_out_adj.push(SmallVec::new());
+            bundle_dag.push_bundle();
             open_bundle_for_key.insert(key, new_id);
-            new_id
+            (new_id, BundlePlacement::Fresh)
         };
 
         if let Some(slot) = node_to_bundle.get_mut(u_i) {
@@ -2354,19 +2766,10 @@ fn materialize_bundles_and_boundaries(
         {
             members.push(idx);
         }
-        for &pred_b in pred_slice {
-            if pred_b != chosen_bundle
-                && let (Ok(pb_i), Ok(cb_i)) =
-                    (usize::try_from(pred_b), usize::try_from(chosen_bundle))
-                && let Some(adj) = bundle_out_adj.get_mut(pb_i)
-                && !adj.contains(&cb_i)
-            {
-                adj.push(cb_i);
-            }
-        }
+        bundle_dag.link_predecessors(chosen_bundle, pred_slice, placement)?;
     }
 
-    verify_contracted_bundle_dag_acyclic(&bundle_out_adj)?;
+    verify_contracted_bundle_dag_acyclic(&bundle_dag.out_adj)?;
 
     let mat = build_bundle_outputs(arena, bundle_members)?;
     let boundaries = emit_async_boundaries(arena, active_bridges, &node_to_bundle, &mat.bundles);
@@ -2493,16 +2896,174 @@ fn emit_async_boundaries(
     boundaries
 }
 
-fn would_bundle_merge_cycle(
-    bundle_out_adj: &[SmallVec<[usize; 4]>],
-    scratch: &mut ReachabilityScratch,
-    candidate_bundle: u32,
-    pred_bundles: &[u32],
-) -> bool {
-    let Ok(start) = usize::try_from(candidate_bundle) else {
-        return true;
-    };
-    scratch.can_reach_any_other(bundle_out_adj, start, pred_bundles)
+const BUNDLE_EDGE_HUB_THRESHOLD: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundlePlacement {
+    Existing,
+    Fresh,
+}
+
+/// Incremental contracted bundle DAG maintaining strict topological levels (`levels[u] < levels[v]`
+/// for every edge `u -> v`) so cycle checks reject in `O(|preds|)` with zero BFS whenever
+/// `levels[candidate] >= max_{p != candidate} levels[p]`, plus lazy `O(1)` hub edge dedup.
+struct BundleDagBuilder {
+    out_adj: Vec<SmallVec<[usize; 4]>>,
+    levels: Vec<u32>,
+    hub_edges: HashMap<usize, HashSet<usize>>,
+    level_heap: BinaryHeap<Reverse<(u32, usize)>>,
+    scratch: ReachabilityScratch,
+}
+
+impl BundleDagBuilder {
+    fn new() -> Self {
+        Self {
+            out_adj: Vec::new(),
+            levels: Vec::new(),
+            hub_edges: HashMap::new(),
+            level_heap: BinaryHeap::new(),
+            scratch: ReachabilityScratch::default(),
+        }
+    }
+
+    fn push_bundle(&mut self) {
+        self.out_adj.push(SmallVec::new());
+        self.levels.push(0);
+    }
+
+    fn would_merge_cycle(&mut self, candidate_bundle: u32, pred_bundles: &[u32]) -> bool {
+        let Ok(start) = usize::try_from(candidate_bundle) else {
+            return true;
+        };
+        self.scratch
+            .can_reach_any_other_leveled(&self.out_adj, &self.levels, start, pred_bundles)
+    }
+
+    fn insert_edge(&mut self, from: usize, to: usize, placement: BundlePlacement) {
+        let Some(adj) = self.out_adj.get_mut(from) else {
+            return;
+        };
+        if !self.hub_edges.is_empty()
+            && let Some(set) = self.hub_edges.get_mut(&from)
+        {
+            if set.insert(to) {
+                adj.push(to);
+            }
+            return;
+        }
+        // A freshly created bundle `to` has never been a target of any edge before, and
+        // `pred_slice` is strictly deduplicated by `PredBundleArena::resolve_predecessors`.
+        if placement == BundlePlacement::Fresh {
+            if adj.last() != Some(&to) {
+                adj.push(to);
+            }
+            return;
+        }
+        if adj.len() >= BUNDLE_EDGE_HUB_THRESHOLD {
+            let mut set = HashSet::with_capacity(adj.len().saturating_mul(2));
+            for &nbr in adj.iter() {
+                set.insert(nbr);
+            }
+            if set.insert(to) {
+                adj.push(to);
+            }
+            self.hub_edges.insert(from, set);
+            return;
+        }
+        if !adj.contains(&to) {
+            adj.push(to);
+        }
+    }
+
+    fn link_predecessors(
+        &mut self,
+        chosen_bundle: u32,
+        pred_slice: &[u32],
+        placement: BundlePlacement,
+    ) -> Result<(), FlowGraphError> {
+        let Ok(cb_i) = usize::try_from(chosen_bundle) else {
+            return Ok(());
+        };
+        let mut max_other_pred_lvl: Option<u32> = None;
+        for &pred_b in pred_slice {
+            if pred_b != chosen_bundle
+                && let Ok(pb_i) = usize::try_from(pred_b)
+            {
+                if let Some(&p_lvl) = self.levels.get(pb_i) {
+                    max_other_pred_lvl =
+                        Some(max_other_pred_lvl.map_or(p_lvl, |cur| cur.max(p_lvl)));
+                }
+                self.insert_edge(pb_i, cb_i, placement);
+            }
+        }
+        if let Some(max_p_lvl) = max_other_pred_lvl {
+            let required_lvl = max_p_lvl
+                .checked_add(1)
+                .ok_or(FlowGraphError::CapacityExceeded)?;
+            if placement == BundlePlacement::Fresh {
+                if let Some(slot) = self.levels.get_mut(cb_i) {
+                    *slot = required_lvl;
+                }
+            } else if self.levels.get(cb_i).is_some_and(|&cur| cur < required_lvl) {
+                if let Some(slot) = self.levels.get_mut(cb_i) {
+                    *slot = required_lvl;
+                }
+                self.propagate_levels_from(cb_i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores strict `levels[u] < levels[v]` across descendants of `start` in exact ascending
+    /// pre-update topological order so every affected bundle is popped at most once.
+    fn propagate_levels_from(&mut self, start: usize) -> Result<(), FlowGraphError> {
+        let Some(&start_lvl) = self.levels.get(start) else {
+            return Ok(());
+        };
+        if self.out_adj.get(start).is_none_or(SmallVec::is_empty) {
+            return Ok(());
+        }
+        self.scratch.begin_marks(self.out_adj.len());
+        self.level_heap.clear();
+        let first_next = start_lvl
+            .checked_add(1)
+            .ok_or(FlowGraphError::CapacityExceeded)?;
+        if let Some(nbrs) = self.out_adj.get(start) {
+            for &w in nbrs {
+                if let Some(slot) = self.levels.get_mut(w)
+                    && *slot < first_next
+                {
+                    let old_w = *slot;
+                    *slot = first_next;
+                    if self.scratch.try_mark(w) {
+                        self.level_heap.push(Reverse((old_w, w)));
+                    }
+                }
+            }
+        }
+        while let Some(Reverse((_, u))) = self.level_heap.pop() {
+            let Some(&u_lvl) = self.levels.get(u) else {
+                continue;
+            };
+            let next_lvl = u_lvl
+                .checked_add(1)
+                .ok_or(FlowGraphError::CapacityExceeded)?;
+            if let Some(nbrs) = self.out_adj.get(u) {
+                for &v in nbrs {
+                    if let Some(slot) = self.levels.get_mut(v)
+                        && *slot < next_lvl
+                    {
+                        let old_v = *slot;
+                        *slot = next_lvl;
+                        if self.scratch.try_mark(v) {
+                            self.level_heap.push(Reverse((old_v, v)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn verify_contracted_bundle_dag_acyclic(
@@ -3104,13 +3665,15 @@ fn prepare_bridge_cancellation(
 }
 
 /// Verifies dual-chain conservation and destination-minimum preservation on BOTH chains (`M12`)
-/// via two independent `hpm_kernel::verify_netting_rewrite` proofs before mutating either leg.
-fn try_cancel_bridge_pair(
+/// via two independent `hpm_kernel::verify_netting_rewrite` proofs before mutating either leg,
+/// collecting any cleared boundary IDs into `cleared_boundaries` for batched `O(V)` clearing.
+fn try_cancel_bridge_pair_deferred(
     arena: &mut FlowDagArena,
     idx_a: GraphIdx,
     idx_b: GraphIdx,
     mode: BridgeCancellationMode,
     acc: &mut OptimizationAccumulator,
+    cleared_boundaries: &mut Vec<BoundaryId>,
 ) -> Result<Option<u128>, FlowGraphError> {
     let Some(prepared) = prepare_bridge_cancellation(arena, idx_a, idx_b, mode)? else {
         return Ok(None);
@@ -3121,8 +3684,22 @@ fn try_cancel_bridge_pair(
         acc.netted_flows.push(record);
     }
 
-    update_bridge_residual(arena, idx_a, prepared.rem_a, prepared.residual_floor_a, acc);
-    update_bridge_residual(arena, idx_b, prepared.rem_b, prepared.residual_floor_b, acc);
+    update_bridge_residual_deferred(
+        arena,
+        idx_a,
+        prepared.rem_a,
+        prepared.residual_floor_a,
+        acc,
+        cleared_boundaries,
+    );
+    update_bridge_residual_deferred(
+        arena,
+        idx_b,
+        prepared.rem_b,
+        prepared.residual_floor_b,
+        acc,
+        cleared_boundaries,
+    );
     Ok(Some(prepared.netted))
 }
 
@@ -3197,7 +3774,42 @@ fn build_and_verify_bridge_chain_witness(
 }
 
 /// Applies the kernel-verified residual source amount and recomputed `min_dest_amount` onto a bridge
+/// leg, marking fully cancelled legs `OptimizedAway` and recording any cleared boundary for batch
+/// removal.
+fn update_bridge_residual_deferred(
+    arena: &mut FlowDagArena,
+    idx: GraphIdx,
+    remaining: u128,
+    scaled_min_dest: u128,
+    acc: &mut OptimizationAccumulator,
+    cleared_boundaries: &mut Vec<BoundaryId>,
+) {
+    if let Some(node) = arena.get_mut(idx) {
+        if let FlowNodePayload::BridgeLeg {
+            amount,
+            min_dest_amount,
+            ..
+        } = &mut node.payload
+        {
+            *amount = remaining;
+            *min_dest_amount = scaled_min_dest;
+        }
+        if remaining == 0 {
+            node.state = NodeStateDto::OptimizedAway;
+            if let Some(old_b) = node.produced_boundary {
+                cleared_boundaries.push(old_b);
+            }
+            acc.eliminated_bridges_count = acc.eliminated_bridges_count.saturating_add(1);
+            acc.estimated_gas_saved_units = acc
+                .estimated_gas_saved_units
+                .saturating_add(GAS_SAVED_PER_ELIMINATED_BRIDGE);
+        }
+    }
+}
+
+/// Applies the kernel-verified residual source amount and recomputed `min_dest_amount` onto a bridge
 /// leg, marking fully cancelled legs `OptimizedAway`.
+#[cfg(test)]
 fn update_bridge_residual(
     arena: &mut FlowDagArena,
     idx: GraphIdx,
@@ -5963,6 +6575,512 @@ mod tests {
         assert!(
             total_surviving_bridges > 100,
             "fuzz suite must exercise surviving boundaries alongside cancellations (got {total_surviving_bridges})"
+        );
+    }
+
+    #[test]
+    fn intervening_write_tracker_matches_naive_oracle_on_dags_and_cycles() {
+        let mut rng_state: u64 = 0x5EED_5A11_C0DE_1234;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            rng_state
+        };
+
+        // Test 120 random graphs: first 60 DAGs, next 60 arbitrary directed graphs WITH cycles
+        // (including `b1 -> b2 -> b1 -> b2` pure cycles and multi-writer convergence).
+        for case in 0u32..120 {
+            let allow_cycles = case >= 60;
+            let n = 12usize;
+            let mut arena = FlowDagArena::new();
+            for i in 0..n {
+                let kind = if (next_u64() % 3) == 0 {
+                    FlowNodeKind::CompilePure
+                } else {
+                    FlowNodeKind::Deposit
+                };
+                let state = if (next_u64() % 5) == 0 {
+                    NodeStateDto::OptimizedAway
+                } else {
+                    NodeStateDto::Ready
+                };
+                let _ = arena.push_vertex(crate::dag::FlowVertex {
+                    idx: GraphIdx(0),
+                    label: format!("n_{i}"),
+                    kind,
+                    chain: Chain::Base,
+                    position_id: None,
+                    pool_id: None,
+                    target: ExecutionTarget::Weiroll,
+                    sender: Address::ZERO,
+                    executor: Address::ZERO,
+                    wave: 0,
+                    batch_id: None,
+                    bundle_id: None,
+                    produced_boundary: None,
+                    required_boundaries: SmallVec::new(),
+                    stage: hpm_domain::Stage::Transaction,
+                    availability: Availability::Const,
+                    state,
+                    custody: None,
+                    resources: SmallVec::new(),
+                    entitlements: SmallVec::new(),
+                    token_in: SmallVec::new(),
+                    token_out: SmallVec::new(),
+                    min_amount_out: None,
+                    makina_lock: MakinaLockStatus::Unlocked,
+                    pre_async_safety: PreAsyncSafetyFlags::default(),
+                    payload: FlowNodePayload::Generic,
+                    source_span: None,
+                });
+            }
+            for u in 0..n {
+                for v in 0..n {
+                    if u == v || (!allow_cycles && v <= u) {
+                        continue;
+                    }
+                    if (next_u64() % 5) == 0 {
+                        let _ = arena.push_edge(crate::dag::FlowGraphEdge {
+                            from: GraphIdx(u32::try_from(u).expect("u32")),
+                            to: GraphIdx(u32::try_from(v).expect("u32")),
+                            kind: DependencyKind::TokenFlow,
+                            asset: None,
+                            amount_raw: None,
+                            base_value_raw: None,
+                        });
+                    }
+                }
+            }
+
+            let out_adj = arena.build_out_adjacency();
+            let in_adj = arena.build_in_adjacency();
+            let mut oracle = ReachabilityScratch::with_nodes(n);
+            let mut bfs = RoundTripBfsScratch::with_nodes(n);
+            let mut tracker = InterveningWriteTracker::with_nodes(n);
+            let tag = NonZeroU32::new(1).expect("nz");
+            let buckets = vec![Some(tag); n];
+
+            for b1_i in 0..n {
+                bfs.collect_reachable_targets(&arena, &out_adj, &buckets, b1_i, tag);
+                tracker.compute(&arena, &out_adj, &bfs.reachable_writes);
+                for &b2 in &bfs.targets {
+                    let b2_i = usize::try_from(b2.0).expect("usize");
+                    let want = oracle.has_intervening_write(&arena, &out_adj, &in_adj, b1_i, b2_i);
+                    let got_multi = tracker.has_intervening_write(b2_i);
+                    assert_eq!(
+                        got_multi, want,
+                        "case={case} allow_cycles={allow_cycles} b1={b1_i} b2={b2_i}: multi-target tracker mismatch"
+                    );
+                    let got_single =
+                        bfs.has_intervening_write_single(&arena, &in_adj, &mut tracker, b1_i, b2_i);
+                    assert_eq!(
+                        got_single, want,
+                        "case={case} allow_cycles={allow_cycles} b1={b1_i} b2={b2_i}: single-target check mismatch"
+                    );
+                    // Recompute multi-target tracker because single-target check shares its epoch array.
+                    tracker.compute(&arena, &out_adj, &bfs.reachable_writes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_dag_builder_levels_match_naive_reachability_and_hub_dedup() {
+        let mut rng_state: u64 = 0xB00D_1E55_CAFE_9999;
+        let mut next_usize = |bound: usize| -> usize {
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from((rng_state >> 17) % u64::try_from(bound.max(1)).unwrap_or(1))
+                .unwrap_or(0)
+        };
+
+        for trial in 0..40 {
+            let mut builder = BundleDagBuilder::new();
+            let mut oracle_scratch = ReachabilityScratch::default();
+            let mut bundle_count: u32 = 0;
+
+            // Exercise hub threshold (> 32 edges from bundle 0) plus deep level cascades.
+            let steps = if trial == 0 { 96 } else { 48 };
+            for step in 0..steps {
+                let mut preds: Vec<u32> = Vec::new();
+                if bundle_count > 0 {
+                    let pred_n = if trial == 0 && step < 45 {
+                        1
+                    } else {
+                        next_usize(4)
+                    };
+                    for _ in 0..pred_n {
+                        let p = if trial == 0 && step < 45 {
+                            0
+                        } else {
+                            u32::try_from(next_usize(usize::try_from(bundle_count).unwrap_or(1)))
+                                .unwrap_or(0)
+                        };
+                        if !preds.contains(&p) {
+                            preds.push(p);
+                        }
+                    }
+                }
+
+                let try_existing =
+                    bundle_count > 0 && (trial > 0 || step >= 45) && next_usize(3) != 0;
+                if try_existing {
+                    let cand =
+                        u32::try_from(next_usize(usize::try_from(bundle_count).unwrap_or(1)))
+                            .unwrap_or(0);
+                    let want_cycle = oracle_scratch.can_reach_any_other(
+                        &builder.out_adj,
+                        usize::try_from(cand).unwrap_or(0),
+                        &preds,
+                    );
+                    let got_cycle = builder.would_merge_cycle(cand, &preds);
+                    assert_eq!(
+                        got_cycle, want_cycle,
+                        "trial={trial} step={step} cand={cand} preds={preds:?}: cycle check mismatch"
+                    );
+                    if got_cycle {
+                        builder.push_bundle();
+                        let new_id = bundle_count;
+                        bundle_count = bundle_count.saturating_add(1);
+                        builder
+                            .link_predecessors(new_id, &preds, BundlePlacement::Fresh)
+                            .expect("fresh link succeeds");
+                    } else {
+                        builder
+                            .link_predecessors(cand, &preds, BundlePlacement::Existing)
+                            .expect("existing link succeeds");
+                    }
+                } else {
+                    builder.push_bundle();
+                    let new_id = bundle_count;
+                    bundle_count = bundle_count.saturating_add(1);
+                    builder
+                        .link_predecessors(new_id, &preds, BundlePlacement::Fresh)
+                        .expect("fresh link succeeds");
+                }
+
+                // Invariant: strict topological level monotonicity and duplicate-free adjacency
+                // across EVERY edge in `out_adj`.
+                for (u, nbrs) in builder.out_adj.iter().enumerate() {
+                    let u_lvl = builder.levels.get(u).copied().unwrap_or(0);
+                    let unique: HashSet<usize> = nbrs.iter().copied().collect();
+                    assert_eq!(
+                        unique.len(),
+                        nbrs.len(),
+                        "trial={trial} step={step}: duplicate edge in out_adj[{u}]"
+                    );
+                    for &v in nbrs {
+                        let v_lvl = builder.levels.get(v).copied().unwrap_or(0);
+                        assert!(
+                            u_lvl < v_lvl,
+                            "trial={trial} step={step}: violated strict level invariant {u}({u_lvl}) -> {v}({v_lvl})"
+                        );
+                    }
+                }
+            }
+            verify_contracted_bundle_dag_acyclic(&builder.out_adj).expect("bundle DAG acyclic");
+        }
+    }
+
+    #[test]
+    fn clear_boundaries_batch_matches_sequential_clear_across_all_sizes() {
+        for cleared_count in [0usize, 1, 2, 5, 8, 9, 24] {
+            let mut base_arena = FlowDagArena::new();
+            for v_idx in 0u32..40 {
+                let mut reqs = SmallVec::new();
+                for k in 0u32..4 {
+                    reqs.push(BoundaryId((v_idx.wrapping_mul(3).wrapping_add(k)) % 30));
+                }
+                let avail = if v_idx % 3 == 0 {
+                    Availability::AfterReceipt(BoundaryId(v_idx % 30))
+                } else {
+                    Availability::InTx(BatchId(v_idx % 5))
+                };
+                let _ = base_arena.push_vertex(crate::dag::FlowVertex {
+                    idx: GraphIdx(0),
+                    label: format!("v_{v_idx}"),
+                    kind: FlowNodeKind::Deposit,
+                    chain: Chain::Base,
+                    position_id: None,
+                    pool_id: None,
+                    target: ExecutionTarget::Weiroll,
+                    sender: Address::ZERO,
+                    executor: Address::ZERO,
+                    wave: 0,
+                    batch_id: None,
+                    bundle_id: None,
+                    produced_boundary: None,
+                    required_boundaries: reqs,
+                    stage: hpm_domain::Stage::Transaction,
+                    availability: avail,
+                    state: NodeStateDto::Ready,
+                    custody: None,
+                    resources: SmallVec::new(),
+                    entitlements: SmallVec::new(),
+                    token_in: SmallVec::new(),
+                    token_out: SmallVec::new(),
+                    min_amount_out: None,
+                    makina_lock: MakinaLockStatus::Unlocked,
+                    pre_async_safety: PreAsyncSafetyFlags::default(),
+                    payload: FlowNodePayload::Generic,
+                    source_span: None,
+                });
+            }
+
+            let cleared: Vec<BoundaryId> = (0..cleared_count)
+                .map(|i| BoundaryId(u32::try_from((i * 7) % 30).unwrap_or(0)))
+                .collect();
+
+            let mut seq_arena = base_arena.clone();
+            for &b in &cleared {
+                remap_or_clear_boundary(&mut seq_arena, b, None);
+            }
+
+            let mut batch_arena = base_arena;
+            let mut batch_list = cleared;
+            clear_boundaries_batch(&mut batch_arena, &mut batch_list);
+
+            assert_eq!(batch_list, Vec::<BoundaryId>::new());
+            assert_eq!(
+                batch_arena, seq_arena,
+                "clear_boundaries_batch diverged from sequential clear at len={cleared_count}"
+            );
+        }
+    }
+
+    fn make_unlock_test_bridge(
+        label: &str,
+        owner: Address,
+        src: Chain,
+        dst: Chain,
+        ain: AssetId,
+        aout: AssetId,
+        amt: u128,
+    ) -> crate::dag::FlowVertex {
+        crate::dag::FlowVertex {
+            idx: GraphIdx(0),
+            label: label.to_owned(),
+            kind: FlowNodeKind::Bridge,
+            chain: src,
+            position_id: PositionId::new(label).ok(),
+            pool_id: None,
+            target: ExecutionTarget::Weiroll,
+            sender: owner,
+            executor: owner,
+            wave: 0,
+            batch_id: None,
+            bundle_id: None,
+            produced_boundary: None,
+            required_boundaries: SmallVec::new(),
+            stage: hpm_domain::Stage::Transaction,
+            availability: Availability::InTx(BatchId(0)),
+            state: NodeStateDto::Ready,
+            custody: Some(hpm_execution_ir::CustodyDomain {
+                chain: src,
+                owner,
+                scope_tag: "treasury".to_owned(),
+            }),
+            resources: SmallVec::new(),
+            entitlements: SmallVec::new(),
+            token_in: SmallVec::new(),
+            token_out: SmallVec::new(),
+            min_amount_out: None,
+            makina_lock: MakinaLockStatus::Unlocked,
+            pre_async_safety: PreAsyncSafetyFlags::default(),
+            payload: FlowNodePayload::BridgeLeg {
+                protocol: ProtocolId::AcrossV3,
+                source_chain: src,
+                dest_chain: dst,
+                asset_family: "WETH".to_owned(),
+                asset_in: ain,
+                asset_out: aout,
+                amount: amt,
+                amount_resolution: AmountResolution::Resolved,
+                min_dest_amount: amt.saturating_sub(1),
+                expected_p50_secs: 30,
+                expected_p95_secs: 120,
+                intermediate_yield: IntermediateYieldRequirement::None,
+            },
+            source_span: None,
+        }
+    }
+
+    #[test]
+    fn pass5_roundtrip_mid_loop_unlock_and_chained_consolidation_match_reference() {
+        // Explicit test for `tracker_ready = false` invalidation:
+        // b1 (amount=200) -> b2 (amount=100, reciprocal) -> b3 (amount=100, reciprocal).
+        // Initially `b2` is an active write between `b1` and `b3`. Once `b1` fully cancels `b2`,
+        // `b2` becomes `OptimizedAway` (inactive), so `b3` MUST be unlocked and cancelled against
+        // `b1`'s remaining 100 — matching `run_pass5_reference` bit-for-bit!
+        let eth_weth = AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0xAA));
+        let base_weth = AssetId::erc20(Chain::Base, Address::repeat_byte(0xBB));
+        let owner = Address::repeat_byte(0x11);
+
+        let mut arena = FlowDagArena::new();
+        let b1 = arena
+            .push_vertex(make_unlock_test_bridge(
+                "b1",
+                owner,
+                Chain::EthereumMainnet,
+                Chain::Base,
+                eth_weth,
+                base_weth,
+                200,
+            ))
+            .expect("push b1");
+        let b2 = arena
+            .push_vertex(make_unlock_test_bridge(
+                "b2",
+                owner,
+                Chain::Base,
+                Chain::EthereumMainnet,
+                base_weth,
+                eth_weth,
+                100,
+            ))
+            .expect("push b2");
+        let b3 = arena
+            .push_vertex(make_unlock_test_bridge(
+                "b3",
+                owner,
+                Chain::Base,
+                Chain::EthereumMainnet,
+                base_weth,
+                eth_weth,
+                100,
+            ))
+            .expect("push b3");
+        push_test_edge(&mut arena, b1, b2);
+        push_test_edge(&mut arena, b2, b3);
+
+        let cfg = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        let mut opt_arena = arena.clone();
+        let mut opt_acc = OptimizationAccumulator::default();
+        let opt_topo =
+            run_pass5_cross_chain(&mut opt_arena, &cfg, &mut opt_acc).expect("opt pass5");
+
+        let mut ref_arena = arena;
+        let mut ref_acc = OptimizationAccumulator::default();
+        let ref_topo = run_pass5_reference(&mut ref_arena, &cfg, &mut ref_acc).expect("ref pass5");
+
+        assert_eq!(opt_topo, ref_topo);
+        assert_eq!(opt_acc, ref_acc);
+        assert_eq!(opt_arena, ref_arena);
+        assert_eq!(
+            opt_acc.eliminated_bridges_count, 3,
+            "cancelling b2 must unlock and cancel b3, eliminating all 3 legs"
+        );
+    }
+
+    #[test]
+    fn pass5_sole_next_unblocked_no_cancel_does_not_skip_sibling_and_5a3_cache_matches_ref() {
+        // Two in-degree-0 sources `s1` and `s2` share sole_next `t` (reciprocal target).
+        // `s1` has amount=100, min_dest=20 (fee=80); `t` has amount=50, min_dest=49 (fee=1).
+        // Cancelling 50 leaves rem_s1=50 < fee=80 -> residual floor fails -> `UnblockedNoCancel`.
+        // `s2` has amount=100, min_dest=99 (fee=1) -> MUST NOT be skipped by `blocked_sole_next`
+        // and MUST cancel against `t` identically to `run_pass5_reference`!
+        let eth_weth = AssetId::erc20(Chain::EthereumMainnet, Address::repeat_byte(0xAA));
+        let base_weth = AssetId::erc20(Chain::Base, Address::repeat_byte(0xBB));
+        let owner = Address::repeat_byte(0x11);
+
+        let mut arena = FlowDagArena::new();
+        let mut s1_v = make_unlock_test_bridge(
+            "s1",
+            owner,
+            Chain::EthereumMainnet,
+            Chain::Base,
+            eth_weth,
+            base_weth,
+            100,
+        );
+        if let FlowNodePayload::BridgeLeg {
+            min_dest_amount, ..
+        } = &mut s1_v.payload
+        {
+            *min_dest_amount = 20;
+        }
+        let s1 = arena.push_vertex(s1_v).expect("push s1");
+        let s2 = arena
+            .push_vertex(make_unlock_test_bridge(
+                "s2",
+                owner,
+                Chain::EthereumMainnet,
+                Chain::Base,
+                eth_weth,
+                base_weth,
+                100,
+            ))
+            .expect("push s2");
+        let t = arena
+            .push_vertex(make_unlock_test_bridge(
+                "t",
+                owner,
+                Chain::Base,
+                Chain::EthereumMainnet,
+                base_weth,
+                eth_weth,
+                50,
+            ))
+            .expect("push t");
+        push_test_edge(&mut arena, s1, t);
+        push_test_edge(&mut arena, s2, t);
+
+        // Also attach a chain of 5 same-direction bridges (triggers `FixedRepIndependentCache`
+        // after 2 consecutive causal failures) plus an independent 6th bridge that MUST still
+        // consolidate with the representative.
+        let mut prev = None;
+        for k in 0u32..5 {
+            let b = arena
+                .push_vertex(make_unlock_test_bridge(
+                    &format!("c_{k}"),
+                    owner,
+                    Chain::ArbitrumOne,
+                    Chain::Optimism,
+                    eth_weth,
+                    base_weth,
+                    10,
+                ))
+                .expect("push c_k");
+            if let Some(p) = prev {
+                push_test_edge(&mut arena, p, b);
+            }
+            prev = Some(b);
+        }
+        let _indep = arena
+            .push_vertex(make_unlock_test_bridge(
+                "c_indep",
+                owner,
+                Chain::ArbitrumOne,
+                Chain::Optimism,
+                eth_weth,
+                base_weth,
+                10,
+            ))
+            .expect("push indep");
+
+        let cfg = FlowPlannerConfig::new(AssetId::native(Chain::Base));
+        let mut opt_arena = arena.clone();
+        let mut opt_acc = OptimizationAccumulator::default();
+        let opt_topo =
+            run_pass5_cross_chain(&mut opt_arena, &cfg, &mut opt_acc).expect("opt pass5");
+
+        let mut ref_arena = arena;
+        let mut ref_acc = OptimizationAccumulator::default();
+        let ref_topo = run_pass5_reference(&mut ref_arena, &cfg, &mut ref_acc).expect("ref pass5");
+
+        assert_eq!(opt_topo, ref_topo);
+        assert_eq!(opt_acc, ref_acc);
+        assert_eq!(opt_arena, ref_arena);
+        assert_eq!(
+            opt_arena.get(t).map(|v| v.state),
+            Some(NodeStateDto::OptimizedAway),
+            "s2 must not be skipped after s1's UnblockedNoCancel and must cancel t"
+        );
+        assert_eq!(
+            opt_acc.eliminated_bridges_count, 3,
+            "s2 cancels t (1), s2 consolidates into s1 (1), and c_indep consolidates into c_0 (1)"
         );
     }
 }

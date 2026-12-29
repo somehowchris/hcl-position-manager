@@ -1962,6 +1962,7 @@ impl ReachabilityScratch {
 
     /// Zero-allocation reachability query checking whether `start` can reach ANY target in
     /// `targets` (ignoring `start` itself) over `adj`.
+    #[cfg(test)]
     pub(crate) fn can_reach_any_other(
         &mut self,
         adj: &[SmallVec<[usize; 4]>],
@@ -2013,8 +2014,89 @@ impl ReachabilityScratch {
         false
     }
 
+    /// Level-pruned zero-allocation reachability query checking whether `start` can reach ANY
+    /// target `t != start` in `targets` over an acyclic `adj` whose strict topological levels
+    /// satisfy `levels[u] < levels[v]` for every edge `u -> v`.
+    ///
+    /// Returns `false` in `O(|targets|)` with zero BFS whenever `levels[start] >= max_{t != start} levels[t]`.
+    pub(crate) fn can_reach_any_other_leveled(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        levels: &[u32],
+        start: usize,
+        targets: &[u32],
+    ) -> bool {
+        if start >= adj.len() {
+            return true;
+        }
+        let Some(&start_lvl) = levels.get(start) else {
+            return true;
+        };
+        if adj.get(start).is_none_or(SmallVec::is_empty) {
+            return false;
+        }
+
+        let mut max_target_lvl = 0u32;
+        let mut any_higher = false;
+        for &t in targets {
+            if let Ok(t_i) = usize::try_from(t)
+                && t_i != start
+                && let Some(&t_lvl) = levels.get(t_i)
+                && t_lvl > start_lvl
+            {
+                max_target_lvl = max_target_lvl.max(t_lvl);
+                any_higher = true;
+            }
+        }
+        if !any_higher {
+            return false;
+        }
+
+        self.ensure_capacity(adj.len());
+        self.next_aux_epoch();
+        for &t in targets {
+            if let Ok(t_i) = usize::try_from(t)
+                && t_i != start
+                && levels.get(t_i).is_some_and(|&lvl| lvl > start_lvl)
+                && let Some(slot) = self.aux_stamps.get_mut(t_i)
+            {
+                *slot = self.aux_epoch;
+            }
+        }
+        self.next_epoch();
+        self.queue.clear();
+        if let Some(s) = self.stamps.get_mut(start) {
+            *s = self.epoch;
+        }
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(nbrs) = adj.get(u) {
+                for &v in nbrs {
+                    let Some(&v_lvl) = levels.get(v) else {
+                        continue;
+                    };
+                    if v_lvl > max_target_lvl {
+                        continue;
+                    }
+                    if self.aux_stamps.get(v).copied() == Some(self.aux_epoch) {
+                        return true;
+                    }
+                    if v_lvl < max_target_lvl
+                        && let Some(stamp) = self.stamps.get_mut(v)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(v);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Zero-allocation check whether ANY active `OnchainWrite` vertex lies strictly on a directed
     /// path between `start` and `end`.
+    #[cfg(test)]
     pub(crate) fn has_intervening_write(
         &mut self,
         arena: &FlowDagArena,

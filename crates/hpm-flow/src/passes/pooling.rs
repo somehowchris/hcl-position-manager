@@ -379,6 +379,32 @@ impl ContractionState {
         !blocked_upstream && !blocked_downstream
     }
 
+    /// Marks full backward (`stamps`) and forward (`aux_stamps`) reachability sets for a fixed
+    /// representative `rep`, turning subsequent `can_contract_independent(rep, cand)` queries into
+    /// `O(1)` lookups until `rep`'s adjacency mutates.
+    fn mark_fixed_rep_independent(&mut self, rep: GraphIdx) -> FixedRepMarks {
+        let Ok(rep_i) = usize::try_from(rep.0) else {
+            return FixedRepMarks {
+                bwd: DirMarkState::Empty,
+                fwd: DirMarkState::Empty,
+            };
+        };
+        let bwd = if self.in_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
+            DirMarkState::Empty
+        } else {
+            self.scratch.mark_reachable(self.in_adj.as_slice(), rep_i);
+            DirMarkState::Marked
+        };
+        let fwd = if self.out_adj.get(rep_i).is_none_or(SmallVec::is_empty) {
+            DirMarkState::Empty
+        } else {
+            self.scratch
+                .mark_reachable_aux(self.out_adj.as_slice(), rep_i);
+            DirMarkState::Marked
+        };
+        FixedRepMarks { bwd, fwd }
+    }
+
     /// Applies the edge contraction `cand -> rep` to the live adjacency lists so all subsequent
     /// candidate merges see the contracted graph immediately.
     ///
@@ -510,6 +536,57 @@ impl FixedRepCache {
                 consecutive_failures: 0,
             };
         }
+    }
+}
+
+/// Adaptive full-reachability counterpart to [`FixedRepCache`] for Pass 5A-3
+/// [`ContractionState::can_contract_independent`] sweeps across large causally-ordered groups.
+#[derive(Clone, Copy)]
+pub(crate) struct FixedRepIndependentCache {
+    inner: FixedRepCache,
+}
+
+impl FixedRepIndependentCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: FixedRepCache::new(),
+        }
+    }
+
+    pub(crate) fn can_contract_independent(
+        &mut self,
+        state: &mut ContractionState,
+        rep: GraphIdx,
+        cand: GraphIdx,
+        remaining_after: usize,
+    ) -> bool {
+        match self.inner {
+            FixedRepCache::Cached(marks) => state.can_contract_with_marked_rep(rep, cand, marks),
+            FixedRepCache::Uncached {
+                consecutive_failures,
+            } => {
+                if state.can_contract_independent(rep, cand) {
+                    self.inner = FixedRepCache::Uncached {
+                        consecutive_failures: 0,
+                    };
+                    true
+                } else {
+                    let next_fails = consecutive_failures.saturating_add(1);
+                    if next_fails >= 2 && remaining_after > 0 {
+                        self.inner = FixedRepCache::Cached(state.mark_fixed_rep_independent(rep));
+                    } else {
+                        self.inner = FixedRepCache::Uncached {
+                            consecutive_failures: next_fails,
+                        };
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_contracted(&mut self, cand_edges: IncidentEdges) {
+        self.inner.on_contracted(cand_edges);
     }
 }
 
