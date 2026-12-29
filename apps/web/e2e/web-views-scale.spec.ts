@@ -257,6 +257,55 @@ test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bur
   expect(burstFetches).toBeLessThanOrEqual(2);
 });
 
+test("Fleet query edits release pinned SSE ranks even when the same rows still match", async ({ page }) => {
+  await page.addInitScript(() => {
+    class PortfolioStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("update-fleet", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: PortfolioStream });
+  });
+  await installFixtureRoutes(page, { positionsKind: "strata" });
+  await page.goto("/fleet", { waitUntil: "domcontentloaded" });
+  await page.locator('[data-app-ready="true"]').waitFor();
+
+  const search = page.getByTestId("fleet-search-input");
+  const grid = page.getByTestId("fleet-virtual-list");
+  const first = grid.getByRole("row").nth(1);
+  await search.fill("chain:bas");
+  await expect(first).toContainText("Pendle");
+  await grid.press("End");
+  await expect(grid.getByRole("row", { selected: true })).toContainText("Aave");
+
+  const updated = buildStrataPositionsFixture();
+  const { positions } = updated.portfolio as { positions: { dual_valuation: JsonRecord }[] };
+  Object.assign(positions[1]!.dual_valuation, {
+    swap_realizable_base: "70000000000",
+    onchain_mark_base: "70100000000",
+  });
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: updated }));
+  await page.evaluate(() => window.dispatchEvent(new Event("update-fleet")));
+  await expect(page.getByTestId("fleet-pending-moves")).toContainText("2 moves pending");
+  await expect(first).toContainText("Pendle");
+  await expect(grid.getByRole("row", { selected: true })).toContainText("70,000.00");
+
+  await search.fill("chain:base");
+  await expect(page.getByTestId("fleet-pending-moves")).toHaveCount(0);
+  await expect(first).toContainText("Aave");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await search.fill("protocol:pendle");
+  await expect(first).toContainText("Pendle");
+  await grid.getByRole("button", { name: "Position" }).click();
+  await search.clear();
+  await expect(first).toContainText("Pendle");
+  await expect(grid.getByRole("row", { selected: true })).toContainText("Aave");
+});
+
 test("History virtualized lots measure multi-line rows on narrow screens and re-measure on resize", async ({
   page,
 }) => {
