@@ -1,0 +1,868 @@
+//! What the `_retrying` reads take for an answer, how long they repeat what is not one, and when
+//! they ask for less at once.
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a malformed request or fixture in the loopback node should abort the test"
+)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use alloy_primitives::{Address, B256, U256, hex};
+use alloy_sol_types::SolCall;
+use bytes::Bytes;
+use hpm_domain::{Chain, UnavailableReason};
+use hpm_rpc::multicall::{MulticallRequest, Result3, aggregate3Call};
+use hpm_rpc::{
+    ErpcClient, ErpcConfig, ErpcEndpointPolicy, KnownReplies, LogScanRequest, PathValidationMode,
+    RpcError, SnapshotHeader,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+
+const CHAIN: Chain = Chain::Base;
+const SHORT: Duration = Duration::from_millis(600);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reply {
+    /// The correct result.
+    Good,
+    /// A JSON-RPC error with HTTP status 200.
+    Rpc(i64, &'static str),
+    /// Missing state as the most frequent error of the upstreams in this tally by eRPC.
+    MissingState(&'static str),
+    /// A JSON-RPC error with another HTTP status.
+    HttpRpc(u16, i64, &'static str),
+    /// As [`Self::Rpc`], with this `data`.
+    RpcData(i64, &'static str, &'static str),
+    /// This HTTP status, header line and body. The body is cut off if the header promises more.
+    Raw(u16, &'static str, &'static str),
+    /// This text as the result.
+    Output(&'static str),
+    /// An aggregate whose calls return this many bytes each.
+    Lengths(&'static [usize]),
+    /// The correct result after a delay.
+    Slow(Duration),
+}
+
+/// The replies to the first state reads, and the reply to all later ones.
+#[derive(Clone, Copy, Debug)]
+struct Script(&'static [Reply], Reply);
+
+/// Replies to state reads as the script says. Headers are always served, with `live` as their hash.
+struct Node {
+    script: Script,
+    live: B256,
+    /// Reply to every `eth_getCode`.
+    code: Reply,
+    /// Reply to every `eth_getBalance`, unless the script is for that method.
+    balance: Option<Reply>,
+    reads: AtomicUsize,
+    /// Requests that `code` or `balance` replied to.
+    checks: AtomicUsize,
+    /// Calls in each aggregate, in order of arrival.
+    batches: Mutex<Vec<usize>>,
+}
+
+/// An aggregate whose calls succeed and return this many bytes each.
+fn aggregate(lengths: &[usize]) -> Value {
+    let word = U256::from(5).to_be_bytes::<32>();
+    let results: Vec<Result3> = lengths
+        .iter()
+        .map(|&length| Result3 {
+            success: true,
+            returnData: word.repeat(8)[..length].to_vec().into(),
+        })
+        .collect();
+    json!(hex::encode_prefixed(aggregate3Call::abi_encode_returns(
+        &results
+    )))
+}
+
+fn header_json(hash: B256) -> Value {
+    json!({
+        "number": "0x7", "hash": hash, "parentHash": B256::ZERO, "nonce": "0x0000000000000000",
+        "sha3Uncles": B256::ZERO, "logsBloom": format!("0x{}", "00".repeat(256)),
+        "transactionsRoot": B256::ZERO, "stateRoot": B256::ZERO, "receiptsRoot": B256::ZERO,
+        "miner": Address::ZERO, "mixHash": B256::ZERO, "difficulty": "0x0", "extraData": "0x",
+        "gasLimit": "0x1c9c380", "gasUsed": "0x0", "timestamp": "0x7", "baseFeePerGas": "0x0",
+        "transactions": [], "uncles": [],
+    })
+}
+
+const fn header() -> SnapshotHeader {
+    SnapshotHeader {
+        chain: CHAIN,
+        block_number: 7,
+        block_hash: B256::repeat_byte(7),
+        parent_hash: B256::ZERO,
+        state_root: B256::ZERO,
+        timestamp: 7,
+        base_fee_per_gas: 0,
+        excess_blob_gas: None,
+        prevrandao: None,
+    }
+}
+
+const NO_CODE: Reply = Reply::Output("0x");
+const CODE: Reply = Reply::Output("0x6001");
+const PRUNED: &str = "missing trie node 0b1e (path ) state 0xab is not available";
+
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            script: Script(&[], Reply::Good),
+            live: header().block_hash,
+            code: NO_CODE,
+            balance: None,
+            reads: AtomicUsize::new(0),
+            checks: AtomicUsize::new(0),
+            batches: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Node {
+    async fn respond(&self, request: &Value) -> (u16, Value) {
+        if let Some(batch) = request.as_array() {
+            // The script refuses or serves a batch of log reads as a whole.
+            let read = self.reads.fetch_add(1, Ordering::SeqCst);
+            let reply = self.script.0.get(read).copied().unwrap_or(self.script.1);
+            if let Reply::HttpRpc(status, code, message) = reply {
+                return (status, json!({"error": {"code": code, "message": message}}));
+            }
+            let served = batch
+                .iter()
+                .map(|one| json!({"jsonrpc": "2.0", "id": one["id"], "result": []}));
+            return (200, served.collect());
+        }
+        let id = &request["id"];
+        let good = |result: Value| (200, json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        let failed = |status, code: i64, message: &str| {
+            let error = json!({"code": code, "message": message});
+            (status, json!({"jsonrpc": "2.0", "id": id, "error": error}))
+        };
+        if request["method"] == "eth_getBlockByNumber" {
+            return good(header_json(self.live));
+        }
+        let output = if request["method"] == "eth_getLogs" {
+            json!([])
+        } else if request["method"] == "eth_call" {
+            let input = request["params"][0]["input"].as_str().unwrap();
+            let asked = aggregate3Call::abi_decode(&hex::decode(input).unwrap()).unwrap();
+            self.batches.lock().await.push(asked.calls.len());
+            aggregate(&vec![32; asked.calls.len()])
+        } else {
+            json!("0x5")
+        };
+        let check = match request["method"].as_str() {
+            Some("eth_getCode") => Some(self.code),
+            Some("eth_getBalance") => self.balance,
+            _ => None,
+        };
+        let counter = check.map_or(&self.reads, |_| &self.checks);
+        let read = counter.fetch_add(1, Ordering::SeqCst);
+        let scripted = || self.script.0.get(read).copied().unwrap_or(self.script.1);
+        let reply = check.unwrap_or_else(scripted);
+        match reply {
+            Reply::RpcData(code, message, data) => {
+                let error = json!({"code": code, "message": message, "data": data});
+                (200, json!({"jsonrpc": "2.0", "id": id, "error": error}))
+            }
+            Reply::Lengths(lengths) => good(aggregate(lengths)),
+            Reply::Good => good(output),
+            Reply::Rpc(code, message) => failed(200, code, message),
+            Reply::MissingState(tally) => {
+                let data = json!({
+                    "code": "ErrUpstreamsExhausted",
+                    "message": format!("all upstream attempts failed ({tally})"),
+                });
+                let message = "missing trie node 0b1e (path ) state is not available";
+                let error = json!({"code": -32014, "message": message, "data": data});
+                (200, json!({"jsonrpc": "2.0", "id": id, "error": error}))
+            }
+            Reply::HttpRpc(status, code, message) => failed(status, code, message),
+            // `serve` sends a raw reply itself, since it need not be JSON.
+            Reply::Raw(_, _, text) | Reply::Output(text) => good(json!(text)),
+            Reply::Slow(delay) => {
+                tokio::time::sleep(delay).await;
+                good(output)
+            }
+        }
+    }
+
+    async fn serve(self: Arc<Self>, stream: TcpStream) -> std::io::Result<()> {
+        let mut stream = BufReader::new(stream);
+        loop {
+            let mut length = 0_usize;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await? == 0 {
+                    return Ok(());
+                }
+                let line = line.trim().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0_u8; length];
+            let _ = stream.read_exact(&mut body).await?;
+            let request: Value = serde_json::from_slice(&body)?;
+            let read = self.reads.load(Ordering::SeqCst);
+            if let Reply::Raw(status, header, body) =
+                self.script.0.get(read).copied().unwrap_or(self.script.1)
+            {
+                let _ = self.reads.fetch_add(1, Ordering::SeqCst);
+                let response = format!("HTTP/1.1 {status} X\r\n{header}\r\n\r\n{body}");
+                stream.write_all(response.as_bytes()).await?;
+                // Closing the connection ends the body.
+                return Ok(());
+            }
+            let (status, body) = self.respond(&request).await;
+            let body = body.to_string();
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n");
+            let response = format!("{head}Content-Length: {}\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).await?;
+        }
+    }
+}
+
+/// Serves `node`, and returns the port.
+async fn serve(node: Node) -> (u16, Arc<Node>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let node = Arc::new(node);
+    let serving = Arc::clone(&node);
+    let _server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _connection = tokio::spawn(Arc::clone(&serving).serve(stream));
+        }
+    });
+    (port, node)
+}
+
+async fn client_of(node: Node, window: Duration) -> (ErpcClient, Arc<Node>) {
+    let (port, node) = serve(node).await;
+    let config = ErpcConfig::from_base_url(&format!("http://127.0.0.1:{port}"), &[CHAIN])
+        .unwrap()
+        .with_read_retry_window(window);
+    (ErpcClient::new(config).unwrap(), node)
+}
+
+async fn node_at(live: B256, window: Duration, script: Script) -> (ErpcClient, Arc<Node>) {
+    let node = Node {
+        script,
+        live,
+        ..Node::default()
+    };
+    client_of(node, window).await
+}
+
+async fn node(window: Duration, script: Script) -> (ErpcClient, Arc<Node>) {
+    node_at(header().block_hash, window, script).await
+}
+
+fn calls(count: usize) -> Vec<MulticallRequest> {
+    vec![MulticallRequest::allow_failure(Address::ZERO, Bytes::new()); count]
+}
+
+#[tokio::test]
+async fn a_failure_is_an_answer_only_with_evidence_of_a_revert_or_of_missing_state() {
+    let answers = [
+        Reply::Rpc(3, "execution reverted"),
+        Reply::Rpc(-32000, "execution reverted: deadline exceeded"),
+        Reply::Rpc(-32015, "VM execution error."),
+        Reply::Rpc(
+            -32000,
+            "missing trie node 0b1e (path ) state 0xab is not available",
+        ),
+        Reply::Rpc(
+            -32014,
+            "missing trie node 0b1e (path ) state 0xab is not available",
+        ),
+        Reply::Rpc(-32000, "no state found for block 0x5"),
+        Reply::Rpc(-32000, "state at block #5 is pruned"),
+        Reply::Rpc(-32000, "old data not available due to pruning"),
+        Reply::Rpc(-32603, "historical state 0xab is not available"),
+        Reply::Rpc(-32000, "this request requires an archive node"),
+        Reply::Rpc(4444, "pruned history unavailable"),
+        Reply::MissingState("3 upstream missing data, 1 upstream not synced"),
+        // Some nodes send these with a client error status.
+        Reply::HttpRpc(400, 3, "execution reverted"),
+    ];
+    for reply in answers {
+        let pruned = Node {
+            script: Script(&[], reply),
+            balance: Some(Reply::Rpc(-32000, PRUNED)),
+            ..Node::default()
+        };
+        let (client, node) = client_of(pruned, SHORT).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap_err();
+        assert!(error.is_chain_answer(), "{reply:?}: {error}");
+        assert_eq!(node.reads.load(Ordering::SeqCst), 1, "{reply:?}");
+    }
+
+    let no_answers = [
+        Reply::Rpc(-32000, "drpc-eth-archive-1: connection reset by peer"),
+        Reply::Rpc(
+            -32603,
+            "historical state 0xab is not available: Post \"\": read tcp: connection reset by peer",
+        ),
+        Reply::Rpc(-32014, "cannot query unfinalized block"),
+        Reply::Rpc(-32014, "requested data is not available"),
+        Reply::Rpc(
+            -32014,
+            "block not available: upstream does not have the requested block yet",
+        ),
+        Reply::Rpc(-32000, "pruned-node-1: request timed out"),
+        Reply::Rpc(-32000, "revert-tracer-1: bad gateway"),
+        Reply::Rpc(-32000, "archive requests require a paid plan"),
+        Reply::HttpRpc(503, 3, "execution reverted"),
+        Reply::HttpRpc(500, -32000, "missing trie node 0b1e (path )"),
+        // The upstream that timed out may hold the state.
+        Reply::MissingState("2 upstream missing data, 1 upstream timeout"),
+        // eRPC 0.5.0 sends 429 if any upstream was rate limited, whatever the body names.
+        Reply::HttpRpc(429, -32014, "missing trie node 0b1e (path )"),
+    ];
+    for reply in no_answers {
+        let (client, node) = node(SHORT, Script(&[], reply)).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RpcError::ReadUnanswered { .. }),
+            "{reply:?}: {error}"
+        );
+        assert!(node.reads.load(Ordering::SeqCst) > 1, "{reply:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_aggregate_is_repeated_and_a_missing_multicall_is_not() {
+    let (client, _) = node(SHORT, Script(&[Reply::Output("0x1234")], Reply::Good)).await;
+    let results = client
+        .multicall3_pinned_retrying(&header(), &calls(2))
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+
+    let (client, damaged) = node(SHORT, Script(&[], Reply::Output("0x1234"))).await;
+    let error = client
+        .multicall3_pinned_retrying(&header(), &calls(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
+    assert!(damaged.reads.load(Ordering::SeqCst) > 1);
+
+    let (client, missing) = node(SHORT, Script(&[], Reply::Output("0x"))).await;
+    let error = client
+        .multicall3_pinned_retrying(&header(), &calls(2))
+        .await
+        .unwrap_err();
+    assert!(error.is_chain_answer(), "{error}");
+    assert_eq!(missing.reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn only_a_size_or_gas_limit_splits_a_batch() {
+    const LIMITS: [&[Reply]; 5] = [
+        &[Reply::Rpc(-32005, "response too large")],
+        &[Reply::Rpc(-32000, "out of gas")],
+        &[Reply::Rpc(-32000, "execution aborted (timeout = 5s)")],
+        &[Reply::HttpRpc(413, -32600, "refused")],
+        // The limit is what the node names. Its data may say more.
+        &[Reply::RpcData(
+            -32000,
+            "response too large",
+            "timeout: 5s, try less",
+        )],
+    ];
+    const OTHERS: [&[Reply]; 5] = [
+        &[Reply::Rpc(-32005, "request refused")],
+        &[Reply::Rpc(-32603, "context deadline exceeded")],
+        &[Reply::Rpc(-32000, "request timed out")],
+        &[Reply::HttpRpc(429, -32005, "gas limit reached")],
+        &[Reply::HttpRpc(429, -32005, "response too large")],
+    ];
+    for (firsts, batches) in [(LIMITS, vec![4, 2, 2]), (OTHERS, vec![4, 4])] {
+        for first in firsts {
+            let (client, node) = node(SHORT, Script(first, Reply::Good)).await;
+            let read = client
+                .multicall3_pinned_retrying(&header(), &calls(4))
+                .await;
+            assert_eq!(read.unwrap().len(), 4, "{first:?}");
+            assert_eq!(*node.batches.lock().await, batches, "{first:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_batches_share_one_window_and_repeats_end_with_it() {
+    // The first request is too large. Half of it succeeds late, the other half is refused for ever.
+    let (client, _) = node(
+        SHORT,
+        Script(
+            &[
+                Reply::Rpc(-32005, "response too large"),
+                Reply::Rpc(-32005, "rate-limit exceeded"),
+                Reply::Rpc(-32005, "rate-limit exceeded"),
+                Reply::Good,
+            ],
+            Reply::Rpc(-32005, "rate-limit exceeded"),
+        ),
+    )
+    .await;
+    let started = Instant::now();
+    let error = client
+        .multicall3_pinned_retrying(&header(), &calls(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
+    assert!(
+        started.elapsed() < SHORT + SHORT / 4,
+        "{:?}",
+        started.elapsed()
+    );
+
+    // The second half hangs from its first attempt on, after the first half has started the window.
+    let (client, _) = node(
+        SHORT,
+        Script(
+            &[
+                Reply::Rpc(-32005, "response too large"),
+                Reply::Rpc(-32005, "rate-limit exceeded"),
+                Reply::Good,
+            ],
+            Reply::Slow(Duration::from_secs(8)),
+        ),
+    )
+    .await;
+    let started = Instant::now();
+    let error = client
+        .multicall3_pinned_retrying(&header(), &calls(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
+    assert!(started.elapsed() < 2 * SHORT, "{:?}", started.elapsed());
+
+    // A repeat that hangs is cut off at the end of the window.
+    let (client, _) = node(
+        SHORT,
+        Script(
+            &[Reply::Rpc(-32005, "rate-limit exceeded")],
+            Reply::Slow(Duration::from_secs(8)),
+        ),
+    )
+    .await;
+    let started = Instant::now();
+    let error = client
+        .get_balance_pinned_retrying(&header(), Address::ZERO)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("rate-limit exceeded"),
+        "names the last failure: {error}"
+    );
+    assert!(started.elapsed() < 4 * SHORT, "{:?}", started.elapsed());
+
+    // A first attempt may take longer than the window.
+    let (client, _) = node(Duration::from_millis(50), Script(&[], Reply::Slow(SHORT))).await;
+    let balance = client
+        .get_balance_pinned_retrying(&header(), Address::ZERO)
+        .await;
+    assert_eq!(balance.unwrap(), U256::from(5));
+}
+
+#[tokio::test]
+async fn a_reorg_needs_another_header_at_the_pinned_height() {
+    const DENIED: &[Reply] = &[Reply::Rpc(-32000, "hash 0xab is not currently canonical")];
+    let replaced = B256::repeat_byte(8);
+    let same = header().block_hash;
+    let texts = [
+        Reply::Rpc(-32603, "reorg-monitor-1: connection reset by peer"),
+        Reply::Rpc(-32000, "hash 0xab is not currently canonical"),
+        Reply::Rpc(-32602, "block 0xab is not canonical"),
+        Reply::Rpc(-32000, "header not found"),
+    ];
+    for reply in texts {
+        let (client, node) = node_at(same, SHORT, Script(&[], reply)).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RpcError::ReadUnanswered { .. }),
+            "{reply:?}: {error}"
+        );
+        assert!(node.reads.load(Ordering::SeqCst) > 1, "{reply:?}");
+    }
+    for reply in &texts[1..] {
+        let (client, node) = node_at(replaced, Duration::from_secs(20), Script(&[], *reply)).await;
+        let error = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RpcError::ReorgDetected { observed, .. } if observed == replaced),
+            "{reply:?}: {error}"
+        );
+        assert_eq!(node.reads.load(Ordering::SeqCst), 1, "{reply:?}");
+    }
+
+    // A lagging replica denies the block once.
+    let (client, node) = node_at(same, SHORT, Script(DENIED, Reply::Good)).await;
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await;
+    assert_eq!(read.unwrap().len(), 1);
+    assert_eq!(node.reads.load(Ordering::SeqCst), 2);
+}
+
+/// The CLI's relay has repeated the read itself when it reports a lost upstream, so repeating it
+/// here would multiply both the wait and the load.
+#[tokio::test]
+async fn a_read_that_the_relay_gave_up_on_is_not_repeated() {
+    const TEXT: &str = "upstream RPC transport error (http://127.0.0.1:4290/<redacted>): \
+                        error sending request: connection reset by peer";
+    for lost in [Reply::HttpRpc(502, -32000, TEXT), Reply::Rpc(-32000, TEXT)] {
+        let window = Duration::from_secs(20);
+        let (client, relay) = node(window, Script(&[], lost)).await;
+        let aggregate = client
+            .multicall3_pinned_retrying(&header(), &calls(4))
+            .await
+            .unwrap_err();
+        assert_eq!(relay.reads.load(Ordering::SeqCst), 1, "{lost:?}");
+        let balance = client
+            .get_balance_pinned_retrying(&header(), Address::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(relay.reads.load(Ordering::SeqCst), 2, "{lost:?}");
+        for error in [aggregate, balance] {
+            assert!(!error.is_chain_answer(), "{error}");
+            assert!(error.to_string().contains(TEXT), "{error}");
+        }
+    }
+
+    // Nor by the short repeats of other reads.
+    let lost = Reply::HttpRpc(502, -32000, TEXT);
+    let (client, relay) = node(SHORT, Script(&[], lost)).await;
+    let pinned = header();
+    let read = client.get_transaction_count_pinned(&pinned, Address::ZERO);
+    let error = read.await.unwrap_err();
+    assert!(error.to_string().contains(TEXT), "{error}");
+    assert_eq!(relay.reads.load(Ordering::SeqCst), 1);
+}
+
+const CONTRACT: Address = Address::repeat_byte(0xaa);
+const FUNCTION: [u8; 4] = [1, 2, 3, 4];
+
+const fn older(blocks: u64) -> SnapshotHeader {
+    let mut older = header();
+    older.block_number -= blocks;
+    older
+}
+
+/// An address without code returns nothing. So does a gateway that lost the reply.
+#[tokio::test]
+async fn an_empty_reply_is_an_answer_only_if_the_contract_does_not_exist() {
+    const DAMAGED: [&[Reply]; 4] = [
+        &[Reply::Output("0x")],
+        &[Reply::Lengths(&[0])],
+        &[Reply::Lengths(&[32])],
+        &[Reply::Lengths(&[65])],
+    ];
+    let mut known = KnownReplies::new();
+    known.insert(CONTRACT, FUNCTION, 64);
+    let call = MulticallRequest::allow_failure(CONTRACT, Bytes::from_static(&FUNCTION));
+    let unknown = MulticallRequest::allow_failure(CONTRACT, Bytes::from_static(&[9; 4]));
+
+    let aggregate = Reply::Output("0x");
+    let one_call = Reply::Lengths(&[64, 0]);
+    for empty in [aggregate, one_call] {
+        for code in [CODE, NO_CODE] {
+            let empties = Node {
+                script: Script(&[], empty),
+                code,
+                ..Node::default()
+            };
+            let (client, node) = client_of(empties, SHORT).await;
+            let calls = [call.clone(), call.clone()];
+            // The code is read once for this block and all older ones, not once per read.
+            for header in [header(), older(1), older(2)] {
+                let read = client
+                    .multicall3_pinned_retrying_known(&header, &calls, &known)
+                    .await;
+                let is_answer = match &read {
+                    Ok(results) => results[1].return_data.is_empty(),
+                    Err(error) => error.is_chain_answer(),
+                };
+                assert_eq!(is_answer, code == NO_CODE, "{empty:?} {code:?}: {read:?}");
+                if code == CODE {
+                    break;
+                }
+            }
+            assert_eq!(node.checks.load(Ordering::SeqCst), 1, "{empty:?} {code:?}");
+        }
+    }
+
+    // One damaged reply, then the right one.
+    for damaged in DAMAGED {
+        let node = Node {
+            script: Script(damaged, Reply::Lengths(&[64])),
+            code: CODE,
+            ..Node::default()
+        };
+        let (client, _) = client_of(node, SHORT).await;
+        let calls = [call.clone()];
+        let read = client
+            .multicall3_pinned_retrying_known(&header(), &calls, &known)
+            .await;
+        assert_eq!(read.unwrap()[0].return_data.len(), 64, "{damaged:?}");
+    }
+
+    // Any other contract may return anything.
+    let (client, node) = node(SHORT, Script(&[], Reply::Lengths(&[3]))).await;
+    let read = client
+        .multicall3_pinned_retrying_known(&header(), &[unknown], &known)
+        .await;
+    assert_eq!(read.unwrap()[0].return_data.len(), 3);
+    assert_eq!(node.checks.load(Ordering::SeqCst), 0);
+}
+
+/// eRPC does not say for `eth_call` that a node was silent while the others lack the state.
+#[tokio::test]
+async fn missing_state_is_an_answer_only_if_no_other_node_may_have_it() {
+    const SILENT: Reply =
+        Reply::MissingState("2 upstream missing data, 1 upstream transport errors");
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    let hanging = Reply::Slow(Duration::from_secs(8));
+    for balance in [Reply::Good, SILENT, hanging] {
+        for script in [Script(&[], MISSING), Script(&[MISSING; 2], Reply::Good)] {
+            let recovers = !script.0.is_empty() && balance != hanging;
+            let mixed = Node {
+                script,
+                balance: Some(balance),
+                ..Node::default()
+            };
+            let (client, _) = client_of(mixed, SHORT).await;
+            let read = client
+                .multicall3_pinned_retrying(&header(), &calls(1))
+                .await;
+            assert_eq!(read.is_ok(), recovers, "{balance:?}: {read:?}");
+            if let Err(error) = read {
+                assert!(!error.is_chain_answer(), "{balance:?}: {error}");
+            }
+        }
+    }
+
+    let tallied = Reply::MissingState("3 upstream missing data, 2 upstream not synced");
+    for balance in [tallied, MISSING] {
+        let pruned = Node {
+            script: Script(&[], MISSING),
+            balance: Some(balance),
+            ..Node::default()
+        };
+        let (client, node) = client_of(pruned, SHORT).await;
+        for header in [header(), older(1), older(2)] {
+            let error = client
+                .multicall3_pinned_retrying(&header, &calls(1))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.unavailable_reason(),
+                Some(UnavailableReason::ArchiveUnavailable)
+            );
+            assert!(error.is_chain_answer(), "{balance:?}: {error}");
+        }
+        assert_eq!(node.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(node.checks.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// eRPC stops asking a failing node after some seconds and then no longer counts it.
+#[tokio::test]
+async fn a_silent_node_is_missed_until_it_is_back() {
+    const SILENT: &[Reply] = &[Reply::MissingState(
+        "2 upstream missing data, 1 upstream rate limited",
+    )];
+    for (later, is_pruned) in [
+        ("2 upstream missing data", false),
+        ("2 upstream missing data, 1 upstream skipped", false),
+        ("3 upstream missing data", true),
+    ] {
+        let (client, node) = node(SHORT, Script(SILENT, Reply::MissingState(later))).await;
+        for _ in 0..2 {
+            let error = client
+                .multicall3_pinned_retrying(&header(), &calls(1))
+                .await
+                .unwrap_err();
+            assert_eq!(error.is_chain_answer(), is_pruned, "{later}: {error}");
+        }
+        let reads = node.reads.load(Ordering::SeqCst);
+        assert_eq!(reads == 3, is_pruned, "{later}: {reads}");
+    }
+}
+
+/// The halves of a batch get no window of their own.
+#[tokio::test]
+async fn a_split_read_ends_with_its_window() {
+    const FIRST: &[Reply] = &[
+        Reply::Rpc(-32005, "rate limited"),
+        Reply::Rpc(-32000, "response too large"),
+    ];
+    let hanging = Reply::Slow(Duration::from_secs(8));
+    let (client, node) = node(SHORT, Script(FIRST, hanging)).await;
+    let started = Instant::now();
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(2))
+        .await;
+    assert!(
+        matches!(read, Err(RpcError::ReadUnanswered { .. })),
+        "{read:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(node.reads.load(Ordering::SeqCst) > 2);
+}
+
+#[tokio::test]
+async fn a_refused_client_fails_at_once_and_a_status_survives_a_lost_body() {
+    let body = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no such key"}}"#;
+    for status in [401_u16, 403] {
+        for refusal in [
+            Reply::HttpRpc(status, -32000, "unauthorized"),
+            Reply::Raw(status, "Content-Type: application/json", body),
+        ] {
+            let (client, node) = node(Duration::from_secs(20), Script(&[], refusal)).await;
+            let error = client
+                .multicall3_pinned_retrying(&header(), &calls(2))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, RpcError::ReadUnanswered { .. }), "{error}");
+            assert!(error.to_string().contains(&status.to_string()), "{error}");
+            let logs = client
+                .get_logs_adaptive(&LogScanRequest::new(CHAIN, 0, 9))
+                .await;
+            assert!(logs.is_err(), "{logs:?}");
+            assert_eq!(node.reads.load(Ordering::SeqCst), 2, "{refusal:?}");
+        }
+    }
+
+    let cut = Reply::Raw(429, "Content-Length: 500", "{");
+    let (client, node) = node(SHORT, Script(&[], cut)).await;
+    let error = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("HTTP error 429"), "{error}");
+    assert!(node.reads.load(Ordering::SeqCst) > 1);
+}
+
+#[tokio::test]
+async fn a_requested_delay_is_kept_if_the_window_allows_it() {
+    const SOON: &[Reply] = &[Reply::Raw(429, "Retry-After: 1", "")];
+    const LATE: &[Reply] = &[Reply::Raw(429, "Retry-After: 60", "")];
+    for (refusal, waits) in [(SOON, true), (LATE, false)] {
+        let window = Duration::from_secs(5);
+        let (client, node) = node(window, Script(refusal, Reply::Good)).await;
+        let started = Instant::now();
+        let read = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await;
+        assert!(read.is_ok(), "{read:?}");
+        assert_eq!(node.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(started.elapsed() >= Duration::from_secs(1), waits);
+    }
+}
+
+/// Providers put the key of an account into the path or the query of its URL.
+#[tokio::test]
+async fn an_error_never_names_the_credentials_of_the_endpoint() {
+    const PATH_KEY: &str = "pathkey0123456789";
+    const QUERY_KEY: &str = "querykey0123456789";
+    const ECHO: &str = "cannot POST /v2/pathkey0123456789?key=querykey0123456789";
+    const ECHO_RPC: &str = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,
+        "message":"bad url /v2/pathkey0123456789?key=querykey0123456789"}}"#;
+    let hanging = Reply::Slow(Duration::from_secs(8));
+    let replies = [
+        None,
+        Some(hanging),
+        Some(Reply::Raw(200, "X: y", ECHO)),
+        Some(Reply::Raw(200, "Content-Length: 500", ECHO)),
+        Some(Reply::Raw(502, "X: y", ECHO)),
+        Some(Reply::Raw(200, "X: y", ECHO_RPC)),
+        Some(Reply::Raw(400, "X: y", ECHO_RPC)),
+    ];
+    for reply in replies {
+        let port = if let Some(reply) = reply {
+            let node = Node {
+                script: Script(&[], reply),
+                ..Node::default()
+            };
+            serve(node).await.0
+        } else {
+            // Nothing listens on this port any more.
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            closed.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}/v2/{PATH_KEY}?key={QUERY_KEY}");
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(CHAIN, url.parse().unwrap())]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_millis(300), Duration::from_millis(300))
+        .with_read_retry_window(Duration::ZERO);
+        let client = ErpcClient::new(config).unwrap();
+        let errors = [
+            client
+                .multicall3_pinned_retrying(&header(), &calls(1))
+                .await
+                .unwrap_err(),
+            client
+                .get_transaction_count_pinned(&header(), Address::ZERO)
+                .await
+                .unwrap_err(),
+            client
+                .get_logs_adaptive(&LogScanRequest::new(CHAIN, 0, 9))
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains(PATH_KEY), "{reply:?}: {text}");
+                assert!(!text.contains(QUERY_KEY), "{reply:?}: {text}");
+            }
+            assert!(!error.public_message().contains("url"), "{error}");
+            assert!(!error.public_message().contains("POST"), "{error}");
+        }
+    }
+
+    // A page of a proxy is quoted in part.
+    let (client, _) = node(Duration::ZERO, Script(&[], Reply::Raw(502, "X: y", PAGE))).await;
+    let error = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().len() < 700, "{error}");
+}
+
+const PAGE: &str = {
+    const BYTES: [u8; 5_000] = [b'x'; 5_000];
+    match core::str::from_utf8(&BYTES) {
+        Ok(page) => page,
+        Err(_) => "",
+    }
+};
