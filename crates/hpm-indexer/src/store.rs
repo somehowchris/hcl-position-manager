@@ -114,6 +114,8 @@ const PENDING_CHAIN_RESET_TABLE: TableDefinition<'static, u64, u8> =
 /// because the process may stop between writing one and the other. Created on first use.
 const UNJOURNALED_RECORDS_TABLE: TableDefinition<'static, u64, u8> =
     TableDefinition::new("unjournaled_records");
+const RECORDS_JOURNALED: u8 = 0;
+const RECORDS_UNJOURNALED: u8 = 1;
 
 /// Schema meta key recording the persisted `PoolSnapshot::FORMAT_VERSION`.
 const SCHEMA_KEY_SNAPSHOT_FORMAT_VERSION: &str = "snapshot_format_version";
@@ -2565,16 +2567,16 @@ impl IndexerStore {
         reason = "commits or clears the on-disk reset marker"
     )]
     fn set_pending_chain_reset(&self, chain: Chain, pending: bool) -> Result<(), IndexerError> {
-        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
+        let write = self.meta_db.begin_write().map_err(sync_marker_error)?;
         {
             let mut table = write
                 .open_table(PENDING_CHAIN_RESET_TABLE)
-                .map_err(factory_cursor_error)?;
+                .map_err(sync_marker_error)?;
             let chain_id = chain.chain_id().0;
             if pending {
-                table.insert(chain_id, 1).map_err(factory_cursor_error)?;
+                table.insert(chain_id, 1).map_err(sync_marker_error)?;
             } else {
-                table.remove(chain_id).map_err(factory_cursor_error)?;
+                table.remove(chain_id).map_err(sync_marker_error)?;
             }
         }
         self.commit_durable_meta_write(write, "commit pending chain reset")
@@ -2610,7 +2612,7 @@ impl IndexerStore {
         if self.has_unjournaled_records(chain)? {
             return Ok(());
         }
-        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
+        let write = self.meta_db.begin_write().map_err(sync_marker_error)?;
         set_unjournaled_records(&write, chain, true)?;
         self.commit_durable_meta_write(write, "commit unjournaled records marker")
     }
@@ -2630,19 +2632,21 @@ impl IndexerStore {
             return Ok(());
         };
         self.invalidate_history_caches_from_block(chain, tip.block_number.saturating_add(1))?;
-        let write = self.meta_db.begin_write().map_err(factory_cursor_error)?;
+        let write = self.meta_db.begin_write().map_err(sync_marker_error)?;
         set_unjournaled_records(&write, chain, false)?;
         self.commit_durable_meta_write(write, "clear unjournaled records marker")
     }
 
+    /// Whether there may be records above the journal tip. That includes a chain without a marker:
+    /// versions before the marker could stop between cutting the journal and purging the records.
     fn has_unjournaled_records(&self, chain: Chain) -> Result<bool, IndexerError> {
-        let read = self.meta_db.begin_read().map_err(factory_cursor_error)?;
+        let read = self.meta_db.begin_read().map_err(sync_marker_error)?;
         match open_optional_read_table(&read, UNJOURNALED_RECORDS_TABLE)? {
             Some(table) => Ok(table
                 .get(chain.chain_id().0)
-                .map_err(factory_cursor_error)?
-                .is_some()),
-            None => Ok(false),
+                .map_err(sync_marker_error)?
+                .is_none_or(|marker| marker.value() != RECORDS_JOURNALED)),
+            None => Ok(true),
         }
     }
 
@@ -3656,7 +3660,32 @@ impl IndexerStore {
         chain: Chain,
         seeds: &[PoolSeed],
     ) -> Result<(), IndexerError> {
-        let mut records = refresh_meta_records(seeds);
+        self.save_refresh_meta(chain, refresh_meta_records(seeds))
+    }
+
+    /// Saves the router of Pendle markets whose binding was lost.
+    pub(crate) fn save_pendle_routers(
+        &self,
+        chain: Chain,
+        routers: impl Iterator<Item = (Address, Address)>,
+    ) -> Result<(), IndexerError> {
+        let records = routers
+            .map(|(market, router)| {
+                let router = router.into_array();
+                (
+                    market.into_array(),
+                    PoolRefreshMetaRecord::PendleRouter { router },
+                )
+            })
+            .collect();
+        self.save_refresh_meta(chain, records)
+    }
+
+    fn save_refresh_meta(
+        &self,
+        chain: Chain,
+        mut records: Vec<([u8; 20], PoolRefreshMetaRecord)>,
+    ) -> Result<(), IndexerError> {
         if records.is_empty() {
             return Ok(());
         }
@@ -5722,13 +5751,15 @@ fn set_unjournaled_records(
 ) -> Result<(), IndexerError> {
     let mut table = write
         .open_table(UNJOURNALED_RECORDS_TABLE)
-        .map_err(factory_cursor_error)?;
-    let chain_id = chain.chain_id().0;
-    if unjournaled {
-        table.insert(chain_id, 1).map_err(factory_cursor_error)?;
+        .map_err(sync_marker_error)?;
+    let marker = if unjournaled {
+        RECORDS_UNJOURNALED
     } else {
-        table.remove(chain_id).map_err(factory_cursor_error)?;
-    }
+        RECORDS_JOURNALED
+    };
+    table
+        .insert(chain.chain_id().0, marker)
+        .map_err(sync_marker_error)?;
     Ok(())
 }
 
@@ -6261,6 +6292,10 @@ fn read_factory_index_cursor(
         .transpose()
         .map_err(factory_cursor_error)
         .map(|result| result.map(|(key, value)| (key.value().2, value.value())))
+}
+
+fn sync_marker_error(error: impl std::fmt::Display) -> IndexerError {
+    IndexerError::Store(Cow::Owned(format!("sync state marker: {error}")))
 }
 
 fn factory_cursor_error(error: impl std::fmt::Display) -> IndexerError {

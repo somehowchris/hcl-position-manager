@@ -8,10 +8,11 @@
 use super::{
     B256, B256Bytes, BTreeMap, BTreeSet, BlockApplyCounts, BlockHeaderRecord, Chain, Cow,
     DecodedRefresh, DeltaSyncEngine, DeltaSyncReport, FactoryWatch, HashMap, IndexerError, Log,
-    PersistedDiscoveredPool, PersistedFactoryCreation, PoolAddressLookup, PoolRefreshMeta,
-    PoolSeed, PoolSnapshot, ReorgRecoveryReport, ReversibleAuxiliaryDelta, ReversibleBlockDelta,
-    SnapshotHeader, SnapshotSeedIndex, StructuralSnapshotSwap, apply_block, build_block_delta,
-    decode_refresh, factory_creation_topic0s, group_creations_by_factory, has_pending_creation,
+    NewPools, PersistedDiscoveredPool, PersistedFactoryCreation, PoolAddressLookup,
+    PoolRefreshMeta, PoolSeed, PoolSnapshot, ReorgRecoveryReport, ReversibleAuxiliaryDelta,
+    ReversibleBlockDelta, SnapshotHeader, SnapshotSeedIndex, StructuralSnapshotSwap, apply_block,
+    build_block_delta, decode_refresh, factory_creation_topic0s, group_creations_by_factory,
+    has_pending_creation,
 };
 
 type JournalEntry = (
@@ -31,13 +32,39 @@ struct CreationBlock {
 struct PendingWindow {
     entries: Vec<JournalEntry>,
     creations: Vec<PersistedFactoryCreation>,
+    /// How many of `creations`, from the front, have been hydrated.
+    hydrated_creations: usize,
     creation_blocks: Vec<CreationBlock>,
     hydrated_seeds: Vec<PersistedDiscoveredPool>,
     hydrated_pool_seeds: Vec<PoolSeed>,
 }
 
+impl PendingWindow {
+    /// The creations of the oldest block that has some to hydrate, and all newer ones.
+    fn next_unhydrated_block(&self) -> Option<(u64, NewPools<'_>)> {
+        let waiting = self.creations.get(self.hydrated_creations..)?;
+        let block_number = waiting.first()?.block_number;
+        let count = waiting.partition_point(|creation| creation.block_number <= block_number);
+        let (creations, newer) = waiting.split_at_checked(count)?;
+        Some((block_number, NewPools { creations, newer }))
+    }
+}
+
 /// How many blocks past its planned end a window may end instead, in the order they are tried.
 const LATER_WINDOW_ENDS: [usize; 4] = [1, 2, 4, 8];
+
+/// How many blocks to wait after each failed try to read the pools of an unreadable block. The last
+/// try is always at the end of the window.
+const HYDRATION_WAITS: [usize; 4] = [1, 2, 4, 8];
+
+/// What to do about new pools whose state cannot be read at a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnUnreadablePools {
+    /// Leave them for a later block of the window.
+    Wait,
+    /// Fail: the window ends here.
+    Fail,
+}
 
 /// Planned length of catch-up windows, and by how many blocks one may exceed it.
 struct WindowPlan {
@@ -190,6 +217,7 @@ impl DeltaSyncEngine<'_> {
             }
         }
 
+        self.save_lost_pendle_routers(chain, &sync.working, &sync.refresh_meta)?;
         let logs_processed = headers
             .iter()
             .filter_map(|header| sync.logs_by_block.get(&header.block_number))
@@ -227,6 +255,8 @@ impl DeltaSyncEngine<'_> {
     ) -> Result<usize, IndexerError> {
         let mut end = planned;
         let mut later_ends = LATER_WINDOW_ENDS.into_iter();
+        let mut waits = HYDRATION_WAITS.into_iter();
+        let mut hydrate_from: usize = 0;
         let mut length: usize = 0;
         for header in rest {
             length = length.saturating_add(1);
@@ -263,69 +293,104 @@ impl DeltaSyncEngine<'_> {
             counts.clmm = counts.clmm.saturating_add(applied.clmm);
             counts.auxiliary = counts.auxiliary.saturating_add(applied.auxiliary);
             let later = rest.get(length..).unwrap_or_default();
-            Box::pin(self.hydrate_window_creations(sync, pending, header, later)).await?;
             if is_last {
+                let fail = OnUnreadablePools::Fail;
+                Box::pin(self.hydrate_window_creations(sync, pending, header, later, fail)).await?;
                 break;
+            }
+            let wait = OnUnreadablePools::Wait;
+            if length >= hydrate_from
+                && !Box::pin(self.hydrate_window_creations(sync, pending, header, later, wait))
+                    .await?
+            {
+                hydrate_from = waits
+                    .next()
+                    .map_or(usize::MAX, |blocks| length.saturating_add(blocks));
             }
         }
         Ok(length)
     }
 
-    /// Hydrates the pools created in `header`'s block at that block, and routes the logs of `later`
-    /// blocks to them.
+    /// Hydrates the new pools of the window at `header`'s block, and routes the logs of `later`
+    /// blocks to them. Returns whether that is done.
+    ///
+    /// These are the pools `header`'s block created, and those of earlier blocks that were not
+    /// readable. The latter start from their state at `header`'s block, which already contains every
+    /// log up to there: only the last block of a window is published, so nobody sees them missing
+    /// from the blocks in between.
     async fn hydrate_window_creations(
         &self,
         sync: &mut WindowedSync<'_>,
         pending: &mut PendingWindow,
         header: &SnapshotHeader,
         later: &[SnapshotHeader],
-    ) -> Result<(), IndexerError> {
-        let first = pending
-            .creations
-            .partition_point(|ev| ev.block_number < header.block_number);
-        let created = pending.creations.get(first..).unwrap_or_default();
-        if created.is_empty() {
-            return Ok(());
+        on_unreadable: OnUnreadablePools,
+    ) -> Result<bool, IndexerError> {
+        // One creation block at a time, as if each had been hydrated right away.
+        while let Some((created_in, created)) = pending.next_unhydrated_block() {
+            let count = created.creations.len();
+            // Hydration already caches what it learns about the new tokens.
+            self.store.mark_unjournaled_records(sync.chain)?;
+            let hydrated = Box::pin(self.hydrate_and_merge_factory_creations(
+                sync.chain,
+                &mut sync.working,
+                header,
+                created,
+                &sync.factory_watch.venues,
+                &sync.refresh_meta,
+            ))
+            .await;
+            let mut hydrated = match hydrated {
+                Ok(hydrated) => hydrated,
+                // Every read comes before the merge, so `working` is as it was.
+                Err(IndexerError::Rpc(err))
+                    if on_unreadable == OnUnreadablePools::Wait && is_unreadable_rpc(&err) =>
+                {
+                    tracing::warn!(
+                        chain = %sync.chain,
+                        created_in,
+                        block = header.block_number,
+                        error = %err,
+                        "new pools are unreadable at a catch-up block; reading them at a later one"
+                    );
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+            pending.hydrated_creations = pending.hydrated_creations.saturating_add(count);
+            pending.creation_blocks.push(CreationBlock {
+                block_number: created_in,
+                unhydrated_factories: hydrated.unhydrated_factories,
+            });
+            for pool in &mut hydrated.hydrated_seeds {
+                pool.discovered_block = created_in;
+            }
+            pending.hydrated_seeds.append(&mut hydrated.hydrated_seeds);
+            sync.refresh_meta
+                .extend(crate::store::refresh_meta_from_seeds(
+                    &hydrated.hydrated_pool_seeds,
+                ));
+            pending
+                .hydrated_pool_seeds
+                .append(&mut hydrated.hydrated_pool_seeds);
+            if hydrated.new_watch_addresses.is_empty() {
+                continue;
+            }
+            sync.lookup = PoolAddressLookup::from_snapshot(
+                &sync.working,
+                &sync.refresh_meta,
+                &sync.factory_watch.factories,
+            )?;
+            self.fetch_and_merge_new_pool_logs(
+                sync.chain,
+                later,
+                &sync.lookup,
+                &hydrated.new_watch_addresses,
+                &mut sync.logs_by_block,
+            )
+            .await?;
         }
-        // Hydration already caches what it learns about the new tokens.
-        self.store.mark_unjournaled_records(sync.chain)?;
-        let mut hydrated = Box::pin(self.hydrate_and_merge_factory_creations(
-            sync.chain,
-            &mut sync.working,
-            header,
-            created,
-            &sync.factory_watch.venues,
-            &sync.refresh_meta,
-        ))
-        .await?;
-        sync.refresh_meta
-            .extend(crate::store::refresh_meta_from_seeds(
-                &hydrated.hydrated_pool_seeds,
-            ));
-        pending.creation_blocks.push(CreationBlock {
-            block_number: header.block_number,
-            unhydrated_factories: hydrated.unhydrated_factories,
-        });
-        pending.hydrated_seeds.append(&mut hydrated.hydrated_seeds);
-        pending
-            .hydrated_pool_seeds
-            .append(&mut hydrated.hydrated_pool_seeds);
-        if hydrated.new_watch_addresses.is_empty() {
-            return Ok(());
-        }
-        sync.lookup = PoolAddressLookup::from_snapshot(
-            &sync.working,
-            &sync.refresh_meta,
-            &sync.factory_watch.factories,
-        )?;
-        self.fetch_and_merge_new_pool_logs(
-            sync.chain,
-            later,
-            &sync.lookup,
-            &hydrated.new_watch_addresses,
-            &mut sync.logs_by_block,
-        )
-        .await
+        Ok(true)
     }
 
     /// Commits a refreshed window in the crash-safe order of the per-block path (`M8` / `R2-M3`):
@@ -449,12 +514,15 @@ impl WindowedSync<'_> {
 /// longer canonical or the store failed.
 fn is_unreadable_state(err: &IndexerError) -> bool {
     match err {
-        IndexerError::Rpc(hpm_rpc::RpcError::MulticallDecode(_))
-        | IndexerError::InvalidInput(_)
-        | IndexerError::Overflow(_) => true,
-        IndexerError::Rpc(err) => err.unavailable_reason().is_some(),
+        IndexerError::InvalidInput(_) | IndexerError::Overflow(_) => true,
+        IndexerError::Rpc(err) => is_unreadable_rpc(err),
         _ => false,
     }
+}
+
+/// The part of [`is_unreadable_state`] that comes from the node.
+fn is_unreadable_rpc(err: &hpm_rpc::RpcError) -> bool {
+    matches!(err, hpm_rpc::RpcError::MulticallDecode(_)) || err.unavailable_reason().is_some()
 }
 
 /// Applies one block's logs, plus the pinned refresh when it ends the window, to memory only.

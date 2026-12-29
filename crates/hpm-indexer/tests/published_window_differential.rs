@@ -44,7 +44,7 @@ use tempfile::TempDir;
 
 const CHAIN: Chain = Chain::Base;
 const LOG_ONLY_PREFIX: &[u8] = b"HPM-AUX-8L\0";
-use NonLogRefreshMode::{EveryBlock, PublishedBlockOnly};
+use NonLogRefreshMode::{EveryBlock, PublishedBlockOnly, TouchedByLogsOnly};
 
 fn test_concurrency() -> usize {
     std::thread::available_parallelism()
@@ -118,6 +118,10 @@ impl Node {
         client: &ErpcClient,
         target: u64,
     ) -> Result<DeltaSyncReport, IndexerError> {
+        self.engine(client).sync_to_block(CHAIN, target).await
+    }
+
+    fn engine<'a>(&'a self, client: &'a ErpcClient) -> DeltaSyncEngine<'a> {
         let watch = |address, pool_kind| WatchedFactory { address, pool_kind };
         DeltaSyncEngine::new(client, &self.store, DeltaSyncConfig::default())
             .with_non_log_refresh_mode(self.mode)
@@ -129,8 +133,6 @@ impl Node {
                 watch(world::FACTORY_CURVE, PoolKindTag::CurveNg),
                 watch(world::FACTORY_PENDLE, PoolKindTag::Pendle),
             ])
-            .sync_to_block(CHAIN, target)
-            .await
     }
 
     /// An independent node that starts from this one's files.
@@ -974,10 +976,16 @@ fn an_error_at_any_request_publishes_nothing_stale_and_the_next_tick_recovers() 
                 ..Faults::default()
             });
             match node.sync(client, tick.target()).await {
-                // A catch-up window whose last block could not be read ended at another one.
+                // Only a block before the target may be unreadable: the window ended at another one,
+                // or new pools were read at another one.
                 Ok(report) => {
-                    assert!(*cadence < 7, "{context}: the error was swallowed");
+                    let unread = net.failed_block();
+                    assert!(
+                        unread.is_some_and(|block| block < tick.target()),
+                        "{context}: the error was swallowed, at {unread:?}"
+                    );
                     assert_eq!(report.snapshot.header.block_hash.to_b256(), tick.tip);
+                    tick.fixture.assert_reference(&report.snapshot, &context);
                 }
                 Err(_) => {
                     let _ = failures[tick_idx].fetch_add(1, Ordering::Relaxed);
@@ -1671,5 +1679,260 @@ async fn a_reorg_during_the_fetch_also_changes_the_watched_factories() {
             assert_eq!(node.discovery(), clean.discovery(), "{context}");
             assert_eq!(watermark(&node), watermark(&clean), "{context}");
         }
+    }
+}
+
+/// The first block after which two in a row both deploy a Curve pool. Their events leave out the pool's
+/// address, so it has to be found by its place in the factory's list.
+fn before_two_curve_blocks(fixture: &Fixture) -> u64 {
+    let mined = fixture.net.mine(fixture.genesis, 60, 0, 100);
+    let pools: Vec<_> = std::iter::once(fixture.genesis)
+        .chain(mined)
+        .map(|hash| fixture.net.state(hash).curve.len())
+        .collect();
+    let at = pools
+        .windows(3)
+        .position(|pools| pools[0] < pools[1] && pools[1] < pools[2]);
+    u64::try_from(at.unwrap()).unwrap()
+}
+
+/// A block that creates a pool may be unreadable too. The pool then starts from a later block of the
+/// same window. What is published and recorded is the same, except for the few things that are only
+/// ever set at a pool's first read: the first `AeroV2` fee in the discovery records and, for a pool
+/// that is empty at one of the two blocks (none here), its `ACTIVE` flag and liquid tier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_block_that_creates_pools_does_not_stall_a_catch_up() {
+    let mut kinds = BTreeSet::new();
+    for seed in 0..6 {
+        let mut fixture = Fixture::new(1_000 + seed, 1, 1).await;
+        // The number of a block decides which pools it creates.
+        let count = if seed == 0 {
+            before_two_curve_blocks(&fixture)
+        } else {
+            2 + seed
+        };
+        let mut chain = vec![fixture.genesis];
+        chain.extend(fixture.extend(fixture.genesis, count, 0, 0).await);
+        // Two blocks that create pools, and a last one that every tick has to publish.
+        let first = chain.len();
+        for (count, creations) in [(2, 100), (70, 0)] {
+            let parent = chain[chain.len() - 1];
+            chain.extend(fixture.extend(parent, count, seed, creations).await);
+        }
+        let end = fixture.number(chain[chain.len() - 1]);
+        let clean = Node::new(&fixture, PublishedBlockOnly, 64);
+        clean.sync(&fixture.client, end).await.unwrap();
+        let expected = without_first_fee(&clean.discovery());
+        for creation in clean.store.load_factory_creations(CHAIN).unwrap() {
+            kinds.insert(format!("{:?}", creation.pool_kind));
+        }
+        // The first of the two, both, or both and the next tries. A window that ends at the first
+        // one, or at the second, or later.
+        for unreadable in [1, 2, 4] {
+            for first_tick in [1, 2, 26, 56, 57] {
+                let context = format!("seed {seed}, {unreadable} blocks, first tick {first_tick}");
+                fixture.net.arm(Faults {
+                    unreadable_blocks: chain[first..first + unreadable].iter().copied().collect(),
+                    ..Faults::default()
+                });
+                let node = Node::new(&fixture, PublishedBlockOnly, 64);
+                let target = fixture.number(chain[first + first_tick]);
+                let tick = node.sync(&fixture.client, target).await;
+                assert_eq!(
+                    tick.is_ok(),
+                    first_tick >= unreadable,
+                    "{context}: {tick:?}"
+                );
+                if let Ok(report) = tick {
+                    fixture.assert_reference(&report.snapshot, &context);
+                }
+                let node = fixture.assert_durable(node, &context);
+                let report = node.sync(&fixture.client, end).await.unwrap();
+                fixture.assert_reference(&report.snapshot, &context);
+                let same = without_first_fee(&node.discovery()) == expected;
+                assert!(same, "{context}: other records");
+                fixture.assert_durable(node, &context);
+            }
+        }
+    }
+    for kind in ["UniV2", "AeroV2", "CurveNg", "Pendle"] {
+        assert!(kinds.contains(kind), "no {kind} in {kinds:?}");
+    }
+}
+
+/// Discovery records without the fee a pool had when it was first read, which depends on the block.
+fn without_first_fee(records: &str) -> String {
+    let (first, rest) = records.split_once(" fee_ppm: ").unwrap_or((records, ""));
+    let rest = rest
+        .split(" fee_ppm: ")
+        .map(|part| part.trim_start_matches(|digit: char| digit.is_ascii_digit()));
+    std::iter::once(first).chain(rest).collect()
+}
+
+/// A node that serves no state at all must not be asked for the new pools at every block.
+#[tokio::test]
+async fn the_search_for_a_block_that_can_read_new_pools_is_bounded() {
+    let mut state = State::genesis(&mut Rng::new(1_050), 1, 0);
+    state.drain_percent = 0;
+    let mut fixture = Fixture::with_state(state).await;
+    let creating = fixture.extend(fixture.genesis, 1, 5, 100).await;
+    let chain = fixture.extend(creating[0], 59, 0, 0).await;
+    let node = Node::new(&fixture, PublishedBlockOnly, 64);
+    fixture.net.arm(Faults {
+        unreadable_blocks: creating.iter().chain(&chain).copied().collect(),
+        ..Faults::default()
+    });
+    node.sync(&fixture.client, 1_060).await.unwrap_err();
+    let tried = fixture.net.pinned_blocks();
+    assert!(tried.len() <= 10, "{tried:?}");
+    let node = fixture.assert_durable(node, "nothing is readable");
+    fixture.net.arm(Faults::default());
+    let report = node.sync(&fixture.client, 1_060).await.unwrap();
+    fixture.assert_reference(&report.snapshot, "readable again");
+}
+
+/// Changes the discovery database of a stopped node, to leave it as an older version could.
+fn damage(node: Node, change: impl FnOnce(&redb::WriteTransaction)) -> Node {
+    let mode = node.mode;
+    let copies = node.copy();
+    let db = redb::Database::open(copies.dir.path().join("history_cache.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    change(&write);
+    write.commit().unwrap();
+    drop(db);
+    copies.start(mode)
+}
+
+fn lose_pendle_router(node: Node, market: Address) -> Node {
+    const BINDINGS: redb::TableDefinition<'_, (u64, [u8; 20]), &[u8]> =
+        redb::TableDefinition::new("pool_refresh_meta");
+    let node = damage(node, |write| {
+        let mut table = write.open_table(BINDINGS).unwrap();
+        let key = (CHAIN.chain_id().0, market.into_array());
+        assert!(table.remove(key).unwrap().is_some());
+    });
+    assert_eq!(pendle_router(&node, market), None);
+    node
+}
+
+fn pendle_router(node: &Node, market: Address) -> Option<Address> {
+    node.store.get_pendle_router(CHAIN, market).unwrap()
+}
+
+fn pendle_fee(snapshot: &PoolSnapshot, market: Address) -> u64 {
+    let known = |address: &AddressBytes| address.to_address() == market;
+    let row = snapshot.pendle.addresses.iter().position(known).unwrap();
+    snapshot.pendle.ln_fee_rate_root[row]
+}
+
+/// Older versions could lose the router of a pool that only the journal brought back. A market
+/// answers for any address, so reading it without the router gives a wrong fee and no error.
+#[tokio::test]
+async fn a_lost_pendle_router_is_restored_for_good() {
+    for mode in [PublishedBlockOnly, EveryBlock, TouchedByLogsOnly] {
+        let mut fixture = Fixture::new(1, 1, 2).await;
+        let chain = fixture.extend(fixture.genesis, 9, 0, 0).await;
+        let mut node = Node::new(&fixture, EveryBlock, 64);
+        node.sync(&fixture.client, 1_002).await.unwrap();
+        let lost = fixture.net.state(chain[0]).pendle[1].address;
+        node.mode = mode;
+        let node = lose_pendle_router(node, lost);
+
+        let report = node.sync(&fixture.client, 1_008).await.unwrap();
+        assert_eq!(pendle_fee(&report.snapshot, lost), world::PENDLE_FEES[0].1);
+        if mode == TouchedByLogsOnly {
+            // No log names the market, and it is read all the same.
+            let state = fixture.net.state(chain[7]);
+            let known = |address: &AddressBytes| address.to_address() == lost;
+            let table = &report.snapshot.pendle;
+            let row = table.addresses.iter().position(known).unwrap();
+            let stored = u128::try_from(table.total_pt[row]).unwrap();
+            assert_eq!(stored, state.pendle[1].total_pt);
+        } else {
+            fixture.assert_reference(&report.snapshot, "lost router");
+        }
+        let node = node.reopen();
+        assert_eq!(pendle_router(&node, lost), Some(world::PENDLE_ROUTER));
+        node.sync(&fixture.client, 1_009).await.unwrap();
+    }
+}
+
+/// If the other markets of the chain do not agree on a router, only the manifest can name the lost
+/// one. Without it the sync fails instead of publishing a fee that may be wrong.
+#[tokio::test]
+async fn a_lost_pendle_router_is_never_guessed() {
+    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let registry = ContractRegistry::load_from_dir(&contracts).unwrap();
+    let mut fixture = Fixture::new(2, 1, 3).await;
+    let chain = fixture.extend(fixture.genesis, 4, 0, 0).await;
+    let markets: Vec<_> = fixture.net.state(chain[0]).pendle;
+    let [_, other, lost] = [0, 1, 2].map(|at: usize| markets[at].address);
+    let mut seeds = fixture.seeds.clone();
+    for seed in &mut seeds {
+        if let PoolSeed::Pendle { market, router, .. } = seed
+            && *market == other
+        {
+            *router = world::OTHER_PENDLE_ROUTER;
+        }
+    }
+    let node = Node::new(&fixture, PublishedBlockOnly, 64);
+    node.store
+        .register_refresh_metadata_from_seeds(CHAIN, &seeds)
+        .unwrap();
+    node.sync(&fixture.client, 1_002).await.unwrap();
+    let node = lose_pendle_router(node, lost);
+
+    let error = node.sync(&fixture.client, 1_004).await.unwrap_err();
+    assert!(error.to_string().contains(&lost.to_string()), "{error}");
+    assert_eq!(node.active().header.block_number, 1_002);
+    assert_eq!(pendle_router(&node, lost), None);
+
+    let report = node
+        .engine(&fixture.client)
+        .with_registry_pendle_router(&registry, CHAIN)
+        .sync_to_block(CHAIN, 1_004)
+        .await
+        .unwrap();
+    assert_eq!(pendle_fee(&report.snapshot, lost), world::PENDLE_FEES[0].1);
+    assert_eq!(pendle_fee(&report.snapshot, other), world::PENDLE_FEES[1].1);
+    assert_eq!(pendle_router(&node, lost), Some(world::PENDLE_ROUTER));
+    assert_eq!(
+        pendle_router(&node, other),
+        Some(world::OTHER_PENDLE_ROUTER)
+    );
+}
+
+/// Older versions could stop between cutting the journal and purging the records of the cut blocks,
+/// and left no marker. Each chain of such a store is cleaned once, whether or not another one was.
+#[tokio::test]
+async fn records_an_older_version_left_above_the_journal_are_dropped() {
+    const MARKERS: redb::TableDefinition<'_, u64, u8> =
+        redb::TableDefinition::new("unjournaled_records");
+    let mut fixture = Fixture::new(2, 1, 1).await;
+    fixture.extend(fixture.genesis, 4, 0, 0).await;
+    let watermark = |node: &Node| {
+        let factory = world::FACTORY_V2;
+        node.store.get_factory_watermark(CHAIN, factory).unwrap()
+    };
+    for is_other_chain_clean in [false, true] {
+        let node = Node::new(&fixture, PublishedBlockOnly, 64);
+        node.sync(&fixture.client, 1_004).await.unwrap();
+        let ahead = |node: &Node| {
+            node.store
+                .set_factory_watermark(CHAIN, world::FACTORY_V2, 1_009)
+                .unwrap();
+        };
+        ahead(&node);
+        let node = damage(node, |write| {
+            assert!(write.delete_table(MARKERS).unwrap());
+            if is_other_chain_clean {
+                let mut table = write.open_table(MARKERS).unwrap();
+                table.insert(Chain::Optimism.chain_id().0, 0).unwrap();
+            }
+        });
+        assert_eq!(watermark(&node), Some(1_004));
+        // Once only: a clean store is not searched again.
+        ahead(&node);
+        assert_eq!(watermark(&node.reopen()), Some(1_009));
     }
 }

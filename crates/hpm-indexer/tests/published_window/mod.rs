@@ -57,7 +57,17 @@ pub(crate) const V4_VIEW: Address = address!("A3c0c9b65baD0b08107Aa264b0f3dB444b
 /// Dynamic fees need an allowlisted hook; no permission bit is set in its low bits.
 const V4_HOOK: Address = address!("AA00000000000000000000000000000000008000");
 pub(crate) const BALANCER_VAULT: Address = address!("9900000000000000000000000000000000000009");
-pub(crate) const PENDLE_ROUTER: Address = address!("9B0000000000000000000000000000000000000B");
+/// The router of the manifest.
+pub(crate) const PENDLE_ROUTER: Address = hpm_protocols::amm_registry::PENDLE_ROUTER_V4;
+pub(crate) const OTHER_PENDLE_ROUTER: Address =
+    address!("9B0000000000000000000000000000000000000B");
+/// What a market charges through each router. Like a real one, it answers for any address, and with
+/// its default fee for one it has no terms with.
+pub(crate) const PENDLE_FEES: [(Address, u64); 3] = [
+    (PENDLE_ROUTER, 1_000_000_000_000_000),
+    (OTHER_PENDLE_ROUTER, 2_000_000_000_000_000),
+    (Address::ZERO, 3_000_000_000_000_000),
+];
 pub(crate) const BASE_BLOCK: u64 = 1_000;
 const WAD: u128 = 1_000_000_000_000_000_000;
 const Q96: u128 = 1 << 96;
@@ -974,24 +984,23 @@ impl State {
                 pendle::readTokensCall {}.abi_encode(),
                 (T0, T1, SHARE).abi_encode(),
             );
-            put(
-                market.address,
-                pendle_ext::readStateCall {
-                    router: PENDLE_ROUTER,
-                }
-                .abi_encode(),
-                pendle_ext::readStateCall::abi_encode_returns(&pendle_ext::MarketState {
-                    totalPt: I256::try_from(market.total_pt).unwrap(),
-                    totalSy: I256::try_from(market.total_sy).unwrap(),
-                    totalLp: I256::try_from(WAD).unwrap(),
-                    treasury: Address::repeat_byte(0xFE),
-                    scalarRoot: I256::try_from(50 * WAD).unwrap(),
-                    expiry: U256::from(GENESIS_TS + 86_400),
-                    lnFeeRateRoot: U256::from(1_000_000_000_000_000u64),
-                    reserveFeePercent: U256::from(80u64),
-                    lastLnImpliedRate: U256::from(market.ln_rate),
-                }),
-            );
+            for (router, fee) in PENDLE_FEES {
+                put(
+                    market.address,
+                    pendle_ext::readStateCall { router }.abi_encode(),
+                    pendle_ext::readStateCall::abi_encode_returns(&pendle_ext::MarketState {
+                        totalPt: I256::try_from(market.total_pt).unwrap(),
+                        totalSy: I256::try_from(market.total_sy).unwrap(),
+                        totalLp: I256::try_from(WAD).unwrap(),
+                        treasury: Address::repeat_byte(0xFE),
+                        scalarRoot: I256::try_from(50 * WAD).unwrap(),
+                        expiry: U256::from(GENESIS_TS + 86_400),
+                        lnFeeRateRoot: U256::from(fee),
+                        reserveFeePercent: U256::from(80u64),
+                        lastLnImpliedRate: U256::from(market.ln_rate),
+                    }),
+                );
+            }
         }
         for vault in &self.vaults {
             let assets = vault.assets.abi_encode();
@@ -1132,6 +1141,8 @@ pub(crate) struct Net {
     requests: AtomicU64,
     /// Blocks that pinned calls named since the last [`Self::arm`].
     pinned: Mutex<BTreeSet<u64>>,
+    /// Block that the request hit by [`Faults::fail_request`] named.
+    failed_block: Mutex<Option<u64>>,
     pub(crate) hung: Notify,
 }
 
@@ -1165,6 +1176,7 @@ impl Net {
             faults: Mutex::new(Faults::default()),
             requests: AtomicU64::new(0),
             pinned: Mutex::new(BTreeSet::new()),
+            failed_block: Mutex::new(None),
             hung: Notify::new(),
         })
     }
@@ -1282,6 +1294,12 @@ impl Net {
         *self.faults.lock() = faults;
         self.requests.store(0, Ordering::SeqCst);
         self.pinned.lock().clear();
+        *self.failed_block.lock() = None;
+    }
+
+    /// The one block that the failed request was about, if it named one.
+    pub(crate) fn failed_block(&self) -> Option<u64> {
+        *self.failed_block.lock()
     }
 
     pub(crate) fn pinned_blocks(&self) -> BTreeSet<u64> {
@@ -1350,6 +1368,15 @@ impl Net {
             }
             let method = request["method"].as_str().unwrap();
             let result = if fail {
+                let params = &request["params"];
+                let named = if method == "eth_getBlockByNumber" {
+                    let number = params[0].as_str().unwrap().trim_start_matches("0x");
+                    u64::from_str_radix(number, 16).ok()
+                } else {
+                    let hash = params[1]["blockHash"].as_str();
+                    hash.map(|hash| self.header(hash.parse().unwrap()).block_number)
+                };
+                *self.failed_block.lock() = named;
                 Err("injected failure".to_owned())
             } else {
                 self.respond(method, request["params"].as_array().unwrap())

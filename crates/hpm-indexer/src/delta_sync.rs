@@ -49,9 +49,10 @@ use crate::hydration::{
     hydrate_pool_snapshot_with_store, tick_to_word_pos,
 };
 use crate::pool_discovery::{
-    PoolDiscoveryReport, TokenCachePolicy, collect_seed_tokens, composed_venues_for_chain,
-    is_canonical_hub_token, probe_factory_creations_to_seeds, reconstruct_seed_ref,
-    resolve_chain_pendle_router, resolve_chain_univ4_state_view, resolve_discovered_tokens,
+    NewPools, PoolDiscoveryReport, TokenCachePolicy, collect_seed_tokens,
+    composed_venues_for_chain, is_canonical_hub_token, probe_factory_creations_to_seeds,
+    reconstruct_seed_ref, resolve_chain_pendle_router, resolve_chain_univ4_state_view,
+    resolve_discovered_tokens,
 };
 use crate::store::{
     AeroV2AuxDelta, BalancerAuxDelta, BalancerAuxParameters, ClmmTickNetAuxDelta, CurveNgAuxDelta,
@@ -450,6 +451,18 @@ impl<'a> DeltaSyncEngine<'a> {
         self
     }
 
+    /// Sets the Pendle router of `chain` from the manifest, as [`Self::with_registry_factories`]
+    /// does, without watching any factory.
+    #[must_use]
+    pub fn with_registry_pendle_router(
+        mut self,
+        registry: &ContractRegistry,
+        chain: Chain,
+    ) -> Self {
+        self.pendle_router_addr = resolve_chain_pendle_router(registry, chain);
+        self
+    }
+
     /// Synchronizes the active snapshot for `chain` up to the latest canonical block head,
     /// automatically unwinding any detected parent-hash divergence via `redb` rollback.
     ///
@@ -737,6 +750,7 @@ impl<'a> DeltaSyncEngine<'a> {
             &factory_watch.factories,
             &mut pending_batch,
         )?;
+        self.save_lost_pendle_routers(chain, &working, &refresh_meta)?;
 
         let published_arc = self.store.set_active_snapshot_in_memory(chain, working)?;
         Ok(DeltaSyncReport {
@@ -1276,7 +1290,7 @@ impl<'a> DeltaSyncEngine<'a> {
             chain,
             working,
             header,
-            &factory_creations,
+            NewPools::of_block(&factory_creations),
             &factory_watch.venues,
             refresh_meta,
         ))
@@ -1556,10 +1570,11 @@ impl<'a> DeltaSyncEngine<'a> {
         chain: Chain,
         working: &mut PoolSnapshot,
         header: &SnapshotHeader,
-        factory_creations: &[PersistedFactoryCreation],
+        new_pools: NewPools<'_>,
         venues: &[crate::pool_discovery::ComposedDiscoveryVenue],
         refresh_meta: &HashMap<Address, PoolRefreshMeta>,
     ) -> Result<LiveFactoryHydrationResult, IndexerError> {
+        let factory_creations = new_pools.creations;
         let mut out = LiveFactoryHydrationResult::default();
         let pendle_router = self
             .pendle_router_addr
@@ -1568,7 +1583,7 @@ impl<'a> DeltaSyncEngine<'a> {
         let probed = probe_factory_creations_to_seeds(
             self.client,
             header,
-            factory_creations,
+            new_pools,
             self.state_view_addr,
             pendle_router,
             DEFAULT_ACTIVE_TICK_WINDOW_WORDS,
@@ -1872,6 +1887,47 @@ impl<'a> DeltaSyncEngine<'a> {
         Ok(bindings)
     }
 
+    /// Router to read a Pendle market through when its own binding is lost, as versions before the
+    /// unjournaled-records marker could do in a crash.
+    ///
+    /// The router decides which fee the market reports, and the market accepts any address, so a
+    /// wrong one gives a wrong fee without an error. Only the router of the manifest will do, which
+    /// swaps go through too, or else one that all other markets of the chain are bound to.
+    fn replacement_pendle_router(
+        &self,
+        market: Address,
+        working: &PoolSnapshot,
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    ) -> Result<Address, IndexerError> {
+        self.pendle_router_addr
+            .or_else(|| shared_pendle_router(working, refresh_meta))
+            .ok_or_else(|| {
+                IndexerError::InvalidInput(Cow::Owned(format!(
+                    "the router of Pendle market {market} is lost and cannot be told from the other markets; run `hpm index`"
+                )))
+            })
+    }
+
+    /// Saves the replacement for every lost Pendle router. Called once a sync has committed
+    /// `working` with the state read through them.
+    fn save_lost_pendle_routers(
+        &self,
+        chain: Chain,
+        working: &PoolSnapshot,
+        refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    ) -> Result<(), IndexerError> {
+        let mut replaced = Vec::new();
+        for market in &working.pendle.addresses {
+            let market = market.to_address();
+            if bound_pendle_router(refresh_meta, market).is_none() {
+                let router = self.replacement_pendle_router(market, working, refresh_meta)?;
+                tracing::warn!(%chain, %market, %router, "restored the lost router of a Pendle market");
+                replaced.push((market, router));
+            }
+        }
+        self.store.save_pendle_routers(chain, replaced.into_iter())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "prefetches EIP-1898-pinned Multicall3 state refreshes across CurveNg, Balancer V2/V3, Pendle, and ERC-4626 purely read-only"
@@ -1890,7 +1946,10 @@ impl<'a> DeltaSyncEngine<'a> {
         let touched_addresses: Option<HashSet<Address>> = match self.non_log_refresh_mode {
             NonLogRefreshMode::EveryBlock | NonLogRefreshMode::PublishedBlockOnly => None,
             NonLogRefreshMode::TouchedByLogsOnly => {
-                if logs.is_empty() {
+                let lost_router = |market: &AddressBytes| {
+                    bound_pendle_router(refresh_meta, market.to_address()).is_none()
+                };
+                if logs.is_empty() && !working.pendle.addresses.iter().any(lost_router) {
                     return Ok(PrefetchedNonLogRefresh::default());
                 }
                 let mut touched = HashSet::with_capacity(logs.len());
@@ -2048,17 +2107,19 @@ impl<'a> DeltaSyncEngine<'a> {
                 )))?
                 .address
                 .to_address();
-            if touched_addresses
-                .as_ref()
-                .is_some_and(|touched| !touched.contains(&market) && !touched.contains(&sy_addr))
+            let bound = bound_pendle_router(refresh_meta, market);
+            // Without its router the market may have been read wrongly before.
+            if bound.is_some()
+                && touched_addresses.as_ref().is_some_and(|touched| {
+                    !touched.contains(&market) && !touched.contains(&sy_addr)
+                })
             {
                 continue;
             }
-            let router = refresh_meta
-                .get(&market)
-                .copied()
-                .and_then(PoolRefreshMeta::pendle_router)
-                .unwrap_or(Address::ZERO);
+            let router = match bound {
+                Some(router) => router,
+                None => self.replacement_pendle_router(market, working, refresh_meta)?,
+            };
             let start = reqs.len();
             reqs.push(mc_allow(
                 market,
@@ -7967,6 +8028,30 @@ fn snapshot_tables_equal(lhs: &PoolSnapshot, rhs: &PoolSnapshot) -> bool {
         && lhs.proactive_pmm == rhs.proactive_pmm
         && lhs.shifted_cp == rhs.shifted_cp
         && lhs.venue_meta == rhs.venue_meta
+}
+
+fn bound_pendle_router(
+    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+    market: Address,
+) -> Option<Address> {
+    refresh_meta
+        .get(&market)
+        .copied()
+        .and_then(PoolRefreshMeta::pendle_router)
+}
+
+/// The one router that all Pendle markets with a binding share, if there is one.
+fn shared_pendle_router(
+    working: &PoolSnapshot,
+    refresh_meta: &HashMap<Address, PoolRefreshMeta>,
+) -> Option<Address> {
+    let mut bound = working
+        .pendle
+        .addresses
+        .iter()
+        .filter_map(|market| bound_pendle_router(refresh_meta, market.to_address()));
+    let router = bound.next().filter(|router| !router.is_zero())?;
+    bound.all(|other| other == router).then_some(router)
 }
 
 fn first_known_pendle_router(
