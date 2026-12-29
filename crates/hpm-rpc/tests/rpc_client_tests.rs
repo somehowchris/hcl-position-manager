@@ -3442,6 +3442,8 @@ async fn wide_range_adaptive_logs_fanned_out_concurrently_preserves_block_order(
 #[tokio::test(start_paused = true)]
 async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
     let chain = Chain::Optimism;
+    let emitter = Address::repeat_byte(1);
+    let topic = B256::repeat_byte(2);
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed_spans = Arc::new(tokio::sync::Mutex::new(Vec::<u64>::new()));
 
@@ -3454,6 +3456,11 @@ async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
             async move {
                 assert_eq!(method, "eth_getLogs");
                 let filter = params.first().unwrap();
+                assert_eq!(filter.get("address"), Some(&json!(emitter)));
+                assert_eq!(
+                    filter.get("topics"),
+                    Some(&json!([topic, null, null, topic]))
+                );
                 let from = parse_hex_u64(filter.get("fromBlock").and_then(Value::as_str).unwrap())
                     .unwrap();
                 let to =
@@ -3480,6 +3487,13 @@ async fn adaptive_logs_retries_rate_limit_without_halving_chunk() {
 
     let client = test_client(chain, url).unwrap();
     let mut req = LogScanRequest::new(chain, 1000, 1099);
+    req.addresses = vec![emitter, emitter];
+    req.topics = [
+        Some(vec![topic, topic]),
+        None,
+        Some(vec![]),
+        Some(vec![topic]),
+    ];
     req.initial_chunk_size = 100;
     let logs = client.get_logs_adaptive(&req).await.unwrap();
     assert_eq!(logs.len(), 0);

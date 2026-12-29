@@ -5255,23 +5255,15 @@ impl ErpcClient {
             req.initial_chunk_size,
             max_chunk,
         )?;
-        let mut filter = Filter::new();
-        if !req.addresses.is_empty() {
-            filter = filter.address(req.addresses.clone());
-        }
-        let [t0, t1, t2, t3] = &req.topics;
-        if let Some(topic) = t0 {
-            filter = filter.event_signature(topic.clone());
-        }
-        if let Some(topic) = t1 {
-            filter = filter.topic1(topic.clone());
-        }
-        if let Some(topic) = t2 {
-            filter = filter.topic2(topic.clone());
-        }
-        if let Some(topic) = t3 {
-            filter = filter.topic3(topic.clone());
-        }
+        // Build Alloy's filter sets directly, without temporary vectors.
+        let filter = Filter {
+            address: req.addresses.iter().copied().collect(),
+            topics: req.topics.each_ref().map(|topic| {
+                let values = topic.as_deref().unwrap_or_default();
+                values.iter().copied().collect()
+            }),
+            ..Filter::default()
+        };
         self.get_logs_with_filter(req.chain, filter, cursor).await
     }
 
