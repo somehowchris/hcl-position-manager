@@ -18,7 +18,7 @@ pub mod verify;
 
 pub use manifest::{ContractEntry, ManifestFile, StandardEntry};
 pub use registry::{
-    AbiSelectorIndex, ContractRef, ContractRegistry, RegistryError, VerifiedContract,
+    AbiSelectorIndex, ContractRef, ContractRegistry, LazyAbiHandle, RegistryError, VerifiedContract,
 };
 pub use verify::{
     COMPOUND_UNITROLLER_IMPL_SLOT, COMPTROLLER_IMPL_SELECTOR, DiamondFacetPin, EIP1967_BEACON_SLOT,
