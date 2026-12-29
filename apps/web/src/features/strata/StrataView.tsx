@@ -36,6 +36,10 @@ import {
 import { Amount, SvgPatternsDefs } from "@/components/glacier/FinancialPrimitives";
 import { fetchPortfolioPositions } from "@/lib/api/client";
 import {
+  type CompactStrataPortfolioSsr,
+  unpackStrataPortfolioSsr,
+} from "@/lib/api/portfolioSsrSlice";
+import {
   fetchPortfolioCached,
   getPortfolioCacheVersion,
   invalidatePortfolioCache,
@@ -231,6 +235,7 @@ interface VisibleRow {
 
 export interface StrataViewProps {
   readonly initialResult: ApiResult<PortfolioData> | null;
+  readonly initialCompactPortfolio?: CompactStrataPortfolioSsr | null;
 }
 
 // The virtualizer retains its first options. Give it only the latest row ref
@@ -265,9 +270,18 @@ const useStrataVirtualizer = function useStrataVirtualizer(
   });
 };
 
-const useStrataModel = function useStrataModel(initialResult: StrataViewProps["initialResult"]) {
+const useStrataModel = function useStrataModel(
+  initialResult: StrataViewProps["initialResult"],
+  initialCompactPortfolio: StrataViewProps["initialCompactPortfolio"],
+) {
   // Keep the mount-time fetch decision, but let each refresh replace the entire snapshot.
-  const [{ result, shouldFetch }, setPortfolio] = useState(() => reconcileInitialPortfolio(initialResult));
+  const [{ result, shouldFetch }, setPortfolio] = useState(() =>
+    reconcileInitialPortfolio(
+      initialResult ??
+        (initialCompactPortfolio ? unpackStrataPortfolioSsr(initialCompactPortfolio) : null),
+      "strata",
+    ),
+  );
   const hasInitializedTreeRef = useRef(Boolean(result?.ok && result.data.strataTree.length > 0));
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() =>
     result?.ok ? new Set(collectAllExpandableIds(result.data.strataTree)) : new Set(),
@@ -545,9 +559,12 @@ const useStrataControls = function useStrataControls({
   };
 };
 
-export function StrataView({ initialResult }: StrataViewProps) {
+export function StrataView({
+  initialResult,
+  initialCompactPortfolio = null,
+}: StrataViewProps) {
   const { locale, t } = usePreferences();
-  const model = useStrataModel(initialResult);
+  const model = useStrataModel(initialResult, initialCompactPortfolio);
   const {
     result, tree, treeIndex, expandedIds, visibleRows, selectedNode, shouldVirtualize,
     scrollParentRef, rowVirtualizer, virtualItems, isDemo, baseCurrency,

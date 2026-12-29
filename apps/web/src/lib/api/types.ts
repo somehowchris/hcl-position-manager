@@ -343,6 +343,8 @@ export interface PortfolioValuation {
   readonly unvaluedCount: number;
 }
 
+export type PortfolioHydratedSlices = "fleet" | "strata" | "full";
+
 export interface PortfolioData {
   readonly owner: string;
   readonly baseCurrency: string;
@@ -351,6 +353,12 @@ export interface PortfolioData {
   readonly valuation: PortfolioValuation;
   readonly strataTree: readonly StrataNodeData[];
   readonly fleetRows: readonly FleetPositionRow[];
+  /**
+   * Optional SSR slice hint when a route omits the unused peer view's projection
+   * (`"fleet"` on `/fleet`, `"strata"` on `/positions`). Omitted or `"full"` means both
+   * `strataTree` and `fleetRows` are populated.
+   */
+  readonly hydratedSlices?: PortfolioHydratedSlices;
 }
 
 export interface HistoricalCheckpoint {

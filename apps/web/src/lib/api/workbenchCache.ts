@@ -30,10 +30,12 @@ import {
   onWorkbenchReconnect,
   type WorkbenchSseTopic,
 } from "@/lib/api/sse-store";
+import { deriveFleetRowsFromStrata } from "@/lib/api/portfolioSsrSlice";
 import type {
   ApiResult,
   LatestReviewPayload,
   PortfolioData,
+  PortfolioHydratedSlices,
   ProtocolModuleEntry,
 } from "@/lib/api/types";
 import type { ClockSample } from "@/lib/domain/certificate";
@@ -86,6 +88,84 @@ function isBrowser(): boolean {
 
 function isLiveResult<T>(result: ApiResult<T> | null | undefined): result is LiveApiResult<T> {
   return result !== null && result !== undefined && result.ok && result.source === "live";
+}
+
+function portfolioSliceOf(data: PortfolioData): PortfolioHydratedSlices {
+  return data.hydratedSlices ?? "full";
+}
+
+function coversPortfolioSlice(
+  have: PortfolioHydratedSlices,
+  required: PortfolioHydratedSlices,
+): boolean {
+  return have === "full" || have === required;
+}
+
+function samePortfolioSnapshot(a: PortfolioData, b: PortfolioData): boolean {
+  if (
+    a.owner !== b.owner ||
+    a.baseCurrency !== b.baseCurrency ||
+    a.completeness !== b.completeness ||
+    a.valuation.markBase !== b.valuation.markBase ||
+    a.valuation.exitBase !== b.valuation.exitBase ||
+    a.valuation.gapBps !== b.valuation.gapBps ||
+    a.valuation.unvaluedCount !== b.valuation.unvaluedCount ||
+    a.blockRefs.length !== b.blockRefs.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.blockRefs.length; i += 1) {
+    const ba = a.blockRefs[i]!;
+    const bb = b.blockRefs[i]!;
+    if (
+      ba.chain !== bb.chain ||
+      ba.number !== bb.number ||
+      ba.hash !== bb.hash ||
+      ba.timestamp !== bb.timestamp
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function mergeComplementaryPortfolioSlices(
+  cached: LiveApiResult<PortfolioData>,
+  incoming: LiveApiResult<PortfolioData>,
+): LiveApiResult<PortfolioData> | null {
+  if (!samePortfolioSnapshot(cached.data, incoming.data)) return null;
+  const have = portfolioSliceOf(cached.data);
+  const inc = portfolioSliceOf(incoming.data);
+  if (have === "fleet" && inc === "strata") {
+    return {
+      ...incoming,
+      data: {
+        ...incoming.data,
+        fleetRows: cached.data.fleetRows,
+        hydratedSlices: "full",
+      },
+    };
+  }
+  if (have === "strata" && inc === "fleet") {
+    return {
+      ...incoming,
+      data: {
+        ...incoming.data,
+        strataTree: cached.data.strataTree,
+        hydratedSlices: "full",
+      },
+    };
+  }
+  return null;
+}
+
+function maxPortfolioBlockNumber(data: PortfolioData): number {
+  let best = 0;
+  for (let i = 0; i < data.blockRefs.length; i += 1) {
+    const n = data.blockRefs[i]!.number;
+    if (n > best) best = n;
+  }
+  return best;
 }
 
 class WorkbenchCacheStore {
@@ -206,9 +286,13 @@ class WorkbenchCacheStore {
 
   public reconcileInitialPortfolio(
     initialResult: ApiResult<PortfolioData> | null,
+    requiredSlice: PortfolioHydratedSlices = "fleet",
   ): ReconciledInitialState<PortfolioData> {
     if (!isBrowser()) {
-      return { result: initialResult, shouldFetch: !isLiveResult(initialResult) };
+      const covers =
+        isLiveResult(initialResult) &&
+        coversPortfolioSlice(portfolioSliceOf(initialResult.data), requiredSlice);
+      return { result: initialResult, shouldFetch: !covers };
     }
     this.ensureSseWired();
 
@@ -220,8 +304,48 @@ class WorkbenchCacheStore {
     }
 
     if (this.portfolio !== null) {
-      // Never downgrade a newer browser-observed snapshot to a restored SSR prop.
-      return { result: this.portfolio, shouldFetch: false };
+      const cachedSlice = portfolioSliceOf(this.portfolio.data);
+      if (coversPortfolioSlice(cachedSlice, requiredSlice)) {
+        // Never downgrade a newer browser-observed snapshot to a restored SSR prop.
+        return { result: this.portfolio, shouldFetch: false };
+      }
+      // If cached entry holds `"strata"` and caller now needs `"fleet"` (e.g. cold `/positions`
+      // followed by `<Link href="/fleet">`), derive `fleetRows` lazily from `strataTree` with
+      // zero network fetches and promote the cached entry to `"full"`.
+      if (cachedSlice === "strata" && requiredSlice === "fleet") {
+        const promoted: LiveApiResult<PortfolioData> = {
+          ...this.portfolio,
+          data: {
+            ...this.portfolio.data,
+            fleetRows: deriveFleetRowsFromStrata(this.portfolio.data.strataTree),
+            hydratedSlices: "full",
+          },
+        };
+        this.portfolio = promoted;
+        return { result: promoted, shouldFetch: false };
+      }
+      // Cached entry holds only the complementary route's SSR slice (`"fleet"` vs `"strata"`).
+      // If no SSE invalidation has occurred and the incoming SSR prop carries the needed slice:
+      // merge when from the same snapshot, or adopt only if strictly newer; else fetch fresh full.
+      if (
+        this.portfolioVersion === 0 &&
+        isLiveResult(initialResult) &&
+        coversPortfolioSlice(portfolioSliceOf(initialResult.data), requiredSlice)
+      ) {
+        const merged = mergeComplementaryPortfolioSlices(this.portfolio, initialResult);
+        if (merged !== null) {
+          this.portfolio = merged;
+          return { result: merged, shouldFetch: false };
+        }
+        if (
+          maxPortfolioBlockNumber(initialResult.data) >
+          maxPortfolioBlockNumber(this.portfolio.data)
+        ) {
+          this.portfolio = initialResult;
+          return { result: initialResult, shouldFetch: false };
+        }
+      }
+      return { result: null, shouldFetch: true };
     }
 
     if (!untouched) {
@@ -231,9 +355,13 @@ class WorkbenchCacheStore {
 
     if (initialResult !== null) {
       if (isLiveResult(initialResult)) {
-        this.portfolio = initialResult;
-        this.portfolioHasSeeded = true;
-        return { result: initialResult, shouldFetch: false };
+        const incSlice = portfolioSliceOf(initialResult.data);
+        if (coversPortfolioSlice(incSlice, requiredSlice)) {
+          this.portfolio = initialResult;
+          this.portfolioHasSeeded = true;
+          return { result: initialResult, shouldFetch: false };
+        }
+        return { result: null, shouldFetch: true };
       }
       return { result: initialResult, shouldFetch: true };
     }
@@ -561,8 +689,10 @@ export const isWorkbenchCacheSseDegraded = () => workbenchCache.isSseDegraded();
 
 export const getCachedPortfolio = () => workbenchCache.getPortfolio();
 export const getPortfolioCacheVersion = () => workbenchCache.getPortfolioVersion();
-export const reconcileInitialPortfolio = (initialResult: ApiResult<PortfolioData> | null) =>
-  workbenchCache.reconcileInitialPortfolio(initialResult);
+export const reconcileInitialPortfolio = (
+  initialResult: ApiResult<PortfolioData> | null,
+  requiredSlice: PortfolioHydratedSlices = "fleet",
+) => workbenchCache.reconcileInitialPortfolio(initialResult, requiredSlice);
 export const hydratePortfolioCache = (
   result: ApiResult<PortfolioData> | null | undefined,
   expectedVersion?: number,
