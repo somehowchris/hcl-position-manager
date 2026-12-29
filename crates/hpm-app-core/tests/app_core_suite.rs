@@ -1577,6 +1577,182 @@ fn app_core_isolates_dirty_slices_and_orchestrates_handoff_and_scenarios() {
     assert!(exported.len() <= WATCH_SNAPSHOT_MAX_BYTES);
 }
 
+fn restore_for_expiry(intent: SigningIntentRecord) -> (AppCore, u64) {
+    let mut core = AppCore::with_live_backend(
+        TestHarnessConfig::default(),
+        String::from("http://127.0.0.1:8080"),
+    );
+    let expiry = intent.expires_at_unix_ms;
+    let restored = core.dispatch(AppCommand::RestorePendingIntents {
+        intents: vec![intent],
+    });
+    assert!(
+        restored.dirty.contains(DirtySlices::SIGNING_HANDOFF),
+        "restore must publish the pending handoff"
+    );
+    assert!(
+        matches!(
+            restored.effects.as_slice(),
+            [AppEffect::ReconcileNonceOnChain { .. }]
+        ),
+        "restore must reconcile the leased nonce"
+    );
+    (core, expiry)
+}
+
+#[track_caller]
+fn tick_handoff(core: &mut AppCore, now_unix_ms: u64) -> hpm_app_core::DispatchOutput {
+    let before = core.snapshot().signing_handoff.clone();
+    let revs = core.snapshot().slice_revs;
+    let out = core.dispatch(AppCommand::Tick { now_unix_ms });
+    let after = core.snapshot();
+    let changed = before != after.signing_handoff;
+    assert_eq!(
+        out.dirty.contains(DirtySlices::SIGNING_HANDOFF),
+        changed,
+        "handoff dirty bit disagrees with the snapshot at {now_unix_ms}"
+    );
+    assert_eq!(
+        after.slice_revs.handoff_rev,
+        revs.handoff_rev + u64::from(changed),
+        "unexpected handoff revision at {now_unix_ms}"
+    );
+    assert!(
+        out.dirty.contains(DirtySlices::SHELL),
+        "missing shell update at {now_unix_ms}"
+    );
+    assert_eq!(
+        after.slice_revs.shell_rev,
+        revs.shell_rev + 1,
+        "stalled shell clock at {now_unix_ms}"
+    );
+    out
+}
+
+#[test]
+fn expired_handoff_ticks_still_advance_review_and_accept_clock_correction() {
+    let (mut core, expiry) = restore_for_expiry(sample_intent("stale", 1, DEFAULT_FROZEN_CLOCK_MS));
+    let _ = tick_handoff(&mut core, expiry - 1);
+    assert_eq!(core.snapshot().signing_handoff.ttl_clock_display, "00:01");
+    assert_eq!(core.snapshot().signing_handoff.tone, StatusTone::Saffron);
+
+    // The review certificate expires one tick after the handoff.
+    let seq = request_sim_seq(&mut core).expect("simulation");
+    let mut sim = clean_sim_payload(seq, expiry - 1);
+    sim.certificate = Some(sample_cert(expiry - 1, 2, 0));
+    let _ = core.dispatch(AppCommand::SimulationCompleted(sim));
+    let expired = tick_handoff(&mut core, expiry);
+    assert!(matches!(
+        expired.effects.as_slice(),
+        [AppEffect::UpdateLiveActivity {
+            kind, entity_id, status_label, tone: StatusTone::Garnet, ..
+        }] if kind == "signing_handoff" && entity_id == "stale" && status_label == EXPIRED_SIGN_LABEL
+    ));
+    let snapshot = core.snapshot();
+    let handoff = snapshot.signing_handoff.clone();
+    assert_eq!(handoff.ttl_clock_display, "00:00");
+    assert_eq!(handoff.tone, StatusTone::Garnet);
+    assert_eq!(handoff.status_message, EXPIRED_SIGN_LABEL);
+    assert_eq!(handoff.status, Some(SigningIntentStatus::Prepared));
+    assert!(core.sign_gate().is_ready());
+    assert!(!snapshot.review.export_authorization.can_launch_wallet);
+    assert!(snapshot.review.export_authorization.can_display_qr);
+
+    let next = tick_handoff(&mut core, expiry + 1);
+    assert!(next.dirty.contains(DirtySlices::REVIEW));
+    assert_eq!(next.effects, Vec::<AppEffect>::new());
+    assert_eq!(core.snapshot().signing_handoff, handoff);
+    assert_eq!(next.revision, expired.revision + 1);
+    assert!(matches!(core.sign_gate(), SignGateState::Expired { .. }));
+    assert!(!core.snapshot().review.export_authorization.can_display_qr);
+
+    let corrected = core.dispatch(AppCommand::SyncClock {
+        server_now_unix_ms: expiry - 1,
+        monotonic_elapsed_ms: 1_000,
+    });
+    assert!(corrected.dirty.contains(DirtySlices::SIGNING_HANDOFF));
+    assert_eq!(core.snapshot().signing_handoff.ttl_clock_display, "00:01");
+    assert_eq!(core.snapshot().signing_handoff.tone, StatusTone::Saffron);
+    assert_eq!(tick_handoff(&mut core, expiry).effects, expired.effects);
+}
+
+#[test]
+fn expired_handoff_repairs_changed_garnet_text_without_repeating_live_activity() {
+    let (mut core, expiry) = restore_for_expiry(sample_intent("stale", 1, DEFAULT_FROZEN_CLOCK_MS));
+    let _ = tick_handoff(&mut core, expiry);
+    let _ = core.dispatch(AppCommand::WalletLaunchFailed {
+        intent_id: String::from("stale"),
+        reason: String::from("unavailable"),
+    });
+    let failed = &core.snapshot().signing_handoff;
+    assert_eq!(failed.tone, StatusTone::Garnet);
+    assert_eq!(failed.ttl_clock_display, "00:00");
+    assert_ne!(failed.status_message, EXPIRED_SIGN_LABEL);
+
+    let repaired = tick_handoff(&mut core, expiry + 1);
+    assert_eq!(repaired.effects, Vec::<AppEffect>::new());
+    let handoff = &core.snapshot().signing_handoff;
+    assert_eq!(handoff.status_message, EXPIRED_SIGN_LABEL);
+    assert_eq!(handoff.status, Some(SigningIntentStatus::WalletRejected));
+    let _ = tick_handoff(&mut core, expiry + 2);
+    let blocked = core.dispatch(AppCommand::CancelSigningHandoff {
+        intent_id: String::from("stale"),
+    });
+    assert!(blocked.dirty.contains(DirtySlices::SIGNING_HANDOFF));
+    assert!(!core.snapshot().signing_handoff.can_dismiss);
+    assert!(core.snapshot().signing_handoff.active_intent.is_some());
+}
+
+#[test]
+fn expired_handoff_honors_extended_multisig_shelf_life_and_dismissal() {
+    let mut intent = sample_intent("safe", 1, DEFAULT_FROZEN_CLOCK_MS);
+    intent.safe_tx_hash = Some(String::from(DEMO_SAFE_TX_HASH));
+    let deadline = intent.expires_at_unix_ms + 1_000;
+    intent.status = SigningIntentStatus::CollectingSignatures {
+        signed_count: 1,
+        threshold: 2,
+        shelf_life_unix_ms: deadline,
+    };
+    let (mut core, expiry) = restore_for_expiry(intent);
+    let _ = tick_handoff(&mut core, expiry);
+    let extended = deadline + 1_000;
+    let progress = core.dispatch(AppCommand::RecordMultisigProgress(Box::new(
+        hpm_app_core::MultisigProgressParams {
+            intent_id: String::from("safe"),
+            signed_count: 1,
+            threshold: 2,
+            shelf_life_unix_ms: extended,
+            signer_chips: Vec::new(),
+            co_signer_brief: None,
+        },
+    )));
+    assert!(matches!(
+        progress.effects.as_slice(),
+        [AppEffect::PersistSigningIntent(_)]
+    ));
+    let _ = tick_handoff(&mut core, deadline);
+    let _ = tick_handoff(&mut core, extended - 1);
+    let pending = &core.snapshot().signing_handoff;
+    assert_eq!(pending.status_message, EXPIRED_SIGN_LABEL);
+    assert!(!pending.can_dismiss);
+
+    let _ = tick_handoff(&mut core, extended);
+    let handoff = &core.snapshot().signing_handoff;
+    let status = SigningIntentStatus::ShelfLifeExpired;
+    assert_eq!(handoff.status, Some(status));
+    assert_eq!(handoff.status_message, status.plain_english_label());
+    let active = handoff.active_intent.as_ref().expect("intent");
+    assert_eq!(active.status, status);
+    assert_eq!(active.updated_at_unix_ms, extended);
+    assert!(handoff.can_dismiss);
+    let cancel = core.dispatch(AppCommand::CancelSigningHandoff {
+        intent_id: String::from("safe"),
+    });
+    assert!(cancel.dirty.contains(DirtySlices::SIGNING_HANDOFF));
+    assert!(core.snapshot().signing_handoff.active_intent.is_none());
+    let _ = tick_handoff(&mut core, extended + 1);
+}
+
 #[test]
 fn signing_journal_edge_cases_eoa_conflict_stale_rpc_and_safe_failure() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -3192,12 +3192,20 @@ impl AppCore {
                 let rem_ms = intent.expires_at_unix_ms.saturating_sub(now_unix_ms);
                 let prev_tone = self.snapshot.signing_handoff.tone;
                 if rem_ms == 0 {
-                    self.snapshot.signing_handoff.ttl_clock_display = String::from("00:00");
-                    self.snapshot.signing_handoff.tone = StatusTone::Garnet;
-                    self.snapshot.signing_handoff.status_message =
-                        String::from(crate::model::EXPIRED_SIGN_LABEL);
-                    dirty.mark(DirtySlices::SIGNING_HANDOFF);
-                    if prev_tone != StatusTone::Garnet {
+                    let entering_garnet = prev_tone != StatusTone::Garnet;
+                    // A wallet error can change the message while the clock and tone stay expired.
+                    if entering_garnet
+                        || self.snapshot.signing_handoff.ttl_clock_display != "00:00"
+                        || self.snapshot.signing_handoff.status_message
+                            != crate::model::EXPIRED_SIGN_LABEL
+                    {
+                        self.snapshot.signing_handoff.ttl_clock_display = String::from("00:00");
+                        self.snapshot.signing_handoff.tone = StatusTone::Garnet;
+                        self.snapshot.signing_handoff.status_message =
+                            String::from(crate::model::EXPIRED_SIGN_LABEL);
+                        dirty.mark(DirtySlices::SIGNING_HANDOFF);
+                    }
+                    if entering_garnet {
                         effects.push(AppEffect::UpdateLiveActivity {
                             kind: String::from("signing_handoff"),
                             entity_id: String::from(intent.intent_id.as_str()),
