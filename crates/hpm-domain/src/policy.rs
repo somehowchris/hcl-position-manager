@@ -20,6 +20,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use alloy_primitives::{Address, B256, U256};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -249,6 +250,98 @@ pub struct RiskMandate {
     pub metamorphic: MetamorphicPolicy,
 }
 
+const fn const_str_lt(a: &str, b: &str) -> bool {
+    let mut ab = a.as_bytes();
+    let mut bb = b.as_bytes();
+    while let (Some((&ca, a_rest)), Some((&cb, b_rest))) = (ab.split_first(), bb.split_first()) {
+        if ca != cb {
+            return ca < cb;
+        }
+        ab = a_rest;
+        bb = b_rest;
+    }
+    ab.len() < bb.len()
+}
+
+const fn write_const_slot<T: Copy, const N: usize>(arr: &mut [T; N], idx: usize, val: T) {
+    if idx < N {
+        let (_, tail) = arr.split_at_mut(idx);
+        if let Some((first, _)) = tail.split_first_mut() {
+            *first = val;
+        }
+    }
+}
+
+const fn u8_to_usize(v: u8) -> usize {
+    let mut i = 0u8;
+    let mut out = 0usize;
+    while i < v {
+        i = i.wrapping_add(1);
+        out = out.wrapping_add(1);
+    }
+    out
+}
+
+const fn build_protocol_tag_tables() -> ([u8; ProtocolId::COUNT], [&'static str; ProtocolId::COUNT])
+{
+    let mut rank_by_id = [0u8; ProtocolId::COUNT];
+    let mut sorted_tags = [""; ProtocolId::COUNT];
+    let mut outer: &[ProtocolId] = &ProtocolId::ALL;
+    while let Some((&proto, outer_rest)) = outer.split_first() {
+        let tag = proto.tag();
+        let mut rank = 0u8;
+        let mut inner: &[ProtocolId] = &ProtocolId::ALL;
+        while let Some((&other, inner_rest)) = inner.split_first() {
+            if const_str_lt(other.tag(), tag) {
+                rank = rank.wrapping_add(1);
+            }
+            inner = inner_rest;
+        }
+        write_const_slot(&mut rank_by_id, u8_to_usize(proto.as_u8()), rank);
+        write_const_slot(&mut sorted_tags, u8_to_usize(rank), tag);
+        outer = outer_rest;
+    }
+    (rank_by_id, sorted_tags)
+}
+
+const PROTOCOL_TAG_TABLES: ([u8; ProtocolId::COUNT], [&str; ProtocolId::COUNT]) =
+    build_protocol_tag_tables();
+const PROTOCOL_RANK_BY_ID: [u8; ProtocolId::COUNT] = PROTOCOL_TAG_TABLES.0;
+const PROTOCOL_TAGS_SORTED: [&str; ProtocolId::COUNT] = PROTOCOL_TAG_TABLES.1;
+
+#[inline]
+const fn chain_bit(chain: Chain) -> u8 {
+    match chain {
+        Chain::EthereumMainnet => 1,
+        Chain::Optimism => 2,
+        Chain::Base => 4,
+        Chain::ArbitrumOne => 8,
+    }
+}
+
+#[inline]
+fn write_canonical_chains(w: &mut CanonicalWriter, chains: &BTreeSet<Chain>) {
+    if chains.is_empty() {
+        return;
+    }
+    let mut mask = 0u8;
+    for &chain in chains {
+        mask |= chain_bit(chain);
+    }
+    if (mask & 1) != 0 {
+        w.write_u64(Chain::EthereumMainnet.chain_id().0);
+    }
+    if (mask & 2) != 0 {
+        w.write_u64(Chain::Optimism.chain_id().0);
+    }
+    if (mask & 4) != 0 {
+        w.write_u64(Chain::Base.chain_id().0);
+    }
+    if (mask & 8) != 0 {
+        w.write_u64(Chain::ArbitrumOne.chain_id().0);
+    }
+}
+
 impl RiskMandate {
     /// Computes the canonical, domain-separated BLAKE3 digest of this mandate.
     ///
@@ -258,23 +351,28 @@ impl RiskMandate {
         let mut w = CanonicalWriter::new("hpm.dev/v1/risk-mandate");
         w.write_str(&self.name);
 
-        // Write chains in ascending numeric EVM chain_id order without heap allocation.
+        // Write chains in ascending numeric EVM chain_id order via 4-bit mask (zero BTree probes).
         w.write_u32(u32::try_from(self.chains.len()).unwrap_or(u32::MAX));
-        if !self.chains.is_empty() {
-            for chain in Chain::ALL {
-                if self.chains.contains(&chain) {
-                    w.write_u64(chain.chain_id().0);
-                }
+        write_canonical_chains(&mut w, &self.chains);
+
+        // Emit protocols in precomputed lexicographic tag order via O(K) u128 rank bitmask
+        // (zero heap allocations and zero runtime string sorting).
+        let mut proto_mask = 0u128;
+        for &proto in &self.protocols {
+            if let Some(&rank) = PROTOCOL_RANK_BY_ID.get(usize::from(proto.as_u8())) {
+                proto_mask |= 1u128.wrapping_shl(u32::from(rank));
             }
         }
-
-        // Sort protocols explicitly by stable string tag (stack-resident up to 16 protocols).
-        let mut proto_tags: SmallVec<[&'static str; 16]> =
-            self.protocols.iter().map(|p| p.tag()).collect();
-        proto_tags.sort_unstable();
-        w.write_u32(u32::try_from(proto_tags.len()).unwrap_or(u32::MAX));
-        for tag in proto_tags {
-            w.write_str(tag);
+        w.write_u32(proto_mask.count_ones());
+        while proto_mask != 0 {
+            let rank = proto_mask.trailing_zeros();
+            proto_mask &= proto_mask.wrapping_sub(1);
+            if let Some(&tag) = usize::try_from(rank)
+                .ok()
+                .and_then(|idx| PROTOCOL_TAGS_SORTED.get(idx))
+            {
+                w.write_str(tag);
+            }
         }
 
         w.write_u32(self.max_slippage_bps.raw());
@@ -454,10 +552,31 @@ impl<'de> Deserialize<'de> for RiskMandate {
 /// second, and are unique per recipient and asset (DD-27). The caps keep their input order, so
 /// JSON round-trips unchanged; two mandates whose caps differ only in order are `!=` but hash
 /// alike, because [`MandateV2::canonical_hash`] sorts them (design §4.1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "MandateV2Parts", into = "MandateV2Parts")]
 pub struct MandateV2 {
     parts: MandateV2Parts,
+    canonical_hash: OnceLock<B256>,
+}
+
+impl PartialEq for MandateV2 {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts == other.parts
+    }
+}
+
+impl Eq for MandateV2 {}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "omit lazy canonical_hash cache so Debug output is deterministic and cache-state independent"
+)]
+impl fmt::Debug for MandateV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MandateV2")
+            .field("parts", &self.parts)
+            .finish()
+    }
 }
 
 /// The fields of a [`MandateV2`] before [`MandateV2::new`] checks them; also its JSON form.
@@ -606,31 +725,33 @@ impl MandateV2 {
     /// (`E5031`), [`MandateError::CapOffRecipientChain`] (`E3020`), [`MandateError::ZeroPeriod`]
     /// (`E5049`) or [`MandateError::DuplicateCap`] (`E2001`).
     pub fn new(mut parts: MandateV2Parts) -> Result<Self, MandateError> {
+        const INLINE_LIMIT: usize = 16;
+
         if parts.name.trim().is_empty() {
             return Err(MandateError::BlankName);
         }
-        if parts.protocols.iter().any(String::is_empty) {
+        if parts.protocols.first().is_some_and(String::is_empty) {
             return Err(MandateError::EmptyProtocolSlug);
         }
-        if has_aliased_recipient(&parts.recipients)
-            && let Some(decl) = first_aliased_recipient(&parts.recipients)
-        {
-            return Err(alias_error(core::mem::take(&mut parts.recipients), decl));
+
+        if parts.recipients.len() <= INLINE_LIMIT && parts.outflow_caps.len() <= INLINE_LIMIT {
+            return validate_mandate_v2_inline(parts);
         }
 
-        // Fast path: validate per-cap faults in place without moving `OutflowCap` values, then
-        // check cap-identity uniqueness using stack pairwise scan (<= 16 caps, 0 heap allocs) or
-        // a single compact `Vec<usize>` index sort (> 16 caps, 8 B/cap). Any fault or duplicate
-        // falls back to `validate_caps_canonical` to preserve exact deterministic error ordering.
-        if parts
-            .outflow_caps
-            .iter()
-            .any(|cap| cap.fault(&parts.recipients).is_some())
-            || has_duplicate_cap_identity(&parts.outflow_caps)
-        {
-            return validate_caps_canonical(parts);
+        match validate_mandate_v2_fused(&parts.recipients, &parts.outflow_caps) {
+            FusedCheck::Valid => Ok(Self::from_validated(parts)),
+            FusedCheck::Aliased(decl) => {
+                Err(alias_error(core::mem::take(&mut parts.recipients), decl))
+            }
+            FusedCheck::CapIssue => validate_caps_canonical(parts),
         }
-        Ok(Self { parts })
+    }
+
+    const fn from_validated(parts: MandateV2Parts) -> Self {
+        Self {
+            parts,
+            canonical_hash: OnceLock::new(),
+        }
     }
 
     /// The checked fields, outflow caps in input order.
@@ -713,18 +834,18 @@ impl MandateV2 {
     /// nor Rust enum declaration order changes the digest.
     #[must_use]
     pub fn canonical_hash(&self) -> B256 {
+        *self
+            .canonical_hash
+            .get_or_init(|| self.compute_canonical_hash())
+    }
+
+    fn compute_canonical_hash(&self) -> B256 {
         let parts = &self.parts;
         let mut w = CanonicalWriter::new("hpm.dev/v2/mandate");
         w.write_str(&parts.name);
 
         w.write_len(parts.chains.len());
-        if !parts.chains.is_empty() {
-            for chain in Chain::ALL {
-                if parts.chains.contains(&chain) {
-                    w.write_u64(chain.chain_id().0);
-                }
-            }
-        }
+        write_canonical_chains(&mut w, &parts.chains);
 
         w.write_len(parts.protocols.len());
         for slug in &parts.protocols {
@@ -755,21 +876,22 @@ impl MandateV2 {
         let caps_slice = parts.outflow_caps.as_slice();
         w.write_len(caps_slice.len());
         if caps_slice.len() <= 1
-            || (caps_slice.len() <= 32
-                && caps_slice
-                    .windows(2)
-                    .all(|pair| matches!(pair, [a, b] if a.sort_key() <= b.sort_key())))
+            || caps_slice
+                .windows(2)
+                .all(|pair| matches!(pair, [a, b] if cap_canonical_cmp(a, b) != Ordering::Greater))
         {
             for cap in caps_slice {
                 cap.write_canonical(&mut w);
             }
-        } else {
-            let mut caps: SmallVec<[&OutflowCap; 16]> = SmallVec::with_capacity(caps_slice.len());
+        } else if caps_slice.len() <= 32 {
+            let mut caps: SmallVec<[&OutflowCap; 32]> = SmallVec::with_capacity(caps_slice.len());
             caps.extend(caps_slice.iter());
-            caps.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            caps.sort_unstable_by(|a, b| cap_canonical_cmp(a, b));
             for cap in caps {
                 cap.write_canonical(&mut w);
             }
+        } else {
+            write_caps_counting_sorted(&mut w, &parts.recipients, caps_slice);
         }
 
         w.finalize()
@@ -827,135 +949,538 @@ impl OutflowCap {
             token_of(self.asset),
         )
     }
+}
 
-    /// Hash order of the caps (design §4.1): recipient, chain id, native or token, amount,
-    /// period.
-    fn sort_key(&self) -> (&str, u64, Option<Address>, U256, u64) {
-        (
-            &self.recipient,
-            self.asset.chain.chain_id().0,
-            token_of(self.asset),
-            self.amount,
-            self.period_secs,
-        )
+/// Sentinel value marking an unoccupied slot in flat open-addressed `Vec<u64>` index tables.
+const EMPTY_SLOT: u64 = u64::MAX;
+
+/// Short-circuit canonical ordering of two outflow caps without allocating intermediate tuples.
+#[inline]
+fn cap_canonical_cmp(a: &OutflowCap, b: &OutflowCap) -> Ordering {
+    a.recipient
+        .cmp(&b.recipient)
+        .then_with(|| a.asset.chain.chain_id().0.cmp(&b.asset.chain.chain_id().0))
+        .then_with(|| token_of(a.asset).cmp(&token_of(b.asset)))
+        .then_with(|| a.amount.cmp(&b.amount))
+        .then_with(|| a.period_secs.cmp(&b.period_secs))
+}
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_str_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    splitmix64(h)
+}
+
+#[inline]
+fn hash_address_64(chain: Chain, address: Address) -> u64 {
+    let raw = address.as_slice();
+    let lo = raw
+        .get(..8)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_ne_bytes);
+    let mid = raw
+        .get(8..16)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map_or(0, u64::from_ne_bytes);
+    let hi = raw
+        .get(16..20)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, |a| u64::from(u32::from_ne_bytes(a)));
+    splitmix64(lo ^ mid.rotate_left(17) ^ hi.rotate_left(37) ^ chain.chain_id().0.rotate_left(5))
+}
+
+#[inline]
+fn hash_cap_identity_64(recip_idx: u32, kind: AssetKind) -> u64 {
+    match kind {
+        AssetKind::Native => splitmix64(u64::from(recip_idx).wrapping_shl(1) ^ 1),
+        AssetKind::Erc20(addr) => {
+            let raw = addr.as_slice();
+            let lo = raw
+                .get(..8)
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map_or(0, u64::from_ne_bytes);
+            let mid = raw
+                .get(8..16)
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map_or(0, u64::from_ne_bytes);
+            let hi = raw
+                .get(16..20)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, |a| u64::from(u32::from_ne_bytes(a)));
+            splitmix64(
+                (u64::from(recip_idx).wrapping_shl(32))
+                    ^ lo
+                    ^ mid.rotate_left(19)
+                    ^ hi.rotate_left(41),
+            )
+        }
     }
 }
 
-/// Stack-friendly check for whether any two recipients declare the same `(chain, address)`.
-///
-/// Uses zero heap allocations for `<= 16` recipients and a single flat `Vec<(Chain, Address)>`
-/// sort for larger maps. When an alias exists, [`first_aliased_recipient`] reproduces the exact
-/// name-order error precedence on the cold error path.
-fn has_aliased_recipient(recipients: &BTreeMap<String, RecipientDecl>) -> bool {
+#[inline]
+const fn table_slot_cap(count: usize) -> usize {
+    let doubled = count.saturating_mul(2);
+    let min_cap = if doubled < 16 { 16 } else { doubled };
+    min_cap.next_power_of_two()
+}
+
+#[inline]
+fn pack_slot(hash: u64, idx: u32) -> u64 {
+    (hash & 0xffff_ffff_0000_0000) | u64::from(idx)
+}
+
+#[inline]
+fn slot_pos(hash: u64, mask: usize) -> usize {
+    let low = u32::try_from(hash & 0xffff_ffff).unwrap_or(0);
+    usize::try_from(low).unwrap_or(0) & mask
+}
+
+#[inline]
+fn unpack_idx(entry: u64) -> usize {
+    let low = u32::try_from(entry & 0xffff_ffff).unwrap_or(u32::MAX);
+    usize::try_from(low).unwrap_or(usize::MAX)
+}
+
+enum FusedCheck {
+    Valid,
+    Aliased(RecipientDecl),
+    CapIssue,
+}
+
+/// Zero-allocation stack path for small mandates (`<= 16` recipients and `<= 16` caps).
+fn validate_mandate_v2_inline(mut parts: MandateV2Parts) -> Result<MandateV2, MandateError> {
     const INLINE_LIMIT: usize = 16;
-    let len = recipients.len();
-    if len <= 1 {
-        return false;
+    let empty_decl = RecipientDecl {
+        chain: Chain::EthereumMainnet,
+        address: Address::ZERO,
+    };
+    let mut recips = [("", empty_decl); INLINE_LIMIT];
+    let mut r_len = 0usize;
+    let mut first_alias: Option<RecipientDecl> = None;
+
+    for (name, &decl) in &parts.recipients {
+        if recips
+            .get(..r_len)
+            .is_some_and(|prefix| prefix.iter().any(|(_, existing)| *existing == decl))
+        {
+            first_alias = Some(decl);
+            break;
+        }
+        if let Some(slot) = recips.get_mut(r_len) {
+            *slot = (name.as_str(), decl);
+            r_len = r_len.saturating_add(1);
+        }
     }
-    if len <= INLINE_LIMIT {
-        let mut seen = [(Chain::EthereumMainnet, Address::ZERO); INLINE_LIMIT];
-        let mut count = 0usize;
-        for decl in recipients.values() {
-            let key = (decl.chain, decl.address);
-            if seen
-                .get(..count)
-                .is_some_and(|prefix| prefix.contains(&key))
-            {
-                return true;
+    if let Some(decl) = first_alias {
+        return Err(alias_error(core::mem::take(&mut parts.recipients), decl));
+    }
+
+    let recip_slice = recips.get(..r_len).unwrap_or(&[]);
+    let mut cap_keys = [(0usize, AssetKind::Native); INLINE_LIMIT];
+    let mut cap_issue = false;
+    for (cap_idx, cap) in parts.outflow_caps.iter().enumerate() {
+        let Some(r_idx) = recip_slice
+            .iter()
+            .position(|(name, _)| *name == cap.recipient.as_str())
+        else {
+            cap_issue = true;
+            break;
+        };
+        let recip_chain = recip_slice
+            .get(r_idx)
+            .map_or(Chain::EthereumMainnet, |(_, d)| d.chain);
+        if cap.asset.chain != recip_chain || cap.period_secs == 0 {
+            cap_issue = true;
+            break;
+        }
+        let key = (r_idx, cap.asset.kind);
+        if cap_keys
+            .get(..cap_idx)
+            .is_some_and(|prefix| prefix.contains(&key))
+        {
+            cap_issue = true;
+            break;
+        }
+        if let Some(slot) = cap_keys.get_mut(cap_idx) {
+            *slot = key;
+        }
+    }
+    if cap_issue {
+        return validate_caps_canonical(parts);
+    }
+    Ok(MandateV2::from_validated(parts))
+}
+
+/// Fused `O(R + C)` validator for larger mandates using flat open-addressed `Vec<u64>` index
+/// tables (zero `BTreeMap::get` string lookups and zero `O(C log C)` sorting on valid inputs).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single fused linear pass across recipients and caps keeping flat probe tables local"
+)]
+fn validate_mandate_v2_fused(
+    recipients: &BTreeMap<String, RecipientDecl>,
+    caps: &[OutflowCap],
+) -> FusedCheck {
+    let r_len = recipients.len();
+    let c_len = caps.len();
+    if r_len == 0 {
+        return if c_len == 0 {
+            FusedCheck::Valid
+        } else {
+            FusedCheck::CapIssue
+        };
+    }
+    if u32::try_from(r_len).is_err() || u32::try_from(c_len).is_err() {
+        return FusedCheck::CapIssue;
+    }
+
+    let r_cap = table_slot_cap(r_len);
+    let r_mask = r_cap.wrapping_sub(1);
+    let mut recip_names: Vec<&str> = Vec::with_capacity(r_len);
+    let mut recip_decls: Vec<RecipientDecl> = Vec::with_capacity(r_len);
+    let mut addr_slots: Vec<u64> = vec![EMPTY_SLOT; r_cap];
+    let mut name_slots: Vec<u64> = if c_len > 0 {
+        vec![EMPTY_SLOT; r_cap]
+    } else {
+        Vec::new()
+    };
+
+    for (idx, (name, &decl)) in recipients.iter().enumerate() {
+        let Some(idx_u32) = u32::try_from(idx).ok().filter(|&v| v < u32::MAX) else {
+            return FusedCheck::CapIssue;
+        };
+
+        // Detect aliased (chain, address) in ascending BTreeMap name order: the very first hit
+        // matches `first_aliased_recipient` verbatim.
+        let addr_h = hash_address_64(decl.chain, decl.address);
+        let addr_tag = addr_h & 0xffff_ffff_0000_0000;
+        let mut pos = slot_pos(addr_h, r_mask);
+        for _ in 0..r_cap {
+            let entry = addr_slots.get(pos).copied().unwrap_or(EMPTY_SLOT);
+            if entry == EMPTY_SLOT {
+                if let Some(slot) = addr_slots.get_mut(pos) {
+                    *slot = pack_slot(addr_h, idx_u32);
+                }
+                break;
             }
-            if let Some(slot) = seen.get_mut(count) {
-                *slot = key;
-                count = count.saturating_add(1);
+            if (entry & 0xffff_ffff_0000_0000) == addr_tag
+                && recip_decls.get(unpack_idx(entry)).copied() == Some(decl)
+            {
+                return FusedCheck::Aliased(decl);
+            }
+            pos = pos.wrapping_add(1) & r_mask;
+        }
+
+        if c_len > 0 {
+            let name_h = hash_str_64(name.as_bytes());
+            let mut npos = slot_pos(name_h, r_mask);
+            for _ in 0..r_cap {
+                let entry = name_slots.get(npos).copied().unwrap_or(EMPTY_SLOT);
+                if entry == EMPTY_SLOT {
+                    if let Some(slot) = name_slots.get_mut(npos) {
+                        *slot = pack_slot(name_h, idx_u32);
+                    }
+                    break;
+                }
+                npos = npos.wrapping_add(1) & r_mask;
             }
         }
-        return false;
+
+        recip_names.push(name.as_str());
+        recip_decls.push(decl);
     }
-    let mut keys: Vec<(Chain, Address)> = Vec::with_capacity(len);
-    for decl in recipients.values() {
-        keys.push((decl.chain, decl.address));
+
+    if c_len == 0 {
+        return FusedCheck::Valid;
     }
-    keys.sort_unstable();
-    keys.windows(2).any(|pair| matches!(pair, [a, b] if a == b))
+
+    let c_cap = table_slot_cap(c_len);
+    let c_mask = c_cap.wrapping_sub(1);
+    let mut cap_slots: Vec<u64> = if c_len > 1 {
+        vec![EMPTY_SLOT; c_cap]
+    } else {
+        Vec::new()
+    };
+    let mut cap_recip_idxs: Vec<u32> = Vec::with_capacity(c_len);
+    let mut last_recip: Option<(&str, u32, Chain)> = None;
+
+    for (cap_idx, cap) in caps.iter().enumerate() {
+        let (r_idx, r_chain) = if let Some((last_name, idx, chain)) = last_recip
+            && last_name == cap.recipient.as_str()
+        {
+            (idx, chain)
+        } else {
+            let Some(found_idx) = lookup_name_slot(&name_slots, &recip_names, &cap.recipient)
+            else {
+                return FusedCheck::CapIssue;
+            };
+            let Some(decl) = recip_decls.get(usize::try_from(found_idx).unwrap_or(usize::MAX))
+            else {
+                return FusedCheck::CapIssue;
+            };
+            last_recip = Some((cap.recipient.as_str(), found_idx, decl.chain));
+            (found_idx, decl.chain)
+        };
+
+        if cap.asset.chain != r_chain || cap.period_secs == 0 {
+            return FusedCheck::CapIssue;
+        }
+
+        if c_len > 1 {
+            let Some(cap_idx_u32) = u32::try_from(cap_idx).ok().filter(|&v| v < u32::MAX) else {
+                return FusedCheck::CapIssue;
+            };
+            let cap_h = hash_cap_identity_64(r_idx, cap.asset.kind);
+            let cap_tag = cap_h & 0xffff_ffff_0000_0000;
+            let mut pos = slot_pos(cap_h, c_mask);
+            for _ in 0..c_cap {
+                let entry = cap_slots.get(pos).copied().unwrap_or(EMPTY_SLOT);
+                if entry == EMPTY_SLOT {
+                    if let Some(slot) = cap_slots.get_mut(pos) {
+                        *slot = pack_slot(cap_h, cap_idx_u32);
+                    }
+                    break;
+                }
+                if (entry & 0xffff_ffff_0000_0000) == cap_tag {
+                    let existing = unpack_idx(entry);
+                    if cap_recip_idxs.get(existing).copied() == Some(r_idx)
+                        && caps
+                            .get(existing)
+                            .is_some_and(|other| other.asset.kind == cap.asset.kind)
+                    {
+                        return FusedCheck::CapIssue;
+                    }
+                }
+                pos = pos.wrapping_add(1) & c_mask;
+            }
+        }
+        cap_recip_idxs.push(r_idx);
+    }
+
+    FusedCheck::Valid
 }
 
-/// Cold-path name-order scan returning the first recipient declaration that an earlier name
-/// already declares, preserving exact deterministic [`MandateError::AliasedRecipient`] ordering.
+#[inline]
+fn lookup_name_slot(name_slots: &[u64], recip_names: &[&str], target: &str) -> Option<u32> {
+    let cap = name_slots.len();
+    if cap == 0 {
+        return None;
+    }
+    let mask = cap.wrapping_sub(1);
+    let h = hash_str_64(target.as_bytes());
+    let tag = h & 0xffff_ffff_0000_0000;
+    let mut pos = slot_pos(h, mask);
+    for _ in 0..cap {
+        let entry = name_slots.get(pos).copied().unwrap_or(EMPTY_SLOT);
+        if entry == EMPTY_SLOT {
+            return None;
+        }
+        if (entry & 0xffff_ffff_0000_0000) == tag {
+            let idx = unpack_idx(entry);
+            if recip_names.get(idx).copied() == Some(target) {
+                return u32::try_from(idx).ok();
+            }
+        }
+        pos = pos.wrapping_add(1) & mask;
+    }
+    None
+}
+
+/// `O(R + C)` counting-sort canonical cap writer for unsorted mandates with `> 32` caps.
+///
+/// Exploits the invariant that `recipients` (`BTreeMap`) is already sorted by recipient name and
+/// every valid cap references a listed recipient on that recipient's chain.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear O(R+C) counting-sort pipeline with per-bucket integer tie-break sort"
+)]
+fn write_caps_counting_sorted(
+    w: &mut CanonicalWriter,
+    recipients: &BTreeMap<String, RecipientDecl>,
+    caps: &[OutflowCap],
+) {
+    let r_len = recipients.len();
+    let c_len = caps.len();
+    let Some(_) = u32::try_from(r_len).ok().filter(|&v| v < u32::MAX) else {
+        write_caps_fallback_sort(w, caps);
+        return;
+    };
+    let Some(_) = u32::try_from(c_len).ok().filter(|&v| v < u32::MAX) else {
+        write_caps_fallback_sort(w, caps);
+        return;
+    };
+
+    let r_cap = table_slot_cap(r_len);
+    let r_mask = r_cap.wrapping_sub(1);
+    let mut recip_names: Vec<&str> = Vec::with_capacity(r_len);
+    let mut name_slots: Vec<u64> = vec![EMPTY_SLOT; r_cap];
+
+    for (idx, name) in recipients.keys().enumerate() {
+        let Some(idx_u32) = u32::try_from(idx).ok() else {
+            write_caps_fallback_sort(w, caps);
+            return;
+        };
+        let h = hash_str_64(name.as_bytes());
+        let mut pos = slot_pos(h, r_mask);
+        for _ in 0..r_cap {
+            let entry = name_slots.get(pos).copied().unwrap_or(EMPTY_SLOT);
+            if entry == EMPTY_SLOT {
+                if let Some(slot) = name_slots.get_mut(pos) {
+                    *slot = pack_slot(h, idx_u32);
+                }
+                break;
+            }
+            pos = pos.wrapping_add(1) & r_mask;
+        }
+        recip_names.push(name.as_str());
+    }
+
+    let mut counts: Vec<u32> = vec![0u32; r_len];
+    let mut cap_ranks: Vec<u32> = Vec::with_capacity(c_len);
+    let mut last_recip: Option<(&str, u32)> = None;
+    for cap in caps {
+        let rank = if let Some((last_name, idx)) = last_recip
+            && last_name == cap.recipient.as_str()
+        {
+            idx
+        } else {
+            let Some(found) = lookup_name_slot(&name_slots, &recip_names, &cap.recipient) else {
+                write_caps_fallback_sort(w, caps);
+                return;
+            };
+            last_recip = Some((cap.recipient.as_str(), found));
+            found
+        };
+        if let Some(cnt) = counts.get_mut(usize::try_from(rank).unwrap_or(usize::MAX)) {
+            *cnt = cnt.saturating_add(1);
+        }
+        cap_ranks.push(rank);
+    }
+
+    let mut offsets: Vec<usize> = Vec::with_capacity(r_len.saturating_add(1));
+    let mut running = 0usize;
+    offsets.push(0);
+    for &cnt in &counts {
+        running = running.saturating_add(usize::try_from(cnt).unwrap_or(0));
+        offsets.push(running);
+    }
+
+    let mut write_cursors = counts;
+    for (cursor, &start) in write_cursors.iter_mut().zip(offsets.iter()) {
+        *cursor = u32::try_from(start).unwrap_or(0);
+    }
+    let mut ordered: Vec<u32> = vec![0u32; c_len];
+    for (cap_idx, &rank) in cap_ranks.iter().enumerate() {
+        let Some(cap_u32) = u32::try_from(cap_idx).ok() else {
+            write_caps_fallback_sort(w, caps);
+            return;
+        };
+        if let Some(cursor) = write_cursors.get_mut(usize::try_from(rank).unwrap_or(usize::MAX)) {
+            let dst = usize::try_from(*cursor).unwrap_or(usize::MAX);
+            if let Some(slot) = ordered.get_mut(dst) {
+                *slot = cap_u32;
+            }
+            *cursor = cursor.saturating_add(1);
+        }
+    }
+
+    for bucket_idx in 0..r_len {
+        let start = offsets.get(bucket_idx).copied().unwrap_or(0);
+        let end = offsets
+            .get(bucket_idx.saturating_add(1))
+            .copied()
+            .unwrap_or(start);
+        if start >= end {
+            continue;
+        }
+        if let Some(bucket) = ordered.get_mut(start..end) {
+            if bucket.len() > 1 {
+                bucket.sort_unstable_by(|&ia, &ib| {
+                    match (
+                        caps.get(usize::try_from(ia).unwrap_or(usize::MAX)),
+                        caps.get(usize::try_from(ib).unwrap_or(usize::MAX)),
+                    ) {
+                        (Some(a), Some(b)) => token_of(a.asset)
+                            .cmp(&token_of(b.asset))
+                            .then_with(|| a.amount.cmp(&b.amount))
+                            .then_with(|| a.period_secs.cmp(&b.period_secs)),
+                        (None, None) => Ordering::Equal,
+                        (None, Some(_)) => Ordering::Less,
+                        (Some(_), None) => Ordering::Greater,
+                    }
+                });
+            }
+            for &cap_u32 in bucket.iter() {
+                if let Some(cap) = caps.get(usize::try_from(cap_u32).unwrap_or(usize::MAX)) {
+                    cap.write_canonical(w);
+                }
+            }
+        }
+    }
+}
+
 #[cold]
-fn first_aliased_recipient(recipients: &BTreeMap<String, RecipientDecl>) -> Option<RecipientDecl> {
-    let mut seen = BTreeSet::new();
-    recipients
-        .values()
-        .find(|decl| !seen.insert((decl.chain, decl.address)))
-        .copied()
-}
-
-/// Checks whether any two outflow caps share an identity (`(recipient, chain_id, token)`).
-///
-/// Uses a zero-allocation pairwise scan for `<= 16` caps and a single compact `Vec<usize>` index
-/// sort (`8 B/cap`) for larger inputs without moving any `OutflowCap` values.
-fn has_duplicate_cap_identity(caps: &[OutflowCap]) -> bool {
-    const INLINE_LIMIT: usize = 16;
-    let len = caps.len();
-    if len <= 1 {
-        return false;
+fn write_caps_fallback_sort(w: &mut CanonicalWriter, caps: &[OutflowCap]) {
+    let mut sorted: Vec<&OutflowCap> = caps.iter().collect();
+    sorted.sort_unstable_by(|a, b| cap_canonical_cmp(a, b));
+    for cap in sorted {
+        cap.write_canonical(w);
     }
-    if len <= INLINE_LIMIT {
-        for (i, a) in caps.iter().enumerate() {
-            let id_a = a.identity();
-            if caps
-                .get(i.saturating_add(1)..)
-                .is_some_and(|rest| rest.iter().any(|b| b.identity() == id_a))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-    let mut order: Vec<usize> = (0..len).collect();
-    order.sort_unstable_by(|&ia, &ib| match (caps.get(ia), caps.get(ib)) {
-        (Some(a), Some(b)) => a.identity().cmp(&b.identity()),
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
-    });
-    order.windows(2).any(|pair| {
-        matches!(
-            (
-                pair.first().and_then(|&i| caps.get(i)),
-                pair.get(1).and_then(|&i| caps.get(i)),
-            ),
-            (Some(a), Some(b)) if a.identity() == b.identity()
-        )
-    })
 }
 
 /// Cold-path canonical-order cap validator preserving exact deterministic error precedence across
 /// multiple simultaneous cap faults and duplicates regardless of input order.
 #[cold]
 fn validate_caps_canonical(mut parts: MandateV2Parts) -> Result<MandateV2, MandateError> {
-    let mut caps: Vec<(usize, OutflowCap)> = core::mem::take(&mut parts.outflow_caps)
-        .into_iter()
-        .enumerate()
-        .collect();
-    caps.sort_unstable_by(|(_, a), (_, b)| {
-        (a.identity(), a.period_secs).cmp(&(b.identity(), b.period_secs))
+    let mut order: Vec<usize> = (0..parts.outflow_caps.len()).collect();
+    order.sort_unstable_by(|&ia, &ib| {
+        match (parts.outflow_caps.get(ia), parts.outflow_caps.get(ib)) {
+            (Some(a), Some(b)) => (a.identity(), a.period_secs).cmp(&(b.identity(), b.period_secs)),
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+        }
     });
-    let mut checked: Vec<(usize, OutflowCap)> = Vec::with_capacity(caps.len());
-    for (position, cap) in caps {
+    let mut prev_idx: Option<usize> = None;
+    let mut first_error: Option<(usize, CapFault)> = None;
+    for &idx in &order {
+        let Some(cap) = parts.outflow_caps.get(idx) else {
+            continue;
+        };
         if let Some(fault) = cap.fault(&parts.recipients) {
-            return Err(fault.into_error(cap));
+            first_error = Some((idx, fault));
+            break;
         }
-        if checked
-            .last()
-            .is_some_and(|(_, previous)| previous.identity() == cap.identity())
+        if let Some(prev) = prev_idx
+            && parts
+                .outflow_caps
+                .get(prev)
+                .is_some_and(|previous| previous.identity() == cap.identity())
         {
-            return Err(CapFault::Duplicate.into_error(cap));
+            first_error = Some((idx, CapFault::Duplicate));
+            break;
         }
-        checked.push((position, cap));
+        prev_idx = Some(idx);
     }
-    checked.sort_unstable_by_key(|(position, _)| *position);
-    parts.outflow_caps = checked.into_iter().map(|(_, cap)| cap).collect();
-    Ok(MandateV2 { parts })
+    if let Some((bad_idx, fault)) = first_error
+        && bad_idx < parts.outflow_caps.len()
+    {
+        let cap = parts.outflow_caps.swap_remove(bad_idx);
+        return Err(fault.into_error(cap));
+    }
+    Ok(MandateV2::from_validated(parts))
 }
 
 /// [`MandateError::AliasedRecipient`] for `decl`, with the first two names that declare it moved
@@ -1735,5 +2260,132 @@ mod mandate_v2_tests {
             r2.canonical_hash(),
             "empty chain set hashes distinctly"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies const rank tables, OnceLock eq/debug invariance, and counting-sort hash parity"
+    )]
+    fn mandate_v2_cache_eq_debug_and_protocol_rank_table_parity() {
+        // 1. Verify const PROTOCOL_RANK_BY_ID / PROTOCOL_TAGS_SORTED match runtime sort exactly.
+        let mut expected_tags: Vec<&'static str> =
+            ProtocolId::ALL.iter().map(|p| p.tag()).collect();
+        expected_tags.sort_unstable();
+        assert_eq!(PROTOCOL_TAGS_SORTED.as_slice(), expected_tags.as_slice());
+        for &p in &ProtocolId::ALL {
+            let rank = usize::from(
+                PROTOCOL_RANK_BY_ID
+                    .get(usize::from(p.as_u8()))
+                    .copied()
+                    .expect("protocol rank"),
+            );
+            assert_eq!(PROTOCOL_TAGS_SORTED.get(rank).copied(), Some(p.tag()));
+        }
+
+        // Full-catalog RiskMandate matches reference canonical sort across all 93 protocols.
+        let full_risk = RiskMandate {
+            name: "full-catalog".to_owned(),
+            chains: Chain::ALL.into_iter().collect(),
+            protocols: ProtocolId::ALL.into_iter().collect(),
+            max_slippage_bps: bps(50),
+            max_drain_bps: bps(100),
+            health: band(BorrowAuthority::Forbidden),
+            mode: MandateMode::Passive,
+            raw_calldata: RawCalldataPolicy::Disallowed,
+            metamorphic: MetamorphicPolicy::RejectSelfDestruct,
+        };
+        let mut ref_w = CanonicalWriter::new("hpm.dev/v1/risk-mandate");
+        ref_w.write_str(&full_risk.name);
+        ref_w.write_u32(4);
+        for c in Chain::ALL {
+            ref_w.write_u64(c.chain_id().0);
+        }
+        ref_w.write_u32(u32::try_from(expected_tags.len()).expect("len"));
+        for tag in &expected_tags {
+            ref_w.write_str(tag);
+        }
+        ref_w.write_u32(50);
+        ref_w.write_u32(100);
+        ref_w.write_u32(full_risk.health.target_bps());
+        ref_w.write_u32(full_risk.health.tolerance_bps());
+        ref_w.write_u32(full_risk.health.intermediate_floor_bps());
+        ref_w.write_u8(0);
+        ref_w.write_u8(0);
+        ref_w.write_u8(0);
+        ref_w.write_u8(0);
+        assert_eq!(full_risk.canonical_hash(), ref_w.finalize());
+
+        // 2. MandateV2 PartialEq / Eq / Debug must be independent of OnceLock cache hydration.
+        let p = parts();
+        let m_cold = MandateV2::new(p.clone()).expect("valid");
+        let m_warm = MandateV2::new(p).expect("valid");
+        let h1 = m_warm.canonical_hash();
+        assert_eq!(m_cold, m_warm, "PartialEq ignores cached hash state");
+        assert_eq!(format!("{m_cold:?}"), format!("{m_warm:?}"));
+        assert_eq!(m_cold.canonical_hash(), h1);
+        assert_eq!(m_warm.canonical_hash(), h1);
+
+        // 3. Multi-chain native + ERC-20 + multi-cap-per-recipient counting sort parity vs
+        //    direct sort_unstable_by(cap_canonical_cmp) across 200 recipients x 600 caps.
+        let mut big = parts();
+        big.recipients.clear();
+        big.outflow_caps.clear();
+        for r in 0u32..200 {
+            let chain = Chain::ALL
+                .get(usize::try_from(r % 4).expect("chain idx"))
+                .copied()
+                .expect("chain");
+            big.recipients.insert(
+                format!("r_{:03}", 199 - r),
+                RecipientDecl {
+                    chain,
+                    address: synth_addr(r.saturating_add(1)),
+                },
+            );
+        }
+        for r in 0u32..200 {
+            let chain = Chain::ALL
+                .get(usize::try_from(r % 4).expect("chain idx"))
+                .copied()
+                .expect("chain");
+            let name = format!("r_{:03}", 199 - r);
+            big.outflow_caps.push(OutflowCap {
+                recipient: name.clone(),
+                asset: AssetId::native(chain),
+                amount: U256::from(100u64),
+                period_secs: 3_600,
+            });
+            big.outflow_caps.push(OutflowCap {
+                recipient: name.clone(),
+                asset: AssetId::erc20(chain, synth_addr(r.saturating_add(50_000))),
+                amount: U256::from(200u64),
+                period_secs: 7_200,
+            });
+            big.outflow_caps.push(OutflowCap {
+                recipient: name,
+                asset: AssetId::erc20(chain, synth_addr(r.saturating_add(10_000))),
+                amount: U256::from(300u64),
+                period_secs: 86_400,
+            });
+        }
+        // Deterministically shuffle caps via stride coprime to 600.
+        let mut shuffled = big.clone();
+        let n = shuffled.outflow_caps.len();
+        shuffled.outflow_caps = (0..n)
+            .map(|i| {
+                big.outflow_caps
+                    .get((i * 137) % n)
+                    .expect("cap index")
+                    .clone()
+            })
+            .collect();
+        let mut sorted_parts = big.clone();
+        sorted_parts.outflow_caps.sort_by(cap_canonical_cmp);
+
+        let m_sorted = MandateV2::new(sorted_parts).expect("sorted valid");
+        let m_shuf = MandateV2::new(shuffled).expect("shuffled valid");
+        assert_eq!(m_sorted.canonical_hash(), m_shuf.canonical_hash());
+        assert_ne!(m_sorted, m_shuf, "distinct cap orders remain !=");
     }
 }
