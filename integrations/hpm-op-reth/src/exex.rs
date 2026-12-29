@@ -73,8 +73,8 @@ use hpm_rpc::RollupDaModel;
 use hpm_sim::{
     BaseL1FeeConfig, BaseUpgradeId, BlockStartSystemContext, ChainSimulator, CoWStateDelta,
     DEFAULT_SIM_MEMORY_LIMIT_BYTES, DEFAULT_VIEW_CALLER, Evm2ReplaySession, LayeredOverlayDb,
-    ReplayOptions, ReplayTxRequest, SimStateRead, SimulationBlockMode,
-    derive_subblock_overlay_with_system_context,
+    ReplayTxRequest, SimStateRead, SimulationBlockMode, derive_subblock_overlay_with_senders,
+    derive_subblock_overlay_with_session,
 };
 use op_alloy_consensus::OpTxEnvelope;
 use reth_execution_types::Chain as RethChain;
@@ -2006,14 +2006,205 @@ pub const fn build_op_preconf_system_context(
     }
 }
 
+const OP_DEPOSIT_TX_TYPE: u8 = 0x7e;
+const OP_PARALLEL_RECOVERY_MIN_TXS: usize = 4;
+const OP_RECOVERY_MAX_WORKERS: usize = 16;
+
+enum RecoveryJob {
+    Senders {
+        txs: Vec<Bytes>,
+        next_idx: std::sync::atomic::AtomicUsize,
+    },
+    SuspendedDecode {
+        txs: Vec<Bytes>,
+        next_idx: std::sync::atomic::AtomicUsize,
+    },
+}
+
+enum WorkerReply {
+    Senders(Vec<(usize, Option<Address>)>),
+    SuspendedDecode(Vec<(usize, ScreenedFlashblockTx)>),
+}
+
+struct WorkerTask {
+    job: Arc<RecoveryJob>,
+    reply: std::sync::mpsc::SyncSender<WorkerReply>,
+}
+
+struct PoolLease<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for PoolLease<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct OpTxRecoveryPool {
+    busy: std::sync::atomic::AtomicBool,
+    workers: Vec<std::sync::mpsc::SyncSender<WorkerTask>>,
+}
+
+fn recover_op_tx_sender(raw_tx: &Bytes) -> Option<Address> {
+    let envelope = OpTxEnvelope::decode_2718_exact(raw_tx.as_ref()).ok()?;
+    match &envelope {
+        OpTxEnvelope::Deposit(sealed) => Some(sealed.from),
+        _ => envelope.recover_signer().ok(),
+    }
+}
+
+fn execute_recovery_job(job: &RecoveryJob) -> WorkerReply {
+    match job {
+        RecoveryJob::Senders { txs, next_idx } => {
+            let mut local = Vec::with_capacity(8);
+            loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(raw_tx) = txs.get(idx) else {
+                    break;
+                };
+                local.push((idx, recover_op_tx_sender(raw_tx)));
+            }
+            WorkerReply::Senders(local)
+        }
+        RecoveryJob::SuspendedDecode { txs, next_idx } => {
+            let mut local = Vec::with_capacity(8);
+            loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(raw_tx) = txs.get(idx) else {
+                    break;
+                };
+                local.push((idx, decode_suspended_item(raw_tx)));
+            }
+            WorkerReply::SuspendedDecode(local)
+        }
+    }
+}
+
+impl OpTxRecoveryPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<OpTxRecoveryPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let desired_total = std::thread::available_parallelism()
+            .map_or(1, core::num::NonZeroUsize::get)
+            .clamp(1, OP_RECOVERY_MAX_WORKERS);
+        let desired_bg = desired_total.saturating_sub(1);
+        let mut workers = Vec::with_capacity(desired_bg);
+
+        for worker_id in 0..desired_bg {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<WorkerTask>(1);
+            let spawn_res = std::thread::Builder::new()
+                .name(format!("hpm-op-k256-{worker_id}"))
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        let reply = execute_recovery_job(task.job.as_ref());
+                        let _ = task.reply.send(reply);
+                    }
+                });
+            if spawn_res.is_ok() {
+                workers.push(tx);
+            } else {
+                break;
+            }
+        }
+
+        Self {
+            busy: std::sync::atomic::AtomicBool::new(false),
+            workers,
+        }
+    }
+
+    fn try_acquire(&self) -> Option<PoolLease<'_>> {
+        if self.workers.is_empty() {
+            return None;
+        }
+        self.busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| PoolLease(&self.busy))
+    }
+
+    fn dispatch(
+        &self,
+        job: &Arc<RecoveryJob>,
+        active_bg: usize,
+        mut on_reply: impl FnMut(WorkerReply),
+    ) {
+        let active_bg = active_bg.min(self.workers.len());
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<WorkerReply>(active_bg.max(1));
+        let mut dispatched = 0usize;
+        for worker_tx in self.workers.iter().take(active_bg) {
+            if worker_tx
+                .send(WorkerTask {
+                    job: Arc::clone(job),
+                    reply: reply_tx.clone(),
+                })
+                .is_ok()
+            {
+                dispatched = dispatched.saturating_add(1);
+            }
+        }
+        drop(reply_tx);
+
+        on_reply(execute_recovery_job(job.as_ref()));
+        for _ in 0..dispatched {
+            if let Ok(reply) = reply_rx.recv() {
+                on_reply(reply);
+            }
+        }
+    }
+}
+
+fn try_recover_op_tx_senders_parallel(raw_txs: &[Bytes]) -> Option<Vec<Address>> {
+    let non_deposit_count = raw_txs
+        .iter()
+        .filter(|tx| tx.first() != Some(&OP_DEPOSIT_TX_TYPE))
+        .count();
+    if non_deposit_count < OP_PARALLEL_RECOVERY_MIN_TXS {
+        return None;
+    }
+    let pool = OpTxRecoveryPool::global();
+    let _lease = pool.try_acquire()?;
+    let active_bg = (non_deposit_count / 2).min(pool.workers.len()).max(1);
+    let txs = raw_txs.iter().map(Bytes::clone).collect();
+    let job = Arc::new(RecoveryJob::Senders {
+        txs,
+        next_idx: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let mut recovered = vec![None; raw_txs.len()];
+    pool.dispatch(&job, active_bg, |reply| {
+        if let WorkerReply::Senders(entries) = reply {
+            for (idx, addr) in entries {
+                if let Some(slot) = recovered.get_mut(idx) {
+                    *slot = addr;
+                }
+            }
+        }
+    });
+
+    let mut senders = Vec::with_capacity(recovered.len());
+    for addr_opt in recovered {
+        senders.push(addr_opt?);
+    }
+    Some(senders)
+}
+
 /// Derives a Flashblock subblock [`CoWStateDelta`] overlay using the exact announced
 /// [`ExecutionPayloadBaseV1`] environment (`W2-06`).
 ///
 /// - On `preconf_index == 0`, executes block-start system transitions (`EIP-2935`, `EIP-4788`,
-///   and OP Stack fork transitions) via [`derive_subblock_overlay_with_system_context`] using
+///   and OP Stack fork transitions) via [`derive_subblock_overlay_with_senders`] using
 ///   [`build_op_preconf_system_context`].
-/// - On `preconf_index > 0`, replays `raw_txs` incrementally over `prior_preconf` using the
-///   exact same announced `base` simulator environment without re-running block-start transitions.
+/// - On `preconf_index > 0`, replays `raw_txs` incrementally over `prior_preconf` using
+///   [`derive_subblock_overlay_with_session`] with the exact same announced `base` simulator
+///   environment without re-running block-start transitions.
 ///
 /// # Errors
 ///
@@ -2037,23 +2228,33 @@ pub fn derive_op_flashblock_overlay<B: SimStateRead>(
 
     if preconf_index == 0 {
         let sys_ctx = build_op_preconf_system_context(base);
-        let delta = derive_subblock_overlay_with_system_context(
+        let pre_recovered = try_recover_op_tx_senders_parallel(raw_txs);
+        let delta = derive_subblock_overlay_with_senders(
             &sim,
             canonical_base,
             raw_txs,
+            pre_recovered.as_deref(),
             effective_limit,
             sys_ctx,
         )?;
         return Ok(delta);
     }
 
+    if raw_txs.is_empty() {
+        return Ok(CoWStateDelta::new());
+    }
+
+    let pre_recovered = try_recover_op_tx_senders_parallel(raw_txs);
     let layered = LayeredOverlayDb::with_layers(canonical_base, prior_preconf, None, None);
     let mut session =
         Evm2ReplaySession::new(sim.with_memory_limit_bytes(effective_limit), &layered);
-    let opts = ReplayOptions::fast_uninspected(effective_limit);
-    for raw_tx in raw_txs {
-        let _ = session.execute_raw_eip2718_tx(raw_tx.as_ref(), None, opts)?;
-    }
+    derive_subblock_overlay_with_session(
+        &mut session,
+        raw_txs,
+        pre_recovered.as_deref(),
+        effective_limit,
+        None,
+    )?;
     Ok(session.into_delta())
 }
 
@@ -2305,19 +2506,47 @@ fn screen_flashblock_txs(
     out
 }
 
+fn decode_suspended_item(raw_tx: &Bytes) -> ScreenedFlashblockTx {
+    decode_op_candidate_tx(raw_tx).map_or(ScreenedFlashblockTx::Undecodable, |decoded| {
+        ScreenedFlashblockTx::Admitted(Box::new(decoded))
+    })
+}
+
 fn decode_all_flashblock_txs_suspended(
     txs_raw_rlp: &[Bytes],
 ) -> Vec<(usize, ScreenedFlashblockTx)> {
+    if txs_raw_rlp.len() >= OP_PARALLEL_RECOVERY_MIN_TXS {
+        let pool = OpTxRecoveryPool::global();
+        if let Some(_lease) = pool.try_acquire() {
+            let active_bg = (txs_raw_rlp.len() / 2).min(pool.workers.len()).max(1);
+            let txs = txs_raw_rlp.iter().map(Bytes::clone).collect();
+            let job = Arc::new(RecoveryJob::SuspendedDecode {
+                txs,
+                next_idx: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut slots: Vec<Option<ScreenedFlashblockTx>> =
+                (0..txs_raw_rlp.len()).map(|_| None).collect();
+            pool.dispatch(&job, active_bg, |reply| {
+                if let WorkerReply::SuspendedDecode(entries) = reply {
+                    for (idx, item) in entries {
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some(item);
+                        }
+                    }
+                }
+            });
+            return slots
+                .into_iter()
+                .enumerate()
+                .map(|(idx, opt)| (idx, opt.unwrap_or(ScreenedFlashblockTx::Undecodable)))
+                .collect();
+        }
+    }
+
     txs_raw_rlp
         .iter()
         .enumerate()
-        .map(|(idx, raw_tx)| {
-            let screened = decode_op_candidate_tx(raw_tx)
-                .map_or(ScreenedFlashblockTx::Undecodable, |decoded| {
-                    ScreenedFlashblockTx::Admitted(Box::new(decoded))
-                });
-            (idx, screened)
-        })
+        .map(|(idx, raw_tx)| (idx, decode_suspended_item(raw_tx)))
         .collect()
 }
 
@@ -4661,5 +4890,287 @@ mod flashblock_screening_tests {
                 && new_diff.storage_diffs.is_empty()
                 && new_diff.receipt_logs.is_empty()
         ));
+    }
+
+    fn hash_cow_delta_keccak(delta: &CoWStateDelta) -> B256 {
+        type AccountSnapshot = (Address, Option<(U256, u64, B256)>);
+        let mut buf = Vec::new();
+        let mut accts: Vec<AccountSnapshot> = delta
+            .accounts
+            .iter()
+            .map(|(&addr, info_opt)| {
+                (
+                    addr,
+                    info_opt.as_ref().map(|i| (i.balance, i.nonce, i.code_hash)),
+                )
+            })
+            .collect();
+        accts.sort_unstable_by_key(|(a, _)| *a);
+        for (addr, info_opt) in accts {
+            buf.extend_from_slice(addr.as_slice());
+            match info_opt {
+                Some((bal, nonce, ch)) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&bal.to_be_bytes::<32>());
+                    buf.extend_from_slice(&nonce.to_be_bytes());
+                    buf.extend_from_slice(ch.as_slice());
+                }
+                None => buf.push(0),
+            }
+        }
+        let mut storage_addrs: Vec<Address> = delta.storage.keys().copied().collect();
+        storage_addrs.sort_unstable();
+        for addr in storage_addrs {
+            if let Some(ov) = delta.storage.get(&addr) {
+                buf.extend_from_slice(addr.as_slice());
+                buf.push(u8::from(ov.wiped));
+                let mut slots: Vec<(U256, U256)> = ov.slots.iter().map(|(&k, &v)| (k, v)).collect();
+                slots.sort_unstable_by_key(|(k, _)| *k);
+                for (k, v) in slots {
+                    buf.extend_from_slice(&k.to_be_bytes::<32>());
+                    buf.extend_from_slice(&v.to_be_bytes::<32>());
+                }
+            }
+        }
+        let mut code_hashes: Vec<B256> = delta.contracts.keys().copied().collect();
+        code_hashes.sort_unstable();
+        for ch in code_hashes {
+            buf.extend_from_slice(ch.as_slice());
+            if let Some(bc) = delta.contracts.get(&ch) {
+                buf.extend_from_slice(bc.original_byte_slice());
+            }
+        }
+        keccak256(&buf)
+    }
+
+    fn build_overlay_bench_fixture(
+        tx_count: usize,
+        deposit_every: usize,
+    ) -> eyre::Result<(
+        OverlayPin,
+        ExecutionPayloadBaseV1,
+        OfflineWitnessDb,
+        CoWStateDelta,
+        Vec<Bytes>,
+    )> {
+        let block_ts = 1_794_000_000_u64;
+        let genesis_ref = BlockRef {
+            chain: Chain::Optimism,
+            number: 130_000_000,
+            hash: B256::repeat_byte(0x41),
+            parent_hash: B256::repeat_byte(0x40),
+            state_root: B256::repeat_byte(0x42),
+            timestamp: block_ts,
+        };
+        let pin = OverlayPin::from_block_ref(genesis_ref, 1_000_000, B256::repeat_byte(0x11), 0);
+        let base = make_base(genesis_ref.hash, genesis_ref.number + 1, block_ts + 2);
+        let mut snap = OfflineWitnessSnapshot::new();
+        let num_senders: usize = 16;
+        let mut sender_addrs = Vec::with_capacity(num_senders);
+        for s in 0..num_senders {
+            let seed = u8::try_from(s + 1)?;
+            let (addr, _, _) = sign_eip1559_tx(
+                seed,
+                0,
+                TxKind::Call(Address::repeat_byte(0xee)),
+                25_000,
+                AccessList::default(),
+            )?;
+            snap.insert_eoa(addr, U256::from(100_000_000_000_000_000_000u128), 0);
+            sender_addrs.push(addr);
+        }
+        let deposit_sender = Address::repeat_byte(0x99);
+        snap.insert_eoa(
+            deposit_sender,
+            U256::from(100_000_000_000_000_000_000u128),
+            0,
+        );
+        let recipient = Address::repeat_byte(0xee);
+        snap.insert_eoa(recipient, U256::from(1_000_000u64), 0);
+        let db = OfflineWitnessDb::new(snap, WitnessMissPolicy::AllowEmptyAccountLookup);
+
+        // Build a realistic prior_preconf from subblock 0 advancing nonce 0 -> 1 for first 4 senders.
+        let mut sb0_txs = Vec::with_capacity(4);
+        let mut nonces = vec![0u64; num_senders];
+        for s in 0..4usize {
+            let seed = u8::try_from(s + 1)?;
+            let (_, _, raw) = sign_eip1559_tx(
+                seed,
+                0,
+                TxKind::Call(recipient),
+                25_000,
+                AccessList::default(),
+            )?;
+            sb0_txs.push(raw);
+            if let Some(n) = nonces.get_mut(s) {
+                *n = 1;
+            }
+        }
+        let prior_preconf = derive_op_flashblock_overlay(
+            pin,
+            &base,
+            0,
+            &db,
+            None,
+            &sb0_txs,
+            DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+        )?;
+
+        let mut txs = Vec::with_capacity(tx_count);
+        for i in 0..tx_count {
+            if deposit_every > 0 && i % deposit_every == deposit_every - 1 {
+                let (_, raw) = make_deposit_tx(deposit_sender, recipient, u64::try_from(i)?);
+                txs.push(raw);
+            } else {
+                let slot = i % num_senders;
+                let seed = u8::try_from(slot + 1)?;
+                let n = nonces.get_mut(slot).ok_or_else(|| eyre::eyre!("slot"))?;
+                let target = Address::repeat_byte(u8::try_from(0xd0 + (i % 16))?);
+                let (_, _, raw) = sign_eip1559_tx(
+                    seed,
+                    *n,
+                    TxKind::Call(target),
+                    25_000,
+                    AccessList::default(),
+                )?;
+                *n = n.saturating_add(1);
+                txs.push(raw);
+            }
+        }
+        let _ = sender_addrs;
+        Ok((pin, base, db, prior_preconf, txs))
+    }
+
+    fn derive_op_flashblock_overlay_serial_oracle<B: SimStateRead>(
+        pin: OverlayPin,
+        base: &ExecutionPayloadBaseV1,
+        canonical_base: &B,
+        prior_preconf: Option<&CoWStateDelta>,
+        raw_txs: &[Bytes],
+        memory_limit_bytes: u64,
+    ) -> eyre::Result<CoWStateDelta> {
+        let sim = build_op_preconf_simulator(pin, base)?;
+        let effective_limit = if memory_limit_bytes == 0 {
+            DEFAULT_SIM_MEMORY_LIMIT_BYTES
+        } else {
+            memory_limit_bytes
+        };
+        let layered = LayeredOverlayDb::with_layers(canonical_base, prior_preconf, None, None);
+        let mut session =
+            Evm2ReplaySession::new(sim.with_memory_limit_bytes(effective_limit), &layered);
+        let opts = hpm_sim::ReplayOptions::fast_uninspected(effective_limit);
+        for raw_tx in raw_txs {
+            let _ = session.execute_raw_eip2718_tx(raw_tx.as_ref(), None, opts)?;
+        }
+        Ok(session.into_delta())
+    }
+
+    #[test]
+    fn derive_op_flashblock_overlay_parallel_fast_path_matches_serial_oracle_keccak_parity()
+    -> eyre::Result<()> {
+        for (preconf_idx, tx_count, dep_every) in [
+            (1u32, 0usize, 0usize),
+            (1, 1, 0),
+            (2, 3, 0),
+            (1, 16, 0),
+            (5, 32, 8),
+        ] {
+            let (pin, base, db, prior, txs) = build_overlay_bench_fixture(tx_count, dep_every)?;
+            let fast = derive_op_flashblock_overlay(
+                pin,
+                &base,
+                preconf_idx,
+                &db,
+                Some(&prior),
+                &txs,
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )?;
+            let serial = derive_op_flashblock_overlay_serial_oracle(
+                pin,
+                &base,
+                &db,
+                Some(&prior),
+                &txs,
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )?;
+            assert_eq!(
+                hash_cow_delta_keccak(&fast),
+                hash_cow_delta_keccak(&serial),
+                "CoWStateDelta Keccak-256 mismatch at preconf_index={preconf_idx} tx_count={tx_count}"
+            );
+        }
+
+        // Empty follow-up subblock MUST still validate base_fee_per_gas u64 overflow fail-closed.
+        let (pin, mut overflow_base, db, prior, _) = build_overlay_bench_fixture(0, 0)?;
+        overflow_base.base_fee_per_gas = U256::from(u64::MAX) + U256::from(1u64);
+        assert!(
+            derive_op_flashblock_overlay(
+                pin,
+                &overflow_base,
+                1,
+                &db,
+                Some(&prior),
+                &[],
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .is_err(),
+            "empty follow-up subblock must still validate base_fee_per_gas overflow"
+        );
+
+        // Malformed tx in a parallel batch must fail cleanly with identical error precedence.
+        let (pin, base, db, prior, mut bad_txs) = build_overlay_bench_fixture(16, 0)?;
+        if let Some(slot) = bad_txs.get_mut(7) {
+            *slot = Bytes::from_static(&[0x02, 0xff, 0x00]);
+        }
+        assert!(
+            derive_op_flashblock_overlay(
+                pin,
+                &base,
+                1,
+                &db,
+                Some(&prior),
+                &bad_txs,
+                DEFAULT_SIM_MEMORY_LIMIT_BYTES,
+            )
+            .is_err(),
+            "malformed RLP tx in parallel batch must fail closed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_all_flashblock_txs_suspended_parallel_matches_sequential_order_and_fields()
+    -> eyre::Result<()> {
+        let (_, _, _, _, mut txs) = build_overlay_bench_fixture(24, 6)?;
+        if let Some(slot) = txs.get_mut(5) {
+            *slot = Bytes::from_static(&[0x02, 0xff]);
+        }
+        if let Some(slot) = txs.get_mut(19) {
+            *slot = Bytes::new();
+        }
+        let parallel = decode_all_flashblock_txs_suspended(&txs);
+        assert_eq!(parallel.len(), txs.len());
+        for (expected_idx, (actual_idx, item)) in parallel.iter().enumerate() {
+            assert_eq!(*actual_idx, expected_idx);
+            let raw = txs
+                .get(expected_idx)
+                .ok_or_else(|| eyre::eyre!("missing tx"))?;
+            match (decode_op_candidate_tx(raw), item) {
+                (None, ScreenedFlashblockTx::Undecodable) => {}
+                (Some(seq), ScreenedFlashblockTx::Admitted(par)) => {
+                    assert_eq!(par.tx_hash, seq.tx_hash);
+                    assert_eq!(par.from, seq.from);
+                    assert_eq!(par.to, seq.to);
+                    assert_eq!(par.gas_limit, seq.gas_limit);
+                    assert_eq!(par.input, seq.input);
+                    assert_eq!(par.access_list_addresses, seq.access_list_addresses);
+                    assert_eq!(par.access_list_slots, seq.access_list_slots);
+                }
+                _ => eyre::bail!(
+                    "parallel vs sequential suspended decode mismatch at {expected_idx}"
+                ),
+            }
+        }
+        Ok(())
     }
 }
