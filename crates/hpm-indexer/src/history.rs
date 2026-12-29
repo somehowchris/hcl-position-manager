@@ -1142,8 +1142,7 @@ impl WalletHistoryReport {
         self.accounting_checkpoints(max_stale_blocks, CheckpointDetail::Positions)
     }
 
-    /// Computes window performance from portfolio marks and interval cashflows alone.
-    /// Position layers here have no realizable quotes and cannot contribute a spread error.
+    /// Computes window performance without constructing rows for validated layers.
     ///
     /// # Errors
     ///
@@ -1215,10 +1214,19 @@ impl WalletHistoryReport {
                 cp.completeness
             };
 
-            let balances: &[HistoricalBalanceEntry] = match detail {
-                CheckpointDetail::Portfolio => &[],
-                CheckpointDetail::Positions => cp.balances.as_slice(),
+            let layer_prices = |bal: &HistoricalBalanceEntry| {
+                let mark = bal.value_base.clone().accept_stale(max_stale_blocks).ok();
+                (mark, None)
             };
+            // Only omit layers that pass the same checks as the export. On failure keep
+            // the whole checkpoint, including duplicate IDs, so the accounting engine
+            // reports errors in its usual timestamp, prefix and layer order.
+            let omit_layers = matches!(detail, CheckpointDetail::Portfolio)
+                && cp.balances.iter().all(|bal| {
+                    let (mark, realizable) = layer_prices(bal);
+                    HistoricalPositionCheckpoint::validate_layer(mark, realizable).is_ok()
+                });
+            let balances: &[HistoricalBalanceEntry] = if omit_layers { &[] } else { &cp.balances };
             let mut position_layers = Vec::with_capacity(balances.len());
             let mut pos_id_counts: BTreeMap<(ProtocolId, Address), usize> = BTreeMap::new();
             for bal in balances {
@@ -1234,7 +1242,7 @@ impl WalletHistoryReport {
                 let Ok(pos_id) = PositionId::new(raw_id) else {
                     continue;
                 };
-                let layer_mark = bal.value_base.clone().accept_stale(max_stale_blocks).ok();
+                let (layer_mark, swap_realizable_base) = layer_prices(bal);
                 let layer_comp = match (&bal.quantity, &bal.value_base) {
                     (Known::Unavailable(_) | Known::Unknown(_) | Known::Unsupported(_), _)
                     | (_, Known::Unavailable(_)) => ValuationCompleteness::Unavailable,
@@ -1254,7 +1262,7 @@ impl WalletHistoryReport {
                     protocol: format!("{:?}", bal.protocol),
                     layer_depth: 0,
                     onchain_mark_base: layer_mark,
-                    swap_realizable_base: None,
+                    swap_realizable_base,
                     external_cashflow_base: SignedU256::ZERO,
                     principal_base: SignedU256::ZERO,
                     native_yield_base: SignedU256::ZERO,

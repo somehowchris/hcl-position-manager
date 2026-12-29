@@ -206,6 +206,23 @@ pub struct HistoricalPositionCheckpoint {
     pub completeness: ValuationCompleteness,
 }
 
+impl HistoricalPositionCheckpoint {
+    /// Checks a position layer and returns its spread when both prices are available.
+    /// Producers can run this before constructing display metadata. Keep fallible layer
+    /// checks here so adding a required input also updates summary producers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccountingError::Math`] if the valuation spread cannot be computed.
+    #[inline]
+    pub fn validate_layer(
+        onchain_mark_base: Option<U256>,
+        swap_realizable_base: Option<U256>,
+    ) -> Result<Option<u32>, AccountingError> {
+        spread_bps(onchain_mark_base, swap_realizable_base)
+    }
+}
+
 /// Single portfolio-level historical checkpoint at a pinned [`BlockRef`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoricalCheckpointInput {
@@ -377,7 +394,10 @@ impl SeriesAcc {
             rows.push(build_portfolio_row(cp, row_twr_bps, spread));
         }
         for layer in &cp.position_layers {
-            let spread = spread_bps(layer.onchain_mark_base, layer.swap_realizable_base)?;
+            let spread = HistoricalPositionCheckpoint::validate_layer(
+                layer.onchain_mark_base,
+                layer.swap_realizable_base,
+            )?;
             if let Some(rows) = &mut rows {
                 rows.push(build_layer_row(cp, layer, spread));
             }
@@ -437,6 +457,7 @@ impl SeriesAcc {
     }
 }
 
+#[inline]
 fn spread_bps(
     mark: Option<U256>,
     realizable: Option<U256>,

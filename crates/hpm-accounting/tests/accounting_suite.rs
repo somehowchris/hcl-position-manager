@@ -1107,6 +1107,53 @@ fn build_acct003_checkpoints(t0: u64, day: u64) -> Vec<HistoricalCheckpointInput
     ]
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn historical_summary_matches_mixed_layers(
+        samples in vec_of((1_000u64..2_000, -100i128..100, any::<bool>(), 0u8..5, 0u8..5), 3..9),
+    ) {
+        let price = |tag| match tag {
+            0 => None,
+            1 => Some(U256::ZERO),
+            2 => Some(U256::ONE),
+            3 => Some(U256::from(u128::MAX)),
+            _ => Some(U256::MAX),
+        };
+        let mut layer = build_acct003_checkpoints(0, 86_400)
+            .into_iter().flat_map(|cp| cp.position_layers).next().expect("fixture layer");
+        let mut checkpoints = Vec::new();
+        for (day, (nav, flow, use_swap, mark, unwind)) in (1u64..).zip(samples) {
+            let mut cp = make_mwr_cp(day * 86_400, day, None, SignedU256::from_i128(flow));
+            if use_swap {
+                cp.swap_realizable_base = Some(U256::from(nav));
+            } else {
+                cp.onchain_mark_base = Some(U256::from(nav));
+            }
+            layer.onchain_mark_base = price(mark);
+            layer.swap_realizable_base = price(unwind);
+            cp.position_layers.push(layer.clone());
+            checkpoints.push(cp);
+        }
+        let from_export = |inputs: &[HistoricalCheckpointInput]| {
+            build_historical_analytics_export(OWNER, AssetId::native(Chain::Base), CostBasisMethod::Fifo, inputs)
+                .map(|export| export.summary)
+        };
+        let summary = from_export(&checkpoints).expect("bounded portfolio returns");
+        assert!(summary.cumulative_twr_bps.is_some(), "complete portfolio marks");
+
+        assert_eq!(hpm_accounting::build_historical_performance_summary(&checkpoints), Ok(summary));
+
+        // The same layered window must also fail identically on an overflowing withdrawal.
+        let last = checkpoints.last_mut().expect("at least three checkpoints");
+        last.external_cashflow_base = SignedU256::negative(U256::MAX);
+        let error = from_export(&checkpoints).expect_err("withdrawal plus NAV exceeds U256");
+        assert_eq!(error, AccountingError::Math(KernelMathError::Overflow));
+        assert_eq!(hpm_accounting::build_historical_performance_summary(&checkpoints), Err(error));
+    }
+}
+
 #[test]
 fn historical_summary_matches_export_including_intermediate_errors() {
     let compare = |checkpoints: &[HistoricalCheckpointInput]| {
