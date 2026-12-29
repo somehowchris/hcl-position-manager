@@ -3753,6 +3753,7 @@ const fn checked_add_flag(slot: &mut U256, amt: U256, overflowed: &mut bool) {
 /// (exact 4-way k-merge fallback when `has_withdraw || deposit_overflowed`).
 struct DesiredIrActionIndex {
     use_kmerge: bool,
+    replay_totals: Option<std::collections::HashMap<[Option<usize>; 4], U256>>,
     deposit_by_target: std::collections::HashMap<(Chain, Address), U256>,
     deposit_by_proto: std::collections::HashMap<(Chain, ProtocolId), U256>,
     deposit_by_proto_target: std::collections::HashMap<(Chain, ProtocolId, Address), U256>,
@@ -3763,6 +3764,11 @@ struct DesiredIrActionIndex {
 }
 
 impl DesiredIrActionIndex {
+    // Hashing four list identities only pays off for substantial replays. Bound the
+    // extra storage even if every position selects a different combination.
+    const MIN_REPLAY_LIST_LEN: usize = 32;
+    const MAX_REPLAY_TOTALS: usize = 128;
+
     fn build(
         program: &CompiledProgram,
         const_u256: &std::collections::HashMap<ValueId, U256>,
@@ -3834,6 +3840,10 @@ impl DesiredIrActionIndex {
 
         Self {
             use_kmerge,
+            replay_totals: (use_kmerge
+                && program.positions.len() > 1
+                && nodes.len() >= Self::MIN_REPLAY_LIST_LEN)
+                .then(HashMap::new),
             deposit_by_target,
             deposit_by_proto,
             deposit_by_proto_target,
@@ -3921,7 +3931,7 @@ impl DesiredIrActionIndex {
     }
 
     fn resolve_position(
-        &self,
+        &mut self,
         chain: Chain,
         addr0: Option<Address>,
         addr1: Option<Address>,
@@ -3943,6 +3953,24 @@ impl DesiredIrActionIndex {
                     .get(&(chain, receipt_asset))
                     .map_or(&[], Vec::as_slice),
             ];
+            if let Some(totals) = &mut self.replay_totals
+                && lists
+                    .iter()
+                    .any(|list| list.len() >= Self::MIN_REPLAY_LIST_LEN)
+            {
+                // An IR node belongs to at most one bucket per map, across all chains.
+                // Its ordinal therefore identifies a nonempty list within that map.
+                // Keep each role separate and cache even zero before per-position fallback.
+                let key = lists.map(|list| list.first().map(|action| action.act_idx));
+                if let Some(&total) = totals.get(&key) {
+                    return total;
+                }
+                let total = kmerge_indexed_ir_actions(&lists);
+                if totals.len() < Self::MAX_REPLAY_TOTALS {
+                    let _ = totals.insert(key, total);
+                }
+                return total;
+            }
             return kmerge_indexed_ir_actions(&lists);
         }
 
@@ -4103,9 +4131,9 @@ impl DesiredContractCallIndex {
 /// `Withdraw`, `Swap`, `Bridge`) and concrete `CompiledContractCall` amounts instead of a
 /// hardcoded `1e18` stub (`#588` P0 #3).
 ///
-/// Runs in `O(P + N_ir + N_calls)` time via single-pass hash indexing with exact inclusion-
-/// exclusion on deposit-only portfolios and allocation-free 4-way k-merge on mixed withdraw or
-/// saturating portfolios.
+/// Non-overflowing deposits use inclusion-exclusion. Withdrawals or deposit overflow require
+/// ordered replay. Reuse identical long merges within this request, though distinct selections
+/// can still require scanning the actions for each position.
 fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String, U256> {
     if program.positions.is_empty() {
         return BTreeMap::new();
@@ -4121,7 +4149,7 @@ fn derive_desired_position_targets(program: &CompiledProgram) -> BTreeMap<String
         }
     }
 
-    let ir_index = DesiredIrActionIndex::build(program, &const_u256);
+    let mut ir_index = DesiredIrActionIndex::build(program, &const_u256);
     let mut call_index: Option<DesiredContractCallIndex> = None;
 
     let mut targets: BTreeMap<String, U256> = BTreeMap::new();
@@ -4348,13 +4376,14 @@ swap "seed_swap" {
         let mut node = template.clone();
         node.id = NodeId(u32::try_from(prog.ir.graph.nodes().len()).unwrap_or(u32::MAX));
         node.chain = chain;
-        node.op = IrOp::ConstLiteral {
-            canonical_bytes: val.to_be_bytes::<32>().to_vec(),
-        };
+        // The decoder expects the Uint256 tag before the 32 big-endian bytes.
+        let mut canonical_bytes = vec![2];
+        canonical_bytes.extend_from_slice(&val.to_be_bytes::<32>());
+        node.op = IrOp::ConstLiteral { canonical_bytes };
         node.inputs.clear();
         node.outputs.clear();
         node.outputs.push(vid);
-        let _ = prog.ir.graph.push_node(node);
+        prog.ir.graph.push_node(node).expect("append constant");
         vid
     }
 
@@ -4372,7 +4401,7 @@ swap "seed_swap" {
         node.inputs.clear();
         node.inputs.push(amount_vid);
         node.outputs.clear();
-        let _ = prog.ir.graph.push_node(node);
+        prog.ir.graph.push_node(node).expect("append action");
     }
 
     fn make_pos(
@@ -4637,11 +4666,150 @@ swap "seed_swap" {
         );
 
         assert_parity(&prog, "withdraw_and_mixed_clamping");
+        assert_eq!(
+            derive_desired_position_targets(&prog).get("mixed_clamp"),
+            Some(&U256::from(100)),
+            "the early withdrawal clamps to zero before the deposit and swap"
+        );
+    }
+
+    #[test]
+    fn repeated_overlapping_lists_match_ordered_scan() {
+        let (mut prog, tpl) = base_compiled_program();
+        let chain = Chain::Base;
+        let protocol = ProtocolId::MorphoBlue;
+        let a = synth_addr(0x51, 1);
+        let b = synth_addr(0x51, 2);
+        let swap = synth_addr(0x51, 3);
+        let missing = synth_addr(0x51, 4);
+        let max = push_const_u256(&mut prog, &tpl, chain, U256::MAX);
+        let [one, two, four, eight] =
+            [1, 2, 4, 8].map(|n| push_const_u256(&mut prog, &tpl, chain, U256::from(n)));
+        let deposit = |protocol, target| IrOp::Deposit {
+            protocol,
+            target,
+            pool_id: None,
+        };
+
+        // The target and protocol lists start at the same ordinal but diverge later.
+        // Saturate before subtracting MAX, then count each subsequent action once.
+        for _ in 0..DesiredIrActionIndex::MIN_REPLAY_LIST_LEN {
+            push_ir_op(&mut prog, &tpl, chain, deposit(protocol, a), max);
+        }
+        for (op, amount) in [
+            (
+                IrOp::Withdraw {
+                    protocol,
+                    target: a,
+                },
+                max,
+            ),
+            (deposit(ProtocolId::AaveV3, a), one),
+            (deposit(ProtocolId::AaveV3, b), two),
+            (deposit(protocol, synth_addr(0x51, 5)), four),
+            (deposit(protocol, a), ValueId(u32::MAX)), // unresolved amount
+            (
+                IrOp::Swap {
+                    asset_in: AssetId::native(chain),
+                    asset_out: AssetId::erc20(chain, swap),
+                    max_slippage_bps: 50,
+                    min_amount_out: None,
+                },
+                eight,
+            ),
+        ] {
+            push_ir_op(&mut prog, &tpl, chain, op, amount);
+        }
+        for _ in 0..2 {
+            for pool in [None, Some(a), Some(b)] {
+                for receipt in [a, b, swap, missing] {
+                    for proto in [None, Some(protocol)] {
+                        prog.positions.push(make_pos(
+                            &format!("pos_{}", prog.positions.len()),
+                            chain,
+                            proto,
+                            pool,
+                            AssetId::erc20(chain, receipt),
+                            None,
+                            0,
+                        ));
+                    }
+                }
+            }
+        }
+        assert_parity(&prog, "repeated, aliased and distinct selections");
+    }
+
+    #[test]
+    fn replay_totals_skip_cheap_paths_and_stay_bounded() {
+        use std::collections::HashMap;
+
+        let (mut prog, tpl) = base_compiled_program();
+        let chain = Chain::Base;
+        let protocol = ProtocolId::Weth;
+        let asset = AssetId::native(chain);
+        let one = push_const_u256(&mut prog, &tpl, chain, U256::from(1));
+        let constants = HashMap::from([(one, U256::from(1))]);
+        for i in 0..=DesiredIrActionIndex::MAX_REPLAY_TOTALS {
+            let target = synth_addr(0x52, u32::try_from(i).expect("small test index"));
+            prog.positions.push(make_pos(
+                &format!("pos_{i}"),
+                chain,
+                Some(protocol),
+                Some(target),
+                asset,
+                None,
+                0,
+            ));
+            push_ir_op(
+                &mut prog,
+                &tpl,
+                chain,
+                IrOp::Deposit {
+                    protocol,
+                    target,
+                    pool_id: None,
+                },
+                one,
+            );
+        }
+        assert!(
+            DesiredIrActionIndex::build(&prog, &constants)
+                .replay_totals
+                .is_none(),
+            "deposit sums need no replay table"
+        );
+        let other = synth_addr(0x52, 999);
+        push_ir_op(
+            &mut prog,
+            &tpl,
+            chain,
+            IrOp::Withdraw {
+                protocol,
+                target: other,
+            },
+            one,
+        );
+        let mut index = DesiredIrActionIndex::build(&prog, &constants);
+        let _ = index.resolve_position(chain, Some(other), None, None, asset);
+        assert_eq!(
+            index.replay_totals.as_ref().map(HashMap::capacity),
+            Some(0),
+            "a single withdrawal should not allocate the table"
+        );
+        for pos in &prog.positions {
+            let _ = index.resolve_position(chain, pos.pool_address, None, pos.protocol, asset);
+        }
+        assert_eq!(
+            index.replay_totals.as_ref().map(HashMap::len),
+            Some(DesiredIrActionIndex::MAX_REPLAY_TOTALS)
+        );
+        assert_parity(&prog, "more distinct selections than cache slots");
     }
 
     #[test]
     fn contract_call_fallbacks_layer0_and_targeted_match_reference() {
-        let (mut prog, _tpl) = base_compiled_program();
+        let (mut prog, tpl) = base_compiled_program();
         let p_call = synth_addr(0x40, 3);
         let p_nat = synth_addr(0x40, 4);
 
@@ -4699,6 +4867,40 @@ swap "seed_swap" {
         ));
 
         assert_parity(&prog, "contract_call_fallbacks");
+
+        // All positions now select the same withdrawal list and no target or swap
+        // list. The shared zero must leave their different call scopes and parents intact.
+        prog.positions.push(make_pos(
+            "child",
+            Chain::Base,
+            None,
+            None,
+            AssetId::native(Chain::Base),
+            Some("call_erc20"),
+            1,
+        ));
+        let protocol = ProtocolId::AaveV3;
+        for pos in &mut prog.positions {
+            pos.protocol = Some(protocol);
+        }
+        let amount = push_const_u256(&mut prog, &tpl, Chain::Base, U256::MAX);
+        for _ in 0..DesiredIrActionIndex::MIN_REPLAY_LIST_LEN {
+            push_ir_op(
+                &mut prog,
+                &tpl,
+                Chain::Base,
+                IrOp::Withdraw {
+                    protocol,
+                    target: synth_addr(0x40, 99),
+                },
+                amount,
+            );
+        }
+        assert_parity(&prog, "shared zero before fallback and inheritance");
+        assert_eq!(
+            derive_desired_position_targets(&prog).get("child"),
+            Some(&U256::from(777))
+        );
     }
 
     #[test]
@@ -5941,6 +6143,76 @@ call "wrap_eth" {
   value = 100000000000000000
 }
 "#;
+
+    #[tokio::test]
+    async fn diff_replays_are_local_to_each_successful_request() {
+        use std::fmt::Write as _;
+
+        let token = "unit-diff-replay-token-0123456789abcdef0123456789abcdef";
+        let app = crate::build_router(build_compile_cache_test_state(token));
+        let session = format!("{token}:0123456789abcdef");
+        let mut first = None;
+        // Identical action ordinals with different amounts, a failed compile and a warm repeat.
+        for (amount, expected) in [
+            ("7", Some("64")),
+            ("invalid.", None),
+            ("9", Some("96")),
+            ("7", Some("64")),
+        ] {
+            let mut source = String::from(TEST_CACHED_PLAN_WETH_HCL);
+            for id in ["a", "b"] {
+                writeln!(
+                    source,
+                    r#"position "{id}" {{
+  chain = "base"
+  protocol = "weth"
+  receipt_asset = asset.weth_base
+}}"#
+                )
+                .expect("position");
+            }
+            for i in 0..16 {
+                writeln!(
+                    source,
+                    r#"deposit "d{i}" {{
+  position = position.a
+  amount = raw({amount}, asset.eth_base)
+}}
+withdraw "w{i}" {{
+  position = position.b
+  amount = 3
+}}"#
+                )
+                .expect("actions");
+            }
+            let (status, body) = post_authed_raw(
+                app.clone(),
+                &session,
+                "/v1/diff",
+                serde_json::json!({ "source": source, "observed_positions": [] }),
+            )
+            .await;
+            let Some(expected) = expected else {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                continue;
+            };
+            assert_eq!(status, StatusCode::OK);
+            let diff: DiffResponse = serde_json::from_slice(&body).expect("diff");
+            let targets: Vec<_> = diff
+                .entries
+                .iter()
+                .map(|entry| (entry.position_id.as_str(), entry.desired_raw.as_str()))
+                .collect();
+            assert_eq!(targets, [("a", expected), ("b", expected)]);
+            if amount == "7" {
+                if let Some(previous) = &first {
+                    assert_eq!(&body, previous);
+                } else {
+                    first = Some(body);
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn compile_cache_byte_exact_parity_across_compile_plan_and_diff() {
