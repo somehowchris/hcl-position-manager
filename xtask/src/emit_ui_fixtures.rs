@@ -14,16 +14,15 @@ use hpm_accounting::{
     AcquisitionRequest, CashFlowKind, CustodyRootKey, DenomDisplaySpec, DisposalRequest,
     DualValuationPolicy, HistoricalCheckpointInput, LayerAttribution, LotLedger, OwnershipClaim,
     PortfolioBuildInput, PositionLayerSpec, SignedU256, UnwindValuationInput,
-    build_historical_analytics_export, build_portfolio_snapshot, compute_dual_valuation,
-    export_historical_csv, export_historical_json,
+    build_historical_analytics_export, build_portfolio_snapshot, classify_spread_status,
+    compute_dual_valuation, export_historical_csv, export_historical_json,
 };
 use hpm_api::dto::{
     AnalyzeResponse, BlockRefDto, ClaimGraphSummaryDto, CompileResponse, ComponentReadiness,
-    DualValuationDto, FrictionBreakdownDto, GuardPinReceiptDto, HistoricalAnalyticsExportDto,
-    PlanApiResponse, PortfolioSnapshotDto, PositionNodeDto, ReadinessResponse,
-    SignedBaseAmountWire, SimulateResponse, SimulationCertificateDto, SimulationReportDto,
-    TaxLotDto, UnsignedEip1559TxDto, YieldBreakdownItemDto, completeness_str,
-    inefficiency_status_str, valuation_outcome_str,
+    DualValuationDto, GuardPinReceiptDto, HistoricalAnalyticsExportDto, PlanApiResponse,
+    PortfolioSnapshotDto, PositionNodeDto, ReadinessResponse, SignedBaseAmountWire,
+    SimulateResponse, SimulationCertificateDto, SimulationReportDto, TaxLotDto,
+    UnsignedEip1559TxDto, completeness_str, inefficiency_status_str, valuation_outcome_str,
 };
 use hpm_api::{
     EventBus, StreamEventEnvelope, build_openapi_json, build_problem, build_protocol_catalog,
@@ -41,11 +40,11 @@ use hpm_domain::{
     TokenDeltaDto, ValuationCompleteness, ValuationOutcome,
 };
 use hpm_hcl::{CompileMode, RenderTheme, compile_str, render_envelope};
-use hpm_kernel::CustodyNodeMode;
+use hpm_kernel::{CustodyNodeMode, inefficiency_gap_bps_u128};
 use hpm_protocols::ProtocolModuleRegistry;
 use hpm_registry::ContractRegistry;
 use http::StatusCode;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
 /// Frozen clock pinned across all deterministic UI fixtures (`2026-11-28T14:30:00Z`, `SPEC-11 §1.3`).
@@ -120,16 +119,22 @@ const WBTC_ARB: Address = address!("0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f")
 
 /// Scales a synthetic 6-decimal USDC mark value into a realistic raw receipt quantity
 /// matching the declared receipt asset's true decimals (zero floats, zero `as` casts).
-fn synthetic_receipt_quantity_raw(receipt_addr: Address, mark_usdc: u64) -> String {
+fn synthetic_receipt_quantity_u128(receipt_addr: Address, mark_usdc: u64) -> u128 {
     match receipt_addr {
         // 6-decimal USD stablecoins: exact 1:1 USD value in 6-decimal base units.
         USDC_MAINNET | USDC_BASE | USDC_OP | USDC_ARB | USDT_MAINNET | USDT_BASE | USDT_OP
-        | USDT_ARB => format!("{mark_usdc}"),
+        | USDT_ARB => u128::from(mark_usdc),
         // 8-decimal WBTC at $100,000/BTC: mark_usdc (1e6/USD) * 1e8 / (100_000 * 1e6) = mark_usdc / 1_000.
-        WBTC_MAINNET | WBTC_OP | WBTC_ARB => format!("{}", mark_usdc / 1_000),
+        WBTC_MAINNET | WBTC_OP | WBTC_ARB => u128::from(mark_usdc / 1_000),
         // 18-decimal ETH / wstETH / PT / vault share receipts (~$3,333/unit).
-        _ => format!("{}", u128::from(mark_usdc) * 300_000_000u128),
+        _ => u128::from(mark_usdc).saturating_mul(300_000_000u128),
     }
+}
+
+/// String wrapper around [`synthetic_receipt_quantity_u128`] used by non-streaming fixture tests.
+#[cfg(test)]
+fn synthetic_receipt_quantity_raw(receipt_addr: Address, mark_usdc: u64) -> String {
+    synthetic_receipt_quantity_u128(receipt_addr, mark_usdc).to_string()
 }
 
 #[derive(Serialize)]
@@ -356,6 +361,10 @@ fn write_fixture_json<T: Serialize>(
     write_fixture_bytes(out_dir, filename, scenario, buf)
 }
 
+/// Minimum payload size (bytes) at which [`write_fixture_bytes`] overlaps SHA-256 hashing with
+/// writing the file to disk.
+const PARALLEL_HASH_WRITE_THRESHOLD: usize = 131_072;
+
 fn write_fixture_bytes(
     out_dir: &Path,
     filename: &str,
@@ -365,9 +374,27 @@ fn write_fixture_bytes(
     if bytes.last() != Some(&b'\n') {
         bytes.push(b'\n');
     }
-    let digest = hex::encode(Sha256::digest(&bytes));
     let dest = out_dir.join(filename);
-    fs::write(&dest, &bytes).map_err(|err| format!("failed writing {}: {err}", dest.display()))?;
+    let digest = if bytes.len() >= PARALLEL_HASH_WRITE_THRESHOLD {
+        let bytes_ref = bytes.as_slice();
+        let dest_ref = dest.as_path();
+        let (digest, write_res) = std::thread::scope(|scope| {
+            let hash_handle = scope.spawn(|| hex::encode(Sha256::digest(bytes_ref)));
+            let write_res = fs::write(dest_ref, bytes_ref);
+            let digest = match hash_handle.join() {
+                Ok(hex_digest) => hex_digest,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            (digest, write_res)
+        });
+        write_res.map_err(|err| format!("failed writing {}: {err}", dest.display()))?;
+        digest
+    } else {
+        let digest = hex::encode(Sha256::digest(&bytes));
+        fs::write(&dest, &bytes)
+            .map_err(|err| format!("failed writing {}: {err}", dest.display()))?;
+        digest
+    };
     Ok(FixtureManifestEntry {
         file: String::from(filename),
         scenario: String::from(scenario),
@@ -1367,769 +1394,813 @@ fn build_fixture_03_strata_4layer() -> Result<serde_json::Value, String> {
 // Fixture 04: Ledger Wall 520-Position Multi-Chain Fleet
 // ============================================================================
 
-/// Zero-copy canonical-alphabetical JSON view over [`SignedBaseAmountWire`].
-#[derive(Serialize)]
-struct SortedSignedBaseAmount<'a> {
-    denom: &'a str,
-    display: &'a str,
-    raw_signed: &'a str,
+/// Strictly chain-accurate `(chain, protocol, layer_kind, receipt_asset, market_label)` specs:
+/// ZERO cross-chain mismatches (e.g., never AERO on Optimism, never OP/USDC on Ethereum!).
+const FLEET_CHAIN_PROTOCOLS: [(Chain, &str, &str, Address, &str); 28] = [
+    // Base (9)
+    (
+        Chain::Base,
+        "pendle_v4",
+        "yield_tokenization",
+        PENDLE_PT_BASE,
+        "PT-mooAeroCLM 25DEC2026",
+    ),
+    (
+        Chain::Base,
+        "beefy_clm",
+        "clmm_vault_wrapper",
+        BEEFY_CLM_VAULT,
+        "mooAeroCLM WETH/wstETH",
+    ),
+    (
+        Chain::Base,
+        "aerodrome_slipstream",
+        "clmm_dex",
+        AERO_BASE,
+        "Slipstream WETH/USDC",
+    ),
+    (
+        Chain::Base,
+        "aave_v3",
+        "lending_collateral",
+        AAVE_A_WETH,
+        "aBasWETH Collateral",
+    ),
+    (
+        Chain::Base,
+        "morpho_blue",
+        "isolated_lending",
+        USDC_BASE,
+        "Moonwell Flagship USDC",
+    ),
+    (
+        Chain::Base,
+        "moonwell",
+        "lending_market",
+        WETH_BASE,
+        "mWETH Supply",
+    ),
+    (
+        Chain::Base,
+        "uniswap_v4",
+        "clmm_dex",
+        WSTETH_BASE,
+        "wstETH/ETH 1bp",
+    ),
+    (
+        Chain::Base,
+        "beefy_v7",
+        "erc4626_vault",
+        USDC_BASE,
+        "mooAero USDC/cbBTC",
+    ),
+    (
+        Chain::Base,
+        "spectra_v2",
+        "yield_tokenization",
+        WSTETH_BASE,
+        "PT-sw-wstETH 29DEC2026",
+    ),
+    // Ethereum Mainnet (8)
+    (
+        Chain::EthereumMainnet,
+        "lido",
+        "lst_lrt",
+        WSTETH_MAINNET,
+        "wstETH Staked ETH",
+    ),
+    (
+        Chain::EthereumMainnet,
+        "aave_v3",
+        "lending_collateral",
+        WETH_MAINNET,
+        "aEthWETH Collateral",
+    ),
+    (
+        Chain::EthereumMainnet,
+        "morpho_blue",
+        "isolated_lending",
+        USDC_MAINNET,
+        "Steakhouse USDC Vault",
+    ),
+    (
+        Chain::EthereumMainnet,
+        "curve_ng",
+        "stableswap_dex",
+        USDC_MAINNET,
+        "crvUSD/USDC Pool",
+    ),
+    (
+        Chain::EthereumMainnet,
+        "balancer_v3",
+        "weighted_dex",
+        WSTETH_MAINNET,
+        "wstETH/WETH Boosted",
+    ),
+    (
+        Chain::EthereumMainnet,
+        "pendle_v4",
+        "yield_tokenization",
+        WSTETH_MAINNET,
+        "PT-wstETH 25DEC2026",
+    ),
+    (
+        Chain::EthereumMainnet,
+        "uniswap_v4",
+        "clmm_dex",
+        WETH_MAINNET,
+        "ETH/USDC 5bp",
+    ),
+    (
+        Chain::EthereumMainnet,
+        "makina",
+        "erc4626_vault",
+        USDC_MAINNET,
+        "Makina Core USDC",
+    ),
+    // Optimism (6 — VELO/Velodrome only, ZERO AERO!)
+    (
+        Chain::Optimism,
+        "velodrome_cl",
+        "clmm_dex",
+        VELO_OP,
+        "Velodrome CL WETH/USDC",
+    ),
+    (
+        Chain::Optimism,
+        "aave_v3",
+        "lending_collateral",
+        WETH_OP,
+        "aOptWETH Collateral",
+    ),
+    (
+        Chain::Optimism,
+        "beefy_clm",
+        "clmm_vault_wrapper",
+        WETH_OP,
+        "mooVeloCLM WETH/wstETH",
+    ),
+    (
+        Chain::Optimism,
+        "beefy_v7",
+        "erc4626_vault",
+        USDC_OP,
+        "mooVelo USDC/USDT",
+    ),
+    (
+        Chain::Optimism,
+        "uniswap_v4",
+        "clmm_dex",
+        WETH_OP,
+        "WETH/OP 30bp",
+    ),
+    (
+        Chain::Optimism,
+        "moonwell",
+        "lending_market",
+        USDC_OP,
+        "mUSDC Supply",
+    ),
+    // Arbitrum One (5)
+    (
+        Chain::ArbitrumOne,
+        "pendle_v4",
+        "yield_tokenization",
+        WSTETH_ARB,
+        "PT-wstETH 25DEC2026",
+    ),
+    (
+        Chain::ArbitrumOne,
+        "aave_v3",
+        "lending_collateral",
+        WETH_ARB,
+        "aArbWETH Collateral",
+    ),
+    (
+        Chain::ArbitrumOne,
+        "curve_ng",
+        "stableswap_dex",
+        USDC_ARB,
+        "2pool USDC/USDT",
+    ),
+    (
+        Chain::ArbitrumOne,
+        "balancer_v3",
+        "weighted_dex",
+        WSTETH_ARB,
+        "wstETH/WETH Pool",
+    ),
+    (
+        Chain::ArbitrumOne,
+        "uniswap_v4",
+        "clmm_dex",
+        WETH_ARB,
+        "WETH/USDC 5bp",
+    ),
+];
+
+/// Two-digit ASCII decimal lookup table (`"00"`..`"99"`) for branch-light base-10 formatting.
+const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// Stack-formats a decimal `u64` directly into `buf` with native 64-bit math and zero allocations.
+fn push_u64(buf: &mut Vec<u8>, mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    while value >= 100 {
+        let rem = usize::try_from(value % 100).unwrap_or(0).saturating_mul(2);
+        value /= 100;
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            digits.get_mut(pos..pos.saturating_add(2)),
+            DIGIT_PAIRS.get(rem..rem.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if value >= 10 {
+        let rem = usize::try_from(value).unwrap_or(0).saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            digits.get_mut(pos..pos.saturating_add(2)),
+            DIGIT_PAIRS.get(rem..rem.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        let d = u8::try_from(value).unwrap_or(0);
+        if let Some(slot) = digits.get_mut(pos) {
+            *slot = b'0'.saturating_add(d);
+        }
+    }
+    if let Some(slice) = digits.get(pos..) {
+        buf.extend_from_slice(slice);
+    }
 }
 
-impl<'a> SortedSignedBaseAmount<'a> {
-    const fn from_wire(w: &'a SignedBaseAmountWire) -> Self {
-        Self {
-            denom: w.denom.as_str(),
-            display: w.display.as_str(),
-            raw_signed: w.raw_signed.as_str(),
+/// Stack-formats a decimal `u128` directly into `buf`, dispatching `<= u64::MAX` to native
+/// 64-bit formatting and splitting larger values into 18-digit `u64` chunks.
+fn push_u128(buf: &mut Vec<u8>, value: u128) {
+    const CHUNK: u128 = 1_000_000_000_000_000_000;
+    if let Ok(small) = u64::try_from(value) {
+        push_u64(buf, small);
+        return;
+    }
+    let hi = value / CHUNK;
+    let lo = u64::try_from(value % CHUNK).unwrap_or(0);
+    push_u128(buf, hi);
+    push_u64_zero_padded(buf, lo, 18);
+}
+
+/// Stack-formats a decimal `u64` zero-padded to at least `min_width` digits (up to 20).
+fn push_u64_zero_padded(buf: &mut Vec<u8>, mut value: u64, min_width: usize) {
+    let mut digits = [b'0'; 24];
+    let mut pos = digits.len();
+    while value >= 100 {
+        let rem = usize::try_from(value % 100).unwrap_or(0).saturating_mul(2);
+        value /= 100;
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            digits.get_mut(pos..pos.saturating_add(2)),
+            DIGIT_PAIRS.get(rem..rem.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if value >= 10 {
+        let rem = usize::try_from(value).unwrap_or(0).saturating_mul(2);
+        pos = pos.saturating_sub(2);
+        if let (Some(dst), Some(src)) = (
+            digits.get_mut(pos..pos.saturating_add(2)),
+            DIGIT_PAIRS.get(rem..rem.saturating_add(2)),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        pos = pos.saturating_sub(1);
+        let d = u8::try_from(value).unwrap_or(0);
+        if let Some(slot) = digits.get_mut(pos) {
+            *slot = b'0'.saturating_add(d);
+        }
+    }
+    let width = digits.len().saturating_sub(pos);
+    let start = pos.saturating_sub(min_width.saturating_sub(width));
+    if let Some(slice) = digits.get(start..) {
+        buf.extend_from_slice(slice);
+    }
+}
+
+/// Stack-formats a decimal `usize` zero-padded to at least `min_width` digits.
+fn push_usize_zero_padded(buf: &mut Vec<u8>, value: usize, min_width: usize) {
+    push_u64_zero_padded(buf, u64::try_from(value).unwrap_or(0), min_width);
+}
+
+/// Appends a 6-decimal USDC display string (`"{whole}.{cents:02} USDC"`) with zero allocations.
+fn push_usdc_display(buf: &mut Vec<u8>, raw: u128) {
+    let cents_idx = if let Ok(small) = u64::try_from(raw) {
+        push_u64(buf, small / 1_000_000);
+        usize::try_from((small % 1_000_000) / 10_000).unwrap_or(0)
+    } else {
+        push_u128(buf, raw / 1_000_000);
+        usize::try_from((raw % 1_000_000) / 10_000).unwrap_or(0)
+    };
+    buf.push(b'.');
+    let pair = cents_idx.saturating_mul(2);
+    if let Some(src) = DIGIT_PAIRS.get(pair..pair.saturating_add(2)) {
+        buf.extend_from_slice(src);
+    }
+    buf.extend_from_slice(b" USDC");
+}
+
+/// Appends RFC 8259 JSON string content (without surrounding quotes), matching `serde_json`.
+fn push_json_str_body(buf: &mut Vec<u8>, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = text.as_bytes();
+    if !bytes.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20) {
+        buf.extend_from_slice(bytes);
+        return;
+    }
+    for &b in bytes {
+        match b {
+            b'"' => buf.extend_from_slice(b"\\\""),
+            b'\\' => buf.extend_from_slice(b"\\\\"),
+            0x08 => buf.extend_from_slice(b"\\b"),
+            0x0c => buf.extend_from_slice(b"\\f"),
+            b'\n' => buf.extend_from_slice(b"\\n"),
+            b'\r' => buf.extend_from_slice(b"\\r"),
+            b'\t' => buf.extend_from_slice(b"\\t"),
+            0x00..=0x1f => {
+                buf.extend_from_slice(b"\\u00");
+                let hi = usize::from(b >> 4);
+                let lo = usize::from(b & 0x0f);
+                if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
+                    buf.push(h);
+                    buf.push(l);
+                }
+            }
+            _ => buf.push(b),
         }
     }
 }
 
-/// Zero-copy canonical-alphabetical JSON view over [`FrictionBreakdownDto`].
-#[expect(
-    clippy::struct_field_names,
-    reason = "exact canonical JSON field names matching FrictionBreakdownDto"
-)]
-#[derive(Serialize)]
-struct SortedFrictionBreakdown<'a> {
-    gas_cost_base: &'a str,
-    protocol_exit_fees_base: &'a str,
-    slippage_base: &'a str,
-    unexplained_leak_base: &'a str,
+/// Writes a canonical alphabetically ordered `SignedBaseAmountWire` JSON object at `indent`.
+fn push_signed_wire_json(
+    buf: &mut Vec<u8>,
+    indent: &[u8],
+    denom: &[u8],
+    sign: Option<u8>,
+    raw: u128,
+) {
+    buf.extend_from_slice(b"{\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"denom\": \"");
+    buf.extend_from_slice(denom);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"display\": \"");
+    if let Some(ch) = sign {
+        buf.push(ch);
+    }
+    push_usdc_display(buf, raw);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"raw_signed\": \"");
+    if let Some(ch) = sign {
+        buf.push(ch);
+    }
+    push_u128(buf, raw);
+    buf.extend_from_slice(b"\"\n");
+    buf.extend_from_slice(indent);
+    buf.push(b'}');
 }
 
-impl<'a> SortedFrictionBreakdown<'a> {
-    const fn from_dto(fb: &'a FrictionBreakdownDto) -> Self {
-        Self {
-            gas_cost_base: fb.gas_cost_base.as_str(),
-            protocol_exit_fees_base: fb.protocol_exit_fees_base.as_str(),
-            slippage_base: fb.slippage_base.as_str(),
-            unexplained_leak_base: fb.unexplained_leak_base.as_str(),
-        }
+/// Writes a canonical alphabetically ordered `DualValuationDto` JSON object for an executable
+/// unwind (`mark >= real`) using the exact canonical `hpm_kernel::inefficiency_gap_bps_u128`
+/// and `hpm_accounting::classify_spread_status` functions.
+fn push_executable_dual_valuation_json(
+    buf: &mut Vec<u8>,
+    indent: &[u8],
+    base_currency: &[u8],
+    mark: u128,
+    real: u128,
+    policy: DualValuationPolicy,
+) -> Result<(), String> {
+    let gap = mark.saturating_sub(real);
+    let slip = gap.saturating_mul(75) / 100;
+    let exit_fees = gap.saturating_mul(20) / 100;
+    let gas = gap.saturating_mul(5) / 100;
+    let unexplained = gap.saturating_sub(slip.saturating_add(exit_fees).saturating_add(gas));
+    let bps = inefficiency_gap_bps_u128(mark, real).map_err(|e| format!("fleet gap bps: {e}"))?;
+    let status = inefficiency_status_str(classify_spread_status(bps, policy));
+    let valued = valuation_outcome_str(ValuationOutcome::Valued);
+    let complete = completeness_str(ValuationCompleteness::Complete);
+
+    buf.extend_from_slice(b"{\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"base_currency\": \"");
+    buf.extend_from_slice(base_currency);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"completeness\": \"");
+    buf.extend_from_slice(complete.as_bytes());
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"friction_breakdown\": {\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"    \"gas_cost_base\": \"");
+    push_u128(buf, gas);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"    \"protocol_exit_fees_base\": \"");
+    push_u128(buf, exit_fees);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"    \"slippage_base\": \"");
+    push_u128(buf, slip);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"    \"unexplained_leak_base\": \"");
+    push_u128(buf, unexplained);
+    buf.extend_from_slice(b"\"\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  },\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"inefficiency_gap_base\": \"");
+    push_u128(buf, gap);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"inefficiency_gap_bps\": ");
+    push_u64(buf, u64::from(bps));
+    buf.extend_from_slice(b",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"joint_realizable_base\": \"");
+    push_u128(buf, real);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"mark_outcome\": \"");
+    buf.extend_from_slice(valued.as_bytes());
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"onchain_mark_base\": \"");
+    push_u128(buf, mark);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"status\": \"");
+    buf.extend_from_slice(status.as_bytes());
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"swap_realizable_base\": \"");
+    push_u128(buf, real);
+    buf.extend_from_slice(b"\",\n");
+    buf.extend_from_slice(indent);
+    buf.extend_from_slice(b"  \"unwind_outcome\": \"");
+    buf.extend_from_slice(valued.as_bytes());
+    buf.extend_from_slice(b"\"\n");
+    buf.extend_from_slice(indent);
+    buf.push(b'}');
+    Ok(())
+}
+
+/// Writes a canonical alphabetically ordered `BlockRefDto` JSON object at 6-space indent.
+fn push_block_ref_json(buf: &mut Vec<u8>, b: &BlockRefDto) {
+    buf.extend_from_slice(b"      {\n        \"chain\": \"");
+    push_json_str_body(buf, &b.chain);
+    buf.extend_from_slice(b"\",\n        \"chain_id\": ");
+    push_u64(buf, b.chain_id);
+    buf.extend_from_slice(b",\n        \"hash\": \"");
+    push_json_str_body(buf, &b.hash);
+    buf.extend_from_slice(b"\",\n        \"number\": ");
+    push_u64(buf, b.number);
+    buf.extend_from_slice(b",\n        \"parent_hash\": \"");
+    push_json_str_body(buf, &b.parent_hash);
+    buf.extend_from_slice(b"\",\n        \"state_root\": \"");
+    push_json_str_body(buf, &b.state_root);
+    buf.extend_from_slice(b"\",\n        \"timestamp\": ");
+    push_u64(buf, b.timestamp);
+    buf.extend_from_slice(b"\n      }");
+}
+
+/// Deterministic protocol-stratified base yield rate in bps for fleet position emission.
+fn fleet_proto_base_yield_bps(proto_slug: &str) -> u64 {
+    match proto_slug {
+        "lido" => 260,
+        "aave_v3" => 340,
+        "curve_ng" => 410,
+        "moonwell" => 480,
+        "balancer_v3" => 540,
+        "morpho_blue" => 610,
+        "makina" => 670,
+        "uniswap_v4" => 730,
+        "beefy_v7" => 790,
+        "spectra_v2" => 840,
+        "pendle_v4" => 890,
+        "velodrome_cl" => 1_010,
+        "aerodrome_slipstream" => 1_090,
+        "beefy_clm" => 1_180,
+        _ => 500,
     }
 }
 
-/// Zero-copy canonical-alphabetical JSON view over [`DualValuationDto`].
-#[derive(Serialize)]
-struct SortedDualValuation<'a> {
-    base_currency: &'a str,
-    completeness: &'a str,
-    friction_breakdown: SortedFrictionBreakdown<'a>,
-    inefficiency_gap_base: Option<&'a str>,
-    inefficiency_gap_bps: Option<u32>,
-    joint_realizable_base: Option<&'a str>,
-    mark_outcome: &'a str,
-    onchain_mark_base: Option<&'a str>,
-    status: &'a str,
-    swap_realizable_base: Option<&'a str>,
-    unwind_outcome: &'a str,
+/// Running portfolio totals accumulated while streaming fleet positions.
+#[derive(Default)]
+struct FleetTotals {
+    mark: u128,
+    real: u128,
+    principal: u128,
+    yield_accrued: u128,
+    fees: u128,
 }
 
-impl<'a> SortedDualValuation<'a> {
-    fn from_dto(dv: &'a DualValuationDto) -> Self {
-        Self {
-            base_currency: dv.base_currency.as_str(),
-            completeness: dv.completeness.as_str(),
-            friction_breakdown: SortedFrictionBreakdown::from_dto(&dv.friction_breakdown),
-            inefficiency_gap_base: dv.inefficiency_gap_base.as_deref(),
-            inefficiency_gap_bps: dv.inefficiency_gap_bps,
-            joint_realizable_base: dv.joint_realizable_base.as_deref(),
-            mark_outcome: dv.mark_outcome.as_str(),
-            onchain_mark_base: dv.onchain_mark_base.as_deref(),
-            status: dv.status.as_str(),
-            swap_realizable_base: dv.swap_realizable_base.as_deref(),
-            unwind_outcome: dv.unwind_outcome.as_str(),
-        }
-    }
-}
-
-/// Zero-copy canonical-alphabetical JSON view over [`BlockRefDto`].
-#[derive(Serialize)]
-struct SortedBlockRef<'a> {
-    chain: &'a str,
-    chain_id: u64,
-    hash: &'a str,
-    number: u64,
-    parent_hash: &'a str,
-    state_root: &'a str,
-    timestamp: u64,
-}
-
-impl<'a> SortedBlockRef<'a> {
-    const fn from_dto(b: &'a BlockRefDto) -> Self {
-        Self {
-            chain: b.chain.as_str(),
-            chain_id: b.chain_id,
-            hash: b.hash.as_str(),
-            number: b.number,
-            parent_hash: b.parent_hash.as_str(),
-            state_root: b.state_root.as_str(),
-            timestamp: b.timestamp,
-        }
-    }
-}
-
-struct SortedBlockRefSlice<'a>(&'a [BlockRefDto]);
-
-impl Serialize for SortedBlockRefSlice<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(SortedBlockRef::from_dto))
-    }
-}
-
-/// Zero-copy canonical-alphabetical JSON view over [`YieldBreakdownItemDto`].
-#[derive(Serialize)]
-struct SortedYieldBreakdownItem<'a> {
-    amount_base: SortedSignedBaseAmount<'a>,
-    kind: &'a str,
-    source_asset: Option<&'a str>,
-}
-
-impl<'a> SortedYieldBreakdownItem<'a> {
-    fn from_dto(item: &'a YieldBreakdownItemDto) -> Self {
-        Self {
-            amount_base: SortedSignedBaseAmount::from_wire(&item.amount_base),
-            kind: item.kind.as_str(),
-            source_asset: item.source_asset.as_deref(),
-        }
-    }
-}
-
-struct SortedYieldBreakdownSlice<'a>(&'a [YieldBreakdownItemDto]);
-
-impl Serialize for SortedYieldBreakdownSlice<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(SortedYieldBreakdownItem::from_dto))
-    }
-}
-
-/// Zero-copy canonical-alphabetical JSON view over [`PositionNodeDto`].
-#[derive(Serialize)]
-struct SortedPositionNode<'a> {
-    accrued_yield_base: SortedSignedBaseAmount<'a>,
-    base_currency: &'a str,
-    chain: &'a str,
-    children: SortedPositionNodeSlice<'a>,
-    dual_valuation: SortedDualValuation<'a>,
-    fees_base: SortedSignedBaseAmount<'a>,
-    health_factor_bps: Option<u32>,
-    incentives_base: SortedSignedBaseAmount<'a>,
-    is_look_through_only: bool,
-    label: &'a str,
-    layer_depth: u8,
-    layer_kind: &'a str,
-    position_id: &'a str,
-    principal_base: SortedSignedBaseAmount<'a>,
-    protocol: &'a str,
-    realized_pnl_base: SortedSignedBaseAmount<'a>,
-    receipt_asset: &'a str,
-    receipt_quantity_raw: &'a str,
-    risk_flags: &'a [String],
-    unrealized_pnl_base: SortedSignedBaseAmount<'a>,
-    yield_breakdown: SortedYieldBreakdownSlice<'a>,
-}
-
-impl<'a> SortedPositionNode<'a> {
-    fn from_dto(node: &'a PositionNodeDto) -> Self {
-        Self {
-            accrued_yield_base: SortedSignedBaseAmount::from_wire(&node.accrued_yield_base),
-            base_currency: node.base_currency.as_str(),
-            chain: node.chain.as_str(),
-            children: SortedPositionNodeSlice(&node.children),
-            dual_valuation: SortedDualValuation::from_dto(&node.dual_valuation),
-            fees_base: SortedSignedBaseAmount::from_wire(&node.fees_base),
-            health_factor_bps: node.health_factor_bps,
-            incentives_base: SortedSignedBaseAmount::from_wire(&node.incentives_base),
-            is_look_through_only: node.is_look_through_only,
-            label: node.label.as_str(),
-            layer_depth: node.layer_depth,
-            layer_kind: node.layer_kind.as_str(),
-            position_id: node.position_id.as_str(),
-            principal_base: SortedSignedBaseAmount::from_wire(&node.principal_base),
-            protocol: node.protocol.as_str(),
-            realized_pnl_base: SortedSignedBaseAmount::from_wire(&node.realized_pnl_base),
-            receipt_asset: node.receipt_asset.as_str(),
-            receipt_quantity_raw: node.receipt_quantity_raw.as_str(),
-            risk_flags: &node.risk_flags,
-            unrealized_pnl_base: SortedSignedBaseAmount::from_wire(&node.unrealized_pnl_base),
-            yield_breakdown: SortedYieldBreakdownSlice(&node.yield_breakdown),
-        }
-    }
-}
-
-struct SortedPositionNodeSlice<'a>(&'a [PositionNodeDto]);
-
-impl Serialize for SortedPositionNodeSlice<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(SortedPositionNode::from_dto))
-    }
-}
-
-/// Zero-copy canonical-alphabetical JSON view over [`PortfolioSnapshotDto`] (without `claim_graph`).
-#[derive(Serialize)]
-struct SortedPortfolioSnapshot<'a> {
-    base_currency: &'a str,
-    block_refs: SortedBlockRefSlice<'a>,
-    completeness: &'a str,
-    observed_unix_ms: u64,
-    owner: &'a str,
-    positions: SortedPositionNodeSlice<'a>,
-    schema_version: &'a str,
-    total_accrued_yield_base: SortedSignedBaseAmount<'a>,
-    total_dual_valuation: SortedDualValuation<'a>,
-    total_fees_base: SortedSignedBaseAmount<'a>,
-    total_incentives_base: SortedSignedBaseAmount<'a>,
-    total_principal_base: SortedSignedBaseAmount<'a>,
-    total_realized_pnl_base: SortedSignedBaseAmount<'a>,
-    total_unrealized_pnl_base: SortedSignedBaseAmount<'a>,
-}
-
-impl<'a> SortedPortfolioSnapshot<'a> {
-    fn from_dto(dto: &'a PortfolioSnapshotDto) -> Self {
-        Self {
-            base_currency: dto.base_currency.as_str(),
-            block_refs: SortedBlockRefSlice(&dto.block_refs),
-            completeness: dto.completeness.as_str(),
-            observed_unix_ms: dto.observed_unix_ms,
-            owner: dto.owner.as_str(),
-            positions: SortedPositionNodeSlice(&dto.positions),
-            schema_version: dto.schema_version.as_str(),
-            total_accrued_yield_base: SortedSignedBaseAmount::from_wire(
-                &dto.total_accrued_yield_base,
-            ),
-            total_dual_valuation: SortedDualValuation::from_dto(&dto.total_dual_valuation),
-            total_fees_base: SortedSignedBaseAmount::from_wire(&dto.total_fees_base),
-            total_incentives_base: SortedSignedBaseAmount::from_wire(&dto.total_incentives_base),
-            total_principal_base: SortedSignedBaseAmount::from_wire(&dto.total_principal_base),
-            total_realized_pnl_base: SortedSignedBaseAmount::from_wire(
-                &dto.total_realized_pnl_base,
-            ),
-            total_unrealized_pnl_base: SortedSignedBaseAmount::from_wire(
-                &dto.total_unrealized_pnl_base,
-            ),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct SortedRiskFlagDescriptions<'a> {
-    elevated_spread: &'a str,
-    health_factor_watch: &'a str,
-    high_exit_friction: &'a str,
-}
-
-#[derive(Serialize)]
-struct SortedFleetFixture<'a> {
-    frozen_unix_secs: u64,
-    portfolio: SortedPortfolioSnapshot<'a>,
-    position_count: usize,
-    risk_flag_descriptions: SortedRiskFlagDescriptions<'a>,
-    scenario: &'a str,
-    schema_version: &'a str,
-}
-
-fn dual_valuation_dto_with_base(dv: DualValuation, base_currency: &str) -> DualValuationDto {
-    DualValuationDto {
-        base_currency: String::from(base_currency),
-        mark_outcome: String::from(valuation_outcome_str(dv.mark_outcome)),
-        unwind_outcome: String::from(valuation_outcome_str(dv.unwind_outcome)),
-        onchain_mark_base: dv.onchain_mark_base,
-        swap_realizable_base: dv.swap_realizable_base,
-        joint_realizable_base: dv.joint_realizable_base,
-        inefficiency_gap_base: dv.inefficiency_gap_base,
-        inefficiency_gap_bps: dv.inefficiency_gap_bps,
-        friction_breakdown: FrictionBreakdownDto {
-            slippage_base: dv.friction_breakdown.slippage_base,
-            protocol_exit_fees_base: dv.friction_breakdown.protocol_exit_fees_base,
-            gas_cost_base: dv.friction_breakdown.gas_cost_base,
-            unexplained_leak_base: dv.friction_breakdown.unexplained_leak_base,
-        },
-        status: String::from(inefficiency_status_str(dv.status)),
-        completeness: String::from(completeness_str(dv.completeness)),
-    }
-}
-
-fn signed_wire(denom: &str, raw_signed: String, display: String) -> SignedBaseAmountWire {
-    SignedBaseAmountWire {
-        denom: String::from(denom),
-        raw_signed,
-        display,
-    }
-}
-
+/// Streams a single canonical alphabetically ordered `PositionNodeDto` JSON entry directly into
+/// `buf` with zero intermediate heap allocations and updates `totals`.
 #[expect(
     clippy::too_many_lines,
-    reason = "generates 520 deterministic multi-chain multi-protocol positions with authentic DualValuation spreads and risk bands"
+    reason = "single-pass canonical pretty-JSON emitter for one fleet PositionNodeDto with exact field order"
 )]
-fn write_fixture_04_ledger_wall_520(out_dir: &Path) -> Result<FixtureManifestEntry, String> {
-    const FLEET_COUNT: usize = 520;
-    let base_usdc = usdc_base_asset();
-    let base_usdc_str = format!("{base_usdc}");
-    let policy = DualValuationPolicy::standard(Bps::new(250).map_err(|e| format!("{e}"))?, 5);
-
-    // Strictly chain-accurate (chain, protocol, layer_kind, receipt_asset, market_label) specs:
-    // ZERO cross-chain mismatches (e.g., never AERO on Optimism, never OP/USDC on Ethereum!).
-    let chain_protocols: [(Chain, &str, &str, Address, &str); 28] = [
-        // Base (9)
-        (
+fn push_fleet_position_json(
+    buf: &mut Vec<u8>,
+    i: usize,
+    base_usdc_bytes: &[u8],
+    receipt_asset_strs: &[String],
+    policy: DualValuationPolicy,
+    totals: &mut FleetTotals,
+) -> Result<(), String> {
+    let i_u64 = u64::try_from(i).unwrap_or(0);
+    let spec_idx = i % FLEET_CHAIN_PROTOCOLS.len();
+    let (chain, proto_slug, layer_kind, receipt_addr, market_label) =
+        FLEET_CHAIN_PROTOCOLS.get(spec_idx).copied().unwrap_or((
             Chain::Base,
             "pendle_v4",
             "yield_tokenization",
             PENDLE_PT_BASE,
             "PT-mooAeroCLM 25DEC2026",
-        ),
-        (
-            Chain::Base,
-            "beefy_clm",
-            "clmm_vault_wrapper",
-            BEEFY_CLM_VAULT,
-            "mooAeroCLM WETH/wstETH",
-        ),
-        (
-            Chain::Base,
-            "aerodrome_slipstream",
-            "clmm_dex",
-            AERO_BASE,
-            "Slipstream WETH/USDC",
-        ),
-        (
-            Chain::Base,
-            "aave_v3",
-            "lending_collateral",
-            AAVE_A_WETH,
-            "aBasWETH Collateral",
-        ),
-        (
-            Chain::Base,
-            "morpho_blue",
-            "isolated_lending",
-            USDC_BASE,
-            "Moonwell Flagship USDC",
-        ),
-        (
-            Chain::Base,
-            "moonwell",
-            "lending_market",
-            WETH_BASE,
-            "mWETH Supply",
-        ),
-        (
-            Chain::Base,
-            "uniswap_v4",
-            "clmm_dex",
-            WSTETH_BASE,
-            "wstETH/ETH 1bp",
-        ),
-        (
-            Chain::Base,
-            "beefy_v7",
-            "erc4626_vault",
-            USDC_BASE,
-            "mooAero USDC/cbBTC",
-        ),
-        (
-            Chain::Base,
-            "spectra_v2",
-            "yield_tokenization",
-            WSTETH_BASE,
-            "PT-sw-wstETH 29DEC2026",
-        ),
-        // Ethereum Mainnet (8)
-        (
-            Chain::EthereumMainnet,
-            "lido",
-            "lst_lrt",
-            WSTETH_MAINNET,
-            "wstETH Staked ETH",
-        ),
-        (
-            Chain::EthereumMainnet,
-            "aave_v3",
-            "lending_collateral",
-            WETH_MAINNET,
-            "aEthWETH Collateral",
-        ),
-        (
-            Chain::EthereumMainnet,
-            "morpho_blue",
-            "isolated_lending",
-            USDC_MAINNET,
-            "Steakhouse USDC Vault",
-        ),
-        (
-            Chain::EthereumMainnet,
-            "curve_ng",
-            "stableswap_dex",
-            USDC_MAINNET,
-            "crvUSD/USDC Pool",
-        ),
-        (
-            Chain::EthereumMainnet,
-            "balancer_v3",
-            "weighted_dex",
-            WSTETH_MAINNET,
-            "wstETH/WETH Boosted",
-        ),
-        (
-            Chain::EthereumMainnet,
-            "pendle_v4",
-            "yield_tokenization",
-            WSTETH_MAINNET,
-            "PT-wstETH 25DEC2026",
-        ),
-        (
-            Chain::EthereumMainnet,
-            "uniswap_v4",
-            "clmm_dex",
-            WETH_MAINNET,
-            "ETH/USDC 5bp",
-        ),
-        (
-            Chain::EthereumMainnet,
-            "makina",
-            "erc4626_vault",
-            USDC_MAINNET,
-            "Makina Core USDC",
-        ),
-        // Optimism (6 — VELO/Velodrome only, ZERO AERO!)
-        (
-            Chain::Optimism,
-            "velodrome_cl",
-            "clmm_dex",
-            VELO_OP,
-            "Velodrome CL WETH/USDC",
-        ),
-        (
-            Chain::Optimism,
-            "aave_v3",
-            "lending_collateral",
-            WETH_OP,
-            "aOptWETH Collateral",
-        ),
-        (
-            Chain::Optimism,
-            "beefy_clm",
-            "clmm_vault_wrapper",
-            WETH_OP,
-            "mooVeloCLM WETH/wstETH",
-        ),
-        (
-            Chain::Optimism,
-            "beefy_v7",
-            "erc4626_vault",
-            USDC_OP,
-            "mooVelo USDC/USDT",
-        ),
-        (
-            Chain::Optimism,
-            "uniswap_v4",
-            "clmm_dex",
-            WETH_OP,
-            "WETH/OP 30bp",
-        ),
-        (
-            Chain::Optimism,
-            "moonwell",
-            "lending_market",
-            USDC_OP,
-            "mUSDC Supply",
-        ),
-        // Arbitrum One (5)
-        (
-            Chain::ArbitrumOne,
-            "pendle_v4",
-            "yield_tokenization",
-            WSTETH_ARB,
-            "PT-wstETH 25DEC2026",
-        ),
-        (
-            Chain::ArbitrumOne,
-            "aave_v3",
-            "lending_collateral",
-            WETH_ARB,
-            "aArbWETH Collateral",
-        ),
-        (
-            Chain::ArbitrumOne,
-            "curve_ng",
-            "stableswap_dex",
-            USDC_ARB,
-            "2pool USDC/USDT",
-        ),
-        (
-            Chain::ArbitrumOne,
-            "balancer_v3",
-            "weighted_dex",
-            WSTETH_ARB,
-            "wstETH/WETH Pool",
-        ),
-        (
-            Chain::ArbitrumOne,
-            "uniswap_v4",
-            "clmm_dex",
-            WETH_ARB,
-            "WETH/USDC 5bp",
-        ),
-    ];
+        ));
+    let receipt_asset_bytes = receipt_asset_strs
+        .get(spec_idx)
+        .map_or(base_usdc_bytes, String::as_bytes);
 
-    let receipt_asset_strs: Vec<String> = chain_protocols
+    let mark_usdc: u64 =
+        2_500_000_000u64.saturating_add((i_u64.wrapping_mul(271_913_000)) % 142_500_000_000);
+    let gap_bps: u64 = if i.is_multiple_of(43) {
+        310
+    } else if i.is_multiple_of(17) {
+        145
+    } else {
+        12u64.saturating_add((i_u64.wrapping_mul(7)) % 39)
+    };
+    let gap_usdc = mark_usdc.saturating_mul(gap_bps) / 10_000;
+    let real_usdc = mark_usdc.saturating_sub(gap_usdc);
+    let yield_rate_bps =
+        fleet_proto_base_yield_bps(proto_slug).saturating_add((i_u64.wrapping_mul(37)) % 185);
+    let yield_usdc = mark_usdc.saturating_mul(yield_rate_bps) / 10_000;
+    let principal_usdc = mark_usdc.saturating_sub(yield_usdc);
+    let fee_usdc: u64 = 1_200_000u64.saturating_add((i_u64 % 7).saturating_mul(350_000));
+
+    totals.mark = totals.mark.saturating_add(u128::from(mark_usdc));
+    totals.real = totals.real.saturating_add(u128::from(real_usdc));
+    totals.principal = totals.principal.saturating_add(u128::from(principal_usdc));
+    totals.yield_accrued = totals.yield_accrued.saturating_add(u128::from(yield_usdc));
+    totals.fees = totals.fees.saturating_add(u128::from(fee_usdc));
+
+    let hf_bps = if layer_kind.contains("lending") {
+        Some(if i.is_multiple_of(43) {
+            12_400u32
+        } else {
+            16_500u32.saturating_add(u32::try_from((i % 9) * 450).unwrap_or(0))
+        })
+    } else {
+        None
+    };
+    let spread_flag: Option<&[u8]> = if gap_bps >= 250 {
+        Some(b"high_exit_friction")
+    } else if gap_bps >= 100 {
+        Some(b"elevated_spread")
+    } else {
+        None
+    };
+    let hf_flag: Option<&[u8]> = hf_bps
+        .is_some_and(|hf| hf < 13_500)
+        .then_some(b"health_factor_watch");
+
+    let one_based = i.saturating_add(1);
+    let receipt_qty = synthetic_receipt_quantity_u128(receipt_addr, mark_usdc);
+
+    buf.extend_from_slice(b"      {\n        \"accrued_yield_base\": ");
+    push_signed_wire_json(
+        buf,
+        b"        ",
+        base_usdc_bytes,
+        Some(b'+'),
+        u128::from(yield_usdc),
+    );
+    buf.extend_from_slice(b",\n        \"base_currency\": \"");
+    buf.extend_from_slice(base_usdc_bytes);
+    buf.extend_from_slice(b"\",\n        \"chain\": \"");
+    buf.extend_from_slice(chain.slug().as_bytes());
+    buf.extend_from_slice(b"\",\n        \"children\": [],\n        \"dual_valuation\": ");
+    push_executable_dual_valuation_json(
+        buf,
+        b"        ",
+        base_usdc_bytes,
+        u128::from(mark_usdc),
+        u128::from(real_usdc),
+        policy,
+    )?;
+    buf.extend_from_slice(b",\n        \"fees_base\": ");
+    push_signed_wire_json(
+        buf,
+        b"        ",
+        base_usdc_bytes,
+        Some(b'-'),
+        u128::from(fee_usdc),
+    );
+    buf.extend_from_slice(b",\n        \"health_factor_bps\": ");
+    if let Some(hf) = hf_bps {
+        push_u64(buf, u64::from(hf));
+    } else {
+        buf.extend_from_slice(b"null");
+    }
+    buf.extend_from_slice(b",\n        \"incentives_base\": ");
+    push_signed_wire_json(buf, b"        ", base_usdc_bytes, None, 0);
+    buf.extend_from_slice(b",\n        \"is_look_through_only\": false,\n        \"label\": \"");
+    push_json_str_body(buf, market_label);
+    buf.extend_from_slice(" · pos-".as_bytes());
+    push_usize_zero_padded(buf, one_based, 3);
+    buf.extend_from_slice(b"\",\n        \"layer_depth\": ");
+    push_u64(buf, u64::from(u8::try_from(i % 4).unwrap_or(0)));
+    buf.extend_from_slice(b",\n        \"layer_kind\": \"");
+    buf.extend_from_slice(layer_kind.as_bytes());
+    buf.extend_from_slice(b"\",\n        \"position_id\": \"fleet_");
+    push_usize_zero_padded(buf, one_based, 4);
+    buf.push(b'_');
+    buf.extend_from_slice(chain.slug().as_bytes());
+    buf.push(b'_');
+    buf.extend_from_slice(proto_slug.as_bytes());
+    buf.extend_from_slice(b"\",\n        \"principal_base\": ");
+    push_signed_wire_json(
+        buf,
+        b"        ",
+        base_usdc_bytes,
+        None,
+        u128::from(principal_usdc),
+    );
+    buf.extend_from_slice(b",\n        \"protocol\": \"");
+    buf.extend_from_slice(proto_slug.as_bytes());
+    buf.extend_from_slice(b"\",\n        \"realized_pnl_base\": ");
+    push_signed_wire_json(buf, b"        ", base_usdc_bytes, None, 0);
+    buf.extend_from_slice(b",\n        \"receipt_asset\": \"");
+    buf.extend_from_slice(receipt_asset_bytes);
+    buf.extend_from_slice(b"\",\n        \"receipt_quantity_raw\": \"");
+    push_u128(buf, receipt_qty);
+    buf.extend_from_slice(b"\",\n        \"risk_flags\": ");
+    match (spread_flag, hf_flag) {
+        (None, None) => buf.extend_from_slice(b"[]"),
+        (Some(f1), None) | (None, Some(f1)) => {
+            buf.extend_from_slice(b"[\n          \"");
+            buf.extend_from_slice(f1);
+            buf.extend_from_slice(b"\"\n        ]");
+        }
+        (Some(f1), Some(f2)) => {
+            buf.extend_from_slice(b"[\n          \"");
+            buf.extend_from_slice(f1);
+            buf.extend_from_slice(b"\",\n          \"");
+            buf.extend_from_slice(f2);
+            buf.extend_from_slice(b"\"\n        ]");
+        }
+    }
+    buf.extend_from_slice(b",\n        \"unrealized_pnl_base\": ");
+    push_signed_wire_json(
+        buf,
+        b"        ",
+        base_usdc_bytes,
+        Some(b'+'),
+        u128::from(yield_usdc),
+    );
+    buf.extend_from_slice(
+        b",\n        \"yield_breakdown\": [\n          {\n            \"amount_base\": ",
+    );
+    push_signed_wire_json(
+        buf,
+        b"            ",
+        base_usdc_bytes,
+        Some(b'+'),
+        u128::from(yield_usdc),
+    );
+    buf.extend_from_slice(
+        b",\n            \"kind\": \"native_yield\",\n            \"source_asset\": null\n          }\n        ]\n      }",
+    );
+    Ok(())
+}
+
+/// Streams the complete canonical pretty-printed JSON payload for the `fleet_count`-position
+/// Ledger Wall fixture directly into one pre-sized `Vec<u8>`, eliminating ~21,000 intermediate
+/// DTO/string allocations while preserving byte-exact equality with `serde_json::to_writer_pretty`.
+fn encode_fixture_04_ledger_wall_json(fleet_count: usize) -> Result<Vec<u8>, String> {
+    let base_usdc = usdc_base_asset();
+    let base_usdc_str = format!("{base_usdc}");
+    let base_usdc_bytes = base_usdc_str.as_bytes();
+    let policy = DualValuationPolicy::standard(Bps::new(250).map_err(|e| format!("{e}"))?, 5);
+    let receipt_asset_strs: Vec<String> = FLEET_CHAIN_PROTOCOLS
         .iter()
         .map(|&(chain, _, _, addr, _)| format!("{}", AssetId::erc20(chain, addr)))
         .collect();
+    let owner_checksum = SYNTH_OWNER.to_checksum(None);
+    let mainnet_ref = BlockRefDto::from_domain(pinned_mainnet_block());
+    let base_ref = BlockRefDto::from_domain(pinned_base_block());
+    let complete = completeness_str(ValuationCompleteness::Complete);
 
-    let mut positions: Vec<PositionNodeDto> = Vec::with_capacity(FLEET_COUNT);
-    let mut sum_mark: u128 = 0;
-    let mut sum_real: u128 = 0;
-    let mut sum_principal: u128 = 0;
-    let mut sum_yield: u128 = 0;
-    let mut sum_fees: u128 = 0;
+    let mut buf = Vec::with_capacity(fleet_count.saturating_mul(2_750).saturating_add(4_096));
+    buf.extend_from_slice(b"{\n  \"frozen_unix_secs\": ");
+    push_u64(&mut buf, FROZEN_UNIX_SECS);
+    buf.extend_from_slice(b",\n  \"portfolio\": {\n    \"base_currency\": \"");
+    buf.extend_from_slice(base_usdc_bytes);
+    buf.extend_from_slice(b"\",\n    \"block_refs\": [\n");
+    push_block_ref_json(&mut buf, &mainnet_ref);
+    buf.extend_from_slice(b",\n");
+    push_block_ref_json(&mut buf, &base_ref);
+    buf.extend_from_slice(b"\n    ],\n    \"completeness\": \"");
+    buf.extend_from_slice(complete.as_bytes());
+    buf.extend_from_slice(b"\",\n    \"observed_unix_ms\": ");
+    push_u64(&mut buf, FROZEN_UNIX_MS);
+    buf.extend_from_slice(b",\n    \"owner\": \"");
+    buf.extend_from_slice(owner_checksum.as_bytes());
+    buf.extend_from_slice(b"\",\n    \"positions\": ");
 
-    for i in 0..FLEET_COUNT {
-        let i_u64 = u64::try_from(i).unwrap_or(0);
-        let spec_idx = i % chain_protocols.len();
-        let (chain, proto_slug, layer_kind, receipt_addr, market_label) =
-            chain_protocols.get(spec_idx).copied().unwrap_or((
-                Chain::Base,
-                "pendle_v4",
-                "yield_tokenization",
-                PENDLE_PT_BASE,
-                "PT-mooAeroCLM 25DEC2026",
-            ));
-        let receipt_asset_str = receipt_asset_strs
-            .get(spec_idx)
-            .map_or(base_usdc_str.as_str(), String::as_str);
-
-        // Deterministic mark between $2,500 and $145,000 USDC (6 decimals)
-        let mark_usdc: u64 =
-            2_500_000_000u64.saturating_add((i_u64.wrapping_mul(271_913_000)) % 142_500_000_000);
-        // Varied exit friction: mostly 12..48 bps, some elevated (65..180 bps), few high (220..380 bps)
-        let gap_bps: u64 = if i % 43 == 0 {
-            310
-        } else if i % 17 == 0 {
-            145
-        } else {
-            12u64.saturating_add((i_u64.wrapping_mul(7)) % 39)
-        };
-        let gap_usdc = mark_usdc.saturating_mul(gap_bps) / 10_000;
-        let real_usdc = mark_usdc.saturating_sub(gap_usdc);
-        sum_mark = sum_mark.saturating_add(u128::from(mark_usdc));
-        sum_real = sum_real.saturating_add(u128::from(real_usdc));
-
-        let dv = compute_dual_valuation(
-            base_usdc,
-            Known::Known(U256::from(mark_usdc)),
-            &UnwindValuationInput::Executable {
-                net_realizable_base: U256::from(real_usdc),
-                joint_realizable_base: Some(U256::from(real_usdc)),
-                exit_capacity_cap_base: None,
-                slippage_base: U256::from(gap_usdc.saturating_mul(75) / 100),
-                protocol_exit_fees_base: U256::from(gap_usdc.saturating_mul(20) / 100),
-                gas_cost_base: U256::from(gap_usdc.saturating_mul(5) / 100),
-            },
-            policy,
-        )
-        .map_err(|e| format!("fleet dv {i}: {e}"))?;
-
-        // Realistic protocol-stratified accrued yield rate (varied across protocols + per-position jitter)
-        let proto_base_yield_bps: u64 = match proto_slug {
-            "lido" => 260,
-            "aave_v3" => 340,
-            "curve_ng" => 410,
-            "moonwell" => 480,
-            "balancer_v3" => 540,
-            "morpho_blue" => 610,
-            "makina" => 670,
-            "uniswap_v4" => 730,
-            "beefy_v7" => 790,
-            "spectra_v2" => 840,
-            "pendle_v4" => 890,
-            "velodrome_cl" => 1_010,
-            "aerodrome_slipstream" => 1_090,
-            "beefy_clm" => 1_180,
-            _ => 500,
-        };
-        let yield_rate_bps = proto_base_yield_bps.saturating_add((i_u64.wrapping_mul(37)) % 185);
-        let yield_usdc = mark_usdc.saturating_mul(yield_rate_bps) / 10_000;
-        let principal_usdc = mark_usdc.saturating_sub(yield_usdc);
-        let fee_usdc: u64 = 1_200_000u64.saturating_add((i_u64 % 7).saturating_mul(350_000));
-        sum_principal = sum_principal.saturating_add(u128::from(principal_usdc));
-        sum_yield = sum_yield.saturating_add(u128::from(yield_usdc));
-        sum_fees = sum_fees.saturating_add(u128::from(fee_usdc));
-
-        let hf_bps = if layer_kind.contains("lending") {
-            Some(if i % 43 == 0 {
-                12_400u32
-            } else {
-                16_500u32.saturating_add(u32::try_from((i % 9) * 450).unwrap_or(0))
-            })
-        } else {
-            None
-        };
-        let mut risk_flags = Vec::new();
-        if gap_bps >= 250 {
-            risk_flags.push(String::from("high_exit_friction"));
-        } else if gap_bps >= 100 {
-            risk_flags.push(String::from("elevated_spread"));
+    let mut totals = FleetTotals::default();
+    if fleet_count == 0 {
+        buf.extend_from_slice(b"[]");
+    } else {
+        buf.extend_from_slice(b"[\n");
+        for i in 0..fleet_count {
+            if i > 0 {
+                buf.extend_from_slice(b",\n");
+            }
+            push_fleet_position_json(
+                &mut buf,
+                i,
+                base_usdc_bytes,
+                &receipt_asset_strs,
+                policy,
+                &mut totals,
+            )?;
         }
-        if hf_bps.is_some_and(|hf| hf < 13_500) {
-            risk_flags.push(String::from("health_factor_watch"));
-        }
-
-        let pos_id = PositionId::new(format!(
-            "fleet_{:04}_{}_{}",
-            i + 1,
-            chain.slug(),
-            proto_slug
-        ))
-        .map_err(|e| format!("{e}"))?;
-        let display_principal = format_usdc_display(u128::from(principal_usdc));
-        let display_yield = format_usdc_display(u128::from(yield_usdc));
-        let display_fee = format_usdc_display(u128::from(fee_usdc));
-        let yield_raw_signed = format!("+{yield_usdc}");
-        let yield_display_signed = format!("+{display_yield}");
-
-        positions.push(PositionNodeDto {
-            position_id: String::from(pos_id.as_str()),
-            label: format!("{market_label} · pos-{:03}", i + 1),
-            chain: String::from(chain.slug()),
-            protocol: String::from(proto_slug),
-            layer_depth: u8::try_from(i % 4).unwrap_or(0),
-            layer_kind: String::from(layer_kind),
-            is_look_through_only: false,
-            receipt_asset: String::from(receipt_asset_str),
-            receipt_quantity_raw: synthetic_receipt_quantity_raw(receipt_addr, mark_usdc),
-            base_currency: String::from(base_usdc_str.as_str()),
-            principal_base: signed_wire(
-                &base_usdc_str,
-                format!("{principal_usdc}"),
-                display_principal,
-            ),
-            accrued_yield_base: signed_wire(
-                &base_usdc_str,
-                String::from(yield_raw_signed.as_str()),
-                String::from(yield_display_signed.as_str()),
-            ),
-            incentives_base: signed_wire(
-                &base_usdc_str,
-                String::from("0"),
-                String::from("0.00 USDC"),
-            ),
-            fees_base: signed_wire(
-                &base_usdc_str,
-                format!("-{fee_usdc}"),
-                format!("-{display_fee}"),
-            ),
-            realized_pnl_base: signed_wire(
-                &base_usdc_str,
-                String::from("0"),
-                String::from("0.00 USDC"),
-            ),
-            unrealized_pnl_base: signed_wire(
-                &base_usdc_str,
-                String::from(yield_raw_signed.as_str()),
-                String::from(yield_display_signed.as_str()),
-            ),
-            yield_breakdown: vec![YieldBreakdownItemDto {
-                kind: String::from("native_yield"),
-                source_asset: None,
-                amount_base: signed_wire(&base_usdc_str, yield_raw_signed, yield_display_signed),
-            }],
-            dual_valuation: dual_valuation_dto_with_base(dv, &base_usdc_str),
-            health_factor_bps: hf_bps,
-            risk_flags,
-            children: Vec::new(),
-        });
+        buf.extend_from_slice(b"\n    ]");
     }
 
-    let total_gap = sum_mark.saturating_sub(sum_real);
-    let total_dv = compute_dual_valuation(
-        base_usdc,
-        Known::Known(U256::from(sum_mark)),
-        &UnwindValuationInput::Executable {
-            net_realizable_base: U256::from(sum_real),
-            joint_realizable_base: Some(U256::from(sum_real)),
-            exit_capacity_cap_base: None,
-            slippage_base: U256::from(total_gap.saturating_mul(75) / 100),
-            protocol_exit_fees_base: U256::from(total_gap.saturating_mul(20) / 100),
-            gas_cost_base: U256::from(total_gap.saturating_mul(5) / 100),
-        },
+    buf.extend_from_slice(b",\n    \"schema_version\": \"");
+    buf.extend_from_slice(SCHEMA_VERSION.as_bytes());
+    buf.extend_from_slice(b"\",\n    \"total_accrued_yield_base\": ");
+    push_signed_wire_json(
+        &mut buf,
+        b"    ",
+        base_usdc_bytes,
+        Some(b'+'),
+        totals.yield_accrued,
+    );
+    buf.extend_from_slice(b",\n    \"total_dual_valuation\": ");
+    push_executable_dual_valuation_json(
+        &mut buf,
+        b"    ",
+        base_usdc_bytes,
+        totals.mark,
+        totals.real,
         policy,
-    )
-    .map_err(|e| format!("fleet total dv: {e}"))?;
+    )?;
+    buf.extend_from_slice(b",\n    \"total_fees_base\": ");
+    push_signed_wire_json(&mut buf, b"    ", base_usdc_bytes, Some(b'-'), totals.fees);
+    buf.extend_from_slice(b",\n    \"total_incentives_base\": ");
+    push_signed_wire_json(&mut buf, b"    ", base_usdc_bytes, None, 0);
+    buf.extend_from_slice(b",\n    \"total_principal_base\": ");
+    push_signed_wire_json(&mut buf, b"    ", base_usdc_bytes, None, totals.principal);
+    buf.extend_from_slice(b",\n    \"total_realized_pnl_base\": ");
+    push_signed_wire_json(&mut buf, b"    ", base_usdc_bytes, None, 0);
+    buf.extend_from_slice(b",\n    \"total_unrealized_pnl_base\": ");
+    push_signed_wire_json(
+        &mut buf,
+        b"    ",
+        base_usdc_bytes,
+        Some(b'+'),
+        totals.yield_accrued,
+    );
+    buf.extend_from_slice(b"\n  },\n  \"position_count\": ");
+    push_u128(&mut buf, u128::try_from(fleet_count).unwrap_or(0));
+    buf.extend_from_slice(
+        b",\n  \"risk_flag_descriptions\": {\n    \"elevated_spread\": \"Elevated mark-to-exit spread: realizable unwind friction (100-249 bps) requires Tier-2 caution confirmation.\",\n    \"health_factor_watch\": \"Health factor watch: lending collateral ratio (HF < 1.35) is approaching liquidation buffer thresholds.\",\n    \"high_exit_friction\": \"High exit friction: simulated unwind spread (>= 250 bps) exceeds the active RiskMandate ceiling.\"\n  },\n  \"scenario\": \"ledger_wall_fleet_520\",\n  \"schema_version\": \"",
+    );
+    buf.extend_from_slice(SCHEMA_VERSION.as_bytes());
+    buf.extend_from_slice(b"\"\n}\n");
+    Ok(buf)
+}
 
-    let total_yield_raw = format!("+{sum_yield}");
-    let total_yield_display = format!("+{}", format_usdc_display(sum_yield));
-    let dto = PortfolioSnapshotDto {
-        schema_version: String::from(SCHEMA_VERSION),
-        owner: SYNTH_OWNER.to_checksum(None),
-        base_currency: String::from(base_usdc_str.as_str()),
-        block_refs: vec![
-            BlockRefDto::from_domain(pinned_mainnet_block()),
-            BlockRefDto::from_domain(pinned_base_block()),
-        ],
-        observed_unix_ms: FROZEN_UNIX_MS,
-        total_dual_valuation: dual_valuation_dto_with_base(total_dv, &base_usdc_str),
-        total_principal_base: signed_wire(
-            &base_usdc_str,
-            format!("{sum_principal}"),
-            format_usdc_display(sum_principal),
-        ),
-        total_accrued_yield_base: signed_wire(
-            &base_usdc_str,
-            String::from(total_yield_raw.as_str()),
-            String::from(total_yield_display.as_str()),
-        ),
-        total_incentives_base: signed_wire(
-            &base_usdc_str,
-            String::from("0"),
-            String::from("0.00 USDC"),
-        ),
-        total_fees_base: signed_wire(
-            &base_usdc_str,
-            format!("-{sum_fees}"),
-            format!("-{}", format_usdc_display(sum_fees)),
-        ),
-        total_realized_pnl_base: signed_wire(
-            &base_usdc_str,
-            String::from("0"),
-            String::from("0.00 USDC"),
-        ),
-        total_unrealized_pnl_base: signed_wire(
-            &base_usdc_str,
-            total_yield_raw,
-            total_yield_display,
-        ),
-        positions,
-        completeness: String::from(completeness_str(ValuationCompleteness::Complete)),
-        claim_graph: None,
-    };
-
-    let fixture = SortedFleetFixture {
-        frozen_unix_secs: FROZEN_UNIX_SECS,
-        portfolio: SortedPortfolioSnapshot::from_dto(&dto),
-        position_count: FLEET_COUNT,
-        risk_flag_descriptions: SortedRiskFlagDescriptions {
-            elevated_spread: "Elevated mark-to-exit spread: realizable unwind friction (100-249 bps) requires Tier-2 caution confirmation.",
-            health_factor_watch: "Health factor watch: lending collateral ratio (HF < 1.35) is approaching liquidation buffer thresholds.",
-            high_exit_friction: "High exit friction: simulated unwind spread (>= 250 bps) exceeds the active RiskMandate ceiling.",
-        },
-        scenario: "ledger_wall_fleet_520",
-        schema_version: SCHEMA_VERSION,
-    };
-
-    write_fixture_json(
+fn write_fixture_04_ledger_wall_520(out_dir: &Path) -> Result<FixtureManifestEntry, String> {
+    const FLEET_COUNT: usize = 520;
+    let bytes = encode_fixture_04_ledger_wall_json(FLEET_COUNT)?;
+    write_fixture_bytes(
         out_dir,
         "04-ledger-wall-fleet-500.json",
         "Ledger Wall 520-position multi-chain fleet",
-        &fixture,
-        1_500_000,
+        bytes,
     )
-}
-
-fn format_usdc_display(raw: u128) -> String {
-    let whole = raw / 1_000_000;
-    let cents = (raw % 1_000_000) / 10_000;
-    format!("{whole}.{cents:02} USDC")
 }
 
 // ============================================================================
@@ -3492,6 +3563,91 @@ mod tests {
             distinct_yield_ratios.len() > 25,
             "expected varied realistic protocol yield ratios across 520 positions, got only {}",
             distinct_yield_ratios.len()
+        );
+    }
+
+    #[test]
+    fn fleet_04_direct_encoder_is_byte_exact_with_committed_golden_and_compute_dual_valuation() {
+        use alloy_primitives::U256;
+        use hpm_accounting::{DualValuationPolicy, UnwindValuationInput, compute_dual_valuation};
+        use hpm_api::dto::DualValuationDto;
+        use hpm_domain::{Bps, Known};
+        use sha2::{Digest as _, Sha256};
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let golden = std::fs::read(root.join("fixtures/ui/04-ledger-wall-fleet-500.json"))
+            .expect("read committed 04-ledger-wall-fleet-500.json");
+        let encoded = super::encode_fixture_04_ledger_wall_json(520)
+            .expect("direct fleet encoder should succeed");
+
+        assert_eq!(
+            hex::encode(Sha256::digest(&encoded)),
+            hex::encode(Sha256::digest(&golden)),
+            "direct fleet JSON SHA-256 must match committed golden fixture byte-for-byte"
+        );
+        assert_eq!(
+            encoded, golden,
+            "direct fleet JSON bytes must match committed golden fixture"
+        );
+
+        // Differential check against `compute_dual_valuation` across all 520 positions.
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&encoded).expect("direct fleet JSON parses cleanly");
+        let positions = parsed
+            .pointer("/portfolio/positions")
+            .and_then(serde_json::Value::as_array)
+            .expect("positions array");
+        assert_eq!(positions.len(), 520);
+        let base_usdc = super::usdc_base_asset();
+        let policy = DualValuationPolicy::standard(Bps::new(250).expect("valid bps"), 5);
+        for (i, pos) in positions.iter().enumerate() {
+            let mark: u64 = pos
+                .pointer("/dual_valuation/onchain_mark_base")
+                .and_then(serde_json::Value::as_str)
+                .expect("mark")
+                .parse()
+                .expect("u64 mark");
+            let real: u64 = pos
+                .pointer("/dual_valuation/swap_realizable_base")
+                .and_then(serde_json::Value::as_str)
+                .expect("real")
+                .parse()
+                .expect("u64 real");
+            let gap = mark.saturating_sub(real);
+            let ref_dv = compute_dual_valuation(
+                base_usdc,
+                Known::Known(U256::from(mark)),
+                &UnwindValuationInput::Executable {
+                    net_realizable_base: U256::from(real),
+                    joint_realizable_base: Some(U256::from(real)),
+                    exit_capacity_cap_base: None,
+                    slippage_base: U256::from(gap.saturating_mul(75) / 100),
+                    protocol_exit_fees_base: U256::from(gap.saturating_mul(20) / 100),
+                    gas_cost_base: U256::from(gap.saturating_mul(5) / 100),
+                },
+                policy,
+            )
+            .expect("reference compute_dual_valuation");
+            let ref_dto = DualValuationDto::from_domain(&ref_dv);
+            let ref_val = serde_json::to_value(&ref_dto).expect("ref dto to value");
+            assert_eq!(
+                pos.get("dual_valuation").expect("dual_valuation"),
+                &ref_val,
+                "dual_valuation mismatch at fleet index {i}"
+            );
+        }
+
+        // JSON string escape parity vs serde_json across special/control/UTF-8 characters.
+        let tricky = format!("plain · \"quoted\" \\ slash \n\r\t{}end", char::from(7u8));
+        let mut buf = Vec::new();
+        buf.push(b'"');
+        super::push_json_str_body(&mut buf, &tricky);
+        buf.push(b'"');
+        assert_eq!(
+            String::from_utf8(buf).expect("valid utf8"),
+            serde_json::to_string(&tricky).expect("serde_json string"),
+            "push_json_str_body must match serde_json escaping"
         );
     }
 }
