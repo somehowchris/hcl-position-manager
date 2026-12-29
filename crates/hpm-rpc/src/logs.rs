@@ -381,6 +381,11 @@ impl AdaptiveRangeCursor {
     ///
     /// Returns [`RpcError::ChunkLimitExhausted`] if `chunk_size` is already `1`.
     pub fn on_limit_exceeded(&mut self, detail: String) -> Result<(), RpcError> {
+        self.reduce_after_limit(detail).map(drop)
+    }
+
+    /// Return the original refusal so a switch to pipelining can reuse the failed window.
+    pub(crate) fn reduce_after_limit(&mut self, detail: String) -> Result<String, RpcError> {
         let effective = self
             .to_block
             .saturating_sub(self.next_start)
@@ -410,7 +415,7 @@ impl AdaptiveRangeCursor {
         } else {
             halved
         };
-        Ok(())
+        Ok(detail)
     }
 }
 

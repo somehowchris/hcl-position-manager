@@ -310,16 +310,14 @@ impl ClientTelemetryCounters {
 /// a newer leader's cell.
 struct CoalesceCleanupGuard<'a> {
     map: &'a scc::HashMap<CoalesceReadKey, CallFlight>,
-    key: Option<CoalesceReadKey>,
+    key: Option<&'a CoalesceReadKey>,
     cell: CallFlight,
 }
 
 impl Drop for CoalesceCleanupGuard<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let _ = self
-                .map
-                .remove_if_sync(&key, |v| Arc::ptr_eq(v, &self.cell));
+            let _ = self.map.remove_if_sync(key, |v| Arc::ptr_eq(v, &self.cell));
         }
     }
 }
@@ -4782,7 +4780,7 @@ impl ErpcClient {
             {
                 let guard = CoalesceCleanupGuard {
                     map: &self.read_coalescer,
-                    key: Some(key.clone()),
+                    key: Some(&key),
                     cell: Arc::clone(&fresh),
                 };
                 (fresh, Some(guard))
@@ -5454,7 +5452,7 @@ impl ErpcClient {
                     // For a possible density burst, seed the pipeline with the failed window
                     // so its lookahead starts past the burst without repeating this request.
                     let mut reduced = cursor;
-                    reduced.on_limit_exceeded(detail.clone())?;
+                    let detail = reduced.reduce_after_limit(detail)?;
                     pipeline = cursor.needs_pipeline_at(reduced.current_chunk_size());
                     if pipeline && !is_block_range_hard_cap_error(&detail) {
                         initial_limit = Some(detail);

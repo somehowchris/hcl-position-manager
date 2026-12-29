@@ -13,7 +13,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
@@ -757,9 +757,10 @@ pub async fn post_analyze(
     let work = async move { run_analyze(worker_state, worker_trace_id, session_key, req).await };
     match state.analyze_jobs().run(key, work).await {
         Some(AnalyzeOutcome::Body(body)) => Ok(json_bytes_response(body)),
-        Some(AnalyzeOutcome::Problem(status, mut problem)) => {
+        Some(AnalyzeOutcome::Problem(status, problem)) => {
+            let mut problem = Arc::unwrap_or_clone(problem);
             problem.trace_id = trace_id;
-            Ok(problem_response(status, *problem))
+            Ok(problem_response(status, problem))
         }
         None => Err(internal("analysis stopped without a result")),
     }
