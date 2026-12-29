@@ -750,6 +750,9 @@ pub(crate) fn reconcile_dual_valuation_with_known_values(
     {
         let clamped_real = current_real.min(bounded_claim_realizable);
         let (joint_changed, clamped_joint) = match &val.joint_realizable_base {
+            Some(raw_j) if val.swap_realizable_base.as_deref() == Some(raw_j.as_str()) => {
+                (clamped_real != current_real, Some(clamped_real))
+            }
             Some(raw_j) => {
                 let orig_j = parse_u256(raw_j)?;
                 let clamped_j = orig_j.min(bounded_claim_realizable);
@@ -836,6 +839,9 @@ pub(crate) fn reconcile_dual_valuation_with_known_values(
 }
 
 pub(crate) fn parse_u256(raw: &str) -> Result<U256, AccountingError> {
+    if raw == "0" {
+        return Ok(U256::ZERO);
+    }
     let bytes = raw.as_bytes();
     if !bytes.is_empty() && bytes.len() <= 19 {
         let mut acc: u64 = 0;

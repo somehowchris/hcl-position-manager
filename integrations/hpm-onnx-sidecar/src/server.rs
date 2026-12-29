@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rkyv::rancor::Error as RkyvError;
+use rkyv::ser::Serializer;
+use rkyv::ser::writer::Buffer;
 use rkyv::util::AlignedVec;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -19,15 +21,131 @@ use tracing::{debug, info, warn};
 use crate::engine::InferenceRuntime;
 use crate::error::SidecarError;
 use crate::wire::{
-    ArchivedSidecarErrorResponse, ArchivedSidecarHealthRequest, ArchivedSidecarHealthResponse,
-    HPMX_FLAG_ERROR, HPMX_FLAG_NONE, HPMX_FLAG_REQUEST, HPMX_FLAG_RESPONSE, HPMX_HEADER_LEN,
-    HpmxFrameReader, HpmxHeader, ONNX_LANE_HEALTH, ONNX_LANE_TIER_A, ONNX_LANE_TIER_A_BATCH,
-    ONNX_LANE_TIER_B, OnnxVerdict, SidecarErrorResponse, SidecarHealthRequest,
-    SidecarHealthResponse, TIER_B_ARCHIVED_LEN, TierABatchInferenceRequest,
+    ArchivedOnnxVerdict, ArchivedSidecarErrorResponse, ArchivedSidecarHealthRequest,
+    ArchivedSidecarHealthResponse, HPMX_FLAG_ERROR, HPMX_FLAG_NONE, HPMX_FLAG_REQUEST,
+    HPMX_FLAG_RESPONSE, HPMX_HEADER_LEN, HpmxFrameReader, HpmxHeader, ONNX_LANE_HEALTH,
+    ONNX_LANE_TIER_A, ONNX_LANE_TIER_A_BATCH, ONNX_LANE_TIER_B, OnnxVerdict, SidecarErrorResponse,
+    SidecarHealthRequest, SidecarHealthResponse, TIER_B_ARCHIVED_LEN, TierABatchInferenceRequest,
     TierABatchVerdictResponse, TierAInferenceRequest, TierBInferenceRequest,
     access_tier_a_batch_request_slice, access_tier_a_request_slice, access_tier_b_request_slice,
     decode_tier_a_batch_verdicts_slice, decode_verdict_slice, write_hpmx_frame_with_buf,
 };
+
+const HEALTH_REQ_ARCHIVED_LEN: usize = size_of::<ArchivedSidecarHealthRequest>();
+const HEALTH_RESP_ARCHIVED_LEN: usize = size_of::<ArchivedSidecarHealthResponse>();
+const VERDICT_ARCHIVED_LEN: usize = size_of::<ArchivedOnnxVerdict>();
+const ERROR_INLINE_BUF_LEN: usize = 256;
+
+enum ResponsePayload {
+    Health([u8; HEALTH_RESP_ARCHIVED_LEN]),
+    Verdict([u8; VERDICT_ARCHIVED_LEN]),
+    Aligned(AlignedVec<16>),
+}
+
+impl ResponsePayload {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Health(buf) => buf.as_slice(),
+            Self::Verdict(buf) => buf.as_slice(),
+            Self::Aligned(vec) => vec.as_slice(),
+        }
+    }
+}
+
+enum ErrorPayload<'a> {
+    Inline(&'a [u8]),
+    Aligned(AlignedVec<16>),
+}
+
+impl ErrorPayload<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(slice) => slice,
+            Self::Aligned(vec) => vec.as_slice(),
+        }
+    }
+}
+
+#[inline]
+fn encode_health_request_into(
+    req: SidecarHealthRequest,
+    dst: &mut [u8; HEALTH_REQ_ARCHIVED_LEN],
+) -> Result<&[u8], SidecarError> {
+    let mut serializer = Serializer::new(Buffer::from(dst.as_mut_slice()), (), ());
+    rkyv::api::serialize_using::<_, RkyvError>(&req, &mut serializer)
+        .map_err(|err| SidecarError::Bytecheck(format!("serialize HealthRequest: {err}")))?;
+    let written = serializer.into_writer().len();
+    if written != dst.len() {
+        return Err(SidecarError::Bytecheck(format!(
+            "serialized HealthRequest length {written} != expected {}",
+            dst.len()
+        )));
+    }
+    Ok(dst.as_slice())
+}
+
+#[inline]
+fn encode_health_response_stack(
+    resp: &SidecarHealthResponse,
+) -> Result<[u8; HEALTH_RESP_ARCHIVED_LEN], SidecarError> {
+    let mut buf = [0u8; HEALTH_RESP_ARCHIVED_LEN];
+    let mut serializer = Serializer::new(Buffer::from(buf.as_mut_slice()), (), ());
+    rkyv::api::serialize_using::<_, RkyvError>(resp, &mut serializer)
+        .map_err(|err| SidecarError::Bytecheck(format!("serialize HealthResponse: {err}")))?;
+    let written = serializer.into_writer().len();
+    if written != buf.len() {
+        return Err(SidecarError::Bytecheck(format!(
+            "serialized HealthResponse length {written} != expected {}",
+            buf.len()
+        )));
+    }
+    Ok(buf)
+}
+
+#[inline]
+fn encode_verdict_stack(verdict: &OnnxVerdict) -> Result<[u8; VERDICT_ARCHIVED_LEN], SidecarError> {
+    let mut buf = [0u8; VERDICT_ARCHIVED_LEN];
+    let mut serializer = Serializer::new(Buffer::from(buf.as_mut_slice()), (), ());
+    rkyv::api::serialize_using::<_, RkyvError>(verdict, &mut serializer)
+        .map_err(|err| SidecarError::Bytecheck(format!("serialize OnnxVerdict: {err}")))?;
+    let written = serializer.into_writer().len();
+    if written != buf.len() {
+        return Err(SidecarError::Bytecheck(format!(
+            "serialized OnnxVerdict length {written} != expected {}",
+            buf.len()
+        )));
+    }
+    Ok(buf)
+}
+
+fn encode_error_response_zero_arena<'a>(
+    body: &SidecarErrorResponse,
+    inline_buf: &'a mut [u8; ERROR_INLINE_BUF_LEN],
+) -> Result<ErrorPayload<'a>, SidecarError> {
+    // Out-of-line `String` payloads (> 8 bytes) precede the root struct, padded up to
+    // `align_of::<ArchivedSidecarErrorResponse>()`, so `+ 16` headroom guarantees zero overflow/realloc.
+    let cap = size_of::<ArchivedSidecarErrorResponse>()
+        .saturating_add(body.message.len())
+        .saturating_add(16);
+    if cap <= inline_buf.len() {
+        let mut serializer = Serializer::new(Buffer::from(inline_buf.as_mut_slice()), (), ());
+        rkyv::api::serialize_using::<_, RkyvError>(body, &mut serializer)
+            .map_err(|err| SidecarError::Bytecheck(format!("serialize SidecarError: {err}")))?;
+        let len = serializer.into_writer().len();
+        let slice = inline_buf.get(..len).ok_or_else(|| {
+            SidecarError::Bytecheck(
+                "serialized SidecarError length exceeds inline buffer".to_owned(),
+            )
+        })?;
+        return Ok(ErrorPayload::Inline(slice));
+    }
+    let mut serializer = Serializer::new(AlignedVec::<16>::with_capacity(cap), (), ());
+    rkyv::api::serialize_using::<_, RkyvError>(body, &mut serializer)
+        .map_err(|err| SidecarError::Bytecheck(format!("serialize SidecarError: {err}")))?;
+    Ok(ErrorPayload::Aligned(serializer.into_writer()))
+}
 
 /// Default production Unix domain socket path (`SPEC-14 §4.1`).
 pub const DEFAULT_SOCKET_PATH: &str = "/run/hpm/onnx-sidecar.sock";
@@ -401,7 +519,7 @@ async fn handle_connection(
                     &mut write_buf,
                     lane_id,
                     HPMX_FLAG_RESPONSE,
-                    &resp_bytes,
+                    resp_bytes.as_slice(),
                 )
                 .await
                 {
@@ -435,7 +553,7 @@ async fn dispatch_connection_frame(
     runtime: &Arc<InferenceRuntime>,
     header: HpmxHeader,
     frame_reader: &mut HpmxFrameReader,
-) -> Result<AlignedVec<16>, SidecarError> {
+) -> Result<ResponsePayload, SidecarError> {
     match header.lane_id {
         ONNX_LANE_HEALTH => frame_reader
             .verify_current_crc(header)
@@ -472,7 +590,7 @@ fn dispatch_inference(
     runtime: &InferenceRuntime,
     lane_id: u8,
     payload: &[u8],
-) -> Result<AlignedVec<16>, SidecarError> {
+) -> Result<ResponsePayload, SidecarError> {
     match lane_id {
         ONNX_LANE_TIER_A => dispatch_tier_a(runtime, payload),
         ONNX_LANE_TIER_B => dispatch_tier_b(runtime, payload),
@@ -486,7 +604,7 @@ fn dispatch_inference(
 fn dispatch_tier_a(
     runtime: &InferenceRuntime,
     payload: &[u8],
-) -> Result<AlignedVec<16>, SidecarError> {
+) -> Result<ResponsePayload, SidecarError> {
     let archived = access_tier_a_request_slice(payload)?;
     let verdict = runtime.infer_tier_a_archived(archived)?;
     debug!(
@@ -495,26 +613,26 @@ fn dispatch_tier_a(
         probs = ?verdict.class_probs_bps,
         "served Tier A verdict"
     );
-    verdict.to_rkyv_bytes()
+    encode_verdict_stack(&verdict).map(ResponsePayload::Verdict)
 }
 
 fn dispatch_tier_a_batch(
     runtime: &InferenceRuntime,
     payload: &[u8],
-) -> Result<AlignedVec<16>, SidecarError> {
+) -> Result<ResponsePayload, SidecarError> {
     let archived = access_tier_a_batch_request_slice(payload)?;
     let batch_resp = runtime.infer_tier_a_batch_archived(archived)?;
     debug!(
         batch_len = batch_resp.verdicts.len(),
         "served Tier A batched verdicts"
     );
-    batch_resp.to_rkyv_bytes()
+    batch_resp.to_rkyv_bytes().map(ResponsePayload::Aligned)
 }
 
 fn dispatch_tier_b(
     runtime: &InferenceRuntime,
     payload: &[u8],
-) -> Result<AlignedVec<16>, SidecarError> {
+) -> Result<ResponsePayload, SidecarError> {
     let archived = access_tier_b_request_slice(payload)?;
     let verdict = runtime.infer_tier_b_archived(archived)?;
     debug!(
@@ -524,13 +642,13 @@ fn dispatch_tier_b(
         probs = ?verdict.class_probs_bps,
         "served Tier B verdict"
     );
-    verdict.to_rkyv_bytes()
+    encode_verdict_stack(&verdict).map(ResponsePayload::Verdict)
 }
 
 fn dispatch_health(
     runtime: &InferenceRuntime,
     payload: &[u8],
-) -> Result<AlignedVec<16>, SidecarError> {
+) -> Result<ResponsePayload, SidecarError> {
     let archived = rkyv::access::<ArchivedSidecarHealthRequest, RkyvError>(payload)
         .map_err(|err| SidecarError::Bytecheck(format!("HealthRequest bytecheck failed: {err}")))?;
     let resp = SidecarHealthResponse {
@@ -541,8 +659,7 @@ fn dispatch_health(
         tier_b_requests: runtime.tier_b_requests(),
         uptime_secs: runtime.uptime_secs(),
     };
-    rkyv::to_bytes::<RkyvError>(&resp)
-        .map_err(|err| SidecarError::Bytecheck(format!("serialize HealthResponse: {err}")))
+    encode_health_response_stack(&resp).map(ResponsePayload::Health)
 }
 
 async fn send_error_frame(
@@ -555,7 +672,8 @@ async fn send_error_frame(
         code: err.diag_code(),
         message: err.to_string(),
     };
-    let bytes = body.to_rkyv_bytes()?;
+    let mut inline_buf = [0u8; ERROR_INLINE_BUF_LEN];
+    let bytes = encode_error_response_zero_arena(&body, &mut inline_buf)?;
     write_hpmx_frame_with_buf(
         stream,
         write_buf,
@@ -695,14 +813,14 @@ impl SidecarClient {
         nonce: u64,
     ) -> Result<SidecarHealthResponse, SidecarError> {
         let req = SidecarHealthRequest { nonce };
-        let payload = rkyv::to_bytes::<RkyvError>(&req)
-            .map_err(|err| SidecarError::Bytecheck(format!("serialize HealthRequest: {err}")))?;
+        let mut req_buf = [0u8; HEALTH_REQ_ARCHIVED_LEN];
+        let payload = encode_health_request_into(req, &mut req_buf)?;
         write_hpmx_frame_with_buf(
             &mut self.stream,
             &mut self.write_buf,
             ONNX_LANE_HEALTH,
             HPMX_FLAG_REQUEST,
-            payload.as_slice(),
+            payload,
         )
         .await?;
         let header = self.reader.read_next(&mut self.stream).await?;
@@ -746,4 +864,99 @@ fn check_error_response(header: HpmxHeader, payload: &[u8]) -> Result<(), Sideca
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_health_and_verdict_encoders_match_rkyv_reference_byte_for_byte()
+    -> Result<(), SidecarError> {
+        for nonce in [0u64, 1, 0x0102_0304_0506_0708, u64::MAX] {
+            let req = SidecarHealthRequest { nonce };
+            let expected = rkyv::to_bytes::<RkyvError>(&req)
+                .map_err(|err| SidecarError::Bytecheck(err.to_string()))?;
+            let mut dirty = [0xFFu8; HEALTH_REQ_ARCHIVED_LEN];
+            let encoded = encode_health_request_into(req, &mut dirty)?;
+            assert_eq!(encoded, expected.as_slice());
+
+            let resp = SidecarHealthResponse {
+                nonce,
+                tier_a_model_sha256: [0x11; 32],
+                tier_b_model_sha256: [0x22; 32],
+                tier_a_requests: nonce.wrapping_add(1),
+                tier_b_requests: nonce.wrapping_mul(3),
+                uptime_secs: nonce.rotate_left(7),
+            };
+            let expected_resp = rkyv::to_bytes::<RkyvError>(&resp)
+                .map_err(|err| SidecarError::Bytecheck(err.to_string()))?;
+            let encoded_resp = encode_health_response_stack(&resp)?;
+            assert_eq!(encoded_resp.as_slice(), expected_resp.as_slice());
+        }
+
+        for idx in 0u8..8 {
+            let mut probs = [0u16; 8];
+            if let Some(slot) = probs.get_mut(usize::from(idx)) {
+                *slot = 10_000;
+            }
+            let verdict = OnnxVerdict {
+                class_probs_bps: probs,
+                uncertainty_bps: u16::from(idx).saturating_mul(123),
+                top_frame_indices: [idx, idx.wrapping_add(1), idx.wrapping_add(2), 31],
+                model_sha256: [0xA0 ^ idx; 32],
+                inference_us: u32::from(idx).saturating_mul(1_000).saturating_add(7),
+            };
+            let expected = verdict.to_rkyv_bytes()?;
+            let encoded = encode_verdict_stack(&verdict)?;
+            assert_eq!(encoded.as_slice(), expected.as_slice());
+            let aligned = rkyv::util::Align(encoded);
+            let decoded = decode_verdict_slice(aligned.0.as_slice())?;
+            assert_eq!(decoded, verdict);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_arena_error_encoder_matches_reference_across_inline_boundary_and_heap_fallback()
+    -> Result<(), SidecarError> {
+        let boundary_inline = "x".repeat(
+            ERROR_INLINE_BUF_LEN
+                .saturating_sub(size_of::<ArchivedSidecarErrorResponse>())
+                .saturating_sub(16),
+        );
+        let just_over_inline = format!("{boundary_inline}!");
+        let large_msg = "sidecar-protocol-error-".repeat(40);
+        let cases = [
+            (9007u16, ""),
+            (9120, "bad"),
+            (9120, "12345678"),
+            (9121, "123456789"),
+            (9122, "utf8-✓-🚀-error"),
+            (9120, boundary_inline.as_str()),
+            (9120, just_over_inline.as_str()),
+            (9122, large_msg.as_str()),
+        ];
+
+        for (code, msg) in cases {
+            let body = SidecarErrorResponse {
+                code,
+                message: msg.to_owned(),
+            };
+            let expected = body.to_rkyv_bytes()?;
+            let mut inline_buf = [0xFFu8; ERROR_INLINE_BUF_LEN];
+            let encoded = encode_error_response_zero_arena(&body, &mut inline_buf)?;
+            assert_eq!(encoded.as_slice(), expected.as_slice());
+
+            let expected_inline = size_of::<ArchivedSidecarErrorResponse>()
+                .saturating_add(msg.len())
+                .saturating_add(16)
+                <= ERROR_INLINE_BUF_LEN;
+            assert_eq!(
+                matches!(encoded, ErrorPayload::Inline { .. }),
+                expected_inline
+            );
+        }
+        Ok(())
+    }
 }

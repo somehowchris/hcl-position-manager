@@ -18,7 +18,7 @@ use hpm_domain::{
     AssetId, AssetKind, Chain, ExecutionTarget, FileId, Known, PlanResponse, RawCalldataPolicy,
     SourceFile,
 };
-use hpm_execution_ir::{SealedCodePin, SealedProxyExpectation};
+use hpm_execution_ir::{IrOp, SealedCodePin, SealedProxyExpectation};
 use hpm_hcl::{CompileMode, CompiledProgram, compile_source, render_envelope};
 use hpm_indexer::IndexerStore;
 use hpm_indexer::history::fetch_canonical_block_pricing;
@@ -265,10 +265,23 @@ pub async fn run(
     rt_cfg.lowering_policy.erc20_return_policy =
         SafeErc20ReturnPolicy::RecordManifestForPostVerification;
 
+    // Opening the store recovers snapshots for every indexed chain. Only explicit
+    // routing inputs or a compiled swap can use one, even with an RPC URL set.
+    let may_route = args.compare_1inch
+        || args.swap_in.is_some()
+        || args.swap_out.is_some()
+        || args.swap_amount.is_some()
+        || program
+            .ir
+            .graph
+            .nodes()
+            .iter()
+            .any(|node| matches!(node.op, IrOp::Swap { .. }));
     let indexer_dir = data_dir.join("indexer");
-    let maybe_store = if indexer_dir.join("index.redb").is_file()
-        || indexer_dir.join("history_cache.redb").is_file()
-        || indexer_dir.join("snapshots").is_dir()
+    let maybe_store = if may_route
+        && (indexer_dir.join("index.redb").is_file()
+            || indexer_dir.join("history_cache.redb").is_file()
+            || indexer_dir.join("snapshots").is_dir())
     {
         IndexerStore::open(&indexer_dir).ok().map(Arc::new)
     } else {

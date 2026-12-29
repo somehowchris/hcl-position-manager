@@ -6,7 +6,7 @@ import {
 import { fleet, fleetPortfolio } from "../../../../stories/studio/shared/studioFleetFixture";
 import {
   assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic,
-  captureStudioMatrix, isolateStudio, studioViewports,
+  captureStudioMatrix, isolateStudio, runStrictAxeAudit, studioViewports,
 } from "./auditHelpers";
 import {
   assertFastOverflowAndClipping, assertFastOverflowAndGlow, openFastStudioStory,
@@ -23,6 +23,17 @@ test.beforeEach(async ({ page }) => {
 
 test.afterEach(async ({ page }) => {
   await assertZeroExternalTraffic(page);
+});
+
+test("Single-frame axe returns only violations and still rejects an image without alt text", async ({ page }) => {
+  await page.setContent('<!doctype html><html lang="en"><title>Audit</title><main><h1>Fleet</h1></main></html>');
+  await expect(runStrictAxeAudit(page)).resolves.toEqual({ violations: [] });
+  await page.evaluate(() => {
+    const image = document.createElement("img");
+    image.src = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+    document.body.appendChild(image);
+  });
+  await expect(runStrictAxeAudit(page)).rejects.toThrow(/image-alt/);
 });
 
 test("Stage 0 preserves native and web fixture distinctions without signing or clipboard access", async () => {

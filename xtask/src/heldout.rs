@@ -1528,23 +1528,44 @@ pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
 /// lines. This is on top of [`sightings`] of the page's bytes, which a scan keeps.
 #[cfg(any(feature = "full", test))]
 pub(crate) fn page_sightings(html: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
-    if held_out.is_empty() {
+    if held_out.is_empty() || html.len() < ADDRESS_HEX_DIGITS {
         return Vec::new();
     }
-    let page = crate::html_text::page_text(html);
     let mut matcher = DigestMatcher::new(held_out);
     let mut pieces = Pieces::default();
     let mut found = Vec::new();
-    if page.visible.len() >= ADDRESS_HEX_DIGITS {
-        scan_unified(&page.visible, 1, &mut matcher, &mut pieces, &mut found);
-        scan_escaped_clusters(&page.visible, 1, &mut matcher, &mut pieces, &mut found);
-    }
-    for (line, text) in &page.apart {
-        if text.len() < ADDRESS_HEX_DIGITS {
-            continue;
-        }
-        scan_unified(text, *line, &mut matcher, &mut pieces, &mut found);
-        scan_escaped_clusters(text, *line, &mut matcher, &mut pieces, &mut found);
+    let mut escape_scratch = Vec::new();
+
+    let visible = crate::html_text::scan_page_text(
+        html,
+        ADDRESS_HEX_DIGITS,
+        &mut |line, text, escape_hint| {
+            if text.len() < ADDRESS_HEX_DIGITS {
+                return;
+            }
+            scan_unified(text, line, &mut matcher, &mut pieces, &mut found);
+            if escape_hint == crate::html_text::ApartEscapeHint::MayContainEscape {
+                scan_escaped_clusters_with_scratch(
+                    text,
+                    line,
+                    &mut matcher,
+                    &mut pieces,
+                    &mut found,
+                    &mut escape_scratch,
+                );
+            }
+        },
+    );
+    if visible.len() >= ADDRESS_HEX_DIGITS {
+        scan_unified(&visible, 1, &mut matcher, &mut pieces, &mut found);
+        scan_escaped_clusters_with_scratch(
+            &visible,
+            1,
+            &mut matcher,
+            &mut pieces,
+            &mut found,
+            &mut escape_scratch,
+        );
     }
     found.sort_unstable();
     found.dedup();
@@ -1911,9 +1932,82 @@ fn scan_contiguous_runs(
     }
 }
 
+/// Safe 8-byte SWAR scan returning the offset of the first separator starter (`<`, `&`, or
+/// non-ASCII `>= 0x80`) in `slice`, or `None` if every byte has `BYTE_CLASS[b] != 2`.
+#[inline]
+fn first_separator_starter(slice: &[u8]) -> Option<usize> {
+    const LT: u64 = 0x3c3c_3c3c_3c3c_3c3c;
+    const AMP: u64 = 0x2626_2626_2626_2626;
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let lt = word ^ LT;
+        let amp = word ^ AMP;
+        let hit = (word & SWAR_HI)
+            | (lt.wrapping_sub(SWAR_LO) & !lt & SWAR_HI)
+            | (amp.wrapping_sub(SWAR_LO) & !amp & SWAR_HI);
+        if hit != 0 {
+            let lane = usize::from(u8::try_from(hit.trailing_zeros() >> 3).unwrap_or(0));
+            return Some(offset.saturating_add(lane));
+        }
+        offset = offset.saturating_add(8);
+    }
+    for &b in rem {
+        if b >= 0x80 || matches!(b, b'<' | b'&') {
+            return Some(offset);
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+#[inline]
+fn find_rightmost_safe_breaker(slice: &[u8]) -> Option<usize> {
+    let mut probe = slice.len();
+    while probe > 0 {
+        probe = probe.saturating_sub(1);
+        let b = slice.get(probe).copied().unwrap_or(0);
+        // Exclude `x`/`X`: `0x<hex>` / `0X<hex>` consumes `x`/`X` as part of a hex prefix rather
+        // than breaking the piece chain.
+        if BYTE_CLASS.get(usize::from(b)).copied().unwrap_or(0) == 0 && !matches!(b, b'x' | b'X') {
+            return Some(probe);
+        }
+    }
+    None
+}
+
+/// Attempts a sound 40-byte Boyer-Moore-SWAR stride skip starting at `index` when `pieces` is
+/// empty (`contig_len == 0`), returning `Some(next_index)` if the prefix up to a safe breaker can
+/// be skipped cleanly, or updating `skip_resume_at` so a separator starter is never re-scanned.
+#[inline]
+fn try_skip_clean_window(text: &[u8], index: usize, skip_resume_at: &mut usize) -> Option<usize> {
+    if index < *skip_resume_at {
+        return None;
+    }
+    let window = text.get(index..index.saturating_add(ADDRESS_HEX_DIGITS))?;
+    let k = find_rightmost_safe_breaker(window)?;
+    window
+        .get(..k)
+        .and_then(first_separator_starter)
+        .map_or_else(
+            || Some(index.saturating_add(k).saturating_add(1)),
+            |sep_rel| {
+                *skip_resume_at = index.saturating_add(sep_rel).saturating_add(1);
+                window
+                    .get(..sep_rel)
+                    .and_then(find_rightmost_safe_breaker)
+                    .map(|k2| index.saturating_add(k2).saturating_add(1))
+            },
+        )
+}
+
 /// Unified single-pass scanner equivalent to contiguous-run + separator-joined scanning.
 /// Uses a single-LUT byte classifier, inline stack storage for short runs (`< 40` hex digits ->
-/// zero heap allocation), and single-pass lowercasing.
+/// zero heap allocation), single-pass lowercasing, and a sound 40-byte Boyer-Moore-SWAR skip:
+/// whenever `pieces` is empty and a safe breaker (`cls == 0`, not `x`/`X`) sits at `index + k`
+/// (`k < 40`) with zero separator starters (`<`, `&`, `>= 0x80`) in `index..index + k`, no 40-hex
+/// window can form or survive past `index + k`, so `index` advances directly to `index + k + 1`.
 fn scan_unified(
     text: &[u8],
     base_line: usize,
@@ -1924,9 +2018,22 @@ fn scan_unified(
     pieces.clear();
     let mut index = 0usize;
     let mut contig_len = 0usize;
+    let mut skip_resume_at = 0usize;
     let len = text.len();
 
     while index < len {
+        // Sound 40-byte stride skip & <40-byte tail exit when `pieces` is empty (`contig_len == 0`).
+        if pieces.is_empty() {
+            if len.saturating_sub(index) < ADDRESS_HEX_DIGITS {
+                break;
+            }
+            if let Some(next_index) = try_skip_clean_window(text, index, &mut skip_resume_at) {
+                index = next_index;
+                contig_len = 0;
+                continue;
+            }
+        }
+
         let Some(&byte) = text.get(index) else {
             break;
         };
@@ -1977,8 +2084,14 @@ fn scan_unified(
             contig_len = 0;
         } else {
             // `cls == 2`: separator starter (`<`, `&`, `0xc2`, `0xe2`, `0xef`).
-            // UTF-8 invisible sequences contain no ASCII hex digits, so skip when empty.
-            if pieces.is_empty() && byte >= 0x80 {
+            // UTF-8 invisible sequences contain no ASCII hex digits, and named invisible HTML
+            // entities (`&shy;`, `&zwj;`, `&ZeroWidthSpace;`, etc.) are all < 40 bytes and end in
+            // `;` (`cls == 0`), so both can skip `separator_len` soundly when `pieces` is empty.
+            if pieces.is_empty()
+                && (byte >= 0x80
+                    || (byte == b'&' && text.get(index.saturating_add(1)) != Some(&b'#')))
+            {
+                contig_len = 0;
                 index = index.saturating_add(1);
                 continue;
             }
@@ -2215,6 +2328,17 @@ fn scan_escaped_clusters(
     found: &mut Vec<Sighting>,
 ) {
     let mut scratch = Vec::new();
+    scan_escaped_clusters_with_scratch(text, base_line, matcher, pieces, found, &mut scratch);
+}
+
+fn scan_escaped_clusters_with_scratch(
+    text: &[u8],
+    base_line: usize,
+    matcher: &mut DigestMatcher<'_>,
+    pieces: &mut Pieces,
+    found: &mut Vec<Sighting>,
+    scratch: &mut Vec<u8>,
+) {
     let mut search_from = 0usize;
     let mut line_cursor = LineCursor::new_at(text, base_line);
 
@@ -2236,7 +2360,7 @@ fn scan_escaped_clusters(
         let slice = text.get(win_start..win_end).unwrap_or_default();
         if slice.len() >= ADDRESS_HEX_DIGITS {
             scratch.clear();
-            decode_slice_into(slice, &mut scratch);
+            decode_slice_into(slice, scratch);
             if scratch.len() >= ADDRESS_HEX_DIGITS {
                 let win_line = if win_start >= line_cursor.offset {
                     line_cursor.line_at(win_start)
@@ -2244,7 +2368,7 @@ fn scan_escaped_clusters(
                     base_line
                         .saturating_add(count_newlines(text.get(..win_start).unwrap_or_default()))
                 };
-                scan_unified(&scratch, win_line, matcher, pieces, found);
+                scan_unified(scratch, win_line, matcher, pieces, found);
             }
         }
         search_from = win_end.max(esc_start.saturating_add(consumed));
@@ -3882,5 +4006,74 @@ f.txt\0working-tree-encoding\0unspecified\0f.txt\0filter\0unspecified\0f.txt\0id
             assert_eq!(entry.id, id);
             assert_eq!(hex::encode(entry.digest), hex_str);
         }
+    }
+
+    #[test]
+    fn swar_40_byte_skip_preserves_0x_prefix_and_separator_starter_boundaries() {
+        let reg = registry();
+        let bare = PLANTED
+            .strip_prefix("0x")
+            .expect("planted fixture starts with 0x");
+        let (first_half, second_half) = bare.split_at(20);
+
+        // `0x` / `0X` landing right on bytes 38..40 of a 40-byte window must never be skipped as
+        // a breaker, even when preceded by contiguous hex pieces (`0x<hex>` joins pieces!).
+        for prefix in ["0x", "0X"] {
+            for pad_len in 0..=42 {
+                let sample = format!("{}{first_half} {prefix}{second_half}", "z".repeat(pad_len));
+                let hits = sightings(sample.as_bytes(), &reg);
+                assert_eq!(
+                    hits,
+                    vec![Sighting {
+                        line: 1,
+                        id: "HO-02"
+                    }],
+                    "missed 0x-joined address with prefix={prefix} pad_len={pad_len}"
+                );
+            }
+        }
+
+        // Separator starters (`<wbr/>`, `&shy;`, U+200B) inside a 40-byte window ahead of a
+        // held-out address must never break `skip_resume_at` parity.
+        for sep in ["<wbr/>", "&shy;", "\u{200b}"] {
+            for pad_len in 0..=42 {
+                let sample = format!("{}z{first_half}{sep}{second_half}z", "q".repeat(pad_len));
+                let hits = sightings(sample.as_bytes(), &reg);
+                assert_eq!(
+                    hits,
+                    vec![Sighting {
+                        line: 1,
+                        id: "HO-02"
+                    }],
+                    "missed separator-joined address with sep={sep:?} pad_len={pad_len}"
+                );
+            }
+        }
+
+        // Verify `page_sightings` catches both plain `NoEscapeStarter` and escaped
+        // `MayContainEscape` long attributes independently via the streaming fast path.
+        let (first_char, rest_bare) = bare.split_at(1);
+        let first_byte = first_char
+            .as_bytes()
+            .first()
+            .copied()
+            .expect("non-empty hex");
+        let pct_first = format!("%{first_byte:02x}");
+        let plain_html = format!("<div data-plain=\"prefix-{bare}-suffix\">ok</div>");
+        let esc_html = format!("<div data-esc=\"prefix-{pct_first}{rest_bare}-suffix\">ok</div>");
+        assert_eq!(
+            super::page_sightings(plain_html.as_bytes(), &reg),
+            vec![Sighting {
+                line: 1,
+                id: "HO-02"
+            }]
+        );
+        assert_eq!(
+            super::page_sightings(esc_html.as_bytes(), &reg),
+            vec![Sighting {
+                line: 1,
+                id: "HO-02"
+            }]
+        );
     }
 }

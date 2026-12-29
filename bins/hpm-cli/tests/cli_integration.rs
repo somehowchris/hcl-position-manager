@@ -897,6 +897,17 @@ async fn spawn_mock_rpc_server(
     synthetic_wallet: Address,
     code: MockRpcCode,
 ) -> TestResult<(u16, oneshot::Sender<()>)> {
+    spawn_loopback_rpc(move |req, _| {
+        build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, code)
+    })
+    .await
+}
+
+/// Pass each JSON-RPC call (including batch members) and its cache-bypass flag to `respond`.
+async fn spawn_loopback_rpc(
+    respond: impl Fn(&Value, bool) -> Value + Send + Sync + 'static,
+) -> TestResult<(u16, oneshot::Sender<()>)> {
+    let respond = Arc::new(respond);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("bind mock rpc: {e}"))?;
@@ -914,17 +925,12 @@ async fn spawn_mock_rpc_server(
                     let Ok((mut stream, _)) = accepted else {
                         break;
                     };
+                    let respond = Arc::clone(&respond);
                     tokio::spawn(async move {
-                        let Some(body) = read_http_request_body(&mut stream).await else {
+                        let Some((body, skip_cache)) = read_http_request(&mut stream).await else {
                             return;
                         };
-                        let resp_body = handle_mock_rpc_payload(
-                            &body,
-                            base_timestamp,
-                            head_block,
-                            synthetic_wallet,
-                            code,
-                        );
+                        let resp_body = handle_mock_rpc_payload(&body, |req| respond(req, skip_cache));
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                             resp_body.len()
@@ -939,11 +945,11 @@ async fn spawn_mock_rpc_server(
     Ok((port, tx))
 }
 
-/// Reads one HTTP/1.1 request and returns its body. A single `read` may return only part of a
-/// request on a loaded host, so this keeps reading until the headers have ended and
-/// `Content-Length` body bytes have arrived (without `Content-Length`, the bytes after the headers
-/// in hand are the body).
-async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+/// Reads one HTTP/1.1 request and returns its body and whether it bypasses the eRPC cache.
+/// A single `read` may return only part of a request on a loaded host, so keep reading until
+/// the headers and `Content-Length` body bytes have arrived. Without `Content-Length`, use
+/// the bytes already received after the headers.
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(Vec<u8>, bool)> {
     const MAX_REQUEST_BYTES: usize = 1 << 20;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -951,17 +957,22 @@ async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Option<Ve
         if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let body_start = header_end.saturating_add(4);
             let headers = String::from_utf8_lossy(buf.get(..header_end)?);
-            let content_length = headers
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+            let header = |key: &str| {
+                headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value.trim())
+            };
+            let skip_cache = header("x-erpc-skip-cache-read") == Some("true");
+            let content_length =
+                header("content-length").and_then(|value| value.parse::<usize>().ok());
             let Some(len) = content_length else {
-                return buf.get(body_start..).map(<[u8]>::to_vec);
+                return Some((buf.get(body_start..)?.to_vec(), skip_cache));
             };
             let body_end = body_start.saturating_add(len);
             if buf.len() >= body_end {
-                return buf.get(body_start..body_end).map(<[u8]>::to_vec);
+                return Some((buf.get(body_start..body_end)?.to_vec(), skip_cache));
             }
         }
         if buf.len() > MAX_REQUEST_BYTES {
@@ -975,28 +986,17 @@ async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Option<Ve
     }
 }
 
-fn handle_mock_rpc_payload(
-    body: &[u8],
-    base_timestamp: u64,
-    head_block: u64,
-    synthetic_wallet: Address,
-    code: MockRpcCode,
-) -> String {
+fn handle_mock_rpc_payload(body: &[u8], respond: impl Fn(&Value) -> Value) -> String {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return String::from(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"parse error"}}"#,
         );
     };
     if let Some(arr) = val.as_array() {
-        let items: Vec<Value> = arr
-            .iter()
-            .map(|req| {
-                build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, code)
-            })
-            .collect();
+        let items: Vec<Value> = arr.iter().map(respond).collect();
         return serde_json::to_string(&items).unwrap_or_else(|_| String::from("[]"));
     }
-    let single = build_mock_rpc_response(&val, base_timestamp, head_block, synthetic_wallet, code);
+    let single = respond(&val);
     serde_json::to_string(&single).unwrap_or_else(|_| String::from("{}"))
 }
 
@@ -1151,6 +1151,110 @@ fn encode_mock_multicall3_return(hex_without_prefix: &str) -> String {
         out.extend_from_slice(&word_val.to_be_bytes::<32>()); // 100_000_000
     }
     format!("0x{}", hex::encode(out))
+}
+
+async fn diff_with_mock_head(replacement_hash: Option<B256>) -> TestResult<Output> {
+    const HEAD: u64 = 100_000;
+    let (tx, reads) = std::sync::mpsc::channel();
+    let (port, shutdown) = spawn_loopback_rpc(move |req, skip_cache| {
+        let mut response = build_mock_rpc_response(
+            req,
+            1_760_000_000,
+            HEAD,
+            Address::repeat_byte(0x11),
+            MockRpcCode::Stub,
+        );
+        if req.get("method").and_then(Value::as_str) == Some("eth_getBlockByNumber") {
+            let tag = req
+                .pointer("/params/0")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let _ = tx.send((tag.to_owned(), skip_cache));
+            // Every numbered lookup sees the replacement, even if discovery tries to re-pin.
+            if tag != "latest"
+                && let Some(hash) = replacement_hash
+                && let Some(value) = response.pointer_mut("/result/hash")
+            {
+                *value = serde_json::json!(hash);
+            }
+        }
+        response
+    })
+    .await?;
+    let out = tokio::task::spawn_blocking(move || {
+        let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
+        let strategy = workspace_root()?.join("examples/04-weth-wrap-minimal.hcl");
+        run_hpm(
+            &[
+                "--data-dir",
+                "data",
+                "diff",
+                &strategy.to_string_lossy(),
+                "--rpc-url",
+                &format!("http://127.0.0.1:{port}"),
+                "--json",
+            ],
+            tmp.path(),
+        )
+    })
+    .await
+    .map_err(|e| format!("join diff: {e}"))??;
+    let _ = shutdown.send(());
+    let selectors: Vec<_> = reads.try_iter().collect();
+    ensure_eq!(
+        selectors,
+        [
+            (String::from("latest"), false),
+            (format!("0x{HEAD:x}"), true)
+        ],
+        "expected one snapshot and one uncached canonical check"
+    );
+    Ok(out)
+}
+
+#[tokio::test]
+async fn cli_diff_reuses_latest_header_for_discovery() -> TestResult {
+    let out = diff_with_mock_head(None).await?;
+    assert_exit(&out, 0, "diff against stable head")?;
+    let report = parse_stdout_json(&out)?;
+    ensure_eq!(
+        report.get("observation_source").and_then(Value::as_str),
+        Some("live_rpc")
+    );
+    // The fixture returns 100_000_000 for both native and wrapped balances.
+    for (path, expected) in [
+        ("/diffs/0/position_id", "eth_wallet"),
+        ("/diffs/0/change", "destroy"),
+        ("/diffs/0/observed_amount", "0x5f5e100"),
+        ("/diffs/1/position_id", "weth_position_inner_wrapped"),
+        ("/diffs/1/change", "increase"),
+        ("/diffs/1/observed_amount", "0x5f5e100"),
+    ] {
+        ensure_eq!(
+            report.pointer(path).and_then(Value::as_str),
+            Some(expected),
+            "{path}"
+        );
+    }
+    ensure_eq!(report.get("diagnostics"), Some(&serde_json::json!([])));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_diff_rejects_replaced_head() -> TestResult {
+    let out = diff_with_mock_head(Some(B256::repeat_byte(0xab))).await?;
+    assert_exit(&out, 5, "diff against replaced head")?;
+    ensure!(
+        out.stdout.is_empty(),
+        "unexpected diff on reorg: {}",
+        stdout_str(&out)
+    );
+    ensure!(
+        stderr_str(&out).contains("reorg detected"),
+        "{}",
+        stderr_str(&out)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -2110,6 +2214,172 @@ fn run_example_cli_task(
                 "expected DAG + EVALUATED OUTPUTS in human plan output for {file_str}"
             );
         }
+    }
+    Ok(())
+}
+
+// Write only the published archive. Opening IndexerStore would also create the
+// two redb files, which makes an unnecessary open observable without timing it.
+fn write_plan_snapshot(data_dir: &Path, pools: u32) -> TestResult {
+    use hpm_domain::BlockRef;
+    use hpm_pool_state::{
+        CustodyKind, PoolBitmaps, PoolFlags, PoolGraphCsr, PoolId, PoolKindTag, PoolLocator,
+        PoolSnapshot, PoolSnapshotHeader, TokenFlags, TokenId, TokenMeta,
+    };
+
+    let tokens = [0x11, 0x22]
+        .map(|byte| TokenMeta {
+            address: Address::repeat_byte(byte).into(),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 1_000_000_000_000_000_000,
+        })
+        .to_vec();
+    let pairs =
+        vec![&[TokenId(0), TokenId(1)][..]; usize::try_from(pools).map_err(|e| e.to_string())?];
+    let locators = (0..pools)
+        .map(|row_index| PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags: PoolFlags::new(PoolFlags::ACTIVE),
+            row_index,
+        })
+        .collect();
+    let csr = PoolGraphCsr::build(2, &pairs, locators).map_err(|e| e.to_string())?;
+    let bitmaps = PoolBitmaps::from_csr(&csr);
+    let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+        chain: Chain::Base,
+        number: 50_000_000,
+        hash: B256::repeat_byte(0xAA),
+        parent_hash: B256::repeat_byte(0x99),
+        state_root: B256::repeat_byte(0x88),
+        timestamp: 1_795_000_000,
+    });
+    let mut snapshot = PoolSnapshot::new(header, tokens, csr, bitmaps);
+    for id in 0..pools {
+        let address = Address::from_word(B256::from(U256::from(id) + U256::from(1000)));
+        snapshot.uni_v2.pool_ids.push(PoolId(id));
+        snapshot.uni_v2.addresses.push(address.into());
+        snapshot.uni_v2.reserve0.push(1_000_000);
+        snapshot.uni_v2.reserve1.push(2_000_000);
+        snapshot.uni_v2.fee_bps.push(30);
+        snapshot.uni_v2.gas_overhead.push(95_000);
+    }
+    snapshot.validate_invariants().map_err(|e| e.to_string())?;
+    let dir = data_dir.join("indexer/snapshots");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    snapshot
+        .write_rkyv_file(&dir.join("latest-chain-8453.rkyv"))
+        .map_err(|e| e.to_string())
+}
+
+const WRAP_EXAMPLE: &str = "examples/04-weth-wrap-minimal.hcl";
+
+// A malformed eRPC URL stops routed plans before network access. Unlike
+// --rpc-url, it cannot itself trigger live validation of a compiled swap.
+fn offline_plan(data: &Path, file: &str, flags: &[&str]) -> TestResult<Output> {
+    let dir = data.to_string_lossy();
+    let mut args = vec![
+        "--data-dir",
+        &dir,
+        "--erpc-url=invalid",
+        "plan",
+        "--json",
+        file,
+    ];
+    args.extend_from_slice(flags);
+    run_hpm(&args, &workspace_root()?)
+}
+
+fn assert_plan_error(output: &Output, code: i32, expected: &str) -> TestResult {
+    assert_exit(output, code, expected)?;
+    let stderr = stderr_str(output);
+    ensure!(
+        stderr.contains(expected),
+        "expected {expected:?} in {stderr:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_plan_without_swaps_leaves_small_and_large_stores_unopened() -> TestResult {
+    let tmp = TempDir::new().map_err(|e| e.to_string())?;
+    let plan = || offline_plan(tmp.path(), WRAP_EXAMPLE, &[]);
+    let empty = plan()?;
+    assert_exit(&empty, 0, "wrap with no index")?;
+    for pools in [1, 100_000] {
+        write_plan_snapshot(tmp.path(), pools)?;
+        let indexed = plan()?;
+        assert_exit(&indexed, 0, "wrap with local snapshot")?;
+        ensure!(
+            indexed.stdout == empty.stdout,
+            "plan changed with {pools} pools"
+        );
+    }
+    // The source contains swaps, but manual mode compiles them out.
+    let gated = offline_plan(
+        tmp.path(),
+        "examples/02-aerodrome-cl-autocompound.hcl",
+        &["--var", "trigger_mode=manual", "--rpc-url", "invalid"],
+    )?;
+    assert_exit(&gated, 0, "gated swaps")?;
+    for file in ["index.redb", "history_cache.redb"] {
+        ensure!(
+            !tmp.path().join("indexer").join(file).exists(),
+            "unexpected {file}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_plan_opens_snapshots_for_compiled_and_explicit_swaps() -> TestResult {
+    let tmp = TempDir::new().map_err(|e| e.to_string())?;
+    let explicit = |token| {
+        offline_plan(
+            tmp.path(),
+            WRAP_EXAMPLE,
+            &[
+                "--swap-in",
+                token,
+                "--swap-out",
+                "0x2222222222222222222222222222222222222222",
+                "--swap-amount",
+                "1",
+            ],
+        )
+    };
+    // Missing snapshots still take precedence over invalid swap arguments.
+    assert_plan_error(&explicit("bad")?, 7, "no active PoolSnapshot")?;
+    write_plan_snapshot(tmp.path(), 1)?;
+    assert_plan_error(&explicit("bad")?, 7, "invalid --swap-in address")?;
+    let routed = explicit("0x1111111111111111111111111111111111111111")?;
+    assert_plan_error(&routed, 5, "invalid RPC URL syntax")?;
+    let compiled = offline_plan(tmp.path(), "examples/03-base-stablecoin-portfolio.hcl", &[])?;
+    assert_plan_error(&compiled, 5, "invalid RPC URL syntax")
+}
+
+#[test]
+fn cli_plan_preserves_store_lookup_for_partial_swap_flags_and_comparison() -> TestResult {
+    for flags in [
+        &["--swap-in", "bad"][..],
+        &["--swap-out", "bad"],
+        &["--swap-amount", "bad"],
+        &["--compare-1inch"],
+    ] {
+        let tmp = TempDir::new().map_err(|e| e.to_string())?;
+        let indexer = tmp.path().join("indexer");
+        fs::create_dir_all(indexer.join("snapshots")).map_err(|e| e.to_string())?;
+        let output = offline_plan(tmp.path(), WRAP_EXAMPLE, flags)?;
+        if flags.contains(&"--compare-1inch") {
+            assert_plan_error(&output, 7, "--compare-1inch requires --swap-in")?;
+        } else {
+            assert_exit(&output, 0, "partial route flags")?;
+        }
+        ensure!(
+            indexer.join("index.redb").is_file(),
+            "store skipped for {flags:?}"
+        );
     }
     Ok(())
 }

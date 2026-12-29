@@ -118,6 +118,64 @@ test("analyzeFallback emits Levenshtein quick-fix for attribute typos, sha256 pi
   assert.ok(unclosed.diagnostics.some((d) => d.code === "E0001"));
 });
 
+test("asset hints match full UTF-16 edit distance and keep declaration order on ties", () => {
+  // Independent reference with no trimming, band or row reuse.
+  function distance(a: string, b: string): number {
+    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= b.length; j++) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        next.push(Math.min(prev[j]! + 1, next[j - 1]! + 1, prev[j - 1]! + cost));
+      }
+      prev = next;
+    }
+    return prev[b.length]!;
+  }
+
+  const atLimit = "a".repeat(64);
+  const cases: [string, string[]][] = [
+    ["vault_collaterl_01_base", ["vault_collateral_00_base", "vault_collateral_01_base"]],
+    ["asset_x", ["asset_zyz", "asset_z", "asset_z", "asset_a"]],
+    ["asset_x", ["asset_a", "asset_z"]],
+    ["abcde", ["ab😀de", "abéde"]], // The astral character costs two code units.
+    ["abcde", ["a😀😀de", "abcdéfg", "abc"]],
+    ["abcdef", ["xyzxyz", "zabcde", "bcdefg"]],
+    ["abcdef", ["xyzabc", "def", "abcdefghi"]],
+    ["abcdef", ["abcdexyzw", "xyzwabcdef"]],
+    [atLimit, [atLimit + "b", "b" + "a".repeat(62) + "c"]],
+    [atLimit + "b", [atLimit]],
+    ["z".repeat(4096), ["z".repeat(4095)]],
+  ];
+  for (const [target, names] of cases) {
+    const expected = names
+      .filter((name) => target.length <= 64 && name.length <= 64)
+      .map((name) => ({ name, edits: distance(target, name) }))
+      .filter(({ edits }) => edits <= 3)
+      .sort((a, b) => a.edits - b.edits)[0]?.name;
+    const source = [
+      "# 🧊",
+      `locals { x = asset.${target} }`,
+      ...names.map((name) => `asset "${name}" {}`),
+    ].join("\r\n");
+    const { diagnostics } = analyzeFallback({ version: 1, source });
+    assert.equal(diagnostics.length, 1);
+    const [diag] = diagnostics;
+    assert.ok(diag && diag.code === "E2001" && diag.severity === "error");
+    assert.equal(source.slice(diag.span.start_utf16, diag.span.end_utf16), target);
+    assert.equal(
+      diag.help,
+      expected
+        ? `Did you mean \`asset.${expected}\`?`
+        : `Declare \`asset "${target}" { ... }\` before referencing it.`,
+    );
+    assert.deepEqual(
+      diag.quick_fixes.flatMap((fix) => fix.edits),
+      expected ? [{ span: diag.span, replacement: expected }] : [],
+    );
+  }
+});
+
 test("completeFallback returns asset members, templates, params, enums, and Stage-0 builtins", () => {
   const assetCursorSource = `${STARTER_HCL}\nposition "p" {\n  receipt_asset = asset.`;
   const assetComp = completeFallback({

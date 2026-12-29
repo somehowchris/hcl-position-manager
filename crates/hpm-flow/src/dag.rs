@@ -930,10 +930,15 @@ impl FlowDagArena {
         Ok(())
     }
 
-    /// Deduplicates identical directed edges in `O(E)` expected time preserving canonical first-seen
-    /// order.
+    /// Deduplicates by (from, to, kind, asset, amount) in `O(E)` expected time, preserving
+    /// first-seen order and the first valuation for each key.
     pub fn deduplicate_edges(&mut self) {
-        if self.edges.len() <= 1 {
+        // Compiler output often groups inputs by destination. Strict endpoint order proves
+        // every full key is unique, even when several inputs feed the same destination.
+        if self
+            .edges
+            .is_sorted_by(|a, b| (a.to, a.from) < (b.to, b.from))
+        {
             return;
         }
         let mut seen = std::collections::HashSet::with_capacity(self.edges.len());
@@ -1015,16 +1020,43 @@ impl FlowDagArena {
         Ok(arena)
     }
 
-    /// Computes a deterministic canonical topological ordering via Kahn's algorithm (smallest
-    /// `GraphIdx` tie-breaking), validates the rank certificate via [`hpm_kernel::verify_topo_order`],
-    /// and extracts the minimal canonical cycle via Tarjan's SCC algorithm if a cycle exists.
+    /// Computes a topological order choosing the smallest ready `GraphIdx` first. Uses arena
+    /// order for forward edges and Kahn's algorithm otherwise. Validates the rank certificate
+    /// via [`hpm_kernel::verify_topo_order`] and extracts the minimal canonical cycle via
+    /// Tarjan's SCC algorithm if a cycle exists.
     ///
     /// # Errors
     ///
     /// Returns [`FlowGraphError::CycleDetected`] with the minimal canonical cycle path on any
-    /// cycle, [`FlowGraphError::InvalidNode`] on corrupted edge handles, or
+    /// cycle, [`FlowGraphError::InvalidNode`] on corrupted edge handles,
+    /// [`FlowGraphError::CapacityExceeded`] on counter overflow, or
     /// [`FlowGraphError::TopoVerificationFailed`] if kernel rank validation fails.
     pub fn topo_order_verified(&self) -> Result<Vec<GraphIdx>, FlowGraphError> {
+        // With from < to < n, the smallest remaining index is always ready.
+        // Leave possible u32 indegree overflow and invalid handles to Kahn's
+        // original validation order.
+        if let Ok(n) = u32::try_from(self.vertices.len())
+            && u32::try_from(self.edges.len()).is_ok()
+            && self
+                .edges
+                .iter()
+                .all(|edge| edge.from < edge.to && edge.to.0 < n)
+        {
+            let edge_pairs: Vec<_> = self
+                .edges
+                .iter()
+                .map(|edge| (edge.from.0, edge.to.0))
+                .collect();
+            let ranks: Vec<_> = (0..n).collect();
+            if !verify_topo_order(&edge_pairs, &ranks) {
+                return Err(FlowGraphError::TopoVerificationFailed);
+            }
+            return Ok(ranks.into_iter().map(GraphIdx).collect());
+        }
+        self.topo_order_kahn()
+    }
+
+    fn topo_order_kahn(&self) -> Result<Vec<GraphIdx>, FlowGraphError> {
         let n = self.vertices.len();
         let edge_count = self.edges.len();
         let mut indegree = vec![0u32; n];
@@ -1962,6 +1994,7 @@ impl ReachabilityScratch {
 
     /// Zero-allocation reachability query checking whether `start` can reach ANY target in
     /// `targets` (ignoring `start` itself) over `adj`.
+    #[cfg(test)]
     pub(crate) fn can_reach_any_other(
         &mut self,
         adj: &[SmallVec<[usize; 4]>],
@@ -2013,8 +2046,89 @@ impl ReachabilityScratch {
         false
     }
 
+    /// Level-pruned zero-allocation reachability query checking whether `start` can reach ANY
+    /// target `t != start` in `targets` over an acyclic `adj` whose strict topological levels
+    /// satisfy `levels[u] < levels[v]` for every edge `u -> v`.
+    ///
+    /// Returns `false` in `O(|targets|)` with zero BFS whenever `levels[start] >= max_{t != start} levels[t]`.
+    pub(crate) fn can_reach_any_other_leveled(
+        &mut self,
+        adj: &[SmallVec<[usize; 4]>],
+        levels: &[u32],
+        start: usize,
+        targets: &[u32],
+    ) -> bool {
+        if start >= adj.len() {
+            return true;
+        }
+        let Some(&start_lvl) = levels.get(start) else {
+            return true;
+        };
+        if adj.get(start).is_none_or(SmallVec::is_empty) {
+            return false;
+        }
+
+        let mut max_target_lvl = 0u32;
+        let mut any_higher = false;
+        for &t in targets {
+            if let Ok(t_i) = usize::try_from(t)
+                && t_i != start
+                && let Some(&t_lvl) = levels.get(t_i)
+                && t_lvl > start_lvl
+            {
+                max_target_lvl = max_target_lvl.max(t_lvl);
+                any_higher = true;
+            }
+        }
+        if !any_higher {
+            return false;
+        }
+
+        self.ensure_capacity(adj.len());
+        self.next_aux_epoch();
+        for &t in targets {
+            if let Ok(t_i) = usize::try_from(t)
+                && t_i != start
+                && levels.get(t_i).is_some_and(|&lvl| lvl > start_lvl)
+                && let Some(slot) = self.aux_stamps.get_mut(t_i)
+            {
+                *slot = self.aux_epoch;
+            }
+        }
+        self.next_epoch();
+        self.queue.clear();
+        if let Some(s) = self.stamps.get_mut(start) {
+            *s = self.epoch;
+        }
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(nbrs) = adj.get(u) {
+                for &v in nbrs {
+                    let Some(&v_lvl) = levels.get(v) else {
+                        continue;
+                    };
+                    if v_lvl > max_target_lvl {
+                        continue;
+                    }
+                    if self.aux_stamps.get(v).copied() == Some(self.aux_epoch) {
+                        return true;
+                    }
+                    if v_lvl < max_target_lvl
+                        && let Some(stamp) = self.stamps.get_mut(v)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(v);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Zero-allocation check whether ANY active `OnchainWrite` vertex lies strictly on a directed
     /// path between `start` and `end`.
+    #[cfg(test)]
     pub(crate) fn has_intervening_write(
         &mut self,
         arena: &FlowDagArena,
@@ -3060,6 +3174,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn topo_order_verified_matches_kahn_on_small_graphs_and_corrupted_edges() {
+        // All ordered pairs of edges, including parallel edges, self-loops,
+        // two-node cycles and two distinct invalid handles to check error order.
+        let edge = |from, to| FlowGraphEdge {
+            from: GraphIdx(from),
+            to: GraphIdx(to),
+            kind: DependencyKind::ResourceOrder,
+            asset: None,
+            amount_raw: None,
+            base_value_raw: None,
+        };
+        for n in 0..=3 {
+            let mut arena = FlowDagArena::new();
+            for _ in 0..n {
+                arena
+                    .push_vertex(test_vertex("v", Address::ZERO, SmallVec::new()))
+                    .expect("vertex");
+            }
+            assert_eq!(arena.topo_order_verified(), arena.topo_order_kahn());
+            let endpoints: Vec<_> = (0..n + 2)
+                .flat_map(|u| (0..n + 2).map(move |v| (u, v)))
+                .collect();
+            for &(a, b) in &endpoints {
+                for &(c, d) in &endpoints {
+                    arena.edges = vec![edge(a, b), edge(c, d)];
+                    assert_eq!(
+                        arena.topo_order_verified(),
+                        arena.topo_order_kahn(),
+                        "n={n}, {a}->{b}, {c}->{d}"
+                    );
+                }
+            }
+        }
+    }
+
     fn unranked_pass4d_reference(arena: &mut FlowDagArena) -> Vec<GraphIdx> {
         use hpm_execution_ir::{AccessMode, ResourceKey};
 
@@ -3241,6 +3391,68 @@ mod tests {
                         topo_rank.get(dst)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn deduplicate_edges_matches_first_seen_reference_after_ordered_prefixes() {
+        let edge = |from, to| FlowGraphEdge {
+            from: GraphIdx(from),
+            to: GraphIdx(to),
+            kind: DependencyKind::TokenFlow,
+            asset: Some(AssetId::native(Chain::Base)),
+            amount_raw: Some(100),
+            base_value_raw: Some(1),
+        };
+        let ordered = [edge(0, 1), edge(0, 2), edge(1, 2), edge(0, 3)];
+        let tails = [
+            edge(2, 3),
+            edge(0, 1),
+            edge(0, 3),
+            FlowGraphEdge {
+                base_value_raw: Some(99),
+                ..edge(0, 3)
+            },
+            FlowGraphEdge {
+                kind: DependencyKind::RuntimeBinding,
+                ..edge(0, 3)
+            },
+            FlowGraphEdge {
+                asset: None,
+                ..edge(0, 3)
+            },
+            FlowGraphEdge {
+                amount_raw: Some(200),
+                ..edge(0, 3)
+            },
+        ];
+        let mut arena = FlowDagArena::new();
+        for i in 0..4 {
+            arena
+                .push_vertex(test_vertex(
+                    &format!("v{i}"),
+                    Address::ZERO,
+                    SmallVec::new(),
+                ))
+                .expect("test vertex");
+        }
+        for len in 0..=ordered.len() {
+            for tail in std::iter::once(None).chain(tails.iter().map(Some)) {
+                arena.edges_mut().clear();
+                for edge in ordered.iter().take(len).chain(tail) {
+                    arena.push_edge(edge.clone()).expect("valid test endpoints");
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut expected = arena.edges().to_vec();
+                expected.retain(|e| seen.insert((e.from, e.to, e.kind, e.asset, e.amount_raw)));
+
+                arena.deduplicate_edges();
+                assert_eq!(
+                    arena.edges(),
+                    expected,
+                    "prefix length {len}, tail {tail:?}"
+                );
             }
         }
     }

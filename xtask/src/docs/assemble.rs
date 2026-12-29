@@ -316,7 +316,7 @@ fn heldout_free_site(dist_public: &Path, held_out: &[HeldOut]) -> Result<usize, 
     heldout_free_site_verified(dist_public, held_out, None).map(|verified| verified.len())
 }
 
-/// Parallel LPT implementation of [`heldout_free_site`], returning the `blake3` digest map of all
+/// Parallel LPT implementation of `heldout_free_site`, returning the `blake3` digest map of all
 /// clean files so a second pass over the same tree can skip unchanged files without weakening the
 /// ADR-010 guarantee.
 fn heldout_free_site_verified(

@@ -239,8 +239,20 @@ export function formatCategoryCode(category: LiveGraphNodeDto["category"]): stri
  * atomic bundle corner-tick bounds, async boundary diamond positions, and SVG edge paths.
  */
 export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
+  return prepareGraphLayout(graph).getGraphLayout();
+}
+
+/**
+ * Both views navigate the same positioned nodes. Defer shapes and routing until
+ * Graph is shown, then reuse them across toggles for this graph snapshot.
+ */
+export function prepareGraphLayout(graph: LiveGraphDto): {
+  readonly nodes: readonly PositionedNode[];
+  readonly getGraphLayout: () => GraphLayoutResult;
+} {
+  let layout: ReturnType<typeof positionGraphNodes> | GraphLayoutResult;
   if (graph.nodes.length === 0) {
-    return {
+    layout = {
       lanes: [],
       waves: [],
       nodes: [],
@@ -250,8 +262,21 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       worldWidth: 640,
       worldHeight: 200,
     };
+  } else {
+    layout = positionGraphNodes(graph);
   }
 
+  return {
+    nodes: layout.nodes,
+    getGraphLayout() {
+      // Replace the intermediate result so the routing maps can be collected.
+      if (!("edges" in layout)) layout = finishGraphLayout(graph, layout);
+      return layout;
+    },
+  };
+}
+
+function positionGraphNodes(graph: LiveGraphDto) {
   // 1. Canonical chain swimlane order
   const chainSet = new Set<string>([
     ...graph.chains,
@@ -360,8 +385,12 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       }
     }
 
-    // Cycle fallback: preserve exact deterministic Bellman-Ford longest-path ranks on cyclic graphs
+    // Restart from zero: seeding a cycle with Kahn's ranks can advance it too early.
     if (head < nCount) {
+      // FIFO Kahn visits nodes in nondecreasing rank. After D full passes even
+      // reverse-ordered paths to its deepest resolved node (rank D) have settled.
+      // Pass D + 1 propagates the final values through all their outgoing edges.
+      const resolvedDepth = head === 0 ? -1 : ranks[queue[head - 1]!]!;
       ranks.fill(0);
       for (let iter = 0; iter < nCount; iter++) {
         let changed = false;
@@ -375,6 +404,23 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
           }
         }
         if (!changed) break;
+
+        if (iter === resolvedDepth) {
+          // Compact once in place. Keep the original order and full wave pass
+          // count for cycles and their tails. If Int32 ranks could wrap, keep
+          // inputs to the unresolved region too, since ranks there may decrease.
+          const mayWrap = nCount * validEdges > 0x7fff_ffff;
+          let kept = 0;
+          for (let i = 0; i < validEdges; i++) {
+            const u = edgeFrom[i]!;
+            const v = edgeTo[i]!;
+            if (inDegree[u] === 0 && (!mayWrap || inDegree[v] === 0)) continue;
+            edgeFrom[kept] = u;
+            edgeTo[kept] = v;
+            kept++;
+          }
+          validEdges = kept;
+        }
       }
     }
 
@@ -496,6 +542,35 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
     return a.y - b.y;
   });
 
+  return {
+    lanes: positionedLanes,
+    waves: positionedWaves,
+    nodes: positionedNodes,
+    positionedNodeById,
+    laneMap,
+    waveByNumber,
+    effectiveWaveGap,
+    worldWidth: Math.max(640, cursorX - effectiveWaveGap + STAGE_PAD_RIGHT),
+    worldHeight: Math.max(190, cursorY + STAGE_PAD_BOTTOM),
+  };
+}
+
+function finishGraphLayout(
+  graph: LiveGraphDto,
+  positions: ReturnType<typeof positionGraphNodes>,
+): GraphLayoutResult {
+  const {
+    lanes: positionedLanes,
+    waves: positionedWaves,
+    nodes: positionedNodes,
+    positionedNodeById,
+    laneMap,
+    waveByNumber,
+    effectiveWaveGap,
+    worldWidth,
+    worldHeight,
+  } = positions;
+
   // 7. Compute atomic bundle corner-tick brackets + per-node max bundle bottom index
   const positionedBundles: PositionedBundle[] = [];
   const maxBundleBottomByNodeId = new Map<string, number>();
@@ -559,12 +634,21 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
     positionedBoundaries.push({ boundary, x, y });
   }
 
-  // Pre-index positioned nodes per lane in ascending `x` order (already guaranteed by visual sort above)
-  // so horizontal skip-node obstruction checks run in O(log N + k) via binary search instead of O(N).
-  const nodesByLane: PositionedNode[][] = Array.from({ length: positionedLanes.length }, () => []);
+  // Visual order already sorts each lane by x. Bound every possible obstruction
+  // in the lane, including bundle brackets extending below their member nodes.
+  const routingByLane = positionedLanes.map(() => ({
+    nodes: new Array<PositionedNode>(),
+    maxBottom: 0,
+  }));
   for (let i = 0; i < positionedNodes.length; i++) {
     const pn = positionedNodes[i]!;
-    nodesByLane[pn.laneIndex]?.push(pn);
+    const lane = routingByLane[pn.laneIndex]!;
+    lane.nodes.push(pn);
+    lane.maxBottom = Math.max(
+      lane.maxBottom,
+      pn.y + pn.height,
+      maxBundleBottomByNodeId.get(pn.node.id) ?? 0,
+    );
   }
 
   // 9. Route edges (smooth Bezier within lane, crisp orthogonal drop across lanes)
@@ -605,8 +689,9 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       let maxBottom = src.y + src.height;
 
       if (Math.abs(src.y - dst.y) < 1) {
-        const laneNodes = nodesByLane[src.laneIndex];
-        if (laneNodes && laneNodes.length > 0) {
+        const lane = routingByLane[src.laneIndex];
+        if (lane) {
+          const laneNodes = lane.nodes;
           // Uniform NODE_WIDTH lets us binary search for the first candidate with mid.x + NODE_WIDTH > sx + 2
           const minCandidateX = sx + 2 - NODE_WIDTH;
           let lo = 0;
@@ -638,6 +723,9 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
               if (bundleBottom !== undefined && bundleBottom > maxBottom) {
                 maxBottom = bundleBottom;
               }
+              // Only a hit requires a bypass. Once it reaches the lane maximum,
+              // no later obstruction can push the route any lower.
+              if (maxBottom === lane.maxBottom) break;
             }
           }
         }
@@ -678,9 +766,6 @@ export function computeGraphLayout(graph: LiveGraphDto): GraphLayoutResult {
       crossLane,
     });
   }
-
-  const worldWidth = Math.max(640, cursorX - effectiveWaveGap + STAGE_PAD_RIGHT);
-  const worldHeight = Math.max(190, cursorY + STAGE_PAD_BOTTOM);
 
   return {
     lanes: positionedLanes,

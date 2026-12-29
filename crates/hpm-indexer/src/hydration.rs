@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::{Address, B256, FixedBytes, I256, Signed, U256, Uint, address, keccak256};
+use alloy_primitives::{Address, B256, FixedBytes, I256, Signed, U256, address, keccak256};
 use alloy_sol_types::{SolCall, SolValue};
 use bytes::Bytes;
 use hashbrown::HashMap;
@@ -2404,6 +2404,314 @@ fn mc_allow(target: Address, data: Vec<u8>) -> MulticallRequest {
     }
 }
 
+const fn mc_allow_static(target: Address, call_data: &'static [u8]) -> MulticallRequest {
+    MulticallRequest {
+        target,
+        call_data: Bytes::from_static(call_data),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    }
+}
+
+const fn encode_static_u8_word(selector: [u8; 4], byte31: u8) -> [u8; 36] {
+    let [s0, s1, s2, s3] = selector;
+    [
+        s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, byte31,
+    ]
+}
+
+const fn encode_sel_address(selector: [u8; 4], addr: Address) -> [u8; 36] {
+    let [s0, s1, s2, s3] = selector;
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+        a8,
+        a9,
+        a10,
+        a11,
+        a12,
+        a13,
+        a14,
+        a15,
+        a16,
+        a17,
+        a18,
+        a19,
+    ] = addr.0.0;
+    [
+        s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9,
+        a10, a11, a12, a13, a14, a15, a16, a17, a18, a19,
+    ]
+}
+
+const fn encode_sel_b256(selector: [u8; 4], word: B256) -> [u8; 36] {
+    let [s0, s1, s2, s3] = selector;
+    let [
+        w0,
+        w1,
+        w2,
+        w3,
+        w4,
+        w5,
+        w6,
+        w7,
+        w8,
+        w9,
+        w10,
+        w11,
+        w12,
+        w13,
+        w14,
+        w15,
+        w16,
+        w17,
+        w18,
+        w19,
+        w20,
+        w21,
+        w22,
+        w23,
+        w24,
+        w25,
+        w26,
+        w27,
+        w28,
+        w29,
+        w30,
+        w31,
+    ] = word.0;
+    [
+        s0, s1, s2, s3, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16,
+        w17, w18, w19, w20, w21, w22, w23, w24, w25, w26, w27, w28, w29, w30, w31,
+    ]
+}
+
+const fn encode_sel_u32(selector: [u8; 4], v: u32) -> [u8; 36] {
+    let [s0, s1, s2, s3] = selector;
+    let [b0, b1, b2, b3] = v.to_be_bytes();
+    [
+        s0, s1, s2, s3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, b0, b1, b2, b3,
+    ]
+}
+
+fn mc_allow_address(target: Address, selector: [u8; 4], addr: Address) -> MulticallRequest {
+    MulticallRequest {
+        target,
+        call_data: Bytes::copy_from_slice(&encode_sel_address(selector, addr)),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    }
+}
+
+fn mc_allow_b256(target: Address, selector: [u8; 4], word: B256) -> MulticallRequest {
+    MulticallRequest {
+        target,
+        call_data: Bytes::copy_from_slice(&encode_sel_b256(selector, word)),
+        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+    }
+}
+
+/// Contiguous byte slab for batching fixed-size ABI calldatas into one shared `Bytes` allocation.
+struct CalldataSlab {
+    buf: Vec<u8>,
+    entries: Vec<(Address, u16)>,
+}
+
+impl CalldataSlab {
+    fn with_capacity(calls: usize, bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(bytes),
+            entries: Vec::with_capacity(calls),
+        }
+    }
+
+    #[inline]
+    fn push_address(&mut self, target: Address, selector: [u8; 4], addr: Address) {
+        self.buf
+            .extend_from_slice(&encode_sel_address(selector, addr));
+        self.entries.push((target, 36));
+    }
+
+    #[inline]
+    fn push_b256(&mut self, target: Address, selector: [u8; 4], word: B256) {
+        self.buf.extend_from_slice(&encode_sel_b256(selector, word));
+        self.entries.push((target, 36));
+    }
+
+    #[inline]
+    fn push_i16(&mut self, target: Address, selector: [u8; 4], word_pos: i16) {
+        let fill = if word_pos < 0 { 0xFF } else { 0x00 };
+        let [b0, b1] = word_pos.to_be_bytes();
+        self.buf.extend_from_slice(&selector);
+        self.buf.extend_from_slice(&[fill; 30]);
+        self.buf.extend_from_slice(&[b0, b1]);
+        self.entries.push((target, 36));
+    }
+
+    #[inline]
+    fn push_u24(&mut self, target: Address, selector: [u8; 4], id: u32) {
+        let [_, b1, b2, b3] = id.to_be_bytes();
+        self.buf.extend_from_slice(&selector);
+        self.buf.extend_from_slice(&[0u8; 29]);
+        self.buf.extend_from_slice(&[b1, b2, b3]);
+        self.entries.push((target, 36));
+    }
+
+    #[inline]
+    fn push_i32(&mut self, target: Address, selector: [u8; 4], v: i32) {
+        let fill = if v < 0 { 0xFF } else { 0x00 };
+        self.buf.extend_from_slice(&selector);
+        self.buf.extend_from_slice(&[fill; 28]);
+        self.buf.extend_from_slice(&v.to_be_bytes());
+        self.entries.push((target, 36));
+    }
+
+    #[inline]
+    fn push_addr_i16(&mut self, target: Address, selector: [u8; 4], addr: Address, word: i16) {
+        let fill = if word < 0 { 0xFF } else { 0x00 };
+        let [b0, b1] = word.to_be_bytes();
+        self.buf
+            .extend_from_slice(&encode_sel_address(selector, addr));
+        self.buf.extend_from_slice(&[fill; 30]);
+        self.buf.extend_from_slice(&[b0, b1]);
+        self.entries.push((target, 68));
+    }
+
+    #[inline]
+    fn push_b256_i16(&mut self, target: Address, selector: [u8; 4], id: B256, word: i16) {
+        let fill = if word < 0 { 0xFF } else { 0x00 };
+        let [b0, b1] = word.to_be_bytes();
+        self.buf.extend_from_slice(&encode_sel_b256(selector, id));
+        self.buf.extend_from_slice(&[fill; 30]);
+        self.buf.extend_from_slice(&[b0, b1]);
+        self.entries.push((target, 68));
+    }
+
+    #[inline]
+    fn push_b256_u24(&mut self, target: Address, selector: [u8; 4], id: B256, bin_id: u32) {
+        let [_, b1, b2, b3] = bin_id.to_be_bytes();
+        self.buf.extend_from_slice(&encode_sel_b256(selector, id));
+        self.buf.extend_from_slice(&[0u8; 29]);
+        self.buf.extend_from_slice(&[b1, b2, b3]);
+        self.entries.push((target, 68));
+    }
+
+    #[inline]
+    fn push_pair(&mut self, target: Address, selector: [u8; 4], a: Address, b: Address) {
+        self.buf.extend_from_slice(&encode_sel_address(selector, a));
+        self.buf.extend_from_slice(&[0u8; 12]);
+        self.buf.extend_from_slice(b.as_slice());
+        self.entries.push((target, 68));
+    }
+
+    #[inline]
+    fn push_pair_u8_u8(
+        &mut self,
+        target: Address,
+        selector: [u8; 4],
+        a: Address,
+        b: Address,
+        start: u8,
+        end: u8,
+    ) {
+        self.buf.extend_from_slice(&encode_sel_address(selector, a));
+        self.buf.extend_from_slice(&[0u8; 12]);
+        self.buf.extend_from_slice(b.as_slice());
+        self.buf.extend_from_slice(&[0u8; 31]);
+        self.buf.push(start);
+        self.buf.extend_from_slice(&[0u8; 31]);
+        self.buf.push(end);
+        self.entries.push((target, 132));
+    }
+
+    fn flush_into(self, out: &mut Vec<MulticallRequest>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let slab = Bytes::from(self.buf);
+        out.reserve(self.entries.len());
+        let mut offset = 0usize;
+        for (target, len) in self.entries {
+            let end = offset.saturating_add(usize::from(len));
+            out.push(MulticallRequest {
+                target,
+                call_data: slab.slice(offset..end),
+                failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+            });
+            offset = end;
+        }
+    }
+}
+
+const CURVE_BALANCES_STATIC: [[u8; 36]; 8] = [
+    encode_static_u8_word(curve_ng_ext::balancesCall::SELECTOR, 0),
+    encode_static_u8_word(curve_ng_ext::balancesCall::SELECTOR, 1),
+    encode_static_u8_word(curve_ng_ext::balancesCall::SELECTOR, 2),
+    encode_static_u8_word(curve_ng_ext::balancesCall::SELECTOR, 3),
+    encode_static_u8_word(curve_ng_ext::balancesCall::SELECTOR, 4),
+    encode_static_u8_word(curve_ng_ext::balancesCall::SELECTOR, 5),
+    encode_static_u8_word(curve_ng_ext::balancesCall::SELECTOR, 6),
+    encode_static_u8_word(curve_ng_ext::balancesCall::SELECTOR, 7),
+];
+const CURVE_SIGNED_BALANCES_STATIC: [[u8; 36]; 8] = [
+    encode_static_u8_word(crate::abi_ext::curve_legacy::balancesCall::SELECTOR, 0),
+    encode_static_u8_word(crate::abi_ext::curve_legacy::balancesCall::SELECTOR, 1),
+    encode_static_u8_word(crate::abi_ext::curve_legacy::balancesCall::SELECTOR, 2),
+    encode_static_u8_word(crate::abi_ext::curve_legacy::balancesCall::SELECTOR, 3),
+    encode_static_u8_word(crate::abi_ext::curve_legacy::balancesCall::SELECTOR, 4),
+    encode_static_u8_word(crate::abi_ext::curve_legacy::balancesCall::SELECTOR, 5),
+    encode_static_u8_word(crate::abi_ext::curve_legacy::balancesCall::SELECTOR, 6),
+    encode_static_u8_word(crate::abi_ext::curve_legacy::balancesCall::SELECTOR, 7),
+];
+const CURVE_PRICE_SCALE_STATIC: [[u8; 36]; 8] = [
+    encode_static_u8_word(
+        curve_crypto_ext::indexed_price_scale::price_scaleCall::SELECTOR,
+        0,
+    ),
+    encode_static_u8_word(
+        curve_crypto_ext::indexed_price_scale::price_scaleCall::SELECTOR,
+        1,
+    ),
+    encode_static_u8_word(
+        curve_crypto_ext::indexed_price_scale::price_scaleCall::SELECTOR,
+        2,
+    ),
+    encode_static_u8_word(
+        curve_crypto_ext::indexed_price_scale::price_scaleCall::SELECTOR,
+        3,
+    ),
+    encode_static_u8_word(
+        curve_crypto_ext::indexed_price_scale::price_scaleCall::SELECTOR,
+        4,
+    ),
+    encode_static_u8_word(
+        curve_crypto_ext::indexed_price_scale::price_scaleCall::SELECTOR,
+        5,
+    ),
+    encode_static_u8_word(
+        curve_crypto_ext::indexed_price_scale::price_scaleCall::SELECTOR,
+        6,
+    ),
+    encode_static_u8_word(
+        curve_crypto_ext::indexed_price_scale::price_scaleCall::SELECTOR,
+        7,
+    ),
+];
+const ERC4626_MAX_DEPOSIT_ZERO: [u8; 36] =
+    encode_static_u8_word(erc4626_abi::maxDepositCall::SELECTOR, 0);
+const MAVERICK_FEE_TRUE: [u8; 36] = encode_static_u8_word(discrete_bin_ext::feeCall::SELECTOR, 1);
+const MAVERICK_FEE_FALSE: [u8; 36] = encode_static_u8_word(discrete_bin_ext::feeCall::SELECTOR, 0);
+const DODO_USER_FEE_RATE_ZERO: [u8; 36] =
+    encode_static_u8_word(pmm_ext::getUserFeeRateCall::SELECTOR, 0);
+const FLUID_READ_STORAGE_SLOT_1: [u8; 36] =
+    encode_static_u8_word(shifted_cp_ext::readFromStorageCall::SELECTOR, 1);
+
 #[expect(
     clippy::too_many_lines,
     reason = "exhaustive Pass 1 Multicall3 request builder across all 14 PoolKindTag families"
@@ -2437,53 +2745,42 @@ fn append_pass1_calls(
             append_woofi_calls(*address, *oracle, *base, *quote, *second_base, out);
         }
         PoolSeed::UniV2 { address, .. } => {
-            out.push(mc_allow(
+            out.push(mc_allow_static(
                 *address,
-                uni_v2_abi::getReservesCall {}.abi_encode(),
+                &uni_v2_abi::getReservesCall::SELECTOR,
             ));
             if strictness == HydrationStrictness::FailClosed {
-                out.push(mc_allow(*address, univ2_ext::token0Call {}.abi_encode()));
-                out.push(mc_allow(*address, univ2_ext::token1Call {}.abi_encode()));
+                out.push(mc_allow_static(*address, &univ2_ext::token0Call::SELECTOR));
+                out.push(mc_allow_static(*address, &univ2_ext::token1Call::SELECTOR));
             }
         }
         PoolSeed::AeroV2 { address, .. } => {
-            out.push(mc_allow(
-                *address,
-                solidly_v2_abi::getReservesCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                solidly_v2_ext::stableCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                solidly_v2_ext::POOL_TYPECall {}.abi_encode(),
-            ));
+            out.extend([
+                mc_allow_static(*address, &solidly_v2_abi::getReservesCall::SELECTOR),
+                mc_allow_static(*address, &solidly_v2_ext::stableCall::SELECTOR),
+                mc_allow_static(*address, &solidly_v2_ext::POOL_TYPECall::SELECTOR),
+            ]);
         }
         PoolSeed::UniV3 { address, .. } => {
-            out.push(mc_allow(*address, uni_v3_abi::slot0Call {}.abi_encode()));
-            out.push(mc_allow(*address, univ3_ext::liquidityCall {}.abi_encode()));
-            out.push(mc_allow(*address, univ3_ext::feeCall {}.abi_encode()));
-            out.push(mc_allow(
-                *address,
-                univ3_ext::tickSpacingCall {}.abi_encode(),
-            ));
+            out.extend([
+                mc_allow_static(*address, &uni_v3_abi::slot0Call::SELECTOR),
+                mc_allow_static(*address, &univ3_ext::liquidityCall::SELECTOR),
+                mc_allow_static(*address, &univ3_ext::feeCall::SELECTOR),
+                mc_allow_static(*address, &univ3_ext::tickSpacingCall::SELECTOR),
+            ]);
         }
         PoolSeed::AeroCl { address, .. } => {
-            out.push(mc_allow(
-                *address,
-                slipstream_ext::slot0Call {}.abi_encode(),
-            ));
-            out.push(mc_allow(*address, univ3_ext::liquidityCall {}.abi_encode()));
-            out.push(mc_allow(*address, univ3_ext::feeCall {}.abi_encode()));
-            out.push(mc_allow(
-                *address,
-                univ3_ext::tickSpacingCall {}.abi_encode(),
-            ));
+            out.extend([
+                mc_allow_static(*address, &slipstream_ext::slot0Call::SELECTOR),
+                mc_allow_static(*address, &univ3_ext::liquidityCall::SELECTOR),
+                mc_allow_static(*address, &univ3_ext::feeCall::SELECTOR),
+                mc_allow_static(*address, &univ3_ext::tickSpacingCall::SELECTOR),
+            ]);
             if chain == Chain::Base {
-                out.push(mc_allow(
+                out.push(mc_allow_address(
                     AERO_DYNAMIC_SWAP_FEE_HOOK_BASE,
-                    solidly_v2_ext::dynamicFeeConfigCall { _pool: *address }.abi_encode(),
+                    solidly_v2_ext::dynamicFeeConfigCall::SELECTOR,
+                    *address,
                 ));
             }
         }
@@ -2493,217 +2790,174 @@ fn append_pass1_calls(
             ..
         } => {
             let pool_id = compute_univ4_pool_id(pool_key)?;
-            out.push(mc_allow(
-                *state_view,
-                uni_v4_abi::getSlot0Call { poolId: pool_id }.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *state_view,
-                uni_v4_abi::getLiquidityCall { poolId: pool_id }.abi_encode(),
-            ));
+            let mut slab = CalldataSlab::with_capacity(2, 72);
+            slab.push_b256(*state_view, uni_v4_abi::getSlot0Call::SELECTOR, pool_id);
+            slab.push_b256(*state_view, uni_v4_abi::getLiquidityCall::SELECTOR, pool_id);
+            slab.flush_into(out);
         }
         PoolSeed::CurveNg { address, coins, .. } => {
-            for idx in 0..coins.len() {
-                out.push(mc_allow(
-                    *address,
-                    curve_ng_ext::balancesCall { i: U256::from(idx) }.abi_encode(),
-                ));
-            }
-            out.push(mc_allow(
-                *address,
-                curve_ng_ext::stored_ratesCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_ng_ext::initial_ACall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_ng_ext::future_ACall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_ng_ext::initial_A_timeCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_ng_ext::future_A_timeCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(*address, curve_ng_ext::feeCall {}.abi_encode()));
-            out.push(mc_allow(
-                *address,
-                curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_ng_ext::admin_feeCall {}.abi_encode(),
-            ));
+            append_curve_ng_slim_calls(*address, coins.len(), out);
             append_curve_legacy_probes(*address, out);
             append_curve_signed_balances(*address, coins.len(), out);
         }
         PoolSeed::CowBPool { address, tokens } => {
-            out.push(mc_allow(
-                *address,
-                balancer_ext::isFinalizedCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                balancer_ext::getFinalTokensCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                balancer_ext::getSwapFeeCall {}.abi_encode(),
-            ));
+            out.extend([
+                mc_allow_static(*address, &balancer_ext::isFinalizedCall::SELECTOR),
+                mc_allow_static(*address, &balancer_ext::getFinalTokensCall::SELECTOR),
+                mc_allow_static(*address, &balancer_ext::getSwapFeeCall::SELECTOR),
+            ]);
+            let mut slab = CalldataSlab::with_capacity(
+                tokens.len().saturating_mul(2),
+                tokens.len().saturating_mul(72),
+            );
             for &token in tokens {
-                out.push(mc_allow(
+                slab.push_address(*address, balancer_ext::getBalanceCall::SELECTOR, token);
+                slab.push_address(
                     *address,
-                    balancer_ext::getBalanceCall { token }.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    balancer_ext::getNormalizedWeightCall { token }.abi_encode(),
-                ));
+                    balancer_ext::getNormalizedWeightCall::SELECTOR,
+                    token,
+                );
             }
+            slab.flush_into(out);
         }
         PoolSeed::Balancer {
             address,
             vault_binding,
             ..
-        } => {
-            match *vault_binding {
-                BalancerVaultBinding::V2 { vault, pool_id } => {
-                    out.push(mc_allow(
-                        vault,
-                        balancer_ext::getPoolTokensCall { poolId: pool_id }.abi_encode(),
-                    ));
-                    out.push(mc_allow(
+        } => match *vault_binding {
+            BalancerVaultBinding::V2 { vault, pool_id } => {
+                out.extend([
+                    mc_allow_b256(vault, balancer_ext::getPoolTokensCall::SELECTOR, pool_id),
+                    mc_allow_static(*address, &balancer_ext::getNormalizedWeightsCall::SELECTOR),
+                    mc_allow_static(*address, &balancer_ext::getScalingFactorsCall::SELECTOR),
+                    mc_allow_static(*address, &balancer_ext::getSwapFeePercentageCall::SELECTOR),
+                    mc_allow_static(
                         *address,
-                        balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
-                    ));
-                    out.push(mc_allow(
+                        &balancer_ext::getAmplificationParameterCall::SELECTOR,
+                    ),
+                    mc_allow_static(
                         *address,
-                        balancer_ext::getScalingFactorsCall {}.abi_encode(),
-                    ));
-                    out.push(mc_allow(
-                        *address,
-                        balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
-                    ));
-                }
-                BalancerVaultBinding::V3 { vault } => {
-                    out.push(mc_allow(
-                        vault,
-                        balancer_ext::getPoolTokenInfoCall { pool: *address }.abi_encode(),
-                    ));
-                    out.push(mc_allow(
-                        *address,
-                        balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
-                    ));
-                    out.push(mc_allow(
-                        vault,
-                        balancer_ext::getPoolTokenRatesCall { pool: *address }.abi_encode(),
-                    ));
-                    out.push(mc_allow(
-                        vault,
-                        balancer_ext::getStaticSwapFeePercentageCall { pool: *address }
-                            .abi_encode(),
-                    ));
-                }
+                        &balancer_ext::computeCurrentVirtualBalancesCall::SELECTOR,
+                    ),
+                ]);
             }
-            out.push(mc_allow(
-                *address,
-                balancer_ext::getAmplificationParameterCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                balancer_ext::computeCurrentVirtualBalancesCall {}.abi_encode(),
-            ));
-            if let BalancerVaultBinding::V3 { vault } = *vault_binding {
-                out.push(mc_allow(
-                    vault,
-                    balancer_ext::getHooksConfigCall { pool: *address }.abi_encode(),
+            BalancerVaultBinding::V3 { vault } => {
+                let mut buf = Vec::with_capacity(144);
+                buf.extend_from_slice(&encode_sel_address(
+                    balancer_ext::getPoolTokenInfoCall::SELECTOR,
+                    *address,
                 ));
+                buf.extend_from_slice(&encode_sel_address(
+                    balancer_ext::getPoolTokenRatesCall::SELECTOR,
+                    *address,
+                ));
+                buf.extend_from_slice(&encode_sel_address(
+                    balancer_ext::getStaticSwapFeePercentageCall::SELECTOR,
+                    *address,
+                ));
+                buf.extend_from_slice(&encode_sel_address(
+                    balancer_ext::getHooksConfigCall::SELECTOR,
+                    *address,
+                ));
+                let slab = Bytes::from(buf);
+                out.extend([
+                    MulticallRequest {
+                        target: vault,
+                        call_data: slab.slice(0..36),
+                        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+                    },
+                    mc_allow_static(*address, &balancer_ext::getNormalizedWeightsCall::SELECTOR),
+                    MulticallRequest {
+                        target: vault,
+                        call_data: slab.slice(36..72),
+                        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+                    },
+                    MulticallRequest {
+                        target: vault,
+                        call_data: slab.slice(72..108),
+                        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+                    },
+                    mc_allow_static(
+                        *address,
+                        &balancer_ext::getAmplificationParameterCall::SELECTOR,
+                    ),
+                    mc_allow_static(
+                        *address,
+                        &balancer_ext::computeCurrentVirtualBalancesCall::SELECTOR,
+                    ),
+                    MulticallRequest {
+                        target: vault,
+                        call_data: slab.slice(108..144),
+                        failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+                    },
+                ]);
             }
-        }
+        },
         PoolSeed::Pendle {
             market, sy, router, ..
         } => {
-            out.push(mc_allow(
-                *market,
-                pendle_ext::readStateCall { router: *router }.abi_encode(),
-            ));
-            out.push(mc_allow(*sy, pendle_abi::exchangeRateCall {}.abi_encode()));
+            out.extend([
+                mc_allow_address(*market, pendle_ext::readStateCall::SELECTOR, *router),
+                mc_allow_static(*sy, &pendle_abi::exchangeRateCall::SELECTOR),
+            ]);
         }
         PoolSeed::Erc4626 { vault, asset, .. } => {
-            out.push(mc_allow(
-                *vault,
-                erc4626_abi::totalAssetsCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(*vault, erc20_abi::totalSupplyCall {}.abi_encode()));
-            out.push(mc_allow(
-                *vault,
-                erc4626_abi::maxDepositCall {
-                    receiver: Address::ZERO,
-                }
-                .abi_encode(),
-            ));
             // Measure real vault-wide redemption liquidity via underlying balance held by `vault`
             // (NEVER `maxRedeem(address(0))`, which standard ERC-4626 vaults return `0` for!).
-            out.push(mc_allow(
-                *asset,
-                erc20_abi::balanceOfCall { account: *vault }.abi_encode(),
-            ));
+            out.extend([
+                mc_allow_static(*vault, &erc4626_abi::totalAssetsCall::SELECTOR),
+                mc_allow_static(*vault, &erc20_abi::totalSupplyCall::SELECTOR),
+                mc_allow_static(*vault, &ERC4626_MAX_DEPOSIT_ZERO),
+                mc_allow_address(*asset, erc20_abi::balanceOfCall::SELECTOR, *vault),
+            ]);
         }
         PoolSeed::CurveCrypto { address, coins, .. } => {
             for idx in 0..coins.len() {
-                out.push(mc_allow(
-                    *address,
-                    curve_ng_ext::balancesCall { i: U256::from(idx) }.abi_encode(),
-                ));
-            }
-            out.push(mc_allow(*address, curve_ng_ext::ACall {}.abi_encode()));
-            out.push(mc_allow(
-                *address,
-                curve_crypto_ext::gammaCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(*address, curve_crypto_ext::DCall {}.abi_encode()));
-            out.push(mc_allow(
-                *address,
-                curve_crypto_ext::mid_feeCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_crypto_ext::out_feeCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_crypto_ext::fee_gammaCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_crypto_ext::ADMIN_FEECall {}.abi_encode(),
-            ));
-            if coins.len() == 2 {
-                out.push(mc_allow(
-                    *address,
-                    curve_crypto_ext::price_scaleCall {}.abi_encode(),
-                ));
-            } else {
-                for k in 0..coins.len().saturating_sub(1) {
+                if let Some(static_call) = CURVE_BALANCES_STATIC.get(idx) {
+                    out.push(mc_allow_static(*address, static_call));
+                } else {
                     out.push(mc_allow(
                         *address,
-                        curve_crypto_ext::indexed_price_scale::price_scaleCall { k: U256::from(k) }
-                            .abi_encode(),
+                        curve_ng_ext::balancesCall { i: U256::from(idx) }.abi_encode(),
                     ));
                 }
             }
-            out.push(mc_allow(
-                *address,
-                curve_ng_ext::admin_feeCall {}.abi_encode(),
-            ));
-            out.push(mc_allow(
-                *address,
-                curve_crypto_ext::future_A_gamma_timeCall {}.abi_encode(),
-            ));
+            out.extend([
+                mc_allow_static(*address, &curve_ng_ext::ACall::SELECTOR),
+                mc_allow_static(*address, &curve_crypto_ext::gammaCall::SELECTOR),
+                mc_allow_static(*address, &curve_crypto_ext::DCall::SELECTOR),
+                mc_allow_static(*address, &curve_crypto_ext::mid_feeCall::SELECTOR),
+                mc_allow_static(*address, &curve_crypto_ext::out_feeCall::SELECTOR),
+                mc_allow_static(*address, &curve_crypto_ext::fee_gammaCall::SELECTOR),
+                mc_allow_static(*address, &curve_crypto_ext::ADMIN_FEECall::SELECTOR),
+            ]);
+            if coins.len() == 2 {
+                out.push(mc_allow_static(
+                    *address,
+                    &curve_crypto_ext::price_scaleCall::SELECTOR,
+                ));
+            } else {
+                for k in 0..coins.len().saturating_sub(1) {
+                    if let Some(static_call) = CURVE_PRICE_SCALE_STATIC.get(k) {
+                        out.push(mc_allow_static(*address, static_call));
+                    } else {
+                        out.push(mc_allow(
+                            *address,
+                            curve_crypto_ext::indexed_price_scale::price_scaleCall {
+                                k: U256::from(k),
+                            }
+                            .abi_encode(),
+                        ));
+                    }
+                }
+            }
+            out.extend([
+                mc_allow_static(*address, &curve_ng_ext::admin_feeCall::SELECTOR),
+                mc_allow_static(
+                    *address,
+                    &curve_crypto_ext::future_A_gamma_timeCall::SELECTOR,
+                ),
+            ]);
         }
         PoolSeed::GyroElliptic {
             address,
@@ -2711,92 +2965,91 @@ fn append_pass1_calls(
             flavor,
             ..
         } => {
+            let flavor_sel: &'static [u8] = match flavor {
+                GyroFlavor::Gyro2 => &balancer_ext::getSqrtParametersCall::SELECTOR,
+                GyroFlavor::Gyro3 => &balancer_ext::getRoot3AlphaCall::SELECTOR,
+                GyroFlavor::GyroE => &balancer_ext::getECLPParamsCall::SELECTOR,
+            };
             match *vault_binding {
                 BalancerVaultBinding::V2 { vault, pool_id } => {
-                    out.push(mc_allow(
-                        vault,
-                        balancer_ext::getPoolTokensCall { poolId: pool_id }.abi_encode(),
-                    ));
-                    out.push(mc_allow(
-                        *address,
-                        balancer_ext::getScalingFactorsCall {}.abi_encode(),
-                    ));
-                    out.push(mc_allow(
-                        *address,
-                        balancer_ext::getSwapFeePercentageCall {}.abi_encode(),
-                    ));
+                    out.extend([
+                        mc_allow_b256(vault, balancer_ext::getPoolTokensCall::SELECTOR, pool_id),
+                        mc_allow_static(*address, &balancer_ext::getScalingFactorsCall::SELECTOR),
+                        mc_allow_static(
+                            *address,
+                            &balancer_ext::getSwapFeePercentageCall::SELECTOR,
+                        ),
+                        mc_allow_static(*address, flavor_sel),
+                    ]);
                 }
                 BalancerVaultBinding::V3 { vault } => {
-                    out.push(mc_allow(
-                        vault,
-                        balancer_ext::getPoolTokenInfoCall { pool: *address }.abi_encode(),
+                    let mut buf = Vec::with_capacity(144);
+                    buf.extend_from_slice(&encode_sel_address(
+                        balancer_ext::getPoolTokenInfoCall::SELECTOR,
+                        *address,
                     ));
-                    out.push(mc_allow(
-                        vault,
-                        balancer_ext::getPoolTokenRatesCall { pool: *address }.abi_encode(),
+                    buf.extend_from_slice(&encode_sel_address(
+                        balancer_ext::getPoolTokenRatesCall::SELECTOR,
+                        *address,
                     ));
-                    out.push(mc_allow(
-                        vault,
-                        balancer_ext::getStaticSwapFeePercentageCall { pool: *address }
-                            .abi_encode(),
+                    buf.extend_from_slice(&encode_sel_address(
+                        balancer_ext::getStaticSwapFeePercentageCall::SELECTOR,
+                        *address,
                     ));
+                    buf.extend_from_slice(&encode_sel_address(
+                        balancer_ext::getHooksConfigCall::SELECTOR,
+                        *address,
+                    ));
+                    let slab = Bytes::from(buf);
+                    out.extend([
+                        MulticallRequest {
+                            target: vault,
+                            call_data: slab.slice(0..36),
+                            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+                        },
+                        MulticallRequest {
+                            target: vault,
+                            call_data: slab.slice(36..72),
+                            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+                        },
+                        MulticallRequest {
+                            target: vault,
+                            call_data: slab.slice(72..108),
+                            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+                        },
+                        mc_allow_static(*address, flavor_sel),
+                        MulticallRequest {
+                            target: vault,
+                            call_data: slab.slice(108..144),
+                            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+                        },
+                    ]);
                 }
-            }
-            match flavor {
-                GyroFlavor::Gyro2 => out.push(mc_allow(
-                    *address,
-                    balancer_ext::getSqrtParametersCall {}.abi_encode(),
-                )),
-                GyroFlavor::Gyro3 => out.push(mc_allow(
-                    *address,
-                    balancer_ext::getRoot3AlphaCall {}.abi_encode(),
-                )),
-                GyroFlavor::GyroE => out.push(mc_allow(
-                    *address,
-                    balancer_ext::getECLPParamsCall {}.abi_encode(),
-                )),
-            }
-            if let BalancerVaultBinding::V3 { vault } = *vault_binding {
-                out.push(mc_allow(
-                    vault,
-                    balancer_ext::getHooksConfigCall { pool: *address }.abi_encode(),
-                ));
             }
         }
         PoolSeed::DiscreteBin {
             address, flavor, ..
         } => match flavor {
             BinFlavor::LiquidityBook | BinFlavor::PancakeInfinityBin => {
-                out.push(mc_allow(
-                    *address,
-                    discrete_bin_ext::getActiveIdCall {}.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    discrete_bin_ext::getBinStepCall {}.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    discrete_bin_ext::getStaticFeeParametersCall {}.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    discrete_bin_ext::getVariableFeeParametersCall {}.abi_encode(),
-                ));
+                out.extend([
+                    mc_allow_static(*address, &discrete_bin_ext::getActiveIdCall::SELECTOR),
+                    mc_allow_static(*address, &discrete_bin_ext::getBinStepCall::SELECTOR),
+                    mc_allow_static(
+                        *address,
+                        &discrete_bin_ext::getStaticFeeParametersCall::SELECTOR,
+                    ),
+                    mc_allow_static(
+                        *address,
+                        &discrete_bin_ext::getVariableFeeParametersCall::SELECTOR,
+                    ),
+                ]);
             }
             BinFlavor::MaverickV1V2 => {
-                out.push(mc_allow(
-                    *address,
-                    discrete_bin_ext::getStateCall {}.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    discrete_bin_ext::feeCall { tokenAIn: true }.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    discrete_bin_ext::feeCall { tokenAIn: false }.abi_encode(),
-                ));
+                out.extend([
+                    mc_allow_static(*address, &discrete_bin_ext::getStateCall::SELECTOR),
+                    mc_allow_static(*address, &MAVERICK_FEE_TRUE),
+                    mc_allow_static(*address, &MAVERICK_FEE_FALSE),
+                ]);
             }
         },
         PoolSeed::ProactivePmm {
@@ -2808,17 +3061,10 @@ fn append_pass1_calls(
             ..
         } => match flavor {
             PmmFlavor::Dodo => {
-                out.push(mc_allow(
-                    *address,
-                    pmm_ext::getPMMStateForCallCall {}.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    pmm_ext::getUserFeeRateCall {
-                        trader: Address::ZERO,
-                    }
-                    .abi_encode(),
-                ));
+                out.extend([
+                    mc_allow_static(*address, &pmm_ext::getPMMStateForCallCall::SELECTOR),
+                    mc_allow_static(*address, &DODO_USER_FEE_RATE_ZERO),
+                ]);
             }
             PmmFlavor::WooFiSpmm => {
                 append_woofi_calls(*address, *oracle, *token0, *token1, None, out);
@@ -2832,26 +3078,19 @@ fn append_pass1_calls(
             ..
         } => match flavor {
             ShiftedFlavor::KyberDmm => {
-                out.push(mc_allow(
+                out.push(mc_allow_static(
                     *address,
-                    shifted_cp_ext::getTradeInfoCall {}.abi_encode(),
+                    &shifted_cp_ext::getTradeInfoCall::SELECTOR,
                 ));
             }
             ShiftedFlavor::SmardexFictitious => {
-                out.push(mc_allow(
-                    *address,
-                    smardex_abi::getReservesCall {}.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    smardex_abi::getFictiveReservesCall {}.abi_encode(),
-                ));
-                out.push(mc_allow(
-                    *address,
-                    smardex_abi::getPairFeesCall {}.abi_encode(),
-                ));
-                // The factory can list legacy pairs with fixed rates and the accrued-fees view.
-                out.push(mc_allow(*address, smardex_abi::getFeesCall {}.abi_encode()));
+                out.extend([
+                    mc_allow_static(*address, &smardex_abi::getReservesCall::SELECTOR),
+                    mc_allow_static(*address, &smardex_abi::getFictiveReservesCall::SELECTOR),
+                    mc_allow_static(*address, &smardex_abi::getPairFeesCall::SELECTOR),
+                    // The factory can list legacy pairs with fixed rates and the accrued-fees view.
+                    mc_allow_static(*address, &smardex_abi::getFeesCall::SELECTOR),
+                ]);
             }
             ShiftedFlavor::BancorV3 => {}
             ShiftedFlavor::FluidDex => {
@@ -2859,40 +3098,33 @@ fn append_pass1_calls(
                     chain,
                     Chain::EthereumMainnet | Chain::Base | Chain::ArbitrumOne
                 ) {
-                    out.push(mc_allow(
-                        FLUID_DEX_RESERVES_RESOLVER,
-                        shifted_cp_ext::getPoolReservesAdjustedCall { pool: *address }.abi_encode(),
-                    ));
-                    out.push(mc_allow(
-                        *address,
-                        shifted_cp_ext::readFromStorageCall {
-                            slot: B256::from(U256::from(1u8).to_be_bytes::<32>()),
-                        }
-                        .abi_encode(),
-                    ));
+                    out.extend([
+                        mc_allow_address(
+                            FLUID_DEX_RESERVES_RESOLVER,
+                            shifted_cp_ext::getPoolReservesAdjustedCall::SELECTOR,
+                            *address,
+                        ),
+                        mc_allow_static(*address, &FLUID_READ_STORAGE_SLOT_1),
+                    ]);
                 }
             }
             ShiftedFlavor::CarbonAsym => {
-                out.extend([
-                    mc_allow(
-                        *address,
-                        shifted_cp_ext::strategiesByPairCall {
-                            token0: *token0,
-                            token1: *token1,
-                            startIndex: U256::ZERO,
-                            endIndex: U256::from(32),
-                        }
-                        .abi_encode(),
-                    ),
-                    mc_allow(
-                        *address,
-                        shifted_cp_ext::pairTradingFeePPMCall {
-                            token0: *token0,
-                            token1: *token1,
-                        }
-                        .abi_encode(),
-                    ),
-                ]);
+                let mut slab = CalldataSlab::with_capacity(2, 200);
+                slab.push_pair_u8_u8(
+                    *address,
+                    shifted_cp_ext::strategiesByPairCall::SELECTOR,
+                    *token0,
+                    *token1,
+                    0,
+                    32,
+                );
+                slab.push_pair(
+                    *address,
+                    shifted_cp_ext::pairTradingFeePPMCall::SELECTOR,
+                    *token0,
+                    *token1,
+                );
+                slab.flush_into(out);
             }
         },
     }
@@ -2925,23 +3157,24 @@ fn forget_curve_stable_ng(chain: Chain, address: Address, codehash: B256) {
 
 fn append_curve_ng_slim_calls(address: Address, n: usize, out: &mut Vec<MulticallRequest>) {
     for idx in 0..n {
-        out.push(mc_allow(
-            address,
-            curve_ng_ext::balancesCall { i: U256::from(idx) }.abi_encode(),
-        ));
+        if let Some(static_call) = CURVE_BALANCES_STATIC.get(idx) {
+            out.push(mc_allow_static(address, static_call));
+        } else {
+            out.push(mc_allow(
+                address,
+                curve_ng_ext::balancesCall { i: U256::from(idx) }.abi_encode(),
+            ));
+        }
     }
     out.extend([
-        mc_allow(address, curve_ng_ext::stored_ratesCall {}.abi_encode()),
-        mc_allow(address, curve_ng_ext::initial_ACall {}.abi_encode()),
-        mc_allow(address, curve_ng_ext::future_ACall {}.abi_encode()),
-        mc_allow(address, curve_ng_ext::initial_A_timeCall {}.abi_encode()),
-        mc_allow(address, curve_ng_ext::future_A_timeCall {}.abi_encode()),
-        mc_allow(address, curve_ng_ext::feeCall {}.abi_encode()),
-        mc_allow(
-            address,
-            curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
-        ),
-        mc_allow(address, curve_ng_ext::admin_feeCall {}.abi_encode()),
+        mc_allow_static(address, &curve_ng_ext::stored_ratesCall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::initial_ACall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::future_ACall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::initial_A_timeCall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::future_A_timeCall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::feeCall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::offpeg_fee_multiplierCall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::admin_feeCall::SELECTOR),
     ]);
 }
 
@@ -3115,14 +3348,15 @@ pub(crate) fn append_convex_calls(
     out: &mut Vec<MulticallRequest>,
 ) {
     out.extend([
-        mc_allow(
-            booster,
-            convex_ext::poolInfoCall {
-                pid: U256::from(pid),
-            }
-            .abi_encode(),
-        ),
-        mc_allow(deposit_token, erc20_abi::totalSupplyCall {}.abi_encode()),
+        MulticallRequest {
+            target: booster,
+            call_data: Bytes::copy_from_slice(&encode_sel_u32(
+                convex_ext::poolInfoCall::SELECTOR,
+                pid,
+            )),
+            failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+        },
+        mc_allow_static(deposit_token, &erc20_abi::totalSupplyCall::SELECTOR),
     ]);
 }
 
@@ -3202,17 +3436,15 @@ fn append_woofi_calls(
     second_base: Option<Address>,
     out: &mut Vec<MulticallRequest>,
 ) {
-    out.push(mc_allow(
-        pool,
-        pmm_ext::tokenInfosCall { token: quote }.abi_encode(),
-    ));
+    let call_count = if second_base.is_some() { 7 } else { 4 };
+    let mut slab = CalldataSlab::with_capacity(call_count, call_count.saturating_mul(36));
+    slab.push_address(pool, pmm_ext::tokenInfosCall::SELECTOR, quote);
     for base in [Some(base), second_base].into_iter().flatten() {
-        out.extend([
-            mc_allow(pool, pmm_ext::tokenInfosCall { token: base }.abi_encode()),
-            mc_allow(oracle, pmm_ext::stateCall { base }.abi_encode()),
-            mc_allow(oracle, pmm_ext::decimalsCall { base }.abi_encode()),
-        ]);
+        slab.push_address(pool, pmm_ext::tokenInfosCall::SELECTOR, base);
+        slab.push_address(oracle, pmm_ext::stateCall::SELECTOR, base);
+        slab.push_address(oracle, pmm_ext::decimalsCall::SELECTOR, base);
     }
+    slab.flush_into(out);
 }
 
 fn decode_woofi_base(
@@ -4435,10 +4667,10 @@ fn decode_pass1_pool(
 
 pub(crate) fn append_curve_legacy_probes(address: Address, out: &mut Vec<MulticallRequest>) {
     out.extend([
-        mc_allow(address, curve_ng_ext::ACall {}.abi_encode()),
-        mc_allow(address, curve_ng_ext::A_preciseCall {}.abi_encode()),
-        mc_allow(address, curve_ng_ext::get_virtual_priceCall {}.abi_encode()),
-        mc_allow(address, curve_crypto_ext::gammaCall {}.abi_encode()),
+        mc_allow_static(address, &curve_ng_ext::ACall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::A_preciseCall::SELECTOR),
+        mc_allow_static(address, &curve_ng_ext::get_virtual_priceCall::SELECTOR),
+        mc_allow_static(address, &curve_crypto_ext::gammaCall::SELECTOR),
     ]);
 }
 
@@ -4448,7 +4680,9 @@ pub(crate) fn append_curve_signed_balances(
     out: &mut Vec<MulticallRequest>,
 ) {
     for index in 0..n {
-        if let Ok(index) = i128::try_from(index) {
+        if let Some(static_call) = CURVE_SIGNED_BALANCES_STATIC.get(index) {
+            out.push(mc_allow_static(address, static_call));
+        } else if let Ok(index) = i128::try_from(index) {
             out.push(mc_allow(
                 address,
                 crate::abi_ext::curve_legacy::balancesCall { index }.abi_encode(),
@@ -5901,34 +6135,155 @@ fn word_fits_in_int24(word_pos: i16, tick_spacing: i32) -> bool {
             .is_some_and(|t| Signed::<24, 1>::try_from(t).is_ok())
 }
 
-/// Decodes and validates a `TickLens.getPopulatedTicksInWord(pool, word_pos)` return payload.
+#[inline]
+fn read_abi_offset(word: &[u8; 32]) -> Option<usize> {
+    let (prefix, tail) = word.split_at(24);
+    if prefix != [0u8; 24] {
+        return None;
+    }
+    let bytes = <[u8; 8]>::try_from(tail).ok()?;
+    usize::try_from(u64::from_be_bytes(bytes)).ok()
+}
+
+#[inline]
+fn decode_word_u128_i128_pair(raw: &[u8], min_len: usize) -> Option<(i128, u128)> {
+    if raw.len() < min_len {
+        return None;
+    }
+    let (head, _) = raw.split_first_chunk::<64>()?;
+    let (w0, w1) = head.split_at(32);
+    let (_, gross_tail) = w0.split_at(16);
+    let (_, net_tail) = w1.split_at(16);
+    let gross = u128::from_be_bytes(<[u8; 16]>::try_from(gross_tail).ok()?);
+    let net = i128::from_be_bytes(<[u8; 16]>::try_from(net_tail).ok()?);
+    Some((net, gross))
+}
+
+#[inline]
+fn decode_tick_liquidity(meta: &TickCallMeta, raw: &[u8]) -> Option<(i128, u128)> {
+    let min_len = match meta.tag {
+        PoolKindTag::UniV3 if meta.infinity => 128,
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => 256,
+        PoolKindTag::UniV4 => 128,
+        _ => return None,
+    };
+    decode_word_u128_i128_pair(raw, min_len)
+}
+
+#[inline]
+fn decode_bin_reserves(flavor: BinFlavor, raw: &[u8]) -> Option<(u128, u128)> {
+    let min_len = match flavor {
+        BinFlavor::LiquidityBook => 64,
+        BinFlavor::PancakeInfinityBin => 128,
+        BinFlavor::MaverickV1V2 => 224,
+    };
+    if raw.len() < min_len {
+        return None;
+    }
+    let (head, _) = raw.split_first_chunk::<64>()?;
+    let (w0, w1) = head.split_at(32);
+    let (_, first_reserve_tail) = w0.split_at(16);
+    let (_, second_reserve_tail) = w1.split_at(16);
+    let rx = u128::from_be_bytes(<[u8; 16]>::try_from(first_reserve_tail).ok()?);
+    let ry = u128::from_be_bytes(<[u8; 16]>::try_from(second_reserve_tail).ok()?);
+    Some((rx, ry))
+}
+
+/// Decodes and validates a `TickLens.getPopulatedTicksInWord(pool, word_pos)` return payload
+/// directly into `out`, truncating back to `out`'s entry length on any failure.
 ///
-/// Returns `None` on ABI decode failure (including empty 0-byte returns from an undeployed
+/// Returns `false` on ABI decode failure (including empty 0-byte returns from an undeployed
 /// address), excessive tick count (`> 256`), or any tick misaligned with `(word_pos, tick_spacing)`,
 /// signaling automatic fallback to the canonical 2-pass `tickBitmap + ticks` path.
-fn decode_tick_lens_word(
+fn decode_tick_lens_word_into(
     return_data: &[u8],
     word_pos: i16,
     tick_spacing: i32,
-) -> Option<Vec<(i32, i128, u128)>> {
-    let populated = univ3_ext::getPopulatedTicksInWordCall::abi_decode_returns(return_data).ok()?;
-    if populated.len() > 256 {
-        return None;
+    out: &mut Vec<(i32, i128, u128)>,
+) -> bool {
+    if tick_spacing <= 0 {
+        return false;
     }
-    let expected_word = i32::from(word_pos);
-    let mut ticks = Vec::with_capacity(populated.len());
-    for pt in populated {
-        let tick_idx = pt.tick.as_i32();
-        if tick_idx.rem_euclid(tick_spacing) != 0
-            || tick_to_word_pos(tick_idx, tick_spacing) != expected_word
-        {
-            return None;
+    let Some((head_word, _)) = return_data.split_first_chunk::<32>() else {
+        return false;
+    };
+    let Some(offset) = read_abi_offset(head_word) else {
+        return false;
+    };
+    let Some(tail) = return_data.get(offset..) else {
+        return false;
+    };
+    let Some((len_word, rest)) = tail.split_first_chunk::<32>() else {
+        return false;
+    };
+    let Some(len) = read_abi_offset(len_word) else {
+        return false;
+    };
+    if len > 256 {
+        return false;
+    }
+    let Some(body_bytes) = len.checked_mul(96) else {
+        return false;
+    };
+    let Some(body) = rest.get(..body_bytes) else {
+        return false;
+    };
+
+    let start_len = out.len();
+    out.reserve(len);
+    let signed_spacing = i64::from(tick_spacing);
+    let unsigned_spacing = u64::try_from(tick_spacing).unwrap_or(1);
+    let lo_i64 = i64::from(word_pos)
+        .wrapping_mul(256)
+        .wrapping_mul(signed_spacing);
+    let max_delta_u64 = 255u64.wrapping_mul(unsigned_spacing);
+    let (entries, _) = body.as_chunks::<96>();
+    for entry in entries {
+        let (w0, after0) = entry.split_at(32);
+        let (w1, w2) = after0.split_at(32);
+        let (_, tick_tail) = w0.split_at(29);
+        let Ok([b0, b1, b2]) = <[u8; 3]>::try_from(tick_tail) else {
+            out.truncate(start_len);
+            return false;
+        };
+        let sign = if (b0 & 0x80) != 0 { 0xFF } else { 0x00 };
+        let tick_idx = i32::from_be_bytes([sign, b0, b1, b2]);
+        let delta = i64::from(tick_idx).wrapping_sub(lo_i64);
+        let Ok(delta_u64) = u64::try_from(delta) else {
+            out.truncate(start_len);
+            return false;
+        };
+        let aligned = delta_u64 <= max_delta_u64
+            && match tick_spacing {
+                1 => true,
+                10 => delta_u64.rem_euclid(10) == 0,
+                50 => delta_u64.rem_euclid(50) == 0,
+                60 => delta_u64.rem_euclid(60) == 0,
+                100 => delta_u64.rem_euclid(100) == 0,
+                200 => delta_u64.rem_euclid(200) == 0,
+                _ => delta_u64.rem_euclid(unsigned_spacing) == 0,
+            };
+        if !aligned {
+            out.truncate(start_len);
+            return false;
         }
-        if pt.liquidityGross > 0 {
-            ticks.push((tick_idx, pt.liquidityNet, pt.liquidityGross));
+        let (_, gross_tail) = w2.split_at(16);
+        let Ok(gross_bytes) = <[u8; 16]>::try_from(gross_tail) else {
+            out.truncate(start_len);
+            return false;
+        };
+        let liquidity_gross = u128::from_be_bytes(gross_bytes);
+        if liquidity_gross > 0 {
+            let (_, net_tail) = w1.split_at(16);
+            let Ok(net_bytes) = <[u8; 16]>::try_from(net_tail) else {
+                out.truncate(start_len);
+                return false;
+            };
+            let liquidity_net = i128::from_be_bytes(net_bytes);
+            out.push((tick_idx, liquidity_net, liquidity_gross));
         }
     }
-    Some(ticks)
+    true
 }
 
 async fn run_opt_tick_lens_chunk(
@@ -6039,6 +6394,55 @@ async fn execute_tick_lens_batches(
     Ok((all_outputs, batch_count))
 }
 
+#[inline]
+fn push_tick_call_to_slab(
+    target: &ClmmPageTarget,
+    target_idx: usize,
+    tick_idx: i32,
+    slab_buf: &mut Vec<u8>,
+    tick_meta: &mut Vec<TickCallMeta>,
+) {
+    let fill = if tick_idx < 0 { 0xFF } else { 0x00 };
+    let [_, b1, b2, b3] = tick_idx.to_be_bytes();
+    if let Some(id) = target.infinity_pool_id {
+        slab_buf.extend_from_slice(&encode_sel_b256(
+            singleton_ext::getPoolTickInfoCall::SELECTOR,
+            id,
+        ));
+        slab_buf.extend_from_slice(&[fill; 29]);
+        slab_buf.extend_from_slice(&[b1, b2, b3]);
+        tick_meta.push(TickCallMeta {
+            target_idx,
+            tick_idx,
+            tag: target.tag,
+            infinity: true,
+        });
+    } else if let Some(v4_pid) = target.uni_v4_pool_id {
+        slab_buf.extend_from_slice(&encode_sel_b256(
+            uni_v4_abi::getTickInfoCall::SELECTOR,
+            v4_pid,
+        ));
+        slab_buf.extend_from_slice(&[fill; 29]);
+        slab_buf.extend_from_slice(&[b1, b2, b3]);
+        tick_meta.push(TickCallMeta {
+            target_idx,
+            tick_idx,
+            tag: PoolKindTag::UniV4,
+            infinity: false,
+        });
+    } else {
+        slab_buf.extend_from_slice(&univ3_ext::ticksCall::SELECTOR);
+        slab_buf.extend_from_slice(&[fill; 29]);
+        slab_buf.extend_from_slice(&[b1, b2, b3]);
+        tick_meta.push(TickCallMeta {
+            target_idx,
+            tick_idx,
+            tag: target.tag,
+            infinity: false,
+        });
+    }
+}
+
 fn enqueue_ticks_from_bitmap_outputs(
     targets: &[ClmmPageTarget],
     bitmap_meta: &[BitmapCallMeta],
@@ -6052,6 +6456,10 @@ fn enqueue_ticks_from_bitmap_outputs(
             "Multicall3 tickBitmap response count mismatch",
         )));
     }
+    let meta_start = tick_meta.len();
+    let mut slab_buf = Vec::with_capacity(bitmap_meta.len().saturating_mul(160));
+    tick_meta.reserve(bitmap_meta.len().saturating_mul(4));
+
     for (meta, res) in bitmap_meta.iter().zip(bitmap_outputs.iter()) {
         if pool_errors
             .get(meta.target_idx)
@@ -6067,8 +6475,7 @@ fn enqueue_ticks_from_bitmap_outputs(
             }
             continue;
         }
-        let Ok(word_val) = univ3_ext::tickBitmapCall::abi_decode_returns(res.return_data.as_ref())
-        else {
+        let Some((word_bytes, _)) = res.return_data.as_ref().split_first_chunk::<32>() else {
             if let Some(slot) = pool_errors.get_mut(meta.target_idx) {
                 *slot = Some(Cow::Borrowed(
                     "CLMM tickBitmap ABI decode failed — refusing partial tick window",
@@ -6076,63 +6483,62 @@ fn enqueue_ticks_from_bitmap_outputs(
             }
             continue;
         };
-        if word_val.is_zero() {
+        let ([w3, w2, w1, w0], _) = word_bytes.as_chunks::<8>() else {
+            continue;
+        };
+        let limbs = [
+            u64::from_be_bytes(*w0),
+            u64::from_be_bytes(*w1),
+            u64::from_be_bytes(*w2),
+            u64::from_be_bytes(*w3),
+        ];
+        if (limbs[0] | limbs[1] | limbs[2] | limbs[3]) == 0 {
             continue;
         }
         let Some(target) = targets.get(meta.target_idx) else {
             continue;
         };
-        for bit in 0u16..256u16 {
-            if !word_val.bit(usize::from(bit)) {
-                continue;
+        let base_compressed = i32::from(meta.word_pos).saturating_mul(256);
+        for (limb_idx, mut bits) in limbs.into_iter().enumerate() {
+            let limb_base = i32::try_from(limb_idx.saturating_mul(64)).unwrap_or(0);
+            while bits != 0 {
+                let tz = bits.trailing_zeros();
+                bits &= bits.wrapping_sub(1);
+                let bit_i32 = limb_base.saturating_add(i32::try_from(tz).unwrap_or(0));
+                let compressed = base_compressed.saturating_add(bit_i32);
+                let Some(tick_idx) = compressed.checked_mul(meta.tick_spacing) else {
+                    continue;
+                };
+                if !(-8_388_608..=8_388_607).contains(&tick_idx) {
+                    continue;
+                }
+                push_tick_call_to_slab(target, meta.target_idx, tick_idx, &mut slab_buf, tick_meta);
             }
-            let compressed = i32::from(meta.word_pos)
-                .saturating_mul(256)
-                .saturating_add(i32::from(bit));
-            let Some(tick_idx) = compressed.checked_mul(meta.tick_spacing) else {
+        }
+    }
+
+    if let Some(new_metas) = tick_meta.get(meta_start..)
+        && !new_metas.is_empty()
+    {
+        let slab = Bytes::from(slab_buf);
+        tick_reqs.reserve(new_metas.len());
+        let mut offset = 0usize;
+        for m in new_metas {
+            let Some(target) = targets.get(m.target_idx) else {
                 continue;
             };
-            let Ok(tick_i24) = Signed::<24, 1>::try_from(tick_idx) else {
-                continue;
-            };
-            if let Some(id) = target.infinity_pool_id {
-                tick_reqs.push(mc_allow(
-                    target.address,
-                    singleton_ext::getPoolTickInfoCall { id, tick: tick_i24 }.abi_encode(),
-                ));
-                tick_meta.push(TickCallMeta {
-                    target_idx: meta.target_idx,
-                    tick_idx,
-                    tag: target.tag,
-                    infinity: true,
-                });
-            } else if let Some(v4_pid) = target.uni_v4_pool_id {
-                tick_reqs.push(mc_allow(
-                    target.address,
-                    uni_v4_abi::getTickInfoCall {
-                        poolId: v4_pid,
-                        tick: tick_i24,
-                    }
-                    .abi_encode(),
-                ));
-                tick_meta.push(TickCallMeta {
-                    target_idx: meta.target_idx,
-                    tick_idx,
-                    tag: PoolKindTag::UniV4,
-                    infinity: false,
-                });
+            let call_len = if m.infinity || target.uni_v4_pool_id.is_some() {
+                68usize
             } else {
-                tick_reqs.push(mc_allow(
-                    target.address,
-                    univ3_ext::ticksCall { tick: tick_i24 }.abi_encode(),
-                ));
-                tick_meta.push(TickCallMeta {
-                    target_idx: meta.target_idx,
-                    tick_idx,
-                    tag: target.tag,
-                    infinity: false,
-                });
-            }
+                36usize
+            };
+            let end = offset.saturating_add(call_len);
+            tick_reqs.push(MulticallRequest {
+                target: target.address,
+                call_data: slab.slice(offset..end),
+                failure_policy: MulticallFailurePolicy::AllowIndividualFailure,
+            });
+            offset = end;
         }
     }
     Ok(())
@@ -6164,35 +6570,8 @@ fn decode_tick_outputs(
             }
             continue;
         }
-        let tick_liq_opt = match meta.tag {
-            PoolKindTag::UniV3 if meta.infinity => {
-                singleton_ext::getPoolTickInfoCall::abi_decode_returns(&res.return_data)
-                    .ok()
-                    .map(|t| (t.liquidityNet, t.liquidityGross))
-            }
-            PoolKindTag::UniV3 => {
-                univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                    .ok()
-                    .map(|t| (t.liquidityNet, t.liquidityGross))
-            }
-            PoolKindTag::AeroCl => {
-                slipstream_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                    .ok()
-                    .map(|t| (t.liquidityNet, t.liquidityGross))
-                    .or_else(|| {
-                        univ3_ext::ticksCall::abi_decode_returns(res.return_data.as_ref())
-                            .ok()
-                            .map(|t| (t.liquidityNet, t.liquidityGross))
-                    })
-            }
-            PoolKindTag::UniV4 => {
-                uni_v4_abi::getTickInfoCall::abi_decode_returns(res.return_data.as_ref())
-                    .ok()
-                    .map(|t| (t.liquidityNet, t.liquidityGross))
-            }
-            _ => None,
-        };
-        let Some((liq_net, liq_gross)) = tick_liq_opt else {
+        let Some((liq_net, liq_gross)) = decode_tick_liquidity(meta, res.return_data.as_ref())
+        else {
             if let Some(slot) = pool_errors.get_mut(meta.target_idx) {
                 *slot = Some(Cow::Borrowed(
                     "CLMM tick ABI decode failed — refusing partial tick window",
@@ -6208,6 +6587,41 @@ fn decode_tick_outputs(
         }
     }
     Ok(())
+}
+
+fn apply_tick_lens_outputs(
+    tick_lens_meta: &[TickLensWordMeta],
+    tick_lens_outputs: &[hpm_rpc::MulticallResult],
+    per_pool_ticks: &mut [Vec<(i32, i128, u128)>],
+    fallback_bitmap_reqs: &mut Vec<MulticallRequest>,
+    fallback_bitmap_meta: &mut Vec<BitmapCallMeta>,
+) {
+    let mut fallback_bitmap_slab = CalldataSlab::with_capacity(0, 0);
+    for (meta, res) in tick_lens_meta.iter().zip(tick_lens_outputs.iter()) {
+        if res.succeeded
+            && let Some(pool_ticks) = per_pool_ticks.get_mut(meta.target_idx)
+            && decode_tick_lens_word_into(
+                res.return_data.as_ref(),
+                meta.word_pos,
+                meta.tick_spacing,
+                pool_ticks,
+            )
+        {
+            continue;
+        }
+        // Automatic graceful fallback: queue only the failed word onto canonical tickBitmap + ticks.
+        fallback_bitmap_slab.push_i16(
+            meta.pool_address,
+            univ3_ext::tickBitmapCall::SELECTOR,
+            meta.word_pos,
+        );
+        fallback_bitmap_meta.push(BitmapCallMeta {
+            target_idx: meta.target_idx,
+            word_pos: meta.word_pos,
+            tick_spacing: meta.tick_spacing,
+        });
+    }
+    fallback_bitmap_slab.flush_into(fallback_bitmap_reqs);
 }
 
 /// Hydrates initialized tick pages across `UniV3`, `AeroCL`, `PancakeInfinity` CL, and `UniV4`
@@ -6235,9 +6649,9 @@ async fn fetch_clmm_tick_pages_batch(
     let mut per_pool_ticks: Vec<Vec<(i32, i128, u128)>> = vec![Vec::new(); targets.len()];
     let mut pool_errors: Vec<Option<Cow<'static, str>>> = vec![None; targets.len()];
 
-    let mut tick_lens_reqs = Vec::new();
+    let mut tick_lens_slab = CalldataSlab::with_capacity(0, 0);
     let mut tick_lens_meta = Vec::new();
-    let mut direct_bitmap_reqs = Vec::new();
+    let mut direct_bitmap_slab = CalldataSlab::with_capacity(0, 0);
     let mut direct_bitmap_meta = Vec::new();
 
     for (t_idx, target) in targets.iter().enumerate() {
@@ -6268,14 +6682,12 @@ async fn fetch_clmm_tick_pages_batch(
             if let Some(lens_addr) = tick_lens_addr
                 && word_fits_in_int24(word_i16, target.tick_spacing)
             {
-                tick_lens_reqs.push(mc_allow(
+                tick_lens_slab.push_addr_i16(
                     lens_addr,
-                    univ3_ext::getPopulatedTicksInWordCall {
-                        pool: target.address,
-                        tickBitmapIndex: word_i16,
-                    }
-                    .abi_encode(),
-                ));
+                    univ3_ext::getPopulatedTicksInWordCall::SELECTOR,
+                    target.address,
+                    word_i16,
+                );
                 tick_lens_meta.push(TickLensWordMeta {
                     target_idx: t_idx,
                     pool_address: target.address,
@@ -6284,27 +6696,25 @@ async fn fetch_clmm_tick_pages_batch(
                 });
             } else {
                 if let Some(id) = target.infinity_pool_id {
-                    direct_bitmap_reqs.push(mc_allow(
+                    direct_bitmap_slab.push_b256_i16(
                         target.address,
-                        singleton_ext::getPoolBitmapInfoCall { id, word: word_i16 }.abi_encode(),
-                    ));
+                        singleton_ext::getPoolBitmapInfoCall::SELECTOR,
+                        id,
+                        word_i16,
+                    );
                 } else if let Some(v4_pid) = target.uni_v4_pool_id {
-                    direct_bitmap_reqs.push(mc_allow(
+                    direct_bitmap_slab.push_b256_i16(
                         target.address,
-                        uni_v4_abi::getTickBitmapCall {
-                            poolId: v4_pid,
-                            tick: word_i16,
-                        }
-                        .abi_encode(),
-                    ));
+                        uni_v4_abi::getTickBitmapCall::SELECTOR,
+                        v4_pid,
+                        word_i16,
+                    );
                 } else {
-                    direct_bitmap_reqs.push(mc_allow(
+                    direct_bitmap_slab.push_i16(
                         target.address,
-                        univ3_ext::tickBitmapCall {
-                            wordPosition: word_i16,
-                        }
-                        .abi_encode(),
-                    ));
+                        univ3_ext::tickBitmapCall::SELECTOR,
+                        word_i16,
+                    );
                 }
                 direct_bitmap_meta.push(BitmapCallMeta {
                     target_idx: t_idx,
@@ -6319,6 +6729,10 @@ async fn fetch_clmm_tick_pages_batch(
             *slot = TickWordCoverage::inclusive(min_w, max_w);
         }
     }
+    let mut tick_lens_reqs = Vec::new();
+    tick_lens_slab.flush_into(&mut tick_lens_reqs);
+    let mut direct_bitmap_reqs = Vec::new();
+    direct_bitmap_slab.flush_into(&mut direct_bitmap_reqs);
 
     let concurrency = HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY);
     let ((tick_lens_outputs, tick_lens_batches), direct_bitmap_outputs) = tokio::try_join!(
@@ -6346,30 +6760,13 @@ async fn fetch_clmm_tick_pages_batch(
 
     let mut fallback_bitmap_reqs = Vec::new();
     let mut fallback_bitmap_meta = Vec::new();
-    for (meta, res) in tick_lens_meta.iter().zip(tick_lens_outputs.iter()) {
-        if res.succeeded
-            && let Some(mut decoded_ticks) =
-                decode_tick_lens_word(res.return_data.as_ref(), meta.word_pos, meta.tick_spacing)
-        {
-            if let Some(pool_ticks) = per_pool_ticks.get_mut(meta.target_idx) {
-                pool_ticks.append(&mut decoded_ticks);
-            }
-            continue;
-        }
-        // Automatic graceful fallback: queue only the failed word onto canonical tickBitmap + ticks.
-        fallback_bitmap_reqs.push(mc_allow(
-            meta.pool_address,
-            univ3_ext::tickBitmapCall {
-                wordPosition: meta.word_pos,
-            }
-            .abi_encode(),
-        ));
-        fallback_bitmap_meta.push(BitmapCallMeta {
-            target_idx: meta.target_idx,
-            word_pos: meta.word_pos,
-            tick_spacing: meta.tick_spacing,
-        });
-    }
+    apply_tick_lens_outputs(
+        &tick_lens_meta,
+        &tick_lens_outputs,
+        &mut per_pool_ticks,
+        &mut fallback_bitmap_reqs,
+        &mut fallback_bitmap_meta,
+    );
 
     let mut direct_tick_reqs = Vec::new();
     let mut direct_tick_meta = Vec::new();
@@ -6482,7 +6879,7 @@ async fn hydrate_pass2_pages(
     let mut ekubo_indices = Vec::new();
     let mut clmm_targets = Vec::new();
     let mut clmm_indices = Vec::new();
-    let mut bin_reqs = Vec::new();
+    let mut bin_slab = CalldataSlab::with_capacity(0, 0);
     let mut bin_meta = Vec::new();
 
     for (idx, item) in hydrated.iter().enumerate() {
@@ -6561,21 +6958,23 @@ async fn hydrate_pass2_pages(
                             let Ok(bid_u32) = u32::try_from(bid) else {
                                 continue;
                             };
-                            let Ok(bid_u24) = Uint::<24, 1>::try_from(bid_u32) else {
+                            if bid_u32 > 0x00FF_FFFF {
                                 continue;
-                            };
-                            bin_reqs.push(mc_allow(
-                                *address,
-                                if *flavor == BinFlavor::PancakeInfinityBin {
-                                    singleton_ext::getBinCall {
-                                        id: *pool_key_id,
-                                        binId: bid_u24,
-                                    }
-                                    .abi_encode()
-                                } else {
-                                    discrete_bin_ext::getBinCall { id: bid_u24 }.abi_encode()
-                                },
-                            ));
+                            }
+                            if *flavor == BinFlavor::PancakeInfinityBin {
+                                bin_slab.push_b256_u24(
+                                    *address,
+                                    singleton_ext::getBinCall::SELECTOR,
+                                    *pool_key_id,
+                                    bid_u32,
+                                );
+                            } else {
+                                bin_slab.push_u24(
+                                    *address,
+                                    discrete_bin_ext::getBinCall::SELECTOR,
+                                    bid_u32,
+                                );
+                            }
                             bin_meta.push(BinCallMeta {
                                 hydrated_idx: idx,
                                 bin_id: bid,
@@ -6592,10 +6991,11 @@ async fn hydrate_pass2_pages(
                             let Some(tick_id) = active_id.checked_add(delta) else {
                                 continue;
                             };
-                            bin_reqs.push(mc_allow(
+                            bin_slab.push_i32(
                                 *address,
-                                discrete_bin_ext::getTickCall { tick: tick_id }.abi_encode(),
-                            ));
+                                discrete_bin_ext::getTickCall::SELECTOR,
+                                tick_id,
+                            );
                             bin_meta.push(BinCallMeta {
                                 hydrated_idx: idx,
                                 bin_id: tick_id,
@@ -6608,12 +7008,14 @@ async fn hydrate_pass2_pages(
             _ => {}
         }
     }
+    let mut bin_reqs = Vec::new();
+    bin_slab.flush_into(&mut bin_reqs);
 
     let concurrency = HYDRATION_MULTICALL_CONCURRENCY.min(MAX_MULTICALL_CONCURRENCY);
 
     let bin_fut = async {
         let mut failed_bins: BTreeMap<usize, Cow<'static, str>> = BTreeMap::new();
-        let mut bins_by_idx: BTreeMap<usize, Vec<(i32, u128, u128)>> = BTreeMap::new();
+        let mut bins_by_idx: Vec<Vec<(i32, u128, u128)>> = Vec::new();
         if bin_reqs.is_empty() {
             return Ok::<_, IndexerError>((bins_by_idx, failed_bins));
         }
@@ -6625,25 +7027,10 @@ async fn hydrate_pass2_pages(
                 "Multicall3 discrete-bin response count mismatch",
             )));
         }
+        bins_by_idx.resize_with(hydrated.len(), Vec::new);
         for (m, res) in bin_meta.iter().zip(outputs.iter()) {
             let parsed = if res.succeeded {
-                match m.flavor {
-                    BinFlavor::PancakeInfinityBin => {
-                        singleton_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
-                            .ok()
-                            .map(|b| (b.binReserveX, b.binReserveY))
-                    }
-                    BinFlavor::LiquidityBook => {
-                        discrete_bin_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
-                            .ok()
-                            .map(|b| (b.binReserveX, b.binReserveY))
-                    }
-                    BinFlavor::MaverickV1V2 => {
-                        discrete_bin_ext::getTickCall::abi_decode_returns(res.return_data.as_ref())
-                            .ok()
-                            .map(|t| (t.reserveA, t.reserveB))
-                    }
-                }
+                decode_bin_reserves(m.flavor, res.return_data.as_ref())
             } else {
                 None
             };
@@ -6656,10 +7043,9 @@ async fn hydrate_pass2_pages(
             if rx == 0 && ry == 0 {
                 continue;
             }
-            bins_by_idx
-                .entry(m.hydrated_idx)
-                .or_default()
-                .push((m.bin_id, rx, ry));
+            if let Some(bucket) = bins_by_idx.get_mut(m.hydrated_idx) {
+                bucket.push((m.bin_id, rx, ry));
+            }
         }
         Ok((bins_by_idx, failed_bins))
     };
@@ -6687,8 +7073,10 @@ async fn hydrate_pass2_pages(
         &mut failed_pools,
     );
 
-    for (idx, mut fetched) in bins_by_idx {
-        if let Some(HydratedPoolData::DiscreteBin { bins, .. }) = hydrated.get_mut(idx) {
+    for (idx, mut fetched) in bins_by_idx.into_iter().enumerate() {
+        if !fetched.is_empty()
+            && let Some(HydratedPoolData::DiscreteBin { bins, .. }) = hydrated.get_mut(idx)
+        {
             bins.append(&mut fetched);
         }
     }
@@ -6820,25 +7208,40 @@ fn assemble_pool_snapshot(
     mut venue_metas: Vec<PoolVenueMeta>,
     min_liquid_tier_e18: u128,
 ) -> Result<PoolSnapshot, IndexerError> {
+    enum PoolTokens {
+        Pair([TokenId; 2]),
+        Multi(Vec<TokenId>),
+    }
+
     let mut uni_v2 = UniV2SoA::default();
     let mut aero_v2 = AeroV2SoA::default();
     let mut uni_v3 = ClmmSoA::default();
     let mut aero_cl = ClmmSoA::default();
     let mut uni_v4 = UniV4SoA::default();
     let mut curve_ids = BTreeMap::new();
+    let mut curve_pool_ids: BTreeMap<Address, u32> = BTreeMap::new();
     for (i, record) in hydrated.iter().enumerate() {
-        if let HydratedPoolData::CurveNg {
-            address,
-            tokens,
-            lp_total_supply,
-            ..
-        } = record
-        {
-            let pool_id = u32::try_from(i).map_err(|_| IndexerError::Overflow("Curve pool id"))?;
-            curve_ids.insert(
-                *address,
-                (pool_id, Vec::from(tokens.as_slice()), *lp_total_supply),
-            );
+        match record {
+            HydratedPoolData::CurveNg {
+                address,
+                tokens,
+                lp_total_supply,
+                ..
+            } => {
+                let pool_id =
+                    u32::try_from(i).map_err(|_| IndexerError::Overflow("Curve pool id"))?;
+                curve_ids.insert(
+                    *address,
+                    (pool_id, Vec::from(tokens.as_slice()), *lp_total_supply),
+                );
+                curve_pool_ids.insert(*address, pool_id);
+            }
+            HydratedPoolData::CurveCrypto { address, .. } => {
+                if let Ok(pool_id) = u32::try_from(i) {
+                    curve_pool_ids.insert(*address, pool_id);
+                }
+            }
+            _ => {}
         }
     }
     let mut curve_ng = CurveNgSoA::default();
@@ -6851,29 +7254,18 @@ fn assemble_pool_snapshot(
     let mut proactive_pmm = ProactivePmmSoA::default();
     let mut shifted_cp = ShiftedCpSoA::default();
 
-    let mut pool_token_vecs: Vec<Vec<TokenId>> = Vec::with_capacity(hydrated.len());
+    let mut pool_tokens_flat: Vec<TokenId> = Vec::with_capacity(hydrated.len().saturating_mul(2));
+    let mut pool_token_ranges: Vec<(usize, usize)> = Vec::with_capacity(hydrated.len());
     let mut locators: Vec<PoolLocator> = Vec::with_capacity(hydrated.len());
     let mut liquid_pids: Vec<u32> = Vec::new();
     let mut hub_pids: Vec<u32> = Vec::new();
-
-    let curve_pool_ids: BTreeMap<Address, u32> = hydrated
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, record)| match record {
-            HydratedPoolData::CurveNg { address, .. }
-            | HydratedPoolData::CurveCrypto { address, .. } => {
-                u32::try_from(idx).ok().map(|idx| (*address, idx))
-            }
-            _ => None,
-        })
-        .collect();
 
     for (idx, item) in hydrated.into_iter().enumerate() {
         let pid_u32 = u32::try_from(idx)
             .map_err(|_| IndexerError::Overflow("hydrated pool count exceeded u32::MAX"))?;
         let pid = PoolId(pid_u32);
 
-        let (locator, tokens_vec, tvl_e18, is_active) = match item {
+        let (locator, pool_tokens, tvl_e18, is_active) = match item {
             HydratedPoolData::UniV2 {
                 address,
                 tokens,
@@ -6905,7 +7297,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens.to_vec(),
+                    PoolTokens::Pair(tokens),
                     tvl_e18,
                     active,
                 )
@@ -6941,7 +7333,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens.to_vec(),
+                    PoolTokens::Pair(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7015,7 +7407,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens.to_vec(),
+                    PoolTokens::Pair(tokens),
                     tvl_e18,
                     funded,
                 )
@@ -7072,7 +7464,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens.to_vec(),
+                    PoolTokens::Pair(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7155,7 +7547,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens,
+                    PoolTokens::Multi(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7218,7 +7610,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens,
+                    PoolTokens::Multi(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7263,7 +7655,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens.to_vec(),
+                    PoolTokens::Pair(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7314,7 +7706,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    vec![asset_token, share_token],
+                    PoolTokens::Pair([asset_token, share_token]),
                     tvl_e18,
                     active,
                 )
@@ -7373,7 +7765,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens,
+                    PoolTokens::Multi(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7444,7 +7836,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens,
+                    PoolTokens::Multi(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7514,7 +7906,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens.to_vec(),
+                    PoolTokens::Pair(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7573,7 +7965,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens,
+                    PoolTokens::Multi(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7625,7 +8017,7 @@ fn assemble_pool_snapshot(
                         flags,
                         row_index: row,
                     },
-                    tokens.to_vec(),
+                    PoolTokens::Pair(tokens),
                     tvl_e18,
                     active,
                 )
@@ -7635,16 +8027,28 @@ fn assemble_pool_snapshot(
         if is_active && tvl_e18 >= min_liquid_tier_e18 {
             liquid_pids.push(pid_u32);
         }
-        if tokens_vec.iter().any(|t| hub_tokens.contains_key(t)) {
+        let tok_start = pool_tokens_flat.len();
+        match pool_tokens {
+            PoolTokens::Pair(pair) => pool_tokens_flat.extend_from_slice(&pair),
+            PoolTokens::Multi(vec) => pool_tokens_flat.extend(vec),
+        }
+        let tok_end = pool_tokens_flat.len();
+        if pool_tokens_flat
+            .get(tok_start..tok_end)
+            .is_some_and(|toks| toks.iter().any(|t| hub_tokens.contains_key(t)))
+        {
             hub_pids.push(pid_u32);
         }
-        pool_token_vecs.push(tokens_vec);
+        pool_token_ranges.push((tok_start, tok_end));
         locators.push(locator);
     }
 
     let num_tokens = u32::try_from(token_metas.len())
         .map_err(|_| IndexerError::Overflow("token count exceeded u32::MAX"))?;
-    let pool_token_slices: Vec<&[TokenId]> = pool_token_vecs.iter().map(Vec::as_slice).collect();
+    let pool_token_slices: Vec<&[TokenId]> = pool_token_ranges
+        .iter()
+        .map(|&(start, end)| pool_tokens_flat.get(start..end).unwrap_or_default())
+        .collect();
     let csr = PoolGraphCsr::build(num_tokens, &pool_token_slices, locators)?;
 
     let mut bitmaps = PoolBitmaps::from_csr(&csr);
@@ -8536,7 +8940,15 @@ async fn fetch_lazy_bin_pages(
     if pending.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    let mut bin_reqs = Vec::new();
+    let mut bin_slab = CalldataSlab::with_capacity(
+        pending
+            .len()
+            .saturating_mul(usize::from(bin_window).saturating_mul(2).saturating_add(1)),
+        pending
+            .len()
+            .saturating_mul(usize::from(bin_window).saturating_mul(2).saturating_add(1))
+            .saturating_mul(36),
+    );
     let mut bin_meta: Vec<(usize, i32, BinFlavor)> = Vec::new();
     let half = i32::from(bin_window);
     for (b_idx, b) in pending.iter().enumerate() {
@@ -8549,21 +8961,23 @@ async fn fetch_lazy_bin_pages(
                     let Ok(bid_u32) = u32::try_from(bid) else {
                         continue;
                     };
-                    let Ok(bid_u24) = Uint::<24, 1>::try_from(bid_u32) else {
+                    if bid_u32 > 0x00FF_FFFF {
                         continue;
-                    };
-                    bin_reqs.push(mc_allow(
-                        b.address,
-                        if b.flavor == BinFlavor::PancakeInfinityBin {
-                            singleton_ext::getBinCall {
-                                id: b.key.3.pool_key_id,
-                                binId: bid_u24,
-                            }
-                            .abi_encode()
-                        } else {
-                            discrete_bin_ext::getBinCall { id: bid_u24 }.abi_encode()
-                        },
-                    ));
+                    }
+                    if b.flavor == BinFlavor::PancakeInfinityBin {
+                        bin_slab.push_b256_u24(
+                            b.address,
+                            singleton_ext::getBinCall::SELECTOR,
+                            b.key.3.pool_key_id,
+                            bid_u32,
+                        );
+                    } else {
+                        bin_slab.push_u24(
+                            b.address,
+                            discrete_bin_ext::getBinCall::SELECTOR,
+                            bid_u32,
+                        );
+                    }
                     bin_meta.push((b_idx, bid, b.flavor));
                 }
             }
@@ -8576,15 +8990,14 @@ async fn fetch_lazy_bin_pages(
                     let Some(tid) = b.active_id.checked_add(delta) else {
                         continue;
                     };
-                    bin_reqs.push(mc_allow(
-                        b.address,
-                        discrete_bin_ext::getTickCall { tick: tid }.abi_encode(),
-                    ));
+                    bin_slab.push_i32(b.address, discrete_bin_ext::getTickCall::SELECTOR, tid);
                     bin_meta.push((b_idx, tid, b.flavor));
                 }
             }
         }
     }
+    let mut bin_reqs = Vec::new();
+    bin_slab.flush_into(&mut bin_reqs);
     if bin_reqs.is_empty() {
         return Ok((vec![None; pending.len()], 0));
     }
@@ -8604,23 +9017,7 @@ async fn fetch_lazy_bin_pages(
             }
             continue;
         }
-        let parsed = match flavor {
-            BinFlavor::PancakeInfinityBin => {
-                singleton_ext::getBinCall::abi_decode_returns(&res.return_data)
-                    .ok()
-                    .map(|b| (b.binReserveX, b.binReserveY))
-            }
-            BinFlavor::LiquidityBook => {
-                discrete_bin_ext::getBinCall::abi_decode_returns(res.return_data.as_ref())
-                    .ok()
-                    .map(|b| (b.binReserveX, b.binReserveY))
-            }
-            BinFlavor::MaverickV1V2 => {
-                discrete_bin_ext::getTickCall::abi_decode_returns(res.return_data.as_ref())
-                    .ok()
-                    .map(|t| (t.reserveA, t.reserveB))
-            }
-        };
+        let parsed = decode_bin_reserves(flavor, res.return_data.as_ref());
         let Some((rx, ry)) = parsed else {
             if let Some(flag) = failed.get_mut(b_idx) {
                 *flag = true;
@@ -11144,5 +11541,682 @@ mod tests {
                 "out-of-range tick_spacing {bad_ts} must be rejected"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity table covering every Pass-1 PoolSeed variant and >=8 coin fallback"
+    )]
+    fn pass1_static_and_slab_calldata_matches_sol_abi_encode() {
+        use super::*;
+
+        let addr = |b: u8| Address::repeat_byte(b);
+        let b256 = |b: u8| B256::repeat_byte(b);
+        let coins10: Vec<Address> = (1u8..=10u8).map(addr).collect();
+
+        let cases: Vec<(PoolSeed, Chain, HydrationStrictness, Vec<MulticallRequest>)> = vec![
+            (
+                PoolSeed::UniV2 {
+                    address: addr(0x01),
+                    token0: addr(0x10),
+                    token1: addr(0x11),
+                    fee_bps: 30,
+                    gas_overhead: 95_000,
+                    expected_codehash: None,
+                },
+                Chain::Base,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(addr(0x01), uni_v2_abi::getReservesCall {}.abi_encode()),
+                    mc_allow(addr(0x01), univ2_ext::token0Call {}.abi_encode()),
+                    mc_allow(addr(0x01), univ2_ext::token1Call {}.abi_encode()),
+                ],
+            ),
+            (
+                PoolSeed::AeroCl {
+                    address: addr(0x02),
+                    token0: addr(0x10),
+                    token1: addr(0x11),
+                    fee_ppm: 500,
+                    tick_spacing: 10,
+                    tick_window_words: 4,
+                    expected_codehash: None,
+                },
+                Chain::Base,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(addr(0x02), slipstream_ext::slot0Call {}.abi_encode()),
+                    mc_allow(addr(0x02), univ3_ext::liquidityCall {}.abi_encode()),
+                    mc_allow(addr(0x02), univ3_ext::feeCall {}.abi_encode()),
+                    mc_allow(addr(0x02), univ3_ext::tickSpacingCall {}.abi_encode()),
+                    mc_allow(
+                        AERO_DYNAMIC_SWAP_FEE_HOOK_BASE,
+                        solidly_v2_ext::dynamicFeeConfigCall { _pool: addr(0x02) }.abi_encode(),
+                    ),
+                ],
+            ),
+            (
+                PoolSeed::UniV4 {
+                    state_view: addr(0x03),
+                    pool_manager: addr(0x04),
+                    pool_key: UniV4PoolKey {
+                        currency0: AddressBytes::from(addr(0x10)),
+                        currency1: AddressBytes::from(addr(0x11)),
+                        fee: 3_000,
+                        tick_spacing: 60,
+                        hooks: AddressBytes::from(Address::ZERO),
+                    },
+                    hook_policy: HookPolicy::Hookless,
+                    tick_window_words: 4,
+                    expected_codehash: None,
+                },
+                Chain::EthereumMainnet,
+                HydrationStrictness::FailClosed,
+                {
+                    let pid = compute_univ4_pool_id(&UniV4PoolKey {
+                        currency0: AddressBytes::from(addr(0x10)),
+                        currency1: AddressBytes::from(addr(0x11)),
+                        fee: 3_000,
+                        tick_spacing: 60,
+                        hooks: AddressBytes::from(Address::ZERO),
+                    })
+                    .expect("pool_id");
+                    vec![
+                        mc_allow(
+                            addr(0x03),
+                            uni_v4_abi::getSlot0Call { poolId: pid }.abi_encode(),
+                        ),
+                        mc_allow(
+                            addr(0x03),
+                            uni_v4_abi::getLiquidityCall { poolId: pid }.abi_encode(),
+                        ),
+                    ]
+                },
+            ),
+            (
+                // Exercises both static 0..8 table and >= 8 dynamic fallback for CurveNg + signed balances.
+                PoolSeed::CurveNg {
+                    address: addr(0x05),
+                    coins: coins10.clone(),
+                    expected_codehash: None,
+                },
+                Chain::EthereumMainnet,
+                HydrationStrictness::FailClosed,
+                {
+                    let mut exp = Vec::new();
+                    for i in 0..10usize {
+                        exp.push(mc_allow(
+                            addr(0x05),
+                            curve_ng_ext::balancesCall { i: U256::from(i) }.abi_encode(),
+                        ));
+                    }
+                    exp.extend([
+                        mc_allow(addr(0x05), curve_ng_ext::stored_ratesCall {}.abi_encode()),
+                        mc_allow(addr(0x05), curve_ng_ext::initial_ACall {}.abi_encode()),
+                        mc_allow(addr(0x05), curve_ng_ext::future_ACall {}.abi_encode()),
+                        mc_allow(addr(0x05), curve_ng_ext::initial_A_timeCall {}.abi_encode()),
+                        mc_allow(addr(0x05), curve_ng_ext::future_A_timeCall {}.abi_encode()),
+                        mc_allow(addr(0x05), curve_ng_ext::feeCall {}.abi_encode()),
+                        mc_allow(
+                            addr(0x05),
+                            curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
+                        ),
+                        mc_allow(addr(0x05), curve_ng_ext::admin_feeCall {}.abi_encode()),
+                        mc_allow(addr(0x05), curve_ng_ext::ACall {}.abi_encode()),
+                        mc_allow(addr(0x05), curve_ng_ext::A_preciseCall {}.abi_encode()),
+                        mc_allow(
+                            addr(0x05),
+                            curve_ng_ext::get_virtual_priceCall {}.abi_encode(),
+                        ),
+                        mc_allow(addr(0x05), curve_crypto_ext::gammaCall {}.abi_encode()),
+                    ]);
+                    for i in 0..10i128 {
+                        exp.push(mc_allow(
+                            addr(0x05),
+                            crate::abi_ext::curve_legacy::balancesCall { index: i }.abi_encode(),
+                        ));
+                    }
+                    exp
+                },
+            ),
+            (
+                PoolSeed::CurveCrypto {
+                    address: addr(0x06),
+                    coins: coins10,
+                    expected_codehash: None,
+                },
+                Chain::EthereumMainnet,
+                HydrationStrictness::FailClosed,
+                {
+                    let mut exp = Vec::new();
+                    for i in 0..10usize {
+                        exp.push(mc_allow(
+                            addr(0x06),
+                            curve_ng_ext::balancesCall { i: U256::from(i) }.abi_encode(),
+                        ));
+                    }
+                    exp.extend([
+                        mc_allow(addr(0x06), curve_ng_ext::ACall {}.abi_encode()),
+                        mc_allow(addr(0x06), curve_crypto_ext::gammaCall {}.abi_encode()),
+                        mc_allow(addr(0x06), curve_crypto_ext::DCall {}.abi_encode()),
+                        mc_allow(addr(0x06), curve_crypto_ext::mid_feeCall {}.abi_encode()),
+                        mc_allow(addr(0x06), curve_crypto_ext::out_feeCall {}.abi_encode()),
+                        mc_allow(addr(0x06), curve_crypto_ext::fee_gammaCall {}.abi_encode()),
+                        mc_allow(addr(0x06), curve_crypto_ext::ADMIN_FEECall {}.abi_encode()),
+                    ]);
+                    for k in 0..9usize {
+                        exp.push(mc_allow(
+                            addr(0x06),
+                            curve_crypto_ext::indexed_price_scale::price_scaleCall {
+                                k: U256::from(k),
+                            }
+                            .abi_encode(),
+                        ));
+                    }
+                    exp.extend([
+                        mc_allow(addr(0x06), curve_ng_ext::admin_feeCall {}.abi_encode()),
+                        mc_allow(
+                            addr(0x06),
+                            curve_crypto_ext::future_A_gamma_timeCall {}.abi_encode(),
+                        ),
+                    ]);
+                    exp
+                },
+            ),
+            (
+                PoolSeed::Balancer {
+                    address: addr(0x07),
+                    vault_binding: BalancerVaultBinding::V3 { vault: addr(0x70) },
+                    tokens: vec![addr(0x10), addr(0x11)],
+                    expected_codehash: None,
+                },
+                Chain::Base,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(
+                        addr(0x70),
+                        balancer_ext::getPoolTokenInfoCall { pool: addr(0x07) }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x07),
+                        balancer_ext::getNormalizedWeightsCall {}.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x70),
+                        balancer_ext::getPoolTokenRatesCall { pool: addr(0x07) }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x70),
+                        balancer_ext::getStaticSwapFeePercentageCall { pool: addr(0x07) }
+                            .abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x07),
+                        balancer_ext::getAmplificationParameterCall {}.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x07),
+                        balancer_ext::computeCurrentVirtualBalancesCall {}.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x70),
+                        balancer_ext::getHooksConfigCall { pool: addr(0x07) }.abi_encode(),
+                    ),
+                ],
+            ),
+            (
+                PoolSeed::Erc4626 {
+                    vault: addr(0x08),
+                    asset: addr(0x10),
+                    share: addr(0x08),
+                    entry_fee_bps: 0,
+                    exit_fee_bps: 0,
+                    pause_state: VaultPauseState::Active,
+                    expected_codehash: None,
+                },
+                Chain::Base,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(addr(0x08), erc4626_abi::totalAssetsCall {}.abi_encode()),
+                    mc_allow(addr(0x08), erc20_abi::totalSupplyCall {}.abi_encode()),
+                    mc_allow(
+                        addr(0x08),
+                        erc4626_abi::maxDepositCall {
+                            receiver: Address::ZERO,
+                        }
+                        .abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x10),
+                        erc20_abi::balanceOfCall {
+                            account: addr(0x08),
+                        }
+                        .abi_encode(),
+                    ),
+                ],
+            ),
+            (
+                PoolSeed::DiscreteBin {
+                    address: addr(0x09),
+                    token0: addr(0x10),
+                    token1: addr(0x11),
+                    flavor: BinFlavor::MaverickV1V2,
+                    bin_step: 10,
+                    pool_key_id: b256(0x99),
+                    bin_window: 32,
+                    expected_codehash: None,
+                },
+                Chain::Base,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(addr(0x09), discrete_bin_ext::getStateCall {}.abi_encode()),
+                    mc_allow(
+                        addr(0x09),
+                        discrete_bin_ext::feeCall { tokenAIn: true }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x09),
+                        discrete_bin_ext::feeCall { tokenAIn: false }.abi_encode(),
+                    ),
+                ],
+            ),
+            (
+                PoolSeed::ShiftedCp {
+                    address: addr(0x0A),
+                    token0: addr(0x10),
+                    token1: addr(0x11),
+                    flavor: ShiftedFlavor::FluidDex,
+                    fee_ppm_01: 100,
+                    fee_ppm_10: 100,
+                    expected_codehash: None,
+                },
+                Chain::Base,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(
+                        FLUID_DEX_RESERVES_RESOLVER,
+                        shifted_cp_ext::getPoolReservesAdjustedCall { pool: addr(0x0A) }
+                            .abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x0A),
+                        shifted_cp_ext::readFromStorageCall {
+                            slot: B256::from(U256::from(1u8).to_be_bytes::<32>()),
+                        }
+                        .abi_encode(),
+                    ),
+                ],
+            ),
+            (
+                PoolSeed::ShiftedCp {
+                    address: addr(0x0B),
+                    token0: addr(0x10),
+                    token1: addr(0x11),
+                    flavor: ShiftedFlavor::CarbonAsym,
+                    fee_ppm_01: 200,
+                    fee_ppm_10: 200,
+                    expected_codehash: None,
+                },
+                Chain::EthereumMainnet,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(
+                        addr(0x0B),
+                        shifted_cp_ext::strategiesByPairCall {
+                            token0: addr(0x10),
+                            token1: addr(0x11),
+                            startIndex: U256::ZERO,
+                            endIndex: U256::from(32),
+                        }
+                        .abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x0B),
+                        shifted_cp_ext::pairTradingFeePPMCall {
+                            token0: addr(0x10),
+                            token1: addr(0x11),
+                        }
+                        .abi_encode(),
+                    ),
+                ],
+            ),
+            (
+                PoolSeed::ConvexBooster {
+                    booster: addr(0x0C),
+                    pid: u32::MAX,
+                    lp_token: addr(0x10),
+                    deposit_token: addr(0x11),
+                    underlying_curve_pool: Address::ZERO,
+                },
+                Chain::EthereumMainnet,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(
+                        addr(0x0C),
+                        convex_ext::poolInfoCall {
+                            pid: U256::from(u32::MAX),
+                        }
+                        .abi_encode(),
+                    ),
+                    mc_allow(addr(0x11), erc20_abi::totalSupplyCall {}.abi_encode()),
+                ],
+            ),
+            (
+                PoolSeed::WooFi {
+                    address: addr(0x0D),
+                    base: addr(0x10),
+                    quote: addr(0x11),
+                    second_base: Some(addr(0x12)),
+                    oracle: addr(0x0E),
+                },
+                Chain::Base,
+                HydrationStrictness::FailClosed,
+                vec![
+                    mc_allow(
+                        addr(0x0D),
+                        pmm_ext::tokenInfosCall { token: addr(0x11) }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x0D),
+                        pmm_ext::tokenInfosCall { token: addr(0x10) }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x0E),
+                        pmm_ext::stateCall { base: addr(0x10) }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x0E),
+                        pmm_ext::decimalsCall { base: addr(0x10) }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x0D),
+                        pmm_ext::tokenInfosCall { token: addr(0x12) }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x0E),
+                        pmm_ext::stateCall { base: addr(0x12) }.abi_encode(),
+                    ),
+                    mc_allow(
+                        addr(0x0E),
+                        pmm_ext::decimalsCall { base: addr(0x12) }.abi_encode(),
+                    ),
+                ],
+            ),
+        ];
+
+        for (seed, chain, strictness, expected) in cases {
+            let mut actual = Vec::new();
+            append_pass1_calls(&seed, chain, strictness, &mut actual).expect("append_pass1_calls");
+            assert_eq!(actual.len(), expected.len());
+            for (got, want) in actual.iter().zip(expected.iter()) {
+                assert_eq!(got.target, want.target);
+                assert_eq!(got.call_data, want.call_data);
+                assert_eq!(got.failure_policy, want.failure_policy);
+            }
+        }
+    }
+
+    #[test]
+    fn tick_lens_decode_into_matches_sol_and_rolls_back_on_adversarial_inputs() {
+        use super::*;
+
+        // Valid words across negative, zero, and positive word_pos + spacings (including non-standard 7).
+        for &(word_pos, spacing) in &[
+            (-100i16, 10i32),
+            (-1, 60),
+            (0, 1),
+            (0, 7),
+            (0, 200),
+            (42, 50),
+            (100, 100),
+        ] {
+            let lo = i32::from(word_pos) * 256;
+            let mut populated = Vec::new();
+            for &bit in &[0i32, 1, 63, 64, 127, 128, 254, 255] {
+                let tick_idx = (lo + bit) * spacing;
+                let Ok(tick_i24) = Signed::<24, 1>::try_from(tick_idx) else {
+                    continue;
+                };
+                populated.push(univ3_ext::PopulatedTick {
+                    tick: tick_i24,
+                    liquidityNet: if bit % 2 == 0 { i128::MAX } else { i128::MIN },
+                    liquidityGross: if bit == 64 {
+                        0
+                    } else {
+                        u128::MAX - u128::try_from(bit).expect("non-negative bit")
+                    },
+                });
+            }
+            let encoded = univ3_ext::getPopulatedTicksInWordCall::abi_encode_returns(&populated);
+            let mut out = vec![(999_999, 1, 1)];
+            assert!(decode_tick_lens_word_into(
+                &encoded, word_pos, spacing, &mut out
+            ));
+            let expected: Vec<(i32, i128, u128)> = populated
+                .iter()
+                .filter(|p| p.liquidityGross > 0)
+                .map(|p| (p.tick.as_i32(), p.liquidityNet, p.liquidityGross))
+                .collect();
+            assert_eq!(out.first().copied(), Some((999_999, 1, 1)));
+            assert_eq!(out.get(1..), Some(expected.as_slice()));
+        }
+
+        // Mid-word misaligned tick must fail AND truncate `out` back to pre-call sentinel!
+        let bad_populated = vec![
+            univ3_ext::PopulatedTick {
+                tick: Signed::<24, 1>::try_from(0).expect("0"),
+                liquidityNet: 10,
+                liquidityGross: 10,
+            },
+            univ3_ext::PopulatedTick {
+                tick: Signed::<24, 1>::try_from(256 * 10).expect("next word"),
+                liquidityNet: 20,
+                liquidityGross: 20,
+            },
+        ];
+        let bad_encoded =
+            univ3_ext::getPopulatedTicksInWordCall::abi_encode_returns(&bad_populated);
+        let mut out = vec![(42, 7, 9)];
+        assert!(!decode_tick_lens_word_into(&bad_encoded, 0, 10, &mut out));
+        assert_eq!(out, vec![(42, 7, 9)]);
+
+        // Empty, truncated, non-zero high offset bytes, >256 len, and non-positive spacing must fail cleanly.
+        assert!(!decode_tick_lens_word_into(&[], 0, 10, &mut out));
+        assert!(!decode_tick_lens_word_into(&[0u8; 31], 0, 10, &mut out));
+        assert!(!decode_tick_lens_word_into(&[0u8; 64], 0, 0, &mut out));
+        let mut dirty_offset = vec![0u8; 64];
+        if let Some(first) = dirty_offset.first_mut() {
+            *first = 1;
+        }
+        assert!(!decode_tick_lens_word_into(&dirty_offset, 0, 10, &mut out));
+        let mut too_many = vec![0u8; 64 + 257 * 96];
+        for (idx, val) in [(31usize, 32u8), (62, 1), (63, 1)] {
+            if let Some(slot) = too_many.get_mut(idx) {
+                *slot = val;
+            }
+        }
+        assert!(!decode_tick_lens_word_into(&too_many, 0, 10, &mut out));
+        assert_eq!(out, vec![(42, 7, 9)]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity across all 4 u64 bitmap limbs and exact tick/bin return length boundaries"
+    )]
+    fn bitmap_enqueue_and_direct_decoders_match_sol_at_limb_and_length_boundaries() {
+        use super::*;
+
+        // Exercise bits at every u64 limb boundary (0, 63, 64, 127, 128, 191, 192, 255) across
+        // negative & positive word_pos for UniV3, UniV4, and Infinity CL.
+        let targets = vec![
+            ClmmPageTarget {
+                tag: PoolKindTag::UniV3,
+                flavor: ClmmFlavor::UniV3Q96,
+                address: Address::repeat_byte(0x11),
+                uni_v4_pool_id: None,
+                infinity_pool_id: None,
+                tick: 0,
+                tick_spacing: 10,
+                tick_window_words: 1,
+            },
+            ClmmPageTarget {
+                tag: PoolKindTag::UniV4,
+                flavor: ClmmFlavor::UniV3Q96,
+                address: Address::repeat_byte(0x22),
+                uni_v4_pool_id: Some(B256::repeat_byte(0x33)),
+                infinity_pool_id: None,
+                tick: 0,
+                tick_spacing: 60,
+                tick_window_words: 1,
+            },
+            ClmmPageTarget {
+                tag: PoolKindTag::UniV3,
+                flavor: ClmmFlavor::UniV3Q96,
+                address: Address::repeat_byte(0x44),
+                uni_v4_pool_id: None,
+                infinity_pool_id: Some(B256::repeat_byte(0x55)),
+                tick: 0,
+                tick_spacing: 1,
+                tick_window_words: 1,
+            },
+        ];
+        let edge_bits: [usize; 8] = [0, 63, 64, 127, 128, 191, 192, 255];
+        let mut word = U256::ZERO;
+        for &b in &edge_bits {
+            word.set_bit(b, true);
+        }
+        let word_bytes = Bytes::from(word.to_be_bytes::<32>().to_vec());
+        let bitmap_meta = vec![
+            BitmapCallMeta {
+                target_idx: 0,
+                word_pos: -1,
+                tick_spacing: 10,
+            },
+            BitmapCallMeta {
+                target_idx: 1,
+                word_pos: 0,
+                tick_spacing: 60,
+            },
+            BitmapCallMeta {
+                target_idx: 2,
+                word_pos: -128,
+                tick_spacing: 1,
+            },
+        ];
+        let bitmap_outputs = vec![
+            MulticallResult {
+                succeeded: true,
+                return_data: word_bytes.clone(),
+            },
+            MulticallResult {
+                succeeded: true,
+                return_data: word_bytes.clone(),
+            },
+            MulticallResult {
+                succeeded: true,
+                return_data: word_bytes,
+            },
+        ];
+        let mut pool_errors = vec![None; 3];
+        let mut tick_reqs = Vec::new();
+        let mut tick_meta = Vec::new();
+        enqueue_ticks_from_bitmap_outputs(
+            &targets,
+            &bitmap_meta,
+            &bitmap_outputs,
+            &mut pool_errors,
+            &mut tick_reqs,
+            &mut tick_meta,
+        )
+        .expect("enqueue");
+        assert!(pool_errors.iter().all(Option::is_none));
+        assert_eq!(tick_reqs.len(), 24);
+        for (req, meta) in tick_reqs.iter().zip(tick_meta.iter()) {
+            let tick_i24 = Signed::<24, 1>::try_from(meta.tick_idx).expect("int24");
+            let expected_data = if meta.infinity {
+                singleton_ext::getPoolTickInfoCall {
+                    id: B256::repeat_byte(0x55),
+                    tick: tick_i24,
+                }
+                .abi_encode()
+            } else if meta.tag == PoolKindTag::UniV4 {
+                uni_v4_abi::getTickInfoCall {
+                    poolId: B256::repeat_byte(0x33),
+                    tick: tick_i24,
+                }
+                .abi_encode()
+            } else {
+                univ3_ext::ticksCall { tick: tick_i24 }.abi_encode()
+            };
+            assert_eq!(req.call_data.as_ref(), expected_data.as_slice());
+        }
+
+        // Exact length boundary verification for decode_tick_liquidity & decode_bin_reserves.
+        let mk_meta = |tag: PoolKindTag, infinity: bool| TickCallMeta {
+            target_idx: 0,
+            tick_idx: 0,
+            tag,
+            infinity,
+        };
+        assert_eq!(
+            decode_tick_liquidity(&mk_meta(PoolKindTag::UniV3, false), &[0u8; 255]),
+            None
+        );
+        assert!(decode_tick_liquidity(&mk_meta(PoolKindTag::UniV3, false), &[0u8; 256]).is_some());
+        assert_eq!(
+            decode_tick_liquidity(&mk_meta(PoolKindTag::AeroCl, false), &[0u8; 255]),
+            None
+        );
+        assert!(decode_tick_liquidity(&mk_meta(PoolKindTag::AeroCl, false), &[0u8; 256]).is_some());
+        assert_eq!(
+            decode_tick_liquidity(&mk_meta(PoolKindTag::UniV4, false), &[0u8; 127]),
+            None
+        );
+        assert!(decode_tick_liquidity(&mk_meta(PoolKindTag::UniV4, false), &[0u8; 128]).is_some());
+        assert_eq!(
+            decode_tick_liquidity(&mk_meta(PoolKindTag::UniV3, true), &[0u8; 127]),
+            None
+        );
+        assert!(decode_tick_liquidity(&mk_meta(PoolKindTag::UniV3, true), &[0u8; 128]).is_some());
+
+        assert_eq!(
+            decode_bin_reserves(BinFlavor::LiquidityBook, &[0u8; 63]),
+            None
+        );
+        assert!(decode_bin_reserves(BinFlavor::LiquidityBook, &[0u8; 64]).is_some());
+        assert_eq!(
+            decode_bin_reserves(BinFlavor::PancakeInfinityBin, &[0u8; 127]),
+            None
+        );
+        assert!(decode_bin_reserves(BinFlavor::PancakeInfinityBin, &[0u8; 128]).is_some());
+        assert_eq!(
+            decode_bin_reserves(BinFlavor::MaverickV1V2, &[0u8; 223]),
+            None
+        );
+        assert!(decode_bin_reserves(BinFlavor::MaverickV1V2, &[0u8; 224]).is_some());
+
+        // Differential check of encoded LiquidityBook / InfinityBin / Maverick bin reserves.
+        let lb_raw =
+            discrete_bin_ext::getBinCall::abi_encode_returns(&discrete_bin_ext::getBinReturn {
+                binReserveX: 123_456_789_012_345_678u128,
+                binReserveY: u128::MAX,
+            });
+        assert_eq!(
+            decode_bin_reserves(BinFlavor::LiquidityBook, &lb_raw),
+            Some((123_456_789_012_345_678u128, u128::MAX))
+        );
+        let mav_raw =
+            discrete_bin_ext::getTickCall::abi_encode_returns(&discrete_bin_ext::getTickReturn {
+                reserveA: 777u128,
+                reserveB: 888u128,
+                totalSupply: 999u128,
+                binIdsByTick: [1, 2, 3, 4],
+            });
+        assert_eq!(
+            decode_bin_reserves(BinFlavor::MaverickV1V2, &mav_raw),
+            Some((777u128, 888u128))
+        );
     }
 }

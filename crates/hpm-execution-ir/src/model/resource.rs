@@ -185,39 +185,19 @@ impl MinChange {
     ///
     /// Returns a static error description when `raw` is not a valid non-negative decimal string.
     pub fn parse_decimal(raw: &str) -> Result<Self, &'static str> {
-        if raw.is_empty() {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty() {
             return Err("min_change must be a non-empty decimal string");
         }
-        let (whole, frac) = match raw.split_once('.') {
-            Some((w, f)) => {
-                if w.is_empty() || f.is_empty() || f.contains('.') {
-                    return Err("min_change decimal requires digits on both sides of `.`");
-                }
-                (w, f)
-            }
-            None => (raw, ""),
-        };
-        if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("min_change must contain only ASCII digits and at most one `.`");
+        // Single-pass zero-allocation `u64` fast path for common inputs:
+        // up to 19 integer digits or up to 20 bytes containing `.` (<= 19 digits) strictly
+        // fits in `u64` (`10^19 - 1 < u64::MAX`).
+        if bytes.len() <= 20
+            && let Some(res) = parse_decimal_u64_fast(bytes)
+        {
+            return res;
         }
-        let trimmed_frac = frac.trim_end_matches('0');
-        let scale = u8::try_from(trimmed_frac.len())
-            .ok()
-            .filter(|&s| s <= 77)
-            .ok_or("min_change fractional precision exceeds 77 digits")?;
-        let mut combined = String::with_capacity(whole.len().saturating_add(trimmed_frac.len()));
-        combined.push_str(whole);
-        combined.push_str(trimmed_frac);
-        let mantissa =
-            U256::from_str_radix(&combined, 10).map_err(|_| "min_change overflows U256")?;
-        if mantissa.is_zero() {
-            Ok(Self::Decimal {
-                mantissa: U256::ZERO,
-                scale: 0,
-            })
-        } else {
-            Ok(Self::Decimal { mantissa, scale })
-        }
+        parse_decimal_wide(raw)
     }
 
     /// Resolves this threshold into smallest token units using the asset's `decimals`.
@@ -226,23 +206,45 @@ impl MinChange {
     /// or if scaling overflows `U256`. Non-zero decimal values finer than `10^-decimals` round up
     /// to `1` smallest unit so a positive threshold never silently collapses to zero.
     #[must_use]
+    #[inline]
     pub fn resolve(self, decimals: Option<u8>) -> Option<U256> {
         match self {
             Self::Raw(raw) => Some(raw),
             Self::Decimal { mantissa, scale } => {
-                if mantissa.is_zero() {
+                let [l0, l1, l2, l3] = *mantissa.as_limbs();
+                if (l0 | l1 | l2 | l3) == 0 {
                     return Some(U256::ZERO);
                 }
                 let decimals = decimals?;
                 if decimals >= scale {
-                    let shift = decimals.checked_sub(scale)?;
+                    let shift = decimals.wrapping_sub(scale);
+                    if shift == 0 {
+                        return Some(mantissa);
+                    }
+                    // `u64::MAX * 10^19 < u128::MAX`, so widening `u64 * u64 -> u128` is
+                    // strictly overflow-free and compiles to a single hardware `mul`.
+                    if (l1 | l2 | l3) == 0
+                        && let Some(&factor) = POW10_U64.get(usize::from(shift))
+                    {
+                        return Some(U256::from(u128::from(l0).wrapping_mul(u128::from(factor))));
+                    }
                     let factor = pow10_u256(shift)?;
                     mantissa.checked_mul(factor)
                 } else {
-                    let shift = scale.checked_sub(decimals)?;
+                    let shift = scale.wrapping_sub(decimals);
+                    if (l1 | l2 | l3) == 0
+                        && let Some(&divisor) = POW10_U64.get(usize::from(shift))
+                    {
+                        let quot = l0.checked_div(divisor)?;
+                        let rem = l0.checked_rem(divisor)?;
+                        return if rem == 0 {
+                            Some(U256::from(quot))
+                        } else {
+                            quot.checked_add(1).map(U256::from)
+                        };
+                    }
                     let divisor = pow10_u256(shift)?;
-                    let quot = mantissa.checked_div(divisor)?;
-                    let rem = mantissa.checked_rem(divisor)?;
+                    let (quot, rem) = mantissa.div_rem(divisor);
                     if rem.is_zero() {
                         Some(quot)
                     } else {
@@ -254,17 +256,242 @@ impl MinChange {
     }
 }
 
+/// Precomputed `10^k` in `u64` for `k in 0..=19`.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time table builder loops strictly over i < 20"
+)]
+const POW10_U64: [u64; 20] = {
+    let mut table = [0_u64; 20];
+    let mut acc = 1_u64;
+    let mut i = 0_usize;
+    while i < 20 {
+        table[i] = acc;
+        if i < 19 {
+            acc = acc.wrapping_mul(10);
+        }
+        i = i.wrapping_add(1);
+    }
+    table
+};
+
+/// Computes `10 * limb + carry` (`carry <= 9`) as `(low_u64, carry_out)` with zero `as` casts.
+const fn mul_u64_by_10_with_carry(limb: u64, carry: u64) -> (u64, u64) {
+    let (sh3, c3) = (limb << 3, limb >> 61);
+    let (sh1, c1) = (limb << 1, limb >> 63);
+    let (s1, o1) = sh3.overflowing_add(sh1);
+    let (lo, o2) = s1.overflowing_add(carry);
+    let hi = c3
+        .wrapping_add(c1)
+        .wrapping_add(if o1 { 1 } else { 0 })
+        .wrapping_add(if o2 { 1 } else { 0 });
+    (lo, hi)
+}
+
+/// Precomputed `10^k` in `U256` for `k in 0..=77` (exact O(1) lookup, zero runtime multiplication).
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time table builder loops strictly over i < 78"
+)]
+const POW10_U256: [U256; 78] = {
+    let mut table = [U256::ZERO; 78];
+    let mut l0 = 1_u64;
+    let mut l1 = 0_u64;
+    let mut l2 = 0_u64;
+    let mut l3 = 0_u64;
+    let mut i = 0_usize;
+    while i < 78 {
+        table[i] = U256::from_limbs([l0, l1, l2, l3]);
+        if i < 77 {
+            let (n0, c0) = mul_u64_by_10_with_carry(l0, 0);
+            let (n1, c1) = mul_u64_by_10_with_carry(l1, c0);
+            let (n2, c2) = mul_u64_by_10_with_carry(l2, c1);
+            let (n3, _) = mul_u64_by_10_with_carry(l3, c2);
+            l0 = n0;
+            l1 = n1;
+            l2 = n2;
+            l3 = n3;
+        }
+        i = i.wrapping_add(1);
+    }
+    table
+};
+
+/// Single-pass zero-allocation parser for `bytes.len() <= 20` (`<= 19` decimal digits).
+///
+/// Returns `None` on a 20-digit integer (may exceed `u64::MAX`) or any non-digit / non-dot byte
+/// so [`parse_decimal_wide`] preserves exact dot-vs-character error precedence.
+#[inline]
+fn parse_decimal_u64_fast(bytes: &[u8]) -> Option<Result<MinChange, &'static str>> {
+    let mut acc = 0_u64;
+    let mut idx = 0_usize;
+    let len = bytes.len();
+
+    while let Some(&b) = bytes.get(idx) {
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            if idx == 19 {
+                return None;
+            }
+            acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
+            idx = idx.wrapping_add(1);
+        } else if b == b'.' {
+            break;
+        } else {
+            return None;
+        }
+    }
+
+    if idx == len {
+        return Some(Ok(MinChange::Decimal {
+            mantissa: U256::from(acc),
+            scale: 0,
+        }));
+    }
+
+    // `bytes[idx] == b'.'`: require digits on both sides.
+    let frac_start = idx.wrapping_add(1);
+    if idx == 0 || frac_start == len {
+        return Some(Err(
+            "min_change decimal requires digits on both sides of `.`",
+        ));
+    }
+
+    // Single branch-light pass over fractional bytes: accumulate digits and snapshot
+    // `(last_nz_acc, last_nz_scale)` on every non-zero digit so trailing zeros are trimmed
+    // in O(1) with zero second pass and zero extra lookup table reads.
+    let mut last_nz_acc = acc;
+    let mut last_nz_scale = 0_u8;
+    let mut frac_len = 0_u8;
+    let mut f = frac_start;
+    while let Some(&b) = bytes.get(f) {
+        let d = b.wrapping_sub(b'0');
+        if d <= 9 {
+            acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
+            frac_len = frac_len.wrapping_add(1);
+            if d != 0 {
+                last_nz_acc = acc;
+                last_nz_scale = frac_len;
+            }
+            f = f.wrapping_add(1);
+        } else if b == b'.' {
+            return Some(Err(
+                "min_change decimal requires digits on both sides of `.`",
+            ));
+        } else {
+            return None;
+        }
+    }
+
+    if last_nz_acc == 0 {
+        Some(Ok(MinChange::Decimal {
+            mantissa: U256::ZERO,
+            scale: 0,
+        }))
+    } else {
+        Some(Ok(MinChange::Decimal {
+            mantissa: U256::from(last_nz_acc),
+            scale: last_nz_scale,
+        }))
+    }
+}
+
+/// Zero-allocation wide decimal parser supporting arbitrary leading zeros and full `U256` range.
+fn parse_decimal_wide(raw: &str) -> Result<MinChange, &'static str> {
+    let (whole, frac) = match raw.split_once('.') {
+        Some((w, f)) => {
+            if w.is_empty() || f.is_empty() || f.contains('.') {
+                return Err("min_change decimal requires digits on both sides of `.`");
+            }
+            (w, f)
+        }
+        None => (raw, ""),
+    };
+    if !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("min_change must contain only ASCII digits and at most one `.`");
+    }
+    let trimmed_frac = frac.trim_end_matches('0');
+    let scale = u8::try_from(trimmed_frac.len())
+        .ok()
+        .filter(|&s| s <= 77)
+        .ok_or("min_change fractional precision exceeds 77 digits")?;
+
+    let trimmed_whole = whole.trim_start_matches('0');
+    let sig_frac = if trimmed_whole.is_empty() {
+        trimmed_frac.trim_start_matches('0')
+    } else {
+        trimmed_frac
+    };
+    let sig_digits = trimmed_whole.len().saturating_add(sig_frac.len());
+    if sig_digits == 0 {
+        return Ok(MinChange::Decimal {
+            mantissa: U256::ZERO,
+            scale: 0,
+        });
+    }
+    // `U256::MAX` has 78 decimal digits.
+    if sig_digits > 78 {
+        return Err("min_change overflows U256");
+    }
+
+    let mantissa = if sig_digits <= 19 {
+        let mut acc = 0_u64;
+        for b in trimmed_whole.bytes().chain(sig_frac.bytes()) {
+            acc = acc
+                .wrapping_mul(10)
+                .wrapping_add(u64::from(b.wrapping_sub(b'0')));
+        }
+        U256::from(acc)
+    } else if sig_digits <= 38 {
+        let mut acc = 0_u128;
+        for b in trimmed_whole.bytes().chain(sig_frac.bytes()) {
+            acc = acc
+                .wrapping_mul(10)
+                .wrapping_add(u128::from(b.wrapping_sub(b'0')));
+        }
+        U256::from(acc)
+    } else {
+        let mut acc = U256::ZERO;
+        let mut chunk_val = 0_u64;
+        let mut chunk_len = 0_usize;
+        for b in trimmed_whole.bytes().chain(sig_frac.bytes()) {
+            chunk_val = chunk_val
+                .wrapping_mul(10)
+                .wrapping_add(u64::from(b.wrapping_sub(b'0')));
+            chunk_len = chunk_len.wrapping_add(1);
+            if chunk_len == 19 {
+                let factor = POW10_U256
+                    .get(19)
+                    .copied()
+                    .ok_or("min_change overflows U256")?;
+                acc = acc
+                    .checked_mul(factor)
+                    .and_then(|v| v.checked_add(U256::from(chunk_val)))
+                    .ok_or("min_change overflows U256")?;
+                chunk_val = 0;
+                chunk_len = 0;
+            }
+        }
+        if chunk_len > 0 {
+            let factor = POW10_U256
+                .get(chunk_len)
+                .copied()
+                .ok_or("min_change overflows U256")?;
+            acc = acc
+                .checked_mul(factor)
+                .and_then(|v| v.checked_add(U256::from(chunk_val)))
+                .ok_or("min_change overflows U256")?;
+        }
+        acc
+    };
+
+    Ok(MinChange::Decimal { mantissa, scale })
+}
+
 /// Checked `10^exp` in `U256` (`None` when `exp > 77`).
+#[inline]
 fn pow10_u256(exp: u8) -> Option<U256> {
-    if exp > 77 {
-        return None;
-    }
-    let ten = U256::from(10_u8);
-    let mut acc = U256::from(1_u8);
-    for _ in 0..exp {
-        acc = acc.checked_mul(ten)?;
-    }
-    Some(acc)
+    POW10_U256.get(usize::from(exp)).copied()
 }
 
 /// How a schema attribute's drift is computed.
@@ -540,11 +767,109 @@ mod tests {
         let zero = MinChange::parse_decimal("0.00").expect("valid zero");
         assert_eq!(zero.resolve(None), Some(U256::ZERO));
 
-        for bad in ["", ".5", "10.", "-1", "+1", "1e6", "1.2.3", "abc"] {
+        for bad in [
+            "", ".5", "10.", "-1", "+1", "1e6", "1.2.3", "abc", ".a", "1.a.2",
+        ] {
             assert!(
                 MinChange::parse_decimal(bad).is_err(),
                 "expected invalid decimal `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn model_resource_pow10_lut_and_wide_decimal_parity() {
+        let ten = U256::from(10_u8);
+        let mut expected = U256::from(1_u8);
+        for exp in 0_u8..=77 {
+            assert_eq!(pow10_u256(exp), Some(expected), "10^{exp}");
+            if exp < 77 {
+                expected = expected.checked_mul(ten).expect("10^77 fits in U256");
+            }
+        }
+        assert_eq!(pow10_u256(78), None);
+        assert_eq!(pow10_u256(u8::MAX), None);
+
+        // Exact U256::MAX boundary and U256::MAX + 1 overflow
+        let max_str = U256::MAX.to_string();
+        assert_eq!(
+            MinChange::parse_decimal(&max_str),
+            Ok(MinChange::Decimal {
+                mantissa: U256::MAX,
+                scale: 0,
+            })
+        );
+        let max_with_leading_zeros = format!("000000000000000000000000{max_str}.00000");
+        assert_eq!(
+            MinChange::parse_decimal(&max_with_leading_zeros),
+            Ok(MinChange::Decimal {
+                mantissa: U256::MAX,
+                scale: 0,
+            })
+        );
+        let max_plus_one =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        assert_eq!(
+            MinChange::parse_decimal(max_plus_one),
+            Err("min_change overflows U256")
+        );
+
+        // 77 fractional digits (accepted) vs 78 fractional digits (rejected)
+        let frac77 = format!("0.{}1", "0".repeat(76));
+        assert_eq!(
+            MinChange::parse_decimal(&frac77),
+            Ok(MinChange::Decimal {
+                mantissa: U256::from(1_u8),
+                scale: 77,
+            })
+        );
+        let frac78 = format!("0.{}1", "0".repeat(77));
+        assert_eq!(
+            MinChange::parse_decimal(&frac78),
+            Err("min_change fractional precision exceeds 77 digits")
+        );
+
+        // Error precedence: second dot takes precedence over non-digit; empty side takes precedence
+        assert_eq!(
+            MinChange::parse_decimal("1.a.2"),
+            Err("min_change decimal requires digits on both sides of `.`")
+        );
+        assert_eq!(
+            MinChange::parse_decimal(".a"),
+            Err("min_change decimal requires digits on both sides of `.`")
+        );
+
+        // Wide U256 (> u128::MAX) resolve both up and down with exact ceiling rounding
+        let wide_mc = MinChange::parse_decimal(
+            "1234567890123456789012345678901234567890.12345678901234567890",
+        )
+        .expect("wide decimal");
+        let resolved_up = wide_mc.resolve(Some(24)).expect("scale up");
+        assert_eq!(
+            resolved_up.to_string(),
+            "1234567890123456789012345678901234567890123456789012345678900000"
+        );
+        let resolved_down = wide_mc.resolve(Some(6)).expect("scale down");
+        assert_eq!(
+            resolved_down.to_string(),
+            "1234567890123456789012345678901234567890123457"
+        );
+        // Exact division (zero remainder) must not round up
+        let exact_div = MinChange::parse_decimal("100.500000").expect("exact");
+        assert_eq!(exact_div.resolve(Some(1)), Some(U256::from(1005_u64)));
+        assert_eq!(exact_div.resolve(Some(0)), Some(U256::from(101_u64)));
+        // Overflow in resolve returns None
+        let near_max = MinChange::Decimal {
+            mantissa: U256::MAX,
+            scale: 0,
+        };
+        assert_eq!(near_max.resolve(Some(1)), None);
+        assert_eq!(near_max.resolve(Some(0)), Some(U256::MAX));
+        // Wide > u128::MAX exact division (zero remainder)
+        let wide_exact = MinChange::Decimal {
+            mantissa: pow10_u256(50).expect("10^50"),
+            scale: 10,
+        };
+        assert_eq!(wide_exact.resolve(Some(6)), pow10_u256(46));
     }
 }

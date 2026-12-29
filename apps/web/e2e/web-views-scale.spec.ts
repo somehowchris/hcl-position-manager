@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Route } from "@playwright/test";
 import {
   buildFleetPositionsFixture,
   buildHistoricalAnalyzeFixture,
@@ -137,6 +137,50 @@ test("Strata virtualizes large trees with one shared pattern defs block and pres
   expect(remountedRows).toBeLessThan(60);
 });
 
+test("Strata drops a removed row's measured height on a same-size portfolio refresh", async ({ page }) => {
+  await page.addInitScript(() => {
+    class PortfolioStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("refresh-positions", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: PortfolioStream });
+  });
+  await installFixtureRoutes(page);
+  const large = buildLargeStrataFixture(220);
+  const { positions } = large.portfolio as { positions: JsonRecord[] };
+  const extra = { ...positions[0], position_id: "tall", children: [] };
+  positions.unshift(extra);
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: large }));
+  await page.goto("/positions");
+  const grid = page.getByTestId("strata-treegrid");
+  const height = () => grid.evaluate((el) => el.getBoundingClientRect().height);
+  const first = grid.getByTestId("strata-select-tall");
+  await expect(first).toBeVisible();
+  const initialHeight = await height();
+  await page.addStyleTag({ content: '[data-testid="strata-row-tall"] { height: 600px }' });
+  await expect.poll(height).toBeGreaterThan(initialHeight + 400);
+
+  // Move the tall row outside the mounted window so DOM measurement cannot correct a stale key.
+  await first.press("End");
+  const selected = grid.locator('tbody tr[aria-selected="true"]');
+  await expect(selected).toHaveAttribute("aria-rowindex", "222");
+  await expect(first).toHaveCount(0);
+  const tallHeight = await height();
+  positions.shift();
+  positions.push({ ...extra, position_id: "replacement" });
+  await page.evaluate(() => window.dispatchEvent(new Event("refresh-positions")));
+  await expect(selected).toHaveAttribute("aria-rowindex", "221");
+  await expect.poll(height).toBeLessThan(tallHeight - 400);
+  await expect(selected.locator('[aria-pressed="true"]')).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(grid.getByTestId("strata-select-replacement")).toBeFocused();
+});
+
 test("Review horizon renders pre-rasterized WebP without inline SVG ellipses", async ({ page }) => {
   await page.clock.setFixedTime(new Date(FROZEN_ISO));
   await installFixtureRoutes(page);
@@ -187,6 +231,111 @@ test("History uses a single hit rect, batched gap strip, and virtualized lots fo
   await page.mouse.click(box.x + 80, box.y + box.height * 0.45);
   await expect(pinSummary).not.toHaveText(beforePin);
 });
+
+for (const route of ["/rails", "/positions"] as const) {
+  test(`${route} catches up after a burst and keeps updating under sustained SSE traffic`, async ({ page }) => {
+    const rails = route === "/rails";
+    const topics = rails ? ["plan.created", "simulation.completed"] : ["portfolio.updated"];
+    function snapshot(label: string, planId?: string) {
+      const json = rails ? buildReviewLatestFixture("clean") : buildStrataPositionsFixture();
+      if (rails) {
+        const plan = json.plan as { plan_id: string; dag: { nodes: JsonRecord[] } };
+        if (planId) plan.plan_id = planId;
+        plan.dag.nodes[2]!.label = label;
+      } else {
+        const portfolio = json.portfolio as { positions: JsonRecord[] };
+        portfolio.positions[1]!.label = label;
+      }
+      return json;
+    }
+
+    await page.clock.install({ time: new Date(FROZEN_ISO) });
+    await page.addInitScript((topics) => {
+      class BurstStream extends EventTarget {
+        constructor() {
+          super();
+          window.addEventListener("burst", () => {
+            for (const topic of topics) this.dispatchEvent(new MessageEvent(topic, { data: "{}" }));
+          });
+        }
+        close() {}
+      }
+      Object.defineProperty(window, "EventSource", { value: BurstStream });
+    }, topics);
+    await installFixtureRoutes(page);
+    await page.goto(route, { waitUntil: "domcontentloaded" });
+    const content = rails ? page.locator("#rail-selected-step") : page.getByTestId("strata-treegrid");
+    await expect(content).toContainText(rails ? "Across v3" : "Aave v3");
+    const zoom = page.getByTestId("rail-zoom-readout");
+    if (rails) {
+      await page.getByTestId("rail-reset-view").click();
+      await expect(zoom).toHaveText("100%");
+    }
+    await page.clock.pauseAt(new Date(Date.parse(FROZEN_ISO) + 60_000));
+
+    const reads: Route[] = [];
+    const path = rails ? "review/latest" : "positions";
+    await page.route(`**/api/hpm/v1/${path}`, (read) => { reads.push(read); });
+    async function sendFrames(count: number, interval: number) {
+      for (let i = 0; i < count; i++) {
+        await page.evaluate(() => window.dispatchEvent(new Event("burst")));
+        await page.clock.runFor(interval);
+      }
+    }
+    async function finish(count: number, label: string, planId?: string) {
+      await expect.poll(() => reads.length).toBe(count);
+      await reads[count - 1]!.fulfill({ json: snapshot(label, planId) });
+      await expect(content).toContainText(label);
+    }
+
+    const aborted = page.waitForEvent("requestfailed", (request) =>
+      request.url().endsWith(`/api/hpm/v1/${path}`),
+    );
+    await sendFrames(24, 20);
+    await aborted;
+    await expect(content).toContainText(rails ? "Across v3" : "Aave v3");
+    await page.clock.runFor(100);
+    await finish(2, "After burst");
+
+    // At 10 Hz the stream outpaces the API. Let a live read finish while
+    // newer events are queued, then require a read started after the last one.
+    await sendFrames(13, 100);
+    await finish(4, "During stream");
+    await page.clock.runFor(20);
+    await finish(5, "Caught up");
+    await page.clock.runFor(1000);
+    expect(reads).toHaveLength(5);
+    if (rails) {
+      // A snapshot of the same plan must not reset a user's camera. A
+      // different plan should still get its initial fit, even at equal size.
+      await expect(zoom).toHaveText("100%");
+      await sendFrames(1, 100);
+      await finish(6, "Different plan", "0x" + "a".repeat(64));
+      await page.clock.runFor(100);
+      await expect(zoom).not.toHaveText("100%");
+    }
+
+    // Navigate with a GET still in flight. Only the portfolio request
+    // belongs to the cache and can serve the next view.
+    const next = reads.length;
+    await sendFrames(1, 100);
+    await expect.poll(() => reads.length).toBe(next + 1);
+    const pending = reads[next]!;
+    const cancelled = rails
+      ? page.waitForEvent("requestfailed", (request) => request === pending.request())
+      : null;
+    await page.clock.resume();
+    await page.locator('nav[aria-label="Primary workstation views"] a[href="/fleet"]').first().click();
+    await expect(page).toHaveURL(/\/fleet$/);
+    if (cancelled) {
+      await cancelled;
+    } else {
+      await pending.fulfill({ json: snapshot("Shared portfolio") });
+      await expect(page.getByTestId("fleet-virtual-list")).toContainText("Shared portfolio");
+    }
+    expect(reads).toHaveLength(next + 1);
+  });
+}
 
 test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bursts", async ({ page }) => {
   await page.addInitScript(() => {
@@ -255,6 +404,55 @@ test("Fleet uses canvas scatter for dense portfolios and coalesces rapid SSE bur
   const burstFetches = fetchCount - fetchesBeforeBurst;
   expect(burstFetches).toBeGreaterThanOrEqual(1);
   expect(burstFetches).toBeLessThanOrEqual(2);
+});
+
+test("Fleet query edits release pinned SSE ranks even when the same rows still match", async ({ page }) => {
+  await page.addInitScript(() => {
+    class PortfolioStream extends EventTarget {
+      constructor() {
+        super();
+        window.addEventListener("update-fleet", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: PortfolioStream });
+  });
+  await installFixtureRoutes(page, { positionsKind: "strata" });
+  await page.goto("/fleet", { waitUntil: "domcontentloaded" });
+  await page.locator('[data-app-ready="true"]').waitFor();
+
+  const search = page.getByTestId("fleet-search-input");
+  const grid = page.getByTestId("fleet-virtual-list");
+  const first = grid.getByRole("row").nth(1);
+  await search.fill("chain:bas");
+  await expect(first).toContainText("Pendle");
+  await grid.press("End");
+  await expect(grid.getByRole("row", { selected: true })).toContainText("Aave");
+
+  const updated = buildStrataPositionsFixture();
+  const { positions } = updated.portfolio as { positions: { dual_valuation: JsonRecord }[] };
+  Object.assign(positions[1]!.dual_valuation, {
+    swap_realizable_base: "70000000000",
+    onchain_mark_base: "70100000000",
+  });
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: updated }));
+  await page.evaluate(() => window.dispatchEvent(new Event("update-fleet")));
+  await expect(page.getByTestId("fleet-pending-moves")).toContainText("2 moves pending");
+  await expect(first).toContainText("Pendle");
+  await expect(grid.getByRole("row", { selected: true })).toContainText("70,000.00");
+
+  await search.fill("chain:base");
+  await expect(page.getByTestId("fleet-pending-moves")).toHaveCount(0);
+  await expect(first).toContainText("Aave");
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await search.fill("protocol:pendle");
+  await expect(first).toContainText("Pendle");
+  await grid.getByRole("button", { name: "Position" }).click();
+  await search.clear();
+  await expect(first).toContainText("Pendle");
+  await expect(grid.getByRole("row", { selected: true })).toContainText("Aave");
 });
 
 test("History virtualized lots measure multi-line rows on narrow screens and re-measure on resize", async ({
@@ -336,6 +534,12 @@ test("Strata virtualizer matches 48px coarse-pointer row height at >=48rem", asy
     expect(metrics.rowHeight).toBeGreaterThanOrEqual(48);
     // 220 rows * 48px = 10,560px (plus thead/tfoot), well above the fine-pointer 40px * 220 = 8,800px.
     expect(metrics.scrollHeight).toBeGreaterThanOrEqual(220 * 48);
+
+    const scrollHeight = () => page.locator(".strata-claim-scroll").evaluate((el) => el.scrollHeight);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(scrollHeight).toBeGreaterThan(220 * 100);
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await expect.poll(scrollHeight).toBeLessThan(220 * 80);
 
     const firstSelect = grid.locator('[data-testid^="strata-select-"][tabindex="0"]');
     await firstSelect.focus();

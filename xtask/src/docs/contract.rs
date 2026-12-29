@@ -103,7 +103,7 @@ const AUDITED_VOCS_VERSION: &str = "2.14.1";
 /// What a Vocs upgrade must re-check: the chrome `_root.css` cancels property by property.
 const VOCS_PROPERTY_OVERRIDES: &str = "the inline-code border, the table wrapper's border, radius and margins, the h2 top border, the pager's border and padding, the sidebar's active background, the OpenAPI placeholder opacity and the top-nav arrow colour";
 /// Every `!important` declaration in the Vocs stylesheets the pages link (Vocs 2.14.1), as
-/// [`important_declarations`] writes it: enclosing at-rules (cascade layers left out), selector,
+/// `important_declarations` writes it: enclosing at-rules (cascade layers left out), selector,
 /// then `{property}`; sorted. A layered important beats every plain rule of the theme, so an
 /// added one may silently cancel a theme rule: check it against `_root.css`, then update the list.
 const AUDITED_VOCS_IMPORTANT: [&str; 57] = [

@@ -49,6 +49,33 @@ test("tablet navigation keeps connection status clear of preferences", async ({ 
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(768);
 });
 
+test("changing locale leaves Fleet appearance attributes alone", async ({ page }) => {
+  await installFixtureRoutes(page, { positionsKind: "fleet" });
+  await page.goto("/fleet");
+  await expect(page.locator("canvas.fleet-gap-canvas")).toBeVisible();
+
+  // Same-value writes also notify the Fleet canvas observer.
+  const appearanceWrites = await page.evaluateHandle(() => {
+    const writes: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) writes.push(record.attributeName!);
+    });
+    observer.observe(document.documentElement, {
+      attributeFilter: ["data-scheme", "data-cvd", "data-contrast", "data-density"],
+    });
+    return () => {
+      observer.disconnect();
+      return writes;
+    };
+  });
+
+  await page.getByTestId("locale-select").selectOption("de-CH");
+  await expect(page.locator("html")).toHaveAttribute("lang", "de-CH");
+  await page.getByTestId("scheme-dark-btn").click();
+  await expect(page.locator("html")).toHaveAttribute("data-scheme", "dark");
+  expect(await appearanceWrites.evaluate((read) => read())).toEqual(["data-scheme"]);
+});
+
 test("tabbing to Review proof controls clears the wrapped mobile export dock", async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await page.clock.setFixedTime(new Date(FROZEN_ISO));

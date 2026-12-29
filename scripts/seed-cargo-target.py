@@ -2,9 +2,10 @@
 """Optionally seed an empty native Cargo target from a trusted, idle local build.
 
 From a new worktree, with matching Cargo 1.100 and Rust toolchains:
-    python3 scripts/seed-cargo-target.py /path/to/other/target ./target
+    python3 scripts/seed-cargo-target.py /path/to/other/target ./target -p hpm-rpc
     cargo check --locked -p hpm-rpc --all-targets
 
+For cargo policy, seed with --profile policy from another policy build.
 Run Cargo even if no cache was available. Only Cargo decides which artifacts
 are fresh. Requires Unix and Python 3.11+ to seed.
 """
@@ -43,9 +44,20 @@ def dependency_names(lockfile):
     return external - local
 
 
+def selected_names(workspace, specs):
+    """Ask Cargo for the default-feature native dependency tree, including dev and build."""
+    command = ["cargo", "tree", "--locked", "--offline", "--color", "never", "--prefix", "none"]
+    command.extend(f"--package={spec}" for spec in specs)
+    # Keep even Cargo's compiler probes out of the source and the unpublished target.
+    with tempfile.TemporaryDirectory() as scratch:
+        tree = subprocess.check_output(
+            command, cwd=workspace, env={**os.environ, "CARGO_TARGET_DIR": scratch}, text=True
+        )
+    # Cargo 1.100 prints the package name first, followed by version and optional annotations.
+    return {line.partition(" ")[0] for line in tree.splitlines()}
+
+
 def check_toolchain(source):
-    if os.environ.get("CARGO_BUILD_BUILD_DIR") or os.environ.get("CARGO_BUILD_TARGET"):
-        raise ValueError("custom build directory or target")
     version = subprocess.check_output(["cargo", "-V"], text=True)
     if not re.match(r"cargo 1\.100\.\d+ ", version):
         raise ValueError("requires Cargo 1.100.x")
@@ -84,7 +96,7 @@ def check_layout(package, flags):
             raise ValueError(f"flags or target differ for {package.name}")
 
 
-def seed(source, destination, profile, lockfile, source_lockfile=None):
+def seed(source, destination, profile, lockfile, source_lockfile=None, *, package_specs=()):
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"destination already exists: {destination}")
     if source.resolve() in destination.resolve().parents:
@@ -96,19 +108,25 @@ def seed(source, destination, profile, lockfile, source_lockfile=None):
         raise ValueError("unexpected symbolic link in source target")
     if not lockpath.is_file() or not info.is_file():
         raise ValueError("missing Cargo build lock or compiler metadata")
+    if os.environ.get("CARGO_BUILD_BUILD_DIR") or os.environ.get("CARGO_BUILD_TARGET"):
+        raise ValueError("custom build directory or target")
+    source_lockfile = source_lockfile or source.parent / "Cargo.lock"
+    if not source_lockfile.is_file() or not lockfile.is_file():
+        raise ValueError("cannot find a regular Cargo.lock, check --source-lockfile")
 
+    # Cargo tree may wait for the global package cache. Keep the source build unlocked then.
+    selected = selected_names(lockfile.parent, package_specs) if package_specs else None
     with lockpath.open("rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError("source is busy, choose an idle target") from error
         check_toolchain(source)
-        source_lockfile = source_lockfile or source.parent / "Cargo.lock"
-        if not source_lockfile.is_file() or not lockfile.is_file():
-            raise ValueError("cannot find a regular Cargo.lock, check --source-lockfile")
         if source_lockfile.read_bytes() != lockfile.read_bytes():
             raise ValueError("Cargo.lock files differ")
         allowed = dependency_names(lockfile)
+        if selected is not None:
+            allowed.intersection_update(selected)
         packages = [entry for entry in build.iterdir() if entry.name in allowed]
         if not packages or any(not p.is_dir() for p in packages):
             raise ValueError("no matching dependencies in the source build directory")
@@ -147,7 +165,11 @@ def main():
     )
     parser.add_argument("source", type=Path, help="trusted local Cargo target directory")
     parser.add_argument("destination", type=Path, help="new target directory (must not exist)")
-    parser.add_argument("--profile", choices=["debug", "release"], default="debug")
+    parser.add_argument("--profile", choices=["debug", "policy", "release"], default="debug")
+    parser.add_argument(
+        "-p", "--package", action="append", default=[],
+        help="only seed dependencies of this package (repeatable, native default features)",
+    )
     parser.add_argument(
         "--source-lockfile", type=Path, help="defaults to Cargo.lock beside the source target"
     )
@@ -157,7 +179,10 @@ def main():
         return
     try:
         lockfile = Path(__file__).resolve().parents[1] / "Cargo.lock"
-        count, size = seed(args.source, args.destination, args.profile, lockfile, args.source_lockfile)
+        count, size = seed(
+            args.source, args.destination, args.profile, lockfile, args.source_lockfile,
+            package_specs=args.package,
+        )
     except FileExistsError as error:
         sys.exit(f"Cannot seed Cargo target: {error}")
     except (

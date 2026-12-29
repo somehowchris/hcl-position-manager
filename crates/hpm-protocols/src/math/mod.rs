@@ -57,7 +57,7 @@ use crate::math::curve_ng::{
 };
 use crate::math::discrete_bin::{
     DiscreteBinOverlayState, DiscreteBinPoolView, DiscreteBinPostState, LiquidityBookTiming,
-    quote_discrete_bin_with_fees_mode,
+    PreparedDiscreteBin, quote_discrete_bin_with_fees_mode,
 };
 use crate::math::erc4626::{
     ERC4626_EDGE_GAS, Erc4626EdgeState, VaultDirection, quote_erc4626_with_mode,
@@ -666,27 +666,40 @@ impl<'a> PoolOverlay<'a> {
         let range = *self.base.discrete_bin.bin_page_range.get(row)?;
         let (bin_ids, bins_x, bins_y) = self.base.discrete_bin.bins.page(range)?;
         let modified = match self.find_entry_state(pool_id) {
-            Some(OverlayPoolState::DiscreteBin(st)) => Some(st.modified_bins.as_slice()),
+            Some(OverlayPoolState::DiscreteBin(st)) if !st.modified_bins.is_empty() => {
+                Some(st.modified_bins.as_slice())
+            }
             _ => None,
         };
         let mut sum_x = 0u128;
         let mut sum_y = 0u128;
-        if let Some(mods) = modified {
-            for ((&bid, &bx), &by) in bin_ids.iter().zip(bins_x.iter()).zip(bins_y.iter()) {
-                let (rx, ry) = mods
-                    .iter()
-                    .find(|&&(mbid, _, _)| mbid == bid)
-                    .map_or((bx, by), |&(_, mx, my)| (mx, my));
-                sum_x = sum_x.saturating_add(rx);
-                sum_y = sum_y.saturating_add(ry);
-            }
-        } else {
+        let Some(mods) = modified else {
             for &bx in bins_x {
                 sum_x = sum_x.saturating_add(bx);
             }
             for &by in bins_y {
                 sum_y = sum_y.saturating_add(by);
             }
+            return Some((sum_x, sum_y));
+        };
+        if bin_ids.is_sorted_by(|a, b| a < b) {
+            if mods.is_sorted_by(|a, b| a.0 < b.0) {
+                return Some(merge_discrete_bin_sums_asc(bin_ids, bins_x, bins_y, mods));
+            }
+            if mods.is_sorted_by(|a, b| a.0 > b.0) {
+                return Some(merge_discrete_bin_sums_desc(bin_ids, bins_x, bins_y, mods));
+            }
+            return Some(merge_discrete_bin_sums_unsorted(
+                bin_ids, bins_x, bins_y, mods,
+            ));
+        }
+        for ((&bid, &bx), &by) in bin_ids.iter().zip(bins_x.iter()).zip(bins_y.iter()) {
+            let (rx, ry) = mods
+                .iter()
+                .find(|&&(mbid, _, _)| mbid == bid)
+                .map_or((bx, by), |&(_, mx, my)| (mx, my));
+            sum_x = sum_x.saturating_add(rx);
+            sum_y = sum_y.saturating_add(ry);
         }
         Some((sum_x, sum_y))
     }
@@ -910,11 +923,11 @@ pub fn apply_pool_swap(
 /// Returns `true` iff `pool_id` benefits from caching a [`PreparedPoolQuote`].
 ///
 /// Matches Curve Stable/Crypto, Balancer Stable/Surge, Pendle logit AMM, Gyroscope 2/3/E-CLP,
-/// and hydrated-tick CLMM / `UniV4` / Ekubo pools that amortize non-trivial invariant, logit,
-/// elliptic, or tick-ratio setup across repeated read-only quotes. Pools with O(1) direct math
-/// (`UniV2`, `AeroV2`, `BalancerWeighted`, `CowBPool`, `Erc4626`, `DiscreteBin`, `ProactivePmm`,
-/// `ShiftedCp`, and empty-tick full-range CLMM pools) return `false` so callers invoke
-/// [`quote_pool_swap_for_execution`] directly.
+/// hydrated-bin `DiscreteBin` pools, and hydrated-tick CLMM / `UniV4` / Ekubo pools that amortize
+/// non-trivial invariant, logit, elliptic, bin-prefix, or tick-ratio setup across repeated
+/// read-only quotes. Pools with O(1) direct math (`UniV2`, `AeroV2`, `BalancerWeighted`,
+/// `CowBPool`, `Erc4626`, `ProactivePmm`, `ShiftedCp`, and empty-tick/empty-bin pools) return
+/// `false` so callers invoke [`quote_pool_swap_for_execution`] directly.
 #[inline]
 #[must_use]
 pub fn benefits_from_prepared_quote(snapshot: &PoolSnapshot, pool_id: PoolId) -> bool {
@@ -950,10 +963,14 @@ pub fn benefits_from_prepared_quote(snapshot: &PoolSnapshot, pool_id: PoolId) ->
             .tick_page_range
             .get(row)
             .is_some_and(|range| range.len > 0),
+        PoolKindTag::DiscreteBin => snapshot
+            .discrete_bin
+            .bin_page_range
+            .get(row)
+            .is_some_and(|range| range.len > 0),
         PoolKindTag::UniV2
         | PoolKindTag::AeroV2
         | PoolKindTag::Erc4626
-        | PoolKindTag::DiscreteBin
         | PoolKindTag::ProactivePmm
         | PoolKindTag::ShiftedCp => false,
     }
@@ -1032,6 +1049,11 @@ enum PreparedPoolQuoteInner<'a> {
         pool_id: PoolId,
         pool_kind: PoolKindTag,
         prepared: Box<PreparedEkuboQ128<'a>>,
+    },
+    DiscreteBin {
+        snapshot: &'a PoolSnapshot,
+        pool_id: PoolId,
+        prepared: Box<PreparedDiscreteBin<'a>>,
     },
     Fallback {
         snapshot: &'a PoolSnapshot,
@@ -1571,9 +1593,23 @@ impl<'a> PreparedPoolQuote<'a> {
                     estimated_gas: estimate_pool_gas(snapshot, pool_id, 0, GYRO_SWAP_GAS),
                 }
             }
+            PoolKindTag::DiscreteBin => {
+                let prepared = prepare_discrete_bin_quote(
+                    snapshot,
+                    override_state,
+                    pool_id,
+                    row,
+                    tokens,
+                    pair_direction(idx_in, idx_out)?,
+                )?;
+                PreparedPoolQuoteInner::DiscreteBin {
+                    snapshot,
+                    pool_id,
+                    prepared: Box::new(prepared),
+                }
+            }
             PoolKindTag::AeroV2
             | PoolKindTag::Erc4626
-            | PoolKindTag::DiscreteBin
             | PoolKindTag::ProactivePmm
             | PoolKindTag::ShiftedCp => PreparedPoolQuoteInner::Fallback {
                 snapshot,
@@ -1777,6 +1813,27 @@ impl<'a> PreparedPoolQuote<'a> {
                     ),
                 })
             }
+            PreparedPoolQuoteInner::DiscreteBin {
+                snapshot,
+                pool_id,
+                prepared,
+            } => {
+                let q = prepared.quote(amount_in)?;
+                Ok(SwapQuote {
+                    pool_id: *pool_id,
+                    pool_kind: PoolKindTag::DiscreteBin,
+                    amount_in: q.amount_in,
+                    amount_out: q.amount_out,
+                    fee_paid: q.fee_paid,
+                    crossed_ticks: q.crossed_bins,
+                    estimated_gas: estimate_pool_gas(
+                        snapshot,
+                        *pool_id,
+                        q.crossed_bins,
+                        q.estimated_gas,
+                    ),
+                })
+            }
             PreparedPoolQuoteInner::Fallback {
                 snapshot,
                 overlay,
@@ -1805,6 +1862,273 @@ impl<'a> PreparedPoolQuote<'a> {
             ),
         }
     }
+}
+
+fn merge_discrete_bin_sums_asc(
+    bin_ids: &[i32],
+    bins_x: &[u128],
+    bins_y: &[u128],
+    mods: &[(i32, u128, u128)],
+) -> (u128, u128) {
+    let mut sum_x = 0u128;
+    let mut sum_y = 0u128;
+    let mut m_idx = 0usize;
+    for ((&bid, &bx), &by) in bin_ids.iter().zip(bins_x.iter()).zip(bins_y.iter()) {
+        while let Some(&(mbid, _, _)) = mods.get(m_idx) {
+            if mbid < bid {
+                m_idx = m_idx.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let (rx, ry) = match mods.get(m_idx) {
+            Some(&(mbid, mx, my)) if mbid == bid => {
+                m_idx = m_idx.saturating_add(1);
+                (mx, my)
+            }
+            _ => (bx, by),
+        };
+        sum_x = sum_x.saturating_add(rx);
+        sum_y = sum_y.saturating_add(ry);
+    }
+    (sum_x, sum_y)
+}
+
+fn merge_discrete_bin_sums_desc(
+    bin_ids: &[i32],
+    bins_x: &[u128],
+    bins_y: &[u128],
+    mods: &[(i32, u128, u128)],
+) -> (u128, u128) {
+    let mut sum_x = 0u128;
+    let mut sum_y = 0u128;
+    let mut rem = mods.len();
+    for ((&bid, &bx), &by) in bin_ids.iter().zip(bins_x.iter()).zip(bins_y.iter()) {
+        while let Some(prev) = rem.checked_sub(1) {
+            let Some(&(mbid, _, _)) = mods.get(prev) else {
+                break;
+            };
+            if mbid < bid {
+                rem = prev;
+            } else {
+                break;
+            }
+        }
+        let (rx, ry) = match rem.checked_sub(1).and_then(|idx| mods.get(idx)) {
+            Some(&(mbid, mx, my)) if mbid == bid => {
+                rem = rem.saturating_sub(1);
+                (mx, my)
+            }
+            _ => (bx, by),
+        };
+        sum_x = sum_x.saturating_add(rx);
+        sum_y = sum_y.saturating_add(ry);
+    }
+    (sum_x, sum_y)
+}
+
+fn merge_discrete_bin_sums_unsorted(
+    bin_ids: &[i32],
+    bins_x: &[u128],
+    bins_y: &[u128],
+    mods: &[(i32, u128, u128)],
+) -> (u128, u128) {
+    let mut order: SmallVec<[(i32, usize); 32]> = SmallVec::with_capacity(mods.len());
+    for (idx, &(mbid, _, _)) in mods.iter().enumerate() {
+        order.push((mbid, idx));
+    }
+    order.sort_unstable();
+    order.dedup_by(|a, b| a.0 == b.0);
+    let mut sorted: SmallVec<[(i32, u128, u128); 32]> = SmallVec::with_capacity(order.len());
+    for (_, orig_idx) in order {
+        if let Some(&entry) = mods.get(orig_idx) {
+            sorted.push(entry);
+        }
+    }
+    merge_discrete_bin_sums_asc(bin_ids, bins_x, bins_y, &sorted)
+}
+
+struct DiscreteBinRowInputs<'a> {
+    view: DiscreteBinPoolView<'a>,
+    overlay: Option<&'a DiscreteBinOverlayState>,
+    timing: LiquidityBookTiming,
+    timestamp: u64,
+    fees: discrete_bin::BinProtocolFees,
+}
+
+fn extract_discrete_bin_view(
+    table: &DiscreteBinSoA,
+    row: usize,
+) -> Result<DiscreteBinPoolView<'_>, ProtocolError> {
+    let range = *table
+        .bin_page_range
+        .get(row)
+        .ok_or(ProtocolError::InvalidParameters(
+            "DiscreteBin bin_page_range missing",
+        ))?;
+    let (bin_ids, reserve_x, reserve_y) =
+        table
+            .bins
+            .page(range)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin bin page out of bounds",
+            ))?;
+    let id_reference = table.id_reference.get(row).copied();
+    let volatility_reference = table.volatility_reference.get(row).copied();
+    let max_volatility_accumulator = table.max_volatility_accumulator.get(row).copied();
+    Ok(DiscreteBinPoolView {
+        flavor: *table
+            .flavor
+            .get(row)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin flavor missing",
+            ))?,
+        active_id: *table
+            .active_id
+            .get(row)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin active_id missing",
+            ))?,
+        bin_step: *table
+            .bin_step
+            .get(row)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin bin_step missing",
+            ))?,
+        base_factor: *table
+            .base_factor
+            .get(row)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin base_factor missing",
+            ))?,
+        var_fee_ctl: *table
+            .var_fee_ctl
+            .get(row)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin var_fee_ctl missing",
+            ))?,
+        vol_accum: *table
+            .vol_accum
+            .get(row)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin vol_accum missing",
+            ))?,
+        fee_a_in_ppm: *table
+            .fee_a_in_ppm
+            .get(row)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin fee_a_in_ppm missing",
+            ))?,
+        fee_b_in_ppm: *table
+            .fee_b_in_ppm
+            .get(row)
+            .ok_or(ProtocolError::InvalidParameters(
+                "DiscreteBin fee_b_in_ppm missing",
+            ))?,
+        lb_volatility: (id_reference.is_some()
+            || volatility_reference.is_some()
+            || max_volatility_accumulator.is_some())
+        .then(|| discrete_bin::LiquidityBookVolatility {
+            id_reference: id_reference
+                .unwrap_or_else(|| table.active_id.get(row).copied().unwrap_or_default()),
+            volatility_reference: volatility_reference
+                .unwrap_or_else(|| table.vol_accum.get(row).copied().unwrap_or_default()),
+            max_volatility_accumulator: max_volatility_accumulator.unwrap_or(u32::MAX),
+        }),
+        bin_ids,
+        reserve_x,
+        reserve_y,
+    })
+}
+
+fn extract_discrete_bin_inputs<'a>(
+    snapshot: &'a PoolSnapshot,
+    override_state: Option<&'a OverlayPoolState>,
+    pool_id: PoolId,
+    row: usize,
+    tokens: &[TokenId],
+    direction: SwapDirection,
+) -> Result<DiscreteBinRowInputs<'a>, ProtocolError> {
+    let table = &snapshot.discrete_bin;
+    let view = extract_discrete_bin_view(table, row)?;
+    let overlay = match override_state {
+        Some(OverlayPoolState::DiscreteBin(st)) => Some(st.as_ref()),
+        _ => None,
+    };
+    let timing = LiquidityBookTiming {
+        filter_period: table.filter_period.get(row).copied().unwrap_or_default(),
+        decay_period: table.decay_period.get(row).copied().unwrap_or_default(),
+        reduction_factor: table.reduction_factor.get(row).copied().unwrap_or_default(),
+        time_of_last_update: table
+            .time_of_last_update
+            .get(row)
+            .copied()
+            .unwrap_or_default(),
+    };
+    let maverick_v2_decimals = if snapshot
+        .venue_meta(pool_id)
+        .is_some_and(|meta| meta.protocol_id == hpm_domain::ProtocolId::MaverickV2)
+    {
+        let [a, b] = tokens else {
+            return Err(ProtocolError::InvalidParameters(
+                "Maverick requires exactly two tokens",
+            ));
+        };
+        let decimals =
+            |token| {
+                snapshot.token_meta(token).map(|t| t.decimals).ok_or(
+                    ProtocolError::InvalidParameters("Maverick token decimals missing"),
+                )
+            };
+        Some([decimals(*a)?, decimals(*b)?])
+    } else {
+        None
+    };
+    Ok(DiscreteBinRowInputs {
+        view,
+        overlay,
+        timing,
+        timestamp: if table.time_of_last_update.get(row).is_some() {
+            snapshot.header.timestamp
+        } else {
+            0
+        },
+        fees: discrete_bin::BinProtocolFees {
+            maverick_v2_decimals,
+            protocol_fee_ppm: directional_fee_at(
+                direction,
+                row,
+                &table.protocol_fee_01_ppm,
+                &table.protocol_fee_10_ppm,
+            )
+            .unwrap_or_default(),
+            protocol_share_bps: table
+                .protocol_share_bps
+                .get(row)
+                .copied()
+                .unwrap_or_default(),
+        },
+    })
+}
+
+fn prepare_discrete_bin_quote<'a>(
+    snapshot: &'a PoolSnapshot,
+    override_state: Option<&'a OverlayPoolState>,
+    pool_id: PoolId,
+    row: usize,
+    tokens: &[TokenId],
+    direction: SwapDirection,
+) -> Result<PreparedDiscreteBin<'a>, ProtocolError> {
+    let inputs =
+        extract_discrete_bin_inputs(snapshot, override_state, pool_id, row, tokens, direction)?;
+    PreparedDiscreteBin::prepare(
+        &inputs.view,
+        inputs.overlay,
+        direction,
+        inputs.timing,
+        inputs.timestamp,
+        inputs.fees,
+    )
 }
 
 #[expect(
@@ -2886,118 +3210,22 @@ fn eval_pool_swap(
         }
         PoolKindTag::DiscreteBin => {
             let direction = pair_direction(idx_in, idx_out)?;
-            let range = *snapshot.discrete_bin.bin_page_range.get(row).ok_or(
-                ProtocolError::InvalidParameters("DiscreteBin bin_page_range missing"),
+            let inputs = extract_discrete_bin_inputs(
+                snapshot,
+                override_state,
+                pool_id,
+                row,
+                tokens,
+                direction,
             )?;
-            let (bin_ids, reserve_x, reserve_y) =
-                snapshot
-                    .discrete_bin
-                    .bins
-                    .page(range)
-                    .ok_or(ProtocolError::InvalidParameters(
-                        "DiscreteBin bin page out of bounds",
-                    ))?;
-            let bin_overlay = match override_state {
-                Some(OverlayPoolState::DiscreteBin(st)) => Some(st.as_ref()),
-                _ => None,
-            };
-            let table = &snapshot.discrete_bin;
-            let id_reference = table.id_reference.get(row).copied();
-            let volatility_reference = table.volatility_reference.get(row).copied();
-            let max_volatility_accumulator = table.max_volatility_accumulator.get(row).copied();
-            let view = DiscreteBinPoolView {
-                flavor: *snapshot.discrete_bin.flavor.get(row).ok_or(
-                    ProtocolError::InvalidParameters("DiscreteBin flavor missing"),
-                )?,
-                active_id: *snapshot.discrete_bin.active_id.get(row).ok_or(
-                    ProtocolError::InvalidParameters("DiscreteBin active_id missing"),
-                )?,
-                bin_step: *snapshot.discrete_bin.bin_step.get(row).ok_or(
-                    ProtocolError::InvalidParameters("DiscreteBin bin_step missing"),
-                )?,
-                base_factor: *snapshot.discrete_bin.base_factor.get(row).ok_or(
-                    ProtocolError::InvalidParameters("DiscreteBin base_factor missing"),
-                )?,
-                var_fee_ctl: *snapshot.discrete_bin.var_fee_ctl.get(row).ok_or(
-                    ProtocolError::InvalidParameters("DiscreteBin var_fee_ctl missing"),
-                )?,
-                vol_accum: *snapshot.discrete_bin.vol_accum.get(row).ok_or(
-                    ProtocolError::InvalidParameters("DiscreteBin vol_accum missing"),
-                )?,
-                fee_a_in_ppm: *snapshot.discrete_bin.fee_a_in_ppm.get(row).ok_or(
-                    ProtocolError::InvalidParameters("DiscreteBin fee_a_in_ppm missing"),
-                )?,
-                fee_b_in_ppm: *snapshot.discrete_bin.fee_b_in_ppm.get(row).ok_or(
-                    ProtocolError::InvalidParameters("DiscreteBin fee_b_in_ppm missing"),
-                )?,
-                lb_volatility: (id_reference.is_some()
-                    || volatility_reference.is_some()
-                    || max_volatility_accumulator.is_some())
-                .then(|| discrete_bin::LiquidityBookVolatility {
-                    id_reference: id_reference
-                        .unwrap_or_else(|| table.active_id.get(row).copied().unwrap_or_default()),
-                    volatility_reference: volatility_reference
-                        .unwrap_or_else(|| table.vol_accum.get(row).copied().unwrap_or_default()),
-                    max_volatility_accumulator: max_volatility_accumulator.unwrap_or(u32::MAX),
-                }),
-                bin_ids,
-                reserve_x,
-                reserve_y,
-            };
-            let timing = LiquidityBookTiming {
-                filter_period: table.filter_period.get(row).copied().unwrap_or_default(),
-                decay_period: table.decay_period.get(row).copied().unwrap_or_default(),
-                reduction_factor: table.reduction_factor.get(row).copied().unwrap_or_default(),
-                time_of_last_update: table
-                    .time_of_last_update
-                    .get(row)
-                    .copied()
-                    .unwrap_or_default(),
-            };
-            let maverick_v2_decimals = if snapshot
-                .venue_meta(pool_id)
-                .is_some_and(|meta| meta.protocol_id == hpm_domain::ProtocolId::MaverickV2)
-            {
-                let [a, b] = tokens else {
-                    return Err(ProtocolError::InvalidParameters(
-                        "Maverick requires exactly two tokens",
-                    ));
-                };
-                let decimals = |token| {
-                    snapshot.token_meta(token).map(|t| t.decimals).ok_or(
-                        ProtocolError::InvalidParameters("Maverick token decimals missing"),
-                    )
-                };
-                Some([decimals(*a)?, decimals(*b)?])
-            } else {
-                None
-            };
             let q = quote_discrete_bin_with_fees_mode(
-                &view,
-                bin_overlay,
+                &inputs.view,
+                inputs.overlay,
                 direction,
                 amount_in,
-                timing,
-                if table.time_of_last_update.get(row).is_some() {
-                    snapshot.header.timestamp
-                } else {
-                    0
-                },
-                discrete_bin::BinProtocolFees {
-                    maverick_v2_decimals,
-                    protocol_fee_ppm: directional_fee_at(
-                        direction,
-                        row,
-                        &table.protocol_fee_01_ppm,
-                        &table.protocol_fee_10_ppm,
-                    )
-                    .unwrap_or_default(),
-                    protocol_share_bps: table
-                        .protocol_share_bps
-                        .get(row)
-                        .copied()
-                        .unwrap_or_default(),
-                },
+                inputs.timing,
+                inputs.timestamp,
+                inputs.fees,
                 options.post_state.discrete_bin_post_state(),
             )?;
             Ok((
@@ -5622,5 +5850,164 @@ mod prepared_quote_parity_tests {
                 }
             }
         }
+    }
+
+    fn build_discrete_bin_test_snapshot() -> (PoolSnapshot, PoolId, TokenId, TokenId) {
+        use super::discrete_bin;
+        use hpm_domain::{BlockRef, Chain};
+        use hpm_pool_state::{B256Bytes, BinFlavor};
+
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::EthereumMainnet,
+            number: 22_000_000,
+            hash: B256::repeat_byte(0x44),
+            timestamp: 1_750_000_120,
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+        });
+        let (t0, t1) = (TokenId(0), TokenId(1));
+        let tokens = [0x11u8, 0x22u8]
+            .into_iter()
+            .map(|b| TokenMeta {
+                address: AddressBytes::from(Address::repeat_byte(b)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 0,
+            })
+            .collect();
+        let csr = PoolGraphCsr::build(
+            2,
+            &[&[t0, t1]],
+            vec![PoolLocator {
+                protocol_tag: PoolKindTag::DiscreteBin,
+                row_index: 0,
+                flags: PoolFlags::new(0),
+            }],
+        )
+        .unwrap();
+        let bitmaps = PoolBitmaps::from_csr(&csr);
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        let pid = PoolId(0);
+        let active_id = discrete_bin::LB_ID_OFFSET;
+        snap.discrete_bin.pool_ids.push(pid);
+        snap.discrete_bin
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0x33)));
+        snap.discrete_bin
+            .pool_key_id
+            .push(B256Bytes::from(B256::ZERO));
+        snap.discrete_bin.flavor.push(BinFlavor::LiquidityBook);
+        snap.discrete_bin.active_id.push(active_id);
+        snap.discrete_bin.bin_step.push(20);
+        snap.discrete_bin.base_factor.push(5_000);
+        snap.discrete_bin.var_fee_ctl.push(40_000);
+        snap.discrete_bin.vol_accum.push(0);
+        snap.discrete_bin.fee_a_in_ppm.push(0);
+        snap.discrete_bin.fee_b_in_ppm.push(0);
+        snap.discrete_bin
+            .bin_page_range
+            .push(RangeU32 { start: 0, len: 41 });
+        for d in -20i32..=20i32 {
+            snap.discrete_bin.bins.bin_id.push(active_id + d);
+            snap.discrete_bin.bins.reserve_x.push(if d >= 0 {
+                25_000_000_000_000_000_000
+            } else {
+                0
+            });
+            snap.discrete_bin.bins.reserve_y.push(if d <= 0 {
+                25_000_000_000_000_000_000
+            } else {
+                0
+            });
+        }
+        (snap, pid, t0, t1)
+    }
+
+    #[test]
+    fn discrete_bin_prepared_and_overlay_reserve_sums_exact_parity() {
+        use super::{PoolOverlay, benefits_from_prepared_quote};
+
+        let (snap, pid, t0, t1) = build_discrete_bin_test_snapshot();
+        assert!(benefits_from_prepared_quote(&snap, pid));
+
+        let probes = [
+            U256::ZERO,
+            U256::from(10u64) * WAD,
+            U256::from(250u64) * WAD,
+            U256::from(100u64) * WAD,
+            U256::from(5_000u64) * WAD,
+        ];
+        assert_parity_across_amounts(&snap, pid, t0, t1, &probes);
+        assert_parity_across_amounts(&snap, pid, t1, t0, &probes);
+
+        let mut ov_desc = PoolOverlay::for_execution(&snap);
+        ov_desc
+            .apply_swap(pid, t0, t1, U256::from(180u64) * WAD)
+            .unwrap();
+        let mut ref_desc = snap.clone();
+        apply_pool_swap(&mut ref_desc, pid, t0, t1, U256::from(180u64) * WAD).unwrap();
+        assert_eq!(
+            ov_desc.discrete_bin_reserve_sums(pid, 0),
+            PoolOverlay::for_execution(&ref_desc).discrete_bin_reserve_sums(pid, 0),
+        );
+
+        let mut ov_asc = PoolOverlay::for_execution(&snap);
+        ov_asc
+            .apply_swap(pid, t1, t0, U256::from(180u64) * WAD)
+            .unwrap();
+        let mut ref_asc = snap.clone();
+        apply_pool_swap(&mut ref_asc, pid, t1, t0, U256::from(180u64) * WAD).unwrap();
+        assert_eq!(
+            ov_asc.discrete_bin_reserve_sums(pid, 0),
+            PoolOverlay::for_execution(&ref_asc).discrete_bin_reserve_sums(pid, 0),
+        );
+
+        ov_desc
+            .apply_swap(pid, t1, t0, U256::from(90u64) * WAD)
+            .unwrap();
+        apply_pool_swap(&mut ref_desc, pid, t1, t0, U256::from(90u64) * WAD).unwrap();
+        assert_eq!(
+            ov_desc.discrete_bin_reserve_sums(pid, 0),
+            PoolOverlay::for_execution(&ref_desc).discrete_bin_reserve_sums(pid, 0),
+        );
+    }
+
+    #[test]
+    fn discrete_bin_merge_helpers_exact_with_dups_and_saturation() {
+        use super::{
+            merge_discrete_bin_sums_asc, merge_discrete_bin_sums_desc,
+            merge_discrete_bin_sums_unsorted,
+        };
+        let bids = [10i32, 20, 30, 40];
+        let bx = [u128::MAX - 5, 10, 20, 30];
+        let by = [1u128, 2, 3, 4];
+        let mods_unsorted = [(30, 100u128, 200u128), (10, 5, 9), (30, 999, 999)];
+        let ref_naive = |mods: &[(i32, u128, u128)]| -> (u128, u128) {
+            let (mut sx, mut sy) = (0u128, 0u128);
+            for ((&bid, &x), &y) in bids.iter().zip(bx.iter()).zip(by.iter()) {
+                let (rx, ry) = mods
+                    .iter()
+                    .find(|&&(mbid, _, _)| mbid == bid)
+                    .map_or((x, y), |&(_, mx, my)| (mx, my));
+                sx = sx.saturating_add(rx);
+                sy = sy.saturating_add(ry);
+            }
+            (sx, sy)
+        };
+        assert_eq!(
+            merge_discrete_bin_sums_unsorted(&bids, &bx, &by, &mods_unsorted),
+            ref_naive(&mods_unsorted),
+        );
+        let mods_asc = [(10, 5u128, 9u128), (30, 100, 200)];
+        assert_eq!(
+            merge_discrete_bin_sums_asc(&bids, &bx, &by, &mods_asc),
+            ref_naive(&mods_asc),
+        );
+        let mods_desc = [(30, 100u128, 200u128), (10, 5, 9)];
+        assert_eq!(
+            merge_discrete_bin_sums_desc(&bids, &bx, &by, &mods_desc),
+            ref_naive(&mods_desc),
+        );
     }
 }

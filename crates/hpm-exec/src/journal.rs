@@ -15,7 +15,10 @@ use hpm_bridge::{BoundarySubmissionClaim, CrossChainSagaStore};
 use hpm_domain::{BoundaryId, Chain, ExecutableId, ExecutionId, IntentId, SimulationCertificate};
 use hpm_execution_ir::LoweredBundle;
 use hpm_execution_ir::model::FeeCeiling;
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    TableError,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ExecError, FeeKind};
@@ -212,23 +215,11 @@ mod hex_or_byte_array {
     use serde::de::{self, SeqAccess, Visitor};
     use serde::{Deserializer, Serializer};
 
-    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
     pub(super) fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let mut out = Vec::with_capacity(bytes.len().saturating_mul(2).saturating_add(2));
-        out.extend_from_slice(b"0x");
-        for &byte in bytes {
-            let hi = usize::from(byte >> 4);
-            let lo = usize::from(byte & 0x0f);
-            if let (Some(&h), Some(&l)) = (HEX_LOWER.get(hi), HEX_LOWER.get(lo)) {
-                out.push(h);
-                out.push(l);
-            }
-        }
-        let encoded = String::from_utf8(out).map_err(serde::ser::Error::custom)?;
+        let encoded = alloy_primitives::hex::encode_prefixed(bytes);
         serializer.serialize_str(&encoded)
     }
 
@@ -253,7 +244,7 @@ mod hex_or_byte_array {
                     .strip_prefix("0x")
                     .or_else(|| value.strip_prefix("0X"))
                     .unwrap_or(value);
-                hex::decode(stripped).map_err(E::custom)
+                alloy_primitives::hex::decode(stripped).map_err(E::custom)
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
@@ -1617,7 +1608,7 @@ impl ExecutionJournal {
                         detail: Cow::Borrowed("journal entry not found"),
                     });
                 };
-                serde_json::from_slice(guard.value())
+                fast_json::decode_journal_entry(guard.value())
                     .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
             };
 
@@ -1633,7 +1624,7 @@ impl ExecutionJournal {
                         detail: Cow::Borrowed("matching nonce lease record missing"),
                     });
                 };
-                serde_json::from_slice(guard.value())
+                fast_json::decode_nonce_lease(guard.value())
                     .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
             };
 
@@ -1705,7 +1696,7 @@ impl ExecutionJournal {
         else {
             return Ok(None);
         };
-        let entry = serde_json::from_slice(guard.value())
+        let entry = fast_json::decode_journal_entry(guard.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
         Ok(Some(entry))
     }
@@ -1739,9 +1730,11 @@ impl ExecutionJournal {
                 .get(&key)
                 .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
             {
-                Some(guard) => Some(serde_json::from_slice(guard.value()).map_err(|e| {
-                    ExecError::JournalStorage(format!("corrupt journal entry: {e}"))
-                })?),
+                Some(guard) => {
+                    Some(fast_json::decode_journal_entry(guard.value()).map_err(|e| {
+                        ExecError::JournalStorage(format!("corrupt journal entry: {e}"))
+                    })?)
+                }
                 None => None,
             };
             out.push(entry);
@@ -1779,9 +1772,11 @@ impl ExecutionJournal {
                 .get(&key)
                 .map_err(|e| ExecError::JournalStorage(format!("journal get failed: {e}")))?
             {
-                Some(guard) => Some(serde_json::from_slice(guard.value()).map_err(|e| {
-                    ExecError::JournalStorage(format!("corrupt journal entry: {e}"))
-                })?),
+                Some(guard) => {
+                    Some(fast_json::decode_journal_entry(guard.value()).map_err(|e| {
+                        ExecError::JournalStorage(format!("corrupt journal entry: {e}"))
+                    })?)
+                }
                 None => None,
             };
             out.push(entry);
@@ -1814,7 +1809,7 @@ impl ExecutionJournal {
         else {
             return Ok(None);
         };
-        let rec = serde_json::from_slice(guard.value())
+        let rec = fast_json::decode_nonce_lease(guard.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?;
         Ok(Some(rec))
     }
@@ -1846,7 +1841,7 @@ impl ExecutionJournal {
             let (_k, v) = row.map_err(|e| {
                 ExecError::JournalStorage(format!("journal range entry failed: {e}"))
             })?;
-            let entry: JournalEntry = serde_json::from_slice(v.value())
+            let entry: JournalEntry = fast_json::decode_journal_entry(v.value())
                 .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
             if entry.execution_id == execution_id {
                 out.push(entry);
@@ -2110,7 +2105,8 @@ impl ExecutionJournal {
         let table = read_txn.open_table(EXECUTION_JOURNAL_TABLE).map_err(|e| {
             ExecError::JournalStorage(format!("open execution_journal failed: {e}"))
         })?;
-        let mut out = Vec::new();
+        let pending_cap = usize::try_from(pending_idx.len().unwrap_or(0)).unwrap_or(0);
+        let mut out = Vec::with_capacity(pending_cap);
         let iter = pending_idx.iter().map_err(|e| {
             ExecError::JournalStorage(format!("pending_journal_index iter failed: {e}"))
         })?;
@@ -2124,7 +2120,7 @@ impl ExecutionJournal {
             else {
                 continue;
             };
-            let entry: JournalEntry = serde_json::from_slice(v.value())
+            let entry: JournalEntry = fast_json::decode_journal_entry(v.value())
                 .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
             if entry.state.is_pending_reconciliation() {
                 out.push(entry);
@@ -2174,7 +2170,7 @@ impl ExecutionJournal {
                         detail: Cow::Borrowed("journal entry not found"),
                     });
                 };
-                serde_json::from_slice(guard.value())
+                fast_json::decode_journal_entry(guard.value())
                     .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
             };
 
@@ -2190,7 +2186,7 @@ impl ExecutionJournal {
                         detail: Cow::Borrowed("matching nonce lease record missing"),
                     });
                 };
-                serde_json::from_slice(guard.value())
+                fast_json::decode_nonce_lease(guard.value())
                     .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
             };
 
@@ -2360,7 +2356,7 @@ fn load_owned_entry_and_lease_in_txn(
                 detail: Cow::Borrowed("journal entry not found"),
             });
         };
-        serde_json::from_slice(guard.value())
+        fast_json::decode_journal_entry(guard.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
     };
 
@@ -2376,7 +2372,7 @@ fn load_owned_entry_and_lease_in_txn(
                 detail: Cow::Borrowed("matching nonce lease record missing"),
             });
         };
-        serde_json::from_slice(guard.value())
+        fast_json::decode_nonce_lease(guard.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
     };
 
@@ -2694,12 +2690,13 @@ fn migrate_v2_rows_and_backfill_pending_index(
     {
         let (key, value) =
             row.map_err(|e| ExecError::JournalStorage(format!("journal iter entry failed: {e}")))?;
-        let mut entry: JournalEntry = serde_json::from_slice(value.value()).map_err(|e| {
-            ExecError::JournalStorage(format!(
-                "corrupt journal entry during migration/backfill (key={}): {e}",
-                hex::encode(key.value())
-            ))
-        })?;
+        let mut entry: JournalEntry =
+            fast_json::decode_journal_entry(value.value()).map_err(|e| {
+                ExecError::JournalStorage(format!(
+                    "corrupt journal entry during migration/backfill (key={}): {e}",
+                    hex::encode(key.value())
+                ))
+            })?;
         if entry.state.is_pending_reconciliation() {
             pending_keys.push(*key.value());
         }
@@ -2749,7 +2746,7 @@ fn check_reserve_conflicts(
         .get(lease_key)
         .map_err(|e| ExecError::JournalStorage(format!("nonce_leases get failed: {e}")))?
     {
-        let existing: NonceLeaseRecord = serde_json::from_slice(existing_raw.value())
+        let existing: NonceLeaseRecord = fast_json::decode_nonce_lease(existing_raw.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease record: {e}")))?;
         if existing.status == LeaseStatus::Active
             && existing.execution_id == req.execution_id
@@ -2801,7 +2798,7 @@ fn check_same_execution_resume(
             detail: Cow::Borrowed("active lease exists without matching journal entry"),
         });
     };
-    let existing_entry: JournalEntry = serde_json::from_slice(existing_entry_raw.value())
+    let existing_entry: JournalEntry = fast_json::decode_journal_entry(existing_entry_raw.value())
         .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?;
     let identical_pending = existing_entry.state == TxJournalState::ReservedPendingBroadcast
         && existing_entry.schema_version >= CURRENT_JOURNAL_SCHEMA_VERSION
@@ -3027,7 +3024,7 @@ where
                 detail: Cow::Borrowed("journal entry not found"),
             });
         };
-        serde_json::from_slice(guard.value())
+        fast_json::decode_journal_entry(guard.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt journal entry: {e}")))?
     };
     let lease_key = encode_nonce_key(entry.chain, entry.sender, entry.nonce);
@@ -3042,7 +3039,7 @@ where
                 detail: Cow::Borrowed("matching nonce lease record missing"),
             });
         };
-        serde_json::from_slice(guard.value())
+        fast_json::decode_nonce_lease(guard.value())
             .map_err(|e| ExecError::JournalStorage(format!("corrupt nonce lease: {e}")))?
     };
     if lease.execution_id != entry.execution_id || lease.tx_index != entry.tx_index {
@@ -3196,6 +3193,499 @@ fn encode_nonce_key(chain: Chain, sender: Address, nonce: u64) -> [u8; 36] {
     sender_slice.copy_from_slice(sender.as_slice());
     nonce_slice.copy_from_slice(&nonce.to_be_bytes());
     key
+}
+
+/// Zero-DOM single-pass parser for canonical compact `serde_json::to_vec` encodings of
+/// [`JournalEntry`] and [`NonceLeaseRecord`], falling back seamlessly to `serde_json::from_slice`
+/// on any legacy v1/v2, pretty-printed, non-canonical, `PrivatePbsBundle`, or corrupt row.
+mod fast_json {
+    use alloy_primitives::{Address, B256, Bytes, U256};
+    use hpm_domain::{BoundaryId, Chain, ExecutionId, IntentId};
+    use hpm_execution_ir::model::FeeCeiling;
+
+    use super::{
+        AttemptKind, ExecutableRecord, JournalEntry, LeaseStatus, NonceLeaseRecord,
+        PersistedBoundaryClaimRef, ReceiptExecutionStatus, ReceiptLog, SubmissionRail,
+        SupersededAttempt, TxJournalState,
+    };
+
+    pub(super) fn decode_journal_entry(bytes: &[u8]) -> Result<JournalEntry, serde_json::Error> {
+        if let Some(entry) = try_decode_journal_entry(bytes) {
+            return Ok(entry);
+        }
+        serde_json::from_slice(bytes)
+    }
+
+    pub(super) fn decode_nonce_lease(bytes: &[u8]) -> Result<NonceLeaseRecord, serde_json::Error> {
+        if let Some(rec) = try_decode_nonce_lease(bytes) {
+            return Ok(rec);
+        }
+        serde_json::from_slice(bytes)
+    }
+
+    struct Cursor<'a>(&'a [u8]);
+
+    impl Cursor<'_> {
+        #[inline]
+        fn eat(&mut self, lit: &[u8]) -> Option<()> {
+            self.0 = self.0.strip_prefix(lit)?;
+            Some(())
+        }
+
+        #[inline]
+        fn eat_byte(&mut self, expected: u8) -> Option<()> {
+            let (&first, tail) = self.0.split_first()?;
+            if first == expected {
+                self.0 = tail;
+                Some(())
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        const fn peek(&self) -> Option<u8> {
+            self.0.first().copied()
+        }
+
+        #[inline]
+        fn read_u128(&mut self) -> Option<u128> {
+            let (&first, mut rest) = self.0.split_first()?;
+            if first == b'0' {
+                if rest.first().is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                self.0 = rest;
+                return Some(0);
+            }
+            if !matches!(first, b'1'..=b'9') {
+                return None;
+            }
+            let mut acc = u128::from(first.wrapping_sub(b'0'));
+            while let Some((&digit, tail)) = rest.split_first() {
+                if digit.is_ascii_digit() {
+                    acc = acc
+                        .checked_mul(10)?
+                        .checked_add(u128::from(digit.wrapping_sub(b'0')))?;
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            self.0 = rest;
+            Some(acc)
+        }
+
+        #[inline]
+        fn read_u64(&mut self) -> Option<u64> {
+            u64::try_from(self.read_u128()?).ok()
+        }
+
+        #[inline]
+        fn read_u32(&mut self) -> Option<u32> {
+            u32::try_from(self.read_u128()?).ok()
+        }
+
+        #[inline]
+        fn read_u16(&mut self) -> Option<u16> {
+            u16::try_from(self.read_u128()?).ok()
+        }
+
+        #[inline]
+        fn read_fixed_hex<const N: usize>(&mut self) -> Option<[u8; N]> {
+            self.eat(b"\"0x")?;
+            let (hex_part, after) = self.0.split_at_checked(N.saturating_mul(2))?;
+            let tail = after.strip_prefix(b"\"")?;
+            let mut buf = [0u8; N];
+            alloy_primitives::hex::decode_to_slice(hex_part, &mut buf).ok()?;
+            self.0 = tail;
+            Some(buf)
+        }
+
+        #[inline]
+        fn read_b256(&mut self) -> Option<B256> {
+            self.read_fixed_hex::<32>().map(B256::from)
+        }
+
+        #[inline]
+        fn read_address(&mut self) -> Option<Address> {
+            self.read_fixed_hex::<20>().map(Address::from)
+        }
+
+        #[inline]
+        fn read_hex_vec(&mut self) -> Option<Vec<u8>> {
+            self.eat(b"\"0x")?;
+            let end = self.0.iter().position(|&b| b == b'"')?;
+            if (end & 1) != 0 {
+                return None;
+            }
+            let (hex_part, after) = self.0.split_at_checked(end)?;
+            let tail = after.strip_prefix(b"\"")?;
+            let byte_len = end >> 1;
+            if byte_len == 0 {
+                self.0 = tail;
+                return Some(Vec::new());
+            }
+            let mut out = vec![0u8; byte_len];
+            alloy_primitives::hex::decode_to_slice(hex_part, &mut out).ok()?;
+            self.0 = tail;
+            Some(out)
+        }
+
+        #[inline]
+        fn read_hex_be<const N: usize>(&mut self) -> Option<[u8; N]> {
+            self.eat(b"\"0x")?;
+            let max_hex = N.saturating_mul(2);
+            let end = self.0.iter().position(|&b| b == b'"')?;
+            if end == 0 || end > max_hex || max_hex > 64 {
+                return None;
+            }
+            let (hex_part, after) = self.0.split_at_checked(end)?;
+            let tail = after.strip_prefix(b"\"")?;
+            let mut padded = [b'0'; 64];
+            let window = padded.get_mut(..max_hex)?;
+            let start = max_hex.saturating_sub(end);
+            window.get_mut(start..)?.copy_from_slice(hex_part);
+            let mut bytes = [0u8; N];
+            alloy_primitives::hex::decode_to_slice(window, &mut bytes).ok()?;
+            self.0 = tail;
+            Some(bytes)
+        }
+
+        #[inline]
+        fn read_enum<T: Copy>(&mut self, variants: &[(&[u8], T)]) -> Option<T> {
+            for &(lit, val) in variants {
+                if let Some(tail) = self.0.strip_prefix(lit) {
+                    self.0 = tail;
+                    return Some(val);
+                }
+            }
+            None
+        }
+
+        #[inline]
+        fn read_chain(&mut self) -> Option<Chain> {
+            self.read_enum(&[
+                (b"\"mainnet\"", Chain::EthereumMainnet),
+                (b"\"base\"", Chain::Base),
+                (b"\"optimism\"", Chain::Optimism),
+                (b"\"arbitrum\"", Chain::ArbitrumOne),
+            ])
+        }
+
+        #[inline]
+        fn read_lease_status(&mut self) -> Option<LeaseStatus> {
+            self.read_enum(&[
+                (b"\"active\"", LeaseStatus::Active),
+                (b"\"released_confirmed\"", LeaseStatus::ReleasedConfirmed),
+                (b"\"released_replaced\"", LeaseStatus::ReleasedReplaced),
+            ])
+        }
+
+        #[inline]
+        fn read_attempt_kind(&mut self) -> Option<AttemptKind> {
+            self.read_enum(&[
+                (b"\"submit\"", AttemptKind::Submit),
+                (b"\"reprice\"", AttemptKind::Reprice),
+                (b"\"cancel\"", AttemptKind::Cancel),
+            ])
+        }
+
+        #[inline]
+        fn read_receipt_status(&mut self) -> Option<ReceiptExecutionStatus> {
+            self.read_enum(&[
+                (b"\"succeeded\"", ReceiptExecutionStatus::Succeeded),
+                (b"\"reverted\"", ReceiptExecutionStatus::Reverted),
+            ])
+        }
+
+        fn read_array<T, F>(&mut self, mut parse_elem: F) -> Option<Vec<T>>
+        where
+            F: FnMut(&mut Self) -> Option<T>,
+        {
+            self.eat_byte(b'[')?;
+            if self.eat_byte(b']').is_some() {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::new();
+            loop {
+                out.push(parse_elem(self)?);
+                match self.peek()? {
+                    b',' => {
+                        self.eat_byte(b',')?;
+                    }
+                    b']' => {
+                        self.eat_byte(b']')?;
+                        return Some(out);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        fn read_superseded_attempt(&mut self) -> Option<SupersededAttempt> {
+            self.eat(b"{\"tx_hash\":")?;
+            let tx_hash = self.read_b256()?;
+            self.eat(b",\"kind\":")?;
+            let kind = self.read_attempt_kind()?;
+            self.eat(b",\"max_fee_per_gas\":")?;
+            let max_fee_per_gas = self.read_u128()?;
+            self.eat(b",\"max_priority_fee_per_gas\":")?;
+            let max_priority_fee_per_gas = self.read_u128()?;
+            self.eat_byte(b'}')?;
+            Some(SupersededAttempt {
+                tx_hash,
+                kind,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+            })
+        }
+
+        fn read_receipt_log(&mut self) -> Option<ReceiptLog> {
+            self.eat(b"{\"log_index\":")?;
+            let log_index = self.read_u64()?;
+            self.eat(b",\"address\":")?;
+            let address = self.read_address()?;
+            self.eat(b",\"topics\":")?;
+            let topics = self.read_array(Self::read_b256)?;
+            self.eat(b",\"data\":")?;
+            let data = Bytes::from(self.read_hex_vec()?);
+            self.eat_byte(b'}')?;
+            Some(ReceiptLog {
+                log_index,
+                address,
+                topics,
+                data,
+            })
+        }
+
+        fn read_boundary_claim_ref(&mut self) -> Option<PersistedBoundaryClaimRef> {
+            self.eat(b"{\"boundary_id\":")?;
+            let boundary_id = BoundaryId(self.read_u32()?);
+            self.eat(b",\"saga_id\":")?;
+            let saga_id = self.read_b256()?;
+            self.eat(b",\"claim_id\":")?;
+            let claim_id = self.read_b256()?;
+            self.eat(b",\"approval_expires_at_unix_secs\":")?;
+            let approval_expires_at_unix_secs = self.read_u64()?;
+            self.eat(b",\"approved_spend_amount\":")?;
+            let approved_spend_amount = U256::from_be_bytes(self.read_hex_be::<32>()?);
+            self.eat_byte(b'}')?;
+            Some(PersistedBoundaryClaimRef {
+                boundary_id,
+                saga_id,
+                claim_id,
+                approval_expires_at_unix_secs,
+                approved_spend_amount,
+            })
+        }
+
+        fn read_fee_ceiling(&mut self) -> Option<FeeCeiling> {
+            self.eat(b"{\"max_fee_per_gas\":")?;
+            let max_fee_per_gas = u128::from_be_bytes(self.read_hex_be::<16>()?);
+            self.eat(b",\"max_priority_fee_per_gas\":")?;
+            let max_priority_fee_per_gas = u128::from_be_bytes(self.read_hex_be::<16>()?);
+            self.eat_byte(b'}')?;
+            Some(FeeCeiling {
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+            })
+        }
+
+        fn read_state(&mut self) -> Option<TxJournalState> {
+            if self.eat(b"\"reserved_pending_broadcast\"").is_some() {
+                return Some(TxJournalState::ReservedPendingBroadcast);
+            }
+            if self.eat(b"{\"broadcasted\":{\"tx_hash\":").is_some() {
+                let tx_hash = self.read_b256()?;
+                self.eat(b"}}")?;
+                return Some(TxJournalState::Broadcasted { tx_hash });
+            }
+            if self.eat(b"{\"confirmed\":{\"tx_hash\":").is_some() {
+                let tx_hash = self.read_b256()?;
+                self.eat(b",\"block_hash\":")?;
+                let block_hash = self.read_b256()?;
+                self.eat(b",\"block_number\":")?;
+                let block_number = self.read_u64()?;
+                self.eat(b",\"execution_status\":")?;
+                let execution_status = self.read_receipt_status()?;
+                self.eat(b",\"logs\":")?;
+                let logs = self.read_array(Self::read_receipt_log)?;
+                self.eat(b"}}")?;
+                return Some(TxJournalState::Confirmed {
+                    tx_hash,
+                    block_hash,
+                    block_number,
+                    execution_status,
+                    logs,
+                });
+            }
+            if self.eat(b"{\"reorged\":{\"tx_hash\":").is_some() {
+                let tx_hash = self.read_b256()?;
+                self.eat(b",\"evicted_block_hash\":")?;
+                let evicted_block_hash = self.read_b256()?;
+                self.eat(b"}}")?;
+                return Some(TxJournalState::Reorged {
+                    tx_hash,
+                    evicted_block_hash,
+                });
+            }
+            if self.eat(b"{\"replaced\":{\"original_tx_hash\":").is_some() {
+                let original_tx_hash = self.read_b256()?;
+                self.eat(b",\"replacement_tx_hash\":")?;
+                let replacement_tx_hash = self.read_b256()?;
+                self.eat(b",\"replacement_max_fee_per_gas\":")?;
+                let replacement_max_fee_per_gas = self.read_u128()?;
+                self.eat(b"}}")?;
+                return Some(TxJournalState::Replaced {
+                    original_tx_hash,
+                    replacement_tx_hash,
+                    replacement_max_fee_per_gas,
+                });
+            }
+            None
+        }
+
+        fn read_executable(&mut self) -> Option<ExecutableRecord> {
+            self.eat(b"{\"intent_id\":")?;
+            let intent_id = IntentId(self.read_b256()?);
+            self.eat(b",\"step\":")?;
+            let step = self.read_u16()?;
+            self.eat(b",\"attempt\":")?;
+            let attempt = self.read_attempt_kind()?;
+            self.eat(b",\"superseded\":")?;
+            let superseded = self.read_array(Self::read_superseded_attempt)?;
+            self.eat_byte(b'}')?;
+            Some(ExecutableRecord {
+                intent_id,
+                step,
+                attempt,
+                superseded,
+            })
+        }
+    }
+
+    pub(super) fn try_decode_nonce_lease(bytes: &[u8]) -> Option<NonceLeaseRecord> {
+        let mut cur = Cursor(bytes);
+        cur.eat(b"{\"chain\":")?;
+        let chain = cur.read_chain()?;
+        cur.eat(b",\"sender\":")?;
+        let sender = cur.read_address()?;
+        cur.eat(b",\"nonce\":")?;
+        let nonce = cur.read_u64()?;
+        cur.eat(b",\"execution_id\":")?;
+        let execution_id = ExecutionId(cur.read_b256()?);
+        cur.eat(b",\"tx_index\":")?;
+        let tx_index = cur.read_u32()?;
+        cur.eat(b",\"tx_envelope_hash\":")?;
+        let tx_envelope_hash = cur.read_b256()?;
+        cur.eat(b",\"status\":")?;
+        let status = cur.read_lease_status()?;
+        cur.eat(b",\"leased_at_unix_secs\":")?;
+        let leased_at_unix_secs = cur.read_u64()?;
+        cur.eat_byte(b'}')?;
+        if !cur.0.is_empty() {
+            return None;
+        }
+        Some(NonceLeaseRecord {
+            chain,
+            sender,
+            nonce,
+            execution_id,
+            tx_index,
+            tx_envelope_hash,
+            status,
+            leased_at_unix_secs,
+        })
+    }
+
+    pub(super) fn try_decode_journal_entry(bytes: &[u8]) -> Option<JournalEntry> {
+        let mut cur = Cursor(bytes);
+        cur.eat(b"{\"schema_version\":")?;
+        let schema_version = cur.read_u32()?;
+        cur.eat(b",\"execution_id\":")?;
+        let execution_id = ExecutionId(cur.read_b256()?);
+        cur.eat(b",\"tx_index\":")?;
+        let tx_index = cur.read_u32()?;
+        cur.eat(b",\"total_bundle_txs\":")?;
+        let total_bundle_txs = cur.read_u32()?;
+        cur.eat(b",\"chain\":")?;
+        let chain = cur.read_chain()?;
+        cur.eat(b",\"sender\":")?;
+        let sender = cur.read_address()?;
+        cur.eat(b",\"nonce\":")?;
+        let nonce = cur.read_u64()?;
+        cur.eat(b",\"tx_envelope_hash\":")?;
+        let tx_envelope_hash = cur.read_b256()?;
+        cur.eat(b",\"raw_tx_digest\":")?;
+        let raw_tx_digest = cur.read_b256()?;
+        cur.eat(b",\"raw_eip2718\":")?;
+        let raw_eip2718 = cur.read_hex_vec()?;
+        cur.eat(b",\"bundle_expires_at_unix_secs\":")?;
+        let bundle_expires_at_unix_secs = cur.read_u64()?;
+        cur.eat(b",\"approval_expires_at_unix_secs\":")?;
+        let approval_expires_at_unix_secs = cur.read_u64()?;
+        cur.eat(b",\"wave\":")?;
+        let wave = cur.read_u16()?;
+        cur.eat(b",\"required_boundaries\":")?;
+        let required_boundaries = cur.read_array(|c| c.read_u32().map(BoundaryId))?;
+        cur.eat(b",\"boundary_claim_refs\":")?;
+        let boundary_claim_refs = cur.read_array(Cursor::read_boundary_claim_ref)?;
+        cur.eat(b",\"max_fee_per_gas\":")?;
+        let max_fee_per_gas = cur.read_u128()?;
+        cur.eat(b",\"max_priority_fee_per_gas\":")?;
+        let max_priority_fee_per_gas = cur.read_u128()?;
+        cur.eat(b",\"approved_fee_ceiling\":")?;
+        let approved_fee_ceiling = if cur.eat(b"null").is_some() {
+            None
+        } else {
+            Some(cur.read_fee_ceiling()?)
+        };
+        cur.eat(b",\"created_at_unix_secs\":")?;
+        let created_at_unix_secs = cur.read_u64()?;
+        cur.eat(b",\"updated_at_unix_secs\":")?;
+        let updated_at_unix_secs = cur.read_u64()?;
+        cur.eat(b",\"state\":")?;
+        let state = cur.read_state()?;
+        cur.eat(b",\"executable\":")?;
+        let executable = if cur.eat(b"null").is_some() {
+            None
+        } else {
+            Some(cur.read_executable()?)
+        };
+        cur.eat(b",\"superseded_attempts\":")?;
+        let superseded_attempts = cur.read_array(Cursor::read_superseded_attempt)?;
+        cur.eat(b",\"submission_rail\":{\"kind\":\"public_rpc\"}}")?;
+        if !cur.0.is_empty() {
+            return None;
+        }
+        Some(JournalEntry {
+            schema_version,
+            execution_id,
+            tx_index,
+            total_bundle_txs,
+            chain,
+            sender,
+            nonce,
+            tx_envelope_hash,
+            raw_tx_digest,
+            raw_eip2718,
+            bundle_expires_at_unix_secs,
+            approval_expires_at_unix_secs,
+            wave,
+            required_boundaries,
+            boundary_claim_refs,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            approved_fee_ceiling,
+            created_at_unix_secs,
+            updated_at_unix_secs,
+            state,
+            executable,
+            superseded_attempts,
+            submission_rail: SubmissionRail::PublicRpc,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -3983,5 +4473,299 @@ pub(crate) mod tests {
             updated.attempt_of(signed1.tx_hash()),
             Some(AttemptKind::Submit)
         );
+    }
+
+    #[test]
+    fn fast_json_nonce_lease_roundtrip_all_variants() {
+        let chains = [
+            Chain::EthereumMainnet,
+            Chain::Optimism,
+            Chain::Base,
+            Chain::ArbitrumOne,
+        ];
+        let statuses = [
+            LeaseStatus::Active,
+            LeaseStatus::ReleasedConfirmed,
+            LeaseStatus::ReleasedReplaced,
+        ];
+        for (idx, &chain) in chains.iter().enumerate() {
+            for &status in &statuses {
+                let lease = NonceLeaseRecord {
+                    chain,
+                    sender: address!("0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"),
+                    nonce: u64::try_from(idx)
+                        .unwrap_or(0)
+                        .saturating_mul(1_000_000_007),
+                    execution_id: ExecutionId(B256::repeat_byte(0x11)),
+                    tx_index: u32::try_from(idx).unwrap_or(0),
+                    tx_envelope_hash: B256::repeat_byte(0x22),
+                    status,
+                    leased_at_unix_secs: 1_796_300_000,
+                };
+                let raw = serde_json::to_vec(&lease).expect("serialize lease");
+                assert_eq!(
+                    fast_json::try_decode_nonce_lease(&raw),
+                    Some(lease),
+                    "fast path must handle canonical NonceLeaseRecord ({chain:?}, {status:?})"
+                );
+                assert_eq!(
+                    fast_json::decode_nonce_lease(&raw).expect("decode lease"),
+                    serde_json::from_slice::<NonceLeaseRecord>(&raw).expect("ref lease")
+                );
+            }
+        }
+    }
+
+    fn sample_journal_states() -> [TxJournalState; 6] {
+        [
+            TxJournalState::ReservedPendingBroadcast,
+            TxJournalState::Broadcasted {
+                tx_hash: B256::repeat_byte(0x44),
+            },
+            TxJournalState::Confirmed {
+                tx_hash: B256::repeat_byte(0x44),
+                block_hash: B256::repeat_byte(0x77),
+                block_number: 22_000_000,
+                execution_status: ReceiptExecutionStatus::Succeeded,
+                logs: vec![
+                    ReceiptLog {
+                        log_index: 0,
+                        address: address!("0x1111111111111111111111111111111111111111"),
+                        topics: vec![B256::repeat_byte(0xAA), B256::repeat_byte(0xBB)],
+                        data: bytes!("0xdeadbeef"),
+                    },
+                    ReceiptLog {
+                        log_index: 42,
+                        address: address!("0x2222222222222222222222222222222222222222"),
+                        topics: Vec::new(),
+                        data: Bytes::new(),
+                    },
+                ],
+            },
+            TxJournalState::Confirmed {
+                tx_hash: B256::repeat_byte(0x45),
+                block_hash: B256::repeat_byte(0x78),
+                block_number: 0,
+                execution_status: ReceiptExecutionStatus::Reverted,
+                logs: Vec::new(),
+            },
+            TxJournalState::Reorged {
+                tx_hash: B256::repeat_byte(0x46),
+                evicted_block_hash: B256::repeat_byte(0x99),
+            },
+            TxJournalState::Replaced {
+                original_tx_hash: B256::repeat_byte(0x47),
+                replacement_tx_hash: B256::repeat_byte(0x48),
+                replacement_max_fee_per_gas: u128::MAX,
+            },
+        ]
+    }
+
+    fn sample_boundary_claims(i: usize) -> Vec<PersistedBoundaryClaimRef> {
+        if (i & 1) == 0 {
+            return Vec::new();
+        }
+        vec![
+            PersistedBoundaryClaimRef {
+                boundary_id: BoundaryId(1),
+                saga_id: B256::repeat_byte(0x55),
+                claim_id: B256::repeat_byte(0x66),
+                approval_expires_at_unix_secs: 1_796_399_000,
+                approved_spend_amount: U256::ZERO,
+            },
+            PersistedBoundaryClaimRef {
+                boundary_id: BoundaryId(2),
+                saga_id: B256::repeat_byte(0x57),
+                claim_id: B256::repeat_byte(0x68),
+                approval_expires_at_unix_secs: u64::MAX,
+                approved_spend_amount: U256::MAX,
+            },
+            PersistedBoundaryClaimRef {
+                boundary_id: BoundaryId(3),
+                saga_id: B256::repeat_byte(0x59),
+                claim_id: B256::repeat_byte(0x6A),
+                approval_expires_at_unix_secs: 123,
+                approved_spend_amount: U256::from(0x0F_u64),
+            },
+        ]
+    }
+
+    fn sample_executable_record(i: usize) -> Option<ExecutableRecord> {
+        if (i & 1) == 0 {
+            return None;
+        }
+        Some(ExecutableRecord {
+            intent_id: IntentId(B256::repeat_byte(0x88)),
+            step: u16::try_from(i).unwrap_or(0),
+            attempt: match i.checked_rem(3).unwrap_or(0) {
+                0 => AttemptKind::Submit,
+                1 => AttemptKind::Reprice,
+                _ => AttemptKind::Cancel,
+            },
+            superseded: vec![SupersededAttempt {
+                tx_hash: B256::repeat_byte(0x91),
+                kind: AttemptKind::Submit,
+                max_fee_per_gas: 50_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+            }],
+        })
+    }
+
+    #[test]
+    fn fast_json_journal_entry_roundtrip_all_variants() {
+        let chains = [
+            Chain::EthereumMainnet,
+            Chain::Optimism,
+            Chain::Base,
+            Chain::ArbitrumOne,
+        ];
+        for (i, state) in sample_journal_states().iter().enumerate() {
+            let entry = JournalEntry {
+                schema_version: CURRENT_JOURNAL_SCHEMA_VERSION,
+                execution_id: ExecutionId(B256::repeat_byte(0x10)),
+                tx_index: u32::try_from(i).unwrap_or(0),
+                total_bundle_txs: 6,
+                chain: chains.get(i & 3).copied().unwrap_or(Chain::Base),
+                sender: address!("0x3333333333333333333333333333333333333333"),
+                nonce: if i == 0 { 0 } else { u64::MAX },
+                tx_envelope_hash: B256::repeat_byte(0x31),
+                raw_tx_digest: B256::repeat_byte(0x32),
+                raw_eip2718: if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![0x02, 0xf8, 0xaa, 0xbb, 0xcc]
+                },
+                bundle_expires_at_unix_secs: 1_796_400_000,
+                approval_expires_at_unix_secs: 0,
+                wave: if i == 0 { 0 } else { u16::MAX },
+                required_boundaries: if (i & 1) == 0 {
+                    Vec::new()
+                } else {
+                    vec![BoundaryId(0), BoundaryId(7), BoundaryId(u32::MAX)]
+                },
+                boundary_claim_refs: sample_boundary_claims(i),
+                max_fee_per_gas: if i == 0 { 0 } else { u128::MAX },
+                max_priority_fee_per_gas: 1_500_000_000,
+                approved_fee_ceiling: match i.checked_rem(3).unwrap_or(0) {
+                    0 => None,
+                    1 => Some(FeeCeiling {
+                        max_fee_per_gas: 0,
+                        max_priority_fee_per_gas: 0xF,
+                    }),
+                    _ => Some(FeeCeiling {
+                        max_fee_per_gas: u128::MAX,
+                        max_priority_fee_per_gas: 12_345_678_901_234,
+                    }),
+                },
+                created_at_unix_secs: 1_796_300_000,
+                updated_at_unix_secs: 1_796_300_010,
+                state: state.clone(),
+                executable: sample_executable_record(i),
+                superseded_attempts: vec![SupersededAttempt {
+                    tx_hash: B256::repeat_byte(0x92),
+                    kind: AttemptKind::Reprice,
+                    max_fee_per_gas: 75_000_000_000,
+                    max_priority_fee_per_gas: 2_000_000_000,
+                }],
+                submission_rail: SubmissionRail::PublicRpc,
+            };
+            let raw = serde_json::to_vec(&entry).expect("serialize canonical entry");
+            assert_eq!(
+                fast_json::try_decode_journal_entry(&raw),
+                Some(entry.clone()),
+                "fast path must handle canonical JournalEntry variant {i}"
+            );
+            assert_eq!(
+                fast_json::decode_journal_entry(&raw).expect("decode canonical entry"),
+                entry
+            );
+
+            let pretty = serde_json::to_vec_pretty(&entry).expect("pretty");
+            assert!(fast_json::try_decode_journal_entry(&pretty).is_none());
+            assert_eq!(
+                fast_json::decode_journal_entry(&pretty).expect("decode pretty"),
+                entry
+            );
+
+            let mut pbs = entry;
+            pbs.submission_rail = SubmissionRail::PrivatePbsBundle {
+                conditioning: PbsBundleConditioning::AtomicBackrun,
+                threat_tx_raw: Some(vec![0x02, 0xaa]),
+                target_block: 25_000_001,
+                replacement_uuid: Some([0x33u8; 16]),
+                intent_expires_at_unix: 1_796_400_500,
+            };
+            let pbs_raw = serde_json::to_vec(&pbs).expect("serialize pbs");
+            assert!(fast_json::try_decode_journal_entry(&pbs_raw).is_none());
+            assert_eq!(
+                fast_json::decode_journal_entry(&pbs_raw).expect("decode pbs"),
+                pbs
+            );
+        }
+    }
+
+    #[test]
+    fn fast_json_mutated_and_legacy_rows_match_serde_parity() {
+        let sample = JournalEntry {
+            schema_version: CURRENT_JOURNAL_SCHEMA_VERSION,
+            execution_id: ExecutionId(B256::repeat_byte(0x11)),
+            tx_index: 0,
+            total_bundle_txs: 1,
+            chain: Chain::ArbitrumOne,
+            sender: address!("0x2222222222222222222222222222222222222222"),
+            nonce: 7,
+            tx_envelope_hash: B256::repeat_byte(0x33),
+            raw_tx_digest: B256::repeat_byte(0x44),
+            raw_eip2718: vec![0x02, 0x01],
+            bundle_expires_at_unix_secs: 100,
+            approval_expires_at_unix_secs: 100,
+            wave: 0,
+            required_boundaries: Vec::new(),
+            boundary_claim_refs: Vec::new(),
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 10,
+            approved_fee_ceiling: Some(FeeCeiling {
+                max_fee_per_gas: 200,
+                max_priority_fee_per_gas: 20,
+            }),
+            created_at_unix_secs: 50,
+            updated_at_unix_secs: 50,
+            state: TxJournalState::ReservedPendingBroadcast,
+            executable: None,
+            superseded_attempts: Vec::new(),
+            submission_rail: SubmissionRail::PublicRpc,
+        };
+        let valid_str = serde_json::to_string(&sample).expect("to_string");
+        let mutated_cases = [
+            valid_str.replace("\"tx_index\":0", "\"tx_index\":00"),
+            valid_str.replace("\"raw_eip2718\":\"0x0201\"", "\"raw_eip2718\":\"0x021\""),
+            valid_str.replace("\"raw_eip2718\":\"0x0201\"", "\"raw_eip2718\":[2,1]"),
+            format!("{valid_str} "),
+            format!("{valid_str}x"),
+            valid_str.replace(
+                "\"max_fee_per_gas\":\"0xc8\"",
+                "\"max_fee_per_gas\":\"0x100000000000000000000000000000000\"",
+            ),
+            valid_str.replace(
+                "\"max_priority_fee_per_gas\":\"0x14\"}",
+                "\"max_priority_fee_per_gas\":\"0x14\",\"extra\":1}",
+            ),
+            valid_str
+                .get(..valid_str.len().saturating_sub(5))
+                .unwrap_or("")
+                .to_owned(),
+        ];
+        for (case_idx, raw) in mutated_cases.iter().enumerate() {
+            let fast_res = fast_json::decode_journal_entry(raw.as_bytes());
+            let ref_res: Result<JournalEntry, _> = serde_json::from_slice(raw.as_bytes());
+            assert_eq!(
+                fast_res.is_ok(),
+                ref_res.is_ok(),
+                "Ok/Err parity mismatch on mutated case {case_idx}: {raw}"
+            );
+            if let (Ok(f_val), Ok(r_val)) = (fast_res, ref_res) {
+                assert_eq!(f_val, r_val, "value mismatch on mutated case {case_idx}");
+            }
+        }
     }
 }

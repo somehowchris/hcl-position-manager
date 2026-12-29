@@ -3,9 +3,12 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+
+use parking_lot::{Condvar, Mutex};
 
 mod certificate;
 mod execute;
@@ -286,6 +289,337 @@ fn available_sim_parallelism() -> usize {
 /// oversubscribe host cores.
 pub(crate) const DEFAULT_SIM_CPU_WORKERS: usize = 8;
 
+const PERSISTENT_SIM_WORKERS: usize = DEFAULT_SIM_CPU_WORKERS.saturating_sub(1);
+
+struct OwnedBatchItem {
+    bundle: LoweredBundle,
+    req_idx: usize,
+    balance_range: Option<Range<usize>>,
+}
+
+enum BatchRequests {
+    Single(Box<SimulationRequest<'static>>),
+    Multi(Vec<SimulationRequest<'static>>),
+}
+
+impl BatchRequests {
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&SimulationRequest<'static>> {
+        match self {
+            Self::Single(req) => Some(req.as_ref()),
+            Self::Multi(reqs) => reqs.get(idx),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct CachePaddedAtomicUsize(AtomicUsize);
+
+struct BatchSharedJob {
+    simulator: Simulator,
+    caches: BatchSimCaches,
+    reqs: BatchRequests,
+    access_list_mode: AccessListMode,
+    remote_items: Vec<OwnedBatchItem>,
+    panicked: AtomicBool,
+    results: Vec<Mutex<Option<Result<SimulationOutput, SimError>>>>,
+    next_idx: CachePaddedAtomicUsize,
+    remaining_items: CachePaddedAtomicUsize,
+    done_mu: Mutex<bool>,
+    done_cvar: Condvar,
+    worker_panic: Mutex<Option<std::thread::Result<()>>>,
+}
+
+impl BatchSharedJob {
+    fn new(
+        simulator: Simulator,
+        caches: BatchSimCaches,
+        reqs: BatchRequests,
+        access_list_mode: AccessListMode,
+        remote_items: Vec<OwnedBatchItem>,
+    ) -> Self {
+        let item_count = remote_items.len();
+        let mut results = Vec::with_capacity(item_count);
+        for _ in 0..item_count {
+            results.push(Mutex::new(None));
+        }
+        Self {
+            simulator,
+            caches,
+            reqs,
+            access_list_mode,
+            remote_items,
+            panicked: AtomicBool::new(false),
+            results,
+            next_idx: CachePaddedAtomicUsize(AtomicUsize::new(0)),
+            remaining_items: CachePaddedAtomicUsize(AtomicUsize::new(item_count)),
+            done_mu: Mutex::new(false),
+            done_cvar: Condvar::new(),
+            worker_panic: Mutex::new(None),
+        }
+    }
+
+    fn signal_done(&self) {
+        let mut done = self.done_mu.lock();
+        *done = true;
+        self.done_cvar.notify_one();
+    }
+
+    fn run_stealing_loop(&self, lease: &mut Option<PooledWorkerLease>) {
+        loop {
+            if self.panicked.load(Ordering::Acquire) {
+                break;
+            }
+            let idx = self.next_idx.0.fetch_add(1, Ordering::AcqRel);
+            let Some(item) = self.remote_items.get(idx) else {
+                break;
+            };
+            let active_lease = lease
+                .get_or_insert_with(|| PooledWorkerLease::acquire_pooled(&self.simulator.backend));
+            let res = self.reqs.get(item.req_idx).map_or_else(
+                || {
+                    Err(SimError::EvmExecutionError(
+                        "missing deduplicated simulation request".to_owned(),
+                    ))
+                },
+                |req| {
+                    self.simulator.simulate_with_lease(
+                        active_lease,
+                        &item.bundle,
+                        req,
+                        item.balance_range.as_ref(),
+                        self.access_list_mode,
+                        Some(&self.caches),
+                    )
+                },
+            );
+            if let Some(slot) = self.results.get(idx) {
+                *slot.lock() = Some(res);
+            }
+            if self.remaining_items.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.signal_done();
+            }
+        }
+    }
+
+    fn record_worker_panic(&self, outcome: std::thread::Result<()>) {
+        if outcome.is_err() {
+            let mut guard = self.worker_panic.lock();
+            if guard.is_none() {
+                *guard = Some(outcome);
+            }
+            drop(guard);
+            self.panicked.store(true, Ordering::Release);
+            self.signal_done();
+        }
+    }
+
+    #[inline]
+    fn is_done(&self) -> bool {
+        self.remaining_items.0.load(Ordering::Acquire) == 0 || self.panicked.load(Ordering::Acquire)
+    }
+
+    fn wait_items(&self) {
+        for _ in 0..256u32 {
+            if self.is_done() {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        if self.is_done() {
+            return;
+        }
+        let mut done = self.done_mu.lock();
+        while !*done {
+            self.done_cvar.wait(&mut done);
+        }
+    }
+}
+
+#[repr(align(64))]
+struct WorkerMailbox {
+    busy: AtomicBool,
+    pending: Mutex<(VecDeque<Arc<BatchSharedJob>>, bool)>,
+    wake: Condvar,
+}
+
+impl WorkerMailbox {
+    const fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            pending: Mutex::new((VecDeque::new(), false)),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn push_and_wake(&self, job: Arc<BatchSharedJob>) {
+        let should_wake = {
+            let mut state = self.pending.lock();
+            // Prune any already-finished jobs left from prior bursts before pushing.
+            while let Some(front) = state.0.front() {
+                if front.is_done() {
+                    let _ = state.0.pop_front();
+                } else {
+                    break;
+                }
+            }
+            state.0.push_back(job);
+            state.1
+        };
+        if should_wake {
+            self.wake.notify_one();
+        }
+    }
+}
+
+fn run_persistent_worker_loop(mailbox: &WorkerMailbox) {
+    loop {
+        let job = {
+            let mut state = mailbox.pending.lock();
+            loop {
+                if let Some(job) = state.0.pop_front() {
+                    if job.is_done() {
+                        continue;
+                    }
+                    state.1 = false;
+                    break job;
+                }
+                mailbox.busy.store(false, Ordering::Release);
+                state.1 = true;
+                mailbox.wake.wait(&mut state);
+                state.1 = false;
+            }
+        };
+        mailbox.busy.store(true, Ordering::Release);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lease: Option<PooledWorkerLease> = None;
+            job.run_stealing_loop(&mut lease);
+        }));
+        if outcome.is_err() {
+            job.record_worker_panic(outcome);
+        }
+        mailbox.busy.store(false, Ordering::Release);
+    }
+}
+
+struct PersistentSimWorkerPool {
+    mailboxes: Vec<Arc<WorkerMailbox>>,
+}
+
+impl PersistentSimWorkerPool {
+    fn init() -> Self {
+        let target_workers = available_sim_parallelism()
+            .saturating_sub(1)
+            .min(PERSISTENT_SIM_WORKERS);
+        let mut mailboxes = Vec::with_capacity(target_workers);
+        for idx in 0..target_workers {
+            let mailbox = Arc::new(WorkerMailbox::new());
+            let worker_mailbox = Arc::clone(&mailbox);
+            if std::thread::Builder::new()
+                .name(format!("hpm-sim-worker-{idx}"))
+                .spawn(move || run_persistent_worker_loop(&worker_mailbox))
+                .is_ok()
+            {
+                mailboxes.push(mailbox);
+            }
+        }
+        Self { mailboxes }
+    }
+
+    #[inline]
+    const fn worker_count(&self) -> usize {
+        self.mailboxes.len()
+    }
+
+    fn submit(&self, job: &Arc<BatchSharedJob>, requested_workers: usize) {
+        let wake_n = requested_workers.min(self.mailboxes.len());
+        if wake_n == 0 {
+            return;
+        }
+        let mut dispatched = 0usize;
+        let mut picked = [false; PERSISTENT_SIM_WORKERS];
+        // Pass 1: prefer workers that are currently idle.
+        for (idx, mailbox) in self.mailboxes.iter().enumerate() {
+            if dispatched >= wake_n {
+                break;
+            }
+            if !mailbox.busy.load(Ordering::Acquire) {
+                mailbox.push_and_wake(Arc::clone(job));
+                if let Some(flag) = picked.get_mut(idx) {
+                    *flag = true;
+                }
+                dispatched = dispatched.saturating_add(1);
+            }
+        }
+        // Pass 2: if a worker just completed the prior batch and hasn't cleared `busy` yet,
+        // queue directly into its independent mailbox so it picks up this batch without sleeping.
+        if dispatched < wake_n {
+            for (idx, mailbox) in self.mailboxes.iter().enumerate() {
+                if dispatched >= wake_n {
+                    break;
+                }
+                if !picked.get(idx).copied().unwrap_or(true) {
+                    mailbox.push_and_wake(Arc::clone(job));
+                    dispatched = dispatched.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+static PERSISTENT_SIM_WORKER_POOL: OnceLock<PersistentSimWorkerPool> = OnceLock::new();
+
+fn persistent_sim_worker_pool() -> &'static PersistentSimWorkerPool {
+    PERSISTENT_SIM_WORKER_POOL.get_or_init(PersistentSimWorkerPool::init)
+}
+
+fn build_remote_owned_batch(
+    remote_slice: &[(
+        &LoweredBundle,
+        &SimulationRequest<'_>,
+        Option<&Range<usize>>,
+    )],
+) -> Option<(BatchRequests, Vec<OwnedBatchItem>)> {
+    let (_, first_req, _) = *remote_slice.first()?;
+    let all_same_req = remote_slice
+        .iter()
+        .all(|&(_, req, _)| core::ptr::eq(req, first_req));
+
+    let mut ptrs: Vec<usize> = Vec::new();
+    let mut owned_multi: Vec<SimulationRequest<'static>> = Vec::new();
+    let single_req = if all_same_req {
+        Some(Box::new(first_req.clone_without_registry()?))
+    } else {
+        None
+    };
+
+    let mut items = Vec::with_capacity(remote_slice.len());
+    for &(bundle, req, range) in remote_slice {
+        let req_idx = if all_same_req {
+            0
+        } else {
+            let ptr_addr = core::ptr::from_ref(req).addr();
+            if let Some(pos) = ptrs.iter().position(|&p| p == ptr_addr) {
+                pos
+            } else {
+                let cloned = req.clone_without_registry()?;
+                let idx = owned_multi.len();
+                ptrs.push(ptr_addr);
+                owned_multi.push(cloned);
+                idx
+            }
+        };
+        items.push(OwnedBatchItem {
+            bundle: bundle.clone(),
+            req_idx,
+            balance_range: range.map(|r| r.start..r.end),
+        });
+    }
+
+    let reqs = single_req.map_or_else(|| BatchRequests::Multi(owned_multi), BatchRequests::Single);
+    Some((reqs, items))
+}
+
 static ACTIVE_EXTRA_SIM_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII lease releasing process-wide simulation worker slots on drop.
@@ -394,6 +728,18 @@ impl Simulator {
     pub const fn with_decode_events_mode(mut self, mode: DecodeEventsMode) -> Self {
         self.decode_events_mode = mode;
         self
+    }
+
+    /// Returns a lightweight `Arc`-shared handle to this [`Simulator`] without deep copying.
+    #[inline]
+    fn share(&self) -> Self {
+        Self {
+            backend: self.backend.share(),
+            gas_quote: self.gas_quote,
+            memory_limit_bytes: self.memory_limit_bytes,
+            access_list_mode: self.access_list_mode,
+            decode_events_mode: self.decode_events_mode,
+        }
     }
 
     /// Borrows the underlying [`SimBackendDb`].
@@ -518,7 +864,9 @@ impl Simulator {
     }
 
     /// Simulates a batch of candidate bundles, returning outputs in exact input order while
-    /// executing multi-candidate batches deterministically across `std::thread::scope` workers.
+    /// executing multi-candidate batches deterministically across the bounded persistent warm
+    /// worker pool (falling back to `std::thread::scope` when a borrowed `ContractRegistry` is
+    /// supplied).
     ///
     /// # Errors
     ///
@@ -549,7 +897,6 @@ impl Simulator {
                 .collect()
         } else {
             self.prefetch_batch_if_fork_db(&items)?;
-            let caches = BatchSimCaches::new();
             let desired_workers = self.batch_worker_count(&items);
             let worker_lease = SimWorkerBudgetLease::acquire_extra(
                 desired_workers.saturating_sub(1),
@@ -557,6 +904,7 @@ impl Simulator {
             );
             let worker_count = worker_lease.leased_extra.saturating_add(1);
             if worker_count <= 1 {
+                let caches = BatchSimCaches::new();
                 let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
                 items
                     .into_iter()
@@ -571,49 +919,13 @@ impl Simulator {
                         )
                     })
                     .collect()
+            } else if let Some(out) =
+                self.try_execute_batch_on_persistent_pool(&items, worker_count, access_list_mode)
+            {
+                out
             } else {
-                let chunk_size = items.len().div_ceil(worker_count);
-                let mut slots: Vec<Option<Result<SimulationOutput, SimError>>> =
-                    (0..items.len()).map(|_| None).collect();
-                let caches_ref = &caches;
-                std::thread::scope(|scope| {
-                    let mut item_chunks = items.chunks(chunk_size);
-                    let mut slot_chunks = slots.chunks_mut(chunk_size);
-                    let first_pair = item_chunks.next().zip(slot_chunks.next());
-                    for (item_chunk, slot_chunk) in item_chunks.zip(slot_chunks) {
-                        scope.spawn(move || {
-                            let mut lease = PooledWorkerLease::acquire_ephemeral(&self.backend);
-                            for (&(bundle, req, range), out_slot) in
-                                item_chunk.iter().zip(slot_chunk.iter_mut())
-                            {
-                                *out_slot = Some(self.simulate_with_lease(
-                                    &mut lease,
-                                    bundle,
-                                    req,
-                                    range,
-                                    access_list_mode,
-                                    Some(caches_ref),
-                                ));
-                            }
-                        });
-                    }
-                    if let Some((item_chunk, slot_chunk)) = first_pair {
-                        let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
-                        for (&(bundle, req, range), out_slot) in
-                            item_chunk.iter().zip(slot_chunk.iter_mut())
-                        {
-                            *out_slot = Some(self.simulate_with_lease(
-                                &mut lease,
-                                bundle,
-                                req,
-                                range,
-                                access_list_mode,
-                                Some(caches_ref),
-                            ));
-                        }
-                    }
-                });
-                slots.into_iter().flatten().collect()
+                let caches = BatchSimCaches::new();
+                self.execute_batch_scoped(&items, worker_count, access_list_mode, &caches)
             }
         };
 
@@ -621,6 +933,163 @@ impl Simulator {
             self.backend.verify_canonical_before_certification()?;
         }
         Ok(outputs)
+    }
+
+    fn execute_batch_scoped(
+        &self,
+        items: &[(
+            &LoweredBundle,
+            &SimulationRequest<'_>,
+            Option<&Range<usize>>,
+        )],
+        worker_count: usize,
+        access_list_mode: AccessListMode,
+        caches: &BatchSimCaches,
+    ) -> Vec<Result<SimulationOutput, SimError>> {
+        let chunk_size = items.len().div_ceil(worker_count);
+        let mut slots: Vec<Option<Result<SimulationOutput, SimError>>> =
+            (0..items.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let mut item_chunks = items.chunks(chunk_size);
+            let mut slot_chunks = slots.chunks_mut(chunk_size);
+            let first_pair = item_chunks.next().zip(slot_chunks.next());
+            for (item_chunk, slot_chunk) in item_chunks.zip(slot_chunks) {
+                scope.spawn(move || {
+                    let mut lease = PooledWorkerLease::acquire_ephemeral(&self.backend);
+                    for (&(bundle, req, range), out_slot) in
+                        item_chunk.iter().zip(slot_chunk.iter_mut())
+                    {
+                        *out_slot = Some(self.simulate_with_lease(
+                            &mut lease,
+                            bundle,
+                            req,
+                            range,
+                            access_list_mode,
+                            Some(caches),
+                        ));
+                    }
+                });
+            }
+            if let Some((item_chunk, slot_chunk)) = first_pair {
+                let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
+                for (&(bundle, req, range), out_slot) in
+                    item_chunk.iter().zip(slot_chunk.iter_mut())
+                {
+                    *out_slot = Some(self.simulate_with_lease(
+                        &mut lease,
+                        bundle,
+                        req,
+                        range,
+                        access_list_mode,
+                        Some(caches),
+                    ));
+                }
+            }
+        });
+        slots.into_iter().flatten().collect()
+    }
+
+    fn try_execute_batch_on_persistent_pool(
+        &self,
+        items: &[(
+            &LoweredBundle,
+            &SimulationRequest<'_>,
+            Option<&Range<usize>>,
+        )],
+        worker_count: usize,
+        access_list_mode: AccessListMode,
+    ) -> Option<Vec<Result<SimulationOutput, SimError>>> {
+        if items.iter().any(|(_, req, _)| req.registry.is_some()) {
+            return None;
+        }
+        let (&(first_bundle, first_req, first_range), remote_slice) = items.split_first()?;
+        if remote_slice.is_empty() {
+            let caches = BatchSimCaches::new();
+            let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
+            return Some(vec![self.simulate_with_lease(
+                &mut lease,
+                first_bundle,
+                first_req,
+                first_range,
+                access_list_mode,
+                Some(&caches),
+            )]);
+        }
+        let pool = persistent_sim_worker_pool();
+        if pool.worker_count() == 0 {
+            return None;
+        }
+        let chunk_size = items.len().div_ceil(worker_count);
+        let needed_remote = items.chunks(chunk_size).len().saturating_sub(1);
+        if needed_remote == 0 {
+            let caches = BatchSimCaches::new();
+            let mut lease = PooledWorkerLease::acquire_pooled(&self.backend);
+            return Some(
+                items
+                    .iter()
+                    .map(|&(bundle, req, range)| {
+                        self.simulate_with_lease(
+                            &mut lease,
+                            bundle,
+                            req,
+                            range,
+                            access_list_mode,
+                            Some(&caches),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+
+        let (reqs, remote_items) = build_remote_owned_batch(remote_slice)?;
+        let job = Arc::new(BatchSharedJob::new(
+            self.share(),
+            BatchSimCaches::new(),
+            reqs,
+            access_list_mode,
+            remote_items,
+        ));
+        pool.submit(&job, needed_remote);
+
+        // Calling thread executes item 0 in-place (zero clone of item 0), then dynamically steals
+        // any remaining items from `job.next_idx` so slow worker wakeups never create tail latency.
+        let mut lease = Some(PooledWorkerLease::acquire_pooled(&self.backend));
+        let first_output = lease.as_mut().map_or_else(
+            || {
+                Err(SimError::EvmExecutionError(
+                    "missing simulation worker".to_owned(),
+                ))
+            },
+            |active_lease| {
+                self.simulate_with_lease(
+                    active_lease,
+                    first_bundle,
+                    first_req,
+                    first_range,
+                    access_list_mode,
+                    Some(&job.caches),
+                )
+            },
+        );
+        job.run_stealing_loop(&mut lease);
+        drop(lease);
+
+        job.wait_items();
+        let panic_outcome = job.worker_panic.lock().take();
+        if let Some(Err(panic_payload)) = panic_outcome {
+            std::panic::resume_unwind(panic_payload);
+        }
+
+        let mut outputs = Vec::with_capacity(items.len());
+        outputs.push(first_output);
+        for slot in &job.results {
+            outputs.push(slot.lock().take().unwrap_or_else(|| {
+                Err(SimError::EvmExecutionError(
+                    "missing parallel simulation worker output".to_owned(),
+                ))
+            }));
+        }
+        Some(outputs)
     }
 
     fn simulate_with_lease(
@@ -1747,5 +2216,193 @@ mod warm_worker_pool_isolation_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises mixed success/revert/error ordering, BatchRequests::Multi, and persistent vs scoped parity"
+    )]
+    fn persistent_worker_pool_preserves_mixed_outcomes_distinct_requests_and_registry_fallback() {
+        let header = mainnet_header();
+        let db = build_db(500, 2_000);
+        let sim = Simulator::new(SimBackendDb::OfflineWitness(db.share()))
+            .with_access_list_mode(AccessListMode::Disabled);
+
+        let req_a = build_req(header);
+        let mut req_b = build_req(header);
+        req_b.plan_id = PlanId(B256::repeat_byte(0x99));
+
+        let mut bundles = Vec::with_capacity(10);
+        for idx in 0u64..10 {
+            let bid = u32::try_from(idx.saturating_add(1)).expect("u32");
+            let b = match idx % 3 {
+                0 => build_raw_bundle(
+                    bid,
+                    header,
+                    &[
+                        (
+                            VAULT,
+                            U256::from(10u64.saturating_add(idx)),
+                            vault_delta_calldata(idx.saturating_add(7)),
+                        ),
+                        (RECEIVER, U256::from(5u64), Bytes::new()),
+                    ],
+                ),
+                1 => build_raw_bundle(
+                    bid,
+                    header,
+                    &[
+                        (REVERTER, U256::ZERO, Bytes::new()),
+                        (RECEIVER, U256::from(5u64), Bytes::new()),
+                    ],
+                ),
+                _ => {
+                    // Context-mismatch error bundle (tampered mandate hash) mixed into batch.
+                    let mut bad = build_raw_bundle(
+                        bid,
+                        header,
+                        &[
+                            (VAULT, U256::ZERO, vault_delta_calldata(1)),
+                            (RECEIVER, U256::ZERO, Bytes::new()),
+                        ],
+                    );
+                    bad.mandate_hash = B256::repeat_byte(0xFF);
+                    bad
+                }
+            };
+            bundles.push(b);
+        }
+
+        // Mix two distinct SimulationRequest instances (exercises `BatchRequests::Multi`) and
+        // distinct `Option<&Range<usize>>` slices across 10 candidates.
+        let range0 = 0..2;
+        let range1 = 0..1;
+        let persistent_results = sim
+            .simulate_candidates_with_tx_balance_ranges(bundles.iter().enumerate().map(|(i, b)| {
+                let req = if i % 2 == 0 { &req_a } else { &req_b };
+                let range = if i % 2 == 0 {
+                    Some(&range0)
+                } else {
+                    Some(&range1)
+                };
+                (b, req, range)
+            }))
+            .expect("mixed persistent batch returns outer Ok");
+
+        assert_eq!(persistent_results.len(), bundles.len());
+
+        // Compare every single slot bit-for-bit against serial `simulate_bundle` AND against
+        // `execute_batch_scoped` (exercised directly with the exact same inputs).
+        let caches = super::BatchSimCaches::new();
+        let scoped_items: Vec<_> = bundles
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let req = if i % 2 == 0 { &req_a } else { &req_b };
+                let range = if i % 2 == 0 {
+                    Some(&range0)
+                } else {
+                    Some(&range1)
+                };
+                (b, req, range)
+            })
+            .collect();
+        let scoped_results =
+            sim.execute_batch_scoped(&scoped_items, 5, AccessListMode::Disabled, &caches);
+        assert_eq!(scoped_results.len(), persistent_results.len());
+
+        for (idx, (pers, scoped)) in persistent_results
+            .iter()
+            .zip(scoped_results.iter())
+            .enumerate()
+        {
+            match idx % 3 {
+                0 => {
+                    let p_out = pers.as_ref().expect("succeeding candidate");
+                    let s_out = scoped.as_ref().expect("scoped succeeding candidate");
+                    assert!(p_out.report.success);
+                    assert_eq!(
+                        first_vault_return_word(p_out),
+                        U256::from(
+                            500u64
+                                .saturating_add(u64::try_from(idx).expect("u64"))
+                                .saturating_add(7)
+                        )
+                    );
+                    assert_eq!(
+                        blake3::hash(&serde_json::to_vec(&p_out.report).expect("json p")),
+                        blake3::hash(&serde_json::to_vec(&s_out.report).expect("json s")),
+                        "candidate {idx} persistent vs scoped report hash mismatch"
+                    );
+                    assert_eq!(p_out.outcome_evidence, s_out.outcome_evidence);
+                    assert_eq!(p_out.tx_range_token_deltas, s_out.tx_range_token_deltas);
+                }
+                1 => {
+                    let p_out = pers.as_ref().expect("reverting candidate");
+                    let s_out = scoped.as_ref().expect("scoped reverting candidate");
+                    assert!(!p_out.report.success);
+                    assert_eq!(
+                        blake3::hash(&serde_json::to_vec(&p_out.report).expect("json p")),
+                        blake3::hash(&serde_json::to_vec(&s_out.report).expect("json s")),
+                    );
+                }
+                _ => {
+                    assert!(pers.is_err(), "candidate {idx} must return ContextMismatch");
+                    assert!(scoped.is_err(), "scoped candidate {idx} must also err");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_worker_pool_concurrent_callers_have_zero_deadlock_and_zero_db_bleed() {
+        let header = mainnet_header();
+        // Launch 8 simultaneous caller threads (> PERSISTENT_SIM_WORKERS) against 8 distinct DBs
+        // to saturate both the worker pool and inline fallback with zero bleed or deadlock.
+        std::thread::scope(|scope| {
+            for caller_id in 0u64..8 {
+                scope.spawn(move || {
+                    let base_slot0 = 1_000u64.saturating_add(caller_id.saturating_mul(100));
+                    let db = build_db(base_slot0, 5_000);
+                    let sim = Simulator::new(SimBackendDb::OfflineWitness(db))
+                        .with_access_list_mode(AccessListMode::Disabled);
+                    let req = build_req(header);
+                    let bundles: Vec<LoweredBundle> = (0u64..8)
+                        .map(|i| {
+                            build_raw_bundle(
+                                u32::try_from(i.saturating_add(1)).expect("u32"),
+                                header,
+                                &[
+                                    (VAULT, U256::ZERO, vault_delta_calldata(i.saturating_add(1))),
+                                    (RECEIVER, U256::from(1u64), Bytes::new()),
+                                ],
+                            )
+                        })
+                        .collect();
+                    let pairs: Vec<_> = bundles.iter().map(|b| (b, &req)).collect();
+                    for _round in 0..6 {
+                        let out = sim
+                            .simulate_candidates(&pairs)
+                            .expect("concurrent batch succeeds");
+                        assert_eq!(out.len(), bundles.len());
+                        for (idx, res) in out.iter().enumerate() {
+                            let sim_out = res.as_ref().expect("candidate ok");
+                            assert!(sim_out.report.success);
+                            let expected = U256::from(
+                                base_slot0
+                                    .saturating_add(u64::try_from(idx).expect("u64"))
+                                    .saturating_add(1),
+                            );
+                            assert_eq!(
+                                first_vault_return_word(sim_out),
+                                expected,
+                                "caller {caller_id} candidate {idx} saw cross-DB bleed"
+                            );
+                        }
+                    }
+                });
+            }
+        });
     }
 }

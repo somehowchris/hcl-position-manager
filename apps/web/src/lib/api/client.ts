@@ -99,9 +99,9 @@ function networkOfflineResult(): ApiResult<never> {
   };
 }
 
-export async function fetchLatestReview(): Promise<ApiResult<LatestReviewPayload>> {
+export async function fetchLatestReview(signal?: AbortSignal): Promise<ApiResult<LatestReviewPayload>> {
   try {
-    const res = await fetch("/api/hpm/v1/review/latest", { cache: "no-store" });
+    const res = await fetch("/api/hpm/v1/review/latest", { cache: "no-store", signal });
     if (!res.ok) return parseErrorResult(res);
     const body = (await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);
@@ -117,9 +117,9 @@ export async function fetchLatestReview(): Promise<ApiResult<LatestReviewPayload
   }
 }
 
-export async function fetchPortfolioPositions(): Promise<ApiResult<PortfolioData>> {
+export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<ApiResult<PortfolioData>> {
   try {
-    const res = await fetch("/api/hpm/v1/positions", { cache: "no-store" });
+    const res = await fetch("/api/hpm/v1/positions", { cache: "no-store", signal });
     if (!res.ok) return parseErrorResult(res);
     const body = (await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);

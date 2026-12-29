@@ -117,11 +117,15 @@ pub enum SseStreamSignal {
 #[derive(Debug)]
 pub struct SseStreamStopHandle {
     stop: Arc<AtomicBool>,
+    worker: Option<std::thread::Thread>,
 }
 
 impl Drop for SseStreamStopHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.unpark();
+        }
     }
 }
 
@@ -304,6 +308,24 @@ pub struct BackendHealthInfo {
     pub uptime_secs: u64,
     /// Local host observation Unix ms.
     pub observed_unix_ms: u64,
+}
+
+/// Keep the portfolio identity local to the desktop transport and store.
+#[derive(Clone)]
+pub struct FetchedLiveSnapshot {
+    /// Top-level portfolio owner, independent of address casing and position IDs.
+    pub owner: Option<[u8; 20]>,
+    /// Unmodified input for `AppCommand::HydrateLiveSnapshot`.
+    pub payload: LiveSnapshotPayload,
+}
+
+impl std::fmt::Debug for FetchedLiveSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchedLiveSnapshot")
+            .field("block_number", &self.payload.block_number)
+            .field("row_count", &self.payload.fleet_rows.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Arbitrary-wallet history query result plus canonical CSV/JSON exports bound to `completed_address`.
@@ -652,10 +674,11 @@ fn parse_status_code(line: &str) -> Option<u16> {
 
 fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, BackendError> {
     let mut out = Vec::new();
+    let mut line = String::new();
     loop {
-        let mut size_line = String::new();
+        line.clear();
         let n = reader
-            .read_line(&mut size_line)
+            .read_line(&mut line)
             .map_err(|err| BackendError::Protocol {
                 path: path.to_owned(),
                 detail: format!("chunk header read failed: {err}"),
@@ -663,7 +686,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, 
         if n == 0 {
             break;
         }
-        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        let hex_part = line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len =
             usize::from_str_radix(hex_part, 16).map_err(|_| BackendError::Protocol {
                 path: path.to_owned(),
@@ -672,31 +695,33 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, path: &str) -> Result<Vec<u8>, 
         if chunk_len == 0 {
             // Drain trailing headers & final CRLF cleanly so keep-alive framing stays aligned.
             loop {
-                let mut trailer = String::new();
-                match reader.read_line(&mut trailer) {
+                line.clear();
+                match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) if trailer == "\r\n" || trailer == "\n" => break,
+                    Ok(_) if line == "\r\n" || line == "\n" => break,
                     Ok(_) => {}
                 }
             }
             break;
         }
-        if out.len().saturating_add(chunk_len) > MAX_RESPONSE_BYTES {
+        let start = out.len();
+        let end = start.saturating_add(chunk_len);
+        if end > MAX_RESPONSE_BYTES {
             return Err(BackendError::Protocol {
                 path: path.to_owned(),
                 detail: format!("chunked response exceeds {MAX_RESPONSE_BYTES} byte limit"),
             });
         }
-        let mut chunk = vec![0_u8; chunk_len];
+        out.resize(end, 0);
+        let (_, chunk) = out.split_at_mut(start);
         reader
-            .read_exact(&mut chunk)
+            .read_exact(chunk)
             .map_err(|err| BackendError::Protocol {
                 path: path.to_owned(),
                 detail: format!("chunk body read failed: {err}"),
             })?;
-        out.extend_from_slice(&chunk);
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf);
+        line.clear();
+        let _ = reader.read_line(&mut line);
     }
     Ok(out)
 }
@@ -822,11 +847,23 @@ struct PositionNodeWire {
 #[derive(Deserialize)]
 struct PortfolioSnapshotWire {
     #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
     block_refs: Vec<BlockRefWire>,
     #[serde(default)]
     observed_unix_ms: u64,
     #[serde(default)]
     positions: Vec<PositionNodeWire>,
+}
+
+impl PortfolioSnapshotWire {
+    fn owner_address(&self) -> Option<[u8; 20]> {
+        let owner = self.owner.as_deref()?.trim();
+        let digits = owner
+            .strip_prefix("0x")
+            .or_else(|| owner.strip_prefix("0X"))?;
+        hex::FromHex::from_hex(digits).ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1092,7 +1129,7 @@ pub fn probe_health(api_base_url: &str) -> Result<BackendHealthInfo, BackendErro
 
 /// Fetch live portfolio positions (`GET /v1/positions`) and tracked sagas (`GET /v1/sagas`)
 /// concurrently over pooled HTTP/1.1 keep-alive connections from self-hosted `hpm serve`.
-pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, BackendError> {
+pub fn fetch_live_snapshot(api_base_url: &str) -> Result<FetchedLiveSnapshot, BackendError> {
     let url = ParsedHttpUrl::parse(api_base_url)?;
     let (pos_res, sagas_res) = std::thread::scope(|scope| {
         let sagas_handle = scope
@@ -1116,8 +1153,9 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
             detail: err.to_string(),
         })?;
 
+    let owner = snap.owner_address();
     let mut fleet_rows = Vec::new();
-    flatten_positions(&snap.positions, &mut fleet_rows);
+    flatten_positions(snap.positions, &mut fleet_rows);
 
     let sagas = match sagas_res {
         Ok(sr) if (200..300).contains(&sr.status) => {
@@ -1155,7 +1193,7 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
             )
         };
 
-    Ok(LiveSnapshotPayload {
+    let payload = LiveSnapshotPayload {
         server_now_unix_ms: observed_ms,
         chain_id,
         chain_label,
@@ -1163,7 +1201,8 @@ pub fn fetch_live_snapshot(api_base_url: &str) -> Result<LiveSnapshotPayload, Ba
         block_hash,
         fleet_rows,
         sagas,
-    })
+    };
+    Ok(FetchedLiveSnapshot { owner, payload })
 }
 
 /// Run `POST /v1/simulate` (and when signable, `POST /v1/execute` for the verified unsigned
@@ -1707,24 +1746,29 @@ fn spawn_sse_stream_channel_with_idle_timeout(
                 &stop_worker,
             );
         });
-    if let Err(err) = spawn_res {
-        let _ = tx.send(SseStreamSignal::Disconnected {
-            reason: format!("failed to spawn SSE worker thread: {err}"),
-            backoff_ms: max_ms,
-        });
-    }
+    let worker = match spawn_res {
+        Ok(handle) => Some(handle.thread().clone()),
+        Err(err) => {
+            let _ = tx.send(SseStreamSignal::Disconnected {
+                reason: format!("failed to spawn SSE worker thread: {err}"),
+                backoff_ms: max_ms,
+            });
+            None
+        }
+    };
 
-    (rx, SseStreamStopHandle { stop })
+    (rx, SseStreamStopHandle { stop, worker })
 }
 
 fn sleep_interruptible(total_ms: u64, stop: &AtomicBool) -> bool {
     let deadline = Instant::now() + Duration::from_millis(total_ms);
-    while Instant::now() < deadline {
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         if stop.load(Ordering::Acquire) {
             return true;
         }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(rem.min(Duration::from_millis(25)));
+        // An unpark between the stop check and park leaves a token for this worker.
+        // Recheck the original deadline on spurious wakes.
+        std::thread::park_timeout(remaining);
     }
     stop.load(Ordering::Acquire)
 }
@@ -2018,6 +2062,8 @@ struct SseStreamLineDecoder {
     awaiting_chunk_crlf: bool,
     chunk_hdr_buf: String,
     decoded_bytes: Vec<u8>,
+    // Length of the prefix already checked for LF, retained across partial reads and timeouts.
+    scanned_len: usize,
 }
 
 impl SseStreamLineDecoder {
@@ -2029,6 +2075,7 @@ impl SseStreamLineDecoder {
             awaiting_chunk_crlf: false,
             chunk_hdr_buf: String::new(),
             decoded_bytes: Vec::new(),
+            scanned_len: 0,
         }
     }
 
@@ -2061,11 +2108,15 @@ impl SseStreamLineDecoder {
         // Chunked HTTP/1.1 streaming SSE decoder
         let mut made_progress = false;
         loop {
-            if let Some(nl_pos) = self.decoded_bytes.iter().position(|&b| b == b'\n') {
-                let tail = self.decoded_bytes.split_off(nl_pos + 1);
+            if let Some(suffix) = self.decoded_bytes.get(self.scanned_len..)
+                && let Some(offset) = suffix.iter().position(|&b| b == b'\n')
+            {
+                let tail = self.decoded_bytes.split_off(self.scanned_len + offset + 1);
+                self.scanned_len = 0;
                 let line_bytes = std::mem::replace(&mut self.decoded_bytes, tail);
                 return SseLineRead::Line(String::from_utf8_lossy(&line_bytes).into_owned());
             }
+            self.scanned_len = self.decoded_bytes.len();
 
             if self.awaiting_chunk_crlf {
                 match reader.read_line(&mut self.chunk_hdr_buf) {
@@ -2370,7 +2421,13 @@ fn flush_sse_frame(
 // Pure Mapping & Integer Formatting Helpers (Zero Floats!)
 // ============================================================================
 
-fn flatten_positions(nodes: &[PositionNodeWire], out: &mut Vec<LiveFleetRowInput>) {
+fn flatten_positions(nodes: Vec<PositionNodeWire>, out: &mut Vec<LiveFleetRowInput>) {
+    // Reserve only rows emitted at this level. Look-through nodes may have visible children.
+    let visible = nodes
+        .iter()
+        .filter(|node| !node.is_look_through_only)
+        .count();
+    out.reserve(visible);
     for node in nodes {
         if !node.is_look_through_only {
             let firn = parse_i128_opt(node.dual_valuation.onchain_mark_base.as_deref());
@@ -2379,7 +2436,8 @@ fn flatten_positions(nodes: &[PositionNodeWire], out: &mut Vec<LiveFleetRowInput
             let is_crit = node.dual_valuation.status == "critical_anomaly_or_trap"
                 || gap_bps >= 250
                 || node.health_factor_bps.is_some_and(|hf| hf < 11_500);
-            let needs_attention = is_crit || !node.risk_flags.is_empty() || gap_bps >= 100;
+            let attention_reason = node.risk_flags.into_iter().next();
+            let needs_attention = is_crit || attention_reason.is_some() || gap_bps >= 100;
             let tone = if is_crit {
                 StatusTone::Garnet
             } else if needs_attention {
@@ -2388,21 +2446,23 @@ fn flatten_positions(nodes: &[PositionNodeWire], out: &mut Vec<LiveFleetRowInput
                 StatusTone::Lagoon
             };
             out.push(LiveFleetRowInput {
-                id: node.position_id.clone(),
-                label: node.label.clone(),
-                protocol: node.protocol.clone(),
-                chain: node.chain.clone(),
+                id: node.position_id,
+                label: node.label,
+                protocol: node.protocol,
+                chain: node.chain,
                 firn_mark_raw: firn,
                 ice_realizable_raw: ice,
                 delta_24h_raw: 0,
                 exit_gap_bps: gap_bps,
                 health_factor_bps: node.health_factor_bps,
                 needs_attention,
-                attention_reason: node.risk_flags.first().cloned(),
+                attention_reason,
                 tone,
             });
         }
-        flatten_positions(&node.children, out);
+        if !node.children.is_empty() {
+            flatten_positions(node.children, out);
+        }
     }
 }
 
@@ -2659,6 +2719,28 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn portfolio_identity_uses_only_the_full_top_level_address() {
+        let parse = |json: &str| {
+            serde_json::from_str::<PortfolioSnapshotWire>(json)
+                .expect("portfolio")
+                .owner_address()
+        };
+        for encoded in ["ab", "aB", "AB"] {
+            let json = format!(r#"{{"owner":"0x{}"}}"#, encoded.repeat(20));
+            assert_eq!(parse(&json), Some([0xab; 20]));
+        }
+        for json in [
+            "{}",
+            r#"{"owner":null}"#,
+            r#"{"owner":"••••"}"#,
+            r#"{"owner":"0x1234"}"#,
+            r#"{"owner":"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}"#,
+        ] {
+            assert_eq!(parse(json), None);
+        }
+    }
+
     fn read_full_http_request(sock: &mut std::net::TcpStream) -> String {
         let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
         let mut received = Vec::new();
@@ -2750,6 +2832,43 @@ mod tests {
     }
 
     #[test]
+    fn chunked_body_reads_fragments_and_leaves_the_next_response_intact() {
+        let next = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let wire = b"3;ext=yes\r\nab"
+            .as_slice()
+            .chain(b"c\r\n4\r\nd\r\n\xff\r\n0\r\nX-One: 1\r\nX-Two: 2\r\n\r\n".as_slice())
+            .chain(next.as_slice());
+        let mut reader = BufReader::with_capacity(2, wire);
+        let body = read_chunked_body(&mut reader, "/positions").expect("fragmented chunks");
+        assert_eq!(body, b"abcd\r\n\xff");
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).expect("next response");
+        assert_eq!(remaining, next);
+    }
+
+    #[test]
+    fn chunked_body_rejects_truncation_and_oversized_totals() {
+        let mut truncated = b"1\r\na\r\n3\r\nbc".as_slice();
+        assert!(matches!(
+            read_chunked_body(&mut truncated, "/positions"),
+            Err(BackendError::Protocol { path, detail })
+                if path == "/positions" && detail == "chunk body read failed: failed to fill whole buffer"
+        ));
+
+        for len in [MAX_RESPONSE_BYTES, usize::MAX] {
+            let wire = format!("1\r\na\r\n{len:x}\r\nunread");
+            let mut reader = wire.as_bytes();
+            assert!(matches!(
+                read_chunked_body(&mut reader, "/positions"),
+                Err(BackendError::Protocol { path, detail })
+                    if path == "/positions"
+                        && detail == format!("chunked response exceeds {MAX_RESPONSE_BYTES} byte limit")
+            ));
+            assert_eq!(reader, b"unread");
+        }
+    }
+
+    #[test]
     fn parses_http_urls_and_rejects_injection_or_unsupported_schemes() {
         let u = ParsedHttpUrl::parse("http://127.0.0.1:8787/api/").expect("valid loopback");
         assert_eq!(u.host, "127.0.0.1");
@@ -2770,6 +2889,65 @@ mod tests {
             format_wei_to_eth_display("1250000000000000000"),
             "1.2500 ETH"
         );
+    }
+
+    #[test]
+    fn flatten_positions_moves_strings_and_visits_look_through_children_in_order() {
+        let snap: PortfolioSnapshotWire = serde_json::from_str(
+            r#"{"positions":[
+                {"position_id":"parent","label":"Deposit","protocol":"aave","chain":"base",
+                 "risk_flags":["first","second"],"children":[
+                    {"position_id":"hidden","label":"Wrapper","protocol":"lp","chain":"base",
+                     "is_look_through_only":true,"risk_flags":["hidden"],"children":[
+                        {"position_id":"nested","label":"Loan","protocol":"lending","chain":"eth",
+                         "health_factor_bps":11499,"dual_valuation":{"onchain_mark_base":" 123 ",
+                         "swap_realizable_base":"-42","inefficiency_gap_bps":25}}
+                    ]},
+                    {"position_id":"sibling","label":"LP","protocol":"dex","chain":"base"}
+                ]},
+                {"position_id":"last","label":"Cash","protocol":"wallet","chain":"base"}
+            ]}"#,
+        )
+        .expect("nested snapshot");
+        let root = snap.positions.first().expect("parent");
+        let buffers = [
+            root.position_id.as_ptr(),
+            root.label.as_ptr(),
+            root.protocol.as_ptr(),
+            root.chain.as_ptr(),
+            root.risk_flags.first().expect("first flag").as_ptr(),
+        ];
+
+        let mut rows = Vec::new();
+        flatten_positions(snap.positions, &mut rows);
+        let [parent, nested, sibling, last]: &[_; 4] =
+            rows.as_slice().try_into().expect("four rows");
+        assert_eq!(
+            [&parent.id, &nested.id, &sibling.id, &last.id],
+            ["parent", "nested", "sibling", "last"]
+        );
+        assert_eq!(
+            buffers,
+            [
+                parent.id.as_ptr(),
+                parent.label.as_ptr(),
+                parent.protocol.as_ptr(),
+                parent.chain.as_ptr(),
+                parent.attention_reason.as_ref().expect("reason").as_ptr(),
+            ]
+        );
+        assert_eq!(parent.attention_reason.as_deref(), Some("first"));
+        assert!(parent.needs_attention);
+        assert_eq!(parent.tone, StatusTone::Saffron);
+        assert_eq!(nested.firn_mark_raw, 123);
+        assert_eq!(nested.ice_realizable_raw, -42);
+        assert_eq!(nested.exit_gap_bps, 25);
+        assert_eq!(nested.health_factor_bps, Some(11_499));
+        assert!(nested.needs_attention);
+        assert_eq!(nested.attention_reason, None);
+        assert_eq!(nested.tone, StatusTone::Garnet);
+        assert!(!sibling.needs_attention);
+        assert_eq!(sibling.tone, StatusTone::Lagoon);
     }
 
     #[test]
@@ -2839,12 +3017,20 @@ mod tests {
         assert_eq!(health.uptime_secs, 42);
 
         let snap = fetch_live_snapshot(&base_url).expect("positions");
+        assert_eq!(
+            snap.owner.map(hex::encode),
+            Some("1111000000000000000000000000000000001111".to_owned())
+        );
+        let snap = snap.payload;
         assert_eq!(snap.block_number, 54_218_499);
         assert_eq!(snap.fleet_rows.len(), 1);
-        assert_eq!(
-            snap.fleet_rows.first().map(|r| r.id.as_str()),
-            Some("pos_live_1")
-        );
+        let row = snap.fleet_rows.first().expect("live position");
+        assert_eq!(row.id, "pos_live_1");
+        assert_eq!(row.label, "Live Aerodrome LP");
+        assert_eq!(row.protocol, "aerodrome");
+        assert_eq!(row.chain, "base");
+        assert_eq!(row.firn_mark_raw, 100_000_000_000);
+        assert_eq!(row.ice_realizable_raw, 99_600_000_000);
 
         let sim = simulate_strategy(&base_url, 9, "test.hcl", "abcd", "workspace \"w\" {}")
             .expect("simulate");
@@ -2976,8 +3162,11 @@ mod tests {
 
         let base_url = format!("http://127.0.0.1:{port}");
         for _ in 0..3 {
-            let snap = fetch_live_snapshot(&base_url).expect("snapshot fetch");
+            let snap = fetch_live_snapshot(&base_url)
+                .expect("snapshot fetch")
+                .payload;
             assert_eq!(snap.block_number, 54_218_499);
+            assert_eq!(snap.fleet_rows, []);
         }
         // 3 fetches = 6 HTTP requests, yet at most 2 TCP connections should be opened thanks to pooling!
         assert!(
@@ -2987,6 +3176,64 @@ mod tests {
         );
         done.store(true, Ordering::Release);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn sse_backoff_checks_cancellation_before_parking() {
+        let stop = Arc::new(AtomicBool::new(false));
+        drop(SseStreamStopHandle {
+            stop: Arc::clone(&stop),
+            worker: None,
+        });
+        let start = Instant::now();
+        assert!(sleep_interruptible(SSE_RECONNECT_MAX_BACKOFF_MS, &stop));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sse_backoff_ignores_an_unrelated_unpark() {
+        let start = Instant::now();
+        thread::current().unpark();
+        assert!(!sleep_interruptible(30, &AtomicBool::new(false)));
+        assert!(start.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn dropping_sse_handle_interrupts_offline_backoff() {
+        let (url, server) = spawn_one_shot_http_server(vec![(
+            "GET /v1/events",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_owned(),
+        )]);
+        let (mut rx, stop) = spawn_sse_stream_channel(
+            url,
+            Arc::new(Mutex::new(None)),
+            SSE_RECONNECT_MAX_BACKOFF_MS,
+            SSE_RECONNECT_MAX_BACKOFF_MS,
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let signal = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("waiting for failed connection");
+            assert!(matches!(
+                signal,
+                Some(SseStreamSignal::Disconnected {
+                    reason,
+                    backoff_ms: SSE_RECONNECT_MAX_BACKOFF_MS,
+                }) if reason.contains("503")
+            ));
+            // Give the worker time to park after publishing the disconnect.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(stop);
+            let next = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("worker must exit before the 10s backoff expires");
+            assert_eq!(next, None);
+        });
+        server.join().expect("server thread");
     }
 
     #[test]
@@ -3179,5 +3426,71 @@ mod tests {
         assert_eq!(cursor.lock().as_deref(), Some("803"));
         drop(stop_handle);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn chunked_sse_resumes_split_utf8_and_crlf_after_timeouts() {
+        struct Timeout(std::io::ErrorKind);
+        impl Read for Timeout {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+
+        for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock] {
+            let mut decoder = SseStreamLineDecoder::new(true);
+            // Pause inside é in the first chunk. The SSE line's LF starts the next chunk.
+            let mut first = BufReader::new(b"9\r\ndata: \xc3".as_slice().chain(Timeout(kind)));
+            assert!(matches!(
+                decoder.next_line(&mut first),
+                SseLineRead::Progress
+            ));
+            for _ in 0..2 {
+                assert!(matches!(
+                    decoder.next_line(&mut first),
+                    SseLineRead::Timeout
+                ));
+                assert_eq!(decoder.scanned_len, b"data: \xc3".len());
+            }
+
+            let mut rest = b"\xa9\r\r\n3\r\n\n\r\n\r\n0\r\n\r\n".as_slice();
+            for expected in ["data: é\r\n", "\r\n"] {
+                assert!(
+                    matches!(decoder.next_line(&mut rest), SseLineRead::Line(s) if s == expected)
+                );
+            }
+            assert!(matches!(decoder.next_line(&mut rest), SseLineRead::Eof(_)));
+        }
+    }
+
+    #[test]
+    fn chunked_sse_preserves_all_buffered_frames_after_a_split_line() {
+        let tail =
+            "alive\n\nid: 1\nevent: heartbeat\ndata: {}\n\nid: 2\nevent: heartbeat\ndata: {}\n\n";
+        let wire = format!("6\r\n: keep\r\n{:x}\r\n{tail}\r\n0\r\n\r\n", tail.len());
+        let mut reader = wire.as_bytes();
+        let mut decoder = SseStreamLineDecoder::new(true);
+        for expected in format!(": keep{tail}").split_inclusive('\n') {
+            assert!(
+                matches!(decoder.next_line(&mut reader), SseLineRead::Line(s) if s == expected)
+            );
+        }
+        assert!(
+            matches!(decoder.next_line(&mut reader), SseLineRead::Eof(reason)
+            if reason == "chunked SSE stream terminated cleanly")
+        );
+    }
+
+    #[test]
+    fn chunked_sse_does_not_emit_partial_lines_on_disconnect() {
+        for (wire, reason) in [
+            ("a\r\ndata: ", "chunked SSE stream truncated"),
+            ("6\r\ndata: \r\n", "chunked SSE stream closed"),
+        ] {
+            let mut decoder = SseStreamLineDecoder::new(true);
+            assert!(
+                matches!(decoder.next_line(&mut wire.as_bytes()), SseLineRead::Eof(s) if s == reason)
+            );
+        }
     }
 }

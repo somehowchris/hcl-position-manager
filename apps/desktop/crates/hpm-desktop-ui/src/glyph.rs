@@ -4,7 +4,9 @@
 //! Zero Unicode pictographs or emojis in GUI trees. Every glyph is rendered on a crisp `20x20`
 //! vector coordinate grid scaled cleanly to `size_px` (`18px` standard, `20px` in `CVD+`).
 
+use std::cell::Cell;
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 use hpm_desktop_theme::{DesktopTheme, GlacierPalette, GlacierSymbol};
 use iced::mouse;
@@ -148,22 +150,79 @@ impl GlyphProgram {
     }
 }
 
-impl<Message> canvas::Program<Message> for GlyphProgram {
-    type State = ();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlyphCacheKey {
+    symbol: GlacierSymbol,
+    primary: [u32; 4],
+    secondary: [u32; 4],
+    tertiary: [u32; 4],
+    quaternary: [u32; 4],
+}
 
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let side = bounds.width.min(bounds.height);
+#[derive(Default)]
+struct GlyphCacheState {
+    cache: canvas::Cache,
+    last_key: Cell<Option<GlyphCacheKey>>,
+}
+
+#[inline]
+const fn color_bits(c: Color) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+type UnitSegment = ((f32, f32), (f32, f32));
+
+fn queued_arc_unit_endpoints() -> &'static [UnitSegment; 8] {
+    static LUT: OnceLock<[UnitSegment; 8]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|idx| {
+            let seg = u8::try_from(idx).unwrap_or(0);
+            let a0 = f32::from(seg) * (PI / 4.0);
+            let a1 = a0 + (PI / 7.5);
+            ((a0.cos(), a0.sin()), (a1.cos(), a1.sin()))
+        })
+    })
+}
+
+fn octagon_unit_vertices() -> &'static [(f32, f32); 8] {
+    static LUT: OnceLock<[(f32, f32); 8]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|idx| {
+            let i = u8::try_from(idx).unwrap_or(0);
+            let angle = (f32::from(i) * (PI / 4.0)) + (PI / 8.0);
+            (angle.cos(), angle.sin())
+        })
+    })
+}
+
+fn incomplete_arc_unit_vertices() -> &'static [(f32, f32); 13] {
+    static LUT: OnceLock<[(f32, f32); 13]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|idx| {
+            let step = u8::try_from(idx).unwrap_or(0);
+            let angle = -PI * 0.5 - (f32::from(step) / 12.0) * PI;
+            (angle.cos(), angle.sin())
+        })
+    })
+}
+
+impl GlyphProgram {
+    #[inline]
+    const fn cache_key(&self) -> GlyphCacheKey {
+        GlyphCacheKey {
+            symbol: self.symbol,
+            primary: color_bits(self.primary),
+            secondary: color_bits(self.secondary),
+            tertiary: color_bits(self.tertiary),
+            quaternary: color_bits(self.quaternary),
+        }
+    }
+
+    fn draw_into_frame(&self, frame: &mut Frame, size: Size) {
+        let side = size.width.min(size.height);
         let s = side / 20.0;
-        let ox = (bounds.width - side) * 0.5;
-        let oy = (bounds.height - side) * 0.5;
+        let ox = (size.width - side) * 0.5;
+        let oy = (size.height - side) * 0.5;
         let pt = |x: f32, y: f32| Point::new(ox + x * s, oy + y * s);
         let stroke = |color: Color, w: f32| -> Stroke<'static> {
             Stroke {
@@ -190,18 +249,15 @@ impl<Message> canvas::Program<Message> for GlyphProgram {
             }
             GlacierSymbol::Queued => {
                 let r = 6.8 * s;
-                for seg in 0..8_u8 {
-                    let a0 = f32::from(seg) * (PI / 4.0);
-                    let a1 = a0 + (PI / 7.5);
+                let cx = ox + 10.0 * s;
+                let cy = oy + 10.0 * s;
+                let st = stroke(primary, 1.6);
+                for &((c0, s0), (c1, s1)) in queued_arc_unit_endpoints() {
                     let arc = Path::new(|b| {
-                        let p0 =
-                            Point::new(ox + 10.0 * s + r * a0.cos(), oy + 10.0 * s + r * a0.sin());
-                        let p1 =
-                            Point::new(ox + 10.0 * s + r * a1.cos(), oy + 10.0 * s + r * a1.sin());
-                        b.move_to(p0);
-                        b.line_to(p1);
+                        b.move_to(Point::new(cx + r * c0, cy + r * s0));
+                        b.line_to(Point::new(cx + r * c1, cy + r * s1));
                     });
-                    frame.stroke(&arc, stroke(primary, 1.6));
+                    frame.stroke(&arc, st);
                 }
             }
             GlacierSymbol::Live => {
@@ -270,13 +326,11 @@ impl<Message> canvas::Program<Message> for GlyphProgram {
             GlacierSymbol::Critical => {
                 // True regular 8-vertex octagon (`garnetWash` fill, `garnetInk` 1.6pt stroke) + `!`
                 let r = 8.0 * s;
+                let cx = ox + 10.0 * s;
+                let cy = oy + 10.0 * s;
                 let oct = Path::new(|b| {
-                    for i in 0..8_u8 {
-                        let angle = (f32::from(i) * (PI / 4.0)) + (PI / 8.0);
-                        let v = Point::new(
-                            ox + 10.0 * s + r * angle.cos(),
-                            oy + 10.0 * s + r * angle.sin(),
-                        );
+                    for (i, &(c, sn)) in octagon_unit_vertices().iter().enumerate() {
+                        let v = Point::new(cx + r * c, cy + r * sn);
                         if i == 0 {
                             b.move_to(v);
                         } else {
@@ -306,14 +360,12 @@ impl<Message> canvas::Program<Message> for GlyphProgram {
             }
             GlacierSymbol::Incomplete => {
                 let r = 6.8 * s;
+                let cx = ox + 10.0 * s;
+                let cy = oy + 10.0 * s;
                 let half = Path::new(|b| {
                     b.move_to(pt(10.0, 3.2));
-                    for step in 0..=12_u8 {
-                        let angle = -PI * 0.5 - (f32::from(step) / 12.0) * PI;
-                        b.line_to(Point::new(
-                            ox + 10.0 * s + r * angle.cos(),
-                            oy + 10.0 * s + r * angle.sin(),
-                        ));
+                    for &(c, sn) in incomplete_arc_unit_vertices() {
+                        b.line_to(Point::new(cx + r * c, cy + r * sn));
                     }
                     b.close();
                 });
@@ -348,19 +400,28 @@ impl<Message> canvas::Program<Message> for GlyphProgram {
             }
             GlacierSymbol::AtomicBundle => {
                 // Double lock brackets `[[ ]]`
-                let draw_bracket = |f: &mut Frame, x_out: f32, x_in: f32, dir: f32| {
-                    let outer = Path::new(|b| {
-                        b.move_to(pt(x_out + dir * 2.4, 4.0));
-                        b.line_to(pt(x_out, 4.0));
-                        b.line_to(pt(x_out, 16.0));
-                        b.line_to(pt(x_out + dir * 2.4, 16.0));
-                    });
-                    let inner = Path::line(pt(x_in, 4.2), pt(x_in, 15.8));
-                    f.stroke(&outer, stroke(primary, 1.4));
-                    f.stroke(&inner, stroke(primary, 1.2));
-                };
-                draw_bracket(&mut frame, 3.5, 5.6, 1.0);
-                draw_bracket(&mut frame, 16.5, 14.4, -1.0);
+                let left = Path::new(|b| {
+                    b.move_to(pt(5.9, 4.0));
+                    b.line_to(pt(3.5, 4.0));
+                    b.line_to(pt(3.5, 16.0));
+                    b.line_to(pt(5.9, 16.0));
+                });
+                let right = Path::new(|b| {
+                    b.move_to(pt(14.1, 4.0));
+                    b.line_to(pt(16.5, 4.0));
+                    b.line_to(pt(16.5, 16.0));
+                    b.line_to(pt(14.1, 16.0));
+                });
+                frame.stroke(&left, stroke(primary, 1.4));
+                frame.stroke(&right, stroke(primary, 1.4));
+                frame.stroke(
+                    &Path::line(pt(5.6, 4.2), pt(5.6, 15.8)),
+                    stroke(primary, 1.2),
+                );
+                frame.stroke(
+                    &Path::line(pt(14.4, 4.2), pt(14.4, 15.8)),
+                    stroke(primary, 1.2),
+                );
             }
             GlacierSymbol::AlpinePeak => {
                 // Faceted glacier peak (`glacier`) over 3 compressed firn strata bars
@@ -386,8 +447,31 @@ impl<Message> canvas::Program<Message> for GlyphProgram {
                 frame.stroke(&Path::circle(pt(10.0, 10.0), 6.5 * s), stroke(primary, 1.5));
             }
         }
+    }
+}
 
-        vec![frame.into_geometry()]
+impl<Message> canvas::Program<Message> for GlyphProgram {
+    type State = GlyphCacheState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let key = self.cache_key();
+        if state.last_key.get() != Some(key) {
+            state.cache.clear();
+            state.last_key.set(Some(key));
+        }
+        let size = bounds.size();
+        vec![
+            state
+                .cache
+                .draw(renderer, size, |frame| self.draw_into_frame(frame, size)),
+        ]
     }
 }
 
@@ -558,5 +642,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn glyph_trig_tables_and_cache_key_invalidation_are_exact() {
+        use std::f32::consts::PI;
+
+        use super::{
+            incomplete_arc_unit_vertices, octagon_unit_vertices, queued_arc_unit_endpoints,
+        };
+
+        // 0-ULP parity for all 3 precomputed trig LUTs.
+        for (idx, &((c0, s0), (c1, s1))) in queued_arc_unit_endpoints().iter().enumerate() {
+            let a0 = f32::from(u8::try_from(idx).unwrap_or(0)) * (PI / 4.0);
+            let a1 = a0 + (PI / 7.5);
+            assert_eq!(c0.to_bits(), a0.cos().to_bits());
+            assert_eq!(s0.to_bits(), a0.sin().to_bits());
+            assert_eq!(c1.to_bits(), a1.cos().to_bits());
+            assert_eq!(s1.to_bits(), a1.sin().to_bits());
+        }
+        for (idx, &(c, sn)) in octagon_unit_vertices().iter().enumerate() {
+            let angle = (f32::from(u8::try_from(idx).unwrap_or(0)) * (PI / 4.0)) + (PI / 8.0);
+            assert_eq!(c.to_bits(), angle.cos().to_bits());
+            assert_eq!(sn.to_bits(), angle.sin().to_bits());
+        }
+        for (idx, &(c, sn)) in incomplete_arc_unit_vertices().iter().enumerate() {
+            let angle = -PI * 0.5 - (f32::from(u8::try_from(idx).unwrap_or(0)) / 12.0) * PI;
+            assert_eq!(c.to_bits(), angle.cos().to_bits());
+            assert_eq!(sn.to_bits(), angle.sin().to_bits());
+        }
+
+        // Cache key invalidates whenever symbol, appearance, contrast, CVD+, or override changes.
+        let light = DesktopTheme::resolve(
+            ThemeConfig {
+                appearance: GlacierAppearance::Light,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                transparency: TransparencyPreference::Allow,
+            },
+            DesktopPlatform::Linux,
+            true,
+            TypeScalePreset::Default,
+            MotionPolicy::frozen_settled(),
+        );
+        let dark = DesktopTheme::resolve(
+            ThemeConfig {
+                appearance: GlacierAppearance::Dark,
+                contrast: ContrastPreference::Standard,
+                cvd: CvdPreference::Off,
+                transparency: TransparencyPreference::Allow,
+            },
+            DesktopPlatform::Linux,
+            true,
+            TypeScalePreset::Default,
+            MotionPolicy::frozen_settled(),
+        );
+        let k_light = GlyphProgram::new(GlacierSymbol::Critical, &light.palette, None).cache_key();
+        let k_dark = GlyphProgram::new(GlacierSymbol::Critical, &dark.palette, None).cache_key();
+        let k_other = GlyphProgram::new(GlacierSymbol::Queued, &light.palette, None).cache_key();
+        let k_override = GlyphProgram::new(
+            GlacierSymbol::Critical,
+            &light.palette,
+            Some(Color::from_rgb(0.1, 0.2, 0.3)),
+        )
+        .cache_key();
+        assert_ne!(k_light, k_dark);
+        assert_ne!(k_light, k_other);
+        assert_ne!(k_light, k_override);
     }
 }

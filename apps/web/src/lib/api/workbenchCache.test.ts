@@ -6,6 +6,7 @@ import {
   subscribeWorkbenchSse,
 } from "./sse-store";
 import type { ApiResult, LatestReviewPayload, PortfolioData, ProtocolModuleEntry } from "./types";
+import { createInvalidationRefresh } from "./useInvalidationRefresh";
 import {
   evictLatestReviewCache,
   fetchLatestReviewFresh,
@@ -14,6 +15,7 @@ import {
   getCachedLatestReviewEntry,
   getCachedPortfolio,
   getCachedProtocolCatalog,
+  getPortfolioCacheVersion,
   hydrateLatestReviewCache,
   hydratePortfolioCache,
   invalidateLatestReviewCache,
@@ -134,6 +136,74 @@ test("workbenchCache never caches on SSR (typeof window === undefined)", () => {
   hydratePortfolioCache(sample);
   assert.equal(getCachedPortfolio(), null);
   assert.deepEqual(reconcileInitialPortfolio(sample), { result: sample, shouldFetch: false });
+});
+
+test("a sleeping tab replaces the shared portfolio promise before a late success can refill it", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  await withBrowserWindow(async () => {
+    const reads: Array<{ signal: AbortSignal; finish: (value: ApiResult<PortfolioData>) => void }> = [];
+    const applied: Array<string | null> = [];
+    const scheduler = createInvalidationRefresh(
+      getPortfolioCacheVersion,
+      async (signal, canDisplay) => {
+        const fresh = await fetchPortfolioCached(() =>
+          new Promise((finish) => reads.push({ signal, finish })),
+        );
+        if (canDisplay(fresh) && fresh.ok) applied.push(fresh.data.valuation.markBase);
+      },
+      { invalidate: invalidatePortfolioCache },
+    );
+    const unsubscribe = subscribePortfolioInvalidation(scheduler.invalidate);
+    const first = scheduler.refresh();
+    scheduler.visibilityChanged(true);
+    // Wall time advances while animation frames and the monotonic clock pause.
+    t.mock.timers.setTime(Date.now() + 120_000);
+    scheduler.visibilityChanged(false);
+    assert.equal(reads.length, 2);
+    assert.equal(reads[0]!.signal.aborted, true);
+    reads[1]!.finish({ ok: true, source: "live", data: makePortfolio("200") });
+    await new Promise<void>((done) => setImmediate(done));
+    reads[0]!.finish({ ok: true, source: "live", data: makePortfolio("100") });
+    await first;
+    assert.deepEqual(applied, ["200"]);
+    assert.equal(getCachedPortfolio()?.data.valuation.markBase, "200");
+    unsubscribe();
+    scheduler.reset();
+  });
+});
+
+test("foregrounding consumes a frozen SSE frame once before reading the new generation", async (t) => {
+  await withBrowserWindow(async () => {
+    const browser = globalThis as { requestAnimationFrame?: typeof requestAnimationFrame };
+    const original = browser.requestAnimationFrame;
+    const frames: FrameRequestCallback[] = [];
+    browser.requestAnimationFrame = (callback) => frames.push(callback);
+    t.after(() => {
+      if (original) browser.requestAnimationFrame = original;
+      else delete browser.requestAnimationFrame;
+    });
+    const stop = subscribeWorkbenchSse(() => {});
+    const stream = MockEventSource.instances[0]!;
+    stream.emitOpen();
+    const versions: number[] = [];
+    const scheduler = createInvalidationRefresh(
+      getPortfolioCacheVersion,
+      async (_signal, _canDisplay, version) => { versions.push(version); },
+      { invalidate: invalidatePortfolioCache },
+    );
+    const unsubscribe = subscribePortfolioInvalidation(scheduler.invalidate);
+    scheduler.visibilityChanged(true);
+    stream.onmessage?.(new MessageEvent("message", { data: '{"event":"portfolio.updated"}' }));
+    assert.equal(frames.length, 1);
+    assert.deepEqual(versions, []);
+    scheduler.visibilityChanged(false);
+    assert.deepEqual(versions, [1]);
+    frames[0]!(0);
+    assert.equal(getPortfolioCacheVersion(), 1);
+    unsubscribe();
+    scheduler.reset();
+    stop();
+  });
 });
 
 test("workbenchCache caches live snapshots only, notifies subscribers, and rejects stale in-flight writes", async () => {

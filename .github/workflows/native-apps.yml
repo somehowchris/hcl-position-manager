@@ -110,6 +110,10 @@ jobs:
     runs-on: ${{ matrix.platform_key == 'macos' && 'macos-15' || matrix.platform_key == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
     env:
       APP_DIR: ${{ matrix.platform_key == 'macos' && 'apps/apple' || 'apps/desktop' }}
+      # Run Cargo from the repo root. Linux and Windows can reuse matching
+      # dependencies in the desktop cache while each workspace keeps its own
+      # binaries. macOS builds the desktop app with Xcode, so keep its layout.
+      CARGO_BUILD_BUILD_DIR: ${{ matrix.platform_key == 'macos' && 'tools/native-harness/target' || 'apps/desktop/target' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -210,7 +214,21 @@ jobs:
       # cargo tree has fetched dependencies, outside the selection path.
       - name: Verify native selection and report contracts
         if: matrix.platform_key == 'linux'
-        run: python3 scripts/native-ci/test_pr_scope.py
+        run: |
+          python3 scripts/native-ci/test_pr_scope.py
+          python3 -m unittest -v scripts/native-ci/test_preserve_apple_mtimes.py
+
+      - name: Probe Xcode & Swift Toolchain Key (macOS)
+        id: apple-toolchain-macos
+        if: matrix.platform_key == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            xcodebuild -version
+            swift --version
+            xcodebuild -showsdks
+          } | tee /dev/stderr | shasum -a 256 | awk '{print "key=" substr($1, 1, 16)}' >> "${GITHUB_OUTPUT}"
 
       - name: Restore XcodeGen Cache (macOS)
         if: matrix.platform_key == 'macos'
@@ -224,6 +242,7 @@ jobs:
           key: macos-xcodegen-${{ runner.os }}-${{ runner.arch }}-macos15-v2
 
       - name: Restore Apple macOS SwiftPM & DerivedData Cache
+        id: macos-build-cache
         if: matrix.platform_key == 'macos'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (v6)
         with:
@@ -231,9 +250,10 @@ jobs:
             apps/apple/Packages/HpmGlacierKit/.build
             apps/apple/.DerivedData-macOS
             !apps/apple/.DerivedData-macOS/Logs
-          key: apple-macos-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/apple/project.yml', 'apps/apple/Packages/HpmGlacierKit/Package.swift', 'apps/apple/Packages/HpmGlacierKit/Package.resolved', 'apps/apple/**/*.swift', 'apps/apple/**/*.metal') }}
+          key: apple-macos-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain-macos.outputs.key }}-${{ hashFiles('apps/apple/**', '!apps/apple/.DerivedData-*/**', '!apps/apple/Packages/HpmGlacierKit/.build/**', '!apps/apple/*.xcodeproj/**') }}
           restore-keys: |
-            apple-macos-build-${{ runner.os }}-${{ runner.arch }}-
+            apple-macos-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain-macos.outputs.key }}-
+            apple-macos-build-v3-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Verify Committed Golden Baselines & SHA-256 Manifest
         shell: bash
@@ -264,24 +284,46 @@ jobs:
             echo "Detected Apple native desktop project under ${APP_DIR}."
             xcodebuild -version
             swift --version
+            MTIME_MANIFEST="${APP_DIR}/.DerivedData-macOS/.hpm-source-mtimes.json"
+            python3 scripts/native-ci/preserve-apple-mtimes.py restore \
+              --root "${APP_DIR}" \
+              --manifest "${MTIME_MANIFEST}"
             if [[ -f "${APP_DIR}/Packages/HpmGlacierKit/Package.swift" ]]; then
-              swift test --package-path "${APP_DIR}/Packages/HpmGlacierKit"
+              SWIFTPM_BUILD_DIR="${APP_DIR}/Packages/HpmGlacierKit/.build"
+              if [[ "${{ steps.macos-build-cache.outputs.cache-hit }}" == "true" ]] && \
+                 [[ -n "$(find "${SWIFTPM_BUILD_DIR}" -maxdepth 4 -name "*PackageTests.xctest" -print -quit 2>/dev/null)" ]]; then
+                echo "Exact Apple macOS toolchain + source cache hit; running HpmGlacierKit tests via --skip-build (fallback to full build on error)."
+                swift test --package-path "${APP_DIR}/Packages/HpmGlacierKit" --skip-build || \
+                  swift test --package-path "${APP_DIR}/Packages/HpmGlacierKit"
+              else
+                swift test --package-path "${APP_DIR}/Packages/HpmGlacierKit"
+              fi
             fi
             if [[ -f "${APP_DIR}/project.yml" ]]; then
+              trap 'rm -rf "${APP_DIR}/HpmGlacier.xcodeproj"' EXIT
               if ! command -v xcodegen >/dev/null 2>&1 || ! xcodegen --version >/dev/null 2>&1 || [[ ! -d /opt/homebrew/share/xcodegen/SettingPresets ]]; then
                 HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew reinstall --quiet xcodegen
               fi
               (cd "${APP_DIR}" && xcodegen generate)
               git diff --exit-code "${APP_DIR}/Config"
+              python3 scripts/native-ci/preserve-apple-mtimes.py sync-xcodeproj \
+                --xcodeproj "${APP_DIR}/HpmGlacier.xcodeproj" \
+                --manifest "${MTIME_MANIFEST}"
               xcodebuild \
                 -project "${APP_DIR}/HpmGlacier.xcodeproj" \
                 -scheme HpmMacOS \
                 -configuration Debug \
                 -destination 'platform=macOS' \
                 -derivedDataPath "${APP_DIR}/.DerivedData-macOS" \
+                ONLY_ACTIVE_ARCH=YES \
                 CODE_SIGNING_ALLOWED=NO \
                 build
+              python3 scripts/native-ci/preserve-apple-mtimes.py save \
+                --root "${APP_DIR}" \
+                --manifest "${MTIME_MANIFEST}" \
+                --xcodeproj "${APP_DIR}/HpmGlacier.xcodeproj"
               rm -rf "${APP_DIR}/HpmGlacier.xcodeproj"
+              trap - EXIT
             fi
           elif [[ "${{ matrix.platform_key }}" != "macos" ]] && [[ -f "${APP_DIR}/Cargo.toml" ]]; then
             echo "app_present=true" >> "${GITHUB_OUTPUT}"
@@ -475,48 +517,36 @@ jobs:
             integrations/hpm-app-ffi
           shared-key: native-ios-rust-${{ runner.os }}
 
-      - name: Build Rust tools while the iOS and watchOS simulators boot
+      # Build all Rust tools BEFORE booting iOS/watchOS simulators so LLVM/rustc codegen
+      # (`opt-level = 2` on `hpm-native-harness`) does not thrash CPU/RAM against CoreSimulator
+      # on 3-vCPU / 7 GiB `macos-15` runners.
+      - name: Build Rust tools (Zero Simulator Contention)
         id: detect-apple
         shell: bash
         run: |
           set -euo pipefail
-          # Only the following steps consume the simulator settings in GITHUB_ENV.
-          bash scripts/native-ci/setup-apple-simulators.sh \
-            --appearance light \
-            --content-size L \
-            --increase-contrast disabled \
-            --reduce-motion 1 &
-          boot_pid=$!
-
-          # Always join boot before shutdown, including when a Rust build fails.
-          (
-            cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
-            if [[ -d "apps/apple" ]] && \
-               { compgen -G "apps/apple/*.xcworkspace" >/dev/null || compgen -G "apps/apple/*.xcodeproj" >/dev/null || [[ -f "apps/apple/project.yml" ]]; }; then
-              echo "apple_present=true" >> "${GITHUB_OUTPUT}"
-              if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
-                cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked --lib --no-default-features
-              fi
-            else
-              echo "apple_present=false" >> "${GITHUB_OUTPUT}"
+          cargo build --manifest-path "${HPM_HARNESS_MANIFEST}" --locked
+          if [[ -d "apps/apple" ]] && \
+             { compgen -G "apps/apple/*.xcworkspace" >/dev/null || compgen -G "apps/apple/*.xcodeproj" >/dev/null || [[ -f "apps/apple/project.yml" ]]; }; then
+            echo "apple_present=true" >> "${GITHUB_OUTPUT}"
+            if [[ -f "integrations/hpm-app-ffi/Cargo.toml" ]]; then
+              cargo build --manifest-path integrations/hpm-app-ffi/Cargo.toml --locked --lib --no-default-features
             fi
-          ) &
-          build_pid=$!
-          build_status=0
-          wait "${build_pid}" || build_status=$?
-          wait "${boot_pid}"
-          exit "${build_status}"
+          else
+            echo "apple_present=false" >> "${GITHUB_OUTPUT}"
+          fi
 
-      - name: Probe Apple Simulator & Harness Readiness (doctor)
+      - name: Probe Xcode & Swift Toolchain Key (macOS)
+        id: apple-toolchain-ios
+        if: steps.detect-apple.outputs.apple_present == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness"
-          mkdir -p native-ci-artifacts/ios-simulator native-ci-artifacts/watchos-simulator
-          "${HARNESS_BIN}" doctor --format json --platform ios \
-            | tee native-ci-artifacts/ios-simulator/doctor.json
-          "${HARNESS_BIN}" doctor --format json --platform watchos \
-            | tee native-ci-artifacts/watchos-simulator/doctor.json
+          {
+            xcodebuild -version
+            swift --version
+            xcodebuild -showsdks
+          } | tee /dev/stderr | shasum -a 256 | awk '{print "key=" substr($1, 1, 16)}' >> "${GITHUB_OUTPUT}"
 
       - name: Restore XcodeGen Cache (macOS)
         if: steps.detect-apple.outputs.apple_present == 'true'
@@ -530,23 +560,42 @@ jobs:
           key: macos-xcodegen-${{ runner.os }}-${{ runner.arch }}-macos15-v2
 
       - name: Restore Apple iOS/watchOS DerivedData Cache
+        id: ios-build-cache
         if: steps.detect-apple.outputs.apple_present == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (v6)
         with:
           path: |
             apps/apple/.DerivedData-iOS
             !apps/apple/.DerivedData-iOS/Logs
-          key: apple-ios-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/apple/project.yml', 'apps/apple/Packages/HpmGlacierKit/Package.swift', 'apps/apple/Packages/HpmGlacierKit/Package.resolved', 'apps/apple/**/*.swift', 'apps/apple/**/*.metal') }}
+          key: apple-ios-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain-ios.outputs.key }}-${{ hashFiles('apps/apple/**', '!apps/apple/.DerivedData-*/**', '!apps/apple/Packages/HpmGlacierKit/.build/**', '!apps/apple/*.xcodeproj/**') }}
           restore-keys: |
-            apple-ios-build-${{ runner.os }}-${{ runner.arch }}-
+            apple-ios-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple-toolchain-ios.outputs.key }}-
+            apple-ios-build-v3-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Build Apple iOS/watchOS Targets (if apps/apple exists)
+      # Select & pair simulator UDIDs while both devices remain shutdown (~1-2s, 0 RAM used)
+      # so `xcodebuild build-for-testing` can compile with 100% of host RAM/CPU uncontended.
+      - name: Select & Pair Apple Simulators (Zero-Boot Metadata Setup)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/native-ci/setup-apple-simulators.sh \
+            --select-only \
+            --appearance light \
+            --content-size L \
+            --increase-contrast disabled \
+            --reduce-motion 1
+
+      - name: Build Apple iOS/watchOS Targets (Zero Simulator Contention)
         shell: bash
         run: |
           set -euo pipefail
           if [[ "${{ steps.detect-apple.outputs.apple_present }}" == "true" ]]; then
-            echo "Detected apps/apple project; building watchOS + iOS targets (sim UDID: ${HPM_IOS_SIM_UDID:-none})."
+            echo "Detected apps/apple project; preparing watchOS + iOS targets (sim UDID: ${HPM_IOS_SIM_UDID:-none})."
             xcodebuild -version
+            MTIME_MANIFEST="apps/apple/.DerivedData-iOS/.hpm-source-mtimes.json"
+            python3 scripts/native-ci/preserve-apple-mtimes.py restore \
+              --root apps/apple \
+              --manifest "${MTIME_MANIFEST}"
             if [[ -f "apps/apple/project.yml" ]] && ! compgen -G "apps/apple/*.xcodeproj" >/dev/null; then
               if ! command -v xcodegen >/dev/null 2>&1 || ! xcodegen --version >/dev/null 2>&1 || [[ ! -d /opt/homebrew/share/xcodegen/SettingPresets ]]; then
                 HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew reinstall --quiet xcodegen
@@ -554,17 +603,38 @@ jobs:
               (cd apps/apple && xcodegen generate)
               git diff --exit-code apps/apple/Config
             fi
+            if [[ -d "apps/apple/HpmGlacier.xcodeproj" ]]; then
+              python3 scripts/native-ci/preserve-apple-mtimes.py sync-xcodeproj \
+                --xcodeproj apps/apple/HpmGlacier.xcodeproj \
+                --manifest "${MTIME_MANIFEST}"
+            fi
+
+            PRODUCTS_DIR="apps/apple/.DerivedData-iOS/Build/Products"
             if [[ -n "${HPM_IOS_SIM_UDID:-}" ]]; then
-              # Scheme HpmIOS unconditionally builds and embeds HpmWatchApp + HpmWatchWidgetsExtension
-              # for watchOS Simulator alongside HpmIOS + extensions + HpmIOSUITests (apps/apple/project.yml).
-              xcodebuild \
-                -project apps/apple/HpmGlacier.xcodeproj \
-                -scheme HpmIOS \
-                -configuration Debug \
-                -destination "platform=iOS Simulator,id=${HPM_IOS_SIM_UDID}" \
-                -derivedDataPath apps/apple/.DerivedData-iOS \
-                CODE_SIGNING_ALLOWED=NO \
-                test
+              if [[ "${{ steps.ios-build-cache.outputs.cache-hit }}" == "true" ]] && \
+                 [[ -d "${PRODUCTS_DIR}/Debug-iphonesimulator/Glacier Ledger.app" ]] && \
+                 [[ -d "${PRODUCTS_DIR}/Debug-watchsimulator/Glacier Watch.app" ]] && \
+                 [[ -d "${PRODUCTS_DIR}/Debug-iphonesimulator/HpmIOSUITests-Runner.app" ]] && \
+                 compgen -G "${PRODUCTS_DIR}/*.xctestrun" >/dev/null; then
+                echo "Exact Apple iOS/watchOS toolchain + source cache hit with verified .xctestrun and iOS/watchOS app bundles; skipping redundant build-for-testing."
+              else
+                # Scheme HpmIOS unconditionally builds and embeds HpmWatchApp + HpmWatchWidgetsExtension
+                # for watchOS Simulator alongside HpmIOS + extensions + HpmIOSUITests (apps/apple/project.yml).
+                # ONLY_ACTIVE_ARCH=YES avoids compiling dead x86_64 simulator slices on arm64 macos-15.
+                xcodebuild \
+                  -project apps/apple/HpmGlacier.xcodeproj \
+                  -scheme HpmIOS \
+                  -configuration Debug \
+                  -destination "platform=iOS Simulator,id=${HPM_IOS_SIM_UDID}" \
+                  -derivedDataPath apps/apple/.DerivedData-iOS \
+                  ONLY_ACTIVE_ARCH=YES \
+                  CODE_SIGNING_ALLOWED=NO \
+                  build-for-testing
+                python3 scripts/native-ci/preserve-apple-mtimes.py save \
+                  --root apps/apple \
+                  --manifest "${MTIME_MANIFEST}" \
+                  --xcodeproj apps/apple/HpmGlacier.xcodeproj
+              fi
             else
               xcodebuild \
                 -project apps/apple/HpmGlacier.xcodeproj \
@@ -572,6 +642,7 @@ jobs:
                 -configuration Debug \
                 -destination 'generic/platform=watchOS Simulator' \
                 -derivedDataPath apps/apple/.DerivedData-iOS \
+                ONLY_ACTIVE_ARCH=YES \
                 CODE_SIGNING_ALLOWED=NO \
                 build
               xcodebuild \
@@ -580,13 +651,60 @@ jobs:
                 -configuration Debug \
                 -destination 'generic/platform=iOS Simulator' \
                 -derivedDataPath apps/apple/.DerivedData-iOS \
+                ONLY_ACTIVE_ARCH=YES \
                 CODE_SIGNING_ALLOWED=NO \
                 build
+              python3 scripts/native-ci/preserve-apple-mtimes.py save \
+                --root apps/apple \
+                --manifest "${MTIME_MANIFEST}" \
+                --xcodeproj apps/apple/HpmGlacier.xcodeproj
+              rm -rf apps/apple/HpmGlacier.xcodeproj
             fi
-            rm -rf apps/apple/HpmGlacier.xcodeproj
           else
             echo "::notice title=Apple iOS/watchOS app pending::apps/apple/ is not present yet; running deterministic simulator status-bar probe + harness verification."
           fi
+
+      # Boot ONLY the iOS Simulator for HpmIOSUITests so the watchOS companion simulator
+      # does not consume ~2 GiB of runner RAM while XCUITest runs.
+      - name: Boot iOS Simulator & Run HpmIOSUITests
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -rf apps/apple/HpmGlacier.xcodeproj' EXIT
+          bash scripts/native-ci/setup-apple-simulators.sh \
+            --ios-only \
+            --appearance light \
+            --content-size L \
+            --increase-contrast disabled \
+            --reduce-motion 1
+          if [[ "${{ steps.detect-apple.outputs.apple_present }}" == "true" ]] && [[ -n "${HPM_IOS_SIM_UDID:-}" ]]; then
+            xcodebuild \
+              -project apps/apple/HpmGlacier.xcodeproj \
+              -scheme HpmIOS \
+              -configuration Debug \
+              -destination "platform=iOS Simulator,id=${HPM_IOS_SIM_UDID}" \
+              -derivedDataPath apps/apple/.DerivedData-iOS \
+              ONLY_ACTIVE_ARCH=YES \
+              CODE_SIGNING_ALLOWED=NO \
+              test-without-building
+          fi
+
+      - name: Boot watchOS Simulator & Probe Apple Harness Readiness (doctor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/native-ci/setup-apple-simulators.sh \
+            --watch-only \
+            --appearance light \
+            --content-size L \
+            --increase-contrast disabled \
+            --reduce-motion 1
+          HARNESS_BIN="tools/native-harness/target/debug/hpm-native-harness"
+          mkdir -p native-ci-artifacts/ios-simulator native-ci-artifacts/watchos-simulator
+          "${HARNESS_BIN}" doctor --format json --platform ios \
+            | tee native-ci-artifacts/ios-simulator/doctor.json
+          "${HARNESS_BIN}" doctor --format json --platform watchos \
+            | tee native-ci-artifacts/watchos-simulator/doctor.json
 
       - name: Run iOS & watchOS Deterministic Harness Verification
         id: apple-suite
@@ -671,7 +789,9 @@ jobs:
       - name: Shut Down Apple Simulators
         if: always()
         shell: bash
-        run: bash scripts/native-ci/setup-apple-simulators.sh --shutdown || true
+        run: |
+          rm -rf apps/apple/HpmGlacier.xcodeproj
+          bash scripts/native-ci/setup-apple-simulators.sh --shutdown || true
 
       - name: Enforce Apple Simulator Suite Status
         if: steps.apple-suite.outputs.suite_exit != '0'

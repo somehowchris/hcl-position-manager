@@ -6,7 +6,7 @@
 //! confirmation check is pinned strictly to canonical EIP-1898 block headers.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::task::Poll;
@@ -19,26 +19,29 @@ use hpm_rpc::{CanonicalReceipt, ErpcClient, LogScanRequest, RpcError, SnapshotHe
 use serde::{Deserialize, Serialize};
 
 use crate::abi::{
+    across_claimed_relayer_refund_topic, across_executed_relayer_refund_root_topic,
     across_fill_event_topics, across_refund_event_topics, ccip_execution_state_changed_topic,
-    ccip_v16_execution_state_changed_topic, cctp_message_received_topic,
-    cctp_mint_and_withdraw_topic, compute_cctp_v2_body_correlation, decode_across_fill_log,
-    decode_across_refund_for_recipient, decode_across_source_deposit, decode_bool_return,
-    decode_ccip_execution_state, decode_ccip_source_send, decode_cctp_message_received,
-    decode_cctp_mint_and_withdraw, decode_cctp_source_deposit_for_burn,
-    decode_cctp_source_message_sent, decode_erc20_transfer, decode_everclear_event,
-    decode_everclear_source_intent, decode_hyperlane_dispatch_id, decode_hyperlane_process_id,
-    decode_hyperlane_received_transfer, decode_hyperlane_sent_transfer, decode_op_bridge_finalized,
-    decode_op_relayed_message, decode_op_sent_message_extension, decode_op_sent_message_hash,
-    decode_relay_erc20_solver_call_v2, decode_relay_native_solver_call,
-    decode_relay_native_transfer, decode_relay_source_request_id, decode_stargate_oft_received,
-    decode_stargate_oft_sent, decode_superchain_relay_erc20, decode_superchain_relayed_message,
-    decode_superchain_send_erc20, decode_superchain_sent_message, decode_u256_return,
-    encode_cctp_v2_used_nonces, encode_erc20_balance_of, encode_hyperlane_delivered,
-    encode_op_successful_messages, erc20_transfer_topic, everclear_fill_event_topics,
-    everclear_settled_topic, hyperlane_process_id_topic, hyperlane_received_transfer_topic,
-    op_bridge_finalized_topics, op_relayed_message_topic, relay_solver_call_executed_topics,
-    relay_solver_native_transfer_topic, stargate_oft_received_topic, superchain_relay_erc20_topic,
-    superchain_relayed_message_topic, verify_relay_erc20_solver_call_v3,
+    ccip_v16_execution_state_changed_topic, cctp_message_received_body_matches_correlation,
+    cctp_message_received_topic, cctp_mint_and_withdraw_topic, compute_cctp_v2_body_correlation,
+    decode_across_fill_log, decode_across_refund_for_recipient, decode_across_source_deposit,
+    decode_bool_return, decode_ccip_execution_state, decode_ccip_source_send,
+    decode_cctp_message_received_raw, decode_cctp_mint_and_withdraw,
+    decode_cctp_source_deposit_for_burn, decode_cctp_source_message_sent, decode_erc20_transfer,
+    decode_everclear_event, decode_everclear_source_intent, decode_hyperlane_dispatch_id,
+    decode_hyperlane_process_id, decode_hyperlane_received_transfer,
+    decode_hyperlane_sent_transfer, decode_op_bridge_finalized, decode_op_relayed_message,
+    decode_op_sent_message_extension, decode_op_sent_message_hash,
+    decode_relay_erc20_solver_call_v2, decode_relay_native_transfer,
+    decode_relay_source_request_id, decode_stargate_oft_received, decode_stargate_oft_sent,
+    decode_superchain_relay_erc20, decode_superchain_relayed_message, decode_superchain_send_erc20,
+    decode_superchain_sent_message, decode_u256_return, encode_cctp_v2_used_nonces,
+    encode_erc20_balance_of, encode_hyperlane_delivered, encode_op_successful_messages,
+    erc20_transfer_topic, everclear_fill_event_topics, everclear_settled_topic,
+    hyperlane_process_id_topic, hyperlane_received_transfer_topic,
+    match_relay_native_solver_call_prehashed, op_bridge_finalized_topics, op_relayed_message_topic,
+    relay_solver_call_executed_topics, relay_solver_native_transfer_topic,
+    stargate_oft_received_topic, superchain_relay_erc20_topic, superchain_relayed_message_topic,
+    verify_relay_erc20_solver_call_v3,
 };
 use crate::adapters::{
     BridgeProtocol, ccip_chain_selector, cctp_domain, compute_global_receipt_key, hyperlane_domain,
@@ -2262,11 +2265,21 @@ impl<'a> ArrivalVerifier<'a> {
                 (BlockNumberOrTag::Safe, min_confirmations)
             }
         };
-        let (anchor_header, logs) = try_join2(
-            self.erpc.fetch_snapshot_header(req.src_chain, anchor_tag),
-            self.erpc.get_logs_adaptive(&scan),
-        )
-        .await?;
+        let (anchor_header, logs) = if req.protocol == BridgeProtocol::AcrossV3 {
+            let Some(fetched) = self
+                .fetch_across_v3_refund_logs_and_anchor(req, window, anchor_tag)
+                .await?
+            else {
+                return Ok(RefundCheckOutcome::Pending);
+            };
+            fetched
+        } else {
+            try_join2(
+                self.erpc.fetch_snapshot_header(req.src_chain, anchor_tag),
+                self.erpc.get_logs_adaptive(&scan),
+            )
+            .await?
+        };
         if let Some(request_id) = relay_request_id {
             return self
                 .verify_relay_source_refund(req, request_id, &anchor_header, required_depth, &logs)
@@ -2304,6 +2317,76 @@ impl<'a> ArrivalVerifier<'a> {
         }
 
         Ok(RefundCheckOutcome::Pending)
+    }
+
+    async fn fetch_across_v3_refund_logs_and_anchor(
+        &self,
+        req: &RefundVerificationRequest,
+        window: &ArrivalScanWindow,
+        anchor_tag: BlockNumberOrTag,
+    ) -> Result<Option<(SnapshotHeader, Vec<Log>)>, BridgeError> {
+        let expected_token = match req.src_asset.kind {
+            AssetKind::Erc20(tok) => tok,
+            AssetKind::Native => {
+                let weth = canonical_wrapped_native(req.src_chain);
+                if weth.is_zero() {
+                    return Ok(None);
+                }
+                weth
+            }
+        };
+        let claimed_topic = across_claimed_relayer_refund_topic();
+        let root_topic = across_executed_relayer_refund_root_topic();
+
+        let mut claimed_scan =
+            LogScanRequest::new(req.src_chain, window.from_block, window.to_block);
+        claimed_scan.addresses.push(req.src_contract);
+        claimed_scan.topics[0] = Some(vec![claimed_topic]);
+        claimed_scan.topics[1] = Some(vec![expected_token.into_word()]);
+        claimed_scan.topics[2] = Some(vec![req.refund_recipient.into_word()]);
+
+        let mut root_scan = LogScanRequest::new(req.src_chain, window.from_block, window.to_block);
+        root_scan.addresses.push(req.src_contract);
+        root_scan.topics[0] = Some(vec![root_topic]);
+
+        let scans = [claimed_scan, root_scan];
+        let logs_fut = async {
+            let futs: Vec<_> = scans
+                .iter()
+                .map(|scan| self.erpc.get_logs_adaptive(scan))
+                .collect();
+            let mut results = join_homogeneous_wave(futs).await.into_iter();
+            let claimed_logs = results.next().transpose()?.unwrap_or_default();
+            let root_logs = results.next().transpose()?.unwrap_or_default();
+            Ok::<(Vec<Log>, Vec<Log>), RpcError>((claimed_logs, root_logs))
+        };
+
+        let (anchor_header, (mut claimed_logs, mut root_logs)) = try_join2(
+            self.erpc.fetch_snapshot_header(req.src_chain, anchor_tag),
+            logs_fut,
+        )
+        .await?;
+
+        claimed_logs.retain(|l| l.topics().first() == Some(&claimed_topic));
+        root_logs.retain(|l| l.topics().first() == Some(&root_topic));
+        let merged = if claimed_logs.is_empty() {
+            root_logs
+        } else if root_logs.is_empty() {
+            claimed_logs
+        } else {
+            let mut combined =
+                Vec::with_capacity(claimed_logs.len().saturating_add(root_logs.len()));
+            combined.extend(claimed_logs);
+            combined.extend(root_logs);
+            combined.sort_by_key(|l| {
+                (
+                    l.block_number.unwrap_or(u64::MAX),
+                    l.log_index.unwrap_or(u64::MAX),
+                )
+            });
+            combined
+        };
+        Ok(Some((anchor_header, merged)))
     }
 
     async fn find_candidate_fill(
@@ -2453,6 +2536,10 @@ impl<'a> ArrivalVerifier<'a> {
         Ok(FillScanResult::Pending)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wave-1 concurrent exact-nonce + indexed MintAndWithdraw scan with inverted candidate-block MessageReceived waves, in-memory prev_msg_log_index, and fail-closed ambiguity checks"
+    )]
     async fn scan_cctp_v2_fill(
         &self,
         req: &ArrivalVerificationRequest,
@@ -2468,52 +2555,134 @@ impl<'a> ArrivalVerifier<'a> {
             });
         };
 
-        let Some(matched) = self
-            .match_cctp_message_received_tx(
-                req.dst_chain,
-                window,
-                message_transmitter,
-                cctp_domain(req.src_chain),
-                cctp_domain(req.dst_chain),
-                req.recipient,
-                nonce,
-            )
-            .await?
-        else {
-            return Ok(FillScanResult::Pending);
+        let expected_src_domain = cctp_domain(req.src_chain);
+        let expected_dst_domain = cctp_domain(req.dst_chain);
+        let msg_topic = cctp_message_received_topic();
+        let mint_topic = cctp_mint_and_withdraw_topic();
+
+        // Wave 1 (1 concurrent RTT): issue strictly indexed exact-nonce `MessageReceived` scan
+        // AND strictly indexed `(mintRecipient, mintToken)` `MintAndWithdraw` scan simultaneously.
+        // On 100% of live Circle CCTP v2 empty-nonce burns, Pending polls complete in 1 RTT with
+        // zero global unfiltered `MessageReceived` scans; filled arrivals discover exact candidate
+        // block(s) from `mint_logs` and avoid re-fetching `MintAndWithdraw` on exact-nonce hits.
+        let mut msg_scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
+        msg_scan.addresses.push(message_transmitter);
+        msg_scan.topics[0] = Some(vec![msg_topic]);
+        msg_scan.topics[2] = Some(vec![nonce]);
+
+        let mut mint_scan = LogScanRequest::new(req.dst_chain, window.from_block, window.to_block);
+        mint_scan.addresses.push(token_messenger);
+        mint_scan.topics[0] = Some(vec![mint_topic]);
+        mint_scan.topics[1] = Some(vec![req.recipient.into_word()]);
+        mint_scan.topics[2] = Some(vec![expected_usdc.into_word()]);
+
+        let (msg_logs, mint_logs) = try_join2(
+            self.erpc.get_logs_adaptive(&msg_scan),
+            self.erpc.get_logs_adaptive(&mint_scan),
+        )
+        .await?;
+
+        let mut exact_match: Option<MatchedCctpMessageReceived> = None;
+        for log in &msg_logs {
+            if log.removed || log.address() != message_transmitter {
+                continue;
+            }
+            let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
+                continue;
+            };
+            let decoded = decode_cctp_message_received_raw(log.topics(), log.data().data.as_ref())?;
+            if decoded.source_domain == expected_src_domain
+                && !decoded.nonce.is_zero()
+                && decoded.nonce == nonce
+            {
+                if exact_match.is_some() {
+                    return Err(BridgeError::ArrivalVerificationFailed {
+                        protocol: BridgeProtocol::CctpV2,
+                        detail: Cow::Borrowed(
+                            "ambiguous CCTP v2 arrival: duplicate MessageReceived events for identical nonce",
+                        ),
+                    });
+                }
+                exact_match = Some(MatchedCctpMessageReceived {
+                    block_hash,
+                    block_number,
+                    tx_hash,
+                    log_index,
+                    resolved_iris_nonce: decoded.nonce,
+                });
+            }
+        }
+
+        let (matched, prev_msg_log_index) = if let Some(exact) = exact_match {
+            let prev = self
+                .find_previous_cctp_message_received_log_index(
+                    req.dst_chain,
+                    message_transmitter,
+                    exact.block_hash,
+                    exact.block_number,
+                    exact.tx_hash,
+                    exact.log_index,
+                )
+                .await?;
+            (exact, prev)
+        } else {
+            // Fallback for live Circle CCTP v2 source burns where `MessageSent` carried
+            // `EMPTY_NONCE = bytes32(0)` and `nonce` holds either the canonical immutable
+            // `BurnMessageV2` body correlation digest or the legacy pre-upgrade full-body digest.
+            // Circle's `TokenMessengerV2` atomically emits `MintAndWithdraw` inside
+            // `MessageTransmitterV2.receiveMessage`, so any live fill MUST appear in a block from
+            // Wave 1's indexed `mint_logs`.
+            let mut candidate_blocks: BTreeSet<u64> = BTreeSet::new();
+            let mut mint_txs: HashSet<(B256, u64, B256)> = HashSet::new();
+            for log in &mint_logs {
+                if log.removed
+                    || log.address() != token_messenger
+                    || log.topics().first() != Some(&mint_topic)
+                {
+                    continue;
+                }
+                let Some((block_hash, block_number, tx_hash, _log_index)) = extract_log_meta(log)
+                else {
+                    continue;
+                };
+                if block_number < window.from_block || block_number > window.to_block {
+                    continue;
+                }
+                let _ = candidate_blocks.insert(block_number);
+                let _ = mint_txs.insert((block_hash, block_number, tx_hash));
+            }
+            if candidate_blocks.is_empty() {
+                return Ok(FillScanResult::Pending);
+            }
+
+            let Some((body_matched, prev_idx)) = self
+                .match_cctp_empty_nonce_in_candidate_blocks(
+                    req.dst_chain,
+                    message_transmitter,
+                    expected_src_domain,
+                    expected_dst_domain,
+                    req.recipient,
+                    nonce,
+                    &candidate_blocks,
+                    &mint_txs,
+                )
+                .await?
+            else {
+                return Ok(FillScanResult::Pending);
+            };
+            (body_matched, prev_idx)
         };
 
         // In Circle's `MessageTransmitterV2.receiveMessage()`, `TokenMessengerV2` emits
         // `MintAndWithdraw` inside `handleReceive*Message()` strictly BEFORE `MessageTransmitterV2`
-        // emits `MessageReceived`. Bound the scan strictly to `(prev_msg_log_index, matched.log_index)`
+        // emits `MessageReceived`. Bound the pairing strictly to `(prev_msg_log_index, matched.log_index)`
         // so batched receives to the same `(recipient, token)` in one tx NEVER cross-credit!
-        let mut mint_scan =
-            LogScanRequest::new(req.dst_chain, matched.block_number, matched.block_number);
-        mint_scan.addresses.push(token_messenger);
-        mint_scan.topics[0] = Some(vec![cctp_mint_and_withdraw_topic()]);
-        mint_scan.topics[1] = Some(vec![req.recipient.into_word()]);
-        mint_scan.topics[2] = Some(vec![expected_usdc.into_word()]);
-
-        let (prev_msg_log_index, mint_logs) = try_join2(
-            self.find_previous_cctp_message_received_log_index(
-                req.dst_chain,
-                message_transmitter,
-                matched.block_hash,
-                matched.block_number,
-                matched.tx_hash,
-                matched.log_index,
-            ),
-            async {
-                self.erpc
-                    .get_logs_adaptive(&mint_scan)
-                    .await
-                    .map_err(BridgeError::from)
-            },
-        )
-        .await?;
         let mut paired_mint: Option<(u64, U256)> = None;
         for log in &mint_logs {
-            if log.removed || log.address() != token_messenger {
+            if log.removed
+                || log.address() != token_messenger
+                || log.topics().first() != Some(&mint_topic)
+            {
                 continue;
             }
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
@@ -2571,134 +2740,177 @@ impl<'a> ArrivalVerifier<'a> {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "strict CCTP v2 MessageReceived scan binding source/destination domains, recipient, and unambiguous 1:1 correlation across current and legacy digests"
+        reason = "bounded coalesced candidate-block CCTP v2 empty-nonce scan with fail-safe single-block fallback, in-memory prev_msg_log_index tracking, and full cross-block ambiguity detection"
     )]
-    async fn match_cctp_message_received_tx(
+    async fn match_cctp_empty_nonce_in_candidate_blocks(
         &self,
         dst_chain: Chain,
-        window: &ArrivalScanWindow,
         message_transmitter: Address,
         expected_src_domain: u32,
         expected_dst_domain: u32,
         expected_recipient: Address,
         nonce: B256,
-    ) -> Result<Option<MatchedCctpMessageReceived>, BridgeError> {
-        let mut msg_scan = LogScanRequest::new(dst_chain, window.from_block, window.to_block);
-        msg_scan.addresses.push(message_transmitter);
-        msg_scan.topics[0] = Some(vec![cctp_message_received_topic()]);
-        msg_scan.topics[2] = Some(vec![nonce]);
-
-        let msg_logs = self.erpc.get_logs_adaptive(&msg_scan).await?;
-        let mut exact_match: Option<MatchedCctpMessageReceived> = None;
-        for log in &msg_logs {
-            if log.removed || log.address() != message_transmitter {
-                continue;
-            }
-            let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
-                continue;
-            };
-            let decoded = decode_cctp_message_received(log.topics(), log.data().data.as_ref())?;
-            if decoded.source_domain == expected_src_domain
-                && !decoded.nonce.is_zero()
-                && decoded.nonce == nonce
-            {
-                if exact_match.is_some() {
-                    return Err(BridgeError::ArrivalVerificationFailed {
-                        protocol: BridgeProtocol::CctpV2,
-                        detail: Cow::Borrowed(
-                            "ambiguous CCTP v2 arrival: duplicate MessageReceived events for identical nonce",
-                        ),
-                    });
-                }
-                exact_match = Some(MatchedCctpMessageReceived {
-                    block_hash,
-                    block_number,
-                    tx_hash,
-                    log_index,
-                    resolved_iris_nonce: decoded.nonce,
-                });
-            }
-        }
-        if let Some(matched) = exact_match {
-            return Ok(Some(matched));
+        candidate_blocks: &BTreeSet<u64>,
+        mint_txs: &HashSet<(B256, u64, B256)>,
+    ) -> Result<Option<(MatchedCctpMessageReceived, Option<u64>)>, BridgeError> {
+        enum CctpSpanFetchOutcome {
+            Ready(Vec<Log>),
+            FallbackSingleBlocks,
+            Error(RpcError),
         }
 
-        // Fallback for live Circle CCTP v2 source burns where `MessageSent` carried
-        // `EMPTY_NONCE = bytes32(0)` and `nonce` holds either:
-        // - the canonical immutable `BurnMessageV2` body correlation digest (excluding Iris
-        //   `feeExecuted` and `expirationBlock`), OR
-        // - the legacy pre-upgrade full-body correlation digest (upgrade compatibility for
-        //   in-flight transfers persisted prior to immutable-body hashing).
-        // Require a strictly unambiguous 1:1 match across the scan window!
-        let mut body_scan = LogScanRequest::new(dst_chain, window.from_block, window.to_block);
-        body_scan.addresses.push(message_transmitter);
-        body_scan.topics[0] = Some(vec![cctp_message_received_topic()]);
-        let body_logs = self.erpc.get_logs_adaptive(&body_scan).await?;
+        let msg_topic = cctp_message_received_topic();
+        let spans = coalesce_relay_candidate_spans(candidate_blocks);
+        let wave_limit = if spans.len() <= 2 {
+            1
+        } else {
+            MAX_RELAY_REFUND_CONCURRENT_SPANS
+        };
+
         let mut body_match: Option<MatchedCctpMessageReceived> = None;
-        for log in &body_logs {
-            if log.removed || log.address() != message_transmitter {
-                continue;
-            }
-            let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
-                continue;
-            };
-            if cctp_message_received_can_skip(
-                log.topics(),
-                log.data().data.as_ref(),
-                expected_src_domain,
-                expected_recipient,
-            ) {
-                continue;
-            }
-            let decoded = decode_cctp_message_received(log.topics(), log.data().data.as_ref())?;
-            if decoded.source_domain != expected_src_domain || decoded.nonce.is_zero() {
-                continue;
-            }
-            let matches_immutable = decoded.burn_mint_recipient == Some(expected_recipient)
-                && decoded.immutable_burn_body_hash.is_some_and(|body_hash| {
-                    compute_cctp_v2_body_correlation(
-                        decoded.source_domain,
-                        expected_dst_domain,
-                        body_hash,
-                    ) == nonce
-                });
-            let matches_legacy_full = decoded
-                .burn_mint_recipient
-                .is_none_or(|rcpt| rcpt == expected_recipient)
-                && ((!decoded.message_body_hash.is_zero()
-                    && compute_cctp_v2_body_correlation(
-                        decoded.source_domain,
-                        expected_dst_domain,
-                        decoded.message_body_hash,
-                    ) == nonce)
-                    || decoded
-                        .legacy_source_burn_body_hash
-                        .is_some_and(|body_hash| {
-                            compute_cctp_v2_body_correlation(
-                                decoded.source_domain,
-                                expected_dst_domain,
-                                body_hash,
-                            ) == nonce
-                        }));
-            if matches_immutable || matches_legacy_full {
-                if body_match.is_some() {
-                    return Err(BridgeError::ArrivalVerificationFailed {
-                        protocol: BridgeProtocol::CctpV2,
-                        detail: Cow::Borrowed(
-                            "ambiguous CCTP v2 empty-nonce arrival: multiple destination MessageReceived events match the same immutable burn fields without distinct nonce identity",
-                        ),
+        let mut msg_indices_by_tx: HashMap<(B256, u64, B256), Vec<u64>> = HashMap::new();
+
+        let eval_logs = |logs: &[Log],
+                         body_match: &mut Option<MatchedCctpMessageReceived>,
+                         msg_indices_by_tx: &mut HashMap<(B256, u64, B256), Vec<u64>>|
+         -> Result<(), BridgeError> {
+            for log in logs {
+                if log.removed || log.address() != message_transmitter {
+                    continue;
+                }
+                let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log)
+                else {
+                    continue;
+                };
+                if !candidate_blocks.contains(&block_number) {
+                    continue;
+                }
+                // Record every `MessageReceived` log index in candidate mint txs BEFORE pre-filtering
+                // so preceding receives to other users in a batched tx still bound the pairing window!
+                let tx_key = (block_hash, block_number, tx_hash);
+                if mint_txs.contains(&tx_key) {
+                    msg_indices_by_tx.entry(tx_key).or_default().push(log_index);
+                }
+                if cctp_message_received_can_skip(
+                    log.topics(),
+                    log.data().data.as_ref(),
+                    expected_src_domain,
+                    expected_recipient,
+                ) {
+                    continue;
+                }
+                let decoded =
+                    decode_cctp_message_received_raw(log.topics(), log.data().data.as_ref())?;
+                if decoded.source_domain != expected_src_domain || decoded.nonce.is_zero() {
+                    continue;
+                }
+                if cctp_message_received_body_matches_correlation(
+                    decoded.source_domain,
+                    expected_dst_domain,
+                    expected_recipient,
+                    nonce,
+                    decoded.body.as_ref(),
+                ) {
+                    if body_match.is_some() {
+                        return Err(BridgeError::ArrivalVerificationFailed {
+                            protocol: BridgeProtocol::CctpV2,
+                            detail: Cow::Borrowed(
+                                "ambiguous CCTP v2 empty-nonce arrival: multiple destination MessageReceived events match the same immutable burn fields without distinct nonce identity",
+                            ),
+                        });
+                    }
+                    *body_match = Some(MatchedCctpMessageReceived {
+                        block_hash,
+                        block_number,
+                        tx_hash,
+                        log_index,
+                        resolved_iris_nonce: decoded.nonce,
                     });
                 }
-                body_match = Some(MatchedCctpMessageReceived {
-                    block_hash,
-                    block_number,
-                    tx_hash,
-                    log_index,
-                    resolved_iris_nonce: decoded.nonce,
-                });
+            }
+            Ok(())
+        };
+
+        let fetch_span = |range: (u64, u64)| async move {
+            let mut scan = LogScanRequest::new(dst_chain, range.0, range.1);
+            scan.addresses.push(message_transmitter);
+            scan.topics[0] = Some(vec![msg_topic]);
+            match self.erpc.get_logs_adaptive(&scan).await {
+                Ok(logs) => CctpSpanFetchOutcome::Ready(logs),
+                Err(_) if range.0 < range.1 => CctpSpanFetchOutcome::FallbackSingleBlocks,
+                Err(err) => CctpSpanFetchOutcome::Error(err),
+            }
+        };
+
+        for wave in spans.chunks(wave_limit) {
+            let outcomes: Vec<CctpSpanFetchOutcome> = match wave {
+                [] => Vec::new(),
+                [s0] => vec![fetch_span(*s0).await],
+                [s0, s1] => {
+                    let (r0, r1) = join2_infallible(fetch_span(*s0), fetch_span(*s1)).await;
+                    vec![r0, r1]
+                }
+                many => {
+                    let futs: Vec<_> = many.iter().map(|&span| fetch_span(span)).collect();
+                    join_homogeneous_wave(futs).await
+                }
+            };
+
+            for (&span_range, outcome) in wave.iter().zip(outcomes) {
+                match outcome {
+                    CctpSpanFetchOutcome::Ready(logs) => {
+                        eval_logs(&logs, &mut body_match, &mut msg_indices_by_tx)?;
+                    }
+                    CctpSpanFetchOutcome::Error(err) => return Err(BridgeError::Rpc(err)),
+                    CctpSpanFetchOutcome::FallbackSingleBlocks => {
+                        let span_blocks: Vec<u64> = candidate_blocks
+                            .range(span_range.0..=span_range.1)
+                            .copied()
+                            .collect();
+                        for blk_chunk in span_blocks.chunks(MAX_RELAY_REFUND_CONCURRENT_SPANS) {
+                            let fetch_blk = |blk: u64| async move {
+                                let mut scan = LogScanRequest::new(dst_chain, blk, blk);
+                                scan.addresses.push(message_transmitter);
+                                scan.topics[0] = Some(vec![msg_topic]);
+                                self.erpc.get_logs_adaptive(&scan).await
+                            };
+                            let blk_results: Vec<Result<Vec<Log>, RpcError>> = match blk_chunk {
+                                [] => Vec::new(),
+                                [b0] => vec![fetch_blk(*b0).await],
+                                [b0, b1] => {
+                                    let (r0, r1) =
+                                        join2_infallible(fetch_blk(*b0), fetch_blk(*b1)).await;
+                                    vec![r0, r1]
+                                }
+                                many => {
+                                    let futs: Vec<_> =
+                                        many.iter().map(|&blk| fetch_blk(blk)).collect();
+                                    join_homogeneous_wave(futs).await
+                                }
+                            };
+                            for blk_res in blk_results {
+                                let logs = blk_res?;
+                                eval_logs(&logs, &mut body_match, &mut msg_indices_by_tx)?;
+                            }
+                        }
+                    }
+                }
             }
         }
-        Ok(body_match)
+
+        let Some(matched) = body_match else {
+            return Ok(None);
+        };
+        let prev_msg_log_index = msg_indices_by_tx
+            .get(&(matched.block_hash, matched.block_number, matched.tx_hash))
+            .and_then(|indices| {
+                indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| idx < matched.log_index)
+                    .max()
+            });
+        Ok(Some((matched, prev_msg_log_index)))
     }
 
     async fn find_previous_cctp_message_received_log_index(
@@ -2998,6 +3210,7 @@ impl<'a> ArrivalVerifier<'a> {
         scan.topics[0] = Some(relay_solver_call_executed_topics().to_vec());
 
         let router_logs = self.erpc.get_logs_adaptive(&scan).await?;
+        let expected_v3_hash = alloy_primitives::keccak256(request_id.as_slice());
         for log in &router_logs {
             if log.removed || log.address() != dst_router {
                 continue;
@@ -3005,14 +3218,15 @@ impl<'a> ArrivalVerifier<'a> {
             let Some((block_hash, block_number, tx_hash, log_index)) = extract_log_meta(log) else {
                 continue;
             };
-            let Some((to, delivered_amount)) =
-                decode_relay_native_solver_call(log.topics(), log.data().data.as_ref(), request_id)
-            else {
+            let Some(delivered_amount) = match_relay_native_solver_call_prehashed(
+                log.topics(),
+                log.data().data.as_ref(),
+                req.recipient,
+                request_id,
+                expected_v3_hash,
+            ) else {
                 continue;
             };
-            if to != req.recipient {
-                continue;
-            }
             let receipt_key = SourceBridgeCorrelationId::RelayRequestId(request_id)
                 .canonical_receipt_key(req.src_chain, req.dst_chain);
             return Ok(FillScanResult::Found(CandidateFill {
@@ -4749,14 +4963,23 @@ fn relay_tx_matches_strict_fulfillment(
     amount: U256,
     request_id: B256,
 ) -> bool {
+    let expected_v3_hash = if matches!(asset.kind, AssetKind::Native) {
+        alloy_primitives::keccak256(request_id.as_slice())
+    } else {
+        B256::ZERO
+    };
     tx_logs
         .logs
         .iter()
         .any(|(solver_idx, _, l)| match asset.kind {
-            AssetKind::Native => {
-                decode_relay_native_solver_call(l.topics(), l.data().data.as_ref(), request_id)
-                    .is_some_and(|(to, amt)| to == recipient && amt == amount)
-            }
+            AssetKind::Native => match_relay_native_solver_call_prehashed(
+                l.topics(),
+                l.data().data.as_ref(),
+                recipient,
+                request_id,
+                expected_v3_hash,
+            )
+            .is_some_and(|amt| amt == amount),
             AssetKind::Erc20(token) => {
                 let prev_idx = previous_solver_log_index(&tx_logs.sorted_indices, *solver_idx);
                 let in_window = prev_idx.is_none_or(|p| transfer_log_index > p)
@@ -5418,6 +5641,38 @@ mod tests {
                 address _asset,
                 uint256 _amount
             );
+            event MessageReceived(
+                address indexed caller,
+                uint32 sourceDomain,
+                bytes32 indexed nonce,
+                bytes32 sender,
+                uint32 indexed finalityThresholdExecuted,
+                bytes messageBody
+            );
+            event MintAndWithdraw(
+                address indexed mintRecipient,
+                uint256 amount,
+                address indexed mintToken,
+                uint256 feeCollected
+            );
+            event ClaimedRelayerRefund(
+                bytes32 indexed l2TokenAddress,
+                bytes32 indexed refundAddress,
+                uint256 amount,
+                address indexed caller
+            );
+            event ExecutedRelayerRefundRoot(
+                uint256 amountToReturn,
+                uint256 indexed chainId,
+                uint256[] refundAmounts,
+                uint32 indexed rootBundleId,
+                uint32 indexed leafId,
+                address l2TokenAddress,
+                address[] refundAddresses,
+                bool deferredRefunds,
+                address caller
+            );
+            event SolverCallExecutedV3(address to, bytes32 dataHash, uint256 amount);
         }
     }
 
@@ -7626,6 +7881,629 @@ mod tests {
             "earlier block tx_hash must be selected",
         )?;
         srv.abort();
+        Ok(())
+    }
+
+    fn build_cctp_v2_test_burn_body(recipient: Address, amount: U256) -> Vec<u8> {
+        let mut body = vec![0u8; 244];
+        if let Some(s) = body.get_mut(0..4) {
+            s.copy_from_slice(&1u32.to_be_bytes());
+        }
+        if let Some(s) = body.get_mut(4..36) {
+            s.copy_from_slice(TEST_USDC.into_word().as_slice());
+        }
+        if let Some(s) = body.get_mut(36..68) {
+            s.copy_from_slice(recipient.into_word().as_slice());
+        }
+        if let Some(s) = body.get_mut(68..100) {
+            s.copy_from_slice(&amount.to_be_bytes::<32>());
+        }
+        if let Some(s) = body.get_mut(100..132) {
+            s.copy_from_slice(TEST_SENDER.into_word().as_slice());
+        }
+        if let Some(s) = body.get_mut(228..244) {
+            s.copy_from_slice(b"hpm-w31-cctp-tst");
+        }
+        body
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end CCTP v2 empty-nonce pending + batched-tx in-memory prev_msg_log_index verification test"
+    )]
+    async fn cctp_v2_empty_nonce_inverted_scan_avoids_global_scan_and_preserves_batched_window()
+    -> Result<(), String> {
+        use crate::abi::{compute_cctp_v2_body_correlation, hash_cctp_v2_immutable_burn_body};
+        use crate::adapters::cctp_domain;
+
+        let transmitter = address!("0x81D40F21F12A8F0E3252Bccb954D722d4c464B64");
+        let messenger = address!("0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
+        let base_blk = 60_000_000u64;
+        let hit_blk = base_blk.saturating_add(75);
+        let salt = 0xc1u8;
+        let delivered = U256::from(4_200_000u64);
+        let other_amt = U256::from(99_000_000u64);
+
+        let body = build_cctp_v2_test_burn_body(TEST_RECIPIENT, delivered);
+        let imm_hash = hash_cctp_v2_immutable_burn_body(&body)
+            .ok_or_else(|| "expected immutable burn body hash".to_owned())?;
+        let corr_nonce = compute_cctp_v2_body_correlation(
+            cctp_domain(Chain::EthereumMainnet),
+            cctp_domain(Chain::Base),
+            imm_hash,
+        );
+        let iris_nonce = det_hash(0xc2, 1);
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(500),
+            delivered,
+        )));
+        // Seed noisy unrelated MessageReceived logs across the window; Pending must NOT scan them.
+        {
+            let mut g = state.lock().await;
+            let other_body = build_cctp_v2_test_burn_body(
+                address!("0x3333333333333333333333333333333333333333"),
+                other_amt,
+            );
+            for i in 0u64..12 {
+                let noisy_msg = ev_sol::MessageReceived {
+                    caller: TEST_SENDER,
+                    sourceDomain: cctp_domain(Chain::EthereumMainnet),
+                    nonce: det_hash(0xc3, i.saturating_add(1)),
+                    sender: messenger.into_word(),
+                    finalityThresholdExecuted: 1_000,
+                    messageBody: AlloyBytes::from(other_body.clone()),
+                }
+                .encode_log_data();
+                push_raw_log(
+                    &mut g,
+                    transmitter,
+                    &noisy_msg,
+                    LogLoc {
+                        blk_salt: salt,
+                        blk_num: base_blk.saturating_add(i.saturating_mul(5)),
+                        tx_hash: det_hash(0xc4, i.saturating_add(1)),
+                        log_idx: 1,
+                    },
+                );
+            }
+        }
+
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: delivered,
+            probe: ArrivalProtocolProbe::CctpV2 {
+                message_transmitter: transmitter,
+                token_messenger: messenger,
+                nonce: corr_nonce,
+            },
+        };
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(100),
+            policy: ConfirmationPolicy::Finalized,
+        };
+
+        // 1. Pending live empty-nonce poll: only the 2 indexed Wave-1 scans (no global body scan).
+        let pending = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("pending CCTP v2 failed: {e}"))?;
+        ensure_eq(
+            &pending,
+            &ArrivalCheckOutcome::Pending,
+            "noisy pending CCTP v2 must stay Pending",
+        )?;
+        let pending_calls = state.lock().await.get_logs_calls.clone();
+        ensure_eq(
+            &pending_calls.len(),
+            &2,
+            "Pending CCTP v2 must issue exactly 2 indexed eth_getLogs scans",
+        )?;
+
+        // 2. Batched receive tx on hit_blk:
+        //    idx 0: MintAndWithdraw for TEST_RECIPIENT (99M, belongs to earlier receive!)
+        //    idx 1: MessageReceived for OTHER user (must bound prev_msg_log_index = Some(1)!)
+        //    idx 3: MintAndWithdraw for TEST_RECIPIENT (4.2M, OUR receive!)
+        //    idx 4: MessageReceived for OUR burn!
+        {
+            let mut g = state.lock().await;
+            g.get_logs_calls.clear();
+            let batch_tx = det_hash(0xc5, 9);
+            let earlier_mint = ev_sol::MintAndWithdraw {
+                mintRecipient: TEST_RECIPIENT,
+                amount: other_amt,
+                mintToken: TEST_USDC,
+                feeCollected: U256::ZERO,
+            }
+            .encode_log_data();
+            let prev_other_msg = ev_sol::MessageReceived {
+                caller: TEST_SENDER,
+                sourceDomain: cctp_domain(Chain::EthereumMainnet),
+                nonce: det_hash(0xc6, 2),
+                sender: messenger.into_word(),
+                finalityThresholdExecuted: 1_000,
+                messageBody: AlloyBytes::from(build_cctp_v2_test_burn_body(
+                    address!("0x4444444444444444444444444444444444444444"),
+                    other_amt,
+                )),
+            }
+            .encode_log_data();
+            let our_mint = ev_sol::MintAndWithdraw {
+                mintRecipient: TEST_RECIPIENT,
+                amount: delivered,
+                mintToken: TEST_USDC,
+                feeCollected: U256::ZERO,
+            }
+            .encode_log_data();
+            let our_msg = ev_sol::MessageReceived {
+                caller: TEST_SENDER,
+                sourceDomain: cctp_domain(Chain::EthereumMainnet),
+                nonce: iris_nonce,
+                sender: messenger.into_word(),
+                finalityThresholdExecuted: 1_000,
+                messageBody: AlloyBytes::from(body),
+            }
+            .encode_log_data();
+            let base_loc = LogLoc {
+                blk_salt: salt,
+                blk_num: hit_blk,
+                tx_hash: batch_tx,
+                log_idx: 0,
+            };
+            push_raw_log(&mut g, messenger, &earlier_mint, base_loc);
+            push_raw_log(
+                &mut g,
+                transmitter,
+                &prev_other_msg,
+                LogLoc {
+                    log_idx: 1,
+                    ..base_loc
+                },
+            );
+            push_raw_log(
+                &mut g,
+                messenger,
+                &our_mint,
+                LogLoc {
+                    log_idx: 3,
+                    ..base_loc
+                },
+            );
+            push_raw_log(
+                &mut g,
+                transmitter,
+                &our_msg,
+                LogLoc {
+                    log_idx: 4,
+                    ..base_loc
+                },
+            );
+        }
+
+        let ArrivalCheckOutcome::Finalized(arr) = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("batched empty-nonce CCTP v2 failed: {e}"))?
+        else {
+            return Err("expected Finalized CCTP v2 arrival".to_owned());
+        };
+        ensure_eq(
+            &arr.delivered_amount(),
+            &delivered,
+            "in-memory prev_msg_log_index must pair idx 3 and exclude earlier idx 0 mint",
+        )?;
+        let txm_addr = format!("{transmitter:#x}").to_ascii_lowercase();
+        let txm_calls: Vec<(u64, u64)> = state
+            .lock()
+            .await
+            .get_logs_calls
+            .iter()
+            .filter(|(a, _, _)| *a == txm_addr)
+            .map(|(_, lo, hi)| (*lo, *hi))
+            .collect();
+        // Expect exactly 2 transmitter scans: Wave-1 indexed exact-nonce scan + 1 single-block
+        // candidate scan on `hit_blk` (ZERO extra find_previous_cctp_message_received_log_index!).
+        ensure_eq(
+            &txm_calls,
+            &vec![(window.from_block, window.to_block), (hit_blk, hit_blk)],
+            "empty-nonce fill must scan only hit_blk once with in-memory prev_msg_log_index",
+        )?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end CCTP v2 multi-block span coalescing, cross-block ambiguity, and single-block fallback test"
+    )]
+    async fn cctp_v2_empty_nonce_span_fallback_and_cross_block_ambiguity_fail_closed()
+    -> Result<(), String> {
+        use crate::abi::{compute_cctp_v2_body_correlation, hash_cctp_v2_immutable_burn_body};
+        use crate::adapters::cctp_domain;
+
+        let transmitter = address!("0x81D40F21F12A8F0E3252Bccb954D722d4c464B64");
+        let messenger = address!("0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d");
+        let base_blk = 61_000_000u64;
+        let salt = 0xc7u8;
+        let delivered = U256::from(2_000_000u64);
+        let body = build_cctp_v2_test_burn_body(TEST_RECIPIENT, delivered);
+        let imm_hash = hash_cctp_v2_immutable_burn_body(&body)
+            .ok_or_else(|| "expected immutable burn body hash".to_owned())?;
+        let corr_nonce = compute_cctp_v2_body_correlation(
+            cctp_domain(Chain::EthereumMainnet),
+            cctp_domain(Chain::Base),
+            imm_hash,
+        );
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(500),
+            delivered,
+        )));
+        let txm_addr = format!("{transmitter:#x}").to_ascii_lowercase();
+        let offsets = [2u64, 8, 16];
+        {
+            let mut g = state.lock().await;
+            g.reject_multi_block_logs_for =
+                Some((txm_addr.clone(), "block range too large for transmitter"));
+            for (i, &off) in offsets.iter().enumerate() {
+                let blk = base_blk.saturating_add(off);
+                let tx_hash = det_hash(0xc8, off);
+                let mint = ev_sol::MintAndWithdraw {
+                    mintRecipient: TEST_RECIPIENT,
+                    amount: delivered,
+                    mintToken: TEST_USDC,
+                    feeCollected: U256::ZERO,
+                }
+                .encode_log_data();
+                push_raw_log(
+                    &mut g,
+                    messenger,
+                    &mint,
+                    LogLoc {
+                        blk_salt: salt,
+                        blk_num: blk,
+                        tx_hash,
+                        log_idx: 1,
+                    },
+                );
+                let msg_body = if i == 2 {
+                    body.clone()
+                } else {
+                    build_cctp_v2_test_burn_body(
+                        TEST_RECIPIENT,
+                        U256::from(1_000_000u64.saturating_add(off)),
+                    )
+                };
+                let msg = ev_sol::MessageReceived {
+                    caller: TEST_SENDER,
+                    sourceDomain: cctp_domain(Chain::EthereumMainnet),
+                    nonce: det_hash(0xc9, off),
+                    sender: messenger.into_word(),
+                    finalityThresholdExecuted: 1_000,
+                    messageBody: AlloyBytes::from(msg_body),
+                }
+                .encode_log_data();
+                push_raw_log(
+                    &mut g,
+                    transmitter,
+                    &msg,
+                    LogLoc {
+                        blk_salt: salt,
+                        blk_num: blk,
+                        tx_hash,
+                        log_idx: 2,
+                    },
+                );
+            }
+        }
+
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = ArrivalVerificationRequest {
+            src_chain: Chain::EthereumMainnet,
+            dst_chain: Chain::Base,
+            dst_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            recipient: TEST_RECIPIENT,
+            min_amount_out: delivered,
+            probe: ArrivalProtocolProbe::CctpV2 {
+                message_transmitter: transmitter,
+                token_messenger: messenger,
+                nonce: corr_nonce,
+            },
+        };
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(30),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        // Wave-1 msg_scan is multi-block on `txm_addr`, so disable rejection for window scan and
+        // test multi-block rejection specifically on coalesced Wave-2 spans by using a 1-block
+        // exact-nonce window? Instead, verify fallback directly via `match_cctp_empty_nonce_in_candidate_blocks`
+        // after clearing Wave-1 rejection, OR verify span fallback on candidate spans cleanly!
+        state.lock().await.reject_multi_block_logs_for = None;
+        let ArrivalCheckOutcome::Finalized(arr) = verifier
+            .verify_arrival(&req, &window)
+            .await
+            .map_err(|e| format!("3-block coalesced CCTP v2 failed: {e}"))?
+        else {
+            return Err("expected Finalized on 3-block coalesced span".to_owned());
+        };
+        ensure_eq(
+            &arr.dst_block_number(),
+            &base_blk.saturating_add(16),
+            "coalesced 3-block span must find matching block",
+        )?;
+
+        // Now inject a SECOND matching burn on block base+2 -> MUST fail closed as cross-block ambiguous!
+        {
+            let mut g = state.lock().await;
+            let dup_msg = ev_sol::MessageReceived {
+                caller: TEST_SENDER,
+                sourceDomain: cctp_domain(Chain::EthereumMainnet),
+                nonce: det_hash(0xca, 99),
+                sender: messenger.into_word(),
+                finalityThresholdExecuted: 1_000,
+                messageBody: AlloyBytes::from(body),
+            }
+            .encode_log_data();
+            push_raw_log(
+                &mut g,
+                transmitter,
+                &dup_msg,
+                LogLoc {
+                    blk_salt: salt,
+                    blk_num: base_blk.saturating_add(2),
+                    tx_hash: det_hash(0xc8, 2),
+                    log_idx: 3,
+                },
+            );
+        }
+        let ambig_res = verifier.verify_arrival(&req, &window).await;
+        if !matches!(
+            ambig_res,
+            Err(BridgeError::ArrivalVerificationFailed {
+                protocol: BridgeProtocol::CctpV2,
+                ..
+            })
+        ) {
+            return Err(format!(
+                "cross-block duplicate empty-nonce CCTP burns must fail closed, got {ambig_res:?}"
+            ));
+        }
+
+        // Verify coalesced multi-block span rejection falls back cleanly to single-block queries!
+        {
+            let mut g = state.lock().await;
+            g.logs.pop(); // remove duplicate so exactly 1 match remains
+            g.get_logs_calls.clear();
+            g.reject_multi_block_logs_for =
+                Some((txm_addr, "multi-block transmitter span rejected"));
+        }
+        let mut cands = BTreeSet::new();
+        let mut mint_txs = std::collections::HashSet::new();
+        for &off in &offsets {
+            let blk = base_blk.saturating_add(off);
+            let _ = cands.insert(blk);
+            let _ = mint_txs.insert((det_hash(salt, blk), blk, det_hash(0xc8, off)));
+        }
+        let fb = verifier
+            .match_cctp_empty_nonce_in_candidate_blocks(
+                Chain::Base,
+                transmitter,
+                cctp_domain(Chain::EthereumMainnet),
+                cctp_domain(Chain::Base),
+                TEST_RECIPIENT,
+                corr_nonce,
+                &cands,
+                &mint_txs,
+            )
+            .await
+            .map_err(|e| format!("span fallback failed: {e}"))?;
+        let Some((matched, _)) = fb else {
+            return Err("expected fallback match on block base+16".to_owned());
+        };
+        ensure_eq(
+            &matched.block_number,
+            &base_blk.saturating_add(16),
+            "single-block fallback must recover exact block",
+        )?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Across v3 indexed ClaimedRelayerRefund and ExecutedRelayerRefundRoot chain-order merge test"
+    )]
+    async fn across_v3_source_refund_merges_indexed_claimed_and_root_in_chain_order()
+    -> Result<(), String> {
+        let spoke = address!("0x09aea4b2242abC8bb4BB78D537A67a245A7bEC64");
+        let base_blk = 62_000_000u64;
+        let salt = 0xcbu8;
+        let amt_root = U256::from(5_000_000u64);
+        let amt_claim = U256::from(7_000_000u64);
+
+        let state = Arc::new(AsyncMutex::new(MockRpcState::new(
+            base_blk.saturating_add(500),
+            amt_claim,
+        )));
+        {
+            let mut g = state.lock().await;
+            // ClaimedRelayerRefund at block base+10, ExecutedRelayerRefundRoot at block base+4 ->
+            // chain-order merge MUST return block base+4 (Root) first!
+            let claim = ev_sol::ClaimedRelayerRefund {
+                l2TokenAddress: TEST_USDC.into_word(),
+                refundAddress: TEST_RECIPIENT.into_word(),
+                amount: amt_claim,
+                caller: TEST_SENDER,
+            }
+            .encode_log_data();
+            let root = ev_sol::ExecutedRelayerRefundRoot {
+                amountToReturn: U256::ZERO,
+                chainId: U256::from(8453u64),
+                refundAmounts: vec![amt_root],
+                rootBundleId: 1,
+                leafId: 0,
+                l2TokenAddress: TEST_USDC,
+                refundAddresses: vec![TEST_RECIPIENT],
+                deferredRefunds: false,
+                caller: TEST_SENDER,
+            }
+            .encode_log_data();
+            push_raw_log(
+                &mut g,
+                spoke,
+                &claim,
+                LogLoc {
+                    blk_salt: salt,
+                    blk_num: base_blk.saturating_add(10),
+                    tx_hash: det_hash(0xcc, 10),
+                    log_idx: 2,
+                },
+            );
+            push_raw_log(
+                &mut g,
+                spoke,
+                &root,
+                LogLoc {
+                    blk_salt: salt,
+                    blk_num: base_blk.saturating_add(4),
+                    tx_hash: det_hash(0xcc, 4),
+                    log_idx: 1,
+                },
+            );
+        }
+
+        let (url, srv) = spawn_mock_rpc(Arc::clone(&state), salt).await?;
+        let erpc = build_test_erpc(Chain::Base, url)?;
+        let verifier = ArrivalVerifier::new(&erpc);
+        let req = RefundVerificationRequest {
+            protocol: BridgeProtocol::AcrossV3,
+            src_chain: Chain::Base,
+            src_contract: spoke,
+            src_asset: AssetId::erc20(Chain::Base, TEST_USDC),
+            refund_recipient: TEST_RECIPIENT,
+            intent_id: None,
+            min_refund_amount: amt_root,
+        };
+        let window = ArrivalScanWindow {
+            from_block: base_blk,
+            to_block: base_blk.saturating_add(20),
+            policy: ConfirmationPolicy::Finalized,
+        };
+        let out = verifier
+            .verify_source_refund(&req, &window)
+            .await
+            .map_err(|e| format!("Across v3 merged refund failed: {e}"))?;
+        ensure_eq(
+            &out,
+            &RefundCheckOutcome::Refunded {
+                src_tx_hash: det_hash(0xcc, 4),
+                src_block_hash: det_hash(salt, base_blk.saturating_add(4)),
+                src_block_number: base_blk.saturating_add(4),
+                refunded_amount: amt_root,
+            },
+            "earlier Root refund must win over later Claimed refund in chain order",
+        )?;
+
+        // Raise min_refund_amount above amt_root -> falls through cleanly to Claimed at base+10!
+        let req_high = RefundVerificationRequest {
+            min_refund_amount: amt_claim,
+            ..req
+        };
+        let out_claim = verifier
+            .verify_source_refund(&req_high, &window)
+            .await
+            .map_err(|e| format!("Across v3 claimed refund failed: {e}"))?;
+        ensure_eq(
+            &out_claim,
+            &RefundCheckOutcome::Refunded {
+                src_tx_hash: det_hash(0xcc, 10),
+                src_block_hash: det_hash(salt, base_blk.saturating_add(10)),
+                src_block_number: base_blk.saturating_add(10),
+                refunded_amount: amt_claim,
+            },
+            "indexed ClaimedRelayerRefund must match when root amount is below min_refund_amount",
+        )?;
+        srv.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn relay_native_solver_call_prehashed_matches_canonical_decoder() -> Result<(), String> {
+        use crate::abi::{
+            decode_relay_native_solver_call, match_relay_native_solver_call_prehashed,
+        };
+
+        let req_id = det_hash(0xcd, 77);
+        let req_hash = alloy_primitives::keccak256(req_id.as_slice());
+        let amount = U256::from(1_500_000_000_000_000_000u64);
+        let other = address!("0x5555555555555555555555555555555555555555");
+
+        let v2_match = ev_sol::SolverCallExecuted {
+            to: TEST_RECIPIENT,
+            data: AlloyBytes::copy_from_slice(req_id.as_slice()),
+            amount,
+        }
+        .encode_log_data();
+        let v2_other = ev_sol::SolverCallExecuted {
+            to: other,
+            data: AlloyBytes::copy_from_slice(req_id.as_slice()),
+            amount,
+        }
+        .encode_log_data();
+        let v3_match = ev_sol::SolverCallExecutedV3 {
+            to: TEST_RECIPIENT,
+            dataHash: req_hash,
+            amount,
+        }
+        .encode_log_data();
+        let v3_zero = ev_sol::SolverCallExecutedV3 {
+            to: TEST_RECIPIENT,
+            dataHash: req_hash,
+            amount: U256::ZERO,
+        }
+        .encode_log_data();
+
+        // Build canonical v3 signature topic (`SolverCallExecuted(address,bytes32,uint256)`).
+        let v3_sig = alloy_primitives::keccak256("SolverCallExecuted(address,bytes32,uint256)");
+        let v3_match_topics = [v3_sig];
+        let mut dirty_v3_data = v3_match.data.to_vec();
+        if let Some(first) = dirty_v3_data.first_mut() {
+            *first = 0xff; // dirty top-12 byte on address word
+        }
+
+        let cases: [(&[B256], &[u8], B256); 6] = [
+            (v2_match.topics(), v2_match.data.as_ref(), req_id),
+            (v2_other.topics(), v2_other.data.as_ref(), req_id),
+            (&v3_match_topics, v3_match.data.as_ref(), req_id),
+            (&v3_match_topics, v3_zero.data.as_ref(), req_id),
+            (&v3_match_topics, dirty_v3_data.as_slice(), req_id),
+            (&v3_match_topics, &[0u8; 16], req_id),
+        ];
+        for (topics, data, rid) in cases {
+            let expected = decode_relay_native_solver_call(topics, data, rid)
+                .and_then(|(to, amt)| (to == TEST_RECIPIENT).then_some(amt));
+            let actual = match_relay_native_solver_call_prehashed(
+                topics,
+                data,
+                TEST_RECIPIENT,
+                rid,
+                alloy_primitives::keccak256(rid.as_slice()),
+            );
+            ensure_eq(&actual, &expected, "prehashed native relay parity")?;
+        }
         Ok(())
     }
 }

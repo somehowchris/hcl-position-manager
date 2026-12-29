@@ -241,15 +241,47 @@ fn dispatch(workspace_root: &Path, args: &[String]) -> Result<String, WatchError
             pins(&read(&workspace_root.join(INSTALL_SCRIPT), INSTALL_SCRIPT)?)
         }
         [command, pinned, released, pinned_ladder, released_ladder] if command == "schedule" => {
-            let side = |config: &str, ladder: &str| -> Result<Schedule, WatchError> {
-                let mut schedule = mainnet_schedule(config, &read(Path::new(config), config)?)?;
-                schedule.extend(ladder_functions(ladder, &read(Path::new(ladder), ladder)?)?);
-                Ok(schedule)
-            };
-            Ok(compare(
-                &side(pinned, pinned_ladder)?,
-                &side(released, released_ladder)?,
-            ))
+            let (pinned_cfg, pinned_upg, released_cfg, released_upg) =
+                std::thread::scope(|scope| {
+                    let pinned_ladder_job = scope.spawn(|| {
+                        let src = read(Path::new(pinned_ladder), pinned_ladder)?;
+                        ladder_functions(pinned_ladder, &src)
+                    });
+                    let released_config_job = scope.spawn(|| {
+                        let src = read(Path::new(released), released)?;
+                        mainnet_schedule(released, &src)
+                    });
+                    let released_ladder_job = scope.spawn(|| {
+                        let src = read(Path::new(released_ladder), released_ladder)?;
+                        ladder_functions(released_ladder, &src)
+                    });
+                    let pinned_cfg = read(Path::new(pinned), pinned)
+                        .and_then(|src| mainnet_schedule(pinned, &src));
+                    let pinned_upg = pinned_ladder_job.join().unwrap_or_else(|_| {
+                        Err(WatchError::Parse {
+                            file: pinned_ladder.clone(),
+                            reason: String::from("schedule worker thread panicked"),
+                        })
+                    });
+                    let released_cfg = released_config_job.join().unwrap_or_else(|_| {
+                        Err(WatchError::Parse {
+                            file: released.clone(),
+                            reason: String::from("schedule worker thread panicked"),
+                        })
+                    });
+                    let released_upg = released_ladder_job.join().unwrap_or_else(|_| {
+                        Err(WatchError::Parse {
+                            file: released_ladder.clone(),
+                            reason: String::from("schedule worker thread panicked"),
+                        })
+                    });
+                    (pinned_cfg, pinned_upg, released_cfg, released_upg)
+                });
+            let mut pinned_schedule = pinned_cfg?;
+            pinned_schedule.extend(pinned_upg?);
+            let mut released_schedule = released_cfg?;
+            released_schedule.extend(released_upg?);
+            Ok(compare(&pinned_schedule, &released_schedule))
         }
         [command, lock, commit, manifest, configs @ ..] if command == "anvil-lock" => {
             let commit =
@@ -666,6 +698,303 @@ fn parse_toml(file: &str, text: &str) -> Result<Table, WatchError> {
     })
 }
 
+/// Zero-copy slice view of one `[[package]]` entry scanned from a canonical `Cargo.lock`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LockPackageRef<'a> {
+    name: Option<&'a str>,
+    version: Option<&'a str>,
+    source: Option<&'a str>,
+    replace: Option<&'a str>,
+}
+
+const SEEN_NAME: u8 = 1 << 0;
+const SEEN_VERSION: u8 = 1 << 1;
+const SEEN_SOURCE: u8 = 1 << 2;
+const SEEN_CHECKSUM: u8 = 1 << 3;
+const SEEN_REPLACE: u8 = 1 << 4;
+const SEEN_DEPS: u8 = 1 << 5;
+
+/// Lookup table of bytes that terminate or reject a plain single-line TOML basic string:
+/// closing `"`, escape `\`, forbidden control bytes (`< 0x20` except `\t`), and `0x7F`.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "256-entry const LUT populated strictly within 0..256"
+)]
+const fn build_plain_str_stop() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 32 {
+        if b != 9 {
+            table[b] = true;
+        }
+        b += 1;
+    }
+    table[34] = true; // `"`
+    table[92] = true; // `\`
+    table[127] = true; // DEL
+    table
+}
+
+const PLAIN_STR_STOP: [bool; 256] = build_plain_str_stop();
+
+/// True when `bytes` contain no TOML-forbidden ASCII control byte (`0x00..=0x08`, `0x0B..=0x1F`,
+/// or `0x7F`; horizontal tab `0x09` is permitted).
+fn has_only_valid_toml_line_bytes(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+}
+
+fn trim_toml_ws(s: &str) -> &str {
+    s.trim_matches([' ', '\t'])
+}
+
+/// True when `rest` is empty or starts with `#` (with valid TOML comment bytes) after optional
+/// spaces/tabs.
+fn is_toml_trailing_ws_or_comment(rest: &str) -> bool {
+    let trimmed = trim_toml_ws(rest);
+    trimmed.is_empty()
+        || (trimmed.starts_with('#') && has_only_valid_toml_line_bytes(trimmed.as_bytes()))
+}
+
+/// Parses a plain single-line TOML basic string `"..."` containing no backslash escapes, returning
+/// `(inner_str, rest_after_closing_quote)`. Returns `None` on multiline `"""`, escapes, unclosed
+/// quotes, or forbidden control bytes so callers fall back to `toml::from_str`.
+fn parse_plain_basic_string(raw: &str) -> Option<(&str, &str)> {
+    let body = raw.strip_prefix('"')?;
+    if body.starts_with("\"\"") {
+        return None;
+    }
+    let bytes = body.as_bytes();
+    let idx = bytes
+        .iter()
+        .position(|&b| PLAIN_STR_STOP.get(usize::from(b)).copied().unwrap_or(true))?;
+    if *bytes.get(idx)? != b'"' {
+        return None;
+    }
+    let inner = body.get(..idx)?;
+    let rest = body.get(idx.saturating_add(1)..)?;
+    Some((inner, rest))
+}
+
+/// Advances the `dependencies = [ ... ]` line state machine by one trimmed non-empty line.
+/// Returns `Some(())` on valid canonical syntax, or `None` to trigger `toml::from_str` fallback.
+fn scan_deps_line(trimmed: &str, in_deps: &mut bool, expect_dep_close: &mut bool) -> Option<()> {
+    if let Some(after_close) = trimmed.strip_prefix(']') {
+        if !is_toml_trailing_ws_or_comment(after_close) {
+            return None;
+        }
+        *in_deps = false;
+        *expect_dep_close = false;
+        return Some(());
+    }
+    if *expect_dep_close {
+        return None;
+    }
+    let (_, after_str) = parse_plain_basic_string(trimmed)?;
+    let after_ws = trim_toml_ws(after_str);
+    if let Some(after_comma) = after_ws.strip_prefix(',') {
+        is_toml_trailing_ws_or_comment(after_comma).then_some(())
+    } else if let Some(after_close) = after_ws.strip_prefix(']') {
+        if !is_toml_trailing_ws_or_comment(after_close) {
+            return None;
+        }
+        *in_deps = false;
+        *expect_dep_close = false;
+        Some(())
+    } else if is_toml_trailing_ws_or_comment(after_ws) {
+        *expect_dep_close = true;
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// Validates a canonical `version = <uint>` top-level Cargo.lock line.
+fn is_valid_lockfile_version(val: &str) -> bool {
+    let num_end = val
+        .as_bytes()
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(val.len());
+    let Some(digits) = val.get(..num_end) else {
+        return false;
+    };
+    let Some(rest) = val.get(num_end..) else {
+        return false;
+    };
+    !digits.is_empty()
+        && (digits.len() == 1 || !digits.starts_with('0'))
+        && digits.parse::<i64>().is_ok()
+        && is_toml_trailing_ws_or_comment(rest)
+}
+
+/// Strips a trailing LF or CRLF from one `split_inclusive('\n')` segment when the file contains
+/// `\r`, rejecting any standalone `\r` (mid-line or at EOF without a following `\n`) so
+/// `toml::from_str` handles the malformed input.
+fn strip_toml_eol_cr(raw_line: &str) -> Option<&str> {
+    let stripped = raw_line.strip_suffix('\n').map_or(raw_line, |without_lf| {
+        without_lf.strip_suffix('\r').unwrap_or(without_lf)
+    });
+    (!stripped.as_bytes().contains(&b'\r')).then_some(stripped)
+}
+
+/// Strict single-pass zero-copy scanner for canonical Cargo-emitted `Cargo.lock` files.
+///
+/// Accepts ONLY a provably valid canonical subset of TOML (`version = <uint>`, `[[package]]`
+/// entries with plain double-quoted `name`/`version`/`source`/`checksum`/`replace` strings and
+/// `dependencies = [ "..." ]` arrays, plus `#` comments). Any duplicate key, escape sequence,
+/// literal/multiline string, inline table, `[metadata]`/`[patch]` section, BOM, control byte, or
+/// syntax error returns `None`, transparently falling back to full `toml::from_str::<Table>`.
+fn try_scan_canonical_lockfile(text: &str) -> Option<Vec<LockPackageRef<'_>>> {
+    if text.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return None;
+    }
+    let mut packages: Vec<LockPackageRef<'_>> = Vec::with_capacity(text.len() / 220);
+    let mut in_package = false;
+    let mut in_deps = false;
+    let mut expect_dep_close = false;
+    let mut seen_top_version = false;
+    let mut seen_mask: u8 = 0;
+
+    let has_cr = text.as_bytes().contains(&b'\r');
+    for raw_line in text.split_inclusive('\n') {
+        let line = if has_cr {
+            strip_toml_eol_cr(raw_line)?
+        } else {
+            raw_line.strip_suffix('\n').unwrap_or(raw_line)
+        };
+        let trimmed = trim_toml_ws(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !has_only_valid_toml_line_bytes(trimmed.as_bytes()) {
+                return None;
+            }
+            continue;
+        }
+        if in_deps {
+            scan_deps_line(trimmed, &mut in_deps, &mut expect_dep_close)?;
+            continue;
+        }
+        if let Some(after_hdr) = trimmed.strip_prefix("[[package]]") {
+            if !is_toml_trailing_ws_or_comment(after_hdr) {
+                return None;
+            }
+            packages.push(LockPackageRef::default());
+            in_package = true;
+            seen_mask = 0;
+            continue;
+        }
+
+        let (raw_key, raw_val) = trimmed.split_once('=')?;
+        let key = trim_toml_ws(raw_key);
+        let val = trim_toml_ws(raw_val);
+
+        if !in_package {
+            if key != "version" || seen_top_version || !is_valid_lockfile_version(val) {
+                return None;
+            }
+            seen_top_version = true;
+            continue;
+        }
+
+        let pkg = packages.last_mut()?;
+        match key {
+            "name" | "version" | "source" | "checksum" | "replace" => {
+                let bit = match key {
+                    "name" => SEEN_NAME,
+                    "version" => SEEN_VERSION,
+                    "source" => SEEN_SOURCE,
+                    "checksum" => SEEN_CHECKSUM,
+                    _ => SEEN_REPLACE,
+                };
+                if (seen_mask & bit) != 0 {
+                    return None;
+                }
+                seen_mask |= bit;
+                let (s, rest) = parse_plain_basic_string(val)?;
+                if !is_toml_trailing_ws_or_comment(rest) {
+                    return None;
+                }
+                match key {
+                    "name" => pkg.name = Some(s),
+                    "version" => pkg.version = Some(s),
+                    "source" => pkg.source = Some(s),
+                    "replace" => pkg.replace = Some(s),
+                    _ => {}
+                }
+            }
+            "dependencies" => {
+                if (seen_mask & SEEN_DEPS) != 0 {
+                    return None;
+                }
+                seen_mask |= SEEN_DEPS;
+                let after_open = trim_toml_ws(val.strip_prefix('[')?);
+                if let Some(after_close) = after_open.strip_prefix(']') {
+                    if !is_toml_trailing_ws_or_comment(after_close) {
+                        return None;
+                    }
+                } else if is_toml_trailing_ws_or_comment(after_open) {
+                    in_deps = true;
+                    expect_dep_close = false;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    (!in_deps).then_some(packages)
+}
+
+fn inspect_lock_package(
+    pkg: LockPackageRef<'_>,
+    commit: CommitId<'_>,
+    pinned_canonical: &str,
+    pinned_dot_git: &str,
+    names: &BTreeSet<String>,
+    tree: &mut BTreeSet<String>,
+    found: &mut Vec<String>,
+) {
+    let Some(name) = pkg.name else {
+        return;
+    };
+    let source = pkg.source;
+    let in_tree = names.contains(name);
+    let exact_pinned = source.is_some_and(|s| s == pinned_canonical || s == pinned_dot_git);
+    if !exact_pinned {
+        let base = source.and_then(BaseSource::parse);
+        if base.is_none() && !in_tree {
+            return;
+        }
+        let version = pkg.version.unwrap_or("?");
+        match base {
+            Some(base) if base.pins(commit) => {}
+            Some(base) => found.push(format!(
+                "{name} {version}: locked from `{}` (resolved {}), not `rev = {commit}`",
+                source.unwrap_or_default(),
+                base.resolved().unwrap_or("to no commit")
+            )),
+            None => found.push(format!(
+                "{name} {version}: a package of the pinned tree locked from `{}`, not from base/base",
+                source.unwrap_or("no source (a path package)")
+            )),
+        }
+    }
+    if let Some(replace) = pkg.replace {
+        let version = pkg.version.unwrap_or("?");
+        found.push(format!(
+            "{name} {version}: replaced by `{replace}` ([replace])"
+        ));
+    }
+    if in_tree {
+        tree.insert(String::from(name));
+    }
+}
+
 /// Checks that base-anvil's build takes the pinned tree (the packages `names`) from `base/base`
 /// at `commit` and nowhere else.
 fn anvil_provenance(
@@ -673,39 +1002,41 @@ fn anvil_provenance(
     commit: CommitId<'_>,
     names: &BTreeSet<String>,
 ) -> Result<String, WatchError> {
-    let lock = parse_toml("base-anvil's Cargo.lock", &build.lock)?;
     let mut found = Vec::new();
     let mut tree = BTreeSet::new();
-    let packages = lock.get("package").and_then(Value::as_array).into_iter();
-    for package in packages.flatten().filter_map(Value::as_table) {
-        let field = |key| package.get(key).and_then(Value::as_str);
-        let Some(name) = field("name") else {
-            continue;
-        };
-        let label = format!("{name} {}", field("version").unwrap_or("?"));
-        let source = field("source");
-        let base = source.and_then(BaseSource::parse);
-        let in_tree = names.contains(name);
-        if base.is_none() && !in_tree {
-            continue;
+    let pinned_canonical = format!("git+https://github.com/base/base?rev={commit}#{commit}");
+    let pinned_dot_git = format!("git+https://github.com/base/base.git?rev={commit}#{commit}");
+    if let Some(packages) = try_scan_canonical_lockfile(&build.lock) {
+        for pkg in packages {
+            inspect_lock_package(
+                pkg,
+                commit,
+                &pinned_canonical,
+                &pinned_dot_git,
+                names,
+                &mut tree,
+                &mut found,
+            );
         }
-        match base {
-            Some(base) if base.pins(commit) => {}
-            Some(base) => found.push(format!(
-                "{label}: locked from `{}` (resolved {}), not `rev = {commit}`",
-                source.unwrap_or_default(),
-                base.resolved().unwrap_or("to no commit")
-            )),
-            None => found.push(format!(
-                "{label}: a package of the pinned tree locked from `{}`, not from base/base",
-                source.unwrap_or("no source (a path package)")
-            )),
-        }
-        if let Some(replace) = field("replace") {
-            found.push(format!("{label}: replaced by `{replace}` ([replace])"));
-        }
-        if in_tree {
-            tree.insert(String::from(name));
+    } else {
+        let lock = parse_toml("base-anvil's Cargo.lock", &build.lock)?;
+        let packages = lock.get("package").and_then(Value::as_array).into_iter();
+        for package in packages.flatten().filter_map(Value::as_table) {
+            let field = |key| package.get(key).and_then(Value::as_str);
+            inspect_lock_package(
+                LockPackageRef {
+                    name: field("name"),
+                    version: field("version"),
+                    source: field("source"),
+                    replace: field("replace"),
+                },
+                commit,
+                &pinned_canonical,
+                &pinned_dot_git,
+                names,
+                &mut tree,
+                &mut found,
+            );
         }
     }
     if tree.is_empty() {
@@ -1392,5 +1723,199 @@ mod tests {
                 "the workflow parses with xtask, not `{text_parser}`"
             );
         }
+    }
+
+    #[test]
+    fn canonical_lockfile_scanner_matches_toml_table_on_workspace_and_adversarial_edge_cases() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_lock =
+            std::fs::read_to_string(root.join("../Cargo.lock")).expect("read workspace Cargo.lock");
+        let fast = super::try_scan_canonical_lockfile(&workspace_lock)
+            .expect("workspace Cargo.lock must hit canonical fast scanner");
+        let table = super::parse_toml("Cargo.lock", &workspace_lock).expect("toml Table parse");
+        let ref_pkgs: Vec<super::LockPackageRef<'_>> = table
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_table)
+            .map(|p| super::LockPackageRef {
+                name: p.get("name").and_then(toml::Value::as_str),
+                version: p.get("version").and_then(toml::Value::as_str),
+                source: p.get("source").and_then(toml::Value::as_str),
+                replace: p.get("replace").and_then(toml::Value::as_str),
+            })
+            .collect();
+        assert_eq!(fast, ref_pkgs, "zero-copy scan must match toml::Table 1:1");
+
+        // CRLF canonical lockfile with comments, empty dependencies, and last dep without comma
+        let crlf = "# comment\r\nversion = 4 # inline\r\n\r\n[[package]] # pkg\r\nname = \"a\"\r\nversion = \"1.0.0\"\r\ndependencies = []\r\n\r\n[[package]]\r\nname = \"b\"\r\nversion = \"2.0.0\"\r\ndependencies = [\r\n \"a\" # last without comma\r\n]\r\n";
+        let crlf_fast = super::try_scan_canonical_lockfile(crlf).expect("CRLF canonical hits fast");
+        assert_eq!(crlf_fast.len(), 2);
+        assert_eq!(crlf_fast.first().and_then(|p| p.name), Some("a"));
+        assert_eq!(crlf_fast.get(1).and_then(|p| p.name), Some("b"));
+
+        // Adversarial / non-canonical inputs MUST return None from fast scanner so `toml::from_str`
+        // handles them with 100% fidelity (rejecting invalid TOML and decoding exotic valid TOML).
+        let bell_case = format!(
+            "version = 4\n# bad {} bell\n[[package]]\nname = \"a\"\n",
+            char::from(7u8)
+        );
+        let fallback_cases: [&str; 15] = [
+            // Escaped string (valid TOML, must fall back so escapes decode)
+            "version = 4\n[[package]]\nname = \"base-common-precompiles\"\nversion = \"0.0.0\"\nsource = \"git+https://github.com/base/base.git?rev=1\\n\"\n",
+            // Single-quoted literal string (valid TOML)
+            "version = 4\n[[package]]\nname = 'base-common-precompiles'\nversion = '0.0.0'\n",
+            // Duplicate key inside [[package]] (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\"\nname = \"b\"\nversion = \"0.0.0\"\n",
+            // Duplicate top-level version (INVALID TOML!)
+            "version = 4\nversion = 4\n[[package]]\nname = \"a\"\n",
+            // Leading zero integer version (INVALID TOML!)
+            "version = 04\n[[package]]\nname = \"a\"\n",
+            // Missing comma in dependencies array (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\"\ndependencies = [\n \"b\"\n \"c\"\n]\n",
+            // Unclosed dependencies array (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\"\ndependencies = [\n \"b\",\n",
+            // Trailing junk after string (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\" junk\n",
+            // Forbidden control character in comment (INVALID TOML!)
+            bell_case.as_str(),
+            // Standalone CR mid-line (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\"\rversion = \"1\"\n",
+            // Standalone CR at EOF after valid newline-terminated content (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\"\n\r",
+            // Standalone CR at EOF terminating final line without LF (INVALID TOML!)
+            "version = 4\n[[package]]\nname = \"a\"\r",
+            // UTF-8 BOM (must fall back)
+            "\u{feff}version = 4\n[[package]]\nname = \"a\"\n",
+            // Non-string version (valid TOML, must fall back)
+            "version = 4\n[[package]]\nname = \"a\"\nversion = 123\n",
+            // Unknown section `[metadata]` (valid TOML v2, must fall back)
+            "[[package]]\nname = \"a\"\n[metadata]\n\"k\" = \"v\"\n",
+        ];
+        for (idx, case) in fallback_cases.iter().enumerate() {
+            assert!(
+                super::try_scan_canonical_lockfile(case).is_none(),
+                "case #{idx} must fall back to toml::from_str: {case:?}"
+            );
+            // Verify anvil_provenance returns WatchError::Toml whenever toml::from_str rejects it.
+            let is_toml_err = super::parse_toml("test.lock", case).is_err();
+            let prov = provenance(&build(case, ANVIL_MANIFEST, &[]));
+            assert_eq!(
+                matches!(prov, Err(WatchError::Toml { .. })),
+                is_toml_err,
+                "case #{idx} Toml error parity mismatch: prov={prov:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_lockfile_scanner_rejects_trailing_standalone_cr_on_pinned_lockfile() {
+        let valid = pinned_lock();
+        assert!(
+            provenance(&build(&valid, ANVIL_MANIFEST, &[])).is_ok(),
+            "baseline pinned lockfile must pass"
+        );
+        // Valid CRLF pinned lockfile must still hit the fast scanner and succeed.
+        let valid_crlf = valid.replace('\n', "\r\n");
+        assert!(
+            super::try_scan_canonical_lockfile(&valid_crlf).is_some(),
+            "CRLF pinned lockfile must hit canonical fast scanner"
+        );
+        assert!(
+            provenance(&build(&valid_crlf, ANVIL_MANIFEST, &[])).is_ok(),
+            "CRLF pinned lockfile must pass provenance"
+        );
+
+        // Truncated CRLF / standalone trailing `\r` at EOF MUST return None from the fast scanner
+        // and fail closed with WatchError::Toml, matching `toml::from_str`.
+        let truncated_crlf = format!("{valid_crlf}\r");
+        let trailing_cr_after_lf = format!("{valid}\r");
+        let trailing_cr_on_value = format!("{}\r", valid.trim_end_matches('\n'));
+        let trailing_cr_on_comment = format!("{valid}# eof comment\r");
+        for (label, malformed) in [
+            ("truncated CRLF at EOF", truncated_crlf),
+            ("standalone CR after LF at EOF", trailing_cr_after_lf),
+            ("standalone CR replacing final LF", trailing_cr_on_value),
+            (
+                "standalone CR after trailing comment",
+                trailing_cr_on_comment,
+            ),
+        ] {
+            assert!(
+                super::parse_toml("Cargo.lock", &malformed).is_err(),
+                "{label}: toml::from_str must reject standalone CR"
+            );
+            assert!(
+                super::try_scan_canonical_lockfile(&malformed).is_none(),
+                "{label}: fast scanner must reject standalone CR and fall back"
+            );
+            let err = provenance(&build(&malformed, ANVIL_MANIFEST, &[]))
+                .expect_err("provenance must reject standalone CR at EOF");
+            assert!(
+                matches!(err, WatchError::Toml { .. }),
+                "{label}: expected WatchError::Toml, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_schedule_dispatch_matches_sequential_parity_and_error_priority() {
+        let scratch = crate::scratch::Scratch::new("base-watch-par-sched");
+        let cfg_a = config_rs("Some(1_793_901_600)", "");
+        let cfg_b = config_rs("Some(1_793_905_200)", "");
+        let upg = upgrade_rs(LADDER);
+        scratch.write("p_cfg.rs", &cfg_a);
+        scratch.write("r_cfg.rs", &cfg_b);
+        scratch.write("p_upg.rs", &upg);
+        scratch.write("r_upg.rs", &upg);
+        scratch.write("bad.rs", "const MAINNET");
+
+        let p = |name: &str| scratch.root().join(name).to_string_lossy().into_owned();
+        let same = dispatch(
+            scratch.root(),
+            &[
+                String::from("schedule"),
+                p("p_cfg.rs"),
+                p("p_cfg.rs"),
+                p("p_upg.rs"),
+                p("r_upg.rs"),
+            ],
+        )
+        .expect("identical schedules must return same");
+        assert_eq!(same, "same");
+
+        let drift = dispatch(
+            scratch.root(),
+            &[
+                String::from("schedule"),
+                p("p_cfg.rs"),
+                p("r_cfg.rs"),
+                p("p_upg.rs"),
+                p("r_upg.rs"),
+            ],
+        )
+        .expect("drifted schedules must return drift");
+        assert_eq!(
+            drift,
+            "drift\n- denim_timestamp: Some(1793901600)\n+ denim_timestamp: Some(1793905200)"
+        );
+
+        // Error priority: pinned config failure beats released config failure.
+        let err = dispatch(
+            scratch.root(),
+            &[
+                String::from("schedule"),
+                p("bad.rs"),
+                p("missing_released.rs"),
+                p("p_upg.rs"),
+                p("r_upg.rs"),
+            ],
+        )
+        .expect_err("pinned config error must win");
+        assert!(
+            matches!(err, WatchError::Parse { ref file, .. } if file.ends_with("bad.rs")),
+            "expected pinned config Parse error first, got {err:?}"
+        );
     }
 }

@@ -588,9 +588,33 @@ async fn write_combined_http_response(
     stream.flush().await
 }
 
+/// Fast branchless check for whether a JSON-RPC request body contains a state-mutating broadcast
+/// method (`eth_sendRawTransaction` or `eth_sendTransaction`) that must never be auto-retried.
+///
+/// Auto-vectorizes to an adjacent-byte `_s` reduction across the body with zero heap allocations
+/// and zero UTF-8 validation passes, falling back to exact byte-window matching only on `_s` hits.
 fn body_looks_like_send_raw_tx(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body);
-    text.contains("eth_sendRawTransaction") || text.contains("eth_sendTransaction")
+    let Some((_, init)) = body.split_last() else {
+        return false;
+    };
+    let Some((_, shifted)) = body.split_first() else {
+        return false;
+    };
+    let mut acc = 0u8;
+    for (&c, &n) in init.iter().zip(shifted.iter()) {
+        acc |= u8::from(c == b'_') & u8::from(n == b's');
+    }
+    if acc == 0 {
+        return false;
+    }
+    body_looks_like_send_raw_tx_slow(body)
+}
+
+#[cold]
+#[inline(never)]
+fn body_looks_like_send_raw_tx_slow(body: &[u8]) -> bool {
+    body.windows(22).any(|w| w == b"eth_sendRawTransaction")
+        || body.windows(19).any(|w| w == b"eth_sendTransaction")
 }
 
 /// One JSON-RPC reply. Results are skipped, never searched or copied.
@@ -600,11 +624,55 @@ struct ReplyOutcome {
     error: Option<serde_json::Value>,
 }
 
+/// Provably sound, zero-allocation branchless pre-scan returning `false` only when `body` contains
+/// none of:
+/// - a JSON backslash escape (`\`, checked via `c | 0x20 == b'\\' | 0x20`),
+/// - a `-` (required by `-32005`),
+/// - ASCII-case-insensitive `q` (required by `"too many requests"` and `"request limit reached"`),
+/// - ASCII-case-insensitive `"rr"` (required by JSON key `"error"`), or
+/// - ASCII-case-insensitive `"li"` (required by `"rate limit"`, `"rate-limit"`, `"ratelimit"`).
+///
+/// Under those conditions:
+/// - If `body` is a valid JSON-RPC object/array reply, no element can carry an `"error"` key.
+/// - If `body` is not a valid JSON-RPC reply, `is_throttle_error(&String::from_utf8_lossy(body))`
+///   cannot match any `THROTTLED` phrase or `-32005`.
+///
+/// Any candidate hit falls through to the exact `serde_json` + `is_throttle_error` classifier.
+fn body_might_contain_rate_limit(body: &[u8]) -> bool {
+    let Some((&last_byte, init)) = body.split_last() else {
+        return false;
+    };
+    let Some((_, shifted)) = body.split_first() else {
+        return last_byte == b'\\';
+    };
+    let mut acc = u8::from(last_byte == b'\\');
+    for (&c, &n) in init.iter().zip(shifted.iter()) {
+        let cl = c | 0x20;
+        let nl = n | 0x20;
+        let hit = u8::from(cl == (b'\\' | 0x20))
+            | u8::from(cl == b'-')
+            | u8::from(cl == b'q')
+            | (u8::from(cl == b'r') & u8::from(nl == b'r'))
+            | (u8::from(cl == b'l') & u8::from(nl == b'i'));
+        acc |= hit;
+    }
+    acc != 0
+}
+
 /// Whether the upstream throttled the request, so that sending it again later can succeed.
 ///
 /// Only errors are searched: text inside a result says nothing about the upstream. A body that is
 /// not a JSON-RPC reply, such as a gateway's own page, is searched as a whole.
 fn body_looks_like_rate_limit(body: &[u8]) -> bool {
+    if !body_might_contain_rate_limit(body) {
+        return false;
+    }
+    body_looks_like_rate_limit_parsed(body)
+}
+
+#[cold]
+#[inline(never)]
+fn body_looks_like_rate_limit_parsed(body: &[u8]) -> bool {
     let replies = if body.trim_ascii_start().first() == Some(&b'[') {
         serde_json::from_slice::<Vec<ReplyOutcome>>(body).ok()
     } else {
@@ -681,9 +749,10 @@ async fn read_http_request(
     idle_timeout: Duration,
 ) -> Result<RelayReadOutcome, std::io::Error> {
     let mut tmp = [0u8; 4096];
+    let mut header_scan_start = 0usize;
     let header_end = loop {
-        if let Some(pos) = find_header_end(read_buf) {
-            break pos;
+        if let Some(rel) = read_buf.get(header_scan_start..).and_then(find_header_end) {
+            break header_scan_start.saturating_add(rel);
         }
         if read_buf.len() > MAX_RELAY_HEADER_BYTES {
             return Ok(RelayReadOutcome::Reject {
@@ -692,6 +761,7 @@ async fn read_http_request(
                 detail: "request headers exceed 64 KiB limit",
             });
         }
+        header_scan_start = read_buf.len().saturating_sub(3);
         let Ok(read_res) = tokio::time::timeout(idle_timeout, stream.read(&mut tmp)).await else {
             return Ok(RelayReadOutcome::Closed);
         };
@@ -1486,6 +1556,135 @@ mod tests {
 
         let _ = stop_relay.send(());
         let _ = stop_up.send(());
+        Ok(())
+    }
+
+    #[test]
+    fn swar_rate_limit_prescan_matches_parsed_reference_across_boundaries_and_escapes()
+    -> Result<(), String> {
+        let u_esc = concat!("\\", "u");
+        let escaped_error_key = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"{u_esc}0065rror\":{{\"code\":-32005,\"message\":\"Limit exceeded\"}}}}"
+        );
+        let escaped_rate_msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32029,\"message\":\"{u_esc}0052ate limit exceeded\"}}}}"
+        );
+        let sci_notation_code =
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-3.2005e4,"message":"Limit exceeded"}}"#;
+        let sci_notation_non_rpc = r#"{"foo":-3.2005e4}"#;
+        let upper_html = "<html><body>429 TOO MANY REQUESTS</body></html>";
+        let mixed_case_plain = "Upstream RaTe-LiMiT hit";
+        let req_limit_plain = "50/s ReQuEsT LiMiT ReAcHeD";
+        let clean_hex_result = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x{}\"}}",
+            "deadbeef".repeat(256)
+        );
+        let result_with_rate_text =
+            r#"{"jsonrpc":"2.0","id":1,"result":"rate limit -32005 error"}"#;
+        let non_utf8_throttled: Vec<u8> =
+            [[0xFFu8, 0xFE, 0xF2, 0x80].as_slice(), b"rate limit"].concat();
+        let non_utf8_clean: Vec<u8> = [
+            [0xFFu8, 0xFE, 0xF2, 0x80, 0xD2, 0xAD, 0xDC].as_slice(),
+            b"clean",
+        ]
+        .concat();
+
+        let corpus: Vec<&[u8]> = vec![
+            b"",
+            b"r",
+            b"-",
+            b"\\",
+            b"\"error\"",
+            b"-32005",
+            escaped_error_key.as_bytes(),
+            escaped_rate_msg.as_bytes(),
+            sci_notation_code.as_bytes(),
+            sci_notation_non_rpc.as_bytes(),
+            upper_html.as_bytes(),
+            mixed_case_plain.as_bytes(),
+            req_limit_plain.as_bytes(),
+            clean_hex_result.as_bytes(),
+            result_with_rate_text.as_bytes(),
+            non_utf8_throttled.as_slice(),
+            non_utf8_clean.as_slice(),
+        ];
+
+        // Verify exact parity across every single chunk alignment offset 0..=40 (covering 8B & 32B boundaries).
+        for sample in &corpus {
+            let expected_base = super::body_looks_like_rate_limit_parsed(sample);
+            let actual_base = super::body_looks_like_rate_limit(sample);
+            if actual_base != expected_base {
+                return Err(format!(
+                    "rate-limit parity mismatch on unpadded sample: got={actual_base} want={expected_base}"
+                ));
+            }
+            for pad in 0..=40usize {
+                let mut padded = vec![b' '; pad];
+                padded.extend_from_slice(sample);
+                let expected = super::body_looks_like_rate_limit_parsed(&padded);
+                let actual = super::body_looks_like_rate_limit(&padded);
+                if actual != expected {
+                    return Err(format!(
+                        "rate-limit parity mismatch at pad={pad}: got={actual} want={expected}"
+                    ));
+                }
+            }
+        }
+
+        // Clean hex JSON-RPC success response must stay strictly on the zero-parse SWAR fast path!
+        if super::body_might_contain_rate_limit(clean_hex_result.as_bytes()) {
+            return Err(String::from(
+                "clean hex JSON-RPC result unexpectedly triggered serde_json fallback",
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swar_send_raw_tx_matches_reference_across_chunk_boundaries() -> Result<(), String> {
+        let bad_utf8_send: Vec<u8> = [
+            [0xFFu8, 0xFE].as_slice(),
+            b"eth_sendRawTransaction",
+            [0x80u8].as_slice(),
+        ]
+        .concat();
+        let bad_utf8_logs: Vec<u8> = [
+            [0xFFu8, 0xFE].as_slice(),
+            b"eth_getLogs",
+            [0x80u8].as_slice(),
+        ]
+        .concat();
+        let cases: &[(&[u8], bool)] = &[
+            (b"", false),
+            (b"_", false),
+            (b"eth_call", false),
+            (b"eth_sendRawTransaction", true),
+            (b"eth_sendTransaction", true),
+            (
+                b"{\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x02\"]}",
+                true,
+            ),
+            (
+                b"{\"method\":\"eth_sendTransaction\",\"params\":[{}]}",
+                true,
+            ),
+            (b"{\"method\":\"eth_sendRawTransactio\"}", false),
+            (bad_utf8_send.as_slice(), true),
+            (bad_utf8_logs.as_slice(), false),
+        ];
+
+        for &(sample, want) in cases {
+            for pad in 0..=40usize {
+                let mut padded = vec![b'a'; pad];
+                padded.extend_from_slice(sample);
+                let got = super::body_looks_like_send_raw_tx(&padded);
+                if got != want {
+                    return Err(format!(
+                        "send_raw_tx mismatch at pad={pad}: got={got} want={want}"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
