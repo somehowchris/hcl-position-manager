@@ -944,6 +944,62 @@ fn candidate_page_rpc_response(
 }
 
 #[test]
+fn concurrent_first_routes_and_retries_preserve_quotes_and_errors() {
+    let header = mainnet_header();
+    let base = AssetId::native(header.chain);
+    let config = RuntimeConfig::strict_defaults(base).expect("runtime config");
+    let runtime = HpmRuntime::new(config, load_workspace_registry());
+    let snapshot = Arc::new(build_test_univ2_snapshot(header));
+    let mut request = RouteRequest::single_swap(
+        header.to_block_ref(),
+        TokenDemand::simple(
+            AssetId::erc20(header.chain, TOKEN_ADDR),
+            AssetId::erc20(header.chain, TOKEN_B),
+            U256::from(10u128.pow(18)),
+            U256::ZERO,
+        ),
+        base,
+        header.base_fee_per_gas,
+    );
+    request.budget = hpm_routing::SolveBudget::DETERMINISTIC;
+    let mut mismatched = request.clone();
+    mismatched.chain_id = Chain::Base.chain_id();
+    let plan = |route| PlanAndRouteRequest {
+        pool_snapshot: Some(Arc::clone(&snapshot)),
+        ..candidate_page_plan(route)
+    };
+    let quote = || {
+        runtime
+            .plan_and_route(plan(&request))
+            .expect("plan")
+            .route
+            .expect("route")
+            .best
+    };
+    let check_error = || {
+        assert!(matches!(
+            runtime.plan_and_route(plan(&mismatched)),
+            Err(RuntimeError::Routing(RoutingError::SnapshotMismatch { .. }))
+        ));
+    };
+
+    let start = std::sync::Barrier::new(2);
+    let first = thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            check_error();
+        });
+        start.wait();
+        quote()
+    });
+    check_error();
+    let replay = quote();
+    assert_eq!(first.legs.len(), 1);
+    assert_eq!(first.legs, replay.legs);
+    assert_eq!(first.expected_gas_units, replay.expected_gas_units);
+}
+
+#[test]
 fn compile_hcl_plan_and_route_uses_indexer_snapshot_without_self_approving() {
     let registry = load_workspace_registry();
     let base_currency = AssetId::native(Chain::EthereumMainnet);
