@@ -1182,14 +1182,22 @@ struct WarmCh3Session {
     session: Evm2ReplaySession<'static, SwappableCh3State>,
 }
 
+thread_local! {
+    /// Per-thread warm `Evm2ReplaySession` cache keeping `!Send` `evm2` internals off
+    /// [`WarmCh3SessionPool`] so [`ThreeChannelExtractor`] and [`crate::ExExIndexerEngine`] remain
+    /// `Send` for Reth `install_exex` (`Future: Send + 'static`) hosts while retaining warm
+    /// `InterpreterPool`, `StoragePool`, and `cache.contracts` reuse across blocks.
+    static TLS_WARM_CH3_SESSION: std::cell::RefCell<Option<WarmCh3Session>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Default)]
 struct WarmCh3Runtime {
-    warm: Option<WarmCh3Session>,
     bytecode_effects: HashMap<B256, BytecodeEffects>,
 }
 
 /// Reusable warm Channel-3 replay pool retaining `evm2`'s `InterpreterPool`, `StoragePool`,
-/// `cache.contracts`, and content-addressed bytecode-effects cache across blocks.
+/// `cache.contracts` (thread-locally), and content-addressed bytecode-effects cache across blocks.
 #[derive(Debug)]
 struct WarmCh3SessionPool {
     runtime: Mutex<WarmCh3Runtime>,
@@ -1213,6 +1221,7 @@ impl Clone for WarmCh3SessionPool {
 /// strictly clearing overlays + dropping the `CanonicalStateReader` handle on exit (`TMPO19-24`).
 struct ActiveCh3Lease<'a> {
     guard: parking_lot::MutexGuard<'a, WarmCh3Runtime>,
+    warm: Option<WarmCh3Session>,
 }
 
 impl<'a> ActiveCh3Lease<'a> {
@@ -1222,8 +1231,12 @@ impl<'a> ActiveCh3Lease<'a> {
         base_state: &CanonicalStateReader,
         prior_overlay: Option<&CoWStateDelta>,
     ) -> Self {
-        let mut guard = pool.runtime.lock();
-        if let Some(warm) = guard.warm.as_mut() {
+        let guard = pool.runtime.lock();
+        let taken = TLS_WARM_CH3_SESSION
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten();
+        let warm = if let Some(mut warm) = taken {
             let same_env = warm.session.chain_sim().same_execution_env(&chain_sim);
             warm.state.set(base_state.share());
             warm.session.reset_for_chain_sim(chain_sim);
@@ -1237,6 +1250,7 @@ impl<'a> ActiveCh3Lease<'a> {
             if let Some(overlay) = prior_overlay {
                 warm.session.apply_overlay_delta(overlay);
             }
+            warm
         } else {
             let state = Arc::new(SwappableCh3State::default());
             state.set(base_state.share());
@@ -1244,9 +1258,12 @@ impl<'a> ActiveCh3Lease<'a> {
             if let Some(overlay) = prior_overlay {
                 session.apply_overlay_delta(overlay);
             }
-            guard.warm = Some(WarmCh3Session { state, session });
+            WarmCh3Session { state, session }
+        };
+        Self {
+            guard,
+            warm: Some(warm),
         }
-        Self { guard }
     }
 
     fn split_mut(
@@ -1255,19 +1272,23 @@ impl<'a> ActiveCh3Lease<'a> {
         Option<&mut Evm2ReplaySession<'static, SwappableCh3State>>,
         &mut HashMap<B256, BytecodeEffects>,
     ) {
-        let rt = &mut *self.guard;
         (
-            rt.warm.as_mut().map(|w| &mut w.session),
-            &mut rt.bytecode_effects,
+            self.warm.as_mut().map(|w| &mut w.session),
+            &mut self.guard.bytecode_effects,
         )
     }
 }
 
 impl Drop for ActiveCh3Lease<'_> {
     fn drop(&mut self) {
-        if let Some(warm) = self.guard.warm.as_mut() {
+        if let Some(mut warm) = self.warm.take() {
             warm.session.clear_overlay();
             warm.state.clear();
+            let _ = TLS_WARM_CH3_SESSION.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = Some(warm);
+                }
+            });
         }
     }
 }
@@ -4815,5 +4836,21 @@ mod tests {
             Some(u32::try_from(MAX_CH3_TXS_PER_BLOCK.saturating_sub(1)).expect("cap")),
             "silent watched mutation must trigger bucket 0 prefix cap"
         );
+    }
+
+    #[test]
+    fn exex_indexer_engine_and_extractor_are_send_for_reth_exex_hosts() {
+        const _: fn() = || {
+            fn assert_send<T: Send>() {}
+            fn assert_sync<T: Sync>() {}
+            assert_send::<crate::ExExIndexerEngine>();
+            assert_send::<ThreeChannelExtractor>();
+            assert_sync::<ThreeChannelExtractor>();
+        };
+
+        // Also exercise moving `ThreeChannelExtractor` across a spawned thread boundary.
+        let extractor = ThreeChannelExtractor::new(Chain::Base);
+        let handle = std::thread::spawn(move || extractor.chain);
+        assert_eq!(handle.join().ok(), Some(Chain::Base));
     }
 }
