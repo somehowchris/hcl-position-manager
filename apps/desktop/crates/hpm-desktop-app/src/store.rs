@@ -79,6 +79,9 @@ pub const DEFAULT_FLEET_WINDOW_ROWS: usize = 20;
 /// A new portfolio source has yet to supply its first snapshot.
 pub const FLEET_WAITING: &str = "Waiting for portfolio data…";
 
+/// The current portfolio has yet to supply replacement bridge records.
+pub const BRIDGE_WAITING: &str = "Waiting for bridge data…";
+
 /// Maximum Strata / Rail Map nodes emitted in full before viewport A11y windowing engages.
 /// Keeps small trees (`<= 64` nodes) 100% byte-identical while bounding large (`5k–20k`) trees.
 pub const A11Y_FULL_EMISSION_LIMIT: usize = 64;
@@ -556,6 +559,8 @@ pub enum DesktopMessage {
     },
     /// Wave-1 destination re-simulation result from `hpm serve`.
     SagaWave1ResimCompleted {
+        /// Bridge source at the time of the request.
+        generation: u64,
         /// Target bridge saga ID.
         saga_id: String,
         /// Fresh destination re-simulation receipt or error detail.
@@ -799,8 +804,10 @@ pub struct HpmDesktopApp {
     fleet_last_reply_seq: Option<u64>,
     /// Owner of the last successfully hydrated portfolio.
     fleet_owner: Option<[u8; 20]>,
-    /// The core retains bridge totals when a positions reply omits tracked sagas.
-    fleet_transit_stale: bool,
+    /// A backend can change portfolios without changing the connection generation.
+    saga_source_generation: u64,
+    /// Previously tracked transfers were retired without replacement data.
+    pub bridge_waiting: bool,
     /// Full set of known chains across unfiltered Fleet rows (so filter chips never vanish!).
     pub all_known_chains: Vec<String>,
     /// Selected Fleet row ID highlighted in the scatter plot and table.
@@ -983,7 +990,8 @@ impl HpmDesktopApp {
             fleet_source_generation: 0,
             fleet_last_reply_seq: None,
             fleet_owner: None,
-            fleet_transit_stale: false,
+            saga_source_generation: 0,
+            bridge_waiting: false,
             all_known_chains,
             fleet_selected_row_id: initial_fleet_row_id,
             rail_zoom: 1.0,
@@ -1599,7 +1607,7 @@ impl HpmDesktopApp {
                     .any(|effect| matches!(effect, AppEffect::RefreshPortfolioSnapshot { .. })));
         let resumed = hydrating && self.fleet_awaiting_snapshot();
         if hydrating && output.dirty.contains(DirtySlices::SAGA) {
-            self.fleet_transit_stale = false;
+            self.bridge_waiting = false;
         }
         let privacy_changed = prev_shell_sig.privacy != self.snapshot.shell.privacy;
         if source_changed {
@@ -1608,6 +1616,7 @@ impl HpmDesktopApp {
                 self.restart_sse_stream(None);
             }
             self.reset_fleet_source(fleet_dirty);
+            self.reset_saga_source(output.dirty.contains(DirtySlices::SAGA));
         } else if resumed {
             // An identical first snapshot can legitimately leave the Fleet revision alone.
             self.fleet_row_source = FleetRowSource::Live;
@@ -1961,6 +1970,7 @@ impl HpmDesktopApp {
                     }
                     let base = self.api_base_url.clone();
                     let sid = saga_id.clone();
+                    let generation = self.saga_source_generation;
                     tasks.push(Task::perform(
                         async move {
                             match tokio::task::spawn_blocking(move || {
@@ -1981,7 +1991,11 @@ impl HpmDesktopApp {
                                 }
                             }
                         },
-                        move |result| DesktopMessage::SagaWave1ResimCompleted { saga_id, result },
+                        move |result| DesktopMessage::SagaWave1ResimCompleted {
+                            generation,
+                            saga_id,
+                            result,
+                        },
                     ));
                 }
                 AppEffect::PausePolicyRemote {
@@ -2138,7 +2152,14 @@ impl HpmDesktopApp {
         };
 
         let saga_summary = saga.sagas.first().map_or_else(
-            || "No active cross-chain sagas".to_owned(),
+            || {
+                if self.bridge_waiting {
+                    BRIDGE_WAITING
+                } else {
+                    "No active cross-chain sagas"
+                }
+                .to_owned()
+            },
             |s| {
                 format!(
                     "{} · {} -> {} · {}/{}",
@@ -3001,7 +3022,11 @@ impl HpmDesktopApp {
                             self.dispatch_core(AppCommand::HydrateLiveSnapshot(Box::new(payload)));
                         Task::batch([t1, t2])
                     }
-                    Err(reason) => self.dispatch_core(AppCommand::DisconnectBackend { reason }),
+                    Err(reason) => {
+                        // Keep the last known portfolio offline, but retire pending requests.
+                        self.saga_source_generation = self.saga_source_generation.wrapping_add(1);
+                        self.dispatch_core(AppCommand::DisconnectBackend { reason })
+                    }
                 }
             }
             DesktopMessage::SimulationFinished {
@@ -3083,12 +3108,20 @@ impl HpmDesktopApp {
                     reason,
                 }),
             },
-            DesktopMessage::SagaWave1ResimCompleted { saga_id, result } => match result {
-                Ok(receipt) => self.dispatch_core(AppCommand::SagaRecordWave1Resim {
-                    saga_id,
-                    receipt: Box::new(receipt),
-                }),
-                Err(_err) => Task::none(),
+            DesktopMessage::SagaWave1ResimCompleted {
+                generation,
+                saga_id,
+                result,
+            } => match result {
+                Ok(receipt)
+                    if generation == self.saga_source_generation && !self.bridge_waiting =>
+                {
+                    self.dispatch_core(AppCommand::SagaRecordWave1Resim {
+                        saga_id,
+                        receipt: Box::new(receipt),
+                    })
+                }
+                _ => Task::none(),
             },
 
             // --- Review Desk & Signing (`P0-04`, `P0-05`, `P0-06`) ---
@@ -3685,6 +3718,20 @@ impl HpmDesktopApp {
             }
 
             // --- Cross-Chain Sagas (`P0-08`) ---
+            DesktopMessage::SelectSaga(_)
+            | DesktopMessage::ToggleSagaReorgDrill
+            | DesktopMessage::SagaConfirmSource(_)
+            | DesktopMessage::SagaObserveFill(_)
+            | DesktopMessage::SagaSimulateReorg(_)
+            | DesktopMessage::SagaFinalizeDest(_)
+            | DesktopMessage::ResimulateSagaWave1(_)
+            | DesktopMessage::PrepareSagaWave1Review(_)
+            | DesktopMessage::SagaApproveWave1(_)
+            | DesktopMessage::TransitionOpStackPhase { .. }
+                if self.bridge_waiting =>
+            {
+                Task::none()
+            }
             DesktopMessage::SelectSaga(saga_id) => {
                 self.dispatch_core(AppCommand::SelectSaga { saga_id })
             }
@@ -3907,6 +3954,9 @@ impl HpmDesktopApp {
             // equal. Keep newer requests on this connection eligible to complete.
             self.reset_fleet_view(FleetRowSource::AwaitingSnapshot);
         }
+        if self.fleet_owner != owner || owner.is_none() {
+            self.reset_saga_source(false);
+        }
         self.fleet_owner = owner;
     }
 
@@ -3918,8 +3968,46 @@ impl HpmDesktopApp {
         self.fleet_window_start = 0;
         self.all_known_chains.clear();
         self.fleet_row_source = source;
-        self.fleet_transit_stale =
-            self.fleet_awaiting_snapshot() && !self.snapshot.saga.sagas.is_empty();
+    }
+
+    fn reset_saga_source(&mut self, replaced: bool) {
+        self.saga_source_generation = self.saga_source_generation.wrapping_add(1);
+        self.saga_show_reorg_drill = false;
+        if replaced {
+            // Mode and watch-address changes supply a complete replacement.
+            self.bridge_waiting = false;
+        } else if !self.snapshot.saga.sagas.is_empty() {
+            self.bridge_waiting = true;
+            // Reset the source of the tray, inspector, Watch projection and
+            // AccessKit together, before any new snapshot can retain old records.
+            let mut core = self.core.lock();
+            let mut out = core.discard_portfolio_sagas();
+            self.last_dirty.mark(out.dirty.mask);
+            // Only the two bridge totals can change in Fleet. Keep its rows and warm map.
+            if out.dirty.contains(DirtySlices::FLEET) {
+                let fleet = &core.snapshot().fleet;
+                self.snapshot
+                    .fleet
+                    .in_transit_usdc_display
+                    .clone_from(&fleet.in_transit_usdc_display);
+                self.snapshot
+                    .fleet
+                    .awaiting_wave1_usdc_display
+                    .clone_from(&fleet.awaiting_wave1_usdc_display);
+                if self.fleet_gap_cached_rev == self.snapshot.slice_revs.fleet_rev {
+                    self.fleet_gap_cached_rev = core.snapshot().slice_revs.fleet_rev;
+                }
+                out.dirty.mask &= !DirtySlices::FLEET;
+            }
+            sync_dirty_slices(&mut self.snapshot, core.snapshot(), &out, false);
+            drop(core);
+            if out.dirty.contains(DirtySlices::REVIEW) {
+                self.reset_hold_to_arm();
+                self.digest_confirm_input.clear();
+                self.arming_revealed = false;
+                self.unsigned_json_copied = false;
+            }
+        }
     }
 
     /// A backend switch can precede the first snapshot from the new source.
@@ -3930,7 +4018,7 @@ impl HpmDesktopApp {
     /// Bridge amounts for the current Fleet header.
     #[must_use]
     pub fn fleet_transit_displays(&self) -> [&str; 2] {
-        if self.fleet_transit_stale {
+        if self.bridge_waiting {
             return ["—"; 2];
         }
         let fleet = &self.snapshot.fleet;
@@ -5489,7 +5577,11 @@ impl HpmDesktopApp {
                         identifier: "hpm.saga.pearl-chain".to_owned(),
                         role: "region",
                         label: "Cross-Chain Saga PearlChain Timeline".to_owned(),
-                        value: Some(format!("{} active sagas", sg.active_count)),
+                        value: Some(if self.bridge_waiting {
+                            BRIDGE_WAITING.to_owned()
+                        } else {
+                            format!("{} active sagas", sg.active_count)
+                        }),
                         description: None,
                         bounds: A11yRect::new(main_x, main_y + 44.0, content_w, 96.0),
                         enabled: true,
@@ -6770,39 +6862,246 @@ mod fleet_freeze_tests {
         assert_replacement(&app);
     }
 
+    fn assert_waiting_for_bridge(app: &HpmDesktopApp) {
+        assert_eq!(app.tray_model().active_saga_summary, super::BRIDGE_WAITING);
+        assert_eq!(
+            accessible_value(app, "hpm.saga.pearl-chain"),
+            Some(super::BRIDGE_WAITING)
+        );
+        assert_eq!(
+            app.accesskit_bridge
+                .node_id_for_author("hpm.saga.bridge-checkpoint"),
+            None
+        );
+        assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
+    }
+
     #[test]
     fn fleet_hides_unreplaced_bridge_amounts_across_accounts() {
         let mut old = snapshot("Original", 30);
         let mut saga = demo().snapshot.saga.sagas.pop().expect("fixture saga");
+        saga.bridge_protocol = "Previous bridge".into();
         saga.state = hpm_app_core::BridgeSagaState::SourceConfirmed;
         saga.expected_amount_raw = 123_000_000;
         saga.actual_delivered_amount_raw = None;
         old.sagas.push(saga.clone());
         for reconnect in [false, true] {
             let mut app = live();
+            let previous = app.fleet_source_generation;
             complete(&mut app, 2, Some([1; 20]), old.clone());
             let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
             let _ = app.update(DesktopMessage::SetFleetStillWater(true));
             complete(&mut app, 3, Some([1; 20]), replacement());
             assert_eq!(app.fleet_transit_displays(), ["123.00 USDC", "0.00 USDC"]);
+            let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+            assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
+            assert!(
+                app.tray_model()
+                    .active_saga_summary
+                    .contains("Previous bridge")
+            );
             if reconnect {
                 let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
                     api_base_url: "http://127.0.0.1:9123".into(),
                 });
+                assert_waiting_for_bridge(&app);
+                let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                    source_generation: app.fleet_source_generation,
+                    request_seq: 2,
+                    result: Err("offline".into()),
+                });
+                complete(&mut app, 1, Some([1; 20]), old.clone());
+                assert_eq!(
+                    app.snapshot.shell.connectivity,
+                    super::ConnectivityState::Offline503
+                );
+                assert_waiting_for_bridge(&app);
             }
             complete(&mut app, 4, Some([2; 20]), replacement());
+            assert_waiting_for_bridge(&app);
+            let _ = app.update(DesktopMessage::Navigate(Route::Fleet));
             assert_replacement(&app);
-            assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
-            complete(&mut app, 3, Some([1; 20]), old.clone());
-            assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
+            let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+            let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+                source_generation: previous,
+                request_seq: if reconnect { 99 } else { 3 },
+                result: Ok(FetchedLiveSnapshot {
+                    owner: Some([1; 20]),
+                    payload: old.clone(),
+                }),
+            });
+            assert_waiting_for_bridge(&app);
             let mut fresh = replacement();
             let mut current = saga.clone();
+            current.bridge_protocol = "New bridge".into();
             current.state = hpm_app_core::BridgeSagaState::SettledReserved;
             current.actual_delivered_amount_raw = Some(110_000_000);
             fresh.sagas.push(current);
             complete(&mut app, 5, Some([2; 20]), fresh);
             assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+            assert!(app.tray_model().active_saga_summary.contains("New bridge"));
+            assert!(accessible_value(&app, "hpm.saga.bridge-checkpoint").is_some());
         }
+    }
+
+    #[test]
+    fn ownerless_refresh_cannot_keep_an_earlier_unidentified_bridge() {
+        let mut app = live();
+        let mut first = snapshot("Unidentified", 30);
+        let mut saga = demo().snapshot.saga.sagas.pop().expect("fixture saga");
+        saga.bridge_protocol = "Previous bridge".into();
+        saga.state = hpm_app_core::BridgeSagaState::SettledReserved;
+        saga.actual_delivered_amount_raw = Some(123_000_000);
+        let id = saga.saga_id.clone();
+        first.sagas.push(saga);
+        complete(&mut app, 2, None, first);
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "123.00 USDC"]);
+        // A mismatched amount leaves a diagnostic for this transfer.
+        let _ = app.update(receipt(&id, app.saga_source_generation));
+        assert!(
+            app.snapshot
+                .shell
+                .status_banner
+                .as_deref()
+                .is_some_and(|s| s.contains(&id))
+        );
+        complete(&mut app, 3, None, replacement());
+        assert_replacement(&app);
+        assert_eq!(app.snapshot.shell.status_banner, None);
+        assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
+        let _ = app.update(DesktopMessage::TogglePrivacy);
+        let _ = app.update(DesktopMessage::ToggleLocale);
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        assert_waiting_for_bridge(&app);
+    }
+
+    fn settled_bridge() -> (LiveSnapshotPayload, String) {
+        let mut payload = replacement();
+        let mut saga = demo().snapshot.saga.sagas.pop().expect("fixture saga");
+        let id = saga.saga_id.clone();
+        saga.state = hpm_app_core::BridgeSagaState::SettledReserved;
+        saga.actual_delivered_amount_raw = Some(110_000_000);
+        saga.dst_block_hash = Some("block".into());
+        saga.wave1_resim = None;
+        payload.sagas.push(saga);
+        (payload, id)
+    }
+
+    fn receipt(id: &str, generation: u64) -> DesktopMessage {
+        DesktopMessage::SagaWave1ResimCompleted {
+            generation,
+            saga_id: id.to_owned(),
+            result: Ok(super::Wave1ResimReceipt {
+                dst_block_number: 4,
+                dst_block_hash: "block".into(),
+                simulated_input_amount_raw: 110_000_000,
+                execution_id: "execution".into(),
+                approval_digest: "digest".into(),
+                market_drift_bps: 1,
+                expires_at_unix_ms: u64::MAX,
+            }),
+        }
+    }
+
+    #[test]
+    fn late_resimulation_cannot_attach_to_a_reused_saga_id() {
+        let (payload, id) = settled_bridge();
+        for reconnect in [false, true] {
+            let mut app = live();
+            complete(&mut app, 2, Some([1; 20]), payload.clone());
+            let previous = app.saga_source_generation;
+            let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+            assert!(matches!(
+                app.recorded_effects.as_slice(),
+                [super::AppEffect::RequestWave1Resimulation { .. }]
+            ));
+            if reconnect {
+                let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
+                    api_base_url: "http://127.0.0.1:9123".into(),
+                });
+            } else {
+                complete(&mut app, 3, Some([2; 20]), payload.clone());
+            }
+            // Even a round trip back to the same owner cannot revive the old request.
+            complete(&mut app, 4, Some([1; 20]), payload.clone());
+            let rev = app.snapshot.revision;
+            app.recorded_effects.clear();
+            let _ = app.update(receipt(&id, previous));
+            let _ = app.update(DesktopMessage::SagaWave1ResimCompleted {
+                generation: previous,
+                saga_id: id.clone(),
+                result: Err("late".into()),
+            });
+            assert_eq!(app.snapshot.revision, rev);
+            assert_eq!(app.recorded_effects, []);
+            let current = app.saga_source_generation;
+            let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+            complete(&mut app, 5, Some([1; 20]), replacement());
+            let _ = app.update(receipt(&id, current));
+            assert!(
+                app.snapshot
+                    .saga
+                    .sagas
+                    .first()
+                    .expect("current saga")
+                    .wave1_resim
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn switching_portfolios_retires_prepared_bridge_review_and_keyboard_actions() {
+        let mut app = live();
+        let (old, id) = settled_bridge();
+        complete(&mut app, 2, Some([1; 20]), old);
+        let _ = app.update(DesktopMessage::SelectSaga(Some(id.clone())));
+        let _ = app.update(receipt(&id, app.saga_source_generation));
+        let _ = app.update(DesktopMessage::PrepareSagaWave1Review(id.clone()));
+        assert_eq!(app.snapshot.shell.route, Route::Review);
+        assert!(app.snapshot.review.certificate.is_some());
+        let _ = app.update(DesktopMessage::UpdateDigestInput("abcdef".into()));
+        complete(&mut app, 3, Some([2; 20]), replacement());
+        assert_eq!(app.digest_confirm_input, "");
+        assert_eq!(accessible_value(&app, "hpm.review.ttl-meter"), None);
+        assert!(app.snapshot.review.certificate.is_none());
+        assert!(!app.snapshot.review.plan_title.contains(&id));
+        assert_eq!(app.core.lock().project_watch_snapshot_v1().active_sagas, []);
+        assert_eq!(app.snapshot.saga.selected_saga_id, None);
+        let _ = app.update(DesktopMessage::Navigate(Route::Sagas));
+        let rev = app.snapshot.revision;
+        app.recorded_effects.clear();
+        let _ = app.update(DesktopMessage::RouteStepSelection(1));
+        let _ = app.update(DesktopMessage::SelectSaga(Some(id.clone())));
+        let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+        let _ = app.update(DesktopMessage::PrepareSagaWave1Review(id));
+        assert_eq!(app.snapshot.revision, rev);
+        assert_eq!(app.recorded_effects, []);
+        assert_eq!(app.snapshot.shell.route, Route::Sagas);
+    }
+
+    #[test]
+    fn failed_refresh_retires_pending_resimulation_and_ignores_older_success() {
+        let mut app = live();
+        let (old, id) = settled_bridge();
+        complete(&mut app, 2, Some([1; 20]), old.clone());
+        let previous = app.saga_source_generation;
+        let _ = app.update(DesktopMessage::ResimulateSagaWave1(id.clone()));
+        let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+            source_generation: app.fleet_source_generation,
+            request_seq: 4,
+            result: Err("offline".into()),
+        });
+        complete(&mut app, 3, Some([2; 20]), old);
+        assert_eq!(
+            app.snapshot.shell.connectivity,
+            super::ConnectivityState::Offline503
+        );
+        complete(&mut app, 5, Some([1; 20]), replacement());
+        assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        let rev = app.snapshot.revision;
+        let _ = app.update(receipt(&id, previous));
+        assert_eq!(app.snapshot.revision, rev);
     }
 
     #[test]
