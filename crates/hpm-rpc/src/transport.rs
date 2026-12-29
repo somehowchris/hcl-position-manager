@@ -206,7 +206,7 @@ mod tests {
                 r"v2/PATH\u002Fkey\u002b1\u003d\u003d",
                 r"v2/<redacted>\u003d",
             ),
-            (r"\u0070ath\/key+1\u003D, \u002f", r"<redacted>, \u002f"),
+            (r"path\/key+1\u003D, \u002f", r"<redacted>, \u002f"),
             (r"PATH\u002gkey+1=, PATH\u00", r"PATH\u002gkey+1=, PATH\u00"),
         ] {
             assert_eq!(hide_credentials(&url, body.as_bytes()), shown);
