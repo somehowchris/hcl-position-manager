@@ -3498,6 +3498,7 @@ dependencies = [
  "redb",
  "rkyv",
  "roaring",
+ "rustix",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
