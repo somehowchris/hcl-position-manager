@@ -2135,7 +2135,12 @@ fn apply_op(
             let selected = unspent_earmarks(&earmarks, scope, |record| {
                 record.policy == target.name && record.policy_id == *from
             })?;
-            resplit_rows(&mut earmarks, scope, target, selected)
+            resplit_rows(
+                &mut earmarks,
+                scope,
+                target,
+                ResplitParents::Selected(selected.into_iter()),
+            )
         }
         StateOp::ReleaseEarmarks { policy, reason } => {
             let released = released_sources(policy, reason, policies)?;
@@ -2421,29 +2426,84 @@ fn try_resplit_batch(
     };
     drop(targets);
     for ((target, from), keys) in splits.into_iter().zip(ordered) {
-        // Children can only reuse keys within their receipt log. Snapshot those
-        // parents together, as the individual operation does, before writing any
-        // of them. Other logs need not keep their decoded rows and spend histories.
+        // Children can only reuse keys within their receipt log. Within a log
+        // the active index and EarmarkKey both order parents by leg, then part.
         for log in keys.chunk_by(|a, b| {
             a.chain == b.chain && a.tx_hash == b.tx_hash && a.log_index == b.log_index
         }) {
-            let mut selected = Vec::with_capacity(log.len());
-            for key in log {
-                let row = holder_earmark(&earmarks.primary, scope.holder, key)?;
-                // A malformed last part outside the active index can make an earlier
-                // edit reuse this key. Recheck both the match and unreserved balance.
-                if row.record.policy != target.name || row.record.policy_id != *from {
-                    continue;
-                }
-                let left = remaining(&row.record)?;
-                if left > 0 {
-                    selected.push((row, left));
-                }
-            }
-            resplit_rows(&mut earmarks, scope, target, selected)?;
+            let parents = ResplitParents::Indexed {
+                from: *from,
+                keys: log.iter(),
+                displaced: BTreeMap::new(),
+            };
+            resplit_rows(&mut earmarks, scope, target, parents)?;
         }
     }
     Ok(true)
+}
+
+/// The parents as they were at the start of this edit. Individual scans already
+/// hold the rows. A batch keeps the keys and reads each parent once on demand.
+enum ResplitParents<'a> {
+    Selected(std::vec::IntoIter<(EarmarkRow, u128)>),
+    Indexed {
+        from: PolicyId,
+        keys: std::slice::Iter<'a, EarmarkKey>,
+        displaced: BTreeMap<EarmarkKey, EarmarkRow>,
+    },
+}
+
+impl ResplitParents<'_> {
+    fn next_parent(
+        &mut self,
+        earmarks: &EarmarkTables<'_>,
+        holder: Address,
+        policy: &str,
+    ) -> Result<Option<(EarmarkRow, u128)>, StateError> {
+        match self {
+            Self::Selected(rows) => Ok(rows.next()),
+            Self::Indexed {
+                from,
+                keys,
+                displaced,
+            } => {
+                for key in keys.by_ref() {
+                    let row = match displaced.remove(key) {
+                        Some(saved) => saved,
+                        None => holder_earmark(&earmarks.primary, holder, key)?,
+                    };
+                    // A previous edit may have replaced the row at this key.
+                    if row.record.policy == policy && row.record.policy_id == *from {
+                        let left = remaining(&row.record)?;
+                        if left > 0 {
+                            return Ok(Some((row, left)));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// A malformed tail outside the active index can make a child overwrite
+    /// a pending parent. Move that parent's read ahead of the first overwrite.
+    /// Normal children append, so no extra reads or saved rows are needed.
+    fn before_child(
+        &mut self,
+        earmarks: &EarmarkTables<'_>,
+        holder: Address,
+        key: EarmarkKey,
+    ) -> Result<(), StateError> {
+        if let Self::Indexed {
+            keys, displaced, ..
+        } = self
+            && keys.as_slice().binary_search(&key).is_ok()
+            && let std::collections::btree_map::Entry::Vacant(slot) = displaced.entry(key)
+        {
+            slot.insert(holder_earmark(&earmarks.primary, holder, &key)?);
+        }
+        Ok(())
+    }
 }
 
 /// Each child row names its parent, so [`StateStore::verify_invariants`] checks
@@ -2452,7 +2512,7 @@ fn resplit_rows(
     earmarks: &mut EarmarkTables<'_>,
     scope: &OpScope<'_>,
     target: &CompiledPolicy,
-    selected: Vec<(EarmarkRow, u128)>,
+    mut parents: ResplitParents<'_>,
 ) -> Result<(), StateError> {
     let to = target.id;
     let shares: Vec<u128> = target
@@ -2461,7 +2521,7 @@ fn resplit_rows(
         .map(|leg| u128::from(leg.share.raw()))
         .collect();
     let mut parts = vec![0_u128; shares.len()];
-    for (mut row, left) in selected {
+    while let Some((mut row, left)) = parents.next_parent(earmarks, scope.holder, &target.name)? {
         parts.fill(0);
         hpm_kernel::split_exact_u128(left, &shares, &mut parts)
             .map_err(|_| policy_refused(&target.name, PolicyRefusal::SharesCannotSplit))?;
@@ -2472,6 +2532,7 @@ fn resplit_rows(
         for (leg, &amount) in target.legs.iter().zip(&parts) {
             if amount > 0 {
                 let child = resplit_child(&earmarks.primary, &row.record, leg.index, amount, to)?;
+                parents.before_child(earmarks, scope.holder, child.key)?;
                 let child_row = EarmarkRow::new(scope.holder, Some(row.record.key), &child);
                 earmarks.put_row(&child_row, None)?;
             }
