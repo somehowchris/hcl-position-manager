@@ -1966,9 +1966,9 @@ async fn prefetch_cold_probes(
         return Ok(calls);
     }
 
-    // Keep one array at the normal history width. A sparse opening response
-    // says nothing about the next blocks' transaction hash lists. Spend at
-    // most two pairs per target on average, even across clock discontinuities.
+    // Sample two pairs before widening. Keep the density estimate local to
+    // this schedule and carry it across interpolation rounds.
+    let mut width = 4;
     let mut budget = targets.len() * 4;
     for _ in 0..4 {
         let probes = projected_probes(cache, targets, low, high);
@@ -1977,10 +1977,18 @@ async fn prefetch_cold_probes(
         }
         budget -= probes.len();
         let heights = probes.keys().copied().collect::<Vec<_>>();
-        for chunk in heights.chunks(HISTORY_RPC_CONCURRENCY) {
+        let mut pending = heights.as_slice();
+        while !pending.is_empty() {
             if !client.is_json_rpc_batch_supported(chain) {
                 return Ok(calls);
             }
+            // Keep a final pair together instead of introducing a singleton POST.
+            let take = if pending.len() == width + 1 {
+                width - 1
+            } else {
+                width.min(pending.len())
+            };
+            let (chunk, rest) = pending.split_at(take);
             let mut crossed_target = false;
             let progress = client
                 .visit_snapshot_header_probes(chain, chunk, |header| {
@@ -2003,9 +2011,16 @@ async fn prefetch_cold_probes(
                     Ok(())
                 })
                 .await?;
-            if crossed_target || progress.is_break() {
+            let core::ops::ControlFlow::Continue(next_width) = progress else {
+                return Ok(calls);
+            };
+            if crossed_target {
                 return Ok(calls);
             }
+            // Shrink immediately, but don't jump from a small sparse sample
+            // straight to a full array of potentially dense blocks.
+            width = next_width.min(width * 2).min(HISTORY_RPC_CONCURRENCY);
+            pending = rest;
         }
     }
     Ok(calls)

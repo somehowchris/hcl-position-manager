@@ -1049,6 +1049,8 @@ impl ErpcClient {
     /// Visit archive probes in request order, at most 16 per POST. Recover only
     /// unresolved members, one at a time, after checking earlier headers. A wholly
     /// rejected array returns `Break` after recovery so ordinary search can resume.
+    /// `Continue` suggests a width for the next POST based on the largest
+    /// transaction list observed in this call. It never rejects a large block.
     ///
     /// # Errors
     ///
@@ -1059,9 +1061,12 @@ impl ErpcClient {
         chain: Chain,
         heights: &[u64],
         mut visit: impl FnMut(SnapshotHeader) -> Result<(), E>,
-    ) -> Result<core::ops::ControlFlow<()>, E> {
+    ) -> Result<core::ops::ControlFlow<(), usize>, E> {
         use core::ops::ControlFlow;
         const PROBES_PER_POST: usize = 16;
+        // Roughly 2 MiB of hex digits at 64 digits per transaction hash.
+        const HASHES_PER_POST: usize = 32_768;
+        let mut largest = 0;
         let budget = Semaphore::new(1);
         for chunk in heights.chunks(PROBES_PER_POST) {
             let waiters = if chunk.len() > 1 && self.is_json_rpc_batch_supported(chain) {
@@ -1089,7 +1094,10 @@ impl ErpcClient {
                 accepted |= probe.is_ok();
                 rejected |= matches!(probe, Err(ProbeFailure::Unsupported));
                 let header = match probe {
-                    Ok(header) => header,
+                    Ok((header, hashes)) => {
+                        largest = largest.max(hashes);
+                        header
+                    }
                     Err(ProbeFailure::Hard(err)) => return Err(err.into()),
                     Err(ProbeFailure::Throttle(kind)) => {
                         tokio::time::sleep(self.transient_retry_delay(kind, 0)).await;
@@ -1116,7 +1124,9 @@ impl ErpcClient {
                 return Ok(ControlFlow::Break(()));
             }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(ControlFlow::Continue(
+            (HASHES_PER_POST / largest.max(1)).clamp(4, PROBES_PER_POST),
+        ))
     }
 
     // An explicit null is a missing block, never a signal to retry.
@@ -1124,9 +1134,11 @@ impl ErpcClient {
         chain: Chain,
         block: BlockNumberOrTag,
         waiter: Waiter<Option<Block>>,
-    ) -> Result<SnapshotHeader, ProbeFailure> {
+    ) -> Result<(SnapshotHeader, usize), ProbeFailure> {
         let err = match waiter.await {
-            Ok(Some(blk)) => return Ok(snapshot_header(chain, &blk.header)),
+            Ok(Some(blk)) => {
+                return Ok((snapshot_header(chain, &blk.header), blk.transactions.len()));
+            }
             Ok(None) => {
                 return Err(ProbeFailure::Hard(RpcError::BlockNotFound {
                     chain,

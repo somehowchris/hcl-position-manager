@@ -65,6 +65,7 @@ enum Fault {
     NullThenReorg,
     Limit,
     DenseJump,
+    DenseBurst,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +93,7 @@ struct Trace {
     requests: BTreeMap<u64, usize>,
     fifth_post: Vec<u64>,
     max_bytes: usize,
+    max_after_jump: usize,
 }
 
 fn height(request: &Value) -> u64 {
@@ -251,7 +253,9 @@ impl Archive {
                 continue;
             }
             let mut blocks = self;
-            if self.fault == Fault::DenseJump && post <= 3 {
+            if (self.fault == Fault::DenseJump && post <= 3)
+                || (self.fault == Fault::DenseBurst && !matches!(post, 5 | 6))
+            {
                 blocks.transactions = 0;
             }
             let mut response = request
@@ -264,6 +268,14 @@ impl Archive {
             {
                 let mut log = posts.lock();
                 log.max_bytes = log.max_bytes.max(response.len());
+                let first_dense = if self.fault == Fault::DenseBurst {
+                    5
+                } else {
+                    4
+                };
+                if post > first_dense {
+                    log.max_after_jump = log.max_after_jump.max(response.len());
+                }
             }
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
@@ -383,8 +395,8 @@ async fn cold_uneven_then_warm_and_mixed() {
     check_schedule(archive, &store, &times, &cold);
     assert!(cold.iter().all(|r| r.origin == CacheOrigin::RpcArchive));
     let posts = std::mem::take(&mut log.lock().sizes);
-    assert_eq!(&posts[..3], &[1, 1, 16]);
-    assert!(posts.len() <= 18 && posts.iter().all(|&n| n <= 16));
+    assert_eq!(&posts[..5], &[1, 1, 4, 8, 16]);
+    assert!(posts.len() <= 20 && posts.iter().all(|&n| n <= 16));
     assert_eq!(posts.iter().sum::<usize>(), 249);
     assert_eq!(cold.iter().map(|r| r.rpc_calls_used).sum::<usize>(), 247);
 
@@ -494,7 +506,7 @@ async fn dropped_throttled_partial_and_unsupported_arrays_recover() {
         let retried = if matches!(fault, Fault::Omit | Fault::Throttle) {
             1
         } else {
-            16
+            4
         };
         assert_eq!(attempts, calls + 2 + retried, "{fault:?}");
         if matches!(fault, Fault::Reject | Fault::RejectMembers) {
@@ -548,7 +560,31 @@ async fn a_large_clock_jump_stops_projection_after_the_first_array() {
     check_schedule(archive, &store, &times, &schedule);
     assert!(schedule.len() < times.len() / 2);
     let log = log.lock();
-    assert_eq!(log.sizes.iter().filter(|&&n| n > 1).sum::<usize>(), 16);
+    assert_eq!(log.sizes.iter().filter(|&&n| n > 1).sum::<usize>(), 4);
+    assert_eq!(
+        schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2,
+        log.sizes.iter().sum::<usize>()
+    );
+}
+
+#[tokio::test]
+async fn dense_burst_reduces_the_next_array_without_replaying_a_large_valid_reply() {
+    let archive = Archive {
+        fault: Fault::DenseBurst,
+        transactions: 8_192,
+        ..Archive::default()
+    };
+    let (client, log) = archive.start().await;
+    let store = IndexerStore::open_in_memory().unwrap();
+    let times = targets();
+    let schedule = resolve(&client, &store, &times).await.unwrap();
+    check_schedule(archive, &store, &times, &schedule);
+    let log = log.lock();
+    assert_eq!(&log.sizes[..9], &[1, 1, 4, 8, 16, 4, 4, 8, 16]);
+    assert!(log.max_bytes > 8 * 1024 * 1024);
+    assert!(log.max_after_jump < 3 * 1024 * 1024);
+    assert_eq!(log.requests.len(), 249);
+    assert!(log.requests.values().all(|&n| n == 1));
     assert_eq!(
         schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2,
         log.sizes.iter().sum::<usize>()
@@ -566,6 +602,11 @@ async fn late_failures_keep_request_order_and_do_not_publish_the_successful_pref
     ] {
         let (client, log) = Archive {
             fault,
+            transactions: if fault == Fault::ReorgOnRetry {
+                4_096
+            } else {
+                0
+            },
             ..Archive::default()
         }
         .start()
@@ -590,6 +631,7 @@ async fn late_failures_keep_request_order_and_do_not_publish_the_successful_pref
                 assert!(client.is_json_rpc_batch_supported(CHAIN));
             }
             Fault::ReorgOnRetry => {
+                assert_eq!(&trace.sizes[..5], &[1, 1, 4, 8, 8]);
                 assert_eq!(trace.sizes.len(), 7);
                 assert_eq!(trace.requests[&trace.fifth_post[5]], 3);
             }
@@ -675,11 +717,12 @@ async fn cold_schedule_probe() {
     check_schedule(archive, &store, &times, &schedule);
     let log = log.lock();
     println!(
-        "elapsed={elapsed:?} posts={} attempts={} largest={} logical={} max_bytes={}",
+        "elapsed={elapsed:?} posts={} attempts={} largest={} logical={} max_bytes={} max_after_jump={}",
         log.sizes.len(),
         log.sizes.iter().sum::<usize>(),
         log.sizes.iter().max().unwrap(),
         schedule.iter().map(|r| r.rpc_calls_used).sum::<usize>() + 2,
-        log.max_bytes
+        log.max_bytes,
+        log.max_after_jump
     );
 }
