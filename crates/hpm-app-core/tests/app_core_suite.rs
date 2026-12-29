@@ -3533,6 +3533,73 @@ fn live_fleet_rebuilds_for_ambiguous_slots_filter_crossings_and_multiple_changes
 }
 
 #[test]
+fn live_fleet_bulk_updates_match_fresh_projection_across_both_partitions() {
+    let mut initial = live_fleet_payload();
+    let template = initial.fleet_rows.pop().expect("template");
+    initial.fleet_rows = (0..8)
+        .map(|i| LiveFleetRowInput {
+            id: format!("pos-{}", i % 5),
+            label: format!("Vault {i}"),
+            attention_reason: Some(format!("Warning {i}")),
+            ..template.clone()
+        })
+        .collect();
+    let mut updated = initial.clone();
+    for (index, row) in updated.fleet_rows.iter_mut().enumerate() {
+        row.ice_realizable_raw = i128::try_from(index).expect("small index");
+        match index {
+            0 => row.id = String::from("pos-9"),
+            1 => row.label = String::from("Vault A"),
+            2 => row.protocol = String::from("aave_v2"),
+            3 => row.chain = String::from("optimism"),
+            4 => row.attention_reason = Some(String::from("Warning X")),
+            5 => row.attention_reason = None,
+            6 => row.label = String::from("Hidden"),
+            _ => row.tone = StatusTone::Saffron,
+        }
+    }
+    let mut warm = AppCore::new(TestHarnessConfig::default());
+    let mut cold = AppCore::new(TestHarnessConfig::default());
+    for core in [&mut warm, &mut cold] {
+        let _ = core.dispatch(AppCommand::UpdateFleetFilter {
+            search_query: String::from("vault"),
+            chain_filter: Some(String::from("BASE")),
+            sort_by: FleetSortBy::LabelAsc,
+        });
+        let _ = core.dispatch(AppCommand::TogglePrivacyMode);
+    }
+    let _ = hydrate_and_check_parity(&mut warm, &initial);
+    let update = hydrate_and_check_parity(&mut warm, &updated);
+    assert!(update.dirty.contains(DirtySlices::FLEET));
+    let _ = hydrate_and_check_parity(&mut cold, &updated);
+    assert_eq!(warm.snapshot().fleet, cold.snapshot().fleet);
+    let repeat = hydrate_and_check_parity(&mut warm, &updated);
+    assert!(!repeat.dirty.contains(DirtySlices::FLEET));
+    for command in [
+        AppCommand::UpdateFleetFilter {
+            search_query: String::new(),
+            chain_filter: None,
+            sort_by: FleetSortBy::RealizableDesc,
+        },
+        AppCommand::TogglePrivacyMode,
+    ] {
+        let _ = warm.dispatch(command.clone());
+        let _ = cold.dispatch(command);
+        assert_eq!(warm.snapshot().fleet, cold.snapshot().fleet);
+    }
+
+    // Both the old and new iterators can be shorter, with reordered, repeated IDs.
+    updated.fleet_rows.reverse();
+    updated.fleet_rows.truncate(4);
+    for payload in [&updated, &initial] {
+        let _ = hydrate_and_check_parity(&mut warm, payload);
+        let mut fresh = AppCore::new(TestHarnessConfig::default());
+        let _ = hydrate_and_check_parity(&mut fresh, payload);
+        assert_eq!(warm.snapshot().fleet, fresh.snapshot().fleet);
+    }
+}
+
+#[test]
 fn live_fleet_saga_replacement_only_dirties_changed_transit_displays() {
     let mut core = AppCore::new(TestHarnessConfig::default());
     let mut payload = live_fleet_payload();

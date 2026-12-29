@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::fixtures::{
-    FleetPartitions, HistoryDataOrigin, RawFleetRow, RawHistoryPoint, RawReviewAmounts,
+    FleetProjection, HistoryDataOrigin, RawFleetRow, RawHistoryPoint, RawReviewAmounts,
     RawStrataRow, ReviewProjectionFlags, SagaTransitTotals, apply_fleet_filter_in_place,
     build_demo_bundle, build_demo_rail_map, build_empty_snapshot, compute_ttl_display,
     format_sentinel_at_risk_usdc, project_fleet_slice_partitioned, project_history_slice,
@@ -2726,18 +2726,19 @@ impl AppCore {
                 );
             }
         }
-        self.raw_fleet = incoming;
-        if partitions.is_none() {
-            // Release the old view buffers and their strings before building a new fleet.
+        let previous = std::mem::replace(&mut self.raw_fleet, incoming);
+        let projection = partitions.unwrap_or_else(|| {
+            // Release the old views first. Their raw inputs can supply matching strings.
             self.snapshot.fleet.rows = Vec::new();
             self.hidden_fleet_rows = Vec::new();
-        }
-        self.reproject_fleet(self.saga_counters.transit_totals(), partitions);
+            FleetProjection::Rebuild(previous)
+        });
+        self.reproject_fleet(self.saga_counters.transit_totals(), projection);
         self.live_fleet_projected = true;
         true
     }
 
-    fn reproject_fleet(&mut self, transit: SagaTransitTotals, partitions: Option<FleetPartitions>) {
+    fn reproject_fleet(&mut self, transit: SagaTransitTotals, projection: FleetProjection) {
         let query = std::mem::take(&mut self.snapshot.fleet.search_query);
         let chain_filter = self.snapshot.fleet.chain_filter.take();
         let sort_by = self.snapshot.fleet.sort_by;
@@ -2751,7 +2752,7 @@ impl AppCore {
             transit,
             self.snapshot.shell.locale,
             self.snapshot.shell.privacy,
-            partitions,
+            projection,
         );
         self.snapshot.fleet = fleet;
         self.hidden_fleet_rows = hidden_rows;
@@ -2982,7 +2983,7 @@ impl AppCore {
             privacy,
         );
         let transit = self.saga_counters.transit_totals();
-        self.reproject_fleet(transit, None);
+        self.reproject_fleet(transit, FleetProjection::Rebuild(Vec::new()));
         let (saga_in_transit, saga_awaiting) = transit.format_displays(locale, privacy);
         self.snapshot.saga.in_transit_usdc_display = saga_in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = saga_awaiting;
