@@ -7,6 +7,7 @@
 //! withdraws that, see [`ErpcClient::newest_pruned_since`].
 
 use core::hash::{BuildHasher, Hasher};
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::hash::RandomState;
@@ -45,6 +46,12 @@ const FIRST_WAIT: Duration = Duration::from_millis(200);
 const MAX_WAIT: Duration = Duration::from_secs(1);
 /// Then the survey ends, since the read that needs it may work again by now.
 const MAX_ATTEMPTS: u32 = 4;
+/// A question without a reply is repeated after this time. Otherwise one lost reply would use up the
+/// time of the read that needs the survey.
+const REPLY_TIME: Duration = Duration::from_secs(9);
+/// More questions than this without a reply may come from a slow node that has the state, while
+/// their repeats reach nodes that lack it.
+const MAX_LOST_REPLIES: u32 = 1;
 /// How long a confirmed lack of state counts. A gateway may be given another node later.
 const PRUNED_VALID_FOR: Duration = Duration::from_secs(60);
 /// A state that was read less than this ago cannot be pruned by now. That is only wrong for a node
@@ -349,10 +356,17 @@ impl ErpcClient {
             QUESTIONS
         };
         let first = RandomState::new().build_hasher().finish();
+        let lost = AtomicU32::new(0);
         let mut replies = stream::iter(0..questions)
             .map(|question| {
                 let account = first.wrapping_add(question).to_be_bytes();
-                ask(http, url, header, Address::left_padding_from(&account))
+                ask(
+                    http,
+                    url,
+                    header,
+                    Address::left_padding_from(&account),
+                    &lost,
+                )
             })
             .buffer_unordered(QUESTIONS_AT_ONCE);
         let mut lacking = None;
@@ -372,6 +386,9 @@ impl ErpcClient {
                     asked = asked.max(nodes.asked);
                 }
             }
+        }
+        if lost.load(Ordering::Relaxed) > MAX_LOST_REPLIES {
+            return Err(Doubt::NoAnswer);
         }
         if asked > lacking.unwrap_or(0) {
             pruning.note_silence(header.chain, asked).await;
@@ -446,19 +463,28 @@ impl ErpcClient {
     }
 }
 
-/// Repeats the question if it gets no answer.
+/// Repeats the question if it gets no answer. Counts the replies that never came in `lost`.
 async fn ask(
     http: &reqwest::Client,
     url: &Url,
     header: &SnapshotHeader,
     account: Address,
+    lost: &AtomicU32,
 ) -> Reply {
     let mut wait = FIRST_WAIT;
     for _ in 0..MAX_ATTEMPTS {
         let params = (account, header.eip1898_block_id());
         let request = Request::new(METHOD, Id::Number(0), params).serialize();
         let (reply, asked) = match request {
-            Ok(request) => ask_once(http, url, request).await,
+            Ok(request) => {
+                let Ok(reply) =
+                    tokio::time::timeout(REPLY_TIME, ask_once(http, url, request)).await
+                else {
+                    let _ = lost.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                reply
+            }
             Err(error) => (Err(TransportError::ser_err(error)), 0),
         };
         let payload = reply.map(|packet| match packet {

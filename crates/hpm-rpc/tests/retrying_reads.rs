@@ -1113,3 +1113,24 @@ async fn a_refused_range_is_narrowed_at_once_even_with_the_status_of_a_rate_limi
         );
     }
 }
+
+/// The reads that need the survey wait, so one question must not use up their time. More than one may
+/// have gone to a slow node that has the state, so then all questions are asked again.
+#[tokio::test]
+async fn only_one_question_of_a_survey_may_get_no_reply() {
+    const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
+    const LATE: Reply = Reply::Slow(Duration::from_secs(100));
+    const ONE: &[Reply] = &[MISSING, MISSING, MISSING, LATE];
+    const TWO: &[Reply] = &[MISSING, MISSING, LATE, LATE];
+    let ask = async |first: &'static [Reply]| {
+        let (client, node) = node(Duration::from_secs(12), Script(first, MISSING)).await;
+        let read = client
+            .multicall3_pinned_retrying(&header(), &calls(1))
+            .await;
+        assert!(read.unwrap_err().is_chain_answer());
+        node.reads.load(Ordering::SeqCst)
+    };
+    let (one, two) = tokio::join!(ask(ONE), ask(TWO));
+    assert_eq!(one, SURVEY + 2);
+    assert!(two > 2 * SURVEY, "{two}");
+}
