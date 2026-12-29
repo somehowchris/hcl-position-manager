@@ -2161,24 +2161,8 @@ pub(crate) async fn prefetch_solidly_fees(
     if v2_rows.is_empty() && calls.is_empty() {
         return Ok(PrefetchedSolidlyFees::default());
     }
-    let is_active = |pool: PoolId| snapshot.bitmaps.active_pools.contains(pool.0);
     let (v2_fees, cl_results) = tokio::try_join!(
-        async {
-            if v2_rows.is_empty() {
-                return Ok(BTreeMap::new());
-            }
-            let mut fees =
-                native::read_solidly_fees(client, header, v2_rows.iter().copied()).await?;
-            let failed: Vec<_> = v2_rows
-                .iter()
-                .copied()
-                .filter(|(pool, ..)| is_active(*pool) && !fees.contains_key(pool))
-                .collect();
-            if !failed.is_empty() {
-                fees.extend(native::read_solidly_fees(client, header, failed).await?);
-            }
-            Ok(fees)
-        },
+        read_solidly_v2_fees(client, header, snapshot, &v2_rows),
         async {
             if calls.is_empty() {
                 return Ok(Vec::new());
@@ -2188,13 +2172,14 @@ pub(crate) async fn prefetch_solidly_fees(
                 .await?;
             let failed: Vec<_> = cl_rows
                 .iter()
-                .filter(|(_, pool, range)| {
-                    is_active(*pool)
-                        && results
-                            .get(range.clone())
-                            .is_none_or(|results| read_aero_cl_fee(results).is_none())
+                .filter(|(_, pool, _)| snapshot.bitmaps.active_pools.contains(pool.0))
+                .map(|(_, _, range)| (range.start, range.end))
+                .filter(|&(start, end)| {
+                    results
+                        .get(start..end)
+                        .is_none_or(|results| read_aero_cl_fee(results).is_none())
                 })
-                .flat_map(|(_, _, range)| range.clone())
+                .flat_map(|(start, end)| start..end)
                 .collect();
             retry_failed_reads(client, header, &calls, &mut results, &failed).await?;
             Ok::<_, IndexerError>(results)
@@ -2207,6 +2192,31 @@ pub(crate) async fn prefetch_solidly_fees(
         cl_rows,
         cl_results,
     })
+}
+
+/// Reads the fees of the Solidly pools in `rows`, and those of routable pools that could not be read
+/// once more.
+async fn read_solidly_v2_fees(
+    client: &ErpcClient,
+    header: &SnapshotHeader,
+    snapshot: &PoolSnapshot,
+    rows: &[(PoolId, Address, Address, bool)],
+) -> Result<BTreeMap<PoolId, u32>, IndexerError> {
+    if rows.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut fees = native::read_solidly_fees(client, header, rows.iter().copied()).await?;
+    let failed: Vec<_> = rows
+        .iter()
+        .copied()
+        .filter(|(pool, ..)| {
+            snapshot.bitmaps.active_pools.contains(pool.0) && !fees.contains_key(pool)
+        })
+        .collect();
+    if !failed.is_empty() {
+        fees.extend(native::read_solidly_fees(client, header, failed).await?);
+    }
+    Ok(fees)
 }
 
 /// Reads the calls at `failed` once more at the same pin and keeps the answers that succeed.
@@ -2222,8 +2232,15 @@ pub(crate) async fn retry_failed_reads(
     }
     let again: Vec<_> = failed
         .iter()
-        .map(|&index| calls.get(index).cloned().ok_or_else(invalid_row))
-        .collect::<Result<_, _>>()?;
+        .map(|&index| {
+            let call = calls.get(index).ok_or_else(invalid_row)?;
+            Ok(hpm_rpc::MulticallRequest {
+                target: call.target,
+                call_data: bytes::Bytes::clone(&call.call_data),
+                failure_policy: call.failure_policy,
+            })
+        })
+        .collect::<Result<_, IndexerError>>()?;
     let answers = client
         .multicall3_pinned_concurrent(header, &again, HYDRATION_MULTICALL_CONCURRENCY)
         .await?;

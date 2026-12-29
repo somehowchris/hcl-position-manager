@@ -10908,6 +10908,12 @@ mod pipeline_batch_tests {
 
     mod storage_steps;
 
+    fn store_holding(dir: &std::path::Path, base: &PoolSnapshot) -> IndexerStore {
+        let store = IndexerStore::open(dir).unwrap();
+        store.publish_snapshot(Chain::Base, base.clone()).unwrap();
+        store
+    }
+
     const T0: Address = address!("1111111111111111111111111111111111111111");
     const T1: Address = address!("2222222222222222222222222222222222222222");
     const T_SHARE: Address = address!("3333333333333333333333333333333333333333");
@@ -10955,6 +10961,12 @@ mod pipeline_batch_tests {
         fn put_block(&mut self, b: TestBlock) {
             self.blocks_by_num.insert(b.number, b.clone());
             self.blocks_by_hash.insert(b.hash, b);
+        }
+
+        fn put_blocks(&mut self, blocks: &[TestBlock]) {
+            for block in blocks {
+                self.put_block(block.clone());
+            }
         }
 
         fn set_code(&mut self, addr: Address) {

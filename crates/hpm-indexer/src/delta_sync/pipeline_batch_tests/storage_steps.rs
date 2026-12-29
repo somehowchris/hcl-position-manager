@@ -111,9 +111,8 @@ impl World {
         extend(&mut old, "old", OLD_MARKET, 1_005);
         let mut new = old[..3].to_vec();
         extend(&mut new, "new", NEW_MARKET, 1_004);
-        for block in old.iter().chain(&new) {
-            rpc.put_block(block.clone());
-        }
+        rpc.put_blocks(&old);
+        rpc.put_blocks(&new);
         let rpc = Arc::new(RwLock::new(rpc));
         let client = serve_test_rpc(Arc::clone(&rpc)).await;
         Self {
@@ -126,10 +125,7 @@ impl World {
     }
 
     fn set_canonical(&self, branch: &Branch) {
-        let mut rpc = self.rpc.write();
-        for block in branch {
-            rpc.put_block(block.clone());
-        }
+        self.rpc.write().put_blocks(branch);
     }
 
     async fn sync(
@@ -287,22 +283,25 @@ async fn stop_after_every_write(
 
 #[tokio::test]
 async fn a_stop_between_any_two_writes_is_harmless_with_windows() {
-    a_stop_between_any_two_writes_is_harmless(NonLogRefreshMode::PublishedBlockOnly).await;
+    Box::pin(a_stop_between_any_two_writes_is_harmless(
+        NonLogRefreshMode::PublishedBlockOnly,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn a_stop_between_any_two_writes_is_harmless_per_block() {
-    a_stop_between_any_two_writes_is_harmless(NonLogRefreshMode::EveryBlock).await;
+    Box::pin(a_stop_between_any_two_writes_is_harmless(
+        NonLogRefreshMode::EveryBlock,
+    ))
+    .await;
 }
 
 async fn a_stop_between_any_two_writes_is_harmless(mode: NonLogRefreshMode) {
     let world = World::new().await;
     world.set_canonical(&world.old);
     let dir = TempDir::new().unwrap();
-    let store = IndexerStore::open(dir.path()).unwrap();
-    store
-        .publish_snapshot(Chain::Base, world.base.clone())
-        .unwrap();
+    let store = store_holding(dir.path(), &world.base);
     world.sync(&store, mode, 1_003).await.unwrap();
     drop(store);
     // A window or a run of blocks that creates a pool: records, journal, watermarks, files.
@@ -331,10 +330,7 @@ async fn a_pool_restored_from_the_journal_after_a_crash_can_be_refreshed() {
         for stop in 1.. {
             let running = TempDir::new().unwrap();
             let crashed = TempDir::new().unwrap();
-            let store = IndexerStore::open(running.path()).unwrap();
-            store
-                .publish_snapshot(Chain::Base, world.base.clone())
-                .unwrap();
+            let store = store_holding(running.path(), &world.base);
             world.set_canonical(&world.old);
             world.sync(&store, mode, 1_003).await.unwrap();
             *store.stop_after_writes.lock() = Some((stop, crashed.path().to_path_buf()));
