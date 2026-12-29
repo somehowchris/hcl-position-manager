@@ -45,6 +45,11 @@ const MIN_EXP_ARG: i128 = -65_000_000_000_000_000_000_000_000_000;
 /// Maximum Rolle derivative recursion depth for Dirichlet multi-root isolation.
 const MAX_ROLLE_DEPTH: usize = 16;
 
+/// One sign change needs no derivative. Each successful derivative removes
+/// exactly one change (see [`differentiate_dirichlet_into`]). Above this limit
+/// isolation must reach the depth cap or overflow earlier, both `NumericOverflow`.
+const MAX_ROLLE_SIGN_CHANGES: usize = MAX_ROLLE_DEPTH.saturating_add(1);
+
 /// `Q96` binary fixed-point unit (`2^96`), giving ~28.9 decimal digits of internal precision in
 /// [`fp_exp`] with zero integer divisions.
 const Q96_ONE: u128 = 1u128.wrapping_shl(96);
@@ -711,13 +716,6 @@ fn solve_incremental_prefix_checkpoint(
     if terms_buf.len() < 2 || t_max <= t_min {
         return MwrOutcome::InsufficientData;
     }
-    let has_pos = terms_buf
-        .iter()
-        .any(|t| !t.coeff.is_zero() && !t.coeff.is_negative());
-    let has_neg = terms_buf.iter().any(|t| t.coeff.is_negative());
-    if !has_pos || !has_neg {
-        return MwrOutcome::InsufficientData;
-    }
 
     let t_span = i128::from(t_max.saturating_sub(t_min));
     let period_secs = match horizon {
@@ -751,52 +749,53 @@ fn fill_dirichlet_terms_with_terminal(
     let cur_amt = SignedU256::positive(cur_nav);
     let mut t_min: Option<u64> = None;
     let mut t_max: u64 = 0;
+    let mut changes = 0usize;
     let mut push_entry = |ts: u64, coeff: SignedU256| {
         if coeff.is_zero() {
-            return;
+            return Ok(());
         }
         let first = *t_min.get_or_insert(ts);
         t_max = ts;
-        terms_buf.push(DirichletTerm {
-            dt: i128::from(ts.saturating_sub(first)),
-            coeff,
-        });
+        push_net_flow(terms_buf, &mut changes, ts.saturating_sub(first), coeff)
     };
 
     if cur_amt.is_zero() {
         for (&ts, &coeff) in by_ts {
-            push_entry(ts, coeff);
+            push_entry(ts, coeff)?;
         }
     } else {
         let mut inserted = false;
         for (&ts, &coeff) in by_ts {
             if inserted {
-                push_entry(ts, coeff);
+                push_entry(ts, coeff)?;
             } else {
                 match ts.cmp(&cur_ts) {
                     core::cmp::Ordering::Less => {
-                        push_entry(ts, coeff);
+                        push_entry(ts, coeff)?;
                     }
                     core::cmp::Ordering::Equal => {
                         let merged = coeff
                             .checked_add(cur_amt)
                             .map_err(|_| MwrOutcome::NumericOverflow)?;
-                        push_entry(ts, merged);
+                        push_entry(ts, merged)?;
                         inserted = true;
                     }
                     core::cmp::Ordering::Greater => {
-                        push_entry(cur_ts, cur_amt);
-                        push_entry(ts, coeff);
+                        push_entry(cur_ts, cur_amt)?;
+                        push_entry(ts, coeff)?;
                         inserted = true;
                     }
                 }
             }
         }
         if !inserted {
-            push_entry(cur_ts, cur_amt);
+            push_entry(cur_ts, cur_amt)?;
         }
     }
 
+    if changes == 0 {
+        return Err(MwrOutcome::InsufficientData);
+    }
     let first = t_min.ok_or(MwrOutcome::InsufficientData)?;
     Ok((first, t_max))
 }
@@ -873,13 +872,6 @@ pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon
     if terms.len() < 2 || t_max <= t_min {
         return MwrOutcome::InsufficientData;
     }
-    let has_pos = terms
-        .iter()
-        .any(|t| !t.coeff.is_zero() && !t.coeff.is_negative());
-    let has_neg = terms.iter().any(|t| t.coeff.is_negative());
-    if !has_pos || !has_neg {
-        return MwrOutcome::InsufficientData;
-    }
 
     let t_span = i128::from(t_max.saturating_sub(t_min));
     let period_secs: i128 = match horizon {
@@ -903,6 +895,31 @@ pub fn compute_mwr_outcome_wide(flows: &[WideTimedCashFlow], horizon: MwrHorizon
 struct DirichletTerm {
     dt: i128,
     coeff: SignedU256,
+}
+
+/// Append a nonzero net flow in strictly increasing timestamp order.
+/// Later terms cannot undo a sign change. Beyond the limit we already have
+/// both signs and positive duration. The only remaining merge that could
+/// fail (adding the temporary terminal NAV) also returns `NumericOverflow`.
+/// A depth failure returns before recording warm roots. Only skip this
+/// solve, since a later checkpoint can change an existing net flow.
+fn push_net_flow(
+    terms: &mut Vec<DirichletTerm>,
+    changes: &mut usize,
+    dt: u64,
+    coeff: SignedU256,
+) -> Result<(), MwrOutcome> {
+    if terms.last().is_some_and(|t| t.coeff.sign() != coeff.sign()) {
+        *changes = changes.saturating_add(1);
+        if *changes > MAX_ROLLE_SIGN_CHANGES {
+            return Err(MwrOutcome::NumericOverflow);
+        }
+    }
+    terms.push(DirichletTerm {
+        dt: i128::from(dt),
+        coeff,
+    });
+    Ok(())
 }
 
 fn merge_and_sort_dirichlet_terms(
@@ -929,11 +946,12 @@ fn merge_and_sort_dirichlet_terms(
         return Err(MwrOutcome::InsufficientData);
     };
     let mut terms = Vec::with_capacity(by_ts.len());
+    let mut changes = 0;
     for (ts, coeff) in by_ts {
-        terms.push(DirichletTerm {
-            dt: i128::from(ts.saturating_sub(t_min)),
-            coeff,
-        });
+        push_net_flow(&mut terms, &mut changes, ts.saturating_sub(t_min), coeff)?;
+    }
+    if changes == 0 {
+        return Err(MwrOutcome::InsufficientData);
     }
     Ok((t_min, t_max, terms))
 }
@@ -1037,7 +1055,11 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 /// multiplying by `exp(tau_p * u)` where `p` is the last index of the first sign-constant block
 /// and differentiating gives `D(u) = sum_{j != p} (c_j * (dt_p - dt_j) / g) * exp(-tau_j * u)`
 /// (with `g = gcd(|dt_p - dt_j|)`) whose roots are identical to `(exp(tau_p * u) * f(u))'` and
-/// whose sign-change count is strictly `<= V(f) - 1`.
+/// whose sign-change count is exactly `V(f) - 1` when `V(f) > 0`. Distinct timestamps
+/// and exact division by the positive GCD keep every non-pivot multiplier nonzero.
+/// Earlier signs stay fixed and all later signs flip, so only the first boundary vanishes,
+/// even if the pivot was the entire first block. A product that does not fit fails with
+/// `NumericOverflow` instead of silently dropping a term.
 fn differentiate_dirichlet_into(
     terms: &[DirichletTerm],
     deriv: &mut Vec<DirichletTerm>,
@@ -3172,6 +3194,25 @@ pub fn format_unix_secs_utc(unix_secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolle_derivative_removes_exactly_one_sign_change() {
+        // All initial run lengths, either first sign, and uneven gaps with a common factor.
+        for mask in 0u8..=u8::MAX {
+            let terms: Vec<_> = (0..u8::BITS)
+                .map(|i| DirichletTerm {
+                    dt: 60 * i128::from(i).pow(2),
+                    coeff: SignedU256::from_i128(if mask & (1 << i) == 0 { -3 } else { 5 }),
+                })
+                .collect();
+            let changes = count_sign_changes(&terms);
+            if changes > 0 {
+                let deriv = differentiate_dirichlet(&terms).expect("small exact products");
+                assert_eq!(deriv.len() + 1, terms.len());
+                assert_eq!(count_sign_changes(&deriv) + 1, changes, "mask {mask:08b}");
+            }
+        }
+    }
 
     #[test]
     fn precomputed_mwr_u_bounds_match_fp_ln() {
