@@ -635,13 +635,13 @@ async fn handle_ws_check_hcl(
                 .ok()
                 .map(Into::into);
         };
-        let artifact = CachedCompileArtifact::from_outcome(
+        let artifact = Arc::new(CachedCompileArtifact::from_outcome(
             outcome,
             p,
             source.as_str(),
             0,
             MietteRenderMode::Disabled,
-        );
+        ));
         let frame = artifact.check_result.clone();
         let _ = worker_state.insert_cached_compile(key, artifact);
         frame

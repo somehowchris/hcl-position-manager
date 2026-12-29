@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, U256};
@@ -34,9 +34,9 @@ use crate::analyze_jobs::{AnalyzeJobLimits, AnalyzeJobs};
 use crate::config::ApiConfig;
 use crate::dto::{
     CompileResponse, CompiledActionDto, CompiledContractCallDto, CompiledPositionDto,
-    DiagnosticDto, DiagnosticLabelDto, ModuleDagEdgeDto, PlanApiResponse, PortfolioSnapshotDto,
-    PositionDiffEntryDto, PositionNodeDto, ProtocolCatalogResponse, ProtocolModuleDto,
-    RemediationDto, SimulateResponse, TextEditDto, UnsignedEip1559TxDto,
+    DiagnosticDto, DiagnosticEnvelopeDto, DiagnosticLabelDto, ModuleDagEdgeDto, PlanApiResponse,
+    PortfolioSnapshotDto, PositionDiffEntryDto, PositionNodeDto, ProtocolCatalogResponse,
+    ProtocolModuleDto, RemediationDto, SimulateResponse, TextEditDto, UnsignedEip1559TxDto,
     VerifiedContractBindingDto,
 };
 use crate::events::EventBus;
@@ -732,6 +732,21 @@ fn estimate_diagnostic_dto_bytes(diag: &DiagnosticDto) -> usize {
     total
 }
 
+fn estimate_diagnostics_bytes(diagnostics: &DiagnosticEnvelopeDto) -> usize {
+    let mut total = diagnostics.schema_version.capacity().saturating_add(
+        diagnostics
+            .diagnostics
+            .capacity()
+            .saturating_mul(size_of::<DiagnosticDto>()),
+    );
+
+    for diag in &diagnostics.diagnostics {
+        total = total.saturating_add(estimate_diagnostic_dto_bytes(diag));
+    }
+
+    total
+}
+
 /// Conservatively estimates total retained inline + heap bytes of a [`CompileResponse`] DTO
 /// retained alongside its pre-serialized JSON wire buffer.
 #[must_use]
@@ -744,17 +759,7 @@ pub(crate) fn estimate_compile_response_dto_bytes(resp: &CompileResponse) -> usi
                 .as_ref()
                 .map_or(0, String::capacity),
         )
-        .saturating_add(resp.diagnostics.schema_version.capacity())
-        .saturating_add(
-            resp.diagnostics
-                .diagnostics
-                .capacity()
-                .saturating_mul(size_of::<DiagnosticDto>()),
-        );
-
-    for diag in &resp.diagnostics.diagnostics {
-        total = total.saturating_add(estimate_diagnostic_dto_bytes(diag));
-    }
+        .saturating_add(estimate_diagnostics_bytes(&resp.diagnostics));
 
     if let Some(ws) = resp.workspace.as_ref() {
         total = total
@@ -934,23 +939,62 @@ impl CompileCacheKey {
     }
 }
 
+/// Only the compile-time portion of diff. Observations are always reconciled afresh.
+#[derive(Debug)]
+pub(crate) struct CompileDiff {
+    pub(crate) program_id: hpm_domain::ProgramId,
+    pub(crate) diagnostics: DiagnosticEnvelopeDto,
+    pub(crate) compact: Option<CompactProgram>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CompactProgram {
+    pub(crate) desired: crate::handlers::strategy::DesiredPositions,
+    // Only compiler-produced programs for this exact key. The plan cache can keep one
+    // alive, but never supplies an arbitrary program to the compiler cache.
+    program: Mutex<Weak<CompiledProgram>>,
+    base_bytes: usize,
+}
+
+impl CompactProgram {
+    fn new(
+        program: &Arc<CompiledProgram>,
+        diagnostics: &DiagnosticEnvelopeDto,
+        wire_bytes: usize,
+    ) -> Self {
+        let desired = crate::handlers::strategy::DesiredPositions::build(program);
+        // A weak reference keeps the inline program allocation (but none of its
+        // owned buffers) after the last plan releases it. Charge both Arc headers.
+        let base_bytes = wire_bytes
+            .saturating_add(size_of::<CompileDiff>())
+            .saturating_add(size_of::<CompiledProgram>())
+            .saturating_add(4 * size_of::<usize>())
+            .saturating_add(estimate_diagnostics_bytes(diagnostics))
+            .saturating_add(desired.heap_bytes());
+        Self {
+            desired,
+            program: Mutex::new(Arc::downgrade(program)),
+            base_bytes,
+        }
+    }
+}
+
 /// Immutable cached Stage-1 HCL compilation artifact shared zero-copy across `POST /v1/compile`,
 /// `POST /v1/plan`, `POST /v1/diff`, and `GET /v1/ws` within the same authenticated session.
 #[derive(Debug)]
 pub(crate) struct CachedCompileArtifact {
-    /// Successful Stage-1 program when retained. Wire-only hits recompile for plan and diff.
+    /// Strong ownership ends at admission if the full IR does not fit.
     pub(crate) program: Option<Arc<CompiledProgram>>,
     /// `true` iff compilation emitted any diagnostic (error, warning, or info).
     pub(crate) has_diagnostics: bool,
-    /// Only diff needs typed diagnostics, and only alongside a successful program.
-    diff_response: Option<Arc<CompileResponse>>,
+    /// Typed diff inputs for successful compiles.
+    pub(crate) diff_response: Option<Arc<CompileDiff>>,
     /// Pre-serialized `check_hcl` reply. Serialization failure still closes the socket.
     pub(crate) check_result: Option<axum::extract::ws::Utf8Bytes>,
     /// HTTP body sharing the frame allocation, or the existing `{}` fallback on error.
     pub(crate) response_no_miette_json: Bytes,
-    /// Fixed overhead, source, bindings and shared frame. Admission adds the original typed
-    /// charge even when only the wire reply survives, so lazy miette obeys the same limit.
-    /// [`CompileCacheEntry::accounted_bytes`] tracks what the cache actually retains.
+    /// Preserve the original DTO and program charge for admission and lazy miette, even
+    /// when we retain less. Full entries also include the IR provenance allocation.
     base_bytes: usize,
     /// Lazily populated pre-serialized JSON wire bytes for `POST /v1/compile` with
     /// `render_miette == true`.
@@ -982,8 +1026,7 @@ impl CachedCompileArtifact {
         )
     }
 
-    /// Builds the full result for the originating worker. Plan and diff take their typed
-    /// inputs before [`Self::into_cache_entry`] decides what can be retained.
+    /// Builds the bounded representation shared by compile, diff and WebSocket checks.
     #[must_use]
     pub(crate) fn from_outcome(
         outcome: CompileOutcome,
@@ -992,6 +1035,17 @@ impl CachedCompileArtifact {
         bindings_bytes: usize,
         render_mode: MietteRenderMode,
     ) -> Self {
+        Self::with_program(outcome, path, source, bindings_bytes, render_mode).0
+    }
+
+    /// Planning needs the original program even when the cache can only retain a weak link.
+    pub(crate) fn with_program(
+        outcome: CompileOutcome,
+        path: &str,
+        source: &str,
+        bindings_bytes: usize,
+        render_mode: MietteRenderMode,
+    ) -> (Self, Option<Arc<CompiledProgram>>) {
         let has_errors = outcome.diagnostics.has_errors();
         let has_diagnostics = !outcome.diagnostics.diagnostics.is_empty();
         let response = CompileResponse::from_outcome(&outcome, source, None);
@@ -999,7 +1053,6 @@ impl CachedCompileArtifact {
         let wire_len = check_result
             .as_ref()
             .map_or(response_no_miette_json.len(), |frame| frame.len());
-        let diff_response = (!has_errors && outcome.program.is_some()).then(|| Arc::new(response));
         let response_miette_json = OnceLock::new();
         if !has_diagnostics {
             let _ = response_miette_json.set(Bytes::clone(&response_no_miette_json));
@@ -1015,73 +1068,77 @@ impl CachedCompileArtifact {
         } else {
             outcome.program.map(Arc::new)
         };
-        let base_bytes = size_of::<Self>()
+        let wire_bytes = size_of::<Self>()
             .saturating_add(size_of::<CompileCacheKey>())
             .saturating_add(source.len())
             .saturating_add(bindings_bytes)
             .saturating_add(wire_len);
-        Self {
-            program,
+        let miette_extra = if has_diagnostics {
+            response_miette_json.get().map_or(0, Bytes::len)
+        } else {
+            0
+        };
+        // Charge the original DTO even though diff only needs its diagnostics. An
+        // originally oversized entry (including retained outputs) must still bypass.
+        let mut base_bytes = wire_bytes;
+        let mut retain_program = None;
+        let diff_response = program.as_ref().map(|program| {
+            base_bytes = wire_bytes
+                .saturating_add(estimate_compile_response_dto_bytes(&response))
+                .saturating_add(estimate_program_without_provenance(program));
+            let prior = base_bytes.saturating_add(miette_extra);
+            let provenance = estimate_ir_provenance_bytes(&program.ir);
+            let compact = if prior <= MAX_COMPILE_CACHE_ENTRY_BYTES
+                && prior.saturating_add(provenance) > MAX_COMPILE_CACHE_ENTRY_BYTES
+                && check_result.is_some()
+            {
+                Some(CompactProgram::new(
+                    program,
+                    &response.diagnostics,
+                    wire_bytes,
+                ))
+            } else {
+                base_bytes = base_bytes.saturating_add(provenance);
+                retain_program = Some(Arc::clone(program));
+                None
+            };
+            Arc::new(CompileDiff {
+                program_id: program.program_id,
+                diagnostics: response.diagnostics,
+                compact,
+            })
+        });
+        let artifact = Self {
+            program: retain_program,
             has_diagnostics,
             diff_response,
             check_result,
             response_no_miette_json,
             base_bytes,
             response_miette_json,
-        }
+        };
+        (artifact, program)
     }
 
-    /// Finalize the charge and drop any oversized typed inputs before taking the cache lock.
-    fn into_cache_entry(mut self) -> Option<CompileCacheEntry> {
-        let dto_bytes = self
-            .diff_response
-            .as_deref()
-            .map_or(0, estimate_compile_response_dto_bytes);
-        let program_bytes = self
-            .program
-            .as_deref()
-            .map_or(0, estimate_program_without_provenance);
-        let miette_extra = if self.has_diagnostics {
-            self.response_miette_json.get().map_or(0, Bytes::len)
-        } else {
-            0
-        };
-        let wire_charge = self.base_bytes.saturating_add(miette_extra);
-        self.base_bytes = self
-            .base_bytes
-            .saturating_add(dto_bytes)
-            .saturating_add(program_bytes);
-        let prior_charge = self.base_bytes.saturating_add(miette_extra);
-        // Preserve every existing bypass, including large evaluated outputs and eager miette.
-        if prior_charge > MAX_COMPILE_CACHE_ENTRY_BYTES {
-            return None;
-        }
-        let provenance = self
-            .program
-            .as_deref()
-            .map_or(0, |p| estimate_ir_provenance_bytes(&p.ir));
-        let full_charge = prior_charge.saturating_add(provenance);
-        let accounted_bytes = if full_charge > MAX_COMPILE_CACHE_ENTRY_BYTES {
-            // A serialization failure leaves only the HTTP error fallback.
-            self.check_result.as_ref()?;
-            self.program = None;
-            self.diff_response = None;
-            wire_charge
-        } else {
-            full_charge
-        };
-        Some(CompileCacheEntry {
-            artifact: Arc::new(self),
-            accounted_bytes,
-        })
+    fn compact(&self) -> Option<&CompactProgram> {
+        self.diff_response.as_ref()?.compact.as_ref()
     }
 
-    /// Diff recompiles wire-only hits for typed inputs or domain errors.
-    pub(crate) fn diff_inputs(&self) -> Option<(Arc<CompiledProgram>, Arc<CompileResponse>)> {
-        Some((
-            Arc::clone(self.program.as_ref()?),
-            Arc::clone(self.diff_response.as_ref()?),
-        ))
+    pub(crate) fn plan_program(&self) -> Option<Arc<CompiledProgram>> {
+        self.program
+            .as_ref()
+            .map(Arc::clone)
+            .or_else(|| self.compact()?.program.lock().upgrade())
+    }
+
+    /// Called only with fresh, diagnostic-free compiler output for this exact key.
+    pub(crate) fn remember_plan_program(&self, program: &Arc<CompiledProgram>) {
+        if let Some(diff) = &self.diff_response
+            && diff.program_id == program.program_id
+            && let Some(compact) = &diff.compact
+        {
+            *compact.program.lock() = Arc::downgrade(program);
+        }
     }
 
     /// Returns cached JSON bytes for `render_miette: true` if already rendered (O(1) `Bytes::clone`).
@@ -1089,6 +1146,22 @@ impl CachedCompileArtifact {
     pub(crate) fn miette_json_bytes(&self) -> Option<Bytes> {
         let bytes = self.response_miette_json.get()?;
         Some(Bytes::clone(bytes))
+    }
+
+    /// Full entries retain their original DTO charge. Compact entries charge the
+    /// projection, subject to the original limit for rendered diagnostics.
+    fn accounted_bytes(&self) -> usize {
+        let extra = if self.has_diagnostics {
+            self.response_miette_json.get().map_or(0, Bytes::len)
+        } else {
+            0
+        };
+        let prior = self.base_bytes.saturating_add(extra);
+        if prior > MAX_COMPILE_CACHE_ENTRY_BYTES {
+            return prior;
+        }
+        self.compact()
+            .map_or(prior, |compact| compact.base_bytes.saturating_add(extra))
     }
 
     /// Attempts to populate `response_miette_json` once, returning the added byte delta (`0` if
@@ -1140,9 +1213,9 @@ impl BoundedCompileCache {
     fn insert(
         &mut self,
         key: CompileCacheKey,
-        entry: CompileCacheEntry,
+        artifact: Arc<CachedCompileArtifact>,
     ) -> (bool, Vec<Arc<CachedCompileArtifact>>) {
-        let entry_bytes = entry.accounted_bytes;
+        let entry_bytes = artifact.accounted_bytes();
         if entry_bytes > self.max_entry_bytes || entry_bytes > self.max_total_bytes {
             return (false, Vec::new());
         }
@@ -1154,7 +1227,9 @@ impl BoundedCompileCache {
                 .saturating_add(entry_bytes);
             if new_total <= self.max_total_bytes {
                 self.total_bytes = new_total;
-                evicted.push(core::mem::replace(prev, entry).artifact);
+                let old_art = core::mem::replace(&mut prev.artifact, artifact);
+                prev.accounted_bytes = entry_bytes;
+                evicted.push(old_art);
                 return (true, evicted);
             }
             if let Some(removed) = self.entries.remove(&key) {
@@ -1180,7 +1255,13 @@ impl BoundedCompileCache {
             && self.total_bytes.saturating_add(entry_bytes) <= self.max_total_bytes
         {
             self.order.push_back(key);
-            let _ = self.entries.insert(key, entry);
+            let _ = self.entries.insert(
+                key,
+                CompileCacheEntry {
+                    artifact,
+                    accounted_bytes: entry_bytes,
+                },
+            );
             self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
             (true, evicted)
         } else {
@@ -2057,14 +2138,11 @@ impl ApiState {
     pub(crate) fn insert_cached_compile(
         &self,
         key: CompileCacheKey,
-        artifact: CachedCompileArtifact,
+        artifact: Arc<CachedCompileArtifact>,
     ) -> bool {
-        let Some(entry) = artifact.into_cache_entry() else {
-            return false;
-        };
         let (stored, evicted) = {
             let mut guard = self.inner.compile_cache.write();
-            guard.insert(key, entry)
+            guard.insert(key, artifact)
         };
         drop(evicted);
         stored
@@ -3369,14 +3447,14 @@ mod compile_cache_tests {
         source_len: usize,
         json_len: usize,
         diags: SyntheticDiags,
-    ) -> CompileCacheEntry {
+    ) -> Arc<CachedCompileArtifact> {
         let has_diagnostics = diags == SyntheticDiags::WithWarning;
         let response_no_miette_json = Bytes::from(vec![b'x'; json_len]);
         let response_miette_json = OnceLock::new();
         if !has_diagnostics {
             let _ = response_miette_json.set(Bytes::clone(&response_no_miette_json));
         }
-        CachedCompileArtifact {
+        Arc::new(CachedCompileArtifact {
             program: None,
             has_diagnostics,
             diff_response: None,
@@ -3384,12 +3462,10 @@ mod compile_cache_tests {
             response_no_miette_json,
             base_bytes: source_len.saturating_add(json_len),
             response_miette_json,
-        }
-        .into_cache_entry()
-        .expect("small synthetic artifact")
+        })
     }
 
-    fn read_artifact(bindings_bytes: usize) -> CachedCompileArtifact {
+    fn read_artifact(bindings_bytes: usize) -> (Arc<CachedCompileArtifact>, usize) {
         use hpm_domain::{AvailabilityProvenance, BoundaryId, Stage};
         use hpm_execution_ir::{ActionGraph, IrType};
 
@@ -3430,21 +3506,30 @@ read "price" {
             .push_value_with_provenance(id, IrType::Uint256, Stage::Const, provenance)
             .expect("value");
         program.ir.graph = graph;
-        CachedCompileArtifact::from_outcome(
+        let response = CompileResponse::from_outcome(&outcome, source, None);
+        let prior = size_of::<CachedCompileArtifact>()
+            + size_of::<CompileCacheKey>()
+            + source.len()
+            + bindings_bytes
+            + estimate_compile_response_dto_bytes(&response)
+            + estimate_program_without_provenance(outcome.program.as_ref().expect("read"));
+        let artifact = Arc::new(CachedCompileArtifact::from_outcome(
             outcome,
             "test.hcl",
             source,
             bindings_bytes,
             MietteRenderMode::Disabled,
-        )
+        ));
+        let prior = prior + artifact.check_result.as_ref().expect("frame").len();
+        (artifact, prior)
     }
 
     #[test]
     fn compile_cache_charges_provenance_capacity_on_nodes_and_values() {
         use hpm_domain::{BoundaryId, SnapshotId};
 
-        let artifact = read_artifact(0);
-        let (program, response) = artifact.diff_inputs().expect("typed inputs");
+        let (artifact, prior) = read_artifact(0);
+        let program = artifact.program.as_ref().expect("typed inputs");
         let graph = &program.ir.graph;
         let node = &graph.nodes().first().expect("node").provenance;
         let value = &graph.values().first().expect("value").provenance;
@@ -3452,36 +3537,15 @@ read "price" {
             * size_of::<SnapshotId>()
             + (node.boundary_ids.capacity() + value.boundary_ids.capacity())
                 * size_of::<BoundaryId>();
-        let prior = artifact.base_bytes
-            + estimate_program_without_provenance(&program)
-            + estimate_compile_response_dto_bytes(&response);
+        assert_eq!(artifact.base_bytes, prior + provenance);
         let room = MAX_COMPILE_CACHE_ENTRY_BYTES - prior;
-        let full = read_artifact(room - provenance)
-            .into_cache_entry()
-            .expect("exact fit");
-        assert_eq!(full.accounted_bytes, MAX_COMPILE_CACHE_ENTRY_BYTES);
-        assert!(full.artifact.diff_inputs().is_some());
+        let full = read_artifact(room - provenance).0;
+        assert_eq!(full.accounted_bytes(), MAX_COMPILE_CACHE_ENTRY_BYTES);
+        assert!(full.plan_program().is_some());
 
-        let wire = read_artifact(room - provenance + 1)
-            .into_cache_entry()
-            .expect("wire only");
-        assert!(wire.artifact.program.is_none() && wire.artifact.diff_response.is_none());
-        assert_eq!(
-            wire.accounted_bytes,
-            artifact.base_bytes + room - provenance + 1
-        );
-        assert!(
-            read_artifact(room + 1).into_cache_entry().is_none(),
-            "already oversized before charging provenance"
-        );
-
-        // If the old charge was exactly at the cap, neither eager nor lazy rendering
-        // may consume the space released by dropping the typed inputs.
-        let rendered = Bytes::from_static(b"{}");
-        let eager = read_artifact(room);
-        assert!(eager.has_diagnostics);
-        assert_eq!(eager.set_miette_json_once(rendered.clone()), rendered.len());
-        assert!(eager.into_cache_entry().is_none());
+        let compact = read_artifact(room - provenance + 1).0;
+        assert!(compact.plan_program().is_none());
+        assert!(compact.accounted_bytes() < MAX_COMPILE_CACHE_ENTRY_BYTES);
         let mut cache = BoundedCompileCache::new(
             1,
             MAX_COMPILE_CACHE_ENTRY_BYTES,
@@ -3489,13 +3553,18 @@ read "price" {
         );
         let key = CompileCacheKey([1; 32]);
         assert!(
-            cache
-                .insert(
-                    key,
-                    read_artifact(room).into_cache_entry().expect("wire only")
-                )
-                .0
+            !cache.insert(key, read_artifact(room + 1).0).0,
+            "already oversized before charging provenance"
         );
+
+        // If the old charge was exactly at the cap, neither eager nor lazy rendering
+        // may consume the space released by dropping the typed inputs.
+        let rendered = Bytes::from_static(b"{}");
+        let eager = read_artifact(room).0;
+        assert!(eager.has_diagnostics);
+        assert_eq!(eager.set_miette_json_once(rendered.clone()), rendered.len());
+        assert!(!cache.insert(key, eager).0);
+        assert!(cache.insert(key, read_artifact(room).0).0);
         let (reply, _) = cache.attach_miette_json(&key, rendered.clone());
         assert_eq!(reply, rendered);
         assert!(
@@ -3514,16 +3583,13 @@ read "price" {
         let outcome = compile_str(path, source, None, &CompileOptions::default());
         assert!(outcome.diagnostics.has_errors());
         let response = CompileResponse::from_outcome(&outcome, source, None);
-        let entry = CachedCompileArtifact::from_outcome(
+        let artifact = Arc::new(CachedCompileArtifact::from_outcome(
             outcome,
             path,
             source,
             0,
             MietteRenderMode::Disabled,
-        )
-        .into_cache_entry()
-        .expect("small failed compile");
-        let artifact = &entry.artifact;
+        ));
         assert!(artifact.program.is_none() && artifact.diff_response.is_none());
         let frame = artifact.check_result.as_ref().expect("check result");
         let body = &artifact.response_no_miette_json;
@@ -3541,16 +3607,12 @@ read "price" {
             + size_of::<CompileCacheKey>()
             + source.len()
             + frame.len();
-        assert_eq!(entry.accounted_bytes, budget);
+        assert_eq!(artifact.accounted_bytes(), budget);
         let mut cache = BoundedCompileCache::new(2, budget, budget);
         let first = CompileCacheKey([1; 32]);
         let second = CompileCacheKey([2; 32]);
-        let duplicate = CompileCacheEntry {
-            artifact: Arc::clone(artifact),
-            accounted_bytes: budget,
-        };
-        assert!(cache.insert(first, entry).0);
-        assert!(cache.insert(second, duplicate).0);
+        assert!(cache.insert(first, Arc::clone(&artifact)).0);
+        assert!(cache.insert(second, artifact).0);
         assert!(cache.get(&first).is_none());
         assert!(cache.get(&second).is_some());
         assert_eq!(cache.total_bytes, budget);
