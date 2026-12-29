@@ -3198,6 +3198,42 @@ async fn historical_checkpoint_reconstruction_known_unavailable_honesty_and_acco
     .unwrap_err();
     assert!(matches!(error, hpm_accounting::AccountingError::Math(_)));
     assert_eq!(report.performance_summary(5), Err(error));
+
+    // Under the strict policy the intermediate NAV is stale, so a priced
+    // withdrawal breaks TWR without overflowing any checkpoint calculation.
+    // Only the final P&L (closing NAV - opening NAV + withdrawal) can overflow.
+    let mut history = report_cached;
+    let withdrawal = history
+        .checkpoints
+        .get_mut(1)
+        .and_then(|cp| cp.external_cashflows.first_mut())
+        .expect("intermediate transfer");
+    withdrawal.direction = CashflowDirection::Outflow;
+    withdrawal.amount_base = Known::Known(U256::MAX);
+    let mut closing_pnl = |nav: u64| {
+        history
+            .checkpoints
+            .last_mut()
+            .expect("closing checkpoint")
+            .total_mark_base = Known::Known(U256::from(nav));
+        let full = build_historical_analytics_export(
+            history.owner,
+            history.base_currency,
+            CostBasisMethod::Fifo,
+            &history.to_accounting_checkpoints(0),
+        )
+        .map(|export| export.summary);
+        let summary = history.performance_summary(0);
+        assert_eq!(summary, full);
+        summary.map(|s| s.total_pnl_base_raw)
+    };
+    assert_eq!(closing_pnl(1_000_000_000), Ok(Some(U256::MAX.to_string())));
+    assert_eq!(
+        closing_pnl(1_000_000_001),
+        Err(hpm_accounting::AccountingError::Math(
+            hpm_kernel::KernelMathError::Overflow
+        ))
+    );
 }
 
 // ============================================================================

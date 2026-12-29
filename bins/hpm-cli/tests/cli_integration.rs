@@ -818,7 +818,7 @@ fn cli_tty_passphrase_non_interactive_fails_closed_and_reader_strips_crlf() -> T
 
 /// Loopback fixture responses for contract code, balances and logs.
 #[derive(Clone, Copy, Debug)]
-enum MockRpcMode {
+enum MockRpcCode {
     /// A non-empty stub (`0x6000`): every address looks deployed, but no code matches a canonical
     /// codehash.
     Stub,
@@ -829,8 +829,8 @@ enum MockRpcMode {
     Empty,
 }
 
-impl MockRpcMode {
-    const fn code_hex(self) -> &'static str {
+impl MockRpcCode {
+    const fn hex(self) -> &'static str {
         match self {
             Self::Stub | Self::NativeOnly => "0x6000",
             Self::Empty => "0x",
@@ -840,7 +840,7 @@ impl MockRpcMode {
 
 /// Loopback JSON-RPC fixture for `simulate`/`execute --rpc-url` that serves ONE `latest` header for
 /// its whole lifetime, stamped with the wall-clock second at [`FixedHeaderRpc::start`] (so the
-/// certificate is fresh for 600 s), and reports no deployed code ([`MockRpcMode::Empty`]). The CLI
+/// certificate is fresh for 600 s), and reports no deployed code ([`MockRpcCode::Empty`]). The CLI
 /// then simulates on the bundled offline witness (`simulation_mode = offline_witness`) but takes the
 /// header, and so the `approval_digest`, from the fixture: every run against one fixture yields the
 /// same digest, whatever the wall clock reads in between.
@@ -871,7 +871,7 @@ impl FixedHeaderRpc {
             base_timestamp,
             Self::HEAD_BLOCK,
             address!("0x1111111111111111111111111111111111111111"),
-            MockRpcMode::Empty,
+            MockRpcCode::Empty,
         ))?;
         Ok(Self {
             url: format!("http://127.0.0.1:{port}"),
@@ -897,7 +897,7 @@ async fn spawn_mock_rpc_server(
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
-    mode: MockRpcMode,
+    code: MockRpcCode,
 ) -> TestResult<(u16, oneshot::Sender<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -925,7 +925,7 @@ async fn spawn_mock_rpc_server(
                             base_timestamp,
                             head_block,
                             synthetic_wallet,
-                            mode,
+                            code,
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -982,7 +982,7 @@ fn handle_mock_rpc_payload(
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
-    mode: MockRpcMode,
+    code: MockRpcCode,
 ) -> String {
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return String::from(
@@ -993,12 +993,12 @@ fn handle_mock_rpc_payload(
         let items: Vec<Value> = arr
             .iter()
             .map(|req| {
-                build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, mode)
+                build_mock_rpc_response(req, base_timestamp, head_block, synthetic_wallet, code)
             })
             .collect();
         return serde_json::to_string(&items).unwrap_or_else(|_| String::from("[]"));
     }
-    let single = build_mock_rpc_response(&val, base_timestamp, head_block, synthetic_wallet, mode);
+    let single = build_mock_rpc_response(&val, base_timestamp, head_block, synthetic_wallet, code);
     serde_json::to_string(&single).unwrap_or_else(|_| String::from("{}"))
 }
 
@@ -1007,7 +1007,7 @@ fn build_mock_rpc_response(
     base_timestamp: u64,
     head_block: u64,
     synthetic_wallet: Address,
-    mode: MockRpcMode,
+    code: MockRpcCode,
 ) -> Value {
     let id = req
         .get("id")
@@ -1061,7 +1061,7 @@ fn build_mock_rpc_response(
                 "uncles": []
             })
         }
-        "eth_getBalance" if matches!(mode, MockRpcMode::NativeOnly) => {
+        "eth_getBalance" if matches!(code, MockRpcCode::NativeOnly) => {
             Value::String(format!("{:#x}", native_checkpoint_balance(req)))
         }
         "eth_getBalance" => {
@@ -1069,8 +1069,8 @@ fn build_mock_rpc_response(
             Value::String(String::from("0x22b1c8c1227a0000"))
         }
         "eth_getTransactionCount" => Value::String(String::from("0x0")),
-        "eth_getCode" => Value::String(String::from(mode.code_hex())),
-        "eth_getLogs" if matches!(mode, MockRpcMode::NativeOnly) => Value::Array(Vec::new()),
+        "eth_getCode" => Value::String(String::from(code.hex())),
+        "eth_getLogs" if matches!(code, MockRpcCode::NativeOnly) => Value::Array(Vec::new()),
         "eth_getLogs" => {
             // Return one synthetic ERC-20 Transfer into `synthetic_wallet` at `head_block - 10`
             let log_block = head_block.saturating_sub(10);
@@ -1095,7 +1095,7 @@ fn build_mock_rpc_response(
                 }
             ])
         }
-        "eth_call" => Value::String(mock_eth_call(req, mode)),
+        "eth_call" => Value::String(mock_eth_call(req, code)),
         _ => Value::Null,
     };
 
@@ -1123,7 +1123,7 @@ fn native_checkpoint_balance(req: &Value) -> U256 {
 
 /// Standard fixtures return one constant word per subcall. For a native-only
 /// wallet, zero-fill multi-word protocol observations as well as token balances.
-fn mock_eth_call(req: &Value, mode: MockRpcMode) -> String {
+fn mock_eth_call(req: &Value, mode: MockRpcCode) -> String {
     use alloy_sol_types::SolCall as _;
     use hpm_rpc::multicall::{MULTICALL3_ADDRESS, Result3, aggregate3Call, getEthBalanceCall};
 
@@ -1136,7 +1136,7 @@ fn mock_eth_call(req: &Value, mode: MockRpcMode) -> String {
     let Ok(batch) = aggregate3Call::abi_decode(&raw) else {
         return format!("0x{:064x}", 1_000_000_000u64);
     };
-    let native = matches!(mode, MockRpcMode::NativeOnly).then(|| native_checkpoint_balance(req));
+    let native = matches!(mode, MockRpcCode::NativeOnly).then(|| native_checkpoint_balance(req));
     let results = batch
         .calls
         .iter()
@@ -1180,7 +1180,7 @@ async fn cli_analyze_against_mock_loopback_rpc_exports_csv_and_json() -> TestRes
     let base_ts: u64 = 1_760_000_000;
     let head_block: u64 = 100_000;
     let (port, shutdown) =
-        spawn_mock_rpc_server(base_ts, head_block, synthetic_wallet, MockRpcMode::Stub).await?;
+        spawn_mock_rpc_server(base_ts, head_block, synthetic_wallet, MockRpcCode::Stub).await?;
 
     // Block 10_000 -> ts = base_ts + 20_000; Block 99_900 -> ts = base_ts + 199_800 (~2 days)
     let from_ts = base_ts.saturating_add(20_000).to_string();
@@ -1359,7 +1359,7 @@ async fn cli_analyze_summary_matches_full_output_and_preserves_machine_series() 
     let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let wallet = Address::repeat_byte(0x11);
     let (port, shutdown) =
-        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcMode::Stub).await?;
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcCode::Stub).await?;
     let outputs = tokio::task::spawn_blocking(move || {
         let run = |name: &str, format: &str, extra: &[&str]| -> TestResult<Output> {
             let out =
@@ -1431,7 +1431,7 @@ async fn cli_analyze_priced_summary_matches_reconciliation() -> TestResult {
     let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let wallet = Address::repeat_byte(0x11);
     let (port, shutdown) =
-        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcMode::NativeOnly).await?;
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcCode::NativeOnly).await?;
     let result = tokio::task::spawn_blocking(move || {
         // Half-day checkpoints insert a real zero between 4 ETH and 3 ETH.
         // Unlike a missing price, zero breaks the return link on recovery.
@@ -1504,7 +1504,7 @@ async fn cli_analyze_failures_match_reconciliation() -> TestResult {
     let dir = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let wallet = Address::repeat_byte(0x11);
     let (port, shutdown) =
-        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcMode::NativeOnly).await?;
+        spawn_mock_rpc_server(1_760_000_000, 100_000, wallet, MockRpcCode::NativeOnly).await?;
     let result = tokio::task::spawn_blocking(move || {
         let run = |name: &str, format: &str, end: &str, extra: &[&str]| {
             let mut flags = vec!["--base-currency", "ETH"];
@@ -2118,7 +2118,7 @@ async fn cli_audit_418_explicit_guard_address_mismatch_fails_closed_against_rpc(
 
     let synthetic_wallet = address!("0x1111111111111111111111111111111111111111");
     let (port, shutdown) =
-        spawn_mock_rpc_server(1_760_000_000, 100_000, synthetic_wallet, MockRpcMode::Stub).await?;
+        spawn_mock_rpc_server(1_760_000_000, 100_000, synthetic_wallet, MockRpcCode::Stub).await?;
     let rpc_url = format!("http://127.0.0.1:{port}");
     let workdir = tmp.path().to_path_buf();
 
