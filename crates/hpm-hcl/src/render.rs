@@ -1423,6 +1423,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unicode_not_nfc,
+        reason = "test byte offsets across a base character and its separate combining accent"
+    )]
     fn multiline_end_inside_utf8_after_leading_tabs_matches_miette() {
         // Keep the accent decomposed (U+0065 followed by U+0301).
         let text = "before\r\n  asset {\r\n\t\t# é 東京\r\n\t🐱 }\r\nafter";
