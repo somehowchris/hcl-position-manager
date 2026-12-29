@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use super::CompiledStrategy;
 use super::account::{
-    AssetDecimalsMap, CompiledAccount, V2Workspace, asset_decimals, compile_accounts,
+    AssetDecimalsMap, CompiledAccount, StrategyEnv, V2Workspace, asset_decimals, compile_accounts,
     compile_assets, compile_locals, compile_workspace, eval_const, expect_string_lit,
     parse_asset_amount, parse_v2_address, resolve_account_ref, single_label,
 };
@@ -50,7 +50,7 @@ pub(super) fn compile_desired_strategy(
     // 2. Compile assets and Stage-0 pure locals.
     let mut env = EvalEnv::default();
     let decimals_map = compile_assets(arena, &mut env, diagnostics);
-    compile_locals(arena, &mut env, diagnostics);
+    let env = compile_locals(arena, env, diagnostics);
 
     // 3. Compile workspace, accounts, and the single risk mandate (E5050).
     let workspace = compile_workspace(arena, &env, diagnostics);
@@ -350,7 +350,7 @@ fn compile_positions(
     workspace: Option<&V2Workspace>,
     accounts: &BTreeMap<String, CompiledAccount>,
     providers: &ProviderLibrary,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     used_chains_by_account: &mut BTreeMap<String, BTreeSet<Chain>>,
     diagnostics: &mut DiagnosticEnvelope,
@@ -445,7 +445,7 @@ fn compile_one_position(
     workspace: Option<&V2Workspace>,
     accounts: &BTreeMap<String, CompiledAccount>,
     providers: &ProviderLibrary,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     strategy_holder: &mut Option<(String, SourceSpan)>,
     used_chains_by_account: &mut BTreeMap<String, BTreeSet<Chain>>,
@@ -707,7 +707,7 @@ fn compile_initial_funding(
     name: &str,
     chain: Chain,
     policy: InitialPolicy,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> InitialResult {
@@ -736,7 +736,7 @@ fn parse_initial_object(
     arena: &AstArena,
     expr_id: ExprId,
     chain: Chain,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<InitialFunding> {
@@ -941,7 +941,7 @@ fn compile_position_attrs(
     pos_name: &str,
     chain: Chain,
     resource: &CompiledResource,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<CompiledAttrs> {
@@ -1020,7 +1020,7 @@ fn compile_non_quantity_attr(
     span: SourceSpan,
     chain: Chain,
     field: &SchemaField,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<AttrValue> {
     let val = eval_const(arena, expr_id, env, diagnostics)?;
@@ -1122,7 +1122,7 @@ fn compile_pool_key_attr(
     expr_id: ExprId,
     span: SourceSpan,
     chain: Chain,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<AttrValue> {
     let expr = arena.get_expr(expr_id)?;
@@ -1218,7 +1218,7 @@ fn resolve_erc20_pool_token(
     span: SourceSpan,
     chain: Chain,
     field: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Address> {
     let val = eval_const(arena, expr_id, env, diagnostics)?;
@@ -1266,7 +1266,7 @@ fn compile_tick_range_attr(
     key: &str,
     expr_id: ExprId,
     span: SourceSpan,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<AttrValue> {
     let expr = arena.get_expr(expr_id)?;
@@ -1344,7 +1344,7 @@ fn eval_i32_field(
     expr_id: ExprId,
     span: SourceSpan,
     field: &str,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<i32> {
     let val = eval_const(arena, expr_id, env, diagnostics)?;
@@ -1378,7 +1378,7 @@ fn compile_quantity_attr(
     denom_attr: Option<&AttrName>,
     unit: QuantityUnit,
     resolved_assets: &BTreeMap<String, AssetId>,
-    env: &EvalEnv,
+    env: &StrategyEnv,
     decimals_map: &AssetDecimalsMap,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<(U256, Option<u8>)> {
