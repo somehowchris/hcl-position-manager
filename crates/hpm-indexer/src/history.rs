@@ -1017,12 +1017,11 @@ impl StoredPrices {
         for (token, _) in tokens {
             question.update(token.as_slice());
         }
+        let question = *question.finalize().as_bytes();
         let keys: Vec<B256> = headers
             .iter()
             .map(|header| {
-                let mut hasher = question.clone();
-                hasher.update(header.block_hash.as_slice());
-                B256::from(*hasher.finalize().as_bytes())
+                B256::from(*blake3::keyed_hash(&question, &header.block_hash.0).as_bytes())
             })
             .collect();
         let rows = store.block_prices(chain, &keys)?;
