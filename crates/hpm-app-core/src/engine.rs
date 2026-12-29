@@ -1371,11 +1371,32 @@ impl AppCore {
     }
 
     /// Pure deterministic state transition entry point (`AppCommand -> DispatchOutput`).
+    pub fn dispatch(&mut self, cmd: AppCommand) -> DispatchOutput {
+        self.dispatch_with_fleet_filter_delta(cmd).0
+    }
+
+    /// Dispatch as usual and report the previous Fleet revision if only its filter
+    /// controls were touched. A shell mirroring that revision can keep its rows,
+    /// including their order, and copy just the search query and chain filter.
+    /// Saturated revisions cannot establish continuity.
+    pub fn dispatch_with_fleet_filter_delta(
+        &mut self,
+        cmd: AppCommand,
+    ) -> (DispatchOutput, Option<u64>) {
+        let previous = self.snapshot.slice_revs.fleet_rev;
+        let mut filter_only = false;
+        let out = self.dispatch_inner(cmd, &mut filter_only);
+        (
+            out,
+            (filter_only && previous != u64::MAX).then_some(previous),
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "authoritative single-point switch dispatching closed AppCommand variants"
     )]
-    pub fn dispatch(&mut self, cmd: AppCommand) -> DispatchOutput {
+    fn dispatch_inner(&mut self, cmd: AppCommand, filter_only: &mut bool) -> DispatchOutput {
         let mut dirty = DirtySlices::empty();
         let mut effects = Vec::new();
 
@@ -1631,6 +1652,7 @@ impl AppCore {
                 apply_fleet_filter_in_place(
                     &mut self.snapshot.fleet,
                     &mut self.hidden_fleet_rows,
+                    filter_only,
                     search_query,
                     chain_filter,
                     sort_by,

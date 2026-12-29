@@ -57,6 +57,9 @@ use crate::backend::{
 };
 use crate::journal;
 
+#[cfg(test)]
+mod fleet_filter_tests;
+
 /// Synthetic deterministic initiator transport key for offline `HPM-LINK/1` DEMO preview sessions
 /// ONLY (never used in Live/Unconfigured/WatchOnly mode; strictly transport auth, 0 EVM keys!).
 const DEMO_INITIATOR_PK: [u8; 32] = [0x2A; 32];
@@ -1477,15 +1480,41 @@ impl HpmDesktopApp {
         let prev_review_sig = review_a11y_signature(&self.snapshot.review);
         let prev_sentinel_sig = sentinel_a11y_signature(&self.snapshot.sentinel);
 
-        let output = {
+        // Only a current, nonempty live projection can benefit. Keep frozen,
+        // hidden and stale projections on the ordinary replacement path.
+        let (output, reused_fleet) = if matches!(cmd, AppCommand::UpdateFleetFilter { .. })
+            && !self.fleet_still_water_frozen
+            && !self.visible_fleet_rows().is_empty()
+            && self.cached_fleet_gap_projection().is_some()
+        {
+            self.sync_live_fleet_filter(cmd)
+        } else {
             let mut guard = self.core.lock();
             let out = guard.dispatch(cmd);
             if !out.dirty.is_empty() {
                 sync_dirty_slices(&mut self.snapshot, guard.snapshot(), out.dirty);
             }
-            out
+            (out, false)
         };
         self.last_dirty = output.dirty;
+        // Invalidate Hold-to-Arm if bound `(execution_id, approval_digest)` changed or gate disarmed.
+        if (self.hold_to_arm_active || self.hold_to_arm_confirm_step)
+            && (!self.is_sign_gate_armed()
+                || self.hold_to_arm_bound_key != self.current_ready_execution_key())
+        {
+            self.reset_hold_to_arm();
+        }
+        if reused_fleet {
+            // Clearing a broad filter can reveal new chain choices after a live refresh,
+            // even when every row was already visible.
+            let fleet = &self.snapshot.fleet;
+            if fleet.chain_filter.is_none() && fleet.search_query.trim().is_empty() {
+                self.all_known_chains = extract_sorted_chains(&fleet.rows);
+            }
+            self.fleet_gap_cached_rev = self.snapshot.slice_revs.fleet_rev;
+            self.sync_live_accesskit();
+            return Task::none();
+        }
         if output.dirty.contains(DirtySlices::STRATA) {
             self.strata_index_cache = build_strata_index(
                 &self.snapshot.strata.nodes,
@@ -1514,13 +1543,6 @@ impl HpmDesktopApp {
         }
         if fleet_dirty && !self.fleet_still_water_frozen {
             self.refresh_fleet_gap_dots_cache();
-        }
-        // Invalidate Hold-to-Arm if bound `(execution_id, approval_digest)` changed or gate disarmed.
-        if (self.hold_to_arm_active || self.hold_to_arm_confirm_step)
-            && (!self.is_sign_gate_armed()
-                || self.hold_to_arm_bound_key != self.current_ready_execution_key())
-        {
-            self.reset_hold_to_arm();
         }
         if !output.dirty.is_empty() {
             let skip_a11y = if is_tick {
@@ -1566,6 +1588,31 @@ impl HpmDesktopApp {
             self.recorded_effects.clone_from(&output.effects);
             self.execute_effects(output.effects)
         }
+    }
+
+    /// Apply one live filter edit. Return whether the existing projection is current.
+    fn sync_live_fleet_filter(&mut self, cmd: AppCommand) -> (hpm_app_core::DispatchOutput, bool) {
+        let mut guard = self.core.lock();
+        let (out, filter_only_from) = guard.dispatch_with_fleet_filter_delta(cmd);
+        let src = guard.snapshot();
+        // Keep the fast path exclusive to a single, effect-free Fleet update.
+        // If the reducer ever changes other slices, take the full snapshot.
+        if out.dirty.mask != DirtySlices::FLEET {
+            self.snapshot.clone_from(src);
+            return (out, false);
+        }
+        let reuse =
+            out.effects.is_empty() && filter_only_from == Some(self.snapshot.slice_revs.fleet_rev);
+        let fleet = &mut self.snapshot.fleet;
+        if reuse {
+            fleet.search_query.clone_from(&src.fleet.search_query);
+            fleet.chain_filter.clone_from(&src.fleet.chain_filter);
+        } else {
+            fleet.clone_from(&src.fleet);
+        }
+        self.snapshot.revision = src.revision;
+        self.snapshot.slice_revs = src.slice_revs;
+        (out, reuse)
     }
 
     fn execute_effects(&mut self, effects: Vec<AppEffect>) -> Task<DesktopMessage> {
