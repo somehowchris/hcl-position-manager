@@ -97,6 +97,38 @@ fn unchanged_rows_and_gap_dots_survive_narrowing_widening_and_normalization() {
 }
 
 #[test]
+fn clearing_a_broad_filter_matches_cold_sync_after_a_live_chain_change() {
+    let mut warm = fleet_app();
+    let mut cold = fleet_app();
+    for app in [&mut warm, &mut cold] {
+        search(app, "lend");
+        let mut update = hydrate(11);
+        if let AppCommand::HydrateLiveSnapshot(payload) = &mut update {
+            for row in &mut payload.fleet_rows {
+                row.chain = "new-chain".into();
+            }
+        }
+        let _ = app.dispatch_core(update);
+        assert_eq!(app.all_known_chains, ["arb", "base"]);
+        app.hold_to_arm_confirm_step = true;
+    }
+    let rows = warm.snapshot.fleet.rows.as_ptr();
+    cold.fleet_gap_cached_rev = u64::MAX;
+    for app in [&mut warm, &mut cold] {
+        search(app, "  ");
+        assert!(!app.hold_to_arm_confirm_step);
+        assert_eq!(app.all_known_chains, ["new-chain"]);
+    }
+    assert_eq!(warm.snapshot.fleet.rows.as_ptr(), rows);
+    assert_eq!(warm.snapshot, cold.snapshot);
+    assert_eq!(warm.fleet_gap_dots, cold.fleet_gap_dots);
+    assert_eq!(
+        warm.accesskit_bridge.revision(),
+        cold.accesskit_bridge.revision()
+    );
+}
+
+#[test]
 fn replacements_sorts_and_empty_results_match_full_sync() {
     let mut app = fleet_app();
     for sort in [
