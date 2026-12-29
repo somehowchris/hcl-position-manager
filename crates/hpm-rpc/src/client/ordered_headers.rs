@@ -9,7 +9,8 @@ use alloy_rpc_types_eth::Block;
 use alloy_transport_http::reqwest;
 use futures_util::stream::{self, FuturesOrdered, StreamExt};
 use hpm_domain::Chain;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
+use tokio::time::{Instant, timeout};
 
 use super::{ErpcClient, snapshot_header};
 use crate::guard::build_strict_erpc_http_client_with_timeouts;
@@ -26,8 +27,9 @@ const BATCH_WINDOW: usize = 5;
 // Even with full transactions disabled, a block includes its transaction hashes.
 // Estimate the next POST from the last wave, targeting about 1 MiB of hex digits.
 const HASHES_PER_POST: usize = 16_384;
-// A sparse wave can underestimate the next reply. Keep the same bounded buffer
-// for the entire array, draining complete JSON-RPC members when it fills.
+// Small members can drain concurrently. Only one of the five responses may
+// grow beyond the initial window, bounding the wave's buffers to 8.5 MiB.
+const INITIAL_BUFFER_BYTES: usize = 128 * 1024;
 const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const OVERSIZED: &str = "header member exceeds 8 MiB response limit";
 const METHOD: &str = "eth_getBlockByNumber";
@@ -208,8 +210,6 @@ impl Reader<'_> {
         size: usize,
         attempt: Attempt,
     ) -> VecDeque<(u64, Slot)> {
-        // Keep HTTP round trips concurrent but drain and decode only one body at a
-        // time. A sparse sample cannot predict a sudden burst of transaction hashes.
         let budget = Semaphore::new(1);
         let mut sends = FuturesOrdered::new();
         for chunk in heights.chunks(size) {
@@ -287,7 +287,9 @@ impl Reader<'_> {
             .acquire()
             .await
             .map_err(|e| self.failed(e.to_string()))?;
-        let response = match http.post(url.as_str()).json(&requests).send().await {
+        let post = http.post(url.as_str()).json(&requests);
+        let started = Instant::now();
+        let response = match post.send().await {
             Ok(reply) => reply,
             Err(error) => {
                 return self.transport_error(
@@ -297,11 +299,8 @@ impl Reader<'_> {
                 );
             }
         };
-        let _body = budget
-            .acquire()
+        self.collect_response(heights, attempt, response, budget, started)
             .await
-            .map_err(|e| self.failed(e.to_string()))?;
-        self.collect_response(heights, attempt, response).await
     }
 
     async fn collect_response(
@@ -309,6 +308,8 @@ impl Reader<'_> {
         heights: &[u64],
         attempt: Attempt,
         mut response: reqwest::Response,
+        budget: &Semaphore,
+        started: Instant,
     ) -> Result<Vec<Slot>, RpcError> {
         let status = response.status();
         // Only successful arrays may span multiple buffers. A status failure,
@@ -324,7 +325,9 @@ impl Reader<'_> {
         if length > limit {
             return Err(self.failed(OVERSIZED));
         }
-        let mut bytes = Vec::with_capacity(length.min(MAX_BUFFER_BYTES));
+        let mut window = INITIAL_BUFFER_BYTES;
+        let mut expansion = None;
+        let mut bytes = Vec::with_capacity(length.min(window));
         let mut received = 0_usize;
         let mut ordered: Vec<_> = heights.iter().map(|_| None).collect();
         loop {
@@ -333,6 +336,10 @@ impl Reader<'_> {
                 Ok(None) => break,
                 Err(_) if length > MAX_BUFFER_BYTES || received > MAX_BUFFER_BYTES => {
                     return Err(self.failed("incomplete header array beyond 8 MiB response limit"));
+                }
+                Err(error) if received > bytes.len() => {
+                    // A prefix has already been decoded. Never replay its calls.
+                    return Err(self.failed(format_error_chain(&error.without_url())));
                 }
                 Err(error) => {
                     return self.transport_error(
@@ -348,14 +355,25 @@ impl Reader<'_> {
             }
             let mut rest = chunk.as_ref();
             while !rest.is_empty() {
-                if bytes.len() == MAX_BUFFER_BYTES {
-                    let used = self.drain_members(heights, attempt, &bytes, &mut ordered)?;
-                    if used == 0 {
+                if bytes.len() == window {
+                    let used = if status.is_success() && heights.len() > 1 {
+                        self.drain_members(heights, attempt, &bytes, &mut ordered)?
+                    } else {
+                        0
+                    };
+                    if used != 0 {
+                        bytes.drain(..used);
+                        continue;
+                    }
+                    if window == MAX_BUFFER_BYTES {
                         return Err(self.failed(OVERSIZED));
                     }
-                    bytes.drain(..used);
+                    if expansion.is_none() {
+                        expansion = Some(self.reserve_expansion(budget, started).await?);
+                    }
+                    window *= 2;
                 }
-                let take = rest.len().min(MAX_BUFFER_BYTES - bytes.len());
+                let take = rest.len().min(window - bytes.len());
                 let (part, next) = rest.split_at(take);
                 let needed = bytes.len() + take;
                 if needed > bytes.capacity() {
@@ -366,6 +384,24 @@ impl Reader<'_> {
             }
         }
         self.finish_response(heights, attempt, status, &bytes, ordered)
+    }
+
+    // Reqwest checks its POST deadline while polling the body, but cannot
+    // wake us while we're waiting for another response to release its buffer.
+    async fn reserve_expansion<'a>(
+        &self,
+        budget: &'a Semaphore,
+        started: Instant,
+    ) -> Result<SemaphorePermit<'a>, RpcError> {
+        let remaining = self
+            .client
+            .config
+            .request_timeout()
+            .saturating_sub(started.elapsed());
+        timeout(remaining, budget.acquire())
+            .await
+            .map_err(|_| self.failed("header response timed out waiting for buffer space"))?
+            .map_err(|e| self.failed(e.to_string()))
     }
 
     fn finish_response(
@@ -571,4 +607,139 @@ const fn skip_json_whitespace(mut bytes: &[u8]) -> &[u8] {
         bytes = rest;
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use std::{collections::BTreeMap, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn gateway(deadline: Duration) -> (TcpListener, ErpcClient) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/main/evm/8453", listener.local_addr().unwrap());
+        let config = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url.parse().unwrap())]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::RequireErpcChainPath,
+        )
+        .unwrap()
+        .with_timeouts(deadline, deadline);
+        (listener, ErpcClient::new(config).unwrap())
+    }
+
+    fn reader(client: &ErpcClient) -> Reader<'_> {
+        Reader {
+            client,
+            chain: Chain::Base,
+            http: OnceCell::new(),
+        }
+    }
+
+    async fn reply(listener: &TcpListener, body: &[u8], length: usize) -> TcpStream {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut size = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                size = n.trim().parse().unwrap();
+            }
+        }
+        socket.read_exact(&mut vec![0; size]).await.unwrap();
+        let mut socket = socket.into_inner();
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(body).await.unwrap();
+        socket
+    }
+
+    #[tokio::test]
+    async fn small_reply_completes_while_large_reply_stalls_and_cancellation_frees_permits() {
+        let (listener, client) = gateway(Duration::from_secs(10)).await;
+        let reader = reader(&client);
+        let available = client.rpc_semaphore.available_permits();
+        let budget = Semaphore::new(1);
+        let mut slow = Box::pin(reader.read_chunk(&[0], &budget, Attempt::Initial));
+        let _open = tokio::select! {
+            _ = &mut slow => panic!("incomplete reply finished"),
+            socket = async {
+                let prefix = vec![b' '; INITIAL_BUFFER_BYTES + 1];
+                let socket = reply(&listener, &prefix, MAX_BUFFER_BYTES).await;
+                while budget.available_permits() != 0 {
+                    tokio::task::yield_now().await;
+                }
+                socket
+            } => socket,
+        };
+        let body =
+            serde_json::json!([{"jsonrpc":"2.0","id":0,"result":<Block>::default()}]).to_string();
+        let (_, result) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                reply(&listener, body.as_bytes(), body.len()),
+                reader.read_chunk(&[0], &budget, Attempt::Initial)
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result.unwrap().as_slice(), [Slot::Header(_, _)]));
+        assert_eq!(client.rpc_semaphore.available_permits(), available - 1);
+        drop(slow);
+        assert_eq!(client.rpc_semaphore.available_permits(), available);
+        assert_eq!(budget.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn trickle_and_buffer_wait_share_the_post_deadline() {
+        let (listener, client) = gateway(Duration::from_millis(500)).await;
+        let reader = reader(&client);
+        let available = client.rpc_semaphore.available_permits();
+        for blocked in [true, false] {
+            let budget = Semaphore::new(usize::from(!blocked));
+            let trickle = async {
+                let mut socket = reply(
+                    &listener,
+                    &vec![b' '; INITIAL_BUFFER_BYTES + 1],
+                    MAX_BUFFER_BYTES,
+                )
+                .await;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    socket.write_all(b" ").await.unwrap();
+                }
+            };
+            let result = tokio::select! {
+                () = trickle => unreachable!(),
+                result = timeout(Duration::from_secs(3), reader.read_chunk(&[0], &budget, Attempt::Initial)) => result.unwrap(),
+            };
+            assert!(matches!(result, Err(RpcError::RpcCallFailed { detail, .. })
+                if detail.contains("timed out") && detail.contains("buffer space") == blocked));
+            assert_eq!(client.rpc_semaphore.available_permits(), available);
+            assert_eq!(budget.available_permits(), usize::from(!blocked));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_array_with_decoded_prefix_is_terminal() {
+        let (listener, client) = gateway(Duration::from_secs(5)).await;
+        let reader = reader(&client);
+        let budget = Semaphore::new(1);
+        let first = serde_json::json!({"jsonrpc":"2.0","id":0,"result":<Block>::default()});
+        let mut prefix = format!("[{first},").into_bytes();
+        prefix.resize(INITIAL_BUFFER_BYTES + 1, b' ');
+        let ((), result) = tokio::join!(
+            async {
+                drop(reply(&listener, &prefix, prefix.len() + 1).await);
+            },
+            reader.read_chunk(&[0, 1], &budget, Attempt::Initial)
+        );
+        assert!(matches!(result, Err(RpcError::RpcCallFailed { .. })));
+    }
 }
