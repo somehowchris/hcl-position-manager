@@ -617,10 +617,26 @@ fn body_looks_like_send_raw_tx_slow(body: &[u8]) -> bool {
         || body.windows(19).any(|w| w == b"eth_sendTransaction")
 }
 
-/// One JSON-RPC reply. Results are skipped, never searched or copied.
+/// Whether a reply has a `result`. Its content is skipped, never searched or copied.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReplyResult {
+    #[default]
+    Absent,
+    Null,
+    Value,
+}
+
+impl<'de> serde::Deserialize<'de> for ReplyResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<serde::de::IgnoredAny>::deserialize(deserializer)
+            .map(|value| value.map_or(Self::Null, |_| Self::Value))
+    }
+}
+
 #[derive(serde::Deserialize)]
-struct ReplyOutcome {
-    result: Option<serde::de::IgnoredAny>,
+struct Reply {
+    #[serde(default)]
+    result: ReplyResult,
     error: Option<serde_json::Value>,
 }
 
@@ -634,10 +650,10 @@ struct ReplyOutcome {
 ///
 /// Under those conditions:
 /// - If `body` is a valid JSON-RPC object/array reply, no element can carry an `"error"` key.
-/// - If `body` is not a valid JSON-RPC reply, `is_throttle_error(&String::from_utf8_lossy(body))`
-///   cannot match any `THROTTLED` phrase or `-32005`.
+/// - If `body` is not a valid JSON-RPC reply, the search of the whole text cannot match any throttle
+///   phrase or `-32005`.
 ///
-/// Any candidate hit falls through to the exact `serde_json` + `is_throttle_error` classifier.
+/// Any candidate hit falls through to the exact `body_looks_like_rate_limit_parsed`.
 fn body_might_contain_rate_limit(body: &[u8]) -> bool {
     let Some((&last_byte, init)) = body.split_last() else {
         return false;
@@ -661,8 +677,9 @@ fn body_might_contain_rate_limit(body: &[u8]) -> bool {
 
 /// Whether the upstream throttled the request, so that sending it again later can succeed.
 ///
-/// Only errors are searched: text inside a result says nothing about the upstream. A body that is
-/// not a JSON-RPC reply, such as a gateway's own page, is searched as a whole.
+/// In well-formed replies only the errors are searched: text inside a result says nothing about
+/// the upstream. Anything else, such as a gateway's own page or a damaged batch, is searched as a
+/// whole.
 fn body_looks_like_rate_limit(body: &[u8]) -> bool {
     if !body_might_contain_rate_limit(body) {
         return false;
@@ -674,39 +691,45 @@ fn body_looks_like_rate_limit(body: &[u8]) -> bool {
 #[inline(never)]
 fn body_looks_like_rate_limit_parsed(body: &[u8]) -> bool {
     let replies = if body.trim_ascii_start().first() == Some(&b'[') {
-        serde_json::from_slice::<Vec<ReplyOutcome>>(body).ok()
+        serde_json::from_slice::<Vec<Reply>>(body)
     } else {
-        serde_json::from_slice::<ReplyOutcome>(body)
-            .ok()
-            .filter(|reply| reply.result.is_some() || reply.error.is_some())
-            .map(|reply| vec![reply])
+        serde_json::from_slice::<Reply>(body).map(|reply| vec![reply])
     };
-    replies.map_or_else(
-        || is_throttle_error(&String::from_utf8_lossy(body)),
-        |replies| {
-            replies
-                .iter()
-                .filter_map(|reply| reply.error.as_ref())
-                .any(|error| is_throttle_error(&error.to_string()))
-        },
-    )
+    replies
+        .ok()
+        .and_then(|replies| {
+            replies.iter().try_fold(false, |throttled, reply| {
+                let this = match (reply.result, reply.error.as_ref()) {
+                    (ReplyResult::Null | ReplyResult::Value, None) => false,
+                    (ReplyResult::Absent | ReplyResult::Null, Some(error)) => {
+                        is_throttle_error(error)?
+                    }
+                    _ => return None,
+                };
+                Some(throttled || this)
+            })
+        })
+        .unwrap_or_else(|| {
+            let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+            names_throttling(&text) || text.contains("rate-limit") || text.contains("-32005")
+        })
 }
 
-/// Classifies the text of an error: throttled, or refused for good.
+fn names_throttling(lower: &str) -> bool {
+    ["rate limit", "too many requests", "request limit reached"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+/// Whether a JSON-RPC error means throttling. `None` if it has no code or message.
 ///
 /// Providers send `-32005` ("limit exceeded" in EIP-1474) both when throttling and when a query
 /// spans too many blocks or results. The second kind fails the same way every time and needs a
-/// smaller query, which `hpm-rpc` makes once it sees the error. A `-32005` that names neither
-/// reason is taken as throttling, because giving up on a throttled request ends the command.
-fn is_throttle_error(error: &str) -> bool {
-    const THROTTLED: [&str; 5] = [
-        "rate limit",
-        "rate-limit",
-        "ratelimit",
-        "too many requests",
-        "request limit reached",
-    ];
-    const QUERY_TOO_LARGE: [&str; 17] = [
+/// smaller query, which `hpm-rpc` makes once it sees the error. So a `-32005` counts as throttling
+/// unless its message clearly says that the query is too large: giving up on a request that could
+/// still succeed ends the command, while an extra retry only costs time.
+fn is_throttle_error(error: &serde_json::Value) -> Option<bool> {
+    const QUERY_TOO_LARGE: [&str; 16] = [
         "block range",
         "range too",
         "range is too",
@@ -720,14 +743,22 @@ fn is_throttle_error(error: &str) -> bool {
         "returned more than",
         "too many results",
         "max results",
-        "query timeout",
         "response size",
         "response too large",
         "payload too large",
     ];
-    let lower = error.to_ascii_lowercase();
-    let names_any = |phrases: &[&str]| phrases.iter().any(|phrase| lower.contains(phrase));
-    names_any(&THROTTLED) || (lower.contains("-32005") && !names_any(&QUERY_TOO_LARGE))
+    // These can pass on the next try, even if the message also describes the query.
+    const TEMPORARY: [&str; 2] = ["timeout", "timed out"];
+
+    let code = error.get("code")?.as_i64()?;
+    let message = error.get("message")?.as_str()?.to_ascii_lowercase();
+    let whole = error.to_string().to_ascii_lowercase();
+    let message_has = |phrases: &[&str]| phrases.iter().any(|phrase| message.contains(phrase));
+    if names_throttling(&whole) || message_has(&["rate-limit", "ratelimit"]) {
+        return Some(true);
+    }
+    let too_large = code == -32005 && message_has(&QUERY_TOO_LARGE) && !message_has(&TEMPORARY);
+    Some(whole.contains("-32005") && !too_large)
 }
 
 enum RelayReadOutcome {
@@ -972,7 +1003,14 @@ mod tests {
         for (code, message, throttled) in [
             // Infura / MetaMask.
             (-32005, "query returned more than 10000 results", false),
-            (-32005, "query timeout exceeded", false),
+            // Can pass on the next try.
+            (-32005, "query timeout exceeded", true),
+            (
+                -32005,
+                "query timeout exceeded for block range 0x1-0x2",
+                true,
+            ),
+            (-32005, "block range query timed out", true),
             (-32005, "project ID request rate exceeded", true),
             (
                 -32005,
@@ -1042,6 +1080,45 @@ mod tests {
             ("<html>429 Too Many Requests</html>", true),
             (r#"{"message":"rate limit exceeded"}"#, true),
             (r#"{"error":"Too Many Requests"}"#, true),
+            (r#"[{"message":"Too many requests"}]"#, true),
+            // The data describes the query; the message says why it was refused.
+            (
+                r#"{"id":1,"error":{"code":-32005,"message":"project ID request rate exceeded","data":{"request":"eth_getLogs block range 1 to 9"}}}"#,
+                true,
+            ),
+            // A malformed member must not hide a throttled one behind a query that is too large.
+            (
+                r#"[null,{"id":1,"error":{"code":-32005,"message":"query returned more than 10000 results"}},{"id":2,"error":{"code":-32005,"message":"Limit exceeded"}}]"#,
+                true,
+            ),
+            // Bodies that only resemble JSON-RPC are searched as a whole, as before.
+            (
+                r#"{"code":-32005,"message":"Too Many Requests","error":"quota exceeded"}"#,
+                true,
+            ),
+            (
+                r#"[{"id":1,"result":[],"error":{"code":-32005,"message":"query returned more than 10000 results"}}]"#,
+                true,
+            ),
+            (r#"{"id":1,"error":{"message":"see -32005"}}"#, true),
+            // A null result is a normal reply, and some nodes send one next to an error.
+            (
+                r#"[{"id":1,"result":null},{"id":2,"error":{"code":-32005,"message":"query returned more than 10000 results"}}]"#,
+                false,
+            ),
+            (
+                r#"{"id":1,"result":null,"error":{"code":-32005,"message":"query returned more than 10000 results"}}"#,
+                false,
+            ),
+            // A field name in the data is not a reason.
+            (
+                r#"{"id":1,"error":{"code":-32602,"message":"invalid params","data":{"rateLimit":100}}}"#,
+                false,
+            ),
+            (
+                r#"{"id":1,"error":{"code":-32005,"message":"query returned more than 10000 results","data":{"rateLimit":100}}}"#,
+                false,
+            ),
             ("", false),
             // Cut off or invalid JSON without throttle text is not throttling.
             (r#"{"jsonrpc":"2.0","id":1,"resu"#, false),
