@@ -1052,15 +1052,20 @@ pub const SCATTER_Y_MIN_BPS: u32 = 10;
 /// Compute the shared `log10` horizontal fraction (`0.0..=1.0`) for both Fleet scatter ticks and dots.
 #[must_use]
 pub fn scatter_log_x_frac(usd_whole: u64, min_usd: u64, max_usd: u64) -> f32 {
-    let lo = min_usd.max(1);
-    let hi = max_usd.max(lo.saturating_add(1));
-    let v = usd_whole.clamp(lo, hi);
+    scatter_log_scale(min_usd, max_usd)(usd_whole)
+}
+
+// Reuse the fixed-point endpoints for every marker, tick and callout on an axis.
+fn scatter_log_scale(min: u64, max: u64) -> impl Fn(u64) -> f32 {
+    let lo = min.max(1);
+    let hi = max.max(lo.saturating_add(1));
     let log_lo = log10_u64_fixed(lo);
-    let log_hi = log10_u64_fixed(hi);
-    let log_v = log10_u64_fixed(v);
-    let span = log_hi.saturating_sub(log_lo).max(1);
-    let num = log_v.saturating_sub(log_lo).saturating_mul(10_000) / span;
-    f32::from(u16::try_from(num.min(10_000)).unwrap_or(10_000)) / 10_000.0
+    let span = log10_u64_fixed(hi).saturating_sub(log_lo).max(1);
+    move |value| {
+        let log_v = log10_u64_fixed(value.clamp(lo, hi));
+        let num = log_v.saturating_sub(log_lo).saturating_mul(10_000) / span;
+        f32::from(u16::try_from(num.min(10_000)).unwrap_or(10_000)) / 10_000.0
+    }
 }
 
 /// Compute the shared `log10` vertical fraction (`0.0..=1.0`) for both Fleet scatter Y ticks and dots.
@@ -1123,10 +1128,12 @@ fn build_gap_map_program(
             ));
         }
         d.size_usd_whole.hash(&mut hasher);
-        d.gap_bps.hash(&mut hasher);
-        d.needs_attention.hash(&mut hasher);
-        d.is_critical.hash(&mut hasher);
-        d.is_selected.hash(&mut hasher);
+        // Feed two whole words per point. Each flag sits above the full 32-bit gap.
+        let gap_and_flags = u64::from(d.gap_bps)
+            | (u64::from(d.needs_attention) << 32)
+            | (u64::from(d.is_critical) << 33)
+            | (u64::from(d.is_selected) << 34);
+        gap_and_flags.hash(&mut hasher);
         compact.push(CompactGapDot {
             size_usd_whole: d.size_usd_whole,
             gap_bps: d.gap_bps,
@@ -1209,13 +1216,10 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 .max()
                 .unwrap_or(0);
             let max_usd = data_max_usd.max(SCATTER_X_MAX_USD);
-            let x_for_usd = |usd: u64| -> f32 {
-                pad_l + pw * scatter_log_x_frac(usd, SCATTER_X_MIN_USD, max_usd)
-            };
-            let y_for_bps = |bps: u32| -> f32 {
-                let fy = scatter_log_y_frac(bps, SCATTER_Y_MIN_BPS, max_bps);
-                pad_t + ph * (1.0 - fy)
-            };
+            let x_scale = scatter_log_scale(SCATTER_X_MIN_USD, max_usd);
+            let y_scale = scatter_log_scale(u64::from(SCATTER_Y_MIN_BPS), u64::from(max_bps));
+            let x_for_usd = |usd: u64| pad_l + pw * x_scale(usd);
+            let y_for_bps = |bps: u32| pad_t + ph * (1.0 - y_scale(u64::from(bps)));
 
             let grid_path = Path::new(|b| {
                 for tick_bps in [10_u32, 25, 50, 100, max_bps] {
@@ -1265,8 +1269,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 });
             }
 
-            // X-axis log ticks driven by the exact same `scatter_log_x_frac` function as the dots;
-            // redacted cleanly under Privacy Mode (`••••`, zero dollar magnitudes exposed!).
+            // Use the dots' scale for X-axis ticks. Hide dollar magnitudes in Privacy Mode.
             if self.privacy_redacted {
                 frame.fill_text(Text {
                     content: "•••• · Relative realizable size (redacted)".to_owned(),
@@ -1314,11 +1317,7 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
             // For dense plots (> 256 dots), deduplicate exact overlapping 4px cells per category
             // and use lightweight 8-vertex octagons (zero cubic Bézier flattening!).
             let dedup = self.dots.len() > 256;
-            let mut seen_cells: HashSet<(u8, usize, usize)> = if dedup {
-                HashSet::with_capacity(self.dots.len().min(512))
-            } else {
-                HashSet::new()
-            };
+            let mut first_in_cell = dedup.then(|| scatter_cell_filter(w, h, self.dots.len()));
             let mut nominal_pts: Vec<Point> = Vec::new();
             let mut caution_pts: Vec<Point> = Vec::new();
             let mut critical_pts: Vec<Point> = Vec::new();
@@ -1336,12 +1335,10 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
                 } else {
                     u8::from(dot.needs_attention)
                 };
-                if dedup {
-                    let qx = f32_to_usize_floor(x * 0.25);
-                    let qy = f32_to_usize_floor(y * 0.25);
-                    if !seen_cells.insert((cat, qx, qy)) {
-                        continue;
-                    }
+                if let Some(first) = &mut first_in_cell
+                    && !first(cat, x, y)
+                {
+                    continue;
                 }
                 match cat {
                     2 => critical_pts.push(Point::new(x, y)),
@@ -1443,6 +1440,39 @@ impl<Message> canvas::Program<Message> for GapMapProgram {
     }
 }
 
+// Keep the first point of each category in each 4px cell for this draw only.
+// Spend one byte per cell if the grid fits within the set's initial key budget.
+// Wide or sparse plots still use the set so memory stays bounded by the dot count.
+fn scatter_cell_filter(width: f32, height: f32, count: usize) -> impl FnMut(u8, f32, f32) -> bool {
+    let columns = f32_to_usize_floor(width * 0.25).saturating_add(1);
+    let rows = f32_to_usize_floor(height * 0.25).saturating_add(1);
+    let cells = columns.saturating_mul(rows);
+    let capacity = count.min(512);
+    let use_grid = cells <= capacity * size_of::<(u8, usize, usize)>();
+    let mut masks = if use_grid {
+        vec![0_u8; cells]
+    } else {
+        Vec::new()
+    };
+    let mut sparse = HashSet::with_capacity(if use_grid { 0 } else { capacity });
+
+    move |category, x, y| {
+        let qx = f32_to_usize_floor(x * 0.25);
+        let qy = f32_to_usize_floor(y * 0.25);
+        let cell = qy.saturating_mul(columns).saturating_add(qx);
+        if qx < columns
+            && let Some(mask) = masks.get_mut(cell)
+        {
+            let bit = 1 << category;
+            let first = *mask & bit == 0;
+            *mask |= bit;
+            first
+        } else {
+            sparse.insert((category, qx, qy))
+        }
+    }
+}
+
 fn bps_to_unit(bps: u32) -> f32 {
     f32::from(u16::try_from(bps.min(10_000)).unwrap_or(10_000)) / 10_000.0
 }
@@ -1510,6 +1540,42 @@ fn log10_u64_fixed(value: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scatter_cells_keep_the_first_marker_per_category() {
+        // Exercise both the grid and the sparse fallback, including a point past the edge.
+        for width in [320.0, 4096.0] {
+            let mut first = scatter_cell_filter(width, 184.0, 500);
+            for category in 0..3 {
+                assert!(first(category, 40.0, 24.0));
+                assert!(!first(category, 43.9, 27.9));
+                assert!(first(category, 44.0, 24.0));
+                assert!(first(category, 40.0, 28.0));
+                assert!(first(category, width + 4.0, 0.0));
+                assert!(first(category, 0.0, 4.0));
+                assert!(!first(category, width + 4.0, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn gap_map_key_keeps_the_full_gap_and_each_flag_independent() {
+        let palette = DesktopTheme::light().palette;
+        let mut keys = HashSet::new();
+        for gap_bps in [u32::MAX, u32::MAX >> 1] {
+            for flags in 0..8 {
+                let dots = [GapMapDot {
+                    label: String::new(),
+                    size_usd_whole: 10_000,
+                    gap_bps,
+                    needs_attention: flags & 1 != 0,
+                    is_critical: flags & 2 != 0,
+                    is_selected: flags & 4 != 0,
+                }];
+                assert!(keys.insert(build_gap_map_program(&dots, false, &palette).cache_key));
+            }
+        }
+    }
 
     #[test]
     fn scatter_log_x_places_100k_on_100k_tick() {
