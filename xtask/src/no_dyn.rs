@@ -1212,9 +1212,9 @@ fn is_plain_relative_member(member: &str) -> bool {
         && Path::new(member).components().next().is_some()
 }
 
-fn member_may_match_exclude(member: &str, exclude: &[String]) -> bool {
-    for pat in exclude {
-        let prefix = pat.strip_suffix("/*").unwrap_or(pat.as_str());
+fn member_may_match_exclude(member: &str, exclude: &[&str]) -> bool {
+    for &pat in exclude {
+        let prefix = pat.strip_suffix("/*").unwrap_or(pat);
         if prefix.contains(['*', '?', '[', ']', '{', '}']) {
             return true;
         }
@@ -1286,19 +1286,538 @@ fn is_regular_non_symlink_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
 }
 
-fn resolve_member_dir_no_symlinks(canon_root: &Path, member: &str) -> Option<PathBuf> {
+fn resolve_member_dir_no_symlinks(
+    canon_root: &Path,
+    member: &str,
+    verified_parents: &mut Vec<PathBuf>,
+) -> Option<PathBuf> {
     let mut cur = canon_root.to_path_buf();
-    for comp in Path::new(member).components() {
+    let mut comps = Path::new(member).components().peekable();
+    while let Some(comp) = comps.next() {
         let Component::Normal(seg) = comp else {
             return None;
         };
         cur.push(seg);
+        let has_more = comps.peek().is_some();
+        if has_more && verified_parents.iter().any(|p| p == &cur) {
+            continue;
+        }
         let meta = fs::symlink_metadata(&cur).ok()?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return None;
         }
+        if has_more {
+            verified_parents.push(cur.clone());
+        }
     }
     Some(cur)
+}
+
+const fn is_toml_bare_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+#[inline]
+fn is_valid_bare_key(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_toml_bare_key_byte)
+}
+
+#[inline]
+fn trim_toml_ws(s: &str) -> &str {
+    s.trim_matches([' ', '\t'])
+}
+
+#[inline]
+fn is_valid_toml_comment(comment: &str) -> bool {
+    comment
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+#[inline]
+fn has_valid_toml_trailing(rest: &str) -> bool {
+    let trimmed = trim_toml_ws(rest);
+    trimmed.is_empty() || trimmed.strip_prefix('#').is_some_and(is_valid_toml_comment)
+}
+
+/// Yields the next non-empty, non-comment trimmed line (`Ok(Some(line))`), EOF (`Ok(None)`), or
+/// `Err(())` on standalone `\r` or invalid comment bytes.
+fn next_toml_content_line<'a>(rest: &mut &'a str) -> Result<Option<&'a str>, ()> {
+    while !rest.is_empty() {
+        let cur = *rest;
+        let (line, next) = match cur.as_bytes().iter().position(|&b| b == b'\n') {
+            Some(nl) => {
+                let raw_line = cur.get(..nl).ok_or(())?;
+                (
+                    raw_line.strip_suffix('\r').unwrap_or(raw_line),
+                    cur.get(nl.saturating_add(1)..).ok_or(())?,
+                )
+            }
+            None => (cur, ""),
+        };
+        if line.as_bytes().contains(&b'\r') {
+            return Err(());
+        }
+        *rest = next;
+        let trimmed = trim_toml_ws(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(comment) = trimmed.strip_prefix('#') {
+            if !is_valid_toml_comment(comment) {
+                return Err(());
+            }
+            continue;
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(None)
+}
+
+#[inline]
+fn scan_plain_quoted(s: &str, quote: u8) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix(char::from(quote))?;
+    for (idx, &b) in rest.as_bytes().iter().enumerate() {
+        if b == quote {
+            return Some((rest.get(..idx)?, rest.get(idx.saturating_add(1)..)?));
+        }
+        if b < 0x20 || b == 0x7f || (quote == b'"' && b == b'\\') {
+            return None;
+        }
+    }
+    None
+}
+
+#[inline]
+fn scan_bool_token(s: &str) -> Option<(bool, &str)> {
+    let (val, after) = s
+        .strip_prefix("true")
+        .map(|r| (true, r))
+        .or_else(|| s.strip_prefix("false").map(|r| (false, r)))?;
+    after
+        .as_bytes()
+        .first()
+        .is_none_or(|&b| !is_toml_bare_key_byte(b))
+        .then_some((val, after))
+}
+
+#[inline]
+fn scan_simple_scalar(s: &str) -> Option<&str> {
+    if let Some(&b @ (b'"' | b'\'')) = s.as_bytes().first() {
+        return scan_plain_quoted(s, b).map(|(_, after)| after);
+    }
+    if let Some((_, after)) = scan_bool_token(s) {
+        return Some(after);
+    }
+    let rest = s.strip_prefix('-').unwrap_or(s);
+    let end = rest
+        .as_bytes()
+        .iter()
+        .position(|&b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let digits = rest.get(..end)?;
+    if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
+        return None;
+    }
+    let total = end.saturating_add(usize::from(rest.len() != s.len()));
+    let _ = s.get(..total)?.parse::<i64>().ok()?;
+    let after = s.get(total..)?;
+    after
+        .as_bytes()
+        .first()
+        .is_none_or(|&b| !is_toml_bare_key_byte(b) && b != b'.')
+        .then_some(after)
+}
+
+fn scan_plain_array<'a>(
+    first_val: &'a str,
+    mut rest: Option<&'a str>,
+    mut collect_strings: Option<&mut Vec<&'a str>>,
+) -> Option<(&'a str, &'a str)> {
+    let mut cur = first_val.strip_prefix('[')?;
+    let mut expect_comma = false;
+    loop {
+        cur = trim_toml_ws(cur);
+        if cur.is_empty() || cur.starts_with('#') {
+            let rem = rest.as_mut()?;
+            if cur
+                .strip_prefix('#')
+                .is_some_and(|c| !is_valid_toml_comment(c))
+            {
+                return None;
+            }
+            cur = next_toml_content_line(rem).ok()??;
+            continue;
+        }
+        if let Some(after_close) = cur.strip_prefix(']') {
+            return Some((after_close, rest.unwrap_or("")));
+        }
+        if expect_comma {
+            cur = cur.strip_prefix(',')?;
+            expect_comma = false;
+            continue;
+        }
+        if let Some(vec) = collect_strings.as_deref_mut() {
+            let (item, after) = scan_plain_quoted(cur, b'"')?;
+            vec.push(item);
+            cur = after;
+        } else {
+            cur = scan_simple_scalar(cur)?;
+        }
+        expect_comma = true;
+    }
+}
+
+#[inline]
+fn push_unique_str<'a, const N: usize>(
+    seen: &mut [&'a str; N],
+    len: &mut usize,
+    item: &'a str,
+) -> bool {
+    if seen.get(..*len).is_none_or(|s| s.contains(&item)) {
+        return false;
+    }
+    let Some(slot) = seen.get_mut(*len) else {
+        return false;
+    };
+    *slot = item;
+    *len = len.saturating_add(1);
+    true
+}
+
+/// Scans a single-line flat TOML inline table `{ k = v, ... }` with duplicate-key rejection,
+/// returning `(path, workspace, trailing_slice)`.
+fn scan_dep_inline_table(val: &str) -> Option<(Option<&str>, Option<bool>, &str)> {
+    let mut cur = val.strip_prefix('{')?;
+    let (mut path, mut workspace) = (None, None);
+    let mut seen = [""; 16];
+    let mut seen_len = 0_usize;
+    let mut expect_comma = false;
+    loop {
+        cur = trim_toml_ws(cur);
+        if let Some(after) = cur.strip_prefix('}') {
+            return Some((path, workspace, after));
+        }
+        if expect_comma {
+            cur = trim_toml_ws(cur.strip_prefix(',')?);
+            if cur.starts_with('}') {
+                return None;
+            }
+        }
+        let (key, v) = split_toml_kv(cur)?;
+        if !is_valid_bare_key(key) || !push_unique_str(&mut seen, &mut seen_len, key) {
+            return None;
+        }
+        cur = match key {
+            "path" => {
+                let (p, after) = scan_plain_quoted(v, b'"')?;
+                path = Some(p);
+                after
+            }
+            "workspace" => {
+                let (ws, after) = scan_bool_token(v)?;
+                workspace = Some(ws);
+                after
+            }
+            _ if v.starts_with('[') => scan_plain_array(v, None, None)?.0,
+            _ => scan_simple_scalar(v)?,
+        };
+        expect_comma = true;
+    }
+}
+
+fn skip_simple_toml_value<'a>(val: &'a str, rest: &'a str) -> Option<&'a str> {
+    if val.starts_with('[') {
+        let (after, next_rest) = scan_plain_array(val, Some(rest), None)?;
+        return has_valid_toml_trailing(after).then_some(next_rest);
+    }
+    if val.starts_with('{') {
+        return has_valid_toml_trailing(scan_dep_inline_table(val)?.2).then_some(rest);
+    }
+    has_valid_toml_trailing(scan_simple_scalar(val)?).then_some(rest)
+}
+
+#[inline]
+fn split_toml_kv(trimmed: &str) -> Option<(&str, &str)> {
+    let (k, v) = trimmed.split_once('=')?;
+    Some((trim_toml_ws(k), trim_toml_ws(v)))
+}
+
+#[inline]
+fn skip_ignored_kv<'a, const N: usize>(
+    key: &'a str,
+    val: &'a str,
+    rest: &'a str,
+    seen: &mut [&'a str; N],
+    seen_len: &mut usize,
+) -> Option<&'a str> {
+    let first_seg = key.split('.').next().unwrap_or("");
+    if !key.split('.').all(is_valid_bare_key) || !push_unique_str(seen, seen_len, first_seg) {
+        return None;
+    }
+    skip_simple_toml_value(val, rest)
+}
+
+fn parse_table_header(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix('[')?;
+    if rest.starts_with('[') {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    for (i, &b) in rest.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            } else if b < 0x20 || b == 0x7f || (q == b'"' && b == b'\\') {
+                return None;
+            }
+        } else if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+        } else if b == b']' {
+            let inner = trim_toml_ws(rest.get(..i)?);
+            return (has_valid_toml_trailing(rest.get(i.saturating_add(1)..)?)
+                && !inner.is_empty())
+            .then_some(inner);
+        } else if b == b'[' {
+            return None;
+        }
+    }
+    None
+}
+
+fn read_non_symlink_manifest<'a, const N: usize>(
+    path: &Path,
+    stack: &'a mut [u8; N],
+    heap: &'a mut String,
+) -> Option<&'a str> {
+    if !is_regular_non_symlink_file(path) {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut len = 0_usize;
+    while len < N {
+        match file.read(stack.get_mut(len..)?) {
+            Ok(0) => return core::str::from_utf8(stack.get(..len)?).ok(),
+            Ok(n) => len = len.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let mut buf = Vec::with_capacity(N.saturating_mul(2));
+    buf.extend_from_slice(stack);
+    file.read_to_end(&mut buf).ok()?;
+    *heap = String::from_utf8(buf).ok()?;
+    Some(heap.as_str())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberSection {
+    None,
+    Package,
+    Deps,
+    Ignored,
+}
+
+fn classify_member_section(header: &str) -> Option<MemberSection> {
+    match header {
+        "package" => Some(MemberSection::Package),
+        "dependencies" | "dev-dependencies" | "build-dependencies" => Some(MemberSection::Deps),
+        "features" | "lib" | "lints" => Some(MemberSection::Ignored),
+        _ => {
+            let after_tgt = header.strip_prefix("target.")?;
+            let after_cfg = if let Some(q @ (b'\'' | b'"')) = after_tgt.as_bytes().first().copied()
+            {
+                scan_plain_quoted(after_tgt, q)?.1
+            } else {
+                let dot = after_tgt.find('.')?;
+                is_valid_bare_key(after_tgt.get(..dot)?).then_some(after_tgt.get(dot..)?)?
+            };
+            matches!(
+                after_cfg,
+                ".dependencies" | ".dev-dependencies" | ".build-dependencies"
+            )
+            .then_some(MemberSection::Deps)
+        }
+    }
+}
+
+fn check_ws_dep_allowed(
+    dep_key: &str,
+    known_members: &HashSet<PathBuf>,
+    ws_deps: &HashMap<String, WsDepTarget>,
+) -> bool {
+    match ws_deps.get(dep_key) {
+        Some(WsDepTarget::NonPath) => true,
+        Some(WsDepTarget::Path(p)) => known_members.contains(p),
+        Some(WsDepTarget::InvalidPath) | None => false,
+    }
+}
+
+fn validate_member_dep_line<'a>(
+    key: &'a str,
+    val: &str,
+    dir: &Path,
+    known_members: &HashSet<PathBuf>,
+    ws_deps: &HashMap<String, WsDepTarget>,
+    seen: &mut [&'a str; 64],
+    seen_len: &mut usize,
+) -> Option<bool> {
+    if let Some(dep_key) = key.strip_suffix(".workspace") {
+        if !is_valid_bare_key(dep_key) || !push_unique_str(seen, seen_len, dep_key) {
+            return None;
+        }
+        let (ws_flag, after) = scan_bool_token(val)?;
+        return has_valid_toml_trailing(after)
+            .then_some(ws_flag && check_ws_dep_allowed(dep_key, known_members, ws_deps));
+    }
+    if !is_valid_bare_key(key) || !push_unique_str(seen, seen_len, key) {
+        return None;
+    }
+    if val.starts_with('"') {
+        let (ver, after) = scan_plain_quoted(val, b'"')?;
+        return has_valid_toml_trailing(after).then_some(!ver.is_empty());
+    }
+    if val.starts_with('{') {
+        let (path_opt, ws_opt, after) = scan_dep_inline_table(val)?;
+        if !has_valid_toml_trailing(after) {
+            return None;
+        }
+        let path_ok = path_opt.is_none_or(|rel| {
+            resolve_dep_path(dir, rel).is_some_and(|p| known_members.contains(&p))
+        });
+        let ws_ok =
+            ws_opt.is_none_or(|flag| flag && check_ws_dep_allowed(key, known_members, ws_deps));
+        return Some(path_ok && ws_ok);
+    }
+    None
+}
+
+enum FastParse<T> {
+    Ready(Option<T>),
+    Fallback,
+}
+
+fn try_validate_member_manifest_fast(
+    raw: &str,
+    dir: &Path,
+    known_members: &HashSet<PathBuf>,
+    ws_deps: &HashMap<String, WsDepTarget>,
+) -> FastParse<String> {
+    let mut section = MemberSection::None;
+    let mut pkg_name: Option<&str> = None;
+    let mut seen_sections = [""; 24];
+    let mut seen_sec_len = 0_usize;
+    let mut seen_keys = [""; 64];
+    let mut seen_key_len = 0_usize;
+    let mut policy_ok = true;
+    let mut rest = raw;
+
+    loop {
+        let trimmed = match next_toml_content_line(&mut rest) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(()) => return FastParse::Fallback,
+        };
+        if let Some(inner_rest) = trimmed.strip_prefix("[[") {
+            let Some((hdr, after)) = inner_rest.split_once("]]") else {
+                return FastParse::Fallback;
+            };
+            if !has_valid_toml_trailing(after)
+                || !matches!(trim_toml_ws(hdr), "bin" | "test" | "bench" | "example")
+            {
+                return FastParse::Fallback;
+            }
+            section = MemberSection::Ignored;
+            seen_key_len = 0;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let Some(header) = parse_table_header(trimmed) else {
+                return FastParse::Fallback;
+            };
+            let Some(next_sec) = classify_member_section(header) else {
+                return FastParse::Fallback;
+            };
+            if !push_unique_str(&mut seen_sections, &mut seen_sec_len, header) {
+                return FastParse::Fallback;
+            }
+            section = next_sec;
+            seen_key_len = 0;
+            continue;
+        }
+        let Some((key, val)) = split_toml_kv(trimmed) else {
+            return FastParse::Fallback;
+        };
+        match section {
+            MemberSection::None => return FastParse::Fallback,
+            MemberSection::Package if key == "name" => {
+                if !push_unique_str(&mut seen_keys, &mut seen_key_len, "name") {
+                    return FastParse::Fallback;
+                }
+                let Some((name, after)) = scan_plain_quoted(val, b'"') else {
+                    return FastParse::Fallback;
+                };
+                if !has_valid_toml_trailing(after) {
+                    return FastParse::Fallback;
+                }
+                pkg_name = Some(name);
+            }
+            MemberSection::Package if key == "workspace" || key.starts_with("workspace.") => {
+                return FastParse::Fallback;
+            }
+            MemberSection::Package | MemberSection::Ignored => {
+                let Some(next_r) =
+                    skip_ignored_kv(key, val, rest, &mut seen_keys, &mut seen_key_len)
+                else {
+                    return FastParse::Fallback;
+                };
+                rest = next_r;
+            }
+            MemberSection::Deps => {
+                let Some(ok) = validate_member_dep_line(
+                    key,
+                    val,
+                    dir,
+                    known_members,
+                    ws_deps,
+                    &mut seen_keys,
+                    &mut seen_key_len,
+                ) else {
+                    return FastParse::Fallback;
+                };
+                policy_ok &= ok;
+            }
+        }
+    }
+
+    FastParse::Ready(
+        policy_ok
+            .then_some(())
+            .and_then(|()| pkg_name.filter(|n| !n.is_empty()).map(String::from)),
+    )
+}
+
+fn validate_member_manifest_str(
+    raw: &str,
+    dir: &Path,
+    known_members: &HashSet<PathBuf>,
+    ws_deps: &HashMap<String, WsDepTarget>,
+) -> Option<String> {
+    if let FastParse::Ready(res) =
+        try_validate_member_manifest_fast(raw, dir, known_members, ws_deps)
+    {
+        return res;
+    }
+    let parsed: MemberCargoManifest = toml::from_str(raw).ok()?;
+    let pkg = parsed.workspace.is_none().then_some(parsed.package)??;
+    let name = pkg.workspace.is_none().then_some(pkg.name)??;
+    (!name.is_empty()
+        && dep_tables_stay_in_members(&parsed.deps, dir, known_members, ws_deps)
+        && parsed
+            .target
+            .values()
+            .all(|tgt| dep_tables_stay_in_members(tgt, dir, known_members, ws_deps)))
+    .then_some(name)
 }
 
 fn validate_member_manifest(
@@ -1307,29 +1826,10 @@ fn validate_member_manifest(
     ws_deps: &HashMap<String, WsDepTarget>,
 ) -> Option<String> {
     let manifest_path = dir.join("Cargo.toml");
-    if !is_regular_non_symlink_file(&manifest_path) {
-        return None;
-    }
-    let raw = fs::read_to_string(&manifest_path).ok()?;
-    let parsed: MemberCargoManifest = toml::from_str(&raw).ok()?;
-    if parsed.workspace.is_some() {
-        return None;
-    }
-    let pkg = parsed.package?;
-    if pkg.workspace.is_some() {
-        return None;
-    }
-    let name = pkg.name?;
-    if name.is_empty()
-        || !dep_tables_stay_in_members(&parsed.deps, dir, known_members, ws_deps)
-        || parsed
-            .target
-            .values()
-            .any(|tgt| !dep_tables_stay_in_members(tgt, dir, known_members, ws_deps))
-    {
-        return None;
-    }
-    Some(name)
+    let mut stack = [0_u8; 4_096];
+    let mut heap = String::new();
+    let raw = read_non_symlink_manifest(&manifest_path, &mut stack, &mut heap)?;
+    validate_member_manifest_str(raw, dir, known_members, ws_deps)
 }
 
 struct DirectWorkspacePlan {
@@ -1339,14 +1839,167 @@ struct DirectWorkspacePlan {
     ws_deps: HashMap<String, WsDepTarget>,
 }
 
-fn parse_direct_workspace_plan(workspace_root: &Path) -> Option<DirectWorkspacePlan> {
-    let canon_root = fs::canonicalize(workspace_root).ok()?;
-    let root_manifest_path = canon_root.join("Cargo.toml");
-    if !is_regular_non_symlink_file(&root_manifest_path) {
+type FastRootFields<'a> = (Vec<&'a str>, Vec<&'a str>, HashMap<String, WsDepTarget>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootSection {
+    None,
+    Workspace,
+    WorkspaceDeps,
+    Ignored,
+}
+
+fn parse_root_ws_dep_value(val: &str, canon_root: &Path) -> Option<WsDepTarget> {
+    if val.starts_with('"') {
+        let (_, after) = scan_plain_quoted(val, b'"')?;
+        return has_valid_toml_trailing(after).then_some(WsDepTarget::NonPath);
+    }
+    let (path_opt, _, after) = scan_dep_inline_table(val)?;
+    has_valid_toml_trailing(after).then(|| {
+        path_opt.map_or(WsDepTarget::NonPath, |rel| {
+            resolve_dep_path(canon_root, rel).map_or(WsDepTarget::InvalidPath, WsDepTarget::Path)
+        })
+    })
+}
+
+fn try_parse_root_manifest_fast<'a>(
+    raw: &'a str,
+    canon_root: &Path,
+) -> FastParse<FastRootFields<'a>> {
+    let mut section = RootSection::None;
+    let mut seen_sections = [""; 24];
+    let mut seen_sec_len = 0_usize;
+    let mut seen_keys = [""; 64];
+    let mut seen_key_len = 0_usize;
+    let mut members: Option<Vec<&'a str>> = None;
+    let mut exclude: Vec<&'a str> = Vec::new();
+    let mut ws_deps: HashMap<String, WsDepTarget> = HashMap::with_capacity(128);
+    let mut rest = raw;
+
+    loop {
+        let trimmed = match next_toml_content_line(&mut rest) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(()) => return FastParse::Fallback,
+        };
+        if trimmed.starts_with('[') {
+            let Some(header) = parse_table_header(trimmed) else {
+                return FastParse::Fallback;
+            };
+            let next_sec = match header {
+                "workspace" => RootSection::Workspace,
+                "workspace.dependencies" => RootSection::WorkspaceDeps,
+                "workspace.package" => RootSection::Ignored,
+                _ if header.starts_with("workspace.lints.")
+                    || header.starts_with("workspace.metadata.")
+                    || header.starts_with("profile.") =>
+                {
+                    RootSection::Ignored
+                }
+                _ => return FastParse::Fallback,
+            };
+            if !push_unique_str(&mut seen_sections, &mut seen_sec_len, header) {
+                return FastParse::Fallback;
+            }
+            section = next_sec;
+            seen_key_len = 0;
+            continue;
+        }
+        let Some((key, val)) = split_toml_kv(trimmed) else {
+            return FastParse::Fallback;
+        };
+        match section {
+            RootSection::None => return FastParse::Fallback,
+            RootSection::Workspace if key == "members" => {
+                if !push_unique_str(&mut seen_keys, &mut seen_key_len, "members") {
+                    return FastParse::Fallback;
+                }
+                let mut parsed = Vec::with_capacity(32);
+                let Some((after, next_r)) = scan_plain_array(val, Some(rest), Some(&mut parsed))
+                else {
+                    return FastParse::Fallback;
+                };
+                if !has_valid_toml_trailing(after) {
+                    return FastParse::Fallback;
+                }
+                members = Some(parsed);
+                rest = next_r;
+            }
+            RootSection::Workspace if key == "exclude" => {
+                if !push_unique_str(&mut seen_keys, &mut seen_key_len, "exclude") {
+                    return FastParse::Fallback;
+                }
+                let Some((after, next_r)) = scan_plain_array(val, Some(rest), Some(&mut exclude))
+                else {
+                    return FastParse::Fallback;
+                };
+                if !has_valid_toml_trailing(after) {
+                    return FastParse::Fallback;
+                }
+                rest = next_r;
+            }
+            RootSection::Workspace if key == "dependencies" || key.starts_with("dependencies.") => {
+                return FastParse::Fallback;
+            }
+            RootSection::Workspace | RootSection::Ignored => {
+                let Some(next_r) =
+                    skip_ignored_kv(key, val, rest, &mut seen_keys, &mut seen_key_len)
+                else {
+                    return FastParse::Fallback;
+                };
+                rest = next_r;
+            }
+            RootSection::WorkspaceDeps => {
+                if !is_valid_bare_key(key) || ws_deps.contains_key(key) {
+                    return FastParse::Fallback;
+                }
+                let Some(target) = parse_root_ws_dep_value(val, canon_root) else {
+                    return FastParse::Fallback;
+                };
+                ws_deps.insert(String::from(key), target);
+            }
+        }
+    }
+
+    FastParse::Ready(members.map(|m| (m, exclude, ws_deps)))
+}
+
+fn build_plan_from_parsed(
+    canon_root: PathBuf,
+    members: &[&str],
+    exclude: &[&str],
+    ws_deps: HashMap<String, WsDepTarget>,
+) -> Option<DirectWorkspacePlan> {
+    if members.is_empty() {
         return None;
     }
-    let root_raw = fs::read_to_string(&root_manifest_path).ok()?;
-    let root_manifest: RootCargoManifest = toml::from_str(&root_raw).ok()?;
+    let mut member_dirs = Vec::with_capacity(members.len());
+    let mut known_members = HashSet::with_capacity(members.len());
+    let mut verified_parents = Vec::with_capacity(4);
+    for &member in members {
+        if !is_plain_relative_member(member) || member_may_match_exclude(member, exclude) {
+            return None;
+        }
+        let dir = resolve_member_dir_no_symlinks(&canon_root, member, &mut verified_parents)?;
+        if !known_members.insert(dir.clone()) {
+            return None;
+        }
+        member_dirs.push(dir);
+    }
+    Some(DirectWorkspacePlan {
+        canon_root,
+        member_dirs,
+        known_members,
+        ws_deps,
+    })
+}
+
+fn parse_root_manifest_str(raw: &str, canon_root: &Path) -> Option<DirectWorkspacePlan> {
+    if let FastParse::Ready(parsed_opt) = try_parse_root_manifest_fast(raw, canon_root) {
+        let (members, exclude, ws_deps) = parsed_opt?;
+        return build_plan_from_parsed(canon_root.to_path_buf(), &members, &exclude, ws_deps);
+    }
+    let root_manifest: RootCargoManifest = toml::from_str(raw).ok()?;
     if root_manifest.package.is_some()
         || root_manifest.patch.is_some()
         || root_manifest.replace.is_some()
@@ -1355,43 +2008,35 @@ fn parse_direct_workspace_plan(workspace_root: &Path) -> Option<DirectWorkspaceP
     }
     let workspace = root_manifest.workspace?;
     let members = workspace.members?;
-    if members.is_empty() {
-        return None;
-    }
-
-    let mut member_dirs = Vec::with_capacity(members.len());
-    let mut known_members = HashSet::with_capacity(members.len());
-    for member in &members {
-        if !is_plain_relative_member(member) || member_may_match_exclude(member, &workspace.exclude)
-        {
-            return None;
-        }
-        let dir = resolve_member_dir_no_symlinks(&canon_root, member)?;
-        if !known_members.insert(dir.clone()) {
-            return None;
-        }
-        member_dirs.push(dir);
-    }
-
+    let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+    let exclude_refs: Vec<&str> = workspace.exclude.iter().map(String::as_str).collect();
     let mut ws_deps: HashMap<String, WsDepTarget> =
         HashMap::with_capacity(workspace.dependencies.len());
-    for (dep_key, spec) in &workspace.dependencies {
+    for (dep_key, spec) in workspace.dependencies {
         let target = match spec {
             DepSpec::Version(_) => WsDepTarget::NonPath,
             DepSpec::Table(tbl) => tbl.path.as_deref().map_or(WsDepTarget::NonPath, |rel| {
-                resolve_dep_path(&canon_root, rel)
+                resolve_dep_path(canon_root, rel)
                     .map_or(WsDepTarget::InvalidPath, WsDepTarget::Path)
             }),
         };
-        ws_deps.insert(dep_key.clone(), target);
+        ws_deps.insert(dep_key, target);
     }
-
-    Some(DirectWorkspacePlan {
-        canon_root,
-        member_dirs,
-        known_members,
+    build_plan_from_parsed(
+        canon_root.to_path_buf(),
+        &member_refs,
+        &exclude_refs,
         ws_deps,
-    })
+    )
+}
+
+fn parse_direct_workspace_plan(workspace_root: &Path) -> Option<DirectWorkspacePlan> {
+    let canon_root = fs::canonicalize(workspace_root).ok()?;
+    let root_manifest_path = canon_root.join("Cargo.toml");
+    let mut stack = [0_u8; 14_336];
+    let mut heap = String::new();
+    let root_raw = read_non_symlink_manifest(&root_manifest_path, &mut stack, &mut heap)?;
+    parse_root_manifest_str(root_raw, &canon_root)
 }
 
 enum DirectDiscoveryOutcome {
@@ -2510,5 +3155,182 @@ pub const C: char = '─';
             matches!(outcome, DirectDiscoveryOutcome::Err(ref msg) if msg.contains("symlink forbidden")),
             "expected hard symlink error, not fallback or ready"
         );
+    }
+
+    #[test]
+    fn fast_toml_manifest_parsers_hit_real_workspace_and_large_spill() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let plan = super::parse_direct_workspace_plan(workspace_root).expect("direct plan");
+        let root_raw =
+            fs::read_to_string(plan.canon_root.join("Cargo.toml")).expect("read root Cargo.toml");
+
+        let fast_root = match super::try_parse_root_manifest_fast(&root_raw, &plan.canon_root) {
+            super::FastParse::Ready(opt) => opt,
+            super::FastParse::Fallback => None,
+        }
+        .expect("root Cargo.toml must hit fast path");
+        assert_eq!(
+            fast_root.0.len(),
+            plan.member_dirs.len(),
+            "member count matches direct plan"
+        );
+        assert_eq!(
+            fast_root.2.len(),
+            plan.ws_deps.len(),
+            "workspace dep count matches direct plan"
+        );
+
+        for dir in &plan.member_dirs {
+            let raw = fs::read_to_string(dir.join("Cargo.toml")).expect("read member Cargo.toml");
+            let fast_name = match super::try_validate_member_manifest_fast(
+                &raw,
+                dir,
+                &plan.known_members,
+                &plan.ws_deps,
+            ) {
+                super::FastParse::Ready(opt) => opt,
+                super::FastParse::Fallback => None,
+            }
+            .expect("every workspace member Cargo.toml must hit fast path");
+            assert!(!fast_name.is_empty(), "member name must be non-empty");
+        }
+
+        let root_trailing_cr = format!("{root_raw}\r");
+        assert!(
+            matches!(
+                super::try_parse_root_manifest_fast(&root_trailing_cr, &plan.canon_root),
+                super::FastParse::Fallback
+            ),
+            "root trailing CR must defer"
+        );
+        assert!(
+            super::parse_root_manifest_str(&root_trailing_cr, &plan.canon_root).is_none(),
+            "root trailing CR must fail closed"
+        );
+
+        let scratch = Scratch::new("no-dyn-large-member");
+        scratch.write("Cargo.toml", "[workspace]\nmembers = [\"crates/big\"]\n");
+        let mut big_toml = String::with_capacity(5120);
+        for _ in 0..80 {
+            big_toml.push_str("# padding comment exceeding 4096-byte stack manifest buffer\n");
+        }
+        big_toml.push_str("[package]\nname = \"big\"\nversion = \"0.1.0\"\n");
+        assert!(
+            big_toml.len() > 4096,
+            "large manifest must exceed stack buffer"
+        );
+        scratch.write("crates/big/Cargo.toml", &big_toml);
+        scratch.write("crates/big/src/lib.rs", "pub fn ok() {}\n");
+        let outcome = discover_first_party_files_direct(scratch.root());
+        assert!(
+            matches!(
+                outcome,
+                DirectDiscoveryOutcome::Ready {
+                    package_count: 1,
+                    ref rs_files,
+                } if rs_files.len() == 1
+            ),
+            "large manifest spill must validate cleanly"
+        );
+    }
+
+    #[test]
+    fn fast_toml_manifest_parsers_defer_on_malformed_and_subtable_inputs() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let plan = super::parse_direct_workspace_plan(workspace_root).expect("direct plan");
+        let dir = plan.member_dirs.first().expect("member dir");
+
+        let valid_member = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nserde.workspace = true\n";
+        let trailing_cr = format!("{valid_member}\r");
+        let ctrl_comment = format!("# bad{}\n{valid_member}", char::from(0x07));
+        let dup_dep = format!("{valid_member}serde = \"1.0\"\n");
+        let dup_inline = "[package]\nname = \"a\"\n[dependencies]\nserde = { workspace = true, workspace = true }\n";
+        let double_comma_inline =
+            "[package]\nname = \"a\"\n[dependencies]\nserde = { workspace = true,, }\n";
+        let leading_zero_int = "[package]\nname = \"a\"\n[lints]\npriority = 01\n";
+
+        for (label, doc) in [
+            ("trailing_cr", trailing_cr.as_str()),
+            ("ctrl_comment", ctrl_comment.as_str()),
+            ("dup_dep", dup_dep.as_str()),
+            ("dup_inline", dup_inline),
+            ("double_comma_inline", double_comma_inline),
+            ("leading_zero_int", leading_zero_int),
+        ] {
+            assert!(
+                matches!(
+                    super::try_validate_member_manifest_fast(
+                        doc,
+                        dir,
+                        &plan.known_members,
+                        &plan.ws_deps
+                    ),
+                    super::FastParse::Fallback
+                ),
+                "{label}: fast path must defer to toml::from_str"
+            );
+            assert!(
+                super::validate_member_manifest_str(doc, dir, &plan.known_members, &plan.ws_deps)
+                    .is_none(),
+                "{label}: malformed manifest must fail closed"
+            );
+        }
+
+        for (label, doc) in [
+            (
+                "empty_ver",
+                "[package]\nname = \"a\"\n[dependencies]\nserde = \"\"\n",
+            ),
+            (
+                "ws_false",
+                "[package]\nname = \"a\"\n[dependencies]\nserde.workspace = false\n",
+            ),
+            (
+                "unknown_ws",
+                "[package]\nname = \"a\"\n[dependencies]\nmissing-dep.workspace = true\n",
+            ),
+        ] {
+            assert_eq!(
+                super::validate_member_manifest_str(doc, dir, &plan.known_members, &plan.ws_deps),
+                None,
+                "{label}: policy-rejected manifest must return None"
+            );
+        }
+
+        for (label, doc, expected) in [
+            (
+                "subtable_dep",
+                "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n[dependencies.serde]\nworkspace = true\n",
+                "sub",
+            ),
+            (
+                "toml11_trailing_comma_inline",
+                "[package]\nname = \"a\"\n[dependencies]\nserde = { workspace = true, }\n",
+                "a",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    super::try_validate_member_manifest_fast(
+                        doc,
+                        dir,
+                        &plan.known_members,
+                        &plan.ws_deps
+                    ),
+                    super::FastParse::Fallback
+                ),
+                "{label}: defers cleanly to toml::from_str"
+            );
+            assert_eq!(
+                super::validate_member_manifest_str(doc, dir, &plan.known_members, &plan.ws_deps)
+                    .as_deref(),
+                Some(expected),
+                "{label}: valid TOML still validates via fallback"
+            );
+        }
     }
 }
