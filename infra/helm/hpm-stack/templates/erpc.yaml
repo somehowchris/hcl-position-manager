@@ -173,6 +173,21 @@ data:
             evm:
               chainId: 1
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 20s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -202,6 +217,21 @@ data:
             evm:
               chainId: 8453
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -231,6 +261,21 @@ data:
             evm:
               chainId: 10
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -260,6 +305,21 @@ data:
             evm:
               chainId: 42161
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 18s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
+                  punishMisbehavior:
+                    disputeThreshold: 5
+                    disputeWindow: "10m"
+                    sitOutPenalty: "30m"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:
@@ -290,6 +350,17 @@ data:
             evm:
               chainId: {{ .Values.smoke.anvil.chainId }}
             failsafe:
+              # New blocks: ask only the two best-ranked upstreams. eRPC fails the whole read if any upstream it
+              # asked has not seen the last block yet, and with three it would often ask such a one.
+              - matchMethod: "eth_getLogs"
+                matchFinality: ["realtime", "unfinalized", "unknown"]
+                timeout:
+                  duration: 10s
+                consensus:
+                  maxParticipants: 2
+                  agreementThreshold: 2
+                  disputeBehavior: "returnError"
+                  lowParticipantsBehavior: "returnError"
               - matchMethod: "eth_getCode|eth_getStorageAt|eth_getBlockByHash|eth_getTransactionReceipt|eth_getTransactionCount|eth_getLogs|eth_call"
                 matchFinality: ["realtime", "unfinalized", "finalized", "unknown"]
                 timeout:

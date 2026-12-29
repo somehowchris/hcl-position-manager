@@ -49,8 +49,9 @@ Live probing against both tip `eth_call` (`WETH.symbol()`) and deep historical `
   - **Optimism (`10`)**: `https://optimism-rpc.publicnode.com`
   - **Arbitrum (`42161`)**: `https://arb1.arbitrum.io/rpc`, `https://arbitrum-one-rpc.publicnode.com`, `https://arbitrum.drpc.org`
 - **Log reads in the Kubernetes and Helm configs: Tier A alone votes on `eth_getLogs` where a chain has three or more archives.** The Tier B upstream on Ethereum and on Base carries its own `allowMethods`: the default list without `eth_getLogs`. eRPC does not skip a Tier B upstream when it picks consensus voters for an old range; it rejects it locally and cancels the archive requests in flight, so the read fails. The Helm chart applies this to any chain with three or more archives, whatever the values or Terraform inputs are. CI enforces the rule for these configs.
-  - An uncached log read there needs two healthy archives, also at the tip, so one can go down. While one is down, a read that ends above another archive's lagging head fails until that archive catches up (eRPC 0.5.0).
+  - An uncached log read there needs two healthy archives, also at the tip, so one can go down.
   - Optimism has only two Tier A upstreams, so its Tier B upstream keeps voting: recent logs survive an archive outage, but reads of old ranges often fail until a third archive is added.
+  - For log reads above the finalized block, these configs ask two upstreams instead of three (`maxParticipants: 2`), and both must agree. eRPC 0.5.0 fails a read if any upstream it asked is behind the requested block; with two, its ranking leaves the lagging one out. Finalized ranges keep three, so that one can be down or over its rate limit.
   - Arbitrum has no Tier A upstream and is exempt: an `eth_getLogs` block range older than 128 blocks fails there.
 
 ### 2.2 Finality-Aware Multi-Tier Caching, 2-of-3 Quorum Consensus & Rate-Limit Protection
