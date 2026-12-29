@@ -201,13 +201,13 @@ fn compile_and_cache_json(
         return serde_json::to_vec(&resp).map_or_else(|_| Bytes::from_static(b"{}"), Bytes::from);
     }
 
-    let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+    let artifact = CachedCompileArtifact::from_outcome(
         outcome,
         path,
         req.source.as_str(),
         bindings_bytes,
         render_mode,
-    ));
+    );
     let out_bytes = if render_mode == MietteRenderMode::UnicodeNoColor {
         artifact
             .miette_json_bytes()
@@ -397,8 +397,11 @@ pub async fn post_plan(
             // Reuse cached `Arc<CompiledProgram>` ONLY when Stage-1 emitted zero diagnostics
             // (zero errors AND zero warnings), preserving full warning fidelity in
             // `PlanAndRouteRequest.initial_diagnostics` without cloning `Diagnostic` values.
-            let (program, input_bindings, initial_diagnostics) = if let Some(ref key) = cache_key
-                && let Some(cached) = state.get_cached_compile(key)
+            let cached = cache_key
+                .as_ref()
+                .and_then(|key| state.get_cached_compile(key));
+            let vacant_key = cache_key.filter(|_| cached.is_none());
+            let (program, input_bindings, initial_diagnostics) = if let Some(cached) = cached
                 && !cached.has_diagnostics
                 && let Some(prog) = cached.program.as_ref()
             {
@@ -444,7 +447,7 @@ pub async fn post_plan(
                     .base_compile_options(CompileMode::Check)
                     .contracts_dir
                     .as_deref();
-                let can_cache = cache_key.is_some()
+                if let Some(key) = vacant_key
                     && outcome.diagnostics.diagnostics.is_empty()
                     && !outcome_has_live_file_dependencies(
                         &outcome,
@@ -452,15 +455,15 @@ pub async fn post_plan(
                         contracts_dir,
                     )
                     && req.source.len().saturating_add(bindings_bytes)
-                        <= MAX_COMPILE_CACHE_ENTRY_BYTES;
-                if can_cache && let Some(key) = cache_key {
-                    let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+                        <= MAX_COMPILE_CACHE_ENTRY_BYTES
+                {
+                    let artifact = CachedCompileArtifact::from_outcome(
                         outcome,
                         path,
                         req.source.as_str(),
                         bindings_bytes,
                         MietteRenderMode::Disabled,
-                    ));
+                    );
                     let Some(prog) = artifact.program.as_ref().map(Arc::clone) else {
                         return Err(ApiError::Unprocessable {
                             diag_code: DiagCode::E0001,
@@ -2017,12 +2020,16 @@ pub async fn post_diff(
                 CompileMode::Check,
             )
         });
+        let cached = cache_key
+            .as_ref()
+            .and_then(|key| worker_state.get_cached_compile(key));
+        // Preserve any wire-only entry, including its lazily rendered diagnostics.
+        let vacant_key = cache_key.filter(|_| cached.is_none());
         let (program, cached_resp_holder, owned_diagnostics): (
             Arc<CompiledProgram>,
             Option<Arc<CompileResponse>>,
             Option<DiagnosticEnvelopeDto>,
-        ) = if let Some(ref key) = cache_key
-            && let Some(cached) = worker_state.get_cached_compile(key)
+        ) = if let Some(cached) = cached
             && let Some((prog, response)) = cached.diff_inputs()
         {
             (prog, Some(response), None)
@@ -2065,21 +2072,17 @@ pub async fn post_diff(
                 .base_compile_options(CompileMode::Check)
                 .contracts_dir
                 .as_deref();
-            let can_cache = cache_key.is_some()
-                && !outcome_has_live_file_dependencies(
-                    &outcome,
-                    req.source.as_str(),
-                    contracts_dir,
-                )
-                && req.source.len().saturating_add(bindings_bytes) <= MAX_COMPILE_CACHE_ENTRY_BYTES;
-            if can_cache && let Some(key) = cache_key {
-                let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+            if let Some(key) = vacant_key
+                && !outcome_has_live_file_dependencies(&outcome, req.source.as_str(), contracts_dir)
+                && req.source.len().saturating_add(bindings_bytes) <= MAX_COMPILE_CACHE_ENTRY_BYTES
+            {
+                let artifact = CachedCompileArtifact::from_outcome(
                     outcome,
                     path,
                     req.source.as_str(),
                     bindings_bytes,
                     MietteRenderMode::Disabled,
-                ));
+                );
                 let Some((prog, resp_arc)) = artifact.diff_inputs() else {
                     return Err(ApiError::Unprocessable {
                         diag_code: DiagCode::E0001,
@@ -5876,6 +5879,8 @@ call "wrap_eth" {
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
             .header(crate::SESSION_HEADER, token)
+            // Keep request-specific trace IDs stable for byte comparisons of 422 bodies.
+            .header(crate::TRACEPARENT_HEADER, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
             .body(Body::from(payload.to_string()))
             .expect("request");
         let resp = app.oneshot(req).await.expect("response");
@@ -5941,6 +5946,104 @@ call "wrap_eth" {
   value = 100000000000000000
 }
 "#;
+
+    #[tokio::test]
+    async fn compile_cache_retains_shared_wire_reply_when_read_provenance_exceeds_budget() {
+        use std::fmt::Write as _;
+
+        let token = "unit-read-cache-token-0123456789abcdef0123456789abcdef";
+        let session = format!("{token}:0123456789abcdef");
+        let session_key = AuthenticatedSession::from_token(&session).session_key;
+        let path = "reads.hcl";
+        let mut reads = String::from(
+            r#"
+contract "oracle" {
+  chain = "base"
+  address = "0x3333333333333333333333333333333333333333"
+  runtime_bytecode = "0x608060405200"
+  signatures = ["preview(uint256 amount) view returns (uint256)"]
+}
+"#,
+        );
+        let mut amount = String::from("1");
+        for i in 0..320 {
+            writeln!(
+                reads,
+                r#"read "r{i}" {{
+  chain = "base"
+  call = oracle::preview({amount})
+}}"#
+            )
+            .expect("read");
+            amount = format!("read.r{i}.value");
+        }
+
+        for base in [TEST_CACHED_PLAN_WETH_HCL, TEST_WARNING_UNBOUND_INPUT_HCL] {
+            let state = build_compile_cache_test_state(token);
+            let app = crate::build_router(state.share());
+            let source = format!("{base}{reads}");
+            let key = state.compile_cache_key(
+                &session_key,
+                path,
+                &source,
+                &BTreeMap::new(),
+                CompileMode::Check,
+            );
+            let request = serde_json::json!({"source": source, "path": path});
+            let (status, body) =
+                post_authed_raw(app.clone(), &session, "/v1/compile", request.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            let reply: CompileResponse = serde_json::from_slice(&body).expect("compile");
+            assert!(reply.success, "{:?}", reply.diagnostics);
+            let warned = base == TEST_WARNING_UNBOUND_INPUT_HCL;
+            assert_eq!(reply.diagnostics.warning_count > 0, warned);
+            let cached = state.get_cached_compile(&key).expect("wire reply");
+            assert!(cached.program.is_none() && cached.diff_inputs().is_none());
+            assert_eq!(cached.response_no_miette_json.as_ref(), body);
+            let frame = cached.check_result.as_ref().expect("WS frame");
+            assert_eq!(
+                frame.as_str(),
+                serde_json::to_string(&crate::handlers::streaming::WsServerMessage::CheckResult {
+                    result: Box::new(reply)
+                })
+                .expect("frame")
+            );
+            let wire_charge = size_of::<CachedCompileArtifact>()
+                + size_of::<CompileCacheKey>()
+                + source.len()
+                + frame.len();
+            assert_eq!(state.compile_cache_stats(), (1, wire_charge));
+
+            // Lazy diagnostics must survive typed misses.
+            let render = serde_json::json!({"source": source, "path": path, "render_miette": true});
+            let (_, rendered) = post_authed_raw(app.clone(), &session, "/v1/compile", render).await;
+            assert_eq!(
+                cached.miette_json_bytes().expect("rendered").as_ref(),
+                rendered
+            );
+            let charged = wire_charge + if warned { rendered.len() } else { 0 };
+            // Exercise plan and diff both as first writers and after a wire-only hit.
+            for route in ["/v1/plan", "/v1/diff"] {
+                let fresh = crate::build_router(build_compile_cache_test_state(token));
+                let cold = post_authed_raw(fresh, &session, route, request.clone()).await;
+                assert_eq!(cold.0, StatusCode::OK);
+                let warm = post_authed_raw(app.clone(), &session, route, request.clone()).await;
+                assert_eq!(warm, cold);
+                if route == "/v1/plan" {
+                    let plan: PlanApiResponse = serde_json::from_slice(&warm.1).expect("plan");
+                    let saved = state
+                        .get_plan(&session_key, &plan.plan_id)
+                        .expect("cached plan");
+                    assert_eq!(saved.program.is_some(), !warned);
+                }
+                assert!(Arc::ptr_eq(
+                    &cached,
+                    &state.get_cached_compile(&key).expect("still cached")
+                ));
+                assert_eq!(state.compile_cache_stats(), (1, charged));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn compile_cache_byte_exact_parity_across_compile_plan_and_diff() {
@@ -6211,22 +6314,14 @@ call "wrap_eth" {
         )
         .await;
         assert_eq!(sb_c, StatusCode::OK);
-        let (sb_p, _) = post_authed_raw(
-            app.clone(),
-            &session,
-            "/v1/plan",
-            serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" }),
-        )
-        .await;
-        let (sb_d, _) = post_authed_raw(
-            app,
-            &session,
-            "/v1/diff",
-            serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" }),
-        )
-        .await;
-        assert_eq!(sb_p, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(sb_d, StatusCode::UNPROCESSABLE_ENTITY);
+        for route in ["/v1/plan", "/v1/diff"] {
+            let payload = serde_json::json!({ "source": bad_hcl, "path": "bad.hcl" });
+            let fresh = crate::build_router(build_compile_cache_test_state(token));
+            let cold = post_authed_raw(fresh, &session, route, payload.clone()).await;
+            let warm = post_authed_raw(app.clone(), &session, route, payload).await;
+            assert_eq!(warm.0, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(warm, cold);
+        }
     }
 
     #[tokio::test]
