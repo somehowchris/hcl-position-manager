@@ -1341,7 +1341,65 @@ fn sign_one_eip1559_with_ephemeral(
     )
 }
 
-type SignChunkResult = Result<Vec<SignedEip1559Tx>, ExecError>;
+type ChunkBatchResult<O> = Result<Vec<O>, ExecError>;
+
+enum ScopedChunkTask<'scope, T> {
+    Spawned(std::thread::ScopedJoinHandle<'scope, ChunkBatchResult<T>>),
+    Inline(ChunkBatchResult<T>),
+}
+
+fn run_chunked_sign_tasks<I, O, F>(
+    items: &[I],
+    workers: usize,
+    sign_chunk: F,
+) -> ChunkBatchResult<O>
+where
+    I: Sync,
+    O: Send,
+    F: Fn(&[I]) -> ChunkBatchResult<O> + Send + Sync + Copy,
+{
+    let chunk_size = items.len().div_ceil(workers);
+    let mut chunks = items.chunks(chunk_size);
+    let Some(first_chunk) = chunks.next() else {
+        return Ok(Vec::new());
+    };
+    let tail_chunks: Vec<&[I]> = chunks.collect();
+
+    let (first_res, tail_results): (ChunkBatchResult<O>, Vec<ChunkBatchResult<O>>) =
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::with_capacity(tail_chunks.len());
+            for chunk in tail_chunks {
+                let task = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || sign_chunk(chunk))
+                    .map_or_else(
+                        |_| ScopedChunkTask::Inline(sign_chunk(chunk)),
+                        ScopedChunkTask::Spawned,
+                    );
+                tasks.push(task);
+            }
+            let first = sign_chunk(first_chunk);
+            let mut rest = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                let chunk_res = match task {
+                    ScopedChunkTask::Spawned(handle) => handle.join().unwrap_or_else(|_| {
+                        Err(ExecError::SignerError(Cow::Borrowed(
+                            "ECDSA signing worker panicked",
+                        )))
+                    }),
+                    ScopedChunkTask::Inline(res) => res,
+                };
+                rest.push(chunk_res);
+            }
+            (first, rest)
+        });
+
+    let mut out = Vec::with_capacity(items.len());
+    out.extend(first_res?);
+    for chunk_res in tail_results {
+        out.extend(chunk_res?);
+    }
+    Ok(out)
+}
 
 fn sign_sealed_txs_with_ephemeral(
     ephemeral: &PrivateKeySigner,
@@ -1364,14 +1422,7 @@ fn sign_sealed_txs_with_ephemeral(
         return Ok(signed);
     }
 
-    let chunk_size = txs.len().div_ceil(workers);
-    let mut chunks = txs.chunks(chunk_size);
-    let Some(first_chunk) = chunks.next() else {
-        return Ok(Vec::new());
-    };
-    let tail_chunks: Vec<&[SealedTxEnvelope]> = chunks.collect();
-
-    let sign_chunk = |chunk: &[SealedTxEnvelope]| -> Result<Vec<SignedEip1559Tx>, ExecError> {
+    run_chunked_sign_tasks(txs, workers, |chunk| {
         let mut out = Vec::with_capacity(chunk.len());
         for sealed in chunk {
             let tx = build_eip1559_from_sealed(chain, sealed, fees);
@@ -1382,33 +1433,7 @@ fn sign_sealed_txs_with_ephemeral(
             )?);
         }
         Ok(out)
-    };
-
-    let (first_res, tail_results): (SignChunkResult, Vec<SignChunkResult>) =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(tail_chunks.len());
-            for chunk in tail_chunks {
-                handles.push(scope.spawn(move || sign_chunk(chunk)));
-            }
-            let first = sign_chunk(first_chunk);
-            let mut rest = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let chunk_res = handle.join().unwrap_or_else(|_| {
-                    Err(ExecError::SignerError(Cow::Borrowed(
-                        "ECDSA signing worker panicked",
-                    )))
-                });
-                rest.push(chunk_res);
-            }
-            (first, rest)
-        });
-
-    let mut signed = Vec::with_capacity(txs.len());
-    signed.extend(first_res?);
-    for chunk_res in tail_results {
-        signed.extend(chunk_res?);
-    }
-    Ok(signed)
+    })
 }
 
 fn sign_eoa_txs_with_ephemeral(
@@ -1440,51 +1465,28 @@ fn sign_eoa_txs_with_ephemeral(
         return Ok(signed);
     }
 
-    let chunk_size = total.div_ceil(workers);
-    let mut tx_slots: Vec<Option<TxEip1559>> = txs.into_iter().map(Some).collect();
-    let mut chunks = tx_slots.chunks_mut(chunk_size);
-    let Some(first_chunk) = chunks.next() else {
-        return Ok(Vec::new());
-    };
-    let tail_chunks: Vec<&mut [Option<TxEip1559>]> = chunks.collect();
-
-    let sign_chunk = |chunk: &mut [Option<TxEip1559>]| -> Result<Vec<SignedEip1559Tx>, ExecError> {
+    let prehashed = run_chunked_sign_tasks(&txs, workers, |chunk| {
         let mut out = Vec::with_capacity(chunk.len());
-        for slot in chunk {
-            if let Some(tx) = slot.take() {
-                out.push(sign_one_eip1559_with_ephemeral(
-                    ephemeral,
-                    expected_sender,
-                    tx,
-                )?);
-            }
+        for tx in chunk {
+            let signature_hash = tx.signature_hash();
+            let signature = ephemeral.sign_hash_sync(&signature_hash).map_err(|_| {
+                ExecError::SignerError(Cow::Borrowed("ECDSA prehash signing failed"))
+            })?;
+            verify_recovered_address(&signature, &signature_hash, expected_sender)?;
+            out.push((signature_hash, signature));
         }
         Ok(out)
-    };
-
-    let (first_res, tail_results): (SignChunkResult, Vec<SignChunkResult>) =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(tail_chunks.len());
-            for chunk in tail_chunks {
-                handles.push(scope.spawn(move || sign_chunk(chunk)));
-            }
-            let first = sign_chunk(first_chunk);
-            let mut rest = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let chunk_res = handle.join().unwrap_or_else(|_| {
-                    Err(ExecError::SignerError(Cow::Borrowed(
-                        "ECDSA signing worker panicked",
-                    )))
-                });
-                rest.push(chunk_res);
-            }
-            (first, rest)
-        });
+    })?;
 
     let mut signed = Vec::with_capacity(total);
-    signed.extend(first_res?);
-    for chunk_res in tail_results {
-        signed.extend(chunk_res?);
+    for (tx, (signature_hash, signature)) in txs.into_iter().zip(prehashed) {
+        signed.push(assemble_signed_eip1559_prehashed(
+            tx,
+            signature_hash,
+            signature,
+            expected_sender,
+            RecoveryVerifyMode::AlreadyVerifiedBySigner,
+        )?);
     }
     Ok(signed)
 }
