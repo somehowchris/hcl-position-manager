@@ -342,6 +342,8 @@ enum CodeFlightClaim {
 enum PermitTier {
     Standard,
     LogScan,
+    /// An uncached single read whose batch has already consumed attempt zero.
+    LiveBatchRecovery,
 }
 
 /// Cache value for block-hash-pinned `eth_getCode` responses with lock-free LRU sequence tracking.
@@ -624,9 +626,9 @@ impl ErpcClient {
         method: &'static str,
         params: P,
         tier: PermitTier,
-        mut attempt: u32,
     ) -> Result<R, RpcError> {
         let allow_retry = is_idempotent_read_method(method);
+        let mut attempt = u32::from(matches!(tier, PermitTier::LiveBatchRecovery));
         loop {
             let result =
                 {
@@ -698,8 +700,11 @@ impl ErpcClient {
         params: P,
         tier: PermitTier,
     ) -> Result<R, RpcError> {
-        let client = self.client_for(chain)?;
-        self.request_with_client_and_permit(&client, chain, method, params, tier, 0)
+        let client = match tier {
+            PermitTier::LiveBatchRecovery => self.uncached_client_for(chain)?,
+            PermitTier::Standard | PermitTier::LogScan => self.client_for(chain)?,
+        };
+        self.request_with_client_and_permit(&client, chain, method, params, tier)
             .await
     }
 
@@ -720,7 +725,7 @@ impl ErpcClient {
         params: P,
     ) -> Result<R, RpcError> {
         let client = self.uncached_client_for(chain)?;
-        self.request_with_client_and_permit(&client, chain, method, params, PermitTier::Standard, 0)
+        self.request_with_client_and_permit(&client, chain, method, params, PermitTier::Standard)
             .await
     }
 

@@ -4191,6 +4191,21 @@ fn deployed_erpc_configs_allow_eth_create_access_list_under_default_deny() {
     }
 }
 
+#[path = "rpc_client_tests/live_headers.rs"]
+mod live_headers;
+
+#[derive(Default)]
+struct LiveWire {
+    edit: Option<fn(&mut Value)>,
+    drop_when: Option<fn(&Value) -> bool>,
+    dropped: AtomicUsize,
+    status: Option<&'static str>,
+    delay: std::time::Duration,
+    items: AtomicUsize,
+    batches: AtomicUsize,
+    invalid: AtomicUsize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaultScript {
     None,
@@ -4199,18 +4214,6 @@ enum FaultScript {
     Http503Once,
     Http504Once,
     Http429Once,
-}
-
-#[path = "rpc_client_tests/live_headers.rs"]
-mod live_headers;
-
-#[derive(Default)]
-struct LiveWire {
-    edit: Option<fn(&mut Value)>,
-    delay: std::time::Duration,
-    items: AtomicUsize,
-    batches: AtomicUsize,
-    invalid: AtomicUsize,
 }
 
 struct BatchFaultServerState {
@@ -4445,6 +4448,10 @@ async fn handle_batch_fault_connection(
         };
         if state.live.edit.is_some() {
             state.live.record(&req, bypass.as_deref()).await;
+            if state.live.drop_when.is_some_and(|drop| drop(&req)) {
+                state.live.dropped.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
         }
         let fault = state.take_fault();
         if fault == FaultScript::DropSocketOnce {
@@ -4468,7 +4475,7 @@ async fn handle_batch_fault_connection(
             }
             continue;
         }
-        let mut resp_json = req.as_array().map_or_else(
+        let resp_json = req.as_array().map_or_else(
             || reply_batch_fault_item(&state, &req),
             |arr| {
                 if state.batch_supported.load(Ordering::SeqCst) {
@@ -4482,12 +4489,14 @@ async fn handle_batch_fault_connection(
                 }
             },
         );
-        if let Some(edit) = state.live.edit {
-            edit(&mut resp_json);
-        }
-        let payload = resp_json.to_string();
+        let payload = state.live.payload(resp_json);
+        let status = state
+            .live
+            .status
+            .filter(|_| req.is_array())
+            .unwrap_or("200 OK");
         let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
             payload.len()
         );
         if reader.get_mut().write_all(http.as_bytes()).await.is_err() {

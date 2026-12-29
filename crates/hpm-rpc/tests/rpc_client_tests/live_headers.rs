@@ -15,6 +15,13 @@ use super::{
 };
 
 impl LiveWire {
+    pub(super) fn payload(&self, mut reply: Value) -> String {
+        if let Some(edit) = self.edit {
+            edit(&mut reply);
+        }
+        reply.to_string()
+    }
+
     pub(super) async fn record(&self, request: &Value, bypass: Option<&str>) {
         let items = request.as_array().map_or_else(
             || std::slice::from_ref(request),
@@ -218,7 +225,7 @@ async fn batch_reorg_evicts_the_same_pinned_code_as_a_single_read() {
 
 #[tokio::test]
 async fn no_replay_can_hide_mixed_errors_or_incomplete_envelopes() {
-    let cases: [fn(&mut Value); 7] = [
+    let cases: [fn(&mut Value); 8] = [
         |r| {
             r.as_array_mut().unwrap().pop();
         },
@@ -226,6 +233,7 @@ async fn no_replay_can_hide_mixed_errors_or_incomplete_envelopes() {
         |r| *r.pointer_mut("/0/id").unwrap() = json!(9999),
         |r| *r.pointer_mut("/0/result").unwrap() = json!({"malformed": true}),
         |r| *r = rpc_error(&Value::Null, -32000, "denied"),
+        |r| r[0] = rpc_error(&json!(0), -32005, "execution reverted"),
         |r| {
             r[0] = rpc_error(&json!(0), -32005, "response too large");
             r[2] = rpc_error(&json!(2), -32000, "batch internal error");
@@ -268,7 +276,7 @@ async fn dropped_and_rate_limited_posts_have_one_shared_retry_budget() {
         let (client, state) = start(fixture(|_| {})).await.unwrap();
         state.set_fault(fault, 1);
         client.verify_headers_canonical(&headers(99)).await.unwrap();
-        assert_eq!(counts(&state), (19, 3, 115));
+        assert_eq!(counts(&state), (20, 4, 115));
         assert_eq!(client.telemetry().canonical_checks, 99);
         assert!(client.is_json_rpc_batch_supported(Chain::Base));
 
@@ -286,16 +294,132 @@ async fn dropped_and_rate_limited_posts_have_one_shared_retry_budget() {
         );
         assert!(client.is_json_rpc_batch_supported(Chain::Base));
     }
-    let (client, state) = start(fixture(|r| {
+    for status in [None, Some("429 Too Many Requests")] {
+        let mut config = fixture(|r| {
+            if r.is_array() {
+                r[0] = rpc_error(&json!(0), 429, "rate limit");
+            }
+        });
+        config.live.status = status;
+        let (client, state) = start(config).await.unwrap();
+        client.verify_headers_canonical(&headers(20)).await.unwrap();
+        assert_eq!(counts(&state), (4, 2, 22), "only retry rate-limited items");
+        assert_eq!(client.telemetry().canonical_checks, 20);
+    }
+}
+
+// The descending 512-header fixture starts at 611. The opening probe consumes 16.
+const FIRST_WIDE_HEIGHT: &str = "0x253"; // 595
+
+#[tokio::test]
+async fn rejected_wave_then_disconnect_keeps_the_original_budget() {
+    let mut config = fixture(|_| {});
+    // 16 clean, then 250 rejected with HTTP 413. Only the first fallback stays down.
+    config.max_batch_items.store(16, SeqCst);
+    config.live.drop_when =
+        Some(|req| req.pointer("/params/0").and_then(Value::as_str) == Some(FIRST_WIDE_HEIGHT));
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical(&headers(512)).await,
+        Err(RpcError::RpcCallFailed { .. })
+    ));
+    let (_, batches, items) = counts(&state);
+    assert_eq!(batches, 6);
+    assert!(
+        items <= 266 + 15 + 3,
+        "sent {items} items despite a stalled first fallback"
+    );
+    assert_eq!(state.live.dropped.load(SeqCst), 3);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+}
+
+#[tokio::test]
+async fn repeated_array_disconnects_do_not_expand_to_the_whole_schedule() {
+    let mut config = fixture(|_| {});
+    config.live.drop_when = Some(Value::is_array);
+    let (client, state) = start(config).await.unwrap();
+    client
+        .verify_headers_canonical(&headers(512))
+        .await
+        .unwrap();
+    assert_eq!(counts(&state), (514, 2, 544));
+    assert_eq!(client.telemetry().canonical_checks, 512);
+    assert!(client.is_json_rpc_batch_supported(Chain::Base));
+}
+
+#[tokio::test]
+async fn fallback_errors_follow_input_order_even_when_the_first_retry_backs_off() {
+    let mut config = fixture(|r| {
         if r.is_array() {
             r[0] = rpc_error(&json!(0), 429, "rate limit");
+            r[1] = rpc_error(&json!(1), -32005, "response too large");
+            r.as_array_mut().unwrap().reverse();
         }
-    }))
-    .await
-    .unwrap();
-    client.verify_headers_canonical(&headers(20)).await.unwrap();
-    assert_eq!(counts(&state), (4, 2, 22));
-    assert_eq!(client.telemetry().canonical_checks, 20);
+    });
+    config.missing_block = 119;
+    config.mismatch_block = 118;
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical(&headers(20)).await,
+        Err(RpcError::BlockNotFound { .. })
+    ));
+    assert_eq!(counts(&state), (3, 1, 18));
+}
+
+#[tokio::test]
+async fn later_batch_terminal_error_prevents_replaying_a_dropped_sibling() {
+    for missing in [false, true] {
+        let mut config = fixture(|_| {});
+        // Drop the first 50-item POST in wave two. Fail the last POST in that wave.
+        config.live.drop_when = Some(|req| {
+            req.pointer("/0/params/0").and_then(Value::as_str) == Some(FIRST_WIDE_HEIGHT)
+        });
+        if missing {
+            config.missing_block = 395;
+        } else {
+            config.mismatch_block = 395;
+        }
+        let (client, state) = start(config).await.unwrap();
+        let error = client
+            .verify_headers_canonical(&headers(512))
+            .await
+            .unwrap_err();
+        if missing {
+            assert!(matches!(error, RpcError::BlockNotFound { .. }));
+        } else {
+            assert!(
+                matches!(error, RpcError::ReorgDetected {expected,..} if expected == hash_for_block(395))
+            );
+        }
+        assert_eq!(counts(&state), (6, 6, 266));
+        assert_eq!(state.live.dropped.load(SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn transport_or_size_indications_cannot_hide_a_terminal_response() {
+    let mut config = fixture(|_| {});
+    config.mismatch_block = 119;
+    config.live.status = Some("503 Service Unavailable");
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical(&headers(20)).await,
+        Err(RpcError::ReorgDetected { .. })
+    ));
+    assert_eq!(counts(&state), (1, 1, 16));
+
+    let mut config = fixture(|r| {
+        if r.is_array() {
+            *r = rpc_error(&Value::Null, -32000, "block is not canonical");
+        }
+    });
+    config.live.status = Some("413 Payload Too Large");
+    let (client, state) = start(config).await.unwrap();
+    assert!(matches!(
+        client.verify_headers_canonical(&headers(20)).await,
+        Err(RpcError::RpcCallFailed {detail,..}) if detail.contains("not canonical")
+    ));
+    assert_eq!(counts(&state), (1, 1, 16));
 }
 
 #[tokio::test]

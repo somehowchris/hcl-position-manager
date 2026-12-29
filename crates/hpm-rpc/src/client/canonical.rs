@@ -13,7 +13,7 @@ use super::{ErpcClient, PermitTier, snapshot_header};
 use crate::guard::build_strict_erpc_http_client_skip_cache_read;
 use crate::types::{
     RpcError, RpcFailureLayer, SnapshotHeader, TransientRetryKind,
-    classify_transient_transport_detail, format_error_chain,
+    classify_transient_transport_detail, format_error_chain, is_terminal_read_failure,
 };
 
 const METHOD: &str = "eth_getBlockByNumber";
@@ -84,6 +84,7 @@ impl ErpcClient {
         };
         let mut remaining = headers;
         let mut width = SINGLE_WINDOW;
+        let mut previous_recovery = false;
         while !remaining.is_empty() {
             let (wave, rest) = remaining.split_at(width.min(remaining.len()));
             let mut replies = FuturesOrdered::new();
@@ -99,14 +100,25 @@ impl ErpcClient {
             let rejected = pending
                 .iter()
                 .any(|(_, mode)| matches!(mode, Single::RejectedBatch));
+            let recovering = !pending.is_empty();
             self.verify_live_singles(pending).await?;
-            if rejected || !self.is_json_rpc_batch_supported(chain) {
+            // One clean array is required before widening again. Two consecutive failures
+            // are enough to stop probing this schedule, without poisoning future calls.
+            if rejected
+                || (recovering && previous_recovery)
+                || !self.is_json_rpc_batch_supported(chain)
+            {
                 return self
                     .verify_live_singles(rest.iter().copied().map(|h| (h, Single::Initial)))
                     .await;
             }
             remaining = rest;
-            width = BATCH_SIZE * BATCH_WINDOW;
+            previous_recovery = recovering;
+            width = if recovering {
+                SINGLE_WINDOW
+            } else {
+                BATCH_SIZE * BATCH_WINDOW
+            };
         }
         Ok(())
     }
@@ -117,35 +129,28 @@ impl ErpcClient {
     ) -> Result<(), RpcError> {
         let mut singles = stream::iter(pending)
             .map(|(header, retry)| async move {
-                let attempt = match retry {
-                    Single::Initial => return self.verify_header_canonical(&header).await,
-                    Single::RejectedBatch => 0,
-                    // A transient failure has already consumed attempt zero. Never replay
-                    // the whole batch or give each item a fresh retry budget.
-                    Single::Retry(kind) => {
-                        let delay = self.transient_retry_delay(kind, 0);
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                        1
+                if matches!(retry, Single::Initial) {
+                    return self.verify_header_canonical(&header).await;
+                }
+                if let Single::Retry(kind) = retry {
+                    let delay = self.transient_retry_delay(kind, 0);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
                     }
-                };
-                let chain = header.chain;
-                let client = self.uncached_client_for(chain)?;
+                }
                 let block = BlockNumberOrTag::Number(header.block_number);
                 let live: Option<Block> = self
-                    .request_with_client_and_permit(
-                        &client,
-                        chain,
+                    .request_with_permit(
+                        header.chain,
                         METHOD,
                         (block, false),
-                        PermitTier::Standard,
-                        attempt,
+                        PermitTier::LiveBatchRecovery,
                     )
                     .await?;
                 self.check_live_block(&header, live).await
             })
-            .buffer_unordered(SINGLE_WINDOW);
+            // Keep error precedence and avoid admitting more work past a stalled window.
+            .buffered(SINGLE_WINDOW);
         while let Some(result) = singles.next().await {
             result?;
         }
@@ -223,29 +228,27 @@ impl LiveBatch<'_> {
         status: reqwest::StatusCode,
         body: &[u8],
     ) -> Result<Vec<Recovery>, RpcError> {
-        let packet = serde_json::from_slice::<BorrowedResponsePacket<'_>>(body);
-        // Some providers return a JSON-RPC error even on HTTP failure. Keep its semantics.
-        if !status.is_success() && !packet.as_ref().is_ok_and(BorrowedResponsePacket::is_error) {
-            if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-                return Ok(singles(headers, Single::RejectedBatch));
-            }
-            let mode = self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"))?;
-            return Ok(singles(headers, mode));
-        }
-        let packet = packet.map_err(|e| self.failed(e.to_string()))?;
+        // Decode JSON-RPC bodies even on HTTP failure. A retryable status cannot erase
+        // a mismatched header, null, or hard RPC error returned by the node.
+        let status_recovery =
+            || self.recover(RpcFailureLayer::Transport, format!("HTTP error {status}"));
+        let packet = match serde_json::from_slice::<BorrowedResponsePacket<'_>>(body) {
+            Ok(packet) => packet,
+            Err(_) if !status.is_success() => return Ok(singles(headers, status_recovery()?)),
+            Err(err) => return Err(self.failed(err.to_string())),
+        };
         let mut replies = match packet {
             BorrowedResponsePacket::Single(reply) => {
                 if let ResponsePayload::Failure(error) = reply.payload {
-                    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
-                        || super::is_batch_payload_limit(&error.message)
-                    {
+                    let detail = self.checked_protocol_detail(&error)?;
+                    if super::is_batch_payload_limit(&error.message) {
                         return Ok(singles(headers, Single::RejectedBatch));
                     }
                     if matches!(error.code, -32600 | -32601) {
                         self.client.disable_json_rpc_batch(self.chain);
                         return Ok(singles(headers, Single::RejectedBatch));
                     }
-                    let mode = self.recover(RpcFailureLayer::Protocol, error.to_string())?;
+                    let mode = self.recover(RpcFailureLayer::Protocol, detail)?;
                     return Ok(singles(headers, mode));
                 }
                 return Err(self.failed("expected an array of live headers"));
@@ -270,12 +273,32 @@ impl LiveBatch<'_> {
                     self.client.check_live_block(header, block).await?;
                 }
                 ResponsePayload::Failure(error) => {
-                    let mode = self.recover(RpcFailureLayer::Protocol, error.to_string())?;
+                    let detail = self.checked_protocol_detail(&error)?;
+                    let mode = self.recover(RpcFailureLayer::Protocol, detail)?;
                     pending.push((*header, mode));
                 }
             }
         }
+        if !status.is_success() {
+            // A complete mixed envelope identifies exactly which slots failed. Retry the
+            // entire POST as singles only if the HTTP failure has no per-item explanation.
+            let mode = status_recovery()?;
+            if pending.is_empty() {
+                return Ok(singles(headers, mode));
+            }
+        }
         Ok(pending)
+    }
+
+    fn checked_protocol_detail(
+        &self,
+        error: &alloy_json_rpc::BorrowedErrorPayload<'_>,
+    ) -> Result<String, RpcError> {
+        let detail = error.to_string();
+        if is_terminal_read_failure(&detail.to_ascii_lowercase()) {
+            return Err(self.failed(detail));
+        }
+        Ok(detail)
     }
 
     fn recover(&self, layer: RpcFailureLayer, detail: String) -> Result<Single, RpcError> {
