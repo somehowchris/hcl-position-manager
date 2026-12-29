@@ -2064,6 +2064,178 @@ fn all_seed_bytecode_targets_verified(
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BytecodeSafetyCheck {
+    Empty,
+    Eip7702Delegated,
+    SelfDestruct,
+    Clean(B256),
+}
+
+const PARALLEL_BYTECODE_MIN_UNIQUE: usize = 8;
+const PARALLEL_BYTECODE_MIN_BYTES: usize = 64 * 1024;
+const MAX_BYTECODE_WORKERS: usize = 8;
+
+fn check_single_bytecode_safety(code: &[u8]) -> BytecodeSafetyCheck {
+    if code.is_empty() {
+        return BytecodeSafetyCheck::Empty;
+    }
+    if extract_eip7702_delegate(code).is_some() {
+        return BytecodeSafetyCheck::Eip7702Delegated;
+    }
+    if scan_evm_bytecode_for_selfdestruct(code) {
+        return BytecodeSafetyCheck::SelfDestruct;
+    }
+    BytecodeSafetyCheck::Clean(keccak256(code))
+}
+
+type FetchedBytecodeChecks = (
+    Vec<(Address, BytecodeSafetyCheck)>,
+    HashMap<Address, BytecodeSafetyCheck>,
+);
+
+fn evaluate_unique_bytecodes_parallel(unique_codes: &[Bytes]) -> Option<Vec<BytecodeSafetyCheck>> {
+    static CACHED_CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cpus = *CACHED_CPUS.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    let workers = cpus.clamp(1, MAX_BYTECODE_WORKERS).min(unique_codes.len());
+    if workers <= 1 {
+        return Some(
+            unique_codes
+                .iter()
+                .map(|code| check_single_bytecode_safety(code.as_ref()))
+                .collect(),
+        );
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let run_worker = || -> Vec<(usize, BytecodeSafetyCheck)> {
+        let mut local = Vec::new();
+        loop {
+            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(code) = unique_codes.get(idx) else {
+                break;
+            };
+            local.push((idx, check_single_bytecode_safety(code.as_ref())));
+        }
+        local
+    };
+
+    let worker_results: Option<Vec<Vec<(usize, BytecodeSafetyCheck)>>> =
+        std::thread::scope(|scope| {
+            let spawn_count = workers.saturating_sub(1);
+            let mut handles = Vec::with_capacity(spawn_count);
+            for _ in 0..spawn_count {
+                handles.push(scope.spawn(run_worker));
+            }
+            let mut all = Vec::with_capacity(workers);
+            all.push(run_worker());
+            for handle in handles {
+                let Ok(local) = handle.join() else {
+                    return None;
+                };
+                all.push(local);
+            }
+            Some(all)
+        });
+
+    let worker_results = worker_results?;
+    let mut out = vec![BytecodeSafetyCheck::Empty; unique_codes.len()];
+    for local in worker_results {
+        for (idx, check) in local {
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = check;
+            }
+        }
+    }
+    Some(out)
+}
+
+async fn evaluate_fetched_bytecodes_dedup_parallel(
+    fetched_codes: BTreeMap<Address, Bytes>,
+    impl_codes: BTreeMap<Address, Bytes>,
+) -> Result<FetchedBytecodeChecks, IndexerError> {
+    use core::hash::BuildHasher;
+
+    let total_entries = impl_codes.len().saturating_add(fetched_codes.len());
+    let mut unique_codes: Vec<Bytes> = Vec::new();
+    let hasher = hashbrown::DefaultHashBuilder::default();
+    let mut unique_table: hashbrown::HashTable<usize> =
+        hashbrown::HashTable::with_capacity(total_entries.min(256));
+    let mut total_unique_bytes: usize = 0;
+
+    let mut intern = |code: Bytes| -> Option<usize> {
+        if code.is_empty() {
+            return None;
+        }
+        let h = hasher.hash_one(code.as_ref());
+        if let Some(&existing) = unique_table.find(h, |&idx| {
+            unique_codes
+                .get(idx)
+                .is_some_and(|existing_code| existing_code.as_ref() == code.as_ref())
+        }) {
+            return Some(existing);
+        }
+        let new_idx = unique_codes.len();
+        total_unique_bytes = total_unique_bytes.saturating_add(code.len());
+        unique_codes.push(code);
+        unique_table.insert_unique(h, new_idx, |&idx| {
+            unique_codes
+                .get(idx)
+                .map_or(0, |c| hasher.hash_one(c.as_ref()))
+        });
+        Some(new_idx)
+    };
+
+    let mut impl_indices: Vec<(Address, Option<usize>)> = Vec::with_capacity(impl_codes.len());
+    for (addr, code) in impl_codes {
+        impl_indices.push((addr, intern(code)));
+    }
+
+    let mut fetched_indices: Vec<(Address, Option<usize>)> =
+        Vec::with_capacity(fetched_codes.len());
+    for (addr, code) in fetched_codes {
+        fetched_indices.push((addr, intern(code)));
+    }
+    drop(unique_table);
+
+    let unique_results = if unique_codes.len() >= PARALLEL_BYTECODE_MIN_UNIQUE
+        && total_unique_bytes >= PARALLEL_BYTECODE_MIN_BYTES
+    {
+        tokio::task::spawn_blocking(move || evaluate_unique_bytecodes_parallel(&unique_codes))
+            .await
+            .map_err(|_| {
+                IndexerError::InvalidInput(Cow::Borrowed("bytecode verification worker failed"))
+            })?
+            .ok_or(IndexerError::InvalidInput(Cow::Borrowed(
+                "bytecode verification worker panicked",
+            )))?
+    } else {
+        unique_codes
+            .iter()
+            .map(|code| check_single_bytecode_safety(code.as_ref()))
+            .collect()
+    };
+
+    let resolve = |opt_idx: Option<usize>| -> BytecodeSafetyCheck {
+        opt_idx
+            .and_then(|idx| unique_results.get(idx).copied())
+            .unwrap_or(BytecodeSafetyCheck::Empty)
+    };
+
+    let impl_results: Vec<(Address, BytecodeSafetyCheck)> = impl_indices
+        .into_iter()
+        .map(|(addr, opt_idx)| (addr, resolve(opt_idx)))
+        .collect();
+    let mut fetched_results: HashMap<Address, BytecodeSafetyCheck> =
+        HashMap::with_capacity(fetched_indices.len());
+    for (addr, opt_idx) in fetched_indices {
+        fetched_results.insert(addr, resolve(opt_idx));
+    }
+    Ok((impl_results, fetched_results))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "verifies batched eth_getCode, EIP-1167 clone dedup, persistent IndexerStore codehash cache, SELFDESTRUCT, EIP-7702, and registry/seed parity"
@@ -2167,14 +2339,13 @@ async fn verify_pool_bytecodes(
             .await?
     };
 
+    let (impl_results, fetched_results) =
+        evaluate_fetched_bytecodes_dedup_parallel(fetched_codes, impl_codes).await?;
+
     let mut verified_impls: BTreeMap<Address, B256> = BTreeMap::new();
     let mut newly_persisted: Vec<(Address, PersistedCodehashRecord)> = Vec::new();
-    for (&impl_addr, code) in &impl_codes {
-        if !code.is_empty()
-            && extract_eip7702_delegate(code).is_none()
-            && !scan_evm_bytecode_for_selfdestruct(code)
-        {
-            let h = keccak256(code);
+    for (impl_addr, check) in impl_results {
+        if let BytecodeSafetyCheck::Clean(h) = check {
             verified_impls.insert(impl_addr, h);
             newly_persisted.push((
                 impl_addr,
@@ -2202,44 +2373,43 @@ async fn verify_pool_bytecodes(
         {
             rec.codehash.to_b256()
         } else {
-            let Some(code) = fetched_codes.get(&addr) else {
-                rejected.push(refuse(
-                    None,
-                    Cow::Borrowed("empty runtime bytecode at pinned block"),
-                ));
-                continue;
+            let h = match fetched_results
+                .get(&addr)
+                .copied()
+                .unwrap_or(BytecodeSafetyCheck::Empty)
+            {
+                BytecodeSafetyCheck::Empty => {
+                    rejected.push(refuse(
+                        None,
+                        Cow::Borrowed("empty runtime bytecode at pinned block"),
+                    ));
+                    continue;
+                }
+                BytecodeSafetyCheck::Eip7702Delegated => {
+                    rejected.push(refuse(
+                        Some(DiagCode::E3034),
+                        Cow::Borrowed("E3034 unexpected EIP-7702 delegated EOA bytecode"),
+                    ));
+                    continue;
+                }
+                BytecodeSafetyCheck::SelfDestruct => {
+                    rejected.push(refuse(
+                        Some(DiagCode::E3033),
+                        Cow::Borrowed("E3033 metamorphic SELFDESTRUCT opcode in bytecode"),
+                    ));
+                    continue;
+                }
+                BytecodeSafetyCheck::Clean(h) => h,
             };
-            if code.is_empty() {
-                rejected.push(refuse(
-                    None,
-                    Cow::Borrowed("empty runtime bytecode at pinned block"),
-                ));
-                continue;
-            }
-            if extract_eip7702_delegate(code).is_some() {
-                rejected.push(refuse(
-                    Some(DiagCode::E3034),
-                    Cow::Borrowed("E3034 unexpected EIP-7702 delegated EOA bytecode"),
-                ));
-                continue;
-            }
-            if scan_evm_bytecode_for_selfdestruct(code) {
-                rejected.push(refuse(
-                    Some(DiagCode::E3033),
-                    Cow::Borrowed("E3033 metamorphic SELFDESTRUCT opcode in bytecode"),
-                ));
-                continue;
-            }
             if let Some(&impl_addr) = proxy_impl_by_target.get(&addr) {
                 let impl_safe = verified_impls.contains_key(&impl_addr)
                     || cached_records.get(&impl_addr).is_some_and(|r| {
                         (r.safety_flags & PersistedCodehashRecord::SAFETY_VERIFIED_CLEAN) != 0
                     })
-                    || fetched_codes.get(&impl_addr).is_some_and(|ic| {
-                        !ic.is_empty()
-                            && extract_eip7702_delegate(ic).is_none()
-                            && !scan_evm_bytecode_for_selfdestruct(ic)
-                    });
+                    || matches!(
+                        fetched_results.get(&impl_addr),
+                        Some(BytecodeSafetyCheck::Clean(_))
+                    );
                 if !impl_safe {
                     rejected.push(refuse(
                         Some(DiagCode::E3033),
@@ -2250,7 +2420,6 @@ async fn verify_pool_bytecodes(
                     continue;
                 }
             }
-            let h = keccak256(code);
             newly_persisted.push((
                 addr,
                 PersistedCodehashRecord {
@@ -12218,5 +12387,79 @@ mod tests {
             decode_bin_reserves(BinFlavor::MaverickV1V2, &mav_raw),
             Some((777u128, 888u128))
         );
+    }
+
+    #[tokio::test]
+    async fn dedup_parallel_bytecode_verification_matches_sequential_across_all_classes() {
+        let mk_addr = |n: u32| -> Address {
+            let mut b = [0u8; 20];
+            if let Some(tail) = b.get_mut(16..20) {
+                tail.copy_from_slice(&n.to_be_bytes());
+            }
+            Address::from(b)
+        };
+        let mk_clean_code = |seed: u8, len: usize| -> Bytes {
+            // Valid PUSH1 + STOP sequence with varying trailing metadata bytes (no SELFDESTRUCT).
+            let mut raw = vec![0x60u8; len];
+            for i in (1..len).step_by(2) {
+                if let Some(byte) = raw.get_mut(i) {
+                    *byte = seed.wrapping_add(u8::try_from(i & 0x7F).unwrap_or(0));
+                }
+            }
+            if let Some(last) = raw.last_mut() {
+                *last = 0x00;
+            }
+            Bytes::from(raw)
+        };
+
+        let mut fetched_codes: BTreeMap<Address, Bytes> = BTreeMap::new();
+        let mut impl_codes: BTreeMap<Address, Bytes> = BTreeMap::new();
+        let shared_v2 = mk_clean_code(0x11, 4_096);
+        let mut eip7702 = vec![0xEF, 0x01, 0x00];
+        eip7702.extend_from_slice(mk_addr(999).as_slice());
+        let eip7702 = Bytes::from(eip7702);
+        let selfdestruct_code = Bytes::from(vec![0x60, 0x00, 0xFF]);
+
+        // Duplicate clean factory bytecodes + distinct large bytecodes + empty + EIP-7702 + SELFDESTRUCT.
+        for i in 0u32..120 {
+            fetched_codes.insert(mk_addr(i), shared_v2.clone());
+        }
+        for i in 120u32..144 {
+            fetched_codes.insert(
+                mk_addr(i),
+                mk_clean_code(u8::try_from(i & 0xFF).unwrap_or(0), 8_192),
+            );
+        }
+        fetched_codes.insert(mk_addr(200), Bytes::new());
+        fetched_codes.insert(mk_addr(201), eip7702.clone());
+        fetched_codes.insert(mk_addr(202), selfdestruct_code.clone());
+        impl_codes.insert(mk_addr(300), shared_v2.clone());
+        impl_codes.insert(mk_addr(301), mk_clean_code(0x77, 12_288));
+        impl_codes.insert(mk_addr(302), selfdestruct_code);
+        impl_codes.insert(mk_addr(303), eip7702);
+        impl_codes.insert(mk_addr(304), Bytes::new());
+
+        let (impl_got, fetched_got) = super::evaluate_fetched_bytecodes_dedup_parallel(
+            fetched_codes.clone(),
+            impl_codes.clone(),
+        )
+        .await
+        .expect("dedup parallel bytecode verification must succeed");
+
+        let impl_want: Vec<(Address, super::BytecodeSafetyCheck)> = impl_codes
+            .iter()
+            .map(|(&addr, code)| (addr, super::check_single_bytecode_safety(code.as_ref())))
+            .collect();
+        assert_eq!(impl_got, impl_want, "impl bytecode check mismatch");
+
+        assert_eq!(fetched_got.len(), fetched_codes.len());
+        for (&addr, code) in &fetched_codes {
+            let want = super::check_single_bytecode_safety(code.as_ref());
+            assert_eq!(
+                fetched_got.get(&addr).copied(),
+                Some(want),
+                "fetched bytecode check mismatch for {addr}"
+            );
+        }
     }
 }
