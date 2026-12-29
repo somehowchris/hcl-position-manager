@@ -1513,7 +1513,8 @@ mod tests {
             (
                 "\t# 🐱\r\n\t\t  decimals = ",
                 "missing",
-                " # e\u{301}\r\n\t# π",
+                // Keep the combining acute accent separate from the preceding e.
+                " # é\r\n\t# π",
             ),
             ("\n\n\n\n\n\n\n\t\t\n\t", "x", "\n\t# €\n"),
         ] {
