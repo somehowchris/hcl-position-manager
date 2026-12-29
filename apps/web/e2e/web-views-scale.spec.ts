@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Route } from "@playwright/test";
 import {
   buildFleetPositionsFixture,
   buildHistoricalAnalyzeFixture,
@@ -189,16 +189,20 @@ test("History uses a single hit rect, batched gap strip, and virtualized lots fo
 });
 
 for (const route of ["/rails", "/positions"] as const) {
-  test(`${route} shows the trailing snapshot despite a stalled first read across 24 SSE frames`, async ({ page }) => {
+  test(`${route} catches up after a burst and keeps updating under sustained SSE traffic`, async ({ page }) => {
     const rails = route === "/rails";
     const topics = rails ? ["plan.created", "simulation.completed"] : ["portfolio.updated"];
-    const updated = rails ? buildReviewLatestFixture("clean") : buildStrataPositionsFixture();
-    if (rails) {
-      const plan = updated.plan as { dag: { nodes: JsonRecord[] } };
-      plan.dag.nodes[2]!.label = "Updated bridge";
-    } else {
-      const portfolio = updated.portfolio as { positions: JsonRecord[] };
-      portfolio.positions[1]!.label = "Updated collateral";
+    function snapshot(label: string, planId?: string) {
+      const json = rails ? buildReviewLatestFixture("clean") : buildStrataPositionsFixture();
+      if (rails) {
+        const plan = json.plan as { plan_id: string; dag: { nodes: JsonRecord[] } };
+        if (planId) plan.plan_id = planId;
+        plan.dag.nodes[2]!.label = label;
+      } else {
+        const portfolio = json.portfolio as { positions: JsonRecord[] };
+        portfolio.positions[1]!.label = label;
+      }
+      return json;
     }
 
     await page.clock.install({ time: new Date(FROZEN_ISO) });
@@ -218,35 +222,54 @@ for (const route of ["/rails", "/positions"] as const) {
     await page.goto(route, { waitUntil: "domcontentloaded" });
     const content = rails ? page.locator("#rail-selected-step") : page.getByTestId("strata-treegrid");
     await expect(content).toContainText(rails ? "Across v3" : "Aave v3");
+    const zoom = page.getByTestId("rail-zoom-readout");
     if (rails) {
       await page.getByTestId("rail-reset-view").click();
-      await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+      await expect(zoom).toHaveText("100%");
     }
     await page.clock.pauseAt(new Date(Date.parse(FROZEN_ISO) + 60_000));
 
-    let requests = 0;
+    const reads: Route[] = [];
     const path = rails ? "review/latest" : "positions";
-    await page.route(`**/api/hpm/v1/${path}`, async (request) => {
-      requests++;
-      if (requests === 1) return; // Hold until the client aborts.
-      await request.fulfill({ json: updated });
-    });
+    await page.route(`**/api/hpm/v1/${path}`, (read) => { reads.push(read); });
+    async function sendFrames(count: number, interval: number) {
+      for (let i = 0; i < count; i++) {
+        await page.evaluate(() => window.dispatchEvent(new Event("burst")));
+        await page.clock.runFor(interval);
+      }
+    }
+    async function finish(count: number, label: string, planId?: string) {
+      await expect.poll(() => reads.length).toBe(count);
+      await reads[count - 1]!.fulfill({ json: snapshot(label, planId) });
+      await expect(content).toContainText(label);
+    }
+
     const aborted = page.waitForEvent("requestfailed", (request) =>
       request.url().endsWith(`/api/hpm/v1/${path}`),
     );
-    for (let i = 0; i < 24; i++) {
-      await page.evaluate(() => window.dispatchEvent(new Event("burst")));
-      await page.clock.runFor(20);
-    }
+    await sendFrames(24, 20);
     await aborted;
     await expect(content).toContainText(rails ? "Across v3" : "Aave v3");
     await page.clock.runFor(100);
-    await expect(content).toContainText(rails ? "Updated bridge" : "Updated collateral");
+    await finish(2, "After burst");
+
+    // At 10 Hz the stream outpaces the API. Let a live read finish while
+    // newer events are queued, then require a read started after the last one.
+    await sendFrames(13, 100);
+    await finish(4, "During stream");
+    await page.clock.runFor(20);
+    await finish(5, "Caught up");
+    await page.clock.runFor(1000);
+    expect(reads).toHaveLength(5);
     if (rails) {
-      await page.clock.runFor(32);
-      await expect(page.getByTestId("rail-zoom-readout")).toHaveText("100%");
+      // A snapshot of the same plan must not reset a user's camera. A
+      // different plan should still get its initial fit, even at equal size.
+      await expect(zoom).toHaveText("100%");
+      await sendFrames(1, 100);
+      await finish(6, "Different plan", "0x" + "a".repeat(64));
+      await page.clock.runFor(100);
+      await expect(zoom).not.toHaveText("100%");
     }
-    expect(requests).toBe(2);
   });
 }
 

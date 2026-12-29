@@ -41,7 +41,7 @@ import {
   reconcileInitialPortfolio,
   subscribePortfolioInvalidation,
 } from "@/lib/api/workbenchCache";
-import { useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
+import { type CanDisplay, useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
 import type { ApiResult, PortfolioData, StrataNodeData } from "@/lib/api/types";
 import { RISK_THRESHOLDS } from "@/lib/domain/riskThresholds";
 import { formatBps, formatDecimalString, formatInteger } from "@/lib/format/amount";
@@ -251,9 +251,9 @@ export function StrataView({ initialResult }: StrataViewProps) {
     serverCoarsePointerSnapshot,
   );
 
-  const read = useCallback(async (signal: AbortSignal, isCurrent: () => boolean) => {
+  const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay) => {
     const fresh = await fetchPortfolioCached(() => fetchPortfolioPositions(signal));
-    if (!isCurrent()) return;
+    if (!canDisplay(fresh)) return;
     setResult(fresh);
     if (fresh.ok) {
       if (!hasInitializedTreeRef.current && fresh.data.strataTree.length > 0) {

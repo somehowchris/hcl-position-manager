@@ -29,7 +29,7 @@ import {
   reconcileInitialLatestReview,
   subscribeReviewInvalidation,
 } from "@/lib/api/workbenchCache";
-import { useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
+import { type CanDisplay, useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
 import { advanceClock, clockSample } from "@/lib/domain/certificate";
 import {
   assetLabelFromId,
@@ -2424,11 +2424,11 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     if (viewMode === "steps") cancelGesture();
   }, [viewMode, cancelGesture]);
 
-  const read = useCallback(async (signal: AbortSignal, isCurrent: () => boolean, version: number) => {
+  const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay, version: number) => {
     const start = clockSample();
     const fresh = await fetchLatestReview(signal);
-    if (!isCurrent()) return;
-    if (fresh.ok && fresh.source === "live") {
+    if (!canDisplay(fresh)) return;
+    if (fresh.ok && fresh.source === "live" && version === getReviewCacheVersion()) {
       const now = clockSample();
       const rev = fresh.data.review;
       const key = rev

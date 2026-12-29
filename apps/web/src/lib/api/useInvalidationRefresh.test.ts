@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import type { ApiResult, DataSourceKind } from "./types";
 import { createInvalidationRefresh } from "./useInvalidationRefresh";
 
 function setup(t: TestContext) {
@@ -8,13 +9,28 @@ function setup(t: TestContext) {
   t.mock.method(performance, "now", () => now);
   let version = 0;
   const applied: string[] = [];
-  const reads: { version: number; signal: AbortSignal; finish: (payload: string) => void }[] = [];
+  const reads: {
+    version: number;
+    signal: AbortSignal;
+    finish: (payload: string | null, source?: DataSourceKind) => Promise<void>;
+  }[] = [];
   const scheduler = createInvalidationRefresh(
     () => version,
-    async (signal, isCurrent, version) => {
+    async (signal, canDisplay, version) => {
       // Deliberately ignore abort so obsolete responses can arrive out of order.
-      const data = await new Promise<string>((finish) => reads.push({ version, signal, finish }));
-      if (isCurrent()) applied.push(data);
+      const result = await new Promise<ApiResult<string>>((resolve) => {
+        reads.push({
+          version,
+          signal,
+          async finish(payload, source = "live") {
+            resolve(payload === null
+              ? { ok: false, status: 503, offline: true, code: "offline", title: "", detail: "" }
+              : { ok: true, source, data: payload });
+            await new Promise<void>((done) => setImmediate(done));
+          },
+        });
+      });
+      if (canDisplay(result)) applied.push(result.ok ? result.data : "offline");
     },
   );
   return {
@@ -27,7 +43,12 @@ function setup(t: TestContext) {
     },
     disconnect() {
       version++;
-      scheduler.disconnect();
+      scheduler.connectionChanged();
+    },
+    reconnect() {
+      version++;
+      scheduler.invalidate(); // The cache notifies before the view's reconnect listener.
+      scheduler.connectionChanged();
     },
     tick(ms: number) {
       now += ms;
@@ -47,10 +68,8 @@ test("paired topics across 24 frames supersede a stalled read with one fresh tra
   assert.equal(s.reads[0]!.signal.aborted, true);
   s.tick(75);
   assert.deepEqual(s.reads.map((r) => r.version), [2, 48]);
-  s.reads[1]!.finish("latest");
-  await Promise.resolve();
-  s.reads[0]!.finish("stale");
-  await Promise.resolve();
+  await s.reads[1]!.finish("latest");
+  await s.reads[0]!.finish("stale");
   assert.deepEqual(s.applied, ["latest"]);
 });
 
@@ -58,20 +77,17 @@ test("a fast response cannot satisfy a later event, even during a continuous bur
   const s = setup(t);
   s.event();
   s.tick(0);
-  s.reads[0]!.finish("first");
-  await Promise.resolve();
+  await s.reads[0]!.finish("first");
   for (let i = 0; i < 15; i++) {
     s.event();
     s.tick(50);
   }
   assert.deepEqual(s.reads.map((r) => r.version), [1, 16]);
   s.event();
-  s.reads[1]!.finish("offline");
-  await Promise.resolve();
+  await s.reads[1]!.finish(null);
   assert.deepEqual(s.applied, ["first"]);
   s.tick(75);
-  s.reads[2]!.finish("latest");
-  await Promise.resolve();
+  await s.reads[2]!.finish("latest");
   assert.deepEqual(s.applied, ["first", "latest"]);
 });
 
@@ -82,9 +98,9 @@ test("manual retry replaces queued work and supersedes even a same-version read"
   const retry = s.refresh();
   s.tick(1000);
   assert.equal(s.reads.length, 2);
-  s.reads[0]!.finish("stale");
+  await s.reads[0]!.finish("stale");
   await previous;
-  s.reads[1]!.finish("retry");
+  await s.reads[1]!.finish("retry");
   await retry;
   assert.deepEqual(s.applied, ["retry"]);
 });
@@ -93,19 +109,16 @@ test("disconnect replaces an interrupted load once without waiting for reconnect
   const s = setup(t);
   const mount = s.refresh();
   s.disconnect();
-  s.reads[0]!.finish("stale");
+  await s.reads[0]!.finish("stale");
   await mount;
   s.tick(75);
-  s.reads[1]!.finish("while down");
-  await Promise.resolve();
-  await Promise.resolve();
+  await s.reads[1]!.finish("while down");
   s.disconnect();
   s.tick(1000);
   assert.equal(s.reads.length, 2);
-  s.event(); // reconnect
+  s.reconnect();
   s.tick(0);
-  s.reads[2]!.finish("reconnected");
-  await Promise.resolve();
+  await s.reads[2]!.finish("reconnected");
   assert.deepEqual(s.applied, ["while down", "reconnected"]);
 });
 
@@ -115,13 +128,120 @@ test("cleanup drops timers and detaches from a shared read across StrictMode eff
   s.reset();
   assert.equal(s.reads[0]!.signal.aborted, false);
   const replay = s.refresh();
-  s.reads[0]!.finish("detached");
+  await s.reads[0]!.finish("detached");
   await mount;
   s.event();
   s.reset();
   s.tick(1000);
-  s.reads[1]!.finish("unmounted");
+  await s.reads[1]!.finish("unmounted");
   await replay;
   assert.equal(s.reads.length, 2);
   assert.deepEqual(s.applied, []);
+});
+
+test("slow reads progress during sustained invalidations, then catch up to the final generation", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(100);
+  s.event(); // Cancel the original read once.
+  s.tick(100);
+  for (let i = 0; i < 9; i++) {
+    s.event();
+    s.tick(100);
+  }
+  assert.equal(s.reads.length, 2);
+  assert.equal(s.reads[1]!.signal.aborted, false);
+  await s.reads[1]!.finish("progress");
+  assert.deepEqual(s.applied, ["progress"]);
+  s.tick(0);
+  assert.equal(s.reads[2]!.version, 11);
+  s.event();
+  await s.reads[2]!.finish(null); // A dropped interim response must not flash offline.
+  s.tick(0);
+  s.event();
+  await s.reads[3]!.finish("demo", "demo");
+  assert.deepEqual(s.applied, ["progress"]);
+  s.tick(0);
+  assert.equal(s.reads[4]!.version, 13);
+  await s.reads[4]!.finish("final");
+  await s.reads[0]!.finish("late");
+  assert.deepEqual(s.applied, ["progress", "final"]);
+});
+
+test("a quiet stream replaces a hung follow-up, backing off if replacements are also slow", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(100);
+  s.event();
+  s.tick(100);
+  s.event();
+  s.tick(750);
+  assert.equal(s.reads[1]!.signal.aborted, true);
+  s.event();
+  s.tick(900);
+  assert.equal(s.reads[2]!.signal.aborted, false);
+  await s.reads[2]!.finish("progress");
+  s.tick(0);
+  await s.reads[3]!.finish("final");
+  await s.reads[1]!.finish("obsolete");
+  assert.deepEqual(s.applied, ["progress", "final"]);
+});
+
+test("disconnect and reconnect supersede even a protected read without losing the next event", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(100);
+  s.event();
+  s.tick(800);
+  s.event();
+  s.disconnect();
+  s.tick(0);
+  assert.equal(s.reads[1]!.signal.aborted, true);
+  s.reconnect();
+  s.event(); // Another topic delivered before the reconnect read starts.
+  s.tick(0);
+  assert.equal(s.reads[2]!.signal.aborted, true);
+  assert.equal(s.reads[3]!.version, 6);
+  await s.reads[2]!.finish(null);
+  await s.reads[3]!.finish("fresh");
+  await s.reads[1]!.finish("late");
+  s.tick(1000);
+  assert.equal(s.reads.length, 4);
+  assert.deepEqual(s.applied, ["fresh"]);
+});
+
+test("a short burst never displays an invalidated follow-up and retry preempts the pending read", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(100);
+  s.event();
+  s.tick(100);
+  s.event();
+  await s.reads[1]!.finish("outdated");
+  assert.deepEqual(s.applied, []);
+  const retry = s.refresh();
+  await s.reads[2]!.finish("retry");
+  await retry;
+  s.tick(1000);
+  assert.deepEqual(s.applied, ["retry"]);
+  assert.equal(s.reads.length, 3);
+});
+
+test("continuous events cannot postpone recovery from a hung follow-up past the deadline", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(0);
+  s.tick(100);
+  s.event();
+  s.tick(0);
+  for (let i = 0; i < 100; i++) {
+    s.event();
+    s.tick(100);
+  }
+  assert.equal(s.reads[1]!.signal.aborted, true);
+  assert.equal(s.reads.length, 3);
+  assert.equal(s.reads[2]!.version, 102);
+  await s.reads[2]!.finish("recovered");
+  await s.reads[1]!.finish("late");
+  assert.deepEqual(s.applied, ["recovered"]);
 });
