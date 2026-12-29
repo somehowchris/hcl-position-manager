@@ -1670,24 +1670,18 @@ impl PoolSnapshot {
         let tmp_path: PathBuf =
             parent.join(format!(".{base_name}.tmp.{}.{seq}", std::process::id()));
 
-        let write_result = (|| -> Result<(), std::io::Error> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, path)?;
-            let parent_dir = fs::File::open(parent)?;
-            parent_dir.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
+        // Only own the temporary name between successful creation and rename.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = write_result.and_then(|()| fs::rename(&tmp_path, path)) {
             let _ = fs::remove_file(&tmp_path);
             return Err(PoolStateError::Io(err));
         }
+        fs::File::open(parent)?.sync_all()?;
         Ok(())
     }
 

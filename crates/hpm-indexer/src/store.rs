@@ -6032,15 +6032,15 @@ fn write_versioned_and_latest_files(
     // 1. Write & fsync the writer's private temporary inode BEFORE exposing it at any shared
     //    filename so concurrent writers for the same `(chain, block_hash)` can never replace the
     //    inode before `latest_path` is linked.
-    let write_tmp = (|| -> Result<(), std::io::Error> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_versioned)?;
-        file.write_all(preencoded_bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
+    // A process ID can be reused after a crash. Only clean up names this writer created.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_versioned)?;
+    let write_tmp = file
+        .write_all(preencoded_bytes)
+        .and_then(|()| file.sync_all());
+    drop(file);
     if let Err(err) = write_tmp {
         let _ = fs::remove_file(&tmp_versioned);
         return Err(IndexerError::Io(err));
@@ -6051,7 +6051,9 @@ fn write_versioned_and_latest_files(
     let linked = fs::hard_link(&tmp_versioned, &tmp_latest).is_ok();
     if let Err(err) = fs::rename(&tmp_versioned, versioned_path) {
         let _ = fs::remove_file(&tmp_versioned);
-        let _ = fs::remove_file(&tmp_latest);
+        if linked {
+            let _ = fs::remove_file(&tmp_latest);
+        }
         return Err(IndexerError::Io(err));
     }
     if linked {
@@ -6065,7 +6067,6 @@ fn write_versioned_and_latest_files(
         sync_directory(parent)?;
         return Ok(());
     }
-    let _ = fs::remove_file(&tmp_latest);
     sync_directory(parent)?;
     PoolSnapshot::write_preencoded_rkyv_file(preencoded_bytes, latest_path)?;
     Ok(())

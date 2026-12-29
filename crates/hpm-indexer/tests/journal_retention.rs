@@ -423,6 +423,83 @@ fn rollback_one(store: &IndexerStore, tip: u64) -> Result<JournalGeneration, Poo
     Ok(pin)
 }
 
+#[test]
+fn snapshot_temp_collisions_preserve_unowned_files() {
+    // An isolated process makes both writers' process-local filename sequences deterministic.
+    const CHILD: &str = "HPM_TEST_SNAPSHOT_COLLISIONS";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "snapshot_temp_collisions_preserve_unowned_files",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).unwrap();
+    append(&store, START, START + 1).unwrap();
+    let snapshots = store.snapshot_dir();
+    let pid = std::process::id();
+    let hex = format!("{:x}", hash(START, u64::MAX));
+    let previous = [
+        snapshots.join(format!(".snapshot-chain-8453-gen-1.rkyv.tmp.{pid}.0")),
+        snapshots.join(format!(
+            ".chain-8453-block-{START}-{hex:.16}.rkyv.tmp.{pid}.0"
+        )),
+        snapshots.join(format!(".latest-chain-8453.rkyv.link.{pid}.1")),
+    ];
+    for path in &previous {
+        std::fs::write(path, b"previous run").unwrap();
+    }
+
+    assert!(
+        matches!(rollback_one(&store, START + 1), Err(PoolStateError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    assert!(store.journal().current_generation(CHAIN).unwrap().is_none());
+    assert_eq!(
+        store
+            .journal()
+            .latest_block(CHAIN)
+            .unwrap()
+            .unwrap()
+            .block_number,
+        START + 1
+    );
+    assert_eq!(rollback_one(&store, START + 1).unwrap().generation, 1);
+
+    let publish = || store.publish_snapshot(CHAIN, snapshot_at(START).unwrap());
+    assert!(
+        matches!(publish(), Err(IndexerError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    // The hard-link collision must leave the competing file alone and use the copy fallback.
+    let (active, versioned) = publish().unwrap();
+    let latest =
+        IndexerStore::load_snapshot_file(&snapshots.join("latest-chain-8453.rkyv")).unwrap();
+    assert_eq!(latest.header, active.header);
+    let survivors = previous
+        .iter()
+        .filter(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"previous run"))
+        .count();
+    assert_eq!(survivors, previous.len());
+
+    // A failed versioned rename must clean up only the temporary inode we created.
+    let link = snapshots.join(format!(".latest-chain-8453.rkyv.link.{pid}.2"));
+    std::fs::write(&link, b"previous run").unwrap();
+    std::fs::remove_file(&versioned).unwrap();
+    std::fs::create_dir(versioned).unwrap();
+    assert!(matches!(publish(), Err(IndexerError::Io(_))));
+    assert_eq!(std::fs::read(link).unwrap(), b"previous run");
+    let own = snapshots.join(format!(
+        ".chain-8453-block-{START}-{hex:.16}.rkyv.tmp.{pid}.2"
+    ));
+    assert!(!own.exists());
+}
+
 /// Die with an older latest file on disk and one more generation renamed but uncommitted.
 #[test]
 fn rollback_crash_child() {
@@ -444,7 +521,7 @@ fn rollback_crash_child() {
 }
 
 #[tokio::test]
-async fn rollback_history_keeps_the_pin_and_four_older_files_across_restart() {
+async fn rollback_history_protects_recovery_and_future_files_across_restart() {
     let dir = TempDir::new().unwrap();
     let tip = START + 400;
     let store = pruned_store(dir.path(), tip).unwrap();
@@ -483,19 +560,23 @@ async fn rollback_history_keeps_the_pin_and_four_older_files_across_restart() {
             report.snapshot.header
         );
         assert!(generation(13).is_file());
+        #[cfg(unix)]
         if n == 8 {
             assert!(!generation(1).exists());
             std::fs::create_dir(generation(1)).unwrap();
-            #[cfg(unix)]
             std::os::unix::fs::symlink(generation(13), generation(2)).unwrap();
         }
     }
-    assert!(generation(1).is_dir());
     #[cfg(unix)]
-    assert!(generation(2).is_symlink());
-    for n in 3..=12 {
-        assert_eq!(generation(n).is_file(), n >= 8, "generation {n}");
+    {
+        assert!(generation(1).is_dir());
+        assert!(generation(2).is_symlink());
+        for n in 3..=12 {
+            assert_eq!(generation(n).is_file(), n >= 8, "generation {n}");
+        }
     }
+    #[cfg(not(unix))]
+    assert!((1..=12).all(|n| generation(n).is_file()));
     for name in untouched {
         assert_eq!(std::fs::read(snapshots.join(name)).unwrap(), b"untouched");
     }
@@ -539,6 +620,55 @@ async fn rollback_history_keeps_the_pin_and_four_older_files_across_restart() {
         IndexerStore::load_snapshot_file(&latest).unwrap().header,
         expected.header
     );
+}
+
+#[tokio::test]
+async fn failed_latest_rename_keeps_rollback_history_until_a_successful_publish() {
+    let dir = TempDir::new().unwrap();
+    let tip = START + 400;
+    let store = pruned_store(dir.path(), tip).unwrap();
+    for n in 0..5 {
+        rollback_one(&store, tip - n).unwrap();
+    }
+    drop(store);
+    let store = open(dir.path()).unwrap();
+    let snapshots = store.snapshot_dir().to_owned();
+    let generation = |n: u64| snapshots.join(format!("snapshot-chain-8453-gen-{n}.rkyv"));
+    let latest = snapshots.join("latest-chain-8453.rkyv");
+    let stale = snapshots.join("saved-latest");
+    // Force a real rename failure after the journal has committed generation 6.
+    std::fs::rename(&latest, &stale).unwrap();
+    std::fs::create_dir(&latest).unwrap();
+    let node = forked_node(tip - 6, tip - 6).await.unwrap();
+    let engine = DeltaSyncEngine::new(&node, &store, config(16));
+    assert!(matches!(
+        engine.sync_to_head(CHAIN).await,
+        Err(IndexerError::Io(_) | IndexerError::PoolState(PoolStateError::Io(_)))
+    ));
+    let pin = store.journal().current_generation(CHAIN).unwrap().unwrap();
+    assert_eq!(pin.generation, 6);
+    assert!((1..=6).all(|n| generation(n).is_file()));
+    drop(store);
+
+    std::fs::remove_dir(&latest).unwrap();
+    std::fs::rename(stale, &latest).unwrap();
+    let reopened = open(dir.path()).unwrap();
+    let expected = snapshot_at(tip - 6).unwrap();
+    assert_eq!(
+        reopened.active_snapshot(CHAIN).unwrap().header,
+        expected.header
+    );
+    assert_eq!(
+        IndexerStore::load_snapshot_file(&latest).unwrap().header,
+        expected.header
+    );
+    assert!(generation(1).is_file());
+    let node = forked_node(tip - 7, tip - 7).await.unwrap();
+    let engine = DeltaSyncEngine::new(&node, &reopened, config(16));
+    let _ = engine.sync_to_head(CHAIN).await.unwrap();
+    for n in 1..=7 {
+        assert_eq!(generation(n).is_file(), !cfg!(unix) || n >= 3);
+    }
 }
 
 #[test]
@@ -607,6 +737,7 @@ fn a_replaced_snapshot_directory_invalidates_cleanup_even_if_pins_match() {
         "deleted from the replacement store"
     );
     assert!(original.join(oldest).is_file());
+    #[cfg(unix)]
     assert!(journal.snapshot_cleanup(CHAIN, snapshots).is_err());
 
     std::fs::rename(snapshots, second.snapshot_dir()).unwrap();
@@ -616,7 +747,7 @@ fn a_replaced_snapshot_directory_invalidates_cleanup_even_if_pins_match() {
         fresh.consider(n);
     }
     fresh.prune();
-    assert!(!snapshots.join(oldest).exists());
+    assert_eq!(snapshots.join(oldest).exists(), !cfg!(unix));
     assert!(second.snapshot_dir().join(oldest).is_file());
 }
 
@@ -714,7 +845,7 @@ fn a_busy_writer_or_a_reset_invalidates_generation_cleanup() {
     assert!(reused.is_file(), "the pinned header must match the journal");
     std::fs::rename(moved, &pinned).unwrap();
     scan().prune();
-    assert!(!reused.exists(), "a fresh scan can delete the expired file");
+    assert_eq!(reused.exists(), !cfg!(unix));
     assert!(pinned.is_file());
     drop(store);
     let reopened = open(dir.path()).unwrap();
@@ -756,7 +887,7 @@ async fn each_publication_drains_at_most_four_generations_even_after_restart() {
         for id in 1..=n {
             assert_eq!(
                 generation(id).exists(),
-                id <= backlog || id >= n - 4,
+                !cfg!(unix) || id <= backlog || id >= n - 4,
                 "pass {n}, file {id}"
             );
         }
@@ -804,9 +935,8 @@ fn uncertain_files_are_neither_unlinked_nor_counted_as_retained() {
             .chain_id,
         OTHER_CHAIN.chain_id().0
     );
-    #[cfg(unix)]
     assert!(generation(3).exists());
-    assert!(!generation(1).exists());
+    assert_eq!(generation(1).exists(), !cfg!(unix));
     for n in [4, 5, 6, 8, 9] {
         assert!(generation(n).is_file());
     }

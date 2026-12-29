@@ -168,8 +168,14 @@ impl SnapshotCleanup<'_> {
     }
 
     /// Best-effort cleanup. Skip contention, resets, changed pins and uncertain files.
+    ///
+    /// Rollback deletion requires Unix device, inode and link-count checks. The
+    /// creation-time check used for block-versioned files cannot identify a generation.
     pub fn prune(self) {
-        if self.newest.len() <= KEEP_OLDER || !self.journal.can_prune_snapshots_in(self.directory) {
+        if !cfg!(unix)
+            || self.newest.len() <= KEEP_OLDER
+            || !self.journal.can_prune_snapshots_in(self.directory)
+        {
             return;
         }
         let cid = self.chain.chain_id().0;
