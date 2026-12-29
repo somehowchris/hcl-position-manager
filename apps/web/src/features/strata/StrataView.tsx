@@ -56,6 +56,8 @@ import "./strata.css";
 const VIRTUALIZE_THRESHOLD = 80;
 const COMPACT_STRATA_QUERY = "(width < 48rem)";
 const COARSE_POINTER_QUERY = "(pointer: coarse)";
+// Keep the guides prop stable for memoized roots and their immediate children across toggles.
+const EMPTY_GUIDES: readonly boolean[] = [];
 
 function subscribeCompactStrata(listener: () => void) {
   const media = window.matchMedia(COMPACT_STRATA_QUERY);
@@ -297,11 +299,11 @@ export function StrataView({ initialResult }: StrataViewProps) {
         const isLast = idx === list.length - 1;
         rows.push({ node, posInSet: idx + 1, setSize: list.length, guides, isLast });
         if (node.children.length > 0 && expandedIds.has(node.positionId)) {
-          walk(node.children, depth === 0 ? [] : [...guides, !isLast], depth + 1);
+          walk(node.children, depth === 0 ? EMPTY_GUIDES : [...guides, !isLast], depth + 1);
         }
       });
     };
-    walk(tree, [], 0);
+    walk(tree, EMPTY_GUIDES, 0);
     return rows;
   }, [tree, expandedIds]);
 
@@ -321,10 +323,15 @@ export function StrataView({ initialResult }: StrataViewProps) {
   const selectedRowIndex = selectedNode ? (rowIndexById.get(selectedNode.positionId) ?? -1) : -1;
   const shouldVirtualize = visibleRows.length > VIRTUALIZE_THRESHOLD;
 
+  // TanStack rebuilds all measurements when getItemKey changes, even on selection or scroll.
+  const getItemKey = useCallback(
+    (index: number) => visibleRows[index]?.node.positionId ?? index,
+    [visibleRows],
+  );
   const rowVirtualizer = useVirtualizer({
     count: shouldVirtualize ? visibleRows.length : 0,
     getScrollElement: () => scrollParentRef.current,
-    getItemKey: (index) => visibleRows[index]?.node.positionId ?? index,
+    getItemKey,
     estimateSize: () => (isCompact ? 112 : isCoarse ? 48 : 40),
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range);
