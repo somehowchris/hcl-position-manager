@@ -2851,6 +2851,49 @@ fn portfolio_shortlist_replays_shared_liquidity_independently() {
         5,
         "the bounded shortlist fills on this graph"
     );
+    assert_finalists_replay(&snapshot, &result, demands.len());
+}
+
+#[test]
+fn portfolio_reuses_a_pool_across_a_failure_then_branches_and_reroutes() {
+    let depth = 1_000_000 * WAD;
+    let pools = [
+        cp_pool(PoolKindTag::UniV2, 0, 1, depth, depth),
+        cp_pool(PoolKindTag::UniV2, 1, 2, depth, depth),
+        cp_pool(PoolKindTag::AeroV2, 1, 2, depth, depth),
+    ];
+    let (snapshot, block, [a, b, c, isolated]) =
+        build_cp_snapshot([18; 4], &pools).expect("network");
+    let amount = U256::from(10_000 * WAD);
+    let sell = |src, dst| TokenDemand::simple(src, dst, amount, U256::ZERO);
+    let demands = [
+        sell(a, b),
+        sell(a, isolated),
+        TokenDemand::cover_deficit(b, a, amount, U256::from(5_000 * WAD), U256::ZERO),
+        sell(b, c),
+        sell(c, b),
+    ];
+    let mut request = v2_request(block, a, &demands).expect("request");
+    request.max_hops = 1;
+    let mut router = throttled_router(1);
+    let result = router.route_v2(&snapshot, &request).expect("route");
+    assert_eq!(v2_conservation_breach(&demands, &result), None);
+    assert!(result.trades.get(1).and_then(unroutable).is_some());
+    assert!(result.finalists.len() > 1);
+    assert_finalists_replay(&snapshot, &result, 4);
+
+    request.top_m_candidates = 1;
+    let rerouted = router.route_v2(&snapshot, &request).expect("reroute");
+    let fresh = throttled_router(1)
+        .route_v2(&snapshot, &request)
+        .expect("fresh");
+    assert_eq!(v2_fingerprint(&rerouted), v2_fingerprint(&fresh));
+    assert_eq!(rerouted.finalists, fresh.finalists);
+    assert_eq!(rerouted.finalists.len(), 1);
+    assert_finalists_replay(&snapshot, &rerouted, 4);
+}
+
+fn assert_finalists_replay(snapshot: &PoolSnapshot, result: &RoutingResultV2, routed_count: usize) {
     for (i, finalist) in result.finalists.iter().enumerate() {
         assert_eq!(
             usize::from(finalist.rank),
@@ -2865,25 +2908,29 @@ fn portfolio_shortlist_replays_shared_liquidity_independently() {
                 .all(|other| other.candidate_id != finalist.candidate_id),
             "unique execution IDs"
         );
-        assert_eq!(finalist.trades.len(), demands.len(), "complete portfolio");
+        assert_eq!(finalist.trades.len(), routed_count, "complete portfolio");
         let mut working = snapshot.clone();
         for leg in finalist.trades.iter().flat_map(|trade| &trade.legs) {
             let address = |asset: AssetId| match asset.kind {
                 hpm_domain::AssetKind::Native => Address::ZERO,
                 hpm_domain::AssetKind::Erc20(address) => address,
             };
-            let input = working.token_id(address(leg.token_in)).expect("input");
-            let output = working.token_id(address(leg.token_out)).expect("output");
-            let replay = hpm_protocols::math::apply_pool_swap(
-                &mut working,
-                leg.pool_id,
-                input,
-                output,
-                leg.amount_in,
-            )
-            .expect("executable leg");
+            let replay = working
+                .token_id(address(leg.token_in))
+                .zip(working.token_id(address(leg.token_out)))
+                .and_then(|(input, output)| {
+                    hpm_protocols::math::apply_pool_swap(
+                        &mut working,
+                        leg.pool_id,
+                        input,
+                        output,
+                        leg.amount_in,
+                    )
+                    .ok()
+                });
             assert_eq!(
-                replay.amount_out, leg.expected_amount_out,
+                replay.map(|quote| quote.amount_out),
+                Some(leg.expected_amount_out),
                 "each branch commits its own earlier trades"
             );
         }

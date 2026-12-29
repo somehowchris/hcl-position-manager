@@ -263,6 +263,8 @@ impl RoutingScratchpad {
         Arc::clone(cached)
     }
 
+    /// Install the complete set of live score overrides for the next prefix evaluation,
+    /// including any linked pools. Extraction can then skip rediscovering them from the view.
     pub(crate) fn set_shared_graph_overlay(
         &mut self,
         working_snapshot: &PoolSnapshot,
@@ -2120,15 +2122,15 @@ fn extract_candidate_subgraph_with_pricer<'s>(
         mutated_pools.extend_from_slice(&ov.mutated_pools);
         Arc::clone(&ov.graph)
     } else {
+        if let Some(overlay) = view.overlay() {
+            overlay.for_each_touched_pool(|pid| {
+                if !mutated_pools.iter().any(|&(existing, _)| existing == pid) {
+                    mutated_pools.push((pid, normalized_pool_score_in_view(view, pid)));
+                }
+            });
+        }
         scratch.ensure_graph_index(snapshot)
     };
-    if let Some(overlay) = view.overlay() {
-        overlay.for_each_touched_pool(|pid| {
-            if !mutated_pools.iter().any(|&(existing, _)| existing == pid) {
-                mutated_pools.push((pid, normalized_pool_score_in_view(view, pid)));
-            }
-        });
-    }
     extract_candidate_subgraph_with_graph(
         view,
         Some(graph.as_ref()),
