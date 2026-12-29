@@ -99,8 +99,8 @@ pub use replay::{
     BlockStartSystemContext, DEFAULT_VIEW_CALLER, DEFAULT_VIEW_CALLER_BALANCE_WEI,
     DEFAULT_VIEW_GAS_LIMIT, Evm2ReplaySession, ReplayCallFramesMode, ReplayCommitMode,
     ReplayDbStats, ReplayLogsMode, ReplayOptions, ReplayStopReason, ReplayTxOutcome,
-    ReplayTxRequest, ViewCallOutput, derive_subblock_overlay,
-    derive_subblock_overlay_with_system_context,
+    ReplayTxRequest, ViewCallOutput, derive_subblock_overlay, derive_subblock_overlay_with_senders,
+    derive_subblock_overlay_with_session, derive_subblock_overlay_with_system_context,
 };
 
 /// Canonical schema version for simulation reports.

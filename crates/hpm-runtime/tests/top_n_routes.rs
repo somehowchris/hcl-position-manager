@@ -9,8 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use hpm_domain::{AssetId, Chain, ExecutionTarget, MakinaDialect, PlanId, ProgramId, SwapWireAbi};
@@ -63,6 +63,45 @@ struct Fixture {
 enum ManifestMode {
     PinMockRouters,
     Unmodified,
+}
+
+fn load_top_n_test_registry(
+    manifest_mode: ManifestMode,
+    routers: &[Address],
+    router_bytecode: &[u8],
+) -> Arc<ContractRegistry> {
+    static PINNED_MOCK_REG: OnceLock<Arc<ContractRegistry>> = OnceLock::new();
+    static UNMODIFIED_REG: OnceLock<Arc<ContractRegistry>> = OnceLock::new();
+
+    let slot = match manifest_mode {
+        ManifestMode::PinMockRouters => &PINNED_MOCK_REG,
+        ManifestMode::Unmodified => &UNMODIFIED_REG,
+    };
+    Arc::clone(slot.get_or_init(|| {
+        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+        let raw_toml =
+            std::fs::read_to_string(contracts_dir.join("manifest.toml")).expect("manifest");
+        let mut manifest = ManifestFile::from_toml_str(&raw_toml).expect("parse manifest");
+        // All nine tests in this suite only exercise the five Base UniV2 routers selected from
+        // `venues_for_chain(Chain::Base)`; retaining strictly those five entries avoids loading
+        // and SHA-256 verifying 196 unrelated contracts & ABIs per `nextest` process while
+        // keeping unmodified strict-manifest codehash verification 100% identical.
+        manifest.standards.clear();
+        manifest.contracts.retain(|entry| {
+            entry.chain_id == CHAIN.chain_id().0
+                && entry
+                    .address
+                    .parse::<Address>()
+                    .is_ok_and(|addr| routers.contains(&addr))
+        });
+        if manifest_mode == ManifestMode::PinMockRouters {
+            let mock_router_codehash = format!("{:#x}", keccak256(router_bytecode));
+            for entry in &mut manifest.contracts {
+                entry.codehash.clone_from(&mock_router_codehash);
+            }
+        }
+        Arc::new(ContractRegistry::from_manifest(&contracts_dir, &manifest).expect("test registry"))
+    }))
 }
 
 impl Fixture {
@@ -126,28 +165,7 @@ impl Fixture {
             .collect::<Vec<_>>();
         let router = hex::decode(include_str!("fixtures/top_n/Router.bin-runtime"))
             .expect("router bytecode");
-        let contracts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        let registry = if manifest_mode == ManifestMode::PinMockRouters {
-            let raw_toml =
-                std::fs::read_to_string(contracts_dir.join("manifest.toml")).expect("manifest");
-            let mut manifest = ManifestFile::from_toml_str(&raw_toml).expect("parse manifest");
-            let mock_router_codehash = format!("{:#x}", keccak256(&router));
-            for entry in &mut manifest.contracts {
-                if entry.chain_id == CHAIN.chain_id().0
-                    && entry
-                        .address
-                        .parse::<Address>()
-                        .is_ok_and(|addr| routers.contains(&addr))
-                {
-                    entry.codehash.clone_from(&mock_router_codehash);
-                }
-            }
-            Arc::new(
-                ContractRegistry::from_manifest(&contracts_dir, &manifest).expect("test registry"),
-            )
-        } else {
-            Arc::new(ContractRegistry::load_from_dir(&contracts_dir).expect("registry"))
-        };
+        let registry = load_top_n_test_registry(manifest_mode, &routers, &router);
         let config = RuntimeConfig::strict_defaults(NATIVE).expect("runtime config");
         let sim = SimulationContextInput {
             plan_id: PlanId(B256::repeat_byte(2)),

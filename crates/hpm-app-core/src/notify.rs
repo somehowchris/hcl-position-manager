@@ -10,10 +10,13 @@
 //! - Focus / Quiet Hours compliance and strictly opt-in Tier-4 `Critical-Shield` DND bypass.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 
+#[cfg(test)]
 use base64::Engine as _;
+#[cfg(test)]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::de::{self, DeserializeSeed as _};
 use serde::{Deserialize, Serialize};
@@ -230,18 +233,169 @@ enum EnvelopeFieldScan {
     AlreadyScanned,
 }
 
-/// Zero-allocation writer counting exact serialized JSON byte length without building a `Vec<u8>`.
-struct ByteCountWriter(usize);
+#[inline]
+fn is_b64_data_byte_u8(b: u8) -> u8 {
+    u8::from((b | 0x20).wrapping_sub(b'a') < 26)
+        | u8::from(b.wrapping_sub(b'0') < 10)
+        | u8::from(b == b'+')
+        | u8::from(b == b'/')
+}
 
-impl std::io::Write for ByteCountWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
+#[inline]
+fn is_ascii_hex_u8(b: u8) -> u8 {
+    u8::from(b.wrapping_sub(b'0') < 10) | u8::from((b | 0x20).wrapping_sub(b'a') < 6)
+}
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+#[inline]
+const fn b64_sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b.wrapping_sub(b'A')),
+        b'a'..=b'z' => Some(b.wrapping_sub(b'a').wrapping_add(26)),
+        b'0'..=b'9' => Some(b.wrapping_sub(b'0').wrapping_add(52)),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
     }
+}
+
+#[inline]
+const fn is_valid_b64_final_quad(quad: [u8; 4]) -> bool {
+    let [q0, q1, q2, q3] = quad;
+    if b64_sextet(q0).is_none() {
+        return false;
+    }
+    let Some(b_val) = b64_sextet(q1) else {
+        return false;
+    };
+    if q2 == b'=' {
+        return q3 == b'=' && b_val.trailing_zeros() >= 4;
+    }
+    let Some(c_val) = b64_sextet(q2) else {
+        return false;
+    };
+    if q3 == b'=' {
+        return c_val.trailing_zeros() >= 2;
+    }
+    b64_sextet(q3).is_some()
+}
+
+/// Zero-copy strict RFC 4648 standard Base64 validator matching
+/// `base64::engine::general_purpose::STANDARD.decode(s).is_ok_and(|v| !v.is_empty())`
+/// (canonical `=` padding required, non-zero trailing bits rejected).
+fn is_valid_nonempty_standard_base64(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    if len < 4 || (len & 3) != 0 {
+        return false;
+    }
+    let Some((prefix, tail)) = bytes.split_at_checked(len.saturating_sub(4)) else {
+        return false;
+    };
+    let (chunks, remainder) = prefix.as_chunks::<16>();
+    for chunk in chunks {
+        let mut ok = 1u8;
+        for &byte in chunk {
+            ok &= is_b64_data_byte_u8(byte);
+        }
+        if ok == 0 {
+            return false;
+        }
+    }
+    if !remainder.iter().all(|&byte| is_b64_data_byte_u8(byte) != 0) {
+        return false;
+    }
+    let Ok(quad) = <[u8; 4]>::try_from(tail) else {
+        return false;
+    };
+    is_valid_b64_final_quad(quad)
+}
+
+/// Exact byte length of `s` contents after `serde_json` string escaping (excluding surrounding `"`).
+fn json_escaped_str_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut extra = 0usize;
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let mut clean = 1u8;
+        for &b in chunk {
+            clean &= u8::from(b >= 0x20) & u8::from(b != b'"') & u8::from(b != b'\\');
+        }
+        if clean == 0 {
+            for &b in chunk {
+                extra = extra.saturating_add(json_escape_extra_bytes(b));
+            }
+        }
+    }
+    for &b in remainder {
+        extra = extra.saturating_add(json_escape_extra_bytes(b));
+    }
+    bytes.len().saturating_add(extra)
+}
+
+#[inline]
+const fn json_escape_extra_bytes(b: u8) -> usize {
+    match b {
+        b'"' | b'\\' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D => 1,
+        0x00..=0x1F => 5,
+        _ => 0,
+    }
+}
+
+#[inline]
+const fn topic_kind_wire_len(topic_kind: PushTopicKind) -> usize {
+    match topic_kind {
+        PushTopicKind::SilentSync => "silent_sync".len(),
+        PushTopicKind::Saga => "saga".len(),
+        PushTopicKind::Signing => "signing".len(),
+        PushTopicKind::Sentinel => "sentinel".len(),
+    }
+}
+
+#[inline]
+const fn tier_wire_len(tier: NotificationTier) -> usize {
+    match tier {
+        NotificationTier::Silent => "silent".len(),
+        NotificationTier::Passive => "passive".len(),
+        NotificationTier::Active => "active".len(),
+        NotificationTier::TimeSensitive => "time_sensitive".len(),
+        NotificationTier::CriticalShield => "critical_shield".len(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CiphertextEscapeMode {
+    PureBase64,
+    NeedsEscapeScan,
+}
+
+/// Exact compact `serde_json` byte length of [`ZeroPiiPushEnvelope`] without allocating or
+/// running the generic serializer.
+fn exact_envelope_json_len(
+    envelope: &ZeroPiiPushEnvelope,
+    ciphertext_mode: CiphertextEscapeMode,
+) -> usize {
+    // Fixed framing for:
+    // `{"notification_id":"","topic_kind":"","tier":"","collapse_id":"","ciphertext_b64":""}`
+    const BASE_FRAME_BYTES: usize = 85;
+    // Additional framing when `title_generic` is `Some`: `,"title_generic":""`
+    const TITLE_FRAME_BYTES: usize = 19;
+
+    let ciphertext_len = match ciphertext_mode {
+        CiphertextEscapeMode::PureBase64 => envelope.ciphertext_b64.len(),
+        CiphertextEscapeMode::NeedsEscapeScan => json_escaped_str_len(&envelope.ciphertext_b64),
+    };
+    let mut total = BASE_FRAME_BYTES
+        .saturating_add(json_escaped_str_len(&envelope.notification_id))
+        .saturating_add(topic_kind_wire_len(envelope.topic_kind))
+        .saturating_add(tier_wire_len(envelope.tier))
+        .saturating_add(json_escaped_str_len(&envelope.collapse_id))
+        .saturating_add(ciphertext_len);
+    if let Some(title) = envelope.title_generic.as_deref() {
+        total = total
+            .saturating_add(TITLE_FRAME_BYTES)
+            .saturating_add(json_escaped_str_len(title));
+    }
+    total
 }
 
 /// Validates that a [`ZeroPiiPushEnvelope`] carries strictly encrypted payload bytes and ZERO
@@ -275,20 +429,7 @@ fn validate_zero_pii_envelope_inner(
         });
     }
 
-    let decoded_len = {
-        let mut stack_buf = [0u8; MAX_PUSH_ENVELOPE_BYTES];
-        match BASE64_STANDARD.decode_slice(trimmed_b64, &mut stack_buf) {
-            Ok(n) => n,
-            Err(base64::DecodeSliceError::DecodeError(_)) => {
-                return Err(NotifyError::InvalidCiphertextBase64);
-            }
-            Err(base64::DecodeSliceError::OutputSliceTooSmall) => BASE64_STANDARD
-                .decode(trimmed_b64)
-                .map_err(|_| NotifyError::InvalidCiphertextBase64)?
-                .len(),
-        }
-    };
-    if decoded_len == 0 {
+    if !is_valid_nonempty_standard_base64(trimmed_b64) {
         return Err(NotifyError::InvalidCiphertextBase64);
     }
 
@@ -300,16 +441,180 @@ fn validate_zero_pii_envelope_inner(
         }
     }
 
-    let mut counter = ByteCountWriter(0);
-    serde_json::to_writer(&mut counter, envelope)
-        .map_err(|e| NotifyError::Codec(format!("encode failed: {e}")))?;
-    if counter.0 > MAX_PUSH_ENVELOPE_BYTES {
+    let ciphertext_mode = if trimmed_b64.len() == envelope.ciphertext_b64.len() {
+        CiphertextEscapeMode::PureBase64
+    } else {
+        CiphertextEscapeMode::NeedsEscapeScan
+    };
+    let actual_bytes = exact_envelope_json_len(envelope, ciphertext_mode);
+    if actual_bytes > MAX_PUSH_ENVELOPE_BYTES {
         return Err(NotifyError::EnvelopeTooLarge {
-            actual_bytes: counter.0,
+            actual_bytes,
             max_bytes: MAX_PUSH_ENVELOPE_BYTES,
         });
     }
     Ok(())
+}
+
+/// Scans an unescaped RFC 8259 JSON string body starting immediately after the opening `"`.
+/// Returns `Some((body, after_closing_quote))` if no `\` escape or `< 0x20` control byte appears
+/// before the closing `"`, or `None` to fall back to the full `serde_json` streaming parser.
+fn scan_plain_json_str(rest: &str) -> Option<(&str, &str)> {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while let Some(chunk) = bytes.get(i..i.saturating_add(8)) {
+        let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+            break;
+        };
+        let w = u64::from_le_bytes(arr);
+        let q = w ^ 0x2222_2222_2222_2222u64;
+        let s = w ^ 0x5C5C_5C5C_5C5C_5C5Cu64;
+        let has_q = q.wrapping_sub(0x0101_0101_0101_0101u64) & !q;
+        let has_s = s.wrapping_sub(0x0101_0101_0101_0101u64) & !s;
+        let has_ctrl = w.wrapping_sub(0x2020_2020_2020_2020u64) & !w;
+        let mask = (has_q | has_s | has_ctrl) & 0x8080_8080_8080_8080u64;
+        if mask != 0 {
+            let lane = usize::try_from(mask.trailing_zeros() >> 3).unwrap_or(0);
+            let idx = i.saturating_add(lane);
+            if bytes.get(idx) == Some(&b'"') {
+                return Some((rest.get(..idx)?, rest.get(idx.saturating_add(1)..)?));
+            }
+            return None;
+        }
+        i = i.saturating_add(8);
+    }
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' {
+            return Some((rest.get(..i)?, rest.get(i.saturating_add(1)..)?));
+        }
+        if b == b'\\' || b < 0x20 {
+            return None;
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Single-pass 16-byte SIMD-friendly scanner for a canonical Base64 JSON string body starting
+/// immediately after the opening `"`.
+///
+/// Validates strict RFC 4648 base64 syntax (including canonical trailing bits) and finds the
+/// closing `"` in one pass over `ciphertext_b64`. Returns `None` on non-canonical
+/// padding/whitespace/escapes so the caller delegates to [`RootEnvelopeSeed`].
+fn scan_canonical_b64_json_str(rest: &str) -> Option<(&str, &str)> {
+    let bytes = rest.as_bytes();
+    let (chunks, _) = bytes.as_chunks::<16>();
+    let mut i = 0usize;
+    for chunk in chunks {
+        let mut ok = 1u8;
+        for &byte in chunk {
+            ok &= is_b64_data_byte_u8(byte);
+        }
+        if ok == 0 {
+            break;
+        }
+        i = i.saturating_add(16);
+    }
+
+    let mut end = i;
+    while let Some(&b) = bytes.get(end) {
+        if is_b64_data_byte_u8(b) != 0 {
+            end = end.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if bytes.get(end) == Some(&b'=') {
+        end = end.saturating_add(1);
+        if bytes.get(end) == Some(&b'=') {
+            end = end.saturating_add(1);
+        }
+    }
+    if bytes.get(end) != Some(&b'"') || end < 4 || (end & 3) != 0 {
+        return None;
+    }
+    let tail = bytes.get(end.saturating_sub(4)..end)?;
+    let quad = <[u8; 4]>::try_from(tail).ok()?;
+    if !is_valid_b64_final_quad(quad) {
+        return None;
+    }
+    Some((rest.get(..end)?, rest.get(end.saturating_add(1)..)?))
+}
+
+/// Fast single-pass parser + validator for canonical compact [`ZeroPiiPushEnvelope`] JSON emitted
+/// by `serde_json::to_string`.
+///
+/// Returns `Some(envelope)` **only** for 100% valid, PII-free, canonical-base64 frames within
+/// `MAX_PUSH_ENVELOPE_BYTES`; returns `None` on any non-canonical shape, escape sequence, or error
+/// so the caller delegates to [`RootEnvelopeSeed`] with identical error variants and precedence.
+fn try_parse_zero_pii_json_fast(raw_json: &str) -> Option<ZeroPiiPushEnvelope> {
+    let rest = raw_json.strip_prefix("{\"notification_id\":\"")?;
+    let (notification_id, rest) = scan_plain_json_str(rest)?;
+    let rest = rest.strip_prefix(",\"topic_kind\":\"")?;
+    let (topic_str, rest) = scan_plain_json_str(rest)?;
+    let topic_kind = match topic_str {
+        "silent_sync" => PushTopicKind::SilentSync,
+        "saga" => PushTopicKind::Saga,
+        "signing" => PushTopicKind::Signing,
+        "sentinel" => PushTopicKind::Sentinel,
+        _ => return None,
+    };
+    let rest = rest.strip_prefix(",\"tier\":\"")?;
+    let (tier_str, rest) = scan_plain_json_str(rest)?;
+    let tier = match tier_str {
+        "silent" => NotificationTier::Silent,
+        "passive" => NotificationTier::Passive,
+        "active" => NotificationTier::Active,
+        "time_sensitive" => NotificationTier::TimeSensitive,
+        "critical_shield" => NotificationTier::CriticalShield,
+        _ => return None,
+    };
+    let rest = rest.strip_prefix(",\"collapse_id\":\"")?;
+    let (collapse_id, rest) = scan_plain_json_str(rest)?;
+    let rest = rest.strip_prefix(",\"ciphertext_b64\":\"")?;
+    let (ciphertext_b64, rest) = scan_canonical_b64_json_str(rest)?;
+
+    let title_generic = if rest == "}" {
+        None
+    } else if let Some(after_key) = rest.strip_prefix(",\"title_generic\":\"") {
+        let (title, tail) = scan_plain_json_str(after_key)?;
+        if tail != "}" {
+            return None;
+        }
+        Some(title)
+    } else if rest == ",\"title_generic\":null}" {
+        None
+    } else {
+        return None;
+    };
+
+    if notification_id.trim().is_empty() || collapse_id.trim().is_empty() {
+        return None;
+    }
+    if scan_unencrypted_field("notification_id", notification_id).is_err()
+        || scan_unencrypted_field("collapse_id", collapse_id).is_err()
+    {
+        return None;
+    }
+    if let Some(title) = title_generic
+        && scan_unencrypted_field("title_generic", title).is_err()
+    {
+        return None;
+    }
+    if contains_evm_address(ciphertext_b64) {
+        return None;
+    }
+
+    // Because every parsed field is unescaped (`+0` escape bytes), re-serialized JSON length is
+    // strictly `<= raw_json.len() <= MAX_PUSH_ENVELOPE_BYTES` (with `:null` strictly shorter).
+    Some(ZeroPiiPushEnvelope {
+        notification_id: String::from(notification_id),
+        topic_kind,
+        tier,
+        collapse_id: String::from(collapse_id),
+        ciphertext_b64: String::from(ciphertext_b64),
+        title_generic: title_generic.map(String::from),
+    })
 }
 
 /// Validates an arbitrary raw serialized APNs/FCM JSON string for cleartext addresses, currency
@@ -326,6 +631,13 @@ pub fn validate_zero_pii_json(raw_json: &str) -> Result<ZeroPiiPushEnvelope, Not
             max_bytes: MAX_PUSH_ENVELOPE_BYTES,
         });
     }
+    if let Some(envelope) = try_parse_zero_pii_json_fast(raw_json) {
+        return Ok(envelope);
+    }
+    validate_zero_pii_json_fallback(raw_json)
+}
+
+fn validate_zero_pii_json_fallback(raw_json: &str) -> Result<ZeroPiiPushEnvelope, NotifyError> {
     let mut state = StreamingPiiState::default();
     let mut de = serde_json::Deserializer::from_str(raw_json);
     let maybe_envelope = RootEnvelopeSeed { state: &mut state }
@@ -1021,6 +1333,35 @@ fn scan_unencrypted_field(field: &str, text: &str) -> Result<(), NotifyError> {
     Ok(())
 }
 
+fn count_leading_hex(bytes: &[u8]) -> usize {
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    let mut count = 0usize;
+    for chunk in chunks {
+        let mut all_hex = 1u8;
+        for &byte in chunk {
+            all_hex &= is_ascii_hex_u8(byte);
+        }
+        if all_hex == 0 {
+            for &byte in chunk {
+                if is_ascii_hex_u8(byte) != 0 {
+                    count = count.saturating_add(1);
+                } else {
+                    return count;
+                }
+            }
+        }
+        count = count.saturating_add(16);
+    }
+    for &byte in remainder {
+        if is_ascii_hex_u8(byte) != 0 {
+            count = count.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    count
+}
+
 /// Returns `true` if `text` contains any `0x` / `0X` followed by exactly 40 consecutive ASCII hex
 /// characters (`hex_len == 40`).
 ///
@@ -1031,25 +1372,64 @@ pub fn contains_evm_address(text: &str) -> bool {
     if bytes.len() < 42 {
         return false;
     }
+    // Every valid match starts at `i <= last_start = bytes.len() - 42`, so the next 16 pairs
+    // `(bytes[k], bytes[k + 1])` are strictly in-bounds (`i + 17 <= bytes.len() - 25`).
     let last_start = bytes.len().saturating_sub(42);
     let mut i = 0usize;
     while i <= last_start {
-        let b0 = bytes.get(i).copied().unwrap_or(0);
-        let b1 = bytes.get(i.saturating_add(1)).copied().unwrap_or(0);
-        if b0 == b'0' && (b1 == b'x' || b1 == b'X') {
-            let mut hex_len = 0usize;
-            while let Some(&b) = bytes.get(i.saturating_add(2).saturating_add(hex_len)) {
-                if b.is_ascii_hexdigit() {
-                    hex_len = hex_len.saturating_add(1);
-                } else {
-                    break;
-                }
+        let Some(s0) = bytes.get(i..) else {
+            return false;
+        };
+        let Some(s1) = bytes.get(i.saturating_add(1)..) else {
+            return false;
+        };
+        let (chunks0, _) = s0.as_chunks::<16>();
+        let (chunks1, _) = s1.as_chunks::<16>();
+        let mut found_offset: Option<usize> = None;
+        let mut offset = 0usize;
+        for (c0, c1) in chunks0.iter().zip(chunks1.iter()) {
+            let mut hit = 0u8;
+            for (&b0, &b1) in c0.iter().zip(c1.iter()) {
+                hit |= u8::from(b0 == b'0') & u8::from((b1 | 0x20) == b'x');
             }
-            if hex_len == 40 {
-                return true;
+            if hit != 0 {
+                let mut lane = 0usize;
+                for (&b0, &b1) in c0.iter().zip(c1.iter()) {
+                    if b0 == b'0' && (b1 | 0x20) == b'x' {
+                        found_offset = Some(offset.saturating_add(lane));
+                        break;
+                    }
+                    lane = lane.saturating_add(1);
+                }
+                break;
+            }
+            offset = offset.saturating_add(16);
+            if i.saturating_add(offset) > last_start {
+                return false;
             }
         }
-        i = i.saturating_add(1);
+        let Some(rel) = found_offset else {
+            return false;
+        };
+        i = i.saturating_add(rel);
+        if i > last_start {
+            return false;
+        }
+        let hex_len = bytes
+            .get(i.saturating_add(2)..)
+            .map_or(0, count_leading_hex);
+        if hex_len == 40 {
+            return true;
+        }
+        // Strictly O(N) advance: `'x'`/`'X'` is non-hex, so no `"0x"`/`"0X"` can start inside
+        // `i + 1 .. i + 1 + hex_len`; the final hex digit `i + 1 + hex_len` may itself be `'0'`
+        // followed immediately by `'x'`/`'X'` (e.g., `"0xabc0x<40 hex>"`).
+        let step = if hex_len == 0 {
+            2usize
+        } else {
+            hex_len.saturating_add(1)
+        };
+        i = i.saturating_add(step);
     }
     false
 }
@@ -1059,23 +1439,43 @@ pub fn contains_evm_address(text: &str) -> bool {
 /// `12.5 ETH`, `CHF 1’200`).
 #[must_use]
 pub fn contains_currency_amount(text: &str) -> bool {
+    let bytes = text.as_bytes();
     // Fast-path O(N) byte scan: both fiat-prefixed amounts and currency-adjacent numeric tokens
     // strictly require at least one ASCII digit (`0..=9`).
-    if !text.as_bytes().iter().any(u8::is_ascii_digit) {
+    if !bytes.iter().any(u8::is_ascii_digit) {
         return false;
     }
 
     // 1. Streaming zero-alloc scan: fiat symbol followed by optional whitespace and ASCII digit.
-    let mut saw_fiat = false;
-    for ch in text.chars() {
-        if matches!(ch, '$' | '\u{20AC}' | '\u{00A3}' | '\u{00A5}') {
-            saw_fiat = true;
-        } else if saw_fiat {
-            if ch.is_ascii_digit() {
-                return true;
+    //    For pure-ASCII strings only `$` can appear (`€`, `£`, `¥` are non-ASCII).
+    if text.is_ascii() {
+        if bytes.contains(&b'$') {
+            let mut saw_fiat = false;
+            for &b in bytes {
+                if b == b'$' {
+                    saw_fiat = true;
+                } else if saw_fiat {
+                    if b.is_ascii_digit() {
+                        return true;
+                    }
+                    if !b.is_ascii_whitespace() {
+                        saw_fiat = false;
+                    }
+                }
             }
-            if !ch.is_whitespace() {
-                saw_fiat = false;
+        }
+    } else {
+        let mut saw_fiat = false;
+        for ch in text.chars() {
+            if matches!(ch, '$' | '\u{20AC}' | '\u{00A3}' | '\u{00A5}') {
+                saw_fiat = true;
+            } else if saw_fiat {
+                if ch.is_ascii_digit() {
+                    return true;
+                }
+                if !ch.is_whitespace() {
+                    saw_fiat = false;
+                }
             }
         }
     }
@@ -1128,14 +1528,29 @@ pub fn contains_currency_amount(text: &str) -> bool {
 }
 
 fn matches_inline_currency_amount(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    let check_suffix = bytes.last().is_some_and(|&b| {
+        matches!(
+            b | 0x20,
+            b'c' | b'd' | b'f' | b'h' | b'i' | b'p' | b'r' | b't'
+        )
+    });
+    let check_prefix = bytes
+        .first()
+        .is_some_and(|&b| matches!(b | 0x20, b'b' | b'c' | b'd' | b'e' | b'g' | b'u' | b'w'));
+    if !check_suffix && !check_prefix {
+        return false;
+    }
     for sym in CURRENCY_TOKENS {
-        if let Some(prefix) = strip_ascii_suffix_ignore_case(tok, sym)
+        if check_suffix
+            && let Some(prefix) = strip_ascii_suffix_ignore_case(tok, sym)
             && !prefix.is_empty()
             && looks_like_amount(prefix)
         {
             return true;
         }
-        if let Some(suffix) = strip_ascii_prefix_ignore_case(tok, sym)
+        if check_prefix
+            && let Some(suffix) = strip_ascii_prefix_ignore_case(tok, sym)
             && !suffix.is_empty()
             && looks_like_amount(suffix)
         {
@@ -1293,6 +1708,124 @@ struct CoalesceBucket {
     merged_count: u32,
 }
 
+/// Min-heap expiry entry ordered strictly by earliest timestamp (`Reverse<u64>`), avoiding
+/// string comparisons during heap sifts and eliminating `O(M log M)` out-of-order queue rebuilds
+/// under cross-chain clock jitter or post-skew traffic.
+#[derive(Clone, Debug)]
+struct ExpiryEntry {
+    ts_unix_ms: u64,
+    key: Arc<str>,
+}
+
+impl PartialEq for ExpiryEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.ts_unix_ms == other.ts_unix_ms
+    }
+}
+
+impl Eq for ExpiryEntry {}
+
+impl PartialOrd for ExpiryEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExpiryEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.ts_unix_ms.cmp(&self.ts_unix_ms)
+    }
+}
+
+/// Adaptive expiry queue: stays an `O(1)` FIFO [`VecDeque`] on strictly monotonic streams and
+/// promotes once in `O(M)` to a min-heap ([`BinaryHeap`]) on the first out-of-order timestamp,
+/// eliminating `O(M log M)` rebuilds under cross-chain clock jitter or post-skew traffic.
+#[derive(Clone, Debug)]
+enum ExpiryQueue {
+    Monotonic(VecDeque<ExpiryEntry>),
+    Heap(BinaryHeap<ExpiryEntry>),
+}
+
+impl Default for ExpiryQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExpiryQueue {
+    const fn new() -> Self {
+        Self::Monotonic(VecDeque::new())
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Monotonic(q) => q.len(),
+            Self::Heap(h) => h.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn peek(&self) -> Option<&ExpiryEntry> {
+        match self {
+            Self::Monotonic(q) => q.front(),
+            Self::Heap(h) => h.peek(),
+        }
+    }
+
+    fn pop(&mut self) -> Option<ExpiryEntry> {
+        let popped = match self {
+            Self::Monotonic(q) => q.pop_front(),
+            Self::Heap(h) => h.pop(),
+        };
+        if matches!(self, Self::Heap(h) if h.is_empty()) {
+            *self = Self::Monotonic(VecDeque::new());
+        }
+        popped
+    }
+
+    fn push(&mut self, entry: ExpiryEntry) {
+        match self {
+            Self::Monotonic(q) => {
+                if q.back()
+                    .is_some_and(|back| entry.ts_unix_ms < back.ts_unix_ms)
+                {
+                    let mut heap = BinaryHeap::from(Vec::from(std::mem::take(q)));
+                    heap.push(entry);
+                    *self = Self::Heap(heap);
+                } else {
+                    q.push_back(entry);
+                }
+            }
+            Self::Heap(h) => h.push(entry),
+        }
+    }
+
+    fn reset_from_entries(&mut self, entries: Vec<ExpiryEntry>) {
+        // `entries` arrives in arbitrary map-key order; build a min-heap in `O(M)` (or reset to
+        // `Monotonic` when empty) without sorting.
+        if entries.is_empty() {
+            *self = Self::Monotonic(VecDeque::new());
+        } else {
+            *self = Self::Heap(BinaryHeap::from(entries));
+        }
+    }
+
+    #[cfg(test)]
+    fn min_ts_invariant_holds(&self) -> bool {
+        let Some(root) = self.peek() else {
+            return true;
+        };
+        match self {
+            Self::Monotonic(q) => q.iter().all(|e| e.ts_unix_ms >= root.ts_unix_ms),
+            Self::Heap(h) => h.iter().all(|e| e.ts_unix_ms >= root.ts_unix_ms),
+        }
+    }
+}
+
 /// Stateful, pure deterministic 27-rule notification fatigue governor (`NAT-010`, `SPEC-17 §5.5`).
 #[derive(Clone, Debug, Default)]
 pub struct NotificationRateLimiter {
@@ -1308,15 +1841,15 @@ pub struct NotificationRateLimiter {
     ts_day_history: VecDeque<u64>,
     /// Last `TimeSensitive` push timestamp (Unix ms) per `collapse_id` (30m per-incident cap).
     ts_last_by_collapse: BTreeMap<Arc<str>, u64>,
-    /// Chronological expiry queue `(ts, collapse_id)` for amortized `O(1)`/`O(log M)` pruning.
-    ts_expiry_queue: VecDeque<(u64, Arc<str>)>,
+    /// Adaptive expiry queue (`O(1)` FIFO when monotonic, `O(k log M)` min-heap under clock skew).
+    ts_expiry_queue: ExpiryQueue,
     /// Count of `CriticalShield` pushes delivered per `collapse_id` (`<= 1/incident` unless action changes).
     critical_count_by_collapse: BTreeMap<String, u32>,
     /// Per-`collapse_id` 90-second correlation windows.
     correlation_windows: BTreeMap<Arc<str>, CoalesceBucket>,
-    /// Chronological expiry queue `(window_start_ms, collapse_id)` for 90s correlation pruning.
-    correlation_expiry_queue: VecDeque<(u64, Arc<str>)>,
-    /// Latest monotonic pruning timestamp used to detect backward clock jumps cleanly.
+    /// Adaptive expiry queue for 90s correlation pruning.
+    correlation_expiry_queue: ExpiryQueue,
+    /// Latest pruning timestamp (retained for diagnostics and test observability).
     last_prune_unix_ms: u64,
     /// Open root-cause incidents keyed by [`IncidentKey`].
     open_incidents: BTreeMap<IncidentKey, OpenIncident>,
@@ -1339,10 +1872,10 @@ impl NotificationRateLimiter {
             ts_hour_history: VecDeque::new(),
             ts_day_history: VecDeque::new(),
             ts_last_by_collapse: BTreeMap::new(),
-            ts_expiry_queue: VecDeque::new(),
+            ts_expiry_queue: ExpiryQueue::new(),
             critical_count_by_collapse: BTreeMap::new(),
             correlation_windows: BTreeMap::new(),
-            correlation_expiry_queue: VecDeque::new(),
+            correlation_expiry_queue: ExpiryQueue::new(),
             last_prune_unix_ms: 0,
             open_incidents: BTreeMap::new(),
             overnight_handled: Vec::new(),
@@ -2102,65 +2635,74 @@ impl NotificationRateLimiter {
 
     fn record_ts_last(&mut self, collapse_id: &str, now_unix_ms: u64) {
         let key: Arc<str> = Arc::from(collapse_id);
-        self.ts_last_by_collapse
+        let prev = self
+            .ts_last_by_collapse
             .insert(Arc::clone(&key), now_unix_ms);
-        let out_of_order = self
-            .ts_expiry_queue
-            .back()
-            .is_some_and(|&(back_ts, _)| now_unix_ms < back_ts);
-        self.ts_expiry_queue.push_back((now_unix_ms, key));
+        if prev == Some(now_unix_ms) {
+            return;
+        }
+        self.ts_expiry_queue.push(ExpiryEntry {
+            ts_unix_ms: now_unix_ms,
+            key,
+        });
         let max_len = self
             .ts_last_by_collapse
             .len()
             .saturating_mul(2)
             .saturating_add(64);
-        if out_of_order || self.ts_expiry_queue.len() > max_len {
-            self.rebuild_ts_expiry_queue();
+        if self.ts_expiry_queue.len() > max_len {
+            self.compact_ts_expiry_queue();
         }
     }
 
     fn record_correlation(&mut self, collapse_id: &str, now_unix_ms: u64) {
         let key: Arc<str> = Arc::from(collapse_id);
-        self.correlation_windows.insert(
+        let prev = self.correlation_windows.insert(
             Arc::clone(&key),
             CoalesceBucket {
                 window_start_ms: now_unix_ms,
                 merged_count: 1,
             },
         );
-        let out_of_order = self
-            .correlation_expiry_queue
-            .back()
-            .is_some_and(|&(back_ts, _)| now_unix_ms < back_ts);
-        self.correlation_expiry_queue.push_back((now_unix_ms, key));
+        if prev.is_some_and(|b| b.window_start_ms == now_unix_ms) {
+            return;
+        }
+        self.correlation_expiry_queue.push(ExpiryEntry {
+            ts_unix_ms: now_unix_ms,
+            key,
+        });
         let max_len = self
             .correlation_windows
             .len()
             .saturating_mul(2)
             .saturating_add(64);
-        if out_of_order || self.correlation_expiry_queue.len() > max_len {
-            self.rebuild_correlation_expiry_queue();
+        if self.correlation_expiry_queue.len() > max_len {
+            self.compact_correlation_expiry_queue();
         }
     }
 
-    fn rebuild_ts_expiry_queue(&mut self) {
-        let mut entries: Vec<(u64, Arc<str>)> = self
+    fn compact_ts_expiry_queue(&mut self) {
+        let entries: Vec<ExpiryEntry> = self
             .ts_last_by_collapse
             .iter()
-            .map(|(k, &ts)| (ts, Arc::clone(k)))
+            .map(|(k, &ts_unix_ms)| ExpiryEntry {
+                ts_unix_ms,
+                key: Arc::clone(k),
+            })
             .collect();
-        entries.sort_unstable_by_key(|(ts, _)| *ts);
-        self.ts_expiry_queue = VecDeque::from(entries);
+        self.ts_expiry_queue.reset_from_entries(entries);
     }
 
-    fn rebuild_correlation_expiry_queue(&mut self) {
-        let mut entries: Vec<(u64, Arc<str>)> = self
+    fn compact_correlation_expiry_queue(&mut self) {
+        let entries: Vec<ExpiryEntry> = self
             .correlation_windows
             .iter()
-            .map(|(k, bucket)| (bucket.window_start_ms, Arc::clone(k)))
+            .map(|(k, bucket)| ExpiryEntry {
+                ts_unix_ms: bucket.window_start_ms,
+                key: Arc::clone(k),
+            })
             .collect();
-        entries.sort_unstable_by_key(|(ts, _)| *ts);
-        self.correlation_expiry_queue = VecDeque::from(entries);
+        self.correlation_expiry_queue.reset_from_entries(entries);
     }
 
     fn prune_expired(&mut self, now_unix_ms: u64) {
@@ -2174,43 +2716,34 @@ impl NotificationRateLimiter {
         if self.tier2_active_history.is_empty() {
             self.tier2_hourly_summary_count = 0;
         }
-        if now_unix_ms < self.last_prune_unix_ms {
-            self.ts_last_by_collapse.retain(|_, ts| {
-                now_unix_ms.saturating_sub(*ts) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS
-            });
-            self.correlation_windows.retain(|_, bucket| {
-                now_unix_ms.saturating_sub(bucket.window_start_ms) < CORRELATION_COALESCE_WINDOW_MS
-            });
-            self.rebuild_ts_expiry_queue();
-            self.rebuild_correlation_expiry_queue();
-            self.last_prune_unix_ms = now_unix_ms;
-            return;
-        }
         self.last_prune_unix_ms = now_unix_ms;
-        while let Some(&(ts, _)) = self.ts_expiry_queue.front() {
-            if now_unix_ms.saturating_sub(ts) >= TIME_SENSITIVE_INCIDENT_COOLDOWN_MS {
-                if let Some((expired_ts, key)) = self.ts_expiry_queue.pop_front()
+        // `now_unix_ms.saturating_sub(ts)` is monotonically non-increasing in `ts` across all
+        // `u64` (including backward clock jumps and future timestamps where `ts > now_unix_ms`),
+        // so expired keys are always a prefix popped from the min-heap root in `O(k log M)`.
+        while let Some(entry) = self.ts_expiry_queue.peek() {
+            if now_unix_ms.saturating_sub(entry.ts_unix_ms) >= TIME_SENSITIVE_INCIDENT_COOLDOWN_MS {
+                if let Some(expired) = self.ts_expiry_queue.pop()
                     && self
                         .ts_last_by_collapse
-                        .get(key.as_ref())
+                        .get(expired.key.as_ref())
                         .copied()
-                        .is_some_and(|current_ts| current_ts == expired_ts)
+                        .is_some_and(|current_ts| current_ts == expired.ts_unix_ms)
                 {
-                    let _ = self.ts_last_by_collapse.remove(key.as_ref());
+                    let _ = self.ts_last_by_collapse.remove(expired.key.as_ref());
                 }
             } else {
                 break;
             }
         }
-        while let Some(&(ts, _)) = self.correlation_expiry_queue.front() {
-            if now_unix_ms.saturating_sub(ts) >= CORRELATION_COALESCE_WINDOW_MS {
-                if let Some((expired_ts, key)) = self.correlation_expiry_queue.pop_front()
+        while let Some(entry) = self.correlation_expiry_queue.peek() {
+            if now_unix_ms.saturating_sub(entry.ts_unix_ms) >= CORRELATION_COALESCE_WINDOW_MS {
+                if let Some(expired) = self.correlation_expiry_queue.pop()
                     && self
                         .correlation_windows
-                        .get(key.as_ref())
-                        .is_some_and(|bucket| bucket.window_start_ms == expired_ts)
+                        .get(expired.key.as_ref())
+                        .is_some_and(|bucket| bucket.window_start_ms == expired.ts_unix_ms)
                 {
-                    let _ = self.correlation_windows.remove(key.as_ref());
+                    let _ = self.correlation_windows.remove(expired.key.as_ref());
                 }
             } else {
                 break;
@@ -3476,23 +4009,103 @@ mod tests {
                 "ts_last_by_collapse parity mismatch at op={idx}, ts={ts}"
             );
 
-            let mut prev_corr_ts = 0u64;
-            for &(q_ts, _) in &limiter.correlation_expiry_queue {
-                assert!(
-                    q_ts >= prev_corr_ts,
-                    "correlation_expiry_queue out of order at op={idx}"
-                );
-                prev_corr_ts = q_ts;
-            }
-            let mut prev_ts_ts = 0u64;
-            for &(q_ts, _) in &limiter.ts_expiry_queue {
-                assert!(
-                    q_ts >= prev_ts_ts,
-                    "ts_expiry_queue out of order at op={idx}"
-                );
-                prev_ts_ts = q_ts;
-            }
+            assert!(
+                limiter.correlation_expiry_queue.min_ts_invariant_holds(),
+                "correlation_expiry_queue min-ts invariant broken at op={idx}"
+            );
+            assert!(
+                limiter.ts_expiry_queue.min_ts_invariant_holds(),
+                "ts_expiry_queue min-ts invariant broken at op={idx}"
+            );
         }
+    }
+
+    #[test]
+    fn rate_limiter_jittered_and_post_outlier_stays_o_log_m_with_exact_parity() {
+        let focus = FocusPolicy::default();
+        let mut limiter = NotificationRateLimiter::new();
+        let mut ref_corr: BTreeMap<String, u64> = BTreeMap::new();
+        let mut ref_ts: BTreeMap<String, u64> = BTreeMap::new();
+
+        // Seed a high-timestamp outlier in BOTH queues (simulating cross-chain skew or an NTP step).
+        let _ = limiter.evaluate(
+            &NotificationCandidate {
+                tier: NotificationTier::Passive,
+                topic: PushTopicKind::Sentinel,
+                collapse_id: String::from("future.outlier"),
+                now_unix_ms: 10_000_000,
+            },
+            focus,
+        );
+        ref_corr.insert(String::from("future.outlier"), 10_000_000);
+        limiter.record_ts_last("future.ts.outlier", 10_000_000);
+        ref_ts.insert(String::from("future.ts.outlier"), 10_000_000);
+
+        // Add one in-window stale entry per queue; if any jittered event ever triggered a full
+        // queue rebuild, queue.len() would drop back to map.len().
+        limiter.record_correlation("stale.sentinel", 5_001_000);
+        limiter.record_correlation("stale.sentinel", 5_002_000);
+        ref_corr.insert(String::from("stale.sentinel"), 5_002_000);
+        limiter.record_ts_last("stale.ts.sentinel", 5_001_000);
+        limiter.record_ts_last("stale.ts.sentinel", 5_002_000);
+        ref_ts.insert(String::from("stale.ts.sentinel"), 5_002_000);
+
+        // Stream 120 multi-chain jittered events strictly below `10_000_000` (with +/- 2.5s skew),
+        // plus same-timestamp refreshes and u64::MAX / 0 edge cases afterward.
+        for step in 0u64..120u64 {
+            let jitter_ms = match step % 4 {
+                0 => 2_500,
+                1 => 0,
+                2 => 1_750,
+                _ => 500,
+            };
+            let ts = 5_003_000 + step * 500 + jitter_ms;
+            let key = format!("chain.{}.key.{step}", step % 4);
+            let _ = limiter.evaluate(
+                &NotificationCandidate {
+                    tier: NotificationTier::Passive,
+                    topic: PushTopicKind::Sentinel,
+                    collapse_id: key.clone(),
+                    now_unix_ms: ts,
+                },
+                focus,
+            );
+            ref_corr.retain(|_, start| t_elapsed(ts, *start) < CORRELATION_COALESCE_WINDOW_MS);
+            ref_ts.retain(|_, last| t_elapsed(ts, *last) < TIME_SENSITIVE_INCIDENT_COOLDOWN_MS);
+            ref_corr.insert(key, ts);
+
+            // Exact map parity on every jittered step.
+            let actual_corr: BTreeMap<String, u64> = limiter
+                .correlation_windows
+                .iter()
+                .map(|(k, b)| (String::from(k.as_ref()), b.window_start_ms))
+                .collect();
+            assert_eq!(
+                actual_corr, ref_corr,
+                "jitter parity mismatch at step={step}"
+            );
+            // Zero rebuilds occurred on `ts_expiry_queue` (stale entry survives until 5_001_000 + 30m).
+            assert_eq!(
+                limiter.ts_expiry_queue.len(),
+                limiter.ts_last_by_collapse.len() + 1,
+                "jittered events must never rebuild ts_expiry_queue at step={step}"
+            );
+        }
+
+        // Same-timestamp refresh must not push duplicate heap entries.
+        let before_corr_len = limiter.correlation_expiry_queue.len();
+        limiter.record_correlation("future.outlier", 10_000_000);
+        assert_eq!(limiter.correlation_expiry_queue.len(), before_corr_len);
+        let before_ts_len = limiter.ts_expiry_queue.len();
+        limiter.record_ts_last("future.ts.outlier", 10_000_000);
+        assert_eq!(limiter.ts_expiry_queue.len(), before_ts_len);
+
+        // Boundary timestamps: `0` and `u64::MAX` never overflow or panic.
+        limiter.prune_expired(0);
+        assert!(limiter.correlation_windows.contains_key("future.outlier"));
+        limiter.prune_expired(u64::MAX);
+        assert!(limiter.correlation_windows.is_empty());
+        assert!(limiter.ts_last_by_collapse.is_empty());
     }
 
     const fn t_elapsed(now_unix_ms: u64, recorded_unix_ms: u64) -> u64 {
@@ -3599,5 +4212,379 @@ mod tests {
             }),
             "root string PII must report CleartextAmountDetected at root"
         );
+    }
+
+    fn reference_contains_evm_address(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        if bytes.len() < 42 {
+            return false;
+        }
+        let last_start = bytes.len() - 42;
+        let mut i = 0usize;
+        while i <= last_start {
+            let b0 = bytes.get(i).copied().unwrap_or(0);
+            let b1 = bytes.get(i + 1).copied().unwrap_or(0);
+            if b0 == b'0' && (b1 == b'x' || b1 == b'X') {
+                let mut hex_len = 0usize;
+                while let Some(&b) = bytes.get(i + 2 + hex_len) {
+                    if b.is_ascii_hexdigit() {
+                        hex_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if hex_len == 40 {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[test]
+    fn swar_contains_evm_address_matches_reference_across_edge_cases() {
+        let addr_lower = "0x1234567890abcdef1234567890abcdef12345678";
+        let addr_upper = "0XABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        let hex39 = "0x1234567890abcdef1234567890abcdef1234567";
+        let hex41 = "0x1234567890abcdef1234567890abcdef123456789";
+        let tx_hash = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let cases = [
+            String::new(),
+            String::from("short"),
+            String::from(addr_lower),
+            String::from(addr_upper),
+            String::from(hex39),
+            String::from(hex41),
+            String::from(tx_hash),
+            format!("0{addr_lower}"),
+            format!("0x0x{}", "a".repeat(40)),
+            format!("0xabc0x{}", "b".repeat(40)),
+            format!("0xabc0X{}", "C".repeat(40)),
+            format!("0x{}0x{}", "d".repeat(41), "e".repeat(40)),
+            format!("0x{}0x{}", "f".repeat(64), "1".repeat(40)),
+            format!("0x{}g{addr_lower}", "a".repeat(41)),
+            format!("0x{}", "0".repeat(4_096)),
+            format!("{}0x{}", "0".repeat(17), "0".repeat(40)),
+            format!("{}0x{}", "0".repeat(17), "0".repeat(41)),
+            format!("prefix-\u{20AC}-{addr_lower}-suffix"),
+        ];
+        for case in &cases {
+            assert_eq!(
+                contains_evm_address(case),
+                reference_contains_evm_address(case),
+                "mismatch on edge case len={}",
+                case.len()
+            );
+        }
+        // Exhaustive alignment sweep across 0..64 prefix lengths and trailing characters.
+        for pad in 0usize..64 {
+            let p = "Z".repeat(pad);
+            for sample in [addr_lower, addr_upper, hex39, hex41, tx_hash] {
+                let s = format!("{p}{sample}");
+                assert_eq!(
+                    contains_evm_address(&s),
+                    reference_contains_evm_address(&s),
+                    "alignment mismatch pad={pad}"
+                );
+                let s_tail = format!("{p}{sample}Z");
+                assert_eq!(
+                    contains_evm_address(&s_tail),
+                    reference_contains_evm_address(&s_tail),
+                    "tail alignment mismatch pad={pad}"
+                );
+            }
+        }
+        // Deterministic PRNG differential sweep over mixed 0/x/X/hex/base64 alphabets.
+        let alphabet = b"000xxXX123456789abcdefABCDEFgGhH+/=";
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for case_idx in 0usize..200 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let len = usize::try_from(seed % 320).unwrap_or(0);
+            let mut buf = String::with_capacity(len.saturating_add(44));
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let idx =
+                    usize::try_from((seed >> 33) % u64::try_from(alphabet.len()).unwrap_or(1))
+                        .unwrap_or(0);
+                let ch = char::from(alphabet.get(idx).copied().unwrap_or(b'A'));
+                buf.push(ch);
+            }
+            if case_idx % 5 == 0 {
+                buf.push_str(addr_lower);
+            }
+            assert_eq!(
+                contains_evm_address(&buf),
+                reference_contains_evm_address(&buf),
+                "PRNG mismatch on case {case_idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_copy_base64_validator_matches_crate_decoder_exhaustively() {
+        let reference = |s: &str| {
+            BASE64_STANDARD
+                .decode(s)
+                .is_ok_and(|decoded| !decoded.is_empty())
+        };
+
+        let static_cases = [
+            "", "A", "AA", "AAA", "AAAA", "====", "A===", "AA==", "AAA=", "AA=A", "=AAA",
+            "AA==AAAA", "AAA=AAAA", "YWJj", "YWJj=", "YWJj\n", "YWJj ", "YW-j", "YW_j", "YW+/",
+            "YW+/=", "!!!!",
+        ];
+        for s in static_cases {
+            assert_eq!(
+                is_valid_nonempty_standard_base64(s),
+                reference(s),
+                "base64 static mismatch on `{s}`"
+            );
+        }
+
+        // Exhaustively test all 64 sextet values in the trailing-bit positions for `==` and `=`.
+        let b64_chars: Vec<char> =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                .chars()
+                .collect();
+        for &ch in &b64_chars {
+            let two_pad = format!("A{ch}==");
+            assert_eq!(
+                is_valid_nonempty_standard_base64(&two_pad),
+                reference(&two_pad),
+                "2-pad trailing-bit mismatch on `{two_pad}`"
+            );
+            let one_pad = format!("AA{ch}=");
+            assert_eq!(
+                is_valid_nonempty_standard_base64(&one_pad),
+                reference(&one_pad),
+                "1-pad trailing-bit mismatch on `{one_pad}`"
+            );
+            // Multi-block with prefix > 16 bytes to exercise the 16-byte chunk loop + remainder.
+            let long_two = format!("AAAAAAAAAAAAAAAAAAAA{two_pad}");
+            assert_eq!(
+                is_valid_nonempty_standard_base64(&long_two),
+                reference(&long_two),
+                "long 2-pad mismatch on `{long_two}`"
+            );
+            let long_one = format!("AAAAAAAAAAAAAAAAAAAA{one_pad}");
+            assert_eq!(
+                is_valid_nonempty_standard_base64(&long_one),
+                reference(&long_one),
+                "long 1-pad mismatch on `{long_one}`"
+            );
+        }
+
+        // Single-byte mutation across all 128 ASCII characters inside a valid 24-byte base64 frame.
+        for b in 0u8..=127u8 {
+            let mut mutated = String::from("QUJDREVGR0hJSktMTU5PUFFS");
+            let ch = char::from(b);
+            mutated.replace_range(17..18, &ch.to_string());
+            assert_eq!(
+                is_valid_nonempty_standard_base64(&mutated),
+                reference(&mutated),
+                "ASCII mutation mismatch for byte {b}"
+            );
+        }
+
+        // Valid encoded payloads of lengths 1..=300 and large 2,732-byte ciphertext.
+        for raw_len in [1usize, 2, 3, 4, 15, 16, 17, 31, 32, 33, 128, 2_048, 3_072] {
+            let raw: Vec<u8> = (0..raw_len)
+                .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(13)) & 0xFF).unwrap_or(0))
+                .collect();
+            let encoded = BASE64_STANDARD.encode(&raw);
+            assert!(
+                is_valid_nonempty_standard_base64(&encoded),
+                "valid encoded payload len={raw_len} must pass"
+            );
+            assert_eq!(
+                is_valid_nonempty_standard_base64(&encoded),
+                reference(&encoded)
+            );
+        }
+    }
+
+    #[test]
+    fn exact_envelope_json_len_matches_serde_json_across_all_escapes() {
+        let topics = [
+            PushTopicKind::SilentSync,
+            PushTopicKind::Saga,
+            PushTopicKind::Signing,
+            PushTopicKind::Sentinel,
+        ];
+        let tiers = [
+            NotificationTier::Silent,
+            NotificationTier::Passive,
+            NotificationTier::Active,
+            NotificationTier::TimeSensitive,
+            NotificationTier::CriticalShield,
+        ];
+        for topic_kind in topics {
+            for tier in tiers {
+                for title_generic in [
+                    None,
+                    Some(String::new()),
+                    Some(String::from(
+                        "Alert \u{20AC} \u{2019} \u{2028} \u{2029} \u{1F6E1}",
+                    )),
+                ] {
+                    let env = ZeroPiiPushEnvelope {
+                        notification_id: String::from("notif-0195c0f0"),
+                        topic_kind,
+                        tier,
+                        collapse_id: String::from("sentinel.main"),
+                        ciphertext_b64: String::from("YWJjZA=="),
+                        title_generic,
+                    };
+                    let expected = serde_json::to_vec(&env).expect("serialize").len();
+                    assert_eq!(
+                        exact_envelope_json_len(&env, CiphertextEscapeMode::PureBase64),
+                        expected,
+                        "variant length mismatch topic={topic_kind:?} tier={tier:?}"
+                    );
+                }
+            }
+        }
+
+        // Every ASCII code point 0..=127 (control chars, quotes, backslashes, DEL) plus whitespace-padded b64.
+        for byte in 0u8..=127u8 {
+            let ch = char::from(byte);
+            let sample = format!("0123456789abcdef{ch}tail");
+            let env = ZeroPiiPushEnvelope {
+                notification_id: sample.clone(),
+                topic_kind: PushTopicKind::Sentinel,
+                tier: NotificationTier::CriticalShield,
+                collapse_id: format!("c-{ch}"),
+                ciphertext_b64: format!("  YWJj{ch}"),
+                title_generic: Some(sample),
+            };
+            let expected = serde_json::to_vec(&env).expect("serialize").len();
+            assert_eq!(
+                exact_envelope_json_len(&env, CiphertextEscapeMode::NeedsEscapeScan),
+                expected,
+                "escape length mismatch for ASCII byte {byte}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_zero_pii_json_validator_matches_fallback_across_corpus() {
+        let topics = [
+            PushTopicKind::SilentSync,
+            PushTopicKind::Saga,
+            PushTopicKind::Signing,
+            PushTopicKind::Sentinel,
+        ];
+        let tiers = [
+            NotificationTier::Silent,
+            NotificationTier::Passive,
+            NotificationTier::Active,
+            NotificationTier::TimeSensitive,
+            NotificationTier::CriticalShield,
+        ];
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        for i in 0usize..120 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let payload_len = usize::try_from(1 + (seed % 512)).unwrap_or(1);
+            let raw_bytes: Vec<u8> = (0..payload_len)
+                .map(|j| {
+                    u8::try_from((i.wrapping_mul(31).wrapping_add(j.wrapping_mul(17))) & 0xFF)
+                        .unwrap_or(0)
+                })
+                .collect();
+            let env = ZeroPiiPushEnvelope {
+                notification_id: format!("notif-{i:04}-uuid"),
+                topic_kind: topics
+                    .get(i % topics.len())
+                    .copied()
+                    .unwrap_or(PushTopicKind::Saga),
+                tier: tiers
+                    .get(i % tiers.len())
+                    .copied()
+                    .unwrap_or(NotificationTier::Active),
+                collapse_id: format!("cluster.region-{}.vault-{i}", i % 7),
+                ciphertext_b64: BASE64_STANDARD.encode(&raw_bytes),
+                title_generic: match i % 3 {
+                    0 => None,
+                    1 => Some(String::from("Position attention required")),
+                    _ => Some(String::from("Guardian status \u{2014} ready")),
+                },
+            };
+            let compact = serde_json::to_string(&env).expect("serialize compact");
+            let fast = validate_zero_pii_json(&compact);
+            let fallback = validate_zero_pii_json_fallback(&compact);
+            assert_eq!(
+                fast, fallback,
+                "fast vs fallback mismatch on canonical case {i}"
+            );
+            assert_eq!(fast.expect("must succeed"), env);
+
+            // Pretty-printed JSON must take fallback and match identically.
+            let pretty = serde_json::to_string_pretty(&env).expect("serialize pretty");
+            assert_eq!(
+                validate_zero_pii_json(&pretty),
+                validate_zero_pii_json_fallback(&pretty),
+                "pretty JSON mismatch on case {i}"
+            );
+        }
+
+        // Explicit adversarial & malformed frames: fast path must match fallback bit-for-bit.
+        let tricky_frames = [
+            // Escaped quotes / newlines in title (takes fallback)
+            r#"{"notification_id":"id-1","topic_kind":"saga","tier":"active","collapse_id":"c-1","ciphertext_b64":"YWJj","title_generic":"Line1\n\"quoted\""}"#,
+            // Raw unescaped control byte (invalid RFC 8259 JSON, must return Codec error)
+            "{\"notification_id\":\"id\n1\",\"topic_kind\":\"saga\",\"tier\":\"active\",\"collapse_id\":\"c-1\",\"ciphertext_b64\":\"YWJj\"}",
+            // Reordered keys
+            r#"{"tier":"active","topic_kind":"saga","notification_id":"id-1","collapse_id":"c-1","ciphertext_b64":"YWJj"}"#,
+            // Explicit null title_generic (takes fast path)
+            r#"{"notification_id":"id-1","topic_kind":"signing","tier":"time_sensitive","collapse_id":"c-1","ciphertext_b64":"YWJj","title_generic":null}"#,
+            // Trailing garbage after canonical object
+            r#"{"notification_id":"id-1","topic_kind":"saga","tier":"active","collapse_id":"c-1","ciphertext_b64":"YWJj"} "#,
+            r#"{"notification_id":"id-1","topic_kind":"saga","tier":"active","collapse_id":"c-1","ciphertext_b64":"YWJj"}x"#,
+            // Non-canonical trailing bits in base64 (e.g. "AB==" has low 4 bits = 1 != 0)
+            r#"{"notification_id":"id-1","topic_kind":"saga","tier":"active","collapse_id":"c-1","ciphertext_b64":"AB=="}"#,
+            // PII in canonical order (must preserve exact error variant & field)
+            r#"{"notification_id":"id-1","topic_kind":"saga","tier":"active","collapse_id":"c-1","ciphertext_b64":"YWJj","title_generic":"Send 500 USDC"}"#,
+            r#"{"notification_id":"id-1","topic_kind":"saga","tier":"active","collapse_id":"0x1111111111111111111111111111111111111111","ciphertext_b64":"YWJj"}"#,
+            r#"{"notification_id":"id-1","topic_kind":"saga","tier":"active","collapse_id":"c-1","ciphertext_b64":"0x1111111111111111111111111111111111111111"}"#,
+            // Unknown topic with PII in title (PII precedence over schema error!)
+            r#"{"notification_id":"id-1","topic_kind":"unknown","tier":"active","collapse_id":"c-1","ciphertext_b64":"YWJj","title_generic":"$500"}"#,
+            // Empty whitespace notification_id
+            r#"{"notification_id":"   ","topic_kind":"saga","tier":"active","collapse_id":"c-1","ciphertext_b64":"YWJj"}"#,
+            // Duplicate key with PII in second occurrence
+            r#"{"notification_id":"id-1","topic_kind":"saga","tier":"active","collapse_id":"c-1","ciphertext_b64":"YWJj","title_generic":"ok","title_generic":"$100"}"#,
+        ];
+        for frame in tricky_frames {
+            assert_eq!(
+                validate_zero_pii_json(frame),
+                validate_zero_pii_json_fallback(frame),
+                "fast vs fallback mismatch on tricky frame: {frame}"
+            );
+        }
+
+        // Guard invariant: every currency symbol in `CURRENCY_TOKENS` must trigger both inline
+        // `<num><sym>` and `<sym><num>` detection (lowercase and uppercase).
+        for sym in CURRENCY_TOKENS {
+            let suffix_lower = format!("42{sym}");
+            let suffix_upper = format!("42{}", sym.to_ascii_uppercase());
+            let prefix_lower = format!("{sym}42");
+            let prefix_upper = format!("{}42", sym.to_ascii_uppercase());
+            assert!(
+                contains_currency_amount(&suffix_lower),
+                "suffix_lower failed for {sym}"
+            );
+            assert!(
+                contains_currency_amount(&suffix_upper),
+                "suffix_upper failed for {sym}"
+            );
+            assert!(
+                contains_currency_amount(&prefix_lower),
+                "prefix_lower failed for {sym}"
+            );
+            assert!(
+                contains_currency_amount(&prefix_upper),
+                "prefix_upper failed for {sym}"
+            );
+        }
     }
 }

@@ -10,10 +10,11 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::fixtures::{
-    HistoryDataOrigin, RawFleetRow, RawHistoryPoint, RawReviewAmounts, RawStrataRow,
-    ReviewProjectionFlags, SagaTransitTotals, build_demo_bundle, build_demo_rail_map,
-    build_empty_snapshot, compute_ttl_display, format_sentinel_at_risk_usdc, project_fleet_slice,
-    project_history_slice, project_review_slice, project_strata_slice, scenario_payload,
+    FleetProjection, HistoryDataOrigin, RawFleetRow, RawHistoryPoint, RawReviewAmounts,
+    RawStrataRow, ReviewProjectionFlags, SagaTransitTotals, apply_fleet_filter_in_place,
+    build_demo_bundle, build_demo_rail_map, build_empty_snapshot, compute_ttl_display,
+    format_sentinel_at_risk_usdc, project_fleet_slice_partitioned, project_history_slice,
+    project_review_slice, project_strata_slice, replace_fleet_row, scenario_payload,
 };
 use crate::format::{
     abbreviate_hex_id, format_grouped_u128, format_ttl_clock, is_valid_evm_address,
@@ -22,8 +23,8 @@ use crate::intel::{HclAnalysis, HclIntelCache};
 use crate::link::{PairingQrPayload, PairingSession, PairingSessionState, PairingStartParams};
 use crate::model::{
     BaseCurrency, ConnectivityState, ContrastMode, CvdMode, DemoScenario, DynamicTypeSize,
-    ExportAuthInput, ExternalSignerTransport, FleetSortBy, GuardCheckView, HazardItem,
-    HistoryQueryStatus, Locale, MAX_GATE_PIN_AGE_SECS, OnboardingStage, OperatingMode,
+    ExportAuthInput, ExternalSignerTransport, FleetRowView, FleetSortBy, GuardCheckView,
+    HazardItem, HistoryQueryStatus, Locale, MAX_GATE_PIN_AGE_SECS, OnboardingStage, OperatingMode,
     PairedDeviceView, PanelVisibility, PolicyPauseState, PrivacyMode, ReviewOrigin, Route,
     SentinelSeverity, SignGateInput, SignGateState, SimulationCertificateMeta, SimulationStatus,
     StatusTone, ThemeMode, TtlBand, ViewModelSnapshot, derive_verdict_for_mode,
@@ -43,6 +44,9 @@ use crate::watch::{
     CapabilityOperation, PolicyPauseVerifier, WatchActionIntent, WatchError, WatchSnapshotV1,
     project_watch_snapshot,
 };
+
+#[cfg(test)]
+mod reset_tests;
 
 // ============================================================================
 // DirtySlices Bitmask (10 Coarse Slices)
@@ -141,20 +145,27 @@ pub struct SimulationResultPayload {
     /// Hazard items (any `blocks_approval == true` triggers Garnet `HazardSlab`).
     pub hazards: Vec<HazardItem>,
     /// Accounting Mark (`Firn`) raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub firn_mark_raw: i128,
     /// Realizable Exit (`Ice`) raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub ice_realizable_raw: i128,
     /// Optional joint realizable exit raw smallest units.
+    #[serde(default, with = "crate::serde_int128::opt_i128_flex")]
     pub joint_realizable_raw: Option<i128>,
     /// Integer exit friction gap in bps.
     pub gap_bps: u32,
     /// Gas cost in base units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub gas_cost_raw: i128,
     /// Protocol exit fee in base units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub protocol_exit_fees_raw: i128,
     /// Slippage cost in base units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub slippage_raw: i128,
     /// Unexplained leak in base units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub unexplained_leak_raw: i128,
 }
 
@@ -166,8 +177,10 @@ pub struct HistoryPointInput {
     /// Short UTC date label (e.g., `"2026-11-28"`).
     pub date_label: String,
     /// Accounting Mark (`Firn`) raw smallest units, or `None` for honest `Unpriced` break.
+    #[serde(default, with = "crate::serde_int128::opt_i128_flex")]
     pub mark_raw: Option<i128>,
     /// Realizable Exit (`Ice`) raw smallest units, or `None` for honest `Unpriced` break.
+    #[serde(default, with = "crate::serde_int128::opt_i128_flex")]
     pub realizable_raw: Option<i128>,
     /// Exit friction gap in bps, or `None` when unpriced.
     pub exit_gap_bps: Option<u32>,
@@ -204,10 +217,13 @@ pub struct LiveFleetRowInput {
     /// Chain slug.
     pub chain: String,
     /// Accounting Mark (`Firn`) raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub firn_mark_raw: i128,
     /// Realizable Exit (`Ice`) raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub ice_realizable_raw: i128,
     /// 24h delta raw smallest units.
+    #[serde(with = "crate::serde_int128::i128_flex")]
     pub delta_24h_raw: i128,
     /// Integer exit friction gap in bps.
     pub exit_gap_bps: u32,
@@ -641,6 +657,7 @@ pub enum AppCommand {
         /// Destination block hash (`0x...`).
         dst_block_hash: String,
         /// Observed delivered amount in raw smallest units.
+        #[serde(with = "crate::serde_int128::u128_flex")]
         actual_delivered_amount_raw: u128,
         /// Observed confirmation count.
         confirmations: u32,
@@ -659,6 +676,7 @@ pub enum AppCommand {
         /// Finalized destination block hash (`0x...`).
         dst_block_hash: String,
         /// Exact delivered destination amount in raw smallest units.
+        #[serde(with = "crate::serde_int128::u128_flex")]
         actual_delivered_amount_raw: u128,
         /// Verified confirmation count (`>= target_confirmations`).
         confirmations: u32,
@@ -1151,7 +1169,11 @@ pub struct AppCore {
     snapshot: ViewModelSnapshot,
     raw_review: RawReviewAmounts,
     raw_fleet: Vec<RawFleetRow>,
+    hidden_fleet_rows: Vec<FleetRowView>,
+    // Even an empty fleet needs a first live projection after bootstrap or a mode reset.
+    live_fleet_projected: bool,
     raw_strata: Vec<RawStrataRow>,
+    strata_index: HashMap<String, usize>,
     raw_history: Vec<RawHistoryPoint>,
     intel_cache: HclIntelCache,
     score_synced_cursor: Option<usize>,
@@ -1181,7 +1203,10 @@ impl AppCore {
             snapshot,
             raw_review: RawReviewAmounts::empty(),
             raw_fleet: Vec::new(),
+            hidden_fleet_rows: Vec::new(),
+            live_fleet_projected: false,
             raw_strata: Vec::new(),
+            strata_index: HashMap::new(),
             raw_history: Vec::new(),
             intel_cache: HclIntelCache::new(),
             score_synced_cursor: None,
@@ -1239,11 +1264,15 @@ impl AppCore {
         let saga_index = build_saga_index(&snapshot.saga.sagas);
         let saga_counters = SagaCounters::from_sagas(&snapshot.saga.sagas);
         let saga_display_key = (snapshot.shell.locale, snapshot.shell.privacy);
+        let strata_index = rebuild_strata_index(&raw_strata);
         Self {
             snapshot,
             raw_review,
             raw_fleet,
+            hidden_fleet_rows: Vec::new(),
+            live_fleet_projected: false,
             raw_strata,
+            strata_index,
             raw_history,
             intel_cache,
             score_synced_cursor,
@@ -1349,11 +1378,32 @@ impl AppCore {
     }
 
     /// Pure deterministic state transition entry point (`AppCommand -> DispatchOutput`).
+    pub fn dispatch(&mut self, cmd: AppCommand) -> DispatchOutput {
+        self.dispatch_with_fleet_filter_delta(cmd).0
+    }
+
+    /// Dispatch as usual and report the previous Fleet revision if only its filter
+    /// controls were touched. A shell mirroring that revision can keep its rows,
+    /// including their order, and copy just the search query and chain filter.
+    /// Saturated revisions cannot establish continuity.
+    pub fn dispatch_with_fleet_filter_delta(
+        &mut self,
+        cmd: AppCommand,
+    ) -> (DispatchOutput, Option<u64>) {
+        let previous = self.snapshot.slice_revs.fleet_rev;
+        let mut filter_only = false;
+        let out = self.dispatch_inner(cmd, &mut filter_only);
+        (
+            out,
+            (filter_only && previous != u64::MAX).then_some(previous),
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "authoritative single-point switch dispatching closed AppCommand variants"
     )]
-    pub fn dispatch(&mut self, cmd: AppCommand) -> DispatchOutput {
+    fn dispatch_inner(&mut self, cmd: AppCommand, filter_only: &mut bool) -> DispatchOutput {
         let mut dirty = DirtySlices::empty();
         let mut effects = Vec::new();
 
@@ -1558,27 +1608,40 @@ impl AppCore {
                 }
             }
             AppCommand::ToggleStrataNode { node_id } => {
-                let mut toggled = false;
-                for row in &mut self.raw_strata {
-                    if row.id == node_id {
-                        row.expanded = !row.expanded;
-                        toggled = true;
-                        break;
+                let found_idx = self
+                    .strata_index
+                    .get(node_id.as_str())
+                    .copied()
+                    .filter(|&idx| {
+                        self.raw_strata
+                            .get(idx)
+                            .is_some_and(|row| row.id == node_id)
+                    });
+                let found_idx = found_idx.or_else(|| {
+                    if self.strata_index.len() < self.raw_strata.len() {
+                        self.raw_strata.iter().position(|row| row.id == node_id)
+                    } else {
+                        None
                     }
-                }
-                if toggled {
-                    let selected = self
-                        .snapshot
-                        .strata
-                        .selected_node_id
-                        .as_deref()
-                        .map(String::from);
-                    self.snapshot.strata = project_strata_slice(
-                        &self.raw_strata,
-                        selected.as_deref(),
-                        self.snapshot.shell.locale,
-                        self.snapshot.shell.privacy,
-                    );
+                });
+                if let Some(idx) = found_idx
+                    && let Some(raw) = self.raw_strata.get_mut(idx)
+                {
+                    let next_expanded = !raw.expanded;
+                    raw.expanded = next_expanded;
+                    if let Some(view) = self.snapshot.strata.nodes.get_mut(idx)
+                        && view.id == raw.id
+                    {
+                        view.expanded = next_expanded;
+                    } else {
+                        let selected = self.snapshot.strata.selected_node_id.take();
+                        self.snapshot.strata = project_strata_slice(
+                            &self.raw_strata,
+                            selected.as_deref(),
+                            self.snapshot.shell.locale,
+                            self.snapshot.shell.privacy,
+                        );
+                    }
                     dirty.mark(DirtySlices::STRATA);
                 }
             }
@@ -1593,24 +1656,17 @@ impl AppCore {
                 chain_filter,
                 sort_by,
             } => {
-                let transit = SagaTransitTotals::from_sagas(&self.snapshot.saga.sagas);
-                let pinned: Vec<String> = self
-                    .snapshot
-                    .fleet
-                    .pinned_ids
-                    .iter()
-                    .map(|s| String::from(s.as_str()))
-                    .collect();
-                self.snapshot.fleet = project_fleet_slice(
-                    &self.raw_fleet,
-                    &search_query,
-                    chain_filter.as_deref(),
+                apply_fleet_filter_in_place(
+                    &mut self.snapshot.fleet,
+                    &mut self.hidden_fleet_rows,
+                    filter_only,
+                    search_query,
+                    chain_filter,
                     sort_by,
-                    &pinned,
-                    transit,
-                    self.snapshot.shell.locale,
-                    self.snapshot.shell.privacy,
                 );
+                // In-place swaps can change the order of duplicate IDs with equal sort keys.
+                // Restore the source-based partition on the next live snapshot.
+                self.live_fleet_projected = false;
                 dirty.mark(DirtySlices::FLEET);
             }
             AppCommand::ToggleFleetPin { position_id } => {
@@ -1717,36 +1773,21 @@ impl AppCore {
             AppCommand::MoveHclCursor { cursor_utf16 } => {
                 if self.snapshot.score.cursor_utf16 != cursor_utf16 {
                     self.snapshot.score.cursor_utf16 = cursor_utf16;
-                    let resp = self
+                    let completions = self
                         .intel_cache
-                        .complete(&self.snapshot.score.buffer, cursor_utf16);
-                    if !resp.items.is_empty() {
+                        .score_completions(&self.snapshot.score.buffer, cursor_utf16);
+                    if !completions.is_empty() {
                         self.score_synced_cursor = None;
-                        self.snapshot.score.analysis.completions = resp
-                            .items
-                            .into_iter()
-                            .take(32)
-                            .map(|item| crate::intel::HclCompletionItem {
-                                label: item.label,
-                                insert_text: item.insert_text,
-                                kind: format!("{:?}", item.kind).to_ascii_lowercase(),
-                                detail: item.detail,
-                            })
-                            .collect();
+                        self.snapshot.score.analysis.completions = completions;
                     }
                     dirty.mark(DirtySlices::SCORE);
                 }
             }
             AppCommand::FocusScoreLine { line } => {
                 let target_line = usize::try_from(line.saturating_sub(1)).unwrap_or(0);
-                let mut offset_utf16 = 0usize;
-                for (idx, seg) in self.snapshot.score.buffer.split_inclusive('\n').enumerate() {
-                    if idx >= target_line {
-                        break;
-                    }
-                    offset_utf16 = offset_utf16.saturating_add(seg.encode_utf16().count());
-                }
-                self.snapshot.score.cursor_utf16 = offset_utf16;
+                self.snapshot.score.cursor_utf16 = self
+                    .intel_cache
+                    .score_line_start_utf16(&self.snapshot.score, target_line);
                 dirty.mark(DirtySlices::SCORE);
             }
 
@@ -2250,7 +2291,10 @@ impl AppCore {
                 if self.snapshot.shell.operating_mode == OperatingMode::DemoLocked {
                     let now = self.snapshot.shell.now_unix_ms;
                     let last = now.saturating_sub(elapsed_secs.saturating_mul(1_000));
-                    self.snapshot.sentinel.last_heartbeat_unix_ms = last;
+                    if self.snapshot.sentinel.last_heartbeat_unix_ms != last {
+                        self.snapshot.sentinel.last_heartbeat_unix_ms = last;
+                        dirty.mark(DirtySlices::SENTINEL);
+                    }
                     self.evaluate_and_store_heartbeat(now, &mut dirty);
                 } else {
                     self.snapshot.shell.status_banner = Some(String::from(
@@ -2405,40 +2449,61 @@ impl AppCore {
         }
     }
 
-    fn refresh_signing_permissions(&mut self) {
+    fn refresh_signing_permissions(&mut self) -> bool {
         let mode = self.snapshot.shell.operating_mode;
-        let Some(active) = self.snapshot.signing_handoff.active_intent.as_ref() else {
-            self.snapshot.signing_handoff.can_retry = mode.allows_live_signing();
-            self.snapshot.signing_handoff.can_replace = false;
-            self.snapshot.signing_handoff.can_dismiss = true;
-            self.snapshot.signing_handoff.retry_block_reason = mode.lock_reason().map(String::from);
-            return;
-        };
-        let status = active.status;
-        let can_retry = mode.allows_live_signing() && status.is_safe_to_retry();
-        let can_replace = mode.allows_live_signing() && status.allows_same_nonce_replacement();
-        let can_dismiss =
-            !status.blocks_retry() || status == SigningIntentStatus::BroadcastConfirmed;
-        let block_reason = if can_retry {
-            None
-        } else if let Some(mode_lock) = mode.lock_reason() {
-            Some(String::from(mode_lock))
-        } else {
-            Some(format!(
-                "Intent `{}` (nonce #{}) is {} — reconcile on-chain before retrying.",
-                active.intent_id,
-                active.nonce,
-                status.plain_english_label()
-            ))
-        };
-        self.snapshot.signing_handoff.can_retry = can_retry;
-        self.snapshot.signing_handoff.can_replace = can_replace;
-        self.snapshot.signing_handoff.can_dismiss = can_dismiss;
-        self.snapshot.signing_handoff.retry_block_reason = block_reason;
+        let (can_retry, can_replace, can_dismiss, block_reason) = self
+            .snapshot
+            .signing_handoff
+            .active_intent
+            .as_ref()
+            .map_or_else(
+                || {
+                    (
+                        mode.allows_live_signing(),
+                        false,
+                        true,
+                        mode.lock_reason().map(String::from),
+                    )
+                },
+                |active| {
+                    let status = active.status;
+                    let can_retry = mode.allows_live_signing() && status.is_safe_to_retry();
+                    let can_replace =
+                        mode.allows_live_signing() && status.allows_same_nonce_replacement();
+                    let can_dismiss =
+                        !status.blocks_retry() || status == SigningIntentStatus::BroadcastConfirmed;
+                    let block_reason = if can_retry {
+                        None
+                    } else if let Some(mode_lock) = mode.lock_reason() {
+                        Some(String::from(mode_lock))
+                    } else {
+                        Some(format!(
+                            "Intent `{}` (nonce #{}) is {} — reconcile on-chain before retrying.",
+                            active.intent_id,
+                            active.nonce,
+                            status.plain_english_label()
+                        ))
+                    };
+                    (can_retry, can_replace, can_dismiss, block_reason)
+                },
+            );
+        let sh = &mut self.snapshot.signing_handoff;
+        let changed = sh.can_retry != can_retry
+            || sh.can_replace != can_replace
+            || sh.can_dismiss != can_dismiss
+            || sh.retry_block_reason != block_reason;
+        if changed {
+            sh.can_retry = can_retry;
+            sh.can_replace = can_replace;
+            sh.can_dismiss = can_dismiss;
+            sh.retry_block_reason = block_reason;
+        }
+        changed
     }
 
     fn handle_set_onboarding_stage(&mut self, stage: OnboardingStage, dirty: &mut DirtySlices) {
         let prev_mode = self.snapshot.shell.operating_mode;
+        let prev_fixture = self.snapshot.shell.fixture_mode;
         match stage {
             OnboardingStage::DemoPortfolio => {
                 self.handle_enter_demo_mode(dirty);
@@ -2468,9 +2533,14 @@ impl AppCore {
                 }
             }
         }
-        if self.snapshot.shell.onboarding_stage != stage {
+        let mode_changed = self.snapshot.shell.operating_mode != prev_mode
+            || self.snapshot.shell.fixture_mode != prev_fixture;
+        if self.snapshot.shell.onboarding_stage != stage || mode_changed {
             self.snapshot.shell.onboarding_stage = stage;
-            if self.snapshot.shell.operating_mode != prev_mode {
+            if mode_changed {
+                if self.refresh_signing_permissions() {
+                    dirty.mark(DirtySlices::SIGNING_HANDOFF);
+                }
                 self.recompute_review_gate(dirty);
             }
             dirty.mark(DirtySlices::SHELL);
@@ -2520,6 +2590,8 @@ impl AppCore {
             fixture_mode: true,
             ..TestHarnessConfig::default()
         };
+        // Even a cache hit for the sample can leave a separate cursor parse of the old buffer.
+        self.intel_cache = HclIntelCache::new();
         let (mut snap, raw_review, raw_fleet, raw_strata, raw_history) =
             build_demo_bundle(&cfg, &mut self.intel_cache);
         let initial_display_key = (snap.shell.locale, snap.shell.privacy);
@@ -2530,6 +2602,9 @@ impl AppCore {
         self.snapshot = snap;
         self.raw_review = raw_review;
         self.raw_fleet = raw_fleet;
+        self.hidden_fleet_rows.clear();
+        self.live_fleet_projected = false;
+        self.strata_index = rebuild_strata_index(&raw_strata);
         self.raw_strata = raw_strata;
         self.raw_history = raw_history;
         self.score_synced_cursor = self.intel_cache.cached_clamped_cursor();
@@ -2543,6 +2618,9 @@ impl AppCore {
         self.heartbeat_warned_stage = None;
         if self.snapshot.shell.privacy == PrivacyMode::Redacted {
             self.reformat_monetary_slices(dirty);
+        } else {
+            // Redaction already replaces both fleet partitions.
+            self.hidden_fleet_rows.shrink_to_fit();
         }
         dirty.mark(DirtySlices::ALL);
     }
@@ -2579,11 +2657,18 @@ impl AppCore {
         };
         self.snapshot = empty;
         self.raw_review = RawReviewAmounts::empty();
-        self.raw_fleet.clear();
+        // The next hydration builds fresh buffers. Don't retain the previous account's capacity.
+        self.raw_fleet = Vec::new();
+        self.hidden_fleet_rows.clear();
+        self.live_fleet_projected = false;
         self.raw_strata.clear();
-        self.raw_history.clear();
+        self.hidden_fleet_rows.shrink_to_fit();
+        self.raw_strata.shrink_to_fit();
+        self.strata_index = HashMap::new();
+        self.raw_history = Vec::new();
+        self.intel_cache = HclIntelCache::new();
         self.score_synced_cursor = None;
-        self.saga_index.clear();
+        self.saga_index = HashMap::new();
         self.saga_counters = SagaCounters::default();
         self.saga_display_key = initial_display_key;
         self.active_sim_seq = None;
@@ -2621,62 +2706,75 @@ impl AppCore {
         self.snapshot.shell.block_pin.observed_at_unix_ms = payload.server_now_unix_ms;
         self.refresh_block_pin_age();
 
-        self.raw_fleet = payload
-            .fleet_rows
-            .into_iter()
-            .map(|r| RawFleetRow {
-                id: r.id,
-                label: r.label,
-                protocol: r.protocol,
-                chain: r.chain,
-                firn_mark_raw: r.firn_mark_raw,
-                ice_realizable_raw: r.ice_realizable_raw,
-                delta_24h_raw: r.delta_24h_raw,
-                exit_gap_bps: r.exit_gap_bps,
-                health_factor_bps: r.health_factor_bps,
-                needs_attention: r.needs_attention,
-                attention_reason: r.attention_reason,
-                tone: r.tone,
-            })
-            .collect();
         if !payload.sagas.is_empty() {
             self.snapshot.saga.sagas = payload.sagas;
             self.saga_index = build_saga_index(&self.snapshot.saga.sagas);
-            let _ = self.refresh_saga_counters();
+            if self.refresh_saga_counters() {
+                dirty.mark(DirtySlices::FLEET);
+            }
             dirty.mark(DirtySlices::SAGA);
         }
-        let query = String::from(self.snapshot.fleet.search_query.as_str());
-        let chain_filter = self
-            .snapshot
-            .fleet
-            .chain_filter
-            .as_deref()
-            .map(String::from);
-        let sort_by = self.snapshot.fleet.sort_by;
-        let pinned: Vec<String> = self
-            .snapshot
-            .fleet
-            .pinned_ids
-            .iter()
-            .map(|s| String::from(s.as_str()))
-            .collect();
-        let transit = self.saga_counters.transit_totals();
-        self.snapshot.fleet = project_fleet_slice(
-            &self.raw_fleet,
-            &query,
-            chain_filter.as_deref(),
-            sort_by,
-            &pinned,
-            transit,
-            self.snapshot.shell.locale,
-            self.snapshot.shell.privacy,
-        );
+        if self.refresh_live_fleet(payload.fleet_rows) {
+            dirty.mark(DirtySlices::FLEET);
+        }
         self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
         self.recompute_review_gate(dirty);
-        dirty.mark(DirtySlices::FLEET | DirtySlices::SHELL);
+        dirty.mark(DirtySlices::SHELL);
         effects.push(AppEffect::PushWatchSnapshot(Box::new(
             self.project_watch_snapshot_v1(),
         )));
+    }
+
+    fn refresh_live_fleet(&mut self, incoming: Vec<RawFleetRow>) -> bool {
+        // Compare all fields in source order, including hidden rows. A second
+        // difference is enough to discard the old projection and stop comparing.
+        let mut partitions = None;
+        if self.live_fleet_projected && self.raw_fleet.len() == incoming.len() {
+            let mut changes = self.raw_fleet.iter().zip(&incoming).filter(|(a, b)| a != b);
+            let Some((before, after)) = changes.next() else {
+                return false;
+            };
+            if changes.next().is_none() {
+                partitions = replace_fleet_row(
+                    &mut self.snapshot.fleet,
+                    &mut self.hidden_fleet_rows,
+                    before,
+                    after,
+                    self.snapshot.shell.locale,
+                    self.snapshot.shell.privacy,
+                );
+            }
+        }
+        let previous = std::mem::replace(&mut self.raw_fleet, incoming);
+        let projection = partitions.unwrap_or_else(|| {
+            // Release the old views first. Their raw inputs can supply matching strings.
+            self.snapshot.fleet.rows = Vec::new();
+            self.hidden_fleet_rows = Vec::new();
+            FleetProjection::Rebuild(previous)
+        });
+        self.reproject_fleet(self.saga_counters.transit_totals(), projection);
+        self.live_fleet_projected = true;
+        true
+    }
+
+    fn reproject_fleet(&mut self, transit: SagaTransitTotals, projection: FleetProjection) {
+        let query = std::mem::take(&mut self.snapshot.fleet.search_query);
+        let chain_filter = self.snapshot.fleet.chain_filter.take();
+        let sort_by = self.snapshot.fleet.sort_by;
+        let pinned = std::mem::take(&mut self.snapshot.fleet.pinned_ids);
+        let (fleet, hidden_rows) = project_fleet_slice_partitioned(
+            &self.raw_fleet,
+            query,
+            chain_filter,
+            sort_by,
+            pinned,
+            transit,
+            self.snapshot.shell.locale,
+            self.snapshot.shell.privacy,
+            projection,
+        );
+        self.snapshot.fleet = fleet;
+        self.hidden_fleet_rows = hidden_rows;
     }
 
     fn handle_set_watch_only_address(
@@ -2758,10 +2856,10 @@ impl AppCore {
         self.snapshot.history.selected_point_index = None;
         if addr_changed {
             // Strictly clear prior wallet/fixture history so it is NEVER attributed to a different address (`P1-10`)!
-            self.raw_history.clear();
+            self.raw_history = Vec::new();
             self.snapshot.history.completed_address = None;
             self.snapshot.history.is_fixture_data = false;
-            self.snapshot.history.points.clear();
+            self.snapshot.history.points = Vec::new();
             self.snapshot.history.backfill_completed = 0;
             self.snapshot.history.backfill_total = 0;
             self.snapshot.history.twr_bps = 0;
@@ -2903,32 +3001,8 @@ impl AppCore {
             locale,
             privacy,
         );
-        let query = String::from(self.snapshot.fleet.search_query.as_str());
-        let chain_filter = self
-            .snapshot
-            .fleet
-            .chain_filter
-            .as_deref()
-            .map(String::from);
-        let sort_by = self.snapshot.fleet.sort_by;
-        let pinned: Vec<String> = self
-            .snapshot
-            .fleet
-            .pinned_ids
-            .iter()
-            .map(|s| String::from(s.as_str()))
-            .collect();
         let transit = self.saga_counters.transit_totals();
-        self.snapshot.fleet = project_fleet_slice(
-            &self.raw_fleet,
-            &query,
-            chain_filter.as_deref(),
-            sort_by,
-            &pinned,
-            transit,
-            locale,
-            privacy,
-        );
+        self.reproject_fleet(transit, FleetProjection::Rebuild(Vec::new()));
         let (saga_in_transit, saga_awaiting) = transit.format_displays(locale, privacy);
         self.snapshot.saga.in_transit_usdc_display = saga_in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = saga_awaiting;
@@ -3153,12 +3227,20 @@ impl AppCore {
                 let rem_ms = intent.expires_at_unix_ms.saturating_sub(now_unix_ms);
                 let prev_tone = self.snapshot.signing_handoff.tone;
                 if rem_ms == 0 {
-                    self.snapshot.signing_handoff.ttl_clock_display = String::from("00:00");
-                    self.snapshot.signing_handoff.tone = StatusTone::Garnet;
-                    self.snapshot.signing_handoff.status_message =
-                        String::from(crate::model::EXPIRED_SIGN_LABEL);
-                    dirty.mark(DirtySlices::SIGNING_HANDOFF);
-                    if prev_tone != StatusTone::Garnet {
+                    let entering_garnet = prev_tone != StatusTone::Garnet;
+                    // A wallet error can change the message while the clock and tone stay expired.
+                    if entering_garnet
+                        || self.snapshot.signing_handoff.ttl_clock_display != "00:00"
+                        || self.snapshot.signing_handoff.status_message
+                            != crate::model::EXPIRED_SIGN_LABEL
+                    {
+                        self.snapshot.signing_handoff.ttl_clock_display = String::from("00:00");
+                        self.snapshot.signing_handoff.tone = StatusTone::Garnet;
+                        self.snapshot.signing_handoff.status_message =
+                            String::from(crate::model::EXPIRED_SIGN_LABEL);
+                        dirty.mark(DirtySlices::SIGNING_HANDOFF);
+                    }
+                    if entering_garnet {
                         effects.push(AppEffect::UpdateLiveActivity {
                             kind: String::from("signing_handoff"),
                             entity_id: String::from(intent.intent_id.as_str()),
@@ -3668,10 +3750,14 @@ impl AppCore {
             .into_iter()
             .filter(|i| i.status.is_pending())
             .collect();
+        let prev_count = self.snapshot.signing_handoff.pending_recovery_count;
         self.snapshot.signing_handoff.pending_recovery_count = pending.len();
         if pending.is_empty() {
             self.pending_recovery_intents.clear();
-            self.refresh_signing_permissions();
+            let perms_changed = self.refresh_signing_permissions();
+            if prev_count != 0 || perms_changed {
+                dirty.mark(DirtySlices::SIGNING_HANDOFF);
+            }
             self.recompute_review_gate(dirty);
             return;
         }
@@ -4884,5 +4970,116 @@ impl AppCore {
                 dirty.mark(DirtySlices::SIGNING_HANDOFF | DirtySlices::SHELL);
             }
         }
+    }
+}
+
+fn rebuild_strata_index(raw_strata: &[RawStrataRow]) -> HashMap<String, usize> {
+    let mut index = HashMap::with_capacity(raw_strata.len());
+    for (idx, row) in raw_strata.iter().enumerate() {
+        index.entry(String::from(row.id.as_str())).or_insert(idx);
+    }
+    index
+}
+
+#[cfg(test)]
+mod fleet_filter_tests {
+    use super::*;
+    use FleetSortBy::{ExitGapDesc, HealthFactorAsc, LabelAsc, RealizableDesc};
+
+    fn hydrate(last_label: &str) -> AppCommand {
+        // Identical IDs and sort keys, with distinct amounts to expose any reordering.
+        let fleet_rows = ["WETH", "WBTC", "WET", "WETH", "Éther", "éther", last_label]
+            .into_iter()
+            .zip(1_i128..)
+            .map(|(label, index)| LiveFleetRowInput {
+                id: String::from("shared"),
+                label: String::from(label),
+                protocol: String::from("Pool"),
+                chain: String::from(if index % 2 == 0 { "base" } else { "ethereum" }),
+                firn_mark_raw: index * 1_000_000,
+                ice_realizable_raw: 900_000,
+                delta_24h_raw: 0,
+                exit_gap_bps: 3,
+                health_factor_bps: None,
+                needs_attention: false,
+                attention_reason: None,
+                tone: StatusTone::Lagoon,
+            })
+            .collect();
+        AppCommand::HydrateLiveSnapshot(Box::new(LiveSnapshotPayload {
+            server_now_unix_ms: 1_760_000_000_000,
+            chain_id: 8453,
+            chain_label: String::from("Base"),
+            block_number: 1000,
+            block_hash: format!("0x{:064x}", 1000),
+            fleet_rows,
+            sagas: Vec::new(),
+        }))
+    }
+
+    fn filter(query: &str, chain: Option<&str>, sort_by: FleetSortBy) -> AppCommand {
+        AppCommand::UpdateFleetFilter {
+            search_query: String::from(query),
+            chain_filter: chain.map(String::from),
+            sort_by,
+        }
+    }
+
+    fn compare_full_scan(commands: impl IntoIterator<Item = AppCommand>) {
+        let mut core = AppCore::new(TestHarnessConfig::default());
+        let mut reference = AppCore::new(TestHarnessConfig::default());
+        for (step, command) in commands.into_iter().enumerate() {
+            if let AppCommand::UpdateFleetFilter { search_query, .. } = &command {
+                // Force a backspace (full scan) without disturbing either row partition.
+                reference.snapshot.fleet.search_query = format!("{search_query}!");
+            }
+            let expected = reference.dispatch(command.clone());
+            assert_eq!(core.dispatch(command), expected, "dispatch at {step}");
+            assert_eq!(core.snapshot(), reference.snapshot(), "snapshot at {step}");
+            assert_eq!(
+                core.hidden_fleet_rows, reference.hidden_fleet_rows,
+                "hidden at {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_and_restoring_tied_rows_matches_full_scan() {
+        compare_full_scan([
+            hydrate("USDC"),
+            filter("w", None, RealizableDesc),
+            filter(" WE\u{2003}", None, RealizableDesc),
+            filter("wet", None, RealizableDesc),
+            filter("weth", None, RealizableDesc),
+            filter("weth ", None, LabelAsc),
+            filter("we", Some("BASE"), LabelAsc),
+            filter("wet", Some("ethereum"), HealthFactorAsc),
+            filter("weth", None, ExitGapDesc),
+            filter("w", None, RealizableDesc),
+            filter("É", None, RealizableDesc),
+            filter("Ét", None, RealizableDesc),
+            filter("ét", None, RealizableDesc),
+            filter("éth!", None, RealizableDesc),
+            filter("éth!!", None, RealizableDesc),
+            filter(" ", None, RealizableDesc),
+        ]);
+    }
+
+    #[test]
+    fn narrowing_across_refresh_and_display_changes_matches_full_scan() {
+        compare_full_scan([
+            hydrate("USDC"),
+            filter("w", Some("ethereum"), RealizableDesc),
+            AppCommand::TogglePrivacyMode,
+            filter("we", Some("ethereum"), RealizableDesc),
+            hydrate("WETH"),
+            filter("wet", Some("ethereum"), ExitGapDesc),
+            AppCommand::SetLocale {
+                locale: Locale::DeCh,
+            },
+            filter("weth", Some("ethereum"), ExitGapDesc),
+            filter("", None, RealizableDesc),
+            AppCommand::TogglePrivacyMode,
+        ]);
     }
 }

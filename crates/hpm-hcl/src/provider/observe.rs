@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alloy_primitives::Address;
 use hpm_domain::{Chain, ContractId, DiagCode, Diagnostic, SourceSpan};
-use hpm_execution_ir::model::{AttrKind, AttrRole};
+use hpm_execution_ir::model::{AttrKind, AttrRole, IdentityKind};
 
 use super::action::copy_recipe_type;
 use super::discover::{ProviderDiscover, compile_discover, expr_uses_self_id};
@@ -518,8 +518,8 @@ fn compile_reads_and_vars(
                 continue;
             };
             let expr = recipe::typecheck(&recipe::lower(arena, expr_id)?, env)?;
-            let uses_id =
-                expr_uses_self_id_or_var(&expr, &reads_using_self_id, &vars_using_self_id);
+            let uses_id = env.identity == IdentityKind::Bound
+                && expr_uses_self_id_or_var(&expr, &reads_using_self_id, &vars_using_self_id);
             if uses_id {
                 vars_using_self_id.insert(String::from(name));
             }
@@ -596,9 +596,10 @@ fn compile_one_read(
                 ));
             }
         };
-        let mut loop_env = copy_env_with_each(env, elem_ty);
-        let call = namespaces.compile_call(arena, block, chain, &loop_env)?;
-        loop_env.each = None;
+        let prev_each = env.each.replace(elem_ty);
+        let call_res = namespaces.compile_call(arena, block, chain, env);
+        env.each = prev_each;
+        let call = call_res?;
         let RecipeType::Call(result) = &call.call.ty else {
             return Err(error(
                 DiagCode::E3101,
@@ -606,13 +607,13 @@ fn compile_one_read(
                 "expected a typed ABI call",
             ));
         };
-        let uses_self_id =
-            expr_uses_self_id_or_var(&fe_expr, reads_using_self_id, vars_using_self_id)
+        let uses_self_id = env.identity == IdentityKind::Bound
+            && (expr_uses_self_id_or_var(&fe_expr, reads_using_self_id, vars_using_self_id)
                 || expr_uses_self_id_or_var(&call.call, reads_using_self_id, vars_using_self_id)
                 || call.target.as_ref().is_some_and(|t| {
                     expr_uses_self_id_or_var(t, reads_using_self_id, vars_using_self_id)
                 })
-                || pin_uses_self_id(&call.pin, reads_using_self_id, vars_using_self_id);
+                || pin_uses_self_id(&call.pin, reads_using_self_id, vars_using_self_id));
         env.reads.insert(
             String::from(name),
             RecipeType::Map(
@@ -637,12 +638,12 @@ fn compile_one_read(
             "expected a typed ABI call",
         ));
     };
-    let uses_self_id =
-        expr_uses_self_id_or_var(&call.call, reads_using_self_id, vars_using_self_id)
+    let uses_self_id = env.identity == IdentityKind::Bound
+        && (expr_uses_self_id_or_var(&call.call, reads_using_self_id, vars_using_self_id)
             || call.target.as_ref().is_some_and(|t| {
                 expr_uses_self_id_or_var(t, reads_using_self_id, vars_using_self_id)
             })
-            || pin_uses_self_id(&call.pin, reads_using_self_id, vars_using_self_id);
+            || pin_uses_self_id(&call.pin, reads_using_self_id, vars_using_self_id));
     env.reads
         .insert(String::from(name), copy_recipe_type(result));
     Ok(ProviderRead {
@@ -726,82 +727,65 @@ fn pin_uses_self_id(
     }
 }
 
-fn copy_env_with_each(env: &Env, each_ty: RecipeType) -> Env {
-    let mut out = Env::new(Site::Observe);
-    out.identity = env.identity;
-    out.initial = env.initial;
-    out.funding = env.funding;
-    for (k, v) in &env.attrs {
-        out.attrs
-            .insert(String::from(k.as_str()), copy_recipe_type(v));
-    }
-    for (k, v) in &env.reads {
-        out.reads
-            .insert(String::from(k.as_str()), copy_recipe_type(v));
-    }
-    for (k, v) in &env.vars {
-        out.vars
-            .insert(String::from(k.as_str()), copy_recipe_type(v));
-    }
-    for k in &env.contracts {
-        out.contracts.insert(String::from(k.as_str()));
-    }
-    for k in &env.deployments {
-        out.deployments.insert(String::from(k.as_str()));
-    }
-    out.each = Some(each_ty);
-    out
-}
-
 fn expr_uses_self_id_or_var(
     expr: &TypedExpr,
     id_reads: &BTreeSet<String>,
     id_vars: &BTreeSet<String>,
 ) -> bool {
-    if expr_uses_self_id(expr, id_reads) {
-        return true;
+    if id_vars.is_empty() {
+        return expr_uses_self_id(expr, id_reads);
     }
+    expr_uses_self_id_or_var_single_pass(expr, id_reads, id_vars)
+}
+
+fn expr_uses_self_id_or_var_single_pass(
+    expr: &TypedExpr,
+    id_reads: &BTreeSet<String>,
+    id_vars: &BTreeSet<String>,
+) -> bool {
     match &expr.node {
+        Node::Slot(Slot::Id) => true,
+        Node::Slot(Slot::Read(name)) => !id_reads.is_empty() && id_reads.contains(name.as_str()),
         Node::Slot(Slot::Var(name)) => id_vars.contains(name.as_str()),
         Node::Field { base, .. } | Node::Not(base) | Node::Coerce { inner: base, .. } => {
-            expr_uses_self_id_or_var(base, id_reads, id_vars)
+            expr_uses_self_id_or_var_single_pass(base, id_reads, id_vars)
         }
         Node::Index { base, key } => {
-            expr_uses_self_id_or_var(base, id_reads, id_vars)
-                || expr_uses_self_id_or_var(key, id_reads, id_vars)
+            expr_uses_self_id_or_var_single_pass(base, id_reads, id_vars)
+                || expr_uses_self_id_or_var_single_pass(key, id_reads, id_vars)
         }
         Node::Binary { lhs, rhs, .. } => {
-            expr_uses_self_id_or_var(lhs, id_reads, id_vars)
-                || expr_uses_self_id_or_var(rhs, id_reads, id_vars)
+            expr_uses_self_id_or_var_single_pass(lhs, id_reads, id_vars)
+                || expr_uses_self_id_or_var_single_pass(rhs, id_reads, id_vars)
         }
         Node::Conditional {
             condition,
             then,
             otherwise,
         } => {
-            expr_uses_self_id_or_var(condition, id_reads, id_vars)
-                || expr_uses_self_id_or_var(then, id_reads, id_vars)
-                || expr_uses_self_id_or_var(otherwise, id_reads, id_vars)
+            expr_uses_self_id_or_var_single_pass(condition, id_reads, id_vars)
+                || expr_uses_self_id_or_var_single_pass(then, id_reads, id_vars)
+                || expr_uses_self_id_or_var_single_pass(otherwise, id_reads, id_vars)
         }
         Node::List(items) | Node::Builtin { args: items, .. } | Node::Call { args: items, .. } => {
             items
                 .iter()
-                .any(|item| expr_uses_self_id_or_var(item, id_reads, id_vars))
+                .any(|item| expr_uses_self_id_or_var_single_pass(item, id_reads, id_vars))
         }
         Node::Tuple(fields) => fields
             .iter()
-            .any(|(_, val)| expr_uses_self_id_or_var(val, id_reads, id_vars)),
+            .any(|(_, val)| expr_uses_self_id_or_var_single_pass(val, id_reads, id_vars)),
         Node::For(comp) => {
-            expr_uses_self_id_or_var(&comp.collection, id_reads, id_vars)
+            expr_uses_self_id_or_var_single_pass(&comp.collection, id_reads, id_vars)
                 || comp
                     .key
                     .as_ref()
-                    .is_some_and(|k| expr_uses_self_id_or_var(k, id_reads, id_vars))
-                || expr_uses_self_id_or_var(&comp.value, id_reads, id_vars)
+                    .is_some_and(|k| expr_uses_self_id_or_var_single_pass(k, id_reads, id_vars))
+                || expr_uses_self_id_or_var_single_pass(&comp.value, id_reads, id_vars)
                 || comp
                     .filter
                     .as_ref()
-                    .is_some_and(|f| expr_uses_self_id_or_var(f, id_reads, id_vars))
+                    .is_some_and(|f| expr_uses_self_id_or_var_single_pass(f, id_reads, id_vars))
         }
         Node::Literal(_) | Node::Slot(_) | Node::Local(_) => false,
     }
@@ -989,12 +973,13 @@ mod tests {
     use hpm_registry::ContractRegistry;
 
     use super::{
-        ObserveDepGraph, attributes, build_observe_dep_graph, children, collect_deps, label,
+        ObserveDepGraph, attributes, build_observe_dep_graph, children, collect_deps,
+        expr_uses_self_id, expr_uses_self_id_or_var, label,
     };
     use crate::ast::{AstArena, BlockKind, BlockNode, ExprId};
     use crate::parse_source;
     use crate::provider::compile_provider;
-    use crate::recipe::{Env, Site};
+    use crate::recipe::{Env, Node, Site, Slot, TypedExpr};
 
     fn registry() -> &'static ContractRegistry {
         static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
@@ -1426,6 +1411,340 @@ resource "vault" {{
                         "unknown dep message mismatch for `{label}`"
                     );
                 }
+            }
+        }
+    }
+
+    fn pinned_aero_nfpm_base() -> String {
+        let contract = registry()
+            .get_by_id(&ContractId::new("aero_cl_nfpm_base").expect("valid id"))
+            .expect("aero_cl_nfpm_base in manifest");
+        format!(
+            "contract \"nfpm\" {{\n  chain = \"base\"\n  address = \"{}\"\n  registry_ref = \"aero_cl_nfpm_base\"\n  verified_hash = \"{}\"\n}}",
+            contract.address.to_checksum(None),
+            contract.codehash,
+        )
+    }
+
+    /// Exact pre-optimization naive double-walk reference for `expr_uses_self_id_or_var`.
+    fn reference_expr_uses_self_id_or_var(
+        expr: &TypedExpr,
+        id_reads: &BTreeSet<String>,
+        id_vars: &BTreeSet<String>,
+    ) -> bool {
+        if expr_uses_self_id(expr, id_reads) {
+            return true;
+        }
+        match &expr.node {
+            Node::Slot(Slot::Var(name)) => id_vars.contains(name.as_str()),
+            Node::Field { base, .. } | Node::Not(base) | Node::Coerce { inner: base, .. } => {
+                reference_expr_uses_self_id_or_var(base, id_reads, id_vars)
+            }
+            Node::Index { base, key } => {
+                reference_expr_uses_self_id_or_var(base, id_reads, id_vars)
+                    || reference_expr_uses_self_id_or_var(key, id_reads, id_vars)
+            }
+            Node::Binary { lhs, rhs, .. } => {
+                reference_expr_uses_self_id_or_var(lhs, id_reads, id_vars)
+                    || reference_expr_uses_self_id_or_var(rhs, id_reads, id_vars)
+            }
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                reference_expr_uses_self_id_or_var(condition, id_reads, id_vars)
+                    || reference_expr_uses_self_id_or_var(then, id_reads, id_vars)
+                    || reference_expr_uses_self_id_or_var(otherwise, id_reads, id_vars)
+            }
+            Node::List(items)
+            | Node::Builtin { args: items, .. }
+            | Node::Call { args: items, .. } => items
+                .iter()
+                .any(|item| reference_expr_uses_self_id_or_var(item, id_reads, id_vars)),
+            Node::Tuple(fields) => fields
+                .iter()
+                .any(|(_, val)| reference_expr_uses_self_id_or_var(val, id_reads, id_vars)),
+            Node::For(comp) => {
+                reference_expr_uses_self_id_or_var(&comp.collection, id_reads, id_vars)
+                    || comp
+                        .key
+                        .as_ref()
+                        .is_some_and(|k| reference_expr_uses_self_id_or_var(k, id_reads, id_vars))
+                    || reference_expr_uses_self_id_or_var(&comp.value, id_reads, id_vars)
+                    || comp
+                        .filter
+                        .as_ref()
+                        .is_some_and(|f| reference_expr_uses_self_id_or_var(f, id_reads, id_vars))
+            }
+            Node::Literal(_) | Node::Slot(_) | Node::Local(_) => false,
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers multi-for_each compilation, leak rejection, and error-path restoration"
+    )]
+    fn for_each_in_place_env_does_not_leak_each_and_preserves_multi_read_types() {
+        let nfpm = pinned_aero_nfpm_base();
+        let mut reads_hcl =
+            String::from("    read \"owned\" {\n      owned_ids = contract.nfpm\n    }\n");
+        for i in 0..24usize {
+            let _ = writeln!(
+                reads_hcl,
+                "    read \"pos_{i:02}\" {{\n      for_each = read.owned\n      call = nfpm::positions(each.value)\n    }}"
+            );
+        }
+        let ok_text = format!(
+            r#"
+{nfpm}
+resource "vault" {{
+  identity = "derived"
+  fungible = true
+  chains = ["base"]
+  schema {{
+    token = {{ type = "asset", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", of = "token" }}
+  }}
+  observe {{
+{reads_hcl}
+    read "after_fe" {{
+      call = nfpm::balanceOf(self.account)
+    }}
+    vars {{
+      total_liq = sum([for _, p in read.pos_23 : p.liquidity])
+    }}
+    present = read.after_fe > 0
+    state {{
+      amount = vars.total_liq
+    }}
+  }}
+}}
+"#
+        );
+        let src =
+            SourceFile::new(FileId(0), "protocols/test/provider.hcl", ok_text).expect("source");
+        let compiled = compile_provider(&src, registry()).expect("valid multi for_each provider");
+        let obs = compiled
+            .resources
+            .get("vault")
+            .expect("vault")
+            .header
+            .observations
+            .get(&Chain::Base)
+            .expect("base observation");
+        assert_eq!(obs.reads.len(), 26);
+        assert!(obs.reads.iter().all(|r| !r.uses_self_id));
+        assert!(obs.vars_using_self_id.is_empty());
+
+        // `each` must not leak into subsequent non-for_each reads or vars.
+        let leak_text = format!(
+            r#"
+{nfpm}
+resource "vault" {{
+  identity = "derived"
+  fungible = true
+  chains = ["base"]
+  schema {{
+    token = {{ type = "asset", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", of = "token" }}
+  }}
+  observe {{
+    read "owned" {{
+      owned_ids = contract.nfpm
+    }}
+    read "pos_00" {{
+      for_each = read.owned
+      call = nfpm::positions(each.value)
+    }}
+    read "leaked" {{
+      call = nfpm::positions(each.value)
+    }}
+    present = true
+    state {{
+      amount = 0
+    }}
+  }}
+}}
+"#
+        );
+        let leak_src =
+            SourceFile::new(FileId(1), "protocols/test/leak.hcl", leak_text).expect("leak source");
+        let err = compile_provider(&leak_src, registry())
+            .expect_err("each outside for_each must be rejected");
+        let _ = err
+            .diagnostics
+            .first()
+            .expect("each outside for_each must emit diagnostic");
+
+        // An error inside a for_each call must still fail cleanly with E3101/E3102.
+        let bad_fe_text = format!(
+            r#"
+{nfpm}
+resource "vault" {{
+  identity = "derived"
+  fungible = true
+  chains = ["base"]
+  schema {{
+    token = {{ type = "asset", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", of = "token" }}
+  }}
+  observe {{
+    read "owned" {{
+      owned_ids = contract.nfpm
+    }}
+    read "bad_pos" {{
+      for_each = read.owned
+      call = nfpm::balanceOf(each.value)
+    }}
+    present = true
+    state {{
+      amount = 0
+    }}
+  }}
+}}
+"#
+        );
+        let bad_src = SourceFile::new(FileId(2), "protocols/test/bad_fe.hcl", bad_fe_text)
+            .expect("bad source");
+        let bad_err = compile_provider(&bad_src, registry())
+            .expect_err("wrong argument type inside for_each must fail");
+        let _ = bad_err
+            .diagnostics
+            .first()
+            .expect("wrong arg inside for_each must emit diagnostic");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies single-pass self.id tracking against naive reference across bound and deep expressions"
+    )]
+    fn single_pass_self_id_matches_naive_reference_across_bound_transitive_and_deep_exprs() {
+        let nfpm = pinned_aero_nfpm_base();
+        // Build two 80-deep left-associative binary spines: one clean, one referencing `vars.v_id_leaf` at depth 80.
+        let mut deep_clean = String::from("read.r_clean");
+        let mut deep_tainted = String::from("vars.v_id_leaf");
+        for _ in 0..80 {
+            deep_clean.push_str(" + 1");
+            deep_tainted.push_str(" + 1");
+        }
+        let text = format!(
+            r#"
+{nfpm}
+resource "nft_pos" {{
+  identity = "bound"
+  id_type  = "uint256"
+  chains   = ["base"]
+  schema {{
+    token = {{ type = "asset", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", of = "token" }}
+  }}
+  observe {{
+    read "r_clean" {{
+      call = nfpm::balanceOf(self.account)
+    }}
+    read "r_direct_id" {{
+      optional = true
+      call = nfpm::positions(self.id)
+    }}
+    vars {{
+      v_clean_base = read.r_clean + 1
+      v_id_leaf = read.r_direct_id.liquidity + 1
+      v_deep_clean = {deep_clean}
+      v_deep_tainted = {deep_tainted}
+      v_for_clean = sum([for x in [read.r_clean, vars.v_clean_base] : x if x > 0])
+      v_for_tainted = sum([for x in [read.r_clean, vars.v_deep_tainted] : x if x > 0])
+      v_cond_tainted = (read.r_clean > 0) ? 1 : vars.v_id_leaf
+    }}
+    read "r_via_var" {{
+      optional = true
+      call = nfpm::positions(vars.v_deep_tainted)
+    }}
+    read "r_fe_clean" {{
+      for_each = [read.r_clean]
+      call = nfpm::positions(each.value)
+    }}
+    read "r_fe_tainted" {{
+      for_each = [vars.v_id_leaf]
+      call = nfpm::positions(each.value)
+    }}
+    present = read.r_clean >= 0
+    state {{
+      amount = vars.v_clean_base
+    }}
+  }}
+}}
+"#
+        );
+        let src =
+            SourceFile::new(FileId(0), "protocols/test/bound.hcl", text).expect("bound source");
+        let compiled = compile_provider(&src, registry()).expect("bound provider compiles");
+        let obs = compiled
+            .resources
+            .get("nft_pos")
+            .expect("nft_pos")
+            .header
+            .observations
+            .get(&Chain::Base)
+            .expect("base observation");
+
+        let read_flags: BTreeMap<&str, bool> = obs
+            .reads
+            .iter()
+            .map(|r| (r.name.as_str(), r.uses_self_id))
+            .collect();
+        assert_eq!(read_flags.get("r_clean"), Some(&false));
+        assert_eq!(read_flags.get("r_fe_clean"), Some(&false));
+        assert_eq!(read_flags.get("r_direct_id"), Some(&true));
+        assert_eq!(read_flags.get("r_via_var"), Some(&true));
+        assert_eq!(read_flags.get("r_fe_tainted"), Some(&true));
+
+        let expected_id_vars: BTreeSet<String> = [
+            "v_id_leaf",
+            "v_deep_tainted",
+            "v_for_tainted",
+            "v_cond_tainted",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(obs.vars_using_self_id, expected_id_vars);
+
+        // Differential check of `expr_uses_self_id_or_var` vs naive reference on every compiled expr.
+        let id_reads: BTreeSet<String> = obs
+            .reads
+            .iter()
+            .filter(|r| r.uses_self_id)
+            .map(|r| r.name.clone())
+            .collect();
+        for (_, var_expr) in &obs.vars {
+            assert_eq!(
+                expr_uses_self_id_or_var(var_expr, &id_reads, &obs.vars_using_self_id),
+                reference_expr_uses_self_id_or_var(var_expr, &id_reads, &obs.vars_using_self_id),
+            );
+            assert_eq!(
+                expr_uses_self_id_or_var(var_expr, &id_reads, &BTreeSet::new()),
+                reference_expr_uses_self_id_or_var(var_expr, &id_reads, &BTreeSet::new()),
+            );
+        }
+        for read in &obs.reads {
+            if let Some(fe) = &read.for_each {
+                assert_eq!(
+                    expr_uses_self_id_or_var(fe, &id_reads, &obs.vars_using_self_id),
+                    reference_expr_uses_self_id_or_var(fe, &id_reads, &obs.vars_using_self_id),
+                );
+            }
+            if let Some(call) = read.call() {
+                assert_eq!(
+                    expr_uses_self_id_or_var(&call.call, &id_reads, &obs.vars_using_self_id),
+                    reference_expr_uses_self_id_or_var(
+                        &call.call,
+                        &id_reads,
+                        &obs.vars_using_self_id
+                    ),
+                );
             }
         }
     }

@@ -172,7 +172,7 @@
       "public_api_counts": {
         "consts": 78,
         "enums": 70,
-        "functions": 46,
+        "functions": 49,
         "structs": 91,
         "traits": 0,
         "type_aliases": 2
@@ -271,7 +271,7 @@
         "current_unix_secs",
         "digest_suffix_6",
         "dispatch",
-        "effective_output_format"
+        "dispatch_sync"
       ],
       "key_structs": [
         "AnalyzeArgs",
@@ -291,7 +291,7 @@
       "public_api_counts": {
         "consts": 35,
         "enums": 12,
-        "functions": 46,
+        "functions": 48,
         "structs": 27,
         "traits": 0,
         "type_aliases": 0
@@ -593,7 +593,7 @@
       ],
       "name": "hpm-exex-indexer",
       "public_api_counts": {
-        "consts": 63,
+        "consts": 64,
         "enums": 12,
         "functions": 54,
         "structs": 67,
@@ -659,10 +659,10 @@
       ],
       "name": "hpm-exex-sentinel",
       "public_api_counts": {
-        "consts": 35,
+        "consts": 36,
         "enums": 33,
         "functions": 34,
-        "structs": 76,
+        "structs": 78,
         "traits": 0,
         "type_aliases": 0
       },
@@ -851,7 +851,7 @@
       "public_api_counts": {
         "consts": 13,
         "enums": 71,
-        "functions": 62,
+        "functions": 63,
         "structs": 105,
         "traits": 0,
         "type_aliases": 0
@@ -911,7 +911,7 @@
       "public_api_counts": {
         "consts": 13,
         "enums": 21,
-        "functions": 31,
+        "functions": 32,
         "structs": 54,
         "traits": 0,
         "type_aliases": 0
@@ -1140,7 +1140,7 @@
         "consts": 4,
         "enums": 19,
         "functions": 5,
-        "structs": 50,
+        "structs": 51,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1243,6 +1243,7 @@
         "ContractRegistry",
         "Create2Deployment",
         "DiamondFacetPin",
+        "LazyAbiHandle",
         "LiveContractObservation",
         "LiveVerificationReceipt",
         "ManifestFile",
@@ -1255,7 +1256,7 @@
         "consts": 9,
         "enums": 9,
         "functions": 11,
-        "structs": 11,
+        "structs": 12,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1357,14 +1358,15 @@
         "MulticallRequest",
         "MulticallResult",
         "PinnedGasQuote",
+        "PrefetchedStateBatch",
         "SnapshotHeader"
       ],
       "name": "hpm-rpc",
       "public_api_counts": {
-        "consts": 13,
+        "consts": 15,
         "enums": 6,
         "functions": 10,
-        "structs": 10,
+        "structs": 11,
         "traits": 0,
         "type_aliases": 0
       },
@@ -1469,8 +1471,8 @@
         "decode_revert_data",
         "default_void_return_erc20_allowlist",
         "derive_subblock_overlay",
-        "derive_subblock_overlay_with_system_context",
-        "encode_placeholder_eip1559_envelope"
+        "derive_subblock_overlay_with_senders",
+        "derive_subblock_overlay_with_session"
       ],
       "key_structs": [
         "AccountStorageOverlay",
@@ -1490,7 +1492,7 @@
       "public_api_counts": {
         "consts": 40,
         "enums": 25,
-        "functions": 31,
+        "functions": 33,
         "structs": 48,
         "traits": 1,
         "type_aliases": 0
@@ -1513,18 +1515,22 @@
         "SchemaGenerationDto"
       ],
       "key_functions": [
+        "active_node_at_cursor",
         "analyze",
         "analyze_hcl",
+        "analyze_incremental",
         "complete",
         "complete_hcl",
         "definition",
         "definition_hcl",
         "hover",
         "hover_hcl",
-        "init_catalog"
+        "init_catalog",
+        "init_catalog_bytes"
       ],
       "key_structs": [
         "CatalogBundle",
+        "HclAnalyzeDeltaResponse",
         "HclAnalyzeRequest",
         "HclAnalyzeResponse",
         "HclCursorRequest",
@@ -1535,8 +1541,8 @@
       "public_api_counts": {
         "consts": 0,
         "enums": 1,
-        "functions": 9,
-        "structs": 6,
+        "functions": 12,
+        "structs": 7,
         "traits": 0,
         "type_aliases": 0
       },

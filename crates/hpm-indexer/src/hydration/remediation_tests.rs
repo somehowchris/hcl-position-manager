@@ -903,7 +903,7 @@ mod parallel_hydration_regression_tests {
     type SelectorAnswerMap = HashMap<(Address, [u8; 4]), Vec<u8>>;
 
     struct ConcurrencyMockRpc {
-        header: SnapshotHeader,
+        header: RwLock<SnapshotHeader>,
         reorg_hash: B256,
         reorg_active: AtomicBool,
         delay_ms: AtomicU64,
@@ -914,12 +914,14 @@ mod parallel_hydration_regression_tests {
         max_in_flight: AtomicUsize,
         answers: RwLock<AnswerMap>,
         selector_answers: RwLock<SelectorAnswerMap>,
+        codes: RwLock<HashMap<Address, Vec<u8>>>,
+        target_calls: RwLock<HashMap<Address, usize>>,
     }
 
     impl ConcurrencyMockRpc {
         fn new(header: SnapshotHeader) -> Self {
             Self {
-                header,
+                header: RwLock::new(header),
                 reorg_hash: keccak256(b"reorged-canonical-head"),
                 reorg_active: AtomicBool::new(false),
                 delay_ms: AtomicU64::new(0),
@@ -930,7 +932,25 @@ mod parallel_hydration_regression_tests {
                 max_in_flight: AtomicUsize::new(0),
                 answers: RwLock::new(HashMap::new()),
                 selector_answers: RwLock::new(HashMap::new()),
+                codes: RwLock::new(HashMap::new()),
+                target_calls: RwLock::new(HashMap::new()),
             }
+        }
+
+        fn set_canonical_header(&self, header: SnapshotHeader) {
+            *self.header.write() = header;
+        }
+
+        fn set_code(&self, target: Address, bytecode: Vec<u8>) {
+            self.codes.write().insert(target, bytecode);
+        }
+
+        fn target_call_count(&self, target: Address) -> usize {
+            self.target_calls
+                .read()
+                .get(&target)
+                .copied()
+                .unwrap_or_default()
         }
 
         fn reset_counts(&self) {
@@ -938,6 +958,7 @@ mod parallel_hydration_regression_tests {
             self.multicall_chunks.store(0, Ordering::SeqCst);
             self.multicall_subcalls.store(0, Ordering::SeqCst);
             self.max_in_flight.store(0, Ordering::SeqCst);
+            self.target_calls.write().clear();
         }
 
         fn answer(&self, target: Address, calldata: Vec<u8>, ret: Vec<u8>) {
@@ -953,6 +974,7 @@ mod parallel_hydration_regression_tests {
         }
 
         fn resolve(&self, target: Address, calldata: &[u8]) -> Result3 {
+            *self.target_calls.write().entry(target).or_insert(0) += 1;
             if let Some(d) = self.answers.read().get(&(target, calldata.to_vec())) {
                 return Result3 {
                     success: true,
@@ -979,7 +1001,7 @@ mod parallel_hydration_regression_tests {
             match method {
                 "eth_getBlockByNumber" => {
                     self.header_reads.fetch_add(1, Ordering::SeqCst);
-                    let hdr = self.header;
+                    let hdr = *self.header.read();
                     let hash = if self.reorg_active.load(Ordering::SeqCst) {
                         self.reorg_hash
                     } else {
@@ -1007,7 +1029,16 @@ mod parallel_hydration_regression_tests {
                         "uncles": []
                     }))
                 }
-                "eth_getCode" => Some(json!(AlloyBytes::from(CODE.to_vec()))),
+                "eth_getCode" => {
+                    let addr = params
+                        .first()
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<Address>().ok());
+                    let bytes = addr
+                        .and_then(|a| self.codes.read().get(&a).cloned())
+                        .unwrap_or_else(|| CODE.to_vec());
+                    Some(json!(AlloyBytes::from(bytes)))
+                }
                 "eth_call" => {
                     let tx = params.first()?;
                     let to: Address = tx.get("to").and_then(Value::as_str)?.parse().ok()?;
@@ -2390,6 +2421,719 @@ mod parallel_hydration_regression_tests {
                 per_step_gas_units: 0,
                 singleton_group: 0,
             },
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies same-height reorg with changed block_hash across cold, cache-hit, and resident warm candidate paths"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn candidate_pages_same_height_reorg_with_changed_block_hash_never_serves_stale_warm_pages()
+     {
+        let block_height = 23_000_010;
+        let hdr_a = make_header(block_height, b"same-height-fork-a");
+        let hdr_b = make_header(block_height, b"same-height-fork-b");
+        assert_eq!(hdr_a.block_number, hdr_b.block_number);
+        assert_ne!(hdr_a.block_hash, hdr_b.block_hash);
+
+        let rpc = Arc::new(ConcurrencyMockRpc::new(hdr_a));
+        let ekubo_core = address!("9600000000000000000000000000000000000001");
+        let p_v3 = address!("9600000000000000000000000000000000000002");
+        let p_cl = address!("9600000000000000000000000000000000000003");
+        let p_bin = address!("9600000000000000000000000000000000000004");
+        let (seeds, fee_caps) = seed_candidate_rpc(&rpc, ekubo_core, p_v3, p_cl, p_bin);
+        let client = serve_mock(Arc::clone(&rpc)).await;
+        let tokens = test_tokens(&[]);
+        let req = HydrationRequest {
+            config: HydrationConfig {
+                tick_mode: TickHydrationMode::HeaderOnly,
+                bytecode_policy: BytecodeCheckPolicy::VerifyNonEmptyAndPinned,
+                ..HydrationConfig::new(Chain::EthereumMainnet)
+            },
+            strictness: HydrationStrictness::FailClosed,
+            tokens: &tokens,
+            pools: &seeds,
+            fee_caps: &fee_caps,
+            registry: None,
+        };
+        let cands = [PoolId(0), PoolId(1), PoolId(2), PoolId(3)];
+
+        // 1. Hydrate fork A at (N, hash_A) and warm `cache`.
+        let mut snap_a = Arc::unwrap_or_clone(
+            hydrate_pool_snapshot_with_store(&client, &hdr_a, &req, None, None)
+                .await
+                .unwrap()
+                .snapshot,
+        );
+        let cache = LazyPageCache::new();
+        let rep_a = hydrate_candidate_pages(&client, &hdr_a, &mut snap_a, &cands, &cache, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(rep_a.hydrated_clmm_pools, 3);
+        assert_eq!(rep_a.hydrated_bin_pools, 1);
+        assert_eq!(cache.len(), 4);
+
+        // 2. Reorg at the EXACT same block height `N` to `hdr_b` (`hash_B != hash_A`) with
+        //    mutated on-chain tick & bin liquidity so any stale cache hit is immediately visible.
+        rpc.set_canonical_header(hdr_b);
+        let ek_id = ekubo_pool_key(WETH, USDC, 1_234u64, 60u32, Address::ZERO);
+        rpc.answer(
+            ekubo_core,
+            ekubo_sload_call(ekubo_tick_slot(ek_id, 0)),
+            encode_ekubo_tick_word(77_777, 77_777),
+        );
+        rpc.answer(
+            ekubo_core,
+            ekubo_sload_call(ekubo_tick_slot(ek_id, 60)),
+            encode_ekubo_tick_word(-77_777, 77_777),
+        );
+        let fork_b_tick_pos = univ3_ext::ticksCall::abi_encode_returns(&univ3_ext::ticksReturn {
+            liquidityGross: 333_333,
+            liquidityNet: 333_333,
+            feeGrowthOutside0X128: U256::ZERO,
+            feeGrowthOutside1X128: U256::ZERO,
+            tickCumulativeOutside: Signed::<56, 1>::ZERO,
+            secondsPerLiquidityOutsideX128: Uint::<160, 3>::ZERO,
+            secondsOutside: 0,
+            initialized: true,
+        });
+        let fork_b_tick_neg = univ3_ext::ticksCall::abi_encode_returns(&univ3_ext::ticksReturn {
+            liquidityGross: 333_333,
+            liquidityNet: -333_333,
+            feeGrowthOutside0X128: U256::ZERO,
+            feeGrowthOutside1X128: U256::ZERO,
+            tickCumulativeOutside: Signed::<56, 1>::ZERO,
+            secondsPerLiquidityOutsideX128: Uint::<160, 3>::ZERO,
+            secondsOutside: 0,
+            initialized: true,
+        });
+        for (pool, spacing) in [(p_v3, 10i32), (p_cl, 50i32)] {
+            rpc.answer(
+                pool,
+                univ3_ext::ticksCall {
+                    tick: Signed::<24, 1>::ZERO,
+                }
+                .abi_encode(),
+                fork_b_tick_pos.clone(),
+            );
+            rpc.answer(
+                pool,
+                univ3_ext::ticksCall {
+                    tick: Signed::<24, 1>::try_from(spacing).unwrap(),
+                }
+                .abi_encode(),
+                fork_b_tick_neg.clone(),
+            );
+        }
+        rpc.answer(
+            p_bin,
+            discrete_bin_ext::getBinCall {
+                id: Uint::<24, 1>::try_from(8_388_608u32).unwrap(),
+            }
+            .abi_encode(),
+            discrete_bin_ext::getBinCall::abi_encode_returns(&discrete_bin_ext::getBinReturn {
+                binReserveX: 999_000_000,
+                binReserveY: 888_000_000,
+            }),
+        );
+
+        // 3. Hydrate Tier-1 `snap_b` at `(N, hash_B)` against the SAME `cache` warm with `(N, hash_A)`:
+        //    must NEVER hit stale fork-A cache entries, must fetch fork-B state, and must evict fork A.
+        let base_snap_b = Arc::unwrap_or_clone(
+            hydrate_pool_snapshot_with_store(&client, &hdr_b, &req, None, None)
+                .await
+                .unwrap()
+                .snapshot,
+        );
+        let mut snap_b = base_snap_b.clone();
+        let rep_b = hydrate_candidate_pages(&client, &hdr_b, &mut snap_b, &cands, &cache, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            rep_b.cache_hits, 0,
+            "same-height reorg with changed block_hash must never serve stale fork-A cache hits"
+        );
+        assert_eq!(rep_b.hydrated_clmm_pools, 3);
+        assert_eq!(rep_b.hydrated_bin_pools, 1);
+        assert_eq!(
+            cache.len(),
+            4,
+            "fork-A entries must be evicted when fork B commits at the same height"
+        );
+        assert_ne!(
+            snap_a.uni_v3.ticks.liquidity_gross, snap_b.uni_v3.ticks.liquidity_gross,
+            "fork B UniV3/Ekubo ticks must reflect post-reorg liquidity"
+        );
+        assert!(snap_b.uni_v3.ticks.liquidity_gross.contains(&77_777));
+        assert!(snap_b.uni_v3.ticks.liquidity_gross.contains(&333_333));
+        assert!(snap_b.aero_cl.ticks.liquidity_gross.contains(&333_333));
+        assert!(snap_b.discrete_bin.bins.reserve_x.contains(&999_000_000));
+        assert!(snap_b.discrete_bin.bins.reserve_y.contains(&888_000_000));
+
+        // 4. Subsequent request for orphaned `(N, hash_A)` must fail closed with ReorgDetected.
+        let orphan_err =
+            hydrate_candidate_pages(&client, &hdr_a, &mut snap_a, &cands, &cache, 2, 2)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(
+                orphan_err,
+                crate::error::IndexerError::Rpc(hpm_rpc::RpcError::ReorgDetected {
+                    chain: Chain::EthereumMainnet,
+                    expected,
+                    observed,
+                }) if expected == hdr_a.block_hash && observed == hdr_b.block_hash
+            ),
+            "orphaned fork-A header must fail closed with ReorgDetected(hash_A -> hash_B), got {orphan_err:?}"
+        );
+
+        // 5. Resident warm-hit same-height eviction: if `cache2` held fork-A entries and an
+        //    already-hydrated fork-B snapshot hits the resident warm path, live canonicality
+        //    confirmation must immediately evict stale fork-A entries from `cache2`.
+        let cache2 = LazyPageCache::new();
+        rpc.set_canonical_header(hdr_a);
+        let mut snap_a_for_cache2 = Arc::unwrap_or_clone(
+            hydrate_pool_snapshot_with_store(&client, &hdr_a, &req, None, None)
+                .await
+                .unwrap()
+                .snapshot,
+        );
+        hydrate_candidate_pages(
+            &client,
+            &hdr_a,
+            &mut snap_a_for_cache2,
+            &cands,
+            &cache2,
+            2,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cache2.len(), 4);
+
+        rpc.set_canonical_header(hdr_b);
+        rpc.reset_counts();
+        let mut resident_b = snap_b.clone();
+        let clmm_only = [PoolId(0), PoolId(1), PoolId(2)];
+        let resident_rep =
+            hydrate_candidate_pages(&client, &hdr_b, &mut resident_b, &clmm_only, &cache2, 2, 2)
+                .await
+                .unwrap();
+        assert_eq!(resident_rep.rpc_multicalls, 0);
+        assert_eq!(rpc.header_reads.load(Ordering::SeqCst), 1);
+        assert!(
+            cache2.is_empty(),
+            "confirmed canonical fork-B resident warm hit must evict orphaned same-height fork-A cache entries"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Curve, Balancer V3, and Bancor V3 hint invalidation, reorg isolation, and unrelated pool parity"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn curve_balancer_bancor_hints_invalidate_cleanly_on_reorg_code_and_hook_changes_without_cross_pool_poisoning()
+     {
+        let block_height = 23_000_011;
+        let hdr_a = make_header(block_height, b"hints-reorg-fork-a");
+        let hdr_b = make_header(block_height, b"hints-reorg-fork-b");
+        let wad = U256::from(1_000_000_000_000_000_000u128);
+        let rpc = Arc::new(ConcurrencyMockRpc::new(hdr_a));
+
+        let p_curve_1 = address!("9700000000000000000000000000000000000001");
+        let p_curve_2 = address!("9700000000000000000000000000000000000002");
+        let bal_vault = address!("9700000000000000000000000000000000000003");
+        let p_bal_1 = address!("9700000000000000000000000000000000000004");
+        let p_bal_2 = address!("9700000000000000000000000000000000000005");
+        let initial_hook = address!("9700000000000000000000000000000000000006");
+        let migrated_hook = address!("9700000000000000000000000000000000000007");
+        let peer_hook = address!("9700000000000000000000000000000000000008");
+        let bancor_tok = address!("9700000000000000000000000000000000000009");
+        let bancor_col_1 = address!("970000000000000000000000000000000000000a");
+
+        // Seed two independent StableSwap-NG pools (`p_curve_1`, `p_curve_2`).
+        for (pool, bal) in [(p_curve_1, 5_000_000u64), (p_curve_2, 7_000_000u64)] {
+            rpc.answer(
+                pool,
+                curve_ng_ext::balancesCall { i: U256::ZERO }.abi_encode(),
+                U256::from(bal).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::balancesCall {
+                    i: U256::from(1u64),
+                }
+                .abi_encode(),
+                U256::from(bal).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::stored_ratesCall {}.abi_encode(),
+                vec![wad, wad].abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::initial_ACall {}.abi_encode(),
+                U256::from(200u64).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::future_ACall {}.abi_encode(),
+                U256::from(200u64).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::initial_A_timeCall {}.abi_encode(),
+                U256::from(TEST_TS - 1_000).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::future_A_timeCall {}.abi_encode(),
+                U256::from(TEST_TS - 1_000).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::feeCall {}.abi_encode(),
+                U256::from(4_000_000u64).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::offpeg_fee_multiplierCall {}.abi_encode(),
+                U256::from(20_000_000_000u64).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                curve_ng_ext::admin_feeCall {}.abi_encode(),
+                U256::from(5_000_000_000u64).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                erc20_abi::totalSupplyCall {}.abi_encode(),
+                (wad * U256::from(500u64)).abi_encode(),
+            );
+        }
+
+        // Seed two independent Balancer V3 pools (`p_bal_1` with `initial_hook`, `p_bal_2` with `peer_hook`).
+        for (pool, hook, max_surge, threshold) in [
+            (
+                p_bal_1,
+                initial_hook,
+                2_000_000_000_000_000u64,
+                300_000_000_000_000_000u64,
+            ),
+            (
+                p_bal_2,
+                peer_hook,
+                3_000_000_000_000_000u64,
+                250_000_000_000_000_000u64,
+            ),
+        ] {
+            rpc.answer(
+                bal_vault,
+                balancer_ext::getPoolTokenInfoCall { pool }.abi_encode(),
+                balancer_ext::getPoolTokenInfoCall::abi_encode_returns(
+                    &balancer_ext::getPoolTokenInfoReturn {
+                        tokens: vec![WETH, USDC],
+                        tokenInfo: vec![
+                            balancer_ext::TokenInfo {
+                                tokenType: 0,
+                                rateProvider: Address::ZERO,
+                                paysYieldFees: false,
+                            },
+                            balancer_ext::TokenInfo {
+                                tokenType: 0,
+                                rateProvider: Address::ZERO,
+                                paysYieldFees: false,
+                            },
+                        ],
+                        balancesRaw: vec![wad * U256::from(10u64), U256::from(25_000_000_000u64)],
+                        lastBalancesLiveScaled18: vec![
+                            wad * U256::from(10u64),
+                            wad * U256::from(25_000u64),
+                        ],
+                    },
+                ),
+            );
+            rpc.answer(
+                bal_vault,
+                balancer_ext::getPoolTokenRatesCall { pool }.abi_encode(),
+                balancer_ext::getPoolTokenRatesCall::abi_encode_returns(
+                    &balancer_ext::getPoolTokenRatesReturn {
+                        decimalScalingFactors: vec![
+                            U256::from(1u64),
+                            U256::from(1_000_000_000_000u64),
+                        ],
+                        tokenRates: vec![wad, wad],
+                    },
+                ),
+            );
+            rpc.answer(
+                bal_vault,
+                balancer_ext::getStaticSwapFeePercentageCall { pool }.abi_encode(),
+                U256::from(1_000_000_000_000_000u64).abi_encode(),
+            );
+            rpc.answer(
+                pool,
+                balancer_ext::getAmplificationParameterCall {}.abi_encode(),
+                balancer_ext::getAmplificationParameterCall::abi_encode_returns(
+                    &balancer_ext::getAmplificationParameterReturn {
+                        value: U256::from(250_000u64),
+                        isUpdating: false,
+                        precision: U256::from(1_000u64),
+                    },
+                ),
+            );
+            rpc.answer(
+                bal_vault,
+                balancer_ext::getHooksConfigCall { pool }.abi_encode(),
+                (
+                    false, false, false, true, false, false, false, false, false, false, hook,
+                )
+                    .abi_encode(),
+            );
+            rpc.answer(
+                hook,
+                balancer_ext::getMaxSurgeFeePercentageCall { pool }.abi_encode(),
+                U256::from(max_surge).abi_encode(),
+            );
+            rpc.answer(
+                hook,
+                balancer_ext::getSurgeThresholdPercentageCall { pool }.abi_encode(),
+                U256::from(threshold).abi_encode(),
+            );
+        }
+
+        // Seed Bancor V3 pool (`bancor_tok` -> `bancor_col_1`).
+        rpc.answer(
+            BANCOR_NET,
+            shifted_cp_ext::collectionByPoolCall { pool: bancor_tok }.abi_encode(),
+            bancor_col_1.abi_encode(),
+        );
+        rpc.answer(
+            bancor_col_1,
+            shifted_cp_ext::poolLiquidityCall { pool: bancor_tok }.abi_encode(),
+            shifted_cp_ext::poolLiquidityCall::abi_encode_returns(
+                &shifted_cp_ext::poolLiquidityReturn {
+                    bntTradingLiquidity: 400_000_000_000_000_000_000,
+                    baseTokenTradingLiquidity: 600_000_000_000_000_000_000,
+                    stakedBalance: U256::from(1_000_000_000_000_000_000_000u128),
+                },
+            ),
+        );
+        rpc.answer(
+            bancor_col_1,
+            shifted_cp_ext::tradingFeePPMCall { pool: bancor_tok }.abi_encode(),
+            2_000u32.abi_encode(),
+        );
+        rpc.answer(
+            bancor_col_1,
+            shifted_cp_ext::tradingEnabledCall { pool: bancor_tok }.abi_encode(),
+            true.abi_encode(),
+        );
+
+        let seeds = vec![
+            PoolSeed::CurveNg {
+                address: p_curve_1,
+                coins: vec![WETH, USDC],
+                expected_codehash: None,
+            },
+            PoolSeed::CurveNg {
+                address: p_curve_2,
+                coins: vec![WETH, USDC],
+                expected_codehash: None,
+            },
+            PoolSeed::Balancer {
+                address: p_bal_1,
+                vault_binding: BalancerVaultBinding::V3 { vault: bal_vault },
+                tokens: vec![WETH, USDC],
+                expected_codehash: None,
+            },
+            PoolSeed::Balancer {
+                address: p_bal_2,
+                vault_binding: BalancerVaultBinding::V3 { vault: bal_vault },
+                tokens: vec![WETH, USDC],
+                expected_codehash: None,
+            },
+            PoolSeed::ShiftedCp {
+                address: BANCOR_NET,
+                token0: bancor_tok,
+                token1: BNT,
+                flavor: ShiftedFlavor::BancorV3,
+                fee_ppm_01: 2_000,
+                fee_ppm_10: 2_000,
+                expected_codehash: None,
+            },
+        ];
+        let mut fee_caps = BTreeMap::new();
+        fee_caps.insert(p_curve_1, 5_000);
+        fee_caps.insert(p_curve_2, 5_000);
+        fee_caps.insert(p_bal_1, 10_000);
+        fee_caps.insert(p_bal_2, 10_000);
+        fee_caps.insert(BANCOR_NET, 5_000);
+
+        let client = serve_mock(Arc::clone(&rpc)).await;
+        let tokens = test_tokens(&[bancor_tok]);
+        let req = HydrationRequest {
+            config: HydrationConfig {
+                tick_mode: TickHydrationMode::HeaderOnly,
+                bytecode_policy: BytecodeCheckPolicy::VerifyNonEmptyAndPinned,
+                ..HydrationConfig::new(Chain::EthereumMainnet)
+            },
+            strictness: HydrationStrictness::FailClosed,
+            tokens: &tokens,
+            pools: &seeds,
+            fee_caps: &fee_caps,
+            registry: None,
+        };
+
+        // 1. Warm all hints across two passes on fork A.
+        let cold_a = hydrate_pool_snapshot_with_store(&client, &hdr_a, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(cold_a.hydrated_pools, 5);
+        let warm_a = hydrate_pool_snapshot_with_store(&client, &hdr_a, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(warm_a.hydrated_pools, 5);
+        assert_eq!(
+            cold_a.snapshot.to_rkyv_bytes().unwrap().as_slice(),
+            warm_a.snapshot.to_rkyv_bytes().unwrap().as_slice()
+        );
+
+        // 2. Same-height reorg `(N, hash_A) -> (N, hash_B)`:
+        //    - `p_curve_1` changes runtime bytecode (different codehash) & exposes V1 legacy ABI;
+        //      `p_curve_2` remains StableSwap-NG with updated balances.
+        //    - `p_bal_1` migrates its hook from `hook_1a` to `hook_1b` with new surge fees;
+        //      `p_bal_2` keeps `hook_2` with updated surge fees.
+        //    - `bancor_tok` is delisted (`collectionByPool == Address::ZERO`).
+        rpc.set_canonical_header(hdr_b);
+        rpc.set_code(p_curve_1, vec![0x60, 0x01, 0x60, 0x00, 0xf3]);
+        rpc.remove_answer(p_curve_1, &curve_ng_ext::stored_ratesCall {}.abi_encode());
+        rpc.answer(
+            p_curve_1,
+            curve_ng_ext::ACall {}.abi_encode(),
+            U256::from(150u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve_1,
+            curve_ng_ext::get_virtual_priceCall {}.abi_encode(),
+            wad.abi_encode(),
+        );
+        rpc.answer(
+            p_curve_1,
+            curve_legacy::balancesCall { index: 0 }.abi_encode(),
+            U256::from(9_111_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve_1,
+            curve_legacy::balancesCall { index: 1 }.abi_encode(),
+            U256::from(9_222_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve_1,
+            curve_ng_ext::balancesCall { i: U256::ZERO }.abi_encode(),
+            U256::from(9_111_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve_1,
+            curve_ng_ext::balancesCall {
+                i: U256::from(1u64),
+            }
+            .abi_encode(),
+            U256::from(9_222_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve_2,
+            curve_ng_ext::balancesCall { i: U256::ZERO }.abi_encode(),
+            U256::from(8_888_000u64).abi_encode(),
+        );
+        rpc.answer(
+            p_curve_2,
+            curve_ng_ext::balancesCall {
+                i: U256::from(1u64),
+            }
+            .abi_encode(),
+            U256::from(8_999_000u64).abi_encode(),
+        );
+
+        rpc.answer(
+            bal_vault,
+            balancer_ext::getHooksConfigCall { pool: p_bal_1 }.abi_encode(),
+            (
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                migrated_hook,
+            )
+                .abi_encode(),
+        );
+        rpc.answer(
+            migrated_hook,
+            balancer_ext::getMaxSurgeFeePercentageCall { pool: p_bal_1 }.abi_encode(),
+            U256::from(4_500_000_000_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            migrated_hook,
+            balancer_ext::getSurgeThresholdPercentageCall { pool: p_bal_1 }.abi_encode(),
+            U256::from(120_000_000_000_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            peer_hook,
+            balancer_ext::getMaxSurgeFeePercentageCall { pool: p_bal_2 }.abi_encode(),
+            U256::from(4_000_000_000_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            peer_hook,
+            balancer_ext::getSurgeThresholdPercentageCall { pool: p_bal_2 }.abi_encode(),
+            U256::from(180_000_000_000_000_000u64).abi_encode(),
+        );
+        rpc.answer(
+            BANCOR_NET,
+            shifted_cp_ext::collectionByPoolCall { pool: bancor_tok }.abi_encode(),
+            Address::ZERO.abi_encode(),
+        );
+
+        let reorg_rep = hydrate_pool_snapshot_with_store(&client, &hdr_b, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(reorg_rep.hydrated_pools, 4);
+        assert_eq!(reorg_rep.rejected_pools.len(), 1);
+        assert_eq!(reorg_rep.rejected_pools[0].address, BANCOR_NET);
+
+        // Verify exact Curve parity & cross-pool isolation.
+        let curve_row = |addr: Address| {
+            reorg_rep
+                .snapshot
+                .curve_ng
+                .addresses
+                .iter()
+                .position(|a| a.to_address() == addr)
+                .unwrap()
+        };
+        let c1 = curve_row(p_curve_1);
+        let c2 = curve_row(p_curve_2);
+        assert_eq!(
+            reorg_rep.snapshot.curve_ng.flavor[c1],
+            hpm_pool_state::CurveStableFlavor::V1Plain
+        );
+        assert_eq!(
+            reorg_rep.snapshot.curve_ng.flavor[c2],
+            hpm_pool_state::CurveStableFlavor::StableNg
+        );
+        let c1_start = usize::try_from(reorg_rep.snapshot.curve_ng.coin_range[c1].start).unwrap();
+        let c2_start = usize::try_from(reorg_rep.snapshot.curve_ng.coin_range[c2].start).unwrap();
+        assert_eq!(
+            reorg_rep.snapshot.curve_ng.balances[c1_start].to_u256(),
+            U256::from(9_111_000u64)
+        );
+        assert_eq!(
+            reorg_rep.snapshot.curve_ng.balances[c2_start].to_u256(),
+            U256::from(8_888_000u64)
+        );
+
+        // Verify exact Balancer V3 hook migration & unrelated pool parity.
+        let bal_row = |addr: Address| {
+            reorg_rep
+                .snapshot
+                .balancer
+                .addresses
+                .iter()
+                .position(|a| a.to_address() == addr)
+                .unwrap()
+        };
+        let b1 = bal_row(p_bal_1);
+        let b2 = bal_row(p_bal_2);
+        assert_eq!(
+            reorg_rep.snapshot.balancer.max_surge_fee_wad[b1],
+            4_500_000_000_000_000
+        );
+        assert_eq!(
+            reorg_rep.snapshot.balancer.surge_threshold_wad[b1],
+            120_000_000_000_000_000
+        );
+        assert_eq!(
+            reorg_rep.snapshot.balancer.max_surge_fee_wad[b2],
+            4_000_000_000_000_000
+        );
+        assert_eq!(
+            reorg_rep.snapshot.balancer.surge_threshold_wad[b2],
+            180_000_000_000_000_000
+        );
+
+        // 3. Disable `p_bal_1`'s dynamic fee hook (`hooksContract == ZERO`) and hydrate twice:
+        //    stale hints for `hook_1a`, `hook_1b`, and `bancor_col_1` must all be evicted so
+        //    subsequent hydrations send 0 speculative RPC calls to those dead targets while
+        //    `p_bal_2` keeps hitting `hook_2` with exact parity.
+        rpc.answer(
+            bal_vault,
+            balancer_ext::getHooksConfigCall { pool: p_bal_1 }.abi_encode(),
+            (
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Address::ZERO,
+            )
+                .abi_encode(),
+        );
+        let disabled_first = hydrate_pool_snapshot_with_store(&client, &hdr_b, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(disabled_first.hydrated_pools, 4);
+
+        rpc.reset_counts();
+        let disabled_second = hydrate_pool_snapshot_with_store(&client, &hdr_b, &req, None, None)
+            .await
+            .unwrap();
+        assert_eq!(disabled_second.hydrated_pools, 4);
+        assert_eq!(
+            rpc.target_call_count(initial_hook),
+            0,
+            "evicted Balancer initial_hook must receive zero speculative calls"
+        );
+        assert_eq!(
+            rpc.target_call_count(migrated_hook),
+            0,
+            "disabled Balancer migrated_hook must be evicted and receive zero speculative calls"
+        );
+        assert_eq!(
+            rpc.target_call_count(bancor_col_1),
+            0,
+            "delisted Bancor collection hint must be evicted and receive zero speculative calls"
+        );
+        assert_eq!(
+            rpc.target_call_count(peer_hook),
+            2,
+            "unrelated Balancer pool p_bal_2 must keep its live peer_hook speculative reads"
+        );
+        let b1_disabled = disabled_second
+            .snapshot
+            .balancer
+            .addresses
+            .iter()
+            .position(|a| a.to_address() == p_bal_1)
+            .unwrap();
+        assert_eq!(
+            disabled_second.snapshot.balancer.max_surge_fee_wad[b1_disabled],
+            0
+        );
+        assert_eq!(
+            disabled_second.snapshot.balancer.surge_threshold_wad[b1_disabled],
+            0
         );
     }
 }

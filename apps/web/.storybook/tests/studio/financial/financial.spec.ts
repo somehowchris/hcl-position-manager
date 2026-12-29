@@ -1,11 +1,15 @@
-import { expect, test, type Page } from "@playwright/test";
-import { AxeBuilder } from "@axe-core/playwright";
-import { STUDIO_NOW, studioFixtures, exitGapRuler } from "../../../../stories/studio/shared/studioFixtures";
+import { expect, type Page } from "@playwright/test";
+import { STUDIO_NOW_MS, studioFixtures, exitGapRuler } from "../../../../stories/studio/shared/studioFixtures";
 import {
-  assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic,
-  assertZeroOverflowAndClipping, isolateStudio, openStudioStory, runStrictAxeAudit,
+  assertTabularAlignment,
   shouldCaptureStudioScreenshots, studioViewports,
 } from "../shared/auditHelpers";
+import {
+  assertFastOverflowAndClipping, assertFastOverflowAndGlow, createPooledStorybookTest,
+  openFastStudioStory, runFastStrictAxeAudit,
+} from "../shared/fastAudit";
+
+const test = createPooledStorybookTest({ fixedTimeMs: STUDIO_NOW_MS });
 
 const screenshots = "/tmp/studio-screenshots-r2/w4-financial";
 const families = [
@@ -30,31 +34,20 @@ const numericColumns: Partial<Record<keyof typeof winners, string[]>> = {
   ProceedsBridge: [".fin-running", ".fin-change"],
 };
 
-test.beforeEach(async ({ page }) => {
-  await isolateStudio(page);
-  await page.clock.setFixedTime(new Date(STUDIO_NOW));
-});
-test.afterEach(async ({ page }) => { await assertZeroExternalTraffic(page); });
-
 async function open(page: Page, family: string, option: string, globals = "", reuseStory = false) {
   const id = "studio-financial-" + family.toLowerCase() + "--option-" + option.toLowerCase();
-  if (reuseStory) {
-    await openStudioStory(page, id, globals);
-  } else {
-    await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=${globals}`);
-  }
+  await openFastStudioStory(page, id, globals, { forceFresh: !reuseStory });
   await expect(page.locator("html[data-studio-theme] main.fin")).toBeVisible();
   await page.evaluate(async () => { await document.fonts.ready; });
 }
 
-async function audit(page: Page, name: string) {
+async function audit(page: Page, name: string, extraRules?: readonly string[]) {
   const size = page.viewportSize()!;
   if (shouldCaptureStudioScreenshots(screenshots)) {
     await page.screenshot({ path: `${screenshots}/${name}-${size.width}.png`, fullPage: true, scale: "css", caret: "hide", animations: "disabled" });
   }
-  await assertZeroOverflowAndClipping(page, size);
-  await assertSingleGlowClaimant(page);
-  await runStrictAxeAudit(page);
+  await assertFastOverflowAndGlow(page, size);
+  await runFastStrictAxeAudit(page, extraRules ? { extraRules } : undefined);
 }
 
 test.describe("Financial baseline", () => {
@@ -62,25 +55,22 @@ test.describe("Financial baseline", () => {
   for (const family of families) for (const option of options) {
     test(`${family} ${option} · 16 theme and viewport combinations`, async ({ page }) => {
       const session = await page.context().newCDPSession(page);
+      const extraRules = family === "Address" ? (["label-content-name-mismatch"] as const) : undefined;
       for (const size of studioViewports) {
         await page.setViewportSize(size);
         await session.send("Emulation.setTouchEmulationEnabled", { enabled: size.width === phone.width });
         for (const scheme of ["light", "dark"]) for (const contrast of ["standard", "more"]) for (const cvd of ["off", "plus"]) {
           await open(page, family, option, `scheme:${scheme};contrast:${contrast};cvd:${cvd};locale:en-US;density:standard`, true);
           await expect(page.locator(`html[data-scheme="${scheme}"][data-contrast="${contrast}"][data-cvd="${cvd}"]`)).toHaveCount(1);
-          await audit(page, `${family}-${option}-${scheme}-${contrast}-cvd-${cvd}`);
+          await audit(page, `${family}-${option}-${scheme}-${contrast}-cvd-${cvd}`, extraRules);
           if (winners[family] === option) {
             for (const selector of numericColumns[family] ?? []) await assertTabularAlignment(page.locator(selector));
-          }
-          if (family === "Address") {
-            const audit = await new AxeBuilder({ page }).withRules(["label-content-name-mismatch"]).analyze();
-            expect(audit.violations).toEqual([]);
           }
         }
       }
       await session.detach();
       await page.setViewportSize({ width: 320, height: 568 });
-      await assertZeroOverflowAndClipping(page, { width: 320 });
+      await assertFastOverflowAndClipping(page, { width: 320 });
     });
   }
 });
@@ -91,7 +81,7 @@ test.describe("Financial interactions", () => {
     test(`AmountProvenance ${option} · exact money, exclusive states, open source and focus`, async ({ page }) => {
       for (const size of studioViewports) for (const globals of ["", accessible]) {
         await page.setViewportSize(size);
-        await open(page, "AmountProvenance", option, globals);
+        await open(page, "AmountProvenance", option, globals, true);
         const separator = globals ? "’" : ",";
         const amounts = page.locator("button[data-proof] bdi");
         await expect(amounts).toHaveText([`42${separator}630.50`, `42${separator}804.01`, "−173.51", "0.00"]);
@@ -609,18 +599,18 @@ test.describe("Comparison and financial graphics", () => {
   }
   for (const family of families) {
     test(`${family} · three isolated candidates`, async ({ page }) => {
-      await page.goto(`/iframe.html?id=studio-financial-${family.toLowerCase()}--compare&viewMode=story&globals=${accessible}`);
+      await openFastStudioStory(page, `studio-financial-${family.toLowerCase()}--compare`, accessible, { forceFresh: true });
       const frames = page.locator(".studio-frames iframe");
       await expect(frames).toHaveCount(3);
-      for (const [index, option] of options.entries()) {
+      await Promise.all(options.map(async (option, index) => {
         await expect(frames.nth(index)).toHaveAttribute("title", "Candidate " + (index + 1));
         await expect(frames.nth(index)).toHaveAttribute("src", new RegExp("--option-" + option.toLowerCase()));
         await expect(frames.nth(index).contentFrame().locator('html[lang="de-CH"] .fin-paper')).toBeVisible();
-      }
-      await assertZeroOverflowAndClipping(page, desktop);
-      await runStrictAxeAudit(page);
+      }));
+      await assertFastOverflowAndClipping(page, desktop);
+      await runFastStrictAxeAudit(page);
       await page.setViewportSize(phone);
-      await assertZeroOverflowAndClipping(page, phone);
+      await assertFastOverflowAndClipping(page, phone);
     });
   }
   for (const option of options) {
@@ -629,7 +619,7 @@ test.describe("Comparison and financial graphics", () => {
       const graphic = () => track.evaluate(node => getComputedStyle(node).backgroundColor);
       await open(page, "DualValuation", option);
       const normal = await graphic();
-      await open(page, "DualValuation", option, "cvd:plus;contrast:more");
+      await open(page, "DualValuation", option, "cvd:plus;contrast:more", true);
       expect(await graphic()).not.toBe(normal);
       await expect(page.locator(".fin-value > bdi")).toHaveText(["42,804.01", "42,630.50"]);
       await expect(page.locator('[data-track="mark"] span')).toHaveCSS("background-image", /radial-gradient/);
@@ -658,5 +648,5 @@ test("HistoryQuery A fits the recording on phones and the entire address focus r
     return node.getBoundingClientRect().bottom + parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
   })).toBeLessThan(430);
   await expect(address).toBeInViewport({ ratio: 1 });
-  await runStrictAxeAudit(page);
+  await runFastStrictAxeAudit(page);
 });

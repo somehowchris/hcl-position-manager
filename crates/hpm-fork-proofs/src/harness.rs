@@ -1060,16 +1060,19 @@ impl EphemeralAnvilHarness {
         account: Address,
     ) -> Result<U256, ForkProofError> {
         self.writes.require_usable()?;
-        let trace: Result<CallFrame, LinkError> = self
+        let params = serde_json::json!([tx_hash, { "tracer": "callTracer" }]);
+        let body = self
             .link
-            .request(
+            .forward(
                 NodeMethod::DebugTraceTransaction,
-                (tx_hash, serde_json::json!({ "tracer": "callTracer" })),
+                &serde_json::Value::from(1_u8),
+                params,
             )
             .await;
         self.node.require_running()?;
-        let trace = trace?;
-        inflow_from_subcalls(&trace, account).ok_or_else(|| ForkProofError::AssertionFailed {
+        let body = body?;
+        let inflow = decode_native_inflow_reply(&body, account)?;
+        inflow.ok_or_else(|| ForkProofError::AssertionFailed {
             detail: format!("native inflow to {account} in {tx_hash} overflows"),
         })
     }
@@ -1143,38 +1146,32 @@ impl EphemeralAnvilHarness {
                 ),
             });
         }
-        let l1_base_fee_word = self
-            .erpc
-            .get_storage_at_pinned(
+        let (l1_base_fee_res, ecotone_scalars_res, blob_base_fee_res, operator_res) = tokio::join!(
+            self.erpc.get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
                 BaseL1BlockInfo::L1_BASE_FEE_SLOT,
-            )
-            .await?;
-        let ecotone_scalars_word = self
-            .erpc
-            .get_storage_at_pinned(
+            ),
+            self.erpc.get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
                 BaseL1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT,
-            )
-            .await?;
-        let blob_base_fee_word = self
-            .erpc
-            .get_storage_at_pinned(
+            ),
+            self.erpc.get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
                 BaseL1BlockInfo::ECOTONE_L1_BLOB_BASE_FEE_SLOT,
-            )
-            .await?;
-        let operator_word = self
-            .erpc
-            .get_storage_at_pinned(
+            ),
+            self.erpc.get_storage_at_pinned(
                 header,
                 BASE_L1_BLOCK_PREDEPLOY,
                 BaseL1BlockInfo::OPERATOR_FEE_SCALARS_SLOT,
-            )
-            .await?;
+            ),
+        );
+        let l1_base_fee_word = l1_base_fee_res?;
+        let ecotone_scalars_word = ecotone_scalars_res?;
+        let blob_base_fee_word = blob_base_fee_res?;
+        let operator_word = operator_res?;
 
         let scalars_bytes = ecotone_scalars_word.as_slice();
         let base_fee_scalar_slice = scalars_bytes
@@ -1637,6 +1634,627 @@ fn inflow_from_subcalls(trace: &CallFrame, account: Address) -> Option<U256> {
     })
 }
 
+/// Maximum JSON nesting depth handled on the zero-allocation streaming `callTracer` fast path
+/// before falling back to [`crate::link::decode`].
+const MAX_FAST_TRACE_DEPTH: u8 = 48;
+
+/// Outcome of the zero-allocation streaming `callTracer` fast path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastTraceScan {
+    /// Strictly validated non-error reply whose native inflow fits in `U256`.
+    Inflow(U256),
+    /// Strictly validated non-error reply whose non-reverted native inflow overflows `U256`.
+    Overflow,
+    /// Reply requires the `serde_json` fallback (JSON-RPC error, malformed syntax, exotic escape,
+    /// non-ASCII bytes, duplicate known key, or deep nesting).
+    Fallback,
+}
+
+/// Whether the frame being scanned is the top-level transaction frame (whose own value is not
+/// counted as inflow) or a nested subcall frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameScope {
+    Root,
+    Subcall,
+}
+
+/// Decodes a raw `debug_traceTransaction` (`callTracer`) JSON-RPC reply into native inflow to
+/// `account`.
+///
+/// Uses a zero-allocation 8-byte SWAR streaming scanner on canonical JSON-RPC replies to avoid
+/// materializing intermediate `serde_json::Value` DOMs and `CallFrame` trees (especially large
+/// calldata/returndata `input`/`output` hex strings), and falls back strictly to
+/// [`decode`] + [`inflow_from_subcalls`] on any JSON-RPC error, non-ASCII text,
+/// exotic escape, deep nesting, or malformed syntax so every error and edge case matches
+/// bit-for-bit.
+fn decode_native_inflow_reply(body: &[u8], account: Address) -> Result<Option<U256>, LinkError> {
+    match scan_rpc_call_tracer_inflow(body, account) {
+        FastTraceScan::Inflow(total) => Ok(Some(total)),
+        FastTraceScan::Overflow => Ok(None),
+        FastTraceScan::Fallback => {
+            let trace: CallFrame = decode(NodeMethod::DebugTraceTransaction, body)?;
+            Ok(inflow_from_subcalls(&trace, account))
+        }
+    }
+}
+
+/// Zero-allocation streaming scanner over a JSON-RPC `debug_traceTransaction` (`callTracer`)
+/// response body.
+fn scan_rpc_call_tracer_inflow(body: &[u8], account: Address) -> FastTraceScan {
+    const BIT_RESULT: u8 = 1;
+    const BIT_ERROR: u8 = 2;
+
+    let mut scanner = TraceScanner::new(body);
+    scanner.skip_ws();
+    if scanner.consume_byte(b'{').is_none() {
+        return FastTraceScan::Fallback;
+    }
+    scanner.skip_ws();
+    if scanner.consume_byte(b'}').is_some() {
+        return FastTraceScan::Fallback;
+    }
+
+    let account_bytes: &[u8; 20] = account.as_ref();
+    let mut seen: u8 = 0;
+    let mut result_scan = FastTraceScan::Fallback;
+
+    loop {
+        let Some(key) = scanner.scan_plain_ascii_string() else {
+            return FastTraceScan::Fallback;
+        };
+        scanner.skip_ws();
+        if scanner.consume_byte(b':').is_none() {
+            return FastTraceScan::Fallback;
+        }
+        scanner.skip_ws();
+        match key {
+            b"result" => {
+                if seen & BIT_RESULT != 0 {
+                    return FastTraceScan::Fallback;
+                }
+                seen |= BIT_RESULT;
+                result_scan =
+                    scanner.scan_call_frame(account_bytes, FrameScope::Root, MAX_FAST_TRACE_DEPTH);
+                if result_scan == FastTraceScan::Fallback {
+                    return FastTraceScan::Fallback;
+                }
+            }
+            b"error" => {
+                if seen & BIT_ERROR != 0 {
+                    return FastTraceScan::Fallback;
+                }
+                seen |= BIT_ERROR;
+                let Some(after_null) = scanner.rest.strip_prefix(b"null") else {
+                    return FastTraceScan::Fallback;
+                };
+                scanner.rest = after_null;
+            }
+            _ => {
+                if scanner.skip_json_value(MAX_FAST_TRACE_DEPTH).is_none() {
+                    return FastTraceScan::Fallback;
+                }
+            }
+        }
+        scanner.skip_ws();
+        if scanner.consume_byte(b',').is_some() {
+            scanner.skip_ws();
+            continue;
+        }
+        if scanner.consume_byte(b'}').is_none() {
+            return FastTraceScan::Fallback;
+        }
+        break;
+    }
+
+    scanner.skip_ws();
+    if !scanner.rest.is_empty() || (seen & BIT_RESULT == 0) {
+        return FastTraceScan::Fallback;
+    }
+    result_scan
+}
+
+/// Zero-allocation slice-advancing RFC 8259 JSON scanner for `callTracer` replies.
+struct TraceScanner<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> TraceScanner<'a> {
+    const fn new(rest: &'a [u8]) -> Self {
+        Self { rest }
+    }
+
+    #[inline]
+    const fn skip_ws(&mut self) {
+        while let Some((&b, tail)) = self.rest.split_first() {
+            if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                self.rest = tail;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn consume_byte(&mut self, expected: u8) -> Option<()> {
+        let (&b, tail) = self.rest.split_first()?;
+        if b == expected {
+            self.rest = tail;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    /// Locates the first byte in `bytes` that is `< 0x20`, `>= 0x80`, `b'"'`, or `b'\\'`,
+    /// scanning 16 bytes per step using a signed-byte range check (`b.cast_signed() < 0x20` covers
+    /// both `0x00..=0x1F` and `0x80..=0xFF` in one comparison) for clean SIMD auto-vectorization.
+    #[inline]
+    fn find_string_special(bytes: &[u8]) -> Option<usize> {
+        #[inline]
+        const fn is_special(b: u8) -> bool {
+            b.cast_signed() < 0x20 || b == b'"' || b == b'\\'
+        }
+
+        let (chunks16, tail) = bytes.as_chunks::<16>();
+        for (chunk_idx, chunk) in chunks16.iter().enumerate() {
+            let mut has_special = false;
+            for &b in chunk {
+                has_special |= is_special(b);
+            }
+            if has_special {
+                for (offset, &b) in chunk.iter().enumerate() {
+                    if is_special(b) {
+                        return chunk_idx.checked_mul(16)?.checked_add(offset);
+                    }
+                }
+            }
+        }
+        let base = chunks16.len().checked_mul(16)?;
+        for (offset, &b) in tail.iter().enumerate() {
+            if is_special(b) {
+                return base.checked_add(offset);
+            }
+        }
+        None
+    }
+
+    /// Scans an unescaped printable-ASCII JSON string and returns its inner bytes.
+    /// Any escape, control byte, or non-ASCII byte returns `None` to trigger fallback.
+    #[inline]
+    fn scan_plain_ascii_string(&mut self) -> Option<&'a [u8]> {
+        self.consume_byte(b'"')?;
+        let stop = Self::find_string_special(self.rest)?;
+        let (content, after_content) = self.rest.split_at_checked(stop)?;
+        let (&delim, tail) = after_content.split_first()?;
+        if delim != b'"' {
+            return None;
+        }
+        self.rest = tail;
+        Some(content)
+    }
+
+    /// Skips a printable-ASCII JSON string, permitting standard 2-byte escapes (`\"`, `\\`, `\/`,
+    /// `\b`, `\f`, `\n`, `\r`, `\t`). Any other escape or non-ASCII byte bails to fallback.
+    #[inline]
+    fn skip_json_string(&mut self) -> Option<()> {
+        self.consume_byte(b'"')?;
+        loop {
+            let stop = Self::find_string_special(self.rest)?;
+            let after_content = self.rest.get(stop..)?;
+            let (&delim, tail) = after_content.split_first()?;
+            if delim == b'"' {
+                self.rest = tail;
+                return Some(());
+            }
+            if delim == b'\\' {
+                let (&escaped, after_escape) = tail.split_first()?;
+                if matches!(
+                    escaped,
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+                ) {
+                    self.rest = after_escape;
+                    continue;
+                }
+            }
+            return None;
+        }
+    }
+
+    /// Validates and skips a strict RFC 8259 JSON number.
+    fn skip_json_number(&mut self) -> Option<()> {
+        if let Some((&b'-', tail)) = self.rest.split_first() {
+            self.rest = tail;
+        }
+        let (&first, tail) = self.rest.split_first()?;
+        match first {
+            b'0' => {
+                self.rest = tail;
+            }
+            b'1'..=b'9' => {
+                self.rest = tail;
+                while let Some((&b, next)) = self.rest.split_first() {
+                    if b.is_ascii_digit() {
+                        self.rest = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if let Some((&b'.', after_dot)) = self.rest.split_first() {
+            let (&d, mut tail) = after_dot.split_first()?;
+            if !d.is_ascii_digit() {
+                return None;
+            }
+            while let Some((&b, next)) = tail.split_first() {
+                if b.is_ascii_digit() {
+                    tail = next;
+                } else {
+                    break;
+                }
+            }
+            self.rest = tail;
+        }
+        if let Some((&(b'e' | b'E'), mut after_exp)) = self.rest.split_first() {
+            if let Some((&(b'+' | b'-'), after_sign)) = after_exp.split_first() {
+                after_exp = after_sign;
+            }
+            let (&d, mut tail) = after_exp.split_first()?;
+            if !d.is_ascii_digit() {
+                return None;
+            }
+            while let Some((&b, next)) = tail.split_first() {
+                if b.is_ascii_digit() {
+                    tail = next;
+                } else {
+                    break;
+                }
+            }
+            self.rest = tail;
+        }
+        Some(())
+    }
+
+    /// Validates and skips any RFC 8259 JSON value up to `depth` levels.
+    fn skip_json_value(&mut self, depth: u8) -> Option<()> {
+        if depth == 0 {
+            return None;
+        }
+        self.skip_ws();
+        let &first = self.rest.first()?;
+        match first {
+            b'"' => self.skip_json_string(),
+            b'{' => {
+                self.consume_byte(b'{')?;
+                self.skip_ws();
+                if self.consume_byte(b'}').is_some() {
+                    return Some(());
+                }
+                let next_depth = depth.wrapping_sub(1);
+                loop {
+                    self.skip_json_string()?;
+                    self.skip_ws();
+                    self.consume_byte(b':')?;
+                    self.skip_json_value(next_depth)?;
+                    self.skip_ws();
+                    if self.consume_byte(b',').is_some() {
+                        self.skip_ws();
+                        continue;
+                    }
+                    self.consume_byte(b'}')?;
+                    return Some(());
+                }
+            }
+            b'[' => {
+                self.consume_byte(b'[')?;
+                self.skip_ws();
+                if self.consume_byte(b']').is_some() {
+                    return Some(());
+                }
+                let next_depth = depth.wrapping_sub(1);
+                loop {
+                    self.skip_json_value(next_depth)?;
+                    self.skip_ws();
+                    if self.consume_byte(b',').is_some() {
+                        continue;
+                    }
+                    self.consume_byte(b']')?;
+                    return Some(());
+                }
+            }
+            b't' => {
+                self.rest = self.rest.strip_prefix(b"true")?;
+                Some(())
+            }
+            b'f' => {
+                self.rest = self.rest.strip_prefix(b"false")?;
+                Some(())
+            }
+            b'n' => {
+                self.rest = self.rest.strip_prefix(b"null")?;
+                Some(())
+            }
+            b'-' | b'0'..=b'9' => self.skip_json_number(),
+            _ => None,
+        }
+    }
+
+    /// Scans a JSON array of child `CallFrame` objects (`calls: [...]`), folding their inflows.
+    fn scan_call_frame_children(&mut self, account: &[u8; 20], depth: u8) -> FastTraceScan {
+        if self.consume_byte(b'[').is_none() {
+            return FastTraceScan::Fallback;
+        }
+        self.skip_ws();
+        if self.consume_byte(b']').is_some() {
+            return FastTraceScan::Inflow(U256::ZERO);
+        }
+        let mut sum: Option<U256> = Some(U256::ZERO);
+        loop {
+            match self.scan_call_frame(account, FrameScope::Subcall, depth) {
+                FastTraceScan::Inflow(v) => {
+                    sum = sum.and_then(|acc| acc.checked_add(v));
+                }
+                FastTraceScan::Overflow => {
+                    sum = None;
+                }
+                FastTraceScan::Fallback => return FastTraceScan::Fallback,
+            }
+            self.skip_ws();
+            if self.consume_byte(b',').is_some() {
+                continue;
+            }
+            if self.consume_byte(b']').is_none() {
+                return FastTraceScan::Fallback;
+            }
+            return sum.map_or(FastTraceScan::Overflow, FastTraceScan::Inflow);
+        }
+    }
+
+    /// Parses one key/value field inside a `CallFrame` object into `acc`.
+    fn scan_call_frame_field(
+        &mut self,
+        key: &[u8],
+        account: &[u8; 20],
+        next_depth: u8,
+        acc: &mut FrameAccum,
+    ) -> Option<()> {
+        const BIT_TYPE: u8 = 1;
+        const BIT_TO: u8 = 2;
+        const BIT_VALUE: u8 = 4;
+        const BIT_ERROR: u8 = 8;
+        const BIT_CALLS: u8 = 16;
+
+        match key {
+            b"type" => {
+                if acc.seen & BIT_TYPE != 0 {
+                    return None;
+                }
+                acc.seen |= BIT_TYPE;
+                let s = self.scan_plain_ascii_string()?;
+                acc.kind = match s {
+                    b"CALL" => FrameKind::Call,
+                    b"SELFDESTRUCT" => FrameKind::Selfdestruct,
+                    _ => FrameKind::Other,
+                };
+            }
+            b"to" => {
+                if acc.seen & BIT_TO != 0 {
+                    return None;
+                }
+                acc.seen |= BIT_TO;
+                if let Some(after_null) = self.rest.strip_prefix(b"null") {
+                    self.rest = after_null;
+                } else {
+                    let s = self.scan_plain_ascii_string()?;
+                    acc.to_matches = parse_hex_address_eq(s, account)?;
+                }
+            }
+            b"value" => {
+                if acc.seen & BIT_VALUE != 0 {
+                    return None;
+                }
+                acc.seen |= BIT_VALUE;
+                if let Some(after_null) = self.rest.strip_prefix(b"null") {
+                    self.rest = after_null;
+                } else {
+                    let s = self.scan_plain_ascii_string()?;
+                    acc.value = parse_hex_u256(s)?;
+                }
+            }
+            b"error" => {
+                if acc.seen & BIT_ERROR != 0 {
+                    return None;
+                }
+                acc.seen |= BIT_ERROR;
+                if let Some(after_null) = self.rest.strip_prefix(b"null") {
+                    self.rest = after_null;
+                } else {
+                    self.skip_json_string()?;
+                    acc.has_error = true;
+                }
+            }
+            b"calls" => {
+                if acc.seen & BIT_CALLS != 0 {
+                    return None;
+                }
+                acc.seen |= BIT_CALLS;
+                match self.scan_call_frame_children(account, next_depth) {
+                    FastTraceScan::Inflow(v) => acc.subcalls_sum = Some(v),
+                    FastTraceScan::Overflow => acc.subcalls_sum = None,
+                    FastTraceScan::Fallback => return None,
+                }
+            }
+            _ => {
+                self.skip_json_value(next_depth)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Scans one `CallFrame` object, validating every field and computing native inflow to
+    /// `account` in-place with zero heap allocations.
+    fn scan_call_frame(
+        &mut self,
+        account: &[u8; 20],
+        scope: FrameScope,
+        depth: u8,
+    ) -> FastTraceScan {
+        if depth == 0 {
+            return FastTraceScan::Fallback;
+        }
+        self.skip_ws();
+        if self.consume_byte(b'{').is_none() {
+            return FastTraceScan::Fallback;
+        }
+        self.skip_ws();
+        if self.consume_byte(b'}').is_some() {
+            return FastTraceScan::Fallback;
+        }
+
+        let next_depth = depth.wrapping_sub(1);
+        let mut acc = FrameAccum::new();
+
+        loop {
+            let Some(key) = self.scan_plain_ascii_string() else {
+                return FastTraceScan::Fallback;
+            };
+            self.skip_ws();
+            if self.consume_byte(b':').is_none() {
+                return FastTraceScan::Fallback;
+            }
+            self.skip_ws();
+            if self
+                .scan_call_frame_field(key, account, next_depth, &mut acc)
+                .is_none()
+            {
+                return FastTraceScan::Fallback;
+            }
+            self.skip_ws();
+            if self.consume_byte(b',').is_some() {
+                self.skip_ws();
+                continue;
+            }
+            if self.consume_byte(b'}').is_none() {
+                return FastTraceScan::Fallback;
+            }
+            break;
+        }
+
+        acc.finish(scope)
+    }
+}
+
+/// Stack-resident accumulator for one `CallFrame` while streaming its JSON fields.
+struct FrameAccum {
+    seen: u8,
+    kind: FrameKind,
+    to_matches: bool,
+    value: U256,
+    has_error: bool,
+    subcalls_sum: Option<U256>,
+}
+
+impl FrameAccum {
+    const fn new() -> Self {
+        Self {
+            seen: 0,
+            kind: FrameKind::Other,
+            to_matches: false,
+            value: U256::ZERO,
+            has_error: false,
+            subcalls_sum: Some(U256::ZERO),
+        }
+    }
+
+    fn finish(self, scope: FrameScope) -> FastTraceScan {
+        if self.seen & 1 == 0 {
+            return FastTraceScan::Fallback;
+        }
+        if self.has_error {
+            return FastTraceScan::Inflow(U256::ZERO);
+        }
+        let total = match scope {
+            FrameScope::Root => self.subcalls_sum,
+            FrameScope::Subcall => {
+                let own = if matches!(self.kind, FrameKind::Call | FrameKind::Selfdestruct)
+                    && self.to_matches
+                {
+                    self.value
+                } else {
+                    U256::ZERO
+                };
+                self.subcalls_sum.and_then(|sub| own.checked_add(sub))
+            }
+        };
+        total.map_or(FastTraceScan::Overflow, FastTraceScan::Inflow)
+    }
+}
+
+#[inline]
+const fn parse_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(b.wrapping_sub(b'a').wrapping_add(10)),
+        b'A'..=b'F' => Some(b.wrapping_sub(b'A').wrapping_add(10)),
+        _ => None,
+    }
+}
+
+/// Validates a canonical `"0x"` + 40 ASCII hex digit address string and checks equality against
+/// `account` in a single allocation-free pass.
+fn parse_hex_address_eq(s: &[u8], account: &[u8; 20]) -> Option<bool> {
+    let hex = s.strip_prefix(b"0x")?;
+    let (pairs, rem) = hex.as_chunks::<2>();
+    if pairs.len() != 20 || !rem.is_empty() {
+        return None;
+    }
+    let mut matches = true;
+    for (&[hi_b, lo_b], &expected) in pairs.iter().zip(account.iter()) {
+        let hi = parse_hex_nibble(hi_b)?;
+        let lo = parse_hex_nibble(lo_b)?;
+        if (hi.wrapping_shl(4) | lo) != expected {
+            matches = false;
+        }
+    }
+    Some(matches)
+}
+
+/// Parses a canonical `"0x"` + `1..=64` ASCII hex digit quantity string into `U256`.
+/// Non-canonical spellings (leading zeros on multi-digit values, decimal strings, empty `"0x"`,
+/// `> 64` digits) return `None` to fall back to `serde_json`.
+fn parse_hex_u256(s: &[u8]) -> Option<U256> {
+    let hex = s.strip_prefix(b"0x")?;
+    if hex.is_empty() || hex.len() > 64 {
+        return None;
+    }
+    if hex.len() > 1 && matches!(hex.first(), Some(b'0')) {
+        return None;
+    }
+    if hex.len() <= 16 {
+        let mut lo = 0_u64;
+        for &b in hex {
+            lo = lo.wrapping_shl(4) | u64::from(parse_hex_nibble(b)?);
+        }
+        return Some(U256::from(lo));
+    }
+    let mut l0 = 0_u64;
+    let mut l1 = 0_u64;
+    let mut l2 = 0_u64;
+    let mut l3 = 0_u64;
+    for &b in hex {
+        let nibble = u64::from(parse_hex_nibble(b)?);
+        let c0 = l0.wrapping_shr(60);
+        let c1 = l1.wrapping_shr(60);
+        let c2 = l2.wrapping_shr(60);
+        l0 = l0.wrapping_shl(4) | nibble;
+        l1 = l1.wrapping_shl(4) | c0;
+        l2 = l2.wrapping_shl(4) | c1;
+        l3 = l3.wrapping_shl(4) | c2;
+    }
+    Some(U256::from_limbs([l0, l1, l2, l3]))
+}
+
 fn verify_fork_pin(pin: PinnedForkBlock, head: &SnapshotHeader) -> Result<(), ForkProofError> {
     let found = PinnedForkBlock::new(head.block_number, head.block_hash);
     if found == pin {
@@ -1773,27 +2391,21 @@ pub async fn run_live_rpc_fork_proof(
     let (guard_address, guard_codehash) = (guard.address, guard.codehash);
 
     let pre_header = harness.latest_header().await?;
-    let pre_native_balance = harness
-        .erpc()
-        .get_balance_pinned(&pre_header, user_eoa)
-        .await?;
-    let pre_weth_balance = harness
-        .query_erc20_balance(&pre_header, weth_address, user_eoa)
-        .await?;
-    let weth_code = harness
-        .erpc()
-        .get_code_pinned_uncached(&pre_header, weth_address)
-        .await?;
-    let mc3_code = harness
-        .erpc()
-        .get_code_pinned_uncached(&pre_header, CANONICAL_MULTICALL3)
-        .await?;
+    let erpc = harness.erpc();
+    let (pre_native_balance_res, pre_weth_balance_res, weth_code_res, mc3_code_res, user_nonce_res) = tokio::join!(
+        erpc.get_balance_pinned(&pre_header, user_eoa),
+        harness.query_erc20_balance(&pre_header, weth_address, user_eoa),
+        erpc.get_code_pinned_uncached(&pre_header, weth_address),
+        erpc.get_code_pinned_uncached(&pre_header, CANONICAL_MULTICALL3),
+        erpc.get_transaction_count_pinned(&pre_header, user_eoa),
+    );
+    let pre_native_balance = pre_native_balance_res?;
+    let pre_weth_balance = pre_weth_balance_res?;
+    let weth_code = weth_code_res?;
+    let mc3_code = mc3_code_res?;
     let weth_codehash = keccak256(weth_code.as_ref());
     let mc3_codehash = keccak256(mc3_code.as_ref());
-    let user_nonce = harness
-        .erpc()
-        .get_transaction_count_pinned(&pre_header, user_eoa)
-        .await?;
+    let user_nonce = user_nonce_res?;
 
     let gas_price = pre_header
         .base_fee_per_gas
@@ -2260,6 +2872,148 @@ mod tests {
             inflow_from_subcalls(&root, Address::repeat_byte(0x11)),
             None
         );
+    }
+
+    #[test]
+    fn swar_streaming_call_tracer_matches_serde_fast_path() {
+        let holder = Address::repeat_byte(0x11);
+        let holder_hex = "0x1111111111111111111111111111111111111111";
+        let eip55_hex = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+        let eip55_addr: Address = eip55_hex.parse().unwrap();
+        let wrap_ok =
+            |result_json: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result_json}}}"#);
+
+        // 1. Canonical CLAIM_TRACE (fast path MUST succeed and match serde_json bit-for-bit).
+        let claim_body = wrap_ok(CLAIM_TRACE);
+        assert_eq!(
+            scan_rpc_call_tracer_inflow(claim_body.as_bytes(), holder),
+            FastTraceScan::Inflow(U256::from(0x6b_5404_cb2c_u64 + 2))
+        );
+        assert_eq!(
+            decode_native_inflow_reply(claim_body.as_bytes(), holder).unwrap(),
+            Some(U256::from(0x6b_5404_cb2c_u64 + 2))
+        );
+
+        // 2. Field order permutations, reverted overflow subtree, escaped revertReason,
+        //    null optional fields, duplicate unknown keys, mixed-case EIP-55 address,
+        //    empty error string, full 256-bit value, and `"error": null` at envelope level.
+        let fast_path_cases: Vec<(String, Address)> = vec![
+            (
+                wrap_ok(
+                    r#"{
+                        "calls": [
+                            {
+                                "calls": [
+                                    {"value": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "to": "0x1111111111111111111111111111111111111111", "type": "CALL"},
+                                    {"value": "0x1", "to": "0x1111111111111111111111111111111111111111", "type": "CALL"}
+                                ],
+                                "error": "execution reverted",
+                                "revertReason": "Error(\"quoted \\\\ slash \\n newline\")",
+                                "type": "CALL"
+                            },
+                            {
+                                "value": "0x2a",
+                                "to": "0x1111111111111111111111111111111111111111",
+                                "error": null,
+                                "gas": "0x5208",
+                                "gas": "0x5209",
+                                "input": "0xdeadbeef00112233445566778899aabbccddeeff00112233445566778899aabb",
+                                "type": "SELFDESTRUCT"
+                            }
+                        ],
+                        "to": null,
+                        "value": null,
+                        "type": "CALL"
+                    }"#,
+                ),
+                holder,
+            ),
+            (
+                format!(
+                    r#"{{"id":99,"error":null,"result":{{"type":"CALL","calls":[{{"type":"CALL","to":"{eip55_hex}","value":"0x100000000000000000000000000000000","calls":[]}},{{"type":"CALL","to":"{eip55_hex}","value":"0x5","error":""}}]}},"jsonrpc":"2.0"}}"#
+                ),
+                eip55_addr,
+            ),
+            (
+                wrap_ok(&format!(
+                    r#"{{"type":"CALL","calls":[{{"type":"CALL","to":"{holder_hex}","value":"0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}},{{"type":"CALL","to":"{holder_hex}","value":"0x1"}}]}}"#
+                )),
+                holder,
+            ),
+            (
+                wrap_ok(&format!(
+                    r#"{{"calls":[{{"type":"CALL","to":"{holder_hex}","value":"0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}},{{"type":"CALL","to":"{holder_hex}","value":"0x1"}}],"error":"out of gas","type":"CALL"}}"#
+                )),
+                holder,
+            ),
+            (
+                wrap_ok(&format!(
+                    r#"{{"type":"CALL","meta":[-0,12.34e+5,true,false,null,{{"nested":[1,2,3]}}],"calls":[{{"type":"CALL","to":"{holder_hex}","value":"0x0"}}]}}"#
+                )),
+                holder,
+            ),
+        ];
+
+        for (body, acct) in &fast_path_cases {
+            let ref_trace: CallFrame =
+                decode(NodeMethod::DebugTraceTransaction, body.as_bytes()).unwrap();
+            let expected = inflow_from_subcalls(&ref_trace, *acct);
+            let expected_scan = expected.map_or(FastTraceScan::Overflow, FastTraceScan::Inflow);
+            assert_eq!(
+                scan_rpc_call_tracer_inflow(body.as_bytes(), *acct),
+                expected_scan,
+                "fast path should handle valid canonical reply: {body}"
+            );
+            assert_eq!(
+                decode_native_inflow_reply(body.as_bytes(), *acct).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn swar_streaming_call_tracer_falls_back_identically_on_errors_and_exotics() {
+        let holder = Address::repeat_byte(0x11);
+        let holder_hex = "0x1111111111111111111111111111111111111111";
+        let wrap_ok =
+            |result_json: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result_json}}}"#);
+
+        let mut deep_frame = format!(r#"{{"type":"CALL","to":"{holder_hex}","value":"0x3"}}"#);
+        for _ in 0..52 {
+            deep_frame = format!(r#"{{"type":"CALL","calls":[{deep_frame}]}}"#);
+        }
+
+        let fallback_cases: Vec<String> = vec![
+            wrap_ok(&deep_frame),
+            wrap_ok(r#"{"type":"CALL","revertReason":"caf\u00e9","calls":[]}"#),
+            wrap_ok("{\"type\":\"CALL\",\"revertReason\":\"caf\u{00e9}\",\"calls\":[]}"),
+            wrap_ok(&format!(
+                r#"{{"type":"CALL","calls":[{{"type":"CALL","to":"{holder_hex}","value":"0x00"}}]}}"#
+            )),
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"tracing disabled"}}"#
+                .to_owned(),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"type":"CALL"},"error":{"code":-32000,"message":"late error"}}"#
+                .to_owned(),
+            wrap_ok(r#"{"to":"0x1111111111111111111111111111111111111111"}"#),
+            wrap_ok(r#"{"type":"CALL","calls":null}"#),
+            wrap_ok(r#"{"type":"STATICCALL","to":"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}"#),
+            wrap_ok(r#"{"type":"CALL","type":"CALL"}"#),
+            wrap_ok(r#"{"type":"CALL","bad_num":01}"#),
+            format!("{} trailing", wrap_ok(r#"{"type":"CALL"}"#)),
+            r#"{"jsonrpc":"2.0","id":1}"#.to_owned(),
+        ];
+
+        for body in &fallback_cases {
+            assert_eq!(
+                scan_rpc_call_tracer_inflow(body.as_bytes(), holder),
+                FastTraceScan::Fallback,
+                "expected fallback on: {body}"
+            );
+            let actual = decode_native_inflow_reply(body.as_bytes(), holder);
+            let expected = decode::<CallFrame>(NodeMethod::DebugTraceTransaction, body.as_bytes())
+                .map(|t| inflow_from_subcalls(&t, holder));
+            assert_eq!(actual, expected, "parity mismatch on fallback case: {body}");
+        }
     }
 
     #[test]
@@ -2998,7 +3752,7 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cfg = AnvilLaunchConfig::local_mainnet();
         cfg.node = AnvilNode::Stock { bin };
-        cfg.startup_timeout = Duration::from_secs(2);
+        cfg.startup_timeout = Duration::from_millis(250);
         (dir, cfg)
     }
 

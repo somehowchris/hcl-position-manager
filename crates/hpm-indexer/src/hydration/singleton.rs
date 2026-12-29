@@ -4,6 +4,7 @@
 )]
 
 use alloy_primitives::{U64, aliases::U24};
+use bytes::Bytes;
 use hpm_pool_state::ClmmFlavor;
 use hpm_protocols::math::clmm::{
     EKUBO_BITMAP_OFFSET, MAX_EKUBO_SQRT_RATIO, MAX_EKUBO_TICK, MAX_EKUBO_TICK_SPACING,
@@ -13,8 +14,8 @@ use hpm_protocols::math::clmm::{
 use super::{
     Address, B256, BinFlavor, Cow, HydratedPoolData, IndexerError, MulticallRequest,
     PancakeInfinityPoolKey, PassOneFailure, PoolAdmission, PoolKindTag, PoolSeed, SolCall,
-    SolValue, TickWordCoverage, TokenTables, U256, approx_clmm_in_range_tvl_e18, keccak256,
-    mc_allow, require_ok_bytes, token_meta_for,
+    TickWordCoverage, TokenTables, U256, approx_clmm_in_range_tvl_e18, keccak256, mc_allow,
+    require_ok_bytes, token_meta_for,
 };
 use crate::abi_ext::singleton_ext::{self as abi, infinity_bin, infinity_cl};
 
@@ -33,8 +34,21 @@ pub(super) struct ClmmIdentity {
     pub infinity_key: Option<PancakeInfinityPoolKey>,
 }
 
+const EKUBO_SLOAD_SELECTOR: [u8; 4] = [0x38, 0x0e, 0xb4, 0xe0];
+const EKUBO_SLOAD_CALLDATA_LEN: usize = 36;
+
+fn copy_into(dst: &mut [u8], range: core::ops::Range<usize>, src: &[u8]) {
+    if let Some(slot) = dst.get_mut(range) {
+        slot.copy_from_slice(src);
+    }
+}
+
 pub(super) fn ambient_pool_key(base: Address, quote: Address, index: u128) -> B256 {
-    keccak256((base, quote, U256::from(index)).abi_encode())
+    let mut buf = [0u8; 96];
+    copy_into(&mut buf, 12..32, base.as_slice());
+    copy_into(&mut buf, 44..64, quote.as_slice());
+    copy_into(&mut buf, 80..96, &index.to_be_bytes());
+    keccak256(buf)
 }
 
 pub(super) fn ekubo_pool_key(
@@ -44,11 +58,13 @@ pub(super) fn ekubo_pool_key(
     spacing: u32,
     extension: Address,
 ) -> B256 {
-    let mut config = [0; 32];
-    config[..20].copy_from_slice(extension.as_slice());
-    config[20..28].copy_from_slice(&fee.to_be_bytes());
-    config[28..].copy_from_slice(&spacing.to_be_bytes());
-    keccak256((token0, token1, B256::from(config)).abi_encode())
+    let mut buf = [0u8; 96];
+    copy_into(&mut buf, 12..32, token0.as_slice());
+    copy_into(&mut buf, 44..64, token1.as_slice());
+    copy_into(&mut buf, 64..84, extension.as_slice());
+    copy_into(&mut buf, 84..92, &fee.to_be_bytes());
+    copy_into(&mut buf, 92..96, &spacing.to_be_bytes());
+    keccak256(buf)
 }
 
 #[expect(
@@ -65,37 +81,53 @@ pub(crate) fn infinity_tick_spacing(parameters: B256, cl: bool) -> Option<i32> {
 }
 
 pub(crate) fn infinity_pool_key(key: &PancakeInfinityPoolKey) -> Result<B256, IndexerError> {
-    let fee = U24::checked_from_limbs_slice(&[u64::from(key.fee)])
-        .ok_or(IndexerError::Overflow("Infinity fee exceeds uint24"))?;
-    Ok(keccak256(
-        (
-            key.currency0.to_address(),
-            key.currency1.to_address(),
-            key.hooks.to_address(),
-            key.pool_manager.to_address(),
-            fee,
-            key.parameters.to_b256(),
-        )
-            .abi_encode(),
-    ))
+    if key.fee > 0x00ff_ffff {
+        return Err(IndexerError::Overflow("Infinity fee exceeds uint24"));
+    }
+    let mut buf = [0u8; 192];
+    copy_into(&mut buf, 12..32, &key.currency0.0);
+    copy_into(&mut buf, 44..64, &key.currency1.0);
+    copy_into(&mut buf, 76..96, &key.hooks.0);
+    copy_into(&mut buf, 108..128, &key.pool_manager.0);
+    copy_into(&mut buf, 156..160, &key.fee.to_be_bytes());
+    copy_into(&mut buf, 160..192, &key.parameters.0);
+    Ok(keccak256(buf))
 }
 
 // V2 Core uses nested Solidity mappings with different keys for ticks and bitmaps.
 fn ekubo_sload(core: Address, slot: B256) -> MulticallRequest {
-    let mut calldata = Vec::with_capacity(36);
-    calldata.extend([0x38, 0x0e, 0xb4, 0xe0]);
+    let mut calldata = Vec::with_capacity(EKUBO_SLOAD_CALLDATA_LEN);
+    calldata.extend(EKUBO_SLOAD_SELECTOR);
     calldata.extend(slot.as_slice());
     mc_allow(core, calldata)
 }
 
-fn ekubo_bitmap_slot(id: B256, word: i32) -> B256 {
-    let root = keccak256((id, U256::from(7)).abi_encode());
-    keccak256((U256::from(word.unsigned_abs()), root).abi_encode())
+fn ekubo_mapping_root(id: B256, slot_index: u8) -> B256 {
+    let mut buf = [0u8; 64];
+    copy_into(&mut buf, 0..32, id.as_slice());
+    if let Some(last) = buf.get_mut(63) {
+        *last = slot_index;
+    }
+    keccak256(buf)
 }
 
-fn ekubo_tick_slot(id: B256, tick: i32) -> B256 {
-    let root = keccak256((id, U256::from(5)).abi_encode());
-    keccak256((alloy_primitives::I256::unchecked_from(tick), root).abi_encode())
+fn ekubo_bitmap_slot_from_root(root: B256, word: i32) -> B256 {
+    let mut buf = [0u8; 64];
+    copy_into(&mut buf, 28..32, &word.unsigned_abs().to_be_bytes());
+    copy_into(&mut buf, 32..64, root.as_slice());
+    keccak256(buf)
+}
+
+fn ekubo_tick_slot_from_root(root: B256, tick: i32) -> B256 {
+    let mut buf = [0u8; 64];
+    if tick < 0
+        && let Some(sign_prefix) = buf.get_mut(..28)
+    {
+        sign_prefix.fill(0xff);
+    }
+    copy_into(&mut buf, 28..32, &tick.to_be_bytes());
+    copy_into(&mut buf, 32..64, root.as_slice());
+    keccak256(buf)
 }
 
 #[derive(Clone, Copy)]
@@ -109,18 +141,21 @@ pub(super) struct EkuboPageRequest {
 
 pub(super) type ClmmPage = (TickWordCoverage, Vec<(i32, i128, u128)>);
 
-pub(super) async fn hydrate_ekubo_pages(
-    client: &super::ErpcClient,
-    header: &super::SnapshotHeader,
-    pages: &[EkuboPageRequest],
-) -> Result<(Vec<Option<ClmmPage>>, usize), IndexerError> {
-    let mut calls = Vec::new();
-    let mut words = Vec::new();
+struct EkuboBitmapBatch {
+    calls: Vec<MulticallRequest>,
+    words: Vec<(usize, i32, i32, i32)>,
+    output: Vec<Option<ClmmPage>>,
+}
+
+fn build_ekubo_bitmap_calls(pages: &[EkuboPageRequest]) -> EkuboBitmapBatch {
+    let mut spans = Vec::with_capacity(pages.len());
     let mut output = Vec::with_capacity(pages.len());
-    for (idx, page) in pages.iter().enumerate() {
+    let mut total_words: usize = 0;
+    for page in pages {
         if !(1..=MAX_EKUBO_TICK_SPACING).contains(&page.spacing)
             || !(MIN_EKUBO_TICK - 1..=MAX_EKUBO_TICK).contains(&page.tick)
         {
+            spans.push(None);
             output.push(None);
             continue;
         }
@@ -131,46 +166,140 @@ pub(super) async fn hydrate_ekubo_pages(
             .min(super::tick_to_word_pos(MAX_EKUBO_TICK, page.spacing));
         let first = (min * 256 + EKUBO_BITMAP_OFFSET).div_euclid(256);
         let last = (max * 256 + 255 + EKUBO_BITMAP_OFFSET).div_euclid(256);
-        for word in first..=last {
-            calls.push(ekubo_sload(page.core, ekubo_bitmap_slot(page.id, word)));
-            words.push((idx, word, min, max));
-        }
+        let count = usize::try_from(last - first + 1).unwrap_or(0);
+        total_words = total_words.saturating_add(count);
+        spans.push(Some((min, max, first, last)));
         output.push(Some((TickWordCoverage::inclusive(min, max), Vec::new())));
     }
-    let mut multicalls = usize::from(!calls.is_empty());
-    let results = client
-        .multicall3_pinned_concurrent(header, &calls, super::HYDRATION_MULTICALL_CONCURRENCY)
-        .await?;
-    calls.clear();
-    let mut ticks = Vec::new();
+
+    let mut slab_buf = Vec::with_capacity(total_words.saturating_mul(EKUBO_SLOAD_CALLDATA_LEN));
+    let mut words = Vec::with_capacity(total_words);
+    for (idx, (page, span)) in pages.iter().zip(spans).enumerate() {
+        let Some((min, max, first, last)) = span else {
+            continue;
+        };
+        let root = ekubo_mapping_root(page.id, 7);
+        for word in first..=last {
+            let slot = ekubo_bitmap_slot_from_root(root, word);
+            slab_buf.extend_from_slice(&EKUBO_SLOAD_SELECTOR);
+            slab_buf.extend_from_slice(slot.as_slice());
+            words.push((idx, word, min, max));
+        }
+    }
+
+    let slab = Bytes::from(slab_buf);
+    let mut calls = Vec::with_capacity(words.len());
+    for (i, &(idx, _, _, _)) in words.iter().enumerate() {
+        if let Some(page) = pages.get(idx) {
+            let start = i.saturating_mul(EKUBO_SLOAD_CALLDATA_LEN);
+            let end = start.saturating_add(EKUBO_SLOAD_CALLDATA_LEN);
+            calls.push(MulticallRequest::allow_failure(
+                page.core,
+                slab.slice(start..end),
+            ));
+        }
+    }
+    EkuboBitmapBatch {
+        calls,
+        words,
+        output,
+    }
+}
+
+fn build_ekubo_tick_calls(
+    pages: &[EkuboPageRequest],
+    words: Vec<(usize, i32, i32, i32)>,
+    results: &[hpm_rpc::MulticallResult],
+    output: &mut [Option<ClmmPage>],
+) -> (Vec<MulticallRequest>, Vec<(usize, i32)>) {
+    let mut est_ticks: usize = 0;
+    for result in results.iter().take(words.len()) {
+        if let Some(bitmap) = storage_word(result) {
+            est_ticks = est_ticks.saturating_add(bitmap.count_ones());
+        }
+    }
+
+    let mut tick_roots: Vec<Option<B256>> = vec![None; pages.len()];
+    let mut slab_buf = Vec::with_capacity(est_ticks.saturating_mul(EKUBO_SLOAD_CALLDATA_LEN));
+    let mut ticks = Vec::with_capacity(est_ticks);
     for ((idx, word, min, max), result) in words.into_iter().zip(results) {
         let (Some(page), Some(slot @ Some(_))) = (pages.get(idx), output.get_mut(idx)) else {
             continue;
         };
-        let Some(bitmap) = storage_word(&result) else {
+        let Some(bitmap) = storage_word(result) else {
             *slot = None;
             continue;
         };
-        for bit in 0u8..=255 {
-            if !bitmap.bit(usize::from(bit)) {
-                continue;
+        if bitmap.is_zero() {
+            continue;
+        }
+        let tick_root = tick_roots.get_mut(idx).map_or_else(
+            || ekubo_mapping_root(page.id, 5),
+            |cached| *cached.get_or_insert_with(|| ekubo_mapping_root(page.id, 5)),
+        );
+        let mut failed = false;
+        for (limb_idx, &limb) in bitmap.as_limbs().iter().enumerate() {
+            let mut bits = limb;
+            while bits != 0 {
+                let tz = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+                bits &= bits.wrapping_sub(1);
+                let bit =
+                    i32::try_from(limb_idx.saturating_mul(64).saturating_add(tz)).unwrap_or(0);
+                let compressed = word * 256 + bit - EKUBO_BITMAP_OFFSET;
+                if !(min..=max).contains(&compressed.div_euclid(256)) {
+                    continue;
+                }
+                let Some(tick) = compressed.checked_mul(page.spacing) else {
+                    *slot = None;
+                    failed = true;
+                    break;
+                };
+                if !(MIN_EKUBO_TICK..=MAX_EKUBO_TICK).contains(&tick) {
+                    *slot = None;
+                    failed = true;
+                    break;
+                }
+                let tick_slot = ekubo_tick_slot_from_root(tick_root, tick);
+                slab_buf.extend_from_slice(&EKUBO_SLOAD_SELECTOR);
+                slab_buf.extend_from_slice(tick_slot.as_slice());
+                ticks.push((idx, tick));
             }
-            let compressed = word * 256 + i32::from(bit) - EKUBO_BITMAP_OFFSET;
-            if !(min..=max).contains(&compressed.div_euclid(256)) {
-                continue;
-            }
-            let Some(tick) = compressed.checked_mul(page.spacing) else {
-                *slot = None;
+            if failed {
                 break;
-            };
-            if !(MIN_EKUBO_TICK..=MAX_EKUBO_TICK).contains(&tick) {
-                *slot = None;
-                break;
             }
-            calls.push(ekubo_sload(page.core, ekubo_tick_slot(page.id, tick)));
-            ticks.push((idx, tick));
         }
     }
+
+    let slab = Bytes::from(slab_buf);
+    let mut calls = Vec::with_capacity(ticks.len());
+    for (i, &(idx, _)) in ticks.iter().enumerate() {
+        if let Some(page) = pages.get(idx) {
+            let start = i.saturating_mul(EKUBO_SLOAD_CALLDATA_LEN);
+            let end = start.saturating_add(EKUBO_SLOAD_CALLDATA_LEN);
+            calls.push(MulticallRequest::allow_failure(
+                page.core,
+                slab.slice(start..end),
+            ));
+        }
+    }
+    (calls, ticks)
+}
+
+pub(super) async fn hydrate_ekubo_pages(
+    client: &super::ErpcClient,
+    header: &super::SnapshotHeader,
+    pages: &[EkuboPageRequest],
+) -> Result<(Vec<Option<ClmmPage>>, usize), IndexerError> {
+    let EkuboBitmapBatch {
+        calls,
+        words,
+        mut output,
+    } = build_ekubo_bitmap_calls(pages);
+    let mut multicalls = usize::from(!calls.is_empty());
+    let results = client
+        .multicall3_pinned_concurrent(header, &calls, super::HYDRATION_MULTICALL_CONCURRENCY)
+        .await?;
+    let (calls, ticks) = build_ekubo_tick_calls(pages, words, &results, &mut output);
     multicalls += usize::from(!calls.is_empty());
     let results = client
         .multicall3_pinned_concurrent(header, &calls, super::HYDRATION_MULTICALL_CONCURRENCY)
@@ -268,7 +397,7 @@ pub(super) fn append_calls(
             extension,
         } => {
             let id = ekubo_pool_key(*token0, *token1, *fee, *tick_spacing, *extension);
-            let slot = keccak256((id, U256::from(2)).abi_encode());
+            let slot = ekubo_mapping_root(id, 2);
             // Ekubo EVM V2 CoreLib.poolState uses sload() plus the storage slot argument.
             out.push(ekubo_sload(*core, slot));
         }
@@ -569,4 +698,250 @@ fn decode_infinity_bin(
         bins: Vec::new(),
         tvl_e18: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{I256, address};
+    use alloy_sol_types::SolValue;
+    use hpm_pool_state::{AddressBytes, B256Bytes};
+    use hpm_rpc::MulticallResult;
+
+    use super::*;
+
+    fn reference_ekubo_bitmap_slot(id: B256, word: i32) -> B256 {
+        let root = keccak256((id, U256::from(7)).abi_encode());
+        keccak256((U256::from(word.unsigned_abs()), root).abi_encode())
+    }
+
+    fn reference_ekubo_tick_slot(id: B256, tick: i32) -> B256 {
+        let root = keccak256((id, U256::from(5)).abi_encode());
+        keccak256((I256::unchecked_from(tick), root).abi_encode())
+    }
+
+    #[test]
+    fn stack_encoded_pool_keys_and_ekubo_slots_match_abi_encode_bit_for_bit() {
+        let a0 = address!("1111111111111111111111111111111111111111");
+        let a1 = address!("2222222222222222222222222222222222222222");
+        let ext = address!("3333333333333333333333333333333333333333");
+        let mgr = address!("4444444444444444444444444444444444444444");
+
+        for idx in [0u128, 1, 420, u128::from(u64::MAX), u128::MAX] {
+            assert_eq!(
+                ambient_pool_key(a0, a1, idx),
+                keccak256((a0, a1, U256::from(idx)).abi_encode())
+            );
+        }
+
+        for (fee, spacing, e) in [
+            (0u64, 1u32, Address::ZERO),
+            (55_340_232_221_128_654, 60, ext),
+            (u64::MAX, u32::MAX, ext),
+        ] {
+            let mut config = [0u8; 32];
+            copy_into(&mut config, 0..20, e.as_slice());
+            copy_into(&mut config, 20..28, &fee.to_be_bytes());
+            copy_into(&mut config, 28..32, &spacing.to_be_bytes());
+            assert_eq!(
+                ekubo_pool_key(a0, a1, fee, spacing, e),
+                keccak256((a0, a1, B256::from(config)).abi_encode())
+            );
+        }
+
+        let inf = PancakeInfinityPoolKey {
+            currency0: AddressBytes::from(a0),
+            currency1: AddressBytes::from(a1),
+            hooks: AddressBytes::from(ext),
+            pool_manager: AddressBytes::from(mgr),
+            fee: 0x00ab_cdef,
+            parameters: B256Bytes([0x5a; 32]),
+        };
+        let fee_u24 = U24::checked_from_limbs_slice(&[u64::from(inf.fee)]).expect("valid uint24");
+        assert_eq!(
+            infinity_pool_key(&inf).expect("valid infinity key"),
+            keccak256((a0, a1, ext, mgr, fee_u24, inf.parameters.to_b256()).abi_encode())
+        );
+        let mut overflow_inf = inf;
+        overflow_inf.fee = 0x0100_0000;
+        assert!(infinity_pool_key(&overflow_inf).is_err());
+
+        let id = B256::repeat_byte(0xab);
+        assert_eq!(
+            ekubo_mapping_root(id, 2),
+            keccak256((id, U256::from(2)).abi_encode())
+        );
+        let bm_root = ekubo_mapping_root(id, 7);
+        for word in [i32::MIN + 1, -1_000_000, -1, 0, 1, 346_590, i32::MAX] {
+            assert_eq!(
+                ekubo_bitmap_slot_from_root(bm_root, word),
+                reference_ekubo_bitmap_slot(id, word)
+            );
+        }
+        let tk_root = ekubo_mapping_root(id, 5);
+        for tick in [
+            i32::MIN,
+            MIN_EKUBO_TICK,
+            -887_220,
+            -60,
+            -1,
+            0,
+            1,
+            60,
+            887_220,
+            MAX_EKUBO_TICK,
+            i32::MAX,
+        ] {
+            assert_eq!(
+                ekubo_tick_slot_from_root(tk_root, tick),
+                reference_ekubo_tick_slot(id, tick)
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end differential parity test covering pass 1 and pass 2"
+    )]
+    fn ekubo_slab_and_limb_scan_matches_reference_pass1_and_pass2_bit_for_bit() {
+        let core = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        let pages = vec![
+            EkuboPageRequest {
+                core,
+                id: B256::repeat_byte(0x01),
+                tick: -12_000,
+                spacing: 60,
+                radius: 2,
+            },
+            // Invalid spacing (must be skipped cleanly).
+            EkuboPageRequest {
+                core,
+                id: B256::repeat_byte(0x02),
+                tick: 0,
+                spacing: 0,
+                radius: 2,
+            },
+            EkuboPageRequest {
+                core,
+                id: B256::repeat_byte(0x03),
+                tick: 600,
+                spacing: 1,
+                radius: 1,
+            },
+            // Pool whose RPC word fails (must invalidate only this pool).
+            EkuboPageRequest {
+                core,
+                id: B256::repeat_byte(0x04),
+                tick: 1_200,
+                spacing: 10,
+                radius: 1,
+            },
+        ];
+
+        // Reference Pass 1.
+        let mut ref_calls1 = Vec::new();
+        let mut ref_words = Vec::new();
+        let mut ref_output: Vec<Option<ClmmPage>> = Vec::with_capacity(pages.len());
+        for (idx, page) in pages.iter().enumerate() {
+            if !(1..=MAX_EKUBO_TICK_SPACING).contains(&page.spacing)
+                || !(MIN_EKUBO_TICK - 1..=MAX_EKUBO_TICK).contains(&page.tick)
+            {
+                ref_output.push(None);
+                continue;
+            }
+            let center = super::super::tick_to_word_pos(page.tick, page.spacing);
+            let min = (center - i32::from(page.radius))
+                .max(super::super::tick_to_word_pos(MIN_EKUBO_TICK, page.spacing));
+            let max = (center + i32::from(page.radius))
+                .min(super::super::tick_to_word_pos(MAX_EKUBO_TICK, page.spacing));
+            let first = (min * 256 + EKUBO_BITMAP_OFFSET).div_euclid(256);
+            let last = (max * 256 + 255 + EKUBO_BITMAP_OFFSET).div_euclid(256);
+            for word in first..=last {
+                ref_calls1.push(ekubo_sload(
+                    page.core,
+                    reference_ekubo_bitmap_slot(page.id, word),
+                ));
+                ref_words.push((idx, word, min, max));
+            }
+            ref_output.push(Some((TickWordCoverage::inclusive(min, max), Vec::new())));
+        }
+
+        let batch = build_ekubo_bitmap_calls(&pages);
+        assert_eq!(batch.calls, ref_calls1);
+        assert_eq!(batch.words, ref_words);
+        assert_eq!(batch.output, ref_output);
+
+        // Synthetic bitmap results: empty, sparse limbs across all 4 u64 limbs, dense all-ones, and failed RPC.
+        let mut results = Vec::with_capacity(ref_words.len());
+        for (pos, &(idx, _, _, _)) in ref_words.iter().enumerate() {
+            if idx == 3 && pos % 2 == 0 {
+                results.push(MulticallResult {
+                    succeeded: false,
+                    return_data: Bytes::new(),
+                });
+                continue;
+            }
+            let word_val = match pos % 4 {
+                0 => U256::ZERO,
+                1 => {
+                    (U256::from(1u8) << 0usize)
+                        | (U256::from(1u8) << 63usize)
+                        | (U256::from(1u8) << 64usize)
+                        | (U256::from(1u8) << 129usize)
+                        | (U256::from(1u8) << 255usize)
+                }
+                2 => U256::MAX,
+                _ => U256::from(0x0001_0000_0000_0001u64) << 128usize,
+            };
+            results.push(MulticallResult {
+                succeeded: true,
+                return_data: Bytes::copy_from_slice(&word_val.to_be_bytes::<32>()),
+            });
+        }
+
+        // Reference Pass 2.
+        let mut ref_calls2 = Vec::new();
+        let mut ref_ticks = Vec::new();
+        for ((idx, word, min, max), result) in ref_words.into_iter().zip(&results) {
+            let (Some(page), Some(slot @ Some(_))) = (pages.get(idx), ref_output.get_mut(idx))
+            else {
+                continue;
+            };
+            let Some(bitmap) = storage_word(result) else {
+                *slot = None;
+                continue;
+            };
+            for bit in 0u8..=255 {
+                if !bitmap.bit(usize::from(bit)) {
+                    continue;
+                }
+                let compressed = word * 256 + i32::from(bit) - EKUBO_BITMAP_OFFSET;
+                if !(min..=max).contains(&compressed.div_euclid(256)) {
+                    continue;
+                }
+                let Some(tick) = compressed.checked_mul(page.spacing) else {
+                    *slot = None;
+                    break;
+                };
+                if !(MIN_EKUBO_TICK..=MAX_EKUBO_TICK).contains(&tick) {
+                    *slot = None;
+                    break;
+                }
+                ref_calls2.push(ekubo_sload(
+                    page.core,
+                    reference_ekubo_tick_slot(page.id, tick),
+                ));
+                ref_ticks.push((idx, tick));
+            }
+        }
+
+        let mut actual_output = batch.output;
+        let (actual_calls2, actual_ticks) =
+            build_ekubo_tick_calls(&pages, batch.words, &results, &mut actual_output);
+        assert_eq!(actual_calls2, ref_calls2);
+        assert_eq!(actual_ticks, ref_ticks);
+        assert_eq!(actual_output, ref_output);
+        assert!(actual_output.get(1).is_some_and(Option::is_none));
+        assert!(actual_output.get(3).is_some_and(Option::is_none));
+    }
 }

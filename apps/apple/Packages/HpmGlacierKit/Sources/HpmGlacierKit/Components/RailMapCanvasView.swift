@@ -37,6 +37,37 @@ public struct RailMapVisibleGraph: Equatable, Sendable {
     }
 }
 
+/// Main-actor memoization cache for `RailMapVisibleGraph` so node-selection ticks, redaction toggles,
+/// or unrelated parent updates reuse the resolved visible graph without reallocating `[String: RailMapNode]`,
+/// `Set<String>`, or `[RailMapResolvedEdge]`.
+@MainActor
+private final class RailMapGraphCache {
+    private var cachedLayoutHash: String?
+    private var cachedChainFilter: String?
+    private var cachedNodes: [RailMapNode] = []
+    private var cachedEdges: [RailMapEdge] = []
+    private var cachedGraph: RailMapVisibleGraph?
+
+    nonisolated init() {}
+
+    func visibleGraph(for slice: RailMapSlice) -> RailMapVisibleGraph {
+        if let existing = cachedGraph,
+           cachedLayoutHash == slice.layoutHash,
+           cachedChainFilter == slice.chainFilter,
+           cachedNodes == slice.nodes,
+           cachedEdges == slice.edges {
+            return existing
+        }
+        let resolved = RailMapCanvasView.resolveVisibleGraph(for: slice)
+        cachedLayoutHash = slice.layoutHash
+        cachedChainFilter = slice.chainFilter
+        cachedNodes = slice.nodes
+        cachedEdges = slice.edges
+        cachedGraph = resolved
+        return resolved
+    }
+}
+
 /// Hardware-accelerated 120Hz Lonser Rail Map DAG (`SwiftUI Canvas` pan/zoom) + synchronized
 /// accessible Steps Grid (SPEC-16 §5.3 #5).
 /// - Whisper-tinted chain swimlanes (`laneTintA` / `laneTintB`).
@@ -51,17 +82,7 @@ public struct RailMapCanvasView: View {
     public let redacted: Bool
     public let onSelectNode: (String) -> Void
 
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var baseZoomScale: CGFloat = 1.0
-    @State private var panOffset: CGSize = .zero
-    @State private var dragStartOffset: CGSize = .zero
-
-    private let laneHeight: CGFloat = 112
-    private let columnSpacing: CGFloat = 264
-    private let nodeWidth: CGFloat = 224
-    private let nodeHeight: CGFloat = 68
-    private let originX: CGFloat = 116
-    private let originY: CGFloat = 34
+    @State private var graphCache = RailMapGraphCache()
 
     public init(slice: RailMapSlice, redacted: Bool = false, onSelectNode: @escaping (String) -> Void) {
         self.slice = slice
@@ -74,13 +95,6 @@ public struct RailMapCanvasView: View {
             return "••••"
         }
         return node.amountSummary
-    }
-
-    private func center(for node: RailMapNode) -> CGPoint {
-        CGPoint(
-            x: originX + CGFloat(node.columnIndex) * columnSpacing + nodeWidth * 0.5,
-            y: originY + CGFloat(node.laneIndex) * laneHeight + laneHeight * 0.5
-        )
     }
 
     /// Precomputes visible nodes, `nodesById` dictionary, visible bundles, and O(1)-resolved edges
@@ -130,9 +144,118 @@ public struct RailMapCanvasView: View {
     }
 
     public var body: some View {
-        let graph = Self.resolveVisibleGraph(for: slice)
+        let graph = graphCache.visibleGraph(for: slice)
 
         return VStack(alignment: .leading, spacing: GlacierSpacing.md) {
+            // Pan/zoom gesture @State is strictly isolated inside `RailMapInteractiveCanvasSection`
+            // so 120 Hz drags and pinches never re-resolve `graph` or re-diff the Steps Grid below.
+            RailMapInteractiveCanvasSection(
+                slice: slice,
+                graph: graph,
+                redacted: redacted,
+                onSelectNode: onSelectNode
+            )
+
+            // Synchronized accessible Steps Grid (SPEC-16 §5.3 #5 & §7.2 `hpm.railmap.steps-grid`)
+            LazyVStack(alignment: .leading, spacing: 0) {
+                Text("Execution steps")
+                    .glacierText(.title)
+                    .foregroundStyle(theme.ink)
+                    .padding(.bottom, GlacierSpacing.xs)
+
+                ForEach(graph.visibleNodes) { node in
+                    let selected = node.id == slice.selectedNodeId
+                    Button {
+                        onSelectNode(node.id)
+                    } label: {
+                        HStack(spacing: GlacierSpacing.sm) {
+                            GlacierStatusGlyphView(node.symbol, size: theme.isCvdPlus ? 20 : 16)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(node.title)
+                                    .glacierText(.bodyMedium)
+                                    .foregroundStyle(theme.ink)
+                                Text("\(node.chainName) · \(node.protocolName) · \(node.selectorHex)")
+                                    .glacierText(.hash)
+                                    .foregroundStyle(theme.ink3)
+                            }
+                            Spacer()
+                            if let bundleId = node.bundleId {
+                                Text(bundleId)
+                                    .glacierText(.axisTick)
+                                    .foregroundStyle(theme.ink2)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(RoundedRectangle(cornerRadius: 4).fill(theme.well))
+                                    .accessibilityIdentifier("hpm.railmap.bundle.\(bundleId)")
+                            }
+                            Text(displayAmount(for: node))
+                                .glacierText(.hash)
+                                .foregroundStyle(theme.ink)
+                            Text(node.gasEstimate)
+                                .glacierText(.axisTick)
+                                .foregroundStyle(theme.ink3)
+                                .frame(minWidth: 72, alignment: .trailing)
+                        }
+                        .padding(.horizontal, GlacierSpacing.sm)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
+                        .background(selected ? theme.signalWash : theme.surface)
+                    }
+                    .buttonStyle(.plain)
+                    .glacierHairlineTop()
+                    .accessibilityIdentifier("hpm.railmap.node.\(node.id)")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: GlacierRadius.card, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: GlacierRadius.card, style: .continuous)
+                    .strokeBorder(theme.lineHair, lineWidth: theme.controlBorderWidth)
+            )
+            .accessibilityIdentifier("hpm.railmap.steps-grid")
+        }
+    }
+}
+
+/// Gesture-isolated 120 Hz interactive Rail Map toolbar and batched `SwiftUI Canvas`.
+/// Owns `@State` pan/zoom offsets locally and batches lane dividers, bundle brackets,
+/// sync/async edges, port dots, and unselected node pills into O(1) GPU draw calls per frame.
+private struct RailMapInteractiveCanvasSection: View {
+    @Environment(\.glacierTheme) private var theme
+
+    let slice: RailMapSlice
+    let graph: RailMapVisibleGraph
+    let redacted: Bool
+    let onSelectNode: (String) -> Void
+
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var baseZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var dragStartOffset: CGSize = .zero
+
+    private let laneHeight: CGFloat = 112
+    private let columnSpacing: CGFloat = 264
+    private let nodeWidth: CGFloat = 224
+    private let nodeHeight: CGFloat = 68
+    private let originX: CGFloat = 116
+    private let originY: CGFloat = 34
+
+    private func displayAmount(for node: RailMapNode) -> String {
+        if redacted && !node.isAsyncBoundary {
+            return "••••"
+        }
+        return node.amountSummary
+    }
+
+    private func center(for node: RailMapNode) -> CGPoint {
+        CGPoint(
+            x: originX + CGFloat(node.columnIndex) * columnSpacing + nodeWidth * 0.5,
+            y: originY + CGFloat(node.laneIndex) * laneHeight + laneHeight * 0.5
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: GlacierSpacing.md) {
             // Zoom & layout provenance toolbar
             HStack(spacing: GlacierSpacing.xs) {
                 Text("Ordering: \(slice.orderingMode)")
@@ -146,6 +269,7 @@ public struct RailMapCanvasView: View {
                 Spacer()
                 zoomButton(label: "−", accessibility: "Zoom out") {
                     zoomScale = max(0.45, zoomScale - 0.15)
+                    baseZoomScale = zoomScale
                 }
                 Text("\(Int(round(zoomScale * 100)))%")
                     .glacierText(.axisTick)
@@ -154,9 +278,11 @@ public struct RailMapCanvasView: View {
                     .frame(width: 40)
                 zoomButton(label: "+", accessibility: "Zoom in") {
                     zoomScale = min(1.6, zoomScale + 0.15)
+                    baseZoomScale = zoomScale
                 }
                 zoomButton(label: "Reset", accessibility: "Reset pan and zoom") {
                     zoomScale = 1.0
+                    baseZoomScale = 1.0
                     panOffset = .zero
                     dragStartOffset = .zero
                 }
@@ -172,16 +298,15 @@ public struct RailMapCanvasView: View {
 
                     let totalWidth = max(size.width / zoomScale + 200, CGFloat(max(3, graph.maxColumnIndex) + 1) * columnSpacing + 180)
 
-                    // 1. Chain swimlanes
+                    // 1. Chain swimlanes (batched divider path)
+                    var laneDividers = Path()
                     for (idx, laneName) in slice.lanes.enumerated() {
                         let y = originY + CGFloat(idx) * laneHeight
                         let laneRect = CGRect(x: 0, y: y, width: totalWidth, height: laneHeight)
                         ctx.fill(Path(laneRect), with: .color(idx % 2 == 0 ? theme.laneTintA : theme.laneTintB))
 
-                        var divider = Path()
-                        divider.move(to: CGPoint(x: 0, y: y + laneHeight))
-                        divider.addLine(to: CGPoint(x: totalWidth, y: y + laneHeight))
-                        ctx.stroke(divider, with: .color(theme.lineHair), lineWidth: 1)
+                        laneDividers.move(to: CGPoint(x: 0, y: y + laneHeight))
+                        laneDividers.addLine(to: CGPoint(x: totalWidth, y: y + laneHeight))
 
                         let resolvedLabel = ctx.resolve(
                             Text(laneName)
@@ -190,26 +315,28 @@ public struct RailMapCanvasView: View {
                         )
                         ctx.draw(resolvedLabel, at: CGPoint(x: 16, y: y + 18), anchor: .leading)
                     }
+                    if !laneDividers.isEmpty {
+                        ctx.stroke(laneDividers, with: .color(theme.lineHair), lineWidth: 1)
+                    }
 
-                    // 2. Atomic bundle corner-tick brackets (filtered to visible nodes)
+                    // 2. Atomic bundle corner-tick brackets (batched into 1 path, filtered to visible nodes)
                     let visibleBundleIds = graph.visibleBundleIds
+                    var bundleBrackets = Path()
+                    let tick: CGFloat = 10
                     for bundle in slice.bundles where slice.chainFilter == "All" || visibleBundleIds.contains(bundle.id) {
                         let x0 = originX + CGFloat(bundle.startColumn) * columnSpacing - 12
                         let x1 = originX + CGFloat(bundle.endColumn) * columnSpacing + nodeWidth + 12
                         let y0 = originY + CGFloat(bundle.laneIndex) * laneHeight + 12
                         let y1 = y0 + laneHeight - 24
-                        let tick: CGFloat = 10
 
-                        var bracket = Path()
-                        bracket.move(to: CGPoint(x: x0 + tick, y: y0))
-                        bracket.addLine(to: CGPoint(x: x0, y: y0))
-                        bracket.addLine(to: CGPoint(x: x0, y: y1))
-                        bracket.addLine(to: CGPoint(x: x0 + tick, y: y1))
-                        bracket.move(to: CGPoint(x: x1 - tick, y: y0))
-                        bracket.addLine(to: CGPoint(x: x1, y: y0))
-                        bracket.addLine(to: CGPoint(x: x1, y: y1))
-                        bracket.addLine(to: CGPoint(x: x1 - tick, y: y1))
-                        ctx.stroke(bracket, with: .color(theme.lineControl), style: StrokeStyle(lineWidth: 1.4, lineCap: .square))
+                        bundleBrackets.move(to: CGPoint(x: x0 + tick, y: y0))
+                        bundleBrackets.addLine(to: CGPoint(x: x0, y: y0))
+                        bundleBrackets.addLine(to: CGPoint(x: x0, y: y1))
+                        bundleBrackets.addLine(to: CGPoint(x: x0 + tick, y: y1))
+                        bundleBrackets.move(to: CGPoint(x: x1 - tick, y: y0))
+                        bundleBrackets.addLine(to: CGPoint(x: x1, y: y0))
+                        bundleBrackets.addLine(to: CGPoint(x: x1, y: y1))
+                        bundleBrackets.addLine(to: CGPoint(x: x1 - tick, y: y1))
 
                         if zoomScale >= 0.55 {
                             let tag = ctx.resolve(
@@ -220,8 +347,16 @@ public struct RailMapCanvasView: View {
                             ctx.draw(tag, at: CGPoint(x: x0 + 6, y: y0 - 2), anchor: .bottomLeading)
                         }
                     }
+                    if !bundleBrackets.isEmpty {
+                        ctx.stroke(bundleBrackets, with: .color(theme.lineControl), style: StrokeStyle(lineWidth: 1.4, lineCap: .square))
+                    }
 
-                    // 3. Orthogonal 90/45 edges + circular port dots (O(1) pre-indexed endpoints)
+                    // 3. Orthogonal 90/45 edges + circular port dots (batched into 4 paths: O(1) GPU commands)
+                    var syncEdgesPath = Path()
+                    var asyncEdgesPath = Path()
+                    var neutralDotsPath = Path()
+                    var asyncDotsPath = Path()
+
                     for resolved in graph.resolvedEdges {
                         let edge = resolved.edge
                         let fromNode = resolved.fromNode
@@ -232,23 +367,54 @@ public struct RailMapCanvasView: View {
                         let p2 = CGPoint(x: toCenter.x - (toNode.isAsyncBoundary ? 24 : nodeWidth * 0.5), y: toCenter.y)
                         let midX = (p1.x + p2.x) * 0.5
 
-                        var line = Path()
-                        line.move(to: p1)
-                        line.addLine(to: CGPoint(x: midX, y: p1.y))
-                        line.addLine(to: CGPoint(x: midX, y: p2.y))
-                        line.addLine(to: p2)
-
-                        let strokeStyle = edge.isAsync
-                            ? StrokeStyle(lineWidth: 1.4, dash: [4, 3])
-                            : StrokeStyle(lineWidth: 1.2)
-                        ctx.stroke(line, with: .color(edge.isAsync ? theme.signalInk : theme.lineControl), style: strokeStyle)
-
-                        // Circular port dots
-                        ctx.fill(Path(ellipseIn: CGRect(x: p1.x - 3, y: p1.y - 3, width: 6, height: 6)), with: .color(theme.ink2))
-                        ctx.fill(Path(ellipseIn: CGRect(x: p2.x - 3, y: p2.y - 3, width: 6, height: 6)), with: .color(edge.isAsync ? theme.signalInk : theme.ink2))
+                        if edge.isAsync {
+                            asyncEdgesPath.move(to: p1)
+                            asyncEdgesPath.addLine(to: CGPoint(x: midX, y: p1.y))
+                            asyncEdgesPath.addLine(to: CGPoint(x: midX, y: p2.y))
+                            asyncEdgesPath.addLine(to: p2)
+                            neutralDotsPath.addEllipse(in: CGRect(x: p1.x - 3, y: p1.y - 3, width: 6, height: 6))
+                            asyncDotsPath.addEllipse(in: CGRect(x: p2.x - 3, y: p2.y - 3, width: 6, height: 6))
+                        } else {
+                            syncEdgesPath.move(to: p1)
+                            syncEdgesPath.addLine(to: CGPoint(x: midX, y: p1.y))
+                            syncEdgesPath.addLine(to: CGPoint(x: midX, y: p2.y))
+                            syncEdgesPath.addLine(to: p2)
+                            neutralDotsPath.addEllipse(in: CGRect(x: p1.x - 3, y: p1.y - 3, width: 6, height: 6))
+                            neutralDotsPath.addEllipse(in: CGRect(x: p2.x - 3, y: p2.y - 3, width: 6, height: 6))
+                        }
+                    }
+                    if !syncEdgesPath.isEmpty {
+                        ctx.stroke(syncEdgesPath, with: .color(theme.lineControl), style: StrokeStyle(lineWidth: 1.2))
+                    }
+                    if !asyncEdgesPath.isEmpty {
+                        ctx.stroke(asyncEdgesPath, with: .color(theme.signalInk), style: StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
+                    }
+                    if !neutralDotsPath.isEmpty {
+                        ctx.fill(neutralDotsPath, with: .color(theme.ink2))
+                    }
+                    if !asyncDotsPath.isEmpty {
+                        ctx.fill(asyncDotsPath, with: .color(theme.signalInk))
                     }
 
-                    // 4. Pill nodes & 45-degree Async Bridge diamonds
+                    // 4. Pill nodes & 45-degree Async Bridge diamonds (batch unselected pill geometry)
+                    var unselectedPillsPath = Path()
+                    for node in graph.visibleNodes where !node.isAsyncBoundary && node.id != slice.selectedNodeId {
+                        let c = center(for: node)
+                        let rect = CGRect(x: c.x - nodeWidth * 0.5, y: c.y - nodeHeight * 0.5, width: nodeWidth, height: nodeHeight)
+                        unselectedPillsPath.addRoundedRect(
+                            in: rect,
+                            cornerSize: CGSize(width: GlacierRadius.card, height: GlacierRadius.card)
+                        )
+                    }
+                    if !unselectedPillsPath.isEmpty {
+                        ctx.fill(unselectedPillsPath, with: .color(theme.raised))
+                        ctx.stroke(
+                            unselectedPillsPath,
+                            with: .color(theme.isIncreasedContrast ? theme.lineControl : theme.lineHair),
+                            lineWidth: 1.0
+                        )
+                    }
+
                     for node in graph.visibleNodes {
                         let c = center(for: node)
                         let isSelected = node.id == slice.selectedNodeId
@@ -277,13 +443,11 @@ public struct RailMapCanvasView: View {
                             }
                         } else {
                             let rect = CGRect(x: c.x - nodeWidth * 0.5, y: c.y - nodeHeight * 0.5, width: nodeWidth, height: nodeHeight)
-                            let pill = Path(roundedRect: rect, cornerRadius: GlacierRadius.card)
-                            ctx.fill(pill, with: .color(isSelected ? theme.signalWash : theme.raised))
-                            ctx.stroke(
-                                pill,
-                                with: .color(isSelected ? theme.signalInk : (theme.isIncreasedContrast ? theme.lineControl : theme.lineHair)),
-                                lineWidth: isSelected ? 1.8 : 1.0
-                            )
+                            if isSelected {
+                                let pill = Path(roundedRect: rect, cornerRadius: GlacierRadius.card)
+                                ctx.fill(pill, with: .color(theme.signalWash))
+                                ctx.stroke(pill, with: .color(theme.signalInk), lineWidth: 1.8)
+                            }
 
                             // Leading status indicator dot (respects 1.5px stroke)
                             ctx.fill(
@@ -356,64 +520,6 @@ public struct RailMapCanvasView: View {
             )
             .accessibilityIdentifier("hpm.railmap.canvas")
             .accessibilityLabel("Execution Rail Map DAG with \(graph.visibleNodes.count) steps across \(slice.lanes.count) chains")
-
-            // Synchronized accessible Steps Grid (SPEC-16 §5.3 #5 & §7.2 `hpm.railmap.steps-grid`)
-            LazyVStack(alignment: .leading, spacing: 0) {
-                Text("Execution steps")
-                    .glacierText(.title)
-                    .foregroundStyle(theme.ink)
-                    .padding(.bottom, GlacierSpacing.xs)
-
-                ForEach(graph.visibleNodes) { node in
-                    let selected = node.id == slice.selectedNodeId
-                    Button {
-                        onSelectNode(node.id)
-                    } label: {
-                        HStack(spacing: GlacierSpacing.sm) {
-                            GlacierStatusGlyphView(node.symbol, size: theme.isCvdPlus ? 20 : 16)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(node.title)
-                                    .glacierText(.bodyMedium)
-                                    .foregroundStyle(theme.ink)
-                                Text("\(node.chainName) · \(node.protocolName) · \(node.selectorHex)")
-                                    .glacierText(.hash)
-                                    .foregroundStyle(theme.ink3)
-                            }
-                            Spacer()
-                            if let bundleId = node.bundleId {
-                                Text(bundleId)
-                                    .glacierText(.axisTick)
-                                    .foregroundStyle(theme.ink2)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(RoundedRectangle(cornerRadius: 4).fill(theme.well))
-                                    .accessibilityIdentifier("hpm.railmap.bundle.\(bundleId)")
-                            }
-                            Text(displayAmount(for: node))
-                                .glacierText(.hash)
-                                .foregroundStyle(theme.ink)
-                            Text(node.gasEstimate)
-                                .glacierText(.axisTick)
-                                .foregroundStyle(theme.ink3)
-                                .frame(minWidth: 72, alignment: .trailing)
-                        }
-                        .padding(.horizontal, GlacierSpacing.sm)
-                        .padding(.vertical, 10)
-                        .frame(minHeight: 44)
-                        .background(selected ? theme.signalWash : theme.surface)
-                    }
-                    .buttonStyle(.plain)
-                    .glacierHairlineTop()
-                    .accessibilityIdentifier("hpm.railmap.node.\(node.id)")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: GlacierRadius.card, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: GlacierRadius.card, style: .continuous)
-                    .strokeBorder(theme.lineHair, lineWidth: theme.controlBorderWidth)
-            )
-            .accessibilityIdentifier("hpm.railmap.steps-grid")
         }
     }
 

@@ -476,13 +476,18 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, problem) = self.into_status_and_problem();
-        let mut resp = (status, Json(problem)).into_response();
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
-        );
-        resp
+        problem_response(status, problem)
     }
+}
+
+/// Renders an already built RFC 9457 problem with its `application/problem+json` content type.
+pub(crate) fn problem_response(status: StatusCode, problem: ProblemDetailsDto) -> Response {
+    let mut resp = (status, Json(problem)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(PROBLEM_JSON_CONTENT_TYPE),
+    );
+    resp
 }
 
 /// Builds a canonical RFC 9457 [`ProblemDetailsDto`] with an `HPM-*` code prefix.
@@ -500,14 +505,8 @@ pub fn build_problem(
     let hpm_code = format!("HPM-{raw_code}");
     let sanitized_title = redact_secrets(title);
     let sanitized_detail = redact_secrets(detail);
-    let sanitized_instance = {
-        let scrubbed = redact_secrets(instance.as_str());
-        if scrubbed == instance {
-            instance
-        } else {
-            scrubbed
-        }
-    };
+    let mut sanitized_instance = instance;
+    redact_in_place(&mut sanitized_instance);
     let diag_dtos: Vec<crate::dto::DiagnosticDto> = diagnostics
         .iter()
         .map(|d| sanitize_diagnostic_dto(crate::dto::DiagnosticDto::from_domain(d)))
@@ -530,15 +529,17 @@ pub fn build_problem(
 /// [`redact_secrets`] before serialization (`M2`).
 #[must_use]
 pub fn sanitize_diagnostic_dto(mut dto: crate::dto::DiagnosticDto) -> crate::dto::DiagnosticDto {
-    dto.message = redact_secrets(dto.message.as_str());
-    dto.help = dto.help.as_deref().map(redact_secrets);
+    redact_in_place(&mut dto.message);
+    if let Some(help) = &mut dto.help {
+        redact_in_place(help);
+    }
     for label in &mut dto.labels {
-        label.message = redact_secrets(label.message.as_str());
+        redact_in_place(&mut label.message);
     }
     for rem in &mut dto.remediations {
-        rem.message = redact_secrets(rem.message.as_str());
+        redact_in_place(&mut rem.message);
         for edit in &mut rem.edits {
-            edit.replacement = redact_secrets(edit.replacement.as_str());
+            redact_in_place(&mut edit.replacement);
         }
     }
     dto
@@ -1344,8 +1345,30 @@ pub fn find_forbidden_custody_field(value: &Value) -> Option<String> {
 /// (`user:pass@`), JSON-quoted credentials, and secret-labeled key-value pairs.
 #[must_use]
 pub fn redact_secrets(input: &str) -> String {
-    let url_scrubbed = scrub_embedded_urls(input);
-    scrub_credential_patterns(url_scrubbed.as_str())
+    match redact_secrets_cow(input) {
+        Cow::Borrowed(s) => String::from(s),
+        Cow::Owned(s) => s,
+    }
+}
+
+fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
+    match scrub_embedded_urls_cow(input) {
+        Cow::Borrowed(s) => scrub_credential_patterns_cow(s),
+        Cow::Owned(url_scrubbed) => match scrub_credential_patterns_cow(url_scrubbed.as_str()) {
+            Cow::Borrowed(_) => Cow::Owned(url_scrubbed),
+            Cow::Owned(final_scrubbed) => Cow::Owned(final_scrubbed),
+        },
+    }
+}
+
+fn redact_in_place(value: &mut String) {
+    let replaced = match redact_secrets_cow(value.as_str()) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(scrubbed) => Some(scrubbed),
+    };
+    if let Some(scrubbed) = replaced {
+        *value = scrubbed;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1357,79 +1380,280 @@ enum UrlQuoteDelimiter {
 /// Maximum recursion depth for scrubbing embedded URLs inside non-sensitive query values (`#483`).
 const MAX_URL_SCRUB_DEPTH: u8 = 4;
 
-fn is_known_url_scheme(scheme: &str) -> bool {
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "http"
-            | "https"
-            | "ws"
-            | "wss"
-            | "postgres"
-            | "postgresql"
-            | "redis"
-            | "rediss"
-            | "amqp"
-            | "amqps"
-            | "ftp"
-            | "ftps"
-            | "grpc"
-            | "grpcs"
-            | "mongodb"
-            | "mysql"
-            | "sqlite"
-            | "rpc"
-    )
+const fn is_scheme_continuation_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
-/// Locates the earliest byte offset BEFORE `?`/`#` in `tail` where another known-scheme
-/// `<scheme>://` URL begins immediately after a `,` or `;` list separator (e.g.
-/// `https://a.example/v1/mainnet,https://user:pw@b.example/v2/secret`), NEVER splitting inside
-/// query values or fragments (`#477`, `#483`).
-fn find_next_embedded_url_start(tail: &str) -> Option<usize> {
-    let prefix_limit = tail.find(['?', '#']).unwrap_or(tail.len());
-    let prefix = tail.get(..prefix_limit)?;
-    let bytes = prefix.as_bytes();
-    let mut search_pos = 0usize;
-    while let Some(slice) = prefix.get(search_pos..) {
-        let rel = slice.find("://")?;
-        let sep_pos = search_pos.saturating_add(rel);
-        let mut start = sep_pos;
-        while start > 0 {
-            let prev = bytes.get(start.saturating_sub(1)).copied().unwrap_or(0);
-            if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
-                start = start.saturating_sub(1);
-            } else {
-                break;
-            }
+const fn is_known_url_scheme(scheme: &str) -> bool {
+    match scheme.len() {
+        2 => scheme.eq_ignore_ascii_case("ws"),
+        3 => {
+            scheme.eq_ignore_ascii_case("wss")
+                || scheme.eq_ignore_ascii_case("ftp")
+                || scheme.eq_ignore_ascii_case("rpc")
         }
-        if start < sep_pos
-            && (start == 0 || matches!(bytes.get(start.saturating_sub(1)), Some(b',' | b';')))
-            && prefix.get(start..sep_pos).is_some_and(is_known_url_scheme)
+        4 => {
+            scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("amqp")
+                || scheme.eq_ignore_ascii_case("ftps")
+                || scheme.eq_ignore_ascii_case("grpc")
+        }
+        5 => {
+            scheme.eq_ignore_ascii_case("https")
+                || scheme.eq_ignore_ascii_case("redis")
+                || scheme.eq_ignore_ascii_case("amqps")
+                || scheme.eq_ignore_ascii_case("grpcs")
+                || scheme.eq_ignore_ascii_case("mysql")
+        }
+        6 => scheme.eq_ignore_ascii_case("rediss") || scheme.eq_ignore_ascii_case("sqlite"),
+        7 => scheme.eq_ignore_ascii_case("mongodb"),
+        8 => scheme.eq_ignore_ascii_case("postgres"),
+        10 => scheme.eq_ignore_ascii_case("postgresql"),
+        _ => false,
+    }
+}
+
+/// Bitflags for single-pass ASCII URL tokenization and zero-alloc WHATWG-equivalent redaction.
+const URL_F_USERINFO: u8 = 1 << 0;
+const URL_F_PATH: u8 = 1 << 1;
+const URL_F_QUERY: u8 = 1 << 2;
+const URL_F_FRAG: u8 = 1 << 3;
+/// Byte requires special handling or terminates scanning in [`scan_url_token_end`].
+const URL_F_END_SPECIAL: u8 = 1 << 4;
+/// Byte terminates an unquoted credential value in [`consume_value_end`].
+const URL_F_VAL_STOP: u8 = 1 << 5;
+/// Byte can immediately precede a `:` or `=` separator for one of the 17 KV/header secret keys
+/// (horizontal whitespace, closing quote, or one of the 6 key-final letters `n, y, c, e, d, t`).
+const URL_F_CRED_PREV: u8 = 1 << 6;
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time loop index 0..256 is strictly in bounds of 256-entry LUT"
+)]
+const URL_FAST_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i.to_le_bytes()[0];
+        let mut flags = 0u8;
+        let is_alnum = b.is_ascii_alphanumeric();
+        if is_alnum
+            || matches!(
+                b,
+                b'-' | b'_'
+                    | b'.'
+                    | b'~'
+                    | b':'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            )
         {
-            return Some(start);
+            flags |= URL_F_USERINFO;
         }
-        search_pos = sep_pos.saturating_add(3);
+        if (flags & URL_F_USERINFO) != 0 || b == b'/' || b == b'@' {
+            flags |= URL_F_PATH;
+        }
+        if is_alnum || matches!(b, b'*' | b'-' | b'.' | b'_') {
+            flags |= URL_F_QUERY;
+        }
+        if b >= 0x21 && b < 0x7F && !matches!(b, b'\\' | b'%' | b'[' | b']') {
+            flags |= URL_F_FRAG;
+        }
+        if b <= 0x20
+            || b >= 0x7F
+            || matches!(
+                b,
+                b'[' | b']'
+                    | b'\''
+                    | b'"'
+                    | b'<'
+                    | b'>'
+                    | b'{'
+                    | b'}'
+                    | b'`'
+                    | b'|'
+                    | b'\\'
+                    | b'^'
+                    | b'?'
+                    | b'#'
+                    | b':'
+            )
+        {
+            flags |= URL_F_END_SPECIAL;
+        }
+        if b >= 0x80
+            || matches!(
+                b,
+                0x09..=0x0D
+                    | b' '
+                    | b','
+                    | b';'
+                    | b'"'
+                    | b'\''
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b'&'
+                    | b'<'
+                    | b'>'
+                    | b'`'
+            )
+        {
+            flags |= URL_F_VAL_STOP;
+        }
+        if matches!(
+            b,
+            b' ' | b'\t'
+                | b'"'
+                | b'\''
+                | b'n'
+                | b'N'
+                | b'y'
+                | b'Y'
+                | b'c'
+                | b'C'
+                | b'e'
+                | b'E'
+                | b'd'
+                | b'D'
+                | b't'
+                | b'T'
+        ) {
+            flags |= URL_F_CRED_PREV;
+        }
+        t[i] = flags;
+        i += 1;
     }
-    None
+    t
+};
+
+#[cfg(test)]
+#[inline]
+fn is_fast_url_path_byte(b: u8) -> bool {
+    (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_PATH) != 0
 }
 
-fn scrub_embedded_urls(input: &str) -> String {
-    scrub_embedded_urls_depth(input, 0)
+#[cfg(test)]
+#[inline]
+fn is_fast_form_urlencoded_byte(b: u8) -> bool {
+    (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_QUERY) != 0
 }
 
-fn scrub_embedded_urls_depth(input: &str, depth: u8) -> String {
-    if depth >= MAX_URL_SCRUB_DEPTH {
-        return String::from("[REDACTED_URL]");
-    }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
+/// Single-pass O(L) scan locating the end of an embedded URL token in `tail` (immediately after
+/// `<scheme>://`), stopping at the earliest of:
+/// - an unmatched `]` (tracking nested IPv6 `[...]` depth, `#489`),
+/// - whitespace, control characters, enclosing `'`, or disallowed URL delimiters,
+/// - a `,`- or `;`-prefixed (or offset-0) known-scheme `<scheme>://` boundary BEFORE `?`/`#`
+///   (`#477`, `#483`).
+///
+/// Scanning stop delimiters and list-separated embedded URLs in one bounded pass guarantees
+/// linear O(N) total work on both whitespace-separated and `,`/`;`-concatenated URL streams.
+fn scan_url_token_end(tail: &str, quote_delim: UrlQuoteDelimiter) -> usize {
+    let bytes = tail.as_bytes();
+    let mut bracket_depth: usize = 0;
+    let mut in_query_or_frag = false;
+    let mut offset = 0usize;
 
-    while let Some(rest) = input.get(cursor..) {
-        let Some(rel) = rest.find("://") else {
-            out.push_str(rest);
+    while let Some(&b) = bytes.get(offset) {
+        if (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_END_SPECIAL) == 0 {
+            offset = offset.saturating_add(1);
+            continue;
+        }
+        if b < 0x80 {
+            if b == b'[' {
+                bracket_depth = bracket_depth.saturating_add(1);
+                offset = offset.saturating_add(1);
+                continue;
+            }
+            if b == b']' {
+                if bracket_depth > 0 {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    offset = offset.saturating_add(1);
+                    continue;
+                }
+                return offset;
+            }
+            if b == b'\'' {
+                if quote_delim == UrlQuoteDelimiter::SingleQuoted {
+                    return offset;
+                }
+                offset = offset.saturating_add(1);
+                continue;
+            }
+            if matches!(b, b'?' | b'#') {
+                in_query_or_frag = true;
+                offset = offset.saturating_add(1);
+                continue;
+            }
+            if b == b':' {
+                if !in_query_or_frag
+                    && bytes.get(offset.saturating_add(1)) == Some(&b'/')
+                    && bytes.get(offset.saturating_add(2)) == Some(&b'/')
+                {
+                    let mut start = offset;
+                    while start > 0 {
+                        let prev = bytes.get(start.saturating_sub(1)).copied().unwrap_or(0);
+                        if is_scheme_continuation_byte(prev) {
+                            start = start.saturating_sub(1);
+                        } else {
+                            break;
+                        }
+                    }
+                    if start < offset
+                        && (start == 0
+                            || matches!(bytes.get(start.saturating_sub(1)), Some(b',' | b';')))
+                        && tail.get(start..offset).is_some_and(is_known_url_scheme)
+                    {
+                        return start;
+                    }
+                }
+                offset = offset.saturating_add(1);
+                continue;
+            }
+            return offset;
+        }
+        let Some(ch) = tail.get(offset..).and_then(|s| s.chars().next()) else {
             break;
         };
+        if ch.is_whitespace() || ch.is_control() {
+            return offset;
+        }
+        offset = offset.saturating_add(ch.len_utf8());
+    }
+
+    tail.len()
+}
+
+fn scrub_embedded_urls_cow(input: &str) -> Cow<'_, str> {
+    scrub_embedded_urls_depth_cow(input, 0)
+}
+
+fn scrub_embedded_urls_depth_cow(input: &str, depth: u8) -> Cow<'_, str> {
+    if depth >= MAX_URL_SCRUB_DEPTH {
+        return Cow::Borrowed("[REDACTED_URL]");
+    }
+    let Some(first_rel) = input.find("://") else {
+        return Cow::Borrowed(input);
+    };
+
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut path_scratch = String::new();
+    let mut query_scratch = String::new();
+    let mut cursor = 0usize;
+    let mut copied_until = 0usize;
+    let mut next_rel = Some(first_rel);
+
+    while let Some(rel) = next_rel {
         let scheme_end = cursor.saturating_add(rel);
         let mut scheme_start = scheme_end;
         while scheme_start > cursor {
@@ -1437,7 +1661,7 @@ fn scrub_embedded_urls_depth(input: &str, depth: u8) -> String {
                 .get(scheme_start.saturating_sub(1))
                 .copied()
                 .unwrap_or(0);
-            if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+            if is_scheme_continuation_byte(prev) {
                 scheme_start = scheme_start.saturating_sub(1);
             } else {
                 break;
@@ -1446,11 +1670,8 @@ fn scrub_embedded_urls_depth(input: &str, depth: u8) -> String {
         if scheme_start == scheme_end
             || !bytes.get(scheme_start).is_some_and(u8::is_ascii_alphabetic)
         {
-            let next_pos = scheme_end.saturating_add(3);
-            if let Some(chunk) = input.get(cursor..next_pos) {
-                out.push_str(chunk);
-            }
-            cursor = next_pos;
+            cursor = scheme_end.saturating_add(3);
+            next_rel = input.get(cursor..).and_then(|rest| rest.find("://"));
             continue;
         }
 
@@ -1461,49 +1682,35 @@ fn scrub_embedded_urls_depth(input: &str, depth: u8) -> String {
                 UrlQuoteDelimiter::Unquoted
             };
         let after_sep = scheme_end.saturating_add(3);
-        let mut url_end = input.len();
-        if let Some(tail) = input.get(after_sep..) {
-            if let Some(next_url_rel) = find_next_embedded_url_start(tail) {
-                url_end = url_end.min(after_sep.saturating_add(next_url_rel));
-            }
-            let scan_limit = url_end.saturating_sub(after_sep);
-            if let Some(scan_tail) = tail.get(..scan_limit) {
-                let mut bracket_depth: usize = 0;
-                for (offset, ch) in scan_tail.char_indices() {
-                    if ch == '[' {
-                        bracket_depth = bracket_depth.saturating_add(1);
-                        continue;
-                    }
-                    if ch == ']' {
-                        if bracket_depth > 0 {
-                            bracket_depth = bracket_depth.saturating_sub(1);
-                            continue;
-                        }
-                        url_end = after_sep.saturating_add(offset);
-                        break;
-                    }
-                    if ch.is_whitespace()
-                        || ch.is_control()
-                        || (ch == '\'' && quote_delim == UrlQuoteDelimiter::SingleQuoted)
-                        || matches!(ch, '"' | '<' | '>' | '{' | '}' | '`' | '|' | '\\' | '^')
-                    {
-                        url_end = after_sep.saturating_add(offset);
-                        break;
-                    }
-                }
-            }
-        }
+        let url_end = input.get(after_sep..).map_or(input.len(), |tail| {
+            after_sep.saturating_add(scan_url_token_end(tail, quote_delim))
+        });
 
-        if let Some(prefix) = input.get(cursor..scheme_start) {
-            out.push_str(prefix);
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        if let Some(prefix) = input.get(copied_until..scheme_start) {
+            buf.push_str(prefix);
         }
         if let Some(raw_url) = input.get(scheme_start..url_end) {
-            out.push_str(&redact_url_token(raw_url, quote_delim, depth));
+            write_redacted_url_token(
+                raw_url,
+                quote_delim,
+                depth,
+                buf,
+                &mut path_scratch,
+                &mut query_scratch,
+            );
         }
         cursor = url_end;
+        copied_until = url_end;
+        next_rel = input.get(cursor..).and_then(|rest| rest.find("://"));
     }
 
-    out
+    out.map_or(Cow::Borrowed(input), |mut buf| {
+        if let Some(rest) = input.get(copied_until..) {
+            buf.push_str(rest);
+        }
+        Cow::Owned(buf)
+    })
 }
 
 fn is_key_boundary_before(bytes: &[u8], pos: usize) -> bool {
@@ -1514,14 +1721,6 @@ fn is_key_boundary_before(bytes: &[u8], pos: usize) -> bool {
     !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
 }
 
-const fn is_value_stop_char(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            ',' | ';' | '"' | '\'' | ')' | ']' | '}' | '&' | '<' | '>' | '`'
-        )
-}
-
 fn consume_value_end(input: &str, start: usize) -> usize {
     let Some(tail) = input.get(start..) else {
         return input.len();
@@ -1529,30 +1728,38 @@ fn consume_value_end(input: &str, start: usize) -> usize {
     let bytes = tail.as_bytes();
     if let Some(&quote @ (b'"' | b'\'')) = bytes.first() {
         let mut escaped = false;
-        for (offset, ch) in tail.char_indices().skip(1) {
+        let mut offset = 1usize;
+        while let Some(&b) = bytes.get(offset) {
             if escaped {
                 escaped = false;
-                continue;
-            }
-            if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-                continue;
-            }
-            if u8::try_from(u32::from(ch)).ok() == Some(quote) {
+            } else if b == quote {
                 return start.saturating_add(offset).saturating_add(1);
             }
+            offset = offset.saturating_add(1);
         }
         return input.len();
     }
 
-    let mut end = input.len();
-    for (offset, ch) in tail.char_indices() {
-        if is_value_stop_char(ch) {
-            end = start.saturating_add(offset);
-            break;
+    let mut offset = 0usize;
+    while let Some(&b) = bytes.get(offset) {
+        if (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_VAL_STOP) == 0 {
+            offset = offset.saturating_add(1);
+            continue;
         }
+        if b < 0x80 {
+            return start.saturating_add(offset);
+        }
+        let Some(ch) = tail.get(offset..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        if ch.is_whitespace() {
+            return start.saturating_add(offset);
+        }
+        offset = offset.saturating_add(ch.len_utf8());
     }
-    end
+    input.len()
 }
 
 fn skip_ascii_hspace(bytes: &[u8], mut pos: usize) -> usize {
@@ -1562,311 +1769,1007 @@ fn skip_ascii_hspace(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn try_match_secret_span(input: &str, lower: &str, pos: usize) -> Option<(usize, usize, bool)> {
-    const KV_OR_HEADER_KEYS: [&str; 17] = [
-        "x-hpm-session",
-        "authorization",
-        "access_token",
-        "refresh_token",
-        "session_token",
-        "private_key",
-        "secret_key",
-        "auth_token",
-        "passphrase",
-        "x-api-key",
-        "priv_key",
-        "mnemonic",
-        "password",
-        "api_key",
-        "apikey",
-        "secret",
-        "token",
-    ];
-    const SCHEME_KEYS: [&str; 2] = ["bearer", "basic"];
+fn starts_with_ignore_ascii_case(bytes: &[u8], pos: usize, needle_lower_ascii: &[u8]) -> bool {
+    bytes
+        .get(pos..pos.saturating_add(needle_lower_ascii.len()))
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(needle_lower_ascii))
+}
 
-    let bytes = input.as_bytes();
-    if !is_key_boundary_before(bytes, pos) {
+fn try_match_scheme_span(
+    input: &str,
+    bytes: &[u8],
+    pos: usize,
+    key: &str,
+) -> Option<(usize, usize, bool)> {
+    if !starts_with_ignore_ascii_case(bytes, pos, key.as_bytes()) {
         return None;
     }
-    let tail_lower = lower.get(pos..)?;
+    let after_key = pos.saturating_add(key.len());
+    let next_byte = bytes.get(after_key).copied()?;
+    let val_start = if matches!(next_byte, b':' | b'=') {
+        skip_ascii_hspace(bytes, after_key.saturating_add(1))
+    } else if matches!(next_byte, b' ' | b'\t') {
+        skip_ascii_hspace(bytes, after_key)
+    } else {
+        return None;
+    };
+    let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+    let val_end = consume_value_end(input, val_start);
+    (val_end > val_start).then_some((val_start, val_end, quoted))
+}
 
-    for key in SCHEME_KEYS {
-        if tail_lower.starts_with(key) {
-            let after_key = pos.saturating_add(key.len());
-            let next_byte = bytes.get(after_key).copied()?;
-            if matches!(next_byte, b':' | b'=') {
-                let val_start = skip_ascii_hspace(bytes, after_key.saturating_add(1));
-                let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
-                let val_end = consume_value_end(input, val_start);
-                if val_end > val_start {
-                    return Some((val_start, val_end, quoted));
+fn try_match_kv_span(
+    input: &str,
+    bytes: &[u8],
+    pos: usize,
+    key: &str,
+) -> Option<(usize, usize, bool)> {
+    if !starts_with_ignore_ascii_case(bytes, pos, key.as_bytes()) {
+        return None;
+    }
+    let mut sep_pos = pos.saturating_add(key.len());
+    // Allow JSON-quoted key `"Authorization": "Bearer ..."`
+    if matches!(bytes.get(sep_pos), Some(b'"' | b'\'')) {
+        sep_pos = sep_pos.saturating_add(1);
+    }
+    sep_pos = skip_ascii_hspace(bytes, sep_pos);
+    let &sep_byte = bytes.get(sep_pos)?;
+    if matches!(sep_byte, b':' | b'=') {
+        let val_start = skip_ascii_hspace(bytes, sep_pos.saturating_add(1));
+        let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+        let mut val_end = consume_value_end(input, val_start);
+        // If an unquoted `Authorization:` value begins with `Bearer ` / `Basic ` / `Token `,
+        // consume the scheme keyword AND the following credential token together!
+        if !quoted
+            && key == "authorization"
+            && let Some(word) = input.get(val_start..val_end)
+            && (word.eq_ignore_ascii_case("bearer")
+                || word.eq_ignore_ascii_case("basic")
+                || word.eq_ignore_ascii_case("token")
+                || word.eq_ignore_ascii_case("apikey"))
+        {
+            let next_start = skip_ascii_hspace(bytes, val_end);
+            if next_start > val_end {
+                let next_end = consume_value_end(input, next_start);
+                if next_end > next_start {
+                    val_end = next_end;
                 }
-            } else if matches!(next_byte, b' ' | b'\t') {
-                let val_start = skip_ascii_hspace(bytes, after_key);
-                let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
-                let val_end = consume_value_end(input, val_start);
-                if val_end > val_start {
-                    return Some((val_start, val_end, quoted));
+            }
+        }
+        return (val_end > val_start).then_some((val_start, val_end, quoted));
+    }
+    if key == "authorization" {
+        let scheme_len = if starts_with_ignore_ascii_case(bytes, sep_pos, b"bearer") {
+            Some(6usize)
+        } else if starts_with_ignore_ascii_case(bytes, sep_pos, b"basic") {
+            Some(5usize)
+        } else {
+            None
+        };
+        if let Some(scheme_len) = scheme_len {
+            let after_scheme = sep_pos.saturating_add(scheme_len);
+            let next_start = skip_ascii_hspace(bytes, after_scheme);
+            if next_start > after_scheme {
+                let quoted = matches!(bytes.get(next_start), Some(b'"' | b'\''));
+                let val_end = consume_value_end(input, next_start);
+                if val_end > next_start {
+                    return Some((next_start, val_end, quoted));
                 }
             }
         }
     }
-
-    for key in KV_OR_HEADER_KEYS {
-        if tail_lower.starts_with(key) {
-            let mut sep_pos = pos.saturating_add(key.len());
-            // Allow JSON-quoted key `"Authorization": "Bearer ..."`
-            if matches!(bytes.get(sep_pos), Some(b'"' | b'\'')) {
-                sep_pos = sep_pos.saturating_add(1);
-            }
-            sep_pos = skip_ascii_hspace(bytes, sep_pos);
-            let Some(&sep_byte) = bytes.get(sep_pos) else {
-                continue;
-            };
-            if matches!(sep_byte, b':' | b'=') {
-                let val_start = skip_ascii_hspace(bytes, sep_pos.saturating_add(1));
-                let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
-                let mut val_end = consume_value_end(input, val_start);
-                // If an unquoted `Authorization:` value begins with `Bearer ` / `Basic ` / `Token `,
-                // consume the scheme keyword AND the following credential token together!
-                if !quoted
-                    && key == "authorization"
-                    && let Some(word) = lower.get(val_start..val_end)
-                    && matches!(word, "bearer" | "basic" | "token" | "apikey")
-                {
-                    let next_start = skip_ascii_hspace(bytes, val_end);
-                    if next_start > val_end {
-                        let next_end = consume_value_end(input, next_start);
-                        if next_end > next_start {
-                            val_end = next_end;
-                        }
-                    }
-                }
-                if val_end > val_start {
-                    return Some((val_start, val_end, quoted));
-                }
-            } else if key == "authorization"
-                && let Some(after_auth) = lower.get(sep_pos..)
-                && (after_auth.starts_with("bearer") || after_auth.starts_with("basic"))
-            {
-                let scheme_len = if after_auth.starts_with("bearer") {
-                    6usize
-                } else {
-                    5usize
-                };
-                let after_scheme = sep_pos.saturating_add(scheme_len);
-                let next_start = skip_ascii_hspace(bytes, after_scheme);
-                if next_start > after_scheme {
-                    let quoted = matches!(bytes.get(next_start), Some(b'"' | b'\''));
-                    let val_end = consume_value_end(input, next_start);
-                    if val_end > next_start {
-                        return Some((next_start, val_end, quoted));
-                    }
-                }
-            }
-        }
-    }
-
     None
 }
 
-fn scrub_credential_patterns(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
+const SWAR_COLON: u64 = 0x3A3A_3A3A_3A3A_3A3A;
+const SWAR_EQ: u64 = 0x3D3D_3D3D_3D3D_3D3D;
+const SWAR_LOWER_B: u64 = 0x6262_6262_6262_6262;
+const SWAR_CASE_BIT: u64 = 0x2020_2020_2020_2020;
 
-    while let Some(rest) = input.get(cursor..) {
-        if rest.is_empty() {
-            break;
-        }
-        if let Some((val_start, val_end, quoted)) =
-            try_match_secret_span(input, lower.as_str(), cursor)
-        {
-            if let Some(prefix) = input.get(cursor..val_start) {
-                out.push_str(prefix);
-            }
-            if quoted {
-                let q = input.as_bytes().get(val_start).copied().unwrap_or(b'"');
-                let q_char = char::from(q);
-                out.push(q_char);
-                out.push_str("[REDACTED]");
-                out.push(q_char);
-            } else {
-                out.push_str("[REDACTED]");
-            }
-            cursor = val_end;
-            continue;
-        }
-
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        out.push(ch);
-        cursor = cursor.saturating_add(ch.len_utf8());
-    }
-
-    out
+#[inline]
+const fn swar_credential_trigger_mask(word: u64) -> u64 {
+    swar_has_zero_byte(word ^ SWAR_COLON)
+        | swar_has_zero_byte(word ^ SWAR_EQ)
+        | swar_has_zero_byte((word | SWAR_CASE_BIT) ^ SWAR_LOWER_B)
 }
 
-/// Returns `true` iff `s` ends with `)` AND left-to-right parenthesis stack depth across the
-/// preceding prefix is `0`, so an earlier unmatched `)` inside a credential can NEVER detach a
-/// later matched `)` (`#477`).
-fn trailing_close_paren_is_unmatched(s: &str) -> bool {
-    let Some(prefix) = s.strip_suffix(')') else {
-        return false;
-    };
-    let mut depth: usize = 0;
-    for ch in prefix.chars() {
-        if ch == '(' {
-            depth = depth.saturating_add(1);
-        } else if ch == ')' {
-            depth = depth.saturating_sub(1);
+/// Safe 8-byte SWAR scan locating the next credential trigger byte (`:`, `=`, `b`, or `B`) at or
+/// after `start`.
+///
+/// Every match of all 19 credential patterns MUST contain one of these triggers:
+/// - `bearer` and `basic` start with `b`/`B`,
+/// - all 17 KV/header keys require `:` or `=` (none of the 17 keys contains `b`/`B`), except
+///   `authorization <optional quote> <hspace*> (bearer|basic) <hspace+>` which contains `b`/`B`.
+#[cfg(test)]
+#[inline]
+fn next_credential_trigger(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = bytes.get(start..)?;
+    let (chunks, rem) = rest.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let hit = swar_credential_trigger_mask(u64::from_le_bytes(*chunk));
+        if hit != 0 {
+            return Some(
+                start
+                    .saturating_add(offset)
+                    .saturating_add(first_swar_lane_offset(hit)),
+            );
+        }
+        offset = offset.saturating_add(8);
+    }
+    for &b in rem {
+        if b == b':' || b == b'=' || (b | 0x20) == b'b' {
+            return Some(start.saturating_add(offset));
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+/// Directly extracts `(val_start, val_end, quoted)` for an already-matched KV/header key whose
+/// `:` or `=` separator sits at `sep_pos`, avoiding re-matching the key prefix and separator.
+#[inline]
+fn extract_kv_value_after_sep(
+    input: &str,
+    bytes: &[u8],
+    sep_pos: usize,
+    key: &str,
+) -> Option<(usize, usize, bool)> {
+    let val_start = skip_ascii_hspace(bytes, sep_pos.saturating_add(1));
+    let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+    let mut val_end = consume_value_end(input, val_start);
+    if !quoted
+        && key == "authorization"
+        && let Some(word) = input.get(val_start..val_end)
+        && (word.eq_ignore_ascii_case("bearer")
+            || word.eq_ignore_ascii_case("basic")
+            || word.eq_ignore_ascii_case("token")
+            || word.eq_ignore_ascii_case("apikey"))
+    {
+        let next_start = skip_ascii_hspace(bytes, val_end);
+        if next_start > val_end {
+            let next_end = consume_value_end(input, next_start);
+            if next_end > next_start {
+                val_end = next_end;
+            }
         }
     }
-    depth == 0
+    (val_end > val_start).then_some((val_start, val_end, quoted))
+}
+
+/// Backward suffix-dispatched KV/header key lookup immediately preceding a `:` or `=` separator
+/// at `sep_pos`, bounded below by `min_pos` so already-consumed values are never re-matched.
+#[inline]
+fn match_kv_before_separator(
+    input: &str,
+    bytes: &[u8],
+    sep_pos: usize,
+    min_pos: usize,
+) -> Option<(usize, usize, bool)> {
+    const KEYS_END_N: [&str; 7] = [
+        "x-hpm-session",
+        "authorization",
+        "refresh_token",
+        "session_token",
+        "access_token",
+        "auth_token",
+        "token",
+    ];
+    const KEYS_END_Y: [&str; 6] = [
+        "private_key",
+        "secret_key",
+        "x-api-key",
+        "priv_key",
+        "api_key",
+        "apikey",
+    ];
+    const KEYS_END_C: [&str; 1] = ["mnemonic"];
+    const KEYS_END_E: [&str; 1] = ["passphrase"];
+    const KEYS_END_D: [&str; 1] = ["password"];
+    const KEYS_END_T: [&str; 1] = ["secret"];
+
+    if sep_pos <= min_pos {
+        return None;
+    }
+    // Single-LUT reject for ~80% of non-secret `:`/`=` occurrences (e.g. `https:`, JSON numbers/keys).
+    let imm_prev = bytes.get(sep_pos.saturating_sub(1)).copied().unwrap_or(0);
+    if (URL_FAST_LUT
+        .get(usize::from(imm_prev))
+        .copied()
+        .unwrap_or(0)
+        & URL_F_CRED_PREV)
+        == 0
+    {
+        return None;
+    }
+
+    let mut key_end = sep_pos;
+    while key_end > min_pos && matches!(bytes.get(key_end.saturating_sub(1)), Some(b' ' | b'\t')) {
+        key_end = key_end.saturating_sub(1);
+    }
+    if key_end > min_pos && matches!(bytes.get(key_end.saturating_sub(1)), Some(b'"' | b'\'')) {
+        key_end = key_end.saturating_sub(1);
+    }
+    if key_end <= min_pos {
+        return None;
+    }
+    let last_lower = bytes.get(key_end.saturating_sub(1)).copied()? | 0x20;
+    let candidates: &[&str] = match last_lower {
+        b'n' => &KEYS_END_N,
+        b'y' => &KEYS_END_Y,
+        b'c' => &KEYS_END_C,
+        b'e' => &KEYS_END_E,
+        b'd' => &KEYS_END_D,
+        b't' => &KEYS_END_T,
+        _ => return None,
+    };
+    for &key in candidates {
+        let Some(key_start) = key_end.checked_sub(key.len()) else {
+            continue;
+        };
+        if key_start < min_pos || !is_key_boundary_before(bytes, key_start) {
+            continue;
+        }
+        if starts_with_ignore_ascii_case(bytes, key_start, key.as_bytes()) {
+            return extract_kv_value_after_sep(input, bytes, sep_pos, key);
+        }
+    }
+    None
+}
+
+/// Checks `bearer` / `basic` scheme tokens (and compact `authorizationbearer` /
+/// `authorizationbasic` without intervening delimiter) at a `b`/`B` trigger offset.
+#[inline]
+fn match_at_b_trigger(
+    input: &str,
+    bytes: &[u8],
+    b_pos: usize,
+    min_pos: usize,
+) -> Option<(usize, usize, bool)> {
+    if is_key_boundary_before(bytes, b_pos) {
+        for key in ["bearer", "basic"] {
+            if let Some(span) = try_match_scheme_span(input, bytes, b_pos, key) {
+                return Some(span);
+            }
+        }
+        return None;
+    }
+    if let Some(auth_start) = b_pos.checked_sub(13)
+        && auth_start >= min_pos
+        && is_key_boundary_before(bytes, auth_start)
+        && starts_with_ignore_ascii_case(bytes, auth_start, b"authorization")
+    {
+        return try_match_kv_span(input, bytes, auth_start, "authorization");
+    }
+    None
+}
+
+fn scrub_credential_patterns_cow(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
+    let mut min_pos = 0usize;
+
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    let mut chunk_idx = 0usize;
+    while let Some(chunk) = chunks.get(chunk_idx) {
+        let base = chunk_idx.saturating_mul(8);
+        let mut hit = swar_credential_trigger_mask(u64::from_le_bytes(*chunk));
+        let mut jumped = false;
+        while hit != 0 {
+            let lane = first_swar_lane_offset(hit);
+            hit &= hit.wrapping_sub(1);
+            let trigger_pos = base.saturating_add(lane);
+            if trigger_pos < min_pos {
+                continue;
+            }
+            let Some(&trigger_byte) = bytes.get(trigger_pos) else {
+                break;
+            };
+            let matched = if (trigger_byte | 0x20) == b'b' {
+                match_at_b_trigger(input, bytes, trigger_pos, min_pos)
+            } else {
+                match_kv_before_separator(input, bytes, trigger_pos, min_pos)
+            };
+            if let Some((val_start, val_end, quoted)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                if let Some(prefix) = input.get(copied_until..val_start) {
+                    buf.push_str(prefix);
+                }
+                if quoted {
+                    let q_char = char::from(bytes.get(val_start).copied().unwrap_or(b'"'));
+                    buf.push(q_char);
+                    buf.push_str("[REDACTED]");
+                    buf.push(q_char);
+                } else {
+                    buf.push_str("[REDACTED]");
+                }
+                copied_until = val_end;
+                min_pos = val_end;
+                let next_chunk = val_end >> 3;
+                if next_chunk > chunk_idx {
+                    chunk_idx = next_chunk;
+                    jumped = true;
+                    break;
+                }
+            }
+        }
+        if !jumped {
+            chunk_idx = chunk_idx.saturating_add(1);
+        }
+    }
+
+    let rem_base = chunks.len().saturating_mul(8);
+    let mut rem_idx = min_pos.saturating_sub(rem_base);
+    while let Some(&trigger_byte) = rem.get(rem_idx) {
+        let trigger_pos = rem_base.saturating_add(rem_idx);
+        if trigger_byte == b':' || trigger_byte == b'=' || (trigger_byte | 0x20) == b'b' {
+            let matched = if (trigger_byte | 0x20) == b'b' {
+                match_at_b_trigger(input, bytes, trigger_pos, min_pos)
+            } else {
+                match_kv_before_separator(input, bytes, trigger_pos, min_pos)
+            };
+            if let Some((val_start, val_end, quoted)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                if let Some(prefix) = input.get(copied_until..val_start) {
+                    buf.push_str(prefix);
+                }
+                if quoted {
+                    let q_char = char::from(bytes.get(val_start).copied().unwrap_or(b'"'));
+                    buf.push(q_char);
+                    buf.push_str("[REDACTED]");
+                    buf.push(q_char);
+                } else {
+                    buf.push_str("[REDACTED]");
+                }
+                copied_until = val_end;
+                min_pos = val_end;
+                rem_idx = val_end.saturating_sub(rem_base);
+                continue;
+            }
+        }
+        rem_idx = rem_idx.saturating_add(1);
+    }
+
+    out.map_or(Cow::Borrowed(input), |mut buf| {
+        if let Some(rest) = input.get(copied_until..) {
+            buf.push_str(rest);
+        }
+        Cow::Owned(buf)
+    })
+}
+
+/// Single-pass O(L) trailing prose punctuation trimmer (`,` `;` `"` optional `'` and unmatched
+/// `)`) preserving matched `(...)` inside paths, queries, or fragments (`#471`, `#477`).
+fn trim_trailing_prose_single_pass(token: &str, quote_delim: UrlQuoteDelimiter) -> &str {
+    let mut paren_depth: usize = 0;
+    let mut keep_end: usize = 0;
+
+    for (idx, &b) in token.as_bytes().iter().enumerate() {
+        let strippable = match b {
+            b',' | b';' | b'"' => true,
+            b'\'' => quote_delim == UrlQuoteDelimiter::SingleQuoted,
+            b'(' => {
+                paren_depth = paren_depth.saturating_add(1);
+                false
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    true
+                } else {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !strippable {
+            keep_end = idx.saturating_add(1);
+        }
+    }
+
+    token.get(..keep_end).unwrap_or("")
 }
 
 /// Strips trailing prose punctuation ONLY from the end of a scanned URL token so internal `,`, `;`,
 /// unquoted `'`, and matched `(...)` inside paths, queries, or fragments stay inside the URL and
-/// get scrubbed completely, while preserving closing `]` on bracketed IPv6 host authorities
-/// (`#471`, `#477`).
-fn trim_trailing_url_prose_punctuation(
-    token: &str,
-    quote_delim: UrlQuoteDelimiter,
-) -> (&str, &str) {
+/// get scrubbed completely (`#471`, `#477`).
+fn trim_trailing_url_prose_punctuation(token: &str, quote_delim: UrlQuoteDelimiter) -> &str {
     let mut trimmed = token;
-    loop {
-        if let Some(stripped) = trimmed.strip_suffix([',', ';', '"']) {
-            trimmed = stripped;
+    while let Some(&last) = trimmed.as_bytes().last() {
+        if matches!(last, b',' | b';' | b'"')
+            || (quote_delim == UrlQuoteDelimiter::SingleQuoted && last == b'\'')
+        {
+            trimmed = trimmed.get(..trimmed.len().saturating_sub(1)).unwrap_or("");
             continue;
         }
-        if quote_delim == UrlQuoteDelimiter::SingleQuoted
-            && let Some(stripped) = trimmed.strip_suffix('\'')
-        {
-            trimmed = stripped;
-            continue;
-        }
-        if trailing_close_paren_is_unmatched(trimmed)
-            && let Some(stripped) = trimmed.strip_suffix(')')
-        {
-            trimmed = stripped;
-            continue;
+        if last == b')' {
+            return trim_trailing_prose_single_pass(trimmed, quote_delim);
         }
         break;
     }
-    if url::Url::parse(trimmed).is_err() {
-        trimmed = trimmed.trim_end_matches(']');
-    }
-    let suffix = token.get(trimmed.len()..).unwrap_or("");
-    (trimmed, suffix)
+    trimmed
 }
 
-fn redact_url_token(token: &str, quote_delim: UrlQuoteDelimiter, depth: u8) -> String {
-    let (trimmed, suffix) = trim_trailing_url_prose_punctuation(token, quote_delim);
-    let Ok(mut parsed) = url::Url::parse(trimmed) else {
-        return String::from("[REDACTED_URL]");
+/// Trims trailing prose punctuation (and trailing `]` only when needed for `url::Url::parse`,
+/// preserving closing `]` on bracketed IPv6 host authorities) and parses the URL once (`#471`,
+/// `#477`).
+fn trim_and_parse_url(token: &str, quote_delim: UrlQuoteDelimiter) -> Option<(url::Url, &str)> {
+    let trimmed = trim_trailing_url_prose_punctuation(token, quote_delim);
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let suffix = token.get(trimmed.len()..).unwrap_or("");
+        return Some((parsed, suffix));
+    }
+    let trimmed_brackets = trimmed.trim_end_matches(']');
+    if trimmed_brackets.len() < trimmed.len()
+        && let Ok(parsed) = url::Url::parse(trimmed_brackets)
+    {
+        let suffix = token.get(trimmed_brackets.len()..).unwrap_or("");
+        return Some((parsed, suffix));
+    }
+    None
+}
+
+const fn is_key_prefix_segment(seg: &str) -> bool {
+    match seg.len() {
+        2 => {
+            seg.eq_ignore_ascii_case("v1")
+                || seg.eq_ignore_ascii_case("v2")
+                || seg.eq_ignore_ascii_case("v3")
+        }
+        3 => seg.eq_ignore_ascii_case("key") || seg.eq_ignore_ascii_case("rpc"),
+        5 => seg.eq_ignore_ascii_case("token"),
+        6 => seg.eq_ignore_ascii_case("apikey"),
+        7 => seg.eq_ignore_ascii_case("api-key"),
+        _ => false,
+    }
+}
+
+const fn is_safe_route_keyword(seg: &str) -> bool {
+    match seg.len() {
+        2 => seg.eq_ignore_ascii_case("ws"),
+        3 => seg.eq_ignore_ascii_case("eth"),
+        4 => {
+            seg.eq_ignore_ascii_case("base")
+                || seg.eq_ignore_ascii_case("plan")
+                || seg.eq_ignore_ascii_case("diff")
+        }
+        5 => seg.eq_ignore_ascii_case("sagas"),
+        6 => {
+            seg.eq_ignore_ascii_case("events")
+                || seg.eq_ignore_ascii_case("review")
+                || seg.eq_ignore_ascii_case("readyz")
+        }
+        7 => {
+            seg.eq_ignore_ascii_case("mainnet")
+                || seg.eq_ignore_ascii_case("compile")
+                || seg.eq_ignore_ascii_case("execute")
+                || seg.eq_ignore_ascii_case("analyze")
+                || seg.eq_ignore_ascii_case("healthz")
+                || seg.eq_ignore_ascii_case("metrics")
+        }
+        8 => {
+            seg.eq_ignore_ascii_case("optimism")
+                || seg.eq_ignore_ascii_case("arbitrum")
+                || seg.eq_ignore_ascii_case("simulate")
+        }
+        9 => seg.eq_ignore_ascii_case("positions") || seg.eq_ignore_ascii_case("protocols"),
+        12 => seg.eq_ignore_ascii_case("openapi.json"),
+        _ => false,
+    }
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let limit = bytes.len().saturating_sub(2);
+    let Some(scan_slice) = bytes.get(..limit) else {
+        return false;
+    };
+    for (idx, &b) in scan_slice.iter().enumerate() {
+        let Some(tail) = bytes.get(idx..) else {
+            break;
+        };
+        let matched = match b | 0x20 {
+            b'k' => starts_with_ascii_ci(tail, b"key"),
+            b't' => starts_with_ascii_ci(tail, b"token"),
+            b's' => starts_with_ascii_ci(tail, b"secret") || starts_with_ascii_ci(tail, b"session"),
+            b'p' => starts_with_ascii_ci(tail, b"pass"),
+            b'a' => starts_with_ascii_ci(tail, b"auth"),
+            b'b' => starts_with_ascii_ci(tail, b"bearer"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn scrub_url_path(parsed: &mut url::Url, depth: u8, path_scratch: &mut String) {
+    // Recursively scrub any embedded URL inside the path FIRST (before `/v1/`..`/token/` segment
+    // rewriting can replace `https:` with `[REDACTED]` and hide `://` before `user:pass@`), then
+    // scrub API-key path segments immediately following `/v1/`, `/v2/`, `/v3/`, `/apikey/`, etc.
+    let nested_path = if parsed.path().contains("://") {
+        let scrubbed = match scrub_embedded_urls_depth_cow(parsed.path(), depth.saturating_add(1)) {
+            Cow::Borrowed(s) => String::from(s),
+            Cow::Owned(s) => s,
+        };
+        Some(scrubbed)
+    } else {
+        None
+    };
+    let path_str = nested_path.as_deref().unwrap_or_else(|| parsed.path());
+
+    let mut prev_is_key_prefix = false;
+    let mut rebuilt = false;
+    let mut seg_start = 0usize;
+    for seg in path_str.split('/') {
+        let should_redact = prev_is_key_prefix && !seg.is_empty() && !is_safe_route_keyword(seg);
+        if should_redact {
+            if rebuilt {
+                path_scratch.push('/');
+            } else {
+                path_scratch.clear();
+                if let Some(prefix) = path_str.get(..seg_start) {
+                    path_scratch.push_str(prefix);
+                }
+                rebuilt = true;
+            }
+            path_scratch.push_str("[REDACTED]");
+        } else if rebuilt {
+            path_scratch.push('/');
+            path_scratch.push_str(seg);
+        }
+        prev_is_key_prefix = is_key_prefix_segment(seg);
+        seg_start = seg_start.saturating_add(seg.len()).saturating_add(1);
+    }
+
+    if rebuilt {
+        parsed.set_path(path_scratch.as_str());
+    } else if let Some(nested) = nested_path.as_deref() {
+        parsed.set_path(nested);
+    }
+}
+
+/// Returns `true` iff `host` is a canonical dotted-quad decimal IPv4 address (`0..=255` octets,
+/// no leading zeros) serialized verbatim by `url::Url`.
+fn is_canonical_ipv4_host(host: &[u8]) -> bool {
+    let mut parts = 0u8;
+    let mut idx = 0usize;
+    let len = host.len();
+    while idx < len {
+        parts = parts.saturating_add(1);
+        if parts > 4 {
+            return false;
+        }
+        let start = idx;
+        let mut val: u16 = 0;
+        while let Some(&b) = host.get(idx) {
+            if b == b'.' {
+                break;
+            }
+            if !b.is_ascii_digit() {
+                return false;
+            }
+            val = val
+                .saturating_mul(10)
+                .saturating_add(u16::from(b.saturating_sub(b'0')));
+            idx = idx.saturating_add(1);
+            if idx.saturating_sub(start) > 3 {
+                return false;
+            }
+        }
+        let part_len = idx.saturating_sub(start);
+        if part_len == 0 || (part_len > 1 && host.get(start) == Some(&b'0')) || val > 255 {
+            return false;
+        }
+        if idx == len {
+            return parts == 4;
+        }
+        // Advance past `.`; trailing `.` is rejected by failing `idx < len` with `parts < 4` or EOF check.
+        idx = idx.saturating_add(1);
+        if idx == len {
+            return false;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `host` is a canonical lowercase ASCII DNS hostname guaranteed to be
+/// accepted and serialized byte-for-byte identically by WHATWG `url::Url` (single linear pass:
+/// no IDNA/Punycode, no IPv4-number coercion, no uppercase normalization).
+fn is_canonical_ascii_dns_host(host: &[u8]) -> bool {
+    let len = host.len();
+    if len == 0 || len > 253 {
+        return false;
+    }
+    let mut label_start = 0usize;
+    let mut label_has_alpha = false;
+    let mut idx = 0usize;
+
+    while let Some(&b) = host.get(idx) {
+        if b == b'.' {
+            let label_len = idx.saturating_sub(label_start);
+            if label_len == 0
+                || label_len > 63
+                || host.get(label_start) == Some(&b'-')
+                || host.get(idx.saturating_sub(1)) == Some(&b'-')
+            {
+                return false;
+            }
+            if label_len >= 4
+                && host.get(label_start.saturating_add(2)) == Some(&b'-')
+                && host.get(label_start.saturating_add(3)) == Some(&b'-')
+            {
+                return false;
+            }
+            label_start = idx.saturating_add(1);
+            label_has_alpha = false;
+        } else if b.is_ascii_lowercase() {
+            label_has_alpha = true;
+        } else if !b.is_ascii_digit() && b != b'-' {
+            return false;
+        }
+        idx = idx.saturating_add(1);
+    }
+
+    let last_len = len.saturating_sub(label_start);
+    if last_len == 0
+        || last_len > 63
+        || !label_has_alpha
+        || host.get(label_start) == Some(&b'-')
+        || host.get(len.saturating_sub(1)) == Some(&b'-')
+    {
+        return false;
+    }
+    if last_len >= 4
+        && host.get(label_start.saturating_add(2)) == Some(&b'-')
+        && host.get(label_start.saturating_add(3)) == Some(&b'-')
+    {
+        return false;
+    }
+    if last_len >= 2
+        && host.get(label_start) == Some(&b'0')
+        && host.get(label_start.saturating_add(1)) == Some(&b'x')
+    {
+        return false;
+    }
+    true
+}
+
+/// Zero-allocation single-pass LUT fast path for standard `http`/`https`/`ws`/`wss` URL tokens.
+///
+/// Streams the redacted URL directly into `out` in one linear pass over `trimmed` without
+/// invoking `url::Url::parse`, IDNA `domain_to_ascii`, `Url::set_path`, or `query_pairs_mut`.
+/// Any edge case where WHATWG normalization or percent-encoding could differ truncates `out` back
+/// to `saved_len` and returns `false` so [`write_redacted_url_token`] falls back fail-closed to
+/// `url::Url::parse`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass LUT WHATWG-equivalent ASCII URL redactor with explicit fail-closed checks"
+)]
+fn try_write_fast_ascii_url_token(trimmed: &str, suffix: &str, out: &mut String) -> bool {
+    let bytes = trimmed.as_bytes();
+    let (canonical_scheme, default_port, auth_start): (&str, u16, usize) =
+        if bytes.starts_with(b"https://") {
+            ("https://", 443, 8)
+        } else if bytes.starts_with(b"http://") {
+            ("http://", 80, 7)
+        } else if bytes.starts_with(b"wss://") {
+            ("wss://", 443, 6)
+        } else if bytes.starts_with(b"ws://") {
+            ("ws://", 80, 5)
+        } else {
+            return false;
+        };
+
+    // 1. Single-pass authority scan up to `/`, `?`, `#`, or EOF.
+    let len = bytes.len();
+    let mut i = auth_start;
+    let mut at_pos: Option<usize> = None;
+    let mut first_colon: Option<usize> = None;
+    let mut multi_colon_before_at = false;
+    let mut colon_after_at: Option<usize> = None;
+    let mut userinfo_ok = true;
+
+    while let Some(&b) = bytes.get(i) {
+        if matches!(b, b'/' | b'?' | b'#') {
+            break;
+        }
+        let flags = URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0);
+        if (flags & URL_F_FRAG) == 0 {
+            return false;
+        }
+        if b == b'@' {
+            if at_pos.is_some() {
+                return false;
+            }
+            at_pos = Some(i);
+            colon_after_at = None;
+        } else if at_pos.is_none() {
+            if (flags & URL_F_USERINFO) == 0 {
+                userinfo_ok = false;
+            }
+            if b == b':' {
+                if first_colon.is_none() {
+                    first_colon = Some(i);
+                } else {
+                    multi_colon_before_at = true;
+                }
+            }
+        } else if b == b':' {
+            if colon_after_at.is_some() {
+                return false;
+            }
+            colon_after_at = Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+
+    let auth_end = i;
+    if auth_end == auth_start {
+        return false;
+    }
+
+    let (has_userinfo, host_start, port_colon) = if let Some(at) = at_pos {
+        let ui_len = at.saturating_sub(auth_start);
+        // In WHATWG URL parsing, both `@` and `:@` have empty username AND `None` password.
+        if !userinfo_ok || ui_len == 0 || (ui_len == 1 && bytes.get(auth_start) == Some(&b':')) {
+            return false;
+        }
+        (true, at.saturating_add(1), colon_after_at)
+    } else {
+        if multi_colon_before_at {
+            return false;
+        }
+        (false, auth_start, first_colon)
+    };
+
+    let (host_end, emit_port) = if let Some(cp) = port_colon {
+        let p_start = cp.saturating_add(1);
+        let p_len = auth_end.saturating_sub(p_start);
+        if p_len == 0 || p_len > 5 || (p_len > 1 && bytes.get(p_start) == Some(&b'0')) {
+            return false;
+        }
+        let Some(port_bytes) = bytes.get(p_start..auth_end) else {
+            return false;
+        };
+        let mut port_val: u32 = 0;
+        for &b in port_bytes {
+            if !b.is_ascii_digit() {
+                return false;
+            }
+            port_val = port_val
+                .saturating_mul(10)
+                .saturating_add(u32::from(b.saturating_sub(b'0')));
+        }
+        let Ok(port_u16) = u16::try_from(port_val) else {
+            return false;
+        };
+        let port_slice = (port_u16 != default_port)
+            .then(|| trimmed.get(p_start..auth_end))
+            .flatten();
+        (cp, port_slice)
+    } else {
+        (auth_end, None)
+    };
+
+    let Some(host_bytes) = bytes.get(host_start..host_end) else {
+        return false;
+    };
+    if !is_canonical_ascii_dns_host(host_bytes) && !is_canonical_ipv4_host(host_bytes) {
+        return false;
+    }
+    let Some(host_str) = trimmed.get(host_start..host_end) else {
+        return false;
+    };
+
+    let saved_len = out.len();
+    out.push_str(canonical_scheme);
+    if has_userinfo {
+        out.push_str("redacted:redacted@");
+    }
+    out.push_str(host_str);
+    if let Some(port_str) = emit_port {
+        out.push(':');
+        out.push_str(port_str);
+    }
+
+    // 2. Single-pass path scan & segment redaction.
+    if bytes.get(i) == Some(&b'/') {
+        let mut prev_is_key_prefix = false;
+        while bytes.get(i) == Some(&b'/') {
+            i = i.saturating_add(1);
+            let seg_start = i;
+            while let Some(&b) = bytes.get(i) {
+                if matches!(b, b'/' | b'?' | b'#') {
+                    break;
+                }
+                if (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_PATH) == 0 {
+                    out.truncate(saved_len);
+                    return false;
+                }
+                if b == b':'
+                    && bytes.get(i.saturating_add(1)) == Some(&b'/')
+                    && bytes.get(i.saturating_add(2)) == Some(&b'/')
+                {
+                    out.truncate(saved_len);
+                    return false;
+                }
+                i = i.saturating_add(1);
+            }
+            let Some(seg) = trimmed.get(seg_start..i) else {
+                out.truncate(saved_len);
+                return false;
+            };
+            if seg == "." || seg == ".." {
+                out.truncate(saved_len);
+                return false;
+            }
+            out.push('/');
+            if prev_is_key_prefix && !seg.is_empty() && !is_safe_route_keyword(seg) {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(seg);
+            }
+            prev_is_key_prefix = is_key_prefix_segment(seg);
+        }
+    } else {
+        out.push('/');
+    }
+
+    // 3. Single-pass query scan & redaction (strictly `form_urlencoded`-verbatim).
+    if bytes.get(i) == Some(&b'?') {
+        i = i.saturating_add(1);
+        if i >= len || bytes.get(i) == Some(&b'#') {
+            out.truncate(saved_len);
+            return false;
+        }
+        out.push('?');
+        let mut first_pair = true;
+        while i < len && bytes.get(i) != Some(&b'#') {
+            let k_start = i;
+            while let Some(&b) = bytes.get(i) {
+                if b == b'=' {
+                    break;
+                }
+                if (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_QUERY) == 0 {
+                    out.truncate(saved_len);
+                    return false;
+                }
+                i = i.saturating_add(1);
+            }
+            if bytes.get(i) != Some(&b'=') || i == k_start {
+                out.truncate(saved_len);
+                return false;
+            }
+            let Some(k) = trimmed.get(k_start..i) else {
+                out.truncate(saved_len);
+                return false;
+            };
+            i = i.saturating_add(1); // past '='
+            if !first_pair {
+                out.push('&');
+            }
+            if is_sensitive_query_key(k) {
+                while let Some(&b) = bytes.get(i) {
+                    if matches!(b, b'&' | b'#') {
+                        break;
+                    }
+                    if (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_FRAG) == 0 {
+                        out.truncate(saved_len);
+                        return false;
+                    }
+                    if b == b':'
+                        && bytes.get(i.saturating_add(1)) == Some(&b'/')
+                        && bytes.get(i.saturating_add(2)) == Some(&b'/')
+                    {
+                        out.truncate(saved_len);
+                        return false;
+                    }
+                    i = i.saturating_add(1);
+                }
+                out.push_str(k);
+                out.push_str("=%5BREDACTED%5D");
+            } else {
+                while let Some(&b) = bytes.get(i) {
+                    if matches!(b, b'&' | b'#') {
+                        break;
+                    }
+                    if (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_QUERY) == 0 {
+                        out.truncate(saved_len);
+                        return false;
+                    }
+                    i = i.saturating_add(1);
+                }
+                if let Some(kv) = trimmed.get(k_start..i) {
+                    out.push_str(kv);
+                }
+            }
+            first_pair = false;
+            if bytes.get(i) == Some(&b'&') {
+                i = i.saturating_add(1);
+                if i >= len || bytes.get(i) == Some(&b'#') {
+                    out.truncate(saved_len);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 4. Validate and drop fragment (matches `parsed.set_fragment(None)`).
+    if bytes.get(i) == Some(&b'#') {
+        i = i.saturating_add(1);
+        while let Some(&b) = bytes.get(i) {
+            if (URL_FAST_LUT.get(usize::from(b)).copied().unwrap_or(0) & URL_F_FRAG) == 0 {
+                out.truncate(saved_len);
+                return false;
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    out.push_str(suffix);
+    true
+}
+
+fn write_redacted_url_token(
+    token: &str,
+    quote_delim: UrlQuoteDelimiter,
+    depth: u8,
+    out: &mut String,
+    path_scratch: &mut String,
+    query_scratch: &mut String,
+) {
+    let trimmed = trim_trailing_url_prose_punctuation(token, quote_delim);
+    let suffix = token.get(trimmed.len()..).unwrap_or("");
+    if try_write_fast_ascii_url_token(trimmed, suffix, out) {
+        return;
+    }
+    let Some((mut parsed, fallback_suffix)) = trim_and_parse_url(token, quote_delim) else {
+        out.push_str("[REDACTED_URL]");
+        return;
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
         let _ = parsed.set_username("redacted");
         let _ = parsed.set_password(Some("redacted"));
     }
-    // Recursively scrub any embedded URL inside the path FIRST (before `/v1/`..`/token/` segment
-    // rewriting can replace `https:` with `[REDACTED]` and hide `://` before `user:pass@`), then
-    // scrub API-key path segments immediately following `/v1/`, `/v2/`, `/v3/`, `/apikey/`, etc.
-    let (path_str, mut changed_path) = if parsed.path().contains("://") {
-        (
-            scrub_embedded_urls_depth(parsed.path(), depth.saturating_add(1)),
-            true,
-        )
-    } else {
-        (String::from(parsed.path()), false)
-    };
-    let segs: Vec<&str> = path_str.split('/').collect();
-    let mut rebuilt = String::with_capacity(path_str.len());
-    for (i, seg) in segs.iter().enumerate() {
-        if i > 0 {
-            rebuilt.push('/');
-        }
-        let prev_is_key_prefix = i > 0
-            && segs.get(i.saturating_sub(1)).is_some_and(|prev| {
-                matches!(
-                    prev.to_ascii_lowercase().as_str(),
-                    "v1" | "v2" | "v3" | "apikey" | "api-key" | "key" | "rpc" | "token"
-                )
-            });
-        let seg_lower = seg.to_ascii_lowercase();
-        let is_safe_route_keyword = matches!(
-            seg_lower.as_str(),
-            "mainnet"
-                | "base"
-                | "optimism"
-                | "arbitrum"
-                | "eth"
-                | "compile"
-                | "plan"
-                | "simulate"
-                | "execute"
-                | "analyze"
-                | "positions"
-                | "protocols"
-                | "sagas"
-                | "events"
-                | "ws"
-                | "diff"
-                | "review"
-                | "openapi.json"
-                | "healthz"
-                | "readyz"
-                | "metrics"
-        );
-        if prev_is_key_prefix && !seg.is_empty() && !is_safe_route_keyword {
-            rebuilt.push_str("[REDACTED]");
-            changed_path = true;
-        } else {
-            rebuilt.push_str(seg);
-        }
-    }
-    if changed_path {
-        parsed.set_path(rebuilt.as_str());
-    }
-    scrub_url_query_pairs(&mut parsed, depth);
+    scrub_url_path(&mut parsed, depth, path_scratch);
+    scrub_url_query_pairs(&mut parsed, depth, query_scratch);
     if parsed.fragment().is_some() {
         parsed.set_fragment(None);
     }
-    format!("{parsed}{suffix}")
+    out.push_str(parsed.as_str());
+    out.push_str(fallback_suffix);
 }
 
-fn scrub_url_query_pairs(parsed: &mut url::Url, depth: u8) {
-    if parsed.query().is_none() {
+fn scrub_url_query_pairs(parsed: &mut url::Url, depth: u8, query_scratch: &mut String) {
+    let Some(raw_query) = parsed.query() else {
         return;
+    };
+    query_scratch.clear();
+    query_scratch.push_str(raw_query);
+    let mut serializer = parsed.query_pairs_mut();
+    serializer.clear();
+    for (k, v) in url::form_urlencoded::parse(query_scratch.as_bytes()) {
+        let sensitive = is_sensitive_query_key(k.as_ref());
+        let scrubbed_k = if k.contains("://") {
+            scrub_embedded_urls_depth_cow(k.as_ref(), depth.saturating_add(1))
+        } else {
+            Cow::Borrowed(k.as_ref())
+        };
+        let val = if sensitive {
+            Cow::Borrowed("[REDACTED]")
+        } else if v.contains("://") {
+            scrub_embedded_urls_depth_cow(v.as_ref(), depth.saturating_add(1))
+        } else {
+            Cow::Borrowed(v.as_ref())
+        };
+        serializer.append_pair(scrubbed_k.as_ref(), val.as_ref());
     }
-    let pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(k, v)| {
-            let kl = k.to_ascii_lowercase();
-            let sensitive = kl.contains("key")
-                || kl.contains("token")
-                || kl.contains("secret")
-                || kl.contains("pass")
-                || kl.contains("auth")
-                || kl.contains("session")
-                || kl.contains("bearer");
-            let scrubbed_k = if k.contains("://") {
-                scrub_embedded_urls_depth(k.as_ref(), depth.saturating_add(1))
-            } else {
-                String::from(k.as_ref())
-            };
-            let val = if sensitive {
-                String::from("[REDACTED]")
-            } else if v.contains("://") {
-                scrub_embedded_urls_depth(v.as_ref(), depth.saturating_add(1))
-            } else {
-                String::from(v.as_ref())
-            };
-            (scrubbed_k, val)
-        })
-        .collect();
-    parsed.query_pairs_mut().clear().extend_pairs(pairs);
 }
 
 /// Maps a [`hpm_runtime::RuntimeError`] into a canonical [`ApiError`].
@@ -2444,6 +3347,1221 @@ mod redaction_tests {
                     "nested path URL secret `{leaked}` leaked in `{nested_path}` (from `{sample}`)"
                 );
             }
+        }
+    }
+
+    /// Reference implementation mirroring the pre-optimization `e892d2de` `redact_secrets`
+    /// semantics verbatim for differential byte-for-byte parity verification.
+    mod reference_redactor {
+        use super::super::{MAX_URL_SCRUB_DEPTH, UrlQuoteDelimiter};
+
+        pub(super) fn redact_secrets(input: &str) -> String {
+            let url_scrubbed = scrub_embedded_urls_depth(input, 0);
+            scrub_credential_patterns(url_scrubbed.as_str())
+        }
+
+        fn is_known_url_scheme(scheme: &str) -> bool {
+            matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "http"
+                    | "https"
+                    | "ws"
+                    | "wss"
+                    | "postgres"
+                    | "postgresql"
+                    | "redis"
+                    | "rediss"
+                    | "amqp"
+                    | "amqps"
+                    | "ftp"
+                    | "ftps"
+                    | "grpc"
+                    | "grpcs"
+                    | "mongodb"
+                    | "mysql"
+                    | "sqlite"
+                    | "rpc"
+            )
+        }
+
+        fn find_next_embedded_url_start(tail: &str) -> Option<usize> {
+            let prefix_limit = tail.find(['?', '#']).unwrap_or(tail.len());
+            let prefix = tail.get(..prefix_limit)?;
+            let bytes = prefix.as_bytes();
+            let mut search_pos = 0usize;
+            while let Some(slice) = prefix.get(search_pos..) {
+                let rel = slice.find("://")?;
+                let sep_pos = search_pos.saturating_add(rel);
+                let mut start = sep_pos;
+                while start > 0 {
+                    let prev = bytes.get(start.saturating_sub(1)).copied().unwrap_or(0);
+                    if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+                        start = start.saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                if start < sep_pos
+                    && (start == 0
+                        || matches!(bytes.get(start.saturating_sub(1)), Some(b',' | b';')))
+                    && prefix.get(start..sep_pos).is_some_and(is_known_url_scheme)
+                {
+                    return Some(start);
+                }
+                search_pos = sep_pos.saturating_add(3);
+            }
+            None
+        }
+
+        fn scrub_embedded_urls_depth(input: &str, depth: u8) -> String {
+            if depth >= MAX_URL_SCRUB_DEPTH {
+                return String::from("[REDACTED_URL]");
+            }
+            let bytes = input.as_bytes();
+            let mut out = String::with_capacity(input.len());
+            let mut cursor = 0usize;
+
+            while let Some(rest) = input.get(cursor..) {
+                let Some(rel) = rest.find("://") else {
+                    out.push_str(rest);
+                    break;
+                };
+                let scheme_end = cursor.saturating_add(rel);
+                let mut scheme_start = scheme_end;
+                while scheme_start > cursor {
+                    let prev = bytes
+                        .get(scheme_start.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(0);
+                    if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+                        scheme_start = scheme_start.saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                if scheme_start == scheme_end
+                    || !bytes.get(scheme_start).is_some_and(u8::is_ascii_alphabetic)
+                {
+                    let next_pos = scheme_end.saturating_add(3);
+                    if let Some(chunk) = input.get(cursor..next_pos) {
+                        out.push_str(chunk);
+                    }
+                    cursor = next_pos;
+                    continue;
+                }
+
+                let quote_delim = if scheme_start > 0
+                    && bytes.get(scheme_start.saturating_sub(1)) == Some(&b'\'')
+                {
+                    UrlQuoteDelimiter::SingleQuoted
+                } else {
+                    UrlQuoteDelimiter::Unquoted
+                };
+                let after_sep = scheme_end.saturating_add(3);
+                let mut url_end = input.len();
+                if let Some(tail) = input.get(after_sep..) {
+                    if let Some(next_url_rel) = find_next_embedded_url_start(tail) {
+                        url_end = url_end.min(after_sep.saturating_add(next_url_rel));
+                    }
+                    let scan_limit = url_end.saturating_sub(after_sep);
+                    if let Some(scan_tail) = tail.get(..scan_limit) {
+                        let mut bracket_depth: usize = 0;
+                        for (offset, ch) in scan_tail.char_indices() {
+                            if ch == '[' {
+                                bracket_depth = bracket_depth.saturating_add(1);
+                                continue;
+                            }
+                            if ch == ']' {
+                                if bracket_depth > 0 {
+                                    bracket_depth = bracket_depth.saturating_sub(1);
+                                    continue;
+                                }
+                                url_end = after_sep.saturating_add(offset);
+                                break;
+                            }
+                            if ch.is_whitespace()
+                                || ch.is_control()
+                                || (ch == '\'' && quote_delim == UrlQuoteDelimiter::SingleQuoted)
+                                || matches!(
+                                    ch,
+                                    '"' | '<' | '>' | '{' | '}' | '`' | '|' | '\\' | '^'
+                                )
+                            {
+                                url_end = after_sep.saturating_add(offset);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(prefix) = input.get(cursor..scheme_start) {
+                    out.push_str(prefix);
+                }
+                if let Some(raw_url) = input.get(scheme_start..url_end) {
+                    out.push_str(&redact_url_token(raw_url, quote_delim, depth));
+                }
+                cursor = url_end;
+            }
+
+            out
+        }
+
+        fn is_key_boundary_before(bytes: &[u8], pos: usize) -> bool {
+            if pos == 0 {
+                return true;
+            }
+            let prev = bytes.get(pos.saturating_sub(1)).copied().unwrap_or(0);
+            !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'-'
+        }
+
+        const fn is_value_stop_char(ch: char) -> bool {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ',' | ';' | '"' | '\'' | ')' | ']' | '}' | '&' | '<' | '>' | '`'
+                )
+        }
+
+        fn consume_value_end(input: &str, start: usize) -> usize {
+            let Some(tail) = input.get(start..) else {
+                return input.len();
+            };
+            let bytes = tail.as_bytes();
+            if let Some(&quote @ (b'"' | b'\'')) = bytes.first() {
+                let mut escaped = false;
+                for (offset, ch) in tail.char_indices().skip(1) {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if u8::try_from(u32::from(ch)).ok() == Some(quote) {
+                        return start.saturating_add(offset).saturating_add(1);
+                    }
+                }
+                return input.len();
+            }
+
+            let mut end = input.len();
+            for (offset, ch) in tail.char_indices() {
+                if is_value_stop_char(ch) {
+                    end = start.saturating_add(offset);
+                    break;
+                }
+            }
+            end
+        }
+
+        fn skip_ascii_hspace(bytes: &[u8], mut pos: usize) -> usize {
+            while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                pos = pos.saturating_add(1);
+            }
+            pos
+        }
+
+        fn try_match_secret_span(
+            input: &str,
+            lower: &str,
+            pos: usize,
+        ) -> Option<(usize, usize, bool)> {
+            const KV_OR_HEADER_KEYS: [&str; 17] = [
+                "x-hpm-session",
+                "authorization",
+                "access_token",
+                "refresh_token",
+                "session_token",
+                "private_key",
+                "secret_key",
+                "auth_token",
+                "passphrase",
+                "x-api-key",
+                "priv_key",
+                "mnemonic",
+                "password",
+                "api_key",
+                "apikey",
+                "secret",
+                "token",
+            ];
+            const SCHEME_KEYS: [&str; 2] = ["bearer", "basic"];
+
+            let bytes = input.as_bytes();
+            if !is_key_boundary_before(bytes, pos) {
+                return None;
+            }
+            let tail_lower = lower.get(pos..)?;
+
+            for key in SCHEME_KEYS {
+                if tail_lower.starts_with(key) {
+                    let after_key = pos.saturating_add(key.len());
+                    let next_byte = bytes.get(after_key).copied()?;
+                    if matches!(next_byte, b':' | b'=') {
+                        let val_start = skip_ascii_hspace(bytes, after_key.saturating_add(1));
+                        let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+                        let val_end = consume_value_end(input, val_start);
+                        if val_end > val_start {
+                            return Some((val_start, val_end, quoted));
+                        }
+                    } else if matches!(next_byte, b' ' | b'\t') {
+                        let val_start = skip_ascii_hspace(bytes, after_key);
+                        let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+                        let val_end = consume_value_end(input, val_start);
+                        if val_end > val_start {
+                            return Some((val_start, val_end, quoted));
+                        }
+                    }
+                }
+            }
+
+            for key in KV_OR_HEADER_KEYS {
+                if tail_lower.starts_with(key) {
+                    let mut sep_pos = pos.saturating_add(key.len());
+                    if matches!(bytes.get(sep_pos), Some(b'"' | b'\'')) {
+                        sep_pos = sep_pos.saturating_add(1);
+                    }
+                    sep_pos = skip_ascii_hspace(bytes, sep_pos);
+                    let Some(&sep_byte) = bytes.get(sep_pos) else {
+                        continue;
+                    };
+                    if matches!(sep_byte, b':' | b'=') {
+                        let val_start = skip_ascii_hspace(bytes, sep_pos.saturating_add(1));
+                        let quoted = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+                        let mut val_end = consume_value_end(input, val_start);
+                        if !quoted
+                            && key == "authorization"
+                            && let Some(word) = lower.get(val_start..val_end)
+                            && matches!(word, "bearer" | "basic" | "token" | "apikey")
+                        {
+                            let next_start = skip_ascii_hspace(bytes, val_end);
+                            if next_start > val_end {
+                                let next_end = consume_value_end(input, next_start);
+                                if next_end > next_start {
+                                    val_end = next_end;
+                                }
+                            }
+                        }
+                        if val_end > val_start {
+                            return Some((val_start, val_end, quoted));
+                        }
+                    } else if key == "authorization"
+                        && let Some(after_auth) = lower.get(sep_pos..)
+                        && (after_auth.starts_with("bearer") || after_auth.starts_with("basic"))
+                    {
+                        let scheme_len = if after_auth.starts_with("bearer") {
+                            6usize
+                        } else {
+                            5usize
+                        };
+                        let after_scheme = sep_pos.saturating_add(scheme_len);
+                        let next_start = skip_ascii_hspace(bytes, after_scheme);
+                        if next_start > after_scheme {
+                            let quoted = matches!(bytes.get(next_start), Some(b'"' | b'\''));
+                            let val_end = consume_value_end(input, next_start);
+                            if val_end > next_start {
+                                return Some((next_start, val_end, quoted));
+                            }
+                        }
+                    }
+                }
+            }
+
+            None
+        }
+
+        fn scrub_credential_patterns(input: &str) -> String {
+            let lower = input.to_ascii_lowercase();
+            let mut out = String::with_capacity(input.len());
+            let mut cursor = 0usize;
+
+            while let Some(rest) = input.get(cursor..) {
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some((val_start, val_end, quoted)) =
+                    try_match_secret_span(input, lower.as_str(), cursor)
+                {
+                    if let Some(prefix) = input.get(cursor..val_start) {
+                        out.push_str(prefix);
+                    }
+                    if quoted {
+                        let q = input.as_bytes().get(val_start).copied().unwrap_or(b'"');
+                        let q_char = char::from(q);
+                        out.push(q_char);
+                        out.push_str("[REDACTED]");
+                        out.push(q_char);
+                    } else {
+                        out.push_str("[REDACTED]");
+                    }
+                    cursor = val_end;
+                    continue;
+                }
+
+                let Some(ch) = rest.chars().next() else {
+                    break;
+                };
+                out.push(ch);
+                cursor = cursor.saturating_add(ch.len_utf8());
+            }
+
+            out
+        }
+
+        fn trailing_close_paren_is_unmatched(s: &str) -> bool {
+            let Some(prefix) = s.strip_suffix(')') else {
+                return false;
+            };
+            let mut depth: usize = 0;
+            for ch in prefix.chars() {
+                if ch == '(' {
+                    depth = depth.saturating_add(1);
+                } else if ch == ')' {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            depth == 0
+        }
+
+        fn trim_trailing_url_prose_punctuation(
+            token: &str,
+            quote_delim: UrlQuoteDelimiter,
+        ) -> (&str, &str) {
+            let mut trimmed = token;
+            loop {
+                if let Some(stripped) = trimmed.strip_suffix([',', ';', '"']) {
+                    trimmed = stripped;
+                    continue;
+                }
+                if quote_delim == UrlQuoteDelimiter::SingleQuoted
+                    && let Some(stripped) = trimmed.strip_suffix('\'')
+                {
+                    trimmed = stripped;
+                    continue;
+                }
+                if trailing_close_paren_is_unmatched(trimmed)
+                    && let Some(stripped) = trimmed.strip_suffix(')')
+                {
+                    trimmed = stripped;
+                    continue;
+                }
+                break;
+            }
+            if url::Url::parse(trimmed).is_err() {
+                trimmed = trimmed.trim_end_matches(']');
+            }
+            let suffix = token.get(trimmed.len()..).unwrap_or("");
+            (trimmed, suffix)
+        }
+
+        fn redact_url_token(token: &str, quote_delim: UrlQuoteDelimiter, depth: u8) -> String {
+            let (trimmed, suffix) = trim_trailing_url_prose_punctuation(token, quote_delim);
+            let Ok(mut parsed) = url::Url::parse(trimmed) else {
+                return String::from("[REDACTED_URL]");
+            };
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("redacted");
+                let _ = parsed.set_password(Some("redacted"));
+            }
+            let (path_str, mut changed_path) = if parsed.path().contains("://") {
+                (
+                    scrub_embedded_urls_depth(parsed.path(), depth.saturating_add(1)),
+                    true,
+                )
+            } else {
+                (String::from(parsed.path()), false)
+            };
+            let segs: Vec<&str> = path_str.split('/').collect();
+            let mut rebuilt = String::with_capacity(path_str.len());
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    rebuilt.push('/');
+                }
+                let prev_is_key_prefix = i > 0
+                    && segs.get(i.saturating_sub(1)).is_some_and(|prev| {
+                        matches!(
+                            prev.to_ascii_lowercase().as_str(),
+                            "v1" | "v2" | "v3" | "apikey" | "api-key" | "key" | "rpc" | "token"
+                        )
+                    });
+                let seg_lower = seg.to_ascii_lowercase();
+                let is_safe_route_keyword = matches!(
+                    seg_lower.as_str(),
+                    "mainnet"
+                        | "base"
+                        | "optimism"
+                        | "arbitrum"
+                        | "eth"
+                        | "compile"
+                        | "plan"
+                        | "simulate"
+                        | "execute"
+                        | "analyze"
+                        | "positions"
+                        | "protocols"
+                        | "sagas"
+                        | "events"
+                        | "ws"
+                        | "diff"
+                        | "review"
+                        | "openapi.json"
+                        | "healthz"
+                        | "readyz"
+                        | "metrics"
+                );
+                if prev_is_key_prefix && !seg.is_empty() && !is_safe_route_keyword {
+                    rebuilt.push_str("[REDACTED]");
+                    changed_path = true;
+                } else {
+                    rebuilt.push_str(seg);
+                }
+            }
+            if changed_path {
+                parsed.set_path(rebuilt.as_str());
+            }
+            scrub_url_query_pairs(&mut parsed, depth);
+            if parsed.fragment().is_some() {
+                parsed.set_fragment(None);
+            }
+            format!("{parsed}{suffix}")
+        }
+
+        fn scrub_url_query_pairs(parsed: &mut url::Url, depth: u8) {
+            if parsed.query().is_none() {
+                return;
+            }
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| {
+                    let kl = k.to_ascii_lowercase();
+                    let sensitive = kl.contains("key")
+                        || kl.contains("token")
+                        || kl.contains("secret")
+                        || kl.contains("pass")
+                        || kl.contains("auth")
+                        || kl.contains("session")
+                        || kl.contains("bearer");
+                    let scrubbed_k = if k.contains("://") {
+                        scrub_embedded_urls_depth(k.as_ref(), depth.saturating_add(1))
+                    } else {
+                        String::from(k.as_ref())
+                    };
+                    let val = if sensitive {
+                        String::from("[REDACTED]")
+                    } else if v.contains("://") {
+                        scrub_embedded_urls_depth(v.as_ref(), depth.saturating_add(1))
+                    } else {
+                        String::from(v.as_ref())
+                    };
+                    (scrubbed_k, val)
+                })
+                .collect();
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+    }
+
+    #[test]
+    fn ascii_byte_classification_helpers_match_char_predicates_exhaustively() {
+        for b in 0u8..=127u8 {
+            let ch = char::from(b);
+            assert_eq!(
+                b <= 0x20 || b == 0x7F,
+                ch.is_whitespace() || ch.is_control(),
+                "URL ASCII whitespace/control mismatch on byte {b:#04x}"
+            );
+            assert_eq!(
+                matches!(b, 0x09..=0x0D | b' '),
+                ch.is_whitespace(),
+                "value ASCII whitespace mismatch on byte {b:#04x}"
+            );
+            // Exhaustively verify `is_fast_url_path_byte` and `is_fast_form_urlencoded_byte`
+            // against live `url::Url::parse` and `url::form_urlencoded::Serializer`!
+            if super::is_fast_url_path_byte(b) && b != b'/' {
+                let sample = format!("https://a.example/x{ch}y");
+                let mut parsed = url::Url::parse(&sample).expect("fast path byte must parse");
+                assert_eq!(
+                    parsed.as_str(),
+                    sample.as_str(),
+                    "fast path byte {b:#04x} ({ch:?}) was altered by url::Url"
+                );
+                let replaced = format!("/v2/[REDACTED]/x{ch}y");
+                parsed.set_path(replaced.as_str());
+                assert_eq!(
+                    parsed.path(),
+                    replaced.as_str(),
+                    "fast path byte {b:#04x} ({ch:?}) was altered by Url::set_path"
+                );
+            }
+            if super::is_fast_form_urlencoded_byte(b) {
+                let sample = format!("https://a.example/?k{ch}=v{ch}");
+                let mut parsed = url::Url::parse(&sample).expect("fast query byte must parse");
+                let pairs: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                parsed.query_pairs_mut().clear().extend_pairs(pairs);
+                assert_eq!(
+                    parsed.as_str(),
+                    sample.as_str(),
+                    "fast query byte {b:#04x} ({ch:?}) was altered by form_urlencoded"
+                );
+            }
+        }
+        // Exhaustively verify SWAR credential trigger scanner matches scalar scan on every byte.
+        for b in 0u8..=255u8 {
+            let expected = b == b':' || b == b'=' || b == b'b' || b == b'B';
+            for pad in 0usize..=10 {
+                let mut buf = vec![b'z'; pad];
+                buf.push(b);
+                buf.extend_from_slice(b"zzzz");
+                let expected_idx = expected.then_some(pad);
+                assert_eq!(
+                    super::next_credential_trigger(&buf, 0),
+                    expected_idx,
+                    "SWAR credential trigger mismatch on byte {b:#04x} at pad {pad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_ascii_url_and_swar_credential_edge_cases_match_reference_byte_for_byte() {
+        const EDGE_CASES: &[&str] = &[
+            // Standard fast-path URLs (ports, default ports, IPv4, localhost, userinfo, queries, fragments)
+            "http://127.0.0.1:8787/v1/compile",
+            "http://127.0.0.1:80/v2/secret_default_port",
+            "https://rpc.example.com:443/v2/secret_default_https?api_key=leak1&chain=base#frag",
+            "ws://localhost:8545/v2/ws_key",
+            "wss://ws.example.com:443/v3/wss_key?token=abc=def&mode=fast#top",
+            "https://user:pass@rpc.example.com/v2/k1?api_key=q1&chain=base#f",
+            "https://a:b:c@rpc.example.com/v2/k1b",
+            "https://:a:b@rpc.example.com/v2/k1c",
+            "https://user@rpc.example.com/v2/k2",
+            "https://user:@rpc.example.com/v2/k2b",
+            "https://:pass@rpc.example.com/v2/k3",
+            "https://:@rpc.example.com/v2/k4",
+            "https://::@rpc.example.com/v2/k5",
+            "https://0x1.example.com/v2/k6",
+            "https://rpc.example.com//v2/double_slash_secret",
+            "https://rpc.example.com/v2/k7?foo=a=b&api_key=c=d",
+            "https://:80/v2/empty_host_with_port",
+            "https://rpc.example.com",
+            "https://rpc.example.com?api_key=q1&chain=base",
+            "https://rpc.example.com#frag_only",
+            "https://rpc.example.com:0/v2/zero_port_key",
+            // Tricky WHATWG URL edge cases that MUST fall back cleanly and match reference
+            "https://@rpc.example.com/v2/empty_userinfo_key",
+            "https://a@b@rpc.example.com/v2/double_at_key",
+            "https://RPC.EXAMPLE.COM/v2/uppercase_host_key",
+            "HTTPS://rpc.example.com/v2/uppercase_scheme_key",
+            "https://rpc.example.com:/v2/empty_port_key",
+            "https://rpc.example.com:0443/v2/leading_zero_port_key",
+            "https://rpc.example.com:08545/v2/leading_zero_custom_port_key",
+            "https://rpc.example.com:99999/v2/overflow_port_key",
+            "https://127.0.0.01/v2/octal_ipv4_key",
+            "https://127.1/v2/short_ipv4_key",
+            "https://0x7f.0.0.1/v2/hex_ipv4_key",
+            "https://2130706433/v2/decimal_ipv4_key",
+            "https://foo.123/v2/numeric_tld_key",
+            "https://foo.0x1/v2/hex_tld_key",
+            "https://xn--bcher-kva.example/v2/punycode_key",
+            "https://xn--invalid---/v2/bad_punycode_key",
+            "https://rpc.example.com./v2/trailing_dot_host_key",
+            "https://.rpc.example.com/v2/leading_dot_host_key",
+            "https://rpc..example.com/v2/double_dot_host_key",
+            "https://-rpc.example.com/v2/leading_hyphen_key",
+            "https://rpc.example.com/v2/secret/..",
+            "https://rpc.example.com/v2/..",
+            "https://rpc.example.com/v2/./secret",
+            "https://rpc.example.com/v2/%2e%2e/secret",
+            "https://rpc.example.com/v2/secret?flag&chain=base",
+            "https://rpc.example.com/v2/secret?a=1&&b=2",
+            "https://rpc.example.com/v2/secret?chain=a+b&k=v~1",
+            "https://rpc.example.com/v2/secret?",
+            "https://rpc.example.com\\v2\\backslash_key",
+            // Tricky SWAR credential trigger edge cases (`:`, `=`, `b`/`B`, compact authorization)
+            "AuthorizationBearer compact_no_space_secret",
+            "AuthorizationBasic compact_basic_secret",
+            "my_AuthorizationBearer keep_boundary_ok",
+            "Authorization\"Bearer quoted_auth_secret",
+            "Authorization\"  Bearer quoted_spaced_secret",
+            "Authorization\" : \"Bearer json_spaced_secret\"",
+            "Authorization: \nBearer newline_after_colon_secret",
+            "Authorization: \"\" Bearer empty_quoted_then_bearer",
+            "Authorization \"Bearer\": \"not_scheme_key\"",
+            "token=a\" : x token=\"v1\"secret=v2",
+            "token\"\" : not_a_match token' : single_quoted_key_secret",
+            "secret=val1=val2 bearer=foo:bar basic:baz=qux",
+            "x-hpm-session:s1 access_token=s2 refresh_token=s3 session_token=s4 auth_token=s5",
+            "private_key:p1 secret_key:p2 x-api-key:p3 priv_key:p4 api_key:p5 apikey:p6",
+            "mnemonic:m1 passphrase:e1 password:d1 secret:t1 token:n1",
+        ];
+
+        for &case in EDGE_CASES {
+            assert_eq!(
+                redact_secrets(case),
+                reference_redactor::redact_secrets(case),
+                "fast URL / SWAR credential edge-case parity mismatch on `{case}`"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_ascii_url_fastpath_hit_and_fallback_contract() {
+        // Verify standard ASCII URLs take the zero-alloc fast path while WHATWG edge cases
+        // cleanly fall back (`false`) leaving `out` unchanged.
+        for fast_url in [
+            "http://127.0.0.1:8787/v1/compile",
+            "https://rpc.example.com/v2/secret_key_0",
+            "https://user:pw@rpc.example.com:8545/v2/k1?api_key=q1&chain=base#frag",
+            "wss://localhost:8545/v3/tok_99?chain=mainnet",
+        ] {
+            let mut probe = String::from("prefix:");
+            assert!(
+                super::try_write_fast_ascii_url_token(fast_url, "", &mut probe),
+                "expected fast ASCII URL path for `{fast_url}`"
+            );
+            assert_eq!(
+                probe,
+                format!("prefix:{}", super::scrub_embedded_urls_cow(fast_url))
+            );
+            assert_eq!(
+                redact_secrets(fast_url),
+                reference_redactor::redact_secrets(fast_url)
+            );
+        }
+        for fallback_url in [
+            "https://:@rpc.example.com/v2/k4",
+            "https://@rpc.example.com/v2/k",
+            "https://RPC.EXAMPLE.COM/v2/k",
+            "https://rpc.example.com:0443/v2/k",
+            "https://127.0.0.01/v2/k",
+            "https://foo.0x1/v2/k",
+            "https://xn--bcher-kva.example/v2/k",
+            "https://rpc.example.com/v2/secret/..",
+            "https://rpc.example.com/v2/k?flag&chain=base",
+            "https://[2001:db8::1]:8545/v2/k",
+        ] {
+            let mut probe = String::from("keep:");
+            assert!(
+                !super::try_write_fast_ascii_url_token(fallback_url, "", &mut probe),
+                "expected fallback for `{fallback_url}`"
+            );
+            assert_eq!(
+                probe, "keep:",
+                "failed fast-path probe must truncate `out` cleanly for `{fallback_url}`"
+            );
+        }
+    }
+
+    #[test]
+    fn differential_parity_matches_reference_across_urls_credentials_utf8_and_edge_cases() {
+        const CORPUS: &[&str] = &[
+            // Clean strings & degenerate `://` sequences
+            "",
+            "a",
+            "workspace \"prod\" position \"eth_usdc\" failed invariant check: target health factor 1.85 below floor 2.00 on chain base block 29481022.",
+            "://bare_separator",
+            "123://numeric_scheme_ignored",
+            "foo_bar://underscore_scheme_ignored",
+            "123://prefix https://u:pw@rpc.example/v2/secret_after_invalid",
+            "trailing http://",
+            "https://http://user:pw@b.example/v2/nested_malformed",
+            "https://[unclosed_ipv6/v2/secret",
+            // Known & mixed-case URL schemes + concatenated lists
+            "HTTP://USER:PASS@RPC.EXAMPLE.COM/V2/MyKey_01",
+            "wss://u:p@ws.example/v3/ws_key,POSTGRESQL://admin:s3cr3t@db.local:5432/prod;redis://:pw@cache.local:6379/0",
+            "amqp://u:p@mq.local,amqps://u:p@mq.local;ftp://u:p@f.local,ftps://u:p@f.local",
+            "grpc://u:p@g.local,grpcs://u:p@g.local;mongodb://u:p@m.local,mysql://u:p@m.local",
+            "sqlite://u:p@s.local,rpc://u:p@r.local;rediss://u:p@r.local,ws://u:p@w.local",
+            "https://a.example/v1/mainnet,custom://u:p@c.example/v2/not_split",
+            // Path key prefixes, chained prefixes, and safe routes (mixed case)
+            "https://rpc.example/v1/v2/chained_secret/ws",
+            "https://rpc.example/V1/MAINNET https://rpc.example/API-KEY/Secret123 https://rpc.example/Token/Tok999",
+            "https://rpc.example/v2/ https://rpc.example/v1/OPENAPI.JSON https://rpc.example/v1/HeAlThZ",
+            "https://rpc.example/key/k1 https://rpc.example/rpc/r1 https://rpc.example/apikey/a1",
+            // Nested parens, quotes, brackets, prose punctuation
+            "(https://[2001:db8::1]:8545/v2/k(1))",
+            "(https://a.example/v2/a)b(c))",
+            "((https://a.example/v2/k(1)(2)),);",
+            "https://a.example/v2/k(1,);\"",
+            "https://a.example/v2/k(1,",
+            "'https://a.example/v2/k(1)'",
+            "'https://a.example/v2/k(1),);'",
+            "https://a.example/v2/abc'def'",
+            "[https://[2001:db8::1]:8545/v2/sec]",
+            "[https://a.example/v1/mainnet?next=https://[2001:db8::1]:8545/v2/sec]",
+            "https://a.example/v2/sec]]",
+            "https://[2001:db8::1]]",
+            // Query pairs & fragments & depth-limit recursion
+            "https://a.example/v1/mainnet?",
+            "https://a.example/v1/mainnet?flag&chain=base&API_KEY=k1&MyToken=t2&sEcReT=s3&PassWord=p4&xAuth=a5&SessionId=s6&BearerVal=b7",
+            "https://a.example/v1/mainnet?api_key://u:p@b.example/v2/k=val&foo,https://u:p@b.example/v2/k2=1",
+            "https://a.example/v1/mainnet?next=https%3A%2F%2Fu%3Apw%40b.example%2Fv2%2Fsec#frag_secret",
+            "https://a.example/v1/mainnet?a=https://b.example/v1/mainnet?b=https://c.example/v1/mainnet?c=https://d.example/v1/mainnet?d=https://e.example/v2/deep_secret",
+            "https://a.example/v2/https://u:pw@b.example/v2/inner_secret",
+            // All 19 credential patterns, mixed-case, compact, JSON, boundary & quoted escapes
+            "BEARER eyJhbGciOiJIUzI1NiJ9.payload.sig; basic dXNlcjpwYXNz",
+            "Bearer:compact_tok1,Bearer=compact_tok2,Basic:compact_b1,Basic=compact_b2",
+            "Bearer",
+            "Authorization: Bearer",
+            "Authorization: Bearer jwt_tok_1; AUTHORIZATION: BASIC dXNlcjpwYXNz; Authorization: Token t_99; Authorization: ApiKey ak_77",
+            "Authorization Bearer space_jwt_1; Authorization Basic space_basic_2",
+            "Authorization:BearerCompact1,Authorization=BearerCompact2",
+            r#"{"Authorization": "Bearer eyJ.jwt.sig", "X-Api-Key": "ak_json_1", "X-HPM-Session": "sess_1"}"#,
+            "access_token=at1 refresh_token=rt2 session_token=st3 auth_token=aut4",
+            "PRIVATE_KEY=0xdeadbeef PRIV_KEY=0xcafe SECRET_KEY=sk_1 secret=s_2 passphrase='p word'",
+            "mnemonic=\"abandon abandon abandon\" password=\"p\\\"q\\\\r\" apikey=ak1 api_key=ak2 token=t3",
+            "token=\"v1\"token=\"v2\" secret='a'secret='b'",
+            "token=\"unterminated secret value",
+            "my_token=keep_1 x-token=keep_2 1token=keep_3 (token=redact_1)",
+            "secret_key=sk_redact secret=s_redact",
+            "token=v1\x0Bafter_vtab token=v2\tafter_tab",
+            // Non-ASCII UTF-8 boundaries around URLs, parens, quotes, and credentials
+            "café https://u:pw@rpc.example/v2/clé_secrète\u{00A0}suite",
+            "日本語https://rpc.example/v2/秘密))、トークン",
+            "étoken=utf8_secret_1 €Bearer utf8_jwt_2 🚀X-Api-Key:utf8_key_3",
+            "token=\"\\é\"secret=after_utf8_escape",
+            "password=秘密\u{2003}trailing_ok",
+            "https://rpc.example/v2/🚀(α))€",
+        ];
+
+        for &case in CORPUS {
+            assert_eq!(
+                redact_secrets(case),
+                reference_redactor::redact_secrets(case),
+                "byte-for-byte parity mismatch on input `{case}`"
+            );
+        }
+    }
+
+    #[test]
+    fn differential_parity_matches_reference_on_all_safe_routes_and_clean_dto_in_place() {
+        for safe in [
+            "mainnet",
+            "base",
+            "optimism",
+            "arbitrum",
+            "eth",
+            "compile",
+            "plan",
+            "simulate",
+            "execute",
+            "analyze",
+            "positions",
+            "protocols",
+            "sagas",
+            "events",
+            "ws",
+            "diff",
+            "review",
+            "openapi.json",
+            "healthz",
+            "readyz",
+            "metrics",
+        ] {
+            for candidate in [
+                format!("https://rpc.example/v1/{safe}"),
+                format!("https://rpc.example/v2/{}", safe.to_ascii_uppercase()),
+            ] {
+                assert_eq!(
+                    redact_secrets(candidate.as_str()),
+                    reference_redactor::redact_secrets(candidate.as_str()),
+                    "safe-route parity mismatch on `{candidate}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_stress_1000_urls_and_2000_parens_match_reference_byte_for_byte() {
+        let mut space_urls = String::with_capacity(48_000);
+        let mut comma_urls = String::with_capacity(48_000);
+        let mut semi_urls = String::with_capacity(48_000);
+        for i in 0..1_000usize {
+            if i > 0 {
+                space_urls.push(' ');
+                comma_urls.push(',');
+                semi_urls.push(';');
+            }
+            let entry = format!("https://rpc{i}.example.com/v2/secret_key_{i}");
+            space_urls.push_str(entry.as_str());
+            comma_urls.push_str(entry.as_str());
+            semi_urls.push_str(entry.as_str());
+        }
+
+        let parens_plain = format!("https://rpc.example.com/v2/secret_val{}", ")".repeat(2_000));
+        let parens_nested = format!("(https://rpc.example.com/v2/a)b(c){}", ")".repeat(2_000));
+        let cases: [(&str, &str, &[&str]); 5] = [
+            (
+                "1000 space-separated URLs",
+                space_urls.as_str(),
+                &["secret_key_"],
+            ),
+            (
+                "1000 comma-separated URLs",
+                comma_urls.as_str(),
+                &["secret_key_"],
+            ),
+            (
+                "1000 semicolon-separated URLs",
+                semi_urls.as_str(),
+                &["secret_key_"],
+            ),
+            (
+                "2000 trailing parens",
+                parens_plain.as_str(),
+                &["secret_val"],
+            ),
+            (
+                "2000 trailing parens with inner balanced group",
+                parens_nested.as_str(),
+                &["secret_val", "a)b(c)"],
+            ),
+        ];
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .iter()
+                .map(|&(label, input, forbidden)| {
+                    scope.spawn(move || {
+                        let actual = redact_secrets(input);
+                        let expected = reference_redactor::redact_secrets(input);
+                        assert_eq!(actual, expected, "parity mismatch on {label}");
+                        for needle in forbidden {
+                            assert!(
+                                !actual.contains(needle),
+                                "secret `{needle}` leaked in {label}"
+                            );
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("stress parity worker panicked");
+            }
+        });
+    }
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        const fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            let idx = usize::try_from(self.next_u64() % u64::try_from(items.len()).unwrap_or(1))
+                .unwrap_or(0);
+            items
+                .get(idx)
+                .or_else(|| items.first())
+                .expect("non-empty fuzz vocabulary")
+        }
+
+        fn mutate_ascii_case(&mut self, s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                if ch.is_ascii_alphabetic() && (self.next_u64() & 1) == 1 {
+                    if ch.is_ascii_lowercase() {
+                        out.push(ch.to_ascii_uppercase());
+                    } else {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+
+        fn pick_cased(&mut self, items: &[&str]) -> String {
+            let raw = *self.pick(items);
+            self.mutate_ascii_case(raw)
+        }
+    }
+
+    const FUZZ_KEYS: &[&str] = &[
+        "Authorization",
+        "Bearer",
+        "Basic",
+        "X-Api-Key",
+        "X-HPM-Session",
+        "access_token",
+        "refresh_token",
+        "session_token",
+        "auth_token",
+        "private_key",
+        "priv_key",
+        "secret_key",
+        "secret",
+        "passphrase",
+        "password",
+        "mnemonic",
+        "api_key",
+        "apikey",
+        "token",
+        "my_token",
+        "x-token",
+        "1secret",
+        "chain",
+    ];
+    const FUZZ_SEPS: &[&str] = &[
+        ":", "=", ": ", " = ", "\": \"", "\":\"", "': '", " ", "\t", " Bearer ", " Basic ",
+        " Token ", " ApiKey ", ":Bearer ", ":Basic ", "=Bearer ", "\" : \"", "Bearer ", "Basic ",
+    ];
+    const FUZZ_VALS: &[&str] = &[
+        "sec_val_99",
+        "\"quoted secret \\\"inner\\\" \\\\tail\"",
+        "'single quoted \\'inner\\' tail'",
+        "\"unterminated_quote_secret",
+        "'unterminated_single_secret",
+        "\"\\é\"secret=adjacent_after_utf8",
+        "Bearer",
+        "Basic",
+        "Token",
+        "ApiKey",
+        "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+        "秘密トークン",
+        "clé_secrète",
+        "",
+        ",",
+        ";",
+        ")",
+    ];
+    const FUZZ_SCHEMES: &[&str] = &[
+        "http",
+        "https",
+        "ws",
+        "wss",
+        "postgres",
+        "postgresql",
+        "redis",
+        "rediss",
+        "amqp",
+        "amqps",
+        "ftp",
+        "ftps",
+        "grpc",
+        "grpcs",
+        "mongodb",
+        "mysql",
+        "sqlite",
+        "rpc",
+        "custom",
+        "123bad",
+    ];
+    const FUZZ_DELIMS: &[&str] = &[
+        " ",
+        "\t",
+        "\n",
+        "\x0B",
+        "\x0C",
+        ",",
+        ";",
+        "(",
+        ")",
+        "((",
+        "))",
+        "[",
+        "]",
+        "\"",
+        "'",
+        "{",
+        "}",
+        "&",
+        "?",
+        "#",
+        "é",
+        "€",
+        "🚀",
+        "日本語",
+        "\u{00A0}",
+        "\u{2003}",
+        "",
+    ];
+    const FUZZ_URL_TAILS: &[&str] = &[
+        "user:pw_url@rpc.example/v2/key_url_1?api_key=qsec1&chain=base#frag_sec",
+        "[2001:db8::1]:8545/v2/k(1)sec))",
+        "a.example/v1/mainnet?next=https://u:p_nest@b.example/v2/nest_sec",
+        "a.example/v2/https://u:p_path@b.example/v3/path_sec",
+        "a.example/v1/mainnet?foo,https://u:p_k@b.example/v2/k_sec=1",
+        "a.example/v2/a)b(c)))",
+        "a.example/v2/abc'def'",
+        "a.example/v2/k(1,);\"",
+        "a.example/v1/mainnet?token=https://secret-host/s_val&x=1",
+        "a.example/v1/v2/chained_key/ws",
+        "http://u:p_mal@b.example/v2/mal_sec",
+        "[2001:db8::1]]",
+        "rpc.example/v2/🚀(α))€",
+        "rpc.example/v1/compile",
+        "rpc.example/v2/key;semi,comma?MyPass=p1&xAuth=a2&SessionId=s3&BearerTok=b4",
+        "",
+    ];
+    const FUZZ_PUNCT: &[u8] = b"(),;'\"[]?#:/.a";
+    const FUZZ_EDGE_CHARS: &[char] = &['(', ')', ',', ';', '\'', '"', ']', 'a', 'é'];
+
+    fn generate_adversarial_sample(rng: &mut FuzzRng, pk_lo: &str, pk_hi: &str) -> String {
+        let parts = usize::try_from(1 + (rng.next_u64() % 7)).unwrap_or(1);
+        let mut s = String::with_capacity(256);
+        for _ in 0..parts {
+            s.push_str(rng.pick(FUZZ_DELIMS));
+            match rng.next_u64() % 6 {
+                0 => {
+                    let key = rng.pick_cased(FUZZ_KEYS);
+                    let sep = rng.pick_cased(FUZZ_SEPS);
+                    let val = if rng.next_u64().is_multiple_of(7) {
+                        if (rng.next_u64() & 1) == 0 {
+                            pk_lo
+                        } else {
+                            pk_hi
+                        }
+                    } else {
+                        rng.pick(FUZZ_VALS)
+                    };
+                    s.push_str(&key);
+                    s.push_str(&sep);
+                    s.push_str(val);
+                }
+                1 => {
+                    let scheme = rng.pick_cased(FUZZ_SCHEMES);
+                    s.push_str(&scheme);
+                    s.push_str("://");
+                    s.push_str(rng.pick(FUZZ_URL_TAILS));
+                }
+                2 => {
+                    let k1 = rng.pick_cased(FUZZ_KEYS);
+                    let k2 = rng.pick_cased(FUZZ_KEYS);
+                    let v1 = *rng.pick(FUZZ_VALS);
+                    s.push_str(r#"{"nested":{""#);
+                    s.push_str(&k1);
+                    s.push_str(r#"":"#);
+                    if v1.starts_with('"') {
+                        s.push_str(v1);
+                    } else {
+                        s.push('"');
+                        s.push_str(v1);
+                        s.push('"');
+                    }
+                    s.push_str(r#",""#);
+                    s.push_str(&k2);
+                    s.push_str(r#"":""#);
+                    s.push_str(pk_lo);
+                    s.push_str(r#""}}"#);
+                }
+                3 => {
+                    let k1 = rng.pick_cased(FUZZ_KEYS);
+                    let k2 = rng.pick_cased(FUZZ_KEYS);
+                    s.push_str(&k1);
+                    s.push_str("=\"v1\"");
+                    s.push_str(&k2);
+                    s.push_str("='v2'");
+                }
+                4 => {
+                    s.push_str("https://a.example/v2/");
+                    let len = usize::try_from(1 + (rng.next_u64() % 18)).unwrap_or(1);
+                    for _ in 0..len {
+                        s.push(char::from(*rng.pick(FUZZ_PUNCT)));
+                    }
+                }
+                _ => {
+                    s.push_str("?api_key=qk1&");
+                    let qk = rng.pick_cased(FUZZ_KEYS);
+                    s.push_str(&qk);
+                    s.push('=');
+                    s.push_str(pk_lo);
+                    s.push_str("&next=https://u:p@h.example/v2/qnest");
+                }
+            }
+            s.push_str(rng.pick(FUZZ_DELIMS));
+        }
+        s
+    }
+
+    #[test]
+    fn differential_fuzz_5000_adversarial_and_64kib_inputs_match_reference_byte_for_byte() {
+        use std::fmt::Write as _;
+
+        let pk_lo = format!("0x{}", "a1b2c3d4e5f60718".repeat(4));
+        let pk_hi = format!("0X{}", "A1B2C3D4E5F60718".repeat(4));
+        let mut rng = FuzzRng(0x5eed_cafe_9400_0001);
+
+        // 1. 4,000 randomized adversarial combinations of URLs, credentials, nested JSON,
+        //    query strings, 0x 64-hex private keys, mixed case, escapes, parens, and UTF-8.
+        for case_idx in 0..4_000usize {
+            let s = generate_adversarial_sample(&mut rng, &pk_lo, &pk_hi);
+            assert_eq!(
+                redact_secrets(s.as_str()),
+                reference_redactor::redact_secrets(s.as_str()),
+                "adversarial fuzz parity mismatch at case #{case_idx} on input `{s:?}`"
+            );
+        }
+
+        // 2. 1,000 targeted parenthesis/punctuation exhaustion inputs around URLs.
+        for case_idx in 0..1_000usize {
+            let quoted = (case_idx & 1) == 1;
+            let mut s = String::with_capacity(64);
+            if quoted {
+                s.push('\'');
+            }
+            s.push_str("https://rpc.example/v2/");
+            let n = usize::try_from(1 + (rng.next_u64() % 14)).unwrap_or(1);
+            for _ in 0..n {
+                s.push(*rng.pick(FUZZ_EDGE_CHARS));
+            }
+            if quoted {
+                s.push('\'');
+            }
+            assert_eq!(
+                redact_secrets(s.as_str()),
+                reference_redactor::redact_secrets(s.as_str()),
+                "URL punctuation parity mismatch at case #{case_idx} on input `{s:?}`"
+            );
+        }
+
+        // 3. Huge 64 KiB+ adversarial payload combining every secret shape + UTF-8 + 0x 64-hex keys.
+        let mut huge = String::with_capacity(72 * 1024);
+        let mut block_idx = 0usize;
+        while huge.len() < 66 * 1024 {
+            let _ = writeln!(
+                huge,
+                concat!(
+                    "{{\"idx\":{i},\"Authorization\":\"Bearer jwt_huge_{i}\",",
+                    "\"X-Api-Key\":\"xak_huge_{i}\",\"private_key\":\"{pk}\"}} ",
+                    "https://user{i}:pw_huge_{i}@rpc{i}.example.com/v2/key_huge_{i}?token=qtok_huge_{i}&chain=base ",
+                    "(https://[2001:db8::1]:8545/v2/k({i})sec_{i}), ",
+                    "café X-HPM-Session:sess_huge_{i} 🚀 password=\"p\\\"q\\\\{i}\""
+                ),
+                i = block_idx,
+                pk = pk_lo,
+            );
+            block_idx = block_idx.saturating_add(1);
+        }
+        assert!(huge.len() >= 64 * 1024);
+        let actual_huge = redact_secrets(huge.as_str());
+        assert_eq!(
+            actual_huge,
+            reference_redactor::redact_secrets(huge.as_str()),
+            "64 KiB+ adversarial payload diverged from reference redactor"
+        );
+        for leaked in [
+            "jwt_huge_",
+            "xak_huge_",
+            pk_lo.as_str(),
+            "pw_huge_",
+            "key_huge_",
+            "qtok_huge_",
+            "sess_huge_",
+        ] {
+            assert!(
+                !actual_huge.contains(leaked),
+                "64 KiB+ payload leaked `{leaked}`"
+            );
         }
     }
 }

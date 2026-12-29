@@ -2241,14 +2241,298 @@ pub(super) static NAMED: [(&str, &str); 2231] = [
     ("zwnj;", "\u{200c}"),
 ];
 
+/// Number of legacy semicolon-less named character references in [`NAMED`].
+const LEGACY_COUNT: usize = 106;
+
+/// Maps an ASCII letter (`A..=Z` -> `0..26`, `a..=z` -> `26..52`) to its first-letter bucket.
+fn first_letter_bucket(byte: u8) -> Option<usize> {
+    match byte {
+        b'A'..=b'Z' => Some(usize::from(byte.saturating_sub(b'A'))),
+        b'a'..=b'z' => Some(usize::from(byte.saturating_sub(b'a')).saturating_add(26)),
+        _ => None,
+    }
+}
+
+fn len_bit_u64(len: usize) -> u64 {
+    u32::try_from(len)
+        .ok()
+        .and_then(|shift| 1u64.checked_shl(shift))
+        .unwrap_or(0)
+}
+
+fn len_bit_u16(len: usize) -> u16 {
+    u32::try_from(len)
+        .ok()
+        .and_then(|shift| 1u16.checked_shl(shift))
+        .unwrap_or(0)
+}
+
+/// First-letter bucket index and per-bucket length bitmasks derived once from [`NAMED`].
+struct EntityIndex {
+    named_offsets: [u16; 53],
+    semi_len_mask: [u64; 52],
+    legacy: [(&'static str, &'static str); LEGACY_COUNT],
+    legacy_offsets: [u8; 53],
+    legacy_len_mask: [u16; 52],
+    legacy_max_len: usize,
+}
+
+impl EntityIndex {
+    fn build() -> Self {
+        let mut named_counts = [0u16; 52];
+        let mut semi_len_mask = [0u64; 52];
+        let mut legacy = [("", ""); LEGACY_COUNT];
+        let mut legacy_counts = [0u8; 52];
+        let mut legacy_len_mask = [0u16; 52];
+        let mut legacy_len = 0usize;
+        let mut legacy_max_len = 0usize;
+
+        for &(entry, characters) in &NAMED {
+            let bytes = entry.as_bytes();
+            let Some(bucket) = bytes.first().copied().and_then(first_letter_bucket) else {
+                continue;
+            };
+            if let Some(count) = named_counts.get_mut(bucket) {
+                *count = count.saturating_add(1);
+            }
+            if bytes.last() == Some(&b';') {
+                if let Some(mask) = semi_len_mask.get_mut(bucket) {
+                    *mask |= len_bit_u64(bytes.len());
+                }
+            } else {
+                if let Some(slot) = legacy.get_mut(legacy_len) {
+                    *slot = (entry, characters);
+                    legacy_len = legacy_len.saturating_add(1);
+                }
+                if let Some(count) = legacy_counts.get_mut(bucket) {
+                    *count = count.saturating_add(1);
+                }
+                if let Some(mask) = legacy_len_mask.get_mut(bucket) {
+                    *mask |= len_bit_u16(bytes.len());
+                }
+                legacy_max_len = legacy_max_len.max(bytes.len());
+            }
+        }
+
+        let mut named_offsets = [0u16; 53];
+        let mut named_acc = 0u16;
+        let mut legacy_offsets = [0u8; 53];
+        let mut legacy_acc = 0u8;
+        for bucket in 0..52 {
+            named_acc = named_acc.saturating_add(named_counts.get(bucket).copied().unwrap_or(0));
+            if let Some(slot) = named_offsets.get_mut(bucket.saturating_add(1)) {
+                *slot = named_acc;
+            }
+            legacy_acc = legacy_acc.saturating_add(legacy_counts.get(bucket).copied().unwrap_or(0));
+            if let Some(slot) = legacy_offsets.get_mut(bucket.saturating_add(1)) {
+                *slot = legacy_acc;
+            }
+        }
+
+        Self {
+            named_offsets,
+            semi_len_mask,
+            legacy,
+            legacy_offsets,
+            legacy_len_mask,
+            legacy_max_len,
+        }
+    }
+}
+
+static ENTITY_INDEX: std::sync::LazyLock<EntityIndex> =
+    std::sync::LazyLock::new(EntityIndex::build);
+
 /// The characters the named reference `name` (with or without its `;`) stands for.
 pub(super) fn lookup(name: &[u8]) -> Option<&'static str> {
-    NAMED
+    let len = name.len();
+    if !(2..=LONGEST).contains(&len) {
+        return None;
+    }
+
+    if name.last() == Some(&b';') {
+        match name {
+            b"lt;" => return Some("<"),
+            b"gt;" => return Some(">"),
+            b"amp;" => return Some("&"),
+            b"quot;" => return Some("\""),
+            b"apos;" => return Some("'"),
+            b"nbsp;" => return Some("\u{a0}"),
+            _ => {}
+        }
+        let bucket = first_letter_bucket(*name.first()?)?;
+        let idx = &*ENTITY_INDEX;
+        if (idx.semi_len_mask.get(bucket).copied().unwrap_or(0) & len_bit_u64(len)) == 0 {
+            return None;
+        }
+        let start = usize::from(idx.named_offsets.get(bucket).copied().unwrap_or(0));
+        let end = usize::from(
+            idx.named_offsets
+                .get(bucket.saturating_add(1))
+                .copied()
+                .unwrap_or(0),
+        );
+        let slice = NAMED.get(start..end)?;
+        let pos = slice
+            .binary_search_by(|(entry, _)| entry.as_bytes().cmp(name))
+            .ok()?;
+        return slice.get(pos).map(|(_, characters)| *characters);
+    }
+
+    let idx = &*ENTITY_INDEX;
+    if len > idx.legacy_max_len {
+        return None;
+    }
+    let bucket = first_letter_bucket(*name.first()?)?;
+    if (idx.legacy_len_mask.get(bucket).copied().unwrap_or(0) & len_bit_u16(len)) == 0 {
+        return None;
+    }
+    let start = usize::from(idx.legacy_offsets.get(bucket).copied().unwrap_or(0));
+    let end = usize::from(
+        idx.legacy_offsets
+            .get(bucket.saturating_add(1))
+            .copied()
+            .unwrap_or(0),
+    );
+    let slice = idx.legacy.get(start..end)?;
+    let pos = slice
         .binary_search_by(|(entry, _)| entry.as_bytes().cmp(name))
-        .ok()
-        .and_then(|index| NAMED.get(index))
-        .map(|(_, characters)| *characters)
+        .ok()?;
+    slice.get(pos).map(|(_, characters)| *characters)
 }
 
 /// The longest name in [`NAMED`], `;` included.
 pub(super) const LONGEST: usize = 32;
+
+#[cfg(test)]
+mod tests {
+    use super::{ENTITY_INDEX, LEGACY_COUNT, NAMED, lookup};
+
+    fn reference_lookup(name: &[u8]) -> Option<&'static str> {
+        NAMED
+            .binary_search_by(|(entry, _)| entry.as_bytes().cmp(name))
+            .ok()
+            .and_then(|index| NAMED.get(index))
+            .map(|(_, characters)| *characters)
+    }
+
+    #[test]
+    fn bucket_index_covers_every_named_and_legacy_entry() {
+        let idx = &*ENTITY_INDEX;
+        assert_eq!(
+            usize::from(idx.named_offsets.last().copied().unwrap_or(0)),
+            NAMED.len(),
+            "first-letter buckets must account for all 2,231 NAMED entries"
+        );
+        assert_eq!(
+            usize::from(idx.legacy_offsets.last().copied().unwrap_or(0)),
+            LEGACY_COUNT,
+            "legacy buckets must account for all 106 semicolon-less entries"
+        );
+        assert!(
+            idx.legacy.windows(2).all(|pair| match pair {
+                [(a, _), (b, _)] => a < b,
+                _ => false,
+            }),
+            "legacy table must remain strictly sorted"
+        );
+    }
+
+    #[test]
+    fn exhaustive_parity_across_all_named_entries_prefixes_and_mutations() {
+        for &(entry, expected) in &NAMED {
+            let bytes = entry.as_bytes();
+            assert_eq!(
+                lookup(bytes),
+                Some(expected),
+                "exact match failed for {entry}"
+            );
+            assert_eq!(
+                lookup(bytes),
+                reference_lookup(bytes),
+                "reference mismatch for {entry}"
+            );
+            for prefix_len in 0..bytes.len() {
+                let prefix = bytes.get(..prefix_len).unwrap_or_default();
+                assert_eq!(
+                    lookup(prefix),
+                    reference_lookup(prefix),
+                    "prefix mismatch for {entry} at len {prefix_len}"
+                );
+            }
+            let mut with_semi = bytes.to_vec();
+            with_semi.push(b';');
+            assert_eq!(lookup(&with_semi), reference_lookup(&with_semi));
+
+            let mut with_x = bytes.to_vec();
+            with_x.push(b'x');
+            assert_eq!(lookup(&with_x), reference_lookup(&with_x));
+        }
+    }
+
+    #[test]
+    fn boundary_probes_empty_punctuation_and_non_ascii_lead_bytes() {
+        for probe in [
+            &b""[..],
+            b"&",
+            b";",
+            b"&;",
+            b"a",
+            b"A",
+            b"a;",
+            b"lt",
+            b"gt",
+            b"amp",
+            b"quot",
+            b"apos",
+            b"nbsp",
+            b"notit",
+            b"notit;",
+            b"self",
+            b"mut",
+            b"str",
+            b"CounterClockwiseContourIntegral;",
+            b"CounterClockwiseContourIntegral;x",
+            &[0x80, b';'],
+            &[0xff, b'a', b';'],
+            &[0xc2, 0xa0],
+        ] {
+            assert_eq!(
+                lookup(probe),
+                reference_lookup(probe),
+                "boundary probe mismatch for {probe:?}"
+            );
+        }
+
+        for lead in 0u8..=u8::MAX {
+            let one = [lead];
+            assert_eq!(lookup(&one), reference_lookup(&one));
+            let two_semi = [lead, b';'];
+            assert_eq!(lookup(&two_semi), reference_lookup(&two_semi));
+            let two_t = [lead, b't'];
+            assert_eq!(lookup(&two_t), reference_lookup(&two_t));
+            let three_semi = [lead, b't', b';'];
+            assert_eq!(lookup(&three_semi), reference_lookup(&three_semi));
+        }
+    }
+
+    #[test]
+    fn page_text_parity_on_rustdoc_html_with_named_legacy_and_rust_refs() {
+        let html = br#"<!doctype html><html><body>
+<pre><code>fn demo&lt;'a&gt;(x: &amp;self, y: &amp;mut &amp;str) -&gt; &quot;ok&quot; &apos;a&apos;</code></pre>
+<p>&nbsp;&copy;&copy &notit &notit; &CounterClockwiseContourIntegral; &self &mut &; & &unknown_entity;</p>
+<a title="x&amp=1 y&copy=2 z&copy;3 w&notit;" href="?a=1&copy=2">link</a>
+</body></html>"#;
+        let page = crate::html_text::page_text(html);
+        let visible = String::from_utf8_lossy(&page.visible);
+        assert!(visible.contains("fn demo<'a>(x: &self, y: &mut &str) -> \"ok\" 'a'"));
+        assert!(visible.contains("\u{a9}\u{a9}"));
+        assert!(visible.contains("\u{ac}it \u{ac}it;"));
+        assert!(visible.contains("\u{2233}"));
+        assert!(visible.contains("&self &mut &; & &unknown_entity;"));
+        assert!(page.apart.iter().any(|(_, bytes)| {
+            let s = String::from_utf8_lossy(bytes);
+            s == "x&amp=1 y&copy=2 z\u{a9}3 w&notit;"
+        }));
+    }
+}

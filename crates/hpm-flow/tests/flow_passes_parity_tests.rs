@@ -14,7 +14,8 @@
 //! - Full `FlowPlanner::plan()` BLAKE3 `PlanId` parity across 250-position multi-chain fixtures,
 //!   combined stress graphs, and deterministic pseudo-random multi-pass DAGs.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, B256, U256, address};
 use bytes::Bytes;
@@ -264,76 +265,325 @@ fn ref_custody_key(v: &FlowVertex) -> (Address, &str) {
         .map_or((v.sender, ""), |c| (c.owner, c.scope_tag.as_str()))
 }
 
-fn ref_has_path(out_adj: &[SmallVec<[usize; 4]>], src: usize, dst: usize) -> bool {
-    if src == dst {
-        return true;
-    }
-    let mut visited = vec![false; out_adj.len()];
-    let mut queue = VecDeque::new();
-    if let Some(slot) = visited.get_mut(src) {
-        *slot = true;
-    }
-    queue.push_back(src);
-    while let Some(u) = queue.pop_front() {
-        if let Some(nbrs) = out_adj.get(u) {
-            for &v in nbrs {
-                if v == dst {
-                    return true;
-                }
-                if let Some(vis) = visited.get_mut(v)
-                    && !*vis
-                {
-                    *vis = true;
-                    queue.push_back(v);
-                }
-            }
+fn for_each_set_bit(words: &[u64], mut f: impl FnMut(usize)) {
+    for (w_idx, &word) in words.iter().enumerate() {
+        let mut rem = word;
+        let base = w_idx.saturating_mul(64);
+        while rem != 0 {
+            let tz = usize::try_from(rem.trailing_zeros()).unwrap_or(0);
+            f(base.saturating_add(tz));
+            rem &= rem - 1;
         }
     }
-    false
 }
 
-fn ref_has_path_len_ge_2(out_adj: &[SmallVec<[usize; 4]>], src: usize, dst: usize) -> bool {
-    if src == dst || src >= out_adj.len() || dst >= out_adj.len() {
-        return false;
-    }
-    let mut visited = vec![false; out_adj.len()];
-    let mut queue = VecDeque::new();
-    if let Some(slot) = visited.get_mut(src) {
-        *slot = true;
-    }
-    if let Some(first_hop) = out_adj.get(src) {
-        for &mid in first_hop {
-            if mid == dst {
+/// Independent textbook dual bitset transitive-closure oracle for verifying `hpm-flow` passes.
+///
+/// Maintains both the exact reflexive-transitive reachability matrix `fwd[u][v] <=> u ->* v` and
+/// its transpose `rev[v][u] <=> u ->* v` in flat `u64` words (distinct from production
+/// `hpm-flow`'s `ReachabilityScratch` and incremental level structures). Dual bitsets give O(1)
+/// reachability queries and sparse ancestor/descendant-only updates with zero `O(V)` row scans.
+struct RefReachability {
+    n: usize,
+    words: usize,
+    fwd: Vec<u64>,
+    rev: Vec<u64>,
+    scratch_a: Vec<u64>,
+    scratch_b: Vec<u64>,
+    active_words: Vec<usize>,
+}
+
+impl RefReachability {
+    fn from_dag(n: usize, topo: &[GraphIdx], out_adj: &[SmallVec<[usize; 4]>]) -> Self {
+        let words = n.div_ceil(64).max(1);
+        let mut fwd = vec![0u64; n.saturating_mul(words)];
+        for &node in topo.iter().rev() {
+            let Ok(u) = usize::try_from(node.0) else {
+                continue;
+            };
+            if u >= n {
                 continue;
             }
-            if let Some(vis) = visited.get_mut(mid)
-                && !*vis
+            let u_off = u.saturating_mul(words);
+            if let Some(word) = fwd.get_mut(u_off.saturating_add(u >> 6)) {
+                *word |= 1u64 << (u & 63);
+            }
+            if let Some(nbrs) = out_adj.get(u) {
+                for &v in nbrs {
+                    if v >= n || v == u {
+                        continue;
+                    }
+                    let v_off = v.saturating_mul(words);
+                    for w in 0..words {
+                        let v_word = fwd.get(v_off.saturating_add(w)).copied().unwrap_or(0);
+                        if let Some(dst) = fwd.get_mut(u_off.saturating_add(w)) {
+                            *dst |= v_word;
+                        }
+                    }
+                }
+            }
+        }
+        let mut rev = vec![0u64; n.saturating_mul(words)];
+        for &node in topo {
+            let Ok(u) = usize::try_from(node.0) else {
+                continue;
+            };
+            if u >= n {
+                continue;
+            }
+            let u_off = u.saturating_mul(words);
+            if let Some(word) = rev.get_mut(u_off.saturating_add(u >> 6)) {
+                *word |= 1u64 << (u & 63);
+            }
+            if let Some(nbrs) = out_adj.get(u) {
+                for &v in nbrs {
+                    if v >= n || v == u {
+                        continue;
+                    }
+                    let v_off = v.saturating_mul(words);
+                    for w in 0..words {
+                        let u_word = rev.get(u_off.saturating_add(w)).copied().unwrap_or(0);
+                        if let Some(dst) = rev.get_mut(v_off.saturating_add(w)) {
+                            *dst |= u_word;
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            n,
+            words,
+            fwd,
+            rev,
+            scratch_a: vec![0u64; words],
+            scratch_b: vec![0u64; words],
+            active_words: Vec::with_capacity(words),
+        }
+    }
+
+    #[inline]
+    fn has_path(&self, src: usize, dst: usize) -> bool {
+        if src == dst {
+            return true;
+        }
+        if src >= self.n || dst >= self.n {
+            return false;
+        }
+        let idx = src.saturating_mul(self.words).saturating_add(dst >> 6);
+        self.fwd
+            .get(idx)
+            .is_some_and(|&w| ((w >> (dst & 63)) & 1) != 0)
+    }
+
+    #[inline]
+    fn has_path_len_ge_2(&self, out_adj: &[SmallVec<[usize; 4]>], src: usize, dst: usize) -> bool {
+        if src == dst || src >= self.n || dst >= self.n {
+            return false;
+        }
+        out_adj.get(src).is_some_and(|nbrs| {
+            nbrs.iter()
+                .any(|&mid| mid != dst && mid != src && self.has_path(mid, dst))
+        })
+    }
+
+    fn add_edge(&mut self, src: usize, dst: usize) {
+        if src >= self.n || dst >= self.n || self.has_path(src, dst) {
+            return;
+        }
+        let dst_off = dst.saturating_mul(self.words);
+        let src_off = src.saturating_mul(self.words);
+        if let Some(dst_row) = self.fwd.get(dst_off..dst_off.saturating_add(self.words)) {
+            self.scratch_a.copy_from_slice(dst_row);
+        }
+        if let Some(src_row) = self.rev.get(src_off..src_off.saturating_add(self.words)) {
+            self.scratch_b.copy_from_slice(src_row);
+        }
+        let words = self.words;
+        let fwd = &mut self.fwd;
+        let rev = &mut self.rev;
+        let desc_dst = &self.scratch_a;
+        let anc_src = &self.scratch_b;
+        for_each_set_bit(anc_src, |u| {
+            let off = u.saturating_mul(words);
+            if let Some(row) = fwd.get_mut(off..off.saturating_add(words)) {
+                for (target, &src_w) in row.iter_mut().zip(desc_dst) {
+                    *target |= src_w;
+                }
+            }
+        });
+        for_each_set_bit(desc_dst, |v| {
+            let off = v.saturating_mul(words);
+            if let Some(row) = rev.get_mut(off..off.saturating_add(words)) {
+                for (target, &src_w) in row.iter_mut().zip(anc_src) {
+                    *target |= src_w;
+                }
+            }
+        });
+    }
+
+    fn contract_pair(&mut self, rep: usize, cand: usize) {
+        if rep >= self.n || cand >= self.n || rep == cand {
+            return;
+        }
+        let words = self.words;
+        let r_off = rep.saturating_mul(words);
+        let c_off = cand.saturating_mul(words);
+        for (w, slot) in self.scratch_a.iter_mut().enumerate() {
+            let r_w = self.fwd.get(r_off.saturating_add(w)).copied().unwrap_or(0);
+            let c_w = self.fwd.get(c_off.saturating_add(w)).copied().unwrap_or(0);
+            *slot = r_w | c_w;
+        }
+        for (w, slot) in self.scratch_b.iter_mut().enumerate() {
+            let r_w = self.rev.get(r_off.saturating_add(w)).copied().unwrap_or(0);
+            let c_w = self.rev.get(c_off.saturating_add(w)).copied().unwrap_or(0);
+            *slot = r_w | c_w;
+        }
+        let r_word = rep >> 6;
+        let r_bit = 1u64 << (rep & 63);
+        let c_word = cand >> 6;
+        let c_bit = 1u64 << (cand & 63);
+        if let Some(slot) = self.scratch_a.get_mut(c_word) {
+            *slot &= !c_bit;
+        }
+        if let Some(slot) = self.scratch_a.get_mut(r_word) {
+            *slot |= r_bit;
+        }
+        if let Some(slot) = self.scratch_b.get_mut(c_word) {
+            *slot &= !c_bit;
+        }
+        if let Some(slot) = self.scratch_b.get_mut(r_word) {
+            *slot |= r_bit;
+        }
+        let fwd = &mut self.fwd;
+        let rev = &mut self.rev;
+        let merged_out = &self.scratch_a;
+        let merged_in = &self.scratch_b;
+        for_each_set_bit(merged_in, |u| {
+            let off = u.saturating_mul(words);
+            if let Some(row) = fwd.get_mut(off..off.saturating_add(words)) {
+                for (target, &src_w) in row.iter_mut().zip(merged_out) {
+                    *target |= src_w;
+                }
+                if let Some(slot) = row.get_mut(c_word) {
+                    *slot &= !c_bit;
+                }
+            }
+        });
+        for_each_set_bit(merged_out, |v| {
+            let off = v.saturating_mul(words);
+            if let Some(row) = rev.get_mut(off..off.saturating_add(words)) {
+                for (target, &src_w) in row.iter_mut().zip(merged_in) {
+                    *target |= src_w;
+                }
+                if let Some(slot) = row.get_mut(c_word) {
+                    *slot &= !c_bit;
+                }
+            }
+        });
+        if let Some(row) = fwd.get_mut(c_off..c_off.saturating_add(words)) {
+            row.fill(0);
+            if let Some(slot) = row.get_mut(c_word) {
+                *slot = c_bit;
+            }
+        }
+        if let Some(row) = rev.get_mut(c_off..c_off.saturating_add(words)) {
+            row.fill(0);
+            if let Some(slot) = row.get_mut(c_word) {
+                *slot = c_bit;
+            }
+        }
+    }
+
+    fn is_group_merge_cycle_safe(&mut self, members: &[GraphIdx]) -> bool {
+        self.scratch_a.fill(0);
+        self.active_words.clear();
+        for &m in members {
+            if let Ok(m_i) = usize::try_from(m.0)
+                && m_i < self.n
             {
-                *vis = true;
-                queue.push_back(mid);
-            }
-        }
-    }
-    while let Some(u) = queue.pop_front() {
-        if let Some(nbrs) = out_adj.get(u) {
-            for &v in nbrs {
-                if v == dst {
-                    return true;
-                }
-                if let Some(vis) = visited.get_mut(v)
-                    && !*vis
-                {
-                    *vis = true;
-                    queue.push_back(v);
+                let w_idx = m_i >> 6;
+                if let Some(slot) = self.scratch_a.get_mut(w_idx) {
+                    if *slot == 0 {
+                        self.active_words.push(w_idx);
+                    }
+                    *slot |= 1u64 << (m_i & 63);
                 }
             }
         }
+        for &m in members {
+            let Ok(m_i) = usize::try_from(m.0) else {
+                continue;
+            };
+            if m_i >= self.n {
+                continue;
+            }
+            let m_off = m_i.saturating_mul(self.words);
+            let self_word = m_i >> 6;
+            let self_bit = 1u64 << (m_i & 63);
+            for &w in &self.active_words {
+                let mask_w = self.scratch_a.get(w).copied().unwrap_or(0);
+                let mut overlap =
+                    self.fwd.get(m_off.saturating_add(w)).copied().unwrap_or(0) & mask_w;
+                if w == self_word {
+                    overlap &= !self_bit;
+                }
+                if overlap != 0 {
+                    return false;
+                }
+            }
+        }
+        true
     }
-    false
+
+    fn contract_group(&mut self, members: &[GraphIdx]) {
+        self.scratch_a.fill(0);
+        self.scratch_b.fill(0);
+        let words = self.words;
+        for &m in members {
+            let Ok(m_i) = usize::try_from(m.0) else {
+                continue;
+            };
+            if m_i >= self.n {
+                continue;
+            }
+            let m_off = m_i.saturating_mul(words);
+            if let Some(m_fwd) = self.fwd.get(m_off..m_off.saturating_add(words)) {
+                for (dst, &src) in self.scratch_a.iter_mut().zip(m_fwd) {
+                    *dst |= src;
+                }
+            }
+            if let Some(m_rev) = self.rev.get(m_off..m_off.saturating_add(words)) {
+                for (dst, &src) in self.scratch_b.iter_mut().zip(m_rev) {
+                    *dst |= src;
+                }
+            }
+        }
+        let fwd = &mut self.fwd;
+        let rev = &mut self.rev;
+        let merged_out = &self.scratch_a;
+        let merged_in = &self.scratch_b;
+        for_each_set_bit(merged_in, |u| {
+            let off = u.saturating_mul(words);
+            if let Some(row) = fwd.get_mut(off..off.saturating_add(words)) {
+                for (target, &src_w) in row.iter_mut().zip(merged_out) {
+                    *target |= src_w;
+                }
+            }
+        });
+        for_each_set_bit(merged_out, |v| {
+            let off = v.saturating_mul(words);
+            if let Some(row) = rev.get_mut(off..off.saturating_add(words)) {
+                for (target, &src_w) in row.iter_mut().zip(merged_in) {
+                    *target |= src_w;
+                }
+            }
+        });
+    }
 }
 
 fn ref_can_contract_safely(
     out_adj: &[SmallVec<[usize; 4]>],
+    reach: &RefReachability,
     rep: GraphIdx,
     cand: GraphIdx,
 ) -> bool {
@@ -343,42 +593,59 @@ fn ref_can_contract_safely(
     if r == c {
         return false;
     }
-    !ref_has_path_len_ge_2(out_adj, r, c) && !ref_has_path_len_ge_2(out_adj, c, r)
+    !reach.has_path_len_ge_2(out_adj, r, c) && !reach.has_path_len_ge_2(out_adj, c, r)
 }
 
-fn ref_contract_out_adj(out_adj: &mut [SmallVec<[usize; 4]>], rep: GraphIdx, cand: GraphIdx) {
+fn ref_contract_out_adj(
+    out_adj: &mut [SmallVec<[usize; 4]>],
+    in_adj: &mut [SmallVec<[usize; 4]>],
+    reach: &mut RefReachability,
+    rep: GraphIdx,
+    cand: GraphIdx,
+) {
     let (Ok(r), Ok(c)) = (usize::try_from(rep.0), usize::try_from(cand.0)) else {
         return;
     };
     let cand_outs = out_adj.get_mut(c).map_or_default(core::mem::take);
     for dst in cand_outs {
+        if let Some(dst_ins) = in_adj.get_mut(dst) {
+            dst_ins.retain(|v| *v != c);
+        }
         if dst != r
             && dst != c
             && let Some(r_outs) = out_adj.get_mut(r)
             && !r_outs.contains(&dst)
         {
             r_outs.push(dst);
-        }
-    }
-    for (u, nbrs) in out_adj.iter_mut().enumerate() {
-        let mut saw_cand = false;
-        nbrs.retain(|v| {
-            if *v == c {
-                saw_cand = true;
-                false
-            } else {
-                true
+            if let Some(dst_ins) = in_adj.get_mut(dst)
+                && !dst_ins.contains(&r)
+            {
+                dst_ins.push(r);
             }
-        });
-        if saw_cand && u != r && !nbrs.contains(&r) {
-            nbrs.push(r);
         }
     }
+    let cand_ins = in_adj.get_mut(c).map_or_default(core::mem::take);
+    for u in cand_ins {
+        if let Some(u_outs) = out_adj.get_mut(u) {
+            u_outs.retain(|v| *v != c);
+            if u != r && u != c && !u_outs.contains(&r) {
+                u_outs.push(r);
+                if let Some(r_ins) = in_adj.get_mut(r)
+                    && !r_ins.contains(&u)
+                {
+                    r_ins.push(u);
+                }
+            }
+        }
+    }
+    reach.contract_pair(r, c);
 }
 
 fn ref_pool_reads(
     arena: &mut FlowDagArena,
     out_adj: &mut [SmallVec<[usize; 4]>],
+    in_adj: &mut [SmallVec<[usize; 4]>],
+    reach: &mut RefReachability,
     replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
     acc: &mut OptimizationAccumulator,
 ) {
@@ -416,9 +683,9 @@ fn ref_pool_reads(
             let merged_into = kept
                 .iter()
                 .copied()
-                .find(|&rep| ref_can_contract_safely(out_adj, rep, cand));
+                .find(|&rep| ref_can_contract_safely(out_adj, reach, rep, cand));
             if let Some(rep) = merged_into {
-                ref_contract_out_adj(out_adj, rep, cand);
+                ref_contract_out_adj(out_adj, in_adj, reach, rep, cand);
                 if let Some(node) = arena.get_mut(cand) {
                     node.state = NodeStateDto::OptimizedAway;
                 }
@@ -439,6 +706,8 @@ fn ref_coalesce_approvals(
     arena: &mut FlowDagArena,
     config: &FlowPlannerConfig,
     out_adj: &mut [SmallVec<[usize; 4]>],
+    in_adj: &mut [SmallVec<[usize; 4]>],
+    reach: &mut RefReachability,
     replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
@@ -494,7 +763,7 @@ fn ref_coalesce_approvals(
             any_reset = any_reset || requires_zero_reset;
         }
         for &cand in indices.iter().skip(1) {
-            if !ref_can_contract_safely(out_adj, rep, cand) {
+            if !ref_can_contract_safely(out_adj, reach, rep, cand) {
                 if needs_reset_policy {
                     unmerged.push(cand);
                 }
@@ -511,7 +780,7 @@ fn ref_coalesce_approvals(
                     .checked_add(amount)
                     .ok_or(FlowGraphError::CapacityExceeded)?;
                 any_reset = any_reset || requires_zero_reset;
-                ref_contract_out_adj(out_adj, rep, cand);
+                ref_contract_out_adj(out_adj, in_adj, reach, rep, cand);
                 mergeable.push(cand);
             } else if needs_reset_policy {
                 unmerged.push(cand);
@@ -560,6 +829,8 @@ fn ref_coalesce_approvals(
 fn ref_pool_claims(
     arena: &mut FlowDagArena,
     out_adj: &mut [SmallVec<[usize; 4]>],
+    in_adj: &mut [SmallVec<[usize; 4]>],
+    reach: &mut RefReachability,
     replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
     acc: &mut OptimizationAccumulator,
 ) {
@@ -601,10 +872,10 @@ fn ref_pool_claims(
             continue;
         };
         for &dup in indices.iter().skip(1) {
-            if !ref_can_contract_safely(out_adj, rep, dup) {
+            if !ref_can_contract_safely(out_adj, reach, rep, dup) {
                 continue;
             }
-            ref_contract_out_adj(out_adj, rep, dup);
+            ref_contract_out_adj(out_adj, in_adj, reach, rep, dup);
             if let Some(node) = arena.get_mut(dup) {
                 node.state = NodeStateDto::OptimizedAway;
             }
@@ -622,11 +893,43 @@ fn ref_run_pass1_pooling(
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
 ) -> Result<(), FlowGraphError> {
+    let topo = arena.topo_order_verified()?;
     let mut out_adj = arena.build_out_adjacency();
+    let mut in_adj: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); out_adj.len()];
+    for (u, nbrs) in out_adj.iter().enumerate() {
+        for &v in nbrs {
+            if let Some(ins) = in_adj.get_mut(v) {
+                ins.push(u);
+            }
+        }
+    }
+    let mut reach = RefReachability::from_dag(arena.node_count(), &topo, &out_adj);
     let mut replacements: BTreeMap<GraphIdx, GraphIdx> = BTreeMap::new();
-    ref_pool_reads(arena, &mut out_adj, &mut replacements, acc);
-    ref_coalesce_approvals(arena, config, &mut out_adj, &mut replacements, acc)?;
-    ref_pool_claims(arena, &mut out_adj, &mut replacements, acc);
+    ref_pool_reads(
+        arena,
+        &mut out_adj,
+        &mut in_adj,
+        &mut reach,
+        &mut replacements,
+        acc,
+    );
+    ref_coalesce_approvals(
+        arena,
+        config,
+        &mut out_adj,
+        &mut in_adj,
+        &mut reach,
+        &mut replacements,
+        acc,
+    )?;
+    ref_pool_claims(
+        arena,
+        &mut out_adj,
+        &mut in_adj,
+        &mut reach,
+        &mut replacements,
+        acc,
+    );
     if !replacements.is_empty() {
         arena.redirect_edges_batch(&replacements);
     }
@@ -708,7 +1011,9 @@ fn ref_run_pass2_netting(
     if buckets.is_empty() {
         return Ok(());
     }
-    let mut out_adj = arena.build_out_adjacency();
+    let topo = arena.topo_order_verified()?;
+    let out_adj = arena.build_out_adjacency();
+    let mut reach = RefReachability::from_dag(arena.node_count(), &topo, &out_adj);
     for bucket in buckets {
         for &s_idx in &bucket.suppliers {
             for &c_idx in &bucket.consumers {
@@ -717,7 +1022,7 @@ fn ref_run_pass2_netting(
                 }
                 if let Some(remaining_s) = ref_try_net_pair(
                     arena,
-                    &mut out_adj,
+                    &mut reach,
                     config,
                     acc,
                     (bucket.chain, bucket.asset, bucket.entitlement),
@@ -739,7 +1044,7 @@ fn ref_run_pass2_netting(
 )]
 fn ref_try_net_pair(
     arena: &mut FlowDagArena,
-    out_adj: &mut [SmallVec<[usize; 4]>],
+    reach: &mut RefReachability,
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
     ctx: (Chain, AssetId, EntitlementClass),
@@ -758,13 +1063,13 @@ fn ref_try_net_pair(
     }
     let Some(combined_chk) = ref_check_fc06(
         arena,
-        out_adj,
+        reach,
         config,
         ctx,
         s_idx,
         c_idx,
-        (s_amt, s_min, s_chk, &s_pos),
-        (c_amt, c_min, c_chk, &c_pos),
+        (s_amt, s_min, s_chk, s_pos.as_ref()),
+        (c_amt, c_min, c_chk, c_pos.as_ref()),
         acc,
     ) else {
         return Ok(None);
@@ -772,13 +1077,15 @@ fn ref_try_net_pair(
     let (Ok(s_i), Ok(c_i)) = (usize::try_from(s_idx.0), usize::try_from(c_idx.0)) else {
         return Ok(None);
     };
-    if ref_has_path(out_adj, c_i, s_i) {
+    if reach.has_path(c_i, s_i) {
         return Ok(None);
     }
     let net_res = net_opposing_flows(s_amt, c_amt);
     if net_res.netted == 0 {
         return Ok(None);
     }
+    let s_pos = s_pos.into_owned();
+    let c_pos = c_pos.into_owned();
     let realized_s = net_res.remaining_supply.saturating_add(net_res.netted);
     let realized_c = net_res.remaining_demand.saturating_add(net_res.netted);
     let mut witness = RewriteWitness {
@@ -847,9 +1154,7 @@ fn ref_try_net_pair(
         amount_raw: Some(net_res.netted),
         base_value_raw: None,
     })?;
-    if let Some(nbrs) = out_adj.get_mut(s_i) {
-        nbrs.push(c_i);
-    }
+    reach.add_edge(s_i, c_i);
     acc.netted_flows.push(NettedFlowRecord {
         chain,
         asset,
@@ -891,7 +1196,7 @@ fn ref_chk_evidence(status: CheckpointSensitivity) -> B256 {
 fn ref_extract_obligation(
     arena: &FlowDagArena,
     idx: GraphIdx,
-) -> Option<(u128, u128, CheckpointSensitivity, PositionId)> {
+) -> Option<(u128, u128, CheckpointSensitivity, Cow<'_, PositionId>)> {
     let node = arena.get(idx)?;
     if !node.is_active() {
         return None;
@@ -903,10 +1208,10 @@ fn ref_extract_obligation(
         ..
     } = node.payload
     {
-        let pos = node
-            .position_id
-            .clone()
-            .or_else(|| PositionId::new(format!("node_{}", idx.0)).ok())?;
+        let pos = match node.position_id.as_ref() {
+            Some(existing) => Cow::Borrowed(existing),
+            None => Cow::Owned(PositionId::new(format!("node_{}", idx.0)).ok()?),
+        };
         Some((amount, min_child_output, checkpoint, pos))
     } else {
         None
@@ -942,7 +1247,7 @@ fn ref_push_fc06_note(acc: &mut OptimizationAccumulator, msg: String) {
 )]
 fn ref_check_fc06(
     arena: &FlowDagArena,
-    out_adj: &[SmallVec<[usize; 4]>],
+    reach: &RefReachability,
     config: &FlowPlannerConfig,
     ctx: (Chain, AssetId, EntitlementClass),
     s_idx: GraphIdx,
@@ -980,7 +1285,7 @@ fn ref_check_fc06(
             checkpoint_id,
         } => ref_check_reward_checkpoint_fc06(
             arena,
-            out_adj,
+            reach,
             (chain, asset, gauge, checkpoint_id),
             (s_idx, s_chk, s_pos),
             (c_idx, c_chk, c_pos),
@@ -998,7 +1303,7 @@ fn ref_check_fc06(
 
 fn ref_check_reward_checkpoint_fc06(
     arena: &FlowDagArena,
-    out_adj: &[SmallVec<[usize; 4]>],
+    reach: &RefReachability,
     ctx: (Chain, AssetId, Address, u64),
     sup: (GraphIdx, CheckpointSensitivity, &PositionId),
     con: (GraphIdx, CheckpointSensitivity, &PositionId),
@@ -1054,8 +1359,8 @@ fn ref_check_reward_checkpoint_fc06(
                 valid_node
                     && k_i != s_i
                     && k_i != c_i
-                    && ref_has_path(out_adj, k_i, s_i)
-                    && ref_has_path(out_adj, k_i, c_i)
+                    && reach.has_path(k_i, s_i)
+                    && reach.has_path(k_i, c_i)
             }
             _ => false,
         };
@@ -1251,55 +1556,29 @@ fn ref_run_pass3_swap_merge(
             .collect()
     };
 
+    if grouped.is_empty() {
+        return Ok(());
+    }
+    let Ok(topo) = arena.topo_order_verified() else {
+        return Ok(());
+    };
+    let out_adj = arena.build_out_adjacency();
+    let mut reach = RefReachability::from_dag(arena.node_count(), &topo, &out_adj);
+    let mut all_replacements = BTreeMap::new();
+
     for mut group in grouped {
         group.members.sort_unstable();
-        let Ok(topo) = arena.topo_order_verified() else {
-            continue;
-        };
-        let out_adj = arena.build_out_adjacency();
-        if !ref_is_group_merge_cycle_safe(arena.node_count(), &topo, &out_adj, &group.members) {
+        if !reach.is_group_merge_cycle_safe(&group.members) {
             continue;
         }
-        ref_try_consolidate_group(arena, config, acc, &group)?;
+        if ref_try_consolidate_group(arena, config, acc, &group, &mut all_replacements)? {
+            reach.contract_group(&group.members);
+        }
+    }
+    if !all_replacements.is_empty() {
+        arena.redirect_edges_batch(&all_replacements);
     }
     Ok(())
-}
-
-fn ref_is_group_merge_cycle_safe(
-    node_count: usize,
-    topo: &[GraphIdx],
-    out_adj: &[SmallVec<[usize; 4]>],
-    members: &[GraphIdx],
-) -> bool {
-    let mut is_member = vec![false; node_count];
-    for &m in members {
-        if let Ok(i) = usize::try_from(m.0)
-            && let Some(slot) = is_member.get_mut(i)
-        {
-            *slot = true;
-        }
-    }
-    let mut reached = vec![false; node_count];
-    for &u in topo {
-        let Ok(u_i) = usize::try_from(u.0) else {
-            continue;
-        };
-        let u_mem = is_member.get(u_i).copied().unwrap_or(false);
-        let u_reach = reached.get(u_i).copied().unwrap_or(false);
-        if u_mem && u_reach {
-            return false;
-        }
-        if (u_mem || u_reach)
-            && let Some(nbrs) = out_adj.get(u_i)
-        {
-            for &v in nbrs {
-                if let Some(slot) = reached.get_mut(v) {
-                    *slot = true;
-                }
-            }
-        }
-    }
-    true
 }
 
 struct RefSwapEvaluation {
@@ -1507,15 +1786,16 @@ fn ref_try_consolidate_group(
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
     group: &RefSwapGroup,
-) -> Result<(), FlowGraphError> {
+    all_replacements: &mut BTreeMap<GraphIdx, GraphIdx>,
+) -> Result<bool, FlowGraphError> {
     let Some(eval) = ref_evaluate_swap_group(arena, config, group)? else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(&rep_idx) = group.members.first() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(rep) = arena.get(rep_idx).cloned() else {
-        return Ok(());
+        return Ok(false);
     };
     let group_num = acc.merged_swap_groups;
     let mut cv = FlowVertex {
@@ -1585,14 +1865,12 @@ fn ref_try_consolidate_group(
         }
     }
     let consolidated_idx = arena.push_vertex(cv)?;
-    let mut replacements = BTreeMap::new();
     for &m_idx in &group.members {
         if let Some(node) = arena.get_mut(m_idx) {
             node.state = NodeStateDto::OptimizedAway;
         }
-        replacements.insert(m_idx, consolidated_idx);
+        all_replacements.insert(m_idx, consolidated_idx);
     }
-    arena.redirect_edges_batch(&replacements);
 
     acc.merged_swap_groups = acc.merged_swap_groups.saturating_add(1);
     acc.estimated_gas_saved_units = acc.estimated_gas_saved_units.saturating_add(eval.gas_saved);
@@ -1620,7 +1898,7 @@ fn ref_try_consolidate_group(
         gas_saved_units: eval.gas_saved,
         quote_provenance: eval.provenance,
     });
-    Ok(())
+    Ok(true)
 }
 
 fn run_reference_full_plan_id(
@@ -2338,6 +2616,122 @@ fn pass2_netting_differential_parity_random_dags() {
 // Pass 1 Differential Parity Tests
 // ============================================================================
 
+fn push_read_pair(
+    arena: &mut FlowDagArena,
+    i: usize,
+) -> Result<(GraphIdx, GraphIdx), FlowGraphError> {
+    let read = arena.push_vertex(make_vertex(
+        format!("r_{i}"),
+        FlowNodeKind::OffchainRead,
+        Chain::Base,
+        PositionId::new(format!("pr_{i}")).ok(),
+        OWNER,
+        PreAsyncSafetyFlags::default(),
+        FlowNodePayload::OffchainRead {
+            snapshot_id: B256::repeat_byte(0x01),
+            target: ROUTER,
+            selector: [0x11, 0x22, 0x33, 0x44],
+            encoded_args: Bytes::new(),
+        },
+    ))?;
+    let write = arena.push_vertex(make_generic_write(format!("wr_{i}"), Chain::Base))?;
+    Ok((read, write))
+}
+
+/// Each identical read is immediately followed by its own write in arena order.
+fn build_read_pairs(
+    count: usize,
+    links: &[(GraphIdx, GraphIdx)],
+) -> Result<FlowDagArena, FlowGraphError> {
+    let mut arena = FlowDagArena::new();
+    for i in 0..count {
+        let (read, write) = push_read_pair(&mut arena, i)?;
+        push_edge(&mut arena, read, write, DependencyKind::SnapshotGuard)?;
+    }
+    for &(from, to) in links {
+        push_edge(&mut arena, from, to, DependencyKind::SnapshotGuard)?;
+    }
+    Ok(arena)
+}
+
+#[test]
+fn pass1_pooling_differential_parity_read_chains_and_misses() {
+    let cfg = FlowPlannerConfig::new(AssetId::erc20(Chain::Base, BASE_USDC_ADDR));
+    let check = |case: &str, count, links: &[(GraphIdx, GraphIdx)], pooled| {
+        let arena = build_read_pairs(count, links).expect("read pairs");
+        let mut actual = arena.clone();
+        let mut expected = arena.clone();
+        let mut acc = OptimizationAccumulator::default();
+        let mut ref_acc = OptimizationAccumulator::default();
+        run_pass1_pooling(&mut actual, &cfg, &mut acc).expect("pool reads");
+        ref_run_pass1_pooling(&mut expected, &cfg, &mut ref_acc).expect("reference pooling");
+        assert_eq!(acc.pooled_reads_count, pooled, "{case} pooled reads");
+        assert_eq!(actual, expected, "{case} arena and edge order");
+        assert_eq!(acc, ref_acc, "{case} accumulator");
+        let (id, ref_id) = verify_full_plan_parity(arena, &cfg).expect("plan read pairs");
+        assert_eq!(id, ref_id, "{case} plan ID");
+    };
+    let [r0, w0, r1, w1, r2, w2, r3, w3, r4, w4] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(GraphIdx);
+    check("singleton", 1, &[], 0);
+    check("pair", 2, &[(w0, r1)], 0);
+    check("independent", 4, &[], 3);
+    check("forward", 4, &[(w0, r1), (w1, r2), (w2, r3)], 0);
+    check("reverse", 4, &[(w3, r2), (w2, r1), (w1, r0)], 0);
+    check("reordered", 4, &[(w2, r0), (w0, r3), (w3, r1)], 0);
+    check("direct edges", 4, &[(r0, r1), (r1, r2), (r2, r3)], 3);
+    check("direction change", 3, &[(w0, r1), (w2, r1)], 1);
+    check("independent tail", 4, &[(w0, r1), (w1, r2)], 1);
+    check(
+        "merge into r1",
+        4,
+        &[(w0, r1), (w1, r2), (w0, r3), (w3, r2)],
+        1,
+    );
+    // The witness w0 -> r1 falls outside the bounded second-hop scan.
+    check(
+        "high fanout",
+        5,
+        &[
+            (w0, w1),
+            (w0, w2),
+            (w0, w3),
+            (w0, w4),
+            (w0, r1),
+            (w1, r2),
+            (w2, r3),
+            (w3, r4),
+        ],
+        0,
+    );
+}
+
+#[test]
+fn pass1_read_chain_rejects_cyclic_witnesses() {
+    let cfg = FlowPlannerConfig::new(AssetId::erc20(Chain::Base, BASE_USDC_ADDR));
+    let [a, b, wb, c] = [0, 2, 3, 4].map(GraphIdx);
+    // The planner rejects both inputs before pooling. Standalone Pass 1 must
+    // still merge a direct neighbor when the apparent two-hop chain uses
+    // a self-loop (a -> a -> b) or another candidate (a -> c -> b -> wb -> c).
+    for (links, merged) in [
+        ([(a, a), (a, b), (wb, c)], b),
+        ([(a, c), (c, b), (wb, c)], c),
+    ] {
+        let mut arena = build_read_pairs(3, &links).expect("cyclic reads");
+        let error = run_reference_full_plan_id(arena.clone(), &cfg).expect_err("cycle");
+        assert!(matches!(error, FlowGraphError::CycleDetected { .. }));
+        let result = FlowPlanner::new(cfg.clone()).plan(arena.clone(), Vec::new());
+        assert_eq!(result.err(), Some(error), "cycle path for {links:?}");
+
+        let mut acc = OptimizationAccumulator::default();
+        run_pass1_pooling(&mut arena, &cfg, &mut acc).expect("standalone pooling");
+        assert_eq!(acc.pooled_reads_count, 1, "direct merge for {links:?}");
+        assert_eq!(
+            arena.get(merged).expect("merged read").state,
+            NodeStateDto::OptimizedAway
+        );
+    }
+}
+
 #[test]
 fn pass1_pooling_differential_parity_k200_chained_writes() {
     let base_usdc = AssetId::erc20(Chain::Base, BASE_USDC_ADDR);
@@ -2349,25 +2743,7 @@ fn pass1_pooling_differential_parity_k200_chained_writes() {
     let mut prev_a: Option<GraphIdx> = None;
     let mut prev_c: Option<GraphIdx> = None;
     for i in 0..200usize {
-        let r = chained
-            .push_vertex(make_vertex(
-                format!("r_{i}"),
-                FlowNodeKind::OffchainRead,
-                Chain::Base,
-                PositionId::new(format!("pr_{i}")).ok(),
-                OWNER,
-                PreAsyncSafetyFlags::default(),
-                FlowNodePayload::OffchainRead {
-                    snapshot_id: B256::repeat_byte(0x01),
-                    target: ROUTER,
-                    selector: [0x11, 0x22, 0x33, 0x44],
-                    encoded_args: Bytes::new(),
-                },
-            ))
-            .expect("r");
-        let wr = chained
-            .push_vertex(make_generic_write(format!("wr_{i}"), Chain::Base))
-            .expect("wr");
+        let (r, wr) = push_read_pair(&mut chained, i).expect("read and write");
         if let Some(p) = prev_r {
             push_edge(&mut chained, p, r, DependencyKind::SnapshotGuard).expect("pr");
         }

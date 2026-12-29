@@ -22,6 +22,44 @@ use hashbrown::{HashMap, HashSet};
 const BASE_SPEC_CACHE_LEN: usize = 15;
 const MAX_POOLED_SLOT_SETS: usize = 64;
 const MAX_POOLED_SLOT_SET_CAPACITY: usize = 4_096;
+/// 32-slot 2-way set-associative non-evicting hot cache (16 sets x 2 ways).
+///
+/// Guarantees zero collisions for any 2 contracts (e.g., router <-> token or pool <-> token
+/// ping-pong) and eliminates outer `HashMap` insert/remove tombstone thrashing across multi-hop
+/// contract calls while tracking occupied slots in a `u32` bitmask.
+const HOT_CACHE_SLOTS: usize = 32;
+
+#[inline]
+fn hot_set_base(addr: Address) -> usize {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.into_array();
+    let lo = u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let mid = u64::from_ne_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let hi = u64::from(u32::from_ne_bytes([b16, b17, b18, b19]));
+    let mixed = (lo ^ mid.rotate_left(17) ^ hi.rotate_left(33)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let [.., top] = mixed.to_le_bytes();
+    usize::from((top >> 4) << 1)
+}
 
 const fn spec_id_cache_index(spec: SpecId) -> Option<usize> {
     match spec {
@@ -126,12 +164,20 @@ pub struct HpmAccessListInspector {
     static_precompile_first_bytes: [u64; 4],
     /// O(1) map of touched account addresses to touched storage keys (sorted once on extraction).
     touched_slots: HashMap<Address, HashSet<B256>>,
-    /// Hoisted active `(contract, slots)` entry avoiding repeated outer `HashMap<Address, _>`
-    /// probes across consecutive `SLOAD`/`SSTORE` steps inside the same contract frame.
+    /// 32-slot (16 sets x 2 ways) non-evicting hot cache of `(contract, slots)` entries avoiding
+    /// outer `HashMap<Address, _>` probes and insert/remove tombstone thrashing across interleaved
+    /// multi-contract `SLOAD`/`SSTORE` steps.
     ///
-    /// Invariant: whenever `Some((addr, _))`, `addr` is disjoint from `touched_slots` until
-    /// flushed on account switch, top-level frame end, reset, or access-list extraction.
-    active_slot_cache: Option<(Address, HashSet<B256>)>,
+    /// Invariant: every occupied entry in `hot_cache` has its bit set in `hot_cache_mask`, holds
+    /// a pairwise-distinct address, and is disjoint from `touched_slots` until flushed on
+    /// top-level frame end, reset, or access-list extraction.
+    hot_cache: [Option<(Address, HashSet<B256>)>; HOT_CACHE_SLOTS],
+    /// Bitmask of occupied slots in `hot_cache` so flush, drain, and read-only extraction visit
+    /// only active contracts (`O(popcount)`).
+    hot_cache_mask: u32,
+    /// Last hot-cache slot index hit by `record_storage_slot`, allowing consecutive `SLOAD`/
+    /// `SSTORE` steps within the same contract frame to skip address hashing completely.
+    last_hot_idx: u8,
     /// Bounded pool (capped at [`MAX_POOLED_SLOT_SETS`]) of cleared inner `HashSet<B256>` tables
     /// recycled across `reset`, `reset_for_tx`, and `take_access_list`.
     slot_set_pool: Vec<HashSet<B256>>,
@@ -171,7 +217,9 @@ impl HpmAccessListInspector {
             static_precompiles: &[],
             static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
-            active_slot_cache: None,
+            hot_cache: [const { None }; HOT_CACHE_SLOTS],
+            hot_cache_mask: 0,
+            last_hot_idx: 0,
             slot_set_pool: Vec::new(),
             base_precompiles_excluded: false,
         }
@@ -187,7 +235,9 @@ impl HpmAccessListInspector {
             static_precompiles: &[],
             static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
-            active_slot_cache: None,
+            hot_cache: [const { None }; HOT_CACHE_SLOTS],
+            hot_cache_mask: 0,
+            last_hot_idx: 0,
             slot_set_pool: Vec::new(),
             base_precompiles_excluded: false,
         }
@@ -202,7 +252,9 @@ impl HpmAccessListInspector {
             static_precompiles: &[],
             static_precompile_first_bytes: [0; 4],
             touched_slots: HashMap::new(),
-            active_slot_cache: None,
+            hot_cache: [const { None }; HOT_CACHE_SLOTS],
+            hot_cache_mask: 0,
+            last_hot_idx: 0,
             slot_set_pool: Vec::new(),
             base_precompiles_excluded: false,
         }
@@ -225,7 +277,9 @@ impl HpmAccessListInspector {
             static_precompiles: &[],
             static_precompile_first_bytes: [0; 4],
             touched_slots,
-            active_slot_cache: None,
+            hot_cache: [const { None }; HOT_CACHE_SLOTS],
+            hot_cache_mask: 0,
+            last_hot_idx: 0,
             slot_set_pool: Vec::new(),
             base_precompiles_excluded: false,
         }
@@ -254,14 +308,25 @@ impl HpmAccessListInspector {
     }
 
     #[inline]
-    fn flush_active_slot_cache(&mut self) {
-        if let Some((addr, slots)) = self.active_slot_cache.take() {
-            match self.touched_slots.entry(addr) {
-                hashbrown::hash_map::Entry::Occupied(mut occupied) => {
-                    occupied.get_mut().extend(slots);
-                }
-                hashbrown::hash_map::Entry::Vacant(vacant) => {
-                    vacant.insert(slots);
+    fn flush_hot_cache(&mut self) {
+        let mut mask = self.hot_cache_mask;
+        if mask == 0 {
+            return;
+        }
+        self.hot_cache_mask = 0;
+        while mask != 0 {
+            let idx = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
+            mask &= mask.wrapping_sub(1);
+            if let Some(slot) = self.hot_cache.get_mut(idx)
+                && let Some((addr, slots)) = slot.take()
+            {
+                match self.touched_slots.entry(addr) {
+                    hashbrown::hash_map::Entry::Occupied(mut occupied) => {
+                        occupied.get_mut().extend(slots);
+                    }
+                    hashbrown::hash_map::Entry::Vacant(vacant) => {
+                        vacant.insert(slots);
+                    }
                 }
             }
         }
@@ -269,8 +334,18 @@ impl HpmAccessListInspector {
 
     #[inline]
     fn drain_and_recycle_touched_slots(&mut self) {
-        if let Some((_, active_slots)) = self.active_slot_cache.take() {
-            Self::recycle_slot_set(&mut self.slot_set_pool, active_slots);
+        let mut mask = self.hot_cache_mask;
+        if mask != 0 {
+            self.hot_cache_mask = 0;
+            while mask != 0 {
+                let idx = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
+                mask &= mask.wrapping_sub(1);
+                if let Some(slot) = self.hot_cache.get_mut(idx)
+                    && let Some((_, active_slots)) = slot.take()
+                {
+                    Self::recycle_slot_set(&mut self.slot_set_pool, active_slots);
+                }
+            }
         }
         for (_, slots) in self.touched_slots.drain() {
             Self::recycle_slot_set(&mut self.slot_set_pool, slots);
@@ -344,7 +419,7 @@ impl HpmAccessListInspector {
     /// Consumes the inspector and returns the deterministically sorted touched-slot map.
     #[must_use]
     pub fn into_touched_slots(mut self) -> BTreeMap<Address, BTreeSet<B256>> {
-        self.flush_active_slot_cache();
+        self.flush_hot_cache();
         self.touched_slots
             .into_iter()
             .map(|(addr, slots)| (addr, slots.into_iter().collect()))
@@ -354,24 +429,30 @@ impl HpmAccessListInspector {
     /// Builds a deterministically sorted EIP-2930 [`AccessList`] without consuming `self`.
     #[must_use]
     pub fn access_list(&self) -> AccessList {
-        let active_iter = self
-            .active_slot_cache
-            .as_ref()
-            .into_iter()
-            .map(|(addr, slots)| (addr, slots));
-        let mut items: Vec<AccessListItem> = self
-            .touched_slots
-            .iter()
-            .chain(active_iter)
-            .map(|(&address, slots)| {
+        let hot_count = usize::try_from(self.hot_cache_mask.count_ones()).unwrap_or(0);
+        let mut items: Vec<AccessListItem> =
+            Vec::with_capacity(self.touched_slots.len().saturating_add(hot_count));
+        for (&address, slots) in &self.touched_slots {
+            let mut storage_keys: Vec<B256> = slots.iter().copied().collect();
+            storage_keys.sort_unstable();
+            items.push(AccessListItem {
+                address,
+                storage_keys,
+            });
+        }
+        let mut mask = self.hot_cache_mask;
+        while mask != 0 {
+            let idx = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
+            mask &= mask.wrapping_sub(1);
+            if let Some(Some((address, slots))) = self.hot_cache.get(idx) {
                 let mut storage_keys: Vec<B256> = slots.iter().copied().collect();
                 storage_keys.sort_unstable();
-                AccessListItem {
-                    address,
+                items.push(AccessListItem {
+                    address: *address,
                     storage_keys,
-                }
-            })
-            .collect();
+                });
+            }
+        }
         items.sort_unstable_by_key(|item| item.address);
         AccessList(items)
     }
@@ -381,8 +462,28 @@ impl HpmAccessListInspector {
     /// inspector reuse.
     #[must_use]
     pub fn take_access_list(&mut self) -> AccessList {
-        self.flush_active_slot_cache();
-        let mut items: Vec<AccessListItem> = Vec::with_capacity(self.touched_slots.len());
+        let hot_count = usize::try_from(self.hot_cache_mask.count_ones()).unwrap_or(0);
+        let mut items: Vec<AccessListItem> =
+            Vec::with_capacity(self.touched_slots.len().saturating_add(hot_count));
+        let mut mask = self.hot_cache_mask;
+        if mask != 0 {
+            self.hot_cache_mask = 0;
+            while mask != 0 {
+                let idx = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
+                mask &= mask.wrapping_sub(1);
+                if let Some(slot) = self.hot_cache.get_mut(idx)
+                    && let Some((address, mut slots)) = slot.take()
+                {
+                    let mut storage_keys: Vec<B256> = slots.drain().collect();
+                    storage_keys.sort_unstable();
+                    Self::recycle_slot_set(&mut self.slot_set_pool, slots);
+                    items.push(AccessListItem {
+                        address,
+                        storage_keys,
+                    });
+                }
+            }
+        }
         for (address, mut slots) in self.touched_slots.drain() {
             let mut storage_keys: Vec<B256> = slots.drain().collect();
             storage_keys.sort_unstable();
@@ -439,10 +540,18 @@ impl HpmAccessListInspector {
 
     #[inline]
     fn touch_address(&mut self, addr: Address) {
-        if let Some((active_addr, _)) = &self.active_slot_cache
-            && *active_addr == addr
-        {
-            return;
+        if self.hot_cache_mask != 0 {
+            let base = hot_set_base(addr);
+            if let Some(Some((cached_addr, _))) = self.hot_cache.get(base)
+                && *cached_addr == addr
+            {
+                return;
+            }
+            if let Some(Some((cached_addr, _))) = self.hot_cache.get(base | 1)
+                && *cached_addr == addr
+            {
+                return;
+            }
         }
         if !self.excluded.contains(&addr) && !self.is_static_precompile(addr) {
             self.touched_slots.entry(addr).or_default();
@@ -451,19 +560,71 @@ impl HpmAccessListInspector {
 
     #[inline]
     fn record_storage_slot(&mut self, contract: Address, slot: B256) {
-        if let Some((active_addr, active_slots)) = &mut self.active_slot_cache
-            && *active_addr == contract
+        if let Some(Some((cached_addr, cached_slots))) =
+            self.hot_cache.get_mut(usize::from(self.last_hot_idx))
+            && *cached_addr == contract
         {
-            active_slots.insert(slot);
+            cached_slots.insert(slot);
             return;
         }
-        self.flush_active_slot_cache();
-        let mut slots = match self.touched_slots.remove(&contract) {
-            Some(existing) if existing.capacity() > 0 => existing,
-            Some(_) | None => self.slot_set_pool.pop().unwrap_or_default(),
-        };
-        slots.insert(slot);
-        self.active_slot_cache = Some((contract, slots));
+
+        let base = hot_set_base(contract);
+        let way0 = base;
+        let way1 = base | 1;
+        let mut empty_way: Option<usize> = None;
+
+        if let Some(entry) = self.hot_cache.get_mut(way0) {
+            match entry {
+                Some((cached_addr, cached_slots)) if *cached_addr == contract => {
+                    cached_slots.insert(slot);
+                    self.last_hot_idx = u8::try_from(way0).unwrap_or(0);
+                    return;
+                }
+                None => empty_way = Some(way0),
+                Some(_) => {}
+            }
+        }
+        if let Some(entry) = self.hot_cache.get_mut(way1) {
+            match entry {
+                Some((cached_addr, cached_slots)) if *cached_addr == contract => {
+                    cached_slots.insert(slot);
+                    self.last_hot_idx = u8::try_from(way1).unwrap_or(0);
+                    return;
+                }
+                None if empty_way.is_none() => empty_way = Some(way1),
+                None | Some(_) => {}
+            }
+        }
+
+        if let Some(target_idx) = empty_way {
+            let mut slots = match self.touched_slots.remove(&contract) {
+                Some(existing) if existing.capacity() > 0 => existing,
+                Some(_) | None => self.slot_set_pool.pop().unwrap_or_default(),
+            };
+            slots.insert(slot);
+            if let Some(entry) = self.hot_cache.get_mut(target_idx) {
+                *entry = Some((contract, slots));
+                self.hot_cache_mask |= 1u32 << target_idx;
+                self.last_hot_idx = u8::try_from(target_idx).unwrap_or(0);
+            }
+            return;
+        }
+
+        match self.touched_slots.entry(contract) {
+            hashbrown::hash_map::Entry::Occupied(mut occupied) => {
+                if occupied.get().capacity() == 0
+                    && let Some(pooled) = self.slot_set_pool.pop()
+                {
+                    *occupied.get_mut() = pooled;
+                }
+                occupied.get_mut().insert(slot);
+            }
+            hashbrown::hash_map::Entry::Vacant(vacant) => {
+                let mut slots = self.slot_set_pool.pop().unwrap_or_default();
+                slots.insert(slot);
+                vacant.insert(slots);
+            }
+        }
     }
 }
 
@@ -538,7 +699,7 @@ impl<T: EvmTypesHost> Inspector<T> for HpmAccessListInspector {
         _result: &mut MessageResult<T>,
     ) {
         if self.is_enabled() && message.depth == interp.host().initial_call_depth() {
-            self.flush_active_slot_cache();
+            self.flush_hot_cache();
         }
     }
 
@@ -563,7 +724,7 @@ impl<T: EvmTypesHost> Inspector<T> for HpmAccessListInspector {
         _result: &mut MessageResult<T>,
     ) {
         if self.is_enabled() && message.depth == interp.host().initial_call_depth() {
-            self.flush_active_slot_cache();
+            self.flush_hot_cache();
         }
     }
 }
@@ -948,9 +1109,9 @@ mod tests {
                 .discard();
             assert!(res.is_success(), "warm tx round {round} must succeed");
 
-            assert!(
-                warm.active_slot_cache.is_none(),
-                "top-level call_end must flush active_slot_cache"
+            assert_eq!(
+                warm.hot_cache_mask, 0,
+                "top-level call_end must flush hot_cache"
             );
             assert_eq!(warm.touched_slots().len(), 3);
             assert_eq!(warm.access_list().0, expected);
@@ -976,13 +1137,13 @@ mod tests {
             insp.record_storage_slot(addr, B256::from(U256::from(1u64).to_be_bytes::<32>()));
             insp.record_storage_slot(addr, B256::from(U256::from(2u64).to_be_bytes::<32>()));
         }
-        // `access_list(&self)` must include the hoisted active_slot_cache without mutating self.
-        assert!(insp.active_slot_cache.is_some());
+        // `access_list(&self)` must include all hot_cache entries without mutating self.
+        assert_ne!(insp.hot_cache_mask, 0);
         assert_eq!(insp.access_list().0.len(), 100);
 
         // `reset` drains and recycles up to cap 64.
         insp.reset();
-        assert!(insp.active_slot_cache.is_none());
+        assert_eq!(insp.hot_cache_mask, 0);
         assert!(insp.touched_slots().is_empty());
         assert_eq!(
             insp.slot_set_pool.len(),
@@ -1027,5 +1188,96 @@ mod tests {
             insp.slot_set_pool.is_empty(),
             "oversized slot set (> 4096 capacity) must be discarded rather than retained in pool"
         );
+    }
+
+    #[test]
+    fn hot_cache_preserves_disjointness_under_forced_set_collisions_and_interleaved_touches() {
+        // Find 5 distinct addresses sharing the exact same 2-way set (`hot_set_base`), forcing
+        // way 0, way 1, and 3 non-evicting overflow entries in `touched_slots`.
+        let mut colliding = [Address::ZERO; 5];
+        let mut found = 0usize;
+        let mut seed = 1u64;
+        while found < colliding.len() {
+            let mut bytes = [0u8; 20];
+            bytes[12..20].copy_from_slice(&seed.to_be_bytes());
+            let addr = Address::from(bytes);
+            if hot_set_base(addr) == 0
+                && let Some(slot) = colliding.get_mut(found)
+            {
+                *slot = addr;
+                found = found.saturating_add(1);
+            }
+            seed = seed.saturating_add(1);
+        }
+        let [c0, c1, c2, c3, c4] = colliding;
+
+        let seed_al = AccessList(vec![
+            AccessListItem {
+                address: c0,
+                storage_keys: vec![B256::from(U256::from(100u64).to_be_bytes::<32>())],
+            },
+            AccessListItem {
+                address: c3,
+                storage_keys: vec![B256::from(U256::from(200u64).to_be_bytes::<32>())],
+            },
+        ]);
+        let mut insp = HpmAccessListInspector::from_access_list(seed_al);
+        let mut oracle: BTreeMap<Address, BTreeSet<B256>> = BTreeMap::new();
+        oracle
+            .entry(c0)
+            .or_default()
+            .insert(B256::from(U256::from(100u64).to_be_bytes::<32>()));
+        oracle
+            .entry(c3)
+            .or_default()
+            .insert(B256::from(U256::from(200u64).to_be_bytes::<32>()));
+
+        // Bare touch before slot insert on way 1 (`c1`) and overflow (`c2`, `c4`).
+        insp.touch_address(c1);
+        insp.touch_address(c2);
+        insp.touch_address(c4);
+        oracle.entry(c1).or_default();
+        oracle.entry(c2).or_default();
+        oracle.entry(c4).or_default();
+
+        for round in 0u64..8u64 {
+            for (idx, &addr) in colliding.iter().take(4).enumerate() {
+                let slot_val = round
+                    .saturating_mul(10)
+                    .saturating_add(u64::try_from(idx).unwrap_or(0));
+                let slot = B256::from(U256::from(slot_val).to_be_bytes::<32>());
+                insp.record_storage_slot(addr, slot);
+                insp.touch_address(addr);
+                oracle.entry(addr).or_default().insert(slot);
+            }
+        }
+
+        // Disjointness invariant: zero overlap between `hot_cache` and `touched_slots`.
+        let mut hot_addrs = BTreeSet::new();
+        for (idx, entry) in insp.hot_cache.iter().enumerate() {
+            let bit_set = (insp.hot_cache_mask & (1u32 << idx)) != 0;
+            assert_eq!(entry.is_some(), bit_set, "mask bit must match slot {idx}");
+            if let Some((addr, _)) = entry {
+                assert!(hot_addrs.insert(*addr), "duplicate hot_cache address");
+                assert!(
+                    !insp.touched_slots.contains_key(addr),
+                    "hot_cache entry must be disjoint from touched_slots"
+                );
+            }
+        }
+        assert_eq!(hot_addrs.len(), 2, "set 0 must hold exactly 2 ways");
+
+        let expected: Vec<AccessListItem> = oracle
+            .iter()
+            .map(|(&address, keys)| AccessListItem {
+                address,
+                storage_keys: keys.iter().copied().collect(),
+            })
+            .collect();
+        assert_eq!(insp.access_list().0, expected);
+        assert_eq!(insp.clone().into_touched_slots(), oracle);
+        assert_eq!(insp.take_access_list().0, expected);
+        assert_eq!(insp.hot_cache_mask, 0);
+        assert!(insp.touched_slots.is_empty());
     }
 }

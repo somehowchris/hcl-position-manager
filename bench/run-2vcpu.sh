@@ -185,20 +185,68 @@ fi
 export RAYON_NUM_THREADS=2
 export TOKIO_WORKER_THREADS=2
 
-if [[ ! -f Cargo.toml ]]; then
-  echo "ERROR: No root Cargo.toml found in ${REPO_ROOT}; Rust workspace must exist before running benchmarks." >&2
-  exit 1
-fi
-
 read_cpu_stat() {
   if [[ -r /sys/fs/cgroup/cpu.stat ]]; then
     awk '$1=="nr_periods"{p=$2} $1=="nr_throttled"{t=$2} $1=="throttled_usec"{u=$2} END{if(p!=""&&t!=""&&u!="") print p,t,u}' /sys/fs/cgroup/cpu.stat
   fi
 }
 
-# Discover explicit Criterion `[[bench]]` targets so crates without `[lib] bench = false`
-# (e.g. `hpm-api`, `hpm-cli`, `xtask`) do not invoke libtest harnesses that reject `--noplot`.
-mapfile -t BENCH_TARGETS < <(python3 - "${PACKAGES[@]}" <<'PY'
+PREBUILT_MANIFEST="${HPM_PREBUILT_BENCH_MANIFEST:-/opt/hpm-benches/manifest.json}"
+PREBUILT_RUSTC_VERSION=""
+USE_PREBUILT=0
+PREBUILT_ROWS=()
+
+if [[ "${INSIDE}" -eq 1 && -f "${PREBUILT_MANIFEST}" ]]; then
+  USE_PREBUILT=1
+  PREBUILT_OUT="$(python3 - "${PREBUILT_MANIFEST}" ${PACKAGES[@]+"${PACKAGES[@]}"} <<'PY'
+import json, sys
+manifest_path = sys.argv[1]
+filter_pkgs = set(sys.argv[2:])
+with open(manifest_path, encoding="utf-8") as fh:
+    data = json.load(fh)
+targets = data.get("targets", [])
+if not targets:
+    sys.stderr.write(f"ERROR: Prebuilt benchmark manifest {manifest_path} contains zero targets.\n")
+    sys.exit(1)
+
+available_pkgs = {t["package"] for t in targets}
+if filter_pkgs:
+    missing = sorted(filter_pkgs - available_pkgs)
+    if missing:
+        sys.stderr.write(
+            f"ERROR: No prebuilt [[bench]] target found for package(s): {', '.join(missing)}\n"
+        )
+        sys.exit(2)
+
+selected = [t for t in targets if not filter_pkgs or t["package"] in filter_pkgs]
+print(data.get("rustc_version", ""))
+for t in selected:
+    print(f"{t['package']}\t{t['target']}\t{t['manifest_rel_dir']}\t{t['executable']}")
+PY
+  )"
+  mapfile -t PREBUILT_LINES <<< "${PREBUILT_OUT}"
+  PREBUILT_RUSTC_VERSION="${PREBUILT_LINES[0]:-}"
+  PREBUILT_ROWS=("${PREBUILT_LINES[@]:1}")
+  if [[ "${#PREBUILT_ROWS[@]}" -eq 0 ]]; then
+    echo "ERROR: Prebuilt benchmark manifest selected zero targets." >&2
+    exit 1
+  fi
+else
+  if [[ ! -f Cargo.toml ]]; then
+    echo "ERROR: No root Cargo.toml found in ${REPO_ROOT}; Rust workspace must exist before running benchmarks." >&2
+    exit 1
+  fi
+
+  # `[profile.bench]` inherits `[profile.release]` (`lto = "thin"`, `strip = "symbols"`), so
+  # default `debug = true` generates DWARF across ThinLTO only to strip it at link time.
+  # Callers wanting unstripped profiling symbols can explicitly set
+  # `CARGO_PROFILE_BENCH_DEBUG=true CARGO_PROFILE_BENCH_STRIP=none`.
+  export CARGO_PROFILE_BENCH_DEBUG="${CARGO_PROFILE_BENCH_DEBUG:-false}"
+
+  # Discover explicit Criterion `[[bench]]` packages and targets in one `cargo metadata` pass
+  # so non-benchmark crates without `[lib] bench = false` neither compile nor trigger workspace
+  # feature unification or libtest harnesses that reject `--noplot`.
+  META_OUT="$(python3 - ${PACKAGES[@]+"${PACKAGES[@]}"} <<'PY'
 import json, subprocess, sys
 filter_pkgs = set(sys.argv[1:])
 meta = json.loads(
@@ -207,57 +255,113 @@ meta = json.loads(
         text=True,
     )
 )
-names = []
+matched_pkgs = set()
+bench_names = set()
 for pkg in meta.get("packages", []):
-    if filter_pkgs and pkg.get("name") not in filter_pkgs:
+    pkg_name = pkg.get("name")
+    if filter_pkgs and pkg_name not in filter_pkgs:
         continue
-    for tgt in pkg.get("targets", []):
-        if "bench" in tgt.get("kind", []):
-            names.append(tgt["name"])
-for name in sorted(set(names)):
-    print(name)
+    pkg_benches = [tgt["name"] for tgt in pkg.get("targets", []) if "bench" in tgt.get("kind", [])]
+    if pkg_benches:
+        matched_pkgs.add(pkg_name)
+        bench_names.update(pkg_benches)
+
+if filter_pkgs:
+    missing = sorted(filter_pkgs - matched_pkgs)
+    if missing:
+        sys.stderr.write(
+            f"ERROR: No explicit [[bench]] target found for package(s): {', '.join(missing)}\n"
+        )
+        sys.exit(2)
+if not bench_names:
+    sys.stderr.write("ERROR: No explicit [[bench]] targets discovered in workspace.\n")
+    sys.exit(1)
+
+for pkg_name in sorted(matched_pkgs):
+    print(f"PKG\t{pkg_name}")
+for bt in sorted(bench_names):
+    print(f"BENCH\t{bt}")
 PY
-)
+  )"
+  mapfile -t META_LINES <<< "${META_OUT}"
 
-CARGO_ARGS=(bench)
-if [[ "${#PACKAGES[@]}" -gt 0 ]]; then
-  for pkg in "${PACKAGES[@]}"; do
-    CARGO_ARGS+=(-p "${pkg}")
+  CARGO_ARGS=(bench)
+  for line in "${META_LINES[@]}"; do
+    case "${line}" in
+      PKG$'\t'*)
+        CARGO_ARGS+=(-p "${line#PKG$'\t'}")
+        ;;
+      BENCH$'\t'*)
+        CARGO_ARGS+=(--bench "${line#BENCH$'\t'}")
+        ;;
+    esac
   done
-else
-  CARGO_ARGS+=(--workspace)
-fi
-for bt in "${BENCH_TARGETS[@]}"; do
-  CARGO_ARGS+=(--bench "${bt}")
-done
-if [[ -f Cargo.lock ]]; then
-  CARGO_ARGS+=(--locked)
-fi
+  if [[ -f Cargo.lock ]]; then
+    CARGO_ARGS+=(--locked)
+  fi
 
-# Pre-build outside the timed envelope so compilation never contaminates benchmark numbers.
-echo "==> Compiling benchmark targets..." >&2
-cargo "${CARGO_ARGS[@]}" --no-run
+  # Pre-build outside the timed envelope so compilation never contaminates benchmark numbers.
+  echo "==> Compiling benchmark targets..." >&2
+  cargo "${CARGO_ARGS[@]}" --no-run
+fi
 
 THROTTLE_BEFORE="$(read_cpu_stat || true)"
 LOG_FILE="${OUTPUT_DIR}/bench-${TIMESTAMP}.log"
 
-# Isolate Criterion output per invocation via CRITERION_HOME so filtered runs (`-p` or `-- <filter>`)
-# NEVER sweep stale `estimates.json` files left over from prior benchmark runs.
-mkdir -p "${REPO_ROOT}/target"
-CRITERION_RUN_DIR="$(mktemp -d "${REPO_ROOT}/target/criterion-run-${TIMESTAMP}.XXXXXX")"
-trap 'rm -rf "${CRITERION_RUN_DIR}"' EXIT
+# Isolate Criterion output per invocation via an absolute CRITERION_HOME so filtered runs
+# (`-p` or `-- <filter>`) NEVER sweep stale `estimates.json` files and `cargo bench` (which runs
+# each benchmark binary with CWD set to its crate root) always writes to the exact directory the
+# report collector reads and the EXIT trap removes.
+if [[ "${USE_PREBUILT}" -eq 1 ]]; then
+  CRITERION_BASE="${TMPDIR:-/tmp}"
+else
+  CRITERION_BASE="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+fi
+mkdir -p -- "${CRITERION_BASE}"
+CRITERION_BASE="$(cd -- "${CRITERION_BASE}" && pwd -P)"
+CRITERION_RUN_DIR="$(mktemp -d "${CRITERION_BASE%/}/criterion-run-${TIMESTAMP}.XXXXXX")"
+CRITERION_RUN_DIR="$(cd -- "${CRITERION_RUN_DIR}" && pwd -P)"
+trap 'rm -rf -- "${CRITERION_RUN_DIR}"' EXIT
 export CRITERION_HOME="${CRITERION_RUN_DIR}"
 
 echo "==> Running 2-vCPU Criterion benchmarks (${ENVELOPE_MODE})..." >&2
-BENCH_CMD=(cargo "${CARGO_ARGS[@]}" -- --noplot)
-if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
-  BENCH_CMD+=("${EXTRA_ARGS[@]}")
-fi
-
-if [[ "${#PIN_CMD[@]}" -gt 0 ]]; then
-  "${PIN_CMD[@]}" "${BENCH_CMD[@]}" 2>&1 | tee "${LOG_FILE}"
+if [[ "${USE_PREBUILT}" -eq 1 ]]; then
+  run_prebuilt_benches() {
+    local row pkg target rel_dir bin_path
+    for row in "${PREBUILT_ROWS[@]}"; do
+      IFS=$'\t' read -r pkg target rel_dir bin_path <<< "${row}"
+      if [[ ! -x "${bin_path}" ]]; then
+        echo "ERROR: Prebuilt benchmark binary missing or not executable: ${bin_path}" >&2
+        return 1
+      fi
+      local cmd=(
+        env
+        "CARGO_MANIFEST_DIR=${REPO_ROOT}/${rel_dir}"
+        "CARGO_PKG_NAME=${pkg}"
+        "${bin_path}" --bench --noplot
+      )
+      if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
+        cmd+=("${EXTRA_ARGS[@]}")
+      fi
+      if [[ "${#PIN_CMD[@]}" -gt 0 ]]; then
+        "${PIN_CMD[@]}" "${cmd[@]}"
+      else
+        "${cmd[@]}"
+      fi
+    done
+  }
+  run_prebuilt_benches 2>&1 | tee "${LOG_FILE}"
 else
-  "${BENCH_CMD[@]}" 2>&1 | tee "${LOG_FILE}"
+  BENCH_CMD=(cargo "${CARGO_ARGS[@]}" -- --noplot)
+  if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
+    BENCH_CMD+=("${EXTRA_ARGS[@]}")
+  fi
+
+  if [[ "${#PIN_CMD[@]}" -gt 0 ]]; then
+    "${PIN_CMD[@]}" "${BENCH_CMD[@]}" 2>&1 | tee "${LOG_FILE}"
+  else
+    "${BENCH_CMD[@]}" 2>&1 | tee "${LOG_FILE}"
+  fi
 fi
 
 THROTTLE_AFTER="$(read_cpu_stat || true)"
@@ -266,6 +370,7 @@ JSON_OUT="${OUTPUT_DIR}/bench-${TIMESTAMP}.json"
 MD_OUT="${OUTPUT_DIR}/bench-${TIMESTAMP}.md"
 
 # Collect environment metadata & parse Criterion estimates strictly from this run's CRITERION_HOME.
+HPM_PREBUILT_RUSTC_VERSION="${PREBUILT_RUSTC_VERSION}" \
 python3 - "${REPO_ROOT}" "${CRITERION_RUN_DIR}" "${JSON_OUT}" "${MD_OUT}" "${TIMESTAMP}" "${ENVELOPE_MODE}" "${CPUSET}" "${THROTTLE_BEFORE}" "${THROTTLE_AFTER}" "${COMPARE_FILE}" <<'PY'
 import hashlib
 import json
@@ -323,6 +428,13 @@ lockfile = repo_root / "Cargo.lock"
 lock_sha = hashlib.sha256(lockfile.read_bytes()).hexdigest() if lockfile.is_file() else None
 git_commit = os.environ.get("HPM_SOURCE_COMMIT") or run_cmd(["git", "rev-parse", "HEAD"], "unknown")
 
+prebuilt_rustc = os.environ.get("HPM_PREBUILT_RUSTC_VERSION", "").strip()
+rustc_ver = (
+    prebuilt_rustc
+    if prebuilt_rustc and prebuilt_rustc != "unknown"
+    else run_cmd(["rustc", "--version"])
+)
+
 env_info = {
     "envelope_mode": envelope_mode,
     "vcpu_limit": 2,
@@ -333,7 +445,7 @@ env_info = {
     "cpu_throttling": throttling,
     "host_arch": platform.machine(),
     "cpu_model": cpu_model(),
-    "rustc_version": run_cmd(["rustc", "--version"]),
+    "rustc_version": rustc_ver,
     "git_commit": git_commit,
     "image_digest": os.environ.get("HPM_BENCH_IMAGE_DIGEST"),
     "lockfile_sha256": lock_sha,

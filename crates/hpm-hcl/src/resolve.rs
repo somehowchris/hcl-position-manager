@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, U256, keccak256};
 use hpm_domain::{
     AssetId, BlockRef, Bps, Chain, DiagCode, MandateV2, MetamorphicPolicy, ResourceAddress,
     UnavailableReason,
@@ -21,28 +21,31 @@ use hpm_domain::{
 use hpm_execution_ir::model::{
     AbiValue, AmountSource, ApprovalSpec, AttrKind, AttrName, BucketId, ChangeReason, CodeIdentity,
     DesiredResource, Enforced, FlowAmount, FlowSpec, GateOutcome, IdBindingRule, Observed,
-    ObservedState, PreconditionOutcome, RateKind, ReadBatch, ReadCall, ReadCallId, ReadEntry,
-    ReadOutcome, ReadResult, ReadValues, ReceiptRules, RecipeHandle, RequestQuantity,
-    ResolvedTransition, ResourceObservation, TransitionKey, TransitionRequest, YieldAsset,
-    YieldClass, YieldRule, YieldSpec,
+    ObservedAttr, ObservedState, PreconditionOutcome, RateKind, ReadBatch, ReadCall, ReadCallId,
+    ReadEntry, ReadOutcome, ReadResult, ReadValues, ReceiptRules, RecipeHandle, RequestQuantity,
+    ResolvedTransition, ResourceObservation, Reversibility, TransitionKey, TransitionRequest,
+    YieldAsset, YieldClass, YieldRule, YieldSpec,
 };
+use smallvec::SmallVec;
 
 use crate::observe::{
-    ActionScopeCtx, ContractMaps, PinRequirement, PinStepOutcome, VerifiedPinKey, asset_address,
-    cached_contract_maps, copy_attr_name, copy_resource_address, copy_transition_key,
-    copy_type_ref, decode_call_outcome, desired_attrs_to_recipe, enqueue_pin_reads_or_record,
-    evaluate_pin_step, expr_uses_plan_var, holder_address, lookup_verified_pin,
-    prepare_call_and_pin, prepare_provider_eth_call, primary_observed_quantity,
-    provider_call_all_nodes, recipe_error_to_unavailable, record_verified_pin,
-    unavailable_provider_call_quote_dep, validate_and_dedup_results,
+    ActionScopeCtx, BOUND_ID_READ_KEY, ContractMaps, PinRequirement, PinStepOutcome,
+    VerifiedPinKey, asset_address, attr_value_to_recipe, cached_contract_maps, copy_attr_name,
+    copy_resource_address, copy_transition_key, copy_type_ref, decode_call_outcome,
+    enqueue_pin_reads_or_record, evaluate_pin_step, expr_all_nodes, expr_uses_plan_var,
+    first_read_slot_name, holder_address, lookup_verified_pin, prepare_call_and_pin,
+    prepare_provider_eth_call, provider_call_all_nodes, recipe_error_to_unavailable,
+    record_verified_pin, unavailable_provider_call_quote_dep, validate_and_dedup_results,
 };
 use crate::provider::{
-    CompiledProvider, CompiledResource, ProviderAction, YieldAssetForm, YieldEnforcementMode,
-    copy_event,
+    CompiledProvider, CompiledResource, ProviderAction, ProviderPin, YieldAssetForm,
+    YieldEnforcementMode, copy_event,
 };
+use crate::recipe::builtins::BuiltinId;
 use crate::recipe::eval::ReadMapRef;
 use crate::recipe::{
-    MapKey, Node, PlanValues, PlanVar, RecipeError, RecipeValue, Scope, Slot, TypedExpr, eval,
+    Coercion, Literal, MAX_COLLECTION, MapKey, Node, PlanValues, PlanVar, RecipeError, RecipeValue,
+    Scope, Slot, TypedExpr, eval,
 };
 use crate::v2::CompiledStrategy;
 
@@ -160,7 +163,17 @@ pub struct TransitionResolver<'a> {
     metamorphic: MetamorphicPolicy,
     mandate_ok: bool,
     ordered_chains: Vec<Chain>,
-    items: Vec<RequestItem<'a>>,
+    /// Active item indices (into `active_items`, in input order) per chain in `ordered_chains`
+    /// that still have pre-route runnable quotes pending.
+    pending_items_by_chain: Vec<Vec<usize>>,
+    /// First index in `ordered_chains` that may still have pending quote work.
+    chain_cursor: usize,
+    /// Input-order dispatch slots mapping each request to either `active_items` or `failed_items`.
+    slots: Vec<RequestSlot>,
+    /// Contiguous active requests (zero per-request `Box` heap allocation).
+    active_items: Vec<ActiveRequest<'a>>,
+    /// Failed requests preserved in input order.
+    failed_items: Vec<ResolveError>,
     answered: BTreeMap<ReadCallId, ReadOutcome>,
     verified_pins: BTreeMap<VerifiedPinKey, CodeIdentity>,
     in_flight: Option<InFlightQuoteBatch>,
@@ -175,17 +188,54 @@ struct InFlightQuoteBatch {
 
 #[derive(Debug)]
 struct PendingQuoteEntry {
-    item_idx: usize,
+    active_idx: usize,
+    node_idx: usize,
     quote_idx: usize,
     target: Address,
     requirement: PinRequirement,
     eth_call_id: ReadCallId,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RequestSlot {
+    Failed,
+    Active,
+}
+
+/// Precomputed immutable quote-DAG template, needed observed-read indices, transitive variable
+/// dependencies, and referenced attribute set shared across all requests invoking the same
+/// `ProviderAction` on the same chain with the same bound-`PlanVar` mask.
 #[derive(Debug)]
-enum RequestItem<'a> {
-    Failed(ResolveError),
-    Active(Box<ActiveRequest<'a>>),
+struct ActionResolveTemplate {
+    quote_nodes: Vec<QuoteNodeTemplate>,
+    initial_ready: Vec<usize>,
+    /// Indices into `obs_recipe.reads` whose [`ReadCallId`] can be consulted by this action.
+    needed_read_indices: SmallVec<[usize; 4]>,
+    /// Ascending indices into `observe.vars` (`0..obs_len`) followed by `action.vars` (`obs_len..`)
+    /// transitively referenced by expressions evaluated in `resolve_active`.
+    needed_var_indices: SmallVec<[usize; 4]>,
+    /// Validated `self.<attr>` names referenced by any expression evaluated during resolution.
+    needed_attrs: SmallVec<[AttrName; 4]>,
+    /// Whether any evaluated expression references `contract.*` or `deployment.*`.
+    needs_contract_maps: bool,
+    /// Cached `single_quantity_attr(resource)` for `classify_amount_source`.
+    single_quantity_attr: Option<AttrName>,
+    /// Schema `Quantity` attribute names in declaration order for fast observed-quantity lookup.
+    quantity_attrs: SmallVec<[AttrName; 2]>,
+    /// Constant reversibility when `action.reversibility` is `reversible()` or `permanent()`.
+    static_reversibility: Option<Reversibility>,
+}
+
+/// Immutable per-quote static dependency template inside [`ActionResolveTemplate`].
+#[derive(Debug)]
+struct QuoteNodeTemplate {
+    quote_idx: usize,
+    /// Whether this quote's AST references any `Slot::Quote(_)` dependency.
+    has_quote_deps: bool,
+    /// Initial unresolved pre-route quote dependencies (`usize::MAX` if permanently blocked).
+    initial_remaining_deps: usize,
+    /// Indices into `ActionResolveTemplate::quote_nodes` that depend on this quote.
+    dependents: SmallVec<[usize; 2]>,
 }
 
 #[derive(Debug)]
@@ -203,9 +253,74 @@ struct ActiveRequest<'a> {
     contract_maps: Arc<ContractMaps>,
     plan: PlanValues,
     resolved_quotes: BTreeMap<String, ReadEntry>,
-    remaining_quotes: Vec<usize>,
+    has_unavailable_quote: bool,
+    template: Arc<ActionResolveTemplate>,
+    quote_remaining_deps: Vec<usize>,
+    quote_completed: Vec<bool>,
+    /// Indices into `template.quote_nodes` currently ready to schedule (ascending order).
+    ready_quotes: Vec<usize>,
     read_call_ids: BTreeMap<String, ReadCallId>,
 }
+
+impl ActiveRequest<'_> {
+    /// Marks `node_idx` resolved with `entry`, unlocking any dependent quotes whose dependency
+    /// count reaches zero.
+    fn complete_quote_node(&mut self, node_idx: usize, entry: ReadEntry) {
+        let Some(completed) = self.quote_completed.get_mut(node_idx) else {
+            return;
+        };
+        if *completed {
+            return;
+        }
+        *completed = true;
+        let Some(node) = self.template.quote_nodes.get(node_idx) else {
+            return;
+        };
+        if matches!(entry, ReadEntry::Single(Observed::Unavailable(_))) {
+            self.has_unavailable_quote = true;
+        }
+        let Some(quote_spec) = self.action.quotes.get(node.quote_idx) else {
+            return;
+        };
+        let first_for_name = self
+            .resolved_quotes
+            .insert(String::from(quote_spec.name.as_str()), entry)
+            .is_none();
+        if !first_for_name {
+            return;
+        }
+        let mut unlocked = false;
+        for &dep_node_idx in &node.dependents {
+            if let Some(rem) = self.quote_remaining_deps.get_mut(dep_node_idx)
+                && *rem != usize::MAX
+                && *rem > 0
+            {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0
+                    && self
+                        .quote_completed
+                        .get(dep_node_idx)
+                        .is_some_and(|done| !*done)
+                {
+                    self.ready_quotes.push(dep_node_idx);
+                    unlocked = true;
+                }
+            }
+        }
+        if unlocked && self.ready_quotes.len() > 1 {
+            self.ready_quotes.sort_unstable();
+        }
+    }
+
+    /// Removes completed entries from `ready_quotes` while preserving ascending order.
+    fn prune_completed_ready_quotes(&mut self) {
+        let completed = &self.quote_completed;
+        self.ready_quotes
+            .retain(|&node_idx| completed.get(node_idx).is_some_and(|done| !*done));
+    }
+}
+
+type TemplateCacheKey = (*const CompiledResource, *const ProviderAction, Chain, u8);
 
 impl<'a> TransitionResolver<'a> {
     /// Builds a new sans-IO transition resolver for `reqs` at the observations' pinned blocks.
@@ -225,26 +340,59 @@ impl<'a> TransitionResolver<'a> {
         };
         let mandate_ok = mandate.is_some();
 
-        let mut chain_set = BTreeSet::new();
-        let mut items = Vec::with_capacity(reqs.len());
+        let mut slots = Vec::with_capacity(reqs.len());
+        let mut active_items = Vec::with_capacity(if mandate_ok { reqs.len() } else { 0 });
+        let mut failed_items = Vec::new();
         let mut contract_maps_cache: HashMap<(&'a str, Chain), Arc<ContractMaps>> = HashMap::new();
+        let empty_contract_maps = Arc::new(ContractMaps {
+            contracts: BTreeMap::new(),
+            deployments: BTreeMap::new(),
+        });
+        let mut template_cache: HashMap<TemplateCacheKey, Arc<ActionResolveTemplate>> =
+            HashMap::new();
+        let mut pending_by_chain_map: BTreeMap<u64, (Chain, Vec<usize>)> = BTreeMap::new();
 
         for req in reqs {
             if !mandate_ok {
-                items.push(RequestItem::Failed(ResolveError::MissingMandate));
+                failed_items.push(ResolveError::MissingMandate);
+                slots.push(RequestSlot::Failed);
                 continue;
             }
-            match build_active_request(strategy, obs, req, deadline, &mut contract_maps_cache) {
+            match build_active_request(
+                strategy,
+                obs,
+                req,
+                deadline,
+                max_slippage_bps,
+                &mut contract_maps_cache,
+                &empty_contract_maps,
+                &mut template_cache,
+            ) {
                 Ok(active) => {
-                    chain_set.insert(active.chain);
-                    items.push(RequestItem::Active(Box::new(active)));
+                    let active_idx = active_items.len();
+                    if !active.ready_quotes.is_empty() {
+                        pending_by_chain_map
+                            .entry(active.chain.chain_id().0)
+                            .or_insert_with(|| (active.chain, Vec::new()))
+                            .1
+                            .push(active_idx);
+                    }
+                    active_items.push(active);
+                    slots.push(RequestSlot::Active);
                 }
-                Err(err) => items.push(RequestItem::Failed(err)),
+                Err(err) => {
+                    failed_items.push(err);
+                    slots.push(RequestSlot::Failed);
+                }
             }
         }
 
-        let mut ordered_chains: Vec<Chain> = chain_set.into_iter().collect();
-        ordered_chains.sort_by_key(|c| c.chain_id().0);
+        let mut ordered_chains = Vec::with_capacity(pending_by_chain_map.len());
+        let mut pending_items_by_chain = Vec::with_capacity(pending_by_chain_map.len());
+        for (_, (chain, chain_items)) in pending_by_chain_map {
+            ordered_chains.push(chain);
+            pending_items_by_chain.push(chain_items);
+        }
 
         Self {
             obs,
@@ -252,7 +400,11 @@ impl<'a> TransitionResolver<'a> {
             metamorphic,
             mandate_ok,
             ordered_chains,
-            items,
+            pending_items_by_chain,
+            chain_cursor: 0,
+            slots,
+            active_items,
+            failed_items,
             answered: BTreeMap::new(),
             verified_pins: BTreeMap::new(),
             in_flight: None,
@@ -265,14 +417,12 @@ impl<'a> TransitionResolver<'a> {
         if self.in_flight.is_some() || !self.mandate_ok {
             return None;
         }
-        let chains_len = self.ordered_chains.len();
-        for idx in 0..chains_len {
-            let Some(&chain) = self.ordered_chains.get(idx) else {
-                break;
-            };
-            if let Some(batch) = self.plan_quote_batch_for_chain(chain) {
+        while self.chain_cursor < self.ordered_chains.len() {
+            let chain_idx = self.chain_cursor;
+            if let Some(batch) = self.plan_quote_batch_for_chain_idx(chain_idx) {
                 return Some(batch);
             }
+            self.chain_cursor = self.chain_cursor.saturating_add(1);
         }
         None
     }
@@ -312,48 +462,85 @@ impl<'a> TransitionResolver<'a> {
     #[must_use]
     pub fn finish(mut self) -> Vec<Result<ResolvedTransition, ResolveError>> {
         if self.in_flight.is_some() || self.next_batch().is_some() {
-            return (0..self.items.len())
+            return (0..self.slots.len())
                 .map(|_| Err(ResolveError::Incomplete))
                 .collect();
         }
         let max_slippage_bps = self.max_slippage_bps;
-        self.items
-            .into_iter()
-            .map(|item| match item {
-                RequestItem::Failed(err) => Err(err),
-                RequestItem::Active(active) => resolve_active(*active, max_slippage_bps),
-            })
-            .collect()
+        let mut eip55_cache: Eip55Cache = HashMap::new();
+        let mut active_iter = self.active_items.into_iter();
+        let mut failed_iter = self.failed_items.into_iter();
+        let mut out = Vec::with_capacity(self.slots.len());
+        for slot in self.slots {
+            match slot {
+                RequestSlot::Failed => {
+                    if let Some(err) = failed_iter.next() {
+                        out.push(Err(err));
+                    }
+                }
+                RequestSlot::Active => {
+                    if let Some(active) = active_iter.next() {
+                        out.push(resolve_active(active, max_slippage_bps, &mut eip55_cache));
+                    }
+                }
+            }
+        }
+        out
     }
 
-    fn plan_quote_batch_for_chain(&mut self, chain: Chain) -> Option<ReadBatch> {
+    fn plan_quote_batch_for_chain_idx(&mut self, chain_idx: usize) -> Option<ReadBatch> {
+        let chain = self.ordered_chains.get(chain_idx).copied()?;
         let block = self.obs.block(chain).copied()?;
         loop {
             let mut batch_calls: BTreeMap<ReadCallId, ReadCall> = BTreeMap::new();
             let mut entries: Vec<PendingQuoteEntry> = Vec::new();
             let mut resolved_inline = false;
 
-            for item_idx in 0..self.items.len() {
-                let Some(RequestItem::Active(active)) = self.items.get(item_idx) else {
-                    continue;
+            let pending_len = self
+                .pending_items_by_chain
+                .get(chain_idx)
+                .map_or(0, Vec::len);
+            for pos in 0..pending_len {
+                let Some(&active_idx) = self
+                    .pending_items_by_chain
+                    .get(chain_idx)
+                    .and_then(|v| v.get(pos))
+                else {
+                    break;
                 };
-                if active.chain != chain || active.remaining_quotes.is_empty() {
-                    continue;
-                }
-                let ready = collect_ready_pre_route_quotes(active);
-                if ready.is_empty() {
-                    continue;
-                }
-                for quote_idx in ready {
+                let wave_ready: SmallVec<[usize; 4]> = match self.active_items.get(active_idx) {
+                    Some(active) if !active.ready_quotes.is_empty() => {
+                        active.ready_quotes.iter().copied().collect()
+                    }
+                    _ => continue,
+                };
+                let mut item_resolved_inline = false;
+                for node_idx in wave_ready {
                     self.schedule_quote(
-                        item_idx,
-                        quote_idx,
+                        active_idx,
+                        node_idx,
                         chain,
                         &mut batch_calls,
                         &mut entries,
-                        &mut resolved_inline,
+                        &mut item_resolved_inline,
                     );
                 }
+                if item_resolved_inline {
+                    resolved_inline = true;
+                    if let Some(active) = self.active_items.get_mut(active_idx) {
+                        active.prune_completed_ready_quotes();
+                    }
+                }
+            }
+
+            // Order-preserving pruning of items that finished all pre-route quotes.
+            let active_items = &self.active_items;
+            if let Some(pending) = self.pending_items_by_chain.get_mut(chain_idx) {
+                pending.retain(|&active_idx| {
+                    active_items
+                        .get(active_idx)
+                        .is_some_and(|active| !active.ready_quotes.is_empty())
+                });
             }
 
             if !batch_calls.is_empty() {
@@ -384,14 +571,22 @@ impl<'a> TransitionResolver<'a> {
 
     fn schedule_quote(
         &mut self,
-        item_idx: usize,
-        quote_idx: usize,
+        active_idx: usize,
+        node_idx: usize,
         chain: Chain,
         batch_calls: &mut BTreeMap<ReadCallId, ReadCall>,
         entries: &mut Vec<PendingQuoteEntry>,
         resolved_inline: &mut bool,
     ) {
-        let Some(RequestItem::Active(active)) = self.items.get_mut(item_idx) else {
+        let Some(active) = self.active_items.get_mut(active_idx) else {
+            return;
+        };
+        let Some((quote_idx, has_quote_deps)) = active
+            .template
+            .quote_nodes
+            .get(node_idx)
+            .map(|n| (n.quote_idx, n.has_quote_deps))
+        else {
             return;
         };
         let Some(quote_spec) = active.action.quotes.get(quote_idx) else {
@@ -399,14 +594,12 @@ impl<'a> TransitionResolver<'a> {
         };
 
         // If any quote dependency is already unavailable, propagate it immediately.
-        if let Some(reason) =
-            unavailable_quote_dependency(&quote_spec.call, &active.resolved_quotes)
+        if has_quote_deps
+            && active.has_unavailable_quote
+            && let Some(reason) =
+                unavailable_quote_dependency(&quote_spec.call, &active.resolved_quotes)
         {
-            active.remaining_quotes.retain(|&idx| idx != quote_idx);
-            active.resolved_quotes.insert(
-                String::from(quote_spec.name.as_str()),
-                ReadEntry::Single(Observed::Unavailable(reason)),
-            );
+            active.complete_quote_node(node_idx, ReadEntry::Single(Observed::Unavailable(reason)));
             *resolved_inline = true;
             return;
         }
@@ -437,9 +630,8 @@ impl<'a> TransitionResolver<'a> {
         ) {
             Ok(triple) => triple,
             Err(reason) => {
-                active.remaining_quotes.retain(|&idx| idx != quote_idx);
-                active.resolved_quotes.insert(
-                    String::from(quote_spec.name.as_str()),
+                active.complete_quote_node(
+                    node_idx,
                     ReadEntry::Single(Observed::Unavailable(reason)),
                 );
                 *resolved_inline = true;
@@ -470,9 +662,8 @@ impl<'a> TransitionResolver<'a> {
                 batch_calls,
             )
         {
-            active.remaining_quotes.retain(|&idx| idx != quote_idx);
-            active.resolved_quotes.insert(
-                String::from(quote_spec.name.as_str()),
+            active.complete_quote_node(
+                node_idx,
                 ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
             );
             *resolved_inline = true;
@@ -485,7 +676,8 @@ impl<'a> TransitionResolver<'a> {
         }
 
         entries.push(PendingQuoteEntry {
-            item_idx,
+            active_idx,
+            node_idx,
             quote_idx,
             target,
             requirement,
@@ -494,8 +686,17 @@ impl<'a> TransitionResolver<'a> {
     }
 
     fn apply_quote_entries(&mut self, chain: Chain, entries: &[PendingQuoteEntry]) {
+        let mut last_touched_item: Option<usize> = None;
         for entry in entries {
-            let Some(RequestItem::Active(active)) = self.items.get_mut(entry.item_idx) else {
+            if last_touched_item != Some(entry.active_idx) {
+                if let Some(prev_idx) = last_touched_item
+                    && let Some(prev) = self.active_items.get_mut(prev_idx)
+                {
+                    prev.prune_completed_ready_quotes();
+                }
+                last_touched_item = Some(entry.active_idx);
+            }
+            let Some(active) = self.active_items.get_mut(entry.active_idx) else {
                 continue;
             };
             let Some(quote_spec) = active.action.quotes.get(entry.quote_idx) else {
@@ -523,11 +724,8 @@ impl<'a> TransitionResolver<'a> {
                 ) {
                     PinStepOutcome::NeedReads(_) => continue,
                     PinStepOutcome::Failed => {
-                        active
-                            .remaining_quotes
-                            .retain(|&idx| idx != entry.quote_idx);
-                        active.resolved_quotes.insert(
-                            String::from(quote_spec.name.as_str()),
+                        active.complete_quote_node(
+                            entry.node_idx,
                             ReadEntry::Single(Observed::Unavailable(UnavailableReason::CodePin)),
                         );
                         continue;
@@ -545,25 +743,31 @@ impl<'a> TransitionResolver<'a> {
                 }
             }
 
-            active
-                .remaining_quotes
-                .retain(|&idx| idx != entry.quote_idx);
             let decoded =
                 decode_call_outcome(self.answered.get(&entry.eth_call_id), &quote_spec.call.call);
-            active.resolved_quotes.insert(
-                String::from(quote_spec.name.as_str()),
-                ReadEntry::Single(decoded),
-            );
+            active.complete_quote_node(entry.node_idx, ReadEntry::Single(decoded));
+        }
+        if let Some(prev_idx) = last_touched_item
+            && let Some(prev) = self.active_items.get_mut(prev_idx)
+        {
+            prev.prune_completed_ready_quotes();
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "initializes one active request reusing session caches without cloning maps"
+)]
 fn build_active_request<'a>(
     strategy: &'a CompiledStrategy,
     obs: &'a ObservedState,
     request: TransitionRequest,
     deadline: u64,
+    max_slippage_bps: Bps,
     contract_maps_cache: &mut HashMap<(&'a str, Chain), Arc<ContractMaps>>,
+    empty_contract_maps: &Arc<ContractMaps>,
+    template_cache: &mut HashMap<TemplateCacheKey, Arc<ActionResolveTemplate>>,
 ) -> Result<ActiveRequest<'a>, ResolveError> {
     let Some(desired) = strategy.desired.resources.get(&request.resource) else {
         return Err(ResolveError::UnknownResource {
@@ -579,7 +783,7 @@ fn build_active_request<'a>(
             resource: String::from(desired.type_ref.resource.as_str()),
         });
     };
-    let Some(resource) = strategy.providers.resource(&desired.type_ref) else {
+    let Some(resource) = provider.resources.get(desired.type_ref.resource.as_str()) else {
         return Err(ResolveError::UnknownResourceType {
             module_source: String::from(desired.type_ref.module_source.as_str()),
             resource: String::from(desired.type_ref.resource.as_str()),
@@ -611,33 +815,47 @@ fn build_active_request<'a>(
         });
     };
 
-    let attrs = desired_attrs_to_recipe(&desired.attrs);
-    let contract_maps = cached_contract_maps(
-        contract_maps_cache,
-        desired.type_ref.module_source.as_str(),
-        provider,
-        desired.chain,
-    );
-    let observed = primary_observed_quantity(resource, res_obs);
-    let plan = plan_values_from_request(&request.quantity, observed, deadline);
+    let mut plan = plan_values_from_request(&request.quantity, None, deadline);
+    let template = cached_action_template(template_cache, resource, desired.chain, action, plan);
+    if !template.quantity_attrs.is_empty() {
+        plan.observed = observed_quantity_from_attrs(template.quantity_attrs.as_slice(), res_obs);
+    }
 
-    // Pre-compute ReadCallIds for observed reads (used for AmountSource::Read & attested_by).
-    let read_call_ids = recompute_read_call_ids(
-        resource,
-        provider,
-        desired,
-        holder,
-        &chain_obs.block,
-        strategy
-            .mandate()
-            .map_or(Bps::ZERO, MandateV2::max_slippage_bps),
-        &attrs,
-        &contract_maps.contracts,
-        &contract_maps.deployments,
-        &res_obs.reads,
-    );
+    // Convert ONLY schema attributes referenced by expressions actually evaluated for this action,
+    // skipping unused composite attributes (`WeightMap`, `PoolKey`, `TickRange`, `Object`).
+    let attrs = build_needed_attrs(&desired.attrs, template.needed_attrs.as_slice());
+    let contract_maps = if template.needs_contract_maps {
+        cached_contract_maps(
+            contract_maps_cache,
+            desired.type_ref.module_source.as_str(),
+            provider,
+            desired.chain,
+        )
+    } else {
+        Arc::clone(empty_contract_maps)
+    };
 
-    let remaining_quotes = (0..action.quotes.len()).collect();
+    // Lazily compute ReadCallIds ONLY for observed reads referenced by `attested_by` quote pins
+    // or `Slot::Read` `consumes.amount` expressions (avoiding unused ABI encoding & BLAKE3 hashing).
+    let read_call_ids = if template.needed_read_indices.is_empty() {
+        BTreeMap::new()
+    } else {
+        recompute_read_call_ids_by_indices(
+            resource,
+            provider,
+            desired,
+            holder,
+            &chain_obs.block,
+            max_slippage_bps,
+            &attrs,
+            &contract_maps.contracts,
+            &contract_maps.deployments,
+            &res_obs.reads,
+            template.needed_read_indices.as_slice(),
+        )
+    };
+
+    let (quote_remaining_deps, quote_completed, ready_quotes) = instantiate_quote_state(&template);
 
     Ok(ActiveRequest {
         request,
@@ -653,9 +871,321 @@ fn build_active_request<'a>(
         contract_maps,
         plan,
         resolved_quotes: BTreeMap::new(),
-        remaining_quotes,
+        has_unavailable_quote: false,
+        template,
+        quote_remaining_deps,
+        quote_completed,
+        ready_quotes,
         read_call_ids,
     })
+}
+
+fn observed_quantity_from_attrs(
+    quantity_attrs: &[AttrName],
+    obs: &ResourceObservation,
+) -> Option<U256> {
+    for attr_name in quantity_attrs {
+        if let Some(Observed::Known(ObservedAttr::Quantity(v))) = obs.attrs.get(attr_name) {
+            return Some(*v);
+        }
+    }
+    None
+}
+
+fn build_needed_attrs(
+    desired_attrs: &BTreeMap<AttrName, hpm_execution_ir::model::AttrValue>,
+    needed_attrs: &[AttrName],
+) -> BTreeMap<String, RecipeValue> {
+    if needed_attrs.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    for attr_name in needed_attrs {
+        if let Some(val) = desired_attrs.get(attr_name) {
+            out.insert(String::from(attr_name.as_str()), attr_value_to_recipe(val));
+        }
+    }
+    out
+}
+
+fn cached_action_template(
+    template_cache: &mut HashMap<TemplateCacheKey, Arc<ActionResolveTemplate>>,
+    resource: &CompiledResource,
+    chain: Chain,
+    action: &ProviderAction,
+    plan: PlanValues,
+) -> Arc<ActionResolveTemplate> {
+    let plan_mask = u8::from(plan.amount.is_some())
+        | (u8::from(plan.amount0.is_some()) << 1)
+        | (u8::from(plan.amount1.is_some()) << 2);
+    let template_key: TemplateCacheKey = (
+        std::ptr::from_ref(resource),
+        std::ptr::from_ref(action),
+        chain,
+        plan_mask,
+    );
+    Arc::clone(
+        template_cache.entry(template_key).or_insert_with(|| {
+            Arc::new(build_action_resolve_template(resource, chain, action, plan))
+        }),
+    )
+}
+
+type InstantiatedQuoteState = (Vec<usize>, Vec<bool>, Vec<usize>);
+
+/// Initializes mutable per-request quote tracking buffers only when pre-route quotes are ready.
+fn instantiate_quote_state(template: &ActionResolveTemplate) -> InstantiatedQuoteState {
+    if template.initial_ready.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let remaining_deps: Vec<usize> = template
+        .quote_nodes
+        .iter()
+        .map(|n| n.initial_remaining_deps)
+        .collect();
+    let completed = vec![false; template.quote_nodes.len()];
+    let mut ready = Vec::with_capacity(template.initial_ready.len().max(2));
+    ready.extend_from_slice(&template.initial_ready);
+    (remaining_deps, completed, ready)
+}
+
+/// Visits every [`TypedExpr`] evaluated directly inside [`resolve_active`] for `action`.
+fn visit_resolve_active_exprs<'a, F: FnMut(&'a TypedExpr)>(action: &'a ProviderAction, mut f: F) {
+    for flow in &action.consumes {
+        f(&flow.asset);
+        f(&flow.amount);
+    }
+    for y in &action.yields {
+        f(&y.asset);
+        if !matches!(y.enforced, YieldEnforcementMode::None) {
+            f(&y.amount);
+        }
+    }
+    for app in &action.approves {
+        f(&app.asset);
+        f(&app.spender);
+        f(&app.amount);
+    }
+    for pre in &action.preconditions {
+        if !pre.uses_bind_stage {
+            f(&pre.holds);
+            f(&pre.reason);
+        }
+    }
+    for yd in &action.yields_discovered {
+        f(&yd.emitters);
+        for (_, expr) in &yd.filter {
+            f(expr);
+        }
+    }
+    f(&action.reversibility);
+}
+
+fn record_node_slot_needs(
+    node: &Node,
+    needed_attrs: &mut SmallVec<[AttrName; 4]>,
+    needs_contract_maps: &mut bool,
+) {
+    if let Node::Slot(slot) = node {
+        match slot {
+            Slot::Attr(name) => {
+                if let Ok(attr_name) = AttrName::new(name.as_str())
+                    && !needed_attrs.contains(&attr_name)
+                {
+                    needed_attrs.push(attr_name);
+                }
+            }
+            Slot::Contract(_) | Slot::Deployment(_) => {
+                *needs_contract_maps = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Computes the ascending indices into `observe_vars ++ action_vars` transitively referenced by
+/// `needed_var_names`, recording any referenced attributes or contract maps along the way.
+fn collect_needed_var_indices<'a>(
+    observe_vars: &'a [(String, TypedExpr)],
+    action_vars: &'a [(String, TypedExpr)],
+    needed_var_names: &mut SmallVec<[&'a str; 4]>,
+    needed_attrs: &mut SmallVec<[AttrName; 4]>,
+    needs_contract_maps: &mut bool,
+) -> SmallVec<[usize; 4]> {
+    let mut needed_var_indices: SmallVec<[usize; 4]> = SmallVec::new();
+    if needed_var_names.is_empty() {
+        return needed_var_indices;
+    }
+    let obs_len = observe_vars.len();
+    let total_vars = obs_len.saturating_add(action_vars.len());
+    for i in (0..total_vars).rev() {
+        let entry = if i < obs_len {
+            observe_vars.get(i)
+        } else {
+            action_vars.get(i.saturating_sub(obs_len))
+        };
+        let Some((name, expr)) = entry else {
+            continue;
+        };
+        if needed_var_names.contains(&name.as_str()) {
+            needed_var_indices.push(i);
+            let _ = expr_all_nodes(expr, &mut |node| {
+                if let Node::Slot(Slot::Var(dep)) = node
+                    && !needed_var_names.contains(&dep.as_str())
+                {
+                    needed_var_names.push(dep.as_str());
+                }
+                record_node_slot_needs(node, needed_attrs, needs_contract_maps);
+                true
+            });
+        }
+    }
+    needed_var_indices.reverse();
+    needed_var_indices
+}
+
+/// Builds the immutable per-`(action, chain, plan_mask)` quote DAG, needed observed-read index
+/// list, transitive needed variable indices, and referenced attribute set once per unique action
+/// configuration.
+fn build_action_resolve_template(
+    resource: &CompiledResource,
+    chain: Chain,
+    action: &ProviderAction,
+    plan: PlanValues,
+) -> ActionResolveTemplate {
+    let (quote_nodes, initial_ready) = build_pre_route_quote_plan(action, plan);
+    let active_quote_nodes = if initial_ready.is_empty() {
+        &[][..]
+    } else {
+        quote_nodes.as_slice()
+    };
+    let needed_names = collect_needed_read_call_ids(action, active_quote_nodes);
+    let obs_recipe = resource.observation(chain);
+    let mut needed_read_indices: SmallVec<[usize; 4]> = SmallVec::new();
+    if !needed_names.is_empty()
+        && let Some(obs_recipe) = obs_recipe
+    {
+        for (idx, read_spec) in obs_recipe.reads.iter().enumerate() {
+            if read_spec.for_each.is_none()
+                && read_spec.call().is_some()
+                && needed_names.contains(&read_spec.name.as_str())
+            {
+                needed_read_indices.push(idx);
+            }
+        }
+    }
+
+    let mut needed_var_names: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut needed_attrs: SmallVec<[AttrName; 4]> = SmallVec::new();
+    let mut needs_contract_maps = false;
+
+    visit_resolve_active_exprs(action, |expr| {
+        let _ = expr_all_nodes(expr, &mut |node| {
+            if let Node::Slot(Slot::Var(name)) = node
+                && !needed_var_names.contains(&name.as_str())
+            {
+                needed_var_names.push(name.as_str());
+            }
+            record_node_slot_needs(node, &mut needed_attrs, &mut needs_contract_maps);
+            true
+        });
+    });
+
+    // Backward closure over `observe.vars` ++ `action.vars` (preserving shadowing fallback when an
+    // action var fails at runtime and falls back to an earlier observe var of the same name).
+    let observe_vars = obs_recipe.map_or(&[][..], |o| o.vars.as_slice());
+    let needed_var_indices = collect_needed_var_indices(
+        observe_vars,
+        action.vars.as_slice(),
+        &mut needed_var_names,
+        &mut needed_attrs,
+        &mut needs_contract_maps,
+    );
+
+    for node in active_quote_nodes {
+        if let Some(quote_spec) = action.quotes.get(node.quote_idx) {
+            let _ = provider_call_all_nodes(&quote_spec.call, &mut |n| {
+                record_node_slot_needs(n, &mut needed_attrs, &mut needs_contract_maps);
+                true
+            });
+        }
+    }
+
+    if let Some(obs_recipe) = obs_recipe {
+        for &idx in &needed_read_indices {
+            if let Some(call_spec) = obs_recipe.reads.get(idx).and_then(|r| r.call()) {
+                let _ = provider_call_all_nodes(call_spec, &mut |n| {
+                    record_node_slot_needs(n, &mut needed_attrs, &mut needs_contract_maps);
+                    true
+                });
+            }
+        }
+    }
+
+    let mut quantity_attrs: SmallVec<[AttrName; 2]> = SmallVec::new();
+    for (name, spec) in &resource.header.spec.attrs {
+        if matches!(spec.kind, AttrKind::Quantity { .. }) {
+            quantity_attrs.push(copy_attr_name(name));
+        }
+    }
+    let single_quantity_attr = if quantity_attrs.len() == 1 {
+        quantity_attrs.first().map(copy_attr_name)
+    } else {
+        None
+    };
+    let static_reversibility = match &action.reversibility.node {
+        Node::Builtin {
+            id: BuiltinId::Reversible,
+            args,
+        } if args.is_empty() => Some(Reversibility::Reversible),
+        Node::Builtin {
+            id: BuiltinId::Permanent,
+            args,
+        } if args.is_empty() => Some(Reversibility::Permanent),
+        _ => None,
+    };
+
+    ActionResolveTemplate {
+        quote_nodes,
+        initial_ready,
+        needed_read_indices,
+        needed_var_indices,
+        needed_attrs,
+        needs_contract_maps,
+        single_quantity_attr,
+        quantity_attrs,
+        static_reversibility,
+    }
+}
+
+/// Collects the observed read names whose [`ReadCallId`] can be consulted while resolving `action`.
+fn collect_needed_read_call_ids<'a>(
+    action: &'a ProviderAction,
+    quote_nodes: &[QuoteNodeTemplate],
+) -> SmallVec<[&'a str; 4]> {
+    let mut needed: SmallVec<[&'a str; 4]> = SmallVec::new();
+    for node in quote_nodes {
+        if let Some(quote_spec) = action.quotes.get(node.quote_idx)
+            && quote_spec.call.target.is_some()
+            && let ProviderPin::AttestedBy(expr) = &quote_spec.call.pin
+            && let Some(read_name) = first_read_slot_name(expr)
+            && !needed.contains(&read_name)
+        {
+            needed.push(read_name);
+        }
+    }
+    for flow in &action.consumes {
+        let mut current = &flow.amount;
+        while let Node::Coerce { inner, .. } = &current.node {
+            current = inner;
+        }
+        if let Node::Slot(Slot::Read(name)) = &current.node
+            && !needed.contains(&name.as_str())
+        {
+            needed.push(name.as_str());
+        }
+    }
+    needed
 }
 
 #[expect(
@@ -715,6 +1245,64 @@ pub(crate) fn recompute_read_call_ids(
     out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recomputes canonical ReadCallIds for pre-indexed observed reads without scanning unused reads"
+)]
+fn recompute_read_call_ids_by_indices(
+    resource: &CompiledResource,
+    provider: &CompiledProvider,
+    desired: &DesiredResource,
+    holder: Address,
+    block: &BlockRef,
+    max_slippage_bps: Bps,
+    attrs: &BTreeMap<String, RecipeValue>,
+    contracts: &BTreeMap<String, Address>,
+    deployments: &BTreeMap<String, Address>,
+    reads: &ReadValues,
+    indices: &[usize],
+) -> BTreeMap<String, ReadCallId> {
+    let mut out = BTreeMap::new();
+    let Some(obs_recipe) = resource.observation(desired.chain) else {
+        return out;
+    };
+    let reads_ref = ReadMapRef::Values(reads);
+    let ctx = ActionScopeCtx {
+        holder,
+        block,
+        max_slippage_bps,
+        desired,
+        attrs,
+        contracts,
+        deployments,
+        reads: reads_ref,
+        quotes: None,
+        vars: None,
+        plan: PlanValues::default(),
+    };
+    let scope = ctx.to_scope();
+    for &idx in indices {
+        let Some(read_spec) = obs_recipe.reads.get(idx) else {
+            continue;
+        };
+        let Some(call_spec) = read_spec.call() else {
+            continue;
+        };
+        if !matches!(
+            reads.get(read_spec.name.as_str()),
+            Some(ReadEntry::Single(Observed::Known(_)))
+        ) {
+            continue;
+        }
+        if let Ok((_, eth_call)) =
+            prepare_provider_eth_call(call_spec, provider, desired.chain, &scope, reads_ref, None)
+        {
+            out.insert(String::from(read_spec.name.as_str()), eth_call.id);
+        }
+    }
+    out
+}
+
 const fn plan_values_from_request(
     quantity: &RequestQuantity,
     observed: Option<U256>,
@@ -744,35 +1332,144 @@ const fn plan_values_from_request(
     plan
 }
 
-fn collect_ready_pre_route_quotes(active: &ActiveRequest<'_>) -> Vec<usize> {
-    let mut ready = Vec::new();
-    for &quote_idx in &active.remaining_quotes {
-        let Some(quote_spec) = active.action.quotes.get(quote_idx) else {
+fn check_quote_call_or_target<'q>(
+    expr: &'q TypedExpr,
+    plan: PlanValues,
+    deps: &mut SmallVec<[&'q str; 2]>,
+) -> bool {
+    let runnable = expr_all_nodes(expr, &mut |node| match node {
+        Node::Slot(Slot::Plan(PlanVar::Amount)) if plan.amount.is_none() => false,
+        Node::Slot(Slot::Plan(PlanVar::Amount0)) if plan.amount0.is_none() => false,
+        Node::Slot(Slot::Plan(PlanVar::Amount1)) if plan.amount1.is_none() => false,
+        Node::Slot(Slot::Quote(dep)) => {
+            let dep_name = dep.as_str();
+            if !deps.contains(&dep_name) {
+                deps.push(dep_name);
+            }
+            true
+        }
+        _ => true,
+    });
+    debug_assert_eq!(
+        runnable,
+        !((plan.amount.is_none() && expr_uses_plan_var(expr, PlanVar::Amount))
+            || (plan.amount0.is_none() && expr_uses_plan_var(expr, PlanVar::Amount0))
+            || (plan.amount1.is_none() && expr_uses_plan_var(expr, PlanVar::Amount1))),
+        "single-pass unbound PlanVar scan must match expr_uses_plan_var"
+    );
+    runnable
+}
+
+/// Analyzes `action.quotes` in a single AST pass per quote to filter out quotes requiring unbound
+/// plan variables and build an indexed quote dependency graph + initial ready list.
+fn build_pre_route_quote_plan(
+    action: &ProviderAction,
+    plan: PlanValues,
+) -> (Vec<QuoteNodeTemplate>, Vec<usize>) {
+    if action.quotes.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut candidates: Vec<(usize, &str, SmallVec<[&str; 2]>)> =
+        Vec::with_capacity(action.quotes.len());
+    for (quote_idx, quote_spec) in action.quotes.iter().enumerate() {
+        let mut deps: SmallVec<[&str; 2]> = SmallVec::new();
+        if !check_quote_call_or_target(&quote_spec.call.call, plan, &mut deps) {
             continue;
-        };
-        // Skip quotes whose plan variable is unavailable pre-route (e.g. bucket-funded increase).
-        let needs_unbound = |var: PlanVar| {
-            expr_uses_plan_var(&quote_spec.call.call, var)
-                || quote_spec
-                    .call
-                    .target
-                    .as_ref()
-                    .is_some_and(|t| expr_uses_plan_var(t, var))
-        };
-        if (active.plan.amount.is_none() && needs_unbound(PlanVar::Amount))
-            || (active.plan.amount0.is_none() && needs_unbound(PlanVar::Amount0))
-            || (active.plan.amount1.is_none() && needs_unbound(PlanVar::Amount1))
+        }
+        if let Some(target) = &quote_spec.call.target
+            && !check_quote_call_or_target(target, plan, &mut deps)
         {
             continue;
         }
-        if provider_call_all_nodes(&quote_spec.call, &mut |node| match node {
-            Node::Slot(Slot::Quote(dep)) => active.resolved_quotes.contains_key(dep.as_str()),
-            _ => true,
-        }) {
-            ready.push(quote_idx);
+        let pin_expr: Option<&TypedExpr> = match &quote_spec.call.pin {
+            ProviderPin::AttestedBy(expr) => Some(expr),
+            ProviderPin::ManifestExpr(expr) | ProviderPin::CloneOfExpr(expr) => Some(expr.as_ref()),
+            ProviderPin::Manifest(_)
+            | ProviderPin::CloneOf(_)
+            | ProviderPin::B20
+            | ProviderPin::Observed => None,
+        };
+        if let Some(expr) = pin_expr {
+            let _ = expr_all_nodes(expr, &mut |node| {
+                if let Node::Slot(Slot::Quote(dep)) = node {
+                    let dep_name = dep.as_str();
+                    if !deps.contains(&dep_name) {
+                        deps.push(dep_name);
+                    }
+                }
+                true
+            });
+        }
+        candidates.push((quote_idx, quote_spec.name.as_str(), deps));
+    }
+
+    if candidates.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let name_index: Option<HashMap<&str, SmallVec<[usize; 1]>>> = if candidates.len() > 16 {
+        let mut map: HashMap<&str, SmallVec<[usize; 1]>> = HashMap::with_capacity(candidates.len());
+        for (node_idx, (_, name, _)) in candidates.iter().enumerate() {
+            map.entry(*name).or_default().push(node_idx);
+        }
+        Some(map)
+    } else {
+        None
+    };
+
+    let mut nodes: Vec<QuoteNodeTemplate> = candidates
+        .iter()
+        .map(|(quote_idx, _, deps)| QuoteNodeTemplate {
+            quote_idx: *quote_idx,
+            has_quote_deps: !deps.is_empty(),
+            initial_remaining_deps: 0,
+            dependents: SmallVec::new(),
+        })
+        .collect();
+
+    let mut ready_quotes = Vec::new();
+    for (node_idx, (_, _, deps)) in candidates.iter().enumerate() {
+        if deps.is_empty() {
+            ready_quotes.push(node_idx);
+            continue;
+        }
+        let mut blocked = false;
+        let mut dep_count: usize = 0;
+        for &dep_name in deps {
+            let mut matched = false;
+            if let Some(map) = name_index.as_ref() {
+                if let Some(dep_indices) = map.get(dep_name) {
+                    for &dep_idx in dep_indices {
+                        if let Some(dep_node) = nodes.get_mut(dep_idx) {
+                            dep_node.dependents.push(node_idx);
+                        }
+                        matched = true;
+                    }
+                }
+            } else {
+                for (dep_idx, (_, name, _)) in candidates.iter().enumerate() {
+                    if *name == dep_name {
+                        if let Some(dep_node) = nodes.get_mut(dep_idx) {
+                            dep_node.dependents.push(node_idx);
+                        }
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                dep_count = dep_count.saturating_add(1);
+            } else {
+                blocked = true;
+                break;
+            }
+        }
+        if let Some(node) = nodes.get_mut(node_idx) {
+            node.initial_remaining_deps = if blocked { usize::MAX } else { dep_count };
         }
     }
-    ready
+
+    (nodes, ready_quotes)
 }
 
 fn unavailable_quote_dependency(
@@ -782,18 +1479,87 @@ fn unavailable_quote_dependency(
     unavailable_provider_call_quote_dep(call, resolved)
 }
 
+type Eip55Cache = HashMap<Address, [u8; 42]>;
+
+fn format_eip55_stack(address: Address) -> [u8; 42] {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut lower = [0_u8; 40];
+    let raw = address.as_slice();
+    for i in 0..20_usize {
+        let byte = raw.get(i).copied().unwrap_or(0);
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        let base = i.saturating_mul(2);
+        if let Some(slot) = lower.get_mut(base) {
+            *slot = HEX_LOWER.get(hi).copied().unwrap_or(b'0');
+        }
+        if let Some(slot) = lower.get_mut(base.saturating_add(1)) {
+            *slot = HEX_LOWER.get(lo).copied().unwrap_or(b'0');
+        }
+    }
+    let hash = keccak256(lower);
+    let h_slice = hash.as_slice();
+    let mut out = [0_u8; 42];
+    if let Some(prefix) = out.get_mut(..2) {
+        prefix.copy_from_slice(b"0x");
+    }
+    for i in 0..20_usize {
+        let byte = raw.get(i).copied().unwrap_or(0);
+        let h_byte = h_slice.get(i).copied().unwrap_or(0);
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        let hi_tbl = if hi >= 10 && (h_byte >> 4) >= 8 {
+            HEX_UPPER
+        } else {
+            HEX_LOWER
+        };
+        let lo_tbl = if lo >= 10 && (h_byte & 0x0f) >= 8 {
+            HEX_UPPER
+        } else {
+            HEX_LOWER
+        };
+        let base = 2_usize.saturating_add(i.saturating_mul(2));
+        if let Some(slot) = out.get_mut(base) {
+            *slot = hi_tbl.get(hi).copied().unwrap_or(b'0');
+        }
+        if let Some(slot) = out.get_mut(base.saturating_add(1)) {
+            *slot = lo_tbl.get(lo).copied().unwrap_or(b'0');
+        }
+    }
+    out
+}
+
+fn eip55_cached(cache: &mut Eip55Cache, address: Address) -> &[u8; 42] {
+    cache
+        .entry(address)
+        .or_insert_with(|| format_eip55_stack(address))
+}
+
 fn eval_active_vars(
     active: &ActiveRequest<'_>,
     max_slippage_bps: Bps,
     quotes: ReadMapRef<'_>,
 ) -> BTreeMap<String, RecipeValue> {
+    if active.template.needed_var_indices.is_empty() {
+        return BTreeMap::new();
+    }
     let mut vars_map: BTreeMap<String, RecipeValue> = BTreeMap::new();
     let observe_vars = active
         .resource
         .observation(active.chain)
         .map_or(&[][..], |o| o.vars.as_slice());
+    let obs_len = observe_vars.len();
     let reads_ref = ReadMapRef::Values(&active.res_obs.reads);
-    for (name, expr) in observe_vars.iter().chain(active.action.vars.iter()) {
+    for &idx in &active.template.needed_var_indices {
+        let entry = if idx < obs_len {
+            observe_vars.get(idx)
+        } else {
+            active.action.vars.get(idx.saturating_sub(obs_len))
+        };
+        let Some((name, expr)) = entry else {
+            continue;
+        };
         let ctx = ActionScopeCtx {
             holder: active.holder,
             block: &active.block,
@@ -817,6 +1583,7 @@ fn eval_active_vars(
 fn resolve_active(
     mut active: ActiveRequest<'_>,
     max_slippage_bps: Bps,
+    eip55_cache: &mut Eip55Cache,
 ) -> Result<ResolvedTransition, ResolveError> {
     let quotes = ReadValues::from(std::mem::take(&mut active.resolved_quotes));
     let reads_ref = ReadMapRef::Values(&active.res_obs.reads);
@@ -833,7 +1600,7 @@ fn resolve_active(
         deployments: &active.contract_maps.deployments,
         reads: reads_ref,
         quotes: Some(quotes_ref),
-        vars: Some(&vars_map),
+        vars: (!vars_map.is_empty()).then_some(&vars_map),
         plan: active.plan,
     };
     let scope = ctx.to_scope();
@@ -850,7 +1617,7 @@ fn resolve_active(
     let mut yields = resolve_yields(active.action, &scope, bucket_id)?;
     let approvals = resolve_approvals(active.action, &scope, bucket_id)?;
     let preconditions = resolve_early_preconditions(active.action, &scope, reads_ref, quotes_ref);
-    let receipt_rules = resolve_receipt_rules(&active, &scope)?;
+    let receipt_rules = resolve_receipt_rules(&active, &scope, eip55_cache)?;
     for idx in 0..receipt_rules.yields.len() {
         let rule_idx = u16::try_from(idx).map_err(|_| ResolveError::InvalidOutput {
             field: "yields_discovered",
@@ -863,11 +1630,15 @@ fn resolve_active(
         });
     }
 
-    let RecipeValue::Reversibility(reversibility) = eval(&active.action.reversibility, &scope)?
-    else {
-        return Err(ResolveError::InvalidOutput {
-            field: "reversibility",
-        });
+    let reversibility = if let Some(rev) = active.template.static_reversibility {
+        rev
+    } else {
+        let RecipeValue::Reversibility(rev) = eval(&active.action.reversibility, &scope)? else {
+            return Err(ResolveError::InvalidOutput {
+                field: "reversibility",
+            });
+        };
+        rev
     };
 
     let followed_by = active
@@ -900,9 +1671,22 @@ fn resolve_active(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OriginKeyMode {
+    Skip,
+    TrackTextOverrides,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectCoerceMode {
+    ExactOnly,
+    AllowAddressToAsset,
+}
+
 fn resolve_receipt_rules(
     active: &ActiveRequest<'_>,
     scope: &Scope<'_>,
+    eip55_cache: &mut Eip55Cache,
 ) -> Result<ReceiptRules, ResolveError> {
     let binds = active.action.binds.as_ref().map(|b| IdBindingRule {
         emitter: b.emitter,
@@ -911,18 +1695,52 @@ fn resolve_receipt_rules(
 
     let mut yields = Vec::with_capacity(active.action.yields_discovered.len());
     for yd in &active.action.yields_discovered {
-        let (emitters, origin_keys) = resolve_yield_emitters(&yd.emitters, scope)?;
+        let origin_mode = match &yd.asset_form {
+            YieldAssetForm::LogEmitter | YieldAssetForm::LogField(_) => OriginKeyMode::Skip,
+            YieldAssetForm::NativeIf {
+                wrapped_map_read, ..
+            } if matches!(
+                active.res_obs.reads.get(wrapped_map_read.as_str()),
+                Some(ReadEntry::Keyed(map)) if !map.is_empty()
+            ) =>
+            {
+                OriginKeyMode::TrackTextOverrides
+            }
+            YieldAssetForm::ProgramTable { table_read, .. }
+                if matches!(
+                    active.res_obs.reads.get(table_read.as_str()),
+                    Some(ReadEntry::Keyed(table)) if !table.is_empty()
+                ) =>
+            {
+                OriginKeyMode::TrackTextOverrides
+            }
+            YieldAssetForm::NativeIf { .. } | YieldAssetForm::ProgramTable { .. } => {
+                OriginKeyMode::Skip
+            }
+        };
+        let (emitters, text_origin_overrides) =
+            resolve_yield_emitters(&yd.emitters, active, scope, origin_mode)?;
 
         let mut filter = Vec::with_capacity(yd.filter.len());
         for (field_name, expr) in &yd.filter {
-            let val = eval(expr, scope)?;
-            let abi_val = recipe_value_to_abi_filter(&val).ok_or(ResolveError::InvalidOutput {
-                field: "yields_discovered.filter",
-            })?;
+            let abi_val = if let Some(fast) = eval_abi_filter_fast(expr, active) {
+                fast
+            } else {
+                let val = eval(expr, scope)?;
+                recipe_value_to_abi_filter(&val).ok_or(ResolveError::InvalidOutput {
+                    field: "yields_discovered.filter",
+                })?
+            };
             filter.push((String::from(field_name.as_str()), abi_val));
         }
 
-        let resolved_asset = resolve_yield_asset_form(&yd.asset_form, active, &origin_keys);
+        let resolved_asset = resolve_yield_asset_form(
+            &yd.asset_form,
+            active,
+            &emitters,
+            &text_origin_overrides,
+            eip55_cache,
+        );
 
         yields.push(YieldRule {
             source: copy_resource_address(&active.request.resource),
@@ -944,7 +1762,7 @@ fn resolve_receipt_rules(
     })
 }
 
-type ResolvedEmitters = (BTreeMap<Address, Address>, BTreeMap<Address, String>);
+type ResolvedEmitters = (BTreeMap<Address, Address>, HashMap<Address, String>);
 
 struct ResolvedYieldAsset {
     asset_field: Option<String>,
@@ -952,12 +1770,299 @@ struct ResolvedYieldAsset {
     program_assets: BTreeMap<(Address, U256), AssetId>,
 }
 
+fn eval_address_fast(
+    expr: &TypedExpr,
+    active: &ActiveRequest<'_>,
+    coerce_mode: DirectCoerceMode,
+) -> Option<Address> {
+    let inner = match &expr.node {
+        Node::Coerce {
+            coercion: Coercion::AddressToAsset,
+            inner,
+        } if coerce_mode == DirectCoerceMode::AllowAddressToAsset => inner.as_ref(),
+        Node::Coerce { .. } => return None,
+        _ => expr,
+    };
+    match &inner.node {
+        Node::Literal(Literal::Address(a)) => Some(*a),
+        Node::Slot(Slot::Account) => Some(active.holder),
+        Node::Slot(Slot::Contract(name)) => {
+            active.contract_maps.contracts.get(name.as_str()).copied()
+        }
+        Node::Slot(Slot::Deployment(name)) => {
+            active.contract_maps.deployments.get(name.as_str()).copied()
+        }
+        Node::Slot(Slot::Read(name)) => match active.res_obs.reads.get(name.as_str()) {
+            Some(ReadEntry::Single(Observed::Known(AbiValue::Address(a)))) => Some(*a),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn eval_abi_filter_fast(expr: &TypedExpr, active: &ActiveRequest<'_>) -> Option<AbiValue> {
+    match &expr.node {
+        Node::Slot(Slot::Account) => Some(AbiValue::Address(active.holder)),
+        Node::Slot(Slot::Contract(name)) => active
+            .contract_maps
+            .contracts
+            .get(name.as_str())
+            .copied()
+            .map(AbiValue::Address),
+        Node::Slot(Slot::Deployment(name)) => active
+            .contract_maps
+            .deployments
+            .get(name.as_str())
+            .copied()
+            .map(AbiValue::Address),
+        Node::Slot(Slot::Id) => match active.res_obs.reads.get(BOUND_ID_READ_KEY) {
+            Some(ReadEntry::Single(Observed::Known(AbiValue::Uint(id, _)))) => {
+                Some(AbiValue::Uint(*id, 256))
+            }
+            _ => None,
+        },
+        Node::Slot(Slot::Read(name)) => match active.res_obs.reads.get(name.as_str()) {
+            Some(ReadEntry::Single(Observed::Known(val))) => match val {
+                AbiValue::Bool(b) => Some(AbiValue::Bool(*b)),
+                AbiValue::Uint(u, _) => Some(AbiValue::Uint(*u, 256)),
+                AbiValue::Int(i, _) => Some(AbiValue::Int(*i, 256)),
+                AbiValue::Address(a) => Some(AbiValue::Address(*a)),
+                AbiValue::FixedBytes(b, n) => Some(AbiValue::FixedBytes(*b, *n)),
+                _ => None,
+            },
+            _ => None,
+        },
+        Node::Literal(Literal::Address(a)) => Some(AbiValue::Address(*a)),
+        Node::Literal(Literal::Bool(b)) => Some(AbiValue::Bool(*b)),
+        Node::Literal(Literal::Uint(u)) => Some(AbiValue::Uint(*u, 256)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DirectForProj<'a> {
+    KeyVar,
+    ValueVar,
+    ValueField {
+        position: usize,
+        name: Option<&'a str>,
+    },
+}
+
+fn match_direct_for_proj<'a>(
+    expr: &'a TypedExpr,
+    key_var: Option<&str>,
+    value_var: &str,
+    coerce_mode: DirectCoerceMode,
+) -> Option<DirectForProj<'a>> {
+    let (inner, coerced_to_asset) = match &expr.node {
+        Node::Coerce {
+            coercion: Coercion::AddressToAsset,
+            inner,
+        } if coerce_mode == DirectCoerceMode::AllowAddressToAsset => (inner.as_ref(), true),
+        Node::Coerce { .. } => return None,
+        _ => (expr, false),
+    };
+    match &inner.node {
+        Node::Local(name) if name.as_str() == value_var => Some(DirectForProj::ValueVar),
+        Node::Local(name) if !coerced_to_asset && key_var.is_some_and(|kv| name.as_str() == kv) => {
+            Some(DirectForProj::KeyVar)
+        }
+        Node::Field {
+            base,
+            position,
+            name,
+        } if matches!(&base.node, Node::Local(n) if n.as_str() == value_var) => {
+            Some(DirectForProj::ValueField {
+                position: *position,
+                name: name.as_deref(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_abi_addr(proj: DirectForProj<'_>, abi: &AbiValue) -> Option<Address> {
+    match proj {
+        DirectForProj::ValueVar => match abi {
+            AbiValue::Address(a) => Some(*a),
+            _ => None,
+        },
+        DirectForProj::ValueField { position, name } => {
+            let AbiValue::Tuple(fields) = abi else {
+                return None;
+            };
+            let (found_name, val) = fields.get(position)?;
+            if name.is_some() && found_name.as_deref() != name {
+                return None;
+            }
+            match val {
+                AbiValue::Address(a) => Some(*a),
+                _ => None,
+            }
+        }
+        DirectForProj::KeyVar => None,
+    }
+}
+
+fn try_resolve_synthesized_literal_emitters(
+    comp: &crate::recipe::TypedFor,
+    key_expr: &TypedExpr,
+    active: &ActiveRequest<'_>,
+) -> Option<ResolvedEmitters> {
+    if comp.key_var.is_some() {
+        return None;
+    }
+    let Node::List(items) = &comp.collection.node else {
+        return None;
+    };
+    if items.len() > MAX_COLLECTION {
+        return None;
+    }
+    let key_ok = matches!(
+        &key_expr.node,
+        Node::Field { base, position: 0, name }
+            if matches!(&base.node, Node::Local(n) if n == &comp.value_var)
+                && name.as_deref() == Some("k")
+    );
+    let val_ok = matches!(
+        &comp.value.node,
+        Node::Field { base, position: 1, name }
+            if matches!(&base.node, Node::Local(n) if n == &comp.value_var)
+                && name.as_deref() == Some("v")
+    );
+    if !key_ok || !val_ok {
+        return None;
+    }
+    let mut emitters: BTreeMap<Address, Address> = BTreeMap::new();
+    for item in items {
+        let Node::Tuple(fields) = &item.node else {
+            return None;
+        };
+        let [(Some(kn), ke), (Some(vn), ve)] = fields.as_slice() else {
+            return None;
+        };
+        if kn != "k" || vn != "v" {
+            return None;
+        }
+        let emitter_addr = eval_address_fast(ke, active, DirectCoerceMode::ExactOnly)?;
+        let origin_addr = eval_address_fast(ve, active, DirectCoerceMode::AllowAddressToAsset)?;
+        if emitters.insert(emitter_addr, origin_addr).is_some() {
+            return None;
+        }
+    }
+    Some((emitters, HashMap::new()))
+}
+
+fn try_resolve_keyed_for_emitters(
+    comp: &crate::recipe::TypedFor,
+    key_expr: &TypedExpr,
+    active: &ActiveRequest<'_>,
+    origin_mode: OriginKeyMode,
+) -> Option<ResolvedEmitters> {
+    let Node::Slot(Slot::Read(read_name)) = &comp.collection.node else {
+        return None;
+    };
+    let ReadEntry::Keyed(entries) = active.res_obs.reads.get(read_name.as_str())? else {
+        return None;
+    };
+    if entries.len() > MAX_COLLECTION {
+        return None;
+    }
+    let key_proj = match_direct_for_proj(
+        key_expr,
+        comp.key_var.as_deref(),
+        comp.value_var.as_str(),
+        DirectCoerceMode::ExactOnly,
+    )?;
+    let val_proj = match_direct_for_proj(
+        &comp.value,
+        comp.key_var.as_deref(),
+        comp.value_var.as_str(),
+        DirectCoerceMode::AllowAddressToAsset,
+    )?;
+    if !entries.values().all(|o| matches!(o, Observed::Known(_))) {
+        return None;
+    }
+    let mut emitters: BTreeMap<Address, Address> = BTreeMap::new();
+    let mut text_origin_overrides: HashMap<Address, String> = HashMap::new();
+    for (entry_key, obs) in entries {
+        let Observed::Known(abi) = obs else {
+            return None;
+        };
+        let emitter_addr = match key_proj {
+            DirectForProj::KeyVar => entry_key.parse::<Address>().ok()?,
+            DirectForProj::ValueVar | DirectForProj::ValueField { .. } => {
+                extract_abi_addr(key_proj, abi)?
+            }
+        };
+        let origin_addr = match val_proj {
+            DirectForProj::KeyVar => {
+                if origin_mode == OriginKeyMode::TrackTextOverrides {
+                    text_origin_overrides.insert(emitter_addr, String::from(entry_key.as_str()));
+                }
+                entry_key.parse::<Address>().unwrap_or(Address::ZERO)
+            }
+            DirectForProj::ValueVar | DirectForProj::ValueField { .. } => {
+                extract_abi_addr(val_proj, abi)?
+            }
+        };
+        if emitters.insert(emitter_addr, origin_addr).is_some() {
+            return None;
+        }
+    }
+    Some((emitters, text_origin_overrides))
+}
+
+/// Fast zero-intermediate-map resolution for the three canonical `yields_discovered.emitters`
+/// AST forms (synthesized literal pair map, `for` map comprehension over `ReadEntry::Keyed`, and
+/// direct `ReadEntry::Keyed`). Returns `None` on any non-matching shape or error so the caller
+/// falls back to the general `eval(expr, scope)` path with identical error semantics.
+fn try_resolve_yield_emitters_direct(
+    expr: &TypedExpr,
+    active: &ActiveRequest<'_>,
+    origin_mode: OriginKeyMode,
+) -> Option<ResolvedEmitters> {
+    match &expr.node {
+        Node::Slot(Slot::Read(read_name)) => {
+            let ReadEntry::Keyed(entries) = active.res_obs.reads.get(read_name.as_str())? else {
+                return None;
+            };
+            if !entries.values().all(|o| matches!(o, Observed::Known(_))) {
+                return None;
+            }
+            let mut emitters: BTreeMap<Address, Address> = BTreeMap::new();
+            for (k, obs) in entries {
+                let Observed::Known(AbiValue::Address(origin)) = obs else {
+                    return None;
+                };
+                let emitter_addr = k.parse::<Address>().ok()?;
+                if emitters.insert(emitter_addr, *origin).is_some() {
+                    return None;
+                }
+            }
+            Some((emitters, HashMap::new()))
+        }
+        Node::For(comp) if comp.filter.is_none() => {
+            let key_expr = comp.key.as_ref()?;
+            try_resolve_synthesized_literal_emitters(comp, key_expr, active)
+                .or_else(|| try_resolve_keyed_for_emitters(comp, key_expr, active, origin_mode))
+        }
+        _ => None,
+    }
+}
+
 fn resolve_yield_emitters(
     expr: &TypedExpr,
+    active: &ActiveRequest<'_>,
     scope: &Scope<'_>,
+    origin_mode: OriginKeyMode,
 ) -> Result<ResolvedEmitters, ResolveError> {
+    if let Some(direct) = try_resolve_yield_emitters_direct(expr, active, origin_mode) {
+        return Ok(direct);
+    }
     let mut emitters: BTreeMap<Address, Address> = BTreeMap::new();
-    let mut origin_keys: BTreeMap<Address, String> = BTreeMap::new();
+    let mut text_origin_overrides: HashMap<Address, String> = HashMap::new();
     match eval(expr, scope)? {
         RecipeValue::Map(entries) => {
             for (k, v) in entries {
@@ -975,26 +2080,35 @@ fn resolve_yield_emitters(
                         });
                     }
                 };
-                let (origin_addr, origin_str) = match v {
-                    RecipeValue::Address(a) => (a, a.to_checksum(None)),
+                match v {
+                    RecipeValue::Address(a) => {
+                        emitters.insert(emitter_addr, a);
+                        if !text_origin_overrides.is_empty() {
+                            text_origin_overrides.remove(&emitter_addr);
+                        }
+                    }
                     RecipeValue::Asset(a) => {
                         let addr = asset_address(a).ok_or(ResolveError::InvalidOutput {
                             field: "yields_discovered.emitters",
                         })?;
-                        (addr, addr.to_checksum(None))
+                        emitters.insert(emitter_addr, addr);
+                        if !text_origin_overrides.is_empty() {
+                            text_origin_overrides.remove(&emitter_addr);
+                        }
                     }
                     RecipeValue::Text(s) => {
                         let addr = s.parse::<Address>().unwrap_or(Address::ZERO);
-                        (addr, s)
+                        emitters.insert(emitter_addr, addr);
+                        if origin_mode == OriginKeyMode::TrackTextOverrides {
+                            text_origin_overrides.insert(emitter_addr, s);
+                        }
                     }
                     _ => {
                         return Err(ResolveError::InvalidOutput {
                             field: "yields_discovered.emitters",
                         });
                     }
-                };
-                emitters.insert(emitter_addr, origin_addr);
-                origin_keys.insert(emitter_addr, origin_str);
+                }
             }
         }
         RecipeValue::Tuple(fields) if fields.is_empty() => {}
@@ -1004,13 +2118,15 @@ fn resolve_yield_emitters(
             });
         }
     }
-    Ok((emitters, origin_keys))
+    Ok((emitters, text_origin_overrides))
 }
 
 fn resolve_yield_asset_form(
     form: &YieldAssetForm,
     active: &ActiveRequest<'_>,
-    origin_keys: &BTreeMap<Address, String>,
+    emitters: &BTreeMap<Address, Address>,
+    text_origin_overrides: &HashMap<Address, String>,
+    eip55_cache: &mut Eip55Cache,
 ) -> ResolvedYieldAsset {
     match form {
         YieldAssetForm::LogEmitter => ResolvedYieldAsset {
@@ -1029,11 +2145,18 @@ fn resolve_yield_asset_form(
         } => {
             let mut alias: Option<Address> = None;
             if let Some(ReadEntry::Keyed(map)) = active.res_obs.reads.get(wrapped_map_read.as_str())
+                && !map.is_empty()
             {
-                for orig_key in origin_keys.values() {
-                    if let Some(Observed::Known(AbiValue::Address(addr))) =
-                        map.get(orig_key.as_str())
-                    {
+                for (emitter_addr, origin_addr) in emitters {
+                    let hit = text_origin_overrides.get(emitter_addr).map_or_else(
+                        || {
+                            let buf = eip55_cached(eip55_cache, *origin_addr);
+                            let key_str = std::str::from_utf8(buf.as_slice()).unwrap_or("");
+                            map.get(key_str)
+                        },
+                        |text| map.get(text.as_str()),
+                    );
+                    if let Some(Observed::Known(AbiValue::Address(addr))) = hit {
                         alias = Some(*addr);
                         break;
                     }
@@ -1060,12 +2183,15 @@ fn resolve_yield_asset_form(
         } => {
             let programs = if let Some(ReadEntry::Keyed(table)) =
                 active.res_obs.reads.get(table_read.as_str())
+                && !table.is_empty()
             {
-                resolve_program_table_entries(
+                resolve_program_table_entries_lazy(
                     active.chain,
                     table,
-                    origin_keys,
+                    emitters,
+                    text_origin_overrides,
                     asset_component.as_deref(),
+                    eip55_cache,
                 )
             } else {
                 BTreeMap::new()
@@ -1080,7 +2206,52 @@ fn resolve_yield_asset_form(
 }
 
 /// Seeks each emitter's `"{orig_key}/"` prefix contiguously in the ordered `BTreeMap` table
+/// (`O(E log T + M)` with a single reused prefix buffer and cached stack EIP-55 keys).
+fn resolve_program_table_entries_lazy(
+    chain: Chain,
+    table: &BTreeMap<String, Observed<AbiValue>>,
+    emitters: &BTreeMap<Address, Address>,
+    text_origin_overrides: &HashMap<Address, String>,
+    asset_component: Option<&str>,
+    eip55_cache: &mut Eip55Cache,
+) -> BTreeMap<(Address, U256), AssetId> {
+    let mut programs: BTreeMap<(Address, U256), AssetId> = BTreeMap::new();
+    let mut prefix_buf = [0_u8; 43];
+    if let Some(slot) = prefix_buf.get_mut(42) {
+        *slot = b'/';
+    }
+    let mut text_prefix = String::new();
+    for (emitter_addr, origin_addr) in emitters {
+        let prefix_str = text_origin_overrides.get(emitter_addr).map_or_else(
+            || {
+                let buf = eip55_cached(eip55_cache, *origin_addr);
+                if let Some(dst) = prefix_buf.get_mut(..42) {
+                    dst.copy_from_slice(buf.as_slice());
+                }
+                std::str::from_utf8(prefix_buf.as_slice()).unwrap_or("")
+            },
+            |text| {
+                text_prefix.clear();
+                text_prefix.push_str(text.as_str());
+                text_prefix.push('/');
+                text_prefix.as_str()
+            },
+        );
+        append_program_table_for_prefix(
+            chain,
+            table,
+            *emitter_addr,
+            prefix_str,
+            asset_component,
+            &mut programs,
+        );
+    }
+    programs
+}
+
+/// Seeks each emitter's `"{orig_key}/"` prefix contiguously in the ordered `BTreeMap` table
 /// (`O(E log T + M)` with a single reused prefix buffer).
+#[cfg(test)]
 fn resolve_program_table_entries(
     chain: Chain,
     table: &BTreeMap<String, Observed<AbiValue>>,
@@ -1093,38 +2264,63 @@ fn resolve_program_table_entries(
         prefix.clear();
         prefix.push_str(orig_key);
         prefix.push('/');
-        // All UTF-8 keys sharing `prefix` are contiguous starting at `Bound::Included(prefix)`.
-        // The first key that fails `strip_prefix` is strictly beyond every matching key.
-        for (entry_key, obs) in table.range::<str, _>((
-            std::ops::Bound::Included(prefix.as_str()),
-            std::ops::Bound::Unbounded,
-        )) {
-            let Some(pid_str) = entry_key.strip_prefix(prefix.as_str()) else {
-                break;
-            };
-            let Ok(pid) = U256::from_str_radix(pid_str, 10) else {
-                continue;
-            };
-            let Observed::Known(val) = obs else {
-                continue;
-            };
-            let token_addr = match (asset_component, val) {
-                (None, AbiValue::Address(addr)) => Some(*addr),
-                (Some(comp), AbiValue::Tuple(fields)) => fields
-                    .iter()
-                    .find(|(n, _)| n.as_deref() == Some(comp))
-                    .and_then(|(_, v)| match v {
-                        AbiValue::Address(addr) => Some(*addr),
-                        _ => None,
-                    }),
-                _ => None,
-            };
-            if let Some(token) = token_addr {
-                programs.insert((*emitter_addr, pid), AssetId::erc20(chain, token));
-            }
-        }
+        append_program_table_for_prefix(
+            chain,
+            table,
+            *emitter_addr,
+            prefix.as_str(),
+            asset_component,
+            &mut programs,
+        );
     }
     programs
+}
+
+fn append_program_table_for_prefix(
+    chain: Chain,
+    table: &BTreeMap<String, Observed<AbiValue>>,
+    emitter_addr: Address,
+    prefix: &str,
+    asset_component: Option<&str>,
+    programs: &mut BTreeMap<(Address, U256), AssetId>,
+) {
+    // All UTF-8 keys sharing `prefix` are contiguous starting at `Bound::Included(prefix)`.
+    // The first key that fails `strip_prefix` is strictly beyond every matching key.
+    for (entry_key, obs) in table.range::<str, _>((
+        std::ops::Bound::Included(prefix),
+        std::ops::Bound::Unbounded,
+    )) {
+        let Some(pid_str) = entry_key.strip_prefix(prefix) else {
+            break;
+        };
+        let Some(pid) = parse_u256_decimal_fast(pid_str) else {
+            continue;
+        };
+        let Observed::Known(val) = obs else {
+            continue;
+        };
+        let token_addr = match (asset_component, val) {
+            (None, AbiValue::Address(addr)) => Some(*addr),
+            (Some(comp), AbiValue::Tuple(fields)) => fields
+                .iter()
+                .find(|(n, _)| n.as_deref() == Some(comp))
+                .and_then(|(_, v)| match v {
+                    AbiValue::Address(addr) => Some(*addr),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        if let Some(token) = token_addr {
+            programs.insert((emitter_addr, pid), AssetId::erc20(chain, token));
+        }
+    }
+}
+
+fn parse_u256_decimal_fast(s: &str) -> Option<U256> {
+    if !s.is_empty() && s.len() <= 19 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse::<u64>().ok().map(U256::from);
+    }
+    U256::from_str_radix(s, 10).ok()
 }
 
 fn recipe_value_to_abi_filter(val: &RecipeValue) -> Option<AbiValue> {
@@ -1161,7 +2357,7 @@ fn resolve_consumes(
                     &flow.amount,
                     &active.request,
                     active.desired,
-                    active.resource,
+                    active.template.single_quantity_attr.as_ref(),
                     &active.read_call_ids,
                 );
                 (FlowAmount::Exact(v), src)
@@ -1286,16 +2482,30 @@ fn resolve_early_preconditions(
         if pre.uses_bind_stage {
             continue;
         }
-        let holds = match eval(&pre.holds, scope) {
-            Ok(RecipeValue::Bool(flag)) => Observed::Known(flag),
-            Ok(_) => Observed::Unavailable(UnavailableReason::ViewCallReverted),
-            Err(err) => {
-                Observed::Unavailable(recipe_error_to_unavailable(&err, reads, Some(quotes), None))
+        let holds = if let Node::Slot(Slot::Read(name)) = &pre.holds.node
+            && let Some(ReadEntry::Single(Observed::Known(AbiValue::Bool(flag)))) =
+                reads.get(name.as_str())
+        {
+            Observed::Known(*flag)
+        } else {
+            match eval(&pre.holds, scope) {
+                Ok(RecipeValue::Bool(flag)) => Observed::Known(flag),
+                Ok(_) => Observed::Unavailable(UnavailableReason::ViewCallReverted),
+                Err(err) => Observed::Unavailable(recipe_error_to_unavailable(
+                    &err,
+                    reads,
+                    Some(quotes),
+                    None,
+                )),
             }
         };
-        let reason = match eval(&pre.reason, scope) {
-            Ok(RecipeValue::Text(text)) => text,
-            _ => String::from(pre.name.as_str()),
+        let reason = if let Node::Literal(Literal::Text(text)) = &pre.reason.node {
+            String::from(text.as_str())
+        } else {
+            match eval(&pre.reason, scope) {
+                Ok(RecipeValue::Text(text)) => text,
+                _ => String::from(pre.name.as_str()),
+            }
         };
         preconditions.push(PreconditionOutcome {
             name: String::from(pre.name.as_str()),
@@ -1311,7 +2521,7 @@ fn classify_amount_source(
     expr: &TypedExpr,
     request: &TransitionRequest,
     desired: &DesiredResource,
-    resource: &CompiledResource,
+    single_qty_attr: Option<&AttrName>,
     read_call_ids: &BTreeMap<String, ReadCallId>,
 ) -> AmountSource {
     let mut current = expr;
@@ -1346,8 +2556,10 @@ fn classify_amount_source(
             (_, ChangeReason::Create) => {
                 if desired.initial.is_some() {
                     AmountSource::Initial
-                } else if let Some(attr) = single_quantity_attr(resource) {
-                    AmountSource::Attribute { attr }
+                } else if let Some(attr) = single_qty_attr {
+                    AmountSource::Attribute {
+                        attr: copy_attr_name(attr),
+                    }
                 } else {
                     AmountSource::Derived
                 }
@@ -1356,19 +2568,6 @@ fn classify_amount_source(
         },
         _ => AmountSource::Derived,
     }
-}
-
-fn single_quantity_attr(resource: &CompiledResource) -> Option<AttrName> {
-    let mut found: Option<&AttrName> = None;
-    for (name, spec) in &resource.header.spec.attrs {
-        if matches!(spec.kind, AttrKind::Quantity { .. }) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(name);
-        }
-    }
-    found.map(copy_attr_name)
 }
 
 #[cfg(test)]
@@ -1566,6 +2765,1649 @@ mod program_table_range_seek_tests {
             got.len(),
             8,
             "expected 8 entries (including exact 'αβγ/' -> pid 0 identically to full scan)"
+        );
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "unit tests and differential parity assertions for TransitionResolver"
+)]
+mod resolve_lazy_dag_tests {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+
+    use alloy_primitives::{Address, B256, Bytes, U256, address, b256};
+    use hpm_domain::{BlockRef, Chain, FileId, ResourceAddress, SourceFile};
+    use hpm_execution_ir::model::{
+        AbiValue, AmountSource, AttrName, BucketId, ChainObservation, ChainRulesProbe,
+        ChangeReason, CodeIdentity, Observed, ObservedState, ReadEntry, ReadKind, ReadOutcome,
+        ReadResult, ReadValues, RequestQuantity, ResourceObservation, TransitionKey,
+        TransitionRequest,
+    };
+    use hpm_registry::ContractRegistry;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::{
+        CompileMode, CompileOptions, CompiledFile, CompiledStrategy, ModuleResolutionPolicy,
+        compile_any,
+    };
+
+    const HOLDER: Address = address!("0x1111111111111111111111111111111111111111");
+    const ASSET_ADDR: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    const CLEAN_CODE: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xf3];
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn sha_pin(text: &str) -> String {
+        format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())))
+    }
+
+    fn block_for(chain: Chain) -> BlockRef {
+        BlockRef {
+            chain,
+            number: 25_000_000,
+            hash: b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            parent_hash: b256!(
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ),
+            state_root: b256!("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+            timestamp: 1_750_000_000,
+        }
+    }
+
+    fn abi_word_u256(v: U256) -> Bytes {
+        Bytes::copy_from_slice(&v.to_be_bytes::<32>())
+    }
+
+    fn build_multichain_fixture(
+        num_vaults_per_chain: usize,
+        num_reads_extra: usize,
+        quote_chain_depth: usize,
+    ) -> (CompiledStrategy, ObservedState, Vec<TransitionRequest>) {
+        let reg = ContractRegistry::load_from_dir(&repo_root().join("contracts"))
+            .expect("load canonical contracts registry");
+
+        let mut extra_reads = String::new();
+        for i in 0..num_reads_extra {
+            let _ = write!(
+                extra_reads,
+                r#"
+    read "extra_{i}" {{
+      target = self.vault
+      pin    = observed()
+      call   = vault::convertToAssets(read.shares)
+    }}
+"#
+            );
+        }
+
+        let mut chain_quotes = String::new();
+        chain_quotes.push_str(
+            r#"
+    quote "q0" {
+      target = self.vault
+      pin    = observed()
+      call   = vault::previewDeposit(plan.amount)
+    }
+"#,
+        );
+        for d in 1..quote_chain_depth {
+            let prev = d.saturating_sub(1);
+            let _ = write!(
+                chain_quotes,
+                r#"
+    quote "q{d}" {{
+      target = self.vault
+      pin    = observed()
+      call   = vault::previewMint(quote.q{prev})
+    }}
+"#
+            );
+        }
+        let last_q = quote_chain_depth.saturating_sub(1);
+
+        let provider_src = format!(
+            r#"
+protocol "test_vault" {{
+  display_name            = "Test Multi-Chain Vault"
+  version                 = "2.0.0"
+  archetype               = "erc4626_vault"
+  chains                  = ["mainnet", "optimism", "base", "arbitrum"]
+  yield_kinds             = ["native_yield"]
+  requires_fungible_input = true
+}}
+
+interface "vault" {{
+  abi = "standards/ERC4626"
+}}
+
+resource "vault_pos" {{
+  identity = "derived"
+  chains   = ["mainnet", "optimism", "base", "arbitrum"]
+  fungible = true
+
+  schema {{
+    vault  = {{ type = "address", role = "identity" }}
+    asset  = {{ type = "asset", role = "identity" }}
+    amount = {{ type = "quantity", role = "target", of = "asset", unit = "asset", accrual = "up", tolerance_bps = 10, min_change = "1" }}
+  }}
+
+  observe {{
+    read "shares" {{
+      target = self.vault
+      pin    = observed()
+      call   = vault::balanceOf(self.account)
+    }}
+    read "attested_target" {{
+      target = self.vault
+      pin    = observed()
+      call   = vault::asset()
+    }}
+    read "assets" {{
+      target = self.vault
+      pin    = observed()
+      call   = vault::convertToAssets(read.shares)
+    }}
+{extra_reads}
+    present = read.shares > 0
+    state {{
+      amount = read.assets
+    }}
+  }}
+
+  import {{
+    owned = read.shares > 0
+  }}
+
+  action "create" {{
+{chain_quotes}
+    consumes      = [{{ asset = self.asset, amount = read.assets }}]
+    approve       = [{{ asset = self.asset, spender = self.vault, amount = max_in(quote.q{last_q}) }}]
+    yields        = [{{ asset = self.vault, amount = quote.q0, class = "protocol_rate", enforced = "exact_out", rate = "variable" }}]
+    reversibility = reversible()
+    gas_hint      = 220000
+    call "mint" {{
+      target = self.vault
+      pin    = observed()
+      call   = vault::mint(quote.q0, self.account)
+      bound "max_spent" {{
+        asset  = self.asset
+        amount = max_in(quote.q{last_q})
+        by     = allowance()
+      }}
+      bound "min_received" {{
+        asset  = self.vault
+        amount = quote.q0
+        by     = arg("shares")
+      }}
+      bound "recipient" {{
+        address = self.account
+        by      = arg("receiver")
+      }}
+    }}
+  }}
+
+  action "decrease" {{
+    consumes      = [{{ asset = self.asset, amount = plan.amount }}]
+    yields        = [{{ asset = self.asset, amount = plan.amount, class = "protocol_rate", enforced = "none", rate = "variable" }}]
+    reversibility = reversible()
+    gas_hint      = 180000
+    call "redeem" {{
+      target = self.vault
+      pin    = observed()
+      call   = vault::redeem(plan.amount, self.account, self.account)
+      bound "min_received" {{
+        asset  = self.asset
+        amount = plan.amount
+        by     = arg("shares")
+      }}
+      bound "recipient" {{
+        address = self.account
+        by      = arg("receiver")
+      }}
+    }}
+  }}
+}}
+"#
+        );
+
+        let pin = sha_pin(&provider_src);
+        let chains = [
+            (Chain::EthereumMainnet, "mainnet"),
+            (Chain::Optimism, "optimism"),
+            (Chain::Base, "base"),
+            (Chain::ArbitrumOne, "arbitrum"),
+        ];
+
+        let mut strategy_src = format!(
+            r#"
+workspace "bench_v2" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc_base
+  account        = account.treasury
+}}
+
+account "treasury" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+  chains  = ["mainnet", "optimism", "base", "arbitrum"]
+}}
+
+module "tv" {{
+  source  = "test/vault"
+  version = "2.0.0"
+  sha256  = "{pin}"
+}}
+
+asset "usdc_mainnet" {{
+  chain    = "mainnet"
+  address  = "{ASSET_ADDR}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+
+asset "usdc_optimism" {{
+  chain    = "optimism"
+  address  = "{ASSET_ADDR}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+
+asset "usdc_base" {{
+  chain    = "base"
+  address  = "{ASSET_ADDR}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+
+asset "usdc_arbitrum" {{
+  chain    = "arbitrum"
+  address  = "{ASSET_ADDR}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+
+risk_mandate "m" {{
+  chains            = ["mainnet", "optimism", "base", "arbitrum"]
+  protocols         = ["test_vault"]
+  max_slippage_bps  = bps(50)
+  max_drain_bps     = bps(100)
+  allow_metamorphic = false
+  mode              = "live"
+}}
+"#
+        );
+
+        let mut obs_chains: BTreeMap<Chain, ChainObservation> = BTreeMap::new();
+        let mut reqs: Vec<TransitionRequest> = Vec::new();
+        let code_hash = keccak256(CLEAN_CODE);
+
+        for (c_idx, (chain, chain_name)) in chains.iter().enumerate() {
+            let mut resources = BTreeMap::new();
+            let mut code = BTreeMap::new();
+            for v_idx in 0..num_vaults_per_chain {
+                let mut vault_bytes = [0u8; 20];
+                vault_bytes[0] = 0x50;
+                vault_bytes[1] = u8::try_from(c_idx.saturating_add(1)).expect("chain byte");
+                let hi = u8::try_from((v_idx >> 8) & 0xff).expect("hi byte");
+                let lo = u8::try_from(v_idx & 0xff).expect("lo byte");
+                vault_bytes[18] = hi;
+                vault_bytes[19] = lo;
+                let vault_addr = Address::from(vault_bytes);
+
+                let mut attested_bytes = vault_bytes;
+                attested_bytes[0] = 0x60;
+                let attested_addr = Address::from(attested_bytes);
+
+                let res_name = format!("v_{chain_name}_{v_idx}");
+                let _ = write!(
+                    strategy_src,
+                    r#"
+position "{res_name}" {{
+  type   = tv.vault_pos
+  chain  = "{chain_name}"
+  vault  = "{vault_addr}"
+  asset  = asset.usdc_{chain_name}
+  amount = units("1000", asset.usdc_{chain_name})
+}}
+"#
+                );
+
+                let mut reads_map: BTreeMap<String, ReadEntry> = BTreeMap::new();
+                reads_map.insert(
+                    String::from("shares"),
+                    ReadEntry::Single(Observed::Known(AbiValue::Uint(
+                        U256::from(1_000_000_u64),
+                        256,
+                    ))),
+                );
+                reads_map.insert(
+                    String::from("attested_target"),
+                    ReadEntry::Single(Observed::Known(AbiValue::Address(attested_addr))),
+                );
+                reads_map.insert(
+                    String::from("assets"),
+                    ReadEntry::Single(Observed::Known(AbiValue::Uint(
+                        U256::from(1_100_000_u64),
+                        256,
+                    ))),
+                );
+                for i in 0..num_reads_extra {
+                    reads_map.insert(
+                        format!("extra_{i}"),
+                        ReadEntry::Single(Observed::Known(AbiValue::Uint(
+                            U256::from(
+                                1_100_000_u64.saturating_add(u64::try_from(i).expect("u64")),
+                            ),
+                            256,
+                        ))),
+                    );
+                }
+
+                let addr = ResourceAddress::new(res_name.as_str(), None).expect("addr");
+                resources.insert(
+                    addr.clone(),
+                    ResourceObservation {
+                        present: Observed::Known(true),
+                        attrs: BTreeMap::new(),
+                        absorbs: None,
+                        origin_assets: BTreeMap::new(),
+                        discovered: None,
+                        valuation: Vec::new(),
+                        estimates: Vec::new(),
+                        reads: ReadValues::from(reads_map),
+                    },
+                );
+                code.insert(vault_addr, CodeIdentity::Observed(code_hash));
+                code.insert(attested_addr, CodeIdentity::Observed(code_hash));
+
+                // Mix of active chained-quote creates, bucket-deferred creates, and quote-free decreases
+                if v_idx.checked_rem(5) == Some(0) {
+                    reqs.push(TransitionRequest {
+                        resource: addr,
+                        transition: TransitionKey::Create,
+                        reason: ChangeReason::Create,
+                        quantity: RequestQuantity::Delta(U256::from(
+                            10_000_u64.saturating_add(u64::try_from(v_idx).expect("u64")),
+                        )),
+                    });
+                } else if v_idx.checked_rem(5) == Some(1) {
+                    reqs.push(TransitionRequest {
+                        resource: addr,
+                        transition: TransitionKey::Create,
+                        reason: ChangeReason::Policy {
+                            policy: hpm_domain::PolicyId(B256::repeat_byte(7)),
+                            leg: Some(0),
+                        },
+                        quantity: RequestQuantity::Bucket(BucketId(B256::repeat_byte(9))),
+                    });
+                } else {
+                    reqs.push(TransitionRequest {
+                        resource: addr,
+                        transition: TransitionKey::Decrease,
+                        reason: ChangeReason::Drift {
+                            attr: AttrName::new("amount").expect("attr"),
+                        },
+                        quantity: RequestQuantity::Delta(U256::from(5_000_u64)),
+                    });
+                }
+            }
+
+            obs_chains.insert(
+                *chain,
+                ChainObservation {
+                    block: block_for(*chain),
+                    base_fee_per_gas: 1_000_000_000,
+                    priority_fee_per_gas: 100_000_000,
+                    accounts: BTreeMap::new(),
+                    balances: BTreeMap::new(),
+                    allowances: BTreeMap::new(),
+                    nft_approvals: BTreeMap::new(),
+                    resources,
+                    prices: BTreeMap::new(),
+                    code,
+                    nft_custody: BTreeMap::new(),
+                    outflows: BTreeMap::new(),
+                    chain_rules: ChainRulesProbe::default(),
+                },
+            );
+        }
+
+        let mut modules = BTreeMap::new();
+        modules.insert(String::from("test/vault"), provider_src);
+        let file = SourceFile::new(FileId(0), "strategy.hcl", &strategy_src).expect("source");
+        let opts = CompileOptions {
+            mode: CompileMode::Check,
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            modules,
+            ..CompileOptions::default()
+        };
+        let outcome = compile_any(&file, Some(&reg), &opts);
+        assert!(
+            !outcome.diagnostics.has_errors(),
+            "test strategy compile errors: {:?}",
+            outcome.diagnostics.diagnostics
+        );
+        let strategy = match outcome.file {
+            Some(CompiledFile::V2(s)) => Some(*s),
+            _ => None,
+        }
+        .expect("expected V2 strategy");
+
+        (strategy, ObservedState { chains: obs_chains }, reqs)
+    }
+
+    fn answer_batch(batch: &ReadBatch, revert_every_nth: Option<usize>) -> Vec<ReadResult> {
+        let mut results = Vec::with_capacity(batch.calls.len());
+        for (idx, call) in batch.calls.iter().enumerate() {
+            let outcome = match &call.kind {
+                ReadKind::Code { .. } => ReadOutcome::Returned(Bytes::from_static(CLEAN_CODE)),
+                ReadKind::EthCall { .. } => {
+                    if revert_every_nth.is_some_and(|n| idx.checked_rem(n) == Some(0)) {
+                        ReadOutcome::Reverted(Bytes::new())
+                    } else {
+                        ReadOutcome::Returned(abi_word_u256(U256::from(
+                            42_000_u64.saturating_add(u64::try_from(idx).expect("u64")),
+                        )))
+                    }
+                }
+                _ => ReadOutcome::Returned(Bytes::new()),
+            };
+            results.push(ReadResult {
+                id: call.id,
+                outcome,
+            });
+        }
+        results
+    }
+
+    #[test]
+    fn lazy_read_call_ids_preserve_attested_by_and_amount_source_read() {
+        let (strategy, obs, reqs) = build_multichain_fixture(5, 10, 4);
+        let mut resolver = TransitionResolver::new(&strategy, &obs, reqs, 1_750_000_600);
+
+        // Verify lazy filtering:
+        // - `create` requests need ONLY `attested_target` (from q0's attested_by) and `assets`
+        //   (from consumes.amount = read.assets), NOT `shares` or `extra_0..9`!
+        // - bucket-deferred `create` has 0 runnable quotes, so needs ONLY `assets`!
+        // - `decrease` requests have 0 quotes and `plan.amount` consumes -> 0 read_call_ids!
+        for active in &resolver.active_items {
+            match (&active.request.transition, &active.request.quantity) {
+                (TransitionKey::Create, RequestQuantity::Delta(_) | RequestQuantity::Bucket(_)) => {
+                    let keys: Vec<&str> = active.read_call_ids.keys().map(String::as_str).collect();
+                    assert_eq!(keys, vec!["assets"]);
+                }
+                (TransitionKey::Decrease, _) => {
+                    assert!(
+                        active.read_call_ids.is_empty(),
+                        "decrease should skip all read_call_ids"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let mut chains_seen = Vec::new();
+        while let Some(batch) = resolver.next_batch() {
+            chains_seen.push(batch.chain);
+            let batch_results = answer_batch(&batch, None);
+            resolver.ingest(batch_results).expect("ingest");
+        }
+        // Chains must be processed in ascending chain_id order: 1, 10, 8453, 42161.
+        let mut dedup_chains = chains_seen.clone();
+        dedup_chains.dedup();
+        assert_eq!(
+            dedup_chains,
+            vec![
+                Chain::EthereumMainnet,
+                Chain::Optimism,
+                Chain::Base,
+                Chain::ArbitrumOne,
+            ]
+        );
+
+        let outcomes = resolver.finish();
+        assert_eq!(outcomes.len(), 20);
+        for tr in &outcomes {
+            let tr = tr.as_ref().expect("resolved transition");
+            if matches!(
+                (&tr.request.transition, &tr.request.quantity),
+                (TransitionKey::Create, RequestQuantity::Delta(_))
+            ) {
+                assert!(
+                    matches!(tr.consumes[0].source, AmountSource::Read { .. }),
+                    "AmountSource::Read must be preserved lazily: {:?}",
+                    tr.consumes[0].source
+                );
+                assert_eq!(
+                    tr.approvals.len(),
+                    1,
+                    "chained quote q3 must resolve approval"
+                );
+            } else if matches!(
+                (&tr.request.transition, &tr.request.quantity),
+                (TransitionKey::Create, RequestQuantity::Bucket(_))
+            ) {
+                assert!(
+                    matches!(tr.consumes[0].source, AmountSource::Read { .. }),
+                    "read.assets evaluates even for bucket-funded create"
+                );
+                assert!(
+                    tr.approvals.is_empty(),
+                    "bucket-deferred quote must stay skipped pre-route"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_chained_quote_propagates_inline_without_extra_batches() {
+        let (strategy, obs, reqs) = build_multichain_fixture(5, 6, 4);
+        let mut resolver = TransitionResolver::new(&strategy, &obs, reqs, 1_750_000_600);
+        let mut batch_count = 0usize;
+        while let Some(batch) = resolver.next_batch() {
+            batch_count = batch_count.saturating_add(1);
+            // Revert every eth_call in wave 1 so q0 becomes Unavailable and q1..q3 propagate inline!
+            let batch_results = answer_batch(&batch, Some(1));
+            resolver.ingest(batch_results).expect("ingest");
+        }
+        // Only 1 wave per chain (4 chains total) — q1..q3 MUST resolve inline without emitting
+        // follow-up batches!
+        assert_eq!(
+            batch_count, 4,
+            "unavailable q0 must propagate through q1..q3 inline in 1 wave per chain"
+        );
+        let outcomes = resolver.finish();
+        assert_eq!(outcomes.len(), 20);
+        for tr in outcomes {
+            match tr {
+                Ok(t) => {
+                    assert!(
+                        t.request.transition == TransitionKey::Decrease
+                            || matches!(t.request.quantity, RequestQuantity::Bucket(_)),
+                        "only decrease or bucket-deferred create succeeds when wave-1 quotes revert"
+                    );
+                }
+                Err(err) => {
+                    assert!(
+                        matches!(err, ResolveError::Recipe(_)),
+                        "unexpected error on unavailable quote propagation: {err:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attested_by_quote_pin_computes_only_referenced_read_call_id() {
+        let reg = ContractRegistry::load_from_dir(&repo_root().join("contracts"))
+            .expect("load canonical contracts registry");
+        let pool_addr = address!("0xA238Dd80C259a72e81d7e4664a9801593F98d1c5");
+        let attested_vault = address!("0x7777777777777777777777777777777777777777");
+
+        let provider_src = r#"
+protocol "test_attested" {
+  display_name            = "Test Attested Quote"
+  version                 = "2.0.0"
+  archetype               = "erc4626_vault"
+  chains                  = ["base"]
+  yield_kinds             = ["native_yield"]
+  requires_fungible_input = true
+}
+
+contract "pool_base" {
+  chain         = "base"
+  address       = "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5"
+  registry_ref  = "aave_v3_pool_base"
+  verified_hash = "0xffcb26fbebbe09d9b0d8baef76a1fa218989be6c279b7acf9865d8fb6e0718ce"
+}
+
+deployment "pool" {
+  base = contract.pool_base
+}
+
+interface "vault" {
+  abi = "standards/ERC4626"
+}
+
+resource "attested_pos" {
+  identity = "derived"
+  chains   = ["base"]
+  fungible = true
+
+  schema {
+    asset  = { type = "asset", role = "identity" }
+    amount = { type = "quantity", role = "target", of = "asset", unit = "asset", accrual = "up", tolerance_bps = 10, min_change = "1" }
+  }
+
+  observe {
+    read "reserve" {
+      call = pool::getReserveData(self.asset)
+    }
+    read "unused_balance" {
+      target = read.reserve.aTokenAddress
+      pin    = attested_by(read.reserve)
+      call   = vault::balanceOf(self.account)
+    }
+    read "unused_assets" {
+      target = read.reserve.aTokenAddress
+      pin    = attested_by(read.reserve)
+      call   = vault::convertToAssets(read.unused_balance)
+    }
+    present = read.unused_balance > 0
+    state {
+      amount = read.unused_assets
+    }
+  }
+
+  import {
+    owned = read.unused_balance > 0
+  }
+
+  action "create" {
+    quote "shares" {
+      target = read.reserve.aTokenAddress
+      pin    = attested_by(read.reserve)
+      call   = vault::previewDeposit(plan.amount)
+    }
+    consumes      = [{ asset = self.asset, amount = plan.amount }]
+    yields        = [{ asset = self.asset, amount = quote.shares, class = "protocol_rate", enforced = "exact_out", rate = "variable" }]
+    reversibility = reversible()
+    gas_hint      = 220000
+    call "mint" {
+      target = read.reserve.aTokenAddress
+      pin    = attested_by(read.reserve)
+      call   = vault::mint(quote.shares, self.account)
+      bound "min_received" {
+        asset  = self.asset
+        amount = quote.shares
+        by     = arg("shares")
+      }
+      bound "recipient" {
+        address = self.account
+        by      = arg("receiver")
+      }
+    }
+  }
+}
+"#;
+        let pin = sha_pin(provider_src);
+        let strategy_src = format!(
+            r#"
+workspace "att_v2" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.treasury
+}}
+
+account "treasury" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+  chains  = ["base"]
+}}
+
+module "ta" {{
+  source  = "test/attested"
+  version = "2.0.0"
+  sha256  = "{pin}"
+}}
+
+asset "usdc" {{
+  chain    = "base"
+  address  = "{ASSET_ADDR}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+
+risk_mandate "m" {{
+  chains            = ["base"]
+  protocols         = ["test_attested"]
+  max_slippage_bps  = bps(50)
+  max_drain_bps     = bps(100)
+  allow_metamorphic = false
+  mode              = "live"
+}}
+
+position "p0" {{
+  type   = ta.attested_pos
+  chain  = "base"
+  asset  = asset.usdc
+  amount = units("100", asset.usdc)
+}}
+"#
+        );
+        let mut modules = BTreeMap::new();
+        modules.insert(String::from("test/attested"), String::from(provider_src));
+        let file = SourceFile::new(FileId(0), "strategy.hcl", &strategy_src).expect("source");
+        let opts = CompileOptions {
+            mode: CompileMode::Check,
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            modules,
+            ..CompileOptions::default()
+        };
+        let outcome = compile_any(&file, Some(&reg), &opts);
+        assert!(
+            !outcome.diagnostics.has_errors(),
+            "attested strategy compile errors: {:?}",
+            outcome.diagnostics.diagnostics
+        );
+        let strategy = match outcome.file {
+            Some(CompiledFile::V2(s)) => Some(*s),
+            _ => None,
+        }
+        .expect("expected V2 strategy");
+
+        let mut reserve_fields = Vec::with_capacity(15);
+        for slot in 0..15_usize {
+            if slot == 8 {
+                reserve_fields.push((
+                    Some(String::from("aTokenAddress")),
+                    AbiValue::Address(attested_vault),
+                ));
+            } else {
+                reserve_fields.push((None, AbiValue::Uint(U256::ZERO, 256)));
+            }
+        }
+        let mut reads_map = BTreeMap::new();
+        reads_map.insert(
+            String::from("reserve"),
+            ReadEntry::Single(Observed::Known(AbiValue::Tuple(reserve_fields))),
+        );
+        reads_map.insert(
+            String::from("unused_balance"),
+            ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(100_u64), 256))),
+        );
+        reads_map.insert(
+            String::from("unused_assets"),
+            ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(100_u64), 256))),
+        );
+
+        let addr = ResourceAddress::new("p0", None).expect("addr");
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            addr.clone(),
+            ResourceObservation {
+                present: Observed::Known(true),
+                attrs: BTreeMap::new(),
+                absorbs: None,
+                origin_assets: BTreeMap::new(),
+                discovered: None,
+                valuation: Vec::new(),
+                estimates: Vec::new(),
+                reads: ReadValues::from(reads_map),
+            },
+        );
+        let mut code = BTreeMap::new();
+        code.insert(pool_addr, CodeIdentity::Observed(keccak256(CLEAN_CODE)));
+        let mut chains = BTreeMap::new();
+        chains.insert(
+            Chain::Base,
+            ChainObservation {
+                block: block_for(Chain::Base),
+                base_fee_per_gas: 1_000_000_000,
+                priority_fee_per_gas: 100_000_000,
+                accounts: BTreeMap::new(),
+                balances: BTreeMap::new(),
+                allowances: BTreeMap::new(),
+                nft_approvals: BTreeMap::new(),
+                resources,
+                prices: BTreeMap::new(),
+                code,
+                nft_custody: BTreeMap::new(),
+                outflows: BTreeMap::new(),
+                chain_rules: ChainRulesProbe::default(),
+            },
+        );
+        let obs = ObservedState { chains };
+        let req = TransitionRequest {
+            resource: addr,
+            transition: TransitionKey::Create,
+            reason: ChangeReason::Create,
+            quantity: RequestQuantity::Delta(U256::from(50_000_u64)),
+        };
+        let mut resolver = TransitionResolver::new(&strategy, &obs, vec![req], 1_750_000_600);
+        let active = resolver
+            .active_items
+            .first()
+            .expect("expected active request");
+        let keys: Vec<&str> = active.read_call_ids.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec!["reserve"],
+            "only the attested_by witness read (`reserve`) must be recomputed"
+        );
+        let batch = resolver
+            .next_batch()
+            .expect("expected pre-route quote batch");
+        let results = answer_batch(&batch, None);
+        resolver.ingest(results).expect("ingest");
+        assert!(resolver.next_batch().is_none());
+        let outcomes = resolver.finish();
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            outcomes[0].is_ok(),
+            "attested_by quote must resolve cleanly: {:?}",
+            outcomes[0]
+        );
+    }
+
+    #[test]
+    fn shadowed_duplicate_quote_names_unlock_dependents_identically() {
+        let (mut strategy, obs, reqs) = build_multichain_fixture(1, 2, 2);
+        let base_req = reqs
+            .into_iter()
+            .find(|r| r.resource.name().starts_with("v_base_"))
+            .expect("base create request");
+
+        // Mutate the compiled `create` action on Base to introduce a shadowed duplicate quote name:
+        // - quote 0 ("q0"): depends on `quote.nonexistent` (permanently blocked)
+        // - quote 1 ("q0"): runnable original `q0` (no quote deps)
+        // - quote 2 ("q1"): depends on `quote.q0`
+        // A single-slot name map would bind `q1` to blocked quote 0 and stall `q1`; multi-target
+        // name resolution with first-resolution guard must unlock `q1` as soon as quote 1 finishes.
+        let type_ref = strategy.desired.resources[&base_req.resource]
+            .type_ref
+            .clone();
+        let mut provider = strategy
+            .providers
+            .provider_for_source(type_ref.module_source.as_str())
+            .expect("test provider")
+            .clone();
+        let action = provider
+            .resources
+            .get_mut(type_ref.resource.as_str())
+            .and_then(|r| r.actions.get_mut(&(Chain::Base, TransitionKey::Create)))
+            .expect("base create action");
+        let original_q0 = action.quotes[0].clone();
+        let original_q1 = action.quotes[1].clone();
+
+        let mut blocked_q0 = original_q1.clone();
+        blocked_q0.name = String::from("q0");
+        // Point its call arg at a missing quote name `nonexistent` so it is permanently blocked.
+        if let Node::Call { ref mut args, .. } = blocked_q0.call.call.node
+            && let Some(arg0) = args.first_mut()
+        {
+            arg0.node = Node::Slot(Slot::Quote(String::from("nonexistent")));
+        }
+
+        action.quotes = vec![blocked_q0, original_q0, original_q1];
+        strategy.providers =
+            crate::provider::ProviderLibrary::from_modules(vec![(String::from("tv"), provider)]);
+
+        let mut resolver = TransitionResolver::new(&strategy, &obs, vec![base_req], 1_750_000_600);
+        let mut waves = 0usize;
+        while let Some(batch) = resolver.next_batch() {
+            waves = waves.saturating_add(1);
+            let results = answer_batch(&batch, None);
+            resolver.ingest(results).expect("ingest");
+        }
+        assert_eq!(
+            waves, 2,
+            "runnable shadowed q0 (wave 1) must unlock dependent q1 (wave 2)"
+        );
+        let outcomes = resolver.finish();
+        assert_eq!(outcomes.len(), 1);
+        let transition = outcomes[0]
+            .as_ref()
+            .expect("dependent quote q1 must resolve after shadowed q0");
+        assert_eq!(transition.approvals.len(), 1);
+    }
+
+    #[test]
+    fn reversed_cross_chain_and_mixed_errors_preserve_exact_order() {
+        let (strategy, mut obs, mut reqs) = build_multichain_fixture(1, 3, 2);
+        // Submit requests in reverse chain order: Arbitrum, Base, Optimism, Mainnet,
+        // interleaved with UnknownResource, UnknownAction, and MissingObservation errors.
+        reqs.reverse();
+        let unknown_res = TransitionRequest {
+            resource: ResourceAddress::new("does_not_exist", None).expect("addr"),
+            transition: TransitionKey::Create,
+            reason: ChangeReason::Create,
+            quantity: RequestQuantity::Delta(U256::from(1_000_u64)),
+        };
+        let unknown_act = TransitionRequest {
+            resource: reqs[0].resource.clone(),
+            transition: TransitionKey::Harvest,
+            reason: ChangeReason::Create,
+            quantity: RequestQuantity::Delta(U256::from(1_000_u64)),
+        };
+        // Remove Optimism resource observation to trigger MissingObservation.
+        let opt_addr = ResourceAddress::new("v_optimism_0", None).expect("addr");
+        obs.chains
+            .get_mut(&Chain::Optimism)
+            .expect("opt chain")
+            .resources
+            .remove(&opt_addr);
+
+        let mixed_reqs = vec![
+            unknown_res,
+            reqs[0].clone(), // Arbitrum
+            unknown_act,
+            reqs[1].clone(), // Base
+            reqs[2].clone(), // Optimism (MissingObservation)
+            reqs[3].clone(), // Mainnet
+        ];
+
+        let mut resolver = TransitionResolver::new(&strategy, &obs, mixed_reqs, 1_750_000_600);
+        let mut chains_seen = Vec::new();
+        while let Some(batch) = resolver.next_batch() {
+            chains_seen.push(batch.chain);
+            let results = answer_batch(&batch, None);
+            resolver.ingest(results).expect("ingest");
+        }
+        let mut dedup_chains = chains_seen;
+        dedup_chains.dedup();
+        assert_eq!(
+            dedup_chains,
+            vec![Chain::EthereumMainnet, Chain::Base, Chain::ArbitrumOne],
+            "batches must execute in ascending chain_id order, skipping failed chains"
+        );
+
+        let outcomes = resolver.finish();
+        assert_eq!(outcomes.len(), 6);
+        assert!(matches!(
+            outcomes[0],
+            Err(ResolveError::UnknownResource { .. })
+        ));
+        assert!(outcomes[1].is_ok());
+        assert!(matches!(
+            outcomes[2],
+            Err(ResolveError::UnknownAction { .. })
+        ));
+        assert!(outcomes[3].is_ok());
+        assert!(matches!(
+            outcomes[4],
+            Err(ResolveError::MissingObservation {
+                chain: Chain::Optimism,
+                ..
+            })
+        ));
+        assert!(outcomes[5].is_ok());
+    }
+
+    #[test]
+    fn format_eip55_stack_and_parse_u256_decimal_fast_match_references() {
+        let samples = [
+            Address::ZERO,
+            Address::repeat_byte(0xff),
+            Address::repeat_byte(0xab),
+            HOLDER,
+            ASSET_ADDR,
+            address!("0x0123456789abcdef0123456789abcdef01234567"),
+            address!("0xfedcba9876543210fedcba9876543210fedcba98"),
+            address!("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"),
+            address!("0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359"),
+        ];
+        let mut cache = HashMap::new();
+        for addr in samples {
+            let stack = format_eip55_stack(addr);
+            let stack_str = std::str::from_utf8(&stack).expect("valid utf8");
+            assert_eq!(stack_str, addr.to_checksum(None));
+            let cached = eip55_cached(&mut cache, addr);
+            assert_eq!(*cached, stack);
+            let cached_again = eip55_cached(&mut cache, addr);
+            assert_eq!(*cached_again, stack);
+        }
+
+        let u256_max_str = U256::MAX.to_string();
+        let num_samples = [
+            "",
+            "0",
+            "1",
+            "42",
+            "0000000000000000007",
+            "9999999999999999999",
+            "18446744073709551615",
+            "18446744073709551616",
+            u256_max_str.as_str(),
+            "+1",
+            "-1",
+            "12a",
+            " 5",
+            "1_000",
+            "99999999999999999999999999999999999999999999999999999999999999999999999999999999",
+        ];
+        for s in num_samples {
+            assert_eq!(
+                parse_u256_decimal_fast(s),
+                U256::from_str_radix(s, 10).ok(),
+                "decimal fast parse mismatch for {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_needed_attrs_and_vars_skip_unused_weights_and_preserve_shadow_fallback() {
+        let reg = ContractRegistry::load_from_dir(&repo_root().join("contracts"))
+            .expect("load canonical contracts registry");
+        let provider_src = r#"
+protocol "test_lazy_vars" {
+  display_name            = "Test Lazy Attrs And Vars"
+  version                 = "2.0.0"
+  archetype               = "erc4626_vault"
+  chains                  = ["base"]
+  yield_kinds             = ["native_yield"]
+  requires_fungible_input = false
+}
+
+interface "vault" {
+  abi = "standards/ERC4626"
+}
+
+resource "lazy_pos" {
+  identity = "derived"
+  chains   = ["base"]
+  fungible = true
+
+  schema {
+    vault  = { type = "address", role = "identity" }
+    asset  = { type = "asset", role = "identity" }
+    pool   = { type = "pool_key", role = "identity" }
+    range  = { type = "tick_range", role = "identity" }
+    amount = { type = "quantity", role = "target", of = "asset", unit = "asset", accrual = "up", tolerance_bps = 10, min_change = "1" }
+  }
+
+  observe {
+    read "shares" {
+      target = self.vault
+      pin    = observed()
+      call   = vault::balanceOf(self.account)
+    }
+    read "maybe_missing" {
+      optional = true
+      target   = self.vault
+      pin      = observed()
+      call     = vault::totalAssets()
+    }
+    vars {
+      dead_obs_var = read.shares + 1
+      shared_amt   = read.shares
+    }
+    present = read.shares > 0
+    state {
+      amount = read.shares
+    }
+  }
+
+  import {
+    owned = read.shares > 0
+  }
+
+  action "harvest" {
+    reversibility = reversible()
+    gas_hint      = 100000
+    call "noop" {
+      target = self.vault
+      pin    = observed()
+      call   = vault::redeem(read.shares, self.account, self.account)
+    }
+  }
+
+  action "decrease" {
+    vars {
+      derived_amt = vars.shared_amt + 1
+    }
+    consumes      = [{ asset = self.asset, amount = vars.derived_amt }]
+    reversibility = reversible()
+    gas_hint      = 120000
+    call "redeem" {
+      target = self.vault
+      pin    = observed()
+      call   = vault::redeem(vars.derived_amt, self.account, self.account)
+    }
+  }
+}
+"#;
+        let pin = sha_pin(provider_src);
+        let vault_addr = address!("0x5555555555555555555555555555555555555555");
+        let weth_addr = address!("0x4200000000000000000000000000000000000006");
+        let strategy_src = format!(
+            r#"
+workspace "lazy_vars_w2" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder
+}}
+
+account "holder" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+  chains  = ["base"]
+}}
+
+module "lv" {{
+  source  = "test/lazy_vars"
+  version = "2.0.0"
+  sha256  = "{pin}"
+}}
+
+asset "usdc" {{
+  chain    = "base"
+  address  = "{ASSET_ADDR}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+
+asset "weth" {{
+  chain    = "base"
+  address  = "{weth_addr}"
+  decimals = 18
+  symbol   = "WETH"
+}}
+
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["test_lazy_vars"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(100)
+}}
+
+position "p0" {{
+  type   = lv.lazy_pos
+  chain  = "base"
+  vault  = "{vault_addr}"
+  asset  = asset.usdc
+  pool   = {{ token0 = asset.weth, token1 = asset.usdc, tick_spacing = 100 }}
+  range  = {{ lower = -1000, upper = 1000 }}
+  amount = units("1000", asset.usdc)
+}}
+"#
+        );
+        let mut modules = BTreeMap::new();
+        modules.insert(String::from("test/lazy_vars"), String::from(provider_src));
+        let file = SourceFile::new(FileId(0), "lazy.hcl", &strategy_src).expect("source");
+        let opts = CompileOptions {
+            mode: CompileMode::Check,
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            modules,
+            ..CompileOptions::default()
+        };
+        let outcome = compile_any(&file, Some(&reg), &opts);
+        assert!(
+            !outcome.diagnostics.has_errors(),
+            "compile errors: {:?}",
+            outcome.diagnostics.diagnostics
+        );
+        let mut strategy = match outcome.file {
+            Some(CompiledFile::V2(s)) => Some(*s),
+            _ => None,
+        }
+        .expect("expected V2 strategy");
+
+        // Attach a 16-entry WeightMap attribute that neither action references.
+        let mut w_entries = Vec::new();
+        for i in 0_u8..16_u8 {
+            let mut b = [0u8; 20];
+            b[0] = 0x33;
+            b[19] = i.saturating_add(1);
+            w_entries.push((Address::from(b), Bps::new(625).expect("bps")));
+        }
+        let wmap = hpm_execution_ir::model::WeightMap::new(w_entries).expect("valid weights");
+        let pos_addr = ResourceAddress::new("p0", None).expect("addr");
+        strategy
+            .desired
+            .resources
+            .get_mut(&pos_addr)
+            .expect("p0")
+            .attrs
+            .insert(
+                AttrName::new("allocation").expect("attr"),
+                hpm_execution_ir::model::AttrValue::Weights(wmap),
+            );
+
+        let mut reads_map = BTreeMap::new();
+        reads_map.insert(
+            String::from("shares"),
+            ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(777_u64), 256))),
+        );
+        // `maybe_missing` is Unavailable so action.vars `shared_amt` fails and must fall back
+        // to observe.vars `shared_amt = read.shares = 777`!
+        reads_map.insert(
+            String::from("maybe_missing"),
+            ReadEntry::Single(Observed::Unavailable(UnavailableReason::ViewCallReverted)),
+        );
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            pos_addr.clone(),
+            ResourceObservation {
+                present: Observed::Known(true),
+                attrs: BTreeMap::new(),
+                absorbs: None,
+                origin_assets: BTreeMap::new(),
+                discovered: None,
+                valuation: Vec::new(),
+                estimates: Vec::new(),
+                reads: ReadValues::from(reads_map),
+            },
+        );
+        let mut chains = BTreeMap::new();
+        chains.insert(
+            Chain::Base,
+            ChainObservation {
+                block: block_for(Chain::Base),
+                base_fee_per_gas: 1_000_000_000,
+                priority_fee_per_gas: 100_000_000,
+                accounts: BTreeMap::new(),
+                balances: BTreeMap::new(),
+                allowances: BTreeMap::new(),
+                nft_approvals: BTreeMap::new(),
+                resources,
+                prices: BTreeMap::new(),
+                code: BTreeMap::new(),
+                nft_custody: BTreeMap::new(),
+                outflows: BTreeMap::new(),
+                chain_rules: ChainRulesProbe::default(),
+            },
+        );
+        let obs = ObservedState { chains };
+
+        let reqs = vec![
+            TransitionRequest {
+                resource: pos_addr.clone(),
+                transition: TransitionKey::Harvest,
+                reason: ChangeReason::Create,
+                quantity: RequestQuantity::None,
+            },
+            TransitionRequest {
+                resource: pos_addr,
+                transition: TransitionKey::Decrease,
+                reason: ChangeReason::Create,
+                quantity: RequestQuantity::None,
+            },
+        ];
+
+        let resolver = TransitionResolver::new(&strategy, &obs, reqs, 1_750_000_600);
+        assert!(
+            resolver.active_items[0].attrs.is_empty(),
+            "harvest uses 0 attrs and must skip all attr conversions"
+        );
+        assert!(
+            resolver.active_items[0]
+                .template
+                .needed_var_indices
+                .is_empty(),
+            "harvest uses 0 vars and must skip observe.vars"
+        );
+        let dec_attr_keys: Vec<&str> = resolver.active_items[1]
+            .attrs
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            dec_attr_keys,
+            vec!["asset"],
+            "decrease must convert ONLY `asset` and skip `pool`, `range`, `vault`, `allocation`"
+        );
+        assert_eq!(
+            resolver.active_items[1]
+                .template
+                .needed_var_indices
+                .as_slice(),
+            &[1_usize, 2_usize],
+            "decrease must evaluate observe.vars[1] (`shared_amt`) and action.vars[0] (`derived_amt`), skipping `dead_obs_var`"
+        );
+
+        let outcomes = resolver.finish();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].is_ok());
+        let dec = outcomes[1].as_ref().expect("decrease resolved");
+        assert_eq!(dec.consumes.len(), 1);
+        assert_eq!(
+            dec.consumes[0].amount,
+            FlowAmount::Exact(U256::from(778_u64)),
+            "transitive observe.vars -> action.vars chain must evaluate exactly (777 + 1)"
+        );
+    }
+
+    #[test]
+    fn direct_yield_emitters_and_lazy_eip55_match_eval_across_forms_and_fallbacks() {
+        let reg = ContractRegistry::load_from_dir(&repo_root().join("contracts"))
+            .expect("load canonical contracts registry");
+        let provider_src = r#"
+protocol "test_yield_forms" {
+  display_name            = "Test Yield Forms"
+  version                 = "2.0.0"
+  archetype               = "ve_dex"
+  chains                  = ["base"]
+  yield_kinds             = ["token_emissions", "swap_fees"]
+  requires_fungible_input = false
+}
+
+interface "erc20" {
+  abi = "standards/ERC20"
+}
+
+interface "vault" {
+  abi = "standards/ERC4626"
+}
+
+resource "yf_pos" {
+  identity = "derived"
+  chains   = ["base"]
+  fungible = true
+
+  schema {
+    vault  = { type = "address", role = "identity" }
+    asset  = { type = "asset", role = "identity" }
+    amount = { type = "quantity", role = "target", of = "asset", unit = "asset", accrual = "up", tolerance_bps = 10, min_change = "1" }
+  }
+
+  observe {
+    read "shares" {
+      target = self.vault
+      pin    = observed()
+      call   = vault::balanceOf(self.account)
+    }
+    read "pool_addr" {
+      target = self.vault
+      pin    = observed()
+      call   = vault::asset()
+    }
+    read "wrapped_map" {
+      for_each = [self.vault]
+      target   = self.vault
+      pin      = observed()
+      call     = vault::asset()
+    }
+    read "program_table" {
+      for_each = [self.vault]
+      target   = self.vault
+      pin      = observed()
+      call     = vault::asset()
+    }
+    present = read.shares > 0
+    state {
+      amount = read.shares
+    }
+  }
+
+  import {
+    owned = read.shares > 0
+  }
+
+  action "harvest" {
+    reversibility = reversible()
+    gas_hint      = 200000
+    call "claim" {
+      target = self.vault
+      pin    = observed()
+      call   = vault::redeem(read.shares, self.account, self.account)
+    }
+    yields_discovered "lit_emitter" {
+      event    = "erc20::Transfer"
+      emitters = { (self.vault) = read.pool_addr }
+      filter   = { to = self.account }
+      asset    = log.emitter
+      amount   = log.value
+    }
+    yields_discovered "for_native_if" {
+      event    = "erc20::Transfer"
+      emitters = { for k, v in read.wrapped_map : v => k }
+      filter   = { to = self.account }
+      asset    = native_if(log.from == read.wrapped_map[log.origin], log.from)
+      amount   = log.value
+    }
+    yields_discovered "for_program_table" {
+      event    = "erc20::Transfer"
+      emitters = { for k, v in read.wrapped_map : v => v }
+      filter   = { to = self.account }
+      asset    = read.program_table[join_key(log.origin, log.value)]
+      amount   = log.value
+    }
+  }
+}
+"#;
+        let pin = sha_pin(provider_src);
+        let vault_addr = address!("0x6666666666666666666666666666666666666666");
+        let pool_addr = address!("0x7777777777777777777777777777777777777777");
+        let em1 = address!("0x8888888888888888888888888888888888888888");
+        let em2 = address!("0x9999999999999999999999999999999999999999");
+        let tok1 = address!("0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1");
+        let tok2 = address!("0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2");
+        let strategy_src = format!(
+            r#"
+workspace "yf_w2" {{
+  schema_version = "2.0.0"
+  base_currency  = asset.usdc
+  account        = account.holder
+}}
+
+account "holder" {{
+  kind    = "eoa"
+  address = "{HOLDER}"
+  chains  = ["base"]
+}}
+
+module "yf" {{
+  source  = "test/yield_forms"
+  version = "2.0.0"
+  sha256  = "{pin}"
+}}
+
+asset "usdc" {{
+  chain    = "base"
+  address  = "{ASSET_ADDR}"
+  decimals = 6
+  symbol   = "USDC"
+}}
+
+risk_mandate "guard" {{
+  chains           = ["base"]
+  protocols        = ["test_yield_forms"]
+  max_slippage_bps = bps(50)
+  max_drain_bps    = bps(100)
+}}
+
+position "p0" {{
+  type   = yf.yf_pos
+  chain  = "base"
+  vault  = "{vault_addr}"
+  asset  = asset.usdc
+  amount = units("1000", asset.usdc)
+}}
+"#
+        );
+        let mut modules = BTreeMap::new();
+        modules.insert(String::from("test/yield_forms"), String::from(provider_src));
+        let file = SourceFile::new(FileId(0), "yf.hcl", &strategy_src).expect("source");
+        let opts = CompileOptions {
+            mode: CompileMode::Check,
+            module_resolution: ModuleResolutionPolicy::RegistryOnly,
+            modules,
+            ..CompileOptions::default()
+        };
+        let outcome = compile_any(&file, Some(&reg), &opts);
+        assert!(
+            !outcome.diagnostics.has_errors(),
+            "compile errors: {:?}",
+            outcome.diagnostics.diagnostics
+        );
+        let strategy = match outcome.file {
+            Some(CompiledFile::V2(s)) => Some(*s),
+            _ => None,
+        }
+        .expect("expected V2 strategy");
+
+        // `wrapped_map` has one non-address text key `"custom_origin"` (exercises `Text` origin
+        // override in `NativeIf`!) and one address key.
+        let mut wrapped_map = BTreeMap::new();
+        wrapped_map.insert(
+            String::from("custom_origin"),
+            Observed::Known(AbiValue::Address(em1)),
+        );
+        wrapped_map.insert(
+            em2.to_checksum(None),
+            Observed::Known(AbiValue::Address(em2)),
+        );
+
+        let mut program_table = BTreeMap::new();
+        program_table.insert(
+            format!("{}/3", em1.to_checksum(None)),
+            Observed::Known(AbiValue::Address(tok1)),
+        );
+        program_table.insert(
+            format!("{}/9", em2.to_checksum(None)),
+            Observed::Known(AbiValue::Address(tok2)),
+        );
+
+        let mut reads_map = BTreeMap::new();
+        reads_map.insert(
+            String::from("shares"),
+            ReadEntry::Single(Observed::Known(AbiValue::Uint(U256::from(100_u64), 256))),
+        );
+        reads_map.insert(
+            String::from("pool_addr"),
+            ReadEntry::Single(Observed::Known(AbiValue::Address(pool_addr))),
+        );
+        reads_map.insert(
+            String::from("wrapped_map"),
+            ReadEntry::Keyed(wrapped_map.clone()),
+        );
+        reads_map.insert(
+            String::from("program_table"),
+            ReadEntry::Keyed(program_table),
+        );
+
+        let pos_addr = ResourceAddress::new("p0", None).expect("addr");
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            pos_addr.clone(),
+            ResourceObservation {
+                present: Observed::Known(true),
+                attrs: BTreeMap::new(),
+                absorbs: None,
+                origin_assets: BTreeMap::new(),
+                discovered: None,
+                valuation: Vec::new(),
+                estimates: Vec::new(),
+                reads: ReadValues::from(reads_map),
+            },
+        );
+        let mut chains = BTreeMap::new();
+        chains.insert(
+            Chain::Base,
+            ChainObservation {
+                block: block_for(Chain::Base),
+                base_fee_per_gas: 1_000_000_000,
+                priority_fee_per_gas: 100_000_000,
+                accounts: BTreeMap::new(),
+                balances: BTreeMap::new(),
+                allowances: BTreeMap::new(),
+                nft_approvals: BTreeMap::new(),
+                resources,
+                prices: BTreeMap::new(),
+                code: BTreeMap::new(),
+                nft_custody: BTreeMap::new(),
+                outflows: BTreeMap::new(),
+                chain_rules: ChainRulesProbe::default(),
+            },
+        );
+        let obs = ObservedState { chains };
+        let req = TransitionRequest {
+            resource: pos_addr.clone(),
+            transition: TransitionKey::Harvest,
+            reason: ChangeReason::Create,
+            quantity: RequestQuantity::None,
+        };
+
+        let resolver = TransitionResolver::new(&strategy, &obs, vec![req.clone()], 1_750_000_600);
+        let outcomes = resolver.finish();
+        let tr = outcomes[0].as_ref().expect("harvest resolved");
+        assert_eq!(tr.receipt_rules.yields.len(), 3);
+        // Rule 0: synthesized literal map + LogEmitter
+        assert_eq!(
+            tr.receipt_rules.yields[0].emitters.get(&vault_addr),
+            Some(&pool_addr)
+        );
+        assert_eq!(tr.receipt_rules.yields[0].native_alias, None);
+        // Rule 1: for-comprehension with Text origin override (`"custom_origin"`) -> NativeIf hits em1!
+        assert_eq!(
+            tr.receipt_rules.yields[1].emitters.get(&em1),
+            Some(&Address::ZERO)
+        );
+        assert_eq!(tr.receipt_rules.yields[1].emitters.get(&em2), Some(&em2));
+        assert_eq!(tr.receipt_rules.yields[1].native_alias, Some(em1));
+        // Rule 2: for-comprehension with Address origin -> ProgramTable resolves both (em1,3) & (em2,9)!
+        assert_eq!(
+            tr.receipt_rules.yields[2]
+                .program_assets
+                .get(&(em1, U256::from(3_u64))),
+            Some(&AssetId::erc20(Chain::Base, tok1))
+        );
+        assert_eq!(
+            tr.receipt_rules.yields[2]
+                .program_assets
+                .get(&(em2, U256::from(9_u64))),
+            Some(&AssetId::erc20(Chain::Base, tok2))
+        );
+
+        // Fallback test 1: duplicate emitter key in `wrapped_map` must fail with RecipeError::DuplicateKey!
+        let mut dup_obs = obs.clone();
+        let mut dup_map = BTreeMap::new();
+        dup_map.insert(String::from("k1"), Observed::Known(AbiValue::Address(em1)));
+        dup_map.insert(String::from("k2"), Observed::Known(AbiValue::Address(em1)));
+        let res_obs = dup_obs
+            .chains
+            .get_mut(&Chain::Base)
+            .expect("base")
+            .resources
+            .get_mut(&pos_addr)
+            .expect("p0");
+        let mut dup_reads: BTreeMap<String, ReadEntry> = res_obs
+            .reads
+            .iter()
+            .map(|(k, v)| (String::from(k), v.clone()))
+            .collect();
+        dup_reads.insert(String::from("wrapped_map"), ReadEntry::Keyed(dup_map));
+        res_obs.reads = ReadValues::from(dup_reads);
+        let dup_out =
+            TransitionResolver::new(&strategy, &dup_obs, vec![req.clone()], 1_750_000_600).finish();
+        assert!(
+            matches!(
+                dup_out[0],
+                Err(ResolveError::Recipe(RecipeError::DuplicateKey { .. }))
+            ),
+            "duplicate emitter key must fall back to exact RecipeError::DuplicateKey, got {:?}",
+            dup_out[0]
+        );
+
+        // Fallback test 2: unavailable entry in `wrapped_map` must fail with RecipeError::Unavailable!
+        let mut unavail_obs = obs;
+        let mut unavail_map = wrapped_map;
+        unavail_map.insert(
+            String::from("zzz_bad"),
+            Observed::Unavailable(UnavailableReason::ViewCallReverted),
+        );
+        let res_obs2 = unavail_obs
+            .chains
+            .get_mut(&Chain::Base)
+            .expect("base")
+            .resources
+            .get_mut(&pos_addr)
+            .expect("p0");
+        let mut unavail_reads: BTreeMap<String, ReadEntry> = res_obs2
+            .reads
+            .iter()
+            .map(|(k, v)| (String::from(k), v.clone()))
+            .collect();
+        unavail_reads.insert(String::from("wrapped_map"), ReadEntry::Keyed(unavail_map));
+        res_obs2.reads = ReadValues::from(unavail_reads);
+        let unavail_out =
+            TransitionResolver::new(&strategy, &unavail_obs, vec![req], 1_750_000_600).finish();
+        assert!(
+            matches!(
+                unavail_out[0],
+                Err(ResolveError::Recipe(RecipeError::Unavailable { .. }))
+            ),
+            "unavailable keyed read entry must fall back to exact RecipeError::Unavailable, got {:?}",
+            unavail_out[0]
         );
     }
 }

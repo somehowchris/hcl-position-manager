@@ -1,7 +1,7 @@
 //! Exact Solidity ABI encoders and event/view decoders (`alloy-sol-types`) matching
 //! `contracts/manifest.toml` and `contracts/abis/bridges/*.json` 1:1.
 
-use alloy_primitives::{Address, B256, Bytes as AlloyBytes, U256, aliases::U48};
+use alloy_primitives::{Address, B256, U256, aliases::U48};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use bytes::Bytes;
 
@@ -743,6 +743,133 @@ fn keccak_abi_bytes_tail(hasher: &mut alloy_primitives::Keccak256, bytes: &[u8])
     }
 }
 
+#[inline]
+const fn abi_padded_len(len: usize) -> usize {
+    len.saturating_add(31) & !31usize
+}
+
+#[inline]
+fn push_abi_u256(out: &mut Vec<u8>, v: U256) {
+    out.extend_from_slice(&v.to_be_bytes::<32>());
+}
+
+#[inline]
+fn push_abi_b256(out: &mut Vec<u8>, v: B256) {
+    out.extend_from_slice(v.as_slice());
+}
+
+#[inline]
+fn push_abi_address(out: &mut Vec<u8>, addr: Address) {
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(addr.as_slice());
+}
+
+#[inline]
+fn push_abi_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&[0u8; 24]);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+#[inline]
+fn push_abi_usize(out: &mut Vec<u8>, v: usize) {
+    push_abi_u64(out, u64::try_from(v).unwrap_or(u64::MAX));
+}
+
+#[inline]
+fn push_abi_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&[0u8; 28]);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+#[inline]
+fn push_abi_zero_word(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0u8; 32]);
+}
+
+#[inline]
+fn push_abi_bytes_tail(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_abi_usize(out, bytes.len());
+    out.extend_from_slice(bytes);
+    let rem = bytes.len() & 31;
+    if rem != 0
+        && let Some(zeros) = [0u8; 32].get(..32usize.saturating_sub(rem))
+    {
+        out.extend_from_slice(zeros);
+    }
+}
+
+fn try_decode_filled_relay_fast(
+    topics: &[B256],
+    data: &[u8],
+) -> Result<Option<DecodedAcrossFill>, BridgeError> {
+    let [sig, origin_topic, deposit_topic, _relayer_topic] = topics else {
+        return Ok(None);
+    };
+    if *sig != raw_sol::FilledRelay::SIGNATURE_HASH {
+        return Ok(None);
+    }
+    if abi_word(data, 0).is_none()
+        || abi_word(data, 64).is_none()
+        || abi_word(data, 128).is_none()
+        || abi_u32(data, 160).is_none()
+        || abi_u32(data, 192).is_none()
+        || abi_word(data, 224).is_none()
+        || abi_word(data, 256).is_none()
+        || abi_word(data, 320).is_none()
+        || abi_word(data, 384).is_none()
+        || abi_u8(data, 448).is_none()
+    {
+        return Ok(None);
+    }
+    let Some(output_token_word) = abi_b256(data, 32) else {
+        return Ok(None);
+    };
+    let Some(output_amount) = abi_u256(data, 96) else {
+        return Ok(None);
+    };
+    let Some(base_recipient_word) = abi_b256(data, 288) else {
+        return Ok(None);
+    };
+    let Some(updated_recipient_word) = abi_b256(data, 352) else {
+        return Ok(None);
+    };
+    let Some(updated_output_amount) = abi_u256(data, 416) else {
+        return Ok(None);
+    };
+    let origin_chain_id =
+        abi_u64_from_word(&origin_topic.0).ok_or_else(|| BridgeError::AbiDecode {
+            protocol: BridgeProtocol::AcrossV3,
+            detail: "originChainId exceeds u64".into(),
+        })?;
+    let output_token =
+        b256_to_address_strict(output_token_word).ok_or_else(|| BridgeError::AbiDecode {
+            protocol: BridgeProtocol::AcrossV3,
+            detail: "FilledRelay outputToken is not a valid 20-byte EVM address".into(),
+        })?;
+    let raw_recipient = if updated_recipient_word.is_zero() {
+        base_recipient_word
+    } else {
+        updated_recipient_word
+    };
+    let recipient =
+        b256_to_address_strict(raw_recipient).ok_or_else(|| BridgeError::AbiDecode {
+            protocol: BridgeProtocol::AcrossV3,
+            detail: "FilledRelay recipient is not a valid 20-byte EVM address".into(),
+        })?;
+    let delivered_amount = if updated_output_amount.is_zero() {
+        output_amount
+    } else {
+        updated_output_amount
+    };
+    Ok(Some(DecodedAcrossFill {
+        origin_chain_id,
+        deposit_id: U256::from_be_bytes(deposit_topic.0),
+        output_token,
+        recipient,
+        delivered_amount,
+    }))
+}
+
 fn try_decode_filled_v3_relay_fast(topics: &[B256], data: &[u8]) -> Option<DecodedAcrossFill> {
     let [sig, origin_topic, deposit_topic, _relayer_topic] = topics else {
         return None;
@@ -856,25 +983,41 @@ fn try_decode_executed_relayer_refund_fast(
 /// Encodes ERC-20 `approve(spender, amount)`.
 #[must_use]
 pub fn encode_erc20_approve(spender: Address, amount: U256) -> Bytes {
-    Bytes::from(raw_sol::approveCall { spender, amount }.abi_encode())
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&raw_sol::approveCall::SELECTOR);
+    push_abi_address(&mut out, spender);
+    push_abi_u256(&mut out, amount);
+    Bytes::from(out)
 }
 
 /// Encodes ERC-20 `transfer(to, amount)`.
 #[must_use]
 pub fn encode_erc20_transfer(to: Address, amount: U256) -> Bytes {
-    Bytes::from(raw_sol::transferCall { to, amount }.abi_encode())
+    let mut out = Vec::with_capacity(68);
+    out.extend_from_slice(&raw_sol::transferCall::SELECTOR);
+    push_abi_address(&mut out, to);
+    push_abi_u256(&mut out, amount);
+    Bytes::from(out)
 }
 
 /// Encodes ERC-20 `transferFrom(from, to, amount)`.
 #[must_use]
 pub fn encode_erc20_transfer_from(from: Address, to: Address, amount: U256) -> Bytes {
-    Bytes::from(raw_sol::transferFromCall { from, to, amount }.abi_encode())
+    let mut out = Vec::with_capacity(100);
+    out.extend_from_slice(&raw_sol::transferFromCall::SELECTOR);
+    push_abi_address(&mut out, from);
+    push_abi_address(&mut out, to);
+    push_abi_u256(&mut out, amount);
+    Bytes::from(out)
 }
 
 /// Encodes ERC-20 `balanceOf(account)`.
 #[must_use]
 pub fn encode_erc20_balance_of(account: Address) -> Bytes {
-    Bytes::from(raw_sol::balanceOfCall { account }.abi_encode())
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&raw_sol::balanceOfCall::SELECTOR);
+    push_abi_address(&mut out, account);
+    Bytes::from(out)
 }
 
 /// Decodes an ABI-encoded `uint256` return value.
@@ -883,6 +1026,9 @@ pub fn encode_erc20_balance_of(account: Address) -> Bytes {
 ///
 /// Returns [`BridgeError::AbiDecode`] if `raw` is not a valid 32-byte `uint256`.
 pub fn decode_u256_return(protocol: BridgeProtocol, raw: &[u8]) -> Result<U256, BridgeError> {
+    if let Ok(word) = <&[u8; 32]>::try_from(raw) {
+        return Ok(U256::from_be_bytes(*word));
+    }
     U256::abi_decode(raw).map_err(|e| BridgeError::AbiDecode {
         protocol,
         detail: e.to_string().into(),
@@ -895,6 +1041,11 @@ pub fn decode_u256_return(protocol: BridgeProtocol, raw: &[u8]) -> Result<U256, 
 ///
 /// Returns [`BridgeError::AbiDecode`] if `raw` is not a valid ABI `bool`.
 pub fn decode_bool_return(protocol: BridgeProtocol, raw: &[u8]) -> Result<bool, BridgeError> {
+    if raw.len() == 32
+        && let Some(val) = abi_bool(raw, 0)
+    {
+        return Ok(val);
+    }
     bool::abi_decode(raw).map_err(|e| BridgeError::AbiDecode {
         protocol,
         detail: e.to_string().into(),
@@ -937,23 +1088,26 @@ pub struct AcrossV3DepositParams {
 /// Encodes `AcrossV3SpokePool.depositV3(...)`.
 #[must_use]
 pub fn encode_across_deposit_v3(p: &AcrossV3DepositParams) -> Bytes {
-    Bytes::from(
-        raw_sol::depositV3Call {
-            depositor: p.depositor,
-            recipient: p.recipient,
-            inputToken: p.input_token,
-            outputToken: p.output_token,
-            inputAmount: p.input_amount,
-            outputAmount: p.output_amount,
-            destinationChainId: U256::from(p.destination_chain_id),
-            exclusiveRelayer: p.exclusive_relayer,
-            quoteTimestamp: p.quote_timestamp,
-            fillDeadline: p.fill_deadline,
-            exclusivityParameter: p.exclusivity_parameter,
-            message: AlloyBytes::from(p.message.clone()),
-        }
-        .abi_encode(),
-    )
+    let total = 4usize
+        .saturating_add(384)
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(p.message.len()));
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&raw_sol::depositV3Call::SELECTOR);
+    push_abi_address(&mut out, p.depositor);
+    push_abi_address(&mut out, p.recipient);
+    push_abi_address(&mut out, p.input_token);
+    push_abi_address(&mut out, p.output_token);
+    push_abi_u256(&mut out, p.input_amount);
+    push_abi_u256(&mut out, p.output_amount);
+    push_abi_u64(&mut out, p.destination_chain_id);
+    push_abi_address(&mut out, p.exclusive_relayer);
+    push_abi_u32(&mut out, p.quote_timestamp);
+    push_abi_u32(&mut out, p.fill_deadline);
+    push_abi_u32(&mut out, p.exclusivity_parameter);
+    push_abi_usize(&mut out, 384);
+    push_abi_bytes_tail(&mut out, p.message.as_ref());
+    Bytes::from(out)
 }
 
 /// Decoded Across v3 fill event (unifying `FilledV3Relay` and `FilledRelay`).
@@ -988,6 +1142,18 @@ pub const fn across_refund_event_topics() -> [B256; 2] {
         raw_sol::ExecutedRelayerRefundRoot::SIGNATURE_HASH,
         raw_sol::ClaimedRelayerRefund::SIGNATURE_HASH,
     ]
+}
+
+/// Returns the canonical topic0 hash for Across v3 `ClaimedRelayerRefund`.
+#[must_use]
+pub(crate) const fn across_claimed_relayer_refund_topic() -> B256 {
+    raw_sol::ClaimedRelayerRefund::SIGNATURE_HASH
+}
+
+/// Returns the canonical topic0 hash for Across v3 `ExecutedRelayerRefundRoot`.
+#[must_use]
+pub(crate) const fn across_executed_relayer_refund_root_topic() -> B256 {
+    raw_sol::ExecutedRelayerRefundRoot::SIGNATURE_HASH
 }
 
 /// Decodes either `FilledV3Relay` or `FilledRelay` from an RPC log.
@@ -1042,6 +1208,9 @@ pub fn decode_across_fill_log(
         });
     }
     if sig_topic == raw_sol::FilledRelay::SIGNATURE_HASH {
+        if let Some(decoded) = try_decode_filled_relay_fast(topics, data)? {
+            return Ok(decoded);
+        }
         let ev =
             raw_sol::FilledRelay::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
                 BridgeError::AbiDecode {
@@ -1108,6 +1277,17 @@ pub fn decode_across_refund_for_recipient(
             detail: "Across refund log missing topic0".into(),
         })?;
     if sig_topic == raw_sol::ClaimedRelayerRefund::SIGNATURE_HASH {
+        if let [_, l2_token_topic, refund_addr_topic, caller_topic] = topics
+            && b256_to_address_strict(*caller_topic).is_some()
+            && let Some(amount) = abi_u256(data, 0)
+        {
+            if *l2_token_topic == address_to_b256(expected_token)
+                && *refund_addr_topic == address_to_b256(expected_refund_recipient)
+            {
+                return Ok(Some(amount));
+            }
+            return Ok(None);
+        }
         let ev = raw_sol::ClaimedRelayerRefund::decode_raw_log(topics.iter().copied(), data)
             .map_err(|e| BridgeError::AbiDecode {
                 protocol: BridgeProtocol::AcrossV3,
@@ -1175,42 +1355,49 @@ pub struct CctpV2BurnParams {
 /// Encodes `CCTPV2TokenMessenger.depositForBurn(...)`.
 #[must_use]
 pub fn encode_cctp_v2_deposit_for_burn(p: &CctpV2BurnParams) -> Bytes {
-    Bytes::from(
-        raw_sol::depositForBurnCall {
-            amount: p.amount,
-            destinationDomain: p.destination_domain,
-            mintRecipient: address_to_b256(p.mint_recipient),
-            burnToken: p.burn_token,
-            destinationCaller: address_to_b256(p.destination_caller),
-            maxFee: p.max_fee,
-            minFinalityThreshold: p.min_finality_threshold,
-        }
-        .abi_encode(),
-    )
+    let mut out = Vec::with_capacity(228);
+    out.extend_from_slice(&raw_sol::depositForBurnCall::SELECTOR);
+    push_abi_u256(&mut out, p.amount);
+    push_abi_u32(&mut out, p.destination_domain);
+    push_abi_address(&mut out, p.mint_recipient);
+    push_abi_address(&mut out, p.burn_token);
+    push_abi_address(&mut out, p.destination_caller);
+    push_abi_u256(&mut out, p.max_fee);
+    push_abi_u32(&mut out, p.min_finality_threshold);
+    Bytes::from(out)
 }
 
 /// Pure calldata encoder for `CCTPV2MessageTransmitter.receiveMessage(message, attestation)`
 /// (used ONLY in explicit opt-in self-relay mode; makes ZERO outbound HTTP calls).
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves public by-value API while encoding directly in one allocation"
+)]
 #[must_use]
 pub fn encode_cctp_v2_receive_message(message: Bytes, attestation: Bytes) -> Bytes {
-    Bytes::from(
-        raw_sol::receiveMessageCall {
-            message: AlloyBytes::from(message),
-            attestation: AlloyBytes::from(attestation),
-        }
-        .abi_encode(),
-    )
+    let msg_padded = abi_padded_len(message.len());
+    let att_padded = abi_padded_len(attestation.len());
+    let off_att = 64usize.saturating_add(32).saturating_add(msg_padded);
+    let total = 4usize
+        .saturating_add(off_att)
+        .saturating_add(32)
+        .saturating_add(att_padded);
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&raw_sol::receiveMessageCall::SELECTOR);
+    push_abi_usize(&mut out, 64);
+    push_abi_usize(&mut out, off_att);
+    push_abi_bytes_tail(&mut out, message.as_ref());
+    push_abi_bytes_tail(&mut out, attestation.as_ref());
+    Bytes::from(out)
 }
 
 /// Encodes `CCTPV2MessageTransmitter.usedNonces(sourceAndNonce)` view probe.
 #[must_use]
 pub fn encode_cctp_v2_used_nonces(source_and_nonce: B256) -> Bytes {
-    Bytes::from(
-        raw_sol::usedNoncesCall {
-            sourceAndNonce: source_and_nonce,
-        }
-        .abi_encode(),
-    )
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&raw_sol::usedNoncesCall::SELECTOR);
+    push_abi_b256(&mut out, source_and_nonce);
+    Bytes::from(out)
 }
 
 /// Canonical topic0 hash of CCTP v2 `MessageReceived`.
@@ -1319,6 +1506,91 @@ pub fn compute_cctp_v2_body_correlation(
     w.finalize()
 }
 
+/// Zero-hash decoded CCTP v2 `MessageReceived` header + raw `messageBody` payload.
+pub(crate) struct DecodedCctpMessageReceivedRaw<'a> {
+    pub(crate) source_domain: u32,
+    pub(crate) nonce: B256,
+    pub(crate) finality_threshold_executed: u32,
+    pub(crate) body: std::borrow::Cow<'a, [u8]>,
+}
+
+/// Decodes CCTP v2 `MessageReceived` log with identical ABI validation to
+/// [`decode_cctp_message_received`] without eagerly hashing `messageBody`.
+pub(crate) fn decode_cctp_message_received_raw<'a>(
+    topics: &[B256],
+    data: &'a [u8],
+) -> Result<DecodedCctpMessageReceivedRaw<'a>, BridgeError> {
+    if let [sig, _caller, nonce, finality_topic] = topics
+        && *sig == raw_sol::MessageReceived::SIGNATURE_HASH
+        && let Some(source_domain) = abi_u32(data, 0)
+        && let Some(_sender) = abi_word(data, 32)
+        && let Some(finality_threshold_executed) = abi_u32_from_word(&finality_topic.0)
+        && let Some(body) = abi_bytes_slice(data, 0, 64)
+    {
+        return Ok(DecodedCctpMessageReceivedRaw {
+            source_domain,
+            nonce: *nonce,
+            finality_threshold_executed,
+            body: std::borrow::Cow::Borrowed(body),
+        });
+    }
+    let ev =
+        raw_sol::MessageReceived::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
+            BridgeError::AbiDecode {
+                protocol: BridgeProtocol::CctpV2,
+                detail: e.to_string().into(),
+            }
+        })?;
+    Ok(DecodedCctpMessageReceivedRaw {
+        source_domain: ev.sourceDomain,
+        nonce: ev.nonce,
+        finality_threshold_executed: ev.finalityThresholdExecuted,
+        body: std::borrow::Cow::Owned(ev.messageBody.into()),
+    })
+}
+
+/// Evaluates whether a decoded CCTP v2 `MessageReceived` `body` matches `expected_nonce` under
+/// either canonical immutable BLAKE3 correlation or legacy Keccak-256 fallback correlation,
+/// computing Keccak-256 hashes lazily only when the immutable check does not match.
+#[must_use]
+pub(crate) fn cctp_message_received_body_matches_correlation(
+    source_domain: u32,
+    expected_dst_domain: u32,
+    expected_recipient: Address,
+    expected_nonce: B256,
+    body: &[u8],
+) -> bool {
+    const ZERO_64: [u8; 64] = [0u8; 64];
+    let burn_mint_recipient = decode_cctp_v2_burn_mint_recipient(body);
+    if burn_mint_recipient == Some(expected_recipient)
+        && hash_cctp_v2_immutable_burn_body(body).is_some_and(|body_hash| {
+            compute_cctp_v2_body_correlation(source_domain, expected_dst_domain, body_hash)
+                == expected_nonce
+        })
+    {
+        return true;
+    }
+    if burn_mint_recipient.is_some_and(|rcpt| rcpt != expected_recipient) {
+        return false;
+    }
+    let message_body_hash = alloy_primitives::keccak256(body);
+    if !message_body_hash.is_zero()
+        && compute_cctp_v2_body_correlation(source_domain, expected_dst_domain, message_body_hash)
+            == expected_nonce
+    {
+        return true;
+    }
+    if body.len() >= CCTP_V2_BURN_MESSAGE_MIN_LEN
+        && body.get(CCTP_V2_BURN_IMMUTABLE_PREFIX_END..CCTP_V2_BURN_MESSAGE_MIN_LEN)
+            != Some(ZERO_64.as_slice())
+        && let Some(legacy_hash) = hash_cctp_v2_legacy_source_burn_body(body)
+    {
+        return compute_cctp_v2_body_correlation(source_domain, expected_dst_domain, legacy_hash)
+            == expected_nonce;
+    }
+    false
+}
+
 /// Decodes CCTP v2 `MessageReceived` log.
 ///
 /// # Errors
@@ -1328,32 +1600,12 @@ pub fn decode_cctp_message_received(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedCctpMessageReceived, BridgeError> {
-    if let [sig, _caller, nonce, finality_topic] = topics
-        && *sig == raw_sol::MessageReceived::SIGNATURE_HASH
-        && let Some(source_domain) = abi_u32(data, 0)
-        && let Some(_sender) = abi_word(data, 32)
-        && let Some(finality_threshold_executed) = abi_u32_from_word(&finality_topic.0)
-        && let Some(body) = abi_bytes_slice(data, 0, 64)
-    {
-        return Ok(build_decoded_cctp_message_received(
-            source_domain,
-            *nonce,
-            finality_threshold_executed,
-            body,
-        ));
-    }
-    let ev =
-        raw_sol::MessageReceived::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
-            BridgeError::AbiDecode {
-                protocol: BridgeProtocol::CctpV2,
-                detail: e.to_string().into(),
-            }
-        })?;
+    let raw = decode_cctp_message_received_raw(topics, data)?;
     Ok(build_decoded_cctp_message_received(
-        ev.sourceDomain,
-        ev.nonce,
-        ev.finalityThresholdExecuted,
-        ev.messageBody.as_ref(),
+        raw.source_domain,
+        raw.nonce,
+        raw.finality_threshold_executed,
+        raw.body.as_ref(),
     ))
 }
 
@@ -1409,6 +1661,20 @@ pub fn decode_cctp_mint_and_withdraw(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedCctpMintAndWithdraw, BridgeError> {
+    if let [sig, recip_topic, token_topic] = topics
+        && *sig == raw_sol::MintAndWithdraw::SIGNATURE_HASH
+        && let Some(mint_recipient) = b256_to_address_strict(*recip_topic)
+        && let Some(mint_token) = b256_to_address_strict(*token_topic)
+        && let Some(amount) = abi_u256(data, 0)
+        && let Some(fee_collected) = abi_u256(data, 32)
+    {
+        return Ok(DecodedCctpMintAndWithdraw {
+            mint_recipient,
+            amount,
+            mint_token,
+            fee_collected,
+        });
+    }
     let ev =
         raw_sol::MintAndWithdraw::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
             BridgeError::AbiDecode {
@@ -1451,51 +1717,64 @@ pub struct StargateV2SendParams {
     pub refund_address: Address,
 }
 
+const fn stargate_send_param_encoded_len(p: &StargateV2SendParams) -> usize {
+    224usize
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(p.extra_options.len()))
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(p.compose_msg.len()))
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(p.oft_cmd.len()))
+}
+
+fn push_stargate_send_param(out: &mut Vec<u8>, p: &StargateV2SendParams) {
+    let off_extra = 224usize;
+    let off_compose = off_extra
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(p.extra_options.len()));
+    let off_oft = off_compose
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(p.compose_msg.len()));
+    push_abi_u32(out, p.dst_eid);
+    push_abi_address(out, p.recipient);
+    push_abi_u256(out, p.amount_ld);
+    push_abi_u256(out, p.min_amount_ld);
+    push_abi_usize(out, off_extra);
+    push_abi_usize(out, off_compose);
+    push_abi_usize(out, off_oft);
+    push_abi_bytes_tail(out, p.extra_options.as_ref());
+    push_abi_bytes_tail(out, p.compose_msg.as_ref());
+    push_abi_bytes_tail(out, p.oft_cmd.as_ref());
+}
+
 /// Encodes `StargateV2Pool.send(SendParam, MessagingFee, refundAddress)`.
 #[must_use]
 pub fn encode_stargate_v2_send(p: &StargateV2SendParams) -> Bytes {
-    let send_param = raw_sol::SendParam {
-        dstEid: p.dst_eid,
-        to: address_to_b256(p.recipient),
-        amountLD: p.amount_ld,
-        minAmountLD: p.min_amount_ld,
-        extraOptions: AlloyBytes::from(p.extra_options.clone()),
-        composeMsg: AlloyBytes::from(p.compose_msg.clone()),
-        oftCmd: AlloyBytes::from(p.oft_cmd.clone()),
-    };
-    let fee = raw_sol::MessagingFee {
-        nativeFee: p.native_fee_wei,
-        lzTokenFee: U256::ZERO,
-    };
-    Bytes::from(
-        raw_sol::sendCall {
-            _sendParam: send_param,
-            _fee: fee,
-            _refundAddress: p.refund_address,
-        }
-        .abi_encode(),
-    )
+    let total = 4usize
+        .saturating_add(128)
+        .saturating_add(stargate_send_param_encoded_len(p));
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&raw_sol::sendCall::SELECTOR);
+    push_abi_usize(&mut out, 128);
+    push_abi_u256(&mut out, p.native_fee_wei);
+    push_abi_u256(&mut out, U256::ZERO);
+    push_abi_address(&mut out, p.refund_address);
+    push_stargate_send_param(&mut out, p);
+    Bytes::from(out)
 }
 
 /// Encodes `StargateV2Pool.quoteSend(SendParam, false)` for pure-RPC fee quoting.
 #[must_use]
 pub fn encode_stargate_v2_quote_send(p: &StargateV2SendParams) -> Bytes {
-    let send_param = raw_sol::SendParam {
-        dstEid: p.dst_eid,
-        to: address_to_b256(p.recipient),
-        amountLD: p.amount_ld,
-        minAmountLD: p.min_amount_ld,
-        extraOptions: AlloyBytes::from(p.extra_options.clone()),
-        composeMsg: AlloyBytes::from(p.compose_msg.clone()),
-        oftCmd: AlloyBytes::from(p.oft_cmd.clone()),
-    };
-    Bytes::from(
-        raw_sol::quoteSendCall {
-            _sendParam: send_param,
-            _payInLzToken: false,
-        }
-        .abi_encode(),
-    )
+    let total = 4usize
+        .saturating_add(64)
+        .saturating_add(stargate_send_param_encoded_len(p));
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&raw_sol::quoteSendCall::SELECTOR);
+    push_abi_usize(&mut out, 64);
+    push_abi_zero_word(&mut out);
+    push_stargate_send_param(&mut out, p);
+    Bytes::from(out)
 }
 
 /// Canonical topic0 hash of Stargate v2 `OFTReceived`.
@@ -1526,6 +1805,19 @@ pub fn decode_stargate_oft_received(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedOftReceived, BridgeError> {
+    if let [sig, guid_topic, to_topic] = topics
+        && *sig == raw_sol::OFTReceived::SIGNATURE_HASH
+        && let Some(to_address) = b256_to_address_strict(*to_topic)
+        && let Some(src_eid) = abi_u32(data, 0)
+        && let Some(amount_received_ld) = abi_u256(data, 32)
+    {
+        return Ok(DecodedOftReceived {
+            guid: *guid_topic,
+            src_eid,
+            to_address,
+            amount_received_ld,
+        });
+    }
     let ev = raw_sol::OFTReceived::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
         BridgeError::AbiDecode {
             protocol: BridgeProtocol::StargateV2,
@@ -1561,48 +1853,46 @@ pub struct CcipSendParams {
     pub extra_args: Bytes,
 }
 
+fn encode_ccip_message_call(selector: [u8; 4], p: &CcipSendParams) -> Bytes {
+    let extra_padded = abi_padded_len(p.extra_args.len());
+    // 4B selector + 64B outer head + 160B message head + 64B receiver + 32B empty data
+    // + 96B single tokenAmount + 32B extraArgs len + padded extraArgs.
+    let total = 452usize.saturating_add(extra_padded);
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&selector);
+    // Outer head: (uint64 destinationChainSelector, EVM2AnyMessage message)
+    push_abi_u64(&mut out, p.destination_chain_selector);
+    push_abi_usize(&mut out, 64);
+    // EVM2AnyMessage head (5 words = 160B)
+    push_abi_usize(&mut out, 160); // receiver
+    push_abi_usize(&mut out, 224); // data (160 + 64)
+    push_abi_usize(&mut out, 256); // tokenAmounts (224 + 32)
+    push_abi_address(&mut out, p.fee_token);
+    push_abi_usize(&mut out, 352); // extraArgs (256 + 96)
+    // receiver = abi.encode(p.receiver) (32B)
+    push_abi_usize(&mut out, 32);
+    push_abi_address(&mut out, p.receiver);
+    // data = empty bytes
+    push_abi_usize(&mut out, 0);
+    // tokenAmounts = [EVMTokenAmount { token, amount }]
+    push_abi_usize(&mut out, 1);
+    push_abi_address(&mut out, p.token);
+    push_abi_u256(&mut out, p.amount);
+    // extraArgs
+    push_abi_bytes_tail(&mut out, p.extra_args.as_ref());
+    Bytes::from(out)
+}
+
 /// Encodes `CCIPRouter.ccipSend(destinationChainSelector, EVM2AnyMessage)`.
 #[must_use]
 pub fn encode_ccip_send(p: &CcipSendParams) -> Bytes {
-    let msg = raw_sol::EVM2AnyMessage {
-        receiver: AlloyBytes::from(p.receiver.abi_encode()),
-        data: AlloyBytes::new(),
-        tokenAmounts: vec![raw_sol::EVMTokenAmount {
-            token: p.token,
-            amount: p.amount,
-        }],
-        feeToken: p.fee_token,
-        extraArgs: AlloyBytes::from(p.extra_args.clone()),
-    };
-    Bytes::from(
-        raw_sol::ccipSendCall {
-            destinationChainSelector: p.destination_chain_selector,
-            message: msg,
-        }
-        .abi_encode(),
-    )
+    encode_ccip_message_call(raw_sol::ccipSendCall::SELECTOR, p)
 }
 
 /// Encodes `CCIPRouter.getFee(destinationChainSelector, EVM2AnyMessage)` for pure-RPC quoting.
 #[must_use]
 pub fn encode_ccip_get_fee(p: &CcipSendParams) -> Bytes {
-    let msg = raw_sol::EVM2AnyMessage {
-        receiver: AlloyBytes::from(p.receiver.abi_encode()),
-        data: AlloyBytes::new(),
-        tokenAmounts: vec![raw_sol::EVMTokenAmount {
-            token: p.token,
-            amount: p.amount,
-        }],
-        feeToken: p.fee_token,
-        extraArgs: AlloyBytes::from(p.extra_args.clone()),
-    };
-    Bytes::from(
-        raw_sol::getFeeCall {
-            destinationChainSelector: p.destination_chain_selector,
-            message: msg,
-        }
-        .abi_encode(),
-    )
+    encode_ccip_message_call(raw_sol::getFeeCall::SELECTOR, p)
 }
 
 /// Canonical topic0 hash of legacy CCIP v1.5 `OffRamp` `ExecutionStateChanged`.
@@ -1742,21 +2032,30 @@ pub struct EverclearIntentParams {
 ///
 /// Returns [`BridgeError::InvalidQuoteRequest`] if `ttl_secs` exceeds `uint48::MAX`.
 pub fn encode_everclear_new_intent(p: &EverclearIntentParams) -> Result<Bytes, BridgeError> {
-    let ttl = U48::try_from(p.ttl_secs)
+    let _ttl = U48::try_from(p.ttl_secs)
         .map_err(|_| BridgeError::InvalidQuoteRequest("Everclear ttl exceeds uint48".into()))?;
-    Ok(Bytes::from(
-        raw_sol::newIntentCall {
-            _destinations: p.destinations.clone(),
-            _receiver: address_to_b256(p.receiver),
-            _inputAsset: p.input_asset,
-            _outputAsset: address_to_b256(p.output_asset),
-            _amount: p.amount,
-            _amountOutMin: p.amount_out_min,
-            _ttl: ttl,
-            _data: AlloyBytes::from(p.data.clone()),
-        }
-        .abi_encode(),
-    ))
+    let dest_bytes = p.destinations.len().saturating_mul(32);
+    let data_offset = 256usize.saturating_add(32).saturating_add(dest_bytes);
+    let total = 4usize
+        .saturating_add(data_offset)
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(p.data.len()));
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&raw_sol::newIntentCall::SELECTOR);
+    push_abi_usize(&mut out, 256);
+    push_abi_address(&mut out, p.receiver);
+    push_abi_address(&mut out, p.input_asset);
+    push_abi_address(&mut out, p.output_asset);
+    push_abi_u256(&mut out, p.amount);
+    push_abi_u256(&mut out, p.amount_out_min);
+    push_abi_u64(&mut out, p.ttl_secs);
+    push_abi_usize(&mut out, data_offset);
+    push_abi_usize(&mut out, p.destinations.len());
+    for &dest in &p.destinations {
+        push_abi_u32(&mut out, dest);
+    }
+    push_abi_bytes_tail(&mut out, p.data.as_ref());
+    Ok(Bytes::from(out))
 }
 
 /// Canonical topic0 hashes of Everclear `IntentFilled` and `Settled`.
@@ -1798,6 +2097,18 @@ pub fn decode_everclear_event(
             detail: "Everclear log missing topic0".into(),
         })?;
     if sig_topic == raw_sol::Settled::SIGNATURE_HASH {
+        if let [_, intent_id] = topics
+            && let Some(recipient) = abi_address(data, 0)
+            && let Some(asset) = abi_address(data, 32)
+            && let Some(amount) = abi_u256(data, 64)
+        {
+            return Ok(DecodedEverclearEvent {
+                intent_id: *intent_id,
+                recipient,
+                asset,
+                amount,
+            });
+        }
         let ev = raw_sol::Settled::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
             BridgeError::AbiDecode {
                 protocol: BridgeProtocol::Everclear,
@@ -1926,33 +2237,39 @@ pub fn encode_relay_multicall(
     refund_to: Address,
     intent_tag: B256,
 ) -> Bytes {
-    let call = src_token.map_or_else(
-        || raw_sol::RelayCall {
-            target: depository,
-            allowFailure: false,
-            value: amount,
-            callData: AlloyBytes::copy_from_slice(intent_tag.as_slice()),
-        },
-        |token| {
-            let mut transfer_bytes =
-                encode_erc20_transfer_from(refund_to, depository, amount).to_vec();
-            transfer_bytes.extend_from_slice(intent_tag.as_slice());
-            raw_sol::RelayCall {
-                target: token,
-                allowFailure: false,
-                value: U256::ZERO,
-                callData: AlloyBytes::from(transfer_bytes),
-            }
-        },
-    );
-    Bytes::from(
-        raw_sol::multicallCall {
-            calls: vec![call],
-            refundTo: refund_to,
-            nftRecipient: refund_to,
-        }
-        .abi_encode(),
-    )
+    // 4B selector + 96B head + 64B calls[1] header + 128B RelayCall head + 32B callData len + padded callData.
+    let (target, value, call_data_padded) = src_token
+        .map_or((depository, amount, 32usize), |token| {
+            (token, U256::ZERO, 160usize)
+        });
+    let mut out = Vec::with_capacity(324usize.saturating_add(call_data_padded));
+    out.extend_from_slice(&raw_sol::multicallCall::SELECTOR);
+    // Outer head: (RelayCall[] calls, address refundTo, address nftRecipient)
+    push_abi_usize(&mut out, 96);
+    push_abi_address(&mut out, refund_to);
+    push_abi_address(&mut out, refund_to);
+    // calls array: len=1, elem[0] offset=32
+    push_abi_usize(&mut out, 1);
+    push_abi_usize(&mut out, 32);
+    // RelayCall { target, allowFailure=false, value, callData_offset=128 }
+    push_abi_address(&mut out, target);
+    push_abi_zero_word(&mut out);
+    push_abi_u256(&mut out, value);
+    push_abi_usize(&mut out, 128);
+    if src_token.is_some() {
+        // 132B = transferFrom(refund_to, depository, amount) || intent_tag, padded to 160B (+28 zero bytes).
+        push_abi_usize(&mut out, 132);
+        out.extend_from_slice(&ERC20_TRANSFER_FROM_SELECTOR_BYTES);
+        push_abi_address(&mut out, refund_to);
+        push_abi_address(&mut out, depository);
+        push_abi_u256(&mut out, amount);
+        push_abi_b256(&mut out, intent_tag);
+        out.extend_from_slice(&[0u8; 28]);
+    } else {
+        push_abi_usize(&mut out, 32);
+        push_abi_b256(&mut out, intent_tag);
+    }
+    Bytes::from(out)
 }
 
 /// Canonical topic0 hash of ERC-20 `Transfer`.
@@ -2093,6 +2410,20 @@ pub fn verify_relay_erc20_solver_call_v3(
     if expected_request_id.is_zero() || expected_amount.is_zero() {
         return false;
     }
+    if let [sig] = topics
+        && *sig == relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH
+        && let Some(to) = abi_address(data, 0)
+        && let Some(data_hash) = abi_b256(data, 32)
+        && abi_word(data, 64).is_some()
+    {
+        return to == expected_token
+            && data_hash
+                == compute_relay_erc20_v3_data_hash(
+                    expected_recipient,
+                    expected_amount,
+                    expected_request_id,
+                );
+    }
     if topics.first() != Some(&relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH) {
         return false;
     }
@@ -2135,6 +2466,17 @@ pub fn decode_relay_native_solver_call(
         return Some((ev.to, ev.amount));
     }
     if sig_topic == relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH {
+        if let [_] = topics
+            && let Some(to) = abi_address(data, 0)
+            && let Some(data_hash) = abi_b256(data, 32)
+            && let Some(amount) = abi_u256(data, 64)
+        {
+            if amount.is_zero() {
+                return None;
+            }
+            let expected_hash = alloy_primitives::keccak256(expected_request_id.as_slice());
+            return (data_hash == expected_hash).then_some((to, amount));
+        }
         let ev =
             relay_v3_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
         let expected_hash = alloy_primitives::keccak256(expected_request_id.as_slice());
@@ -2142,6 +2484,67 @@ pub fn decode_relay_native_solver_call(
             return None;
         }
         return Some((ev.to, ev.amount));
+    }
+    None
+}
+
+/// Decodes Relay `SolverCallExecuted` for a native ETH transfer using loop-hoisted
+/// `expected_recipient` and `expected_v3_hash = keccak256(expected_request_id)`, rejecting
+/// non-matching recipients in 20 bytes without per-log hashing or ABI decoding.
+#[must_use]
+pub(crate) fn match_relay_native_solver_call_prehashed(
+    topics: &[B256],
+    data: &[u8],
+    expected_recipient: Address,
+    expected_request_id: B256,
+    expected_v3_hash: B256,
+) -> Option<U256> {
+    if expected_request_id.is_zero() {
+        return None;
+    }
+    let sig_topic = *topics.first()?;
+    if sig_topic == raw_sol::SolverCallExecuted::SIGNATURE_HASH {
+        if topics.len() == 1 && data.get(12..32) != Some(expected_recipient.as_slice()) {
+            return None;
+        }
+        if let Some((to, call, amount)) = try_decode_relay_solver_call_v2_fields(topics, data) {
+            if to != expected_recipient
+                || amount.is_zero()
+                || call != expected_request_id.as_slice()
+            {
+                return None;
+            }
+            return Some(amount);
+        }
+        let ev = raw_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+        if ev.to != expected_recipient
+            || ev.amount.is_zero()
+            || ev.data.as_ref() != expected_request_id.as_slice()
+        {
+            return None;
+        }
+        return Some(ev.amount);
+    }
+    if sig_topic == relay_v3_sol::SolverCallExecuted::SIGNATURE_HASH {
+        if topics.len() == 1 && data.get(12..32) != Some(expected_recipient.as_slice()) {
+            return None;
+        }
+        if let [_] = topics
+            && let Some(to) = abi_address(data, 0)
+            && let Some(data_hash) = abi_b256(data, 32)
+            && let Some(amount) = abi_u256(data, 64)
+        {
+            if to != expected_recipient || amount.is_zero() || data_hash != expected_v3_hash {
+                return None;
+            }
+            return Some(amount);
+        }
+        let ev =
+            relay_v3_sol::SolverCallExecuted::decode_raw_log(topics.iter().copied(), data).ok()?;
+        if ev.to != expected_recipient || ev.amount.is_zero() || ev.dataHash != expected_v3_hash {
+            return None;
+        }
+        return Some(ev.amount);
     }
     None
 }
@@ -2340,12 +2743,42 @@ fn parse_cctp_source_message_bytes(msg: &[u8]) -> Option<DecodedCctpSourceMessag
     })
 }
 
+fn try_decode_cctp_source_deposit_for_burn_fast(
+    topics: &[B256],
+    data: &[u8],
+) -> FastDecode<(u32, Address, U256)> {
+    let parse = || -> Option<Option<(u32, Address, U256)>> {
+        let [sig, burn_tok_topic, depositor_topic, finality_topic] = topics else {
+            return None;
+        };
+        if *sig != source_sol::DepositForBurn::SIGNATURE_HASH {
+            return None;
+        }
+        b256_to_address_strict(*burn_tok_topic)?;
+        b256_to_address_strict(*depositor_topic)?;
+        abi_u32_from_word(&finality_topic.0)?;
+        let amount = abi_u256(data, 0)?;
+        let mint_recipient_word = abi_b256(data, 32)?;
+        let dest_domain = abi_u32(data, 64)?;
+        abi_word(data, 96)?;
+        abi_word(data, 128)?;
+        abi_word(data, 160)?;
+        // Validate dynamic `hookData` bounds without allocating or copying its payload.
+        abi_bytes_slice(data, 0, 192)?;
+        Some(b256_to_address_strict(mint_recipient_word).map(|r| (dest_domain, r, amount)))
+    };
+    parse().map_or(FastDecode::Fallback, FastDecode::Decoded)
+}
+
 /// Decodes Circle CCTP v2 `DepositForBurn` returning `(destination_domain, mint_recipient, amount)`.
 #[must_use]
 pub fn decode_cctp_source_deposit_for_burn(
     topics: &[B256],
     data: &[u8],
 ) -> Option<(u32, Address, U256)> {
+    if let FastDecode::Decoded(res) = try_decode_cctp_source_deposit_for_burn_fast(topics, data) {
+        return res;
+    }
     if topics.first() != Some(&source_sol::DepositForBurn::SIGNATURE_HASH) {
         return None;
     }
@@ -2357,6 +2790,15 @@ pub fn decode_cctp_source_deposit_for_burn(
 /// Decodes Stargate v2 `OFTSent`, returning `(guid, dst_eid, amount_received_ld)` (`R2-B3`).
 #[must_use]
 pub fn decode_stargate_oft_sent(topics: &[B256], data: &[u8]) -> Option<(B256, u32, U256)> {
+    if let [sig, guid_topic, from_topic] = topics
+        && *sig == source_sol::OFTSent::SIGNATURE_HASH
+        && b256_to_address_strict(*from_topic).is_some()
+        && let Some(dst_eid) = abi_u32(data, 0)
+        && abi_word(data, 32).is_some()
+        && let Some(amount_received_ld) = abi_u256(data, 64)
+    {
+        return (!guid_topic.is_zero()).then_some((*guid_topic, dst_eid, amount_received_ld));
+    }
     if topics.first() != Some(&source_sol::OFTSent::SIGNATURE_HASH) {
         return None;
     }
@@ -2550,12 +2992,69 @@ pub struct DecodedEverclearSourceIntent {
     pub destinations: Vec<u32>,
 }
 
+fn try_decode_everclear_source_intent_fast(
+    topics: &[B256],
+    data: &[u8],
+) -> FastDecode<DecodedEverclearSourceIntent> {
+    let parse = || -> Option<Option<DecodedEverclearSourceIntent>> {
+        let [sig, intent_id] = topics else {
+            return None;
+        };
+        if *sig != source_sol::IntentAdded::SIGNATURE_HASH {
+            return None;
+        }
+        abi_word(data, 0)?;
+        let base = abi_usize(data, 32)?;
+        abi_word(data, base)?;
+        let receiver_word = abi_b256(data, base.checked_add(32)?)?;
+        abi_word(data, base.checked_add(64)?)?;
+        let output_asset_word = abi_b256(data, base.checked_add(96)?)?;
+        abi_u32(data, base.checked_add(128)?)?;
+        abi_u64(data, base.checked_add(160)?)?;
+        abi_u48(data, base.checked_add(192)?)?;
+        abi_u48(data, base.checked_add(224)?)?;
+        abi_word(data, base.checked_add(256)?)?;
+        abi_word(data, base.checked_add(288)?)?;
+        let (dest_start, dest_len) =
+            abi_static_array_bounds(data, base, base.checked_add(320)?, 32)?;
+        // Validate dynamic `data` bounds without allocating or copying its payload.
+        abi_bytes_slice(data, base, base.checked_add(352)?)?;
+
+        let mut destinations = Vec::with_capacity(dest_len);
+        for i in 0..dest_len {
+            let off = dest_start.checked_add(i.checked_mul(32)?)?;
+            destinations.push(abi_u32(data, off)?);
+        }
+        if intent_id.is_zero() {
+            return Some(None);
+        }
+        let Some(receiver) = b256_to_address_strict(receiver_word) else {
+            return Some(None);
+        };
+        let output_asset = if output_asset_word.is_zero() {
+            None
+        } else {
+            b256_to_address_strict(output_asset_word)
+        };
+        Some(Some(DecodedEverclearSourceIntent {
+            intent_id: *intent_id,
+            receiver,
+            output_asset,
+            destinations,
+        }))
+    };
+    parse().map_or(FastDecode::Fallback, FastDecode::Decoded)
+}
+
 /// Decodes Everclear `IntentAdded` (`R2-B3`).
 #[must_use]
 pub fn decode_everclear_source_intent(
     topics: &[B256],
     data: &[u8],
 ) -> Option<DecodedEverclearSourceIntent> {
+    if let FastDecode::Decoded(res) = try_decode_everclear_source_intent_fast(topics, data) {
+        return res;
+    }
     if topics.first() != Some(&source_sol::IntentAdded::SIGNATURE_HASH) {
         return None;
     }
@@ -2580,6 +3079,11 @@ pub fn decode_everclear_source_intent(
 /// Decodes Hyperlane source `Mailbox.DispatchId(bytes32 indexed messageId)` (`R2-B3`).
 #[must_use]
 pub fn decode_hyperlane_dispatch_id(topics: &[B256], data: &[u8]) -> Option<B256> {
+    if let [sig, msg_id] = topics
+        && *sig == source_sol::DispatchId::SIGNATURE_HASH
+    {
+        return (!msg_id.is_zero()).then_some(*msg_id);
+    }
     if topics.first() != Some(&source_sol::DispatchId::SIGNATURE_HASH) {
         return None;
     }
@@ -2593,6 +3097,14 @@ pub fn decode_hyperlane_sent_transfer(
     topics: &[B256],
     data: &[u8],
 ) -> Option<(u32, Address, U256)> {
+    if let [sig, dest_topic, recip_topic] = topics
+        && *sig == source_sol::SentTransferRemote::SIGNATURE_HASH
+        && let Some(destination) = abi_u32_from_word(&dest_topic.0)
+        && let Some(amount) = abi_u256(data, 0)
+    {
+        let recipient = b256_to_address_strict(*recip_topic)?;
+        return Some((destination, recipient, amount));
+    }
     if topics.first() != Some(&source_sol::SentTransferRemote::SIGNATURE_HASH) {
         return None;
     }
@@ -2706,6 +3218,16 @@ pub fn decode_superchain_send_erc20(
     topics: &[B256],
     data: &[u8],
 ) -> Option<(Address, Address, U256, u64)> {
+    if let [sig, token_topic, from_topic, to_topic] = topics
+        && *sig == source_sol::SendERC20::SIGNATURE_HASH
+        && let Some(token) = b256_to_address_strict(*token_topic)
+        && b256_to_address_strict(*from_topic).is_some()
+        && let Some(to) = b256_to_address_strict(*to_topic)
+        && let Some(amount) = abi_u256(data, 0)
+        && let Some(dest) = abi_u64(data, 32)
+    {
+        return Some((token, to, amount, dest));
+    }
     if topics.first() != Some(&source_sol::SendERC20::SIGNATURE_HASH) {
         return None;
     }
@@ -2793,6 +3315,13 @@ pub fn decode_op_sent_message_hash(
 /// Decodes OP Stack `SentMessageExtension1(sender, value)`, returning `value` (`R2-B3`).
 #[must_use]
 pub fn decode_op_sent_message_extension(topics: &[B256], data: &[u8]) -> Option<U256> {
+    if let [sig, sender_topic] = topics
+        && *sig == source_sol::SentMessageExtension1::SIGNATURE_HASH
+        && b256_to_address_strict(*sender_topic).is_some()
+        && let Some(value) = abi_u256(data, 0)
+    {
+        return Some(value);
+    }
     if topics.first() != Some(&source_sol::SentMessageExtension1::SIGNATURE_HASH) {
         return None;
     }
@@ -2811,6 +3340,14 @@ pub fn decode_erc20_transfer(
     topics: &[B256],
     data: &[u8],
 ) -> Result<(Address, Address, U256), BridgeError> {
+    if let [sig, from_topic, to_topic] = topics
+        && *sig == raw_sol::Transfer::SIGNATURE_HASH
+        && let Some(from) = b256_to_address_strict(*from_topic)
+        && let Some(to) = b256_to_address_strict(*to_topic)
+        && let Some(value) = abi_u256(data, 0)
+    {
+        return Ok((from, to, value));
+    }
     let ev = raw_sol::Transfer::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
         BridgeError::AbiDecode {
             protocol,
@@ -2829,6 +3366,13 @@ pub fn decode_relay_native_transfer(
     topics: &[B256],
     data: &[u8],
 ) -> Result<(Address, U256), BridgeError> {
+    if let [sig] = topics
+        && *sig == raw_sol::SolverNativeTransfer::SIGNATURE_HASH
+        && let Some(to) = abi_address(data, 0)
+        && let Some(amount) = abi_u256(data, 32)
+    {
+        return Ok((to, amount));
+    }
     let ev = raw_sol::SolverNativeTransfer::decode_raw_log(topics.iter().copied(), data).map_err(
         |e| BridgeError::AbiDecode {
             protocol: BridgeProtocol::Relay,
@@ -2849,31 +3393,30 @@ pub fn encode_hyperlane_transfer_remote(
     recipient: Address,
     amount: U256,
 ) -> Bytes {
-    Bytes::from(
-        raw_sol::transferRemoteCall {
-            _destination: destination_domain,
-            _recipient: address_to_b256(recipient),
-            _amountOrId: amount,
-        }
-        .abi_encode(),
-    )
+    let mut out = Vec::with_capacity(100);
+    out.extend_from_slice(&raw_sol::transferRemoteCall::SELECTOR);
+    push_abi_u32(&mut out, destination_domain);
+    push_abi_address(&mut out, recipient);
+    push_abi_u256(&mut out, amount);
+    Bytes::from(out)
 }
 
 /// Encodes `HypERC20.quoteGasPayment(destinationDomain)`.
 #[must_use]
 pub fn encode_hyperlane_quote_gas(destination_domain: u32) -> Bytes {
-    Bytes::from(
-        raw_sol::quoteGasPaymentCall {
-            _destinationDomain: destination_domain,
-        }
-        .abi_encode(),
-    )
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&raw_sol::quoteGasPaymentCall::SELECTOR);
+    push_abi_u32(&mut out, destination_domain);
+    Bytes::from(out)
 }
 
 /// Encodes Hyperlane `Mailbox.delivered(messageId)` view probe.
 #[must_use]
 pub fn encode_hyperlane_delivered(message_id: B256) -> Bytes {
-    Bytes::from(raw_sol::deliveredCall { _id: message_id }.abi_encode())
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&raw_sol::deliveredCall::SELECTOR);
+    push_abi_b256(&mut out, message_id);
+    Bytes::from(out)
 }
 
 /// Canonical topic0 hash of Hyperlane `Mailbox.ProcessId(bytes32 indexed messageId)`.
@@ -2888,6 +3431,11 @@ pub const fn hyperlane_process_id_topic() -> B256 {
 ///
 /// Returns [`BridgeError::AbiDecode`] on malformed log topics/data.
 pub fn decode_hyperlane_process_id(topics: &[B256], data: &[u8]) -> Result<B256, BridgeError> {
+    if let [sig, msg_id] = topics
+        && *sig == raw_sol::ProcessId::SIGNATURE_HASH
+    {
+        return Ok(*msg_id);
+    }
     let ev = raw_sol::ProcessId::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
         BridgeError::AbiDecode {
             protocol: BridgeProtocol::Hyperlane,
@@ -2912,6 +3460,18 @@ pub fn decode_hyperlane_received_transfer(
     topics: &[B256],
     data: &[u8],
 ) -> Result<(u32, Address, U256), BridgeError> {
+    if let [sig, origin_topic, recip_topic] = topics
+        && *sig == raw_sol::ReceivedTransferRemote::SIGNATURE_HASH
+        && let Some(origin) = abi_u32_from_word(&origin_topic.0)
+        && let Some(amount) = abi_u256(data, 0)
+    {
+        let recipient =
+            b256_to_address_strict(*recip_topic).ok_or_else(|| BridgeError::AbiDecode {
+                protocol: BridgeProtocol::Hyperlane,
+                detail: "ReceivedTransferRemote recipient is not a valid EVM address".into(),
+            })?;
+        return Ok((origin, recipient, amount));
+    }
     let ev = raw_sol::ReceivedTransferRemote::decode_raw_log(topics.iter().copied(), data)
         .map_err(|e| BridgeError::AbiDecode {
             protocol: BridgeProtocol::Hyperlane,
@@ -2936,18 +3496,20 @@ pub fn encode_superchain_send_erc20(
     amount: U256,
     dst_chain_id: u64,
 ) -> Bytes {
-    Bytes::from(
-        raw_sol::sendERC20Call {
-            _token: token,
-            _to: to,
-            _amount: amount,
-            _chainId: U256::from(dst_chain_id),
-        }
-        .abi_encode(),
-    )
+    let mut out = Vec::with_capacity(132);
+    out.extend_from_slice(&raw_sol::sendERC20Call::SELECTOR);
+    push_abi_address(&mut out, token);
+    push_abi_address(&mut out, to);
+    push_abi_u256(&mut out, amount);
+    push_abi_u64(&mut out, dst_chain_id);
+    Bytes::from(out)
 }
 
 /// Encodes `L1StandardBridge/L2StandardBridge.bridgeERC20To(...)`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves public by-value API while encoding directly in one allocation"
+)]
 #[must_use]
 pub fn encode_op_stack_bridge_erc20_to(
     local_token: Address,
@@ -2957,36 +3519,49 @@ pub fn encode_op_stack_bridge_erc20_to(
     min_gas_limit: u32,
     extra_data: Bytes,
 ) -> Bytes {
-    Bytes::from(
-        raw_sol::bridgeERC20ToCall {
-            _localToken: local_token,
-            _remoteToken: remote_token,
-            _to: to,
-            _amount: amount,
-            _minGasLimit: min_gas_limit,
-            _extraData: AlloyBytes::from(extra_data),
-        }
-        .abi_encode(),
-    )
+    let total = 4usize
+        .saturating_add(192)
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(extra_data.len()));
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&raw_sol::bridgeERC20ToCall::SELECTOR);
+    push_abi_address(&mut out, local_token);
+    push_abi_address(&mut out, remote_token);
+    push_abi_address(&mut out, to);
+    push_abi_u256(&mut out, amount);
+    push_abi_u32(&mut out, min_gas_limit);
+    push_abi_usize(&mut out, 192);
+    push_abi_bytes_tail(&mut out, extra_data.as_ref());
+    Bytes::from(out)
 }
 
 /// Encodes `L1StandardBridge/L2StandardBridge.bridgeETHTo(...)`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves public by-value API while encoding directly in one allocation"
+)]
 #[must_use]
 pub fn encode_op_stack_bridge_eth_to(to: Address, min_gas_limit: u32, extra_data: Bytes) -> Bytes {
-    Bytes::from(
-        raw_sol::bridgeETHToCall {
-            _to: to,
-            _minGasLimit: min_gas_limit,
-            _extraData: AlloyBytes::from(extra_data),
-        }
-        .abi_encode(),
-    )
+    let total = 4usize
+        .saturating_add(96)
+        .saturating_add(32)
+        .saturating_add(abi_padded_len(extra_data.len()));
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&raw_sol::bridgeETHToCall::SELECTOR);
+    push_abi_address(&mut out, to);
+    push_abi_u32(&mut out, min_gas_limit);
+    push_abi_usize(&mut out, 96);
+    push_abi_bytes_tail(&mut out, extra_data.as_ref());
+    Bytes::from(out)
 }
 
 /// Encodes `CrossDomainMessenger.successfulMessages(msgHash)` view probe.
 #[must_use]
 pub fn encode_op_successful_messages(msg_hash: B256) -> Bytes {
-    Bytes::from(raw_sol::successfulMessagesCall { msgHash: msg_hash }.abi_encode())
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&raw_sol::successfulMessagesCall::SELECTOR);
+    push_abi_b256(&mut out, msg_hash);
+    Bytes::from(out)
 }
 
 /// Canonical topic0 hash of `SuperchainTokenBridge.RelayERC20`.
@@ -3031,6 +3606,22 @@ pub fn decode_superchain_relayed_message(
     topics: &[B256],
     data: &[u8],
 ) -> Result<DecodedSuperchainRelayedMessage, BridgeError> {
+    if let [sig, source_topic, nonce_topic, msg_hash_topic] = topics
+        && *sig == l2_to_l2_sol::RelayedMessage::SIGNATURE_HASH
+        && let Some(return_data_hash) = abi_b256(data, 0)
+    {
+        let source_chain_id =
+            abi_u64_from_word(&source_topic.0).ok_or_else(|| BridgeError::AbiDecode {
+                protocol: BridgeProtocol::SuperchainErc20,
+                detail: "L2ToL2CrossDomainMessenger RelayedMessage source exceeds u64".into(),
+            })?;
+        return Ok(DecodedSuperchainRelayedMessage {
+            source_chain_id,
+            nonce: U256::from_be_bytes(nonce_topic.0),
+            message_hash: *msg_hash_topic,
+            return_data_hash,
+        });
+    }
     let ev = l2_to_l2_sol::RelayedMessage::decode_raw_log(topics.iter().copied(), data).map_err(
         |e| BridgeError::AbiDecode {
             protocol: BridgeProtocol::SuperchainErc20,
@@ -3067,6 +3658,20 @@ pub fn decode_superchain_relay_erc20(
     topics: &[B256],
     data: &[u8],
 ) -> Result<(Address, Address, U256, u64), BridgeError> {
+    if let [sig, token_topic, from_topic, to_topic] = topics
+        && *sig == raw_sol::RelayERC20::SIGNATURE_HASH
+        && let Some(token) = b256_to_address_strict(*token_topic)
+        && b256_to_address_strict(*from_topic).is_some()
+        && let Some(to) = b256_to_address_strict(*to_topic)
+        && let Some(amount) = abi_u256(data, 0)
+        && let Some(source_word) = abi_word(data, 32)
+    {
+        let source = abi_u64_from_word(source_word).ok_or_else(|| BridgeError::AbiDecode {
+            protocol: BridgeProtocol::SuperchainErc20,
+            detail: "RelayERC20 source chain exceeds u64".into(),
+        })?;
+        return Ok((token, to, amount, source));
+    }
     let ev = raw_sol::RelayERC20::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
         BridgeError::AbiDecode {
             protocol: BridgeProtocol::SuperchainErc20,
@@ -3090,6 +3695,11 @@ pub fn decode_op_relayed_message(
     topics: &[B256],
     data: &[u8],
 ) -> Result<B256, BridgeError> {
+    if let [sig, msg_hash] = topics
+        && *sig == raw_sol::RelayedMessage::SIGNATURE_HASH
+    {
+        return Ok(*msg_hash);
+    }
     let ev =
         raw_sol::RelayedMessage::decode_raw_log(topics.iter().copied(), data).map_err(|e| {
             BridgeError::AbiDecode {
@@ -3183,7 +3793,7 @@ pub fn decode_op_bridge_finalized(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{address, b256};
+    use alloy_primitives::{Bytes as AlloyBytes, address, b256};
 
     const TOK_A: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
     const TOK_B: Address = address!("0x4200000000000000000000000000000000000006");
@@ -3757,5 +4367,464 @@ mod tests {
             );
             assert_eq!(op_dec, op_ref, "op sent hash len={msg_len}");
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies bit-for-bit parity across all 19 bridge calldata encoders and boundary padding lengths"
+    )]
+    fn direct_calldata_encoders_match_sol_call_bit_for_bit() {
+        assert_eq!(
+            encode_erc20_approve(RECIP, U256::from(123_456u64)).as_ref(),
+            raw_sol::approveCall {
+                spender: RECIP,
+                amount: U256::from(123_456u64),
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_erc20_transfer(RECIP, U256::from(777u64)).as_ref(),
+            raw_sol::transferCall {
+                to: RECIP,
+                amount: U256::from(777u64),
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_erc20_transfer_from(SENDER, RECIP, U256::from(888u64)).as_ref(),
+            raw_sol::transferFromCall {
+                from: SENDER,
+                to: RECIP,
+                amount: U256::from(888u64),
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_erc20_balance_of(RECIP).as_ref(),
+            raw_sol::balanceOfCall { account: RECIP }
+                .abi_encode()
+                .as_slice()
+        );
+        assert_eq!(
+            encode_cctp_v2_used_nonces(REQ_ID).as_ref(),
+            raw_sol::usedNoncesCall {
+                sourceAndNonce: REQ_ID
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_hyperlane_transfer_remote(8453, RECIP, U256::from(500u64)).as_ref(),
+            raw_sol::transferRemoteCall {
+                _destination: 8453,
+                _recipient: address_to_b256(RECIP),
+                _amountOrId: U256::from(500u64),
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_hyperlane_quote_gas(8453).as_ref(),
+            raw_sol::quoteGasPaymentCall {
+                _destinationDomain: 8453
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_hyperlane_delivered(REQ_ID).as_ref(),
+            raw_sol::deliveredCall { _id: REQ_ID }
+                .abi_encode()
+                .as_slice()
+        );
+        assert_eq!(
+            encode_superchain_send_erc20(TOK_A, RECIP, U256::from(999u64), 10).as_ref(),
+            raw_sol::sendERC20Call {
+                _token: TOK_A,
+                _to: RECIP,
+                _amount: U256::from(999u64),
+                _chainId: U256::from(10u64),
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_op_successful_messages(REQ_ID).as_ref(),
+            raw_sol::successfulMessagesCall { msgHash: REQ_ID }
+                .abi_encode()
+                .as_slice()
+        );
+
+        let cctp_p = CctpV2BurnParams {
+            amount: U256::from(5_000_000u64),
+            destination_domain: 6,
+            mint_recipient: RECIP,
+            burn_token: TOK_A,
+            destination_caller: SENDER,
+            max_fee: U256::from(250u64),
+            min_finality_threshold: 1000,
+        };
+        assert_eq!(
+            encode_cctp_v2_deposit_for_burn(&cctp_p).as_ref(),
+            raw_sol::depositForBurnCall {
+                amount: cctp_p.amount,
+                destinationDomain: cctp_p.destination_domain,
+                mintRecipient: address_to_b256(cctp_p.mint_recipient),
+                burnToken: cctp_p.burn_token,
+                destinationCaller: address_to_b256(cctp_p.destination_caller),
+                maxFee: cctp_p.max_fee,
+                minFinalityThreshold: cctp_p.min_finality_threshold,
+            }
+            .abi_encode()
+            .as_slice()
+        );
+
+        // Dynamic-length encoders across boundary padding lengths (0, 1, 31, 32, 33, 65).
+        for len in [0usize, 1, 31, 32, 33, 65] {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 29 + 3) & 0xff).unwrap_or(0))
+                .collect();
+            let payload_b = Bytes::from(payload.clone());
+
+            let across_p = AcrossV3DepositParams {
+                depositor: SENDER,
+                recipient: RECIP,
+                input_token: TOK_A,
+                output_token: TOK_B,
+                input_amount: U256::from(1_000u64),
+                output_amount: U256::from(990u64),
+                destination_chain_id: 8453,
+                exclusive_relayer: Address::ZERO,
+                quote_timestamp: 100,
+                fill_deadline: 200,
+                exclusivity_parameter: 10,
+                message: payload_b.clone(),
+            };
+            assert_eq!(
+                encode_across_deposit_v3(&across_p).as_ref(),
+                raw_sol::depositV3Call {
+                    depositor: across_p.depositor,
+                    recipient: across_p.recipient,
+                    inputToken: across_p.input_token,
+                    outputToken: across_p.output_token,
+                    inputAmount: across_p.input_amount,
+                    outputAmount: across_p.output_amount,
+                    destinationChainId: U256::from(across_p.destination_chain_id),
+                    exclusiveRelayer: across_p.exclusive_relayer,
+                    quoteTimestamp: across_p.quote_timestamp,
+                    fillDeadline: across_p.fill_deadline,
+                    exclusivityParameter: across_p.exclusivity_parameter,
+                    message: AlloyBytes::from(payload.clone()),
+                }
+                .abi_encode()
+                .as_slice()
+            );
+
+            assert_eq!(
+                encode_cctp_v2_receive_message(payload_b.clone(), Bytes::from(vec![0x77; len + 3]))
+                    .as_ref(),
+                raw_sol::receiveMessageCall {
+                    message: AlloyBytes::from(payload.clone()),
+                    attestation: AlloyBytes::from(vec![0x77; len + 3]),
+                }
+                .abi_encode()
+                .as_slice()
+            );
+
+            let sg_p = StargateV2SendParams {
+                dst_eid: 30184,
+                recipient: RECIP,
+                amount_ld: U256::from(5_000u64),
+                min_amount_ld: U256::from(4_900u64),
+                extra_options: payload_b.clone(),
+                compose_msg: Bytes::from(vec![0x55; len / 2]),
+                oft_cmd: Bytes::from(vec![0x01; len % 3]),
+                native_fee_wei: U256::from(12_345u64),
+                refund_address: SENDER,
+            };
+            let sg_sol = raw_sol::SendParam {
+                dstEid: sg_p.dst_eid,
+                to: address_to_b256(sg_p.recipient),
+                amountLD: sg_p.amount_ld,
+                minAmountLD: sg_p.min_amount_ld,
+                extraOptions: AlloyBytes::from(payload.clone()),
+                composeMsg: AlloyBytes::from(vec![0x55; len / 2]),
+                oftCmd: AlloyBytes::from(vec![0x01; len % 3]),
+            };
+            assert_eq!(
+                encode_stargate_v2_send(&sg_p).as_ref(),
+                raw_sol::sendCall {
+                    _sendParam: sg_sol.clone(),
+                    _fee: raw_sol::MessagingFee {
+                        nativeFee: sg_p.native_fee_wei,
+                        lzTokenFee: U256::ZERO,
+                    },
+                    _refundAddress: sg_p.refund_address,
+                }
+                .abi_encode()
+                .as_slice()
+            );
+            assert_eq!(
+                encode_stargate_v2_quote_send(&sg_p).as_ref(),
+                raw_sol::quoteSendCall {
+                    _sendParam: sg_sol,
+                    _payInLzToken: false,
+                }
+                .abi_encode()
+                .as_slice()
+            );
+
+            let link_params = CcipSendParams {
+                destination_chain_selector: 15_971_525_489_660_198_786,
+                receiver: RECIP,
+                token: TOK_A,
+                amount: U256::from(42_000u64),
+                fee_token: TOK_B,
+                extra_args: payload_b.clone(),
+            };
+            let ccip_msg = raw_sol::EVM2AnyMessage {
+                receiver: AlloyBytes::from(link_params.receiver.abi_encode()),
+                data: AlloyBytes::new(),
+                tokenAmounts: vec![raw_sol::EVMTokenAmount {
+                    token: link_params.token,
+                    amount: link_params.amount,
+                }],
+                feeToken: link_params.fee_token,
+                extraArgs: AlloyBytes::from(payload.clone()),
+            };
+            assert_eq!(
+                encode_ccip_send(&link_params).as_ref(),
+                raw_sol::ccipSendCall {
+                    destinationChainSelector: link_params.destination_chain_selector,
+                    message: ccip_msg.clone(),
+                }
+                .abi_encode()
+                .as_slice()
+            );
+            assert_eq!(
+                encode_ccip_get_fee(&link_params).as_ref(),
+                raw_sol::getFeeCall {
+                    destinationChainSelector: link_params.destination_chain_selector,
+                    message: ccip_msg,
+                }
+                .abi_encode()
+                .as_slice()
+            );
+
+            let ec_p = EverclearIntentParams {
+                destinations: if len == 0 {
+                    vec![]
+                } else {
+                    vec![8453, 10, 42161]
+                },
+                receiver: RECIP,
+                input_asset: TOK_A,
+                output_asset: TOK_B,
+                amount: U256::from(100_000u64),
+                amount_out_min: U256::from(99_000u64),
+                ttl_secs: 7200,
+                data: payload_b.clone(),
+            };
+            assert_eq!(
+                encode_everclear_new_intent(&ec_p)
+                    .expect("ec encode")
+                    .as_ref(),
+                raw_sol::newIntentCall {
+                    _destinations: ec_p.destinations.clone(),
+                    _receiver: address_to_b256(ec_p.receiver),
+                    _inputAsset: ec_p.input_asset,
+                    _outputAsset: address_to_b256(ec_p.output_asset),
+                    _amount: ec_p.amount,
+                    _amountOutMin: ec_p.amount_out_min,
+                    _ttl: U48::from(ec_p.ttl_secs),
+                    _data: AlloyBytes::from(payload.clone()),
+                }
+                .abi_encode()
+                .as_slice()
+            );
+
+            assert_eq!(
+                encode_op_stack_bridge_erc20_to(
+                    TOK_A,
+                    TOK_B,
+                    RECIP,
+                    U256::from(1234u64),
+                    200_000,
+                    payload_b.clone()
+                )
+                .as_ref(),
+                raw_sol::bridgeERC20ToCall {
+                    _localToken: TOK_A,
+                    _remoteToken: TOK_B,
+                    _to: RECIP,
+                    _amount: U256::from(1234u64),
+                    _minGasLimit: 200_000,
+                    _extraData: AlloyBytes::from(payload.clone()),
+                }
+                .abi_encode()
+                .as_slice()
+            );
+            assert_eq!(
+                encode_op_stack_bridge_eth_to(RECIP, 150_000, payload_b).as_ref(),
+                raw_sol::bridgeETHToCall {
+                    _to: RECIP,
+                    _minGasLimit: 150_000,
+                    _extraData: AlloyBytes::from(payload),
+                }
+                .abi_encode()
+                .as_slice()
+            );
+        }
+
+        // Relay multicall ERC-20 and native ETH parity.
+        let mut expected_tf =
+            encode_erc20_transfer_from(SENDER, RECIP, U256::from(5_000u64)).to_vec();
+        expected_tf.extend_from_slice(REQ_ID.as_slice());
+        assert_eq!(
+            encode_relay_multicall(RECIP, Some(TOK_A), U256::from(5_000u64), SENDER, REQ_ID)
+                .as_ref(),
+            raw_sol::multicallCall {
+                calls: vec![raw_sol::RelayCall {
+                    target: TOK_A,
+                    allowFailure: false,
+                    value: U256::ZERO,
+                    callData: AlloyBytes::from(expected_tf),
+                }],
+                refundTo: SENDER,
+                nftRecipient: SENDER,
+            }
+            .abi_encode()
+            .as_slice()
+        );
+        assert_eq!(
+            encode_relay_multicall(RECIP, None, U256::from(5_000u64), SENDER, REQ_ID).as_ref(),
+            raw_sol::multicallCall {
+                calls: vec![raw_sol::RelayCall {
+                    target: RECIP,
+                    allowFailure: false,
+                    value: U256::from(5_000u64),
+                    callData: AlloyBytes::copy_from_slice(REQ_ID.as_slice()),
+                }],
+                refundTo: SENDER,
+                nftRecipient: SENDER,
+            }
+            .abi_encode()
+            .as_slice()
+        );
+    }
+
+    #[test]
+    fn fast_event_decoders_and_fallbacks_match_alloy_sol_types() {
+        // Across v3.5+ FilledRelay fast path + dirty-padding fallback + non-EVM rejection.
+        let fr = raw_sol::FilledRelay {
+            inputToken: TOK_B.into_word(),
+            outputToken: TOK_A.into_word(),
+            inputAmount: U256::from(10_000u64),
+            outputAmount: U256::from(9_900u64),
+            repaymentChainId: U256::from(1u64),
+            originChainId: U256::from(10u64),
+            depositId: U256::from(777u64),
+            fillDeadline: 1_800_000_000,
+            exclusivityDeadline: 0,
+            exclusiveRelayer: B256::ZERO,
+            relayer: SENDER.into_word(),
+            depositor: SENDER.into_word(),
+            recipient: RECIP.into_word(),
+            messageHash: REQ_ID,
+            relayExecutionInfo: raw_sol::RelayExecutionEventInfo {
+                updatedRecipient: SENDER.into_word(),
+                updatedMessageHash: B256::ZERO,
+                updatedOutputAmount: U256::from(9_950u64),
+                fillType: 1,
+            },
+        };
+        let fr_log = fr.encode_log_data();
+        let fr_fast = try_decode_filled_relay_fast(fr_log.topics(), fr_log.data.as_ref())
+            .expect("fast ok")
+            .expect("fast hit");
+        let fr_full = decode_across_fill_log(fr_log.topics(), fr_log.data.as_ref()).expect("full");
+        assert_eq!(fr_fast, fr_full);
+        assert_eq!(fr_full.origin_chain_id, 10);
+        assert_eq!(fr_full.recipient, SENDER);
+        assert_eq!(fr_full.delivered_amount, U256::from(9_950u64));
+        assert!(decode_across_fill_log(fr_log.topics(), prefix(fr_log.data.as_ref(), 64)).is_err());
+
+        // Everclear IntentAdded fast path + zero-copy data skip + non-EVM outputAsset handling.
+        let ia = source_sol::IntentAdded {
+            _intentId: REQ_ID,
+            _queueIdx: U256::from(5u64),
+            _intent: source_sol::EverclearSourceIntent {
+                initiator: SENDER.into_word(),
+                receiver: RECIP.into_word(),
+                inputAsset: TOK_B.into_word(),
+                outputAsset: TOK_A.into_word(),
+                origin: 1,
+                nonce: 42,
+                timestamp: U48::from(1_700_000_000u64),
+                ttl: U48::from(3600u64),
+                amount: U256::from(100_000u64),
+                amountOutMin: U256::from(99_000u64),
+                destinations: vec![8453, 10],
+                data: AlloyBytes::from(vec![0xaa; 131]),
+            },
+        };
+        let ia_log = ia.encode_log_data();
+        assert!(matches!(
+            try_decode_everclear_source_intent_fast(ia_log.topics(), ia_log.data.as_ref()),
+            FastDecode::Decoded(Some(ref r)) if r.intent_id == REQ_ID && r.destinations == [8453, 10]
+        ));
+        let ia_dec =
+            decode_everclear_source_intent(ia_log.topics(), ia_log.data.as_ref()).expect("ia");
+        assert_eq!(ia_dec.output_asset, Some(TOK_A));
+        assert!(
+            decode_everclear_source_intent(ia_log.topics(), prefix(ia_log.data.as_ref(), 32))
+                .is_none()
+        );
+
+        // CCTP DepositForBurn fast path + hookData zero-copy skip.
+        let dfb = source_sol::DepositForBurn {
+            burnToken: TOK_A,
+            amount: U256::from(2_000_000u64),
+            depositor: SENDER,
+            mintRecipient: RECIP.into_word(),
+            destinationDomain: 6,
+            destinationTokenMessenger: SENDER.into_word(),
+            destinationCaller: B256::ZERO,
+            maxFee: U256::from(500u64),
+            minFinalityThreshold: 1000,
+            hookData: AlloyBytes::from(vec![0xbb; 257]),
+        };
+        let dfb_log = dfb.encode_log_data();
+        assert!(matches!(
+            try_decode_cctp_source_deposit_for_burn_fast(dfb_log.topics(), dfb_log.data.as_ref()),
+            FastDecode::Decoded(Some((6, r, a))) if r == RECIP && a == U256::from(2_000_000u64)
+        ));
+        assert_eq!(
+            decode_cctp_source_deposit_for_burn(dfb_log.topics(), dfb_log.data.as_ref()),
+            Some((6, RECIP, U256::from(2_000_000u64)))
+        );
+        assert!(
+            decode_cctp_source_deposit_for_burn(
+                dfb_log.topics(),
+                prefix(dfb_log.data.as_ref(), 64)
+            )
+            .is_none()
+        );
+
+        // Return value fast paths + error parity.
+        let u256_bytes = U256::from(987_654_321u64).to_be_bytes::<32>();
+        assert_eq!(
+            decode_u256_return(BridgeProtocol::AcrossV3, &u256_bytes).expect("u256"),
+            U256::from(987_654_321u64)
+        );
+        assert!(decode_u256_return(BridgeProtocol::AcrossV3, &[0u8; 16]).is_err());
+        let mut bool_true = [0u8; 32];
+        set_byte(&mut bool_true, 31, 1);
+        assert!(decode_bool_return(BridgeProtocol::AcrossV3, &bool_true).expect("bool true"));
+        assert!(!decode_bool_return(BridgeProtocol::AcrossV3, &[0u8; 32]).expect("bool false"));
     }
 }

@@ -385,6 +385,100 @@ thread_local! {
         const { RefCell::new([SelfDestructCacheEntry::EMPTY; SELFDESTRUCT_CACHE_SLOTS]) };
 }
 
+/// Reverse-scans `bytes` for the highest index containing `0xFF` using 4× unrolled 16-byte SWAR
+/// (64 bytes/iter) with zero `unsafe`, zero raw `as` casts, and zero unchecked indexing.
+#[inline]
+fn find_last_ff(bytes: &[u8]) -> Option<usize> {
+    const ONES: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
+    const HIGHS: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
+
+    #[inline]
+    fn has_ff_16(chunk: &[u8]) -> bool {
+        <[u8; 16]>::try_from(chunk).is_ok_and(|arr| {
+            let x = u128::from_le_bytes(arr);
+            ((!x).wrapping_sub(ONES) & x & HIGHS) != 0
+        })
+    }
+
+    let chunks64 = bytes.rchunks_exact(64);
+    let rem64 = chunks64.remainder();
+    let mut base = bytes.len();
+    for blk in chunks64 {
+        base = base.saturating_sub(64);
+        if let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
+            blk.get(0..16),
+            blk.get(16..32),
+            blk.get(32..48),
+            blk.get(48..64),
+        ) && (has_ff_16(c3) || has_ff_16(c2) || has_ff_16(c1) || has_ff_16(c0))
+        {
+            for (i, &b) in blk.iter().enumerate().rev() {
+                if b == 0xFF {
+                    return Some(base.saturating_add(i));
+                }
+            }
+        }
+    }
+    let chunks16 = rem64.rchunks_exact(16);
+    let rem16 = chunks16.remainder();
+    base = rem64.len();
+    for chunk in chunks16 {
+        base = base.saturating_sub(16);
+        if has_ff_16(chunk) {
+            for (i, &b) in chunk.iter().enumerate().rev() {
+                if b == 0xFF {
+                    return Some(base.saturating_add(i));
+                }
+            }
+        }
+    }
+    for (i, &b) in rem16.iter().enumerate().rev() {
+        if b == 0xFF {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Scans `slice` starting at `pc` using 1-cycle arithmetic PUSH decoding (avoids L1 LUT load
+/// latency on the serial `pc` dependency chain).
+/// Returns `None` immediately upon encountering executable `0xFF`, or `Some((next_pc, prev_pc))`
+/// when `pc` advances past `slice.len()`.
+#[inline]
+fn scan_opcode_slice(slice: &[u8], mut pc: usize) -> Option<(usize, usize)> {
+    let mut prev_pc = 0usize;
+    while let Some(&opcode) = slice.get(pc) {
+        if opcode == 0xFF {
+            return None;
+        }
+        prev_pc = pc;
+        let step = if (0x60..=0x7F).contains(&opcode) {
+            usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
+        } else {
+            1
+        };
+        pc = pc.saturating_add(step);
+    }
+    Some((pc, prev_pc))
+}
+
+/// Advances `pc` across `slice` known to contain zero `0xFF` bytes (eliminates the per-opcode
+/// `0xFF` compare on the prefix before Solidity CBOR metadata).
+#[inline]
+fn advance_opcode_slice_no_ff(slice: &[u8], mut pc: usize) -> (usize, usize) {
+    let mut prev_pc = 0usize;
+    while let Some(&opcode) = slice.get(pc) {
+        prev_pc = pc;
+        let step = if (0x60..=0x7F).contains(&opcode) {
+            usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
+        } else {
+            1
+        };
+        pc = pc.saturating_add(step);
+    }
+    (pc, prev_pc)
+}
+
 /// Scans EVM runtime bytecode for executable `SELFDESTRUCT` (`0xFF`) opcodes in a single linear
 /// disassembly pass.
 ///
@@ -394,29 +488,90 @@ thread_local! {
 /// `SELFDESTRUCT` traps (`E3033`).
 #[must_use]
 pub fn scan_evm_bytecode_for_selfdestruct(runtime_bytecode: &[u8]) -> bool {
-    let candidate_meta_start = candidate_solidity_cbor_metadata_start(runtime_bytecode);
-    let mut pc: usize = 0;
-    let mut last_opcode: Option<u8> = None;
-    while let Some(&opcode) = runtime_bytecode.get(pc) {
-        if let Some(meta_start) = candidate_meta_start
-            && pc == meta_start
-            && matches!(last_opcode, Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe))
+    if let Some(meta_start) = candidate_solidity_cbor_metadata_start(runtime_bytecode)
+        && let Some(before_meta) = runtime_bytecode.get(..meta_start)
+    {
+        let meta_has_ff = runtime_bytecode
+            .get(meta_start..)
+            .and_then(find_last_ff)
+            .map(|rel| meta_start.saturating_add(rel));
+        let Some(last_ff_before) = find_last_ff(before_meta) else {
+            let Some(last_ff) = meta_has_ff else {
+                return false;
+            };
+            // No 0xFF before CBOR metadata, only inside/after CBOR metadata.
+            // If the byte immediately preceding `meta_start` is a halting/jumping terminator AND
+            // no PUSH opcode byte (0x60..=0x7F) appears in `[meta_start.saturating_sub(33)..meta_start]`,
+            // every valid opcode walk MUST land on `meta_start - 1` (max PUSH32 step is 33) and
+            // then stop at `meta_start` with that terminator -> guaranteed false in O(1).
+            let term_ok = matches!(before_meta.last(), Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe));
+            let tail_start = meta_start.saturating_sub(33);
+            if term_ok
+                && let Some(tail) = before_meta.get(tail_start..)
+                && !tail.iter().any(|&b| (0x60..=0x7F).contains(&b))
+            {
+                return false;
+            }
+            let (pc, prev_pc) = advance_opcode_slice_no_ff(before_meta, 0);
+            if pc == meta_start
+                && matches!(
+                    runtime_bytecode.get(prev_pc),
+                    Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe)
+                )
+            {
+                return false;
+            }
+            let Some(scan_end) = last_ff.checked_add(1) else {
+                return true;
+            };
+            let Some(bounded) = runtime_bytecode.get(..scan_end) else {
+                return false;
+            };
+            return scan_opcode_slice(bounded, pc).is_none();
+        };
+
+        let Some(last_ff) = meta_has_ff.or(Some(last_ff_before)) else {
+            return false;
+        };
+        if last_ff < meta_start {
+            let Some(scan_end) = last_ff.checked_add(1) else {
+                return true;
+            };
+            let Some(bounded) = runtime_bytecode.get(..scan_end) else {
+                return false;
+            };
+            return scan_opcode_slice(bounded, 0).is_none();
+        }
+        let Some((pc, prev_pc)) = scan_opcode_slice(before_meta, 0) else {
+            return true;
+        };
+        if pc == meta_start
+            && matches!(
+                runtime_bytecode.get(prev_pc),
+                Some(0x00 | 0x56 | 0xf3 | 0xfd | 0xfe)
+            )
         {
             return false;
         }
-        if opcode == 0xFF {
+        let Some(scan_end) = last_ff.checked_add(1) else {
             return true;
-        }
-        last_opcode = Some(opcode);
-        let step: usize = if (0x60..=0x7F).contains(&opcode) {
-            // PUSH1 (0x60) skips 1 byte -> advance by 1 + 1 = 2; PUSH32 (0x7f) advances by 33.
-            usize::from(opcode.wrapping_sub(0x60)).saturating_add(2)
-        } else {
-            1
         };
-        pc = pc.saturating_add(step);
+        let Some(bounded) = runtime_bytecode.get(..scan_end) else {
+            return false;
+        };
+        return scan_opcode_slice(bounded, pc).is_none();
     }
-    false
+
+    let Some(last_ff) = find_last_ff(runtime_bytecode) else {
+        return false;
+    };
+    let Some(scan_end) = last_ff.checked_add(1) else {
+        return true;
+    };
+    let Some(bounded) = runtime_bytecode.get(..scan_end) else {
+        return false;
+    };
+    scan_opcode_slice(bounded, 0).is_none()
 }
 
 /// Scans EVM runtime bytecode for executable `SELFDESTRUCT` (`0xFF`) opcodes, memoizing results
@@ -1729,8 +1884,7 @@ mod tests {
             status: crate::manifest::DeploymentStatus::Deployed,
             deployment: None,
             first_block: None,
-            abi: std::sync::Arc::new(alloy_json_abi::JsonAbi::default()),
-            abi_index: std::sync::Arc::new(crate::registry::AbiSelectorIndex::default()),
+            abi: crate::registry::empty_abi_handle_for_test(),
         }
     }
 

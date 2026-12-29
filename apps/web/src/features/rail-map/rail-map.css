@@ -257,13 +257,19 @@
   background: var(--paper);
 }
 
-.rail-step-row[aria-selected="true"] > td:first-child::before {
+/* Adding or removing a marker forces layout of the whole auto-sized table. */
+.rail-step-row > td:first-child::before {
   content: "";
   position: absolute;
   inset-block: 0;
   inset-inline-start: 0;
   border-inline-start: 3px solid var(--brand);
   pointer-events: none;
+  visibility: hidden;
+}
+
+.rail-step-row[aria-selected="true"] > td:first-child::before {
+  visibility: visible;
 }
 
 [data-scheme="dark"] .rail-step-row[aria-selected="true"] > td:first-child::before {
@@ -475,6 +481,7 @@
 
 .rail-node:not([data-relation="selected"]) [data-state="simulated"],
 .rail-legend [data-state="simulated"], .rail-step-row [data-state="simulated"] { color: var(--ink-2); }
-.rail-workspace:not(:has(.rail-schedule)) { row-gap: .5rem; }
+/* Only the preview banner can change this gap. Keep the Steps subtree out of :has(). */
+.rail-workspace:not(:has(> .rail-schedule)) { row-gap: .5rem; }
 .rail-workbench .workbench-route-content { padding-block-start: 1rem; }
 .rail-mobile-evidence dd { font-variant-numeric: tabular-nums; }

@@ -12,7 +12,7 @@
 use alloy_primitives::{Address, U256, U512, address};
 use hashbrown::HashMap;
 use hpm_domain::{AssetId, AssetKind, Chain, SwapWireAbi};
-use hpm_kernel::Rounding;
+use hpm_kernel::{Rounding, mul_div_ceil_u128, mul_div_floor_u128};
 use hpm_pool_state::{
     BalancerFlavor, ClmmFlavor, CurveStableFlavor, CustodyKind, HookPolicy, PmmFlavor, PoolFlags,
     PoolId, PoolKindTag, PoolSnapshot, PoolVenueMeta, ShiftedFlavor, SingletonVariant,
@@ -49,14 +49,15 @@ use smallvec::SmallVec;
 use crate::convex::{ContinuousSplitCandidate, SPLIT_WEIGHT_SCALE, Stage3PathModelCache};
 use crate::error::RoutingError;
 use crate::math::WAD;
-use crate::num::{pow10_u256, u256_mul_div_ceil};
+use crate::num::{pow10_u128, pow10_u256, u256_mul_div_ceil};
 use crate::replay::{
-    PreparedHopQuoteCache, SplitReplayOutcome, SplitShape, pool_address_in_snapshot,
+    PreparedHopQuoteCache, SnapshotView, SplitReplayOutcome, SplitShape, pool_address_in_snapshot,
     replay_weighted_split_at_guaranteed_inputs,
     replay_weighted_split_at_guaranteed_inputs_with_cache, widen,
 };
 use crate::subgraph::{
-    CandidatePath, CandidateSubgraph, MAX_CANDIDATE_PATHS, PathHop, fast_pool_depth_score,
+    CandidatePath, CandidateSubgraph, GraphRoutingIndex, MAX_CANDIDATE_PATHS, PathHop,
+    fast_pool_depth_score,
 };
 use crate::types::{
     ConvexBackendUsed, FinalistLimit, MonotonicClock, SolveBudget, SolveClock, SwapLeg,
@@ -1263,7 +1264,7 @@ pub(crate) fn evaluate_active_set_with_pricer<W: Copy + Into<u128>>(
     reason = "hot active-set evaluator sharing per-trade pricer and prepared hop quote cache"
 )]
 pub(crate) fn evaluate_active_set_with_pricer_and_cache<'s, W: Copy + Into<u128>>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
@@ -1275,7 +1276,7 @@ pub(crate) fn evaluate_active_set_with_pricer_and_cache<'s, W: Copy + Into<u128>
     backend: ConvexBackendUsed,
 ) -> Result<EvaluatedActiveSet, RoutingError> {
     let replay = replay_weighted_split_at_guaranteed_inputs_with_cache(
-        snapshot,
+        view,
         chain,
         paths,
         weights,
@@ -1283,7 +1284,15 @@ pub(crate) fn evaluate_active_set_with_pricer_and_cache<'s, W: Copy + Into<u128>
         max_slippage_bps,
         hop_cache,
     )?;
-    finalize_active_set_eval(snapshot, pricer, paths, weights, replay, gas_ctx, backend)
+    finalize_active_set_eval(
+        view.snapshot(),
+        pricer,
+        paths,
+        weights,
+        replay,
+        gas_ctx,
+        backend,
+    )
 }
 
 fn finalize_active_set_eval<W: Copy + Into<u128>>(
@@ -1398,11 +1407,12 @@ pub(crate) fn search_active_sets(
     gas_ctx: GasContext,
     gate: &BudgetGate<'_>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
+    let view = SnapshotView::base(snapshot);
     let mut pricer = ResolvedGasPricer::new(pricing_snapshot);
-    let mut model_cache = Stage3PathModelCache::new(amount_in);
-    let mut hop_cache = PreparedHopQuoteCache::new(snapshot);
+    let mut model_cache = Stage3PathModelCache::with_slippage(amount_in, max_slippage_bps);
+    let mut hop_cache = PreparedHopQuoteCache::new_with_view(view);
     search_active_sets_with_caches(
-        snapshot,
+        view,
         &mut pricer,
         &mut model_cache,
         &mut hop_cache,
@@ -1433,7 +1443,7 @@ pub(crate) struct SinglePathIncumbentEval {
     reason = "Stage-3 k=1 incumbent evaluator sharing per-trade pricer and prepared hop cache"
 )]
 pub(crate) fn evaluate_single_path_incumbents<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
@@ -1457,7 +1467,7 @@ pub(crate) fn evaluate_single_path_incumbents<'s>(
     for (idx, path) in subgraph.paths.iter().enumerate() {
         let t0 = gate.now_us();
         let res = evaluate_active_set_with_pricer_and_cache(
-            snapshot,
+            view,
             pricer,
             hop_cache,
             chain,
@@ -1531,7 +1541,7 @@ pub(crate) fn finalize_single_path_incumbents(
     reason = "Stage-3 active-set orchestrator sharing per-trade pricer, concave relaxation cache, and prepared hop cache"
 )]
 pub(crate) fn search_active_sets_with_caches<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     model_cache: &mut Stage3PathModelCache,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
@@ -1546,7 +1556,7 @@ pub(crate) fn search_active_sets_with_caches<'s>(
     gate: &BudgetGate<'_>,
 ) -> Result<ActiveSetSearchOutput, RoutingError> {
     let singles = evaluate_single_path_incumbents(
-        snapshot,
+        view,
         pricer,
         hop_cache,
         chain,
@@ -1557,7 +1567,7 @@ pub(crate) fn search_active_sets_with_caches<'s>(
         gate,
     )?;
     search_active_sets_with_precomputed_singles(
-        snapshot,
+        view,
         pricer,
         model_cache,
         hop_cache,
@@ -1580,7 +1590,7 @@ pub(crate) fn search_active_sets_with_caches<'s>(
     reason = "Stage-3 active-set orchestrator consuming pre-evaluated k=1 incumbents without duplicate replays"
 )]
 pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     model_cache: &mut Stage3PathModelCache,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
@@ -1666,7 +1676,7 @@ pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
             seen_seed_sigs.push(seed_sig);
 
             let eval_cur = evaluate_ref_pairs(
-                snapshot,
+                view,
                 pricer,
                 hop_cache,
                 chain,
@@ -1725,7 +1735,7 @@ pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
                             }
                             single
                         } else if let Some((indexed, _, _)) =
-                            model_cache.solve_split_weights(snapshot, &reduced_paths, hop_cache)
+                            model_cache.solve_split_weights(view, &reduced_paths, hop_cache)
                         {
                             indexed
                                 .into_iter()
@@ -1748,7 +1758,7 @@ pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
                         };
 
                         let res = evaluate_ref_pairs(
-                            snapshot,
+                            view,
                             pricer,
                             hop_cache,
                             chain,
@@ -1841,14 +1851,14 @@ pub(crate) fn search_active_sets_with_precomputed_singles<'s>(
                     let eval_idx_opt = if let Some(&cached) = seen_subsets.get(&subset_key) {
                         cached
                     } else if let Some((indexed, backend, _)) =
-                        model_cache.solve_split_weights(snapshot, &trial_refs, hop_cache)
+                        model_cache.solve_split_weights(view, &trial_refs, hop_cache)
                     {
                         let pairs: WeightedSplitRefList<'_> = indexed
                             .into_iter()
                             .filter_map(|(i, w)| trial_refs.get(i).map(|&p| (p, w)))
                             .collect();
                         let res = evaluate_ref_pairs(
-                            snapshot,
+                            view,
                             pricer,
                             hop_cache,
                             chain,
@@ -1966,7 +1976,7 @@ fn rebuild_pairs_from_evaluated<'a>(
     reason = "internal wrapper bridging borrowed (path, weight) pairs into evaluate_active_set_with_pricer_and_cache"
 )]
 fn evaluate_ref_pairs<'s>(
-    snapshot: &'s PoolSnapshot,
+    view: SnapshotView<'s>,
     pricer: &mut ResolvedGasPricer<'_>,
     hop_cache: &mut PreparedHopQuoteCache<'s>,
     chain: Chain,
@@ -1983,7 +1993,7 @@ fn evaluate_ref_pairs<'s>(
     let weights: SmallVec<[u64; 8]> = pairs.iter().map(|&(_, w)| w).collect();
     let t0 = gate.now_us();
     let res = evaluate_active_set_with_pricer_and_cache(
-        snapshot,
+        view,
         pricer,
         hop_cache,
         chain,
@@ -3194,32 +3204,280 @@ pub(crate) fn same_topology(a: &[SwapLeg], b: &[SwapLeg]) -> bool {
 
 /// Reference notional (`1e15 wei` = 0.001 ETH) used to price small rollup fees that round to 0.
 const GAS_PROBE_REF_WEI: U256 = U256::from_limbs([1_000_000_000_000_000u64, 0, 0, 0]);
+const GAS_PROBE_REF_WEI_U128: u128 = 1_000_000_000_000_000;
+const INLINE_TOKEN_CACHE_CAP: usize = 16;
 
-#[derive(Clone, Copy, Debug)]
-struct CachedGasPool {
+#[inline]
+fn u256_to_u128_opt(v: U256) -> Option<u128> {
+    let [l0, l1, l2, l3] = *v.as_limbs();
+    if (l2 | l3) == 0 {
+        Some(u128::from(l0) | (u128::from(l1) << 64))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn u256_to_u64_opt(v: U256) -> Option<u64> {
+    let [l0, l1, l2, l3] = *v.as_limbs();
+    ((l1 | l2 | l3) == 0).then_some(l0)
+}
+
+#[inline]
+fn u128_to_limbs(v: u128) -> [u64; 2] {
+    [
+        u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0),
+        u64::try_from(v >> 64).unwrap_or(0),
+    ]
+}
+
+#[inline]
+fn limbs_to_u128(limbs: [u64; 2]) -> u128 {
+    u128::from(limbs[0]) | (u128::from(limbs[1]) << 64)
+}
+
+enum FastGasPoolQuote {
+    Quoted(u128),
+    Rejected,
+    Fallback,
+}
+
+/// Fast exact `u128` quote helper for standard/asymmetric-fee `UniV2` gas pools (`source -> target`),
+/// returning `(res_in, res_out, fee_ppm)` once so cold tokens can evaluate BOTH `GAS_PROBE_REF_WEI`
+/// and `total_wei` in a single `SoA` read.
+#[inline]
+fn try_load_fast_univ2_gas_pool(
+    snapshot: &PoolSnapshot,
+    pool_id: PoolId,
     source: TokenId,
-    pool: PoolId,
-    /// Pre-quoted `quote_pool_swap(snapshot, pool, source, target, GAS_PROBE_REF_WEI)` output.
-    ref_probe_out: Option<U256>,
+    target: TokenId,
+) -> FastGasPoolParams {
+    if source == target {
+        return FastGasPoolParams::Rejected;
+    }
+    let Some(loc) = snapshot.csr.locator(pool_id) else {
+        return FastGasPoolParams::Fallback;
+    };
+    if loc.protocol_tag != PoolKindTag::UniV2 {
+        return FastGasPoolParams::Fallback;
+    }
+    if loc.flags.contains(PoolFlags::PAUSED) {
+        return FastGasPoolParams::Rejected;
+    }
+    let Some([t0, t1]) = snapshot.csr.tokens_for_pool(pool_id) else {
+        return FastGasPoolParams::Fallback;
+    };
+    let zero_for_one = if *t0 == source && *t1 == target {
+        true
+    } else if *t1 == source && *t0 == target {
+        false
+    } else {
+        return FastGasPoolParams::Rejected;
+    };
+    let Ok(row) = usize::try_from(loc.row_index) else {
+        return FastGasPoolParams::Fallback;
+    };
+    let flavor = snapshot
+        .uni_v2
+        .flavor_at(row)
+        .unwrap_or(UniV2Flavor::Standard);
+    if !matches!(flavor, UniV2Flavor::Standard | UniV2Flavor::AsymmetricFee) {
+        return FastGasPoolParams::Fallback;
+    }
+    let (Some(&r0), Some(&r1)) = (
+        snapshot.uni_v2.reserve0.get(row),
+        snapshot.uni_v2.reserve1.get(row),
+    ) else {
+        return FastGasPoolParams::Fallback;
+    };
+    if r0 == 0 || r1 == 0 {
+        return FastGasPoolParams::Rejected;
+    }
+    let (Some(fee_ppm_01), Some(fee_ppm_10)) = (
+        snapshot.uni_v2.fee_ppm_01_at(row),
+        snapshot.uni_v2.fee_ppm_10_at(row),
+    ) else {
+        return FastGasPoolParams::Fallback;
+    };
+    let (res_in, res_out, fee_ppm) = if zero_for_one {
+        (r0, r1, fee_ppm_01)
+    } else {
+        (r1, r0, fee_ppm_10)
+    };
+    if fee_ppm >= 1_000_000 {
+        return FastGasPoolParams::Rejected;
+    }
+    FastGasPoolParams::Ready {
+        res_in,
+        res_out,
+        fee_ppm,
+    }
+}
+
+enum FastGasPoolParams {
+    Ready {
+        res_in: u128,
+        res_out: u128,
+        fee_ppm: u32,
+    },
+    Rejected,
+    Fallback,
+}
+
+#[inline]
+fn eval_fast_univ2_gas_amount(
+    res_in: u128,
+    res_out: u128,
+    fee_ppm: u32,
+    amount_in: u128,
+) -> FastGasPoolQuote {
+    if amount_in == 0 {
+        return FastGasPoolQuote::Rejected;
+    }
+    if res_in.checked_add(amount_in).is_none() {
+        return FastGasPoolQuote::Fallback;
+    }
+    let (num_lhs, denom) = if fee_ppm == 0 {
+        let Some(d) = res_in.checked_add(amount_in) else {
+            return FastGasPoolQuote::Fallback;
+        };
+        (amount_in, d)
+    } else {
+        let (fee_num, fee_den) = match fee_ppm {
+            3_000 => (997u128, 1_000u128),
+            2_500 => (399u128, 400u128),
+            2_000 => (499u128, 500u128),
+            500 => (1_999u128, 2_000u128),
+            _ => (
+                u128::from(1_000_000u32.saturating_sub(fee_ppm)),
+                1_000_000u128,
+            ),
+        };
+        let Some(amt_with_fee) = amount_in.checked_mul(fee_num) else {
+            return FastGasPoolQuote::Fallback;
+        };
+        let Some(res_in_scaled) = res_in.checked_mul(fee_den) else {
+            return FastGasPoolQuote::Fallback;
+        };
+        let Some(d) = res_in_scaled.checked_add(amt_with_fee) else {
+            return FastGasPoolQuote::Fallback;
+        };
+        (amt_with_fee, d)
+    };
+    let out = if let Some(prod) = num_lhs.checked_mul(res_out) {
+        let Some(q) = prod.checked_div(denom) else {
+            return FastGasPoolQuote::Fallback;
+        };
+        q
+    } else {
+        let Ok(q) = mul_div_floor_u128(num_lhs, res_out, denom) else {
+            return FastGasPoolQuote::Fallback;
+        };
+        q
+    };
+    if out >= res_out {
+        return FastGasPoolQuote::Rejected;
+    }
+    FastGasPoolQuote::Quoted(out)
+}
+
+#[inline]
+fn try_fast_univ2_gas_pool_quote(
+    snapshot: &PoolSnapshot,
+    pool_id: PoolId,
+    source: TokenId,
+    target: TokenId,
+    amount_in: u128,
+) -> FastGasPoolQuote {
+    match try_load_fast_univ2_gas_pool(snapshot, pool_id, source, target) {
+        FastGasPoolParams::Ready {
+            res_in,
+            res_out,
+            fee_ppm,
+        } => eval_fast_univ2_gas_amount(res_in, res_out, fee_ppm, amount_in),
+        FastGasPoolParams::Rejected => FastGasPoolQuote::Rejected,
+        FastGasPoolParams::Fallback => FastGasPoolQuote::Fallback,
+    }
+}
+
+#[inline]
+fn quote_gas_pool_amount_out(
+    snapshot: &PoolSnapshot,
+    pool_id: PoolId,
+    source: TokenId,
+    target: TokenId,
+    amount_in: U256,
+) -> Option<U256> {
+    if let Some(amt_u128) = u256_to_u128_opt(amount_in) {
+        match try_fast_univ2_gas_pool_quote(snapshot, pool_id, source, target, amt_u128) {
+            FastGasPoolQuote::Quoted(out) => return Some(U256::from(out)),
+            FastGasPoolQuote::Rejected => return None,
+            FastGasPoolQuote::Fallback => {}
+        }
+    }
+    hpm_protocols::math::quote_pool_swap(snapshot, pool_id, source, target, amount_in)
+        .ok()
+        .map(|q| q.amount_out)
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ResolvedTokenGasRate {
+enum CompactGasRate {
     Identity,
-    DirectPools {
-        native_pool: Option<CachedGasPool>,
-        wrapped_pool: Option<CachedGasPool>,
-        decimals: u8,
-        target_hint_e18: u128,
-    },
-    HintOnly {
-        decimals: u8,
-        target_hint_e18: u128,
-    },
     MissingToken,
+    HintOnly,
+    /// Fast path when a single verified pool (either native or wrapped) serves this token and its
+    /// `1e15 wei` reference probe output fits in `u128` (`[0, 0]` encodes `None` / zero output).
+    SinglePool {
+        source: TokenId,
+        pool: PoolId,
+        ref_probe_out_limbs: [u64; 2],
+    },
+    /// Rare fallback when both native & wrapped pools exist or `ref_probe_out > u128::MAX`.
+    FullFallback,
 }
 
-/// Per-trade stack-allocated gas conversion cache (zero cross-request state, zero heap allocs).
+#[derive(Clone, Copy, Debug)]
+struct ResolvedTokenEntry {
+    rate: CompactGasRate,
+    /// Cached most recent `(total_wei, out)` when `0 < total_wei <= u64::MAX` and
+    /// `out <= u128::MAX` (stored as align-8 limbs so each cache entry is compact).
+    last_wei: u64,
+    last_out_limbs: [u64; 2],
+}
+
+impl ResolvedTokenEntry {
+    #[inline]
+    const fn new(rate: CompactGasRate) -> Self {
+        Self {
+            rate,
+            last_wei: 0,
+            last_out_limbs: [0, 0],
+        }
+    }
+
+    #[inline]
+    fn lookup_quote(&self, total_wei: U256) -> Option<U256> {
+        if self.last_wei != 0 && u256_to_u64_opt(total_wei) == Some(self.last_wei) {
+            Some(U256::from(limbs_to_u128(self.last_out_limbs)))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn record_quote(&mut self, total_wei: U256, out: U256) {
+        if let Some(wei_u64) = u256_to_u64_opt(total_wei)
+            && wei_u64 != 0
+            && let Some(out_u128) = u256_to_u128_opt(out)
+        {
+            self.last_wei = wei_u64;
+            self.last_out_limbs = u128_to_limbs(out_u128);
+        }
+    }
+}
+
+/// Per-trade gas conversion cache (zero cross-request state; stack-resident for <= 16 distinct
+/// tokens with compact zero-eviction hash overflow for wide multi-hop Stage-1 screening).
 ///
 /// Resolves native/wrapped token IDs, price hints, and deepest verified native-to-token gas pools
 /// (plus their `1e15 wei` reference probe output) once per trade instead of rescanning all
@@ -3228,17 +3486,27 @@ enum ResolvedTokenGasRate {
 pub(crate) struct ResolvedGasPricer<'a> {
     snapshot: &'a PoolSnapshot,
     native_tid: Option<TokenId>,
-    wrapped_tid: Option<TokenId>,
+    /// Native token ID only when it has at least one incident pool in `snapshot`.
+    native_pool_source: Option<TokenId>,
+    /// Wrapped native token ID only when distinct from `native_tid` and incident to >= 1 pool.
+    wrapped_pool_source: Option<TokenId>,
     wrapped_addr: Option<Address>,
     native_hint_e18: Option<u128>,
-    /// Ring-bounded stack cache of resolved token gas rates.
-    token_rates: SmallVec<[(TokenId, ResolvedTokenGasRate); 8]>,
-    rate_cursor: usize,
-    /// Ring-bounded stack cache of recent `(target_token, total_wei) -> token_units` hits.
-    last_quotes: SmallVec<[(TokenId, U256, U256); 8]>,
-    quote_cursor: usize,
+    /// Single-slot MRU cache of the most recent `(target_token, total_wei) -> token_units` hit.
+    last_token_quote: Option<(TokenId, U256, U256)>,
+    /// `SoA` stack-resident per-token cache (`inline_keys` fits in one 64-byte cache line; drained
+    /// into `overflow_tokens` on spill so lookups past 16 tokens do a single O(1) hash probe).
+    inline_keys: [TokenId; INLINE_TOKEN_CACHE_CAP],
+    inline_vals: [ResolvedTokenEntry; INLINE_TOKEN_CACHE_CAP],
+    inline_len: usize,
+    /// Compact zero-eviction hash overflow when > 16 distinct tokens are priced in one trade.
+    overflow_tokens: Option<HashMap<TokenId, ResolvedTokenEntry>>,
     /// Single-slot cache of the most recent `(base_currency, output_token_id, fee_wei) -> (base, out)`.
     last_fee: Option<(AssetId, TokenId, U256, U256, U256)>,
+    /// Single-slot cache of Stage-1 `(ctx, gas, bytes, target_token) -> dst_units`.
+    last_screen_dst: Option<(GasContext, u64, u64, TokenId, U256)>,
+    /// Single-slot cache of Stage-1 `(ctx, gas, bytes) -> fee_wei`.
+    last_screen_wei: Option<(GasContext, u64, u64, U256)>,
     /// Cached `TokenId` resolution for `base_currency` ERC-20 lookups.
     base_token_cache: Option<(AssetId, Option<TokenId>)>,
 }
@@ -3250,19 +3518,36 @@ impl<'a> ResolvedGasPricer<'a> {
         let (native_tid, native_hint_e18) = resolve_native_token_and_hint(snapshot);
         let wrapped_addr = wrapped_native(snapshot.header.chain_id);
         let wrapped_tid = wrapped_addr.and_then(|address| snapshot.token_id(address));
+        let native_pool_source =
+            native_tid.filter(|&tid| snapshot.pools_for_token(tid).is_some_and(|p| !p.is_empty()));
+        let wrapped_pool_source = wrapped_tid.filter(|&tid| {
+            Some(tid) != native_tid && snapshot.pools_for_token(tid).is_some_and(|p| !p.is_empty())
+        });
         Self {
             snapshot,
             native_tid,
-            wrapped_tid,
+            native_pool_source,
+            wrapped_pool_source,
             wrapped_addr,
             native_hint_e18,
-            token_rates: SmallVec::new(),
-            rate_cursor: 0,
-            last_quotes: SmallVec::new(),
-            quote_cursor: 0,
+            last_token_quote: None,
+            inline_keys: [TokenId(u32::MAX); INLINE_TOKEN_CACHE_CAP],
+            inline_vals: [ResolvedTokenEntry::new(CompactGasRate::HintOnly);
+                INLINE_TOKEN_CACHE_CAP],
+            inline_len: 0,
+            overflow_tokens: None,
             last_fee: None,
+            last_screen_dst: None,
+            last_screen_wei: None,
             base_token_cache: None,
         }
+    }
+
+    /// Borrows the immutable snapshot this pricer is pinned to.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn snapshot(&self) -> &'a PoolSnapshot {
+        self.snapshot
     }
 
     /// Runs the Stage-3 preflight validation using this pricer (priming `base_currency` and
@@ -3300,6 +3585,54 @@ impl<'a> ResolvedGasPricer<'a> {
         Ok((base, out))
     }
 
+    /// Estimates a single Stage-1 screening leg's execution + L1 DA fee directly in
+    /// `target_token` units (conservative ceiling), caching both `(ctx, gas, bytes) -> fee_wei`
+    /// and `(ctx, gas, bytes, target_token) -> target_units` across repeated pool evaluations.
+    #[inline]
+    pub(crate) fn screen_fee_in_token_ceil(
+        &mut self,
+        ctx: GasContext,
+        gas: u64,
+        bytes: u64,
+        target_token: TokenId,
+        graph_index: Option<&GraphRoutingIndex>,
+    ) -> Result<U256, RoutingError> {
+        match ctx.pricing_mode {
+            GasPricingMode::ExplicitZero => return Ok(U256::ZERO),
+            GasPricingMode::Unpriced => {
+                return Err(RoutingError::InvalidRequest(
+                    "pinned gas pricing is unavailable",
+                ));
+            }
+            GasPricingMode::Priced => {}
+        }
+        if let Some((cached_ctx, cached_gas, cached_bytes, cached_tok, cached_out)) =
+            self.last_screen_dst
+            && cached_tok == target_token
+            && cached_gas == gas
+            && cached_bytes == bytes
+            && cached_ctx == ctx
+        {
+            return Ok(cached_out);
+        }
+        let fee_wei = if let Some((cached_ctx, cached_gas, cached_bytes, cached_wei)) =
+            self.last_screen_wei
+            && cached_gas == gas
+            && cached_bytes == bytes
+            && cached_ctx == ctx
+        {
+            cached_wei
+        } else {
+            let wei = estimate_screen_fee(self.snapshot, ctx, gas, bytes)?;
+            self.last_screen_wei = Some((ctx, gas, bytes, wei));
+            wei
+        };
+        let out =
+            self.convert_wei_to_token_units_ceil_with_index(fee_wei, target_token, graph_index)?;
+        self.last_screen_dst = Some((ctx, gas, bytes, target_token, out));
+        Ok(out)
+    }
+
     fn wei_to_base_units(
         &mut self,
         total_wei: U256,
@@ -3331,171 +3664,345 @@ impl<'a> ResolvedGasPricer<'a> {
     }
 
     /// Converts `total_wei` into `target_token` smallest units (conservative ceiling).
+    #[inline]
     pub(crate) fn convert_wei_to_token_units_ceil(
         &mut self,
         total_wei: U256,
         target_token: TokenId,
     ) -> Result<U256, RoutingError> {
+        self.convert_wei_to_token_units_ceil_with_index(total_wei, target_token, None)
+    }
+
+    /// Converts `total_wei` into `target_token` smallest units (conservative ceiling), using an
+    /// optional verified [`GraphRoutingIndex`] for O(1) deepest-gas-pool lookup on cold tokens.
+    pub(crate) fn convert_wei_to_token_units_ceil_with_index(
+        &mut self,
+        total_wei: U256,
+        target_token: TokenId,
+        graph_index: Option<&GraphRoutingIndex>,
+    ) -> Result<U256, RoutingError> {
         if total_wei.is_zero() {
             return Ok(U256::ZERO);
         }
-        for &(tok, wei, out) in &self.last_quotes {
-            if tok == target_token && wei == total_wei {
+        if let Some((tok, wei, out)) = self.last_token_quote
+            && tok == target_token
+            && wei == total_wei
+        {
+            return Ok(out);
+        }
+        let len = self.inline_len.min(INLINE_TOKEN_CACHE_CAP);
+        if let Some(pos) = self
+            .inline_keys
+            .get(..len)
+            .unwrap_or_default()
+            .iter()
+            .position(|&tok| tok == target_token)
+            && let Some(entry) = self.inline_vals.get_mut(pos)
+        {
+            if let Some(out) = entry.lookup_quote(total_wei) {
+                self.last_token_quote = Some((target_token, total_wei, out));
                 return Ok(out);
             }
-        }
-        let rate = self.token_rate(target_token);
-        let result = match rate {
-            ResolvedTokenGasRate::Identity => Ok(total_wei),
-            ResolvedTokenGasRate::MissingToken => Err(RoutingError::InvalidSnapshot(
-                "gas conversion target token missing from PoolSnapshot",
-            )),
-            ResolvedTokenGasRate::DirectPools {
-                native_pool,
-                wrapped_pool,
-                decimals,
-                target_hint_e18,
-            } => {
-                let mut quoted = None;
-                for pool_opt in [native_pool, wrapped_pool] {
-                    if let Some(cp) = pool_opt
-                        && let Some(val) =
-                            eval_cached_gas_pool(self.snapshot, cp, target_token, total_wei)
-                    {
-                        quoted = Some(val);
-                        break;
-                    }
-                }
-                match quoted {
-                    Some(val) => Ok(val),
-                    None => wei_to_token_via_hints(
-                        total_wei,
-                        self.native_hint_e18,
-                        decimals,
-                        target_hint_e18,
-                        target_token,
-                    ),
-                }
-            }
-            ResolvedTokenGasRate::HintOnly {
-                decimals,
-                target_hint_e18,
-            } => wei_to_token_via_hints(
-                total_wei,
+            let out = eval_compact_gas_rate(
+                self.snapshot,
+                self.native_tid,
                 self.native_hint_e18,
-                decimals,
-                target_hint_e18,
+                entry.rate,
                 target_token,
-            ),
-        }?;
-        self.record_quote(target_token, total_wei, result);
-        Ok(result)
-    }
-
-    fn token_rate(&mut self, target_token: TokenId) -> ResolvedTokenGasRate {
-        for &(tok, rate) in &self.token_rates {
-            if tok == target_token {
-                return rate;
-            }
+                total_wei,
+            )?;
+            entry.record_quote(total_wei, out);
+            self.last_token_quote = Some((target_token, total_wei, out));
+            return Ok(out);
         }
-        let rate = self.resolve_token_rate(target_token);
-        if self.token_rates.len() < 8 {
-            self.token_rates.push((target_token, rate));
+
+        if let Some(entry) = self
+            .overflow_tokens
+            .as_mut()
+            .and_then(|overflow| overflow.get_mut(&target_token))
+        {
+            if let Some(out) = entry.lookup_quote(total_wei) {
+                self.last_token_quote = Some((target_token, total_wei, out));
+                return Ok(out);
+            }
+            let out = eval_compact_gas_rate(
+                self.snapshot,
+                self.native_tid,
+                self.native_hint_e18,
+                entry.rate,
+                target_token,
+                total_wei,
+            )?;
+            entry.record_quote(total_wei, out);
+            self.last_token_quote = Some((target_token, total_wei, out));
+            return Ok(out);
+        }
+
+        let (rate, eval_res) =
+            self.resolve_and_eval_cold_token(target_token, total_wei, graph_index);
+        let mut entry = ResolvedTokenEntry::new(rate);
+        if let Ok(out) = eval_res {
+            entry.record_quote(total_wei, out);
+            self.last_token_quote = Some((target_token, total_wei, out));
+        }
+        if len < INLINE_TOKEN_CACHE_CAP {
+            if let Some(kslot) = self.inline_keys.get_mut(len) {
+                *kslot = target_token;
+            }
+            if let Some(vslot) = self.inline_vals.get_mut(len) {
+                *vslot = entry;
+            }
+            self.inline_len = len.saturating_add(1);
         } else {
-            let slot_idx = self.rate_cursor % 8;
-            if let Some(slot) = self.token_rates.get_mut(slot_idx) {
-                *slot = (target_token, rate);
-            }
-            self.rate_cursor = self.rate_cursor.wrapping_add(1);
+            self.overflow_tokens
+                .get_or_insert_with(|| HashMap::with_capacity(64))
+                .insert(target_token, entry);
         }
-        rate
+        eval_res
     }
 
-    fn resolve_token_rate(&self, target_token: TokenId) -> ResolvedTokenGasRate {
+    /// Resolves a cold token's gas rate and evaluates `total_wei` in one pass, reusing a single
+    /// `UniV2` `SoA` read for both `GAS_PROBE_REF_WEI` and `total_wei` on single-pool tokens.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass cold token gas resolution combining identity, single-pool UniV2 fast path, and fallback"
+    )]
+    fn resolve_and_eval_cold_token(
+        &self,
+        target_token: TokenId,
+        total_wei: U256,
+        graph_index: Option<&GraphRoutingIndex>,
+    ) -> (CompactGasRate, Result<U256, RoutingError>) {
         let Some(meta) = self.snapshot.token_meta(target_token) else {
-            return ResolvedTokenGasRate::MissingToken;
+            return (
+                CompactGasRate::MissingToken,
+                Err(RoutingError::InvalidSnapshot(
+                    "gas conversion target token missing from PoolSnapshot",
+                )),
+            );
         };
         if meta.custody_kind == CustodyKind::Native {
-            return ResolvedTokenGasRate::Identity;
+            return (CompactGasRate::Identity, Ok(total_wei));
         }
         if self.wrapped_addr == Some(meta.address.to_address()) && meta.decimals == 18 {
-            return ResolvedTokenGasRate::Identity;
+            return (CompactGasRate::Identity, Ok(total_wei));
         }
-        let build_pool = |source_opt: Option<TokenId>| -> Option<CachedGasPool> {
-            let source = source_opt?;
-            let pool = select_deepest_verified_gas_pool(self.snapshot, source, target_token)?;
-            let ref_probe_out = hpm_protocols::math::quote_pool_swap(
+        let native_pool = self.native_pool_source.and_then(|source| {
+            select_deepest_verified_gas_pool_with_index(
                 self.snapshot,
-                pool,
+                graph_index,
                 source,
                 target_token,
-                GAS_PROBE_REF_WEI,
             )
-            .ok()
-            .filter(|q| !q.amount_out.is_zero())
-            .map(|q| q.amount_out);
-            Some(CachedGasPool {
+            .map(|pool| (source, pool))
+        });
+        let wrapped_pool = self.wrapped_pool_source.and_then(|source| {
+            select_deepest_verified_gas_pool_with_index(
+                self.snapshot,
+                graph_index,
                 source,
-                pool,
-                ref_probe_out,
-            })
-        };
-        let native_pool = build_pool(self.native_tid);
-        let wrapped_pool = if self.wrapped_tid == self.native_tid {
-            None
-        } else {
-            build_pool(self.wrapped_tid)
-        };
-        if native_pool.is_some() || wrapped_pool.is_some() {
-            ResolvedTokenGasRate::DirectPools {
-                native_pool,
-                wrapped_pool,
-                decimals: meta.decimals,
-                target_hint_e18: meta.base_price_hint_e18,
-            }
-        } else {
-            ResolvedTokenGasRate::HintOnly {
-                decimals: meta.decimals,
-                target_hint_e18: meta.base_price_hint_e18,
-            }
-        }
-    }
+                target_token,
+            )
+            .map(|pool| (source, pool))
+        });
+        match (native_pool, wrapped_pool) {
+            (None, None) => (
+                CompactGasRate::HintOnly,
+                wei_to_token_via_hints(
+                    total_wei,
+                    self.native_hint_e18,
+                    meta.decimals,
+                    meta.base_price_hint_e18,
+                    target_token,
+                ),
+            ),
+            (Some((source, pool)), None) | (None, Some((source, pool))) => {
+                // Single-read fast path when the selected gas pool is standard/asymmetric UniV2.
+                if let Some(wei_u128) = u256_to_u128_opt(total_wei)
+                    && let FastGasPoolParams::Ready {
+                        res_in,
+                        res_out,
+                        fee_ppm,
+                    } = try_load_fast_univ2_gas_pool(self.snapshot, pool, source, target_token)
+                    && let FastGasPoolQuote::Quoted(ref_out_raw) =
+                        eval_fast_univ2_gas_amount(res_in, res_out, fee_ppm, GAS_PROBE_REF_WEI_U128)
+                    && let FastGasPoolQuote::Quoted(direct_out) =
+                        eval_fast_univ2_gas_amount(res_in, res_out, fee_ppm, wei_u128)
+                {
+                    let ref_probe_out_limbs = if ref_out_raw > 0 {
+                        u128_to_limbs(ref_out_raw)
+                    } else {
+                        [0, 0]
+                    };
+                    let rate = CompactGasRate::SinglePool {
+                        source,
+                        pool,
+                        ref_probe_out_limbs,
+                    };
+                    let direct_val = U256::from(direct_out).saturating_add(U256::from(1u64));
+                    let out = if wei_u128 <= GAS_PROBE_REF_WEI_U128 && ref_out_raw > 0 {
+                        let probe_val =
+                            mul_div_ceil_u128(wei_u128, ref_out_raw, GAS_PROBE_REF_WEI_U128)
+                                .ok()
+                                .map(U256::from)
+                                .or_else(|| {
+                                    u256_mul_div_ceil(
+                                        total_wei,
+                                        U256::from(ref_out_raw),
+                                        GAS_PROBE_REF_WEI,
+                                    )
+                                    .ok()
+                                });
+                        probe_val.map_or(direct_val, |p| p.max(direct_val))
+                    } else {
+                        direct_val
+                    };
+                    return (rate, Ok(out));
+                }
 
-    fn record_quote(&mut self, target_token: TokenId, total_wei: U256, out: U256) {
-        if self.last_quotes.len() < 8 {
-            self.last_quotes.push((target_token, total_wei, out));
-        } else {
-            let slot_idx = self.quote_cursor % 8;
-            if let Some(slot) = self.last_quotes.get_mut(slot_idx) {
-                *slot = (target_token, total_wei, out);
+                let ref_out = quote_gas_pool_amount_out(
+                    self.snapshot,
+                    pool,
+                    source,
+                    target_token,
+                    GAS_PROBE_REF_WEI,
+                )
+                .filter(|out| !out.is_zero());
+                let rate = ref_out.map_or(
+                    CompactGasRate::SinglePool {
+                        source,
+                        pool,
+                        ref_probe_out_limbs: [0, 0],
+                    },
+                    |out| {
+                        u256_to_u128_opt(out).map_or(CompactGasRate::FullFallback, |out_u128| {
+                            CompactGasRate::SinglePool {
+                                source,
+                                pool,
+                                ref_probe_out_limbs: u128_to_limbs(out_u128),
+                            }
+                        })
+                    },
+                );
+                let res = eval_compact_gas_rate(
+                    self.snapshot,
+                    self.native_tid,
+                    self.native_hint_e18,
+                    rate,
+                    target_token,
+                    total_wei,
+                );
+                (rate, res)
             }
-            self.quote_cursor = self.quote_cursor.wrapping_add(1);
+            (Some(_), Some(_)) => {
+                let res = wei_to_token_units_ceil(
+                    self.snapshot,
+                    total_wei,
+                    (self.native_tid, self.native_hint_e18),
+                    target_token,
+                );
+                (CompactGasRate::FullFallback, res)
+            }
         }
     }
 }
 
-fn eval_cached_gas_pool(
+fn eval_compact_gas_rate(
     snapshot: &PoolSnapshot,
-    cp: CachedGasPool,
+    native_tid: Option<TokenId>,
+    native_hint_e18: Option<u128>,
+    rate: CompactGasRate,
+    target_token: TokenId,
+    total_wei: U256,
+) -> Result<U256, RoutingError> {
+    match rate {
+        CompactGasRate::Identity => Ok(total_wei),
+        CompactGasRate::MissingToken => Err(RoutingError::InvalidSnapshot(
+            "gas conversion target token missing from PoolSnapshot",
+        )),
+        CompactGasRate::HintOnly => {
+            let Some(meta) = snapshot.token_meta(target_token) else {
+                return Err(RoutingError::InvalidSnapshot(
+                    "gas conversion target token missing from PoolSnapshot",
+                ));
+            };
+            wei_to_token_via_hints(
+                total_wei,
+                native_hint_e18,
+                meta.decimals,
+                meta.base_price_hint_e18,
+                target_token,
+            )
+        }
+        CompactGasRate::SinglePool {
+            source,
+            pool,
+            ref_probe_out_limbs,
+        } => {
+            let ref_probe_u128 = limbs_to_u128(ref_probe_out_limbs);
+            if let Some(val) = eval_single_gas_pool(
+                snapshot,
+                source,
+                pool,
+                (ref_probe_u128 > 0).then_some(ref_probe_u128),
+                target_token,
+                total_wei,
+            ) {
+                return Ok(val);
+            }
+            let Some(meta) = snapshot.token_meta(target_token) else {
+                return Err(RoutingError::InvalidSnapshot(
+                    "gas conversion target token missing from PoolSnapshot",
+                ));
+            };
+            wei_to_token_via_hints(
+                total_wei,
+                native_hint_e18,
+                meta.decimals,
+                meta.base_price_hint_e18,
+                target_token,
+            )
+        }
+        CompactGasRate::FullFallback => wei_to_token_units_ceil(
+            snapshot,
+            total_wei,
+            (native_tid, native_hint_e18),
+            target_token,
+        ),
+    }
+}
+
+fn eval_single_gas_pool(
+    snapshot: &PoolSnapshot,
+    source: TokenId,
+    pool: PoolId,
+    ref_probe_out_u128: Option<u128>,
     target: TokenId,
     total_wei: U256,
 ) -> Option<U256> {
     if total_wei <= GAS_PROBE_REF_WEI {
-        let probe = cp
-            .ref_probe_out
-            .and_then(|out| u256_mul_div_ceil(total_wei, out, GAS_PROBE_REF_WEI).ok());
-        let direct =
-            hpm_protocols::math::quote_pool_swap(snapshot, cp.pool, cp.source, target, total_wei)
-                .ok()
-                .map(|q| q.amount_out.saturating_add(U256::from(1u64)));
+        let probe = ref_probe_out_u128.and_then(|out_u128| {
+            u256_to_u128_opt(total_wei).map_or_else(
+                || u256_mul_div_ceil(total_wei, U256::from(out_u128), GAS_PROBE_REF_WEI).ok(),
+                |wei_u128| {
+                    mul_div_ceil_u128(wei_u128, out_u128, GAS_PROBE_REF_WEI_U128)
+                        .ok()
+                        .map(U256::from)
+                        .or_else(|| {
+                            u256_mul_div_ceil(total_wei, U256::from(out_u128), GAS_PROBE_REF_WEI)
+                                .ok()
+                        })
+                },
+            )
+        });
+        let direct = quote_gas_pool_amount_out(snapshot, pool, source, target, total_wei)
+            .map(|out| out.saturating_add(U256::from(1u64)));
         probe.into_iter().chain(direct).max()
     } else {
         // When `total_wei > GAS_PROBE_REF_WEI`, `probe_wei == total_wei`, so a single quote
-        // produces both `probe` (`q.amount_out`) and `direct` (`q.amount_out + 1`), whose max is
-        // `q.amount_out + 1`.
-        hpm_protocols::math::quote_pool_swap(snapshot, cp.pool, cp.source, target, total_wei)
-            .ok()
-            .map(|q| q.amount_out.saturating_add(U256::from(1u64)))
+        // produces both `probe` (`out`) and `direct` (`out + 1`), whose max is `out + 1`.
+        quote_gas_pool_amount_out(snapshot, pool, source, target, total_wei)
+            .map(|out| out.saturating_add(U256::from(1u64)))
     }
 }
 
@@ -3506,6 +4013,15 @@ fn wei_to_token_via_hints(
     target_hint_e18: u128,
     target_token: TokenId,
 ) -> Result<U256, RoutingError> {
+    if let Some(native_hint_e18) = native_hint_opt
+        && target_hint_e18 > 0
+        && let Some(wei_u128) = u256_to_u128_opt(total_wei)
+        && let Some(dec_scale_u128) = pow10_u128(decimals)
+        && let Ok(value_base_e18) = mul_div_ceil_u128(wei_u128, native_hint_e18, WAD)
+        && let Ok(tokens_out) = mul_div_ceil_u128(value_base_e18, dec_scale_u128, target_hint_e18)
+    {
+        return Ok(U256::from(tokens_out));
+    }
     let wad = U256::from(WAD);
     let dec_scale = pow10_u256(decimals).ok_or(RoutingError::MathOverflow)?;
     if let Some(native_hint_e18) = native_hint_opt
@@ -3662,6 +4178,69 @@ fn consider_verified_gas_pool(
     if best.is_none_or(|(best_rank, _)| rank > best_rank) {
         *best = Some((rank, pid));
     }
+}
+
+fn select_deepest_verified_gas_pool_with_index(
+    snapshot: &PoolSnapshot,
+    graph_index: Option<&GraphRoutingIndex>,
+    native_tid: TokenId,
+    target_token: TokenId,
+) -> Option<PoolId> {
+    if let Some(index) = graph_index
+        && native_tid != target_token
+    {
+        let (pair_entries, wide_pools) = index.pair_pools_for_gas(native_tid, target_token);
+        let mut best: Option<(GasPoolRank, PoolId)> = None;
+        for entry in pair_entries {
+            if entry.base_score == 0 {
+                break;
+            }
+            let pid = entry.pool_id;
+            let is_liquid = snapshot.bitmaps.liquid_tier_pools.contains(pid.0);
+            // `pair_entries` is pre-sorted descending by `(base_score, Reverse(pid.0))` where
+            // `base_score == fast_pool_depth_score(snapshot, pid)`. Once a valid non-liquid pool
+            // is recorded, only a `liquid_tier` pool can beat it; and the first valid
+            // `liquid_tier` pool beats every subsequent entry in `pair_entries`.
+            if !is_liquid && best.is_some() {
+                continue;
+            }
+            if !snapshot.bitmaps.active_pools.contains(pid.0)
+                || !snapshot.bitmaps.hook_safe_pools.contains(pid.0)
+            {
+                continue;
+            }
+            let Some(loc) = snapshot.csr.locator(pid) else {
+                continue;
+            };
+            if !loc.flags.contains(PoolFlags::ACTIVE)
+                || !loc.flags.contains(PoolFlags::VERIFIED_CODEHASH)
+                || !loc.flags.contains(PoolFlags::HOOK_SAFE)
+                || loc.flags.contains(PoolFlags::PAUSED)
+            {
+                continue;
+            }
+            let rank = (is_liquid, entry.base_score, std::cmp::Reverse(pid.0));
+            if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best = Some((rank, pid));
+            }
+            if is_liquid {
+                break;
+            }
+        }
+        if !wide_pools.is_empty() {
+            for &pid in wide_pools {
+                if snapshot
+                    .csr
+                    .tokens_for_pool(pid)
+                    .is_some_and(|toks| toks.contains(&native_tid) && toks.contains(&target_token))
+                {
+                    consider_verified_gas_pool(snapshot, pid, &mut best);
+                }
+            }
+        }
+        return best.map(|(_, pid)| pid);
+    }
+    select_deepest_verified_gas_pool(snapshot, native_tid, target_token)
 }
 
 fn select_deepest_verified_gas_pool(
@@ -4970,6 +5549,340 @@ mod tests {
             assert!(
                 fast < fee_01,
                 "later compact-ABI pair (P3, P4) ({fast}) must beat early heavy-ABI pair (P0, P1) ({fee_01})"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive 46-token gas pricer parity test across inline, overflow, TwoPools, wide pools, and DA modes"
+    )]
+    fn resolved_gas_pricer_with_index_matches_unindexed_across_50_tokens_and_wide_pools() {
+        use alloy_primitives::{Address, B256, address};
+        use hpm_domain::{AssetId, BlockRef};
+        use hpm_pool_state::{
+            AddressBytes, PoolBitmaps, PoolGraphCsr, PoolLocator, PoolSnapshotHeader, RangeU32,
+            TokenFlags, TokenMeta, U256Bytes,
+        };
+
+        const NUM_TOKENS: usize = 46;
+        type V2Spec = (u128, u128, u16, u32, u32, UniV2Flavor, i128, i128);
+        let weth_addr = address!("4200000000000000000000000000000000000006");
+        let eth_unit = 1_000_000_000_000_000_000u128;
+
+        let mut tokens = Vec::with_capacity(NUM_TOKENS);
+        // Token 0: canonical Base WETH; Token 1: native ETH; Tokens 2..44: diverse ERC-20s;
+        // Token 45: unpriced ERC-20 with no pool & 0 hint.
+        tokens.push(TokenMeta {
+            address: AddressBytes::from(weth_addr),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::FungibleErc20,
+            base_price_hint_e18: 3_000 * eth_unit,
+        });
+        tokens.push(TokenMeta {
+            address: AddressBytes::from(Address::ZERO),
+            decimals: 18,
+            flags: TokenFlags::NONE,
+            custody_kind: CustodyKind::Native,
+            base_price_hint_e18: 3_000 * eth_unit,
+        });
+        for t in 2..NUM_TOKENS {
+            let mut raw = [0u8; 20];
+            raw[0] = 0xCC;
+            let t_u32 = u32::try_from(t).expect("fits u32");
+            if let Some(tail) = raw.get_mut(16..) {
+                tail.copy_from_slice(&t_u32.to_be_bytes());
+            }
+            let (decimals, hint) = match t {
+                2 | 3 => (6u8, eth_unit),
+                4 => (8u8, 90_000 * eth_unit),
+                45 => (18u8, 0u128),
+                _ => (
+                    18u8,
+                    u128::from(t_u32).saturating_add(1).saturating_mul(eth_unit),
+                ),
+            };
+            tokens.push(TokenMeta {
+                address: AddressBytes::from(Address::from(raw)),
+                decimals,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: hint,
+            });
+        }
+
+        let active_flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+        let paused_flags = PoolFlags::new(PoolFlags::PAUSED);
+
+        let mut pool_tokens: Vec<Vec<TokenId>> = Vec::new();
+        let mut locators: Vec<PoolLocator> = Vec::new();
+        let mut liquid_ids: Vec<u32> = Vec::new();
+        let mut v2_specs: Vec<V2Spec> = Vec::new();
+
+        // Add diverse WETH<->token pools for tokens 2..36 (exceeding INLINE_TOKEN_CACHE_CAP = 16):
+        // includes paused deeper pool, non-liquid deeper pool vs liquid shallower pool, 0-fee,
+        // asymmetric fee, Fraxswap TWAMM, and equal-depth tie-break.
+        for t in 2..36u32 {
+            // Paused giant pool (must be ignored).
+            let pid_p = u32::try_from(pool_tokens.len()).expect("fits u32");
+            pool_tokens.push(vec![TokenId(0), TokenId(t)]);
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: paused_flags,
+                row_index: u32::try_from(v2_specs.len()).expect("fits u32"),
+            });
+            liquid_ids.push(pid_p);
+            v2_specs.push((
+                9_000 * eth_unit,
+                9_000_000 * eth_unit,
+                30,
+                3_000,
+                3_000,
+                UniV2Flavor::Standard,
+                0,
+                0,
+            ));
+
+            // Non-liquid deeper pool.
+            pool_tokens.push(vec![TokenId(0), TokenId(t)]);
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: active_flags,
+                row_index: u32::try_from(v2_specs.len()).expect("fits u32"),
+            });
+            v2_specs.push((
+                500 * eth_unit,
+                500_000 * eth_unit,
+                25,
+                2_500,
+                2_500,
+                UniV2Flavor::Standard,
+                0,
+                0,
+            ));
+
+            // Liquid verified pool with varied fees/flavors (wins over non-liquid).
+            let pid_l = u32::try_from(pool_tokens.len()).expect("fits u32");
+            pool_tokens.push(vec![TokenId(0), TokenId(t)]);
+            locators.push(PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags: active_flags,
+                row_index: u32::try_from(v2_specs.len()).expect("fits u32"),
+            });
+            liquid_ids.push(pid_l);
+            let (r0, r1) = match t {
+                2 | 3 => (100 * eth_unit, 300_000 * 1_000_000u128),
+                4 => (100 * eth_unit, 3 * 100_000_000u128),
+                _ => (
+                    100 * eth_unit,
+                    u128::from(t)
+                        .saturating_mul(1_000)
+                        .saturating_add(100_000)
+                        .saturating_mul(eth_unit),
+                ),
+            };
+            let (bps, p01, p10, flv, tw0, tw1) = match t % 5 {
+                0 => (0, 0, 0, UniV2Flavor::Standard, 0, 0),
+                1 => (30, 1_500, 4_500, UniV2Flavor::AsymmetricFee, 0, 0),
+                2 => (
+                    30,
+                    3_000,
+                    3_000,
+                    UniV2Flavor::FraxswapTwamm,
+                    1_000_000_000_000,
+                    -1_000_000_000_000,
+                ),
+                3 => (25, 2_500, 2_500, UniV2Flavor::Standard, 0, 0),
+                _ => (30, 3_000, 3_000, UniV2Flavor::Standard, 0, 0),
+            };
+            v2_specs.push((r0, r1, bps, p01, p10, flv, tw0, tw1));
+        }
+
+        // Also add a native ETH <-> Token(5) pool so Token(5) exercises the TwoPools FullFallback path.
+        let pid_nat = u32::try_from(pool_tokens.len()).expect("fits u32");
+        pool_tokens.push(vec![TokenId(1), TokenId(5)]);
+        locators.push(PoolLocator {
+            protocol_tag: PoolKindTag::UniV2,
+            flags: active_flags,
+            row_index: u32::try_from(v2_specs.len()).expect("fits u32"),
+        });
+        liquid_ids.push(pid_nat);
+        v2_specs.push((
+            150 * eth_unit,
+            150_000 * eth_unit,
+            30,
+            3_000,
+            3_000,
+            UniV2Flavor::Standard,
+            0,
+            0,
+        ));
+
+        // Add a 10-token Balancer Weighted pool (> PAIR_INDEX_MAX_TOKENS = 8, in wide_multi_token_pools)
+        // linking WETH (0) to tokens 36..45 so wide_multi_token_pools parity is proven.
+        let pid_wide = u32::try_from(pool_tokens.len()).expect("fits u32");
+        let wide_toks: Vec<TokenId> = core::iter::once(TokenId(0))
+            .chain((36..45u32).map(TokenId))
+            .collect();
+        pool_tokens.push(wide_toks);
+        locators.push(PoolLocator {
+            protocol_tag: PoolKindTag::Balancer,
+            flags: active_flags,
+            row_index: 0,
+        });
+        liquid_ids.push(pid_wide);
+
+        let slices: Vec<&[TokenId]> = pool_tokens.iter().map(Vec::as_slice).collect();
+        let csr = PoolGraphCsr::build(
+            u32::try_from(NUM_TOKENS).expect("fits u32"),
+            &slices,
+            locators,
+        )
+        .expect("build csr");
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        for pid in liquid_ids {
+            bitmaps.liquid_tier_pools.insert(pid);
+        }
+        let header = PoolSnapshotHeader::from_block_ref(BlockRef {
+            chain: Chain::Base,
+            number: 63_600_000,
+            hash: B256::repeat_byte(0x55),
+            parent_hash: B256::ZERO,
+            state_root: B256::ZERO,
+            timestamp: 1_795_200_000,
+        });
+        let mut snap = PoolSnapshot::new(header, tokens, csr, bitmaps);
+        for (idx, &(r0, r1, bps, p01, p10, flv, tw0, tw1)) in v2_specs.iter().enumerate() {
+            let pid_u32 = u32::try_from(idx).expect("fits u32");
+            let mut raw = [0u8; 20];
+            raw[0] = 0xDD;
+            if let Some(tail) = raw.get_mut(16..) {
+                tail.copy_from_slice(&pid_u32.to_be_bytes());
+            }
+            snap.uni_v2.pool_ids.push(PoolId(pid_u32));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(Address::from(raw)));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(bps);
+            snap.uni_v2.fee_ppm_01.push(p01);
+            snap.uni_v2.fee_ppm_10.push(p10);
+            snap.uni_v2.flavor.push(flv);
+            snap.uni_v2.twamm_virtual_offset0.push(tw0);
+            snap.uni_v2.twamm_virtual_offset1.push(tw1);
+        }
+        snap.balancer.pool_ids.push(PoolId(pid_wide));
+        snap.balancer
+            .addresses
+            .push(AddressBytes::from(Address::repeat_byte(0xEE)));
+        snap.balancer
+            .token_range
+            .push(RangeU32 { start: 0, len: 10 });
+        for _ in 0..10 {
+            snap.balancer
+                .balances
+                .push(U256Bytes::from(U256::from(50 * eth_unit)));
+            snap.balancer
+                .weights_wad
+                .push(U256Bytes::from(U256::from(100_000_000_000_000_000u128)));
+            snap.balancer
+                .scaling_factors
+                .push(U256Bytes::from(U256::from(eth_unit)));
+        }
+        snap.balancer.swap_fee_wad.push(3_000_000_000_000_000);
+        snap.balancer.amplification.push(0);
+
+        let mut scratch = crate::subgraph::RoutingScratchpad::new();
+        let graph_index = scratch.ensure_graph_index(&snap);
+        assert!(graph_index.matches_snapshot_for_gas(&snap));
+
+        let mut pricer = ResolvedGasPricer::new(&snap);
+        let fee_samples = [
+            U256::ZERO,
+            U256::from(12_345_678_901_234u128),
+            GAS_PROBE_REF_WEI,
+            U256::from(5_000_000_000_000_000u128),
+        ];
+
+        // Query every token twice across all fee levels (exercising cold, inline, overflow,
+        // TwoPools fallback, wide multi-token pools, HintOnly, Identity, and unpriced error).
+        for _pass in 0..2 {
+            for &fee_wei in &fee_samples {
+                for t in 0..NUM_TOKENS {
+                    let tid = TokenId(u32::try_from(t).expect("fits u32"));
+                    let got = pricer.convert_wei_to_token_units_ceil_with_index(
+                        fee_wei,
+                        tid,
+                        Some(graph_index.as_ref()),
+                    );
+                    let expected = convert_wei_fee_to_token_units_ceil(&snap, fee_wei, tid);
+                    assert_eq!(
+                        got.is_ok(),
+                        expected.is_ok(),
+                        "status mismatch for token={t} fee={fee_wei}: got={got:?} expected={expected:?}"
+                    );
+                    if let (Ok(g), Ok(e)) = (got, expected) {
+                        assert_eq!(g, e, "value mismatch for token={t} fee={fee_wei}");
+                    }
+                }
+            }
+        }
+
+        // Verify `screen_fee_in_token_ceil` matches `estimate_screen_fee` + unindexed conversion
+        // across Priced (with OpStack Fjord DA), ExplicitZero, and Unpriced modes.
+        let usdc_asset = AssetId::erc20(
+            Chain::Base,
+            snap.tokens.get(2).expect("usdc token").address.to_address(),
+        );
+        let mut op_ctx = GasContext::new(50_000_000, None, usdc_asset, TokenId(2));
+        op_ctx.da_model = RoutingDaModel::OpStack {
+            l1_base_fee_wei: 2_000_000_000,
+            blob_base_fee_wei: 100_000_000,
+            base_fee_scalar: 1_368,
+            blob_fee_scalar: 810_949,
+            is_fjord: true,
+            operator_fee_scalar: 100,
+            operator_fee_constant: 5_000,
+        };
+        let mut zero_ctx = op_ctx;
+        zero_ctx.pricing_mode = GasPricingMode::ExplicitZero;
+        let mut unpriced_ctx = op_ctx;
+        unpriced_ctx.pricing_mode = GasPricingMode::Unpriced;
+
+        for t in 0..45u32 {
+            let tid = TokenId(t);
+            let got_op = pricer
+                .screen_fee_in_token_ceil(op_ctx, 105_000, 160, tid, Some(graph_index.as_ref()))
+                .expect("op screen fee");
+            let fee_wei = estimate_screen_fee(&snap, op_ctx, 105_000, 160).expect("fee wei");
+            let exp_op = convert_wei_fee_to_token_units_ceil(&snap, fee_wei, tid).expect("conv");
+            assert_eq!(got_op, exp_op, "screen_fee mismatch for token={t}");
+            assert_eq!(
+                pricer
+                    .screen_fee_in_token_ceil(
+                        zero_ctx,
+                        105_000,
+                        160,
+                        tid,
+                        Some(graph_index.as_ref())
+                    )
+                    .expect("zero fee"),
+                U256::ZERO
+            );
+            assert!(
+                pricer
+                    .screen_fee_in_token_ceil(
+                        unpriced_ctx,
+                        105_000,
+                        160,
+                        tid,
+                        Some(graph_index.as_ref()),
+                    )
+                    .is_err()
             );
         }
     }

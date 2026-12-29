@@ -46,10 +46,10 @@ export interface UseRailViewportOptions extends ViewportOptions {
   /**
    * Optional imperative frame callback invoked whenever the live GPU transform
    * updates (coalesced via `requestAnimationFrame` during pointer drag, immediate
-   * on gesture end / zoom / programmatic moves). Allows consumers to update
-   * compositor-only overlays (e.g. sticky lane labels) with zero React re-renders.
+   * on gesture end / zoom / programmatic moves). On resize the same callback
+   * receives the new stage width, avoiding layout reads during a drag.
    */
-  readonly onLiveTransform?: (state: ViewportState) => void;
+  readonly onLiveTransform?: (state: ViewportState, resizedWidth?: number) => void;
   /**
    * Optional callback invoked once a drag gesture ends or a non-drag viewport
    * transition settles (zoom, reset, fitBounds, revealBounds, keyboard pan).
@@ -99,6 +99,8 @@ function revealOffset(start: number, end: number, size: number, padding: number)
 export function useRailViewport(options: UseRailViewportOptions = {}): UseRailViewportResult {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const worldNodeRef = useRef<HTMLDivElement | null>(null);
+  const containerSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const containerResizeObserverRef = useRef<ResizeObserver | null>(null);
   const controllerRef = useRef<ViewportController | null>(null);
   const onLiveTransformRef = useRef(options.onLiveTransform);
   onLiveTransformRef.current = options.onLiveTransform;
@@ -118,6 +120,22 @@ export function useRailViewport(options: UseRailViewportOptions = {}): UseRailVi
   const liveRafRef = useRef<number | null>(null);
   const toggledGrabClassRef = useRef(false);
   const pointer = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null);
+
+  const readContainerSize = useCallback((): { readonly width: number; readonly height: number } | null => {
+    const cached = containerSizeRef.current;
+    if (cached && cached.width > 0 && cached.height > 0) {
+      return cached;
+    }
+    const container = containerRef.current;
+    if (!container) return null;
+    const width = container.clientWidth;
+    const height = container.clientHeight;
+    if (width > 0 && height > 0) {
+      containerSizeRef.current = { width, height };
+      return containerSizeRef.current;
+    }
+    return { width, height };
+  }, []);
 
   const applyLiveTransform = useCallback(() => {
     if (liveRafRef.current !== null && typeof cancelAnimationFrame !== "undefined") {
@@ -151,11 +169,35 @@ export function useRailViewport(options: UseRailViewportOptions = {}): UseRailVi
 
   const worldRef = useCallback((node: HTMLDivElement | null) => {
     worldNodeRef.current = node;
-    if (node && controllerRef.current) {
-      const cur = controllerRef.current.getState();
-      node.style.transform = formatViewportTransform(cur);
-      onLiveTransformRef.current?.(cur);
-      onTransformSettleRef.current?.(cur);
+    if (containerResizeObserverRef.current) {
+      containerResizeObserverRef.current.disconnect();
+      containerResizeObserverRef.current = null;
+    }
+    containerSizeRef.current = null;
+    if (node) {
+      const container = containerRef.current ?? node.parentElement;
+      if (container && typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver((entries) => {
+          const entry = entries[0];
+          if (!entry) return;
+          const w = Math.round(entry.contentRect.width);
+          const h = Math.round(entry.contentRect.height);
+          if (w > 0 && h > 0) {
+            containerSizeRef.current = { width: w, height: h };
+            if (controllerRef.current) {
+              onLiveTransformRef.current?.(controllerRef.current.getState(), w);
+            }
+          }
+        });
+        ro.observe(container);
+        containerResizeObserverRef.current = ro;
+      }
+      if (controllerRef.current) {
+        const cur = controllerRef.current.getState();
+        node.style.transform = formatViewportTransform(cur);
+        onLiveTransformRef.current?.(cur);
+        onTransformSettleRef.current?.(cur);
+      }
     }
   }, []);
 
@@ -184,6 +226,10 @@ export function useRailViewport(options: UseRailViewportOptions = {}): UseRailVi
       if (liveRafRef.current !== null && typeof cancelAnimationFrame !== "undefined") {
         cancelAnimationFrame(liveRafRef.current);
         liveRafRef.current = null;
+      }
+      if (containerResizeObserverRef.current) {
+        containerResizeObserverRef.current.disconnect();
+        containerResizeObserverRef.current = null;
       }
       ctrl.destroy();
     };
@@ -234,24 +280,25 @@ export function useRailViewport(options: UseRailViewportOptions = {}): UseRailVi
   }, []);
 
   const fitBounds = useCallback((bounds: ViewportBounds, padding = 36) => {
-    const el = containerRef.current;
-    const width = el ? el.clientWidth : 960;
-    const height = el ? el.clientHeight : 520;
+    const size = readContainerSize();
+    const width = size ? size.width : 960;
+    const height = size ? size.height : 520;
     controllerRef.current?.fitBounds(bounds, { width, height }, padding, "programmatic");
-  }, []);
+  }, [readContainerSize]);
 
   const revealBounds = useCallback((bounds: ViewportBounds, padding = 12) => {
-    const container = containerRef.current;
+    const size = readContainerSize();
     const controller = controllerRef.current;
-    if (!container || !controller) return;
+    if (!size || !controller) return;
 
     const { x, y, zoom } = controller.getState();
-    const dx = revealOffset(x + bounds.minX * zoom, x + bounds.maxX * zoom, container.clientWidth, padding);
-    const dy = revealOffset(y + bounds.minY * zoom, y + bounds.maxY * zoom, container.clientHeight, padding);
+    const dx = revealOffset(x + bounds.minX * zoom, x + bounds.maxX * zoom, size.width, padding);
+    const dy = revealOffset(y + bounds.minY * zoom, y + bounds.maxY * zoom, size.height, padding);
+    if (dx === 0 && dy === 0) return;
 
     controller.stopMomentum();
     controller.setState({ x: x + dx, y: y + dy }, "reveal", "programmatic");
-  }, []);
+  }, [readContainerSize]);
 
   const cancelGesture = useCallback(() => {
     const active = pointer.current;

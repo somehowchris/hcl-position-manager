@@ -36,6 +36,13 @@
 mod entities;
 
 /// What a browser shows of a page.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "owned PageText API retained for docs/tests alongside streaming scan_page_text"
+    )
+)]
 #[derive(Debug, Default)]
 pub(crate) struct PageText {
     /// The page's rendered text, in order, one line per line of the page.
@@ -65,6 +72,7 @@ enum SpecialTag {
 }
 
 impl SpecialTag {
+    #[inline]
     const fn from_bytes(name: &[u8]) -> Self {
         match name.len() {
             3 => {
@@ -222,33 +230,112 @@ impl DecodedRef {
     }
 }
 
+const fn noop_apart(_line: usize, _bytes: &[u8], _hint: ApartEscapeHint) {}
+
 /// Reads `html` as a browser shows it; see the module documentation.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "owned PageText API retained for docs/tests alongside streaming scan_page_text"
+    )
+)]
 pub(crate) fn page_text(html: &[u8]) -> PageText {
+    let mut apart = Vec::new();
+    let mut noop = noop_apart;
+    let visible = run_tokenizer(
+        html,
+        1,
+        ApartSink::Collect(&mut apart),
+        &mut noop,
+        &mut Vec::new(),
+    );
+    PageText { visible, apart }
+}
+
+/// Hint indicating whether an `apart` slice emitted by [`scan_page_text`] may contain an escape
+/// starter (`&`, `\`, or `%`) that requires escape-cluster decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApartEscapeHint {
+    /// Guaranteed free of `&`, `\`, and `%` bytes (escape-cluster scan can be skipped soundly).
+    NoEscapeStarter,
+    /// May contain `&`, `\`, or `%` bytes (caller must run escape-cluster scanning).
+    MayContainEscape,
+}
+
+/// Streams `html` as a browser shows it without per-attribute heap allocations.
+///
+/// Attributes shorter than `min_apart_len` raw bytes are skipped before decoding (sound for
+/// held-out scanning because every HTML character reference decodes to at most as many ASCII
+/// bytes as its raw spelling). Every remaining attribute, `<template>`, and `<noscript>` block
+/// is passed as a borrowed slice `(start_line, bytes, escape_hint)` to `on_apart`, and the
+/// normalized rendered visible text is returned.
+pub(crate) fn scan_page_text<F>(html: &[u8], min_apart_len: usize, on_apart: &mut F) -> Vec<u8>
+where
+    F: FnMut(usize, &[u8], ApartEscapeHint),
+{
+    let mut attr_scratch = Vec::new();
+    run_tokenizer(
+        html,
+        1,
+        ApartSink::Stream { min_apart_len },
+        on_apart,
+        &mut attr_scratch,
+    )
+}
+
+enum ApartSink<'b> {
+    Collect(&'b mut Vec<(usize, Vec<u8>)>),
+    Stream { min_apart_len: usize },
+}
+
+impl ApartSink<'_> {
+    const fn min_attr_len(&self) -> usize {
+        match self {
+            Self::Collect(_) => 0,
+            Self::Stream { min_apart_len } => *min_apart_len,
+        }
+    }
+}
+
+fn run_tokenizer<F>(
+    html: &[u8],
+    base_line: usize,
+    sink: ApartSink<'_>,
+    on_apart: &mut F,
+    attr_scratch: &mut Vec<u8>,
+) -> Vec<u8>
+where
+    F: FnMut(usize, &[u8], ApartEscapeHint),
+{
     let mut tokenizer = Tokenizer {
         html,
         pos: 0,
-        line: 1,
-        out: PageText {
-            visible: Vec::with_capacity((html.len() / 16).min(65_536)),
-            apart: Vec::new(),
-        },
+        line: base_line,
+        visible: Vec::with_capacity((html.len() / 4).min(2 * 1024 * 1024)),
+        sink,
+        on_apart,
+        attr_scratch,
         template_depth: 0,
         inert: None,
         foreign_depth: 0,
         tag_values: Vec::with_capacity(8),
     };
     tokenizer.run();
-    let mut page = tokenizer.out;
-    render_in_place(&mut page.visible);
-    page
+    let mut visible = tokenizer.visible;
+    render_in_place(&mut visible);
+    visible
 }
 
-struct Tokenizer<'a> {
+struct Tokenizer<'a, 'b, F> {
     html: &'a [u8],
     pos: usize,
     /// The line of the page at `pos`.
     line: usize,
-    out: PageText,
+    visible: Vec<u8>,
+    sink: ApartSink<'b>,
+    on_apart: &'b mut F,
+    attr_scratch: &'b mut Vec<u8>,
     /// Open `template` elements, whose content is inert.
     template_depth: usize,
     /// Open `svg` and `math` elements, whose content is foreign (XML-like) content.
@@ -259,7 +346,10 @@ struct Tokenizer<'a> {
     tag_values: Vec<(usize, usize)>,
 }
 
-impl<'a> Tokenizer<'a> {
+impl<'a, F> Tokenizer<'a, '_, F>
+where
+    F: FnMut(usize, &[u8], ApartEscapeHint),
+{
     fn rest(&self) -> &'a [u8] {
         self.html.get(self.pos..).unwrap_or_default()
     }
@@ -269,9 +359,8 @@ impl<'a> Tokenizer<'a> {
         self.pos = self.pos.saturating_add(len);
         if breaks > 0 {
             self.line = self.line.saturating_add(breaks);
-            self.out
-                .visible
-                .resize(self.out.visible.len().saturating_add(breaks), b'\n');
+            self.visible
+                .resize(self.visible.len().saturating_add(breaks), b'\n');
             if let Some((_, text)) = self.inert.as_mut() {
                 text.resize(text.len().saturating_add(breaks), b'\n');
             }
@@ -288,34 +377,104 @@ impl<'a> Tokenizer<'a> {
 
     /// Text of the page, rendered unless it sits in a `template`. A line break always reaches the
     /// visible text, so its lines stay the page's lines.
+    #[inline]
+    fn emit_with_breaks(&mut self, text: &[u8], breaks: usize) {
+        if let Some((_, inert)) = self.inert.as_mut() {
+            inert.extend_from_slice(text);
+            if breaks > 0 {
+                self.visible
+                    .resize(self.visible.len().saturating_add(breaks), b'\n');
+            }
+        } else {
+            self.visible.extend_from_slice(text);
+        }
+    }
+
     fn emit(&mut self, text: &[u8]) {
         if let Some((_, inert)) = self.inert.as_mut() {
             inert.extend_from_slice(text);
             let breaks = newlines(text);
             if breaks > 0 {
-                self.out
-                    .visible
-                    .resize(self.out.visible.len().saturating_add(breaks), b'\n');
+                self.visible
+                    .resize(self.visible.len().saturating_add(breaks), b'\n');
             }
         } else {
-            self.out.visible.extend_from_slice(text);
+            self.visible.extend_from_slice(text);
         }
+    }
+
+    /// Emits the next `len` bytes as text with pre-counted `breaks` and moves past them.
+    #[inline]
+    fn take_text_with_breaks(&mut self, len: usize, breaks: usize) {
+        let rest = self.rest();
+        let text = rest.get(..len).unwrap_or(rest);
+        self.emit_with_breaks(text, breaks);
+        self.line = self.line.saturating_add(breaks);
+        self.pos = self.pos.saturating_add(text.len());
     }
 
     /// Emits the next `len` bytes as text and moves past them.
     fn take_text(&mut self, len: usize) {
         let rest = self.rest();
         let text = rest.get(..len).unwrap_or(rest);
-        self.emit(text);
         let breaks = newlines(text);
-        self.line = self.line.saturating_add(breaks);
-        self.pos = self.pos.saturating_add(text.len());
+        self.take_text_with_breaks(text.len(), breaks);
     }
 
-    fn push_rendered_apart(&mut self, line: usize, mut text: Vec<u8>) {
+    fn emit_rendered_apart_owned(&mut self, line: usize, mut text: Vec<u8>) {
         render_in_place(&mut text);
-        if !text.is_empty() {
-            self.out.apart.push((line, text));
+        if text.is_empty() {
+            return;
+        }
+        match &mut self.sink {
+            ApartSink::Collect(apart) => apart.push((line, text)),
+            ApartSink::Stream { min_apart_len } => {
+                if text.len() >= *min_apart_len {
+                    (self.on_apart)(line, &text, ApartEscapeHint::MayContainEscape);
+                }
+            }
+        }
+    }
+
+    fn emit_attr_value(&mut self, attr_line: usize, value: &[u8]) {
+        let flags = scan_attr_flags(value);
+        if !flags.needs_decode() && !flags.needs_render() {
+            match &mut self.sink {
+                ApartSink::Collect(apart) => apart.push((attr_line, value.to_vec())),
+                ApartSink::Stream { min_apart_len } => {
+                    if value.len() >= *min_apart_len {
+                        let hint = if flags.has_escape_starter() {
+                            ApartEscapeHint::MayContainEscape
+                        } else {
+                            ApartEscapeHint::NoEscapeStarter
+                        };
+                        (self.on_apart)(attr_line, value, hint);
+                    }
+                }
+            }
+            return;
+        }
+        self.attr_scratch.clear();
+        if flags.needs_decode() {
+            decode_into(value, Context::Attribute, self.attr_scratch);
+        } else {
+            self.attr_scratch.extend_from_slice(value);
+        }
+        render_in_place(self.attr_scratch);
+        if self.attr_scratch.is_empty() {
+            return;
+        }
+        match &mut self.sink {
+            ApartSink::Collect(apart) => apart.push((attr_line, self.attr_scratch.clone())),
+            ApartSink::Stream { min_apart_len } => {
+                if self.attr_scratch.len() >= *min_apart_len {
+                    (self.on_apart)(
+                        attr_line,
+                        self.attr_scratch.as_slice(),
+                        ApartEscapeHint::MayContainEscape,
+                    );
+                }
+            }
         }
     }
 
@@ -326,72 +485,127 @@ impl<'a> Tokenizer<'a> {
                 b'&' => {
                     let rest = self.rest();
                     if let Some((decoded, len)) = reference(rest, Context::Text) {
-                        self.emit(decoded.as_bytes());
+                        self.emit_with_breaks(decoded.as_bytes(), 0);
                         self.pos = self.pos.saturating_add(len);
                     } else {
-                        self.take_text(1);
+                        self.take_text_with_breaks(1, 0);
                     }
                 }
                 _ => {
                     let rest = self.rest();
-                    let len = rest
-                        .iter()
-                        .position(|&byte| matches!(byte, b'<' | b'&'))
-                        .unwrap_or(rest.len());
-                    self.take_text(len);
+                    let (len, breaks) = find_lt_or_amp_counting_newlines(rest);
+                    self.take_text_with_breaks(len, breaks);
                 }
             }
         }
         if let Some((line, inert)) = self.inert.take() {
-            self.push_rendered_apart(line, inert);
+            self.emit_rendered_apart_owned(line, inert);
         }
     }
 
-    /// Markup at a `<`: a comment, a CDATA section, a bogus comment, a tag, or a plain `<`.
+    /// Markup at a `<`: a tag, comment, CDATA section, bogus comment, or plain `<`.
+    /// Dispatches on the second byte with single-pass SWAR fast paths for plain non-special start
+    /// tags and plain closing tags (`</a>`, `</span>`, `</div>`, ...).
     fn markup(&mut self) {
         let rest = self.rest();
-        let second = rest.get(1).copied();
-        if rest.starts_with(b"<!--") {
-            let body = rest.get(4..).unwrap_or_default();
-            let len = if body.starts_with(b">") {
-                5
-            } else if body.starts_with(b"->") {
-                6
-            } else {
-                [&b"-->"[..], b"--!>"]
-                    .iter()
-                    .filter_map(|end| find(body, end).map(|at| at.saturating_add(end.len())))
-                    .min()
-                    .map_or(rest.len(), |end| end.saturating_add(4))
-            };
-            self.skip(len);
-        } else if rest.starts_with(b"<![CDATA[") && self.foreign_depth > 0 {
-            let body = rest.get(9..).unwrap_or_default();
-            let content = find(body, b"]]>").unwrap_or(body.len());
-            self.skip(9);
-            self.take_text(content);
-            self.skip(3);
-        } else if rest.starts_with(b"</") {
-            match rest.get(2) {
-                Some(byte) if byte.is_ascii_alphabetic() => self.tag(TagKind::End),
-                Some(b'>') => self.skip(3),
-                _ => self.bogus_comment(),
+        match rest.get(1).copied() {
+            Some(byte) if byte.is_ascii_alphabetic() => {
+                // Fast path for non-special start tags (`<span>`, `<a>`, `<div>`, ...): scan tag
+                // name, handle bare `<tag>` immediately, and when streaming (`min_attr_len > 0`)
+                // parse single-line quoted attributes in one SWAR pass without allocating.
+                let mut i = 2usize;
+                while let Some(&b) = rest.get(i) {
+                    if matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+                if SpecialTag::from_bytes(rest.get(1..i).unwrap_or_default()) == SpecialTag::Other {
+                    match rest.get(i) {
+                        Some(&b'>') => {
+                            self.pos = self.pos.saturating_add(i).saturating_add(1);
+                            return;
+                        }
+                        Some(&b) if b != b'\n' => {
+                            let min_attr_len = self.sink.min_attr_len();
+                            if min_attr_len > 0
+                                && let Some(fast) = try_fast_other_start_tag(rest, i, min_attr_len)
+                            {
+                                let line = self.line;
+                                for &(start, stop) in
+                                    fast.long_attrs.get(..fast.long_count).unwrap_or_default()
+                                {
+                                    let value = rest.get(start..stop).unwrap_or_default();
+                                    self.emit_attr_value(line, value);
+                                }
+                                self.pos = self.pos.saturating_add(fast.len);
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.tag(TagKind::Start);
             }
-        } else if matches!(second, Some(b'!' | b'?')) {
-            self.bogus_comment();
-        } else if second.is_some_and(|byte| byte.is_ascii_alphabetic()) {
-            self.tag(TagKind::Start);
-        } else {
-            self.take_text(1);
+            Some(b'/') => match rest.get(2) {
+                Some(byte) if byte.is_ascii_alphabetic() => {
+                    // Ultra-fast path for simple closing tags (`</a>`, `</span>`, `</div>`, ...):
+                    // scan tag name up to `>`, bypassing `tag()`/`parse_tag()` when `SpecialTag::Other`
+                    // (or when `foreign_depth == 0 && template_depth == 0`, since no foreign/template
+                    // element is open to close!).
+                    let mut i = 3usize;
+                    while let Some(&b) = rest.get(i) {
+                        if b == b'>' {
+                            if self.foreign_depth == 0 && self.template_depth == 0 {
+                                self.pos = self.pos.saturating_add(i).saturating_add(1);
+                                return;
+                            }
+                            let tag = SpecialTag::from_bytes(rest.get(2..i).unwrap_or_default());
+                            if tag == SpecialTag::Other {
+                                self.pos = self.pos.saturating_add(i).saturating_add(1);
+                                return;
+                            }
+                            break;
+                        }
+                        if is_space(b) || b == b'/' {
+                            break;
+                        }
+                        i = i.saturating_add(1);
+                    }
+                    self.tag(TagKind::End);
+                }
+                Some(b'>') => self.advance_skipped(3, 0),
+                _ => self.bogus_comment(),
+            },
+            Some(b'!') => {
+                if rest.starts_with(b"<!--") {
+                    let body = rest.get(4..).unwrap_or_default();
+                    let len = if body.starts_with(b">") {
+                        5
+                    } else if body.starts_with(b"->") {
+                        6
+                    } else {
+                        find_comment_end(body).map_or(rest.len(), |end| end.saturating_add(4))
+                    };
+                    self.skip(len);
+                } else if self.foreign_depth > 0 && rest.starts_with(b"<![CDATA[") {
+                    let body = rest.get(9..).unwrap_or_default();
+                    let content = find(body, b"]]>").unwrap_or(body.len());
+                    self.advance_skipped(9, 0);
+                    self.take_text(content);
+                    self.skip(3);
+                } else {
+                    self.bogus_comment();
+                }
+            }
+            Some(b'?') => self.bogus_comment(),
+            _ => self.take_text_with_breaks(1, 0),
         }
     }
 
     fn bogus_comment(&mut self) {
         let rest = self.rest();
-        let len = rest
-            .iter()
-            .position(|&byte| byte == b'>')
-            .map_or(rest.len(), |at| at.saturating_add(1));
+        let len = find_byte_swar(rest, b'>').map_or(rest.len(), |at| at.saturating_add(1));
         self.skip(len);
     }
 
@@ -399,10 +613,15 @@ impl<'a> Tokenizer<'a> {
     /// for an element whose content is not markup, that content.
     fn tag(&mut self, kind: TagKind) {
         let rest = self.rest();
+        let min_attr_len = self.sink.min_attr_len();
         self.tag_values.clear();
-        let parsed = parse_tag(rest, kind, &mut self.tag_values);
+        let parsed = parse_tag(rest, kind, min_attr_len, &mut self.tag_values);
         let tag_bytes = rest.get(..parsed.len).unwrap_or(rest);
-        let tag_breaks = newlines(tag_bytes);
+        let tag_breaks = if parsed.has_newline {
+            newlines(tag_bytes)
+        } else {
+            0
+        };
         if !self.tag_values.is_empty() {
             let mut attr_line = self.line;
             let mut prev_off = 0usize;
@@ -419,14 +638,14 @@ impl<'a> Tokenizer<'a> {
                     continue;
                 }
                 let value = rest.get(start..stop).unwrap_or_default();
-                let rendered = decode_and_render_attr(value);
-                if !rendered.is_empty() {
-                    self.out.apart.push((attr_line, rendered));
-                }
+                self.emit_attr_value(attr_line, value);
             }
         }
         self.advance_skipped(tag_bytes.len(), tag_breaks);
         let tag = parsed.tag;
+        if tag == SpecialTag::Other {
+            return;
+        }
         let foreign_root = tag.is_foreign_root();
         if kind == TagKind::End {
             if foreign_root {
@@ -437,7 +656,7 @@ impl<'a> Tokenizer<'a> {
                 if self.template_depth == 0
                     && let Some((line, inert)) = self.inert.take()
                 {
-                    self.push_rendered_apart(line, inert);
+                    self.emit_rendered_apart_owned(line, inert);
                 }
             }
             return;
@@ -458,20 +677,7 @@ impl<'a> Tokenizer<'a> {
         } else if foreign {
             // Foreign elements have no special content.
         } else if tag == SpecialTag::Noscript {
-            let content = self.content_until_end_tag(b"noscript");
-            let raw = self.rest().get(..content).unwrap_or_default();
-            // When scripting is disabled a browser parses `<noscript>` content as HTML, so
-            // tokenize and decode it recursively rather than pushing raw un-decoded bytes.
-            let nested = page_text(raw);
-            let base_line = self.line;
-            if !nested.visible.is_empty() {
-                self.out.apart.push((base_line, nested.visible));
-            }
-            for (nested_line, nested_text) in nested.apart {
-                let shifted = base_line.saturating_add(nested_line.saturating_sub(1));
-                self.out.apart.push((shifted, nested_text));
-            }
-            self.skip(content);
+            self.handle_noscript();
         } else if tag == SpecialTag::Xmp {
             let content = self.content_until_end_tag(b"xmp");
             self.take_text(content);
@@ -492,6 +698,52 @@ impl<'a> Tokenizer<'a> {
                 self.inert = Some((self.line, Vec::new()));
             }
         }
+    }
+
+    /// Tokenizes `<noscript>` content recursively as HTML (matching browsers with scripting off).
+    fn handle_noscript(&mut self) {
+        let content = self.content_until_end_tag(b"noscript");
+        let raw = self.rest().get(..content).unwrap_or_default();
+        let base_line = self.line;
+        match &mut self.sink {
+            ApartSink::Collect(apart) => {
+                let mut nested_apart = Vec::new();
+                let nested_visible = run_tokenizer(
+                    raw,
+                    1,
+                    ApartSink::Collect(&mut nested_apart),
+                    self.on_apart,
+                    self.attr_scratch,
+                );
+                if !nested_visible.is_empty() {
+                    apart.push((base_line, nested_visible));
+                }
+                for (nested_line, nested_text) in nested_apart {
+                    let shifted = base_line.saturating_add(nested_line.saturating_sub(1));
+                    apart.push((shifted, nested_text));
+                }
+            }
+            ApartSink::Stream { min_apart_len } => {
+                let min_len = *min_apart_len;
+                let nested_visible = run_tokenizer(
+                    raw,
+                    base_line,
+                    ApartSink::Stream {
+                        min_apart_len: min_len,
+                    },
+                    self.on_apart,
+                    self.attr_scratch,
+                );
+                if nested_visible.len() >= min_len {
+                    (self.on_apart)(
+                        base_line,
+                        &nested_visible,
+                        ApartEscapeHint::MayContainEscape,
+                    );
+                }
+            }
+        }
+        self.skip(content);
     }
 
     /// The length of the content of a raw-text element called `name` that starts at `pos`: up to
@@ -520,29 +772,63 @@ impl<'a> Tokenizer<'a> {
 struct ParsedTag {
     tag: SpecialTag,
     self_closing: bool,
+    has_newline: bool,
     /// Bytes from `<` through `>` (or to the end of the page).
     len: usize,
 }
 
+#[inline]
+fn skip_tag_spaces(rest: &[u8], mut index: usize, has_newline: &mut bool) -> usize {
+    while let Some(&byte) = rest.get(index) {
+        if !is_space(byte) {
+            break;
+        }
+        if byte == b'\n' {
+            *has_newline = true;
+        }
+        index = index.saturating_add(1);
+    }
+    index
+}
+
 /// Parses the tag at the start of `rest` (which starts with `<` or `</` and a letter) through its
-/// `>`, appending attribute value byte ranges to `values`.
-fn parse_tag(rest: &[u8], kind: TagKind, values: &mut Vec<(usize, usize)>) -> ParsedTag {
+/// `>`, appending attribute value byte ranges of length `>= min_attr_len` to `values`.
+fn parse_tag(
+    rest: &[u8],
+    kind: TagKind,
+    min_attr_len: usize,
+    values: &mut Vec<(usize, usize)>,
+) -> ParsedTag {
     let mut index: usize = if kind == TagKind::End { 2 } else { 1 };
     let name_start = index;
-    if let Some(tail) = rest.get(name_start..) {
-        let rel = tail
-            .iter()
-            .position(|&byte| is_space(byte) || matches!(byte, b'/' | b'>'))
-            .unwrap_or(tail.len());
-        index = name_start.saturating_add(rel);
+    let mut has_newline = false;
+    while let Some(&byte) = rest.get(index) {
+        if matches!(byte, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+            break;
+        }
+        index = index.saturating_add(1);
     }
     let tag = SpecialTag::from_bytes(rest.get(name_start..index).unwrap_or_default());
+    // Instant fast-path for standard closing tags (`</span>`, `</a>`, `</div>`) and bare start
+    // tags (`<p>`, `<div>`, `<code>`) without attributes.
+    if rest.get(index) == Some(&b'>') {
+        return ParsedTag {
+            tag,
+            self_closing: false,
+            has_newline: false,
+            len: index.saturating_add(1),
+        };
+    }
+
     let mut self_closing = false;
     loop {
         // Before an attribute name.
         while let Some(&byte) = rest.get(index) {
             if !is_space(byte) && byte != b'/' {
                 break;
+            }
+            if byte == b'\n' {
+                has_newline = true;
             }
             self_closing = byte == b'/' && rest.get(index.saturating_add(1)) == Some(&b'>');
             index = index.saturating_add(1);
@@ -558,31 +844,32 @@ fn parse_tag(rest: &[u8], kind: TagKind, values: &mut Vec<(usize, usize)>) -> Pa
         self_closing = false;
         // An attribute name; its first character may be `=`.
         index = index.saturating_add(1);
-        if let Some(tail) = rest.get(index..) {
-            let rel = tail
-                .iter()
-                .position(|&byte| is_space(byte) || matches!(byte, b'/' | b'>' | b'='))
-                .unwrap_or(tail.len());
-            index = index.saturating_add(rel);
-        }
-        while rest.get(index).is_some_and(|&byte| is_space(byte)) {
+        while let Some(&byte) = rest.get(index) {
+            if matches!(
+                byte,
+                b'=' | b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0c
+            ) {
+                break;
+            }
             index = index.saturating_add(1);
         }
+        index = skip_tag_spaces(rest, index, &mut has_newline);
         if rest.get(index) != Some(&b'=') {
             continue;
         }
-        index = index.saturating_add(1);
-        while rest.get(index).is_some_and(|&byte| is_space(byte)) {
-            index = index.saturating_add(1);
-        }
+        index = skip_tag_spaces(rest, index.saturating_add(1), &mut has_newline);
         match rest.get(index).copied() {
             Some(quote @ (b'"' | b'\'')) => {
                 let start = index.saturating_add(1);
-                let stop = rest
-                    .get(start..)
-                    .and_then(|tail| tail.iter().position(|&byte| byte == quote))
-                    .map_or(rest.len(), |len| start.saturating_add(len));
-                values.push((start, stop));
+                let tail = rest.get(start..).unwrap_or_default();
+                let (rel_stop, val_nl) = find_byte_or_nl_swar(tail, quote);
+                if val_nl {
+                    has_newline = true;
+                }
+                let stop = start.saturating_add(rel_stop);
+                if stop.saturating_sub(start) >= min_attr_len {
+                    values.push((start, stop));
+                }
                 index = stop.saturating_add(1).min(rest.len());
             }
             Some(b'>') => {
@@ -592,50 +879,90 @@ fn parse_tag(rest: &[u8], kind: TagKind, values: &mut Vec<(usize, usize)>) -> Pa
             None => break,
             Some(_) => {
                 let start = index;
-                if let Some(tail) = rest.get(start..) {
-                    let rel = tail
-                        .iter()
-                        .position(|&byte| is_space(byte) || byte == b'>')
-                        .unwrap_or(tail.len());
-                    index = start.saturating_add(rel);
+                while let Some(&byte) = rest.get(index) {
+                    if is_space(byte) || byte == b'>' {
+                        break;
+                    }
+                    index = index.saturating_add(1);
                 }
-                values.push((start, index));
+                if index.saturating_sub(start) >= min_attr_len {
+                    values.push((start, index));
+                }
             }
         }
     }
     ParsedTag {
         tag,
         self_closing,
+        has_newline,
         len: index.min(rest.len()),
     }
 }
 
-/// Decodes and normalises an attribute value in a single fast pass for common plain-ASCII values.
-fn decode_and_render_attr(value: &[u8]) -> Vec<u8> {
-    let has_special = value
-        .iter()
-        .any(|&b| b == b'&' || b >= 0x80 || matches!(b, b'\t' | 0x0b | 0x0c | b'\r'));
-    if !has_special {
-        return value.to_vec();
+#[derive(Clone, Copy)]
+struct AttrFlags(u8);
+
+impl AttrFlags {
+    const NEEDS_DECODE: u8 = 1 << 0;
+    const NEEDS_RENDER: u8 = 1 << 1;
+    const HAS_ESCAPE_STARTER: u8 = 1 << 2;
+
+    const fn needs_decode(self) -> bool {
+        (self.0 & Self::NEEDS_DECODE) != 0
     }
-    let mut out = if value.contains(&b'&') {
-        decode(value, Context::Attribute)
-    } else {
-        value.to_vec()
-    };
-    render_in_place(&mut out);
-    out
+
+    const fn needs_render(self) -> bool {
+        (self.0 & Self::NEEDS_RENDER) != 0
+    }
+
+    const fn has_escape_starter(self) -> bool {
+        (self.0 & Self::HAS_ESCAPE_STARTER) != 0
+    }
 }
 
-/// `text` with every character reference decoded, as HTML decodes it in `context`.
-fn decode(text: &[u8], context: Context) -> Vec<u8> {
-    if !text.contains(&b'&') {
-        return text.to_vec();
+/// Single-pass safe 8-byte SWAR scan classifying an attribute value for entity decoding,
+/// whitespace/UTF-8 rendering, and held-out escape-starter presence (`&`, `\`, `%`).
+fn scan_attr_flags(value: &[u8]) -> AttrFlags {
+    let mut bits = 0u8;
+
+    let (chunks, rem) = value.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let amp = swar_has_zero_byte(word ^ SWAR_AMP);
+        let bslash = swar_has_zero_byte(word ^ SWAR_BSLASH);
+        let pct = swar_has_zero_byte(word ^ SWAR_PCT);
+        let ws = swar_ascii_norm_ws_mask(word);
+        let non_ascii = word & SWAR_HI;
+        if amp != 0 {
+            bits |= AttrFlags::NEEDS_DECODE | AttrFlags::HAS_ESCAPE_STARTER;
+        }
+        if (bslash | pct) != 0 {
+            bits |= AttrFlags::HAS_ESCAPE_STARTER;
+        }
+        if (ws | non_ascii) != 0 {
+            bits |= AttrFlags::NEEDS_RENDER;
+        }
     }
-    let mut out = Vec::with_capacity(text.len());
+    for &b in rem {
+        if b == b'&' {
+            bits |= AttrFlags::NEEDS_DECODE | AttrFlags::HAS_ESCAPE_STARTER;
+        } else if matches!(b, b'\\' | b'%') {
+            bits |= AttrFlags::HAS_ESCAPE_STARTER;
+        }
+        if b >= 0x80 || matches!(b, b'\t' | 0x0b | 0x0c | b'\r') {
+            bits |= AttrFlags::NEEDS_RENDER;
+        }
+    }
+
+    AttrFlags(bits)
+}
+
+/// Decodes every character reference in `text` into `out` (appending to `out`).
+fn decode_into(text: &[u8], context: Context, out: &mut Vec<u8>) {
+    out.reserve(text.len());
     let mut index = 0usize;
     while let Some(rest) = text.get(index..).filter(|rest| !rest.is_empty()) {
-        if let Some(amp_rel) = rest.iter().position(|&b| b == b'&') {
+        if let Some(amp_rel) = find_byte_swar(rest, b'&') {
             if amp_rel > 0 {
                 out.extend_from_slice(rest.get(..amp_rel).unwrap_or_default());
                 index = index.saturating_add(amp_rel);
@@ -653,6 +980,15 @@ fn decode(text: &[u8], context: Context) -> Vec<u8> {
             break;
         }
     }
+}
+
+/// `text` with every character reference decoded, as HTML decodes it in `context`.
+fn decode(text: &[u8], context: Context) -> Vec<u8> {
+    if find_byte_swar(text, b'&').is_none() {
+        return text.to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    decode_into(text, context, &mut out);
     out
 }
 
@@ -788,49 +1124,380 @@ const fn invisible(character: char) -> bool {
     )
 }
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_MASK7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_LT: u64 = 0x3c3c_3c3c_3c3c_3c3c;
+const SWAR_GT: u64 = 0x3e3e_3e3e_3e3e_3e3e;
+const SWAR_EQ: u64 = 0x3d3d_3d3d_3d3d_3d3d;
+const SWAR_AMP: u64 = 0x2626_2626_2626_2626;
+const SWAR_BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+const SWAR_PCT: u64 = 0x2525_2525_2525_2525;
+const SWAR_NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+const SWAR_TAB: u64 = 0x0909_0909_0909_0909;
+const SWAR_VTAB: u64 = 0x0b0b_0b0b_0b0b_0b0b;
+const SWAR_FF: u64 = 0x0c0c_0c0c_0c0c_0c0c;
+const SWAR_CR: u64 = 0x0d0d_0d0d_0d0d_0d0d;
+
+#[inline]
+const fn swar_has_zero_byte(v: u64) -> u64 {
+    v.wrapping_sub(SWAR_LO) & !v & SWAR_HI
+}
+
+#[inline]
+const fn swar_ascii_norm_ws_mask(word: u64) -> u64 {
+    swar_has_zero_byte(word ^ SWAR_TAB)
+        | swar_has_zero_byte(word ^ SWAR_VTAB)
+        | swar_has_zero_byte(word ^ SWAR_FF)
+        | swar_has_zero_byte(word ^ SWAR_CR)
+}
+
+#[inline]
+fn first_swar_lane_offset(mask: u64) -> usize {
+    usize::from(u8::try_from(mask.trailing_zeros() >> 3).unwrap_or(0))
+}
+
+/// Safe 8-byte SWAR scan for the earliest `>`, `=`, or `\n` in `slice`.
+#[inline]
+fn find_gt_eq_nl_swar(slice: &[u8]) -> Option<(usize, u8)> {
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let hit = swar_has_zero_byte(word ^ SWAR_GT)
+            | swar_has_zero_byte(word ^ SWAR_EQ)
+            | swar_has_zero_byte(word ^ SWAR_NL);
+        if hit != 0 {
+            let lane = first_swar_lane_offset(hit);
+            let byte = chunk.get(lane).copied()?;
+            return Some((offset.saturating_add(lane), byte));
+        }
+        offset = offset.saturating_add(8);
+    }
+    for &b in rem {
+        if matches!(b, b'>' | b'=' | b'\n') {
+            return Some((offset, b));
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+/// Single-pass HTML5-exact SWAR fast path for single-line `SpecialTag::Other` start tags with
+/// quoted attributes when `min_attr_len > 0`.
+///
+/// Soundness invariant: at each loop iteration `cur` is strictly in "before attribute name" state
+/// and zero `\n` bytes have been seen. Scanning forward for the earliest `{ '>', '=', '\n' }`:
+/// - `'>'` ends the tag immediately (zero `'='` in `cur..pos` implies zero attribute values).
+/// - `'='` preceded by a non-space, non-`'/'` byte guarantees `parse_tag` is inside an attribute
+///   name and enters "after `=`"; if immediately followed by `"` or `'` whose matching closing
+///   quote arrives on the same line, the attribute value is exact and `cur` returns to "before
+///   attribute name" state.
+/// - Any multiline tag, unquoted attribute, space around `'='`, `'='` starting an attribute name,
+///   more than 8 long attributes, or EOF before `'>'` returns `None` so the caller falls back
+///   cleanly to [`parse_tag`] with zero side effects.
+struct FastOtherTag {
+    len: usize,
+    long_attrs: [(usize, usize); 8],
+    long_count: usize,
+}
+
+#[inline]
+fn try_fast_other_start_tag(
+    rest: &[u8],
+    after_name: usize,
+    min_attr_len: usize,
+) -> Option<FastOtherTag> {
+    let mut cur = after_name;
+    let mut long_attrs = [(0usize, 0usize); 8];
+    let mut long_count = 0usize;
+
+    loop {
+        let tail = rest.get(cur..)?;
+        let (rel, delim) = find_gt_eq_nl_swar(tail)?;
+        let pos = cur.saturating_add(rel);
+        match delim {
+            b'>' => {
+                return Some(FastOtherTag {
+                    len: pos.saturating_add(1),
+                    long_attrs,
+                    long_count,
+                });
+            }
+            b'=' => {
+                if rel == 0 {
+                    return None;
+                }
+                let prev = rest.get(pos.saturating_sub(1)).copied()?;
+                if is_space(prev) || prev == b'/' {
+                    return None;
+                }
+                let quote = rest.get(pos.saturating_add(1)).copied()?;
+                if !matches!(quote, b'"' | b'\'') {
+                    return None;
+                }
+                let val_start = pos.saturating_add(2);
+                let val_tail = rest.get(val_start..)?;
+                let (val_len, val_nl) = find_byte_or_nl_swar(val_tail, quote);
+                if val_nl || val_len >= val_tail.len() {
+                    return None;
+                }
+                let val_end = val_start.saturating_add(val_len);
+                if val_len >= min_attr_len {
+                    let slot = long_attrs.get_mut(long_count)?;
+                    *slot = (val_start, val_end);
+                    long_count = long_count.saturating_add(1);
+                }
+                cur = val_end.saturating_add(1);
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[inline]
+fn find_byte_swar(slice: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let hit = swar_has_zero_byte(u64::from_le_bytes(*chunk) ^ splat);
+        if hit != 0 {
+            return Some(offset.saturating_add(first_swar_lane_offset(hit)));
+        }
+        offset = offset.saturating_add(8);
+    }
+    for &b in rem {
+        if b == needle {
+            return Some(offset);
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+/// Scans `slice` in 8-byte SWAR chunks until the first `needle` byte (or EOF), returning
+/// `(stop_offset, saw_newline_before_stop)`.
+#[inline]
+fn find_byte_or_nl_swar(slice: &[u8], needle: u8) -> (usize, bool) {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut offset = 0usize;
+    let mut saw_nl = false;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let hit = swar_has_zero_byte(word ^ splat);
+        if hit != 0 {
+            let lane = first_swar_lane_offset(hit);
+            if !saw_nl
+                && swar_has_zero_byte(word ^ SWAR_NL) != 0
+                && chunk.get(..lane).is_some_and(|pre| pre.contains(&b'\n'))
+            {
+                saw_nl = true;
+            }
+            return (offset.saturating_add(lane), saw_nl);
+        }
+        if !saw_nl && swar_has_zero_byte(word ^ SWAR_NL) != 0 {
+            saw_nl = true;
+        }
+        offset = offset.saturating_add(8);
+    }
+    for &b in rem {
+        if b == needle {
+            return (offset, saw_nl);
+        }
+        if b == b'\n' {
+            saw_nl = true;
+        }
+        offset = offset.saturating_add(1);
+    }
+    (slice.len(), saw_nl)
+}
+
+/// Single-pass 8-byte SWAR scan finding the offset of the earliest `<` or `&` in `slice` while
+/// counting `\n` bytes strictly before that offset.
+#[inline]
+fn find_lt_or_amp_counting_newlines(slice: &[u8]) -> (usize, usize) {
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut offset = 0usize;
+    let mut nl_count = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let hit = swar_has_zero_byte(word ^ SWAR_LT) | swar_has_zero_byte(word ^ SWAR_AMP);
+        if hit != 0 {
+            let lane = first_swar_lane_offset(hit);
+            if swar_has_zero_byte(word ^ SWAR_NL) != 0
+                && let Some(pre) = chunk.get(..lane)
+            {
+                for &b in pre {
+                    if b == b'\n' {
+                        nl_count = nl_count.saturating_add(1);
+                    }
+                }
+            }
+            return (offset.saturating_add(lane), nl_count);
+        }
+        let x = word ^ SWAR_NL;
+        let eq = ((!x & SWAR_MASK7).wrapping_add(SWAR_LO) & !x) & SWAR_HI;
+        nl_count = nl_count.saturating_add(usize::try_from(eq.count_ones()).unwrap_or(0));
+        offset = offset.saturating_add(8);
+    }
+    for &b in rem {
+        if matches!(b, b'<' | b'&') {
+            return (offset, nl_count);
+        }
+        if b == b'\n' {
+            nl_count = nl_count.saturating_add(1);
+        }
+        offset = offset.saturating_add(1);
+    }
+    (slice.len(), nl_count)
+}
+
+/// Normalises ASCII whitespace (`\t`, `\x0b`, `\x0c`, `\r` -> `' '`) in place over `slice` using
+/// 8-byte SWAR, returning `Some(offset)` of the first non-ASCII byte (`>= 0x80`) if any exists.
+#[inline]
+fn normalize_ascii_prefix_swar(slice: &mut [u8]) -> Option<usize> {
+    let (chunks, rem) = slice.as_chunks_mut::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let non_ascii = word & SWAR_HI;
+        if non_ascii != 0 {
+            let lane = first_swar_lane_offset(non_ascii);
+            if let Some(pre) = chunk.get_mut(..lane) {
+                for b in pre {
+                    if matches!(*b, b'\t' | 0x0b | 0x0c | b'\r') {
+                        *b = b' ';
+                    }
+                }
+            }
+            return Some(offset.saturating_add(lane));
+        }
+        if swar_ascii_norm_ws_mask(word) != 0 {
+            for b in chunk.iter_mut() {
+                if matches!(*b, b'\t' | 0x0b | 0x0c | b'\r') {
+                    *b = b' ';
+                }
+            }
+        }
+        offset = offset.saturating_add(8);
+    }
+    for b in rem {
+        if *b >= 0x80 {
+            return Some(offset);
+        }
+        if matches!(*b, b'\t' | 0x0b | 0x0c | b'\r') {
+            *b = b' ';
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+/// UTF-8 byte length for a valid leading non-ASCII byte (`>= 0x80`).
+#[inline]
+const fn utf8_non_ascii_len(lead: u8) -> usize {
+    if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
 /// Normalises `buf` in place as a browser draws it: invisible characters dropped, every white
-/// space but a line break a plain space, line breaks kept. Pure-ASCII buffers perform zero
-/// allocations.
+/// space but a line break a plain space, line breaks kept.
+///
+/// Both pure-ASCII buffers AND valid UTF-8 buffers containing sparse non-ASCII punctuation
+/// (such as rustdoc's `—`, `§`, `→`, `▾`) run strictly in-place with zero heap allocations and
+/// 8-byte SWAR over all ASCII spans. Malformed UTF-8 falls back cleanly to `from_utf8_lossy`
+/// starting from the first non-ASCII byte.
 fn render_in_place(buf: &mut Vec<u8>) {
-    let mut non_ascii = false;
-    for byte in buf.iter_mut() {
-        if *byte >= 0x80 {
-            non_ascii = true;
-            break;
-        }
-        if matches!(*byte, b'\t' | 0x0b | 0x0c | b'\r') {
-            *byte = b' ';
-        }
-    }
-    if !non_ascii {
+    let Some(first_non_ascii) = normalize_ascii_prefix_swar(buf.as_mut_slice()) else {
         return;
-    }
-    let mut out = String::with_capacity(buf.len());
-    for character in String::from_utf8_lossy(buf).chars() {
-        if invisible(character) {
+    };
+
+    // Single-pass in-place compaction for valid UTF-8 (every rendered character has output length
+    // <= input length: 1 -> 1 for ASCII, 2..4 -> 0 for invisible, 2..4 -> 1 for Unicode
+    // whitespace, 2..4 -> 2..4 otherwise). Avoids a separate full-buffer `from_utf8` pass; on the
+    // rare malformed UTF-8 byte sequence we seamlessly switch to lossy decoding starting at `r`.
+    let len = buf.len();
+    let mut r = first_non_ascii;
+    let mut w = first_non_ascii;
+    while r < len {
+        let Some(&lead) = buf.get(r) else {
+            break;
+        };
+        if lead < 0x80 {
+            let ascii_start = r;
+            let ascii_len = buf.get_mut(ascii_start..len).map_or(0, |tail| {
+                normalize_ascii_prefix_swar(tail).unwrap_or(tail.len())
+            });
+            let ascii_end = ascii_start.saturating_add(ascii_len);
+            if w != ascii_start {
+                buf.copy_within(ascii_start..ascii_end, w);
+            }
+            w = w.saturating_add(ascii_len);
+            r = ascii_end;
             continue;
         }
-        out.push(if character != '\n' && character.is_whitespace() {
-            ' '
+        let ch_opt = if matches!(lead, 0xC2..=0xF4) {
+            let ch_len = utf8_non_ascii_len(lead);
+            r.checked_add(ch_len)
+                .and_then(|end| buf.get(r..end))
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .and_then(|s| s.chars().next())
+                .map(|ch| (ch, r.saturating_add(ch_len)))
         } else {
-            character
-        });
+            None
+        };
+        let Some((ch, ch_end)) = ch_opt else {
+            // Rare malformed UTF-8 fallback: keep already-normalized `buf[..w]` verbatim and
+            // lossy-decode only the remaining suffix `buf[r..]`.
+            let mut out = Vec::with_capacity(w.saturating_add(len.saturating_sub(r)));
+            out.extend_from_slice(buf.get(..w).unwrap_or_default());
+            let suffix = buf.get(r..).unwrap_or_default();
+            let mut utf8_tmp = [0u8; 4];
+            for character in String::from_utf8_lossy(suffix).chars() {
+                if invisible(character) {
+                    continue;
+                }
+                if character != '\n' && character.is_whitespace() {
+                    out.push(b' ');
+                } else {
+                    out.extend_from_slice(character.encode_utf8(&mut utf8_tmp).as_bytes());
+                }
+            }
+            *buf = out;
+            return;
+        };
+        if invisible(ch) {
+            // Drop invisible scalar completely.
+        } else if ch.is_whitespace() {
+            if let Some(slot) = buf.get_mut(w) {
+                *slot = b' ';
+            }
+            w = w.saturating_add(1);
+        } else {
+            if w != r {
+                buf.copy_within(r..ch_end, w);
+            }
+            w = w.saturating_add(ch_end.saturating_sub(r));
+        }
+        r = ch_end;
     }
-    *buf = out.into_bytes();
+    buf.truncate(w);
 }
 
 /// The line breaks in `text`, counted 8 bytes at a time via borrow-free SWAR.
 fn newlines(text: &[u8]) -> usize {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    const NL: u64 = 0x0a0a_0a0a_0a0a_0a0a;
-    const MASK7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-
     let mut count = 0usize;
     let (chunks, rem) = text.as_chunks::<8>();
     for &arr in chunks {
-        let x = u64::from_ne_bytes(arr) ^ NL;
-        let eq = ((!x & MASK7).wrapping_add(LO) & !x) & HI;
+        let x = u64::from_ne_bytes(arr) ^ SWAR_NL;
+        let eq = ((!x & SWAR_MASK7).wrapping_add(SWAR_LO) & !x) & SWAR_HI;
         count = count.saturating_add(usize::try_from(eq.count_ones()).unwrap_or(0));
     }
     for &byte in rem {
@@ -839,6 +1506,28 @@ fn newlines(text: &[u8]) -> usize {
         }
     }
     count
+}
+
+/// The offset immediately past the earliest HTML5 comment closing delimiter (`-->` or `--!>`) in
+/// `body`, scanned in a single linear pass so standard `-->` comments do not scan to EOF for
+/// `--!>` (and vice versa).
+fn find_comment_end(body: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = body.get(offset..).and_then(|tail| find(tail, b"--")) {
+        let mut dash_end = offset.saturating_add(rel).saturating_add(2);
+        while body.get(dash_end) == Some(&b'-') {
+            dash_end = dash_end.saturating_add(1);
+        }
+        match body.get(dash_end) {
+            Some(b'>') => return Some(dash_end.saturating_add(1)),
+            Some(b'!') if body.get(dash_end.saturating_add(1)) == Some(&b'>') => {
+                return Some(dash_end.saturating_add(2));
+            }
+            Some(_) => offset = dash_end,
+            None => return None,
+        }
+    }
+    None
 }
 
 /// The offset of the first `needle` in `haystack`.
@@ -851,7 +1540,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let mut offset = 0usize;
     while offset <= last_start {
         let tail = haystack.get(offset..=last_start)?;
-        let rel = tail.iter().position(|&b| b == first)?;
+        let rel = find_byte_swar(tail, first)?;
         let candidate = offset.saturating_add(rel);
         let after_first = candidate.saturating_add(1);
         if haystack
@@ -1050,5 +1739,216 @@ mod tests {
             [(1, String::from("a b c d e")), (2, String::from("two")),],
             "empty and invisible-only attributes dropped; multi-line attribute line tracked"
         );
+    }
+
+    #[test]
+    fn html_text_comment_end_matches_reference_exhaustively_and_handles_edge_cases() {
+        const ALPHABET: [u8; 4] = *b"-!>a";
+
+        let reference = |body: &[u8]| -> Option<usize> {
+            [&b"-->"[..], b"--!>"]
+                .iter()
+                .filter_map(|end| super::find(body, end).map(|at| at.saturating_add(end.len())))
+                .min()
+        };
+
+        // Exhaustive parity over all strings of length 0..=7 drawn from {b'-', b'!', b'>', b'a'}.
+        let mut buf = Vec::with_capacity(7);
+        for len in 0usize..=7 {
+            let total = 4usize.pow(u32::try_from(len).unwrap_or(0));
+            for mask in 0..total {
+                buf.clear();
+                let mut cur = mask;
+                for _ in 0..len {
+                    if let Some(&byte) = ALPHABET.get(cur & 3) {
+                        buf.push(byte);
+                    }
+                    cur >>= 2;
+                }
+                assert_eq!(
+                    super::find_comment_end(&buf),
+                    reference(&buf),
+                    "comment end mismatch for {:?}",
+                    String::from_utf8_lossy(&buf)
+                );
+            }
+        }
+
+        // Direct HTML comment edge cases including `<!-->`, `<!--->`, `<!---!>`, `--!>`,
+        // dash floods, multiline comments, UTF-8 inside comments, and unclosed comments.
+        let page = page_text(
+            concat!(
+                "a<!-->b<!--->c<!---->d<!-- --!>e<!-- --!-->f<!-- --!--!>g",
+                "<!-- line1\nline2 -->h<!---!>i<!-- \u{2014}\u{1f600} -->j<!-- unclosed"
+            )
+            .as_bytes(),
+        );
+        // `<!---!>` has body `-!>` (no `--`), so it consumes through the next `-->` after UTF-8!
+        assert_eq!(text(&page), "abcdefg\nhj");
+
+        // Adversarial dash-flood and React 19 hydration markers preserve exact line count & text.
+        let mut html = Vec::new();
+        html.extend_from_slice(b"start<!--");
+        html.extend(std::iter::repeat_n(b'-', 4_096));
+        html.extend_from_slice(b"!>mid<!-- -->end<!--$-->ok<!--/$-->");
+        assert_eq!(text(&page_text(&html)), "startmidendok");
+    }
+
+    #[test]
+    fn html_text_swar_render_in_place_matches_reference_on_utf8_invisibles_and_malformed_bytes() {
+        let reference = |raw: &[u8]| -> Vec<u8> {
+            let mut out = String::with_capacity(raw.len());
+            for character in String::from_utf8_lossy(raw).chars() {
+                if super::invisible(character) {
+                    continue;
+                }
+                out.push(if character != '\n' && character.is_whitespace() {
+                    ' '
+                } else {
+                    character
+                });
+            }
+            out.into_bytes()
+        };
+
+        let mut rustdoc_like = Vec::with_capacity(2048);
+        rustdoc_like.extend_from_slice(b"fn foo(a: u64,\tb: u64) -> Result<(), E>\r\n");
+        rustdoc_like.extend_from_slice("  // section § 4.2 — arrow → icon ▾\n".as_bytes());
+        rustdoc_like.extend_from_slice(b"0123456789abcdef\x0b\x0c\t\r");
+        rustdoc_like.extend_from_slice(
+            b"a\xe2\x80\x8bb\xc2\xadc\xef\xbb\xbfd\xe3\x80\x80e\xc2\xa0f\xf3\xa0\x81\x81g\xf0\x9f\x9a\x80h",
+        );
+        rustdoc_like.extend_from_slice(b"trailing ascii chunk longer than 16 bytes\t\r\n");
+
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"pure ascii\twith\r\ncontrol\x0b\x0cspaces".to_vec(),
+            rustdoc_like,
+            // Non-ASCII at every 0..=8 alignment offset relative to 8-byte SWAR chunks.
+            b"\xc2\xa0abc\tdef".to_vec(),
+            b"1\xc2\xa0abc\tdef".to_vec(),
+            b"12\xe2\x80\x8babc\r\ndef".to_vec(),
+            b"123\xe2\x80\x94abc\x0bdef".to_vec(),
+            b"1234567\xef\xbb\xbf12345678\xe3\x80\x80end".to_vec(),
+            // Malformed UTF-8 bytes before, after, and mixed with ASCII tabs/CR and valid UTF-8.
+            b"prefix\t\xffmiddle\r\n\xe2\x80\x8b\xc3\x28suffix\t!".to_vec(),
+            b"a\tb\xc2\xad\xc2\xa0\xff\t\x80c\xe2\x80\x8bd".to_vec(),
+            b"valid\xc2\xa0prefix\xe2\x80".to_vec(),
+            b"valid\xc2\xadprefix\xe2\x80A\ttail".to_vec(),
+            vec![0x80, 0xFF, b'\t', b'\n', b'\r', 0xFE, b'x'],
+        ];
+
+        for raw in cases {
+            let expected = reference(&raw);
+            let mut actual = raw.clone();
+            super::render_in_place(&mut actual);
+            assert_eq!(actual, expected, "render_in_place mismatch on {raw:?}");
+        }
+    }
+
+    #[test]
+    fn html_text_streaming_scan_page_text_matches_page_text_and_entity_length_bound() {
+        // Soundness proof for `min_apart_len`: every WHATWG named entity decodes to strictly
+        // fewer or equal ASCII bytes than its raw `&name` spelling (e.g., `&nGt;` is 6 UTF-8
+        // bytes of non-ASCII symbols = 0 ASCII bytes), so any raw attribute < 40 bytes can never
+        // contain 40 ASCII hex digits or escape-decoded hex digits.
+        for &(name, value) in &entities::NAMED {
+            let raw_len = name.len().saturating_add(1); // leading '&'
+            let ascii_len = value.bytes().filter(u8::is_ascii).count();
+            assert!(
+                ascii_len <= raw_len,
+                "entity `&{name}` decoded ASCII len {ascii_len} exceeds raw len {raw_len}"
+            );
+        }
+
+        // Verify `scan_page_text` produces identical visible text and identical `>= 40B` apart
+        // records (including line numbers across multiline tags, `<template>`, and `<noscript>`).
+        let long_plain = "a".repeat(48);
+        let long_ent = format!("{}&amp;#50;{}", "b".repeat(20), "c".repeat(24));
+        let html = format!(
+            "<div class=\"short\" data-long=\"{long_plain}\"\n\
+             data-ent=\"{long_ent}\">vis\u{200b}ible\u{a0}text</div>\n\
+             <template><span title=\"x\">{}</span></template>\n\
+             <noscript><p data-ns=\"{}\">\n{}</p></noscript>",
+            "t".repeat(44),
+            "n".repeat(42),
+            "v".repeat(46),
+        );
+        let owned = page_text(html.as_bytes());
+        let mut owned_filtered: Vec<(usize, Vec<u8>)> = owned
+            .apart
+            .into_iter()
+            .filter(|(_, bytes)| bytes.len() >= 40)
+            .collect();
+        owned_filtered.sort();
+
+        let mut streamed: Vec<(usize, Vec<u8>)> = Vec::new();
+        let streamed_visible = super::scan_page_text(html.as_bytes(), 40, &mut |line, slice, _| {
+            streamed.push((line, slice.to_vec()));
+        });
+        streamed.sort();
+
+        assert_eq!(streamed_visible, owned.visible);
+        assert_eq!(streamed, owned_filtered);
+    }
+
+    #[test]
+    fn html_text_swar_start_and_end_tag_fast_paths_match_page_text_on_adversarial_tags() {
+        let long_a = "a".repeat(44);
+        let long_b = "b".repeat(45);
+        let mut nine_long_attrs = String::new();
+        for idx in 0..9 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut nine_long_attrs,
+                format_args!(" data-a{idx}=\"{}{idx}\"", "d".repeat(42)),
+            );
+        }
+
+        let cases = [
+            // Unquoted `"` and `b="` before a quoted `>` (must bail to exact `parse_tag`).
+            format!(r#"<a x=a" b="c>d" data-long="{long_a}">tail</a>"#),
+            format!(r#"<a x=a=b" c="d>e" data-long="{long_a}">tail</a>"#),
+            // Attribute names starting with `=` or preceded by `/`, and `=` right after quote.
+            format!(r#"<a ="val" data-long="{long_a}">v1</a>"#),
+            format!(r#"<a/="val" data-long="{long_a}">v2</a>"#),
+            format!(r#"<a foo="bar"= data-long="{long_a}">v3</a>"#),
+            // No whitespace between closing quote and next attribute, boolean attrs, spaces around `=`.
+            format!(r#"<a foo="bar"x="{long_a}" disabled data-b="{long_b}">v4</a>"#),
+            format!(r#"<a foo = "bar" data-long = "{long_a}">v5</a>"#),
+            // Quoted `>` inside double and single quotes.
+            format!(r#"<a title="x>y" data-long="{long_a}" alt='p>q'>v6</a>"#),
+            // Long attribute followed by unquoted bailout (must not emit duplicate).
+            format!(r#"<a data-long="{long_a}" x=unquoted data-b="{long_b}">v7</a>"#),
+            // >8 long attributes in one tag (overflows stack array -> fallback to `parse_tag`).
+            format!("<div{nine_long_attrs}>v8</div>"),
+            // Multiline start tags & closing tags with foreign/template elements open.
+            format!("<div\nclass=\"x\" data-long=\"{long_a}\">v9</div>\n<a\r\n>v10</a>"),
+            format!("<svg><a class=\"x\"/><g/></svg><template><span>{long_a}</span></template>"),
+            // Truncated tag / unterminated quote at EOF.
+            format!("<a data-long=\"{long_a}\" href=\"unterminated"),
+        ];
+
+        for html in &cases {
+            let owned = page_text(html.as_bytes());
+            let mut owned_filtered: Vec<(usize, Vec<u8>)> = owned
+                .apart
+                .into_iter()
+                .filter(|(_, bytes)| bytes.len() >= 40)
+                .collect();
+            owned_filtered.sort();
+
+            let mut streamed: Vec<(usize, Vec<u8>)> = Vec::new();
+            let streamed_visible =
+                super::scan_page_text(html.as_bytes(), 40, &mut |line, slice, _| {
+                    streamed.push((line, slice.to_vec()));
+                });
+            streamed.sort();
+
+            assert_eq!(
+                streamed_visible, owned.visible,
+                "visible mismatch on {html}"
+            );
+            assert_eq!(streamed, owned_filtered, "apart mismatch on {html}");
+        }
     }
 }

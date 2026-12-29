@@ -246,33 +246,37 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 /// Encodes raw bytes into a static dual-window token buffer `[head || TRUNC_SEP || tail]`
 /// right-padded with [`BYTE_VOCAB_PAD`] (`256`), per `SPEC-14 §4.2`.
 pub fn dual_window_encode_into(raw: &[u8], head_len: usize, dst: &mut [u16]) {
-    dst.fill(BYTE_VOCAB_PAD);
     let total_len = dst.len();
+    if total_len == 0 {
+        return;
+    }
     if raw.len() <= total_len {
-        for (slot, &byte) in dst.iter_mut().zip(raw.iter()) {
-            *slot = u16::from(byte);
+        if let Some((prefix, pad)) = dst.split_at_mut_checked(raw.len()) {
+            for (slot, &byte) in prefix.iter_mut().zip(raw.iter()) {
+                *slot = u16::from(byte);
+            }
+            pad.fill(BYTE_VOCAB_PAD);
         }
         return;
     }
 
     let clamped_head = head_len.min(total_len.saturating_sub(1));
-    let tail_len = total_len.saturating_sub(clamped_head.saturating_add(1));
-
-    for (slot, &byte) in dst.iter_mut().take(clamped_head).zip(raw.iter()) {
-        *slot = u16::from(byte);
-    }
-    if let Some(sep_slot) = dst.get_mut(clamped_head) {
-        *sep_slot = BYTE_VOCAB_TRUNC_SEP;
-    }
-    if tail_len > 0 {
-        let tail_start = raw.len().saturating_sub(tail_len);
-        if let Some(raw_tail) = raw.get(tail_start..) {
-            for (slot, &byte) in dst
-                .iter_mut()
-                .skip(clamped_head.saturating_add(1))
-                .zip(raw_tail.iter())
-            {
+    if let Some((head_dst, rest)) = dst.split_at_mut_checked(clamped_head) {
+        if let Some(raw_head) = raw.get(..clamped_head) {
+            for (slot, &byte) in head_dst.iter_mut().zip(raw_head.iter()) {
                 *slot = u16::from(byte);
+            }
+        }
+        if let Some((sep_slot, tail_dst)) = rest.split_first_mut() {
+            *sep_slot = BYTE_VOCAB_TRUNC_SEP;
+            let tail_len = tail_dst.len();
+            if tail_len > 0 {
+                let tail_start = raw.len().saturating_sub(tail_len);
+                if let Some(raw_tail) = raw.get(tail_start..) {
+                    for (slot, &byte) in tail_dst.iter_mut().zip(raw_tail.iter()) {
+                        *slot = u16::from(byte);
+                    }
+                }
             }
         }
     }
@@ -376,18 +380,22 @@ pub struct HpmxFrame {
     pub payload: AlignedVec<16>,
 }
 
-/// Reusable buffered `HPMX` frame reader that receives the 16-byte header and payload in a
-/// single `read()` syscall on the fast path while guaranteeing 16-byte alignment of the payload
-/// slice for zero-copy `rkyv::access`.
+/// Reusable buffered `HPMX` frame reader with single-syscall fast path and `O(N)` sliding cursor.
 ///
-/// Because [`HPMX_HEADER_LEN`] (`16`) is itself a multiple of 16 bytes, storing the raw frame at
-/// offset `0` of an [`AlignedVec<16>`] keeps `payload = &buf[16..16 + payload_len]` strictly
-/// 16-byte aligned without extra copies or per-frame allocations.
+/// Receives the 16-byte header and payload in one `read()` syscall on the fast path while
+/// guaranteeing 16-byte alignment of the payload slice for zero-copy `rkyv::access`.
+/// Advances a sliding cursor across pipelined frames buffered in [`AlignedVec<16>`] so multi-frame
+/// bursts avoid quadratic per-frame `copy_within` shifts: frames starting on a 16-byte boundary
+/// are exposed zero-copy in place, while unaligned pipelined frames use an amortized
+/// `O(frame_len)` aligned scratch slice or tail compaction.
 #[derive(Debug)]
 pub struct HpmxFrameReader {
     buf: AlignedVec<16>,
+    frame_start: usize,
     filled: usize,
     consumed: usize,
+    aligned_scratch: AlignedVec<16>,
+    payload_in_scratch: bool,
 }
 
 impl HpmxFrameReader {
@@ -396,8 +404,11 @@ impl HpmxFrameReader {
     pub fn empty() -> Self {
         Self {
             buf: AlignedVec::new(),
+            frame_start: 0,
             filled: 0,
             consumed: 0,
+            aligned_scratch: AlignedVec::new(),
+            payload_in_scratch: false,
         }
     }
 
@@ -410,17 +421,109 @@ impl HpmxFrameReader {
         buf.resize(cap, 0u8);
         Self {
             buf,
+            frame_start: 0,
             filled: 0,
             consumed: 0,
+            aligned_scratch: AlignedVec::new(),
+            payload_in_scratch: false,
         }
+    }
+
+    #[inline]
+    const fn reset_cursors(&mut self) {
+        self.frame_start = 0;
+        self.filled = 0;
+        self.consumed = 0;
+        self.payload_in_scratch = false;
+    }
+
+    #[inline]
+    fn compact_unread(&mut self) {
+        if self.frame_start == 0 {
+            return;
+        }
+        if self.frame_start >= self.filled {
+            self.frame_start = 0;
+            self.filled = 0;
+            self.consumed = 0;
+            return;
+        }
+        let remaining = self.filled.saturating_sub(self.frame_start);
+        self.buf
+            .as_mut_slice()
+            .copy_within(self.frame_start..self.filled, 0);
+        self.frame_start = 0;
+        self.filled = remaining;
+        self.consumed = 0;
+    }
+
+    #[inline]
+    fn decode_header_at_cursor(&self) -> Result<(HpmxHeader, usize, usize), SidecarError> {
+        let header_end = self
+            .frame_start
+            .checked_add(HPMX_HEADER_LEN)
+            .ok_or_else(|| SidecarError::Framing("header_end overflows usize".to_owned()))?;
+        let header_slice = self
+            .buf
+            .as_slice()
+            .get(self.frame_start..header_end)
+            .ok_or_else(|| SidecarError::Framing("header slice invalid".to_owned()))?;
+        let header_buf: [u8; HPMX_HEADER_LEN] = header_slice
+            .try_into()
+            .map_err(|_| SidecarError::Framing("header array conversion failed".to_owned()))?;
+        let header = HpmxHeader::decode(&header_buf)?;
+        let payload_len = usize::try_from(header.payload_len)
+            .map_err(|_| SidecarError::Framing("payload_len overflows usize".to_owned()))?;
+        let frame_len = HPMX_HEADER_LEN
+            .checked_add(payload_len)
+            .ok_or_else(|| SidecarError::Framing("frame_end overflows usize".to_owned()))?;
+        Ok((header, payload_len, frame_len))
+    }
+
+    #[inline]
+    fn commit_unverified_payload(
+        &mut self,
+        payload_len: usize,
+        frame_len: usize,
+    ) -> Result<(), SidecarError> {
+        let payload_start = self
+            .frame_start
+            .checked_add(HPMX_HEADER_LEN)
+            .ok_or_else(|| SidecarError::Framing("payload_start overflows usize".to_owned()))?;
+        let frame_end = self
+            .frame_start
+            .checked_add(frame_len)
+            .ok_or_else(|| SidecarError::Framing("frame_end overflows usize".to_owned()))?;
+
+        if self.frame_start.trailing_zeros() >= 4 {
+            self.consumed = frame_end;
+        } else if self.filled.saturating_sub(frame_end) <= payload_len {
+            self.compact_unread();
+            self.consumed = frame_len;
+        } else {
+            let payload_slice = self
+                .buf
+                .as_slice()
+                .get(payload_start..frame_end)
+                .ok_or_else(|| SidecarError::Framing("payload slice invalid".to_owned()))?;
+            self.aligned_scratch.clear();
+            self.aligned_scratch.extend_from_slice(payload_slice);
+            self.payload_in_scratch = true;
+            self.consumed = frame_end;
+        }
+        Ok(())
     }
 
     /// Returns the 16-byte-aligned payload slice of the most recently validated frame.
     #[must_use]
     pub fn current_payload(&self) -> &[u8] {
+        if self.payload_in_scratch {
+            return self.aligned_scratch.as_slice();
+        }
+        let start = self.frame_start.saturating_add(HPMX_HEADER_LEN);
         self.buf
             .as_slice()
-            .get(HPMX_HEADER_LEN..self.consumed)
+            .get(start..self.consumed)
             .unwrap_or_default()
     }
 
@@ -441,76 +544,62 @@ impl HpmxFrameReader {
         &mut self,
         reader: &mut R,
     ) -> Result<HpmxHeader, SidecarError> {
-        if self.consumed > 0 {
-            if self.consumed >= self.filled {
-                self.filled = 0;
-                self.consumed = 0;
-            } else {
-                let remaining = self.filled.saturating_sub(self.consumed);
-                self.buf
-                    .as_mut_slice()
-                    .copy_within(self.consumed..self.filled, 0);
-                self.filled = remaining;
-                self.consumed = 0;
-            }
+        self.payload_in_scratch = false;
+        if self.consumed >= self.filled {
+            self.frame_start = 0;
+            self.filled = 0;
+            self.consumed = 0;
+        } else {
+            self.frame_start = self.consumed;
         }
 
         if self.buf.len() < HPMX_HEADER_LEN {
             self.buf.resize(4_096, 0u8);
         }
 
-        while self.filled < HPMX_HEADER_LEN {
-            let Some(dst) = self.buf.as_mut_slice().get_mut(self.filled..) else {
-                return Err(SidecarError::Framing("read window exhausted".to_owned()));
-            };
-            let n = reader.read(dst).await?;
-            if n == 0 {
-                if self.filled == 0 {
-                    return Err(SidecarError::PeerClosed);
+        if self.filled.saturating_sub(self.frame_start) < HPMX_HEADER_LEN {
+            self.compact_unread();
+            while self.filled < HPMX_HEADER_LEN {
+                let Some(dst) = self.buf.as_mut_slice().get_mut(self.filled..) else {
+                    return Err(SidecarError::Framing("read window exhausted".to_owned()));
+                };
+                let n = reader.read(dst).await?;
+                if n == 0 {
+                    if self.filled == 0 {
+                        return Err(SidecarError::PeerClosed);
+                    }
+                    return Err(SidecarError::Framing(
+                        "truncated HPMX header: unexpected EOF".to_owned(),
+                    ));
                 }
-                return Err(SidecarError::Framing(
-                    "truncated HPMX header: unexpected EOF".to_owned(),
-                ));
+                self.filled = self.filled.saturating_add(n);
             }
-            self.filled = self.filled.saturating_add(n);
         }
 
-        let header_slice = self
-            .buf
-            .as_slice()
-            .get(..HPMX_HEADER_LEN)
-            .ok_or_else(|| SidecarError::Framing("header slice invalid".to_owned()))?;
-        let header_buf: [u8; HPMX_HEADER_LEN] = header_slice
-            .try_into()
-            .map_err(|_| SidecarError::Framing("header array conversion failed".to_owned()))?;
-        let header = HpmxHeader::decode(&header_buf)?;
+        let (header, payload_len, frame_len) = self.decode_header_at_cursor()?;
 
-        let payload_len = usize::try_from(header.payload_len)
-            .map_err(|_| SidecarError::Framing("payload_len overflows usize".to_owned()))?;
-        let frame_end = HPMX_HEADER_LEN
-            .checked_add(payload_len)
-            .ok_or_else(|| SidecarError::Framing("frame_end overflows usize".to_owned()))?;
-
-        if self.buf.len() < frame_end {
-            self.buf.resize(frame_end, 0u8);
-        }
-
-        while self.filled < frame_end {
-            let Some(dst) = self.buf.as_mut_slice().get_mut(self.filled..) else {
-                return Err(SidecarError::Framing(
-                    "payload read window exhausted".to_owned(),
-                ));
-            };
-            let n = reader.read(dst).await?;
-            if n == 0 {
-                return Err(SidecarError::Framing(
-                    "truncated HPMX payload: unexpected EOF".to_owned(),
-                ));
+        if self.filled.saturating_sub(self.frame_start) < frame_len {
+            self.compact_unread();
+            if self.buf.len() < frame_len {
+                self.buf.resize(frame_len, 0u8);
             }
-            self.filled = self.filled.saturating_add(n);
+            while self.filled < frame_len {
+                let Some(dst) = self.buf.as_mut_slice().get_mut(self.filled..) else {
+                    return Err(SidecarError::Framing(
+                        "payload read window exhausted".to_owned(),
+                    ));
+                };
+                let n = reader.read(dst).await?;
+                if n == 0 {
+                    return Err(SidecarError::Framing(
+                        "truncated HPMX payload: unexpected EOF".to_owned(),
+                    ));
+                }
+                self.filled = self.filled.saturating_add(n);
+            }
         }
 
-        self.consumed = frame_end;
+        self.commit_unverified_payload(payload_len, frame_len)?;
         Ok(header)
     }
 
@@ -522,8 +611,7 @@ impl HpmxFrameReader {
     pub fn verify_current_crc(&mut self, header: HpmxHeader) -> Result<(), SidecarError> {
         let actual_crc = crc32c(self.current_payload());
         if actual_crc != header.crc32c {
-            self.filled = 0;
-            self.consumed = 0;
+            self.reset_cursors();
             return Err(SidecarError::Framing(format!(
                 "CRC32C mismatch: header=0x{:08x}, computed=0x{:08x}",
                 header.crc32c, actual_crc
@@ -886,6 +974,90 @@ impl SidecarErrorResponse {
     }
 }
 
+/// Maximum valid discrete byte-vocabulary token (`BYTE_VOCAB_SIZE - 1 = 257`).
+///
+/// For every `tok: u16`, `tok.saturating_sub(MAX_VALID_VOCAB_TOKEN) != 0` iff
+/// `tok >= BYTE_VOCAB_SIZE`. Folding via bitwise OR removes early-exit branches from the
+/// hot validation loop so LLVM auto-vectorizes across archived little-endian `u16` slices.
+const MAX_VALID_VOCAB_TOKEN: u16 = BYTE_VOCAB_SIZE.saturating_sub(1);
+
+#[inline]
+fn vocab_oob_acc_archived(tokens: &[rkyv::rend::u16_le]) -> u16 {
+    tokens.iter().fold(0u16, |acc, tok| {
+        acc | tok.to_native().saturating_sub(MAX_VALID_VOCAB_TOKEN)
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn archived_tier_a_vocab_oob_error(archived: &ArchivedTierAInferenceRequest) -> SidecarError {
+    for &tok in &archived.calldata_tokens {
+        let v = tok.to_native();
+        if v >= BYTE_VOCAB_SIZE {
+            return SidecarError::Protocol(format!(
+                "TierA calldata token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+            ));
+        }
+    }
+    for &tok in &archived.target_code_tokens {
+        let v = tok.to_native();
+        if v >= BYTE_VOCAB_SIZE {
+            return SidecarError::Protocol(format!(
+                "TierA target_code token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+            ));
+        }
+    }
+    SidecarError::Protocol(format!(
+        "TierA token out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn archived_tier_b_vocab_oob_error(archived: &ArchivedTierBInferenceRequest) -> SidecarError {
+    for frame in &archived.frame_calldata_tokens {
+        for &tok in frame {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return SidecarError::Protocol(format!(
+                    "TierB frame calldata token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
+        }
+    }
+    SidecarError::Protocol(format!(
+        "TierB frame calldata token out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn archived_tier_a_batch_vocab_oob_error(
+    archived: &ArchivedTierABatchInferenceRequest,
+) -> SidecarError {
+    for (item_idx, item) in archived.requests.iter().enumerate() {
+        for &tok in &item.calldata_tokens {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return SidecarError::Protocol(format!(
+                    "TierABatch[{item_idx}] calldata token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
+        }
+        for &tok in &item.target_code_tokens {
+            let v = tok.to_native();
+            if v >= BYTE_VOCAB_SIZE {
+                return SidecarError::Protocol(format!(
+                    "TierABatch[{item_idx}] target_code token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+                ));
+            }
+        }
+    }
+    SidecarError::Protocol(format!(
+        "TierABatch token out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
+    ))
+}
+
 /// Validates and accesses an archived [`TierAInferenceRequest`] zero-copy (`bytecheck`) from a
 /// 16-byte-aligned payload slice.
 ///
@@ -899,21 +1071,11 @@ pub fn access_tier_a_request_slice(
     let archived = rkyv::access::<ArchivedTierAInferenceRequest, RkyvError>(payload)
         .map_err(|err| SidecarError::Bytecheck(format!("TierA bytecheck failed: {err}")))?;
 
-    for &tok in &archived.calldata_tokens {
-        let v = tok.to_native();
-        if v >= BYTE_VOCAB_SIZE {
-            return Err(SidecarError::Protocol(format!(
-                "TierA calldata token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
-            )));
-        }
-    }
-    for &tok in &archived.target_code_tokens {
-        let v = tok.to_native();
-        if v >= BYTE_VOCAB_SIZE {
-            return Err(SidecarError::Protocol(format!(
-                "TierA target_code token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
-            )));
-        }
+    if (vocab_oob_acc_archived(&archived.calldata_tokens)
+        | vocab_oob_acc_archived(&archived.target_code_tokens))
+        != 0
+    {
+        return Err(archived_tier_a_vocab_oob_error(archived));
     }
     Ok(archived)
 }
@@ -943,15 +1105,8 @@ pub fn access_tier_b_request_slice(
     let archived = rkyv::access::<ArchivedTierBInferenceRequest, RkyvError>(payload)
         .map_err(|err| SidecarError::Bytecheck(format!("TierB bytecheck failed: {err}")))?;
 
-    for frame in &archived.frame_calldata_tokens {
-        for &tok in frame {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return Err(SidecarError::Protocol(format!(
-                    "TierB frame calldata token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
-                )));
-            }
-        }
+    if vocab_oob_acc_archived(archived.frame_calldata_tokens.as_flattened()) != 0 {
+        return Err(archived_tier_b_vocab_oob_error(archived));
     }
     Ok(archived)
 }
@@ -1031,23 +1186,12 @@ pub fn access_tier_a_batch_request_slice(
             "TierABatch length {batch_len} outside permitted range 1..={MAX_TIER_A_BATCH_SIZE}"
         )));
     }
-    for (item_idx, item) in archived.requests.iter().enumerate() {
-        for &tok in &item.calldata_tokens {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return Err(SidecarError::Protocol(format!(
-                    "TierABatch[{item_idx}] calldata token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
-                )));
-            }
-        }
-        for &tok in &item.target_code_tokens {
-            let v = tok.to_native();
-            if v >= BYTE_VOCAB_SIZE {
-                return Err(SidecarError::Protocol(format!(
-                    "TierABatch[{item_idx}] target_code token {v} out of vocabulary range 0..{BYTE_VOCAB_SIZE}"
-                )));
-            }
-        }
+    let oob = archived.requests.iter().fold(0u16, |acc, item| {
+        acc | vocab_oob_acc_archived(&item.calldata_tokens)
+            | vocab_oob_acc_archived(&item.target_code_tokens)
+    });
+    if oob != 0 {
+        return Err(archived_tier_a_batch_vocab_oob_error(archived));
     }
     Ok(archived)
 }
@@ -1329,5 +1473,410 @@ mod tests {
             HpmxHeader::decode(&oversized),
             Err(SidecarError::Framing(_))
         ));
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl AsyncRead for ChunkedReader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let Some(rem) = self.data.get(self.pos..) else {
+                return std::task::Poll::Ready(Ok(()));
+            };
+            if rem.is_empty() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let n = rem.len().min(self.chunk_size).min(buf.remaining());
+            if let Some(chunk) = rem.get(..n) {
+                buf.put_slice(chunk);
+                self.pos = self.pos.saturating_add(n);
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_reader_sliding_cursor_preserves_alignment_across_mixed_and_trickle_chunks()
+    -> Result<(), SidecarError> {
+        let sizes = [
+            1usize,
+            7,
+            8,
+            15,
+            16,
+            17,
+            31,
+            32,
+            60,
+            64,
+            88,
+            96,
+            127,
+            512,
+            TIER_A_ARCHIVED_LEN,
+            60,
+            8,
+            13,
+        ];
+        let mut wire = Vec::new();
+        let mut wbuf = Vec::new();
+        let mut expected_payloads = Vec::with_capacity(sizes.len().saturating_mul(3));
+        for round in 0usize..3 {
+            for (idx, &len) in sizes.iter().enumerate() {
+                let payload: Vec<u8> = (0..len)
+                    .map(|j| {
+                        u8::try_from(
+                            round
+                                .wrapping_mul(53)
+                                .wrapping_add(idx.wrapping_mul(29))
+                                .wrapping_add(j.wrapping_mul(11))
+                                & 0xFF,
+                        )
+                        .unwrap_or(0)
+                    })
+                    .collect();
+                let lane = u8::try_from(idx % 4).unwrap_or(0);
+                write_hpmx_frame_with_buf(&mut wire, &mut wbuf, lane, HPMX_FLAG_REQUEST, &payload)
+                    .await?;
+                expected_payloads.push((lane, payload));
+            }
+        }
+
+        for (window, chunk_size) in [
+            (0usize, 1usize),
+            (64, 7),
+            (256, 15),
+            (4_096, 17),
+            (18_704, 53),
+            (64 * 1024, 64 * 1024),
+        ] {
+            let mut reader = if window == 0 {
+                HpmxFrameReader::empty()
+            } else {
+                HpmxFrameReader::with_read_window(window)
+            };
+            let mut src = ChunkedReader {
+                data: wire.as_slice(),
+                pos: 0,
+                chunk_size,
+            };
+            for (expected_lane, expected) in &expected_payloads {
+                let hdr = reader.read_next(&mut src).await?;
+                assert_eq!(hdr.lane_id, *expected_lane);
+                let payload = reader.current_payload();
+                assert_eq!(
+                    payload.as_ptr().align_offset(16),
+                    0,
+                    "payload must remain 16-byte aligned (window={window}, chunk={chunk_size})"
+                );
+                assert_eq!(payload, expected.as_slice());
+            }
+            assert!(matches!(
+                reader.read_next(&mut src).await,
+                Err(SidecarError::PeerClosed)
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frame_reader_split_unverified_and_crc_error_clears_scratch_state()
+    -> Result<(), SidecarError> {
+        // Build 3 unaligned frames so frame 1 (offset 0) leaves frames 2 & 3 buffered,
+        // placing frame 2 at an unaligned cursor (`frame_start == 16 + 7 == 23`) with
+        // trailing bytes > payload_len (forcing the `aligned_scratch` path).
+        let p1 = b"1234567";
+        let p2 = b"abcdefg";
+        let p3 = vec![0xCCu8; 64];
+        let mut wire = Vec::new();
+        let mut wbuf = Vec::new();
+        write_hpmx_frame_with_buf(
+            &mut wire,
+            &mut wbuf,
+            ONNX_LANE_HEALTH,
+            HPMX_FLAG_REQUEST,
+            p1,
+        )
+        .await?;
+        write_hpmx_frame_with_buf(
+            &mut wire,
+            &mut wbuf,
+            ONNX_LANE_HEALTH,
+            HPMX_FLAG_REQUEST,
+            p2,
+        )
+        .await?;
+        write_hpmx_frame_with_buf(
+            &mut wire,
+            &mut wbuf,
+            ONNX_LANE_TIER_A,
+            HPMX_FLAG_REQUEST,
+            &p3,
+        )
+        .await?;
+
+        // Corrupt a payload byte inside frame 2 (the unaligned scratch-backed frame).
+        let frame2_payload_offset = HPMX_HEADER_LEN + p1.len() + HPMX_HEADER_LEN;
+        let mut corrupted = wire.clone();
+        if let Some(b) = corrupted.get_mut(frame2_payload_offset) {
+            *b ^= 0xFF;
+        }
+
+        let mut reader = HpmxFrameReader::with_read_window(4_096);
+        let mut src = corrupted.as_slice();
+        let h1 = reader.read_next_unverified(&mut src).await?;
+        reader.verify_current_crc(h1)?;
+        assert_eq!(reader.current_payload(), p1);
+
+        let h2 = reader.read_next_unverified(&mut src).await?;
+        assert!(reader.payload_in_scratch, "expected scratch alignment path");
+        assert_eq!(reader.current_payload().as_ptr().align_offset(16), 0);
+        assert!(matches!(
+            reader.verify_current_crc(h2),
+            Err(SidecarError::Framing(_))
+        ));
+        assert_eq!(
+            reader.current_payload(),
+            b"",
+            "CRC mismatch must clear aligned_scratch and cursor state"
+        );
+
+        // Truncated header & truncated payload after a valid pipelined frame fail closed cleanly.
+        let mut trunc_header = Vec::new();
+        write_hpmx_frame_with_buf(
+            &mut trunc_header,
+            &mut wbuf,
+            ONNX_LANE_HEALTH,
+            HPMX_FLAG_REQUEST,
+            p1,
+        )
+        .await?;
+        trunc_header.extend_from_slice(&HPMX_MAGIC);
+        let mut header_eof_src = trunc_header.as_slice();
+        let mut header_eof_reader = HpmxFrameReader::with_read_window(4_096);
+        let ok_hdr = header_eof_reader.read_next(&mut header_eof_src).await?;
+        assert_eq!(ok_hdr.lane_id, ONNX_LANE_HEALTH);
+        assert!(matches!(
+            header_eof_reader.read_next(&mut header_eof_src).await,
+            Err(SidecarError::Framing(_))
+        ));
+        assert_eq!(header_eof_reader.current_payload(), b"");
+
+        let mut trunc_payload = wire;
+        trunc_payload.truncate(trunc_payload.len().saturating_sub(10));
+        let mut payload_eof_src = trunc_payload.as_slice();
+        let mut payload_eof_reader = HpmxFrameReader::with_read_window(4_096);
+        let _ = payload_eof_reader.read_next(&mut payload_eof_src).await?;
+        let _ = payload_eof_reader.read_next(&mut payload_eof_src).await?;
+        assert!(matches!(
+            payload_eof_reader.read_next(&mut payload_eof_src).await,
+            Err(SidecarError::Framing(_))
+        ));
+        assert_eq!(payload_eof_reader.current_payload(), b"");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frame_reader_live_uds_pipelined_onnx_verdicts_zero_copy() -> Result<(), SidecarError> {
+        let count = 256usize;
+        let mut wire = Vec::with_capacity(count.saturating_mul(HPMX_HEADER_LEN + 60));
+        let mut wbuf = Vec::with_capacity(128);
+        for idx in 0..count {
+            let v = OnnxVerdict {
+                class_probs_bps: [9_500, 500, 0, 0, 0, 0, 0, 0],
+                uncertainty_bps: u16::try_from(idx % 500).unwrap_or(0),
+                top_frame_indices: [0, 1, 2, 3],
+                model_sha256: [u8::try_from(idx & 0xFF).unwrap_or(0); 32],
+                inference_us: u32::try_from(idx).unwrap_or(0).saturating_add(10),
+            };
+            let bytes = v.to_rkyv_bytes()?;
+            write_hpmx_frame_with_buf(
+                &mut wire,
+                &mut wbuf,
+                ONNX_LANE_TIER_A,
+                HPMX_FLAG_RESPONSE,
+                bytes.as_slice(),
+            )
+            .await?;
+        }
+
+        let (mut tx, mut rx) = tokio::net::UnixStream::pair()?;
+        let writer = tokio::spawn(async move {
+            tx.write_all(&wire).await?;
+            tx.shutdown().await
+        });
+
+        let mut reader = HpmxFrameReader::with_read_window(64 * 1024);
+        for idx in 0..count {
+            let hdr = reader.read_next(&mut rx).await?;
+            assert_eq!(hdr.lane_id, ONNX_LANE_TIER_A);
+            let payload = reader.current_payload();
+            assert_eq!(payload.as_ptr().align_offset(16), 0);
+            let verdict = decode_verdict_slice(payload)?;
+            assert_eq!(
+                verdict.inference_us,
+                u32::try_from(idx).unwrap_or(0).saturating_add(10)
+            );
+            assert_eq!(
+                verdict.model_sha256,
+                [u8::try_from(idx & 0xFF).unwrap_or(0); 32]
+            );
+        }
+        assert!(matches!(
+            reader.read_next(&mut rx).await,
+            Err(SidecarError::PeerClosed)
+        ));
+        if let Ok(io_res) = writer.await {
+            io_res?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vectorized_vocab_validation_matches_boundaries_and_first_offender_order()
+    -> Result<(), SidecarError> {
+        // Tier A: boundary 257 accepted across every slot; 258 and u16::MAX rejected with
+        // verbatim first-offender precedence (`calldata_tokens` before `target_code_tokens`).
+        let mut tier_a = TierAInferenceRequest::boxed_empty();
+        tier_a.calldata_tokens.fill(BYTE_VOCAB_TRUNC_SEP);
+        tier_a.target_code_tokens.fill(BYTE_VOCAB_TRUNC_SEP);
+        let valid_tier_a = tier_a.to_rkyv_bytes()?;
+        assert!(access_tier_a_request(&valid_tier_a).is_ok());
+
+        tier_a.target_code_tokens[TIER_A_CODE_LEN - 1] = BYTE_VOCAB_SIZE;
+        let bad_target_bytes = tier_a.to_rkyv_bytes()?;
+        let err = access_tier_a_request(&bad_target_bytes)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some(
+                "[E9120] ONNX sidecar protocol error: TierA target_code token 258 out of vocabulary range 0..258"
+            )
+        );
+
+        // Adding an earlier calldata error must take precedence over target_code.
+        tier_a.calldata_tokens[TIER_A_CALLDATA_LEN - 1] = u16::MAX;
+        let bad_both_bytes = tier_a.to_rkyv_bytes()?;
+        let err = access_tier_a_request(&bad_both_bytes)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some(
+                "[E9120] ONNX sidecar protocol error: TierA calldata token 65535 out of vocabulary range 0..258"
+            )
+        );
+
+        // Tier B: boundary 257 accepted; earliest offending frame/slot wins.
+        let mut tier_b = TierBInferenceRequest::boxed_empty();
+        for frame in &mut tier_b.frame_calldata_tokens {
+            frame.fill(BYTE_VOCAB_TRUNC_SEP);
+        }
+        let valid_tier_b = tier_b.to_rkyv_bytes()?;
+        assert!(access_tier_b_request(&valid_tier_b).is_ok());
+
+        tier_b.frame_calldata_tokens[TIER_B_MAX_FRAMES - 1][TIER_B_FRAME_CALLDATA_LEN - 1] = 300;
+        tier_b.frame_calldata_tokens[7][12] = BYTE_VOCAB_SIZE;
+        let invalid_tier_b = tier_b.to_rkyv_bytes()?;
+        let err = access_tier_b_request(&invalid_tier_b)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some(
+                "[E9120] ONNX sidecar protocol error: TierB frame calldata token 258 out of vocabulary range 0..258"
+            )
+        );
+
+        // Tier A batch: boundary 257 accepted; first offending (item_idx, field) reported verbatim.
+        let mut item0 = *TierAInferenceRequest::boxed_empty();
+        item0.calldata_tokens.fill(BYTE_VOCAB_TRUNC_SEP);
+        item0.target_code_tokens.fill(BYTE_VOCAB_TRUNC_SEP);
+        let mut item1 = item0.clone();
+        let mut item2 = item0.clone();
+        let ok_batch = TierABatchInferenceRequest {
+            requests: vec![item0.clone(), item1.clone(), item2.clone()],
+        };
+        let ok_batch_bytes = ok_batch.to_rkyv_bytes()?;
+        assert!(access_tier_a_batch_request(&ok_batch_bytes).is_ok());
+
+        item1.target_code_tokens[TIER_A_CODE_LEN - 1] = 259;
+        item2.calldata_tokens[0] = 500;
+        let bad_batch = TierABatchInferenceRequest {
+            requests: vec![item0, item1, item2],
+        };
+        let bad_batch_bytes = bad_batch.to_rkyv_bytes()?;
+        let err = access_tier_a_batch_request(&bad_batch_bytes)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some(
+                "[E9120] ONNX sidecar protocol error: TierABatch[1] target_code token 259 out of vocabulary range 0..258"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dual_window_encode_into_exact_parity_across_dirty_buffers_and_edges() {
+        fn reference(raw: &[u8], head_len: usize, dst: &mut [u16]) {
+            dst.fill(BYTE_VOCAB_PAD);
+            let total_len = dst.len();
+            if raw.len() <= total_len {
+                for (slot, &byte) in dst.iter_mut().zip(raw.iter()) {
+                    *slot = u16::from(byte);
+                }
+                return;
+            }
+            let clamped_head = head_len.min(total_len.saturating_sub(1));
+            let tail_len = total_len.saturating_sub(clamped_head.saturating_add(1));
+            for (slot, &byte) in dst.iter_mut().take(clamped_head).zip(raw.iter()) {
+                *slot = u16::from(byte);
+            }
+            if let Some(sep) = dst.get_mut(clamped_head) {
+                *sep = BYTE_VOCAB_TRUNC_SEP;
+            }
+            if tail_len > 0 {
+                let tail_start = raw.len().saturating_sub(tail_len);
+                if let Some(raw_tail) = raw.get(tail_start..) {
+                    for (slot, &byte) in dst
+                        .iter_mut()
+                        .skip(clamped_head.saturating_add(1))
+                        .zip(raw_tail.iter())
+                    {
+                        *slot = u16::from(byte);
+                    }
+                }
+            }
+        }
+
+        for dst_len in [0usize, 1, 2, 3, 16, 64] {
+            for head_len in [0usize, 1, 5, 10, 64, 100] {
+                for raw_len in [0usize, 1, 2, 3, 15, 16, 17, 63, 64, 65, 128] {
+                    let raw: Vec<u8> = (0..raw_len)
+                        .map(|i| {
+                            u8::try_from(i.wrapping_mul(37).wrapping_add(11) & 0xFF).unwrap_or(0)
+                        })
+                        .collect();
+                    let mut actual = vec![0xBEEFu16; dst_len];
+                    let mut expected = vec![0xCAFEu16; dst_len];
+                    dual_window_encode_into(&raw, head_len, &mut actual);
+                    reference(&raw, head_len, &mut expected);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for dst_len={dst_len}, head_len={head_len}, raw_len={raw_len}"
+                    );
+                }
+            }
+        }
     }
 }

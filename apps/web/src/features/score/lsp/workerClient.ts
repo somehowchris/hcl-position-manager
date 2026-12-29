@@ -3,29 +3,41 @@
  *
  * - 100% SSR & Storybook safe (checks `typeof window` and `typeof Worker`).
  * - Monotonic `docVersion` coalescing discards stale `analyze` responses.
+ * - Cursor-only `DOC_CACHE` fast path sends ~60 B scalar cursor queries and reuses cached
+ *   `graph` / `diagnostics` object references (zero multi-MiB `postMessage` structured clone
+ *   and zero downstream React graph re-renders on caret moves).
  * - Clean silent degradation to pure-TS `fallbackAnalyzer.ts` when Worker or WASM fails
  *   (zero `console.*` errors, zero unsolicited backend HTTP calls).
  */
 
 import type { ProtocolModuleEntry } from "@/lib/api/types";
-import {
-  analyzeFallback,
-  completeFallback,
-  definitionFallback,
-  hoverFallback,
-} from "./fallbackAnalyzer";
 import type {
+  HclAnalyzeIncrementalFullResponse,
   HclAnalyzeRequest,
   HclAnalyzeResponse,
   HclCompletionsResponse,
   HclCursorRequest,
   HclDefinitionResponse,
   HclHoverResponse,
+  HclWorkerAnalyzeWireResponse,
+  HclWorkerCursorRequest,
+  HclWorkerCursorWireResponse,
   InitCatalogResponse,
+  LiveGraphDto,
   LspEngineMode,
   LspWorkerRequestType,
   LspWorkerResponse,
 } from "./types";
+
+type FallbackAnalyzerModule = typeof import("./fallbackAnalyzer");
+let fallbackModulePromise: Promise<FallbackAnalyzerModule> | null = null;
+
+function loadFallbackAnalyzer(): Promise<FallbackAnalyzerModule> {
+  if (!fallbackModulePromise) {
+    fallbackModulePromise = import("./fallbackAnalyzer");
+  }
+  return fallbackModulePromise;
+}
 
 interface PendingRequest {
   readonly resolve: (value: unknown) => void;
@@ -37,6 +49,76 @@ const WORKER_SCRIPT_URL = "/wasm/hcl-worker.js";
 const INIT_TIMEOUT_MS = 8_000;
 const RPC_TIMEOUT_MS = 5_000;
 
+function canonicalBindingsKey(bindings?: Readonly<Record<string, string>>): string {
+  if (!bindings) return "";
+  const keys = Object.keys(bindings);
+  if (keys.length === 0) return "";
+  keys.sort();
+  return JSON.stringify(keys.map((k) => [k, bindings[k] ?? ""]));
+}
+
+function isDeltaHit(
+  res: HclWorkerAnalyzeWireResponse | HclWorkerCursorWireResponse,
+): res is {
+  readonly unchanged: true;
+  readonly version: number;
+  readonly doc_version: number;
+  readonly active_node_id: string | null;
+} {
+  return "unchanged" in res && res.unchanged === true;
+}
+
+// The worker sends plain JSON with bounded nesting. Compare all fields, including
+// source spans and diagnostic markers that can change without changing the plan ID.
+function sameGraphValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameGraphValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  let count = 0;
+  for (const key in left) {
+    if (!Object.hasOwn(left, key)) continue;
+    if (!Object.hasOwn(right, key) || !sameGraphValue(left[key], right[key])) return false;
+    count += 1;
+  }
+  return count === Object.keys(right).length;
+}
+
+function normalizeFullAnalyzeResponse(
+  wire: HclAnalyzeIncrementalFullResponse,
+  previousGraph?: LiveGraphDto,
+): HclAnalyzeResponse {
+  const graph = wire.graph;
+  const reuseGraph =
+    previousGraph &&
+    previousGraph.mode === graph.mode &&
+    previousGraph.plan_id === graph.plan_id &&
+    previousGraph.nodes.length === graph.nodes.length &&
+    previousGraph.edges.length === graph.edges.length &&
+    // Late insertions can shift only the final declaration without changing the plan.
+    previousGraph.nodes.at(-1)?.span?.end_utf16 === graph.nodes.at(-1)?.span?.end_utf16 &&
+    sameGraphValue(previousGraph, graph);
+  return {
+    schema_version: wire.schema_version,
+    version: wire.version,
+    ok: wire.ok,
+    program_id: wire.program_id,
+    schema_generation: wire.schema_generation,
+    diagnostics: wire.diagnostics,
+    graph: reuseGraph ? previousGraph : graph,
+    active_node_id: wire.active_node_id,
+  };
+}
+
 export class HclLspWorkerClient {
   private worker: Worker | null = null;
   private mode: LspEngineMode = "initializing";
@@ -46,6 +128,11 @@ export class HclLspWorkerClient {
   private disposed = false;
   private catalogModules: readonly ProtocolModuleEntry[] = [];
   private initMeta: InitCatalogResponse | null = null;
+  private lastAnalyzeSource: string | null = null;
+  private lastAnalyzePath: string | undefined = undefined;
+  private lastAnalyzeBindingsKey = "";
+  private lastDocVersion = 0;
+  private lastFullResponse: HclAnalyzeResponse | null = null;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly modeListeners = new Set<(mode: LspEngineMode) => void>();
 
@@ -68,6 +155,14 @@ export class HclLspWorkerClient {
     };
   }
 
+  private clearAnalyzeCache(): void {
+    this.lastAnalyzeSource = null;
+    this.lastAnalyzePath = undefined;
+    this.lastAnalyzeBindingsKey = "";
+    this.lastDocVersion = 0;
+    this.lastFullResponse = null;
+  }
+
   private setMode(next: LspEngineMode): void {
     if (this.mode === next) return;
     this.mode = next;
@@ -77,6 +172,7 @@ export class HclLspWorkerClient {
   }
 
   private failToFallback(reason: string): void {
+    this.clearAnalyzeCache();
     if (this.worker) {
       try {
         this.worker.terminate();
@@ -179,6 +275,30 @@ export class HclLspWorkerClient {
     return this.initPromise;
   }
 
+  private applyCursorDelta(
+    version: number,
+    activeNodeId: string | null,
+  ): HclAnalyzeResponse | null {
+    const cached = this.lastFullResponse;
+    if (!cached) return null;
+    if (cached.version === version && cached.active_node_id === activeNodeId) {
+      return cached;
+    }
+    // Preserve cached `graph` and `diagnostics` object identity so React skips graph re-layout.
+    const merged: HclAnalyzeResponse = {
+      schema_version: cached.schema_version,
+      version,
+      ok: cached.ok,
+      program_id: cached.program_id,
+      schema_generation: cached.schema_generation,
+      diagnostics: cached.diagnostics,
+      graph: cached.graph,
+      active_node_id: activeNodeId,
+    };
+    this.lastFullResponse = merged;
+    return merged;
+  }
+
   public async analyze(req: HclAnalyzeRequest): Promise<HclAnalyzeResponse | null> {
     if (req.version < this.latestAnalyzeVersion) {
       return null;
@@ -192,16 +312,89 @@ export class HclLspWorkerClient {
 
     if (activeMode === "wasm") {
       try {
-        const res = await this.sendRaw<HclAnalyzeResponse>("analyze", req, RPC_TIMEOUT_MS);
+        const bindingsKey = canonicalBindingsKey(req.input_bindings);
+        const matchesCachedDoc =
+          this.lastFullResponse !== null &&
+          this.lastDocVersion > 0 &&
+          req.source === this.lastAnalyzeSource &&
+          req.path === this.lastAnalyzePath &&
+          bindingsKey === this.lastAnalyzeBindingsKey;
+
+        // Cursor-only fast path: send scalar doc_version + cursor_utf16 (~60 B, zero source copy).
+        if (matchesCachedDoc) {
+          const cursorReq: HclWorkerCursorRequest = {
+            doc_version: this.lastDocVersion,
+            version: req.version,
+            cursor_utf16: req.cursor_utf16,
+          };
+          const delta = await this.sendRaw<HclWorkerCursorWireResponse>(
+            "cursor",
+            cursorReq,
+            RPC_TIMEOUT_MS,
+          );
+          if (this.disposed || req.version < this.latestAnalyzeVersion) {
+            return null;
+          }
+          if (isDeltaHit(delta) && delta.doc_version === this.lastDocVersion) {
+            const merged = this.applyCursorDelta(delta.version, delta.active_node_id);
+            if (merged) return merged;
+          }
+          // Worker/WASM cache was invalidated; reset docVersion and re-analyze cleanly below.
+          this.lastDocVersion = 0;
+        }
+
+        const wireRes = await this.sendRaw<HclWorkerAnalyzeWireResponse>(
+          "analyze",
+          { ...req, client_doc_version: this.lastDocVersion },
+          RPC_TIMEOUT_MS,
+        );
         if (this.disposed || req.version < this.latestAnalyzeVersion) {
           return null;
         }
-        return res;
+
+        if (isDeltaHit(wireRes)) {
+          if (
+            this.lastFullResponse &&
+            this.lastDocVersion > 0 &&
+            wireRes.doc_version === this.lastDocVersion
+          ) {
+            return this.applyCursorDelta(wireRes.version, wireRes.active_node_id);
+          }
+          // Unexpected delta without matching local full response: request full payload once.
+          this.clearAnalyzeCache();
+          const fullRes = await this.sendRaw<HclWorkerAnalyzeWireResponse>(
+            "analyze",
+            { ...req, client_doc_version: 0 },
+            RPC_TIMEOUT_MS,
+          );
+          if (this.disposed || req.version < this.latestAnalyzeVersion || isDeltaHit(fullRes)) {
+            return null;
+          }
+          const normalized = normalizeFullAnalyzeResponse(fullRes);
+          this.lastAnalyzeSource = req.source;
+          this.lastAnalyzePath = req.path;
+          this.lastAnalyzeBindingsKey = bindingsKey;
+          this.lastDocVersion = typeof fullRes.doc_version === "number" ? fullRes.doc_version : 0;
+          this.lastFullResponse = normalized;
+          return normalized;
+        }
+
+        const normalized = normalizeFullAnalyzeResponse(wireRes, this.lastFullResponse?.graph);
+        this.lastAnalyzeSource = req.source;
+        this.lastAnalyzePath = req.path;
+        this.lastAnalyzeBindingsKey = bindingsKey;
+        this.lastDocVersion = typeof wireRes.doc_version === "number" ? wireRes.doc_version : 0;
+        this.lastFullResponse = normalized;
+        return normalized;
       } catch {
         this.failToFallback("WASM analyze call failed");
       }
     }
 
+    if (this.disposed || req.version < this.latestAnalyzeVersion) {
+      return null;
+    }
+    const { analyzeFallback } = await loadFallbackAnalyzer();
     if (this.disposed || req.version < this.latestAnalyzeVersion) {
       return null;
     }
@@ -217,6 +410,7 @@ export class HclLspWorkerClient {
         this.failToFallback("WASM complete call failed");
       }
     }
+    const { completeFallback } = await loadFallbackAnalyzer();
     return completeFallback(req, this.catalogModules);
   }
 
@@ -229,6 +423,7 @@ export class HclLspWorkerClient {
         this.failToFallback("WASM hover call failed");
       }
     }
+    const { hoverFallback } = await loadFallbackAnalyzer();
     return hoverFallback(req, this.catalogModules);
   }
 
@@ -241,11 +436,13 @@ export class HclLspWorkerClient {
         this.failToFallback("WASM definition call failed");
       }
     }
+    const { definitionFallback } = await loadFallbackAnalyzer();
     return definitionFallback(req);
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.clearAnalyzeCache();
     for (const [, req] of this.pending.entries()) {
       clearTimeout(req.timer);
       req.reject(new Error("LSP client disposed"));

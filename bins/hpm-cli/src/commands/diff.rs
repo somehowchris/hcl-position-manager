@@ -2,8 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr as _;
+use std::task::Poll;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256};
@@ -148,7 +151,10 @@ pub async fn run(
             .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
             .await?;
         let scan_from = header.block_number.saturating_sub(100);
-        let disc_req = WalletDiscoveryRequest::new(chain, owner, scan_from, header.block_number);
+        let mut disc_req =
+            WalletDiscoveryRequest::new(chain, owner, scan_from, header.block_number);
+        // Share the pin with fallback balance reads. Discovery still checks it after scanning logs.
+        disc_req.snapshot_header = Some(header);
         let disc =
             discover_wallet_positions(erpc.as_ref(), regs.contracts.as_ref(), None, &disc_req)
                 .await?;
@@ -402,6 +408,68 @@ async fn query_erc20_balance_pinned_with_calldata(
 /// Queries ERC-20 `balanceOf(owner)` for all distinct `tokens` at the pinned EIP-1898 `header`
 /// in a single `Multicall3.aggregate3` RPC pass, falling back to individual `eth_call_pinned`
 /// queries only if Multicall3 is unavailable on the target chain/fork.
+/// Maximum concurrent fallback ERC-20 `balanceOf` RPCs polled simultaneously when Multicall3 is
+/// unavailable or fails.
+const MAX_CONCURRENT_BALANCE_FALLBACKS: usize = 16;
+
+async fn join_all_bounded<F, T>(
+    max_concurrency: usize,
+    futures: impl IntoIterator<Item = F>,
+) -> Vec<T>
+where
+    F: Future<Output = T>,
+{
+    let limit = max_concurrency.max(1);
+    let mut queued = futures.into_iter().enumerate();
+    let (lower_hint, _) = queued.size_hint();
+    let mut active: Vec<(usize, Pin<Box<F>>)> = Vec::with_capacity(limit.min(lower_hint.max(1)));
+    let mut results: Vec<Option<T>> = Vec::with_capacity(lower_hint);
+
+    while active.len() < limit {
+        let Some((idx, fut)) = queued.next() else {
+            break;
+        };
+        if results.len() <= idx {
+            results.resize_with(idx.saturating_add(1), || None);
+        }
+        active.push((idx, Box::pin(fut)));
+    }
+
+    poll_fn(|cx| {
+        let mut cursor = 0;
+        while cursor < active.len() {
+            let poll_res = match active.get_mut(cursor) {
+                Some((_, fut)) => fut.as_mut().poll(cx),
+                None => break,
+            };
+            match poll_res {
+                Poll::Pending => {
+                    cursor = cursor.saturating_add(1);
+                }
+                Poll::Ready(value) => {
+                    let (idx, _) = active.swap_remove(cursor);
+                    if let Some(slot) = results.get_mut(idx) {
+                        *slot = Some(value);
+                    }
+                    if let Some((next_idx, next_fut)) = queued.next() {
+                        if results.len() <= next_idx {
+                            results.resize_with(next_idx.saturating_add(1), || None);
+                        }
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+            }
+        }
+        if active.is_empty() {
+            let collected = results.iter_mut().filter_map(Option::take).collect();
+            Poll::Ready(collected)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 pub(crate) async fn query_erc20_balances_pinned_batch(
     erpc: &hpm_rpc::ErpcClient,
     header: &hpm_rpc::SnapshotHeader,
@@ -447,11 +515,21 @@ pub(crate) async fn query_erc20_balances_pinned_batch(
         return results;
     }
 
-    // Graceful fallback if the target chain/fork has no Multicall3 deployment or aggregate3 fails.
-    for &token in &unique_tokens {
-        let bal =
-            query_erc20_balance_pinned_with_calldata(erpc, header, token, Bytes::clone(&calldata))
-                .await;
+    // Graceful bounded-concurrency fallback if the target chain/fork has no Multicall3 deployment
+    // or aggregate3 fails.
+    let fetched = join_all_bounded(
+        MAX_CONCURRENT_BALANCE_FALLBACKS,
+        unique_tokens.iter().map(|&token| {
+            let calldata = Bytes::clone(&calldata);
+            async move {
+                let bal =
+                    query_erc20_balance_pinned_with_calldata(erpc, header, token, calldata).await;
+                (token, bal)
+            }
+        }),
+    )
+    .await;
+    for (token, bal) in fetched {
         let _ = results.insert(token, bal);
     }
     results
@@ -473,9 +551,25 @@ struct IrTargetEvent {
     op: IrTargetOp,
 }
 
+struct AddressBucket {
+    head: usize,
+    // None once this address has events from more than one protocol.
+    only_protocol: Option<ProtocolId>,
+}
+
+// Each head identifies a complete list within one immutable index. Keep the
+// slots distinct: the same event can head different address and protocol lists.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IrTargetHeads<'a> {
+    pool: Option<&'a usize>,
+    receipt: Option<&'a usize>,
+    protocol: Option<&'a usize>,
+    swap: Option<&'a usize>,
+}
+
 struct IrTargetIndex {
     events: Vec<IrTargetEvent>,
-    head_by_addr: std::collections::HashMap<(hpm_domain::Chain, Address), usize>,
+    head_by_addr: std::collections::HashMap<(hpm_domain::Chain, Address), AddressBucket>,
     next_by_addr: Vec<usize>,
     head_by_proto: std::collections::HashMap<(hpm_domain::Chain, ProtocolId), usize>,
     next_by_proto: Vec<usize>,
@@ -494,11 +588,18 @@ impl IrTargetIndex {
     ) {
         let ev_idx = self.events.len();
         self.events.push(IrTargetEvent { amount, op });
-        let prev_addr = self
+        let bucket = self
             .head_by_addr
-            .insert((chain, target), ev_idx)
-            .unwrap_or(NO_NEXT_TARGET_EVENT);
-        self.next_by_addr.push(prev_addr);
+            .entry((chain, target))
+            .or_insert(AddressBucket {
+                head: NO_NEXT_TARGET_EVENT,
+                only_protocol: Some(protocol),
+            });
+        if bucket.only_protocol != Some(protocol) {
+            bucket.only_protocol = None;
+        }
+        self.next_by_addr.push(bucket.head);
+        bucket.head = ev_idx;
         let prev_proto = self
             .head_by_proto
             .insert((chain, protocol), ev_idx)
@@ -633,39 +734,58 @@ impl IrTargetIndex {
         }
     }
 
-    fn evaluate_position(
-        &self,
+    fn evaluate_position<'idx>(
+        &'idx self,
         pos: &hpm_hcl::CompiledPosition,
         receipt_addr: Option<Address>,
         scratch: &mut Vec<usize>,
+        totals: &mut std::collections::HashMap<IrTargetHeads<'idx>, U256>,
     ) -> U256 {
+        // Omit an address only when the selected protocol covers its entire list.
+        let address_head = |addr| {
+            let bucket = self.head_by_addr.get(&(pos.chain, addr))?;
+            if pos.protocol.is_some() && bucket.only_protocol == pos.protocol {
+                return None;
+            }
+            Some(&bucket.head)
+        };
+        let heads = IrTargetHeads {
+            pool: pos.pool_address.and_then(address_head),
+            receipt: receipt_addr
+                .filter(|&addr| pos.pool_address != Some(addr))
+                .and_then(address_head),
+            protocol: pos
+                .protocol
+                .and_then(|p| self.head_by_proto.get(&(pos.chain, p))),
+            swap: self.head_by_swap.get(&(pos.chain, pos.receipt_asset)),
+        };
+        if let Some(&total) = totals.get(&heads) {
+            return total;
+        }
+        let total = self.replay(heads, scratch);
+        // Skip trivial replays and bound the cache by the index size even
+        // when positions request many different combinations of the same lists.
+        if scratch.len() > 1 && totals.len() < self.events.len() {
+            let _ = totals.insert(heads, total);
+        }
+        total
+    }
+
+    fn replay(&self, heads: IrTargetHeads<'_>, scratch: &mut Vec<usize>) -> U256 {
         scratch.clear();
-        let mut buckets: u8 = 0;
-        if let Some(pool_addr) = pos.pool_address {
-            buckets = buckets.saturating_add(Self::collect_bucket(
-                self.head_by_addr.get(&(pos.chain, pool_addr)),
-                &self.next_by_addr,
-                scratch,
-            ));
-        }
-        if let Some(rcpt_addr) = receipt_addr
-            && pos.pool_address != Some(rcpt_addr)
-        {
-            buckets = buckets.saturating_add(Self::collect_bucket(
-                self.head_by_addr.get(&(pos.chain, rcpt_addr)),
-                &self.next_by_addr,
-                scratch,
-            ));
-        }
-        if let Some(proto) = pos.protocol {
-            buckets = buckets.saturating_add(Self::collect_bucket(
-                self.head_by_proto.get(&(pos.chain, proto)),
-                &self.next_by_proto,
-                scratch,
-            ));
-        }
+        let mut buckets = Self::collect_bucket(heads.pool, &self.next_by_addr, scratch);
         buckets = buckets.saturating_add(Self::collect_bucket(
-            self.head_by_swap.get(&(pos.chain, pos.receipt_asset)),
+            heads.receipt,
+            &self.next_by_addr,
+            scratch,
+        ));
+        buckets = buckets.saturating_add(Self::collect_bucket(
+            heads.protocol,
+            &self.next_by_proto,
+            scratch,
+        ));
+        buckets = buckets.saturating_add(Self::collect_bucket(
+            heads.swap,
             &self.next_by_swap,
             scratch,
         ));
@@ -911,6 +1031,8 @@ fn derive_desired_position_targets_linear(program: &CompiledProgram) -> BTreeMap
 
 fn derive_desired_position_targets_indexed(program: &CompiledProgram) -> BTreeMap<String, U256> {
     let ir_index = IrTargetIndex::build(program.ir.graph.nodes());
+    // Only IR replay is shared. Call fallback and inheritance are position-specific.
+    let mut ir_totals = std::collections::HashMap::new();
     let mut call_index: Option<ContractCallIndex> = None;
     let mut scratch: Vec<usize> = Vec::new();
     let mut targets: BTreeMap<String, U256> = BTreeMap::new();
@@ -920,7 +1042,8 @@ fn derive_desired_position_targets_indexed(program: &CompiledProgram) -> BTreeMa
             AssetKind::Native => None,
             AssetKind::Erc20(addr) => Some(addr),
         };
-        let mut net_target = ir_index.evaluate_position(pos, receipt_addr, &mut scratch);
+        let mut net_target =
+            ir_index.evaluate_position(pos, receipt_addr, &mut scratch, &mut ir_totals);
         if net_target.is_zero() && !program.contract_calls.is_empty() {
             let calls_idx =
                 call_index.get_or_insert_with(|| ContractCallIndex::build(&program.contract_calls));
@@ -1713,6 +1836,105 @@ mod tests {
     }
 
     #[test]
+    fn indexed_targets_distinguish_overlapping_lists() -> Result<(), String> {
+        // With 21 addresses the synthetic operations cycle through different
+        // protocols at the same address. Vary one list at a time, then repeat
+        // the combinations in the same index under different position IDs.
+        let mut program = build_synthetic_target_program(21, 320, 0)?;
+        program.positions.clear();
+        let chain = Chain::EthereumMainnet;
+        let a = make_addr(0x10, 0);
+        let b = make_addr(0x10, 3);
+        let swap = make_addr(0x20, 3);
+        let missing = make_addr(0xEE, 1);
+        for _ in 0..2 {
+            for pool in [None, Some(a), Some(b)] {
+                for receipt in [a, b, swap, missing] {
+                    for protocol in [None, Some(hpm_domain::ProtocolId::AaveV3)] {
+                        program.positions.push(make_test_position(
+                            &format!("pos_{}", program.positions.len()),
+                            None,
+                            1,
+                            chain,
+                            protocol,
+                            hpm_domain::AssetId::erc20(chain, receipt),
+                            pool,
+                        )?);
+                    }
+                }
+            }
+        }
+        let expected = super::derive_desired_position_targets_linear(&program);
+        let actual = super::derive_desired_position_targets(&program);
+        if actual != expected {
+            return Err(format!(
+                "overlapping lists: expected={expected:?} actual={actual:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_zero_target_preserves_call_fallback_and_inheritance() -> Result<(), String> {
+        let chain = Chain::Base;
+        let protocol = hpm_domain::ProtocolId::AaveV3;
+        let mut graph = hpm_execution_ir::ActionGraph::new();
+        let amount = push_const_node(&mut graph, chain, U256::from(5u64))?;
+        for idx in 1..=2 {
+            let target = make_addr(0x20, idx);
+            let _ = push_op_node(
+                &mut graph,
+                chain,
+                hpm_execution_ir::IrOp::Withdraw { protocol, target },
+                amount,
+            )?;
+        }
+        let position = |id, parent, idx| {
+            make_test_position(
+                id,
+                parent,
+                1,
+                chain,
+                Some(protocol),
+                hpm_domain::AssetId::erc20(chain, make_addr(0x20, idx)),
+                None,
+            )
+        };
+        let positions = vec![
+            position("first", None, 1)?,
+            position("second", None, 2)?,
+            position("child", Some("second"), 3)?,
+            position("missing", None, 4)?,
+        ];
+        let calls = vec![
+            make_test_call(0, chain, make_addr(0x20, 1), U256::from(7u64), Vec::new()),
+            make_test_call(1, chain, make_addr(0x20, 2), U256::from(9u64), Vec::new()),
+        ];
+        let program = make_test_program(graph, positions, calls);
+        // The two distinct receipt addresses are covered by the same protocol.
+        let index = super::IrTargetIndex::build(program.ir.graph.nodes());
+        let mut totals = std::collections::HashMap::new();
+        let mut scratch = Vec::new();
+        for pos in &program.positions {
+            let hpm_domain::AssetKind::Erc20(addr) = pos.receipt_asset.kind else {
+                return Err(String::from("expected an ERC-20 receipt"));
+            };
+            let _ = index.evaluate_position(pos, Some(addr), &mut scratch, &mut totals);
+        }
+        if totals.len() != 1 || totals.values().next() != Some(&U256::ZERO) {
+            return Err(String::from("expected one shared zero protocol total"));
+        }
+        let targets = super::derive_desired_position_targets_indexed(&program);
+        let expected = super::derive_desired_position_targets_linear(&program);
+        if targets != expected {
+            return Err(format!(
+                "zero fallback: expected={expected:?} actual={targets:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn derive_desired_position_targets_preserves_order_dedup_and_parent_inheritance()
     -> Result<(), String> {
         let chain = Chain::EthereumMainnet;
@@ -1909,6 +2131,40 @@ mod tests {
             if indexed.get(key).copied() != Some(want) {
                 return Err(format!("expected {key}={want}, got {:?}", indexed.get(key)));
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn join_all_bounded_enforces_concurrency_cap_and_preserves_order() -> Result<(), String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let out = super::join_all_bounded(
+            5,
+            (0..20usize).map(|idx| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(if idx % 3 == 0 { 5 } else { 1 }))
+                        .await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    idx.saturating_mul(3)
+                }
+            }),
+        )
+        .await;
+        let expected: Vec<usize> = (0..20usize).map(|idx| idx.saturating_mul(3)).collect();
+        if out != expected {
+            return Err(format!("order mismatch: got {out:?}"));
+        }
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        if !(2..=5).contains(&peak) {
+            return Err(format!("expected peak concurrency in 2..=5, got {peak}"));
         }
         Ok(())
     }

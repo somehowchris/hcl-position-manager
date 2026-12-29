@@ -168,18 +168,20 @@ export function buildLineStarts(source: string): number[] {
   return starts;
 }
 
+// Match the string scanner even for fractional, non-finite or missing wire values.
+function diagnosticLineNumber(line: number, lines: number): number {
+  const target = Math.ceil(line);
+  return Number.isNaN(target) ? 1 : Math.max(1, Math.min(target, lines));
+}
+
 export function lineColFromStarts(
   source: string,
   lineStarts: readonly number[],
   line: number,
   col: number,
 ): number {
-  const targetLine = Math.max(1, line);
   const targetCol = Math.max(1, col);
-  const lastIdx = Math.max(0, lineStarts.length - 1);
-  const lineIndex = Number.isNaN(targetLine)
-    ? 0
-    : Math.min(Math.ceil(targetLine) - 1, lastIdx);
+  const lineIndex = diagnosticLineNumber(line, lineStarts.length) - 1;
   const lineStart = lineStarts[lineIndex] ?? 0;
   const nextLineStart = lineStarts[lineIndex + 1];
   let lineEnd = source.length;
@@ -191,17 +193,19 @@ export function lineColFromStarts(
 }
 
 export function toCmDiagnostics(
-  docText: string,
+  doc: string | CmDocLike,
   liveDiags: readonly IntelDiagnosticDto[],
   serverDiags: readonly HclDiagnosticItem[],
 ): CmDiagnostic[] {
-  const docLength = docText.length;
+  const docLength = doc.length;
   const result: CmDiagnostic[] = [];
   const seen = new Set<string>();
 
+  let docText: string | undefined;
   for (const d of liveDiags) {
     const dedupeKey = `${d.code}:${d.span.line}:${d.span.col}`;
     seen.add(dedupeKey);
+    docText ??= typeof doc === "string" ? doc : getCachedDocText(doc);
     const { from, to } = clampSpanToDoc(d.span, docLength, docText);
     const actions: LintAction[] = d.quick_fixes
       .filter((qf) => qf.edits.length > 0)
@@ -209,7 +213,7 @@ export function toCmDiagnostics(
         name: qf.title,
         apply: (view: EditorView) => {
           const currentLen = view.state.doc.length;
-          const currentText = view.state.doc.toString();
+          const currentText = getCachedDocText(view.state.doc);
           const changes = qf.edits.map((edit) => {
             const clamped = clampSpanToDoc(edit.span, currentLen, currentText);
             // Zero-width insertions use exact start_utf16 when start_utf16 === end_utf16
@@ -249,11 +253,16 @@ export function toCmDiagnostics(
     seen.add(dedupeKey);
 
     let from: number;
-    if (serverDiags.length > 1) {
-      lineStarts ??= buildLineStarts(docText);
-      from = lineColFromStarts(docText, lineStarts, sd.line, sd.col);
+    if (typeof doc !== "string") {
+      const line = doc.line(diagnosticLineNumber(sd.line, doc.lines));
+      // Text.of can retain a CR before the LF separator. A final lone CR is content.
+      const end = line.to < docLength && line.text.endsWith("\r") ? line.to - 1 : line.to;
+      from = Math.min(line.from + (Math.max(1, sd.col) - 1), end);
+    } else if (serverDiags.length > 1) {
+      lineStarts ??= buildLineStarts(doc);
+      from = lineColFromStarts(doc, lineStarts, sd.line, sd.col);
     } else {
-      from = lineColToUtf16Offset(docText, sd.line, sd.col);
+      from = lineColToUtf16Offset(doc, sd.line, sd.col);
     }
     const to = Math.min(docLength, Math.max(from, from + Math.max(1, sd.length)));
     const hpmCode = sd.code.startsWith("HPM-") ? sd.code : `HPM-${sd.code}`;
@@ -516,8 +525,8 @@ const docTextCache = new WeakMap<CmDocLike, string>();
 
 /**
  * Returns the full UTF-16 string for an immutable CodeMirror 6 `Text` rope,
- * cached per `Text` object identity (`WeakMap`) so repeated hover/definition
- * queries avoid re-flattening large ropes while GC'ing cleanly on every edit.
+ * cached per `Text` object identity (`WeakMap`) so lint, hover and definition
+ * queries can share one string while the document is in use.
  */
 export function getCachedDocText(doc: CmDocLike): string {
   const cached = docTextCache.get(doc);
@@ -636,14 +645,15 @@ export function createHclLspExtensions(options: HclLspExtensionOptions): Extensi
     async (view) => {
       docVersion += 1;
       const version = docVersion;
-      const source = view.state.doc.toString();
-      const cursor = view.state.selection.main.head;
-      const res = await client.analyze({ version, source, cursor_utf16: cursor });
-      if (!res) {
-        return toCmDiagnostics(source, [], getServerDiagnostics());
-      }
-      onAnalysisResult?.(res);
-      return toCmDiagnostics(source, res.diagnostics, getServerDiagnostics());
+      // Keep the line index paired with the analyzed source across asynchronous edits.
+      const { doc, selection } = view.state;
+      const res = await client.analyze({
+        version,
+        source: getCachedDocText(doc),
+        cursor_utf16: selection.main.head,
+      });
+      if (res) onAnalysisResult?.(res);
+      return toCmDiagnostics(doc, res?.diagnostics ?? [], getServerDiagnostics());
     },
     {
       delay: 150,

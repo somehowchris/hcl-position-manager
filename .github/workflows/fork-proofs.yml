@@ -152,6 +152,18 @@ jobs:
           restore-keys: |
             fork-rpc-${{ hashFiles('crates/hpm-fork-proofs/src/pins.rs') }}-
 
+      - name: Restore Solc & Foundry Build Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.svm
+            ~/.local/share/svm
+            contracts/cache
+            contracts/out
+          key: foundry-fork-proofs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('contracts/foundry.toml', 'contracts/src/**', 'contracts/test/**', 'contracts/fixtures/**', 'contracts/interfaces/**') }}
+          restore-keys: |
+            foundry-fork-proofs-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build Solidity Test Fixtures
         working-directory: contracts
         run: forge build

@@ -795,15 +795,6 @@ fn static_size(shape: &AbiShape) -> Option<usize> {
     }
 }
 
-/// Bytes `shape` takes in its sequence's head: an offset word when dynamic, else itself.
-fn head_size(shape: &AbiShape) -> Option<usize> {
-    if is_dynamic(shape) {
-        Some(WORD)
-    } else {
-        static_size(shape)
-    }
-}
-
 /// The word at `at` in `data` as a `usize`, if it is in range and fits.
 fn word_at(data: &[u8], at: usize) -> Option<usize> {
     let word = data.get(at..at.checked_add(WORD)?)?;
@@ -837,12 +828,12 @@ impl fmt::Display for Step<'_> {
 
 /// Parses `a.b[0].1`: `.`-separated names or positions, each followed by any `[i]` indexes.
 /// The path may start with an index (`[0].amount`).
-fn parse_path(path: &str) -> Result<Vec<Step<'_>>, AbiShapeError> {
+fn parse_path(path: &str) -> Result<SmallVec<[Step<'_>; 8]>, AbiShapeError> {
     let malformed = || AbiShapeError::UnknownProjection {
         step: String::from(path),
         ty: String::from("a projection path"),
     };
-    let mut steps = Vec::new();
+    let mut steps = SmallVec::new();
     for (position, part) in path.split('.').enumerate() {
         let (head, mut rest) = part.split_at(part.find('[').unwrap_or(part.len()));
         if !head.is_empty() {
@@ -986,8 +977,9 @@ pub fn encode_value(value: &AbiValue, shape: &AbiShape) -> Result<DynSolValue, A
 /// Encodes a call: the selector, then `args` encoded as the parameter tuple `inputs` (by
 /// position, each argument with [`encode_value`]'s rules).
 ///
-/// Validates all arguments and precomputes the exact encoded size in one zero-copy pass, then
-/// allocates a single output buffer starting with `selector` and writes ABI words directly.
+/// Validates all arguments and precomputes the exact encoded size (plus named-tuple field
+/// permutations) in one zero-copy pass over a precompiled `ShapePlan`, then allocates a single
+/// zero-initialized output buffer starting with `selector` and writes ABI words directly.
 ///
 /// # Errors
 ///
@@ -998,7 +990,14 @@ pub fn encode_call(
     args: &[AbiValue],
     inputs: &AbiShape,
 ) -> Result<Bytes, AbiShapeError> {
-    let params = validate_sequence(inputs)?;
+    let AbiShape::Tuple(params) = inputs else {
+        return Err(AbiShapeError::InvalidShape(ShapeDefect::NotASequence));
+    };
+    // Ultra-fast zero-plan path for flat static-scalar parameter lists (e.g., ERC-20 approve/transfer).
+    if let Some(calldata) = try_encode_static_scalar_call(selector, args, params)? {
+        return Ok(calldata);
+    }
+    let mut plan = ShapePlan::compile_sequence(params)?;
     let mut encoder = Encoder::default();
     if params.len() != args.len() {
         return Err(encoder.mismatch(Mismatch::Length {
@@ -1006,25 +1005,582 @@ pub fn encode_call(
             found: args.len(),
         }));
     }
-    let (body_size, any_dynamic) = encoder.measure_sequence(params, args)?;
+    let mut orders = TupleOrderLog::default();
+    let (body_size, any_dynamic) =
+        encoder.measure_plan_sequence(&mut plan, 0, args, &mut orders)?;
     let total_len = 4_usize.checked_add(body_size).ok_or_else(|| {
         encoder.mismatch(Mismatch::OutOfRange {
             expected: String::from("ABI call size"),
         })
     })?;
-    let mut calldata = Vec::with_capacity(total_len);
-    calldata.extend_from_slice(&selector);
+    let mut calldata = vec![0_u8; total_len];
+    if let Some(head) = calldata.get_mut(..4) {
+        head.copy_from_slice(&selector);
+    }
+    let mut cursor = OrderCursor::new(&orders);
     if any_dynamic {
-        write_tuple_args(&mut calldata, params, args);
+        write_plan_sequence(&mut calldata, 4, &plan, 0, args, &mut cursor);
     } else {
-        calldata.resize(total_len, 0);
-        let mut cursor = 4_usize;
-        for ((_, param), arg) in params.iter().zip(args) {
-            let written = write_static_value(&mut calldata, cursor, arg, param);
-            cursor = cursor.saturating_add(written);
-        }
+        write_plan_static_sequence(&mut calldata, 4, &plan, 0, args, &mut cursor);
     }
     Ok(Bytes::from(calldata))
+}
+
+/// Fast path for flat sequences of static scalars: validates shape defects first (preserving
+/// `InvalidShape` precedence over `Mismatch::Length`), checks argument count, validates values,
+/// and writes directly into a single pre-zeroed buffer without compiling a `ShapePlan`.
+fn try_encode_static_scalar_call(
+    selector: [u8; 4],
+    args: &[AbiValue],
+    params: &[(Option<String>, AbiShape)],
+) -> Result<Option<Bytes>, AbiShapeError> {
+    for (_, param) in params {
+        let AbiShape::Scalar(scalar) = param else {
+            return Ok(None);
+        };
+        if matches!(scalar, AbiScalar::Bytes | AbiScalar::String) {
+            return Ok(None);
+        }
+    }
+    for (_, param) in params {
+        validate_shape(param)?;
+    }
+    if params.len() != args.len() {
+        return Err(AbiShapeError::Mismatch {
+            path: String::new(),
+            problem: Mismatch::Length {
+                expected: params.len(),
+                found: args.len(),
+            },
+        });
+    }
+    let body_size = params
+        .len()
+        .checked_mul(WORD)
+        .ok_or_else(|| AbiShapeError::Mismatch {
+            path: String::new(),
+            problem: Mismatch::OutOfRange {
+                expected: String::from("ABI call size"),
+            },
+        })?;
+    let total_len = 4_usize
+        .checked_add(body_size)
+        .ok_or_else(|| AbiShapeError::Mismatch {
+            path: String::new(),
+            problem: Mismatch::OutOfRange {
+                expected: String::from("ABI call size"),
+            },
+        })?;
+    let mut calldata = vec![0_u8; total_len];
+    if let Some(head) = calldata.get_mut(..4) {
+        head.copy_from_slice(&selector);
+    }
+    let mut pos = 4_usize;
+    for (position, ((name, param), arg)) in params.iter().zip(args).enumerate() {
+        let AbiShape::Scalar(scalar) = *param else {
+            return Ok(None);
+        };
+        if let Err(problem) = write_validated_static_scalar(&mut calldata, pos, arg, scalar, param)
+        {
+            let path = name
+                .as_deref()
+                .map_or_else(|| format!("[{position}]"), String::from);
+            return Err(AbiShapeError::Mismatch { path, problem });
+        }
+        pos = pos.saturating_add(WORD);
+    }
+    Ok(Some(Bytes::from(calldata)))
+}
+
+fn write_validated_static_scalar(
+    out: &mut [u8],
+    pos: usize,
+    value: &AbiValue,
+    scalar: AbiScalar,
+    shape: &AbiShape,
+) -> Result<(), Mismatch> {
+    match (scalar, value) {
+        (AbiScalar::Bool, AbiValue::Bool(flag)) => {
+            if let Some(slot) = out.get_mut(pos.saturating_add(31)) {
+                *slot = u8::from(*flag);
+            }
+            Ok(())
+        }
+        (AbiScalar::Address, AbiValue::Address(address)) => {
+            if let Some(slot) = out.get_mut(pos.saturating_add(12)..pos.saturating_add(WORD)) {
+                slot.copy_from_slice(address.as_slice());
+            }
+            Ok(())
+        }
+        (AbiScalar::Uint(bits), AbiValue::Uint(word, _)) => {
+            if word.bit_len() > usize::from(bits) {
+                return Err(Mismatch::OutOfRange {
+                    expected: type_name(shape),
+                });
+            }
+            write_word_at(out, pos, &word.to_be_bytes::<WORD>());
+            Ok(())
+        }
+        (AbiScalar::Int(bits), AbiValue::Int(word, _)) => {
+            if !fits_signed(*word, bits) {
+                return Err(Mismatch::OutOfRange {
+                    expected: type_name(shape),
+                });
+            }
+            write_word_at(out, pos, &word.into_raw().to_be_bytes::<WORD>());
+            Ok(())
+        }
+        (AbiScalar::FixedBytes(len), AbiValue::FixedBytes(word, value_len)) => {
+            if *value_len != len || !tail_is_zero(word, len) {
+                return Err(Mismatch::OutOfRange {
+                    expected: type_name(shape),
+                });
+            }
+            write_word_at(out, pos, &word.0);
+            Ok(())
+        }
+        _ => Err(Mismatch::Kind {
+            expected: type_name(shape),
+            found: value_kind(value),
+        }),
+    }
+}
+
+/// Precompiled flat ABI shape metadata eliminating redundant recursive `is_dynamic`,
+/// `static_size`, and `head_size` traversals across array/tuple elements, plus a per-tuple
+/// last-matched named-field permutation cache for `O(F)` verification across homogeneous arrays.
+struct ShapePlan<'a> {
+    nodes: SmallVec<[PlanNode<'a>; 16]>,
+    children: SmallVec<[PlanChild<'a>; 16]>,
+}
+
+struct PlanNode<'a> {
+    shape: &'a AbiShape,
+    is_dynamic: bool,
+    static_size: Option<usize>,
+    kind: PlanKind,
+}
+
+#[derive(Clone, Copy)]
+struct PlanChild<'a> {
+    name: Option<&'a str>,
+    node: usize,
+}
+
+#[derive(Clone, Copy)]
+enum PlanKind {
+    Scalar(AbiScalar),
+    Array {
+        elem: usize,
+    },
+    FixedArray {
+        elem: usize,
+        len: u16,
+    },
+    Tuple {
+        start: usize,
+        len: usize,
+        heads_len: Option<usize>,
+        any_dynamic: bool,
+        /// Start index into `TupleOrderLog::indices` (`usize::MAX` when uncached).
+        cached_perm_start: usize,
+    },
+}
+
+impl<'a> ShapePlan<'a> {
+    fn compile_sequence(params: &'a [(Option<String>, AbiShape)]) -> Result<Self, AbiShapeError> {
+        let mut plan = Self {
+            nodes: SmallVec::new(),
+            children: SmallVec::new(),
+        };
+        // Reserve node 0 as the root parameter sequence (which may be empty).
+        plan.nodes.push(PlanNode {
+            shape: &EMPTY_DUMMY_SHAPE,
+            is_dynamic: false,
+            static_size: Some(0),
+            kind: PlanKind::Tuple {
+                start: 0,
+                len: 0,
+                heads_len: Some(0),
+                any_dynamic: false,
+                cached_perm_start: usize::MAX,
+            },
+        });
+        let mut child_ids: SmallVec<[PlanChild<'a>; 16]> = SmallVec::with_capacity(params.len());
+        let mut any_dynamic = false;
+        let mut heads_len: Option<usize> = Some(0);
+        for (name, param) in params {
+            let child_node = plan.compile_node(param)?;
+            let Some(node) = plan.nodes.get(child_node) else {
+                continue;
+            };
+            if node.is_dynamic {
+                any_dynamic = true;
+                heads_len = heads_len.and_then(|h| h.checked_add(WORD));
+            } else {
+                heads_len = heads_len.and_then(|h| h.checked_add(node.static_size?));
+            }
+            child_ids.push(PlanChild {
+                name: name.as_deref(),
+                node: child_node,
+            });
+        }
+        let start = plan.children.len();
+        plan.children.extend(child_ids);
+        if let Some(root) = plan.nodes.get_mut(0) {
+            root.is_dynamic = any_dynamic;
+            root.static_size = if any_dynamic { None } else { heads_len };
+            root.kind = PlanKind::Tuple {
+                start,
+                len: params.len(),
+                heads_len,
+                any_dynamic,
+                cached_perm_start: usize::MAX,
+            };
+        }
+        Ok(plan)
+    }
+
+    fn compile_node(&mut self, shape: &'a AbiShape) -> Result<usize, AbiShapeError> {
+        match shape {
+            AbiShape::Scalar(scalar) => {
+                validate_shape(shape)?;
+                let dyn_scalar = matches!(scalar, AbiScalar::Bytes | AbiScalar::String);
+                let idx = self.nodes.len();
+                self.nodes.push(PlanNode {
+                    shape,
+                    is_dynamic: dyn_scalar,
+                    static_size: (!dyn_scalar).then_some(WORD),
+                    kind: PlanKind::Scalar(*scalar),
+                });
+                Ok(idx)
+            }
+            AbiShape::Array(element) => {
+                let elem = self.compile_node(element)?;
+                let idx = self.nodes.len();
+                self.nodes.push(PlanNode {
+                    shape,
+                    is_dynamic: true,
+                    static_size: None,
+                    kind: PlanKind::Array { elem },
+                });
+                Ok(idx)
+            }
+            AbiShape::FixedArray(element, len) => {
+                if *len == 0 {
+                    return Err(AbiShapeError::InvalidShape(ShapeDefect::ZeroLengthArray));
+                }
+                let elem = self.compile_node(element)?;
+                let (elem_dyn, elem_static) = self
+                    .nodes
+                    .get(elem)
+                    .map_or((true, None), |n| (n.is_dynamic, n.static_size));
+                let static_size = if elem_dyn {
+                    None
+                } else {
+                    elem_static.and_then(|s| s.checked_mul(usize::from(*len)))
+                };
+                let idx = self.nodes.len();
+                self.nodes.push(PlanNode {
+                    shape,
+                    is_dynamic: elem_dyn,
+                    static_size,
+                    kind: PlanKind::FixedArray { elem, len: *len },
+                });
+                Ok(idx)
+            }
+            AbiShape::Tuple(components) => {
+                if components.is_empty() {
+                    return Err(AbiShapeError::InvalidShape(ShapeDefect::EmptyTuple));
+                }
+                let idx = self.nodes.len();
+                self.nodes.push(PlanNode {
+                    shape,
+                    is_dynamic: false,
+                    static_size: None,
+                    kind: PlanKind::Tuple {
+                        start: 0,
+                        len: 0,
+                        heads_len: None,
+                        any_dynamic: false,
+                        cached_perm_start: usize::MAX,
+                    },
+                });
+                let mut child_ids: SmallVec<[PlanChild<'a>; 16]> =
+                    SmallVec::with_capacity(components.len());
+                let mut any_dynamic = false;
+                let mut heads_len: Option<usize> = Some(0);
+                for (name, component) in components {
+                    let child_node = self.compile_node(component)?;
+                    let Some(node) = self.nodes.get(child_node) else {
+                        continue;
+                    };
+                    if node.is_dynamic {
+                        any_dynamic = true;
+                        heads_len = heads_len.and_then(|h| h.checked_add(WORD));
+                    } else {
+                        heads_len = heads_len.and_then(|h| h.checked_add(node.static_size?));
+                    }
+                    child_ids.push(PlanChild {
+                        name: name.as_deref(),
+                        node: child_node,
+                    });
+                }
+                let start = self.children.len();
+                self.children.extend(child_ids);
+                if let Some(slot) = self.nodes.get_mut(idx) {
+                    slot.is_dynamic = any_dynamic;
+                    slot.static_size = if any_dynamic { None } else { heads_len };
+                    slot.kind = PlanKind::Tuple {
+                        start,
+                        len: components.len(),
+                        heads_len,
+                        any_dynamic,
+                        cached_perm_start: usize::MAX,
+                    };
+                }
+                Ok(idx)
+            }
+        }
+    }
+
+    #[inline]
+    fn node(&self, id: usize) -> Option<&PlanNode<'a>> {
+        self.nodes.get(id)
+    }
+
+    #[inline]
+    fn children_slice(&self, start: usize, len: usize) -> &[PlanChild<'a>] {
+        self.children
+            .get(start..start.saturating_add(len))
+            .unwrap_or(&[])
+    }
+}
+
+static EMPTY_DUMMY_SHAPE: AbiShape = AbiShape::Tuple(Vec::new());
+
+const POSITIONAL_ORDER: usize = usize::MAX;
+const PENDING_ORDER: usize = usize::MAX.saturating_sub(1);
+
+/// Run-length encoded log of tuple field orderings captured during Pass 1 (`measure`) so Pass 2
+/// (`write`) performs zero field-name comparisons, zero `BTreeMap`s, and zero heap allocations
+/// for homogeneous tuple arrays.
+#[derive(Default)]
+struct TupleOrderLog {
+    /// Run-length encoded `(perm_start, repeat_count)` where `POSITIONAL_ORDER` means positional.
+    runs: SmallVec<[(usize, usize); 8]>,
+    /// Append-only pool of unique named-field permutations shared by `runs` and `cached_perm_start`.
+    indices: SmallVec<[usize; 32]>,
+}
+
+impl TupleOrderLog {
+    #[inline]
+    fn push_run(&mut self, perm_start: usize) {
+        if let Some((last_perm, count)) = self.runs.last_mut()
+            && *last_perm == perm_start
+        {
+            *count = count.saturating_add(1);
+        } else {
+            self.runs.push((perm_start, 1));
+        }
+    }
+
+    #[inline]
+    fn reserve_fresh(&mut self) -> usize {
+        let idx = self.runs.len();
+        self.runs.push((PENDING_ORDER, 1));
+        idx
+    }
+
+    #[inline]
+    fn patch_reserved(&mut self, run_idx: usize, perm_start: usize) {
+        if let Some((slot, _)) = self.runs.get_mut(run_idx) {
+            *slot = perm_start;
+        }
+    }
+}
+
+struct OrderCursor<'a> {
+    log: &'a TupleOrderLog,
+    run_idx: usize,
+    remaining: usize,
+    current_perm: usize,
+}
+
+impl<'a> OrderCursor<'a> {
+    const fn new(log: &'a TupleOrderLog) -> Self {
+        Self {
+            log,
+            run_idx: 0,
+            remaining: 0,
+            current_perm: POSITIONAL_ORDER,
+        }
+    }
+
+    #[inline]
+    fn next_tuple_order(&mut self, len: usize) -> Option<&'a [usize]> {
+        if self.remaining == 0 {
+            let &(perm, count) = self.log.runs.get(self.run_idx)?;
+            self.run_idx = self.run_idx.saturating_add(1);
+            self.current_perm = perm;
+            self.remaining = count;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.current_perm == POSITIONAL_ORDER {
+            None
+        } else {
+            self.log
+                .indices
+                .get(self.current_perm..self.current_perm.saturating_add(len))
+        }
+    }
+}
+
+/// Deterministic 32-bit FNV-1a hash for stack-resident named-tuple field matching.
+#[inline]
+fn fnv1a_str32(text: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in text.as_bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Static-dispatch lookup interface for named tuple fields (zero `dyn`).
+trait FieldLookup<'v>: Sized {
+    fn take(&mut self, name: &str) -> Option<(usize, &'v AbiValue)>;
+    fn first_extra(self) -> Option<&'v str>;
+}
+
+/// Stack-resident open-addressed lookup table for named tuples with `<= 32` fields (zero heap
+/// allocations).
+struct StackFieldLookup<'v> {
+    table: [u8; 64],
+    hashes: [u32; 32],
+    used_mask: u32,
+    fields: &'v [(Option<String>, AbiValue)],
+}
+
+impl<'v> StackFieldLookup<'v> {
+    fn build(fields: &'v [(Option<String>, AbiValue)]) -> Result<Self, Mismatch> {
+        let mut table = [u8::MAX; 64];
+        let mut hashes = [0_u32; 32];
+        for (idx, (name, _)) in fields.iter().enumerate() {
+            let Some(name) = name.as_deref() else {
+                return Err(Mismatch::MixedFields);
+            };
+            let hash = fnv1a_str32(name);
+            let mut slot = usize::try_from(hash & 63).unwrap_or(0);
+            loop {
+                let entry = table.get(slot).copied().unwrap_or(u8::MAX);
+                if entry == u8::MAX {
+                    if let Some(cell) = table.get_mut(slot) {
+                        *cell = u8::try_from(idx).unwrap_or(u8::MAX);
+                    }
+                    if let Some(h_slot) = hashes.get_mut(idx) {
+                        *h_slot = hash;
+                    }
+                    break;
+                }
+                let existing = usize::from(entry);
+                if hashes.get(existing).copied() == Some(hash)
+                    && fields.get(existing).and_then(|(n, _)| n.as_deref()) == Some(name)
+                {
+                    return Err(Mismatch::MixedFields);
+                }
+                slot = slot.wrapping_add(1) & 63;
+            }
+        }
+        Ok(Self {
+            table,
+            hashes,
+            used_mask: 0,
+            fields,
+        })
+    }
+}
+
+impl<'v> FieldLookup<'v> for StackFieldLookup<'v> {
+    fn take(&mut self, name: &str) -> Option<(usize, &'v AbiValue)> {
+        let hash = fnv1a_str32(name);
+        let mut slot = usize::try_from(hash & 63).unwrap_or(0);
+        loop {
+            let entry = self.table.get(slot).copied().unwrap_or(u8::MAX);
+            if entry == u8::MAX {
+                return None;
+            }
+            let idx = usize::from(entry);
+            if self.hashes.get(idx).copied() == Some(hash)
+                && let Some((Some(existing_name), value)) = self.fields.get(idx)
+                && existing_name.as_str() == name
+            {
+                let shift = u32::try_from(idx).ok()?;
+                let bit = 1_u32.checked_shl(shift)?;
+                if (self.used_mask & bit) != 0 {
+                    return None;
+                }
+                self.used_mask |= bit;
+                return Some((idx, value));
+            }
+            slot = slot.wrapping_add(1) & 63;
+        }
+    }
+
+    fn first_extra(self) -> Option<&'v str> {
+        if usize::try_from(self.used_mask.count_ones()).ok() == Some(self.fields.len()) {
+            return None;
+        }
+        let mut smallest: Option<&'v str> = None;
+        for (idx, (name, _)) in self.fields.iter().enumerate() {
+            let Some(shift) = u32::try_from(idx).ok() else {
+                continue;
+            };
+            let bit = 1_u32.checked_shl(shift).unwrap_or(0);
+            if (self.used_mask & bit) == 0
+                && let Some(text) = name.as_deref()
+                && smallest.is_none_or(|prev| text < prev)
+            {
+                smallest = Some(text);
+            }
+        }
+        smallest
+    }
+}
+
+/// Heap-backed fallback lookup for wide named tuples with `> 32` fields.
+struct HeapFieldLookup<'v>(BTreeMap<&'v str, (usize, &'v AbiValue)>);
+
+impl<'v> HeapFieldLookup<'v> {
+    fn build(fields: &'v [(Option<String>, AbiValue)]) -> Result<Self, Mismatch> {
+        let mut by_name = BTreeMap::new();
+        for (idx, (name, field)) in fields.iter().enumerate() {
+            let Some(name) = name.as_deref() else {
+                return Err(Mismatch::MixedFields);
+            };
+            if by_name.insert(name, (idx, field)).is_some() {
+                return Err(Mismatch::MixedFields);
+            }
+        }
+        Ok(Self(by_name))
+    }
+}
+
+impl<'v> FieldLookup<'v> for HeapFieldLookup<'v> {
+    fn take(&mut self, name: &str) -> Option<(usize, &'v AbiValue)> {
+        self.0.remove(name)
+    }
+
+    fn first_extra(self) -> Option<&'v str> {
+        self.0.into_keys().next()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TupleSpan {
+    start: usize,
+    len: usize,
+    heads_len: usize,
 }
 
 /// Encodes values against shapes, tracking the argument path for diagnostics with borrowed steps.
@@ -1091,76 +1647,161 @@ impl<'a> Encoder<'a> {
         })
     }
 
-    fn measure_sequence(
+    fn measure_plan_sequence(
         &mut self,
-        params: &'a [(Option<String>, AbiShape)],
+        plan: &mut ShapePlan<'a>,
+        root_id: usize,
         args: &[AbiValue],
+        orders: &mut TupleOrderLog,
     ) -> Result<(usize, bool), AbiShapeError> {
+        let (start, len, any_dynamic) = match plan.node(root_id).map(|n| &n.kind) {
+            Some(PlanKind::Tuple {
+                start,
+                len,
+                any_dynamic,
+                ..
+            }) => (*start, *len, *any_dynamic),
+            _ => return Ok((0, false)),
+        };
         let mut total = 0_usize;
-        let mut any_dynamic = false;
-        for (position, ((name, param), arg)) in params.iter().zip(args).enumerate() {
-            let item_bytes = self.enter(name.as_deref(), position, |encoder| {
-                encoder.measure_value(arg, param)
-            })?;
-            let slot_bytes = if is_dynamic(param) {
-                any_dynamic = true;
+        for pos in 0..len {
+            let Some(&child) = plan.children.get(start.saturating_add(pos)) else {
+                continue;
+            };
+            let Some(arg) = args.get(pos) else {
+                continue;
+            };
+            let child_shape = plan
+                .node(child.node)
+                .map_or(&EMPTY_DUMMY_SHAPE, |n| n.shape);
+            let (item_bytes, child_dyn) = self.measure_plan_child(plan, child, pos, arg, orders)?;
+            let slot_bytes = if child_dyn {
                 WORD.checked_add(item_bytes)
             } else {
                 Some(item_bytes)
             };
             total = slot_bytes
                 .and_then(|bytes| total.checked_add(bytes))
-                .ok_or_else(|| self.out_of_range(param))?;
+                .ok_or_else(|| self.out_of_range(child_shape))?;
         }
         Ok((total, any_dynamic))
     }
 
-    fn measure_value(
+    #[inline]
+    fn measure_plan_child(
         &mut self,
+        plan: &mut ShapePlan<'a>,
+        child: PlanChild<'a>,
+        pos: usize,
         value: &AbiValue,
-        shape: &'a AbiShape,
+        orders: &mut TupleOrderLog,
+    ) -> Result<(usize, bool), AbiShapeError> {
+        if let Some(node) = plan.node(child.node)
+            && let PlanKind::Scalar(scalar) = node.kind
+            && let Some(bytes) = measure_scalar_fast(value, scalar)
+        {
+            return Ok((bytes, node.is_dynamic));
+        }
+        self.measure_plan_child_slow(plan, child, pos, value, orders)
+    }
+
+    fn measure_plan_child_slow(
+        &mut self,
+        plan: &mut ShapePlan<'a>,
+        child: PlanChild<'a>,
+        pos: usize,
+        value: &AbiValue,
+        orders: &mut TupleOrderLog,
+    ) -> Result<(usize, bool), AbiShapeError> {
+        let child_dyn = plan.node(child.node).is_some_and(|n| n.is_dynamic);
+        let item_bytes = self.enter(child.name, pos, |encoder| {
+            encoder.measure_plan_value(plan, child.node, value, orders)
+        })?;
+        Ok((item_bytes, child_dyn))
+    }
+
+    fn measure_plan_value(
+        &mut self,
+        plan: &mut ShapePlan<'a>,
+        node_id: usize,
+        value: &AbiValue,
+        orders: &mut TupleOrderLog,
     ) -> Result<usize, AbiShapeError> {
-        match shape {
-            AbiShape::Scalar(scalar) => self.measure_scalar(value, *scalar, shape),
-            AbiShape::Array(element) => {
+        let Some(node) = plan.node(node_id) else {
+            return Ok(0);
+        };
+        let shape = node.shape;
+        match node.kind {
+            PlanKind::Scalar(scalar) => self.measure_scalar(value, scalar, shape),
+            PlanKind::Array { elem } => {
                 let AbiValue::Array(items) = value else {
                     return Err(self.kind(value, shape));
                 };
-                let body = self.measure_array_items(items, element)?;
+                let body = self.measure_plan_array_items(plan, elem, items, orders)?;
                 WORD.checked_add(body)
                     .ok_or_else(|| self.out_of_range(shape))
             }
-            AbiShape::FixedArray(element, len) => {
+            PlanKind::FixedArray { elem, len } => {
                 let AbiValue::Array(items) = value else {
                     return Err(self.kind(value, shape));
                 };
-                if items.len() != usize::from(*len) {
+                if items.len() != usize::from(len) {
                     return Err(self.mismatch(Mismatch::Length {
-                        expected: usize::from(*len),
+                        expected: usize::from(len),
                         found: items.len(),
                     }));
                 }
-                self.measure_array_items(items, element)
+                self.measure_plan_array_items(plan, elem, items, orders)
             }
-            AbiShape::Tuple(components) => {
+            PlanKind::Tuple { .. } => {
                 let AbiValue::Tuple(fields) = value else {
                     return Err(self.kind(value, shape));
                 };
-                self.measure_tuple(fields, components, shape)
+                self.measure_plan_tuple(plan, node_id, fields, orders)
             }
         }
     }
 
-    fn measure_array_items(
+    fn measure_plan_array_items(
         &mut self,
+        plan: &mut ShapePlan<'a>,
+        elem_id: usize,
         items: &[AbiValue],
-        element: &'a AbiShape,
+        orders: &mut TupleOrderLog,
     ) -> Result<usize, AbiShapeError> {
-        let elem_dynamic = is_dynamic(element);
+        let (elem_dynamic, elem_shape, elem_scalar) =
+            plan.node(elem_id)
+                .map_or((false, &EMPTY_DUMMY_SHAPE, None), |n| {
+                    let sc = match n.kind {
+                        PlanKind::Scalar(s) => Some(s),
+                        _ => None,
+                    };
+                    (n.is_dynamic, n.shape, sc)
+                });
         let mut total = 0_usize;
+        if let Some(scalar) = elem_scalar {
+            for (index, item) in items.iter().enumerate() {
+                let item_bytes = match measure_scalar_fast(item, scalar) {
+                    Some(bytes) => bytes,
+                    None => self.enter(None, index, |encoder| {
+                        encoder.measure_scalar(item, scalar, elem_shape)
+                    })?,
+                };
+                let slot_bytes = if elem_dynamic {
+                    WORD.checked_add(item_bytes)
+                } else {
+                    Some(item_bytes)
+                };
+                total = slot_bytes
+                    .and_then(|bytes| total.checked_add(bytes))
+                    .ok_or_else(|| self.out_of_range(elem_shape))?;
+            }
+            return Ok(total);
+        }
         for (index, item) in items.iter().enumerate() {
-            let item_bytes =
-                self.enter(None, index, |encoder| encoder.measure_value(item, element))?;
+            let item_bytes = self.enter(None, index, |encoder| {
+                encoder.measure_plan_value(plan, elem_id, item, orders)
+            })?;
             let slot_bytes = if elem_dynamic {
                 WORD.checked_add(item_bytes)
             } else {
@@ -1168,64 +1809,103 @@ impl<'a> Encoder<'a> {
             };
             total = slot_bytes
                 .and_then(|bytes| total.checked_add(bytes))
-                .ok_or_else(|| self.out_of_range(element))?;
+                .ok_or_else(|| self.out_of_range(elem_shape))?;
         }
         Ok(total)
     }
 
-    fn measure_tuple(
+    fn measure_plan_tuple(
         &mut self,
+        plan: &mut ShapePlan<'a>,
+        node_id: usize,
         fields: &[(Option<String>, AbiValue)],
-        components: &'a [(Option<String>, AbiShape)],
-        tuple_shape: &AbiShape,
+        orders: &mut TupleOrderLog,
     ) -> Result<usize, AbiShapeError> {
-        let positional = is_positional_tuple(fields, components);
+        let Some(node) = plan.node(node_id) else {
+            return Ok(0);
+        };
+        let tuple_shape = node.shape;
+        let PlanKind::Tuple {
+            start,
+            len,
+            cached_perm_start,
+            ..
+        } = node.kind
+        else {
+            return Ok(0);
+        };
+        let children = plan.children_slice(start, len);
+        let positional = fields.iter().all(|(name, _)| name.is_none())
+            || (fields.len() == children.len()
+                && fields
+                    .iter()
+                    .zip(children)
+                    .all(|((fname, _), child)| fname.as_deref() == child.name));
         if positional {
-            if fields.len() != components.len() {
-                return Err(self.mismatch(Mismatch::Length {
-                    expected: components.len(),
-                    found: fields.len(),
-                }));
-            }
-            let mut total = 0_usize;
-            for (position, ((name, component), (_, field))) in
-                components.iter().zip(fields).enumerate()
-            {
-                let item_bytes = self.enter(name.as_deref(), position, |encoder| {
-                    encoder.measure_value(field, component)
-                })?;
-                let slot_bytes = if is_dynamic(component) {
-                    WORD.checked_add(item_bytes)
-                } else {
-                    Some(item_bytes)
-                };
-                total = slot_bytes
-                    .and_then(|bytes| total.checked_add(bytes))
-                    .ok_or_else(|| self.out_of_range(tuple_shape))?;
-            }
-            return Ok(total);
+            return self.measure_plan_tuple_positional(
+                plan,
+                start,
+                len,
+                fields,
+                tuple_shape,
+                orders,
+            );
         }
-        let mut by_name = BTreeMap::new();
-        for (name, field) in fields {
-            let Some(name) = name.as_deref() else {
-                return Err(self.mismatch(Mismatch::MixedFields));
-            };
-            if by_name.insert(name, field).is_some() {
-                return Err(self.mismatch(Mismatch::MixedFields));
-            }
+
+        // Fast O(F) verification against this tuple shape's cached last-seen permutation:
+        // a cached bijection guarantees all component names are `Some` and pairwise distinct, so
+        // matching every `fields[perm[pos]].name == children[pos].name` proves no missing,
+        // unnamed, duplicate, or extra fields exist.
+        if cached_perm_start != usize::MAX
+            && fields.len() == len
+            && orders
+                .indices
+                .get(cached_perm_start..cached_perm_start.saturating_add(len))
+                .is_some_and(|perm| {
+                    perm.iter().zip(children).all(|(&f_idx, child)| {
+                        fields.get(f_idx).and_then(|(n, _)| n.as_deref()) == child.name
+                    })
+                })
+        {
+            return self.measure_plan_tuple_cached(plan, node_id, fields, orders);
         }
+
+        if fields.len() <= 32 {
+            let lookup = StackFieldLookup::build(fields).map_err(|p| self.mismatch(p))?;
+            self.measure_plan_tuple_named(plan, node_id, lookup, orders)
+        } else {
+            let lookup = HeapFieldLookup::build(fields).map_err(|p| self.mismatch(p))?;
+            self.measure_plan_tuple_named(plan, node_id, lookup, orders)
+        }
+    }
+
+    fn measure_plan_tuple_positional(
+        &mut self,
+        plan: &mut ShapePlan<'a>,
+        start: usize,
+        len: usize,
+        fields: &[(Option<String>, AbiValue)],
+        tuple_shape: &AbiShape,
+        orders: &mut TupleOrderLog,
+    ) -> Result<usize, AbiShapeError> {
+        if fields.len() != len {
+            return Err(self.mismatch(Mismatch::Length {
+                expected: len,
+                found: fields.len(),
+            }));
+        }
+        orders.push_run(POSITIONAL_ORDER);
         let mut total = 0_usize;
-        for (position, (name, component)) in components.iter().enumerate() {
-            let Some(name) = name.as_deref() else {
-                return Err(self.mismatch(Mismatch::UnnamedComponent(position)));
+        for pos in 0..len {
+            let Some(&child) = plan.children.get(start.saturating_add(pos)) else {
+                continue;
             };
-            let field = by_name
-                .remove(name)
-                .ok_or_else(|| self.mismatch(Mismatch::MissingField(String::from(name))))?;
-            let item_bytes = self.enter(Some(name), position, |encoder| {
-                encoder.measure_value(field, component)
-            })?;
-            let slot_bytes = if is_dynamic(component) {
+            let Some((_, field)) = fields.get(pos) else {
+                continue;
+            };
+            let (item_bytes, child_dyn) =
+                self.measure_plan_child(plan, child, pos, field, orders)?;
+            let slot_bytes = if child_dyn {
                 WORD.checked_add(item_bytes)
             } else {
                 Some(item_bytes)
@@ -1234,8 +1914,114 @@ impl<'a> Encoder<'a> {
                 .and_then(|bytes| total.checked_add(bytes))
                 .ok_or_else(|| self.out_of_range(tuple_shape))?;
         }
-        if let Some(extra) = by_name.into_keys().next() {
+        Ok(total)
+    }
+
+    fn measure_plan_tuple_cached(
+        &mut self,
+        plan: &mut ShapePlan<'a>,
+        node_id: usize,
+        fields: &[(Option<String>, AbiValue)],
+        orders: &mut TupleOrderLog,
+    ) -> Result<usize, AbiShapeError> {
+        let Some(node) = plan.node(node_id) else {
+            return Ok(0);
+        };
+        let tuple_shape = node.shape;
+        let PlanKind::Tuple {
+            start,
+            len,
+            cached_perm_start,
+            ..
+        } = node.kind
+        else {
+            return Ok(0);
+        };
+        orders.push_run(cached_perm_start);
+        let mut total = 0_usize;
+        for pos in 0..len {
+            let Some(&child) = plan.children.get(start.saturating_add(pos)) else {
+                continue;
+            };
+            // `orders.indices` is append-only, so `cached_perm_start + pos` stays stable even when
+            // nested tuple children append new permutations.
+            let Some(&f_idx) = orders.indices.get(cached_perm_start.saturating_add(pos)) else {
+                continue;
+            };
+            let Some((_, field)) = fields.get(f_idx) else {
+                continue;
+            };
+            let (item_bytes, child_dyn) =
+                self.measure_plan_child(plan, child, pos, field, orders)?;
+            let slot_bytes = if child_dyn {
+                WORD.checked_add(item_bytes)
+            } else {
+                Some(item_bytes)
+            };
+            total = slot_bytes
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| self.out_of_range(tuple_shape))?;
+        }
+        Ok(total)
+    }
+
+    fn measure_plan_tuple_named<'v, L: FieldLookup<'v>>(
+        &mut self,
+        plan: &mut ShapePlan<'a>,
+        node_id: usize,
+        mut lookup: L,
+        orders: &mut TupleOrderLog,
+    ) -> Result<usize, AbiShapeError> {
+        let Some(node) = plan.node(node_id) else {
+            return Ok(0);
+        };
+        let tuple_shape = node.shape;
+        let PlanKind::Tuple { start, len, .. } = node.kind else {
+            return Ok(0);
+        };
+        let order_run_idx = orders.reserve_fresh();
+        let mut matched_indices: SmallVec<[usize; 32]> = SmallVec::with_capacity(len);
+        let mut total = 0_usize;
+        for pos in 0..len {
+            let Some(&child) = plan.children.get(start.saturating_add(pos)) else {
+                continue;
+            };
+            let Some(name) = child.name else {
+                return Err(self.mismatch(Mismatch::UnnamedComponent(pos)));
+            };
+            let (f_idx, field) = lookup
+                .take(name)
+                .ok_or_else(|| self.mismatch(Mismatch::MissingField(String::from(name))))?;
+            matched_indices.push(f_idx);
+            let (item_bytes, child_dyn) =
+                self.measure_plan_child(plan, child, pos, field, orders)?;
+            let slot_bytes = if child_dyn {
+                WORD.checked_add(item_bytes)
+            } else {
+                Some(item_bytes)
+            };
+            total = slot_bytes
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| self.out_of_range(tuple_shape))?;
+        }
+        if let Some(extra) = lookup.first_extra() {
             return Err(self.mismatch(Mismatch::ExtraField(String::from(extra))));
+        }
+        let order_start = orders.indices.len();
+        orders.indices.extend_from_slice(&matched_indices);
+        orders.patch_reserved(order_run_idx, order_start);
+        // Record this verified bijection in `plan` so subsequent elements of `tuple[]` verify in O(F).
+        if matched_indices.len() == len
+            && let Some(PlanNode {
+                kind:
+                    PlanKind::Tuple {
+                        cached_perm_start: slot,
+                        ..
+                    },
+                ..
+            }) = plan.nodes.get_mut(node_id)
+        {
+            *slot = order_start;
         }
         Ok(total)
     }
@@ -1348,28 +2134,33 @@ impl<'a> Encoder<'a> {
                 })
                 .collect();
         }
-        let mut by_name = BTreeMap::new();
-        for (name, field) in fields {
-            let Some(name) = name.as_deref() else {
-                return Err(self.mismatch(Mismatch::MixedFields));
-            };
-            if by_name.insert(name, field).is_some() {
-                return Err(self.mismatch(Mismatch::MixedFields));
-            }
+        if fields.len() <= 32 {
+            let lookup = StackFieldLookup::build(fields).map_err(|p| self.mismatch(p))?;
+            self.tuple_named(lookup, components)
+        } else {
+            let lookup = HeapFieldLookup::build(fields).map_err(|p| self.mismatch(p))?;
+            self.tuple_named(lookup, components)
         }
+    }
+
+    fn tuple_named<'v, L: FieldLookup<'v>>(
+        &mut self,
+        mut lookup: L,
+        components: &'a [(Option<String>, AbiShape)],
+    ) -> Result<Vec<DynSolValue>, AbiShapeError> {
         let mut values = Vec::with_capacity(components.len());
         for (position, (name, component)) in components.iter().enumerate() {
             let Some(name) = name.as_deref() else {
                 return Err(self.mismatch(Mismatch::UnnamedComponent(position)));
             };
-            let field = by_name
-                .remove(name)
+            let (_, field) = lookup
+                .take(name)
                 .ok_or_else(|| self.mismatch(Mismatch::MissingField(String::from(name))))?;
             values.push(self.enter(Some(name), position, |encoder| {
                 encoder.value(field, component)
             })?);
         }
-        if let Some(extra) = by_name.into_keys().next() {
+        if let Some(extra) = lookup.first_extra() {
             return Err(self.mismatch(Mismatch::ExtraField(String::from(extra))));
         }
         Ok(values)
@@ -1422,226 +2213,312 @@ fn is_positional_tuple(
             .eq(components.iter().map(|(name, _)| name))
 }
 
+#[inline]
+fn measure_scalar_fast(value: &AbiValue, scalar: AbiScalar) -> Option<usize> {
+    match (scalar, value) {
+        (AbiScalar::Bool, AbiValue::Bool(_)) | (AbiScalar::Address, AbiValue::Address(_)) => {
+            Some(WORD)
+        }
+        (AbiScalar::Uint(bits), AbiValue::Uint(word, _)) => {
+            (word.bit_len() <= usize::from(bits)).then_some(WORD)
+        }
+        (AbiScalar::Int(bits), AbiValue::Int(word, _)) => fits_signed(*word, bits).then_some(WORD),
+        (AbiScalar::FixedBytes(len), AbiValue::FixedBytes(word, value_len)) => {
+            (*value_len == len && tail_is_zero(word, len)).then_some(WORD)
+        }
+        (AbiScalar::Bytes, AbiValue::Bytes(raw)) => padded_bytes_size(raw.len()),
+        (AbiScalar::String, AbiValue::Text(text)) => padded_bytes_size(text.len()),
+        _ => None,
+    }
+}
+
 fn padded_bytes_size(len: usize) -> Option<usize> {
     WORD.checked_add(len.div_ceil(WORD).checked_mul(WORD)?)
 }
 
+#[inline]
 fn write_word_at(out: &mut [u8], pos: usize, bytes: &[u8; WORD]) {
     if let Some(slot) = out.get_mut(pos..pos.saturating_add(WORD)) {
         slot.copy_from_slice(bytes);
     }
 }
 
+/// Writes `value` into the trailing bytes of a pre-zeroed 32-byte ABI word at `pos`.
+#[inline]
 fn write_usize_word_at(out: &mut [u8], pos: usize, value: usize) {
-    write_word_at(out, pos, &U256::from(value).to_be_bytes::<WORD>());
-}
-
-fn write_dynamic_bytes(out: &mut Vec<u8>, raw: &[u8]) {
-    out.extend_from_slice(&U256::from(raw.len()).to_be_bytes::<WORD>());
-    out.extend_from_slice(raw);
-    let rem = raw.len().checked_rem(WORD).unwrap_or(0);
-    if rem != 0 {
-        let pad = WORD.saturating_sub(rem);
-        let zeros = [0_u8; WORD];
-        if let Some(slice) = zeros.get(..pad) {
-            out.extend_from_slice(slice);
-        }
+    const USIZE_BYTES: usize = size_of::<usize>();
+    const OFFSET: usize = WORD.saturating_sub(USIZE_BYTES);
+    let start = pos.saturating_add(OFFSET);
+    if let Some(slot) = out.get_mut(start..pos.saturating_add(WORD)) {
+        slot.copy_from_slice(&value.to_be_bytes());
     }
 }
 
-fn write_tuple_args(out: &mut Vec<u8>, params: &[(Option<String>, AbiShape)], args: &[AbiValue]) {
-    let base = out.len();
-    let heads_len = params
-        .iter()
-        .map(|(_, param)| head_size(param).unwrap_or(0))
-        .fold(0_usize, usize::saturating_add);
-    out.resize(base.saturating_add(heads_len), 0);
+/// Writes a length-prefixed ABI `bytes`/`string` payload into a pre-zeroed slice at `pos`,
+/// returning the padded byte length written.
+#[inline]
+fn write_dynamic_bytes_at(out: &mut [u8], pos: usize, raw: &[u8]) -> usize {
+    write_usize_word_at(out, pos, raw.len());
+    let data_start = pos.saturating_add(WORD);
+    if let Some(slot) = out.get_mut(data_start..data_start.saturating_add(raw.len())) {
+        slot.copy_from_slice(raw);
+    }
+    WORD.saturating_add(raw.len().div_ceil(WORD).saturating_mul(WORD))
+}
+
+fn write_plan_sequence(
+    out: &mut [u8],
+    base: usize,
+    plan: &ShapePlan<'_>,
+    root_id: usize,
+    args: &[AbiValue],
+    orders: &mut OrderCursor<'_>,
+) -> usize {
+    let (start, len, heads_len) = match plan.node(root_id).map(|n| &n.kind) {
+        Some(PlanKind::Tuple {
+            start,
+            len,
+            heads_len,
+            ..
+        }) => (*start, *len, heads_len.unwrap_or(0)),
+        _ => return 0,
+    };
     let mut head_cursor = base;
-    for ((_, param), arg) in params.iter().zip(args) {
-        if is_dynamic(param) {
-            let rel_offset = out.len().saturating_sub(base);
-            write_usize_word_at(out, head_cursor, rel_offset);
+    let mut tail_cursor = base.saturating_add(heads_len);
+    for (child, arg) in plan.children_slice(start, len).iter().zip(args) {
+        let Some(child_node) = plan.node(child.node) else {
+            continue;
+        };
+        if child_node.is_dynamic {
+            write_usize_word_at(out, head_cursor, tail_cursor.saturating_sub(base));
             head_cursor = head_cursor.saturating_add(WORD);
-            write_dynamic_value(out, arg, param);
+            let written = write_plan_dynamic_value(out, tail_cursor, plan, child.node, arg, orders);
+            tail_cursor = tail_cursor.saturating_add(written);
         } else {
-            let written = write_static_value(out, head_cursor, arg, param);
+            let written = write_plan_static_value(out, head_cursor, plan, child.node, arg, orders);
             head_cursor = head_cursor.saturating_add(written);
         }
     }
+    tail_cursor.saturating_sub(base)
 }
 
-fn lookup_named_field<'v>(
-    fields: &'v [(Option<String>, AbiValue)],
-    named_map: Option<&BTreeMap<&str, &'v AbiValue>>,
-    name: &str,
-) -> Option<&'v AbiValue> {
-    named_map.map_or_else(
-        || {
-            fields
-                .iter()
-                .find(|(field_name, _)| field_name.as_deref() == Some(name))
-                .map(|(_, field)| field)
-        },
-        |map| map.get(name).copied(),
-    )
-}
-
-fn write_tuple_fields(
-    out: &mut Vec<u8>,
-    fields: &[(Option<String>, AbiValue)],
-    components: &[(Option<String>, AbiShape)],
+fn write_plan_static_sequence(
+    out: &mut [u8],
+    base: usize,
+    plan: &ShapePlan<'_>,
+    root_id: usize,
+    args: &[AbiValue],
+    orders: &mut OrderCursor<'_>,
 ) {
-    let base = out.len();
-    let heads_len = components
-        .iter()
-        .map(|(_, component)| head_size(component).unwrap_or(0))
-        .fold(0_usize, usize::saturating_add);
-    out.resize(base.saturating_add(heads_len), 0);
+    let (start, len) = match plan.node(root_id).map(|n| &n.kind) {
+        Some(PlanKind::Tuple { start, len, .. }) => (*start, *len),
+        _ => return,
+    };
+    let mut cursor = base;
+    for (child, arg) in plan.children_slice(start, len).iter().zip(args) {
+        let written = write_plan_static_value(out, cursor, plan, child.node, arg, orders);
+        cursor = cursor.saturating_add(written);
+    }
+}
+
+fn write_plan_tuple_fields(
+    out: &mut [u8],
+    base: usize,
+    plan: &ShapePlan<'_>,
+    span: TupleSpan,
+    fields: &[(Option<String>, AbiValue)],
+    orders: &mut OrderCursor<'_>,
+) -> usize {
+    let children = plan.children_slice(span.start, span.len);
     let mut head_cursor = base;
-    if is_positional_tuple(fields, components) {
-        for ((_, component), (_, field)) in components.iter().zip(fields) {
-            if is_dynamic(component) {
-                let rel_offset = out.len().saturating_sub(base);
-                write_usize_word_at(out, head_cursor, rel_offset);
+    let mut tail_cursor = base.saturating_add(span.heads_len);
+    if let Some(order) = orders.next_tuple_order(span.len) {
+        for (child, &f_idx) in children.iter().zip(order) {
+            let Some((_, field)) = fields.get(f_idx) else {
+                continue;
+            };
+            let Some(child_node) = plan.node(child.node) else {
+                continue;
+            };
+            if child_node.is_dynamic {
+                write_usize_word_at(out, head_cursor, tail_cursor.saturating_sub(base));
                 head_cursor = head_cursor.saturating_add(WORD);
-                write_dynamic_value(out, field, component);
+                let written =
+                    write_plan_dynamic_value(out, tail_cursor, plan, child.node, field, orders);
+                tail_cursor = tail_cursor.saturating_add(written);
             } else {
-                let written = write_static_value(out, head_cursor, field, component);
+                let written =
+                    write_plan_static_value(out, head_cursor, plan, child.node, field, orders);
                 head_cursor = head_cursor.saturating_add(written);
             }
         }
-        return;
-    }
-    let named_map: Option<BTreeMap<&str, &AbiValue>> = (fields.len() > 16).then(|| {
-        fields
-            .iter()
-            .filter_map(|(name, field)| name.as_deref().map(|n| (n, field)))
-            .collect()
-    });
-    for (name, component) in components {
-        let Some(name) = name.as_deref() else {
-            continue;
-        };
-        let Some(field) = lookup_named_field(fields, named_map.as_ref(), name) else {
-            continue;
-        };
-        if is_dynamic(component) {
-            let rel_offset = out.len().saturating_sub(base);
-            write_usize_word_at(out, head_cursor, rel_offset);
-            head_cursor = head_cursor.saturating_add(WORD);
-            write_dynamic_value(out, field, component);
-        } else {
-            let written = write_static_value(out, head_cursor, field, component);
-            head_cursor = head_cursor.saturating_add(written);
+    } else {
+        for (child, (_, field)) in children.iter().zip(fields) {
+            let Some(child_node) = plan.node(child.node) else {
+                continue;
+            };
+            if child_node.is_dynamic {
+                write_usize_word_at(out, head_cursor, tail_cursor.saturating_sub(base));
+                head_cursor = head_cursor.saturating_add(WORD);
+                let written =
+                    write_plan_dynamic_value(out, tail_cursor, plan, child.node, field, orders);
+                tail_cursor = tail_cursor.saturating_add(written);
+            } else {
+                let written =
+                    write_plan_static_value(out, head_cursor, plan, child.node, field, orders);
+                head_cursor = head_cursor.saturating_add(written);
+            }
         }
     }
+    tail_cursor.saturating_sub(base)
 }
 
-fn write_array_body(out: &mut Vec<u8>, items: &[AbiValue], element: &AbiShape) {
+fn write_plan_array_body(
+    out: &mut [u8],
+    base: usize,
+    plan: &ShapePlan<'_>,
+    elem_id: usize,
+    items: &[AbiValue],
+    orders: &mut OrderCursor<'_>,
+) -> usize {
     if items.is_empty() {
-        return;
+        return 0;
     }
-    let base = out.len();
-    if is_dynamic(element) {
+    let Some(elem_node) = plan.node(elem_id) else {
+        return 0;
+    };
+    if elem_node.is_dynamic {
         let heads_len = items.len().saturating_mul(WORD);
-        out.resize(base.saturating_add(heads_len), 0);
         let mut head_cursor = base;
+        let mut tail_cursor = base.saturating_add(heads_len);
         for item in items {
-            let rel_offset = out.len().saturating_sub(base);
-            write_usize_word_at(out, head_cursor, rel_offset);
+            write_usize_word_at(out, head_cursor, tail_cursor.saturating_sub(base));
             head_cursor = head_cursor.saturating_add(WORD);
-            write_dynamic_value(out, item, element);
+            let written = write_plan_dynamic_value(out, tail_cursor, plan, elem_id, item, orders);
+            tail_cursor = tail_cursor.saturating_add(written);
         }
+        tail_cursor.saturating_sub(base)
     } else {
-        let elem_size = static_size(element).unwrap_or(0);
-        let total = items.len().saturating_mul(elem_size);
-        out.resize(base.saturating_add(total), 0);
         let mut cursor = base;
         for item in items {
-            let written = write_static_value(out, cursor, item, element);
+            let written = write_plan_static_value(out, cursor, plan, elem_id, item, orders);
             cursor = cursor.saturating_add(written);
         }
+        cursor.saturating_sub(base)
     }
 }
 
-fn write_dynamic_value(out: &mut Vec<u8>, value: &AbiValue, shape: &AbiShape) {
-    match (shape, value) {
-        (AbiShape::Scalar(AbiScalar::Bytes), AbiValue::Bytes(raw)) => {
-            write_dynamic_bytes(out, raw.as_ref());
+fn write_plan_dynamic_value(
+    out: &mut [u8],
+    pos: usize,
+    plan: &ShapePlan<'_>,
+    node_id: usize,
+    value: &AbiValue,
+    orders: &mut OrderCursor<'_>,
+) -> usize {
+    let Some(node) = plan.node(node_id) else {
+        return 0;
+    };
+    match (node.kind, value) {
+        (PlanKind::Scalar(AbiScalar::Bytes), AbiValue::Bytes(raw)) => {
+            write_dynamic_bytes_at(out, pos, raw.as_ref())
         }
-        (AbiShape::Scalar(AbiScalar::String), AbiValue::Text(text)) => {
-            write_dynamic_bytes(out, text.as_bytes());
+        (PlanKind::Scalar(AbiScalar::String), AbiValue::Text(text)) => {
+            write_dynamic_bytes_at(out, pos, text.as_bytes())
         }
-        (AbiShape::Array(element), AbiValue::Array(items)) => {
-            out.extend_from_slice(&U256::from(items.len()).to_be_bytes::<WORD>());
-            write_array_body(out, items, element);
+        (PlanKind::Array { elem }, AbiValue::Array(items)) => {
+            write_usize_word_at(out, pos, items.len());
+            let body =
+                write_plan_array_body(out, pos.saturating_add(WORD), plan, elem, items, orders);
+            WORD.saturating_add(body)
         }
-        (AbiShape::FixedArray(element, _), AbiValue::Array(items)) => {
-            write_array_body(out, items, element);
+        (PlanKind::FixedArray { elem, .. }, AbiValue::Array(items)) => {
+            write_plan_array_body(out, pos, plan, elem, items, orders)
         }
-        (AbiShape::Tuple(components), AbiValue::Tuple(fields)) => {
-            write_tuple_fields(out, fields, components);
-        }
-        _ => {}
+        (
+            PlanKind::Tuple {
+                start,
+                len,
+                heads_len,
+                ..
+            },
+            AbiValue::Tuple(fields),
+        ) => write_plan_tuple_fields(
+            out,
+            pos,
+            plan,
+            TupleSpan {
+                start,
+                len,
+                heads_len: heads_len.unwrap_or(0),
+            },
+            fields,
+            orders,
+        ),
+        _ => 0,
     }
 }
 
-fn write_static_value(out: &mut [u8], pos: usize, value: &AbiValue, shape: &AbiShape) -> usize {
-    match (shape, value) {
-        (AbiShape::Scalar(AbiScalar::Bool), AbiValue::Bool(flag)) => {
+fn write_plan_static_value(
+    out: &mut [u8],
+    pos: usize,
+    plan: &ShapePlan<'_>,
+    node_id: usize,
+    value: &AbiValue,
+    orders: &mut OrderCursor<'_>,
+) -> usize {
+    let Some(node) = plan.node(node_id) else {
+        return 0;
+    };
+    match (node.kind, value) {
+        (PlanKind::Scalar(AbiScalar::Bool), AbiValue::Bool(flag)) => {
             if let Some(slot) = out.get_mut(pos.saturating_add(31)) {
                 *slot = u8::from(*flag);
             }
             WORD
         }
-        (AbiShape::Scalar(AbiScalar::Uint(_)), AbiValue::Uint(word, _)) => {
+        (PlanKind::Scalar(AbiScalar::Uint(_)), AbiValue::Uint(word, _)) => {
             write_word_at(out, pos, &word.to_be_bytes::<WORD>());
             WORD
         }
-        (AbiShape::Scalar(AbiScalar::Int(_)), AbiValue::Int(word, _)) => {
+        (PlanKind::Scalar(AbiScalar::Int(_)), AbiValue::Int(word, _)) => {
             write_word_at(out, pos, &word.into_raw().to_be_bytes::<WORD>());
             WORD
         }
-        (AbiShape::Scalar(AbiScalar::Address), AbiValue::Address(addr)) => {
+        (PlanKind::Scalar(AbiScalar::Address), AbiValue::Address(addr)) => {
             if let Some(slot) = out.get_mut(pos.saturating_add(12)..pos.saturating_add(WORD)) {
                 slot.copy_from_slice(addr.as_slice());
             }
             WORD
         }
-        (AbiShape::Scalar(AbiScalar::FixedBytes(_)), AbiValue::FixedBytes(word, _)) => {
+        (PlanKind::Scalar(AbiScalar::FixedBytes(_)), AbiValue::FixedBytes(word, _)) => {
             write_word_at(out, pos, &word.0);
             WORD
         }
-        (AbiShape::FixedArray(element, _), AbiValue::Array(items)) => {
+        (PlanKind::FixedArray { elem, .. }, AbiValue::Array(items)) => {
             let mut cursor = pos;
             for item in items {
-                let written = write_static_value(out, cursor, item, element);
+                let written = write_plan_static_value(out, cursor, plan, elem, item, orders);
                 cursor = cursor.saturating_add(written);
             }
             cursor.saturating_sub(pos)
         }
-        (AbiShape::Tuple(components), AbiValue::Tuple(fields)) => {
+        (PlanKind::Tuple { start, len, .. }, AbiValue::Tuple(fields)) => {
+            let children = plan.children_slice(start, len);
             let mut cursor = pos;
-            if is_positional_tuple(fields, components) {
-                for ((_, component), (_, field)) in components.iter().zip(fields) {
-                    let written = write_static_value(out, cursor, field, component);
-                    cursor = cursor.saturating_add(written);
-                }
-            } else {
-                let named_map: Option<BTreeMap<&str, &AbiValue>> = (fields.len() > 16).then(|| {
-                    fields
-                        .iter()
-                        .filter_map(|(name, field)| name.as_deref().map(|n| (n, field)))
-                        .collect()
-                });
-                for (name, component) in components {
-                    let Some(name) = name.as_deref() else {
-                        continue;
-                    };
-                    if let Some(field) = lookup_named_field(fields, named_map.as_ref(), name) {
-                        let written = write_static_value(out, cursor, field, component);
+            if let Some(order) = orders.next_tuple_order(len) {
+                for (child, &f_idx) in children.iter().zip(order) {
+                    if let Some((_, field)) = fields.get(f_idx) {
+                        let written =
+                            write_plan_static_value(out, cursor, plan, child.node, field, orders);
                         cursor = cursor.saturating_add(written);
                     }
+                }
+            } else {
+                for (child, (_, field)) in children.iter().zip(fields) {
+                    let written =
+                        write_plan_static_value(out, cursor, plan, child.node, field, orders);
+                    cursor = cursor.saturating_add(written);
                 }
             }
             cursor.saturating_sub(pos)

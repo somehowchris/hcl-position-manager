@@ -14,7 +14,7 @@
 //! files that wire the `OutlineFooter` slot, which no built file proves. Neither is changed by
 //! `docs assemble`, so it runs them before it changes anything.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,11 @@ const ROOT_CSS_PREFIX: &str = "assets/_root-";
 /// Attributes that Vocs renders only on the client, so no static page carries them. The theme may
 /// name one only while some `assets/*.js` chunk still renders it (as a quoted string).
 const CLIENT_ONLY_HOOKS: [&str; 1] = ["data-v-openapi-placeholder"];
+/// Pre-quoted form of [`CLIENT_ONLY_HOOKS`] searched in JS bundles without per-file formatting.
+const QUOTED_CLIENT_ONLY_HOOKS: [(&str, &str); 1] = [(
+    "data-v-openapi-placeholder",
+    "\"data-v-openapi-placeholder\"",
+)];
 /// Vocs containers of spec Markdown. Rule I1n in `_root.css` keeps spec literals out of `nowrap`
 /// through their `div[data-v-content]`; anything else would clip them on a phone.
 const SPEC_PROSE_HOOKS: [&str; 3] = [
@@ -98,7 +103,7 @@ const AUDITED_VOCS_VERSION: &str = "2.14.1";
 /// What a Vocs upgrade must re-check: the chrome `_root.css` cancels property by property.
 const VOCS_PROPERTY_OVERRIDES: &str = "the inline-code border, the table wrapper's border, radius and margins, the h2 top border, the pager's border and padding, the sidebar's active background, the OpenAPI placeholder opacity and the top-nav arrow colour";
 /// Every `!important` declaration in the Vocs stylesheets the pages link (Vocs 2.14.1), as
-/// [`important_declarations`] writes it: enclosing at-rules (cascade layers left out), selector,
+/// `important_declarations` writes it: enclosing at-rules (cascade layers left out), selector,
 /// then `{property}`; sorted. A layered important beats every plain rule of the theme, so an
 /// added one may silently cancel a theme rule: check it against `_root.css`, then update the list.
 const AUDITED_VOCS_IMPORTANT: [&str; 57] = [
@@ -623,12 +628,13 @@ fn load_bundle(assets_dir: &Path) -> Result<Bundle, String> {
                 bundle.stylesheets.insert(name, text);
             }
             AssetKind::Script => {
-                bundle.client_hooks.extend(
-                    CLIENT_ONLY_HOOKS
-                        .iter()
-                        .copied()
-                        .filter(|hook| text.contains(&format!("\"{hook}\""))),
-                );
+                if bundle.client_hooks.len() < QUOTED_CLIENT_ONLY_HOOKS.len() {
+                    for &(hook, quoted) in &QUOTED_CLIENT_ONLY_HOOKS {
+                        if !bundle.client_hooks.contains(hook) && text.contains(quoted) {
+                            bundle.client_hooks.insert(hook);
+                        }
+                    }
+                }
                 if name.starts_with("_slots-") {
                     bundle.slots_js.push_str(&text);
                     bundle.slots_js.push('\n');
@@ -1217,7 +1223,7 @@ fn scan_markdown_jsx_parallel(
     dist_public: &Path,
     files: &[PathBuf],
 ) -> Result<Vec<String>, String> {
-    let workers = std::thread::available_parallelism()
+    let workers = thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(16)
         .min(files.len());
@@ -1237,7 +1243,7 @@ fn scan_markdown_jsx_parallel(
     }
 
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let per_worker: Vec<Vec<IndexedJsxCheck>> = std::thread::scope(|scope| {
+    let per_worker: Vec<Vec<IndexedJsxCheck>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(|| {
@@ -1393,12 +1399,17 @@ fn slot_wiring_violations(read: impl Fn(&str) -> Result<String, String>) -> Vec<
 
 /// When the theme asset compiles `light-dark()` to Lightning CSS switches, every
 /// [`LIGHTNING_TOGGLES`] entry that Vocs' stylesheets no longer provide.
+#[cfg(test)]
 fn lightning_toggle_violations(css: &str, vocs_css: &str) -> Vec<String> {
+    let vocs_clean = without_css_comments(vocs_css);
+    lightning_toggle_violations_clean(css, &vocs_clean)
+}
+
+fn lightning_toggle_violations_clean(css: &str, vocs_clean: &str) -> Vec<String> {
     let css_clean = without_css_comments(css);
     if !css_clean.contains(LIGHTNING_VAR) {
         return Vec::new();
     }
-    let vocs_clean = without_css_comments(vocs_css);
     LIGHTNING_TOGGLES
         .iter()
         .filter(|(context, declaration, _)| {
@@ -1607,11 +1618,16 @@ fn item_has_important(item: &str) -> bool {
 
 /// Every `!important` declaration in `css` as its enclosing at-rule and selector preludes
 /// (cascade layers left out), joined by spaces, then `{property}`.
+#[cfg(test)]
 fn important_declarations(css: &str) -> Vec<String> {
-    let css = without_css_comments(css);
+    let clean = without_css_comments(css);
+    important_declarations_clean(&clean)
+}
+
+fn important_declarations_clean(clean: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut open: Vec<&str> = Vec::new();
-    for step in css_steps(&css) {
+    for step in css_steps(clean) {
         match step {
             CssStep::Open(prelude) => open.push(prelude),
             CssStep::Close => {
@@ -1669,8 +1685,14 @@ fn fingerprint_diff<'a>(found: &'a [String], audited: &[&'a str]) -> (Vec<&'a st
 
 /// A change in the important declarations of the Vocs stylesheets the pages link: an added one
 /// may cancel a theme rule (a swap keeps the count, so the declarations themselves are compared).
+#[cfg(test)]
 fn vocs_important_violations(linked: &str) -> Vec<String> {
-    let found = important_declarations(linked);
+    let clean = without_css_comments(linked);
+    vocs_important_violations_clean(&clean)
+}
+
+fn vocs_important_violations_clean(linked_clean: &str) -> Vec<String> {
+    let found = important_declarations_clean(linked_clean);
     let mut audited = AUDITED_VOCS_IMPORTANT.to_vec();
     audited.sort_unstable();
     let (added, removed) = fingerprint_diff(&found, &audited);
@@ -1993,8 +2015,9 @@ fn theme_asset_violations(
     violations.extend(missing_hooks(css, pages, &bundle.client_hooks));
     violations.extend(missing_elements(css, pages));
     violations.extend(unconsumed_vocs_tokens(css, vocs_css));
-    violations.extend(lightning_toggle_violations(css, &vocs_css.linked));
-    violations.extend(vocs_important_violations(&vocs_css.linked));
+    let vocs_linked_clean = without_css_comments(&vocs_css.linked);
+    violations.extend(lightning_toggle_violations_clean(css, &vocs_linked_clean));
+    violations.extend(vocs_important_violations_clean(&vocs_linked_clean));
     if !css.contains(&format!(".{OUTLINE_LINK_CLASS}{{")) {
         violations.push(format!(
             "{asset}: no `.{OUTLINE_LINK_CLASS}` rule, so the \"{OUTLINE_FOOTER_TEXT}\" link in docs/pages/_slots.tsx is unstyled"
@@ -2149,7 +2172,7 @@ fn missing_hooks(
     client_hooks: &BTreeSet<&'static str>,
 ) -> Vec<String> {
     let needed = attribute_names(css);
-    let mut unseen: BTreeSet<&str> = needed
+    let mut unseen: HashSet<&str> = needed
         .iter()
         .copied()
         .filter(|name| !CLIENT_ONLY_HOOKS.contains(name))
@@ -2495,11 +2518,346 @@ fn elements(html: &str) -> Vec<Element<'_>> {
     out
 }
 
-/// Every element compound and every `parent > child` pair the theme names that no page renders,
-/// such as `article[data-v-content]` after Vocs moves the attribute to a `<main>`, or
-/// `a[data-v-active][target] > svg` after Vocs wraps the icon in a `<span>`.
-fn missing_elements(css: &str, pages: &[ParsedPage<'_>]) -> Vec<String> {
-    let (mut elements_left, mut pairs_left) = required_structure(css);
+/// Sentinel tag ID for elements whose tag name appears in no required CSS compound.
+const NO_TAG_ID: u16 = u16::MAX;
+
+/// Compiled tag-name predicate for a [`Compound`] when total distinct tags <= 128.
+#[derive(Clone, Copy)]
+enum TagMatcher {
+    Any,
+    One(u16),
+    AnyOf(u128),
+    Impossible,
+}
+
+impl TagMatcher {
+    fn matches(self, tid: u16) -> bool {
+        match self {
+            Self::Any => true,
+            Self::One(want) => tid == want,
+            Self::AnyOf(mask) => tid != NO_TAG_ID && (mask & (1u128 << u32::from(tid))) != 0,
+            Self::Impossible => false,
+        }
+    }
+}
+
+/// Zero-allocation ASCII-case-insensitive lookup against a map with lowercase ASCII keys.
+fn lookup_ascii_lower<T: Copy>(map: &HashMap<String, T>, s: &str) -> Option<T> {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return map.get(s).copied();
+    }
+    let mut buf = [0u8; 64];
+    if let Some(slot) = buf.get_mut(..s.len()) {
+        for (dst, &src) in slot.iter_mut().zip(s.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(slot) {
+            return map.get(lower).copied();
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    map.get(lower.as_str()).copied()
+}
+
+/// Interns `name` (ASCII-lowercased) into `map`, returning its bit/slot index if within `128`.
+fn intern_ascii_lower_128(map: &mut HashMap<String, u16>, name: &str) -> Option<u16> {
+    if let Some(id) = lookup_ascii_lower(map, name) {
+        return Some(id);
+    }
+    let next = u16::try_from(map.len()).ok()?;
+    if next >= 128 {
+        return None;
+    }
+    map.insert(name.to_ascii_lowercase(), next);
+    Some(next)
+}
+
+#[derive(Clone, Copy)]
+struct CompiledCompound {
+    tag: TagMatcher,
+    attr_mask: u128,
+}
+
+impl CompiledCompound {
+    fn matches(self, tid: u16, attrs: u128) -> bool {
+        self.tag.matches(tid) && (attrs & self.attr_mask) == self.attr_mask
+    }
+}
+
+fn compile_compound(
+    compound: &Compound<'_>,
+    tag_ids: &mut HashMap<String, u16>,
+    attr_ids: &mut HashMap<String, u16>,
+) -> Option<CompiledCompound> {
+    let mut attr_mask = 0u128;
+    for attr in &compound.attrs {
+        let bit = intern_ascii_lower_128(attr_ids, attr)?;
+        attr_mask |= 1u128 << u32::from(bit);
+    }
+    let tag = if let Some(t) = compound.tag {
+        let tid = intern_ascii_lower_128(tag_ids, t)?;
+        if !compound.any_of.is_empty()
+            && !compound
+                .any_of
+                .iter()
+                .any(|cand| cand.eq_ignore_ascii_case(t))
+        {
+            TagMatcher::Impossible
+        } else {
+            TagMatcher::One(tid)
+        }
+    } else if !compound.any_of.is_empty() {
+        let mut mask = 0u128;
+        for cand in &compound.any_of {
+            let tid = intern_ascii_lower_128(tag_ids, cand)?;
+            mask |= 1u128 << u32::from(tid);
+        }
+        TagMatcher::AnyOf(mask)
+    } else {
+        TagMatcher::Any
+    };
+    Some(CompiledCompound { tag, attr_mask })
+}
+
+struct CompiledStructureIndex {
+    tag_ids: HashMap<String, u16>,
+    attr_ids: HashMap<String, u16>,
+    elem_by_tag: Vec<Vec<(usize, u128)>>,
+    elem_other: Vec<(usize, CompiledCompound)>,
+    pair_by_child_tag: Vec<Vec<(usize, CompiledCompound, u128)>>,
+    pair_other: Vec<(usize, CompiledCompound, CompiledCompound)>,
+    parent_tag_mask: u128,
+    any_wildcard_parent: bool,
+    elems_remaining: usize,
+    pairs_remaining: usize,
+}
+
+impl CompiledStructureIndex {
+    fn build(
+        elements_list: &[Compound<'_>],
+        pairs_list: &[(Compound<'_>, Compound<'_>)],
+    ) -> Option<Self> {
+        let mut tag_ids = HashMap::new();
+        let mut attr_ids = HashMap::new();
+        let mut compiled_elems = Vec::with_capacity(elements_list.len());
+        for c in elements_list {
+            compiled_elems.push(compile_compound(c, &mut tag_ids, &mut attr_ids)?);
+        }
+        let mut compiled_pairs = Vec::with_capacity(pairs_list.len());
+        for (p, c) in pairs_list {
+            let cp = compile_compound(p, &mut tag_ids, &mut attr_ids)?;
+            let cc = compile_compound(c, &mut tag_ids, &mut attr_ids)?;
+            compiled_pairs.push((cp, cc));
+        }
+
+        let num_tags = tag_ids.len();
+        let mut elem_by_tag = vec![Vec::new(); num_tags];
+        let mut elem_other = Vec::new();
+        let mut elems_remaining = 0usize;
+        for (idx, c) in compiled_elems.into_iter().enumerate() {
+            match c.tag {
+                TagMatcher::One(tid) => {
+                    if let Some(bucket) = elem_by_tag.get_mut(usize::from(tid)) {
+                        bucket.push((idx, c.attr_mask));
+                        elems_remaining = elems_remaining.saturating_add(1);
+                    }
+                }
+                TagMatcher::Any | TagMatcher::AnyOf(_) => {
+                    elem_other.push((idx, c));
+                    elems_remaining = elems_remaining.saturating_add(1);
+                }
+                TagMatcher::Impossible => {}
+            }
+        }
+
+        let mut pair_by_child_tag = vec![Vec::new(); num_tags];
+        let mut pair_other = Vec::new();
+        let mut parent_tag_mask = 0u128;
+        let mut any_wildcard_parent = false;
+        let mut pairs_remaining = 0usize;
+        for (idx, (cp, cc)) in compiled_pairs.into_iter().enumerate() {
+            if matches!(cp.tag, TagMatcher::Impossible) || matches!(cc.tag, TagMatcher::Impossible)
+            {
+                continue;
+            }
+            match cp.tag {
+                TagMatcher::Any => any_wildcard_parent = true,
+                TagMatcher::One(tid) => parent_tag_mask |= 1u128 << u32::from(tid),
+                TagMatcher::AnyOf(mask) => parent_tag_mask |= mask,
+                TagMatcher::Impossible => {}
+            }
+            match cc.tag {
+                TagMatcher::One(tid) => {
+                    if let Some(bucket) = pair_by_child_tag.get_mut(usize::from(tid)) {
+                        bucket.push((idx, cp, cc.attr_mask));
+                        pairs_remaining = pairs_remaining.saturating_add(1);
+                    }
+                }
+                TagMatcher::Any | TagMatcher::AnyOf(_) => {
+                    pair_other.push((idx, cp, cc));
+                    pairs_remaining = pairs_remaining.saturating_add(1);
+                }
+                TagMatcher::Impossible => {}
+            }
+        }
+
+        Some(Self {
+            tag_ids,
+            attr_ids,
+            elem_by_tag,
+            elem_other,
+            pair_by_child_tag,
+            pair_other,
+            parent_tag_mask,
+            any_wildcard_parent,
+            elems_remaining,
+            pairs_remaining,
+        })
+    }
+
+    fn scan_page(
+        &mut self,
+        tree: &[Element<'_>],
+        node_sigs: &mut Vec<(u16, u128)>,
+        matched_elems: &mut [bool],
+        matched_pairs: &mut [bool],
+    ) {
+        node_sigs.clear();
+        node_sigs.reserve(tree.len());
+        for &(open, parent_idx) in tree {
+            if self.elems_remaining == 0 && self.pairs_remaining == 0 {
+                break;
+            }
+            let name = element_name(open.get(1..).unwrap_or(""));
+            let tid = lookup_ascii_lower(&self.tag_ids, name).unwrap_or(NO_TAG_ID);
+            let tid_usize = usize::from(tid);
+
+            let check_elem_bucket = tid != NO_TAG_ID
+                && self
+                    .elem_by_tag
+                    .get(tid_usize)
+                    .is_some_and(|b| !b.is_empty());
+            let check_elem = check_elem_bucket || !self.elem_other.is_empty();
+            let check_pair_bucket = parent_idx.is_some()
+                && tid != NO_TAG_ID
+                && self
+                    .pair_by_child_tag
+                    .get(tid_usize)
+                    .is_some_and(|b| !b.is_empty());
+            let check_pair =
+                check_pair_bucket || (parent_idx.is_some() && !self.pair_other.is_empty());
+            let needed_as_parent = self.pairs_remaining > 0
+                && (self.any_wildcard_parent
+                    || (tid != NO_TAG_ID
+                        && (self.parent_tag_mask & (1u128 << u32::from(tid))) != 0));
+
+            let mut attr_mask = 0u128;
+            if (check_elem || check_pair || needed_as_parent) && !self.attr_ids.is_empty() {
+                for (attr_name, _) in TagAttributes::new(open) {
+                    if let Some(bit) = lookup_ascii_lower(&self.attr_ids, attr_name) {
+                        attr_mask |= 1u128 << u32::from(bit);
+                    }
+                }
+            }
+            node_sigs.push((tid, attr_mask));
+
+            if check_elem {
+                self.match_element_buckets(tid, attr_mask, matched_elems);
+            }
+            if check_pair
+                && let Some((p_tid, p_attrs)) =
+                    parent_idx.and_then(|pidx| node_sigs.get(pidx).copied())
+            {
+                self.match_pair_buckets(tid, attr_mask, p_tid, p_attrs, matched_pairs);
+            }
+        }
+    }
+
+    fn match_element_buckets(&mut self, tid: u16, attr_mask: u128, matched_elems: &mut [bool]) {
+        if tid != NO_TAG_ID
+            && let Some(bucket) = self.elem_by_tag.get_mut(usize::from(tid))
+        {
+            let mut i = 0usize;
+            while i < bucket.len() {
+                if let Some(&(orig_idx, req_mask)) = bucket.get(i)
+                    && (attr_mask & req_mask) == req_mask
+                {
+                    if let Some(flag) = matched_elems.get_mut(orig_idx) {
+                        *flag = true;
+                    }
+                    bucket.swap_remove(i);
+                    self.elems_remaining = self.elems_remaining.saturating_sub(1);
+                    continue;
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        let mut i = 0usize;
+        while i < self.elem_other.len() {
+            if let Some(&(orig_idx, compiled)) = self.elem_other.get(i)
+                && compiled.matches(tid, attr_mask)
+            {
+                if let Some(flag) = matched_elems.get_mut(orig_idx) {
+                    *flag = true;
+                }
+                self.elem_other.swap_remove(i);
+                self.elems_remaining = self.elems_remaining.saturating_sub(1);
+                continue;
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    fn match_pair_buckets(
+        &mut self,
+        tid: u16,
+        attr_mask: u128,
+        p_tid: u16,
+        p_attrs: u128,
+        matched_pairs: &mut [bool],
+    ) {
+        if tid != NO_TAG_ID
+            && let Some(bucket) = self.pair_by_child_tag.get_mut(usize::from(tid))
+        {
+            let mut i = 0usize;
+            while i < bucket.len() {
+                if let Some(&(orig_idx, parent_c, child_req_mask)) = bucket.get(i)
+                    && (attr_mask & child_req_mask) == child_req_mask
+                    && parent_c.matches(p_tid, p_attrs)
+                {
+                    if let Some(flag) = matched_pairs.get_mut(orig_idx) {
+                        *flag = true;
+                    }
+                    bucket.swap_remove(i);
+                    self.pairs_remaining = self.pairs_remaining.saturating_sub(1);
+                    continue;
+                }
+                i = i.saturating_add(1);
+            }
+        }
+        let mut i = 0usize;
+        while i < self.pair_other.len() {
+            if let Some(&(orig_idx, parent_c, child_c)) = self.pair_other.get(i)
+                && child_c.matches(tid, attr_mask)
+                && parent_c.matches(p_tid, p_attrs)
+            {
+                if let Some(flag) = matched_pairs.get_mut(orig_idx) {
+                    *flag = true;
+                }
+                self.pair_other.swap_remove(i);
+                self.pairs_remaining = self.pairs_remaining.saturating_sub(1);
+                continue;
+            }
+            i = i.saturating_add(1);
+        }
+    }
+}
+
+fn missing_elements_direct(
+    mut elements_left: Vec<Compound<'_>>,
+    mut pairs_left: Vec<(Compound<'_>, Compound<'_>)>,
+    pages: &[ParsedPage<'_>],
+) -> Vec<String> {
     for page in pages {
         if elements_left.is_empty() && pairs_left.is_empty() {
             break;
@@ -2533,6 +2891,77 @@ fn missing_elements(css: &str, pages: &[ParsedPage<'_>]) -> Vec<String> {
         .collect()
 }
 
+/// Every element compound and every `parent > child` pair the theme names that no page renders,
+/// such as `article[data-v-content]` after Vocs moves the attribute to a `<main>`, or
+/// `a[data-v-active][target] > svg` after Vocs wraps the icon in a `<span>`.
+fn missing_elements(css: &str, pages: &[ParsedPage<'_>]) -> Vec<String> {
+    let (elements_set, pairs_set) = required_structure(css);
+    if elements_set.is_empty() && pairs_set.is_empty() {
+        return Vec::new();
+    }
+    let elements_list: Vec<Compound<'_>> = elements_set.into_iter().collect();
+    let pairs_list: Vec<(Compound<'_>, Compound<'_>)> = pairs_set.into_iter().collect();
+    let Some(mut index) = CompiledStructureIndex::build(&elements_list, &pairs_list) else {
+        return missing_elements_direct(elements_list, pairs_list, pages);
+    };
+
+    let mut matched_elems = vec![false; elements_list.len()];
+    let mut matched_pairs = vec![false; pairs_list.len()];
+    let mut node_sigs = Vec::new();
+    for page in pages {
+        if index.elems_remaining == 0 && index.pairs_remaining == 0 {
+            break;
+        }
+        index.scan_page(
+            &page.tree,
+            &mut node_sigs,
+            &mut matched_elems,
+            &mut matched_pairs,
+        );
+    }
+
+    elements_list
+        .into_iter()
+        .zip(matched_elems)
+        .filter(|&(_, matched)| !matched)
+        .map(|(compound, _)| {
+            format!(
+                "`{}` in the theme matches no element on any page (did Vocs move an attribute to another element?)",
+                compound.render()
+            )
+        })
+        .chain(
+            pairs_list
+                .into_iter()
+                .zip(matched_pairs)
+                .filter(|&(_, matched)| !matched)
+                .map(|((parent, child), _)| {
+                    format!(
+                        "`{} > {}` in the theme matches no element on any page (did Vocs wrap the child in another element?)",
+                        parent.render(),
+                        child.render()
+                    )
+                }),
+        )
+        .collect()
+}
+
+/// Collects every `--vocs-*` token name read as `var(--vocs-...)` or `var(--vocs-...,` in one
+/// linear pass over `readers`.
+fn collect_read_vocs_tokens(readers: &str) -> HashSet<&str> {
+    let mut read = HashSet::new();
+    for (idx, _) in readers.match_indices("var(--vocs-") {
+        let name_start = idx.saturating_add("var(".len());
+        let name = ident_at(readers, name_start);
+        if let Some(after) = readers.get(name_start.saturating_add(name.len())..)
+            && after.starts_with([')', ','])
+        {
+            read.insert(name);
+        }
+    }
+    read
+}
+
 /// Every `--vocs-*` token the theme sets that the Vocs stylesheets the pages link never read (for
 /// a [`LAZY_CSS_TOKENS`] entry: that no Vocs stylesheet reads): the mapping would silently stop
 /// applying after a Vocs rename. The theme asset itself never counts as a reader.
@@ -2545,19 +2974,21 @@ fn unconsumed_vocs_tokens(css: &str, vocs_css: &VocsCss) -> Vec<String> {
             after.starts_with(':').then_some(name)
         })
         .collect();
+    if declared.is_empty() {
+        return Vec::new();
+    }
+    let mut read_linked: Option<HashSet<&str>> = None;
+    let mut read_all: Option<HashSet<&str>> = None;
     declared
         .into_iter()
         .filter_map(|name| {
             let lazy = LAZY_CSS_TOKENS.iter().find(|(token, _)| *token == name);
             let readers = if lazy.is_some() {
-                &vocs_css.all
+                read_all.get_or_insert_with(|| collect_read_vocs_tokens(&vocs_css.all))
             } else {
-                &vocs_css.linked
+                read_linked.get_or_insert_with(|| collect_read_vocs_tokens(&vocs_css.linked))
             };
-            let read = [")", ","]
-                .iter()
-                .any(|end| readers.contains(&format!("var({name}{end}")));
-            (!read).then(|| match lazy {
+            (!readers.contains(name)).then(|| match lazy {
                 Some((_, where_)) => format!(
                     "`{name}` is set by the theme for {where_}, but no Vocs stylesheet reads it any more (renamed by Vocs?)"
                 ),
@@ -3549,5 +3980,103 @@ mod tests {
             .map(|i| format!("guides/p{i:02}/index.html"))
             .collect();
         assert_eq!(rels, expected);
+    }
+
+    #[test]
+    fn missing_elements_indexed_matches_direct_across_case_is_wildcards_and_fallback() {
+        let long_attr =
+            "data-very-long-attribute-name-exceeding-sixty-four-bytes-for-heap-fallback";
+        let css = format!(
+            "article[data-v-content]{{}} \
+             [data-a][data-b]{{}} \
+             div[data-v-card] > :is(h2, h3)[data-v-title]{{}} \
+             [data-parent] > span[data-child]{{}} \
+             section[{long_attr}]{{}} \
+             nav[data-missing] > a[data-nope]{{}}"
+        );
+        let html1 = format!(
+            "<ARTICLE DATA-V-CONTENT><DIV DATA-V-CARD><H3 DATA-V-TITLE>t</H3></DIV>\
+             <SECTION {}>ok</SECTION></ARTICLE>",
+            long_attr.to_ascii_uppercase()
+        );
+        let html2 = "<div data-a data-b><div data-parent><span data-child>x</span></div></div>";
+        let built = vec![page(&html1), page(html2)];
+        let parsed = parse(&built);
+        let (e_set, p_set) = required_structure(&css);
+        let direct = super::missing_elements_direct(
+            e_set.into_iter().collect(),
+            p_set.into_iter().collect(),
+            &parsed,
+        );
+        assert_eq!(missing_elements(&css, &parsed), direct);
+
+        // Also test > 128 distinct attributes fallback path!
+        let mut big_css = String::new();
+        let mut big_html = String::from("<div>");
+        for i in 0..140u32 {
+            let _ = write!(big_css, "span[data-k{i}]{{color:red}}");
+            if i % 3 != 0 {
+                let _ = write!(big_html, "<span data-k{i}></span>");
+            }
+        }
+        big_html.push_str("</div>");
+        let built_big = vec![page(&big_html)];
+        let parsed_big = parse(&built_big);
+        let (be, bp) = required_structure(&big_css);
+        let direct_big = super::missing_elements_direct(
+            be.into_iter().collect(),
+            bp.into_iter().collect(),
+            &parsed_big,
+        );
+        assert_eq!(missing_elements(&big_css, &parsed_big), direct_big);
+    }
+
+    #[test]
+    fn unconsumed_vocs_tokens_linear_matches_substring_oracle() {
+        let theme = ":root{\
+            --vocs-a:1;--vocs-a-b:2;--vocs-unspaced:3;--vocs-spaced:4;\
+            --vocs-fallback:5;--vocs-missing:6;--vocs-color_background2:7;\
+            --vocs-:8}";
+        let linked = "a{x:var(--vocs-a-b);y:var(--vocs-unspaced);z:var(--vocs-spaced );\
+                      w:var(--vocs-fallback,#fff);q:var(--vocs-);r:var(--vocs-a/*c*/)}";
+        let all = format!("{linked}\nb{{k:var(--vocs-color_background2)}}");
+        let vocs_css = VocsCss {
+            linked: linked.to_owned(),
+            all,
+        };
+        let actual = unconsumed_vocs_tokens(theme, &vocs_css);
+
+        // Independent O(T * |V|) substring oracle
+        let declared: BTreeSet<&str> = theme
+            .match_indices("--vocs-")
+            .filter_map(|(idx, _)| {
+                let name = super::ident_at(theme, idx);
+                let after = theme.get(idx.saturating_add(name.len())..)?;
+                after.starts_with(':').then_some(name)
+            })
+            .collect();
+        let expected: Vec<String> = declared
+            .into_iter()
+            .filter_map(|name| {
+                let lazy = super::LAZY_CSS_TOKENS.iter().find(|(t, _)| *t == name);
+                let readers = if lazy.is_some() {
+                    &vocs_css.all
+                } else {
+                    &vocs_css.linked
+                };
+                let read = [")", ","]
+                    .iter()
+                    .any(|end| readers.contains(&format!("var({name}{end}")));
+                (!read).then(|| match lazy {
+                    Some((_, where_)) => format!(
+                        "`{name}` is set by the theme for {where_}, but no Vocs stylesheet reads it any more (renamed by Vocs?)"
+                    ),
+                    None => format!(
+                        "`{name}` is set by the theme but read by no Vocs stylesheet the pages link (renamed by Vocs?)"
+                    ),
+                })
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

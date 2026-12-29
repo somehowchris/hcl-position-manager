@@ -12,6 +12,7 @@
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use alloy_primitives::U256;
 use hpm_domain::{
@@ -24,7 +25,7 @@ use hpm_hcl::{
     RenderTheme, compile_bytes, compile_source, compile_str, parse_decimal_to_u256, parse_raw_u256,
     parse_source, render_envelope,
 };
-use hpm_registry::{ContractRegistry, ProxyVerificationMode};
+use hpm_registry::{ContractRegistry, ManifestFile, ProxyVerificationMode};
 use proptest::prelude::{ProptestConfig, TestCaseError, proptest};
 use sha2::{Digest, Sha256};
 
@@ -68,9 +69,24 @@ fn contracts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts")
 }
 
-fn load_real_registry() -> Result<ContractRegistry, String> {
-    ContractRegistry::load_from_dir(&contracts_dir())
-        .map_err(|e| format!("failed to load contracts/manifest.toml: {e}"))
+fn load_real_registry() -> Result<&'static ContractRegistry, String> {
+    const SUITE_CONTRACT_IDS: [&str; 2] = ["weth_eth", "aerodrome_v2_pool_impl_base"];
+    static REGISTRY: OnceLock<Result<ContractRegistry, String>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| {
+            let dir = contracts_dir();
+            let raw = std::fs::read_to_string(dir.join("manifest.toml"))
+                .map_err(|e| format!("failed to read contracts/manifest.toml: {e}"))?;
+            let mut manifest = ManifestFile::from_toml_str(&raw)
+                .map_err(|e| format!("failed to parse contracts/manifest.toml: {e}"))?;
+            manifest
+                .contracts
+                .retain(|entry| SUITE_CONTRACT_IDS.contains(&entry.id.as_str()));
+            ContractRegistry::from_manifest(&dir, &manifest)
+                .map_err(|e| format!("failed to load filtered contracts/manifest.toml: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn make_source(name: &str, text: String) -> Result<SourceFile, String> {
@@ -627,7 +643,7 @@ fn all_three_contract_modes_abi_overload_and_proxy_verification() -> TestResult 
         contracts_dir: Some(contracts_dir()),
         ..CompileOptions::default()
     };
-    let out = compile_str("contracts_all_modes.hcl", hcl, Some(&registry), &opts);
+    let out = compile_str("contracts_all_modes.hcl", hcl, Some(registry), &opts);
     let prog = out
         .program
         .ok_or_else(|| format!("all 3 contract modes failed: {:?}", out.diagnostics))?;
@@ -1413,7 +1429,7 @@ fn full_4_layer_nested_position_pipeline_and_canonical_program_id() -> TestResul
     let out_a = compile_str(
         "nested_a.hcl",
         build_4_layer_nested_hcl(&codehash, "# header A", 15),
-        Some(&registry),
+        Some(registry),
         &opts,
     );
     let prog_a = out_a
@@ -1435,7 +1451,7 @@ fn full_4_layer_nested_position_pipeline_and_canonical_program_id() -> TestResul
     let out_b = compile_str(
         "nested_b.hcl",
         build_4_layer_nested_hcl(&codehash, "# totally different comment\n\n", 15),
-        Some(&registry),
+        Some(registry),
         &opts,
     );
     let prog_b = out_b
@@ -1450,7 +1466,7 @@ fn full_4_layer_nested_position_pipeline_and_canonical_program_id() -> TestResul
     let out_c = compile_str(
         "nested_c.hcl",
         build_4_layer_nested_hcl(&codehash, "# header A", 20),
-        Some(&registry),
+        Some(registry),
         &opts,
     );
     let prog_c = out_c
@@ -2199,7 +2215,7 @@ contract "mode_a_missing_hash" {{
     let out = compile_str(
         "proxy_conflicts.hcl",
         bad_hcl,
-        Some(&registry),
+        Some(registry),
         &CompileOptions::default(),
     );
     ensure!(out.program.is_none(), "proxy conflicts must fail closed");
@@ -2250,7 +2266,7 @@ contract "aero_inherit" {{
     let out = compile_str(
         "proxy_inherit.hcl",
         hcl,
-        Some(&registry),
+        Some(registry),
         &CompileOptions::default(),
     );
     let prog = out
@@ -3518,6 +3534,264 @@ fn eval_env_supports_public_struct_literal_construction_and_abi_ref() -> TestRes
         contract.abi_ref().function("getByte").is_some(),
         "CompiledContract::abi_ref() must borrow parsed JsonAbi without cloning"
     );
+    Ok(())
+}
+
+fn borrowed_eval_parity_hcl() -> String {
+    let mut big_map_entries = String::new();
+    for i in 0..24usize {
+        let _ = core::fmt::Write::write_fmt(
+            &mut big_map_entries,
+            format_args!(
+                "    k{i} = {{ inner = [{}, {}], val = {i} }}\n",
+                i * 10,
+                i * 10 + 1
+            ),
+        );
+    }
+
+    let mut dup_keys = String::new();
+    for i in 0..20usize {
+        if i > 0 {
+            dup_keys.push_str(", ");
+        }
+        let _ = core::fmt::Write::write_fmt(&mut dup_keys, format_args!("\"k{i}\""));
+    }
+    // Append duplicate "k0" at index 20: first occurrence (index 0) MUST win!
+    dup_keys.push_str(", \"k0\"");
+
+    let mut var_map_entries = String::new();
+    for i in 0..20usize {
+        let _ = core::fmt::Write::write_fmt(
+            &mut var_map_entries,
+            format_args!("    k{i} = {}\n", 1_000 + i),
+        );
+    }
+
+    format!(
+        r#"
+workspace "borrowed_eval_parity" {{
+  schema_version  = "1.0.0"
+  default_backend = "weiroll"
+}}
+
+var "m" {{
+  type    = "bytes"
+  default = {{
+{var_map_entries}  }}
+}}
+
+locals {{
+  m = {{
+{big_map_entries}  }}
+  dup_map = {{ for idx, k in [{dup_keys}] : k => idx }}
+  small = {{ a = [10, 20], b = [30, 40] }}
+  keys = ["k0", "k15", "k16", "k23"]
+  rows = [
+    {{ k0 = 701, k1 = 702, k2 = 703, k3 = 704, k4 = 705, k5 = 706, k6 = 707, k7 = 708, k8 = 709, k9 = 710, k10 = 711, k11 = 712, k12 = 713, k13 = 714, k14 = 715, k15 = 716, k16 = 717 }},
+    {{ k0 = 801, k1 = 802, k2 = 803, k3 = 804, k4 = 805, k5 = 806, k6 = 807, k7 = 808, k8 = 809, k9 = 810, k10 = 811, k11 = 812, k12 = 813, k13 = 814, k14 = 815, k15 = 816, k16 = 817 }}
+  ]
+
+  nested_borrowed = [for k in local.keys : local.m[k]["inner"][1]]
+  nested_computed = [for k in ["k0", "k15", "k16", "k23"] : local.m[k].inner[1]]
+  dup_first_wins = [local.dup_map["k0"], local.dup_map["k19"]]
+  small_val = local.small["b"][0]
+  shadow_check = [for m in local.rows : [m["k0"], var.m["k16"], local.m["k0"]["val"]]]
+  var_after_loop = var.m["k19"]
+  ephemeral_loop = [for i in [10, 20, 30] : [for e in [{{ k0 = i, k1 = 1, k2 = 2, k3 = 3, k4 = 4, k5 = 5, k6 = 6, k7 = 7, k8 = 8, k9 = 9, k10 = 10, k11 = 11, k12 = 12, k13 = 13, k14 = 14, k15 = 15, k16 = 16 }}] : e["k0"]][0]]
+  obj_from_for = {{ for idx, k in local.keys : k => local.m[k]["val"] if idx != 1 }}
+}}
+
+output "nested_borrowed" {{ value = local.nested_borrowed }}
+output "nested_computed" {{ value = local.nested_computed }}
+output "dup_first_wins"  {{ value = local.dup_first_wins }}
+output "small_val"       {{ value = local.small_val }}
+output "shadow_check"    {{ value = local.shadow_check }}
+output "var_after_loop"  {{ value = local.var_after_loop }}
+output "ephemeral_loop"  {{ value = local.ephemeral_loop }}
+output "obj_from_for"    {{ value = local.obj_from_for }}
+"#
+    )
+}
+
+#[test]
+fn borrowed_traversal_indexed_maps_loop_shadowing_and_for_comprehensions_preserve_exact_semantics()
+-> TestResult {
+    use hpm_hcl::{ConstMapKey, ConstValue};
+
+    let hcl = borrowed_eval_parity_hcl();
+    let out = compile_str(
+        "borrowed_eval_parity.hcl",
+        hcl,
+        None,
+        &CompileOptions::default(),
+    );
+    let prog = out.program.ok_or_else(|| {
+        format!(
+            "expected valid compile, got {:?}",
+            out.diagnostics.diagnostics
+        )
+    })?;
+
+    let u = |v: u64| ConstValue::Uint256(U256::from(v));
+    let expected_nested = ConstValue::List(vec![u(1), u(151), u(161), u(231)]);
+    ensure!(
+        prog.outputs
+            .get("nested_borrowed")
+            .and_then(|o| o.const_value.as_ref())
+            == Some(&expected_nested),
+        "borrowed `for` + nested map/list lookup mismatch"
+    );
+    ensure!(
+        prog.outputs
+            .get("nested_computed")
+            .and_then(|o| o.const_value.as_ref())
+            == Some(&expected_nested),
+        "computed `for` + nested map/list lookup mismatch"
+    );
+    ensure!(
+        prog.outputs
+            .get("dup_first_wins")
+            .and_then(|o| o.const_value.as_ref())
+            == Some(&ConstValue::List(vec![u(0), u(19)])),
+        "duplicate key in indexed map must preserve first-occurrence-wins"
+    );
+    ensure!(
+        prog.outputs
+            .get("small_val")
+            .and_then(|o| o.const_value.as_ref())
+            == Some(&u(30)),
+        "small map nested lookup mismatch"
+    );
+    ensure!(
+        prog.outputs
+            .get("shadow_check")
+            .and_then(|o| o.const_value.as_ref())
+            == Some(&ConstValue::List(vec![
+                ConstValue::List(vec![u(701), u(717), u(0)]),
+                ConstValue::List(vec![u(801), u(817), u(0)]),
+            ])),
+        "loop shadowing of `m`/`var.m` vs `local.m` mismatch: {:?}",
+        prog.outputs.get("shadow_check")
+    );
+    ensure!(
+        prog.outputs
+            .get("var_after_loop")
+            .and_then(|o| o.const_value.as_ref())
+            == Some(&u(1_019)),
+        "`var.m` after loop mismatch"
+    );
+    ensure!(
+        prog.outputs
+            .get("ephemeral_loop")
+            .and_then(|o| o.const_value.as_ref())
+            == Some(&ConstValue::List(vec![u(10), u(20), u(30)])),
+        "ephemeral nested loop map indexing must never suffer stale cache reuse"
+    );
+    ensure!(
+        prog.outputs
+            .get("obj_from_for")
+            .and_then(|o| o.const_value.as_ref())
+            == Some(&ConstValue::Map(vec![
+                (ConstMapKey::String(String::from("k0")), u(0)),
+                (ConstMapKey::String(String::from("k16")), u(16)),
+                (ConstMapKey::String(String::from("k23")), u(23)),
+            ])),
+        "object `for` comprehension order / filtering mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+fn borrowed_traversal_and_for_error_diagnostics_preserve_exact_codes_and_messages() -> TestResult {
+    let mut big_map = String::new();
+    for i in 0..20usize {
+        let _ = core::fmt::Write::write_fmt(&mut big_map, format_args!("    k{i} = {i}\n"));
+    }
+    let cases = [
+        (
+            "missing_indexed_map_key",
+            format!("locals {{\n  m = {{\n{big_map}  }}\n  x = local.m[\"nope\"]\n}}"),
+            DiagCode::E2002,
+            "unresolved key `nope`",
+        ),
+        (
+            "missing_indexed_map_field",
+            format!("locals {{\n  m = {{\n{big_map}  }}\n  x = local.m.nope\n}}"),
+            DiagCode::E2002,
+            "unresolved field `nope`",
+        ),
+        (
+            "map_indexed_by_int",
+            format!("locals {{\n  m = {{\n{big_map}  }}\n  x = local.m[0]\n}}"),
+            DiagCode::E3004,
+            "an object is indexed by a string key",
+        ),
+        (
+            "list_out_of_bounds",
+            String::from("locals {\n  xs = [1, 2, 3]\n  x = local.xs[9]\n}"),
+            DiagCode::E3004,
+            "index 9 is out of range for a list of 3 elements",
+        ),
+        (
+            "list_negative_index",
+            String::from("locals {\n  xs = [1, 2, 3]\n  x = local.xs[-1]\n}"),
+            DiagCode::E3004,
+            "index -1 is negative; a list position is 0 or more",
+        ),
+        (
+            "list_indexed_by_string",
+            String::from("locals {\n  xs = [1, 2, 3]\n  x = local.xs[\"a\"]\n}"),
+            DiagCode::E3004,
+            "a list is indexed by an integer position",
+        ),
+        (
+            "for_over_map_rejected",
+            format!("locals {{\n  m = {{\n{big_map}  }}\n  x = [for v in local.m : v]\n}}"),
+            DiagCode::E3004,
+            "`for` comprehension collection must evaluate to a compile-time list",
+        ),
+        (
+            "index_non_const_param_hole",
+            String::from("input \"p\" {\n  type = \"uint256\"\n}\nlocals {\n  x = var.p[0]\n}"),
+            DiagCode::E3004,
+            "cannot index a value that is not a compile-time constant",
+        ),
+        (
+            "project_field_on_non_const_param_hole",
+            String::from("input \"p\" {\n  type = \"uint256\"\n}\nlocals {\n  x = var.p.foo\n}"),
+            DiagCode::E3004,
+            "cannot project field `.foo` on non-constant expression",
+        ),
+        (
+            "non_const_index_expr",
+            format!(
+                "input \"k\" {{\n  type = \"string\"\n}}\nlocals {{\n  m = {{\n{big_map}  }}\n  x = local.m[var.k]\n}}"
+            ),
+            DiagCode::E3004,
+            "an index must be a compile-time constant string or integer",
+        ),
+    ];
+
+    for (name, body, expected_code, expected_msg) in cases {
+        let hcl = format!(
+            "workspace \"err_parity\" {{\n  schema_version = \"1.0.0\"\n  default_backend = \"weiroll\"\n}}\n{body}\n"
+        );
+        let out = compile_str(
+            format!("err_parity_{name}.hcl"),
+            hcl,
+            None,
+            &CompileOptions::default(),
+        );
+        ensure!(
+            out.diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == expected_code && d.message.contains(expected_msg)),
+            "case `{name}` expected {expected_code:?} containing `{expected_msg}`, got {:?}",
+            out.diagnostics.diagnostics
+        );
+    }
     Ok(())
 }
 

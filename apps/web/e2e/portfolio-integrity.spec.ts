@@ -6,6 +6,44 @@ async function openPortfolio(page: Page, route: "/fleet" | "/positions") {
   await page.locator('[data-app-ready="true"]').waitFor();
 }
 
+test("Fleet selection skips IDs outside the virtual window", async ({ page }) => {
+  await installFixtureRoutes(page);
+  await page.addInitScript(() => {
+    // Reuse one snapshot across SSE refreshes. Pre-normalized rows retain the ID getter.
+    const fleetRows = Array.from({ length: 500 }, (_, index) => ({
+      get positionId() {
+        if (index === 250) performance.mark("middle-id-read");
+        return `id-${index}`;
+      },
+      label: `Position ${index}`, chain: "Base", protocol: "aave_v3", archetype: "lending", strategy: "yield",
+      markBase: 1000, exitBase: 1000, markOutcome: "valued", unwindOutcome: "valued",
+      principalBase: 1000, yieldBase: 0, incentivesBase: 0, feesBase: 0, debtBase: 0,
+      gapBps: 0, accruedYieldBps: 0, healthFactorBps: null, riskBand: "nominal",
+      status: "succeeded", reasonCodes: [], exceptionNote: null,
+    }));
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (args[0] !== "/api/hpm/v1/positions") return fetch(...args);
+      const response = new Response();
+      response.json = async () => ({ base_currency: "USDC", fleetRows });
+      return response;
+    };
+  });
+  await openPortfolio(page, "/fleet");
+  const grid = page.getByTestId("fleet-virtual-list");
+  const selected = grid.getByRole("row", { selected: true });
+  // Warm up keyboard focus before measuring a selection-only update.
+  await expect(selected).toHaveAttribute("aria-rowindex", "2");
+  await grid.press("ArrowDown");
+  await expect(selected).toHaveAttribute("aria-rowindex", "3");
+  const reads = () => page.evaluate(() => performance.getEntriesByName("middle-id-read").length);
+  expect(await reads()).toBeGreaterThan(0);
+  await page.evaluate(() => performance.clearMarks("middle-id-read"));
+  await grid.press("ArrowDown");
+  await expect(selected).toHaveAttribute("aria-rowindex", "4");
+  expect(await reads()).toBe(0);
+});
+
 test("Fleet preserves the position ID through sorting, filtering and keyboard jumps", async ({ page }) => {
   await installFixtureRoutes(page, { positionsKind: "fleet" });
   await openPortfolio(page, "/fleet");
@@ -39,6 +77,20 @@ test("Fleet preserves the position ID through sorting, filtering and keyboard ju
   if (!last) throw new Error("The end key must mount its target row");
   await expect(grid).toHaveAttribute("aria-activedescendant", last);
   await expect(selected).toBeInViewport();
+
+  // Keep the virtual focus target mounted even when scrolling away and remeasuring.
+  await grid.evaluate(element => { element.scrollTop = 0; });
+  await expect(grid.locator('[data-index="0"]')).toBeInViewport();
+  const scrollHeight = () => grid.evaluate(element => element.scrollHeight);
+  const desktopHeight = await scrollHeight();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(scrollHeight).toBeGreaterThan(desktopHeight * 2);
+  await expect(selected).toHaveAttribute("id", last);
+  await expect(grid).toHaveAttribute("aria-activedescendant", last);
+  await expect(grid).toBeFocused();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect.poll(scrollHeight).toBe(desktopHeight);
+  await expect(selected).toHaveAttribute("id", last);
 });
 
 test.describe("Touch portfolio controls", () => {
@@ -219,4 +271,123 @@ test("Fleet updates values in place during inspection and releases rank after 80
   await page.clock.fastForward(850);
   await expect(first).toContainText("Aave");
   await expect(first).toHaveAttribute("aria-selected", "true");
+});
+
+test("SSE disconnect evicts warm nav cache and reconnects automatically with backoff", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const instances: Array<{
+      onopen: (() => void) | null;
+      onerror: (() => void) | null;
+      closed: boolean;
+    }> = [];
+    class ControllableStream extends EventTarget {
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      closed = false;
+      constructor() {
+        super();
+        instances.push(this);
+        queueMicrotask(() => {
+          if (!this.closed) this.onopen?.();
+        });
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    Object.defineProperty(window, "EventSource", { value: ControllableStream });
+    Object.defineProperty(window, "__sseInstances", { value: instances });
+    Object.defineProperty(window, "__dropSse", {
+      value: () => {
+        const latest = instances[instances.length - 1];
+        latest?.onerror?.();
+      },
+    });
+  });
+
+  await installFixtureRoutes(page, { positionsKind: "strata" });
+  let positionsRequests = 0;
+  let currentPositions = buildStrataPositionsFixture();
+  await page.route("**/api/hpm/v1/positions", (route) => {
+    positionsRequests += 1;
+    return route.fulfill({ json: currentPositions });
+  });
+
+  await openPortfolio(page, "/fleet");
+  await expect(page.getByTestId("fleet-virtual-list")).toBeVisible();
+  const afterColdLoad = positionsRequests;
+  expect(afterColdLoad).toBe(1);
+
+  // Healthy SSE: client nav /fleet -> /positions reuses warm cache (0 extra hits).
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/positions"]').first().click();
+  await expect(page).toHaveURL(/\/positions$/);
+  await expect(page.getByTestId("strata-treegrid")).toBeVisible();
+  expect(positionsRequests).toBe(afterColdLoad);
+
+  // Drop SSE while updating backend portfolio -> navigating back to /fleet MUST bypass cache & fetch fresh.
+  const fresh = buildStrataPositionsFixture();
+  const positions = (fresh.portfolio as { positions: { dual_valuation: Record<string, unknown> }[] }).positions;
+  Object.assign(positions[1]!.dual_valuation, {
+    swap_realizable_base: "88000000000",
+    onchain_mark_base: "88100000000",
+  });
+  currentPositions = fresh;
+  await page.evaluate(() => (window as unknown as { __dropSse: () => void }).__dropSse());
+
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/fleet"]').first().click();
+  await expect(page).toHaveURL(/\/fleet$/);
+  await expect(page.getByTestId("fleet-virtual-list")).toContainText("88,000.00");
+  expect(positionsRequests).toBeGreaterThan(afterColdLoad);
+
+  // After 1s backoff, EventSource reconnects automatically.
+  await page.clock.fastForward(1050);
+  await expect.poll(() =>
+    page.evaluate(() => (window as unknown as { __sseInstances: unknown[] }).__sseInstances.length),
+  ).toBeGreaterThanOrEqual(2);
+});
+
+test("Browser Back to /fleet preserves newer SSE-updated portfolio over restored SSR props", async ({ page }) => {
+  await page.addInitScript(() => {
+    class LiveTestStream extends EventTarget {
+      onopen: (() => void) | null = null;
+      constructor() {
+        super();
+        queueMicrotask(() => this.onopen?.());
+        window.addEventListener("push-portfolio-v2", () => {
+          this.dispatchEvent(new MessageEvent("portfolio.updated", { data: "{}" }));
+        });
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "EventSource", { value: LiveTestStream });
+  });
+
+  await installFixtureRoutes(page, { positionsKind: "strata" });
+  const v2 = buildStrataPositionsFixture();
+  const v2Positions = (v2.portfolio as { positions: { dual_valuation: Record<string, unknown> }[] }).positions;
+  Object.assign(v2Positions[1]!.dual_valuation, {
+    swap_realizable_base: "91000000000",
+    onchain_mark_base: "91100000000",
+  });
+  let currentPositions = buildStrataPositionsFixture();
+  await page.route("**/api/hpm/v1/positions", (route) => route.fulfill({ json: currentPositions }));
+
+  // 1. Load /fleet with v1
+  await openPortfolio(page, "/fleet");
+  await expect(page.getByTestId("fleet-virtual-list")).toContainText("Pendle");
+
+  // 2. Navigate to /positions and receive v2 via SSE
+  await page.locator('nav[aria-label="Primary workstation views"] a[href="/positions"]').first().click();
+  await expect(page).toHaveURL(/\/positions$/);
+  await expect(page.getByTestId("strata-treegrid")).toBeVisible();
+
+  currentPositions = v2;
+  await page.evaluate(() => window.dispatchEvent(new Event("push-portfolio-v2")));
+  await expect(page.getByTestId("strata-treegrid")).toContainText("91,000.00");
+
+  // 3. Browser Back to /fleet must keep v2 and NEVER regress to v1
+  await page.goBack();
+  await expect(page).toHaveURL(/\/fleet$/);
+  await expect(page.getByTestId("fleet-virtual-list")).toContainText("91,000.00");
 });

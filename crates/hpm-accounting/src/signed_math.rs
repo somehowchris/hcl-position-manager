@@ -182,6 +182,30 @@ impl SignedU256 {
                 display,
             };
         }
+        self.to_dto_nonzero(denom, decimals, symbol)
+    }
+
+    /// Converts to canonical [`SignedBaseAmountDto`] reusing a pre-formatted `zero_display` string
+    /// (`"0"` or `"0 <symbol>"`) to avoid repeated zero string construction in tight loops.
+    #[must_use]
+    pub(crate) fn to_dto_with_zero_display(
+        self,
+        denom: AssetId,
+        decimals: u8,
+        symbol: &str,
+        zero_display: &str,
+    ) -> SignedBaseAmountDto {
+        if self.magnitude.is_zero() {
+            return SignedBaseAmountDto {
+                denom,
+                raw_signed: String::from("0"),
+                display: String::from(zero_display),
+            };
+        }
+        self.to_dto_nonzero(denom, decimals, symbol)
+    }
+
+    fn to_dto_nonzero(self, denom: AssetId, decimals: u8, symbol: &str) -> SignedBaseAmountDto {
         let mut buf = [0u8; 78];
         let start = format_u256_digits_stack(self.magnitude, &mut buf);
         let digits = core::str::from_utf8(buf.get(start..).unwrap_or(b"0")).unwrap_or("0");

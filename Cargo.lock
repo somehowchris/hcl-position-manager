@@ -2980,6 +2980,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "smallvec",
  "thiserror 2.0.21",
 ]
 
@@ -3493,6 +3494,7 @@ dependencies = [
  "criterion",
  "hashbrown 0.15.5",
  "hpm-domain",
+ "proptest",
  "redb",
  "rkyv",
  "roaring",
@@ -3643,6 +3645,7 @@ dependencies = [
  "alloy-evm",
  "alloy-hardforks",
  "alloy-primitives",
+ "alloy-rpc-types-eth",
  "alloy-sol-types",
  "base-common-chains",
  "base-common-consensus",
@@ -5847,9 +5850,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saa"
-version = "5.6.5"
+version = "5.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50e6b0aa893a6b8f9706cf731a65c4400dd6e7362e3849579398d41b8cf32c32"
+checksum = "f38ee1614d412d25c4d210d230b039b301bd8c0d45e17a0d26327826d9d0c37a"
 
 [[package]]
 name = "salsa20"

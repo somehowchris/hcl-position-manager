@@ -1,7 +1,15 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, type Page, type Response } from "@playwright/test";
+import {
+  expect,
+  type BrowserContext,
+  type ConsoleMessage,
+  type Page,
+  type Request,
+  type Response,
+} from "@playwright/test";
 
 export const SCREENSHOT_DIR = path.resolve(
   __dirname,
@@ -97,10 +105,15 @@ const EXTERNAL_FONT_HOSTS = [
   "cdn.jsdelivr.net",
 ];
 
-export function attachRuntimeObservers(
+export interface ScopedRuntimeObservers {
+  readonly diag: RuntimeDiagnostics;
+  readonly detach: () => void;
+}
+
+export function attachScopedRuntimeObservers(
   page: Page,
   options?: { allow503?: boolean },
-): RuntimeDiagnostics {
+): ScopedRuntimeObservers {
   const diag: RuntimeDiagnostics = {
     consoleErrors: [],
     hydrationWarnings: [],
@@ -110,14 +123,14 @@ export function attachRuntimeObservers(
     externalFontRequests: [],
   };
 
-  page.on("request", (request) => {
+  const onRequest = (request: Request): void => {
     const url = request.url();
     if (EXTERNAL_FONT_HOSTS.some((host) => url.includes(host))) {
       diag.externalFontRequests.push(url);
     }
-  });
+  };
 
-  page.on("console", (msg) => {
+  const onConsole = (msg: ConsoleMessage): void => {
     const text = msg.text();
     if (HYDRATION_PATTERNS.some((pattern) => pattern.test(text))) {
       diag.hydrationWarnings.push(`[${msg.type()}] ${text}`);
@@ -128,13 +141,13 @@ export function attachRuntimeObservers(
       }
       diag.consoleErrors.push(text);
     }
-  });
+  };
 
-  page.on("pageerror", (error) => {
+  const onPageError = (error: Error): void => {
     diag.pageErrors.push(error.message || String(error));
-  });
+  };
 
-  page.on("response", (response: Response) => {
+  const onResponse = (response: Response): void => {
     const status = response.status();
     if (status >= 400) {
       if (options?.allow503 && status === 503) {
@@ -142,18 +155,40 @@ export function attachRuntimeObservers(
       }
       diag.failedResponses.push({ url: response.url(), status });
     }
-  });
+  };
 
-  page.on("requestfailed", (request) => {
+  const onRequestFailed = (request: Request): void => {
     const failure = request.failure();
     const reason = failure?.errorText ?? "unknown";
     if (reason === "net::ERR_ABORTED") {
       return;
     }
     diag.failedRequests.push({ url: request.url(), reason });
-  });
+  };
 
-  return diag;
+  page.on("request", onRequest);
+  page.on("console", onConsole);
+  page.on("pageerror", onPageError);
+  page.on("response", onResponse);
+  page.on("requestfailed", onRequestFailed);
+
+  return {
+    diag,
+    detach: () => {
+      page.off("request", onRequest);
+      page.off("console", onConsole);
+      page.off("pageerror", onPageError);
+      page.off("response", onResponse);
+      page.off("requestfailed", onRequestFailed);
+    },
+  };
+}
+
+export function attachRuntimeObservers(
+  page: Page,
+  options?: { allow503?: boolean },
+): RuntimeDiagnostics {
+  return attachScopedRuntimeObservers(page, options).diag;
 }
 
 export async function installClsObserver(page: Page): Promise<void> {
@@ -207,7 +242,7 @@ export async function readCls(page: Page): Promise<{
 }
 
 export async function waitForStableRender(page: Page): Promise<void> {
-  await page.waitForLoadState("domcontentloaded");
+  await page.waitForLoadState("load");
   await page.evaluate(async () => {
     await document.fonts.ready;
     if (typeof document.getAnimations === "function") {
@@ -255,25 +290,108 @@ export async function checkHorizontalOverflow(page: Page): Promise<{
   });
 }
 
+const WCAG_AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"] as const;
+
+let cachedAxeInitScript: string | undefined;
+
+function getConfiguredAxeSource(): string {
+  if (cachedAxeInitScript !== undefined) {
+    return cachedAxeInitScript;
+  }
+  const req = createRequire(__filename);
+  const axePlaywrightEntry = req.resolve("@axe-core/playwright");
+  const axeCorePath = req.resolve("axe-core", {
+    paths: [path.dirname(axePlaywrightEntry), __dirname],
+  });
+  const axeMod = req(axeCorePath) as { source: string };
+  // Configure branding to match `@axe-core/playwright` helpUrl query params verbatim.
+  cachedAxeInitScript = `${axeMod.source};\nif (typeof window !== "undefined" && window.axe && typeof window.axe.configure === "function") { window.axe.configure({ branding: { application: "playwright" } }); }`;
+  return cachedAxeInitScript;
+}
+
+/**
+ * Pre-installs the configured `axe-core` runtime once on a `BrowserContext` so pooled pages
+ * avoid re-transferring 1.48 MB of axe source over CDP on every audit.
+ */
+export async function preinstallAxeScript(
+  context: BrowserContext,
+): Promise<void> {
+  await context.addInitScript(getConfiguredAxeSource());
+}
+
 export async function runAxeAudit(
   page: Page,
   label: string,
 ): Promise<AxeAuditResult> {
-  const results = await new AxeBuilder({ page })
-    .withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"])
-    .analyze();
+  let violations: AxeViolationSummary[];
 
-  const violations: AxeViolationSummary[] = results.violations.map((v) => ({
-    id: v.id,
-    impact: v.impact ?? "unknown",
-    description: v.description,
-    helpUrl: v.helpUrl,
-    nodeCount: v.nodes.length,
-    targets: v.nodes
-      .slice(0, 5)
-      .map((n) => n.target.join(" "))
-      .filter(Boolean),
-  }));
+  if (page.frames().length > 1) {
+    // Multi-frame documents fall back to full cross-frame AxeBuilder orchestration.
+    const results = await new AxeBuilder({ page })
+      .withTags([...WCAG_AXE_TAGS])
+      .analyze();
+    violations = results.violations.map((v) => ({
+      id: v.id,
+      impact: v.impact ?? "unknown",
+      description: v.description,
+      helpUrl: v.helpUrl,
+      nodeCount: v.nodes.length,
+      targets: v.nodes
+        .slice(0, 5)
+        .map((n) => n.target.join(" "))
+        .filter(Boolean),
+    }));
+  } else {
+    // Fast single-frame path: run all WCAG 2.0/2.1/2.2 A/AA rules in-page with
+    // `resultTypes: ["violations"]` to skip serializing thousands of pass/inapplicable nodes.
+    const hasAxe = await page.evaluate(
+      () =>
+        typeof (window as unknown as { axe?: { run?: unknown } }).axe?.run ===
+        "function",
+    );
+    if (!hasAxe) {
+      await page.addScriptTag({ content: getConfiguredAxeSource() });
+    }
+    violations = await page.evaluate(async (tags) => {
+      type AxeNode = { target: Array<string | string[]> };
+      type AxeViolation = {
+        id: string;
+        impact?: string | null;
+        description: string;
+        helpUrl: string;
+        nodes: AxeNode[];
+      };
+      const axeGlobal = (
+        window as unknown as {
+          axe: {
+            run: (
+              context: Document,
+              options: Record<string, unknown>,
+            ) => Promise<{ violations: AxeViolation[] }>;
+          };
+        }
+      ).axe;
+      const results = await axeGlobal.run(document, {
+        runOnly: { type: "tag", values: tags },
+        resultTypes: ["violations"],
+      });
+      return results.violations.map((v) => ({
+        id: v.id,
+        impact: v.impact ?? "unknown",
+        description: v.description,
+        helpUrl: v.helpUrl,
+        nodeCount: v.nodes.length,
+        targets: v.nodes
+          .slice(0, 5)
+          .map((n) =>
+            n.target
+              .map((sel) => (Array.isArray(sel) ? sel.join(" ") : sel))
+              .join(" "),
+          )
+          .filter(Boolean),
+      }));
+    }, [...WCAG_AXE_TAGS]);
+  }
 
   const countByImpact = (impact: string): number =>
     violations.filter((v) => v.impact === impact).length;

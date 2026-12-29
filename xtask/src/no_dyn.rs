@@ -2,7 +2,8 @@
 //! `std::any::Any`, downcasting, `#[path = ...]`, or `include!` in `crates/hpm-*` and
 //! `bins/hpm-cli`.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -387,7 +388,551 @@ fn scan_token_stream(stream: TokenStream, visitor: &mut NoDynVisitor<'_>, mode: 
     }
 }
 
-fn check_source(file: &Path, src: &str) -> Result<Vec<String>, String> {
+/// Delimiter nesting cap for the zero-allocation lexical prefilter; deeper nesting falls back to
+/// `syn::parse_file`.
+const PREFILTER_MAX_DELIM_DEPTH: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefilterHashState {
+    None,
+    Hash,
+    HashBang,
+    ExpectAttrHead,
+}
+
+const fn is_ascii_rust_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+const fn is_ascii_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_ascii_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+const fn is_forbidden_prefilter_ident(ident: &[u8]) -> bool {
+    matches!(
+        ident,
+        b"dyn" | b"downcast" | b"downcast_ref" | b"downcast_mut" | b"as_any" | b"as_any_mut"
+    )
+}
+
+/// Skips a normal/byte/C string literal starting at the opening `"` at `pos`.
+/// Returns `Some(next_pos)` after the closing `"`, or `None` if unterminated.
+fn skip_quoted_string(bytes: &[u8], start_quote: usize) -> Option<usize> {
+    let mut pos = start_quote.saturating_add(1);
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'\\' {
+            pos = pos.saturating_add(2);
+            if pos > bytes.len() {
+                return None;
+            }
+        } else if b == b'"' {
+            return Some(pos.saturating_add(1));
+        } else {
+            pos = pos.saturating_add(1);
+        }
+    }
+    None
+}
+
+/// Attempts to skip a raw string literal (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`) starting at
+/// `r_pos` (the byte index of `b'r'`).
+/// - Returns `Ok(Some(next_pos))` if a complete raw string literal was consumed.
+/// - Returns `Ok(None)` if `r_pos` is not a raw string literal (e.g., `r#ident` or plain ident).
+/// - Returns `Err(())` if a raw string opened with `"` is unterminated before EOF.
+fn try_skip_raw_string(bytes: &[u8], r_pos: usize) -> Result<Option<usize>, ()> {
+    let mut pos = r_pos.saturating_add(1);
+    while bytes.get(pos) == Some(&b'#') {
+        pos = pos.saturating_add(1);
+    }
+    if bytes.get(pos) != Some(&b'"') {
+        return Ok(None);
+    }
+    let hashes = pos.saturating_sub(r_pos.saturating_add(1));
+    pos = pos.saturating_add(1);
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes
+                && bytes.get(pos.saturating_add(1).saturating_add(matched)) == Some(&b'#')
+            {
+                matched = matched.saturating_add(1);
+            }
+            if matched == hashes {
+                return Ok(Some(pos.saturating_add(1).saturating_add(hashes)));
+            }
+        }
+        pos = pos.saturating_add(1);
+    }
+    Err(())
+}
+
+/// Skips an escaped char/byte literal starting at the opening `'` (where `bytes[quote + 1] == '\\'`).
+fn skip_escaped_char_literal(bytes: &[u8], quote: usize) -> Option<usize> {
+    let escaped = *bytes.get(quote.saturating_add(2))?;
+    if escaped == b'\n' || escaped == b'\r' {
+        return None;
+    }
+    let mut pos = quote.saturating_add(3);
+    let limit = quote.saturating_add(18).min(bytes.len());
+    while pos < limit {
+        let b = *bytes.get(pos)?;
+        if b == b'\'' {
+            return Some(pos.saturating_add(1));
+        }
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        pos = pos.saturating_add(1);
+    }
+    None
+}
+
+enum CharOrLifetime<'a> {
+    Char { next: usize },
+    Lifetime { next: usize, ident: &'a [u8] },
+}
+
+/// Skips a char literal (`'a'`, `'─'`, `'\''`, `'\u{...}'`) or lifetime (`'a`, `'static`, `'r#x`)
+/// starting at `quote`. Returns `None` on malformed quotes or disallowed raw lifetimes so the
+/// caller falls back to `syn`.
+fn skip_char_or_lifetime<'a>(
+    src: &str,
+    bytes: &'a [u8],
+    quote: usize,
+) -> Option<CharOrLifetime<'a>> {
+    let next = *bytes.get(quote.saturating_add(1))?;
+    if next == b'\\' {
+        return skip_escaped_char_literal(bytes, quote).map(|next| CharOrLifetime::Char { next });
+    }
+    if next != b'\'' && next != b'\n' && next != b'\r' {
+        let ch = src.get(quote.saturating_add(1)..)?.chars().next()?;
+        let after_ch = quote.saturating_add(1).saturating_add(ch.len_utf8());
+        if bytes.get(after_ch) == Some(&b'\'') {
+            return Some(CharOrLifetime::Char {
+                next: after_ch.saturating_add(1),
+            });
+        }
+    }
+    // Raw lifetime `'r#ident`
+    if next == b'r'
+        && bytes.get(quote.saturating_add(2)) == Some(&b'#')
+        && bytes
+            .get(quote.saturating_add(3))
+            .is_some_and(|&b| is_ascii_ident_start(b))
+    {
+        let ident_start = quote.saturating_add(3);
+        let mut pos = quote.saturating_add(4);
+        while bytes.get(pos).is_some_and(|&b| is_ascii_ident_continue(b)) {
+            pos = pos.saturating_add(1);
+        }
+        if bytes.get(pos) == Some(&b'\'') || bytes.get(pos).is_some_and(|&b| b >= 0x80) {
+            return None;
+        }
+        let ident = bytes.get(ident_start..pos)?;
+        if matches!(ident, b"_" | b"self" | b"super" | b"crate" | b"Self") {
+            return None;
+        }
+        return Some(CharOrLifetime::Lifetime { next: pos, ident });
+    }
+    // Standard lifetime `'ident`
+    if is_ascii_ident_start(next) {
+        let ident_start = quote.saturating_add(1);
+        let mut pos = quote.saturating_add(2);
+        while bytes.get(pos).is_some_and(|&b| is_ascii_ident_continue(b)) {
+            pos = pos.saturating_add(1);
+        }
+        if bytes.get(pos) == Some(&b'\'') || bytes.get(pos).is_some_and(|&b| b >= 0x80) {
+            return None;
+        }
+        let ident = bytes.get(ident_start..pos)?;
+        return Some(CharOrLifetime::Lifetime { next: pos, ident });
+    }
+    None
+}
+
+/// Skips a byte char literal `b'...'` starting at `quote`. Returns `None` if malformed.
+fn skip_byte_char_literal(bytes: &[u8], quote: usize) -> Option<usize> {
+    let next = *bytes.get(quote.saturating_add(1))?;
+    if next == b'\\' {
+        return skip_escaped_char_literal(bytes, quote);
+    }
+    if next.is_ascii()
+        && next != b'\''
+        && next != b'\n'
+        && next != b'\r'
+        && bytes.get(quote.saturating_add(2)) == Some(&b'\'')
+    {
+        return Some(quote.saturating_add(3));
+    }
+    None
+}
+
+/// Single-pass, zero-allocation conservative lexical prefilter over Rust source code.
+///
+/// Returns `false` ONLY when the file is lexically well-formed (balanced `()`/`[]`/`{}`, closed
+/// strings/comments/char literals, ASCII-only code tokens) and provably contains zero candidate
+/// tokens for any rule enforced by [`NoDynVisitor`] (`dyn`, `downcast*`, `as_any*`,
+/// `any::(Any|any|*|{)`, `include!`, `#[path]`, `#[cfg_attr(... path ...)]`).
+///
+/// Any candidate hit, raw-identifier attribute, shebang, BOM, non-ASCII code token, or lexical
+/// anomaly returns `true`, delegating the file to exact `syn::parse_file` + [`NoDynVisitor`].
+/// Workspace crates all compile under Rust edition 2024 where bare trait objects without `dyn`
+/// are a hard `rustc` error (`E0782`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass zero-allocation Rust lexical state machine for conservative no-dyn prefiltering"
+)]
+fn may_contain_violation(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    // Conservative fallback on UTF-8 BOM or Unix shebang `#!` (not `#![...]` inner attribute).
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return true;
+    }
+    if bytes.starts_with(b"#!") {
+        let mut k = 2usize;
+        while bytes.get(k).is_some_and(|&b| is_ascii_rust_whitespace(b)) {
+            k = k.saturating_add(1);
+        }
+        if bytes.get(k) != Some(&b'[') {
+            return true;
+        }
+    }
+
+    let mut pos = 0usize;
+    let mut delims = [0u8; PREFILTER_MAX_DELIM_DEPTH];
+    let mut delim_depth = 0usize;
+    let mut any_state = AnyPrefixState::None;
+    let mut include_state = IncludeState::None;
+    let mut hash_state = PrefilterHashState::None;
+    let mut cfg_attr_bracket_depth: Option<usize> = None;
+    let mut saw_any_colon_lt = false;
+    let mut saw_capital_any = false;
+
+    while let Some(&b) = bytes.get(pos) {
+        // ASCII Rust whitespace (including `\x0b` vertical tab and `\x0c` form feed) preserves
+        // token-pair state; non-ASCII whitespace falls back to `syn` via `b >= 0x80` below.
+        if is_ascii_rust_whitespace(b) {
+            pos = pos.saturating_add(1);
+            continue;
+        }
+
+        // Line & nested block comments preserve token-pair state.
+        if b == b'/' {
+            match bytes.get(pos.saturating_add(1)) {
+                Some(&b'/') => {
+                    pos = pos.saturating_add(2);
+                    while let Some(&c) = bytes.get(pos) {
+                        pos = pos.saturating_add(1);
+                        if c == b'\n' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(&b'*') => {
+                    pos = pos.saturating_add(2);
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        let Some(&c) = bytes.get(pos) else {
+                            return true;
+                        };
+                        let next = bytes.get(pos.saturating_add(1)).copied();
+                        if c == b'/' && next == Some(b'*') {
+                            depth = depth.saturating_add(1);
+                            pos = pos.saturating_add(2);
+                        } else if c == b'*' && next == Some(b'/') {
+                            depth = depth.saturating_sub(1);
+                            pos = pos.saturating_add(2);
+                        } else {
+                            pos = pos.saturating_add(1);
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Standard string literal `"..."`.
+        if b == b'"' {
+            let Some(next) = skip_quoted_string(bytes, pos) else {
+                return true;
+            };
+            pos = next;
+            any_state = AnyPrefixState::None;
+            include_state = IncludeState::None;
+            hash_state = PrefilterHashState::None;
+            continue;
+        }
+
+        // Char literal or lifetime `'...`.
+        if b == b'\'' {
+            let Some(token) = skip_char_or_lifetime(src, bytes, pos) else {
+                return true;
+            };
+            match token {
+                CharOrLifetime::Char { next } => {
+                    pos = next;
+                    any_state = AnyPrefixState::None;
+                    include_state = IncludeState::None;
+                    hash_state = PrefilterHashState::None;
+                }
+                CharOrLifetime::Lifetime { next, ident } => {
+                    // In macro token streams (`proc_macro2`), `'ident` and `'r#ident` tokenize as
+                    // `Punct('\'')` followed by `Ident`, so inspect the lifetime identifier before
+                    // skipping it.
+                    if is_forbidden_prefilter_ident(ident) {
+                        return true;
+                    }
+                    if ident == b"Any" {
+                        saw_capital_any = true;
+                    }
+                    if cfg_attr_bracket_depth.is_some() && ident == b"path" {
+                        return true;
+                    }
+                    pos = next;
+                    any_state = if ident == b"any" {
+                        AnyPrefixState::AnyIdent
+                    } else {
+                        AnyPrefixState::None
+                    };
+                    include_state = if ident == b"include" {
+                        IncludeState::AfterInclude
+                    } else {
+                        IncludeState::None
+                    };
+                    hash_state = PrefilterHashState::None;
+                }
+            }
+            continue;
+        }
+
+        // Numeric literal `0..=9` (skip identifier-like suffix such as `0x1f`, `10_usize`).
+        if b.is_ascii_digit() {
+            pos = pos.saturating_add(1);
+            while bytes.get(pos).is_some_and(|&c| is_ascii_ident_continue(c)) {
+                pos = pos.saturating_add(1);
+            }
+            any_state = AnyPrefixState::None;
+            include_state = IncludeState::None;
+            hash_state = PrefilterHashState::None;
+            continue;
+        }
+
+        // Identifiers, raw identifiers (`r#ident`), and prefixed string/char literals.
+        if is_ascii_ident_start(b) {
+            // Byte char literal `b'...'`.
+            if b == b'b' && bytes.get(pos.saturating_add(1)) == Some(&b'\'') {
+                let Some(next) = skip_byte_char_literal(bytes, pos.saturating_add(1)) else {
+                    return true;
+                };
+                pos = next;
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+                hash_state = PrefilterHashState::None;
+                continue;
+            }
+
+            // Byte or C string literal `b"..."` / `c"..."`.
+            if (b == b'b' || b == b'c') && bytes.get(pos.saturating_add(1)) == Some(&b'"') {
+                let Some(next) = skip_quoted_string(bytes, pos.saturating_add(1)) else {
+                    return true;
+                };
+                pos = next;
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+                hash_state = PrefilterHashState::None;
+                continue;
+            }
+
+            // Raw string literal `r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`.
+            let raw_r_pos = if b == b'r' {
+                Some(pos)
+            } else if (b == b'b' || b == b'c') && bytes.get(pos.saturating_add(1)) == Some(&b'r') {
+                Some(pos.saturating_add(1))
+            } else {
+                None
+            };
+            if let Some(r_pos) = raw_r_pos {
+                match try_skip_raw_string(bytes, r_pos) {
+                    Ok(Some(next)) => {
+                        pos = next;
+                        any_state = AnyPrefixState::None;
+                        include_state = IncludeState::None;
+                        hash_state = PrefilterHashState::None;
+                        continue;
+                    }
+                    Err(()) => return true,
+                    Ok(None) => {}
+                }
+            }
+
+            // Raw identifier `r#ident`.
+            let is_raw_ident = b == b'r'
+                && bytes.get(pos.saturating_add(1)) == Some(&b'#')
+                && bytes
+                    .get(pos.saturating_add(2))
+                    .is_some_and(|&c| is_ascii_ident_start(c));
+            let ident_start = if is_raw_ident {
+                if hash_state == PrefilterHashState::ExpectAttrHead {
+                    return true;
+                }
+                pos.saturating_add(2)
+            } else {
+                pos
+            };
+            let mut end = ident_start.saturating_add(1);
+            while bytes.get(end).is_some_and(|&c| is_ascii_ident_continue(c)) {
+                end = end.saturating_add(1);
+            }
+            if bytes.get(end).is_some_and(|&c| c >= 0x80) {
+                return true;
+            }
+            let ident = bytes.get(ident_start..end).unwrap_or_default();
+            pos = end;
+
+            if is_forbidden_prefilter_ident(ident) {
+                return true;
+            }
+            if ident == b"Any" {
+                saw_capital_any = true;
+            }
+            if any_state == AnyPrefixState::AnyColon2 && matches!(ident, b"Any" | b"any") {
+                return true;
+            }
+            if hash_state == PrefilterHashState::ExpectAttrHead {
+                if ident == b"path" {
+                    return true;
+                }
+                if ident == b"cfg_attr" && cfg_attr_bracket_depth.is_none() {
+                    cfg_attr_bracket_depth = Some(delim_depth);
+                }
+            }
+            if cfg_attr_bracket_depth.is_some() && ident == b"path" {
+                return true;
+            }
+
+            any_state = if ident == b"any" {
+                AnyPrefixState::AnyIdent
+            } else {
+                AnyPrefixState::None
+            };
+            include_state = if ident == b"include" {
+                IncludeState::AfterInclude
+            } else {
+                IncludeState::None
+            };
+            hash_state = PrefilterHashState::None;
+            continue;
+        }
+
+        // Conservative fallback on any non-ASCII byte outside comments/strings/char literals.
+        if b >= 0x80 {
+            return true;
+        }
+
+        // ASCII punctuation & delimiter tracking.
+        pos = pos.saturating_add(1);
+        match b {
+            b'(' | b'[' | b'{' => {
+                if b == b'{' && any_state == AnyPrefixState::AnyColon2 {
+                    return true;
+                }
+                let expected_close = match b {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                };
+                let Some(slot) = delims.get_mut(delim_depth) else {
+                    return true;
+                };
+                *slot = expected_close;
+                delim_depth = delim_depth.saturating_add(1);
+                hash_state = if b == b'['
+                    && matches!(
+                        hash_state,
+                        PrefilterHashState::Hash | PrefilterHashState::HashBang
+                    ) {
+                    PrefilterHashState::ExpectAttrHead
+                } else {
+                    PrefilterHashState::None
+                };
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+            }
+            b')' | b']' | b'}' => {
+                let Some(prev_depth) = delim_depth.checked_sub(1) else {
+                    return true;
+                };
+                delim_depth = prev_depth;
+                if delims.get(delim_depth) != Some(&b) {
+                    return true;
+                }
+                if cfg_attr_bracket_depth.is_some_and(|d| delim_depth < d) {
+                    cfg_attr_bracket_depth = None;
+                }
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+                hash_state = PrefilterHashState::None;
+            }
+            b':' => {
+                any_state = match any_state {
+                    AnyPrefixState::AnyIdent => AnyPrefixState::AnyColon1,
+                    AnyPrefixState::AnyColon1 => AnyPrefixState::AnyColon2,
+                    AnyPrefixState::None | AnyPrefixState::AnyColon2 => AnyPrefixState::None,
+                };
+                include_state = IncludeState::None;
+                hash_state = PrefilterHashState::None;
+            }
+            b'!' => {
+                if include_state == IncludeState::AfterInclude {
+                    return true;
+                }
+                hash_state = if hash_state == PrefilterHashState::Hash {
+                    PrefilterHashState::HashBang
+                } else {
+                    PrefilterHashState::None
+                };
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+            }
+            b'#' => {
+                hash_state = PrefilterHashState::Hash;
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+            }
+            b'*' => {
+                if any_state == AnyPrefixState::AnyColon2 {
+                    return true;
+                }
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+                hash_state = PrefilterHashState::None;
+            }
+            b'<' => {
+                if any_state == AnyPrefixState::AnyColon2 {
+                    saw_any_colon_lt = true;
+                }
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+                hash_state = PrefilterHashState::None;
+            }
+            _ => {
+                any_state = AnyPrefixState::None;
+                include_state = IncludeState::None;
+                hash_state = PrefilterHashState::None;
+            }
+        }
+    }
+
+    delim_depth != 0 || (saw_any_colon_lt && saw_capital_any)
+}
+
+fn check_source_syn(file: &Path, src: &str) -> Result<Vec<String>, String> {
     let parsed = syn::parse_file(src)
         .map_err(|e| format!("failed to parse Rust file {}: {e}", file.display()))?;
     let mut visitor = NoDynVisitor {
@@ -400,6 +945,13 @@ fn check_source(file: &Path, src: &str) -> Result<Vec<String>, String> {
         .into_iter()
         .map(|v| format!("{} [{}]: {}", v.file.display(), v.kind, v.detail))
         .collect())
+}
+
+fn check_source(file: &Path, src: &str) -> Result<Vec<String>, String> {
+    if !may_contain_violation(src) {
+        return Ok(Vec::new());
+    }
+    check_source_syn(file, src)
 }
 
 fn reject_symlink_dir(path: &Path) -> Result<bool, String> {
@@ -510,15 +1062,23 @@ const MAX_WORKERS: usize = 16;
 type FileCheckOutcome = Result<Vec<String>, String>;
 type WorkerCheckBatch = Vec<(usize, FileCheckOutcome)>;
 
+fn read_file_into(file: &Path, buf: &mut String) -> Result<(), String> {
+    buf.clear();
+    let mut f = File::open(file).map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+    f.read_to_string(buf)
+        .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+    Ok(())
+}
+
 /// Parses and visits `files` (already sorted by path) in parallel using LPT (largest-file-first)
 /// dynamic scheduling, merging violations back in exact deterministic sorted-file order.
 fn check_files_parallel(files: &[(PathBuf, u64)]) -> FileCheckOutcome {
     if files.len() <= 1 {
         let mut out = Vec::new();
+        let mut src_buf = String::new();
         for (file, _) in files {
-            let src = fs::read_to_string(file)
-                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
-            let mut found = check_source(file, &src)?;
+            read_file_into(file, &mut src_buf)?;
+            let mut found = check_source(file, &src_buf)?;
             out.append(&mut found);
         }
         return Ok(out);
@@ -543,15 +1103,15 @@ fn check_files_parallel(files: &[(PathBuf, u64)]) -> FileCheckOutcome {
         for _ in 0..workers {
             handles.push(scope.spawn(|| {
                 let mut local = Vec::new();
+                let mut src_buf = String::with_capacity(64 * 1024);
                 loop {
                     let pos = next_job.fetch_add(1, Ordering::Relaxed);
                     let Some(&orig_idx) = order_ref.get(pos) else {
                         break;
                     };
                     if let Some((file, _)) = files.get(orig_idx) {
-                        let res = fs::read_to_string(file)
-                            .map_err(|e| format!("failed reading {}: {e}", file.display()))
-                            .and_then(|src| check_source(file, &src));
+                        let res = read_file_into(file, &mut src_buf)
+                            .and_then(|()| check_source(file, &src_buf));
                         local.push((orig_idx, res));
                     }
                 }
@@ -617,9 +1177,12 @@ fn collect_rs_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64)>) -> 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use super::{check_files_parallel, check_source, collect_rs_files};
+    use super::{
+        check_files_parallel, check_source, check_source_syn, collect_rs_files,
+        may_contain_violation, workspace_first_party_dirs,
+    };
     use crate::scratch::Scratch;
 
     #[test]
@@ -836,5 +1399,298 @@ mod tests {
                 "parallel LPT violation list must match sequential order exactly"
             );
         }
+    }
+
+    #[test]
+    fn prefilter_matches_unfiltered_syn_on_adversarial_and_malformed_inputs() {
+        let cases = [
+            ("spaced_any_macro", "m!(any : : Any);"),
+            ("comment_include", r#"m!(include /* gap */ !("a.rs"));"#),
+            (
+                "comment_path_attr",
+                r#"#[ /* gap */ path = "outside.rs"] mod m;"#,
+            ),
+            (
+                "inner_path_attr",
+                r#"#![ /* gap */ path = "outside.rs"] mod m;"#,
+            ),
+            ("raw_ident_dyn", "pub fn f(_x: &r#dyn) {}"),
+            ("raw_ident_any", "use std::r#any::r#Any;"),
+            ("raw_ident_attr", r#"#[r#path = "outside.rs"] mod m;"#),
+            ("unclosed_comment", "pub fn ok() {} /* unterminated"),
+            ("unclosed_string", r#"pub const S: &str = "unterminated;"#),
+            (
+                "unclosed_raw_string",
+                "pub const S: &str = r##\"unterminated\"#;",
+            ),
+            ("unmatched_delim", "pub fn broken( { }"),
+            ("bad_multi_char_lit", "pub const C: char = 'dyn';"),
+            ("whitespace_ff_use_any", "use std::any::\x0cAny;"),
+            ("whitespace_vt_use_any", "use std::any::\x0bAny;"),
+            ("whitespace_ff_include", "include\x0c!(\"outside.rs\");"),
+            ("whitespace_vt_include", "include\x0b!(\"outside.rs\");"),
+            (
+                "whitespace_ff_inner_path_attr",
+                "#!\x0c[path = \"outside.rs\"]\nmod m;",
+            ),
+            ("whitespace_non_ascii_use_any", "use std::any::\u{0085}Any;"),
+            ("macro_lifetime_dyn", "m!('dyn);"),
+            ("macro_lifetime_as_any", "m!('as_any);"),
+            ("macro_lifetime_downcast", "m!('downcast);"),
+            ("macro_lifetime_raw_dyn", "m!('r#dyn);"),
+            ("macro_lifetime_any_path", "m!('any::Any);"),
+            ("macro_lifetime_include", "m!('include!(\"outside.rs\"));"),
+            (
+                "cfg_attr_lifetime_path",
+                "#[cfg_attr(all(), 'path)] pub fn f() {}",
+            ),
+            (
+                "nested_cfg_attr_path",
+                r#"#[cfg_attr(all(), cfg_attr(any(), path = "outside.rs"))] mod m;"#,
+            ),
+            (
+                "benign_cfg_attr",
+                "#[cfg_attr(test, allow(dead_code))] pub fn ok() {}",
+            ),
+            (
+                "proptest_any_turbofish",
+                "pub fn strat() { let _ = any::<u64>(); }",
+            ),
+            (
+                "strings_and_comments_only",
+                r##"
+                    // dyn std::any::Any include!("x") #[path = "y"]
+                    /* nested /* Box<dyn Send> */ downcast_ref */
+                    pub const A: &str = "dyn std::any::Any #[path = \"x\"] include!()";
+                    pub const B: &[u8] = b"as_any downcast";
+                    pub const C: &str = r#"Box<dyn Sync> any::Any"#;
+                    pub const D: char = '\'';
+                    pub const E: char = '─';
+                    pub const F: u8 = b'\'';
+                    pub fn g<'a, 'static_like>(_x: &'a str) -> u32 { 0x10_u32 }
+                "##,
+            ),
+        ];
+
+        for (label, src) in cases {
+            let fast = check_source(Path::new("case.rs"), src);
+            let reference = check_source_syn(Path::new("case.rs"), src);
+            assert_eq!(
+                fast, reference,
+                "prefilter diverged from syn on case `{label}`"
+            );
+        }
+
+        // Verify the clean string/comment fixture actually takes the zero-syn fast path.
+        assert!(
+            !may_contain_violation(
+                r##"// dyn
+pub const S: &str = r#"Box<dyn Send> #[path = "a"]"#;
+pub const C: char = '─';
+"##
+            ),
+            "clean file with forbidden words only in comments/strings must take lexical fast path"
+        );
+    }
+
+    #[test]
+    fn prefilter_preserves_state_across_all_ascii_and_unicode_whitespace() {
+        let violation_cases = [
+            ("ff_use_any", "use std::any::\x0cAny;", "any_trait"),
+            ("vt_use_any", "use std::any::\x0bAny;", "any_trait"),
+            (
+                "ff_include",
+                "include\x0c!(\"outside.rs\");",
+                "include_macro",
+            ),
+            (
+                "vt_include",
+                "include\x0b!(\"outside.rs\");",
+                "include_macro",
+            ),
+            (
+                "ff_inner_path_attr",
+                "#!\x0c[path = \"outside.rs\"]\nmod m;",
+                "path_attribute",
+            ),
+            (
+                "non_ascii_nel_use_any",
+                "use std::any::\u{0085}Any;",
+                "any_trait",
+            ),
+        ];
+
+        for (label, src, expected_kind) in violation_cases {
+            assert!(
+                may_contain_violation(src),
+                "prefilter must not bypass syn on `{label}`"
+            );
+            let fast = check_source(Path::new("ws.rs"), src);
+            let reference = check_source_syn(Path::new("ws.rs"), src);
+            assert_eq!(
+                fast, reference,
+                "prefilter diverged from syn on whitespace case `{label}`"
+            );
+            let violations = fast.expect("valid Rust whitespace case must parse");
+            assert!(
+                violations.iter().any(|v| v.contains(expected_kind)),
+                "whitespace case `{label}` expected kind `{expected_kind}`, got {violations:?}"
+            );
+        }
+
+        let clean_ws = "pub fn\x0c clean()\x0b -> u32 {\x0c 1 \x0b}\n";
+        assert!(
+            !may_contain_violation(clean_ws),
+            "clean Rust with ASCII VT/FF whitespace must stay on lexical fast path"
+        );
+        assert_eq!(
+            check_source(Path::new("ws.rs"), clean_ws),
+            check_source_syn(Path::new("ws.rs"), clean_ws)
+        );
+    }
+
+    #[test]
+    fn prefilter_checks_lifetime_identifiers_in_macros() {
+        let violation_cases = [
+            ("macro_lifetime_dyn", "m!('dyn);", "dyn_in_macro"),
+            ("macro_lifetime_as_any", "m!('as_any);", "downcast_in_macro"),
+            (
+                "macro_lifetime_as_any_mut",
+                "m!('as_any_mut);",
+                "downcast_in_macro",
+            ),
+            (
+                "macro_lifetime_downcast",
+                "m!('downcast);",
+                "downcast_in_macro",
+            ),
+            (
+                "macro_lifetime_downcast_ref",
+                "m!('downcast_ref);",
+                "downcast_in_macro",
+            ),
+            (
+                "macro_lifetime_downcast_mut",
+                "m!('downcast_mut);",
+                "downcast_in_macro",
+            ),
+            ("macro_lifetime_any_path", "m!('any::Any);", "any_in_macro"),
+            (
+                "macro_lifetime_include",
+                "m!('include!(\"outside.rs\"));",
+                "include_in_macro",
+            ),
+            (
+                "cfg_attr_lifetime_path",
+                "#[cfg_attr(all(), 'path)] pub fn f() {}",
+                "path_attribute",
+            ),
+        ];
+
+        for (label, src, expected_kind) in violation_cases {
+            assert!(
+                may_contain_violation(src),
+                "prefilter must fall back to syn on lifetime case `{label}`"
+            );
+            let fast = check_source(Path::new("lt.rs"), src);
+            let reference = check_source_syn(Path::new("lt.rs"), src);
+            assert_eq!(
+                fast, reference,
+                "prefilter diverged from syn on lifetime case `{label}`"
+            );
+            let violations = fast.expect("macro lifetime case must parse");
+            assert!(
+                violations.iter().any(|v| v.contains(expected_kind)),
+                "lifetime case `{label}` expected kind `{expected_kind}`, got {violations:?}"
+            );
+        }
+
+        for (label, src) in [
+            ("macro_raw_lifetime_dyn", "m!('r#dyn);"),
+            ("macro_raw_lifetime_as_any", "m!('r#as_any);"),
+            ("macro_raw_lifetime_downcast", "m!('r#downcast);"),
+        ] {
+            assert!(
+                may_contain_violation(src),
+                "prefilter must fall back to syn on raw lifetime case `{label}`"
+            );
+            assert_eq!(
+                check_source(Path::new("lt.rs"), src),
+                check_source_syn(Path::new("lt.rs"), src),
+                "prefilter diverged from syn on raw lifetime case `{label}`"
+            );
+        }
+
+        let clean_lifetimes = "pub fn ok<'a, 'static_like>(x: &'a str) -> &'a str { x }\n";
+        assert!(
+            !may_contain_violation(clean_lifetimes),
+            "clean lifetimes must stay on lexical fast path"
+        );
+        assert_eq!(
+            check_source(Path::new("lt.rs"), clean_lifetimes),
+            check_source_syn(Path::new("lt.rs"), clean_lifetimes)
+        );
+    }
+
+    #[test]
+    fn prefilter_matches_unfiltered_syn_across_entire_workspace() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ws_root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let mut member_dirs = workspace_first_party_dirs(ws_root).expect("workspace dirs");
+        let examples_dir = ws_root.join("examples").join("rust");
+        if examples_dir.is_dir() && !member_dirs.iter().any(|d| d == &examples_dir) {
+            member_dirs.push(examples_dir);
+        }
+        member_dirs.sort();
+        member_dirs.dedup();
+
+        let mut files = Vec::new();
+        for dir in &member_dirs {
+            if dir.is_dir() {
+                collect_rs_files(dir, 0, &mut files).expect("collect workspace rs");
+            }
+        }
+        assert!(
+            files.len() >= 100,
+            "expected substantial workspace file count, got {}",
+            files.len()
+        );
+
+        let fast_skipped = std::sync::atomic::AtomicUsize::new(0);
+        let syn_fallbacks = std::sync::atomic::AtomicUsize::new(0);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(super::MAX_WORKERS)
+            .min(files.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut src = String::with_capacity(64 * 1024);
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((file, _)) = files.get(idx) else {
+                            break;
+                        };
+                        super::read_file_into(file, &mut src).expect("read workspace file");
+                        if may_contain_violation(&src) {
+                            syn_fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            fast_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let fast = check_source(file, &src).expect("prefilter check");
+                        let reference = check_source_syn(file, &src).expect("syn check");
+                        assert_eq!(fast, reference, "parity mismatch on {}", file.display());
+                    }
+                });
+            }
+        });
+        let fast_skipped = fast_skipped.load(std::sync::atomic::Ordering::Relaxed);
+        let syn_fallbacks = syn_fallbacks.load(std::sync::atomic::Ordering::Relaxed);
+        // Almost every clean first-party file must bypass syn::parse_file.
+        assert!(
+            fast_skipped > files.len().saturating_mul(9) / 10,
+            "expected >90% fast-path bypass rate, got fast_skipped={fast_skipped} syn_fallbacks={syn_fallbacks}"
+        );
     }
 }

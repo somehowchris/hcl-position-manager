@@ -40,7 +40,7 @@ use hpm_domain::{
     ProgramId, ProtocolId, RawCalldataPolicy, RiskMandate,
 };
 use hpm_execution_ir::{LoweredBundle, LoweredPayload, RawCallTx, SealedTxEnvelope};
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 use hpm_rpc::{
     ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode, RpcError, SnapshotHeader,
 };
@@ -2026,8 +2026,21 @@ enum ArrivalTestFinality {
 fn test_bridge_registry() -> Result<&'static ContractRegistry, String> {
     static REGISTRY: OnceLock<Result<ContractRegistry, String>> = OnceLock::new();
     let res = REGISTRY.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&dir).map_err(|e| format!("load registry: {e}"))
+        // Wave-certification bundles in this suite target synthetic mock ERC-20 bytecode (0 of
+        // 201 workspace manifest entries match); an empty manifest preserves exact
+        // `RequireManifestForCertification` and `SimulationCertificate` behavior without reading
+        // and hashing 201 unrelated ABI JSON files on every `nextest` process.
+        let manifest = ManifestFile {
+            schema_version: "1.0.0".to_owned(),
+            hash_algorithm: "sha256".to_owned(),
+            codehash_algorithm: "keccak256".to_owned(),
+            verification_policy: "rpc-only-codehash-plus-sourcify-abi".to_owned(),
+            verified_blocks: BTreeMap::new(),
+            standards: Vec::new(),
+            contracts: Vec::new(),
+        };
+        ContractRegistry::from_manifest(Path::new("."), &manifest)
+            .map_err(|e| format!("load registry: {e}"))
     });
     res.as_ref().map_err(Clone::clone)
 }
@@ -5538,8 +5551,7 @@ proptest! {
         spend_delta in 0u64..50_000u64,
     ) {
         let cache = prop_rpc_cache().expect("prop rpc cache");
-        let dir = TempDir::new().expect("tempdir");
-        let store = CrossChainSagaStore::open(dir.path().join("prop.redb")).expect("open redb");
+        let store = CrossChainSagaStore::open_in_memory().expect("open in-memory redb");
         let s1 = setup_prop_saga(
             &store,
             1,

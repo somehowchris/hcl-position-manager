@@ -55,6 +55,9 @@ const TEST_LIVE_GUARD: Address = address!("0x5c84d2a93f17e6b084a29c51d7f30e68b42
 const TEST_SESSION_TOKEN: &str = "test-session-token-0123456789abcdef0123456789abcdef";
 const TEST_SESSION_TOKEN_B: &str = "other-session-token-fedcba9876543210fedcba9876543210";
 
+// Low-entropy 16-byte base64 RFC 6455 test nonce.
+const TEST_WS_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
+
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -391,6 +394,73 @@ async fn healthz_readyz_metrics_and_w3c_traceparent_propagation() {
     assert!(prom_text.contains("hpm_http_requests_total 2"));
     assert!(prom_text.contains("hpm_zero_custody_rejections_total 0"));
     assert!(prom_text.contains("hpm_revm_sim_duration_seconds"));
+}
+
+#[tokio::test]
+async fn only_healthy_probe_gets_log_completion_at_debug() {
+    use axum::{Router, middleware, routing::get};
+    use hpm_api::telemetry::trace_and_metrics_middleware;
+    use tracing::Level;
+
+    let state = build_test_state(ApiConfig::default());
+    let cases = [
+        ("GET", "/healthz", "/healthz", 200, Level::DEBUG),
+        ("GET", "/readyz", "/readyz", 200, Level::DEBUG),
+        ("HEAD", "/healthz", "/healthz", 200, Level::INFO),
+        ("GET", "/readyz", "/readyz", 503, Level::INFO),
+        ("GET", "/healthz", "/healthz", 204, Level::INFO),
+        ("GET", "/metrics", "/metrics", 200, Level::INFO),
+        ("GET", "/healthz", "/{name}", 200, Level::INFO),
+    ];
+    for max_level in [Level::INFO, Level::DEBUG] {
+        let mut log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(max_level)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for (method, path, route, code, level) in cases {
+            let status = StatusCode::from_u16(code).unwrap();
+            let app = Router::new()
+                .route(route, get(move || async move { status }))
+                .route_layer(middleware::from_fn_with_state(
+                    state.share(),
+                    trace_and_metrics_middleware,
+                ));
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("{path}?check=1"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            let trace_id = response.headers()["x-trace-id"].to_str().unwrap();
+            assert_eq!(response.headers()["x-request-id"], trace_id);
+
+            let mut output = String::new();
+            log.read_to_string(&mut output).unwrap();
+            let mut events = output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|event| event["fields"]["message"] == "http_request_completed");
+            if level <= max_level {
+                let event = events.next().expect("missing request completion");
+                assert_eq!(event["level"], level.as_str());
+                let fields = &event["fields"];
+                assert_eq!(fields["http.method"], method);
+                assert_eq!(fields["http.path"], route);
+                assert_eq!(fields["http.status"], code);
+                assert_eq!(fields["trace_id"], trace_id);
+                assert!(fields["duration_ms"].is_u64(), "missing duration");
+            }
+            assert_eq!(events.next(), None, "unexpected event for {method} {route}");
+        }
+    }
+    assert_eq!(
+        state.metrics().http_requests_total(),
+        2 * u64::try_from(cases.len()).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -841,6 +911,62 @@ async fn zero_custody_inv_cli_06_rejects_secrets_across_all_post_routes_and_bloc
         .unwrap();
     assert_eq!(clock_spoof_resp.status(), StatusCode::BAD_REQUEST);
     state.set_clock_override_for_testing(None);
+}
+
+/// Reads the stored review at the moment an event is published: the event bus wakes its waiting
+/// subscribers inside the publish call, on the publisher's own thread.
+struct ReviewAtPublication {
+    state: ApiState,
+    session_key: String,
+    stored: parking_lot::Mutex<Option<String>>,
+}
+
+impl std::task::Wake for ReviewAtPublication {
+    fn wake(self: Arc<Self>) {
+        *self.stored.lock() = self
+            .state
+            .latest_review(&self.session_key)
+            .map(|review| review.simulation.approval_digest.clone());
+    }
+}
+
+/// The workbench refetches the review on `simulation.completed`, so the event must not overtake it.
+#[tokio::test]
+async fn simulation_completed_is_published_after_the_review_is_stored() {
+    let state = build_test_state(test_api_config());
+    let hcl = valid_zero_balance_weth_hcl(state.protocol_modules());
+    let app = build_router(state.share());
+    let session_key = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN).session_key;
+
+    // The second round would otherwise find the review of the first.
+    for validity_secs in [180, 181] {
+        let probe = Arc::new(ReviewAtPublication {
+            state: state.share(),
+            session_key: session_key.clone(),
+            stored: parking_lot::Mutex::new(None),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&probe));
+        let mut events = state.events().subscribe();
+        let mut next_event = std::pin::pin!(events.recv());
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(next_event.as_mut().poll(&mut cx).is_pending());
+
+        let response = app
+            .clone()
+            .oneshot(authed_post(
+                "/v1/simulate",
+                serde_json::json!({ "source": hcl, "chain": "base", "validity_secs": validity_secs }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let event = next_event.await.unwrap();
+        assert_eq!(event.event, "simulation.completed");
+        let announced = event.data["approval_digest"].as_str().map(String::from);
+        assert!(announced.is_some());
+        assert_eq!(*probe.stored.lock(), announced);
+    }
 }
 
 #[tokio::test]
@@ -1429,6 +1555,320 @@ async fn post_analyze_runs_general_rpc_only_history_and_csv_json_reconciliation(
     assert_eq!(parsed_recon["schema_version"].as_str(), Some("1.0.0"));
 }
 
+/// Mock archive node that holds every reply until `open` is set and counts chain-head reads, one
+/// per started analysis.
+fn spawn_gated_archive_mock(
+    listener: TcpListener,
+    open: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    head_reads: Arc<std::sync::atomic::AtomicUsize>,
+) -> thread::JoinHandle<()> {
+    listener.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            if !open.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut buf = [0u8; 16_384];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let req: serde_json::Value =
+                serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or("{}"))
+                    .unwrap_or(serde_json::Value::Null);
+            let result = match req["method"].as_str().unwrap_or("") {
+                "eth_getBlockByNumber" => {
+                    let param = req["params"][0].as_str().unwrap_or("latest");
+                    let number = if param == "latest" {
+                        let _ = head_reads.fetch_add(1, Ordering::SeqCst);
+                        200
+                    } else {
+                        u64::from_str_radix(param.trim_start_matches("0x"), 16).unwrap()
+                    };
+                    let tag = u8::try_from(number % 250).unwrap().saturating_add(1);
+                    let zero = B256::ZERO;
+                    serde_json::json!({
+                        "number": format!("{number:#x}"),
+                        "hash": B256::repeat_byte(tag),
+                        "parentHash": B256::repeat_byte(tag.saturating_sub(1)),
+                        "nonce": "0x0000000000000000",
+                        "sha3Uncles": zero,
+                        "logsBloom": format!("0x{}", "00".repeat(256)),
+                        "transactionsRoot": zero,
+                        "stateRoot": zero,
+                        "receiptsRoot": zero,
+                        "miner": Address::ZERO,
+                        "mixHash": zero,
+                        "difficulty": "0x0",
+                        "extraData": "0x",
+                        "gasLimit": "0x1c9c380",
+                        "gasUsed": "0x5208",
+                        "timestamp": format!("{:#x}", 1_795_000_000 + number * 12),
+                        "baseFeePerGas": "0x3b9aca00",
+                        "transactions": [],
+                        "uncles": []
+                    })
+                }
+                "eth_getLogs" => serde_json::json!([]),
+                "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
+                "eth_call" => serde_json::json!(format!("0x{:064x}", 0)),
+                _ => serde_json::Value::Null,
+            };
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+                .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    })
+}
+
+#[tokio::test]
+async fn analyze_retry_after_504_gets_the_first_runs_result_within_its_session_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let head_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mock = spawn_gated_archive_mock(
+        listener,
+        Arc::clone(&open),
+        Arc::clone(&stop),
+        Arc::clone(&head_reads),
+    );
+    let app = build_router(build_test_state(ApiConfig {
+        rpc_override_policy: RpcOverridePolicy::AllowLoopbackOverride,
+        request_timeout_secs: 1,
+        ..test_api_config()
+    }));
+    let ask = |session: &str| {
+        app.clone().oneshot(authed_post_with_session(
+            "/v1/analyze",
+            session,
+            serde_json::json!({
+                "address": SYNTH_WALLET.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1_795_000_000u64 + 100 * 12,
+                "to_unix_secs": 1_795_000_000u64 + 120 * 12,
+                "interval": "interval:120",
+                "rpc_url": format!("http://127.0.0.1:{port}")
+            }),
+        ))
+    };
+
+    let timed_out = ask(TEST_SESSION_TOKEN).await.unwrap();
+    assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+    let problem: ProblemDetailsDto =
+        serde_json::from_slice(&read_body_bytes(timed_out).await).unwrap();
+    assert_eq!(problem.detail, "request exceeded configured timeout of 1s");
+
+    open.store(true, Ordering::SeqCst);
+    let mut retried = ask(TEST_SESSION_TOKEN).await.unwrap();
+    for _ in 0..20 {
+        if retried.status() == StatusCode::OK {
+            break;
+        }
+        retried = ask(TEST_SESSION_TOKEN).await.unwrap();
+    }
+    assert_eq!(retried.status(), StatusCode::OK);
+    assert_eq!(
+        retried.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let body = read_body_bytes(retried).await;
+    let decoded: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), body);
+    assert_eq!(head_reads.load(Ordering::SeqCst), 1, "one run served both");
+
+    let repeated = ask(TEST_SESSION_TOKEN).await.unwrap();
+    assert_eq!(read_body_bytes(repeated).await, body);
+    assert_eq!(head_reads.load(Ordering::SeqCst), 1);
+
+    // The same request from another session runs again, and builds the same bytes.
+    let mut other = ask(TEST_SESSION_TOKEN_B).await.unwrap();
+    for _ in 0..20 {
+        if other.status() == StatusCode::OK {
+            break;
+        }
+        other = ask(TEST_SESSION_TOKEN_B).await.unwrap();
+    }
+    assert_eq!(read_body_bytes(other).await, body);
+    assert_eq!(head_reads.load(Ordering::SeqCst), 2);
+
+    stop.store(true, Ordering::SeqCst);
+    mock.join().unwrap();
+}
+
+#[tokio::test]
+async fn analyze_requests_sharing_a_failed_run_each_keep_their_own_trace_id() {
+    let app = build_router(build_test_state(test_api_config()));
+    let ask = |trace: char| {
+        let mut request = authed_post(
+            "/v1/analyze",
+            serde_json::json!({
+                "address": Address::ZERO.to_checksum(None),
+                "chain": "base",
+                "from_unix_secs": 1u64,
+                "to_unix_secs": 2u64
+            }),
+        );
+        let traceparent = format!("00-{}-00f067aa0ba902b7-01", trace.to_string().repeat(32));
+        let _ = request.headers_mut().insert(
+            TRACEPARENT_HEADER,
+            HeaderValue::from_str(&traceparent).unwrap(),
+        );
+        app.clone().oneshot(request)
+    };
+    let (first, second) = tokio::join!(ask('a'), ask('b'));
+    for (response, trace) in [(first.unwrap(), "a"), (second.unwrap(), "b")] {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            PROBLEM_JSON_CONTENT_TYPE
+        );
+        let problem: ProblemDetailsDto =
+            serde_json::from_slice(&read_body_bytes(response).await).unwrap();
+        assert_eq!(problem.code, "HPM-E3013");
+        assert_eq!(problem.trace_id, trace.repeat(32));
+    }
+}
+
+#[tokio::test]
+async fn sse_shutdown_is_local_to_one_listener_even_with_shared_state() {
+    let state = build_test_state(ApiConfig {
+        sse_heartbeat_secs: 60,
+        ..test_api_config()
+    });
+    let (first, stop_first) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let (second, stop_second) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let router = build_router(state.share());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let subscribe = |addr, query: &str| {
+        client
+            .get(format!("http://{addr}/v1/events{query}"))
+            .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+            .send()
+    };
+
+    let has_clients = |count| {
+        state
+            .metrics()
+            .render_prometheus()
+            .contains(&format!("hpm_sse_active_clients {count}\n"))
+    };
+    let idle = subscribe(first, "").await.unwrap();
+    assert_eq!(idle.status(), StatusCode::OK);
+    let waiting = subscribe(first, "?last_event_id=0&max_events=1")
+        .await
+        .unwrap();
+    assert_eq!(waiting.status(), StatusCode::OK);
+    let live = subscribe(second, "?max_events=2").await.unwrap();
+    let independent = router
+        .clone()
+        .oneshot(authed_get_with_session(
+            "/v1/events?last_event_id=0&max_events=1",
+            TEST_SESSION_TOKEN,
+        ))
+        .await
+        .unwrap();
+
+    let dropped = router
+        .oneshot(authed_get_with_session("/v1/events", TEST_SESSION_TOKEN))
+        .await
+        .unwrap();
+    assert!(has_clients(5));
+    drop(dropped);
+    assert!(has_clients(4));
+
+    // Both open responses must reach clean HTTP EOF without waiting for another heartbeat.
+    stop_first.send(()).unwrap();
+    assert!(idle.text().await.unwrap().contains("event: heartbeat\n"));
+    assert!(waiting.bytes().await.unwrap().is_empty());
+    assert!(has_clients(2));
+
+    let _ = state.publish_event("indexer.progress", None, None, serde_json::json!({}));
+    let body = tokio::time::timeout(Duration::from_secs(5), read_body_bytes(independent))
+        .await
+        .unwrap();
+    assert!(body.starts_with(b"id: 1\nevent: indexer.progress\n"));
+    assert!(
+        live.text()
+            .await
+            .unwrap()
+            .contains("id: 1\nevent: indexer.progress\n")
+    );
+
+    let fresh = subscribe(second, "").await.unwrap();
+    drop(stop_second);
+    assert!(
+        fresh
+            .text()
+            .await
+            .unwrap()
+            .contains("id: 1\nevent: heartbeat\n")
+    );
+    assert!(has_clients(0));
+}
+
+#[tokio::test]
+async fn sse_shutdown_still_drains_an_in_flight_compile() {
+    let state = build_test_state(test_api_config());
+    let source = valid_4layer_strategy_hcl(state.protocol_modules());
+    let body = serde_json::json!({"source": source, "render_miette": false}).to_string();
+    let (addr, stop) = spawn_ephemeral_server(state).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let stream = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/v1/events"))
+            .header(SESSION_HEADER, TEST_SESSION_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        // Hold the request after the server has accepted its headers, without a timing race.
+        let mut post = TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST /v1/compile HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        post.write_all(headers.as_bytes()).await.unwrap();
+        let mut interim = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+        post.read_exact(&mut interim).await.unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stop.send(()).unwrap();
+        assert!(stream.text().await.unwrap().contains("event: heartbeat\n"));
+
+        post.write_all(body.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        post.read_to_string(&mut response).await.unwrap();
+        let (status, json) = response.split_once("\r\n\r\n").unwrap();
+        assert!(status.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            serde_json::from_str::<CompileResponse>(json)
+                .unwrap()
+                .success
+        );
+    })
+    .await
+    .expect("shutdown must end SSE while allowing the accepted POST to finish");
+}
+
 #[tokio::test]
 async fn live_loopback_sse_last_event_id_replay_and_resync_required() {
     let cfg = ApiConfig {
@@ -1504,10 +1944,7 @@ async fn live_loopback_websocket_ping_and_live_hcl_check() {
         .await
         .expect("spawn ws server");
 
-    // Low-entropy 16-byte base64 RFC 6455 test nonce (avoids Gitleaks generic-api-key false positive).
-    let test_ws_key = "AAAAAAAAAAAAAAAAAAAAAA==";
-
-    // 0. Session auth + CSWSH guard (`New Major 1`, `Minor 2`): unauthenticated upgrade MUST fail
+    // Session auth + CSWSH guard (`New Major 1`, `Minor 2`): unauthenticated upgrade MUST fail
     //    with 401; authenticated upgrade with missing Origin OR disallowed browser Origin MUST be
     //    rejected with 403 RFC 9457 HPM-E5005!
     {
@@ -1517,7 +1954,7 @@ async fn live_loopback_websocket_ping_and_live_hcl_check() {
             .header("Origin", "http://localhost:3000")
             .header("Upgrade", "websocket")
             .header("Connection", "Upgrade")
-            .header("Sec-WebSocket-Key", test_ws_key)
+            .header("Sec-WebSocket-Key", TEST_WS_KEY)
             .header("Sec-WebSocket-Version", "13")
             .send()
             .await
@@ -1529,7 +1966,7 @@ async fn live_loopback_websocket_ping_and_live_hcl_check() {
             .header("X-HPM-Session", TEST_SESSION_TOKEN)
             .header("Upgrade", "websocket")
             .header("Connection", "Upgrade")
-            .header("Sec-WebSocket-Key", test_ws_key)
+            .header("Sec-WebSocket-Key", TEST_WS_KEY)
             .header("Sec-WebSocket-Version", "13")
             .send()
             .await
@@ -1545,7 +1982,7 @@ async fn live_loopback_websocket_ping_and_live_hcl_check() {
             .header("Origin", "https://evil.example")
             .header("Upgrade", "websocket")
             .header("Connection", "Upgrade")
-            .header("Sec-WebSocket-Key", test_ws_key)
+            .header("Sec-WebSocket-Key", TEST_WS_KEY)
             .header("Sec-WebSocket-Version", "13")
             .send()
             .await
@@ -1562,10 +1999,39 @@ async fn live_loopback_websocket_ping_and_live_hcl_check() {
         assert_eq!(evil_prob.code, "HPM-E5005");
     }
 
+    let mut stream = connect_ws(addr, 0).await;
+
+    // Send masked `{"op":"ping"}` text frame and assert `pong` reply
+    write_masked_ws_text_frame(&mut stream, r#"{"op":"ping"}"#).await;
+    let pong_json = read_ws_json(&mut stream).await;
+    assert_eq!(pong_json["type"].as_str(), Some("pong"));
+
+    // Send masked `check_hcl` command and verify structured `check_result`
+    let cmd = serde_json::json!({
+        "op": "check_hcl",
+        "path": "ws_live.hcl",
+        "source": "position \"bad\" { unknown_field = 1 }"
+    })
+    .to_string();
+    write_masked_ws_text_frame(&mut stream, &cmd).await;
+    let check_json = read_ws_json(&mut stream).await;
+    assert_eq!(check_json["type"].as_str(), Some("check_result"));
+    assert_eq!(check_json["result"]["success"].as_bool(), Some(false));
+    assert!(
+        check_json["result"]["diagnostics"]["error_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    let _ = shutdown.send(());
+}
+
+async fn connect_ws(addr: std::net::SocketAddr, latest_seq: u64) -> TcpStream {
     // Allowed browser Origin (`http://localhost:3000`) + valid X-HPM-Session upgrades cleanly to 101!
     let mut stream = TcpStream::connect(addr).await.expect("connect ws");
     let handshake = format!(
-        "GET /v1/ws HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {test_ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        "GET /v1/ws HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {TEST_SESSION_TOKEN}\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {TEST_WS_KEY}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     );
     stream.write_all(handshake.as_bytes()).await.unwrap();
 
@@ -1582,36 +2048,134 @@ async fn live_loopback_websocket_ping_and_live_hcl_check() {
         "expected 101 Switching Protocols, got:\n{resp_head}"
     );
 
-    // 1. Read initial server `connected` text frame
-    let hello_text = read_ws_text_frame(&mut stream).await;
-    let hello_json: serde_json::Value = serde_json::from_str(&hello_text).unwrap();
-    assert_eq!(hello_json["type"].as_str(), Some("connected"));
-
-    // 2. Send masked `{"op":"ping"}` text frame and assert `pong` reply
-    write_masked_ws_text_frame(&mut stream, r#"{"op":"ping"}"#).await;
-    let pong_text = read_ws_text_frame(&mut stream).await;
-    let pong_json: serde_json::Value = serde_json::from_str(&pong_text).unwrap();
-    assert_eq!(pong_json["type"].as_str(), Some("pong"));
-
-    // 3. Send masked `check_hcl` command and verify structured `check_result`
-    let cmd = serde_json::json!({
-        "op": "check_hcl",
-        "path": "ws_live.hcl",
-        "source": "position \"bad\" { unknown_field = 1 }"
-    })
-    .to_string();
-    write_masked_ws_text_frame(&mut stream, &cmd).await;
-    let check_text = read_ws_text_frame(&mut stream).await;
-    let check_json: serde_json::Value = serde_json::from_str(&check_text).unwrap();
-    assert_eq!(check_json["type"].as_str(), Some("check_result"));
-    assert_eq!(check_json["result"]["success"].as_bool(), Some(false));
-    assert!(
-        check_json["result"]["diagnostics"]["error_count"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 1
+    assert_eq!(
+        read_ws_json(&mut stream).await,
+        serde_json::json!({"type": "connected", "latest_seq": latest_seq}),
+        "first WS frame must announce the current replay cursor"
     );
+    stream
+}
 
+async fn read_ws_json(stream: &mut TcpStream) -> serde_json::Value {
+    let text = tokio::time::timeout(Duration::from_secs(5), read_ws_text_frame(stream))
+        .await
+        .expect("WS frame should arrive without another command");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn live_loopback_websocket_replay_preserves_session_gaps_and_resync_order() {
+    let state = build_test_state(ApiConfig {
+        sse_buffer_capacity: 16,
+        ..test_api_config()
+    });
+    let caller = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN);
+    let other = hpm_api::AuthenticatedSession::from_token(TEST_SESSION_TOKEN_B);
+    let publish_private = |key: &str| {
+        state.publish_session_event(key, "plan.created", None, None, serde_json::json!({}))
+    };
+    for _ in 1..=18 {
+        publish_private(&other.session_key);
+    }
+    let (addr, shutdown) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let mut stream = connect_ws(addr, 18).await;
+
+    // Even a completely filtered tail must flush the eviction marker on its own.
+    let replay_evicted = r#"{"op":"replay","since_seq":1}"#;
+    write_masked_ws_text_frame(&mut stream, replay_evicted).await;
+    let marker = read_ws_json(&mut stream).await;
+    assert_eq!(marker["envelope"]["event"], "stream.resync_required");
+    assert_eq!(marker["envelope"]["seq"], 2);
+    assert_eq!(marker["envelope"]["data"]["oldest_available_seq"], 3);
+
+    // Each live event must arrive without another write to flush it.
+    publish_private(&caller.session_key);
+    let private = read_ws_json(&mut stream).await;
+    assert_eq!(private["type"], "event");
+    assert_eq!(private["envelope"]["seq"], 19);
+    assert!(private["envelope"].get("session_key").is_none());
+    publish_private(&other.session_key);
+    state.publish_event("indexer.progress", None, None, serde_json::json!({}));
+    let global = read_ws_json(&mut stream).await;
+    assert_eq!(global["envelope"]["seq"], 21);
+
+    write_masked_ws_text_frame(&mut stream, replay_evicted).await;
+    let marker = read_ws_json(&mut stream).await;
+    assert_eq!(marker["envelope"]["event"], "stream.resync_required");
+    assert_eq!(marker["envelope"]["seq"], 5);
+    assert_eq!(marker["envelope"]["data"]["oldest_available_seq"], 6);
+    assert_eq!(read_ws_json(&mut stream).await, private);
+    assert_eq!(read_ws_json(&mut stream).await, global);
+
+    write_masked_ws_text_frame(&mut stream, r#"{"op":"replay","since_seq":18}"#).await;
+    // Pipeline a masked RFC 6455 Ping carrying "A" behind the replay.
+    stream
+        .write_all(&[0x89, 0x81, 1, 2, 3, 4, b'A' ^ 1])
+        .await
+        .unwrap();
+    assert_eq!(read_ws_json(&mut stream).await, private);
+    assert_eq!(read_ws_json(&mut stream).await, global);
+    let mut pong = [0; 3];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut pong))
+        .await
+        .expect("control pong")
+        .unwrap();
+    assert_eq!(pong, [0x8a, 1, b'A']);
+
+    write_masked_ws_text_frame(&mut stream, r#"{"op":"replay","since_seq":19}"#).await;
+    assert_eq!(read_ws_json(&mut stream).await, global);
+
+    // An empty replay emits no frame and does not swallow the next command.
+    write_masked_ws_text_frame(&mut stream, r#"{"op":"replay","since_seq":21}"#).await;
+    write_masked_ws_text_frame(&mut stream, r#"{"op":"ping"}"#).await;
+    assert_eq!(read_ws_json(&mut stream).await["type"], "pong");
+    write_masked_ws_text_frame(&mut stream, r#"{"op":"replay"}"#).await;
+    assert_eq!(read_ws_json(&mut stream).await["code"], "HPM-E1003");
+
+    // Overflow live delivery without yielding on this current-thread runtime.
+    // No visible event follows, so the lag marker also has to flush immediately.
+    for _ in 0..=state.events().capacity() {
+        publish_private(&other.session_key);
+    }
+    let lag = read_ws_json(&mut stream).await;
+    assert_eq!(lag["envelope"]["event"], "stream.resync_required");
+    assert_eq!(lag["envelope"]["seq"], state.events().latest_seq());
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn live_loopback_websocket_slow_replay_disconnect_releases_client() {
+    let state = build_test_state(test_api_config());
+    // Exceed the socket write buffer many times, then stop consuming mid-replay.
+    for _ in 0..64 {
+        state.publish_event(
+            "indexer.progress",
+            None,
+            None,
+            serde_json::json!("x".repeat(96 * 1024)),
+        );
+    }
+    let (addr, shutdown) = spawn_ephemeral_server(state.share()).await.unwrap();
+    let mut slow = connect_ws(addr, 64).await;
+    write_masked_ws_text_frame(&mut slow, r#"{"op":"replay","since_seq":0}"#).await;
+    assert_eq!(read_ws_json(&mut slow).await["envelope"]["seq"], 1);
+
+    let mut peer = connect_ws(addr, 64).await;
+    write_masked_ws_text_frame(&mut peer, r#"{"op":"ping"}"#).await;
+    assert_eq!(read_ws_json(&mut peer).await["type"], "pong");
+    let metrics = || state.metrics().render_prometheus();
+    assert!(metrics().contains("hpm_ws_active_clients 2\n"));
+    assert_eq!(read_ws_json(&mut slow).await["envelope"]["seq"], 2);
+    drop(slow);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !metrics().contains("hpm_ws_active_clients 1\n") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropped replay client should release its guard");
+    state.publish_event("indexer.progress", None, None, serde_json::json!({}));
+    assert_eq!(read_ws_json(&mut peer).await["envelope"]["seq"], 65);
     let _ = shutdown.send(());
 }
 
@@ -2431,22 +2995,39 @@ async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial
     let from_ts = 1_795_000_000u64 + 100 * 12;
     let to_ts = 1_795_000_000u64 + 120 * 12;
 
+    let count_analyze_temp_dirs = || -> usize {
+        std::fs::read_dir(std::env::temp_dir()).map_or(0, |rd| {
+            rd.filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("hpm-api-analyze-"))
+                })
+                .count()
+        })
+    };
+    let temp_dirs_before = count_analyze_temp_dirs();
+
+    let payload = serde_json::json!({
+        "address": SYNTH_WALLET.to_checksum(None),
+        "chain": "base",
+        "from_unix_secs": from_ts,
+        "to_unix_secs": to_ts,
+        "search_low_block": 95,
+        "search_high_block": 125,
+        "interval": "interval:120",
+        "cost_basis_method": "fifo",
+        "base_currency": "USDC",
+        "rpc_url": format!("http://127.0.0.1:{port}")
+    });
+
     let resp = app
-        .oneshot(authed_post(
-            "/v1/analyze",
-            serde_json::json!({
-                "address": SYNTH_WALLET.to_checksum(None),
-                "chain": "base",
-                "from_unix_secs": from_ts,
-                "to_unix_secs": to_ts,
-                "search_low_block": 95,
-                "search_high_block": 125,
-                "interval": "interval:120",
-                "cost_basis_method": "fifo",
-                "base_currency": "USDC",
-                "rpc_url": format!("http://127.0.0.1:{port}")
-            }),
-        ))
+        .clone()
+        .oneshot(authed_post("/v1/analyze", payload.clone()))
+        .await
+        .unwrap();
+    let resp_second = app
+        .oneshot(authed_post("/v1/analyze", payload))
         .await
         .unwrap();
 
@@ -2460,6 +3041,17 @@ async fn post_analyze_emits_real_open_tax_lots_after_opening_holding_and_partial
         StatusCode::OK,
         "POST /v1/analyze failed: {}",
         String::from_utf8_lossy(&body)
+    );
+    assert_eq!(resp_second.status(), StatusCode::OK);
+    let body_second = read_body_bytes(resp_second).await;
+    assert_eq!(
+        body, body_second,
+        "ephemeral in-memory POST /v1/analyze must produce byte-identical output across repeated calls"
+    );
+    assert_eq!(
+        count_analyze_temp_dirs(),
+        temp_dirs_before,
+        "in-memory POST /v1/analyze must create zero hpm-api-analyze-* temp directories"
     );
     let analyzed: AnalyzeResponse = serde_json::from_slice(&body).unwrap();
     // `#436` Major 1: MUST expose real open TaxLot relieved by partial disposal (NOT journal events
@@ -3383,6 +3975,8 @@ async fn write_masked_ws_text_frame(stream: &mut TcpStream, payload: &str) {
 async fn read_ws_text_frame(stream: &mut TcpStream) -> String {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[0], 0x81, "expected one complete text frame");
+    assert_eq!(head[1] & 0x80, 0, "server frames must be unmasked");
     let len_byte = head[1] & 0x7f;
     let payload_len: usize = match len_byte {
         126 => {
@@ -5681,8 +6275,18 @@ async fn live_loopback_sse_stalled_clients_never_block_fast_readers_and_keepaliv
         "idle SSE stream must emit heartbeat event:\n{idle_text}"
     );
 
-    drop(stalled_clients);
-    let _ = shutdown.send(());
+    // The stalled readers resume only after shutdown. Each must see a complete chunked body.
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for mut client in stalled_clients {
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).await.unwrap();
+            assert!(wire.starts_with(b"HTTP/1.1 200 OK"));
+            assert!(wire.ends_with(b"0\r\n\r\n"));
+        }
+    })
+    .await
+    .expect("stalled readers must reach EOF when they resume");
 }
 
 // Keep AssetId import used across address checks if needed

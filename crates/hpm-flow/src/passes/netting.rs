@@ -5,7 +5,7 @@
 //! and non-zero per-child checkpoint preservation proofs. Opposing flows with distinct share
 //! minima, incompatible entitlements, or unverified reward checkpoints are NEVER blindly netted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use alloy_primitives::B256;
 use hpm_domain::{
@@ -524,8 +524,7 @@ pub(crate) fn run_pass2_netting_tracked(
             u16,
         );
 
-        let mut suppliers: BTreeMap<NettingKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
-        let mut consumers: BTreeMap<NettingKey<'_>, Vec<GraphIdx>> = BTreeMap::new();
+        let mut grouped: BTreeMap<NettingKey<'_>, (Vec<GraphIdx>, Vec<GraphIdx>)> = BTreeMap::new();
 
         for vertex in arena.vertices() {
             if !vertex.is_active() || vertex.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
@@ -550,20 +549,25 @@ pub(crate) fn run_pass2_netting_tracked(
                     AvailabilityKey::from(vertex.availability),
                     vertex.wave,
                 );
+                let (sups, dems) = grouped.entry(key).or_default();
                 match direction {
-                    FlowDirection::Supply => suppliers.entry(key).or_default().push(vertex.idx),
-                    FlowDirection::Demand => consumers.entry(key).or_default().push(vertex.idx),
+                    FlowDirection::Supply => sups.push(vertex.idx),
+                    FlowDirection::Demand => dems.push(vertex.idx),
                 }
             }
         }
 
         let mut matched = Vec::new();
-        for (key, mut sup_list) in suppliers {
-            let Some(mut dem_list) = consumers.remove(&key) else {
+        for (key, (mut sup_list, mut dem_list)) in grouped {
+            if sup_list.is_empty() || dem_list.is_empty() {
                 continue;
-            };
-            sup_list.sort_unstable();
-            dem_list.sort_unstable();
+            }
+            if !sup_list.is_sorted() {
+                sup_list.sort_unstable();
+            }
+            if !dem_list.is_sorted() {
+                dem_list.sort_unstable();
+            }
             matched.push((
                 BucketContext {
                     chain: key.0,
@@ -581,36 +585,236 @@ pub(crate) fn run_pass2_netting_tracked(
         return Ok(TopologyChange::Unchanged);
     }
 
-    let mut in_adj = arena.build_in_adjacency();
-    let needs_out_adj = buckets
-        .iter()
-        .any(|(ctx, _, _)| matches!(ctx.entitlement, EntitlementClass::RewardCheckpointed { .. }));
-    let mut out_adj = if needs_out_adj {
-        arena.build_out_adjacency()
-    } else {
-        Vec::new()
-    };
-    let mut scratch = ReachabilityScratch::with_nodes(arena.node_count());
+    let mut graph = Pass2GraphState::new(arena);
     let mut mutated = TopologyChange::Unchanged;
 
     for (ctx, sup_list, dem_list) in buckets {
-        if net_compatible_bucket(
-            arena,
-            &mut in_adj,
-            &mut out_adj,
-            &mut scratch,
-            config,
-            acc,
-            ctx,
-            &sup_list,
-            &dem_list,
-        )? == TopologyChange::Mutated
+        if net_compatible_bucket(arena, &mut graph, config, acc, ctx, &sup_list, &dem_list)?
+            == TopologyChange::Mutated
         {
             mutated = TopologyChange::Mutated;
         }
     }
 
     Ok(mutated)
+}
+
+/// Generation-stamped pruned reverse-ancestor BFS scratchpad that explores only predecessors
+/// known to be forward-reachable from the current bucket's demands (`dem_reach`).
+#[derive(Default)]
+struct PrunedAncReach {
+    stamps: Vec<u32>,
+    epoch: u32,
+    queue: VecDeque<usize>,
+}
+
+impl PrunedAncReach {
+    fn next_epoch(&mut self, n: usize) {
+        if self.stamps.len() < n {
+            self.stamps.resize(n, 0);
+        }
+        if self.epoch == u32::MAX {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch = self.epoch.saturating_add(1);
+        }
+    }
+
+    fn mark_pruned(
+        &mut self,
+        in_adj: &[smallvec::SmallVec<[usize; 4]>],
+        start: usize,
+        allowed: &ReachabilityScratch,
+    ) {
+        self.next_epoch(in_adj.len());
+        self.bfs_pruned(in_adj, start, allowed);
+    }
+
+    fn extend_pruned(
+        &mut self,
+        in_adj: &[smallvec::SmallVec<[usize; 4]>],
+        start: usize,
+        allowed: &ReachabilityScratch,
+    ) {
+        if self.stamps.len() < in_adj.len() {
+            self.stamps.resize(in_adj.len(), 0);
+        }
+        if self.stamps.get(start).copied() == Some(self.epoch) {
+            return;
+        }
+        self.bfs_pruned(in_adj, start, allowed);
+    }
+
+    fn bfs_pruned(
+        &mut self,
+        in_adj: &[smallvec::SmallVec<[usize; 4]>],
+        start: usize,
+        allowed: &ReachabilityScratch,
+    ) {
+        if let Some(slot) = self.stamps.get_mut(start) {
+            *slot = self.epoch;
+        } else {
+            return;
+        }
+        if in_adj.get(start).is_none_or(smallvec::SmallVec::is_empty) {
+            return;
+        }
+        self.queue.clear();
+        self.queue.push_back(start);
+        while let Some(u) = self.queue.pop_front() {
+            if let Some(preds) = in_adj.get(u) {
+                for &pred in preds {
+                    if !allowed.is_aux_marked(pred) {
+                        continue;
+                    }
+                    if let Some(stamp) = self.stamps.get_mut(pred)
+                        && *stamp != self.epoch
+                    {
+                        *stamp = self.epoch;
+                        self.queue.push_back(pred);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_marked(&self, idx: usize) -> bool {
+        self.stamps.get(idx).copied() == Some(self.epoch)
+    }
+}
+
+/// Lazily initialized adjacency & reachability caches shared across all Pass 2 buckets.
+///
+/// - `has_out_edge` is computed in O(E) so buckets whose demands have zero outgoing edges skip
+///   building `in_adj`/`out_adj` and perform zero ancestor traversals.
+/// - `scratch`'s auxiliary epoch buffer tracks the current bucket's forward-reachable demand
+///   cone (`dem_reach`), pruned and extended incrementally in O(V + E) total per bucket.
+/// - `scratch`'s primary epoch buffer caches forward reachability from the active
+///   `ScheduledOnchainCheckpoint` node (`cached_checkpoint_node`), turning `O(S * D * (V + E))`
+///   checkpoint reachability checks into O(1) lookups with O(V + E) incremental edge updates.
+struct Pass2GraphState {
+    has_out_edge: Vec<bool>,
+    in_adj: Vec<smallvec::SmallVec<[usize; 4]>>,
+    out_adj: Vec<smallvec::SmallVec<[usize; 4]>>,
+    scratch: ReachabilityScratch,
+    anc_reach: PrunedAncReach,
+    cached_checkpoint_node: Option<usize>,
+}
+
+impl Pass2GraphState {
+    fn new(arena: &FlowDagArena) -> Self {
+        let mut has_out_edge = vec![false; arena.node_count()];
+        for edge in arena.edges() {
+            if let Ok(from) = usize::try_from(edge.from.0)
+                && let Some(slot) = has_out_edge.get_mut(from)
+            {
+                *slot = true;
+            }
+        }
+        Self {
+            has_out_edge,
+            in_adj: Vec::new(),
+            out_adj: Vec::new(),
+            scratch: ReachabilityScratch::default(),
+            anc_reach: PrunedAncReach::default(),
+            cached_checkpoint_node: None,
+        }
+    }
+
+    fn ensure_out_adj(&mut self, arena: &FlowDagArena) {
+        if self.out_adj.is_empty() {
+            self.out_adj = arena.build_out_adjacency();
+        }
+    }
+
+    fn ensure_in_out_adj(&mut self, arena: &FlowDagArena) {
+        if self.in_adj.is_empty() {
+            self.in_adj = arena.build_in_adjacency();
+        }
+        if self.out_adj.is_empty() {
+            self.out_adj = arena.build_out_adjacency();
+        }
+    }
+
+    fn seed_dem_reach(&mut self, dem_list: &[GraphIdx]) -> bool {
+        let mut seeded = false;
+        for &c_idx in dem_list {
+            let Ok(c_i) = usize::try_from(c_idx.0) else {
+                continue;
+            };
+            if !self.has_out_edge.get(c_i).copied().unwrap_or(false) {
+                continue;
+            }
+            if seeded {
+                self.scratch.extend_reachable_aux(&self.out_adj, c_i);
+            } else {
+                self.scratch.mark_reachable_aux(&self.out_adj, c_i);
+                seeded = true;
+            }
+        }
+        seeded
+    }
+
+    fn checkpoint_reaches(&mut self, chk_i: usize, s_i: usize, c_i: usize) -> bool {
+        if chk_i == s_i || chk_i == c_i {
+            return false;
+        }
+        if chk_i >= self.out_adj.len() || s_i >= self.out_adj.len() || c_i >= self.out_adj.len() {
+            return false;
+        }
+        if self.cached_checkpoint_node != Some(chk_i) {
+            self.scratch.mark_reachable(&self.out_adj, chk_i);
+            self.cached_checkpoint_node = Some(chk_i);
+        }
+        self.scratch.is_marked(s_i) && self.scratch.is_marked(c_i)
+    }
+
+    /// Updates live adjacency and reachability caches after pushing `s_i -> c_i`, returning
+    /// [`TargetOutEdges::Present`] iff `c_i` already has outgoing edges (so downstream ancestor
+    /// caches must invalidate).
+    fn on_edge_added(&mut self, s_i: usize, c_i: usize, dem_reach: DemReachMode) -> TargetOutEdges {
+        let target_has_out = if self.has_out_edge.get(c_i).copied().unwrap_or(false) {
+            TargetOutEdges::Present
+        } else {
+            TargetOutEdges::None
+        };
+        if let Some(slot) = self.has_out_edge.get_mut(s_i) {
+            *slot = true;
+        }
+        if let Some(preds) = self.in_adj.get_mut(c_i) {
+            preds.push(s_i);
+        }
+        if let Some(nbrs) = self.out_adj.get_mut(s_i) {
+            nbrs.push(c_i);
+        }
+        if self.cached_checkpoint_node.is_some()
+            && self.scratch.is_marked(s_i)
+            && !self.scratch.is_marked(c_i)
+        {
+            self.scratch.extend_reachable(&self.out_adj, c_i);
+        }
+        if dem_reach == DemReachMode::Active
+            && self.scratch.is_aux_marked(s_i)
+            && !self.scratch.is_aux_marked(c_i)
+        {
+            self.scratch.extend_reachable_aux(&self.out_adj, c_i);
+        }
+        target_has_out
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DemReachMode {
+    Inactive,
+    Active,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetOutEdges {
+    None,
+    Present,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -622,7 +826,7 @@ enum Fc06Mode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AncestorSet {
     Empty,
-    MarkedInAux,
+    MarkedInAncReach,
 }
 
 fn classify_bucket_fc06(
@@ -656,14 +860,12 @@ fn classify_bucket_fc06(
 }
 
 #[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper threading bucket context and live scratch buffers cleanly"
+    clippy::too_many_lines,
+    reason = "internal bucket netter maintaining O(V + E) demand-cone pruning and hub ancestor reuse"
 )]
 fn net_compatible_bucket(
     arena: &mut FlowDagArena,
-    in_adj: &mut [smallvec::SmallVec<[usize; 4]>],
-    out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
-    scratch: &mut ReachabilityScratch,
+    graph: &mut Pass2GraphState,
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
     ctx: BucketContext,
@@ -677,7 +879,32 @@ fn net_compatible_bucket(
     let fc06_mode = classify_bucket_fc06(arena, ctx, sup_list, dem_list);
     let mut d_cursor: usize = 0;
     let mut mutated = TopologyChange::Unchanged;
-    let mut last_marked_sup: Option<usize> = None;
+
+    let any_dem_has_out = dem_list.iter().any(|&c_idx| {
+        usize::try_from(c_idx.0)
+            .ok()
+            .and_then(|i| graph.has_out_edge.get(i).copied())
+            .unwrap_or(false)
+    });
+    if matches!(ctx.entitlement, EntitlementClass::RewardCheckpointed { .. }) {
+        graph.ensure_out_adj(arena);
+    }
+    let dem_reach_mode = if any_dem_has_out {
+        graph.ensure_in_out_adj(arena);
+        if graph.seed_dem_reach(dem_list) {
+            DemReachMode::Active
+        } else {
+            DemReachMode::Inactive
+        }
+    } else {
+        DemReachMode::Inactive
+    };
+
+    let mut dem_out_edge_epoch: u64 = 0;
+    let mut last_marked_sup: Option<(usize, u64)> = None;
+    let mut last_marked_single_pred: Option<(usize, u64)> = None;
+    let mut last_marked_exact_preds: Option<(usize, u64)> = None;
+    let mut marked_cursor = 0;
 
     for &s_idx in sup_list {
         while dem_remaining.get(d_cursor).copied() == Some(0) {
@@ -694,26 +921,87 @@ fn net_compatible_bucket(
             continue;
         };
 
-        // Mark every ancestor `c` that can reach `s_i` ONCE per supplier using reverse `in_adj`,
-        // turning every inner-loop `has_path(c_i -> s_i)` check into O(1). Adding outgoing edges
-        // `s_i -> c_i` (with `c_i ∉ Anc(s_i)`) never changes `Anc(s_i)`.
-        let anc_set = if in_adj.get(s_i).is_none_or(smallvec::SmallVec::is_empty) {
-            last_marked_sup = None;
-            AncestorSet::Empty
-        } else {
-            if let Some(prev_s) = last_marked_sup
-                && in_adj.get(s_i).is_some_and(|ins| ins.contains(&prev_s))
-                && !scratch.is_aux_marked(s_i)
-            {
-                scratch.extend_reachable_aux(in_adj, s_i);
+        // Mark only ancestors of `s_i` that lie inside the bucket's forward-reachable demand cone
+        // (`dem_reach`). When no demand in `dem_list` has outgoing edges (`Inactive`), or `s_i` is
+        // outside `dem_reach`, zero demands can reach `s_i` -> O(1) `AncestorSet::Empty`.
+        let anc_set =
+            if dem_reach_mode == DemReachMode::Inactive || !graph.scratch.is_aux_marked(s_i) {
+                AncestorSet::Empty
             } else {
-                scratch.mark_reachable_aux(in_adj, s_i);
-            }
-            last_marked_sup = Some(s_i);
-            AncestorSet::MarkedInAux
-        };
+                let mut dem_pred_count: usize = 0;
+                let mut first_dem_pred: usize = 0;
+                if let Some(preds) = graph.in_adj.get(s_i) {
+                    for &p in preds {
+                        if graph.scratch.is_aux_marked(p) {
+                            if dem_pred_count == 0 {
+                                first_dem_pred = p;
+                            }
+                            dem_pred_count = dem_pred_count.saturating_add(1);
+                        }
+                    }
+                }
+                if dem_pred_count == 0 {
+                    AncestorSet::Empty
+                } else if dem_pred_count == 1
+                    && last_marked_single_pred == Some((first_dem_pred, dem_out_edge_epoch))
+                {
+                    AncestorSet::MarkedInAncReach
+                } else if dem_pred_count >= 2
+                    && let Some((prev_exact, ep)) = last_marked_exact_preds
+                    && ep == dem_out_edge_epoch
+                    && graph.in_adj.get(s_i) == graph.in_adj.get(prev_exact)
+                {
+                    AncestorSet::MarkedInAncReach
+                } else if let Some((prev_s, ep)) = last_marked_sup
+                    && ep == dem_out_edge_epoch
+                    && graph
+                        .in_adj
+                        .get(s_i)
+                        .is_some_and(|ins| ins.contains(&prev_s))
+                    && !graph.anc_reach.is_marked(s_i)
+                {
+                    graph
+                        .anc_reach
+                        .extend_pruned(&graph.in_adj, s_i, &graph.scratch);
+                    marked_cursor = d_cursor;
+                    last_marked_sup = Some((s_i, dem_out_edge_epoch));
+                    last_marked_single_pred = (dem_pred_count == 1 && first_dem_pred == prev_s)
+                        .then_some((first_dem_pred, dem_out_edge_epoch));
+                    last_marked_exact_preds = Some((s_i, dem_out_edge_epoch));
+                    AncestorSet::MarkedInAncReach
+                } else {
+                    graph
+                        .anc_reach
+                        .mark_pruned(&graph.in_adj, s_i, &graph.scratch);
+                    marked_cursor = d_cursor;
+                    last_marked_sup = Some((s_i, dem_out_edge_epoch));
+                    last_marked_single_pred =
+                        (dem_pred_count == 1).then_some((first_dem_pred, dem_out_edge_epoch));
+                    last_marked_exact_preds = Some((s_i, dem_out_edge_epoch));
+                    AncestorSet::MarkedInAncReach
+                }
+            };
 
-        for j in d_cursor..dem_list.len() {
+        // Only the two same-epoch mark reuse paths can inherit a blocked prefix. Stop at
+        // the first live candidate even if its rewrite fails or leaves a partial demand.
+        // Full FC-06 checks can emit diagnostics even for path-blocked pairs.
+        let scan_start =
+            if fc06_mode == Fc06Mode::Trivial && anc_set == AncestorSet::MarkedInAncReach {
+                marked_cursor = marked_cursor.max(d_cursor);
+                while let Some(&idx) = dem_list.get(marked_cursor) {
+                    if dem_remaining.get(marked_cursor) != Some(&0)
+                        && !usize::try_from(idx.0).is_ok_and(|i| graph.anc_reach.is_marked(i))
+                    {
+                        break;
+                    }
+                    marked_cursor = marked_cursor.saturating_add(1);
+                }
+                marked_cursor
+            } else {
+                d_cursor
+            };
+
+        for j in scan_start..dem_list.len() {
             if dem_remaining.get(j).copied().unwrap_or(0) == 0 {
                 continue;
             }
@@ -726,7 +1014,8 @@ fn net_compatible_bucket(
             let Ok(c_i) = usize::try_from(c_idx.0) else {
                 continue;
             };
-            let blocked_by_path = anc_set == AncestorSet::MarkedInAux && scratch.is_aux_marked(c_i);
+            let blocked_by_path =
+                anc_set == AncestorSet::MarkedInAncReach && graph.anc_reach.is_marked(c_i);
             if fc06_mode == Fc06Mode::Trivial && blocked_by_path {
                 continue;
             }
@@ -744,12 +1033,15 @@ fn net_compatible_bucket(
                 },
             };
             if let Some(net_res) =
-                try_net_pair(arena, in_adj, out_adj, scratch, config, acc, pair_ctx)?
+                try_net_pair(arena, graph, config, acc, pair_ctx, dem_reach_mode)?
             {
                 mutated = TopologyChange::Mutated;
-                s_rem = net_res.remaining_supply;
+                if net_res.target_out_edges == TargetOutEdges::Present {
+                    dem_out_edge_epoch = dem_out_edge_epoch.saturating_add(1);
+                }
+                s_rem = net_res.result.remaining_supply;
                 if let Some(slot) = dem_remaining.get_mut(j) {
-                    *slot = net_res.remaining_demand;
+                    *slot = net_res.result.remaining_demand;
                 }
                 if s_rem == 0 {
                     break;
@@ -758,6 +1050,12 @@ fn net_compatible_bucket(
         }
     }
     Ok(mutated)
+}
+
+#[derive(Clone, Copy)]
+struct NetPairOutcome {
+    result: hpm_kernel::NettingResult,
+    target_out_edges: TargetOutEdges,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -799,13 +1097,12 @@ struct BucketContext {
 
 fn try_net_pair(
     arena: &mut FlowDagArena,
-    in_adj: &mut [smallvec::SmallVec<[usize; 4]>],
-    out_adj: &mut [smallvec::SmallVec<[usize; 4]>],
-    scratch: &mut ReachabilityScratch,
+    graph: &mut Pass2GraphState,
     config: &FlowPlannerConfig,
     acc: &mut OptimizationAccumulator,
     pair: NetPairContext,
-) -> Result<Option<hpm_kernel::NettingResult>, FlowGraphError> {
+    dem_reach_mode: DemReachMode,
+) -> Result<Option<NetPairOutcome>, FlowGraphError> {
     let Some((s_amt, s_min, s_chk)) = extract_obligation_fields(arena, pair.s_idx) else {
         return Ok(None);
     };
@@ -821,8 +1118,7 @@ fn try_net_pair(
     } else {
         let Some(chk) = check_fc06_compatibility(
             arena,
-            out_adj,
-            scratch,
+            graph,
             config,
             pair.ctx,
             pair.s_idx,
@@ -879,12 +1175,7 @@ fn try_net_pair(
         amount_raw: Some(net_res.netted),
         base_value_raw: None,
     })?;
-    if let Some(preds) = in_adj.get_mut(pair.c_i) {
-        preds.push(pair.s_i);
-    }
-    if let Some(nbrs) = out_adj.get_mut(pair.s_i) {
-        nbrs.push(pair.c_i);
-    }
+    let target_out_edges = graph.on_edge_added(pair.s_i, pair.c_i, dem_reach_mode);
 
     acc.netted_flows.push(NettedFlowRecord {
         chain: pair.ctx.chain,
@@ -901,7 +1192,10 @@ fn try_net_pair(
     let saved_base = compute_netting_slippage_saved_base(config, pair.ctx.asset, net_res.netted)?;
     acc.estimated_slippage_saved_base =
         acc.estimated_slippage_saved_base.saturating_add(saved_base);
-    Ok(Some(net_res))
+    Ok(Some(NetPairOutcome {
+        result: net_res,
+        target_out_edges,
+    }))
 }
 
 fn compute_netting_slippage_saved_base(
@@ -1053,8 +1347,7 @@ fn build_netting_witness(
 )]
 fn check_fc06_compatibility(
     arena: &FlowDagArena,
-    out_adj: &[smallvec::SmallVec<[usize; 4]>],
-    scratch: &mut ReachabilityScratch,
+    graph: &mut Pass2GraphState,
     config: &FlowPlannerConfig,
     ctx: BucketContext,
     s_idx: GraphIdx,
@@ -1112,8 +1405,7 @@ fn check_fc06_compatibility(
             if p1 != p2
                 || !verify_live_scheduled_checkpoint(
                     arena,
-                    out_adj,
-                    scratch,
+                    graph,
                     ctx.chain,
                     gauge,
                     checkpoint_id,
@@ -1256,8 +1548,7 @@ fn push_fc06_note(acc: &mut OptimizationAccumulator, msg: String) {
 )]
 fn verify_live_scheduled_checkpoint(
     arena: &FlowDagArena,
-    out_adj: &[smallvec::SmallVec<[usize; 4]>],
-    scratch: &mut ReachabilityScratch,
+    graph: &mut Pass2GraphState,
     chain: Chain,
     expected_gauge: alloy_primitives::Address,
     expected_checkpoint_id: u64,
@@ -1316,10 +1607,7 @@ fn verify_live_scheduled_checkpoint(
     };
     // M9: Require strict directed causal DAG reachability (GaugeClaim strictly precedes BOTH legs),
     // rejecting unordered/parallel claims and downstream claims!
-    chk_i != s_i
-        && chk_i != c_i
-        && scratch.has_path(out_adj, chk_i, s_i)
-        && scratch.has_path(out_adj, chk_i, c_i)
+    graph.checkpoint_reaches(chk_i, s_i, c_i)
 }
 
 fn extract_checkpoint_evidence(status: CheckpointSensitivity) -> B256 {
@@ -1395,6 +1683,1102 @@ fn apply_residual(arena: &mut FlowDagArena, idx: GraphIdx, remaining: u128, nett
         }
         if remaining == 0 && matches!(node.kind, hpm_domain::FlowNodeKind::ConvexSwap) {
             node.state = NodeStateDto::OptimizedAway;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pass2_reachability_tests {
+    use alloy_primitives::{Address, address};
+    use hpm_domain::{
+        AssetId, Availability, BatchId, Chain, DependencyKind, ExecutionTarget, FlowNodeKind,
+        GraphIdx, NodeStateDto, PositionId, ProtocolId, Stage,
+    };
+    use hpm_execution_ir::CustodyDomain;
+    use smallvec::SmallVec;
+
+    use super::run_pass2_netting;
+    use crate::dag::{
+        CheckpointInvarianceProof, CheckpointSensitivity, EntitlementClass, FlowDagArena,
+        FlowDirection, FlowGraphEdge, FlowNodePayload, FlowVertex, MakinaLockStatus,
+        PreAsyncSafetyFlags,
+    };
+    use crate::passes::{FlowPlannerConfig, OptimizationAccumulator};
+
+    const OWNER: Address = address!("1111111111111111111111111111111111111111");
+    const EXEC: Address = address!("3333333333333333333333333333333333333333");
+    const GAUGE_A: Address = address!("5555555555555555555555555555555555555555");
+    const GAUGE_B: Address = address!("6666666666666666666666666666666666666666");
+    const USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    const WETH: Address = address!("4200000000000000000000000000000000000006");
+
+    fn mk_node(
+        label: &str,
+        kind: FlowNodeKind,
+        pos: Option<&str>,
+        payload: FlowNodePayload,
+    ) -> FlowVertex {
+        FlowVertex {
+            idx: GraphIdx(0),
+            label: label.to_owned(),
+            kind,
+            chain: Chain::Base,
+            position_id: pos.and_then(|p| PositionId::new(p).ok()),
+            pool_id: None,
+            target: ExecutionTarget::Weiroll,
+            sender: OWNER,
+            executor: EXEC,
+            wave: 0,
+            batch_id: None,
+            bundle_id: None,
+            produced_boundary: None,
+            required_boundaries: SmallVec::new(),
+            stage: Stage::Transaction,
+            availability: Availability::InTx(BatchId(0)),
+            state: NodeStateDto::Ready,
+            custody: Some(CustodyDomain {
+                chain: Chain::Base,
+                owner: OWNER,
+                scope_tag: "treasury".to_owned(),
+            }),
+            resources: SmallVec::new(),
+            entitlements: SmallVec::new(),
+            token_in: SmallVec::new(),
+            token_out: SmallVec::new(),
+            min_amount_out: None,
+            makina_lock: MakinaLockStatus::Unlocked,
+            pre_async_safety: PreAsyncSafetyFlags::default(),
+            payload,
+            source_span: None,
+        }
+    }
+
+    fn link(arena: &mut FlowDagArena, from: GraphIdx, to: GraphIdx) {
+        assert!(
+            arena
+                .push_edge(FlowGraphEdge {
+                    from,
+                    to,
+                    kind: DependencyKind::ResourceOrder,
+                    asset: None,
+                    amount_raw: None,
+                    base_value_raw: None,
+                })
+                .is_ok()
+        );
+    }
+
+    fn mk_obligation(
+        label: &str,
+        asset: AssetId,
+        direction: FlowDirection,
+        amount: u128,
+        min_child_output: u128,
+        entitlement: EntitlementClass,
+        checkpoint: CheckpointSensitivity,
+    ) -> FlowVertex {
+        let kind = match direction {
+            FlowDirection::Supply => FlowNodeKind::Withdraw,
+            FlowDirection::Demand => FlowNodeKind::Deposit,
+        };
+        mk_node(
+            label,
+            kind,
+            Some(label),
+            FlowNodePayload::TokenObligation {
+                asset,
+                direction,
+                amount,
+                min_child_output,
+                entitlement,
+                checkpoint,
+            },
+        )
+    }
+
+    #[test]
+    fn dynamic_transitive_cycle_and_multi_bucket_lazy_adj_stay_acyclic() {
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let weth = AssetId::erc20(Chain::Base, WETH);
+        let cfg = FlowPlannerConfig::new(usdc);
+        let mut arena = FlowDagArena::with_capacity(16, 16);
+        let fw = EntitlementClass::FungibleWallet;
+        let ins = CheckpointSensitivity::Insensitive;
+
+        // Bucket 1 (WETH, sorts before USDC): leaf demands only (Fast Path A -> lazy adj not built yet).
+        let w_sup = arena
+            .push_vertex(mk_obligation(
+                "w_sup",
+                weth,
+                FlowDirection::Supply,
+                500,
+                400,
+                fw,
+                ins,
+            ))
+            .expect("w_sup");
+        let w_dem = arena
+            .push_vertex(mk_obligation(
+                "w_dem",
+                weth,
+                FlowDirection::Demand,
+                500,
+                400,
+                fw,
+                ins,
+            ))
+            .expect("w_dem");
+
+        // Bucket 2 (USDC): c_a -> s_0 and c_b -> s_1. Netting s_0 -> c_b creates path
+        // c_a -> s_0 -> c_b -> s_1, which MUST invalidate ancestor cache and block s_1 -> c_a!
+        let c_a = arena
+            .push_vertex(mk_obligation(
+                "c_a",
+                usdc,
+                FlowDirection::Demand,
+                1_000,
+                900,
+                fw,
+                ins,
+            ))
+            .expect("c_a");
+        let c_b = arena
+            .push_vertex(mk_obligation(
+                "c_b",
+                usdc,
+                FlowDirection::Demand,
+                1_000,
+                900,
+                fw,
+                ins,
+            ))
+            .expect("c_b");
+        let s_0 = arena
+            .push_vertex(mk_obligation(
+                "s_0",
+                usdc,
+                FlowDirection::Supply,
+                1_000,
+                900,
+                fw,
+                ins,
+            ))
+            .expect("s_0");
+        let s_1 = arena
+            .push_vertex(mk_obligation(
+                "s_1",
+                usdc,
+                FlowDirection::Supply,
+                1_000,
+                900,
+                fw,
+                ins,
+            ))
+            .expect("s_1");
+        link(&mut arena, c_a, s_0);
+        link(&mut arena, c_b, s_1);
+        link(&mut arena, w_dem, c_a);
+
+        let mut acc = OptimizationAccumulator::default();
+        assert!(run_pass2_netting(&mut arena, &cfg, &mut acc).is_ok());
+        assert!(
+            arena.topo_order_verified().is_ok(),
+            "resulting DAG must stay strictly acyclic"
+        );
+        // WETH nets (w_sup -> w_dem) and USDC nets ONLY (s_0 -> c_b); s_1 -> c_a must be blocked.
+        assert_eq!(acc.netted_flows.len(), 2);
+        assert!(
+            arena
+                .edges()
+                .iter()
+                .any(|e| e.from == w_sup && e.to == w_dem)
+        );
+        assert!(arena.edges().iter().any(|e| e.from == s_0 && e.to == c_b));
+        assert!(!arena.edges().iter().any(|e| e.from == s_1 && e.to == c_a));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sets up two distinct RewardCheckpointed gauges with cross-bucket reachability extension"
+    )]
+    fn reward_checkpoint_cache_switches_and_extends_across_gauges() {
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(usdc);
+        let mut arena = FlowDagArena::with_capacity(16, 16);
+
+        let chk_a = arena
+            .push_vertex(mk_node(
+                "chk_a",
+                FlowNodeKind::Claim,
+                Some("chk_a"),
+                FlowNodePayload::GaugeClaim {
+                    protocol: ProtocolId::AerodromeSlipstream,
+                    gauge: GAUGE_A,
+                    reward_asset: usdc,
+                },
+            ))
+            .expect("chk_a");
+        let chk_b = arena
+            .push_vertex(mk_node(
+                "chk_b",
+                FlowNodeKind::Claim,
+                Some("chk_b"),
+                FlowNodePayload::GaugeClaim {
+                    protocol: ProtocolId::AerodromeSlipstream,
+                    gauge: GAUGE_B,
+                    reward_asset: usdc,
+                },
+            ))
+            .expect("chk_b");
+
+        let proof_a = CheckpointSensitivity::PreservedByWitness {
+            proof: CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                gauge: GAUGE_A,
+                checkpoint_id: 1,
+                checkpoint_node: chk_a,
+            },
+        };
+        let ent_a = EntitlementClass::RewardCheckpointed {
+            gauge: GAUGE_A,
+            checkpoint_id: 1,
+        };
+        let proof_b = CheckpointSensitivity::PreservedByWitness {
+            proof: CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                gauge: GAUGE_B,
+                checkpoint_id: 2,
+                checkpoint_node: chk_b,
+            },
+        };
+        let ent_b = EntitlementClass::RewardCheckpointed {
+            gauge: GAUGE_B,
+            checkpoint_id: 2,
+        };
+
+        let sa = arena
+            .push_vertex(mk_obligation(
+                "sa",
+                usdc,
+                FlowDirection::Supply,
+                800,
+                700,
+                ent_a,
+                proof_a,
+            ))
+            .expect("sa");
+        let da_unlinked = arena
+            .push_vertex(mk_obligation(
+                "da_unlinked",
+                usdc,
+                FlowDirection::Demand,
+                800,
+                700,
+                ent_a,
+                proof_a,
+            ))
+            .expect("da_unlinked");
+        let da_ok = arena
+            .push_vertex(mk_obligation(
+                "da_ok",
+                usdc,
+                FlowDirection::Demand,
+                800,
+                700,
+                ent_a,
+                proof_a,
+            ))
+            .expect("da_ok");
+        let sb = arena
+            .push_vertex(mk_obligation(
+                "sb",
+                usdc,
+                FlowDirection::Supply,
+                600,
+                500,
+                ent_b,
+                proof_b,
+            ))
+            .expect("sb");
+        let db = arena
+            .push_vertex(mk_obligation(
+                "db",
+                usdc,
+                FlowDirection::Demand,
+                600,
+                500,
+                ent_b,
+                proof_b,
+            ))
+            .expect("db");
+
+        // chk_a precedes sa & da_ok (not da_unlinked); chk_b precedes sb, and da_ok precedes db
+        // via sa -> da_ok added during bucket A!
+        link(&mut arena, chk_a, sa);
+        link(&mut arena, chk_a, da_ok);
+        link(&mut arena, chk_b, sa);
+        link(&mut arena, chk_b, sb);
+        link(&mut arena, da_ok, db);
+
+        let mut acc = OptimizationAccumulator::default();
+        assert!(run_pass2_netting(&mut arena, &cfg, &mut acc).is_ok());
+        assert!(arena.topo_order_verified().is_ok());
+        // Bucket A nets sa -> da_ok (skipping da_unlinked); Bucket B nets sb -> db via
+        // incremental extension chk_b -> sa -> da_ok -> db!
+        assert_eq!(acc.netted_flows.len(), 2);
+        assert!(arena.edges().iter().any(|e| e.from == sa && e.to == da_ok));
+        assert!(arena.edges().iter().any(|e| e.from == sb && e.to == db));
+        assert!(!arena.edges().iter().any(|e| e.to == da_unlinked));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers empty, singleton/zero-amount, and same-bucket multi-checkpoint transitive extension"
+    )]
+    fn empty_singleton_zero_amount_and_same_bucket_multi_checkpoint_transitive_extension() {
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(usdc);
+
+        // 1. Empty arena -> unchanged.
+        let mut empty_arena = FlowDagArena::with_capacity(0, 0);
+        let mut empty_acc = OptimizationAccumulator::default();
+        assert!(run_pass2_netting(&mut empty_arena, &cfg, &mut empty_acc).is_ok());
+        assert_eq!(empty_acc.netted_flows.len(), 0);
+
+        // 2. Singleton + zero-amount obligations -> unchanged.
+        let mut tiny_arena = FlowDagArena::with_capacity(4, 4);
+        let fw = EntitlementClass::FungibleWallet;
+        let ins = CheckpointSensitivity::Insensitive;
+        let _ = tiny_arena.push_vertex(mk_obligation(
+            "z_sup",
+            usdc,
+            FlowDirection::Supply,
+            0,
+            0,
+            fw,
+            ins,
+        ));
+        let _ = tiny_arena.push_vertex(mk_obligation(
+            "z_dem",
+            usdc,
+            FlowDirection::Demand,
+            500,
+            400,
+            fw,
+            ins,
+        ));
+        let mut tiny_acc = OptimizationAccumulator::default();
+        assert!(run_pass2_netting(&mut tiny_arena, &cfg, &mut tiny_acc).is_ok());
+        assert_eq!(tiny_acc.netted_flows.len(), 0);
+
+        // 3. Same RewardCheckpointed bucket with TWO distinct checkpoint nodes (`chk1`, `chk2`):
+        //    - `chk1 -> s0`, `chk1 -> d0` (nets `s0 -> d0`), and `d0 -> d1`, `chk1 -> s1`
+        //      so adding `s0 -> d0` transitively makes `chk1` reach `d1` inside the SAME bucket!
+        //    - `chk2 -> s2`, `chk2 -> d2` tests switching `cached_checkpoint_node` mid-bucket.
+        let mut arena = FlowDagArena::with_capacity(12, 12);
+        let ent = EntitlementClass::RewardCheckpointed {
+            gauge: GAUGE_A,
+            checkpoint_id: 7,
+        };
+        let chk1 = arena
+            .push_vertex(mk_node(
+                "chk1",
+                FlowNodeKind::Claim,
+                Some("chk1"),
+                FlowNodePayload::GaugeClaim {
+                    protocol: ProtocolId::AerodromeSlipstream,
+                    gauge: GAUGE_A,
+                    reward_asset: usdc,
+                },
+            ))
+            .expect("chk1");
+        let chk2 = arena
+            .push_vertex(mk_node(
+                "chk2",
+                FlowNodeKind::Claim,
+                Some("chk2"),
+                FlowNodePayload::GaugeClaim {
+                    protocol: ProtocolId::AerodromeSlipstream,
+                    gauge: GAUGE_A,
+                    reward_asset: usdc,
+                },
+            ))
+            .expect("chk2");
+        let p1 = CheckpointSensitivity::PreservedByWitness {
+            proof: CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                gauge: GAUGE_A,
+                checkpoint_id: 7,
+                checkpoint_node: chk1,
+            },
+        };
+        let p2 = CheckpointSensitivity::PreservedByWitness {
+            proof: CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                gauge: GAUGE_A,
+                checkpoint_id: 7,
+                checkpoint_node: chk2,
+            },
+        };
+        let s0 = arena
+            .push_vertex(mk_obligation(
+                "s0",
+                usdc,
+                FlowDirection::Supply,
+                300,
+                200,
+                ent,
+                p1,
+            ))
+            .expect("s0");
+        let d0 = arena
+            .push_vertex(mk_obligation(
+                "d0",
+                usdc,
+                FlowDirection::Demand,
+                300,
+                200,
+                ent,
+                p1,
+            ))
+            .expect("d0");
+        let s1 = arena
+            .push_vertex(mk_obligation(
+                "s1",
+                usdc,
+                FlowDirection::Supply,
+                400,
+                300,
+                ent,
+                p1,
+            ))
+            .expect("s1");
+        let d1 = arena
+            .push_vertex(mk_obligation(
+                "d1",
+                usdc,
+                FlowDirection::Demand,
+                400,
+                300,
+                ent,
+                p1,
+            ))
+            .expect("d1");
+        let s2 = arena
+            .push_vertex(mk_obligation(
+                "s2",
+                usdc,
+                FlowDirection::Supply,
+                500,
+                400,
+                ent,
+                p2,
+            ))
+            .expect("s2");
+        let d2 = arena
+            .push_vertex(mk_obligation(
+                "d2",
+                usdc,
+                FlowDirection::Demand,
+                500,
+                400,
+                ent,
+                p2,
+            ))
+            .expect("d2");
+
+        // `d1` is NOT initially reachable from `chk1`; it becomes reachable only after `s0 -> d0`!
+        link(&mut arena, chk1, s0);
+        link(&mut arena, chk1, s1);
+        link(&mut arena, chk1, d0);
+        link(&mut arena, d0, d1);
+        link(&mut arena, chk2, s2);
+        link(&mut arena, chk2, d2);
+
+        let acc = assert_pass2_parity(arena, &cfg);
+        assert_eq!(acc.netted_flows.len(), 3);
+    }
+
+    fn bf_reaches(arena: &FlowDagArena, src: GraphIdx, dst: GraphIdx) -> bool {
+        if src == dst {
+            return true;
+        }
+        let n = arena.node_count();
+        let mut vis = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        if let Ok(si) = usize::try_from(src.0)
+            && let Some(slot) = vis.get_mut(si)
+        {
+            *slot = true;
+            queue.push_back(src);
+        }
+        while let Some(u) = queue.pop_front() {
+            for edge in arena.edges() {
+                if edge.from != u {
+                    continue;
+                }
+                if edge.to == dst {
+                    return true;
+                }
+                if let Ok(vi) = usize::try_from(edge.to.0)
+                    && let Some(slot) = vis.get_mut(vi)
+                    && !*slot
+                {
+                    *slot = true;
+                    queue.push_back(edge.to);
+                }
+            }
+        }
+        false
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "independent unoptimized brute-force BFS Pass 2 oracle for differential parity"
+    )]
+    fn reference_bruteforce_pass2(
+        arena: &mut FlowDagArena,
+        cfg: &FlowPlannerConfig,
+        acc: &mut OptimizationAccumulator,
+    ) {
+        use std::collections::BTreeMap;
+
+        use super::{
+            BucketContext, CheckpointSensitivity, EntitlementClass, apply_and_verify_live_netting,
+            build_netting_witness, compute_netting_slippage_saved_base, display_position_label,
+            extract_obligation_fields, push_fc06_note, resolve_position_id,
+        };
+        use crate::passes::{AvailabilityKey, CustodyKeyRef};
+
+        type OracleKey<'a> = (
+            Chain,
+            CustodyKeyRef<'a>,
+            AssetId,
+            EntitlementClass,
+            AvailabilityKey,
+            u16,
+        );
+
+        let mut grouped: BTreeMap<OracleKey<'_>, (Vec<GraphIdx>, Vec<GraphIdx>)> = BTreeMap::new();
+        for v in arena.vertices() {
+            if !v.is_active() || v.makina_lock == MakinaLockStatus::LockedInApprovedLeaf {
+                continue;
+            }
+            if let FlowNodePayload::TokenObligation {
+                asset,
+                direction,
+                amount,
+                entitlement,
+                ..
+            } = v.payload
+                && amount > 0
+            {
+                let key = (
+                    v.chain,
+                    CustodyKeyRef::from_vertex(v),
+                    asset,
+                    entitlement,
+                    AvailabilityKey::from(v.availability),
+                    v.wave,
+                );
+                let (s, d) = grouped.entry(key).or_default();
+                match direction {
+                    FlowDirection::Supply => s.push(v.idx),
+                    FlowDirection::Demand => d.push(v.idx),
+                }
+            }
+        }
+        let buckets: Vec<_> = grouped
+            .into_iter()
+            .filter_map(|(k, (mut s, mut d))| {
+                if s.is_empty() || d.is_empty() {
+                    return None;
+                }
+                s.sort_unstable();
+                d.sort_unstable();
+                Some((
+                    BucketContext {
+                        chain: k.0,
+                        asset: k.2,
+                        entitlement: k.3,
+                    },
+                    s,
+                    d,
+                ))
+            })
+            .collect();
+
+        for (ctx, sups, dems) in buckets {
+            for &s_idx in &sups {
+                for &c_idx in &dems {
+                    if s_idx == c_idx {
+                        continue;
+                    }
+                    let Some((s_amt, s_min, s_chk)) = extract_obligation_fields(arena, s_idx)
+                    else {
+                        continue;
+                    };
+                    let Some((c_amt, c_min, c_chk)) = extract_obligation_fields(arena, c_idx)
+                    else {
+                        continue;
+                    };
+                    if s_amt == 0 || c_amt == 0 {
+                        continue;
+                    }
+                    let combined_chk = match ctx.entitlement {
+                        EntitlementClass::FungibleWallet
+                        | EntitlementClass::ProtocolClaim { .. } => {
+                            if matches!(
+                                s_chk,
+                                CheckpointSensitivity::RequiresOnchainCheckpoint { .. }
+                            ) || matches!(
+                                c_chk,
+                                CheckpointSensitivity::RequiresOnchainCheckpoint { .. }
+                            ) {
+                                let sp = display_position_label(arena, s_idx);
+                                let cp = display_position_label(arena, c_idx);
+                                push_fc06_note(
+                                    acc,
+                                    format!(
+                                        "FC-06 guard preserved separate execution for {} between `{sp}` and `{cp}`: reward checkpoint sensitivity requires verifiable invariance proof",
+                                        ctx.asset
+                                    ),
+                                );
+                                continue;
+                            }
+                            CheckpointSensitivity::Insensitive
+                        }
+                        EntitlementClass::RewardCheckpointed {
+                            gauge,
+                            checkpoint_id,
+                        } => {
+                            let (
+                                CheckpointSensitivity::PreservedByWitness { proof: p1 },
+                                CheckpointSensitivity::PreservedByWitness { proof: p2 },
+                            ) = (s_chk, c_chk)
+                            else {
+                                let sp = display_position_label(arena, s_idx);
+                                let cp = display_position_label(arena, c_idx);
+                                push_fc06_note(
+                                    acc,
+                                    format!(
+                                        "FC-06 guard preserved separate checkpointed flows for {} between `{sp}` and `{cp}`: both children require live ScheduledOnchainCheckpoint proofs",
+                                        ctx.asset
+                                    ),
+                                );
+                                continue;
+                            };
+                            let ok = p1 == p2
+                                && matches!(
+                                    p1,
+                                    CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                                        gauge: pg,
+                                        checkpoint_id: pc,
+                                        checkpoint_node,
+                                    } if pg == gauge
+                                        && pc == checkpoint_id
+                                        && checkpoint_node != s_idx
+                                        && checkpoint_node != c_idx
+                                        && bf_reaches(arena, checkpoint_node, s_idx)
+                                        && bf_reaches(arena, checkpoint_node, c_idx)
+                                );
+                            if !ok {
+                                let sp = display_position_label(arena, s_idx);
+                                let cp = display_position_label(arena, c_idx);
+                                push_fc06_note(
+                                    acc,
+                                    format!(
+                                        "FC-06 guard preserved separate checkpointed flows for {} between `{sp}` and `{cp}`: scheduled on-chain checkpoint node is not a verified causal ancestor for the same custody account",
+                                        ctx.asset
+                                    ),
+                                );
+                                continue;
+                            }
+                            CheckpointSensitivity::PreservedByWitness { proof: p1 }
+                        }
+                        EntitlementClass::VaultShare { .. } => continue,
+                    };
+                    if bf_reaches(arena, c_idx, s_idx) {
+                        continue;
+                    }
+                    let net_res = hpm_kernel::net_opposing_flows(s_amt, c_amt);
+                    let (Some(s_pos), Some(c_pos)) = (
+                        resolve_position_id(arena, s_idx),
+                        resolve_position_id(arena, c_idx),
+                    ) else {
+                        continue;
+                    };
+                    let mut witness = build_netting_witness(
+                        ctx,
+                        s_idx,
+                        c_idx,
+                        &s_pos,
+                        &c_pos,
+                        (s_amt, s_min, s_chk),
+                        (c_amt, c_min, c_chk),
+                        net_res,
+                        combined_chk,
+                    );
+                    if !apply_and_verify_live_netting(arena, s_idx, c_idx, net_res, &witness) {
+                        continue;
+                    }
+                    witness.witness_digest = witness.compute_digest();
+                    assert!(
+                        arena
+                            .push_edge(FlowGraphEdge {
+                                from: s_idx,
+                                to: c_idx,
+                                kind: DependencyKind::TokenFlow,
+                                asset: Some(ctx.asset),
+                                amount_raw: Some(net_res.netted),
+                                base_value_raw: None,
+                            })
+                            .is_ok()
+                    );
+                    acc.netted_flows.push(hpm_domain::NettedFlowRecord {
+                        chain: ctx.chain,
+                        asset: ctx.asset,
+                        netted_amount_raw: net_res.netted.to_string(),
+                        supplier_position: s_pos,
+                        consumer_position: c_pos,
+                    });
+                    acc.rewrite_witnesses.push(witness);
+                    acc.estimated_gas_saved_units = acc
+                        .estimated_gas_saved_units
+                        .saturating_add(super::GAS_SAVED_PER_NETTED_PAIR);
+                    let saved = compute_netting_slippage_saved_base(cfg, ctx.asset, net_res.netted)
+                        .expect("slippage");
+                    acc.estimated_slippage_saved_base =
+                        acc.estimated_slippage_saved_base.saturating_add(saved);
+                    if net_res.remaining_supply == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[track_caller]
+    fn assert_pass2_parity(
+        mut arena: FlowDagArena,
+        cfg: &FlowPlannerConfig,
+    ) -> OptimizationAccumulator {
+        let mut reference = arena.clone();
+        let mut expected = OptimizationAccumulator::default();
+        reference_bruteforce_pass2(&mut reference, cfg, &mut expected);
+
+        let mut acc = OptimizationAccumulator::default();
+        let change = super::run_pass2_netting_tracked(&mut arena, cfg, &mut acc).expect("pass 2");
+        assert_eq!(
+            change == super::TopologyChange::Mutated,
+            !expected.netted_flows.is_empty()
+        );
+        assert!(arena.topo_order_verified().is_ok());
+        assert_eq!(arena, reference);
+        assert_eq!(acc, expected);
+        acc
+    }
+
+    #[test]
+    fn shared_barrier_retries_failed_and_partial_pairs_and_preserves_fc06_notes() {
+        let asset = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(asset);
+        let mut arena = FlowDagArena::new();
+        let mut add = |name: &str, dir, amount, min| {
+            arena
+                .push_vertex(mk_obligation(
+                    name,
+                    asset,
+                    dir,
+                    amount,
+                    min,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ))
+                .expect("obligation")
+        };
+        let blocked = add("blocked", FlowDirection::Demand, 5, 0);
+        let partial = add("partial", FlowDirection::Demand, 7, 0);
+        let tail = add("tail", FlowDirection::Demand, 5, 0);
+        let rejected = add("rejected", FlowDirection::Supply, 2, 3);
+        let small = add("small", FlowDirection::Supply, 3, 0);
+        let large = add("large", FlowDirection::Supply, 9, 0);
+        let stranded = add("stranded", FlowDirection::Supply, 1, 0);
+        let free = add("free", FlowDirection::Supply, 5, 0);
+        for supplier in [rejected, small, large, stranded] {
+            link(&mut arena, blocked, supplier);
+        }
+
+        // Identical multi-predecessor barriers can exhaust the scan without any rewrite.
+        let mut all_blocked = arena.clone();
+        link(&mut all_blocked, blocked, free);
+        for supplier in [rejected, small, large, stranded, free] {
+            link(&mut all_blocked, partial, supplier);
+            link(&mut all_blocked, tail, supplier);
+        }
+        assert_eq!(
+            assert_pass2_parity(all_blocked, &cfg),
+            OptimizationAccumulator::default()
+        );
+
+        // The rejected supplier fails its child floor. The free supplier must still see
+        // the blocked demand even after the marked suppliers reach the end of the list.
+        let acc = assert_pass2_parity(arena.clone(), &cfg);
+        let pairs: Vec<_> = acc
+            .rewrite_witnesses
+            .iter()
+            .map(|w| (w.supplier_node, w.consumer_node, w.netted_amount))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (small, partial, 3),
+                (large, partial, 4),
+                (large, tail, 5),
+                (free, blocked, 5)
+            ]
+        );
+
+        // In Full mode each supplier must emit its own note before the path check.
+        if let FlowNodePayload::TokenObligation { checkpoint, .. } =
+            &mut arena.get_mut(blocked).expect("blocked").payload
+        {
+            *checkpoint = CheckpointSensitivity::RequiresOnchainCheckpoint {
+                checkpoint_tag: alloy_primitives::B256::repeat_byte(1),
+            };
+        }
+        let acc = assert_pass2_parity(arena, &cfg);
+        assert_eq!(acc.diagnostics.len(), 5);
+    }
+
+    fn test_rng(seed: u64) -> impl FnMut() -> u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        }
+    }
+
+    #[test]
+    fn randomized_shared_and_changing_barriers_match_bruteforce() {
+        let asset = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(asset);
+        for seed in 1..=100 {
+            let mut next = test_rng(seed);
+            let mut arena = FlowDagArena::new();
+            let [left, right] = ["left", "right"].map(|name| {
+                arena
+                    .push_vertex(mk_node(
+                        name,
+                        FlowNodeKind::Update,
+                        None,
+                        FlowNodePayload::Generic,
+                    ))
+                    .expect("hub")
+            });
+            for i in 0..20 {
+                let dir = if i < 8 {
+                    FlowDirection::Demand
+                } else {
+                    FlowDirection::Supply
+                };
+                let amount = u128::from(next() % 9 + 1);
+                let idx = arena
+                    .push_vertex(mk_obligation(
+                        &format!("o{i}"),
+                        asset,
+                        dir,
+                        amount,
+                        amount / 2,
+                        EntitlementClass::FungibleWallet,
+                        CheckpointSensitivity::Insensitive,
+                    ))
+                    .expect("obligation");
+                if i < 8 {
+                    // Netting into a demand feeding the other hub can create a new
+                    // transitive barrier, invalidating the previously marked prefix.
+                    match next() % 4 {
+                        0 => link(&mut arena, idx, left),
+                        1 => link(&mut arena, idx, right),
+                        _ => {}
+                    }
+                } else {
+                    // Runs of identical single and multiple predecessors, then a
+                    // changed barrier and finally suppliers with no ancestors.
+                    if i < 14 {
+                        link(&mut arena, left, idx);
+                    }
+                    if (11..17).contains(&i) {
+                        link(&mut arena, right, idx);
+                    }
+                }
+            }
+            assert_pass2_parity(arena, &cfg);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds randomized multi-bucket DAG with hubs, cross-bucket links, and multi-checkpoint proofs"
+    )]
+    fn build_random_multi_bucket_dag(seed: u64) -> FlowDagArena {
+        let mut next = test_rng(seed);
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let weth = AssetId::erc20(Chain::Base, WETH);
+        let mut arena = FlowDagArena::with_capacity(40, 80);
+
+        let claim_alpha = arena
+            .push_vertex(mk_node(
+                "chk_a1",
+                FlowNodeKind::Claim,
+                Some("chk_a1"),
+                FlowNodePayload::GaugeClaim {
+                    protocol: ProtocolId::AerodromeSlipstream,
+                    gauge: GAUGE_A,
+                    reward_asset: usdc,
+                },
+            ))
+            .expect("chk_a1");
+        let claim_beta = arena
+            .push_vertex(mk_node(
+                "chk_a2",
+                FlowNodeKind::Claim,
+                Some("chk_a2"),
+                FlowNodePayload::GaugeClaim {
+                    protocol: ProtocolId::AerodromeSlipstream,
+                    gauge: GAUGE_A,
+                    reward_asset: usdc,
+                },
+            ))
+            .expect("chk_a2");
+        let claim_gamma = arena
+            .push_vertex(mk_node(
+                "chk_b1",
+                FlowNodeKind::Claim,
+                Some("chk_b1"),
+                FlowNodePayload::GaugeClaim {
+                    protocol: ProtocolId::AerodromeSlipstream,
+                    gauge: GAUGE_B,
+                    reward_asset: weth,
+                },
+            ))
+            .expect("chk_b1");
+
+        let hub_left = arena
+            .push_vertex(mk_node(
+                "hub_a",
+                FlowNodeKind::CompilePure,
+                None,
+                FlowNodePayload::Generic,
+            ))
+            .expect("hub_a");
+        let hub_right = arena
+            .push_vertex(mk_node(
+                "hub_b",
+                FlowNodeKind::CompilePure,
+                None,
+                FlowNodePayload::Generic,
+            ))
+            .expect("hub_b");
+
+        let mut nodes = vec![claim_alpha, claim_beta, claim_gamma, hub_left, hub_right];
+        let ent_alpha = EntitlementClass::RewardCheckpointed {
+            gauge: GAUGE_A,
+            checkpoint_id: 1,
+        };
+        let ent_gamma = EntitlementClass::RewardCheckpointed {
+            gauge: GAUGE_B,
+            checkpoint_id: 2,
+        };
+        let proof_alpha = CheckpointSensitivity::PreservedByWitness {
+            proof: CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                gauge: GAUGE_A,
+                checkpoint_id: 1,
+                checkpoint_node: claim_alpha,
+            },
+        };
+        let proof_beta = CheckpointSensitivity::PreservedByWitness {
+            proof: CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                gauge: GAUGE_A,
+                checkpoint_id: 1,
+                checkpoint_node: claim_beta,
+            },
+        };
+        let proof_gamma = CheckpointSensitivity::PreservedByWitness {
+            proof: CheckpointInvarianceProof::ScheduledOnchainCheckpoint {
+                gauge: GAUGE_B,
+                checkpoint_id: 2,
+                checkpoint_node: claim_gamma,
+            },
+        };
+
+        for idx in 0_u32..24 {
+            let bucket_kind = next() % 4;
+            let dir = if next().is_multiple_of(2) {
+                FlowDirection::Supply
+            } else {
+                FlowDirection::Demand
+            };
+            let amt = if next().is_multiple_of(11) {
+                0
+            } else {
+                u128::from((next() % 5).saturating_add(1)).saturating_mul(100)
+            };
+            let (asset, ent, chk) = match bucket_kind {
+                0 => (
+                    usdc,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ),
+                1 => (
+                    weth,
+                    EntitlementClass::FungibleWallet,
+                    CheckpointSensitivity::Insensitive,
+                ),
+                2 => (
+                    usdc,
+                    ent_alpha,
+                    if next().is_multiple_of(2) {
+                        proof_alpha
+                    } else {
+                        proof_beta
+                    },
+                ),
+                _ => (weth, ent_gamma, proof_gamma),
+            };
+            let v = arena
+                .push_vertex(mk_obligation(
+                    &format!("n{idx}"),
+                    asset,
+                    dir,
+                    amt,
+                    amt / 2,
+                    ent,
+                    chk,
+                ))
+                .expect("obligation");
+            nodes.push(v);
+        }
+
+        // Add strictly forward DAG edges (`u < v`) including hub fan-in/fan-out and cross-bucket links.
+        for j in 0..nodes.len() {
+            for k in j.saturating_add(1)..nodes.len() {
+                if next().is_multiple_of(6)
+                    && let (Some(&u), Some(&v)) = (nodes.get(j), nodes.get(k))
+                {
+                    link(&mut arena, u, v);
+                }
+            }
+        }
+        arena
+    }
+
+    #[test]
+    fn randomized_multi_bucket_differential_parity_against_bruteforce_oracle() {
+        let usdc = AssetId::erc20(Chain::Base, USDC);
+        let cfg = FlowPlannerConfig::new(usdc);
+        for seed in 1_u64..=40 {
+            assert_pass2_parity(build_random_multi_bucket_dag(seed), &cfg);
         }
     }
 }

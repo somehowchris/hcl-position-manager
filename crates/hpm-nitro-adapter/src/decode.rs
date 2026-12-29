@@ -612,14 +612,23 @@ impl NitroSignatureVerifier {
         msg: &BroadcastFeedMessage,
         raw_l2_msg: &[u8],
     ) -> Result<Address, NitroAdapterError> {
-        let Some(sig_encoded) = msg.signature.as_deref() else {
+        self.verify_feed_message_ref(chain_id, msg.as_feed_ref(), raw_l2_msg)
+    }
+
+    fn verify_feed_message_ref(
+        &self,
+        chain_id: u64,
+        msg: FeedMessageRef<'_>,
+        raw_l2_msg: &[u8],
+    ) -> Result<Address, NitroAdapterError> {
+        let Some(sig_encoded) = msg.signature else {
             return Err(NitroAdapterError::InvalidSignature(format!(
                 "missing sequencer signature on sequence {}",
                 msg.sequence_number
             )));
         };
         let sig_bytes = decode_signature_bytes(sig_encoded)?;
-        let digest = compute_feed_message_hash(chain_id, msg, raw_l2_msg, self.hash_mode);
+        let digest = compute_feed_message_hash_ref(chain_id, msg, raw_l2_msg, self.hash_mode);
         verify_ecdsa_signature_bytes(digest, &sig_bytes, self.expected_signer)
     }
 }
@@ -828,8 +837,7 @@ impl NitroFrameDecoder {
         &mut self,
         raw_json: &str,
     ) -> Result<Vec<DecodedFeedMessage>, NitroAdapterError> {
-        let frame = parse_broadcast_message(raw_json)?;
-        self.decode_broadcast_message_with_recovery(&frame, SenderRecoveryMode::Recover)
+        self.decode_json_frame_with_recovery(raw_json, SenderRecoveryMode::Recover)
     }
 
     /// Fast-path Broadcast Feed v2 WebSocket frame parser validating EIP-2718 framing and
@@ -844,8 +852,40 @@ impl NitroFrameDecoder {
         &mut self,
         raw_json: &str,
     ) -> Result<Vec<DecodedFeedMessage>, NitroAdapterError> {
-        let frame = parse_broadcast_message(raw_json)?;
-        self.decode_broadcast_message_with_recovery(&frame, SenderRecoveryMode::Skip)
+        self.decode_json_frame_with_recovery(raw_json, SenderRecoveryMode::Skip)
+    }
+
+    fn decode_json_frame_with_recovery(
+        &mut self,
+        raw_json: &str,
+        recovery: SenderRecoveryMode,
+    ) -> Result<Vec<DecodedFeedMessage>, NitroAdapterError> {
+        let mut messages = Vec::new();
+        let header = if self.config.signature_verifier.is_some() {
+            nitro_fast_json::try_parse_broadcast_into::<true, _>(raw_json, &mut messages, |m| m)
+        } else {
+            nitro_fast_json::try_parse_broadcast_into::<false, _>(raw_json, &mut messages, |m| m)
+        };
+        if let Some((version, confirmed)) = header {
+            if version != NITRO_BROADCAST_FEED_VERSION {
+                return Err(NitroAdapterError::Decode(format!(
+                    "unsupported Nitro broadcast feed version {version}, expected {NITRO_BROADCAST_FEED_VERSION}"
+                )));
+            }
+            if let Some(confirmed) = confirmed {
+                self.tracker
+                    .observe_confirmed_sequence(confirmed.sequence_number);
+            }
+            let mut decoded = Vec::with_capacity(messages.len());
+            for msg in &messages {
+                decoded.push(self.decode_single_feed_message_ref(msg.as_feed_ref(), recovery)?);
+            }
+            return Ok(decoded);
+        }
+        let frame: BroadcastMessage = serde_json::from_str(raw_json).map_err(|err| {
+            NitroAdapterError::Decode(format!("invalid BroadcastMessage JSON: {err}"))
+        })?;
+        self.decode_broadcast_message_with_recovery(&frame, recovery)
     }
 
     /// Validates and decodes every [`BroadcastFeedMessage`] inside a parsed [`BroadcastMessage`].
@@ -923,20 +963,27 @@ impl NitroFrameDecoder {
         msg: &BroadcastFeedMessage,
         recovery: SenderRecoveryMode,
     ) -> Result<DecodedFeedMessage, NitroAdapterError> {
-        let raw_l2_msg = decode_base64_payload(&msg.message.message.l2_msg)?;
+        self.decode_single_feed_message_ref(msg.as_feed_ref(), recovery)
+    }
+
+    fn decode_single_feed_message_ref(
+        &mut self,
+        msg: FeedMessageRef<'_>,
+        recovery: SenderRecoveryMode,
+    ) -> Result<DecodedFeedMessage, NitroAdapterError> {
+        let raw_l2_msg = decode_base64_payload(msg.l2_msg)?;
 
         // Fail-closed E9006 BEFORE advancing sequence tracker!
         let verified_signer = match self.config.signature_verifier {
             Some(verifier) => {
-                Some(verifier.verify_feed_message(self.config.chain_id, msg, &raw_l2_msg)?)
+                Some(verifier.verify_feed_message_ref(self.config.chain_id, msg, &raw_l2_msg)?)
             }
             None => None,
         };
 
-        let header = msg.message.message.header;
-        let l1_kind = header.message_kind();
+        let l1_kind = msg.header.message_kind();
         let (transactions, heartbeat_count) = decode_l2_message_payload_with_recovery(
-            &header,
+            &msg.header,
             &raw_l2_msg,
             self.config.max_decompressed_bytes,
             self.config.max_batch_depth,
@@ -946,7 +993,7 @@ impl NitroFrameDecoder {
 
         let delayed_inbox_delta = self
             .tracker
-            .observe_message(msg.sequence_number, msg.message.delayed_messages_read)?;
+            .observe_message(msg.sequence_number, msg.delayed_messages_read)?;
 
         let has_non_signed_or_delayed = delayed_inbox_delta > 0
             || !matches!(l1_kind, L1MessageKind::L2Message)
@@ -956,9 +1003,9 @@ impl NitroFrameDecoder {
 
         Ok(DecodedFeedMessage {
             sequence_number: msg.sequence_number,
-            delayed_messages_read: msg.message.delayed_messages_read,
+            delayed_messages_read: msg.delayed_messages_read,
             delayed_inbox_delta,
-            header,
+            header: msg.header,
             l1_kind,
             raw_l2_msg,
             transactions,
@@ -969,12 +1016,477 @@ impl NitroFrameDecoder {
     }
 }
 
+/// Borrowed view shared across owned [`BroadcastFeedMessage`] and zero-copy fast-parsed Nitro
+/// feed messages for decoding, hashing, and signature verification.
+#[derive(Clone, Copy)]
+struct FeedMessageRef<'a> {
+    sequence_number: u64,
+    delayed_messages_read: u64,
+    header: L1IncomingMessageHeader,
+    l2_msg: &'a str,
+    signature: Option<&'a str>,
+    block_hash: Option<B256>,
+    block_metadata: Option<&'a [u8]>,
+}
+
+impl BroadcastFeedMessage {
+    fn as_feed_ref(&self) -> FeedMessageRef<'_> {
+        FeedMessageRef {
+            sequence_number: self.sequence_number,
+            delayed_messages_read: self.message.delayed_messages_read,
+            header: self.message.message.header,
+            l2_msg: self.message.message.l2_msg.as_str(),
+            signature: self.signature.as_deref(),
+            block_hash: self.block_hash,
+            block_metadata: self.block_metadata.as_ref().map(Bytes::as_ref),
+        }
+    }
+}
+
+/// Strict single-pass RFC 8259 fast-path parser for canonical compact Arbitrum Nitro Broadcast
+/// Feed v2 JSON frames (Go Nitro `encoding/json` and `serde_json::to_string` wire layout).
+///
+/// Eliminates `#[serde(untagged)]` DOM buffering (`MessageOrIncomingWire`, `FlexibleU256`) and
+/// generic `serde_json` state-machine overhead on canonical unescaped frames. On any whitespace,
+/// string escape, control character, reordered/unknown/duplicate key, non-canonical syntax, or
+/// malformed input, returns `None` so callers fall back seamlessly to `serde_json::from_str`.
+mod nitro_fast_json {
+    use alloy_primitives::{Address, B256, Bytes, U256};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+    use super::{
+        BroadcastFeedMessage, ConfirmedSequenceNumberMessage, FeedMessageRef, L1IncomingMessage,
+        L1IncomingMessageHeader, MessageWithMetadata,
+    };
+
+    pub(super) struct FastBroadcastFeedMessage<'a> {
+        pub(super) sequence_number: u64,
+        pub(super) delayed_messages_read: u64,
+        pub(super) header: L1IncomingMessageHeader,
+        pub(super) l2_msg: &'a str,
+        pub(super) signature: Option<&'a str>,
+        pub(super) block_hash: Option<B256>,
+        pub(super) block_metadata: Option<Bytes>,
+    }
+
+    impl FastBroadcastFeedMessage<'_> {
+        pub(super) fn as_feed_ref(&self) -> FeedMessageRef<'_> {
+            FeedMessageRef {
+                sequence_number: self.sequence_number,
+                delayed_messages_read: self.delayed_messages_read,
+                header: self.header,
+                l2_msg: self.l2_msg,
+                signature: self.signature,
+                block_hash: self.block_hash,
+                block_metadata: self.block_metadata.as_ref().map(Bytes::as_ref),
+            }
+        }
+
+        pub(super) fn into_owned(self) -> BroadcastFeedMessage {
+            BroadcastFeedMessage {
+                sequence_number: self.sequence_number,
+                message: MessageWithMetadata {
+                    message: L1IncomingMessage {
+                        header: self.header,
+                        l2_msg: self.l2_msg.to_owned(),
+                    },
+                    delayed_messages_read: self.delayed_messages_read,
+                },
+                signature: self.signature.map(str::to_owned),
+                block_hash: self.block_hash,
+                block_metadata: self.block_metadata,
+            }
+        }
+    }
+
+    struct Cursor<'a>(&'a str);
+
+    impl<'a> Cursor<'a> {
+        #[inline]
+        fn eat(&mut self, prefix: &str) -> bool {
+            self.0.strip_prefix(prefix).is_some_and(|rest| {
+                self.0 = rest;
+                true
+            })
+        }
+
+        #[inline]
+        fn read_str_after_quote(&mut self) -> Option<&'a str> {
+            let bytes = self.0.as_bytes();
+            let mut offset = 0usize;
+            while let Some(chunk) = bytes.get(offset..offset.saturating_add(8)) {
+                let Ok(arr) = <[u8; 8]>::try_from(chunk) else {
+                    break;
+                };
+                let w = u64::from_ne_bytes(arr);
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let q = w ^ 0x2222_2222_2222_2222;
+                let quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
+                let s = w ^ 0x5C5C_5C5C_5C5C_5C5C;
+                let slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & 0x8080_8080_8080_8080;
+                if (ctrl | quote | slash) != 0 {
+                    break;
+                }
+                offset = offset.checked_add(8)?;
+            }
+            for &b in bytes.get(offset..)? {
+                if b == b'"' {
+                    let (val, after) = self.0.split_at_checked(offset)?;
+                    self.0 = after.get(1..)?;
+                    return Some(val);
+                }
+                if b < 0x20 || b == b'\\' {
+                    return None;
+                }
+                offset = offset.checked_add(1)?;
+            }
+            None
+        }
+
+        #[inline]
+        fn read_plain_str(&mut self) -> Option<&'a str> {
+            self.eat("\"").then(|| self.read_str_after_quote())?
+        }
+
+        #[inline]
+        fn read_nullable<T>(
+            &mut self,
+            f: impl FnOnce(&mut Self) -> Option<T>,
+        ) -> Result<Option<T>, ()> {
+            if self.eat("null") {
+                Ok(None)
+            } else {
+                f(self).map(Some).ok_or(())
+            }
+        }
+
+        #[inline]
+        fn read_u64(&mut self) -> Option<u64> {
+            let bytes = self.0.as_bytes();
+            let first = *bytes.first()?;
+            if !first.is_ascii_digit() {
+                return None;
+            }
+            if first == b'0' {
+                let bad_next = bytes
+                    .get(1)
+                    .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E'));
+                if bad_next {
+                    return None;
+                }
+                self.0 = self.0.get(1..)?;
+                return Some(0);
+            }
+            let (mut val, mut idx) = (u64::from(first.saturating_sub(b'0')), 1usize);
+            while let Some(&b) = bytes.get(idx) {
+                if !b.is_ascii_digit() {
+                    if matches!(b, b'.' | b'e' | b'E') {
+                        return None;
+                    }
+                    break;
+                }
+                val = val
+                    .checked_mul(10)?
+                    .checked_add(u64::from(b.saturating_sub(b'0')))?;
+                idx = idx.checked_add(1)?;
+            }
+            self.0 = self.0.get(idx..)?;
+            Some(val)
+        }
+
+        #[inline]
+        fn read_hex_fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
+            if !self.eat("\"0x") {
+                return None;
+            }
+            let hex_len = N.checked_mul(2)?;
+            let bytes = self.0.as_bytes();
+            if bytes.get(hex_len).copied() != Some(b'"') {
+                return None;
+            }
+            let mut out = [0u8; N];
+            alloy_primitives::hex::decode_to_slice(bytes.get(..hex_len)?, &mut out).ok()?;
+            self.0 = self.0.get(hex_len.checked_add(1)?..)?;
+            Some(out)
+        }
+
+        #[inline]
+        fn read_opt_u256(&mut self) -> Result<Option<U256>, ()> {
+            if self.eat("null") {
+                return Ok(None);
+            }
+            let first = *self.0.as_bytes().first().ok_or(())?;
+            if first.is_ascii_digit() {
+                return self.read_u64().map(|v| Some(U256::from(v))).ok_or(());
+            }
+            if first != b'"' {
+                return Err(());
+            }
+            // Fast 1-pass scan for canonical `"0x<1..=16 hex>"` or `"<1..=19 dec>"`.
+            let after_q = self.0.get(1..).ok_or(())?;
+            let (mut val, mut i) = (0u64, 0usize);
+            if let Some(hex_s) = after_q
+                .strip_prefix("0x")
+                .or_else(|| after_q.strip_prefix("0X"))
+            {
+                while let Some(&b) = hex_s.as_bytes().get(i) {
+                    if b == b'"' {
+                        if i == 0 {
+                            return Err(());
+                        }
+                        self.0 = hex_s.get(i.checked_add(1).ok_or(())?..).ok_or(())?;
+                        return Ok(Some(U256::from(val)));
+                    }
+                    let nib = match b {
+                        b'0'..=b'9' if i < 16 => b.saturating_sub(b'0'),
+                        b'a'..=b'f' if i < 16 => b.saturating_sub(b'a').saturating_add(10),
+                        b'A'..=b'F' if i < 16 => b.saturating_sub(b'A').saturating_add(10),
+                        _ => break,
+                    };
+                    val = (val << 4) | u64::from(nib);
+                    i = i.saturating_add(1);
+                }
+            } else {
+                while let Some(&b) = after_q.as_bytes().get(i) {
+                    if b == b'"' {
+                        self.0 = after_q.get(i.checked_add(1).ok_or(())?..).ok_or(())?;
+                        return Ok((i > 0).then(|| U256::from(val)));
+                    }
+                    if i == 19 || !b.is_ascii_digit() {
+                        break;
+                    }
+                    val = val
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(u64::from(b.saturating_sub(b'0'))))
+                        .ok_or(())?;
+                    i = i.saturating_add(1);
+                }
+            }
+            let raw = self.read_plain_str().ok_or(())?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .map_or_else(
+                    || U256::from_str_radix(trimmed, 10).map(Some).map_err(|_| ()),
+                    |hex_digits| {
+                        U256::from_str_radix(hex_digits, 16)
+                            .map(Some)
+                            .map_err(|_| ())
+                    },
+                )
+        }
+
+        #[inline]
+        fn read_opt_block_metadata<const KEEP_BYTES: bool>(&mut self) -> Result<Option<Bytes>, ()> {
+            if self.eat("null") {
+                return Ok(None);
+            }
+            let trimmed = self.read_plain_str().ok_or(())?.trim();
+            if trimmed.is_empty() {
+                return Ok(KEEP_BYTES.then(Bytes::new));
+            }
+            if let Some(hex_body) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                if hex_body.len() % 2 != 0 {
+                    return Err(());
+                }
+                if !KEEP_BYTES {
+                    return if hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        Ok(None)
+                    } else {
+                        Err(())
+                    };
+                }
+                return hex::decode(hex_body)
+                    .map(|v| Some(Bytes::from(v)))
+                    .map_err(|_| ());
+            }
+            if !KEEP_BYTES && trimmed.len() <= 84 {
+                let mut stack = [0u8; 72];
+                BASE64_STANDARD
+                    .decode_slice(trimmed, &mut stack)
+                    .map_err(|_| ())?;
+                return Ok(None);
+            }
+            let decoded = BASE64_STANDARD.decode(trimmed).map_err(|_| ())?;
+            Ok(KEEP_BYTES.then(|| Bytes::from(decoded)))
+        }
+
+        #[inline]
+        fn parse_header_after_kind_key(&mut self) -> Option<L1IncomingMessageHeader> {
+            let kind = u8::try_from(self.read_u64()?).ok()?;
+            let sender = self
+                .eat(",\"sender\":")
+                .then(|| self.read_hex_fixed::<20>())??;
+            let block_number = self.eat(",\"blockNumber\":").then(|| self.read_u64())??;
+            let timestamp = self.eat(",\"timestamp\":").then(|| self.read_u64())??;
+            let request_id = if self.eat(",\"requestId\":") && !self.eat("null") {
+                Some(B256::from(self.read_hex_fixed::<32>()?))
+            } else {
+                None
+            };
+            let base_fee_l1 = if self.eat(",\"baseFeeL1\":") {
+                self.read_opt_u256().ok()?
+            } else {
+                None
+            };
+            self.eat("}").then_some(L1IncomingMessageHeader {
+                kind,
+                sender: Address::from(sender),
+                block_number,
+                timestamp,
+                request_id,
+                base_fee_l1,
+            })
+        }
+
+        #[inline]
+        fn parse_feed_message<const KEEP_META: bool>(
+            &mut self,
+        ) -> Option<FastBroadcastFeedMessage<'a>> {
+            let sequence_number = self
+                .eat("{\"sequenceNumber\":")
+                .then(|| self.read_u64())??;
+            let is_nested = if self.eat(",\"message\":{\"message\":{\"header\":{\"kind\":") {
+                true
+            } else if self.eat(",\"message\":{\"header\":{\"kind\":") {
+                false
+            } else {
+                return None;
+            };
+            let header = self.parse_header_after_kind_key()?;
+            let l2_msg = if self.eat(",\"l2Msg\":\"") {
+                self.read_str_after_quote()?
+            } else {
+                ""
+            };
+            if !self.eat("}") {
+                return None;
+            }
+            let nested_delayed = if is_nested {
+                let d = if self.eat(",\"delayedMessagesRead\":") {
+                    self.read_u64()?
+                } else {
+                    0
+                };
+                if !self.eat("}") {
+                    return None;
+                }
+                Some(d)
+            } else {
+                None
+            };
+
+            let (mut outer_delayed, mut sig_v2, mut sig) = (None, None, None);
+            let (mut block_hash, mut block_metadata, mut seen) = (None, None, 0u8);
+            while !self.eat("}") {
+                let bit = if self.eat(",\"signatureV2\":") {
+                    sig_v2 = self.read_nullable(Self::read_plain_str).ok()?;
+                    1u8
+                } else if self.eat(",\"blockHash\":") {
+                    block_hash = self
+                        .read_nullable(|c| c.read_hex_fixed::<32>().map(B256::from))
+                        .ok()?;
+                    2u8
+                } else if self.eat(",\"blockMetadata\":") {
+                    block_metadata = self.read_opt_block_metadata::<KEEP_META>().ok()?;
+                    4u8
+                } else if self.eat(",\"delayedMessagesRead\":") {
+                    outer_delayed = self.read_nullable(Self::read_u64).ok()?;
+                    8u8
+                } else if self.eat(",\"signature\":") {
+                    sig = self.read_nullable(Self::read_plain_str).ok()?;
+                    16u8
+                } else {
+                    return None;
+                };
+                if (seen & bit) != 0 {
+                    return None;
+                }
+                seen |= bit;
+            }
+
+            Some(FastBroadcastFeedMessage {
+                sequence_number,
+                delayed_messages_read: nested_delayed.unwrap_or_else(|| outer_delayed.unwrap_or(0)),
+                header,
+                l2_msg,
+                signature: sig_v2.or(sig),
+                block_hash,
+                block_metadata,
+            })
+        }
+    }
+
+    pub(super) fn try_parse_broadcast_into<'a, const KEEP_META: bool, T>(
+        raw_json: &'a str,
+        out: &mut Vec<T>,
+        mut map_msg: impl FnMut(FastBroadcastFeedMessage<'a>) -> T,
+    ) -> Option<(u32, Option<ConfirmedSequenceNumberMessage>)> {
+        let mut cur = Cursor(raw_json);
+        let version = cur
+            .eat("{\"version\":")
+            .then(|| cur.read_u64().and_then(|v| u32::try_from(v).ok()))??;
+        if cur.eat(",\"messages\":") && !cur.eat("null") {
+            if !cur.eat("[") {
+                return None;
+            }
+            if !cur.eat("]") {
+                out.reserve((cur.0.len() / 384).clamp(1, 256));
+                loop {
+                    out.push(map_msg(cur.parse_feed_message::<KEEP_META>()?));
+                    if cur.eat(",") {
+                        continue;
+                    }
+                    if cur.eat("]") {
+                        break;
+                    }
+                    return None;
+                }
+            }
+        }
+        let confirmed = if cur.eat(",\"confirmedSequenceNumberMessage\":") && !cur.eat("null") {
+            let seq = cur.eat("{\"sequenceNumber\":").then(|| cur.read_u64())??;
+            if !cur.eat("}") {
+                return None;
+            }
+            Some(ConfirmedSequenceNumberMessage {
+                sequence_number: seq,
+            })
+        } else {
+            None
+        };
+        (cur.eat("}") && cur.0.is_empty()).then_some((version, confirmed))
+    }
+}
+
 /// Parses a raw Arbitrum Nitro Broadcast Feed v2 JSON frame into [`BroadcastMessage`].
 ///
 /// # Errors
 ///
 /// Returns [`NitroAdapterError::Decode`] (`E9007`) if the JSON is malformed.
 pub fn parse_broadcast_message(raw_json: &str) -> Result<BroadcastMessage, NitroAdapterError> {
+    let mut messages = Vec::new();
+    if let Some((version, confirmed_sequence_number_message)) =
+        nitro_fast_json::try_parse_broadcast_into::<true, _>(
+            raw_json,
+            &mut messages,
+            nitro_fast_json::FastBroadcastFeedMessage::into_owned,
+        )
+    {
+        return Ok(BroadcastMessage {
+            version,
+            messages,
+            confirmed_sequence_number_message,
+        });
+    }
     serde_json::from_str(raw_json)
         .map_err(|err| NitroAdapterError::Decode(format!("invalid BroadcastMessage JSON: {err}")))
 }
@@ -1869,7 +2381,16 @@ pub fn compute_feed_message_hash(
     raw_l2_msg: &[u8],
     mode: SignatureHashMode,
 ) -> B256 {
-    let header = msg.message.message.header;
+    compute_feed_message_hash_ref(chain_id, msg.as_feed_ref(), raw_l2_msg, mode)
+}
+
+fn compute_feed_message_hash_ref(
+    chain_id: u64,
+    msg: FeedMessageRef<'_>,
+    raw_l2_msg: &[u8],
+    mode: SignatureHashMode,
+) -> B256 {
+    let header = msg.header;
     let mut hasher = Keccak256::new();
     hasher.update(NITRO_FEED_V2_DOMAIN);
     hasher.update(chain_id.to_be_bytes());
@@ -1877,12 +2398,12 @@ pub fn compute_feed_message_hash(
     if let Some(block_hash) = msg.block_hash {
         hasher.update(block_hash.as_slice());
     }
-    if let Some(block_meta) = &msg.block_metadata
+    if let Some(block_meta) = msg.block_metadata
         && !block_meta.is_empty()
     {
-        hasher.update(block_meta.as_ref());
+        hasher.update(block_meta);
     }
-    hasher.update(msg.message.delayed_messages_read.to_be_bytes());
+    hasher.update(msg.delayed_messages_read.to_be_bytes());
     hasher.update([header.kind]);
     hasher.update(header.sender.as_slice());
     hasher.update(header.block_number.to_be_bytes());
@@ -3607,6 +4128,477 @@ mod tests {
                 .verify_feed_message(chain_id, &msg, &heartbeat)
                 .expect("valid real k256 Base64 signature starting with 0x/0X must verify");
             assert_eq!(recovered, seq_addr);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FastPathExpectation {
+        FastHit,
+        Fallback,
+    }
+
+    fn assert_fast_matches_serde(json: &str, expect: FastPathExpectation) {
+        let serde_parsed: BroadcastMessage =
+            serde_json::from_str(json).expect("reference serde_json::from_str must succeed");
+        let mut fast_msgs = Vec::new();
+        let fast_hit = nitro_fast_json::try_parse_broadcast_into::<true, _>(
+            json,
+            &mut fast_msgs,
+            nitro_fast_json::FastBroadcastFeedMessage::into_owned,
+        );
+        assert_eq!(
+            fast_hit.is_some(),
+            expect == FastPathExpectation::FastHit,
+            "fast-path hit mismatch for json: {json}"
+        );
+        let parsed = parse_broadcast_message(json).expect("parse_broadcast_message must succeed");
+        assert_eq!(parsed, serde_parsed, "parse_broadcast_message parity");
+
+        let mut d_fast = NitroFrameDecoder::new(NitroDecoderConfig::default());
+        let mut d_ref = NitroFrameDecoder::new(NitroDecoderConfig::default());
+        let out_fast = d_fast.decode_json_frame_fast(json);
+        let out_ref =
+            d_ref.decode_broadcast_message_with_recovery(&serde_parsed, SenderRecoveryMode::Skip);
+        assert_eq!(
+            out_fast.is_ok(),
+            out_ref.is_ok(),
+            "decode_json_frame_fast Ok/Err parity for json: {json}"
+        );
+        if let (Ok(a), Ok(b)) = (out_fast, out_ref) {
+            assert_eq!(a, b, "decode_json_frame_fast output parity");
+        }
+        assert_eq!(d_fast.tracker(), d_ref.tracker(), "tracker parity");
+    }
+
+    #[test]
+    fn fast_json_matches_serde_across_nested_flat_and_optional_field_matrix() {
+        let hb_b64 = BASE64_STANDARD.encode([L2MessageKind::Heartbeat.as_u8()]);
+        let sig_b64 = BASE64_STANDARD.encode([0x42u8; 65]);
+        let req_id = format!("0x{}", hex::encode([0x77u8; 32]));
+        let bhash = format!("0x{}", hex::encode([0x88u8; 32]));
+        let meta_32 = BASE64_STANDARD.encode([0xABu8; 32]);
+        let meta_96 = BASE64_STANDARD.encode([0xCDu8; 96]);
+        let addr = "0x2222222222222222222222222222222222222222";
+
+        // Omitted / null / empty messages and confirmed watermarks.
+        for frame in [
+            r#"{"version":1}"#,
+            r#"{"version":1,"messages":null}"#,
+            r#"{"version":1,"messages":[]}"#,
+            r#"{"version":1,"messages":[],"confirmedSequenceNumberMessage":null}"#,
+            r#"{"version":1,"messages":[],"confirmedSequenceNumberMessage":{"sequenceNumber":0}}"#,
+            r#"{"version":1,"messages":[],"confirmedSequenceNumberMessage":{"sequenceNumber":18446744073709551615}}"#,
+        ] {
+            assert_fast_matches_serde(frame, FastPathExpectation::FastHit);
+        }
+
+        // All baseFeeL1 encodings: null, u64 (0 & MAX), decimal (1..19, 20, U256::MAX), hex (1..16, 17, 64), empty/whitespace.
+        let max_u256_dec = U256::MAX.to_string();
+        let max_u256_hex = format!("0x{}", hex::encode([0xFFu8; 32]));
+        let base_fees = [
+            "null",
+            "0",
+            "1000000000",
+            "18446744073709551615",
+            r#""""#,
+            r#""   ""#,
+            r#""0""#,
+            r#""9999999999999999999""#,
+            r#""18446744073709551615""#,
+            &format!(r#""{max_u256_dec}""#),
+            r#""0x0""#,
+            r#""0x3b9aca00""#,
+            r#""0Xdeadbeef""#,
+            r#""0xffffffffffffffff""#,
+            r#""0x10000000000000000""#,
+            r#"" 0x1234 ""#,
+            &format!(r#""{max_u256_hex}""#),
+        ];
+        for (idx, bf) in base_fees.iter().enumerate() {
+            let nested = format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":{idx},"message":{{"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":21000000,"timestamp":1710000000,"requestId":"{req_id}","baseFeeL1":{bf}}},"l2Msg":"{hb_b64}"}},"delayedMessagesRead":7}},"signatureV2":"{sig_b64}","blockHash":"{bhash}","blockMetadata":"{meta_32}"}}]}}"#
+            );
+            assert_fast_matches_serde(&nested, FastPathExpectation::FastHit);
+            let flat = format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":{idx},"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":21000000,"timestamp":1710000000,"requestId":null,"baseFeeL1":{bf}}},"l2Msg":"{hb_b64}"}},"delayedMessagesRead":7,"signature":"{sig_b64}","blockHash":null,"blockMetadata":"{meta_96}"}}]}}"#
+            );
+            assert_fast_matches_serde(&flat, FastPathExpectation::FastHit);
+        }
+
+        // blockMetadata encodings + signatureV2:null falling back to legacy signature.
+        for meta in [
+            "null",
+            r#""""#,
+            r#""   ""#,
+            r#""0x""#,
+            r#""0xdeadbeef""#,
+            r#""0XCAFEBABE""#,
+            &format!(r#""{meta_32}""#),
+            &format!(r#""{meta_96}""#),
+        ] {
+            let json = format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}}}},"signatureV2":null,"signature":"{sig_b64}","blockMetadata":{meta}}}]}}"#
+            );
+            assert_fast_matches_serde(&json, FastPathExpectation::FastHit);
+        }
+    }
+
+    #[test]
+    fn fast_json_falls_back_cleanly_on_non_canonical_valid_json() {
+        let hb_b64 = BASE64_STANDARD.encode([L2MessageKind::Heartbeat.as_u8()]);
+        let addr = "0x2222222222222222222222222222222222222222";
+        // JSON-escaped slash (`\/`) is valid JSON representing `/` (valid base64 char).
+        let slash_bytes = [L2MessageKind::Heartbeat.as_u8(), 0x3F, 0xFF];
+        let b64_with_slash = BASE64_STANDARD.encode(slash_bytes);
+        assert!(b64_with_slash.contains('/'), "expected slash in base64");
+        let escaped_b64 = b64_with_slash.replace('/', r"\/");
+
+        let cases = [
+            // Pretty-printed whitespace.
+            format!(
+                r#" {{ "version": 1, "messages": [ {{ "sequenceNumber": 0, "message": {{ "header": {{ "kind": 3, "sender": "{addr}", "blockNumber": 1, "timestamp": 2 }}, "l2Msg": "{hb_b64}" }} }} ] }} "#
+            ),
+            // Reordered header optional keys (baseFeeL1 before requestId).
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2,"baseFeeL1":42,"requestId":null}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            // Reordered inner message keys (l2Msg before header).
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"l2Msg":"{hb_b64}","header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}}}}}}]}}"#
+            ),
+            // Unknown extra field ignored by serde.
+            format!(
+                r#"{{"version":1,"extraIgnored":true,"messages":[{{"sequenceNumber":0,"cumulativeSumMsgSize":123,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            // Escaped slash in l2Msg and signatureV2.
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":6,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{escaped_b64}"}},"signatureV2":"{escaped_b64}"}}]}}"#
+            ),
+            // Address without 0x prefix or with uppercase 0X prefix (accepted by alloy Address serde).
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"2222222222222222222222222222222222222222","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"0X2222222222222222222222222222222222222222","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            // Empty "0x" baseFeeL1 (ruint::Uint::from_str_radix("", 16) yields 0 via serde fallback).
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2,"baseFeeL1":"0x"}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+        ];
+        for json in &cases {
+            assert_fast_matches_serde(json, FastPathExpectation::Fallback);
+        }
+    }
+
+    #[test]
+    fn fast_json_rejects_malformed_and_rfc8259_violations_identically_to_serde() {
+        let hb_b64 = BASE64_STANDARD.encode([L2MessageKind::Heartbeat.as_u8()]);
+        let addr = "0x2222222222222222222222222222222222222222";
+        let malformed = [
+            // Leading zeros, floats, negatives, overflow.
+            r#"{"version":01,"messages":[]}"#.to_owned(),
+            r#"{"version":1.0,"messages":[]}"#.to_owned(),
+            r#"{"version":1e0,"messages":[]}"#.to_owned(),
+            r#"{"version":-1,"messages":[]}"#.to_owned(),
+            r#"{"version":4294967296,"messages":[]}"#.to_owned(),
+            // Trailing commas & trailing garbage.
+            r#"{"version":1,"messages":[],}"#.to_owned(),
+            r#"{"version":1,"messages":[]}trailing"#.to_owned(),
+            r#"{"version":1,"messages":nullify}"#.to_owned(),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}}}},]}}"#
+            ),
+            // Duplicate keys.
+            r#"{"version":1,"version":1,"messages":[]}"#.to_owned(),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}},"signatureV2":"a","signatureV2":"b"}}]}}"#
+            ),
+            // Malformed Address length and non-hex characters.
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"0x2222","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            // Non-nullable fields set to null.
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":null}},"delayedMessagesRead":0}}}}]}}"#
+            ),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}},"delayedMessagesRead":null}}}}]}}"#
+            ),
+            // Invalid blockMetadata (must still fail closed even when signature_verifier is None).
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}},"blockMetadata":"0x123"}}]}}"#
+            ),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}},"blockMetadata":"0x12zz"}}]}}"#
+            ),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}},"blockMetadata":"!!!invalid-b64!!!"}}]}}"#
+            ),
+            // Unescaped control character inside string.
+            format!(
+                "{{\"version\":1,\"messages\":[{{\"sequenceNumber\":0,\"message\":{{\"header\":{{\"kind\":3,\"sender\":\"{addr}\",\"blockNumber\":1,\"timestamp\":2}},\"l2Msg\":\"Bg==\n\"}}}}]}}"
+            ),
+            // Invalid baseFeeL1 (non-hex, negative, overflow > U256::MAX).
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2,"baseFeeL1":"0xzz"}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2,"baseFeeL1":"-1"}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":3,"sender":"{addr}","blockNumber":1,"timestamp":2,"baseFeeL1":"0x10000000000000000000000000000000000000000000000000000000000000000"}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+            // kind > u8::MAX.
+            format!(
+                r#"{{"version":1,"messages":[{{"sequenceNumber":0,"message":{{"header":{{"kind":256,"sender":"{addr}","blockNumber":1,"timestamp":2}},"l2Msg":"{hb_b64}"}}}}]}}"#
+            ),
+        ];
+
+        for bad in &malformed {
+            let mut fast_msgs = Vec::new();
+            let fast_hit =
+                nitro_fast_json::try_parse_broadcast_into::<false, _>(bad, &mut fast_msgs, |m| m);
+            assert!(
+                fast_hit.is_none(),
+                "fast path must NEVER accept malformed input: {bad}"
+            );
+            assert!(
+                serde_json::from_str::<BroadcastMessage>(bad).is_err(),
+                "serde_json must reject: {bad}"
+            );
+            assert!(
+                parse_broadcast_message(bad).is_err(),
+                "parse_broadcast_message must reject: {bad}"
+            );
+            let mut dec = NitroFrameDecoder::new(NitroDecoderConfig::default());
+            assert!(
+                dec.decode_json_frame_fast(bad).is_err(),
+                "decode_json_frame_fast must reject: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_json_signature_verification_and_stack_sig_decoder_boundaries() {
+        let (seq_sk, seq_addr) = test_signing_key(0x73);
+        let chain_id = Chain::ArbitrumOne.chain_id().0;
+        let (raw_tx, _sender) = build_signed_eip1559_bytes(
+            1,
+            address!("0x3333333333333333333333333333333333333333"),
+            0x21,
+        );
+        let mut l2 = vec![L2MessageKind::SignedTx.as_u8()];
+        l2.extend_from_slice(&raw_tx);
+
+        for mode in [
+            SignatureHashMode::NitroFeedV2,
+            SignatureHashMode::Eip191PersonalSign,
+        ] {
+            let mut msg = BroadcastFeedMessage {
+                sequence_number: 42,
+                message: MessageWithMetadata {
+                    message: L1IncomingMessage {
+                        header: L1IncomingMessageHeader {
+                            kind: L1MessageKind::L2Message.as_u8(),
+                            sender: Address::ZERO,
+                            block_number: 22_000_000,
+                            timestamp: 1_796_340_042,
+                            request_id: Some(B256::repeat_byte(0xAA)),
+                            base_fee_l1: Some(U256::from(1_500_000_000u64)),
+                        },
+                        l2_msg: BASE64_STANDARD.encode(&l2),
+                    },
+                    delayed_messages_read: 9,
+                },
+                signature: None,
+                block_hash: Some(B256::repeat_byte(0xBB)),
+                block_metadata: Some(Bytes::from_static(&[0x11, 0x22, 0x33, 0x44])),
+            };
+            let digest = compute_feed_message_hash(chain_id, &msg, &l2, mode);
+            msg.signature = Some(BASE64_STANDARD.encode(sign_digest_65(&seq_sk, digest)));
+            let frame = BroadcastMessage {
+                version: NITRO_BROADCAST_FEED_VERSION,
+                messages: vec![msg],
+                confirmed_sequence_number_message: Some(ConfirmedSequenceNumberMessage {
+                    sequence_number: 41,
+                }),
+            };
+            let json = serde_json::to_string(&frame).expect("serialize frame");
+
+            let cfg = NitroDecoderConfig {
+                chain_id,
+                signature_verifier: Some(NitroSignatureVerifier::with_mode(seq_addr, mode)),
+                ..NitroDecoderConfig::default()
+            };
+            let mut dec = NitroFrameDecoder::new(cfg);
+            let decoded = dec
+                .decode_json_frame_fast(&json)
+                .expect("signed compact frame must verify via fast path");
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(
+                decoded.first().and_then(|m| m.verified_signer),
+                Some(seq_addr)
+            );
+            assert_eq!(dec.tracker().expected_next_seq(), Some(43));
+
+            // Tampered blockMetadata must fail closed with E9006 without advancing tracker.
+            let tampered = json.replace("ESIzRA==", "ESIzRQ==");
+            let mut dec_bad = NitroFrameDecoder::new(NitroDecoderConfig {
+                initial_sequence_number: Some(42),
+                ..cfg
+            });
+            let err = dec_bad
+                .decode_json_frame_fast(&tampered)
+                .expect_err("tampered blockMetadata must fail E9006");
+            assert_eq!(err.diag_code(), DiagCode::E9006);
+            assert_eq!(dec_bad.tracker().expected_next_seq(), Some(42));
+        }
+
+        // Stack-buffer signature decoder length boundaries (64B, 65B, 66B, 96B).
+        for bad_len in [1usize, 64, 66, 69, 96] {
+            let b64 = BASE64_STANDARD.encode(vec![0x5Au8; bad_len]);
+            let err = decode_signature_bytes(&b64).expect_err("non-65B sig must fail");
+            assert_eq!(err.diag_code(), DiagCode::E9006);
+            assert!(
+                err.to_string().contains(&format!("got {bad_len} bytes")),
+                "expected exact byte length in error for len={bad_len}, got {err}"
+            );
+        }
+    }
+
+    fn build_random_nitro_frame(
+        rng: &mut u64,
+        frame_idx: u64,
+        signed_b64: &str,
+        hb_b64: &str,
+        eob_b64: &str,
+    ) -> String {
+        use std::fmt::Write as _;
+
+        let mut next = || -> u64 {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        };
+
+        let msg_count = usize::try_from(next() % 6).unwrap_or(0);
+        let mut json = String::from(r#"{"version":1,"messages":["#);
+        let mut delayed = 10u64;
+        for i in 0..msg_count {
+            if i > 0 {
+                json.push(',');
+            }
+            delayed = delayed.saturating_add(next() % 3);
+            let seq = frame_idx
+                .saturating_mul(10)
+                .saturating_add(u64::try_from(i).unwrap_or(0));
+            let nested = (next() & 1) == 0;
+            let (l1_kind, l2_b64) = match next() % 3 {
+                0 => (L1MessageKind::L2Message.as_u8(), signed_b64),
+                1 => (L1MessageKind::L2Message.as_u8(), hb_b64),
+                _ => (L1MessageKind::EndOfBlock.as_u8(), eob_b64),
+            };
+            let sender_hex = hex::encode([u8::try_from(next() & 0xFF).unwrap_or(0); 20]);
+            let mut hdr = format!(
+                r#"{{"kind":{l1_kind},"sender":"0x{sender_hex}","blockNumber":{},"timestamp":{}"#,
+                20_000_000u64.saturating_add(next() % 1_000_000),
+                1_700_000_000u64.saturating_add(next() % 1_000_000)
+            );
+            match next() % 3 {
+                0 => {}
+                1 => hdr.push_str(r#","requestId":null"#),
+                _ => {
+                    let rb = u8::try_from(next() & 0xFF).unwrap_or(0);
+                    let _ = write!(hdr, r#","requestId":"0x{}""#, hex::encode([rb; 32]));
+                }
+            }
+            match next() % 5 {
+                0 => {}
+                1 => hdr.push_str(r#","baseFeeL1":null"#),
+                2 => {
+                    let _ = write!(hdr, r#","baseFeeL1":{}"#, next() % 100_000_000_000);
+                }
+                3 => {
+                    let _ = write!(hdr, r#","baseFeeL1":"0x{:x}""#, next());
+                }
+                _ => {
+                    let _ = write!(hdr, r#","baseFeeL1":"{}""#, next());
+                }
+            }
+            hdr.push('}');
+            if nested {
+                let _ = write!(
+                    json,
+                    r#"{{"sequenceNumber":{seq},"message":{{"message":{{"header":{hdr},"l2Msg":"{l2_b64}"}},"delayedMessagesRead":{delayed}}}"#
+                );
+            } else {
+                let _ = write!(
+                    json,
+                    r#"{{"sequenceNumber":{seq},"message":{{"header":{hdr},"l2Msg":"{l2_b64}"}},"delayedMessagesRead":{delayed}"#
+                );
+            }
+            if (next() & 1) != 0 {
+                let sig = BASE64_STANDARD.encode([u8::try_from(next() & 0xFF).unwrap_or(0); 65]);
+                let field = if (next() & 1) == 0 {
+                    "signatureV2"
+                } else {
+                    "signature"
+                };
+                let _ = write!(json, r#","{field}":"{sig}""#);
+            }
+            if (next() & 1) != 0 {
+                let bb = u8::try_from(next() & 0xFF).unwrap_or(0);
+                let _ = write!(json, r#","blockHash":"0x{}""#, hex::encode([bb; 32]));
+            }
+            if (next() & 1) != 0 {
+                let mlen = usize::try_from(next() % 80).unwrap_or(0);
+                let mvec = vec![u8::try_from(next() & 0xFF).unwrap_or(0); mlen];
+                if (next() & 1) == 0 {
+                    let _ = write!(
+                        json,
+                        r#","blockMetadata":"{}""#,
+                        BASE64_STANDARD.encode(&mvec)
+                    );
+                } else {
+                    let _ = write!(json, r#","blockMetadata":"0x{}""#, hex::encode(&mvec));
+                }
+            }
+            json.push('}');
+        }
+        json.push(']');
+        if (next() & 1) != 0 {
+            let _ = write!(
+                json,
+                r#","confirmedSequenceNumberMessage":{{"sequenceNumber":{frame_idx}}}"#
+            );
+        }
+        json.push('}');
+        json
+    }
+
+    #[test]
+    fn fast_json_randomized_differential_parity_against_serde() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let (raw_tx, _) = build_signed_eip1559_bytes(
+            7,
+            address!("0x4444444444444444444444444444444444444444"),
+            0x31,
+        );
+        let mut signed_l2 = vec![L2MessageKind::SignedTx.as_u8()];
+        signed_l2.extend_from_slice(&raw_tx);
+        let signed_b64 = BASE64_STANDARD.encode(&signed_l2);
+        let hb_b64 = BASE64_STANDARD.encode([L2MessageKind::Heartbeat.as_u8()]);
+        let eob_b64 = BASE64_STANDARD.encode([0x05u8; 12]);
+
+        for frame_idx in 0..160u64 {
+            let json =
+                build_random_nitro_frame(&mut rng, frame_idx, &signed_b64, &hb_b64, &eob_b64);
+            assert_fast_matches_serde(&json, FastPathExpectation::FastHit);
         }
     }
 }

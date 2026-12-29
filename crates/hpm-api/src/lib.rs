@@ -13,6 +13,7 @@
 //!   zero-dependency atomic Prometheus `/metrics`, and optional `OTEL_EXPORTER_OTLP_ENDPOINT`
 //!   OTLP/HTTP JSON span emission.
 
+mod analyze_jobs;
 pub mod config;
 pub mod dto;
 pub mod error;
@@ -28,7 +29,7 @@ use std::net::SocketAddr;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, Method, header};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::{Router, middleware};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -74,6 +75,10 @@ pub const API_SCHEMA_VERSION: &str = hpm_domain::SCHEMA_VERSION;
 /// - Route-level W3C `traceparent` extraction/propagation + `MatchedPath`-only structured JSON
 ///   logging + atomic Prometheus telemetry + optional OTLP/HTTP JSON span emission.
 pub fn build_router(state: ApiState) -> Router {
+    router_with_events(state, get(handlers::streaming::get_events_sse))
+}
+
+fn router_with_events(state: ApiState, events: MethodRouter<ApiState>) -> Router {
     let cors = build_cors_layer(state.config());
     let max_body = state.config().max_body_bytes;
 
@@ -127,7 +132,7 @@ pub fn build_router(state: ApiState) -> Router {
     // while strictly enforcing `X-HPM-Session` authentication (`New Major 1`) so strategy
     // telemetry events are scoped per authenticated caller session.
     let streaming_routes = Router::new()
-        .route("/v1/events", get(handlers::streaming::get_events_sse))
+        .route("/v1/events", events)
         .route("/v1/ws", get(handlers::streaming::get_ws))
         .route_layer(middleware::from_fn_with_state(
             state.share(),
@@ -179,9 +184,28 @@ where
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     tracing::info!(bind_addr = %local_addr, schema_version = API_SCHEMA_VERSION, "hpm_api_listening");
-    let app = build_router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
+    let served = serve_listener(listener, state.share(), shutdown).await;
+    // No request is left to wait on a detached analysis, so do not let one outlive the server.
+    state.analyze_jobs().abort_all();
+    served
+}
+
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    state: ApiState,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    // Axum drains active bodies. Wake only this listener's SSE streams, even if another
+    // listener shares the same ApiState. A late request also observes the closed channel.
+    let (signal, stop_streams) = tokio::sync::watch::channel(());
+    let events = get(move |state, session, headers, query| async move {
+        handlers::streaming::events_response(state, session, &headers, query, Some(signal))
+    });
+    axum::serve(listener, router_with_events(state, events))
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            drop(stop_streams);
+        })
         .await
 }
 
@@ -208,14 +232,9 @@ pub async fn spawn_ephemeral_server(
 ) -> std::io::Result<(SocketAddr, tokio::sync::oneshot::Sender<()>)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let app = build_router(state);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            })
-            .await;
-    });
+    tokio::spawn(serve_listener(listener, state, async {
+        let _ = rx.await;
+    }));
     Ok((addr, tx))
 }

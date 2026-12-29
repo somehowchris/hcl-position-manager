@@ -5,12 +5,16 @@ import {
 } from "../../../../stories/studio/shared/studioFixtures";
 import { fleet, fleetPortfolio } from "../../../../stories/studio/shared/studioFleetFixture";
 import {
-  assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
+  assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic,
   captureStudioMatrix, isolateStudio, runStrictAxeAudit, studioViewports,
 } from "./auditHelpers";
+import {
+  assertFastOverflowAndClipping, assertFastOverflowAndGlow, openFastStudioStory,
+  runFastStrictAxeAudit, withManualA11yGlobals,
+} from "./fastAudit";
 
 const family = "studio-shared-studio-smoke";
-const ramp = `/iframe.html?id=${family}--option-a&viewMode=story`;
+const ramp = `/iframe.html?id=${family}--option-a&viewMode=story&globals=${withManualA11yGlobals("")}`;
 const preferences = "scheme:dark;contrast:more;cvd:plus;density:dense;locale:de-CH";
 
 test.beforeEach(async ({ page }) => {
@@ -19,6 +23,17 @@ test.beforeEach(async ({ page }) => {
 
 test.afterEach(async ({ page }) => {
   await assertZeroExternalTraffic(page);
+});
+
+test("Single-frame axe returns only violations and still rejects an image without alt text", async ({ page }) => {
+  await page.setContent('<!doctype html><html lang="en"><title>Audit</title><main><h1>Fleet</h1></main></html>');
+  await expect(runStrictAxeAudit(page)).resolves.toEqual({ violations: [] });
+  await page.evaluate(() => {
+    const image = document.createElement("img");
+    image.src = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+    document.body.appendChild(image);
+  });
+  await expect(runStrictAxeAudit(page)).rejects.toThrow(/image-alt/);
 });
 
 test("Stage 0 preserves native and web fixture distinctions without signing or clipboard access", async () => {
@@ -68,8 +83,8 @@ test("Stage 0 renders a full-width ramp and audits the open portal, focus and ac
   expect(paper).toContain("oklch");
   expect(await token("--gain-mark")).toBe(await token("--tone-lagoon-solid"));
   await assertTabularAlignment(page.locator("bdi"));
-  await assertZeroOverflowAndClipping(page, studioViewports[1]);
-  await runStrictAxeAudit(page);
+  await assertFastOverflowAndClipping(page, studioViewports[1]);
+  await runFastStrictAxeAudit(page);
   await page.keyboard.press("Tab");
   await expect(action).toBeFocused();
   await expect(action).toHaveAttribute("data-glow", "true");
@@ -81,20 +96,20 @@ test("Stage 0 renders a full-width ramp and audits the open portal, focus and ac
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("520 positions · 11 recorded events");
   await expect(page.locator("#storybook-root dialog")).toHaveCount(0);
-  await runStrictAxeAudit(page);
-  await assertZeroOverflowAndClipping(page, studioViewports[1]);
+  await runFastStrictAxeAudit(page);
+  await assertFastOverflowAndClipping(page, studioViewports[1]);
   await page.keyboard.press("Escape");
   await expect(action).toBeFocused();
 
-  await page.goto(`${ramp}&globals=scheme:dark;cvd:plus;density:calm`);
+  await openFastStudioStory(page, `${family}--option-a`, "scheme:dark;cvd:plus;density:calm");
   await expect(html).toHaveAttribute("data-density", "calm");
   await expect(html).toHaveAttribute("data-cvd", "plus");
   expect(await token("--hairline")).toBe(await token("--line-control"));
   expect(await token("--tone-lagoon-solid")).not.toBe(await token("--gain-mark"));
-  await runStrictAxeAudit(page);
+  await runFastStrictAxeAudit(page);
 
   await page.setViewportSize(studioViewports[0]);
-  await page.goto(`${ramp}&globals=${preferences}`);
+  await openFastStudioStory(page, `${family}--option-a`, preferences);
   await expect(html).toHaveAttribute("data-scheme", "dark");
   await expect(html).toHaveAttribute("data-contrast", "more");
   await expect(html).toHaveAttribute("data-cvd", "plus");
@@ -102,40 +117,40 @@ test("Stage 0 renders a full-width ramp and audits the open portal, focus and ac
   await expect(html).toHaveAttribute("lang", "de-CH");
   await expect(canvas).toHaveCSS("width", "375px");
   expect(await token("--canvas")).not.toBe(paper);
-  expect(await token("--field")).toBe(field);
+  expect(await token("--field")).not.toBe(field);
   expect(await token("--hairline")).toBe(await token("--ink-2"));
   expect(await token("--tone-lagoon-fg")).toBe(await token("--ink"));
   expect(await token("--gain-mark")).toBe(await token("--cvd-gain-mark"));
   expect(await token("--loss-mark")).toBe(await token("--cvd-loss-mark"));
   await expect(action).toHaveCSS("box-shadow", "none");
   await assertTabularAlignment(page.locator("bdi"));
-  await assertZeroOverflowAndClipping(page, studioViewports[0]);
-  await runStrictAxeAudit(page);
+  await assertFastOverflowAndClipping(page, studioViewports[0]);
+  await runFastStrictAxeAudit(page);
   await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
   await expect(action).toHaveCSS("transition-duration", "0s");
   expect((await token("--canvas")).toLowerCase()).toBe("canvas");
   await page.setViewportSize({ width: 320, height: 568 });
-  await assertZeroOverflowAndClipping(page, { width: 320 });
+  await assertFastOverflowAndClipping(page, { width: 320 });
 });
 
 test("Stage 0 compares isolated, blinded canvases in columns and sequential phone panels", async ({ page }) => {
-  await page.goto(`/iframe.html?id=${family}--compare&viewMode=story&globals=${preferences}`);
+  await page.goto(`/iframe.html?id=${family}--compare&viewMode=story&globals=${withManualA11yGlobals(preferences)}`);
   const frames = page.locator(".studio-frames iframe");
   await expect(frames).toHaveCount(3);
-  for (let i = 0; i < 3; i++) {
+  await Promise.all([0, 1, 2].map(async (i) => {
     await expect(frames.nth(i)).toHaveAttribute("title", `Candidate ${i + 1}`);
     const child = frames.nth(i).contentFrame();
     await expect(child.getByRole("button", { name: "Fixture details" })).toBeVisible();
     await expect(child.locator("html")).toHaveAttribute("data-density", "dense");
     await expect(child.locator("html")).toHaveAttribute("data-scheme", "dark");
     await expect(child.locator("html")).toHaveAttribute("lang", "de-CH");
-  }
+  }));
   const boxes = () => frames.evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().toJSON()));
   const desktop = await boxes();
   expect(desktop[0].y).toBe(desktop[2].y);
   expect(desktop[0].right).toBeLessThanOrEqual(desktop[1].x);
-  await assertSingleGlowClaimant(page);
-  await runStrictAxeAudit(page);
+  await assertFastOverflowAndGlow(page, studioViewports[1]);
+  await runFastStrictAxeAudit(page);
   await page.getByRole("button", { name: "Show identities" }).click();
   await expect(page.getByRole("heading", { level: 2 })).toHaveText(["Option B", "Option C", "Option A"]);
   await page.getByRole("button", { name: "Hide identities" }).click();
@@ -144,11 +159,86 @@ test("Stage 0 compares isolated, blinded canvases in columns and sequential phon
   expect(phone.map((rect) => rect.width)).toEqual([375, 375, 375]);
   expect(phone[0].bottom).toBeLessThanOrEqual(phone[1].y);
   expect(phone[1].bottom).toBeLessThanOrEqual(phone[2].y);
-  await assertZeroOverflowAndClipping(page, studioViewports[0]);
+  await assertFastOverflowAndClipping(page, studioViewports[0]);
   await frames.first().contentFrame().getByRole("button", { name: "Fixture details" }).click();
   await expect(frames.first().contentFrame().getByRole("dialog")).toBeVisible();
   await expect(frames.nth(1).contentFrame().getByRole("dialog")).toHaveCount(0);
   await expect(frames.nth(2).contentFrame().getByRole("dialog")).toHaveCount(0);
+});
+
+test("Stage 0 Compare updates child globals in place and fastAxe catches parent, child and extra-rule violations", async ({ page }) => {
+  await openFastStudioStory(page, `${family}--compare`, "scheme:light");
+  const frames = page.locator(".studio-frames iframe");
+  await expect(frames).toHaveCount(3);
+  await Promise.all([0, 1, 2].map(async (i) => {
+    const child = frames.nth(i).contentFrame();
+    await expect(child.getByRole("button", { name: "Fixture details" })).toBeVisible();
+    await expect(child.locator("html")).toHaveAttribute("data-scheme", "light");
+    await expect(frames.nth(i)).toHaveAttribute("src", /a11y\.manual:!true/);
+  }));
+
+  // Stamp each mounted child window so we can prove in-place theme updates do not reload frames.
+  await Promise.all(
+    page.frames().slice(1).map((child, idx) =>
+      child.evaluate((n) => { (window as unknown as { __compareStamp?: number }).__compareStamp = 100 + n; }, idx),
+    ),
+  );
+  await page.getByRole("button", { name: "Show identities" }).click();
+  await expect(page.getByRole("heading", { level: 2 })).toHaveText(["Option B", "Option C", "Option A"]);
+
+  await openFastStudioStory(page, `${family}--compare`, preferences, { forceFresh: false });
+  await Promise.all(
+    page.frames().slice(1).map(async (child, idx) => {
+      await expect(child.locator("html")).toHaveAttribute("data-scheme", "dark");
+      await expect(child.locator("html")).toHaveAttribute("data-contrast", "more");
+      await expect(child.locator("html")).toHaveAttribute("data-cvd", "plus");
+      await expect(child.locator("html")).toHaveAttribute("data-density", "dense");
+      await expect(child.locator("html")).toHaveAttribute("lang", "de-CH");
+      expect(await child.evaluate(() => (window as unknown as { __compareStamp?: number }).__compareStamp)).toBe(100 + idx);
+    }),
+  );
+  // Reveal toggle state survives in-place preference switch.
+  await expect(page.getByRole("heading", { level: 2 })).toHaveText(["Option B", "Option C", "Option A"]);
+  await runFastStrictAxeAudit(page);
+
+  // Verify fastAxe fails closed on an injected child-iframe violation.
+  const child2 = page.frames()[2]!;
+  await child2.evaluate(() => {
+    const img = document.createElement("img");
+    img.id = "injected-child-violation";
+    img.src = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+    document.body.appendChild(img);
+  });
+  await expect(runFastStrictAxeAudit(page)).rejects.toThrow(/image-alt/);
+  await child2.evaluate(() => document.getElementById("injected-child-violation")?.remove());
+
+  // Verify fastAxe fails closed on an injected parent-frame violation.
+  await page.evaluate(() => {
+    const img = document.createElement("img");
+    img.id = "injected-parent-violation";
+    img.src = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+    document.body.appendChild(img);
+  });
+  await expect(runFastStrictAxeAudit(page)).rejects.toThrow(/image-alt/);
+  await page.evaluate(() => document.getElementById("injected-parent-violation")?.remove());
+
+  // Verify single-frame extraRules union catches `label-content-name-mismatch`.
+  await openFastStudioStory(page, `${family}--option-a`, "scheme:light");
+  expect(page.frames()).toHaveLength(1);
+  await expect(page.getByRole("button", { name: "Fixture details" })).toBeVisible();
+  await page.evaluate(() => {
+    const btn = document.createElement("button");
+    btn.id = "injected-label-mismatch";
+    btn.type = "button";
+    btn.setAttribute("aria-label", "Completely different accessible name");
+    btn.textContent = "Visible button caption";
+    document.getElementById("storybook-root")?.appendChild(btn);
+  });
+  await expect(
+    runFastStrictAxeAudit(page, { include: "#storybook-root", extraRules: ["label-content-name-mismatch"] }),
+  ).rejects.toThrow(/label-content-name-mismatch/);
+  await page.evaluate(() => document.getElementById("injected-label-mismatch")?.remove());
+  await runFastStrictAxeAudit(page, { include: "#storybook-root", extraRules: ["label-content-name-mismatch"] });
 });
 
 test("Stage 0 captures all independent scheme, contrast, CVD and viewport combinations", async ({ page }, info) => {

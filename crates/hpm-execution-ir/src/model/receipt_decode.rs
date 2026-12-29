@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use alloy_json_abi::{Event, EventParam, Param};
-use alloy_primitives::{Address, B256, Bytes, I256, Log, U256, b256};
+use alloy_primitives::{Address, B256, Bytes, I256, Keccak256, Log, U256, b256, keccak256};
 use hpm_domain::{AssetId, AssetKind, Chain, DiagCode, ResourceAddress};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -322,7 +322,7 @@ enum BookingMode {
 
 enum BookedLogIndices {
     Inline(SmallVec<[u32; 8]>),
-    Large(BTreeSet<u32>),
+    Large(HashSet<u32>),
 }
 
 impl BookedLogIndices {
@@ -339,7 +339,7 @@ impl BookedLogIndices {
                 if list.len() < 8 {
                     list.push(log_index);
                 } else {
-                    let mut set = BTreeSet::new();
+                    let mut set = HashSet::with_capacity(16);
                     for &idx in list.iter() {
                         set.insert(idx);
                     }
@@ -486,56 +486,319 @@ impl<'b> DecodedEventView<'_, 'b> {
     }
 }
 
-struct LogAddressSet {
-    inline: SmallVec<[Address; 16]>,
-    large: HashSet<Address>,
+/// Compact unique emitting-address set for receipt logs.
+///
+/// Stays stack-allocated for `<= 16` unique addresses and spills to a `HashSet<Address>` for
+/// larger receipts, supporting symmetric `min(emitters.len(), addrs.len())` checks.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "single stack-local set inside compile_active_yield_rules, never stored in collections"
+)]
+enum LogAddressSet {
+    Inline(SmallVec<[Address; 16]>),
+    Large(HashSet<Address>),
 }
 
 impl LogAddressSet {
-    fn from_logs(logs: &[DecodableLog]) -> Self {
-        let mut inline: SmallVec<[Address; 16]> = SmallVec::new();
-        for log in logs {
-            if log.topics.is_empty() {
-                continue;
-            }
-            if !inline.contains(&log.address) {
-                if inline.len() < 16 {
-                    inline.push(log.address);
+    fn new() -> Self {
+        Self::Inline(SmallVec::new())
+    }
+
+    fn insert(&mut self, addr: Address) {
+        match self {
+            Self::Inline(list) => {
+                if list.contains(&addr) {
+                    return;
+                }
+                if list.len() < 16 {
+                    list.push(addr);
                 } else {
-                    let mut large = HashSet::with_capacity(logs.len().min(32));
-                    for addr in inline {
-                        large.insert(addr);
+                    let mut set = HashSet::with_capacity(32);
+                    for &existing in list.iter() {
+                        set.insert(existing);
                     }
-                    for rest in logs {
-                        if !rest.topics.is_empty() {
-                            large.insert(rest.address);
-                        }
-                    }
-                    return Self {
-                        inline: SmallVec::new(),
-                        large,
-                    };
+                    set.insert(addr);
+                    *self = Self::Large(set);
                 }
             }
-        }
-        Self {
-            inline,
-            large: HashSet::new(),
+            Self::Large(set) => {
+                set.insert(addr);
+            }
         }
     }
 
-    fn contains(&self, addr: Address) -> bool {
-        if self.large.is_empty() {
-            self.inline.contains(&addr)
-        } else {
-            self.large.contains(&addr)
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(list) => list.len(),
+            Self::Large(set) => set.len(),
+        }
+    }
+
+    fn matches_any_emitter(&self, emitters: &BTreeMap<Address, Address>) -> bool {
+        match self {
+            Self::Inline(list) => {
+                if emitters.len() <= list.len() {
+                    emitters.keys().any(|addr| list.contains(addr))
+                } else {
+                    list.iter().any(|addr| emitters.contains_key(addr))
+                }
+            }
+            Self::Large(set) => {
+                if emitters.len() <= set.len() {
+                    emitters.keys().any(|addr| set.contains(addr))
+                } else {
+                    set.iter().any(|addr| emitters.contains_key(addr))
+                }
+            }
+        }
+    }
+
+    fn for_each_matching_emitter(
+        &self,
+        emitters: &BTreeMap<Address, Address>,
+        mut f: impl FnMut(Address),
+    ) {
+        match self {
+            Self::Inline(list) => {
+                if emitters.len() <= list.len() {
+                    for &addr in emitters.keys() {
+                        if list.contains(&addr) {
+                            f(addr);
+                        }
+                    }
+                } else {
+                    for &addr in list {
+                        if emitters.contains_key(&addr) {
+                            f(addr);
+                        }
+                    }
+                }
+            }
+            Self::Large(set) => {
+                if emitters.len() <= set.len() {
+                    for &addr in emitters.keys() {
+                        if set.contains(&addr) {
+                            f(addr);
+                        }
+                    }
+                } else {
+                    for &addr in set {
+                        if emitters.contains_key(&addr) {
+                            f(addr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 16,384-bit (2 KiB stack-resident, zero-heap) 3-probe Bloom filter over Keccak-256 `topic0`
+/// words.
+///
+/// Rejects inactive yield rules in `O(1)` without hashing or allocating a per-log `(Address, B256)`
+/// table. False positives are strictly harmless because final rule dispatch matches exact
+/// `(log.address, topic0)` against the actual logs.
+struct TopicBloom {
+    bits: [u64; 256],
+}
+
+impl TopicBloom {
+    const fn new() -> Self {
+        Self { bits: [0u64; 256] }
+    }
+
+    #[inline]
+    fn probes(topic: B256) -> [usize; 3] {
+        let [b0, b1, b2, b3, b4, b5, ..] = topic.0;
+        [
+            usize::from(u16::from_le_bytes([b0, b1]) & 0x3FFF),
+            usize::from(u16::from_le_bytes([b2, b3]) & 0x3FFF),
+            usize::from(u16::from_le_bytes([b4, b5]) & 0x3FFF),
+        ]
+    }
+
+    #[inline]
+    fn insert(&mut self, topic: B256) {
+        for h in Self::probes(topic) {
+            if let Some(word) = self.bits.get_mut(h >> 6) {
+                *word |= 1u64 << (h & 63);
+            }
+        }
+    }
+
+    #[inline]
+    fn might_contain(&self, topic: B256) -> bool {
+        for h in Self::probes(topic) {
+            let Some(&word) = self.bits.get(h >> 6) else {
+                return true;
+            };
+            if (word & (1u64 << (h & 63))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// 512-bit (64-byte, single cache-line) 2-probe Bloom filter over active candidate rule topics,
+/// rejecting unrelated noise logs in `O(1)` before binary search or hash-table probing.
+struct SmallTopicBloom {
+    bits: [u64; 8],
+}
+
+impl SmallTopicBloom {
+    const fn new() -> Self {
+        Self { bits: [0u64; 8] }
+    }
+
+    #[inline]
+    fn probes(topic: B256) -> [usize; 2] {
+        let [b0, b1, b2, b3, ..] = topic.0;
+        [
+            usize::from(u16::from_le_bytes([b0, b1]) & 0x01FF),
+            usize::from(u16::from_le_bytes([b2, b3]) & 0x01FF),
+        ]
+    }
+
+    #[inline]
+    fn insert(&mut self, topic: B256) {
+        for h in Self::probes(topic) {
+            if let Some(word) = self.bits.get_mut(h >> 6) {
+                *word |= 1u64 << (h & 63);
+            }
+        }
+    }
+
+    #[inline]
+    fn might_contain(&self, topic: B256) -> bool {
+        for h in Self::probes(topic) {
+            let Some(&word) = self.bits.get(h >> 6) else {
+                return true;
+            };
+            if (word & (1u64 << (h & 63))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Compact single-pass log pre-filter built once from receipt logs.
+///
+/// - For `<= 16` logs with `topic0`: exact stack-resident `(Address, B256)` list (zero heap).
+/// - For `> 16` logs with `topic0`: compact unique `LogAddressSet` + stack-resident 16,384-bit
+///   `TopicBloom` (zero per-log `(Address, B256)` heap table!).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "single stack-local pre-filter inside compile_active_yield_rules, never stored in collections"
+)]
+enum LogFilter {
+    Inline(SmallVec<[(Address, B256); 16]>),
+    Large {
+        addrs: LogAddressSet,
+        topic_bloom: TopicBloom,
+    },
+}
+
+impl LogFilter {
+    fn from_logs(logs: &[DecodableLog]) -> Self {
+        if logs.len() <= 16 {
+            let mut pairs: SmallVec<[(Address, B256); 16]> = SmallVec::new();
+            for log in logs {
+                let Some(&topic0) = log.topics.first() else {
+                    continue;
+                };
+                let pair = (log.address, topic0);
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
+            }
+            return Self::Inline(pairs);
+        }
+
+        let mut addrs = LogAddressSet::new();
+        let mut topic_bloom = TopicBloom::new();
+        for log in logs {
+            let Some(&topic0) = log.topics.first() else {
+                continue;
+            };
+            addrs.insert(log.address);
+            topic_bloom.insert(topic0);
+        }
+        Self::Large { addrs, topic_bloom }
+    }
+
+    fn matches_any_emitter(&self, emitters: &BTreeMap<Address, Address>) -> bool {
+        match self {
+            Self::Inline(pairs) => {
+                if emitters.len() <= pairs.len() {
+                    emitters
+                        .keys()
+                        .any(|&addr| pairs.iter().any(|&(a, _)| a == addr))
+                } else {
+                    pairs.iter().any(|&(addr, _)| emitters.contains_key(&addr))
+                }
+            }
+            Self::Large { addrs, .. } => addrs.matches_any_emitter(emitters),
+        }
+    }
+
+    fn might_match_emitter_topic(
+        &self,
+        emitters: &BTreeMap<Address, Address>,
+        topic: B256,
+    ) -> bool {
+        match self {
+            Self::Inline(pairs) => {
+                if emitters.len() <= pairs.len() {
+                    emitters.keys().any(|&addr| pairs.contains(&(addr, topic)))
+                } else {
+                    pairs
+                        .iter()
+                        .any(|&(addr, t)| t == topic && emitters.contains_key(&addr))
+                }
+            }
+            Self::Large { topic_bloom, .. } => topic_bloom.might_contain(topic),
+        }
+    }
+
+    fn max_matching_emitters_estimate(&self, emitters: &BTreeMap<Address, Address>) -> usize {
+        match self {
+            Self::Inline(pairs) => emitters.len().min(pairs.len()),
+            Self::Large { addrs, .. } => emitters.len().min(addrs.len()),
+        }
+    }
+
+    fn for_each_matching_emitter_topic(
+        &self,
+        emitters: &BTreeMap<Address, Address>,
+        topic: B256,
+        mut f: impl FnMut(Address),
+    ) {
+        match self {
+            Self::Inline(pairs) => {
+                for &(addr, t) in pairs {
+                    if t == topic && emitters.contains_key(&addr) {
+                        f(addr);
+                    }
+                }
+            }
+            Self::Large { addrs, .. } => addrs.for_each_matching_emitter(emitters, f),
         }
     }
 }
 
 enum ActiveYieldLookup {
     Inline,
-    Indexed(HashMap<(Address, B256), SmallVec<[usize; 2]>>),
+    SortedByTopic {
+        bloom: SmallTopicBloom,
+        entries: Vec<(B256, usize)>,
+    },
+    Indexed {
+        bloom: SmallTopicBloom,
+        by_emitter_topic: HashMap<(Address, B256), SmallVec<[usize; 2]>>,
+    },
 }
 
 struct CompiledYieldSet<'a> {
@@ -574,23 +837,170 @@ fn rule_needed_data_mask(
     mask
 }
 
+/// Zero-allocation stack signature buffer that spills cleanly to a streaming [`Keccak256`]
+/// if an ABI signature exceeds 256 bytes, avoiding both heap `String` allocation and repeated
+/// per-slice `Keccak256::update` calls for normal Solidity event signatures.
+enum SigSink {
+    Stack { buf: [u8; 256], len: usize },
+    Stream(Keccak256),
+}
+
+impl SigSink {
+    const fn new() -> Self {
+        Self::Stack {
+            buf: [0u8; 256],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Stack { buf, len } => {
+                let next_len = len.saturating_add(bytes.len());
+                if next_len <= buf.len()
+                    && let Some(dst) = buf.get_mut(*len..next_len)
+                {
+                    dst.copy_from_slice(bytes);
+                    *len = next_len;
+                    return;
+                }
+                let mut hasher = Keccak256::new();
+                if let Some(prefix) = buf.get(..*len) {
+                    hasher.update(prefix);
+                }
+                hasher.update(bytes);
+                *self = Self::Stream(hasher);
+            }
+            Self::Stream(hasher) => hasher.update(bytes),
+        }
+    }
+
+    #[inline]
+    fn finalize(self) -> B256 {
+        match self {
+            Self::Stack { buf, len } => keccak256(buf.get(..len).unwrap_or(&[])),
+            Self::Stream(hasher) => hasher.finalize(),
+        }
+    }
+}
+
+fn feed_selector_type_raw(sink: &mut SigSink, ty: &str, components: &[Param], depth: u8) -> bool {
+    if depth >= MAX_ABI_DEPTH {
+        return false;
+    }
+    if components.is_empty() {
+        sink.push_bytes(ty.as_bytes());
+        return true;
+    }
+    sink.push_bytes(b"(");
+    let next_depth = depth.saturating_add(1);
+    for (idx, comp) in components.iter().enumerate() {
+        if idx > 0 {
+            sink.push_bytes(b",");
+        }
+        if !feed_selector_type_raw(sink, comp.ty.as_str(), &comp.components, next_depth) {
+            return false;
+        }
+    }
+    sink.push_bytes(b")");
+    if let Some(suffix) = ty.strip_prefix("tuple") {
+        sink.push_bytes(suffix.as_bytes());
+    }
+    true
+}
+
+fn event_selector_zero_alloc(event: &Event) -> B256 {
+    let mut sink = SigSink::new();
+    sink.push_bytes(event.name.as_bytes());
+    sink.push_bytes(b"(");
+    for (idx, input) in event.inputs.iter().enumerate() {
+        if idx > 0 {
+            sink.push_bytes(b",");
+        }
+        if !feed_selector_type_raw(&mut sink, input.ty.as_str(), &input.components, 0) {
+            return event.selector();
+        }
+    }
+    sink.push_bytes(b")");
+    sink.finalize()
+}
+
 fn rule_event_topic(event: &Event) -> (B256, bool) {
     if is_erc20_transfer_event(event) && event.name == "Transfer" {
         return (TRANSFER_TOPIC, true);
     }
-    let topic = event.selector();
+    let topic = event_selector_zero_alloc(event);
     let is_transfer = topic == TRANSFER_TOPIC && is_erc20_transfer_event(event);
     (topic, is_transfer)
 }
 
-fn log_matches_rule_emitter_and_topic(
-    logs: &[DecodableLog],
-    rule: &YieldRule,
-    topic: B256,
-) -> bool {
-    logs.iter().any(|log| {
-        log.topics.first().copied() == Some(topic) && rule.emitters.contains_key(&log.address)
-    })
+fn build_active_yield_lookup(
+    rules: &ReceiptRules,
+    log_filter: &LogFilter,
+    active: &[CompiledYieldRule<'_>],
+) -> ActiveYieldLookup {
+    if active.len() <= 4 {
+        return ActiveYieldLookup::Inline;
+    }
+
+    let mut bloom = SmallTopicBloom::new();
+    let mut entries: Vec<(B256, usize)> = Vec::with_capacity(active.len());
+    for (active_idx, compiled) in active.iter().enumerate() {
+        bloom.insert(compiled.topic);
+        entries.push((compiled.topic, active_idx));
+    }
+    entries.sort_unstable_by_key(|&(topic, active_idx)| (topic, active_idx));
+
+    // Check if any topic is shared by > 4 candidate rules AND expanding `(emitter, topic)`
+    // stays bounded; otherwise sorted binary-search by `topic` is O(log C) with a single Vec.
+    let mut max_topic_group: usize = 0;
+    let mut cur_group: usize = 0;
+    let mut prev_topic: Option<B256> = None;
+    for &(topic, _) in &entries {
+        if prev_topic == Some(topic) {
+            cur_group = cur_group.saturating_add(1);
+        } else {
+            prev_topic = Some(topic);
+            cur_group = 1;
+        }
+        if cur_group > max_topic_group {
+            max_topic_group = cur_group;
+        }
+    }
+
+    let projected_pairs: usize = if max_topic_group > 4 {
+        active
+            .iter()
+            .filter_map(|c| rules.yields.get(c.rule_idx))
+            .fold(0usize, |acc, r| {
+                acc.saturating_add(log_filter.max_matching_emitters_estimate(&r.emitters))
+            })
+    } else {
+        usize::MAX
+    };
+
+    let pair_cap = active.len().saturating_mul(16).max(512);
+    if max_topic_group <= 4 || projected_pairs > pair_cap {
+        return ActiveYieldLookup::SortedByTopic { bloom, entries };
+    }
+
+    let mut by_emitter_topic: HashMap<(Address, B256), SmallVec<[usize; 2]>> =
+        HashMap::with_capacity(projected_pairs.min(active.len().saturating_mul(2)));
+    for (active_idx, compiled) in active.iter().enumerate() {
+        if let Some(rule) = rules.yields.get(compiled.rule_idx) {
+            log_filter.for_each_matching_emitter_topic(&rule.emitters, compiled.topic, |emitter| {
+                by_emitter_topic
+                    .entry((emitter, compiled.topic))
+                    .or_default()
+                    .push(active_idx);
+            });
+        }
+    }
+    ActiveYieldLookup::Indexed {
+        bloom,
+        by_emitter_topic,
+    }
 }
 
 fn compile_active_yield_rules<'a>(
@@ -611,15 +1021,15 @@ fn compile_active_yield_rules<'a>(
         });
     }
 
-    let log_addrs = LogAddressSet::from_logs(logs);
+    let log_filter = LogFilter::from_logs(logs);
     let mut active: SmallVec<[CompiledYieldRule<'a>; 4]> = SmallVec::new();
 
     for (rule_idx, rule) in rules.yields.iter().enumerate() {
-        if !rule.emitters.keys().any(|&addr| log_addrs.contains(addr)) {
+        if !log_filter.matches_any_emitter(&rule.emitters) {
             continue;
         }
         let (topic, is_erc20_transfer) = rule_event_topic(&rule.event);
-        if !log_matches_rule_emitter_and_topic(logs, rule, topic) {
+        if !log_filter.might_match_emitter_topic(&rule.emitters, topic) {
             continue;
         }
         let expected_from =
@@ -630,46 +1040,17 @@ fn compile_active_yield_rules<'a>(
                     AbiValue::Address(addr) => Some(*addr),
                     _ => None,
                 });
-        let (event_spec, needed_data) = if is_erc20_transfer {
-            (None, NeededDataMask::default())
-        } else {
-            let compiled = compile_event_spec(&rule.event);
-            let mask = compiled.as_ref().map_or_else(
-                |_| NeededDataMask::default(),
-                |spec| rule_needed_data_mask(rule, spec, YieldEventKind::General),
-            );
-            (Some(compiled), mask)
-        };
         active.push(CompiledYieldRule {
             rule_idx,
             topic,
-            event_spec,
-            needed_data,
+            event_spec: None,
+            needed_data: NeededDataMask::default(),
             is_erc20_transfer,
             expected_from,
         });
     }
 
-    let lookup = if active.len() <= 4 {
-        ActiveYieldLookup::Inline
-    } else {
-        let mut by_emitter_topic: HashMap<(Address, B256), SmallVec<[usize; 2]>> =
-            HashMap::with_capacity(active.len());
-        for (active_idx, compiled) in active.iter().enumerate() {
-            if let Some(rule) = rules.yields.get(compiled.rule_idx) {
-                for &emitter in rule.emitters.keys() {
-                    if log_addrs.contains(emitter) {
-                        by_emitter_topic
-                            .entry((emitter, compiled.topic))
-                            .or_default()
-                            .push(active_idx);
-                    }
-                }
-            }
-        }
-        ActiveYieldLookup::Indexed(by_emitter_topic)
-    };
-
+    let lookup = build_active_yield_lookup(rules, &log_filter, &active);
     Ok(CompiledYieldSet { active, lookup })
 }
 
@@ -727,8 +1108,35 @@ fn decode_yields(
                 }
                 inline_candidates.as_slice()
             }
-            ActiveYieldLookup::Indexed(map) => {
-                let Some(found) = map.get(&(log.address, topic0)) else {
+            ActiveYieldLookup::SortedByTopic { bloom, entries } => {
+                if !bloom.might_contain(topic0) {
+                    continue;
+                }
+                inline_candidates.clear();
+                let start = entries.partition_point(|&(t, _)| t < topic0);
+                for &(t, active_idx) in entries.get(start..).unwrap_or(&[]) {
+                    if t != topic0 {
+                        break;
+                    }
+                    if let Some(compiled) = yield_set.active.get(active_idx)
+                        && rules
+                            .yields
+                            .get(compiled.rule_idx)
+                            .is_some_and(|r| r.emitters.contains_key(&log.address))
+                    {
+                        inline_candidates.push(active_idx);
+                    }
+                }
+                inline_candidates.as_slice()
+            }
+            ActiveYieldLookup::Indexed {
+                bloom,
+                by_emitter_topic,
+            } => {
+                if !bloom.might_contain(topic0) {
+                    continue;
+                }
+                let Some(found) = by_emitter_topic.get(&(log.address, topic0)) else {
                     continue;
                 };
                 found.as_slice()
@@ -3106,5 +3514,300 @@ mod tests {
             }
             prev_token = Some(entry.token);
         }
+    }
+
+    #[test]
+    fn event_selector_zero_alloc_matches_alloy_across_types_tuples_and_long_stream_spill() {
+        let signatures = [
+            "event Transfer(address indexed from, address indexed to, uint256 value)",
+            "event AliasCheck(uint a, int b, uint[] c, int[2] d, bytes32 e, string f)",
+            "event NestedTuple((address,(uint,int[]),bytes32)[2] items, (uint256,address)[] pairs)",
+            "event VeryLongEventNameForStreamingSigSinkSpillPastTwoHundredFiftySixBytes(address p0, uint256 p1, bytes32 p2, address p3, uint256 p4, bytes32 p5, address p6, uint256 p7, bytes32 p8, address p9, uint256 p10, bytes32 p11, address p12, uint256 p13, bytes32 p14, (address,uint256,bytes32)[] p15, (address,uint256,bytes32)[4] p16)",
+        ];
+        for sig in signatures {
+            let ev = Event::parse(sig).expect("valid solidity event");
+            assert_eq!(
+                event_selector_zero_alloc(&ev),
+                ev.selector(),
+                "zero-alloc selector must match alloy Event::selector for {sig}"
+            );
+        }
+
+        // Raw/unparsed `EventParam` types (fixed/ufixed, uncanonicalized uint/int, empty tuple)
+        // must match `alloy_json_abi::Event::selector()` bit-for-bit.
+        for raw_ty in [
+            "ufixed128x18",
+            "fixed128x18",
+            "fixed",
+            "ufixed",
+            "uint",
+            "int",
+            "tuple",
+            "tuple[]",
+        ] {
+            let raw_ev = Event {
+                name: String::from("RawParamParity"),
+                inputs: vec![EventParam {
+                    name: String::from("val"),
+                    ty: String::from(raw_ty),
+                    indexed: false,
+                    components: Vec::new(),
+                    internal_type: None,
+                }],
+                anonymous: false,
+            };
+            assert_eq!(
+                event_selector_zero_alloc(&raw_ev),
+                raw_ev.selector(),
+                "raw_ty={raw_ty}"
+            );
+        }
+
+        // Additional ABI parity cases: nested tuples, empty tuple `()`, dynamic/fixed arrays,
+        // `bytes`/`string`, deep recursion (`>= MAX_ABI_DEPTH`), and anonymous event struct.
+        let extra_sigs = [
+            "event DeepNested(((uint256,address[]),bytes32[3]) payload, uint256[2][] matrix, uint[3][] aliased, int[][4] signed_grid, bytes raw, string label, bool ok)",
+            "event EmptyTupleCheck(() empty_one, ()[] empty_arr)",
+        ];
+        for sig in extra_sigs {
+            let ev = Event::parse(sig).expect("valid solidity event");
+            assert_eq!(event_selector_zero_alloc(&ev), ev.selector(), "sig={sig}");
+        }
+
+        // Depth >= MAX_ABI_DEPTH (18 nested tuples) exercises exact fallback to `Event::selector()`.
+        let mut nested = Param {
+            name: String::from("leaf"),
+            ty: String::from("uint"),
+            components: Vec::new(),
+            internal_type: None,
+        };
+        for _ in 0..18 {
+            nested = Param {
+                name: String::from("wrap"),
+                ty: String::from("tuple"),
+                components: vec![nested],
+                internal_type: None,
+            };
+        }
+        let deep_ev = Event {
+            name: String::from("DeepDepthFallback"),
+            inputs: vec![EventParam {
+                name: String::from("root"),
+                ty: String::from("tuple"),
+                indexed: false,
+                components: vec![nested],
+                internal_type: None,
+            }],
+            anonymous: true,
+        };
+        assert_eq!(event_selector_zero_alloc(&deep_ev), deep_ev.selector());
+    }
+
+    #[test]
+    fn receipt_decode_lazy_invalid_spec_error_parity_and_forced_bloom_false_positive() {
+        let valid_ev = Event::parse(
+            "event ValidClaim(address indexed user, address indexed token, uint256 amount)",
+        )
+        .expect("valid event");
+        let valid_topic = valid_ev.selector();
+
+        // Rule with an invalid/unsupported ABI type (`bogus_custom_type`): baseline only surfaces
+        // `EventDecodeFailed` when a log actually matches `(emitter, topic0)`.
+        let invalid_ev = Event {
+            name: String::from("BrokenYield"),
+            inputs: vec![EventParam {
+                name: String::from("bad"),
+                ty: String::from("bogus_custom_type"),
+                indexed: false,
+                components: Vec::new(),
+                internal_type: None,
+            }],
+            anonymous: false,
+        };
+        let invalid_topic = invalid_ev.selector();
+
+        // Construct a noise topic sharing the EXACT 6 leading bytes of `invalid_topic` so
+        // `TopicBloom::might_contain(invalid_topic)` is guaranteed `true` (forced Bloom FP!).
+        let mut colliding_bytes = invalid_topic.0;
+        if let Some(last) = colliding_bytes.last_mut() {
+            *last ^= 0xFF;
+        }
+        let colliding_topic = B256::from(colliding_bytes);
+        assert_ne!(colliding_topic, invalid_topic);
+
+        let rules = ReceiptRules {
+            binds: None,
+            yields: vec![
+                YieldRule {
+                    source: ResourceAddress::new("broken", None).expect("valid"),
+                    policy: None,
+                    emitters: BTreeMap::from([(GAUGE, GAUGE)]),
+                    event: invalid_ev,
+                    filter: Vec::new(),
+                    asset_field: None,
+                    amount_field: String::from("bad"),
+                    native_alias: None,
+                    program_assets: BTreeMap::new(),
+                },
+                YieldRule {
+                    source: ResourceAddress::new("good", None).expect("valid"),
+                    policy: None,
+                    emitters: BTreeMap::from([(GAUGE, GAUGE)]),
+                    event: valid_ev,
+                    filter: vec![(String::from("user"), AbiValue::Address(HOLDER))],
+                    asset_field: Some(String::from("token")),
+                    amount_field: String::from("amount"),
+                    native_alias: None,
+                    program_assets: BTreeMap::new(),
+                },
+            ],
+            outputs: Vec::new(),
+        };
+
+        // > 16 logs triggers `LogFilter::Large` + forced Bloom FP on `invalid_topic`; because no
+        // log actually has `invalid_topic`, decode MUST succeed (exact baseline parity!).
+        let mut logs = vec![
+            DecodableLog {
+                address: GAUGE,
+                topics: vec![valid_topic, addr_topic(HOLDER), addr_topic(REWARD_TOKEN)],
+                data: Bytes::copy_from_slice(&U256::from(777_u64).to_be_bytes::<32>()),
+                log_index: 5,
+                removed: false,
+            },
+            DecodableLog {
+                address: GAUGE,
+                topics: vec![colliding_topic],
+                data: Bytes::new(),
+                log_index: 6,
+                removed: false,
+            },
+        ];
+        for i in 0_u32..20 {
+            logs.push(DecodableLog {
+                address: POOL_A,
+                topics: vec![B256::repeat_byte(u8::try_from(i).unwrap_or(0))],
+                data: Bytes::new(),
+                log_index: 20_u32.saturating_add(i),
+                removed: false,
+            });
+        }
+        let ok_decoded = decode_logs(Chain::Base, &rules, &logs, HOLDER, &BTreeSet::new())
+            .expect("unmatched invalid EventSpec with forced Bloom FP must not error");
+        assert_eq!(ok_decoded.proceeds.len(), 1);
+        assert_eq!(
+            ok_decoded.proceeds.first().map(|p| p.amount),
+            Some(U256::from(777_u64))
+        );
+
+        // Now add a log that ACTUALLY matches `(GAUGE, invalid_topic)`: MUST fail with exact
+        // `DecodeError::EventDecodeFailed` on that log index.
+        logs.push(DecodableLog {
+            address: GAUGE,
+            topics: vec![invalid_topic],
+            data: Bytes::copy_from_slice(&[0_u8; 32]),
+            log_index: 99,
+            removed: false,
+        });
+        let err = decode_logs(Chain::Base, &rules, &logs, HOLDER, &BTreeSet::new())
+            .expect_err("matched invalid EventSpec must return EventDecodeFailed");
+        assert!(matches!(
+            err,
+            DecodeError::EventDecodeFailed {
+                ref event,
+                log_index: 99,
+                ..
+            } if event == "BrokenYield"
+        ));
+    }
+
+    #[test]
+    fn receipt_decode_large_bloom_sorted_by_topic_and_wide_emitter_parity() {
+        let mut yields = Vec::new();
+        let mut logs = Vec::new();
+
+        // 6 distinct active custom events -> triggers `ActiveYieldLookup::SortedByTopic`
+        // (active.len() == 6 > 4, max_topic_group == 1 <= 4) plus 20 inactive rules and
+        // > 16 logs so `LogFilter::Large` (with `LogAddressSet` + `TopicBloom`) is exercised.
+        for idx in 0_u8..6 {
+            let ev = Event::parse(&format!(
+                "event DistinctYield{idx}(address indexed user, address indexed token, uint256 amount)"
+            ))
+            .expect("valid event");
+            let topic = ev.selector();
+            let emitter = Address::repeat_byte(0x40_u8.saturating_add(idx));
+            let mut emitters = BTreeMap::new();
+            emitters.insert(emitter, emitter);
+            for extra in 0_u8..24 {
+                let decoy = Address::repeat_byte(0x80_u8.saturating_add(extra));
+                emitters.insert(decoy, decoy);
+            }
+            yields.push(YieldRule {
+                source: ResourceAddress::new("dist", Some(&format!("d{idx}"))).expect("valid"),
+                policy: None,
+                emitters,
+                event: ev,
+                filter: vec![(String::from("user"), AbiValue::Address(HOLDER))],
+                asset_field: Some(String::from("token")),
+                amount_field: String::from("amount"),
+                native_alias: None,
+                program_assets: BTreeMap::new(),
+            });
+            logs.push(DecodableLog {
+                address: emitter,
+                topics: vec![topic, addr_topic(HOLDER), addr_topic(REWARD_TOKEN)],
+                data: Bytes::copy_from_slice(
+                    &U256::from(100_u64.saturating_add(u64::from(idx))).to_be_bytes::<32>(),
+                ),
+                log_index: u32::from(idx),
+                removed: false,
+            });
+        }
+        for inactive in 0_u8..20 {
+            let ev = Event::parse(&format!(
+                "event InactiveYield{inactive}(address indexed user, uint256 amount)"
+            ))
+            .expect("valid event");
+            yields.push(YieldRule {
+                source: ResourceAddress::new("inact", Some(&format!("i{inactive}")))
+                    .expect("valid"),
+                policy: None,
+                emitters: BTreeMap::from([(
+                    Address::repeat_byte(0x40),
+                    Address::repeat_byte(0x40),
+                )]),
+                event: ev,
+                filter: vec![(String::from("user"), AbiValue::Address(HOLDER))],
+                asset_field: None,
+                amount_field: String::from("amount"),
+                native_alias: None,
+                program_assets: BTreeMap::new(),
+            });
+        }
+
+        let rules = ReceiptRules {
+            binds: None,
+            yields,
+            outputs: Vec::new(),
+        };
+        let inline_decoded =
+            decode_logs(Chain::Base, &rules, &logs, HOLDER, &BTreeSet::new()).expect("inline");
+        assert_eq!(inline_decoded.proceeds.len(), 6);
+
+        // Append 24 noise logs with unique emitters & topics so `LogFilter::Large` + `HashSet` spill fire.
+        for noise in 0_u8..24 {
+            logs.push(DecodableLog {
+                address: Address::repeat_byte(0xa0_u8.saturating_add(noise)),
+                topics: vec![B256::repeat_byte(0xe0_u8.saturating_add(noise))],
+                data: Bytes::new(),
+                log_index: 100_u32.saturating_add(u32::from(noise)),
+                removed: false,
+            });
+        }
+        let large_decoded =
+            decode_logs(Chain::Base, &rules, &logs, HOLDER, &BTreeSet::new()).expect("large");
+        assert_eq!(
+            large_decoded, inline_decoded,
+            "Large LogFilter + SortedByTopic must match Inline decode byte-for-byte"
+        );
     }
 }

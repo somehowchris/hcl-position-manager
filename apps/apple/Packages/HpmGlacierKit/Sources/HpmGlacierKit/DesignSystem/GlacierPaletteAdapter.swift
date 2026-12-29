@@ -28,20 +28,35 @@ public struct GlacierTheme: Sendable, Equatable {
         self.reduceTransparency = reduceTransparency
     }
 
+    /// Precomputed 16-slot lookup table covering every `(colorScheme, contrast, cvd, reduceTransparency)`
+    /// combination, indexed by `(dark << 3) | (hc << 2) | (cvd << 1) | rt`.
+    /// Immutable `Sendable` storage requires zero locks and eliminates 95 boxed `Color` allocations per root evaluation.
+    private static let resolvedThemes: [GlacierTheme] = (0..<16).map { index in
+        let isDark = (index & 0b1000) != 0
+        let isHighContrast = (index & 0b0100) != 0
+        let isCvdPlus = (index & 0b0010) != 0
+        let reduceTransparency = (index & 0b0001) != 0
+        let palette = GlacierPalette.resolve(
+            appearance: isDark ? .dark : .light,
+            isIncreasedContrast: isHighContrast,
+            isCvdPlus: isCvdPlus,
+            reduceTransparency: reduceTransparency
+        )
+        return GlacierTheme(palette: palette, reduceTransparency: reduceTransparency)
+    }
+
     public static func resolve(
         colorScheme: ColorScheme,
         contrast: GlacierContrastMode = .standard,
         cvd: GlacierCvdMode = .off,
         reduceTransparency: Bool = false
     ) -> GlacierTheme {
-        let appearance: GlacierAppearance = (colorScheme == .dark) ? .dark : .light
-        let palette = GlacierPalette.resolve(
-            appearance: appearance,
-            isIncreasedContrast: contrast == .more,
-            isCvdPlus: cvd == .plus,
-            reduceTransparency: reduceTransparency
-        )
-        return GlacierTheme(palette: palette, reduceTransparency: reduceTransparency)
+        let index =
+            ((colorScheme == .dark ? 1 : 0) << 3)
+            | ((contrast == .more ? 1 : 0) << 2)
+            | ((cvd == .plus ? 1 : 0) << 1)
+            | (reduceTransparency ? 1 : 0)
+        return resolvedThemes[index]
     }
 
     public var isCvdPlus: Bool { palette.isCvdPlus }

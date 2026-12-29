@@ -24,7 +24,7 @@ use futures_util::{SinkExt as _, StreamExt as _, stream};
 use hpm_domain::DiagCode;
 use hpm_hcl::{CompileMode, compile_str};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant as TokioInstant, Interval, MissedTickBehavior};
 use utoipa::{IntoParams, ToSchema};
 
@@ -32,7 +32,10 @@ use crate::dto::CompileResponse;
 use crate::error::{ApiError, ProblemDetailsDto};
 use crate::events::{ReplayResult, StreamEventEnvelope, heartbeat_event, resync_required_event};
 use crate::handlers::extract_trace_id;
-use crate::state::ApiState;
+use crate::state::{
+    ApiState, CachedCompileArtifact, MAX_COMPILE_CACHE_ENTRY_BYTES, MietteRenderMode,
+    outcome_has_live_file_dependencies,
+};
 use crate::telemetry::{AuthenticatedSession, TraceContext, now_unix_ms};
 
 const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
@@ -125,6 +128,7 @@ struct SseStreamState {
     query: EventsQuery,
     pending: VecDeque<Bytes>,
     live_rx: broadcast::Receiver<Arc<StreamEventEnvelope>>,
+    shutdown: Option<watch::Sender<()>>,
     heartbeat: Interval,
     activity: HeartbeatActivity,
     last_sent_seq: u64,
@@ -163,6 +167,10 @@ impl SseStreamState {
         // Synchronous `try_recv` fast path: lets Hyper pull burst-queued `Bytes` chunks into its
         // vectored write buffer without async `select!` or boxed future overhead.
         loop {
+            // Drain the finite replay above, but don't let a busy live feed delay shutdown.
+            if self.shutdown.as_ref().is_some_and(watch::Sender::is_closed) {
+                return None;
+            }
             match self.live_rx.try_recv() {
                 Ok(ev) => {
                     if ev.seq <= self.last_sent_seq
@@ -194,6 +202,12 @@ impl SseStreamState {
         loop {
             tokio::select! {
                 biased;
+                () = async {
+                    match &self.shutdown {
+                        Some(signal) => signal.closed().await,
+                        None => std::future::pending().await,
+                    }
+                } => return None,
                 recv = self.live_rx.recv() => {
                     match recv {
                         Ok(ev) => {
@@ -251,10 +265,20 @@ impl SseStreamState {
     )
 )]
 pub async fn get_events_sse(
-    State(state): State<ApiState>,
+    state: State<ApiState>,
     session_ext: Option<Extension<AuthenticatedSession>>,
     headers: HeaderMap,
+    query: Query<EventsQuery>,
+) -> Response {
+    events_response(state, session_ext, &headers, query, None)
+}
+
+pub(crate) fn events_response(
+    State(state): State<ApiState>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
+    headers: &HeaderMap,
     Query(query): Query<EventsQuery>,
+    shutdown: Option<watch::Sender<()>>,
 ) -> Response {
     let session_key =
         session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
@@ -332,6 +356,7 @@ pub async fn get_events_sse(
         query,
         pending,
         live_rx,
+        shutdown,
         heartbeat,
         activity: HeartbeatActivity::Idle,
         last_sent_seq,
@@ -550,6 +575,94 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
     }
 }
 
+async fn handle_ws_check_hcl(
+    state: &ApiState,
+    session_key: &str,
+    path: Option<String>,
+    source: String,
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) -> Result<(), ()> {
+    let path_str = path.as_deref().unwrap_or("editor.hcl");
+    let empty_bindings = std::collections::BTreeMap::new();
+    let cache_key =
+        (!state.compile_may_read_live_files(source.as_str(), &empty_bindings, CompileMode::Check))
+            .then(|| {
+                state.compile_cache_key(
+                    session_key,
+                    path_str,
+                    source.as_str(),
+                    &empty_bindings,
+                    CompileMode::Check,
+                )
+            });
+    if let Some(ref key) = cache_key
+        && let Some(cached) = state.get_cached_compile(key)
+    {
+        let frame = cached.check_result.clone().ok_or(())?;
+        return sender.send(Message::Text(frame)).await.map_err(|_| ());
+    }
+    let Some(permit) = state.acquire_cpu_permit().await else {
+        return send_ws_json(
+            sender,
+            &WsServerMessageRef::Error {
+                code: "HPM-E8001",
+                message: "API CPU work queue unavailable",
+            },
+        )
+        .await;
+    };
+    let worker_state = state.share();
+    let Ok(frame) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let p = path.as_deref().unwrap_or("editor.hcl");
+        let opts = worker_state.base_compile_options(CompileMode::Check);
+        let outcome = compile_str(
+            p,
+            source.as_str(),
+            Some(worker_state.runtime().registry()),
+            opts,
+        );
+        let live_file_dep = outcome_has_live_file_dependencies(
+            &outcome,
+            source.as_str(),
+            opts.contracts_dir.as_deref(),
+        );
+        let Some(key) =
+            cache_key.filter(|_| !live_file_dep && source.len() <= MAX_COMPILE_CACHE_ENTRY_BYTES)
+        else {
+            let result = CompileResponse::from_outcome(&outcome, source.as_str(), None);
+            return serde_json::to_string(&WsServerMessageRef::CheckResult { result: &result })
+                .ok()
+                .map(Into::into);
+        };
+        let artifact = Arc::new(CachedCompileArtifact::from_outcome(
+            outcome,
+            p,
+            source.as_str(),
+            0,
+            MietteRenderMode::Disabled,
+        ));
+        let frame = artifact.check_result.clone();
+        let _ = worker_state.insert_cached_compile(key, artifact);
+        frame
+    })
+    .await
+    else {
+        return send_ws_json(
+            sender,
+            &WsServerMessageRef::Error {
+                code: "HPM-E8001",
+                message: "live HCL check worker failed",
+            },
+        )
+        .await;
+    };
+    sender
+        .send(Message::Text(frame.ok_or(())?))
+        .await
+        .map_err(|_| ())
+}
+
 async fn handle_ws_command(
     state: &ApiState,
     session_key: &str,
@@ -568,55 +681,14 @@ async fn handle_ws_command(
             .await
         }
         Ok(WsClientCommand::CheckHcl { path, source }) => {
-            let Some(permit) = state.acquire_cpu_permit().await else {
-                return send_ws_json(
-                    sender,
-                    &WsServerMessageRef::Error {
-                        code: "HPM-E8001",
-                        message: "API CPU work queue unavailable",
-                    },
-                )
-                .await;
-            };
-            let worker_state = state.share();
-            let Ok(compiled) = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let opts = worker_state.base_compile_options(CompileMode::Check);
-                let outcome = compile_str(
-                    path.as_deref().unwrap_or("editor.hcl"),
-                    source.as_str(),
-                    Some(worker_state.runtime().registry()),
-                    opts,
-                );
-                CompileResponse::from_outcome(&outcome, source.as_str(), None)
-            })
-            .await
-            else {
-                return send_ws_json(
-                    sender,
-                    &WsServerMessageRef::Error {
-                        code: "HPM-E8001",
-                        message: "live HCL check worker failed",
-                    },
-                )
-                .await;
-            };
-            send_ws_json(
-                sender,
-                &WsServerMessageRef::CheckResult { result: &compiled },
-            )
-            .await
+            handle_ws_check_hcl(state, session_key, path, source, sender).await
         }
         Ok(WsClientCommand::Replay { since_seq }) => {
-            match state
+            let events = match state
                 .events()
                 .replay_since_for_session(since_seq, session_key)
             {
-                ReplayResult::Events(events) => {
-                    for ev in &events {
-                        send_ws_event(sender, ev.as_ref()).await?;
-                    }
-                }
+                ReplayResult::Events(events) => events,
                 ReplayResult::ResyncRequired {
                     oldest_available_seq,
                     tail,
@@ -626,13 +698,16 @@ async fn handle_ws_command(
                         oldest_available_seq,
                         now_unix_ms(),
                     );
-                    send_ws_event(sender, &resync).await?;
-                    for ev in &tail {
-                        send_ws_event(sender, ev.as_ref()).await?;
-                    }
+                    feed_ws_event(sender, &resync).await?;
+                    tail
                 }
+            };
+            // Keep one message per event. Each feed awaits sink readiness, so large
+            // replays drain through the socket's write buffer under backpressure.
+            for ev in &events {
+                feed_ws_event(sender, ev).await?;
             }
-            Ok(())
+            sender.flush().await.map_err(|_| ())
         }
         Err(err) => {
             let message = format!("invalid WebSocket command JSON: {err}");
@@ -652,9 +727,17 @@ async fn send_ws_event(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     ev: &StreamEventEnvelope,
 ) -> Result<(), ()> {
+    feed_ws_event(sender, ev).await?;
+    sender.flush().await.map_err(|_| ())
+}
+
+async fn feed_ws_event(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ev: &StreamEventEnvelope,
+) -> Result<(), ()> {
     let text = encode_ws_event_frame(ev).map_err(|_| ())?;
     sender
-        .send(Message::Text(text.into()))
+        .feed(Message::Text(text.into()))
         .await
         .map_err(|_| ())
 }
@@ -668,6 +751,41 @@ async fn send_ws_json(
         .send(Message::Text(text.into()))
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn late_sse_subscription_drains_only_the_buffered_replay() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let runtime = hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc())
+        .expect("runtime config");
+    let state = ApiState::from_workspace(&root, crate::ApiConfig::default(), runtime)
+        .expect("load workspace");
+    let publish = || state.publish_event("progress", None, None, serde_json::json!({}));
+    let _ = publish();
+    let _ = publish();
+
+    // Shutdown can win before an accepted request has even created its body.
+    let (signal, stop) = watch::channel(());
+    drop(stop);
+    let response = events_response(
+        State(state.share()),
+        None,
+        &HeaderMap::new(),
+        Query(EventsQuery {
+            last_event_id: Some(0),
+            max_events: Some(3),
+            ..EventsQuery::default()
+        }),
+        Some(signal),
+    );
+    let _ = publish(); // Already in try_recv when the body is first polled.
+    let mut frames = response.into_body().into_data_stream();
+    for id in [1, 2] {
+        let frame = frames.next().await.expect("replay frame").expect("SSE");
+        assert!(frame.starts_with(format!("id: {id}\n").as_bytes()));
+    }
+    assert!(frames.next().await.is_none());
 }
 
 #[cfg(test)]
@@ -753,5 +871,245 @@ mod ws_wire_tests {
             .ok(),
             "Error ref must match owned"
         );
+    }
+
+    async fn write_masked_ws_frame(stream: &mut tokio::net::TcpStream, payload: &str) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let bytes = payload.as_bytes();
+        let mask_key: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+        let mut frame = Vec::with_capacity(bytes.len().saturating_add(14));
+        frame.push(0x81);
+        if bytes.len() < 126 {
+            let len_u8 = u8::try_from(bytes.len()).expect("len < 126");
+            frame.push(0x80 | len_u8);
+        } else {
+            frame.push(0x80 | 0x7e);
+            let len_u16 = u16::try_from(bytes.len()).expect("len < 65536");
+            frame.extend_from_slice(&len_u16.to_be_bytes());
+        }
+        frame.extend_from_slice(&mask_key);
+        for (idx, &b) in bytes.iter().enumerate() {
+            let mask = mask_key.get(idx % 4).copied().unwrap_or(0);
+            frame.push(b ^ mask);
+        }
+        stream.write_all(&frame).await.expect("write ws frame");
+    }
+
+    async fn read_ws_frame(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).await.expect("read ws head");
+        let len_byte = head.get(1).copied().unwrap_or(0) & 0x7f;
+        let payload_len: usize = match len_byte {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.expect("read ext16");
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await.expect("read ext64");
+                usize::try_from(u64::from_be_bytes(ext)).expect("usize")
+            }
+            n => usize::from(n),
+        };
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await.expect("read payload");
+        String::from_utf8(payload).expect("utf8 ws frame")
+    }
+
+    async fn connect_ws_client(
+        addr: std::net::SocketAddr,
+        session_header: &str,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect ws");
+        let req = format!(
+            "GET /v1/ws HTTP/1.1\r\nHost: {addr}\r\nX-HPM-Session: {session_header}\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write upgrade");
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.expect("read hdr");
+            resp.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols"
+        );
+        let _hello = read_ws_frame(&mut stream).await;
+        stream
+    }
+
+    fn ws_cache_fixture(token: &str) -> (crate::ApiState, String) {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let cfg = crate::ApiConfig {
+            session_auth_mode: crate::SessionAuthMode::Required,
+            session_token: String::from(token),
+            ..crate::ApiConfig::default()
+        };
+        let rt_cfg =
+            hpm_runtime::RuntimeConfig::strict_defaults(crate::default_base_usdc()).expect("rt");
+        let state = crate::ApiState::from_workspace(&root, cfg, rt_cfg).expect("ApiState");
+        let source =
+            std::fs::read_to_string(root.join("examples/06-base-weth-concrete-revm-call.hcl"))
+                .expect("read ex06");
+        (state, source)
+    }
+
+    #[tokio::test]
+    async fn ws_check_hcl_shares_session_compile_cache_with_http_and_isolates_sessions() {
+        let token = "unit-ws-cache-token-0123456789abcdef0123456789abcdef";
+        let (state, source) = ws_cache_fixture(token);
+        let (addr, shutdown_tx) = crate::spawn_ephemeral_server(state.share())
+            .await
+            .expect("spawn ephemeral server");
+        let session_a = format!("{token}:aaaa1111bbbb2222");
+        let session_b = format!("{token}:cccc3333dddd4444");
+
+        // 1. Session A WS check_hcl cold miss vs warm hit produce byte-exact identical frames.
+        let mut ws_a = connect_ws_client(addr, &session_a).await;
+        let cmd = serde_json::json!({
+            "op": "check_hcl",
+            "path": "06.hcl",
+            "source": source,
+        })
+        .to_string();
+        write_masked_ws_frame(&mut ws_a, &cmd).await;
+        let frame_cold = read_ws_frame(&mut ws_a).await;
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        write_masked_ws_frame(&mut ws_a, &cmd).await;
+        let frame_warm = read_ws_frame(&mut ws_a).await;
+        assert_eq!(frame_cold, frame_warm);
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        // 2. HTTP POST /v1/compile under the same session_a + path reuses the WS cache entry
+        //    (entry count stays 1!).
+        let client = reqwest::Client::new();
+        let http_resp = client
+            .post(format!("http://{addr}/v1/compile"))
+            .header(crate::SESSION_HEADER, &session_a)
+            .json(&serde_json::json!({
+                "path": "06.hcl",
+                "source": source,
+                "render_miette": false
+            }))
+            .send()
+            .await
+            .expect("http compile");
+        assert_eq!(http_resp.status(), reqwest::StatusCode::OK);
+        let body = http_resp.bytes().await.expect("compile body");
+        let result: super::CompileResponse = serde_json::from_slice(&body).expect("compile dto");
+        assert!(result.success);
+        assert_eq!(
+            body.as_ref(),
+            serde_json::to_vec(&result).expect("compile JSON")
+        );
+        let message = WsServerMessage::CheckResult {
+            result: Box::new(result),
+        };
+        assert_eq!(frame_cold, serde_json::to_string(&message).expect("frame"));
+        assert_eq!(state.compile_cache_stats().0, 1);
+
+        // 3. Session B WS check_hcl MUST NOT share session A's cache entry (count becomes 2)
+        //    and returns byte-exact identical frame.
+        let mut ws_b = connect_ws_client(addr, &session_b).await;
+        write_masked_ws_frame(&mut ws_b, &cmd).await;
+        let frame_b = read_ws_frame(&mut ws_b).await;
+        assert_eq!(frame_cold, frame_b);
+        assert_eq!(state.compile_cache_stats().0, 2);
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn ws_check_hcl_preserves_edit_order_and_reloads_errors_after_disconnect() {
+        let token = "unit-ws-edit-token-0123456789abcdef0123456789abcdef";
+        let (state, source) = ws_cache_fixture(token);
+        let (addr, shutdown_tx) = crate::spawn_ephemeral_server(state.share())
+            .await
+            .expect("server");
+        let mut ws = connect_ws_client(addr, token).await;
+        let command = |text: &str| {
+            serde_json::json!({
+                "op": "check_hcl", "path": "edit.hcl", "source": text,
+            })
+            .to_string()
+        };
+        let edited = format!("{source}\nposiiton \"café\" {{}}\n");
+        let bad = command(&edited);
+        let good = command(&source);
+        for cmd in [&bad, &good, &bad] {
+            write_masked_ws_frame(&mut ws, cmd).await;
+        }
+        let failure = read_ws_frame(&mut ws).await;
+        let fixed: serde_json::Value =
+            serde_json::from_str(&read_ws_frame(&mut ws).await).expect("fixed");
+        assert_eq!(
+            fixed.pointer("/result/success"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(read_ws_frame(&mut ws).await, failure);
+        assert_eq!(state.compile_cache_stats().0, 2);
+
+        // Rendering a report must leave the original check_result unchanged.
+        let client = reqwest::Client::new();
+        for render in [true, false] {
+            let body = client
+                .post(format!("http://{addr}/v1/compile"))
+                .header(crate::SESSION_HEADER, token)
+                .json(&serde_json::json!({
+                    "path": "edit.hcl", "source": edited, "render_miette": render
+                }))
+                .send()
+                .await
+                .expect("post")
+                .bytes()
+                .await
+                .expect("body");
+            let result: super::CompileResponse = serde_json::from_slice(&body).expect("errors");
+            assert!(!result.success && result.diagnostics.error_count > 0);
+            assert_eq!(result.rendered_diagnostics.is_some(), render);
+            if !render {
+                let message = WsServerMessage::CheckResult {
+                    result: Box::new(result),
+                };
+                assert_eq!(failure, serde_json::to_string(&message).expect("frame"));
+            }
+        }
+
+        write_masked_ws_frame(&mut ws, &bad).await;
+        drop(ws);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !state
+                .metrics()
+                .render_prometheus()
+                .contains("hpm_ws_active_clients 0\n")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disconnected client released");
+        let mut reloaded = connect_ws_client(addr, token).await;
+        write_masked_ws_frame(&mut reloaded, &bad).await;
+        assert_eq!(read_ws_frame(&mut reloaded).await, failure);
+        assert_eq!(state.compile_cache_stats().0, 2);
+        let _ = shutdown_tx.send(());
     }
 }

@@ -54,8 +54,126 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use alloy_primitives::{B256, b256};
 use sha2::{Digest as _, Sha256};
+
+/// Decodes one lowercase or uppercase ASCII hex digit at compile time.
+const fn const_hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b.saturating_sub(b'0'),
+        b'a'..=b'f' => b.saturating_sub(b'a').saturating_add(10),
+        b'A'..=b'F' => b.saturating_sub(b'A').saturating_add(10),
+        _ => 0,
+    }
+}
+
+const fn const_hex_byte(hi: u8, lo: u8) -> u8 {
+    (const_hex_nibble(hi) << 4) | const_hex_nibble(lo)
+}
+
+/// Decodes a 64-byte ASCII hex SHA-256 literal into `[u8; 32]` at compile time with zero
+/// `alloy-primitives` dependency so `cargo policy check-heldout` builds in the lean policy profile.
+const fn sha256_hex(hex: &[u8; 64]) -> [u8; 32] {
+    let [
+        h0,
+        l0,
+        h1,
+        l1,
+        h2,
+        l2,
+        h3,
+        l3,
+        h4,
+        l4,
+        h5,
+        l5,
+        h6,
+        l6,
+        h7,
+        l7,
+        h8,
+        l8,
+        h9,
+        l9,
+        h10,
+        l10,
+        h11,
+        l11,
+        h12,
+        l12,
+        h13,
+        l13,
+        h14,
+        l14,
+        h15,
+        l15,
+        h16,
+        l16,
+        h17,
+        l17,
+        h18,
+        l18,
+        h19,
+        l19,
+        h20,
+        l20,
+        h21,
+        l21,
+        h22,
+        l22,
+        h23,
+        l23,
+        h24,
+        l24,
+        h25,
+        l25,
+        h26,
+        l26,
+        h27,
+        l27,
+        h28,
+        l28,
+        h29,
+        l29,
+        h30,
+        l30,
+        h31,
+        l31,
+    ] = *hex;
+    [
+        const_hex_byte(h0, l0),
+        const_hex_byte(h1, l1),
+        const_hex_byte(h2, l2),
+        const_hex_byte(h3, l3),
+        const_hex_byte(h4, l4),
+        const_hex_byte(h5, l5),
+        const_hex_byte(h6, l6),
+        const_hex_byte(h7, l7),
+        const_hex_byte(h8, l8),
+        const_hex_byte(h9, l9),
+        const_hex_byte(h10, l10),
+        const_hex_byte(h11, l11),
+        const_hex_byte(h12, l12),
+        const_hex_byte(h13, l13),
+        const_hex_byte(h14, l14),
+        const_hex_byte(h15, l15),
+        const_hex_byte(h16, l16),
+        const_hex_byte(h17, l17),
+        const_hex_byte(h18, l18),
+        const_hex_byte(h19, l19),
+        const_hex_byte(h20, l20),
+        const_hex_byte(h21, l21),
+        const_hex_byte(h22, l22),
+        const_hex_byte(h23, l23),
+        const_hex_byte(h24, l24),
+        const_hex_byte(h25, l25),
+        const_hex_byte(h26, l26),
+        const_hex_byte(h27, l27),
+        const_hex_byte(h28, l28),
+        const_hex_byte(h29, l29),
+        const_hex_byte(h30, l30),
+        const_hex_byte(h31, l31),
+    ]
+}
 
 /// Hex digits in an EVM address.
 const ADDRESS_HEX_DIGITS: usize = 40;
@@ -69,22 +187,22 @@ pub(crate) struct HeldOut {
     /// Registry id from `STATE.md` §5 (safe to print; the address is not).
     pub(crate) id: &'static str,
     /// `sha256("0x" ‖ lowercase 40-hex address)`.
-    pub(crate) digest: B256,
+    pub(crate) digest: [u8; 32],
 }
 
 /// Digests of the held-out benchmark addresses registered in `STATE.md` §5.
 pub(crate) const HELD_OUT: [HeldOut; 3] = [
     HeldOut {
         id: "HO-01",
-        digest: b256!("e7bbaf2cde89947b1669262e834784f3571c434497cdf4046e96e0fd6c724887"),
+        digest: sha256_hex(b"e7bbaf2cde89947b1669262e834784f3571c434497cdf4046e96e0fd6c724887"),
     },
     HeldOut {
         id: "HO-02",
-        digest: b256!("312323003935d6dc2339a3ccd14816d8cdb55a26466d9c698adb0c776d38c12e"),
+        digest: sha256_hex(b"312323003935d6dc2339a3ccd14816d8cdb55a26466d9c698adb0c776d38c12e"),
     },
     HeldOut {
         id: "HO-03",
-        digest: b256!("07aefc70b3c07858eccbe5b1e0164f00aba4030dd58d35ea0d58b8dbaf55f596"),
+        digest: sha256_hex(b"07aefc70b3c07858eccbe5b1e0164f00aba4030dd58d35ea0d58b8dbaf55f596"),
     },
 ];
 
@@ -288,7 +406,7 @@ struct FileScanResult {
     violations: Vec<Violation>,
     /// BLAKE3 digest of the raw working-tree bytes when pre-hashed in the worker so Phase 3 can
     /// skip re-scanning staged blobs that match the worktree byte-for-byte.
-    worktree_hash: Option<blake3::Hash>,
+    worktree_hash: Option<[u8; 32]>,
 }
 
 /// Outcome of reading and scanning one tracked regular file in the working tree.
@@ -533,7 +651,7 @@ fn check_tree(
 
     let mut scan = Scan::default();
     let mut missing_indices: Vec<usize> = Vec::new();
-    let mut extra_checks: Vec<(usize, Option<blake3::Hash>)> = Vec::new();
+    let mut extra_checks: Vec<(usize, Option<[u8; 32]>)> = Vec::new();
     let mut needed_blob_oids: BTreeSet<&str> = BTreeSet::new();
 
     for (idx, item) in git_meta.tracked.iter().enumerate() {
@@ -745,7 +863,8 @@ fn scan_worktree_parallel(
                     || !normal_index.contains(path)
                     || (cr_presence == FileCrPresence::HasCr
                         && nul_presence == FileNulPresence::NoNul);
-                let worktree_hash = should_prehash.then(|| blake3::hash(&bytes));
+                let worktree_hash: Option<[u8; 32]> =
+                    should_prehash.then(|| Sha256::digest(&bytes).into());
                 // Strip NULs in place to avoid allocating a second multi-megabyte buffer for
                 // wide-encoded or binary assets.
                 if nul_presence == FileNulPresence::HasNul {
@@ -820,7 +939,7 @@ fn scan_worktree_parallel(
 fn scan_staged_differences(
     tracked: &[Tracked],
     missing_indices: &[usize],
-    extra_checks: &[(usize, Option<blake3::Hash>)],
+    extra_checks: &[(usize, Option<[u8; 32]>)],
     staged_blobs: &BTreeMap<String, Vec<u8>>,
     held_out: &[HeldOut],
     allowlist: &[Holder],
@@ -859,7 +978,10 @@ fn scan_staged_differences(
         };
         for oid in &item.blob_oids {
             if let Some(blob) = staged_blobs.get(oid.as_str())
-                && wt_hash.is_none_or(|hash| blake3::hash(blob) != hash)
+                && wt_hash.is_none_or(|hash| {
+                    let blob_hash: [u8; 32] = Sha256::digest(blob).into();
+                    blob_hash != hash
+                })
             {
                 diff_blobs.push((item.path.as_str(), blob.as_slice()));
             }
@@ -1380,16 +1502,20 @@ fn read_tracked(workspace_root: &Path, path: &str) -> Result<WorkTree, HeldoutEr
 }
 
 /// Every held-out address in `text`, in order, at most once per line and account: in a hex run, in
-/// hex pieces joined by separators ([`joined_sightings`]), and both again in the text with its
-/// character references and escapes of ASCII letters and digits decoded ([`unescaped`]). Decoding
-/// never yields a line break, so line numbers hold in the decoded text too.
+/// hex pieces joined by separators, and both again in the text with its character references and
+/// escapes of ASCII letters and digits decoded. Decoding never yields a line break, so line numbers
+/// hold in the decoded text too.
 pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
-    let mut found = run_sightings(text, held_out);
-    found.extend(joined_sightings(text, held_out));
-    if let Cow::Owned(decoded) = unescaped(text) {
-        found.extend(run_sightings(&decoded, held_out));
-        found.extend(joined_sightings(&decoded, held_out));
+    if held_out.is_empty() || text.len() < ADDRESS_HEX_DIGITS {
+        return Vec::new();
     }
+    let mut matcher = DigestMatcher::new(held_out);
+    let mut found = Vec::new();
+    let mut pieces = Pieces::default();
+
+    scan_unified(text, 1, &mut matcher, &mut pieces, &mut found);
+    scan_escaped_clusters(text, 1, &mut matcher, &mut pieces, &mut found);
+
     found.sort_unstable();
     found.dedup();
     found
@@ -1400,17 +1526,45 @@ pub(crate) fn sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
 /// tags of any length, comments and unrendered elements and every character reference is decoded,
 /// and in each attribute value, unrendered element and CDATA section on its own; at the page's
 /// lines. This is on top of [`sightings`] of the page's bytes, which a scan keeps.
+#[cfg(any(feature = "full", test))]
 pub(crate) fn page_sightings(html: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
-    let page = crate::html_text::page_text(html);
-    let mut found = sightings(&page.visible, held_out);
-    for (line, text) in &page.apart {
-        found.extend(
-            sightings(text, held_out)
-                .into_iter()
-                .map(|sighting| Sighting {
-                    line: line.saturating_add(sighting.line).saturating_sub(1),
-                    id: sighting.id,
-                }),
+    if held_out.is_empty() || html.len() < ADDRESS_HEX_DIGITS {
+        return Vec::new();
+    }
+    let mut matcher = DigestMatcher::new(held_out);
+    let mut pieces = Pieces::default();
+    let mut found = Vec::new();
+    let mut escape_scratch = Vec::new();
+
+    let visible = crate::html_text::scan_page_text(
+        html,
+        ADDRESS_HEX_DIGITS,
+        &mut |line, text, escape_hint| {
+            if text.len() < ADDRESS_HEX_DIGITS {
+                return;
+            }
+            scan_unified(text, line, &mut matcher, &mut pieces, &mut found);
+            if escape_hint == crate::html_text::ApartEscapeHint::MayContainEscape {
+                scan_escaped_clusters_with_scratch(
+                    text,
+                    line,
+                    &mut matcher,
+                    &mut pieces,
+                    &mut found,
+                    &mut escape_scratch,
+                );
+            }
+        },
+    );
+    if visible.len() >= ADDRESS_HEX_DIGITS {
+        scan_unified(&visible, 1, &mut matcher, &mut pieces, &mut found);
+        scan_escaped_clusters_with_scratch(
+            &visible,
+            1,
+            &mut matcher,
+            &mut pieces,
+            &mut found,
+            &mut escape_scratch,
         );
     }
     found.sort_unstable();
@@ -1418,76 +1572,235 @@ pub(crate) fn page_sightings(html: &[u8], held_out: &[HeldOut]) -> Vec<Sighting>
     found
 }
 
-/// Held-out addresses inside one hex run: a standalone token or any 40-digit window of a longer run.
-fn run_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
-    let mut found = Vec::new();
-    let mut lines = LineCursor::new(text);
-    let mut run_start = 0usize;
-    for run in text.split(|byte| !byte.is_ascii_hexdigit()) {
-        for (offset, window) in run.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
-            let digest = normalised_digest(window);
-            if let Some(entry) = held_out.iter().find(|entry| entry.digest == digest) {
-                let line = lines.line_at(run_start.saturating_add(offset));
-                found.push(Sighting { line, id: entry.id });
+/// Byte classification for single-pass scanning:
+/// - `0`: hard/normal breaker (neither hex, join, nor separator starter)
+/// - `1`: joining punctuation/whitespace byte
+/// - `2`: separator starter (`<`, `&`, `0xc2`, `0xe2`, `0xef`)
+/// - `b'0'..=b'9' | b'a'..=b'f'`: lowercased ASCII hex digit
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time loop index 0..256 is strictly in bounds of 256-entry LUT"
+)]
+const BYTE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i.to_le_bytes()[0];
+        table[i] = match b {
+            b'0'..=b'9' | b'a'..=b'f' => b,
+            b'A'..=b'F' => b.to_ascii_lowercase(),
+            b'_' | b',' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'\\' | b'+' | b'`'
+            | b'*' => 1,
+            b'<' | b'&' | 0xc2 | 0xe2 | 0xef => 2,
+            _ => 0,
+        };
+        i += 1;
+    }
+    table
+};
+
+/// `true` iff `b` can NEVER participate in a hex digit, `0x` prefix, joining byte, escape
+/// sequence, HTML entity, `<...>` tag boundary, or UTF-8 invisible byte sequence.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time loop index 0..256 is strictly in bounds of 256-entry LUT"
+)]
+const HARD_BREAKER: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i.to_le_bytes()[0];
+        let part_of_syntax = matches!(
+            b,
+            b'0'..=b'9'
+                | b'a'..=b'z'
+                | b'A'..=b'Z'
+                | b'_'
+                | b','
+                | b' '
+                | b'\t'
+                | b'\r'
+                | b'\n'
+                | b'"'
+                | b'\''
+                | b'\\'
+                | b'+'
+                | b'`'
+                | b'*'
+                | b'<'
+                | b'>'
+                | b'&'
+                | b'%'
+                | b';'
+                | b'#'
+                | b'{'
+                | b'}'
+                | 0x80
+                | 0x81
+                | 0x8b
+                | 0x8c
+                | 0x8d
+                | 0xa0
+                | 0xad
+                | 0xbb
+                | 0xbf
+                | 0xc2
+                | 0xe2
+                | 0xef
+        );
+        table[i] = !part_of_syntax;
+        i += 1;
+    }
+    table
+};
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// Fast 8-byte SWAR test for escape starters `&`, `\`, `%`.
+#[inline]
+const fn has_escape_starter_u64(word: u64) -> bool {
+    let amp_xor = word ^ 0x2626_2626_2626_2626;
+    let bslash_xor = word ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let pct_xor = word ^ 0x2525_2525_2525_2525;
+    let combined = (amp_xor.wrapping_sub(SWAR_LO) & !amp_xor)
+        | (bslash_xor.wrapping_sub(SWAR_LO) & !bslash_xor)
+        | (pct_xor.wrapping_sub(SWAR_LO) & !pct_xor);
+    (combined & SWAR_HI) != 0
+}
+
+/// Returns the first valid `(escape_start, consumed)` with `start <= escape_start < limit`.
+#[inline]
+fn next_valid_escape(text: &[u8], start: usize, limit: usize) -> Option<(usize, usize)> {
+    let slice = text.get(start..limit.min(text.len()))?;
+    let (chunks, remainder) = slice.as_chunks::<8>();
+    let mut offset = start;
+    for chunk in chunks {
+        if has_escape_starter_u64(u64::from_ne_bytes(*chunk)) {
+            for (i, &byte) in chunk.iter().enumerate() {
+                if matches!(byte, b'&' | b'\\' | b'%') {
+                    let pos = offset.saturating_add(i);
+                    if let Some((_, consumed)) = text.get(pos..).and_then(decode_escape) {
+                        return Some((pos, consumed));
+                    }
+                }
             }
         }
-        // `split` consumes exactly one separator byte after every run but the last.
-        run_start = run_start.saturating_add(run.len()).saturating_add(1);
+        offset = offset.saturating_add(8);
     }
-    found
+    for (i, &byte) in remainder.iter().enumerate() {
+        if matches!(byte, b'&' | b'\\' | b'%') {
+            let pos = offset.saturating_add(i);
+            if let Some((_, consumed)) = text.get(pos..).and_then(decode_escape) {
+                return Some((pos, consumed));
+            }
+        }
+    }
+    None
 }
 
-/// Whether `byte` may stand between two pieces of one address spelled in parts: a digit-group
-/// underscore, a list comma, whitespace, a quote, a backslash (a string continued across lines),
-/// `+` (concatenated strings), or Markdown's backtick and asterisk. A `0x` prefix before a piece
-/// is skipped as well, and so are [`INVISIBLE`] spellings and HTML tags ([`separator_len`]).
-const fn joins(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'_' | b',' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'\\' | b'+' | b'`' | b'*'
-    )
+/// Returns the index of the first byte in `slice` that is `&`, `\`, or `%`, using 8-byte SWAR.
+#[inline]
+fn find_escape_starter(slice: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    let (chunks, remainder) = slice.as_chunks::<8>();
+    for chunk in chunks {
+        if has_escape_starter_u64(u64::from_ne_bytes(*chunk)) {
+            for (i, &byte) in chunk.iter().enumerate() {
+                if matches!(byte, b'&' | b'\\' | b'%') {
+                    return Some(offset.saturating_add(i));
+                }
+            }
+        }
+        offset = offset.saturating_add(8);
+    }
+    for (i, &byte) in remainder.iter().enumerate() {
+        if matches!(byte, b'&' | b'\\' | b'%') {
+            return Some(offset.saturating_add(i));
+        }
+    }
+    None
 }
 
-/// Spellings that render as nothing between two pieces of an address on a page: zero-width
-/// characters, a word joiner, a byte-order mark, a soft hyphen, and their HTML named references.
-const INVISIBLE: [&[u8]; 16] = [
-    "\u{200b}".as_bytes(),
-    "\u{200c}".as_bytes(),
-    "\u{200d}".as_bytes(),
-    "\u{2060}".as_bytes(),
-    "\u{feff}".as_bytes(),
-    "\u{ad}".as_bytes(),
-    b"&shy;",
-    b"&ZeroWidthSpace;",
-    b"&NoBreak;",
-    b"&zwj;",
-    b"&zwnj;",
-    b"&NegativeVeryThinSpace;",
-    b"&NegativeThinSpace;",
-    b"&NegativeMediumSpace;",
-    b"&NegativeThickSpace;",
-    b"&ZeroWidthNonJoiner;",
-];
+/// Reusable single-block SHA-256 matcher over pre-lowercased 40-hex windows.
+struct DigestMatcher<'a> {
+    held_out: &'a [HeldOut],
+    hasher: Sha256,
+    buf: [u8; 2 + ADDRESS_HEX_DIGITS],
+    last_miss: [u8; ADDRESS_HEX_DIGITS],
+    has_last_miss: bool,
+}
+
+impl<'a> DigestMatcher<'a> {
+    fn new(held_out: &'a [HeldOut]) -> Self {
+        let mut buf = [0u8; 2 + ADDRESS_HEX_DIGITS];
+        if let Some(prefix) = buf.get_mut(..2) {
+            prefix.copy_from_slice(HEX_PREFIX);
+        }
+        Self {
+            held_out,
+            hasher: Sha256::new(),
+            buf,
+            last_miss: [0u8; ADDRESS_HEX_DIGITS],
+            has_last_miss: false,
+        }
+    }
+
+    #[inline]
+    fn match_lower(&mut self, window: &[u8; ADDRESS_HEX_DIGITS]) -> Option<&'static str> {
+        if self.has_last_miss && &self.last_miss == window {
+            return None;
+        }
+        if let Some(dst) = self.buf.get_mut(2..) {
+            dst.copy_from_slice(window);
+        }
+        self.hasher.update(self.buf);
+        let digest = self.hasher.finalize_reset();
+        let digest_bytes: &[u8] = digest.as_ref();
+        for entry in self.held_out {
+            if entry.digest.as_slice() == digest_bytes {
+                return Some(entry.id);
+            }
+        }
+        self.last_miss = *window;
+        self.has_last_miss = true;
+        None
+    }
+}
 
 /// Longest HTML/JSX tag read as a separator (`<wbr/>`, `<span class="...tailwind...">`).
 const MAX_TAG: usize = 512;
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b.saturating_sub(b'0'))),
+        b'a'..=b'f' => Some(u32::from(b.saturating_sub(b'a')).saturating_add(10)),
+        b'A'..=b'F' => Some(u32::from(b.saturating_sub(b'A')).saturating_add(10)),
+        _ => None,
+    }
+}
+
 /// Matches an HTML5 numeric character reference (`&#...;` or `&#x...;`, optional `;`, arbitrary
 /// leading zeros) whose decoded code point is a zero-width / invisible separator character.
+#[inline]
 fn invisible_numeric_ref_len(rest: &[u8]) -> Option<usize> {
-    let (prefix_len, radix) = if rest.starts_with(b"&#x") || rest.starts_with(b"&#X") {
-        (3usize, 16u32)
-    } else if rest.starts_with(b"&#") {
-        (2usize, 10u32)
-    } else {
-        return None;
+    let (prefix_len, radix) = match rest.get(2) {
+        Some(b'x' | b'X') => (3usize, 16u32),
+        Some(_) => (2usize, 10u32),
+        None => return None,
     };
     let body = rest.get(prefix_len..)?;
     let mut digits = 0usize;
     let mut val = 0u32;
     for &b in body {
-        let Some(d) = char::from(b).to_digit(radix) else {
-            break;
+        let d = match radix {
+            16 => match hex_nibble(b) {
+                Some(n) => n,
+                None => break,
+            },
+            _ if b.is_ascii_digit() => u32::from(b.saturating_sub(b'0')),
+            _ => break,
         };
         digits = digits.saturating_add(1);
         val = val.saturating_mul(radix).saturating_add(d);
@@ -1505,218 +1818,614 @@ fn invisible_numeric_ref_len(rest: &[u8]) -> Option<usize> {
     Some(consumed)
 }
 
-/// The length of an [`INVISIBLE`] spelling, an invisible numeric HTML reference, or an HTML/JSX
+/// The length of an invisible spelling, an invisible numeric HTML reference, or an HTML/JSX
 /// tag (`<` up to [`MAX_TAG`] bytes on one line `>`, such as `<wbr/>`) at the start of `rest`.
+/// First-byte dispatched to avoid linear scans over all 16 invisible spellings.
+#[inline]
 fn separator_len(rest: &[u8]) -> Option<usize> {
-    if let Some(invisible) = INVISIBLE
-        .iter()
-        .find(|invisible| rest.starts_with(invisible))
-    {
-        return Some(invisible.len());
+    match *rest.first()? {
+        b'<' => {
+            let body = rest.get(1..)?;
+            let limit = body.len().min(MAX_TAG);
+            let slice = body.get(..limit)?;
+            let close = slice
+                .iter()
+                .position(|&byte| matches!(byte, b'>' | b'<' | b'\n'))?;
+            (slice.get(close) == Some(&b'>')).then_some(close.saturating_add(2))
+        }
+        b'&' => match rest.get(1) {
+            Some(b'#') => invisible_numeric_ref_len(rest),
+            Some(b's') => rest.starts_with(b"&shy;").then_some(5),
+            Some(b'z') => {
+                if rest.starts_with(b"&zwj;") {
+                    Some(5)
+                } else if rest.starts_with(b"&zwnj;") {
+                    Some(6)
+                } else {
+                    None
+                }
+            }
+            Some(b'Z') => {
+                if rest.starts_with(b"&ZeroWidthSpace;") {
+                    Some(16)
+                } else if rest.starts_with(b"&ZeroWidthNonJoiner;") {
+                    Some(20)
+                } else {
+                    None
+                }
+            }
+            Some(b'N') => {
+                if rest.starts_with(b"&NoBreak;") {
+                    Some(9)
+                } else if rest.starts_with(b"&NegativeVeryThinSpace;") {
+                    Some(23)
+                } else if rest.starts_with(b"&NegativeThinSpace;") {
+                    Some(19)
+                } else if rest.starts_with(b"&NegativeMediumSpace;") {
+                    Some(21)
+                } else if rest.starts_with(b"&NegativeThickSpace;") {
+                    Some(20)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        0xc2 => (rest.get(1) == Some(&0xad)).then_some(2),
+        0xe2 => match (rest.get(1), rest.get(2)) {
+            (Some(&0x80), Some(&0x8b | &0x8c | &0x8d)) | (Some(&0x81), Some(&0xa0)) => Some(3),
+            _ => None,
+        },
+        0xef => (rest.get(1) == Some(&0xbb) && rest.get(2) == Some(&0xbf)).then_some(3),
+        _ => None,
     }
-    if let Some(len) = invisible_numeric_ref_len(rest) {
-        return Some(len);
-    }
-    let body = rest.strip_prefix(b"<")?;
-    let close = body
-        .iter()
-        .take(MAX_TAG)
-        .position(|&byte| matches!(byte, b'>' | b'<' | b'\n'))?;
-    (body.get(close) == Some(&b'>')).then_some(close.saturating_add(2))
 }
 
-/// Held-out addresses spelled in hex pieces that only [`joins`] bytes, `0x` prefixes, invisible
-/// characters and HTML tags separate (`[0xab, 0xcd, …]`, `0xabcd_ef01…`, `"abcd" + "ef01…"`,
-/// `abcd<wbr/>ef01…`). Windows inside one run are left to
-/// [`run_sightings`]; only windows across a piece boundary are hashed here.
-fn joined_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
-    let mut found = Vec::new();
-    let mut lines = LineCursor::new(text);
-    let mut pieces = Pieces::default();
-    let mut index = 0usize;
-    while let Some(&byte) = text.get(index) {
-        let hex_prefix = byte == b'0'
-            && matches!(text.get(index.saturating_add(1)), Some(b'x' | b'X'))
-            && text
-                .get(index.saturating_add(2))
-                .is_some_and(u8::is_ascii_hexdigit);
-        if hex_prefix {
-            pieces.gap();
-            index = index.saturating_add(2);
-            continue;
-        }
-        // Only these bytes can start a separator; the check is skipped for every other byte.
-        let may_separate = matches!(byte, b'<' | b'&' | 0xc2 | 0xe2 | 0xef);
-        if let Some(len) = may_separate
-            .then(|| text.get(index..).and_then(separator_len))
-            .flatten()
-        {
-            pieces.gap();
-            index = index.saturating_add(len);
-            continue;
-        }
-        if byte.is_ascii_hexdigit() {
-            pieces.push(byte, index);
-        } else if joins(byte) {
-            pieces.gap();
+/// Scans contiguous 40-hex-digit runs inside `slice` (used only for rare separators `>= 40` bytes
+/// such as long HTML tags `<span data-x="0x...">` so intra-tag runs match contiguous scanning).
+fn scan_contiguous_runs(
+    full_text: &[u8],
+    base_offset: usize,
+    len: usize,
+    base_line: usize,
+    matcher: &mut DigestMatcher<'_>,
+    found: &mut Vec<Sighting>,
+) {
+    let Some(slice) = full_text.get(base_offset..base_offset.saturating_add(len)) else {
+        return;
+    };
+    let mut buf = Vec::new();
+    let mut run_start = 0usize;
+    let mut idx = 0usize;
+    while let Some(&b) = slice.get(idx) {
+        let cls = BYTE_CLASS.get(usize::from(b)).copied().unwrap_or(0);
+        if cls >= b'0' {
+            if buf.is_empty() {
+                run_start = idx;
+            }
+            buf.push(cls);
         } else {
-            pieces.flush(held_out, &mut lines, &mut found);
+            if buf.len() >= ADDRESS_HEX_DIGITS {
+                for (off, window) in buf.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
+                    if let Some(id) = matcher.match_lower(window) {
+                        let abs_off = base_offset.saturating_add(run_start).saturating_add(off);
+                        let line = base_line.saturating_add(count_newlines(
+                            full_text.get(..abs_off).unwrap_or_default(),
+                        ));
+                        found.push(Sighting { line, id });
+                    }
+                }
+            }
+            buf.clear();
+        }
+        idx = idx.saturating_add(1);
+    }
+    if buf.len() >= ADDRESS_HEX_DIGITS {
+        for (off, window) in buf.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
+            if let Some(id) = matcher.match_lower(window) {
+                let abs_off = base_offset.saturating_add(run_start).saturating_add(off);
+                let line = base_line
+                    .saturating_add(count_newlines(full_text.get(..abs_off).unwrap_or_default()));
+                found.push(Sighting { line, id });
+            }
+        }
+    }
+}
+
+/// Safe 8-byte SWAR scan returning the offset of the first separator starter (`<`, `&`, or
+/// non-ASCII `>= 0x80`) in `slice`, or `None` if every byte has `BYTE_CLASS[b] != 2`.
+#[inline]
+fn first_separator_starter(slice: &[u8]) -> Option<usize> {
+    const LT: u64 = 0x3c3c_3c3c_3c3c_3c3c;
+    const AMP: u64 = 0x2626_2626_2626_2626;
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let lt = word ^ LT;
+        let amp = word ^ AMP;
+        let hit = (word & SWAR_HI)
+            | (lt.wrapping_sub(SWAR_LO) & !lt & SWAR_HI)
+            | (amp.wrapping_sub(SWAR_LO) & !amp & SWAR_HI);
+        if hit != 0 {
+            let lane = usize::from(u8::try_from(hit.trailing_zeros() >> 3).unwrap_or(0));
+            return Some(offset.saturating_add(lane));
+        }
+        offset = offset.saturating_add(8);
+    }
+    for &b in rem {
+        if b >= 0x80 || matches!(b, b'<' | b'&') {
+            return Some(offset);
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+#[inline]
+fn find_rightmost_safe_breaker(slice: &[u8]) -> Option<usize> {
+    let mut probe = slice.len();
+    while probe > 0 {
+        probe = probe.saturating_sub(1);
+        let b = slice.get(probe).copied().unwrap_or(0);
+        // Exclude `x`/`X`: `0x<hex>` / `0X<hex>` consumes `x`/`X` as part of a hex prefix rather
+        // than breaking the piece chain.
+        if BYTE_CLASS.get(usize::from(b)).copied().unwrap_or(0) == 0 && !matches!(b, b'x' | b'X') {
+            return Some(probe);
+        }
+    }
+    None
+}
+
+/// Attempts a sound 40-byte Boyer-Moore-SWAR stride skip starting at `index` when `pieces` is
+/// empty (`contig_len == 0`), returning `Some(next_index)` if the prefix up to a safe breaker can
+/// be skipped cleanly, or updating `skip_resume_at` so a separator starter is never re-scanned.
+#[inline]
+fn try_skip_clean_window(text: &[u8], index: usize, skip_resume_at: &mut usize) -> Option<usize> {
+    if index < *skip_resume_at {
+        return None;
+    }
+    let window = text.get(index..index.saturating_add(ADDRESS_HEX_DIGITS))?;
+    let k = find_rightmost_safe_breaker(window)?;
+    window
+        .get(..k)
+        .and_then(first_separator_starter)
+        .map_or_else(
+            || Some(index.saturating_add(k).saturating_add(1)),
+            |sep_rel| {
+                *skip_resume_at = index.saturating_add(sep_rel).saturating_add(1);
+                window
+                    .get(..sep_rel)
+                    .and_then(find_rightmost_safe_breaker)
+                    .map(|k2| index.saturating_add(k2).saturating_add(1))
+            },
+        )
+}
+
+/// Unified single-pass scanner equivalent to contiguous-run + separator-joined scanning.
+/// Uses a single-LUT byte classifier, inline stack storage for short runs (`< 40` hex digits ->
+/// zero heap allocation), single-pass lowercasing, and a sound 40-byte Boyer-Moore-SWAR skip:
+/// whenever `pieces` is empty and a safe breaker (`cls == 0`, not `x`/`X`) sits at `index + k`
+/// (`k < 40`) with zero separator starters (`<`, `&`, `>= 0x80`) in `index..index + k`, no 40-hex
+/// window can form or survive past `index + k`, so `index` advances directly to `index + k + 1`.
+fn scan_unified(
+    text: &[u8],
+    base_line: usize,
+    matcher: &mut DigestMatcher<'_>,
+    pieces: &mut Pieces,
+    found: &mut Vec<Sighting>,
+) {
+    pieces.clear();
+    let mut index = 0usize;
+    let mut contig_len = 0usize;
+    let mut skip_resume_at = 0usize;
+    let len = text.len();
+
+    while index < len {
+        // Sound 40-byte stride skip & <40-byte tail exit when `pieces` is empty (`contig_len == 0`).
+        if pieces.is_empty() {
+            if len.saturating_sub(index) < ADDRESS_HEX_DIGITS {
+                break;
+            }
+            if let Some(next_index) = try_skip_clean_window(text, index, &mut skip_resume_at) {
+                index = next_index;
+                contig_len = 0;
+                continue;
+            }
+        }
+
+        let Some(&byte) = text.get(index) else {
+            break;
+        };
+        let cls = BYTE_CLASS.get(usize::from(byte)).copied().unwrap_or(0);
+        if cls == 0 {
+            if pieces.has_candidate() {
+                pieces.flush(text, base_line, matcher, found);
+            } else {
+                pieces.inline_len = 0;
+            }
+            contig_len = 0;
+            index = index.saturating_add(1);
+            continue;
+        }
+        if cls >= b'0' {
+            // Check `0x`/`0X` hex prefix followed by an ASCII hex digit.
+            if byte == b'0'
+                && matches!(text.get(index.saturating_add(1)), Some(b'x' | b'X'))
+                && text
+                    .get(index.saturating_add(2))
+                    .is_some_and(u8::is_ascii_hexdigit)
+            {
+                // Preserve contiguous-run semantics: the `0` of `0x` terminates any preceding
+                // contiguous run of >= 39 hex digits as its 40th digit.
+                if contig_len >= ADDRESS_HEX_DIGITS.saturating_sub(1) {
+                    let win_start = index.saturating_sub(ADDRESS_HEX_DIGITS.saturating_sub(1));
+                    if let Some(raw_win) = text.get(win_start..=index) {
+                        let mut lower_win = [0u8; ADDRESS_HEX_DIGITS];
+                        for (dst, &src) in lower_win.iter_mut().zip(raw_win.iter()) {
+                            *dst = src.to_ascii_lowercase();
+                        }
+                        if let Some(id) = matcher.match_lower(&lower_win) {
+                            let line = base_line.saturating_add(count_newlines(
+                                text.get(..win_start).unwrap_or_default(),
+                            ));
+                            found.push(Sighting { line, id });
+                        }
+                    }
+                }
+                contig_len = 0;
+                index = index.saturating_add(2);
+                continue;
+            }
+            pieces.push(cls, index);
+            contig_len = contig_len.saturating_add(1);
+        } else if cls == 1 {
+            // Joining punctuation/whitespace keeps the piece open, resets contiguous run counter.
+            contig_len = 0;
+        } else {
+            // `cls == 2`: separator starter (`<`, `&`, `0xc2`, `0xe2`, `0xef`).
+            // UTF-8 invisible sequences contain no ASCII hex digits, and named invisible HTML
+            // entities (`&shy;`, `&zwj;`, `&ZeroWidthSpace;`, etc.) are all < 40 bytes and end in
+            // `;` (`cls == 0`), so both can skip `separator_len` soundly when `pieces` is empty.
+            if pieces.is_empty()
+                && (byte >= 0x80
+                    || (byte == b'&' && text.get(index.saturating_add(1)) != Some(&b'#')))
+            {
+                contig_len = 0;
+                index = index.saturating_add(1);
+                continue;
+            }
+            if let Some(sep_len) = text.get(index..).and_then(separator_len) {
+                // Preserve contiguous-run detection for any 40-hex run hidden inside a >=40B tag/entity.
+                if sep_len >= ADDRESS_HEX_DIGITS {
+                    scan_contiguous_runs(text, index, sep_len, base_line, matcher, found);
+                }
+                contig_len = 0;
+                index = index.saturating_add(sep_len);
+                continue;
+            }
+            if pieces.has_candidate() {
+                pieces.flush(text, base_line, matcher, found);
+            } else {
+                pieces.inline_len = 0;
+            }
+            contig_len = 0;
         }
         index = index.saturating_add(1);
     }
-    pieces.flush(held_out, &mut lines, &mut found);
-    found
+    if pieces.has_candidate() {
+        pieces.flush(text, base_line, matcher, found);
+    } else {
+        pieces.inline_len = 0;
+    }
 }
 
-/// Hex digits of consecutive pieces, with the text offset of each and where each piece starts.
-#[derive(Debug, Default)]
+/// Inline-first hex piece accumulator: stays purely on the stack until a piece chain reaches
+/// 40 digits, avoiding heap allocation on short hex tokens across binary/source files.
 struct Pieces {
+    inline_digits: [u8; ADDRESS_HEX_DIGITS],
+    inline_offsets: [usize; ADDRESS_HEX_DIGITS],
+    inline_len: usize,
+    spilled: bool,
     digits: Vec<u8>,
     offsets: Vec<usize>,
-    /// Indexes into `digits` where a piece after a separator starts.
-    starts: Vec<usize>,
-    /// A separator followed the last digit.
-    gap: bool,
+}
+
+impl Default for Pieces {
+    fn default() -> Self {
+        Self {
+            inline_digits: [0u8; ADDRESS_HEX_DIGITS],
+            inline_offsets: [0usize; ADDRESS_HEX_DIGITS],
+            inline_len: 0,
+            spilled: false,
+            digits: Vec::new(),
+            offsets: Vec::new(),
+        }
+    }
 }
 
 impl Pieces {
-    const fn gap(&mut self) {
-        if !self.digits.is_empty() {
-            self.gap = true;
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        !self.spilled && self.inline_len == 0
+    }
+
+    #[inline]
+    const fn has_candidate(&self) -> bool {
+        self.spilled || self.inline_len == ADDRESS_HEX_DIGITS
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        if self.spilled {
+            self.digits.clear();
+            self.offsets.clear();
+            self.spilled = false;
         }
     }
 
+    #[inline]
     fn push(&mut self, digit: u8, offset: usize) {
-        if self.gap {
-            self.starts.push(self.digits.len());
-            self.gap = false;
+        if !self.spilled {
+            if let (Some(d_slot), Some(o_slot)) = (
+                self.inline_digits.get_mut(self.inline_len),
+                self.inline_offsets.get_mut(self.inline_len),
+            ) {
+                *d_slot = digit;
+                *o_slot = offset;
+                self.inline_len = self.inline_len.saturating_add(1);
+                return;
+            }
+            self.digits.clear();
+            self.offsets.clear();
+            self.digits.extend_from_slice(&self.inline_digits);
+            self.offsets.extend_from_slice(&self.inline_offsets);
+            self.spilled = true;
         }
         self.digits.push(digit);
         self.offsets.push(offset);
     }
 
-    /// Hashes every 40-digit window that crosses a piece boundary, then starts over.
+    /// Hashes every 40-digit window in the accumulated piece chain, then resets.
+    #[inline]
     fn flush(
         &mut self,
-        held_out: &[HeldOut],
-        lines: &mut LineCursor<'_>,
+        text: &[u8],
+        base_line: usize,
+        matcher: &mut DigestMatcher<'_>,
         found: &mut Vec<Sighting>,
     ) {
-        if !self.starts.is_empty() {
-            for (start, window) in self
-                .digits
-                .array_windows::<ADDRESS_HEX_DIGITS>()
-                .enumerate()
+        if !self.spilled {
+            if self.inline_len == ADDRESS_HEX_DIGITS
+                && let Some(id) = matcher.match_lower(&self.inline_digits)
             {
-                let next = self.starts.partition_point(|&boundary| boundary <= start);
-                let crosses = self
-                    .starts
-                    .get(next)
-                    .is_some_and(|&boundary| boundary < start.saturating_add(ADDRESS_HEX_DIGITS));
-                if !crosses {
-                    continue;
-                }
-                let digest = normalised_digest(window);
-                if let Some(entry) = held_out.iter().find(|entry| entry.digest == digest) {
-                    let offset = self.offsets.get(start).copied().unwrap_or_default();
-                    found.push(Sighting {
-                        line: lines.line_at(offset),
-                        id: entry.id,
-                    });
-                }
+                let offset = self.inline_offsets.first().copied().unwrap_or_default();
+                let line = base_line
+                    .saturating_add(count_newlines(text.get(..offset).unwrap_or_default()));
+                found.push(Sighting { line, id });
+            }
+            self.inline_len = 0;
+            return;
+        }
+        let mut lines = LineCursor::new_at(text, base_line);
+        for (start, window) in self
+            .digits
+            .array_windows::<ADDRESS_HEX_DIGITS>()
+            .enumerate()
+        {
+            if let Some(id) = matcher.match_lower(window) {
+                let offset = self.offsets.get(start).copied().unwrap_or_default();
+                found.push(Sighting {
+                    line: lines.line_at(offset),
+                    id,
+                });
             }
         }
         self.digits.clear();
         self.offsets.clear();
-        self.starts.clear();
-        self.gap = false;
+        self.inline_len = 0;
+        self.spilled = false;
     }
 }
 
-/// A character reference or escape that may spell an ASCII letter or digit.
-struct Escape {
-    prefix: &'static [u8],
-    radix: u32,
-    min_digits: usize,
-    max_digits: usize,
-    close: Option<u8>,
+/// Finds a provably sound left hard-barrier cut `<= pos`: either `0` or `p + 1` where `text[p]`
+/// is a [`HARD_BREAKER`] with no `<` earlier on its line, so neither escape decoding, `<...>` tags,
+/// invisible references, `0x` prefixes, nor joining bytes can ever span across `p`.
+fn sound_left_cut(text: &[u8], pos: usize) -> usize {
+    let mut line_end = pos;
+    let mut first_line = true;
+    loop {
+        let prefix = text.get(..line_end).unwrap_or_default();
+        let line_start = prefix
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |nl| nl.saturating_add(1));
+        let line_slice = text.get(line_start..line_end).unwrap_or_default();
+        if first_line {
+            first_line = false;
+            if !line_slice.contains(&b'<')
+                && let Some(rel) = line_slice
+                    .iter()
+                    .rposition(|&b| HARD_BREAKER.get(usize::from(b)).copied().unwrap_or(false))
+            {
+                return line_start.saturating_add(rel).saturating_add(1);
+            }
+        } else {
+            let stop = line_slice
+                .iter()
+                .position(|&b| b == b'<')
+                .unwrap_or(line_slice.len());
+            if let Some(rel) = line_slice
+                .get(..stop)
+                .unwrap_or_default()
+                .iter()
+                .rposition(|&b| HARD_BREAKER.get(usize::from(b)).copied().unwrap_or(false))
+            {
+                return line_start.saturating_add(rel).saturating_add(1);
+            }
+        }
+        if line_start == 0 {
+            return 0;
+        }
+        line_end = line_start.saturating_sub(1);
+    }
 }
 
-/// HTML numeric references (`&#50;`, `&#x32;`), `\x32`, `\u{32}`, `2` and URL `%32`.
-const ESCAPES: [Escape; 7] = [
-    Escape {
-        prefix: b"&#x",
-        radix: 16,
-        min_digits: 1,
-        max_digits: 8,
-        close: Some(b';'),
-    },
-    Escape {
-        prefix: b"&#X",
-        radix: 16,
-        min_digits: 1,
-        max_digits: 8,
-        close: Some(b';'),
-    },
-    Escape {
-        prefix: b"&#",
-        radix: 10,
-        min_digits: 1,
-        max_digits: 8,
-        close: Some(b';'),
-    },
-    Escape {
-        prefix: b"\\x",
-        radix: 16,
-        min_digits: 2,
-        max_digits: 2,
-        close: None,
-    },
-    Escape {
-        prefix: b"\\u{",
-        radix: 16,
-        min_digits: 1,
-        max_digits: 6,
-        close: Some(b'}'),
-    },
-    Escape {
-        prefix: b"\\u",
-        radix: 16,
-        min_digits: 4,
-        max_digits: 4,
-        close: None,
-    },
-    Escape {
-        prefix: b"%",
-        radix: 16,
-        min_digits: 2,
-        max_digits: 2,
-        close: None,
-    },
-];
+/// Finds a provably sound right hard-barrier cut `>= pos`: either `text.len()` or `q` where
+/// `text[q]` is a [`HARD_BREAKER`] with no `<` earlier on its line.
+fn sound_right_cut(text: &[u8], pos: usize) -> usize {
+    let len = text.len();
+    if pos >= len {
+        return len;
+    }
+    let cur_line_start = text
+        .get(..pos)
+        .unwrap_or_default()
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |nl| nl.saturating_add(1));
+    let mut scan_from = pos;
+    let mut had_lt_before_scan = text
+        .get(cur_line_start..pos)
+        .unwrap_or_default()
+        .contains(&b'<');
 
-/// `text` with every [`ESCAPES`] form that spells an ASCII letter or digit replaced by that
-/// character, or `text` itself when it holds none. No other byte changes, so no line break is
-/// added or removed.
-fn unescaped(text: &[u8]) -> Cow<'_, [u8]> {
-    let mut decoded: Option<Vec<u8>> = None;
-    let mut index = 0usize;
-    while let Some(rest) = text.get(index..).filter(|rest| !rest.is_empty()) {
-        // Every [`ESCAPES`] form starts with one of these bytes.
-        let may_escape = matches!(rest.first(), Some(b'&' | b'\\' | b'%'));
-        if let Some((byte, consumed)) = may_escape.then(|| decode_escape(rest)).flatten() {
-            decoded
-                .get_or_insert_with(|| text.get(..index).unwrap_or_default().to_vec())
-                .push(byte);
-            index = index.saturating_add(consumed);
-        } else {
-            if let (Some(out), Some(&byte)) = (decoded.as_mut(), rest.first()) {
-                out.push(byte);
+    loop {
+        let rest = text.get(scan_from..).unwrap_or_default();
+        let line_len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        let line_tail = rest.get(..line_len).unwrap_or_default();
+        if !had_lt_before_scan {
+            let stop = line_tail
+                .iter()
+                .position(|&b| b == b'<')
+                .unwrap_or(line_tail.len());
+            if let Some(rel) = line_tail
+                .get(..stop)
+                .unwrap_or_default()
+                .iter()
+                .position(|&b| HARD_BREAKER.get(usize::from(b)).copied().unwrap_or(false))
+            {
+                return scan_from.saturating_add(rel);
             }
-            index = index.saturating_add(1);
+        }
+        let next_start = scan_from.saturating_add(line_len).saturating_add(1);
+        if next_start >= len {
+            return len;
+        }
+        scan_from = next_start;
+        had_lt_before_scan = false;
+    }
+}
+
+/// Decodes and scans only localized hard-barrier windows around valid [`decode_escape`] matches,
+/// avoiding full-file cloning and re-scanning on large binary/lock files with isolated escapes.
+fn scan_escaped_clusters(
+    text: &[u8],
+    base_line: usize,
+    matcher: &mut DigestMatcher<'_>,
+    pieces: &mut Pieces,
+    found: &mut Vec<Sighting>,
+) {
+    let mut scratch = Vec::new();
+    scan_escaped_clusters_with_scratch(text, base_line, matcher, pieces, found, &mut scratch);
+}
+
+fn scan_escaped_clusters_with_scratch(
+    text: &[u8],
+    base_line: usize,
+    matcher: &mut DigestMatcher<'_>,
+    pieces: &mut Pieces,
+    found: &mut Vec<Sighting>,
+    scratch: &mut Vec<u8>,
+) {
+    let mut search_from = 0usize;
+    let mut line_cursor = LineCursor::new_at(text, base_line);
+
+    while let Some((esc_start, consumed)) = next_valid_escape(text, search_from, text.len()) {
+        let win_start = sound_left_cut(text, esc_start);
+        let mut win_end = sound_right_cut(text, esc_start.saturating_add(consumed));
+        let mut inner = esc_start.saturating_add(consumed);
+        while inner < win_end {
+            let Some((next_pos, next_consumed)) = next_valid_escape(text, inner, win_end) else {
+                break;
+            };
+            let next_end = next_pos.saturating_add(next_consumed);
+            if next_end > win_end {
+                win_end = sound_right_cut(text, next_end);
+            }
+            inner = next_end;
+        }
+
+        let slice = text.get(win_start..win_end).unwrap_or_default();
+        if slice.len() >= ADDRESS_HEX_DIGITS {
+            scratch.clear();
+            decode_slice_into(slice, scratch);
+            if scratch.len() >= ADDRESS_HEX_DIGITS {
+                let win_line = if win_start >= line_cursor.offset {
+                    line_cursor.line_at(win_start)
+                } else {
+                    base_line
+                        .saturating_add(count_newlines(text.get(..win_start).unwrap_or_default()))
+                };
+                scan_unified(scratch, win_line, matcher, pieces, found);
+            }
+        }
+        search_from = win_end.max(esc_start.saturating_add(consumed));
+    }
+}
+
+/// Decodes every [`decode_escape`] occurrence in `slice` into `out`.
+fn decode_slice_into(slice: &[u8], out: &mut Vec<u8>) {
+    let mut index = 0usize;
+    while index < slice.len() {
+        let Some(tail) = slice.get(index..) else {
+            break;
+        };
+        let Some(rel) = find_escape_starter(tail) else {
+            out.extend_from_slice(tail);
+            break;
+        };
+        if rel > 0 {
+            out.extend_from_slice(tail.get(..rel).unwrap_or_default());
+        }
+        let esc_at = index.saturating_add(rel);
+        let rest = slice.get(esc_at..).unwrap_or_default();
+        if let Some((byte, consumed)) = decode_escape(rest) {
+            out.push(byte);
+            index = esc_at.saturating_add(consumed);
+        } else {
+            if let Some(&b) = rest.first() {
+                out.push(b);
+            }
+            index = esc_at.saturating_add(1);
         }
     }
-    decoded.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// `text` with every escape form that spells an ASCII letter or digit replaced by that
+/// character, or `text` itself when it holds none. No other byte changes, so no line break is
+/// added or removed.
+#[cfg(test)]
+fn unescaped(text: &[u8]) -> Cow<'_, [u8]> {
+    let mut search_from = 0usize;
+    while let Some(rel) = find_escape_starter(text.get(search_from..).unwrap_or_default()) {
+        let esc_at = search_from.saturating_add(rel);
+        let rest = text.get(esc_at..).unwrap_or_default();
+        if let Some((byte, consumed)) = decode_escape(rest) {
+            let mut out = Vec::with_capacity(text.len());
+            out.extend_from_slice(text.get(..esc_at).unwrap_or_default());
+            out.push(byte);
+            decode_slice_into(
+                text.get(esc_at.saturating_add(consumed)..)
+                    .unwrap_or_default(),
+                &mut out,
+            );
+            return Cow::Owned(out);
+        }
+        search_from = esc_at.saturating_add(1);
+    }
+    Cow::Borrowed(text)
 }
 
 /// The ASCII letter or digit an escape at the start of `rest` spells, and the escape's length.
@@ -1726,112 +2435,131 @@ fn unescaped(text: &[u8]) -> Cow<'_, [u8]> {
 /// - HTML5 numeric character references `&#50`, `&#000000050;`, `&#x32`, `&#X00000032;` with
 ///   arbitrary leading zeros and optional trailing semicolon.
 /// - `\xNN`, `\uNNNN`, and URL `%NN`.
+#[inline]
 fn decode_escape(rest: &[u8]) -> Option<(u8, usize)> {
-    // 1. Rust `\u{...}` supporting `_` separators after the first hex digit.
-    if let Some(body) = rest.strip_prefix(b"\\u{") {
-        let mut idx = 0usize;
-        let mut hex_count = 0usize;
-        let mut val = 0u32;
-        while let Some(&b) = body.get(idx) {
-            if b == b'}' {
-                break;
+    match *rest.first()? {
+        b'%' => {
+            let hi = hex_nibble(*rest.get(1)?)?;
+            let lo = hex_nibble(*rest.get(2)?)?;
+            let byte = u8::try_from((hi << 4) | lo)
+                .ok()
+                .filter(u8::is_ascii_alphanumeric)?;
+            Some((byte, 3))
+        }
+        b'\\' => match *rest.get(1)? {
+            b'x' => {
+                let hi = hex_nibble(*rest.get(2)?)?;
+                let lo = hex_nibble(*rest.get(3)?)?;
+                let byte = u8::try_from((hi << 4) | lo)
+                    .ok()
+                    .filter(u8::is_ascii_alphanumeric)?;
+                Some((byte, 4))
             }
-            if b == b'_' {
-                if hex_count == 0 {
-                    return None;
+            b'u' => {
+                if rest.get(2) == Some(&b'{') {
+                    let body = rest.get(3..)?;
+                    let mut idx = 0usize;
+                    let mut hex_count = 0usize;
+                    let mut val = 0u32;
+                    while let Some(&b) = body.get(idx) {
+                        if b == b'}' {
+                            break;
+                        }
+                        if b == b'_' {
+                            if hex_count == 0 {
+                                return None;
+                            }
+                            idx = idx.saturating_add(1);
+                            continue;
+                        }
+                        let d = hex_nibble(b)?;
+                        hex_count = hex_count.saturating_add(1);
+                        if hex_count > 6 {
+                            return None;
+                        }
+                        val = val.saturating_mul(16).saturating_add(d);
+                        idx = idx.saturating_add(1);
+                    }
+                    if (1..=6).contains(&hex_count) && body.get(idx) == Some(&b'}') {
+                        let byte = u8::try_from(val).ok().filter(u8::is_ascii_alphanumeric)?;
+                        return Some((byte, 3usize.saturating_add(idx).saturating_add(1)));
+                    }
+                    None
+                } else {
+                    let d0 = hex_nibble(*rest.get(2)?)?;
+                    let d1 = hex_nibble(*rest.get(3)?)?;
+                    let d2 = hex_nibble(*rest.get(4)?)?;
+                    let d3 = hex_nibble(*rest.get(5)?)?;
+                    let val = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+                    let byte = u8::try_from(val).ok().filter(u8::is_ascii_alphanumeric)?;
+                    Some((byte, 6))
                 }
-                idx = idx.saturating_add(1);
-                continue;
             }
-            let d = char::from(b).to_digit(16)?;
-            hex_count = hex_count.saturating_add(1);
-            if hex_count > 6 {
+            _ => None,
+        },
+        b'&' => {
+            if rest.get(1) != Some(&b'#') {
                 return None;
             }
-            val = val.saturating_mul(16).saturating_add(d);
-            idx = idx.saturating_add(1);
-        }
-        if (1..=6).contains(&hex_count) && body.get(idx) == Some(&b'}') {
-            let byte = u8::try_from(val).ok().filter(u8::is_ascii_alphanumeric)?;
-            return Some((byte, 3usize.saturating_add(idx).saturating_add(1)));
-        }
-        return None;
-    }
-
-    // 2. HTML5 numeric character references (`&#...`, `&#x...`, `&#X...`) with arbitrary leading
-    //    zeros and optional `;`.
-    if rest.starts_with(b"&#") {
-        let (prefix_len, radix) = if rest.starts_with(b"&#x") || rest.starts_with(b"&#X") {
-            (3usize, 16u32)
-        } else {
-            (2usize, 10u32)
-        };
-        let body = rest.get(prefix_len..)?;
-        let mut count = 0usize;
-        let mut val = 0u32;
-        for &b in body {
-            let Some(d) = char::from(b).to_digit(radix) else {
-                break;
+            let (prefix_len, radix) = match rest.get(2) {
+                Some(b'x' | b'X') => (3usize, 16u32),
+                Some(_) => (2usize, 10u32),
+                None => return None,
             };
-            count = count.saturating_add(1);
-            val = val.saturating_mul(radix).saturating_add(d);
-        }
-        if count == 0 {
-            return None;
-        }
-        let mut consumed = prefix_len.saturating_add(count);
-        if body.get(count) == Some(&b';') {
-            consumed = consumed.saturating_add(1);
-        }
-        let byte = u8::try_from(val).ok().filter(u8::is_ascii_alphanumeric)?;
-        return Some((byte, consumed));
-    }
-
-    // 3. Fixed-width escapes: `\xNN`, `\uNNNN`, `%NN`.
-    ESCAPES.iter().find_map(|escape| {
-        if escape.prefix == b"\\u{" || escape.prefix.starts_with(b"&#") {
-            return None;
-        }
-        let body = rest.strip_prefix(escape.prefix)?;
-        let count = body
-            .iter()
-            .take(escape.max_digits)
-            .take_while(|&&byte| char::from(byte).is_digit(escape.radix))
-            .count();
-        if count < escape.min_digits {
-            return None;
-        }
-        let digits = std::str::from_utf8(body.get(..count)?).ok()?;
-        let mut consumed = escape.prefix.len().saturating_add(count);
-        if let Some(close) = escape.close {
-            if body.get(count) != Some(&close) {
+            let body = rest.get(prefix_len..)?;
+            let mut count = 0usize;
+            let mut val = 0u32;
+            for &b in body {
+                let d = match radix {
+                    16 => match hex_nibble(b) {
+                        Some(n) => n,
+                        None => break,
+                    },
+                    _ if b.is_ascii_digit() => u32::from(b.saturating_sub(b'0')),
+                    _ => break,
+                };
+                count = count.saturating_add(1);
+                val = val.saturating_mul(radix).saturating_add(d);
+            }
+            if count == 0 {
                 return None;
             }
-            consumed = consumed.saturating_add(1);
+            let mut consumed = prefix_len.saturating_add(count);
+            if body.get(count) == Some(&b';') {
+                consumed = consumed.saturating_add(1);
+            }
+            let byte = u8::try_from(val).ok().filter(u8::is_ascii_alphanumeric)?;
+            Some((byte, consumed))
         }
-        let value = u32::from_str_radix(digits, escape.radix).ok()?;
-        let byte = u8::try_from(value).ok().filter(u8::is_ascii_alphanumeric)?;
-        Some((byte, consumed))
-    })
+        _ => None,
+    }
 }
 
 /// `sha256("0x" ‖ lowercase(window))` for a 40-hex-digit window.
-fn normalised_digest(window: &[u8; ADDRESS_HEX_DIGITS]) -> B256 {
+#[cfg(test)]
+fn normalised_digest(window: &[u8; ADDRESS_HEX_DIGITS]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(HEX_PREFIX);
     hasher.update(window.map(|byte| byte.to_ascii_lowercase()));
-    B256::new(hasher.finalize().into())
+    hasher.finalize().into()
 }
 
 /// The digest [`HELD_OUT`] would hold for `address`, given with or without `0x`, in any case.
 #[cfg(test)]
-pub(crate) fn digest_of(address: &str) -> B256 {
+pub(crate) fn digest_of(address: &str) -> [u8; 32] {
     let hex = address
         .strip_prefix("0x")
         .or_else(|| address.strip_prefix("0X"))
         .unwrap_or(address);
     let window = <[u8; ADDRESS_HEX_DIGITS]>::try_from(hex.as_bytes()).expect("40 hex digits");
     normalised_digest(&window)
+}
+
+#[inline]
+fn count_newlines(slice: &[u8]) -> usize {
+    slice.iter().fold(0usize, |count, &byte| {
+        count.saturating_add(usize::from(byte == b'\n'))
+    })
 }
 
 /// Maps byte offsets to 1-based line numbers for offsets visited in increasing order.
@@ -1842,26 +2570,398 @@ struct LineCursor<'a> {
 }
 
 impl<'a> LineCursor<'a> {
-    const fn new(text: &'a [u8]) -> Self {
+    const fn new_at(text: &'a [u8], line: usize) -> Self {
         Self {
             text,
             offset: 0,
-            line: 1,
+            line,
         }
     }
 
     fn line_at(&mut self, offset: usize) -> usize {
-        let newlines = self
-            .text
-            .get(self.offset..offset)
-            .unwrap_or_default()
-            .iter()
-            .fold(0usize, |count, &byte| {
-                count.saturating_add(usize::from(byte == b'\n'))
-            });
+        let newlines = count_newlines(self.text.get(self.offset..offset).unwrap_or_default());
         self.line = self.line.saturating_add(newlines);
         self.offset = self.offset.max(offset);
         self.line
+    }
+}
+
+#[cfg(test)]
+mod singlepass_parity_tests {
+    use std::path::PathBuf;
+
+    use super::{
+        ADDRESS_HEX_DIGITS, HELD_OUT, HeldOut, Sighting, count_newlines, digest_of,
+        normalised_digest, page_sightings, readable, separator_len, sightings, unescaped,
+    };
+
+    const SYNTH_A: &str = "0x5eedc0de5eedc0de5eedc0de5eedc0de5eedc0de";
+    const SYNTH_ZERO_END: &str = "0x111122223333444455556666777788889999aaa0";
+
+    fn ref_run(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
+        let mut found = Vec::new();
+        let mut run_start = 0usize;
+        for run in text.split(|byte| !byte.is_ascii_hexdigit()) {
+            for (off, win) in run.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
+                let digest = normalised_digest(win);
+                if let Some(entry) = held_out.iter().find(|entry| entry.digest == digest) {
+                    let target = run_start.saturating_add(off);
+                    let line = 1usize
+                        .saturating_add(count_newlines(text.get(..target).unwrap_or_default()));
+                    found.push(Sighting { line, id: entry.id });
+                }
+            }
+            run_start = run_start.saturating_add(run.len()).saturating_add(1);
+        }
+        found
+    }
+
+    fn ref_flush_joined(
+        text: &[u8],
+        held_out: &[HeldOut],
+        digits: &mut Vec<u8>,
+        offsets: &mut Vec<usize>,
+        starts: &mut Vec<usize>,
+        gap: &mut bool,
+        found: &mut Vec<Sighting>,
+    ) {
+        if !starts.is_empty() {
+            for (start, win) in digits.array_windows::<ADDRESS_HEX_DIGITS>().enumerate() {
+                let next = starts.partition_point(|&boundary| boundary <= start);
+                if starts
+                    .get(next)
+                    .is_some_and(|&boundary| boundary < start.saturating_add(ADDRESS_HEX_DIGITS))
+                {
+                    let digest = normalised_digest(win);
+                    if let Some(entry) = held_out.iter().find(|entry| entry.digest == digest) {
+                        let off = offsets.get(start).copied().unwrap_or_default();
+                        let line = 1usize
+                            .saturating_add(count_newlines(text.get(..off).unwrap_or_default()));
+                        found.push(Sighting { line, id: entry.id });
+                    }
+                }
+            }
+        }
+        digits.clear();
+        offsets.clear();
+        starts.clear();
+        *gap = false;
+    }
+
+    fn ref_joined(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
+        let mut found = Vec::new();
+        let mut digits = Vec::new();
+        let mut offsets = Vec::new();
+        let mut starts = Vec::new();
+        let mut gap = false;
+        let mut idx = 0usize;
+        while let Some(&b) = text.get(idx) {
+            if b == b'0'
+                && matches!(text.get(idx.saturating_add(1)), Some(b'x' | b'X'))
+                && text
+                    .get(idx.saturating_add(2))
+                    .is_some_and(u8::is_ascii_hexdigit)
+            {
+                if !digits.is_empty() {
+                    gap = true;
+                }
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            let may_sep = matches!(b, b'<' | b'&' | 0xc2 | 0xe2 | 0xef);
+            if let Some(len) = may_sep
+                .then(|| text.get(idx..).and_then(separator_len))
+                .flatten()
+            {
+                if !digits.is_empty() {
+                    gap = true;
+                }
+                idx = idx.saturating_add(len);
+                continue;
+            }
+            if b.is_ascii_hexdigit() {
+                if gap {
+                    starts.push(digits.len());
+                    gap = false;
+                }
+                digits.push(b);
+                offsets.push(idx);
+            } else if matches!(
+                b,
+                b'_' | b','
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b'\\'
+                    | b'+'
+                    | b'`'
+                    | b'*'
+            ) {
+                if !digits.is_empty() {
+                    gap = true;
+                }
+            } else {
+                ref_flush_joined(
+                    text,
+                    held_out,
+                    &mut digits,
+                    &mut offsets,
+                    &mut starts,
+                    &mut gap,
+                    &mut found,
+                );
+            }
+            idx = idx.saturating_add(1);
+        }
+        ref_flush_joined(
+            text,
+            held_out,
+            &mut digits,
+            &mut offsets,
+            &mut starts,
+            &mut gap,
+            &mut found,
+        );
+        found
+    }
+
+    /// Standalone reference oracle mirroring the original two-pass `run_sightings` +
+    /// `joined_sightings` + full-buffer `unescaped` algorithm for differential parity proofs.
+    fn ref_sightings(text: &[u8], held_out: &[HeldOut]) -> Vec<Sighting> {
+        let mut found = ref_run(text, held_out);
+        found.extend(ref_joined(text, held_out));
+        if let std::borrow::Cow::Owned(decoded) = unescaped(text) {
+            found.extend(ref_run(&decoded, held_out));
+            found.extend(ref_joined(&decoded, held_out));
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn singlepass_matches_reference_oracle_across_adversarial_tags_and_boundaries() {
+        let reg = [
+            HeldOut {
+                id: "HO-A",
+                digest: digest_of(SYNTH_A),
+            },
+            HeldOut {
+                id: "HO-Z",
+                digest: digest_of(SYNTH_ZERO_END),
+            },
+        ];
+        let a = SYNTH_A.strip_prefix("0x").expect("hex");
+        let z = SYNTH_ZERO_END.strip_prefix("0x").expect("hex");
+
+        let adversarial = [
+            a.to_owned(),
+            a.to_ascii_uppercase(),
+            format!("0X{a}"),
+            format!("deadbeef{a}cafebabe"),
+            // 39 hex + `0x` where `0` is the 40th digit of `SYNTH_ZERO_END`
+            format!("{}0xdeadbeef", z.get(..39).expect("39")),
+            // 45 contiguous hex ending in `SYNTH_ZERO_END` followed by `0x`
+            format!("abcdef{}0x1234", z.get(..39).expect("39")),
+            // 8 hex + space + 31 hex + `0x` must NOT falsely match `SYNTH_ZERO_END`
+            format!(
+                "{} {}0x1234",
+                z.get(..8).expect("8"),
+                z.get(8..39).expect("31")
+            ),
+            // Intra-tag 40-hex run inside >=40B tag
+            format!("<span data-addr=\"0x{a}\" class=\"x\">hello</span>"),
+            // Tag splitting pieces (500B allowed vs 515B rejected)
+            format!(
+                "{}<span class=\"{}\"></span>{}",
+                a.get(..15).expect("15"),
+                "b".repeat(500),
+                a.get(15..).expect("rest")
+            ),
+            format!(
+                "{}<span class=\"{}\"></span>{}",
+                a.get(..15).expect("15"),
+                "b".repeat(515),
+                a.get(15..).expect("rest")
+            ),
+            // Both accounts on same line and consecutive lines
+            format!("0x{a} and 0x{z}\n0x{z}"),
+        ];
+
+        for (i, case) in adversarial.iter().enumerate() {
+            assert_eq!(
+                sightings(case.as_bytes(), &reg),
+                ref_sightings(case.as_bytes(), &reg),
+                "tag/boundary parity mismatch on case {i}: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn singlepass_matches_reference_oracle_across_adversarial_escapes_and_invisible() {
+        let reg = [
+            HeldOut {
+                id: "HO-A",
+                digest: digest_of(SYNTH_A),
+            },
+            HeldOut {
+                id: "HO-Z",
+                digest: digest_of(SYNTH_ZERO_END),
+            },
+        ];
+        let a = SYNTH_A.strip_prefix("0x").expect("hex");
+        let z = SYNTH_ZERO_END.strip_prefix("0x").expect("hex");
+        let first_a = a.as_bytes().first().copied().expect("first");
+        let mid_a = a.as_bytes().get(10).copied().expect("mid");
+
+        let adversarial = [
+            // Tag that shrinks from >512B raw to <=512B after `%32` escape decoding
+            format!(
+                "{}<span a=\"{}\"></span>{}",
+                a.get(..20).expect("20"),
+                "%32".repeat(180),
+                a.get(20..).expect("rest")
+            ),
+            // Escapes producing `0x` and `&shy;`
+            format!(
+                "{}0\\x78{}",
+                a.get(..20).expect("20"),
+                a.get(20..).expect("rest")
+            ),
+            format!(
+                "{}&%73hy;{}",
+                a.get(..20).expect("20"),
+                a.get(20..).expect("rest")
+            ),
+            // HTML5 padded numeric ref, semicolon-less ref, Rust `\u{00_..}`, `\u00..`, URL `%NN`
+            format!(
+                "{}&#{:050};{}",
+                a.get(..10).expect("10"),
+                mid_a,
+                a.get(11..).expect("rest")
+            ),
+            format!(
+                "{}&#x{:02x}{}",
+                a.get(..10).expect("10"),
+                mid_a,
+                a.get(11..).expect("rest")
+            ),
+            format!(
+                "{}\\u{{00_{:02x}}}{}",
+                a.get(..10).expect("10"),
+                mid_a,
+                a.get(11..).expect("rest")
+            ),
+            format!(
+                "prefix)0x%{:02x}\\u00{:02x}{}",
+                first_a,
+                a.as_bytes().get(1).copied().expect("b1"),
+                a.get(2..).expect("rest")
+            ),
+            // Multi-line escape clusters with hard breakers & `<` on same line
+            format!(
+                "line1\nfoo<tag>%{:02x}</tag>{}\nline3)0x{z}\n",
+                first_a,
+                a.get(1..).expect("rest")
+            ),
+            // UTF-8 invisible characters and named HTML invisible entities
+            format!(
+                "{}\u{200b}{}\u{200c}{}\u{200d}{}\u{2060}{}\u{feff}{}\u{ad}&ZeroWidthSpace;&NegativeVeryThinSpace;{}",
+                a.get(..5).expect("5"),
+                a.get(5..10).expect("5"),
+                a.get(10..15).expect("5"),
+                a.get(15..20).expect("5"),
+                a.get(20..25).expect("5"),
+                a.get(25..30).expect("5"),
+                a.get(30..).expect("rest"),
+            ),
+        ];
+
+        for (i, case) in adversarial.iter().enumerate() {
+            assert_eq!(
+                sightings(case.as_bytes(), &reg),
+                ref_sightings(case.as_bytes(), &reg),
+                "escape/invisible parity mismatch on case {i}: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn singlepass_matches_reference_oracle_on_nul_binary_and_page_sightings() {
+        let reg = [
+            HeldOut {
+                id: "HO-A",
+                digest: digest_of(SYNTH_A),
+            },
+            HeldOut {
+                id: "HO-Z",
+                digest: digest_of(SYNTH_ZERO_END),
+            },
+        ];
+        let a = SYNTH_A.strip_prefix("0x").expect("hex");
+        let z = SYNTH_ZERO_END.strip_prefix("0x").expect("hex");
+        let first_a = a.as_bytes().first().copied().expect("first");
+
+        // Binary payload with NUL bytes (UTF-16 style) + embedded escapes
+        let mut utf16_like = Vec::new();
+        for &b in format!("hdr%30\n0x{a}\ntrl").as_bytes() {
+            utf16_like.push(b);
+            utf16_like.push(0);
+        }
+        let cleaned = readable(&utf16_like);
+        assert_eq!(
+            sightings(&cleaned, &reg),
+            ref_sightings(&cleaned, &reg),
+            "NUL-stripped binary parity mismatch"
+        );
+        assert_eq!(sightings(&cleaned, &reg).len(), 1);
+
+        // `page_sightings` with `<noscript>` + escaped attributes across lines
+        let html = format!(
+            "<html>\n<body>\n<noscript data-k=\"0x%{:02x}{}\"><p>0x{z}</p></noscript>\n</body>\n</html>",
+            first_a,
+            a.get(1..).expect("rest")
+        );
+        let page_hits = page_sightings(html.as_bytes(), &reg);
+        assert_eq!(
+            page_hits,
+            vec![
+                Sighting {
+                    line: 3,
+                    id: "HO-A"
+                },
+                Sighting {
+                    line: 3,
+                    id: "HO-Z"
+                },
+            ],
+            "page_sightings must preserve exact line numbers across apart attributes and noscript"
+        );
+    }
+
+    #[test]
+    fn singlepass_matches_reference_oracle_on_real_workspace_files() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let sample_paths = [
+            "STATE.md",
+            "crates/hpm-execution-ir/src/guard_artifact.rs",
+            "apps/docs/docs/public/images/ui/01-review-desk-light-1440.png",
+            "apps/docs/docs/public/schemas/contracts-manifest.json",
+            "Cargo.lock",
+        ];
+        for rel in sample_paths {
+            let full = root.join(rel);
+            if let Ok(bytes) = std::fs::read(&full) {
+                let text = readable(&bytes);
+                let got = sightings(&text, &HELD_OUT);
+                let expected = ref_sightings(&text, &HELD_OUT);
+                assert_eq!(got, expected, "workspace file parity mismatch on {rel}");
+            }
+        }
     }
 }
 
@@ -2883,5 +3983,97 @@ f.txt\0working-tree-encoding\0unspecified\0f.txt\0filter\0unspecified\0f.txt\0id
         let root = manifest_dir.parent().unwrap_or(&manifest_dir);
         let summary = check_workspace(root);
         assert!(summary.is_ok(), "check-heldout failed: {summary:?}");
+    }
+
+    #[test]
+    fn held_out_digests_match_canonical_sha256_hex() {
+        let expected = [
+            (
+                "HO-01",
+                "e7bbaf2cde89947b1669262e834784f3571c434497cdf4046e96e0fd6c724887",
+            ),
+            (
+                "HO-02",
+                "312323003935d6dc2339a3ccd14816d8cdb55a26466d9c698adb0c776d38c12e",
+            ),
+            (
+                "HO-03",
+                "07aefc70b3c07858eccbe5b1e0164f00aba4030dd58d35ea0d58b8dbaf55f596",
+            ),
+        ];
+        assert_eq!(HELD_OUT.len(), expected.len());
+        for (entry, (id, hex_str)) in HELD_OUT.iter().zip(expected) {
+            assert_eq!(entry.id, id);
+            assert_eq!(hex::encode(entry.digest), hex_str);
+        }
+    }
+
+    #[test]
+    fn swar_40_byte_skip_preserves_0x_prefix_and_separator_starter_boundaries() {
+        let reg = registry();
+        let bare = PLANTED
+            .strip_prefix("0x")
+            .expect("planted fixture starts with 0x");
+        let (first_half, second_half) = bare.split_at(20);
+
+        // `0x` / `0X` landing right on bytes 38..40 of a 40-byte window must never be skipped as
+        // a breaker, even when preceded by contiguous hex pieces (`0x<hex>` joins pieces!).
+        for prefix in ["0x", "0X"] {
+            for pad_len in 0..=42 {
+                let sample = format!("{}{first_half} {prefix}{second_half}", "z".repeat(pad_len));
+                let hits = sightings(sample.as_bytes(), &reg);
+                assert_eq!(
+                    hits,
+                    vec![Sighting {
+                        line: 1,
+                        id: "HO-02"
+                    }],
+                    "missed 0x-joined address with prefix={prefix} pad_len={pad_len}"
+                );
+            }
+        }
+
+        // Separator starters (`<wbr/>`, `&shy;`, U+200B) inside a 40-byte window ahead of a
+        // held-out address must never break `skip_resume_at` parity.
+        for sep in ["<wbr/>", "&shy;", "\u{200b}"] {
+            for pad_len in 0..=42 {
+                let sample = format!("{}z{first_half}{sep}{second_half}z", "q".repeat(pad_len));
+                let hits = sightings(sample.as_bytes(), &reg);
+                assert_eq!(
+                    hits,
+                    vec![Sighting {
+                        line: 1,
+                        id: "HO-02"
+                    }],
+                    "missed separator-joined address with sep={sep:?} pad_len={pad_len}"
+                );
+            }
+        }
+
+        // Verify `page_sightings` catches both plain `NoEscapeStarter` and escaped
+        // `MayContainEscape` long attributes independently via the streaming fast path.
+        let (first_char, rest_bare) = bare.split_at(1);
+        let first_byte = first_char
+            .as_bytes()
+            .first()
+            .copied()
+            .expect("non-empty hex");
+        let pct_first = format!("%{first_byte:02x}");
+        let plain_html = format!("<div data-plain=\"prefix-{bare}-suffix\">ok</div>");
+        let esc_html = format!("<div data-esc=\"prefix-{pct_first}{rest_bare}-suffix\">ok</div>");
+        assert_eq!(
+            super::page_sightings(plain_html.as_bytes(), &reg),
+            vec![Sighting {
+                line: 1,
+                id: "HO-02"
+            }]
+        );
+        assert_eq!(
+            super::page_sightings(esc_html.as_bytes(), &reg),
+            vec![Sighting {
+                line: 1,
+                id: "HO-02"
+            }]
+        );
     }
 }

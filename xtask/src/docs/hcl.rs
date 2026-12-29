@@ -2,7 +2,6 @@
 //! machine-readable `/schemas/{hcl.schema,diagnostics}.json`, directly from Rust constants.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use hpm_domain::diag::DiagSchema;
 use hpm_domain::{DiagCode, SCHEMA_VERSION, Severity};
@@ -10,9 +9,10 @@ use hpm_hcl::{
     BLOCK_SCHEMAS, BUILTIN_SPECS, BlockSchemaSpec, BuiltinSpec, MAX_COMPREHENSION_ITEMS,
     MAX_EXPANDED_NODES, MAX_TEMPLATE_DEPTH,
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde::ser::{SerializeSeq as _, Serializer};
 
-use super::{GeneratedFiles, SearchIndexing, mdx_escape_cell, page_frontmatter};
+use super::{GeneratedFiles, SearchIndexing};
 
 pub(super) fn generate(files: &mut GeneratedFiles) -> Result<(), String> {
     emit_hcl_schema_json(files)?;
@@ -43,88 +43,178 @@ fn block_status(kind: &str) -> BlockStatus {
     }
 }
 
+/// Alphabetically ordered JSON schema entry for one HCL block (matches `serde_json::Map` key order).
+#[derive(Serialize)]
+struct BlockSchemaJson<'a> {
+    allowed_attrs: &'a [&'a str],
+    category: &'a str,
+    kind: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rejected_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_rejected_code: Option<&'static str>,
+    status: &'static str,
+    summary: &'a str,
+}
+
+/// Alphabetically ordered JSON schema entry for one HCL builtin.
+#[derive(Serialize)]
+struct BuiltinSpecJson<'a> {
+    name: &'a str,
+    return_type: &'a str,
+    signature: &'a str,
+    stage: &'a str,
+    summary: &'a str,
+}
+
+/// Alphabetically ordered compiler limit object.
+#[derive(Serialize)]
+struct HclLimitsJson {
+    #[serde(rename = "max_comprehension_items")]
+    comprehension_items: usize,
+    #[serde(rename = "max_expanded_nodes")]
+    expanded_nodes: usize,
+    #[serde(rename = "max_template_depth")]
+    template_depth: usize,
+}
+
+struct BlockSchemasSeq;
+
+impl Serialize for BlockSchemasSeq {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(BLOCK_SCHEMAS.len()))?;
+        for spec in BLOCK_SCHEMAS {
+            let entry = match block_status(spec.kind) {
+                BlockStatus::Supported => BlockSchemaJson {
+                    allowed_attrs: spec.allowed_attrs,
+                    category: spec.category,
+                    kind: spec.kind,
+                    rejected_code: None,
+                    reserved_rejected_code: None,
+                    status: "supported",
+                    summary: spec.summary,
+                },
+                BlockStatus::Partial(code) => BlockSchemaJson {
+                    allowed_attrs: spec.allowed_attrs,
+                    category: spec.category,
+                    kind: spec.kind,
+                    rejected_code: None,
+                    reserved_rejected_code: Some(code.as_str()),
+                    status: "partial",
+                    summary: spec.summary,
+                },
+                BlockStatus::Reserved(code) => BlockSchemaJson {
+                    allowed_attrs: spec.allowed_attrs,
+                    category: spec.category,
+                    kind: spec.kind,
+                    rejected_code: Some(code.as_str()),
+                    reserved_rejected_code: None,
+                    status: "reserved",
+                    summary: spec.summary,
+                },
+            };
+            seq.serialize_element(&entry)?;
+        }
+        seq.end()
+    }
+}
+
+struct BuiltinSpecsSeq;
+
+impl Serialize for BuiltinSpecsSeq {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(BUILTIN_SPECS.len()))?;
+        for b in BUILTIN_SPECS {
+            let entry = BuiltinSpecJson {
+                name: b.name,
+                return_type: b.return_type,
+                signature: b.signature,
+                stage: b.stage,
+                summary: b.summary,
+            };
+            seq.serialize_element(&entry)?;
+        }
+        seq.end()
+    }
+}
+
+/// Alphabetically ordered root document matching `serde_json::Map` key order verbatim.
+#[derive(Serialize)]
+struct HclSchemaDoc {
+    #[serde(rename = "$schema")]
+    schema: &'static str,
+    async_strategies: &'static [&'static str],
+    blocks: BlockSchemasSeq,
+    builtins: BuiltinSpecsSeq,
+    chains: &'static [&'static str],
+    contract_binding_modes: &'static [&'static str],
+    execution_backends: &'static [&'static str],
+    limits: HclLimitsJson,
+    proxy_kinds: &'static [&'static str],
+    schema_version: &'static str,
+    title: &'static str,
+}
+
+const SCHEMA_CHAINS: &[&str] = &["mainnet", "base", "optimism", "arbitrum"];
+const SCHEMA_EXECUTION_BACKENDS: &[&str] = &[
+    "weiroll",
+    "makina",
+    "makina_core_v2",
+    "makina_medici_v1",
+    "makina_x",
+    "multicall3",
+    "raw",
+    "raw_calldata",
+];
+const SCHEMA_ASYNC_STRATEGIES: &[&str] = &["parallel_pre_async", "sequential_source_first"];
+const SCHEMA_CONTRACT_BINDING_MODES: &[&str] = &[
+    "JsonAbi (Mode A)",
+    "RawBytecode (Mode B)",
+    "VerifiedHash (Mode C)",
+];
+const SCHEMA_PROXY_KINDS: &[&str] = &[
+    "none",
+    "eip1967",
+    "eip1967_beacon",
+    "eip1167_clone",
+    "compound_mtoken_delegator",
+    "compound_unitroller",
+    "eip2535_diamond",
+    "eip7702_delegated_eoa",
+];
+
+fn encode_pretty_json_line<T: Serialize>(
+    doc: &T,
+    capacity: usize,
+    label: &str,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(capacity);
+    serde_json::to_writer_pretty(&mut buf, doc)
+        .map_err(|e| format!("failed encoding {label}: {e}"))?;
+    buf.push(b'\n');
+    String::from_utf8(buf).map_err(|e| format!("non-UTF-8 output encoding {label}: {e}"))
+}
+
 fn emit_hcl_schema_json(files: &mut GeneratedFiles) -> Result<(), String> {
-    let blocks: Vec<Value> = BLOCK_SCHEMAS
-        .iter()
-        .map(|spec| match block_status(spec.kind) {
-            BlockStatus::Supported => json!({
-                "kind": spec.kind,
-                "category": spec.category,
-                "status": "supported",
-                "summary": spec.summary,
-                "allowed_attrs": spec.allowed_attrs,
-            }),
-            BlockStatus::Partial(code) => json!({
-                "kind": spec.kind,
-                "category": spec.category,
-                "status": "partial",
-                "reserved_rejected_code": code.as_str(),
-                "summary": spec.summary,
-                "allowed_attrs": spec.allowed_attrs,
-            }),
-            BlockStatus::Reserved(code) => json!({
-                "kind": spec.kind,
-                "category": spec.category,
-                "status": "reserved",
-                "rejected_code": code.as_str(),
-                "summary": spec.summary,
-                "allowed_attrs": spec.allowed_attrs,
-            }),
-        })
-        .collect();
-
-    let builtins: Vec<Value> = BUILTIN_SPECS
-        .iter()
-        .map(|b| {
-            json!({
-                "name": b.name,
-                "signature": b.signature,
-                "return_type": b.return_type,
-                "stage": b.stage,
-                "summary": b.summary,
-            })
-        })
-        .collect();
-
-    let schema = json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "HCL Position Manager (hpm) Strategy Language Schema",
-        "schema_version": SCHEMA_VERSION,
-        "limits": {
-            "max_template_depth": MAX_TEMPLATE_DEPTH,
-            "max_expanded_nodes": MAX_EXPANDED_NODES,
-            "max_comprehension_items": MAX_COMPREHENSION_ITEMS,
+    let schema = HclSchemaDoc {
+        schema: "https://json-schema.org/draft/2020-12/schema",
+        async_strategies: SCHEMA_ASYNC_STRATEGIES,
+        blocks: BlockSchemasSeq,
+        builtins: BuiltinSpecsSeq,
+        chains: SCHEMA_CHAINS,
+        contract_binding_modes: SCHEMA_CONTRACT_BINDING_MODES,
+        execution_backends: SCHEMA_EXECUTION_BACKENDS,
+        limits: HclLimitsJson {
+            comprehension_items: MAX_COMPREHENSION_ITEMS,
+            expanded_nodes: MAX_EXPANDED_NODES,
+            template_depth: MAX_TEMPLATE_DEPTH,
         },
-        "chains": ["mainnet", "base", "optimism", "arbitrum"],
-        "execution_backends": [
-            "weiroll",
-            "makina",
-            "makina_core_v2",
-            "makina_medici_v1",
-            "makina_x",
-            "multicall3",
-            "raw",
-            "raw_calldata",
-        ],
-        "async_strategies": ["parallel_pre_async", "sequential_source_first"],
-        "contract_binding_modes": ["JsonAbi (Mode A)", "RawBytecode (Mode B)", "VerifiedHash (Mode C)"],
-        "proxy_kinds": [
-            "none",
-            "eip1967",
-            "eip1967_beacon",
-            "eip1167_clone",
-            "compound_mtoken_delegator",
-            "compound_unitroller",
-            "eip2535_diamond",
-            "eip7702_delegated_eoa",
-        ],
-        "blocks": blocks,
-        "builtins": builtins,
-    });
+        proxy_kinds: SCHEMA_PROXY_KINDS,
+        schema_version: SCHEMA_VERSION,
+        title: "HCL Position Manager (hpm) Strategy Language Schema",
+    };
 
-    let mut json_str = serde_json::to_string_pretty(&schema)
-        .map_err(|e| format!("failed encoding hcl.schema.json: {e}"))?;
-    json_str.push('\n');
+    let json_str = encode_pretty_json_line(&schema, 32_768, "hcl.schema.json")?;
     super::insert_unique(
         files,
         String::from("docs/public/schemas/hcl.schema.json"),
@@ -133,28 +223,50 @@ fn emit_hcl_schema_json(files: &mut GeneratedFiles) -> Result<(), String> {
     Ok(())
 }
 
-fn emit_diagnostics_json(files: &mut GeneratedFiles) -> Result<(), String> {
-    let entries: Vec<Value> = DiagCode::ALL
-        .iter()
-        .map(|code| {
-            json!({
-                "code": code.as_str(),
-                "severity": code.default_severity(),
-                "category": code.category(),
-                "summary": code.summary(),
-                "since_schema": code.since_schema().as_str(),
-            })
-        })
-        .collect();
+/// Alphabetically ordered JSON entry for one diagnostic code.
+#[derive(Serialize)]
+struct DiagnosticEntryJson {
+    category: &'static str,
+    code: &'static str,
+    severity: Severity,
+    since_schema: &'static str,
+    summary: &'static str,
+}
 
-    let doc = json!({
-        "schema_version": SCHEMA_VERSION,
-        "count": entries.len(),
-        "diagnostics": entries,
-    });
-    let mut json_str = serde_json::to_string_pretty(&doc)
-        .map_err(|e| format!("failed encoding diagnostics.json: {e}"))?;
-    json_str.push('\n');
+struct DiagnosticsSeq;
+
+impl Serialize for DiagnosticsSeq {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(DiagCode::ALL.len()))?;
+        for code in DiagCode::ALL {
+            let entry = DiagnosticEntryJson {
+                category: code.category(),
+                code: code.as_str(),
+                severity: code.default_severity(),
+                since_schema: code.since_schema().as_str(),
+                summary: code.summary(),
+            };
+            seq.serialize_element(&entry)?;
+        }
+        seq.end()
+    }
+}
+
+/// Alphabetically ordered root diagnostics JSON document.
+#[derive(Serialize)]
+struct DiagnosticsDoc {
+    count: usize,
+    diagnostics: DiagnosticsSeq,
+    schema_version: &'static str,
+}
+
+fn emit_diagnostics_json(files: &mut GeneratedFiles) -> Result<(), String> {
+    let doc = DiagnosticsDoc {
+        count: DiagCode::ALL.len(),
+        diagnostics: DiagnosticsSeq,
+        schema_version: SCHEMA_VERSION,
+    };
+    let json_str = encode_pretty_json_line(&doc, 40_960, "diagnostics.json")?;
     files.insert(
         String::from("docs/public/schemas/diagnostics.json"),
         json_str,
@@ -162,16 +274,83 @@ fn emit_diagnostics_json(files: &mut GeneratedFiles) -> Result<(), String> {
     Ok(())
 }
 
-/// Formats `n` with comma thousands separators (`65536` -> `65,536`).
-fn group_thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len().saturating_mul(2));
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && digits.len().saturating_sub(i) % 3 == 0 {
+/// Appends page frontmatter directly into `out` without allocating an intermediate `String`.
+fn push_frontmatter(
+    out: &mut String,
+    title: &str,
+    description: Option<&str>,
+    search: SearchIndexing,
+) {
+    out.push_str("---\ntitle: ");
+    out.push_str(title);
+    out.push('\n');
+    if let Some(description) = description {
+        out.push_str("description: ");
+        out.push_str(description);
+        out.push('\n');
+    }
+    out.push_str("showAskAi: false\n");
+    if matches!(search, SearchIndexing::Unindexed) {
+        out.push_str("searchPriority: 0\n");
+    }
+    out.push_str("---\n\n");
+}
+
+/// Escapes inline Markdown table text directly into `out` without allocating.
+fn push_mdx_escaped_cell(out: &mut String, raw: &str) {
+    let needs_escape = raw
+        .bytes()
+        .any(|b| matches!(b, b'|' | b'\n' | b'\r' | b'<' | b'>' | b'{' | b'}'));
+    if !needs_escape {
+        out.push_str(raw);
+        return;
+    }
+    for ch in raw.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\n' | '\r' => out.push(' '),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            other => out.push(other),
+        }
+    }
+}
+
+/// Writes `n` with comma thousands separators (`65536` -> `65,536`) directly into `out` with zero
+/// heap allocations.
+fn push_grouped_thousands(out: &mut String, mut n: usize) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 24];
+    let mut len = 0usize;
+    while n > 0 {
+        if let Some(slot) = digits.get_mut(len) {
+            *slot = b'0'.saturating_add(u8::try_from(n % 10).unwrap_or(0));
+            len = len.saturating_add(1);
+        }
+        n /= 10;
+    }
+    let mut pos = len;
+    while pos > 0 {
+        if pos < len && pos.is_multiple_of(3) {
             out.push(',');
         }
-        out.push(ch);
+        pos = pos.saturating_sub(1);
+        if let Some(&b) = digits.get(pos) {
+            out.push(char::from(b));
+        }
     }
+}
+
+/// Formats `n` with comma thousands separators (`65536` -> `65,536`).
+#[cfg(test)]
+fn group_thousands(n: usize) -> String {
+    let mut out = String::with_capacity(28);
+    push_grouped_thousands(&mut out, n);
     out
 }
 
@@ -303,118 +482,160 @@ const BLOCK_SUMMARIES: &[(&str, &str)] = &[
     ),
 ];
 
-fn block_summary(spec: &BlockSchemaSpec) -> String {
-    BLOCK_SUMMARIES
-        .iter()
-        .find(|(kind, _)| *kind == spec.kind)
-        .map_or_else(
-            || mdx_escape_cell(spec.summary),
-            |(_, summary)| (*summary).to_owned(),
-        )
-}
-
-/// Joins literal names as "`a`, `b`, and `c`".
-fn and_list(names: &[&str]) -> String {
-    let spans: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
-    match spans.as_slice() {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first, second] => format!("{first} and {second}"),
-        [init @ .., last] => format!("{}, and {last}", init.join(", ")),
+fn push_block_summary(out: &mut String, spec: &BlockSchemaSpec) {
+    if let Some((_, summary)) = BLOCK_SUMMARIES.iter().find(|(kind, _)| *kind == spec.kind) {
+        out.push_str(summary);
+    } else {
+        push_mdx_escaped_cell(out, spec.summary);
     }
 }
 
-/// Attributes every block in `specs` allows, in the first block's order. Empty for fewer than
-/// three blocks, or when they share at most one attribute, so short sections stay self-contained.
-fn shared_attrs<'a>(specs: &[&'a BlockSchemaSpec]) -> Vec<&'a str> {
+/// Appends literal names formatted as `` `a`, `b`, and `c` `` directly into `out`.
+fn push_and_list(out: &mut String, names: &[&str]) {
+    match names {
+        [] => {}
+        [one] => {
+            out.push('`');
+            out.push_str(one);
+            out.push('`');
+        }
+        [first, second] => {
+            out.push('`');
+            out.push_str(first);
+            out.push_str("` and `");
+            out.push_str(second);
+            out.push('`');
+        }
+        [init @ .., last] => {
+            for (idx, name) in init.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push('`');
+                out.push_str(name);
+                out.push('`');
+            }
+            out.push_str(", and `");
+            out.push_str(last);
+            out.push('`');
+        }
+    }
+}
+
+/// Populates `shared` with attributes every block in `specs` allows, in the first block's order.
+/// Empty for fewer than three blocks, or when they share at most one attribute, so short sections
+/// stay self-contained.
+fn fill_shared_attrs<'a>(specs: &[&'a BlockSchemaSpec], shared: &mut Vec<&'a str>) {
+    shared.clear();
     let Some(first) = specs.first() else {
-        return Vec::new();
+        return;
     };
     if specs.len() < 3 {
-        return Vec::new();
+        return;
     }
-    let shared: Vec<&str> = first
-        .allowed_attrs
-        .iter()
-        .copied()
-        .filter(|a| specs.iter().all(|s| s.allowed_attrs.contains(a)))
-        .collect();
-    if shared.len() > 1 { shared } else { Vec::new() }
+    for &attr in first.allowed_attrs {
+        if specs.iter().all(|s| s.allowed_attrs.contains(&attr)) {
+            shared.push(attr);
+        }
+    }
+    if shared.len() <= 1 {
+        shared.clear();
+    }
 }
 
 /// Writes one `### kind` section. Attributes in `shared` are listed once in the section intro.
 fn push_block(out: &mut String, spec: &BlockSchemaSpec, shared: &[&str]) {
-    let _ = write!(out, "### {}\n\n{}\n\n", spec.kind, block_summary(spec));
-    let own: Vec<&str> = spec
-        .allowed_attrs
-        .iter()
-        .copied()
-        .filter(|a| !shared.contains(a))
-        .collect();
+    out.push_str("### ");
+    out.push_str(spec.kind);
+    out.push_str("\n\n");
+    push_block_summary(out, spec);
+    out.push_str("\n\n");
     if spec.allowed_attrs.is_empty() {
         out.push_str("Attributes: any name.\n\n");
-    } else if own.is_empty() {
-        out.push_str("Attributes: only the shared ones above.\n\n");
+        return;
+    }
+    let mut wrote_any = false;
+    for &attr in spec.allowed_attrs {
+        if shared.contains(&attr) {
+            continue;
+        }
+        if wrote_any {
+            out.push_str(", `");
+        } else {
+            out.push_str("Attributes: `");
+            wrote_any = true;
+        }
+        out.push_str(attr);
+        out.push('`');
+    }
+    if wrote_any {
+        out.push_str(".\n\n");
     } else {
-        let attrs = own
-            .iter()
-            .map(|a| format!("`{a}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = write!(out, "Attributes: {attrs}.\n\n");
+        out.push_str("Attributes: only the shared ones above.\n\n");
     }
 }
 
 fn emit_hcl_blocks_mdx(files: &mut GeneratedFiles) {
-    let mut out = page_frontmatter(
+    let mut out = String::with_capacity(16_384);
+    push_frontmatter(
+        &mut out,
         "HCL Blocks",
         Some("Every block the hpm HCL compiler accepts, with the attributes each block allows."),
         SearchIndexing::Indexed,
     );
-    let _ = write!(
-        out,
-        "import {{ StaticAssetLink }} from '../../../../src/components/RustdocLink'\n\n\
-         # HCL Blocks\n\n\
-         Each block lists the attributes the compiler allows. Any other attribute fails compilation with `{unknown_attr}`.\n\n\
-         Machine-readable schema: <StaticAssetLink path=\"/schemas/hcl.schema.json\">`/schemas/hcl.schema.json`</StaticAssetLink>\n\n",
-        unknown_attr = DiagCode::E1002.as_str(),
+    out.push_str("import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n");
+    out.push_str("# HCL Blocks\n\n");
+    out.push_str("Each block lists the attributes the compiler allows. Any other attribute fails compilation with `");
+    out.push_str(DiagCode::E1002.as_str());
+    out.push_str("`.\n\n");
+    out.push_str(
+        "Machine-readable schema: <StaticAssetLink path=\"/schemas/hcl.schema.json\">`/schemas/hcl.schema.json`</StaticAssetLink>\n\n",
     );
 
+    let mut specs: Vec<&BlockSchemaSpec> = Vec::with_capacity(BLOCK_SCHEMAS.len());
+    let mut shared: Vec<&str> = Vec::with_capacity(16);
+
     for (cat, heading, noun) in BLOCK_SECTIONS {
-        let specs: Vec<&BlockSchemaSpec> =
-            BLOCK_SCHEMAS.iter().filter(|s| s.category == cat).collect();
+        specs.clear();
+        for spec in BLOCK_SCHEMAS {
+            if spec.category == cat {
+                specs.push(spec);
+            }
+        }
         if specs.is_empty() {
             continue;
         }
-        let _ = write!(out, "## {heading}\n\n");
-        let shared = shared_attrs(&specs);
+        out.push_str("## ");
+        out.push_str(heading);
+        out.push_str("\n\n");
+        fill_shared_attrs(&specs, &mut shared);
         if !shared.is_empty() {
-            let _ = write!(
-                out,
-                "Every {noun} block also accepts {}.\n\n",
-                and_list(&shared)
-            );
+            out.push_str("Every ");
+            out.push_str(noun);
+            out.push_str(" block also accepts ");
+            push_and_list(&mut out, &shared);
+            out.push_str(".\n\n");
         }
-        for spec in specs {
+        for &spec in &specs {
             push_block(&mut out, spec, &shared);
         }
     }
-    let other: Vec<&BlockSchemaSpec> = BLOCK_SCHEMAS
-        .iter()
-        .filter(|s| BLOCK_SECTIONS.iter().all(|(cat, _, _)| *cat != s.category))
-        .collect();
-    if !other.is_empty() {
-        out.push_str("## Other blocks\n\n");
-        for spec in other {
+
+    let mut wrote_other_heading = false;
+    for spec in BLOCK_SCHEMAS {
+        if BLOCK_SECTIONS
+            .iter()
+            .all(|(cat, _, _)| *cat != spec.category)
+        {
+            if !wrote_other_heading {
+                out.push_str("## Other blocks\n\n");
+                wrote_other_heading = true;
+            }
             push_block(&mut out, spec, &[]);
         }
     }
 
-    out.push_str(
-        "## Limits\n\n\
-         | Limit | Value | Diagnostic |\n\
-         | :--- | ---: | :--- |\n",
-    );
+    out.push_str("## Limits\n\n| Limit | Value | Diagnostic |\n| :--- | ---: | :--- |\n");
     for (limit, value, code) in [
         (
             "Template nesting depth",
@@ -434,12 +655,13 @@ fn emit_hcl_blocks_mdx(files: &mut GeneratedFiles) {
             DiagCode::E2013,
         ),
     ] {
-        let _ = writeln!(
-            out,
-            "| {limit} | {} | `{}` |",
-            group_thousands(value),
-            code.as_str()
-        );
+        out.push_str("| ");
+        out.push_str(limit);
+        out.push_str(" | ");
+        push_grouped_thousands(&mut out, value);
+        out.push_str(" | `");
+        out.push_str(code.as_str());
+        out.push_str("` |\n");
     }
     out.push_str("\nGenerated from the HCL compiler's block schema.\n");
 
@@ -555,14 +777,15 @@ const BUILTIN_SUMMARIES: &[(&str, &str)] = &[
     ),
 ];
 
-fn builtin_summary(spec: &BuiltinSpec) -> String {
-    BUILTIN_SUMMARIES
+fn push_builtin_summary(out: &mut String, spec: &BuiltinSpec) {
+    if let Some((_, summary)) = BUILTIN_SUMMARIES
         .iter()
         .find(|(name, _)| *name == spec.name)
-        .map_or_else(
-            || mdx_escape_cell(spec.summary),
-            |(_, summary)| (*summary).to_owned(),
-        )
+    {
+        out.push_str(summary);
+    } else {
+        push_mdx_escaped_cell(out, spec.summary);
+    }
 }
 
 /// Longest signature kept on one line: what a 320px phone shows of a code block, measured on
@@ -581,11 +804,14 @@ const fn closing_bracket(open: char) -> char {
     }
 }
 
-/// `name(p1, p2)` -> `(name, [p1, p2])`, splitting on commas outside `()`, `[]` and generic `<>`.
-/// A `<` opens a generic only right after an identifier (`Quantity<AssetId>`), and a `>` closes
-/// one only while a generic is open, so `->`, `>=` and `a < b` are plain text. `None` when the
-/// signature has no `name(…)` shape. Fails on unbalanced or mismatched brackets.
-fn signature_parts(signature: &str) -> Result<Option<(&str, Vec<&str>)>, String> {
+/// Populates `params` with top-level parameter slices of `name(p1, p2)`, splitting on commas
+/// outside `()`, `[]` and generic `<>`. Returns `Ok(Some(name))` when `signature` has `name(...)`
+/// shape or `Ok(None)` otherwise; fails on unbalanced or mismatched brackets.
+fn parse_signature_parts<'a>(
+    signature: &'a str,
+    params: &mut Vec<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    params.clear();
     let Some((name, rest)) = signature.split_once('(') else {
         return Ok(None);
     };
@@ -594,23 +820,59 @@ fn signature_parts(signature: &str) -> Result<Option<(&str, Vec<&str>)>, String>
     };
     let name = name.trim();
     let unbalanced = |ch: char| format!("builtin `{name}`: unbalanced `{ch}` in `{signature}`");
-    let mut open: Vec<char> = Vec::new();
-    let mut params = Vec::new();
+    let mut stack = ['\0'; 32];
+    let mut depth = 0usize;
+    let mut spill: Vec<char> = Vec::new();
     let mut start = 0_usize;
     let mut prev = ' ';
     for (idx, ch) in inner.char_indices() {
         match ch {
-            '(' | '[' => open.push(ch),
-            '<' if prev.is_ascii_alphanumeric() || prev == '_' => open.push(ch),
-            '>' if open.last() == Some(&'<') => {
-                open.pop();
+            '(' | '[' => {
+                if let Some(slot) = stack.get_mut(depth) {
+                    *slot = ch;
+                } else {
+                    spill.push(ch);
+                }
+                depth = depth.saturating_add(1);
+            }
+            '<' if prev.is_ascii_alphanumeric() || prev == '_' => {
+                if let Some(slot) = stack.get_mut(depth) {
+                    *slot = ch;
+                } else {
+                    spill.push(ch);
+                }
+                depth = depth.saturating_add(1);
+            }
+            '>' => {
+                let top = if !spill.is_empty() {
+                    spill.last().copied()
+                } else if depth > 0 {
+                    stack.get(depth.saturating_sub(1)).copied()
+                } else {
+                    None
+                };
+                if top == Some('<') {
+                    if !spill.is_empty() {
+                        spill.pop();
+                    }
+                    depth = depth.saturating_sub(1);
+                }
             }
             ')' | ']' => {
-                if open.pop().map(closing_bracket) != Some(ch) {
+                let popped = if !spill.is_empty() {
+                    depth = depth.saturating_sub(1);
+                    spill.pop()
+                } else if depth > 0 {
+                    depth = depth.saturating_sub(1);
+                    stack.get(depth).copied()
+                } else {
+                    None
+                };
+                if popped.map(closing_bracket) != Some(ch) {
                     return Err(unbalanced(ch));
                 }
             }
-            ',' if open.is_empty() => {
+            ',' if depth == 0 => {
                 params.push(inner.get(start..idx).unwrap_or("").trim());
                 start = idx.saturating_add(1);
             }
@@ -618,47 +880,87 @@ fn signature_parts(signature: &str) -> Result<Option<(&str, Vec<&str>)>, String>
         }
         prev = ch;
     }
-    if !open.is_empty() {
+    if depth != 0 {
         return Err(format!(
             "builtin `{name}`: unclosed bracket in `{signature}`"
         ));
     }
     params.push(inner.get(start..).unwrap_or("").trim());
-    Ok(Some((name, params)))
+    Ok(Some(name))
 }
 
-/// A builtin's signature as a `text` code block. Signatures longer than
-/// [`MAX_SIGNATURE_LINE`] put one parameter per line, rustfmt style, so no literal ever has to
-/// wrap.
-fn signature_block(signature: &str, return_type: &str) -> Result<String, String> {
-    let one_line = format!("{signature} -> {return_type}");
-    let parts = signature_parts(signature)?;
-    let body = match parts {
-        Some((name, params))
-            if one_line.chars().count() > MAX_SIGNATURE_LINE && params.len() >= 2 =>
-        {
-            let mut wrapped = format!("{name}(\n");
-            for param in params {
-                let _ = writeln!(wrapped, "    {param},");
-            }
-            let _ = write!(wrapped, ") -> {return_type}");
-            wrapped
+#[cfg(test)]
+fn signature_parts(signature: &str) -> Result<Option<(&str, Vec<&str>)>, String> {
+    let mut params = Vec::new();
+    Ok(parse_signature_parts(signature, &mut params)?.map(|name| (name, params)))
+}
+
+/// Appends a builtin's signature as a `text` code block directly into `out`. Signatures longer
+/// than [`MAX_SIGNATURE_LINE`] put one parameter per line, rustfmt style, so no literal ever has
+/// to wrap.
+fn push_signature_block<'a>(
+    out: &mut String,
+    signature: &'a str,
+    return_type: &str,
+    params: &mut Vec<&'a str>,
+) -> Result<(), String> {
+    let one_line_len = signature
+        .chars()
+        .count()
+        .saturating_add(4)
+        .saturating_add(return_type.chars().count());
+    let parsed_name = parse_signature_parts(signature, params)?;
+    out.push_str("```text\n");
+    if let Some(name) = parsed_name
+        && one_line_len > MAX_SIGNATURE_LINE
+        && params.len() >= 2
+    {
+        out.push_str(name);
+        out.push_str("(\n");
+        for &param in params.iter() {
+            out.push_str("    ");
+            out.push_str(param);
+            out.push_str(",\n");
         }
-        _ => one_line,
-    };
-    Ok(format!("```text\n{body}\n```\n\n"))
+        out.push_str(") -> ");
+    } else {
+        out.push_str(signature);
+        out.push_str(" -> ");
+    }
+    out.push_str(return_type);
+    out.push_str("\n```\n\n");
+    Ok(())
 }
 
-fn push_builtin(out: &mut String, spec: &BuiltinSpec, stage_note: StageNote) -> Result<(), String> {
-    let _ = write!(
-        out,
-        "### {}\n\n{}{}\n\n",
-        spec.name,
-        signature_block(spec.signature, spec.return_type)?,
-        builtin_summary(spec)
+#[cfg(test)]
+fn signature_block(signature: &str, return_type: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(
+        signature
+            .len()
+            .saturating_add(return_type.len())
+            .saturating_add(32),
     );
+    let mut params = Vec::with_capacity(8);
+    push_signature_block(&mut out, signature, return_type, &mut params)?;
+    Ok(out)
+}
+
+fn push_builtin<'a>(
+    out: &mut String,
+    spec: &'a BuiltinSpec,
+    stage_note: StageNote,
+    params: &mut Vec<&'a str>,
+) -> Result<(), String> {
+    out.push_str("### ");
+    out.push_str(spec.name);
+    out.push_str("\n\n");
+    push_signature_block(out, spec.signature, spec.return_type, params)?;
+    push_builtin_summary(out, spec);
+    out.push_str("\n\n");
     if stage_note == StageNote::PerBuiltin {
-        let _ = write!(out, "Stage: {}.\n\n", mdx_escape_cell(spec.stage));
+        out.push_str("Stage: ");
+        push_mdx_escaped_cell(out, spec.stage);
+        out.push_str(".\n\n");
     }
     Ok(())
 }
@@ -670,54 +972,56 @@ fn emit_hcl_builtins_mdx(files: &mut GeneratedFiles) -> Result<(), String> {
         StageNote::PerBuiltin
     };
 
-    let mut out = String::with_capacity(6144);
-    out.push_str(&page_frontmatter(
+    let mut out = String::with_capacity(6_144);
+    push_frontmatter(
+        &mut out,
         "HCL Builtins",
         Some(
             "Pure builtin functions for exact integer math, asset units, hex values, and compounding in hpm strategies.",
         ),
         SearchIndexing::Indexed,
-    ));
+    );
     out.push_str(
-        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n\
-         # HCL Builtins\n\n",
+        "import { StaticAssetLink } from '../../../../src/components/RustdocLink'\n\n# HCL Builtins\n\n",
     );
     if stage_note == StageNote::Shared {
         out.push_str("Every builtin is pure and runs at compile time. ");
     }
     out.push_str(
-        "Arithmetic is checked and integer-only, with no floating point.\n\n\
-         Machine-readable schema: <StaticAssetLink path=\"/schemas/hcl.schema.json\">`/schemas/hcl.schema.json`</StaticAssetLink>\n\n",
+        "Arithmetic is checked and integer-only, with no floating point.\n\nMachine-readable schema: <StaticAssetLink path=\"/schemas/hcl.schema.json\">`/schemas/hcl.schema.json`</StaticAssetLink>\n\n",
     );
 
+    let mut params: Vec<&str> = Vec::with_capacity(8);
     for (heading, intro, names) in BUILTIN_GROUPS {
-        let specs: Vec<&BuiltinSpec> = BUILTIN_SPECS
-            .iter()
-            .filter(|b| names.contains(&b.name))
-            .collect();
-        if specs.is_empty() {
-            continue;
-        }
-        let _ = write!(out, "## {heading}\n\n");
-        if !intro.is_empty() {
-            let _ = write!(out, "{intro}\n\n");
-        }
-        for spec in specs {
-            push_builtin(&mut out, spec, stage_note)?;
+        let mut wrote_heading = false;
+        for spec in BUILTIN_SPECS {
+            if !names.contains(&spec.name) {
+                continue;
+            }
+            if !wrote_heading {
+                out.push_str("## ");
+                out.push_str(heading);
+                out.push_str("\n\n");
+                if !intro.is_empty() {
+                    out.push_str(intro);
+                    out.push_str("\n\n");
+                }
+                wrote_heading = true;
+            }
+            push_builtin(&mut out, spec, stage_note, &mut params)?;
         }
     }
-    let other: Vec<&BuiltinSpec> = BUILTIN_SPECS
-        .iter()
-        .filter(|b| {
-            BUILTIN_GROUPS
-                .iter()
-                .all(|(_, _, names)| !names.contains(&b.name))
-        })
-        .collect();
-    if !other.is_empty() {
-        out.push_str("## Other builtins\n\n");
-        for spec in other {
-            push_builtin(&mut out, spec, stage_note)?;
+    let mut wrote_other = false;
+    for spec in BUILTIN_SPECS {
+        if BUILTIN_GROUPS
+            .iter()
+            .all(|(_, _, names)| !names.contains(&spec.name))
+        {
+            if !wrote_other {
+                out.push_str("## Other builtins\n\n");
+                wrote_other = true;
+            }
+            push_builtin(&mut out, spec, stage_note, &mut params)?;
         }
     }
     out.push_str("Generated from the HCL compiler's builtin registry.\n");
@@ -792,14 +1096,13 @@ const DIAG_SUMMARIES: &[(&str, &str)] = &[
     ),
 ];
 
-fn diag_summary(code: DiagCode) -> String {
-    DIAG_SUMMARIES
-        .iter()
-        .find(|(c, _)| *c == code.as_str())
-        .map_or_else(
-            || mdx_escape_cell(code.summary()),
-            |(_, summary)| (*summary).to_owned(),
-        )
+fn push_diag_summary(out: &mut String, code: DiagCode) {
+    let code_str = code.as_str();
+    if let Some((_, summary)) = DIAG_SUMMARIES.iter().find(|(c, _)| *c == code_str) {
+        out.push_str(summary);
+    } else {
+        push_mdx_escaped_cell(out, code.summary());
+    }
 }
 
 const fn severity_label(severity: Severity) -> &'static str {
@@ -831,22 +1134,48 @@ fn shows_severity() -> bool {
     !DiagCode::ALL.iter().all(|&c| prefix_matches_severity(c))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeverityColumn {
+    Hidden,
+    Shown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiagRolloutFilter {
+    Released,
+    RollingOut,
+}
+
+impl DiagRolloutFilter {
+    fn matches(self, code: DiagCode) -> bool {
+        match self {
+            Self::Released => code.since_schema() != ROLLOUT_SCHEMA,
+            Self::RollingOut => code.since_schema() == ROLLOUT_SCHEMA,
+        }
+    }
+}
+
 fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
-    let (rolling_out, released): (Vec<DiagCode>, Vec<DiagCode>) = DiagCode::ALL
+    let severity_col = if shows_severity() {
+        SeverityColumn::Shown
+    } else {
+        SeverityColumn::Hidden
+    };
+    let has_rolling_out = DiagCode::ALL
         .iter()
-        .partition(|c| c.since_schema() == ROLLOUT_SCHEMA);
+        .any(|c| c.since_schema() == ROLLOUT_SCHEMA);
 
     let mut out = String::with_capacity(16_384);
-    out.push_str(&page_frontmatter(
+    push_frontmatter(
+        &mut out,
         "Diagnostic Codes",
         Some("Every hpm diagnostic code with a short summary, grouped by category."),
         SearchIndexing::Indexed,
-    ));
-    out.push_str(
-        "import { StaticAssetLink, StatusPill } from '../../../../src/components/RustdocLink'\n\n\
-         # Diagnostic Codes\n\n",
     );
-    if shows_severity() {
+    out.push_str(
+        "import { StaticAssetLink, StatusPill } from '../../../../src/components/RustdocLink'\n\n# Diagnostic Codes\n\n",
+    );
+    if severity_col == SeverityColumn::Shown {
         out.push_str("Each code lists its default severity.\n\n");
     } else {
         out.push_str(
@@ -856,18 +1185,22 @@ fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
     out.push_str(
         "Machine-readable registry: <StaticAssetLink path=\"/schemas/diagnostics.json\">`/schemas/diagnostics.json`</StaticAssetLink>\n",
     );
-    push_diag_sections(&mut out, &released, "##");
+    push_diag_sections(&mut out, DiagRolloutFilter::Released, severity_col, "##");
 
-    if !rolling_out.is_empty() {
+    if has_rolling_out {
         let schema = ROLLOUT_SCHEMA.as_str();
-        let _ = write!(
-            out,
-            "\n## Schema {schema}\n\n\
-             <StatusPill kind=\"roadmap\" label=\"{ROLLOUT_BANNER}\" />\n\n\
-             These codes apply to desired-state strategies (`schema_version = \"{schema}\"`). \
-             Each one is reported once the part of schema {schema} that checks it ships.\n",
+        out.push_str("\n## Schema ");
+        out.push_str(schema);
+        out.push_str("\n\n<StatusPill kind=\"roadmap\" label=\"");
+        out.push_str(ROLLOUT_BANNER);
+        out.push_str(
+            "\" />\n\nThese codes apply to desired-state strategies (`schema_version = \"",
         );
-        push_diag_sections(&mut out, &rolling_out, "###");
+        out.push_str(schema);
+        out.push_str("\"`). Each one is reported once the part of schema ");
+        out.push_str(schema);
+        out.push_str(" that checks it ships.\n");
+        push_diag_sections(&mut out, DiagRolloutFilter::RollingOut, severity_col, "###");
     }
     out.push_str("\nGenerated from the diagnostic code registry.\n");
 
@@ -877,46 +1210,107 @@ fn emit_hcl_diagnostics_mdx(files: &mut GeneratedFiles) {
     );
 }
 
+fn push_diag_table_header(
+    out: &mut String,
+    level: &str,
+    heading: &str,
+    severity_col: SeverityColumn,
+) {
+    out.push('\n');
+    out.push_str(level);
+    out.push(' ');
+    out.push_str(heading);
+    out.push_str("\n\n");
+    if severity_col == SeverityColumn::Shown {
+        out.push_str("| Code | Severity | Summary |\n| :--- | :--- | :--- |\n");
+    } else {
+        out.push_str("| Code | Summary |\n| :--- | :--- |\n");
+    }
+}
+
+fn push_diag_row(out: &mut String, code: DiagCode, severity_col: SeverityColumn) {
+    out.push_str("| `");
+    out.push_str(code.as_str());
+    out.push_str("` |");
+    if severity_col == SeverityColumn::Shown {
+        out.push(' ');
+        out.push_str(severity_label(code.default_severity()));
+        out.push_str(" |");
+    }
+    out.push(' ');
+    push_diag_summary(out, code);
+    out.push_str(" |\n");
+}
+
 /// Appends one `{level} {heading}` table per category, in [`DIAG_SECTIONS`] order, then any
 /// category the page does not know yet.
-fn push_diag_sections(out: &mut String, codes: &[DiagCode], level: &str) {
-    let show_severity = shows_severity();
-    let mut grouped: BTreeMap<&'static str, Vec<DiagCode>> = BTreeMap::new();
-    for &code in codes {
-        grouped.entry(code.category()).or_default().push(code);
-    }
-    let known = DIAG_SECTIONS
-        .iter()
-        .filter_map(|&(cat, heading)| Some((heading.to_owned(), grouped.get(cat)?)));
-    let unknown = grouped
-        .iter()
-        .filter(|(cat, _)| DIAG_SECTIONS.iter().all(|(known, _)| known != *cat))
-        .map(|(cat, codes)| (mdx_escape_cell(cat), codes));
-    for (heading, codes) in known.chain(unknown) {
-        let _ = writeln!(out, "\n{level} {heading}\n");
-        if show_severity {
-            out.push_str("| Code | Severity | Summary |\n| :--- | :--- | :--- |\n");
-        } else {
-            out.push_str("| Code | Summary |\n| :--- | :--- |\n");
+fn push_diag_sections(
+    out: &mut String,
+    filter: DiagRolloutFilter,
+    severity_col: SeverityColumn,
+    level: &str,
+) {
+    let mut section_present = [false; DIAG_SECTIONS.len()];
+    let mut has_unknown = false;
+    for &code in DiagCode::ALL {
+        if !filter.matches(code) {
+            continue;
         }
-        for &code in codes {
-            let severity = if show_severity {
-                format!(" {} |", severity_label(code.default_severity()))
+        let cat = code.category();
+        if let Some(pos) = DIAG_SECTIONS.iter().position(|&(known, _)| known == cat) {
+            if let Some(flag) = section_present.get_mut(pos) {
+                *flag = true;
+            }
+        } else {
+            has_unknown = true;
+        }
+    }
+
+    for (pos, &(cat, heading)) in DIAG_SECTIONS.iter().enumerate() {
+        if !section_present.get(pos).copied().unwrap_or(false) {
+            continue;
+        }
+        push_diag_table_header(out, level, heading, severity_col);
+        for &code in DiagCode::ALL {
+            if filter.matches(code) && code.category() == cat {
+                push_diag_row(out, code, severity_col);
+            }
+        }
+    }
+
+    if has_unknown {
+        let mut unknown: BTreeMap<&'static str, Vec<DiagCode>> = BTreeMap::new();
+        for &code in DiagCode::ALL {
+            if !filter.matches(code) {
+                continue;
+            }
+            let cat = code.category();
+            if DIAG_SECTIONS.iter().all(|&(known, _)| known != cat) {
+                unknown.entry(cat).or_default().push(code);
+            }
+        }
+        for (cat, codes) in unknown {
+            out.push('\n');
+            out.push_str(level);
+            out.push(' ');
+            push_mdx_escaped_cell(out, cat);
+            out.push_str("\n\n");
+            if severity_col == SeverityColumn::Shown {
+                out.push_str("| Code | Severity | Summary |\n| :--- | :--- | :--- |\n");
             } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "| `{}` |{severity} {} |",
-                code.as_str(),
-                diag_summary(code)
-            );
+                out.push_str("| Code | Summary |\n| :--- | :--- |\n");
+            }
+            for code in codes {
+                push_diag_row(out, code, severity_col);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     fn render() -> GeneratedFiles {
@@ -1408,5 +1802,72 @@ mod tests {
                 "JSON summary for `{kind}` must mark Reserved / Planned (E1212): {summary}"
             );
         }
+    }
+
+    #[test]
+    fn streaming_json_and_mdx_helpers_match_canonical_value_and_edge_cases() {
+        let files = render();
+
+        // 1. Streaming Serialize structs must match `serde_json::Value` alphabetical BTreeMap
+        //    pretty-serialization byte-for-byte on both JSON artifacts.
+        for path in [
+            "docs/public/schemas/hcl.schema.json",
+            "docs/public/schemas/diagnostics.json",
+        ] {
+            let emitted = files.get(path).expect("json artifact emitted");
+            let parsed: Value = serde_json::from_str(emitted).expect("valid JSON");
+            let mut canonical =
+                serde_json::to_string_pretty(&parsed).expect("canonical pretty JSON");
+            canonical.push('\n');
+            assert_eq!(
+                emitted, &canonical,
+                "{path} diverged from canonical serde_json::Value pretty output"
+            );
+        }
+
+        // 2. Stack-buffered `push_grouped_thousands` across boundaries up to `usize::MAX`.
+        for (n, expected) in [
+            (0usize, "0"),
+            (1, "1"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (65_536, "65,536"),
+            (1_000_000, "1,000,000"),
+        ] {
+            assert_eq!(group_thousands(n), expected);
+        }
+        let max_digits = usize::MAX.to_string();
+        let mut expected_max = String::new();
+        for (i, ch) in max_digits.chars().enumerate() {
+            if i > 0 && max_digits.len().saturating_sub(i).is_multiple_of(3) {
+                expected_max.push(',');
+            }
+            expected_max.push(ch);
+        }
+        assert_eq!(group_thousands(usize::MAX), expected_max);
+
+        // 3. `push_mdx_escaped_cell` matches `super::mdx_escape_cell` on clean and adversarial inputs.
+        for sample in [
+            "plain ascii text",
+            "a | b <c> {d}\nline2\rline3",
+            "Quantity<AssetId> -> bps | 100%",
+            "unicode \u{2014} \u{00b7} no escapes",
+        ] {
+            let mut streamed = String::new();
+            push_mdx_escaped_cell(&mut streamed, sample);
+            assert_eq!(streamed, crate::docs::mdx_escape_cell(sample));
+        }
+
+        // 4. `parse_signature_parts` handles >32-level bracket nesting (spill stack) and rejects mismatches.
+        let deep_open = "(".repeat(40);
+        let deep_close = ")".repeat(40);
+        let deep_sig = format!("deep({deep_open}a, b{deep_close}, c)");
+        let parsed = signature_parts(&deep_sig)
+            .expect("deeply nested signature parses")
+            .expect("has parens");
+        assert_eq!(parsed.0, "deep");
+        assert_eq!(parsed.1.len(), 2);
+        assert!(signature_parts("bad(a, [b)").is_err());
+        assert!(signature_parts("bad(a, (b)").is_err());
     }
 }

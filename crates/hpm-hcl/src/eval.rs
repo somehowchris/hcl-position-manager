@@ -3,7 +3,10 @@
 //! Zero `rhai`, zero floating-point amounts, `hpm-kernel` checked arithmetic, and compile-time
 //! bounded comprehensions & template expansion limits.
 
-use std::collections::BTreeMap;
+use core::cell::RefCell;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher as _;
 use std::io::Write as _;
 
 use alloy_primitives::{Address, B256, I256, U256, U512};
@@ -285,42 +288,71 @@ const POW10_U64: [u64; 20] = [
     10_000_000_000_000_000_000,
 ];
 
-/// Parses an exact base-10 decimal string (e.g. `"10.5"`, `"0.000001"`, `"1000"`) into smallest
-/// `U256` token units using `decimals` with **ZERO floating point** and **ZERO silent truncation**.
-///
-/// # Errors
-///
-/// Returns [`DecimalParseError`] on empty input, negative signs, malformed syntax, fractional
-/// digits exceeding `decimals`, or 256-bit overflow.
-pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalParseError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(DecimalParseError::Empty);
-    }
-    if trimmed.starts_with('-') {
-        return Err(DecimalParseError::Negative(trimmed.to_owned()));
-    }
-    let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+const POW10_19_U64: u64 = 10_000_000_000_000_000_000;
+const POW10_19_U128: u128 = 10_000_000_000_000_000_000;
 
-    let (int_part, frac_part) = match unsigned.split_once('.') {
-        Some((i, f)) => {
-            if i.is_empty() || f.is_empty() || f.contains('.') {
-                return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
-            }
-            (i, f)
+/// Single-byte ASCII hex nibble lookup (`0..=15`, or `0xFF` for non-hex bytes).
+const HEX_NIBBLE_LUT: [u8; 256] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+/// Parses `<= 19` ASCII decimal bytes into `u64` (cannot overflow since `10^19 - 1 < u64::MAX`),
+/// returning `None` if any byte is not `'0'..='9'`.
+#[inline]
+fn parse_dec_u64_chunk(bytes: &[u8]) -> Option<u64> {
+    let mut acc = 0u64;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
         }
-        None => (unsigned, ""),
-    };
-
-    if int_part.is_empty() {
-        return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
+        acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
     }
+    Some(acc)
+}
+
+/// Parses `<= 16` ASCII hex bytes into `u64`, returning `None` on any non-hex byte.
+#[inline]
+fn parse_hex_u64_chunk(bytes: &[u8]) -> Option<u64> {
+    let mut acc = 0u64;
+    for &b in bytes {
+        let nib = HEX_NIBBLE_LUT.get(usize::from(b)).copied().unwrap_or(0xFF);
+        if nib == 0xFF {
+            return None;
+        }
+        acc = (acc << 4) | u64::from(nib);
+    }
+    Some(acc)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_decimal_u256_wide(
+    trimmed: &str,
+    int_part: &str,
+    frac_part: &str,
+    decimals: u8,
+) -> Result<U256, DecimalParseError> {
     if !int_part.bytes().all(|b| b.is_ascii_digit())
         || !frac_part.bytes().all(|b| b.is_ascii_digit())
     {
         return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
     }
-
     let max_decimals = usize::from(decimals);
     if frac_part.len() > max_decimals {
         return Err(DecimalParseError::ExcessPrecision {
@@ -331,28 +363,6 @@ pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalPar
     }
 
     let pad_zeros = max_decimals.saturating_sub(frac_part.len());
-    let total_digits = int_part.len().saturating_add(max_decimals);
-    if total_digits <= 38 {
-        let mut acc_u128 = 0u128;
-        for b in int_part.bytes().chain(frac_part.bytes()) {
-            let digit = u128::from(b.wrapping_sub(b'0'));
-            acc_u128 = acc_u128
-                .checked_mul(10)
-                .and_then(|v| v.checked_add(digit))
-                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
-        }
-        if pad_zeros > 0 {
-            let factor = POW10_U128
-                .get(pad_zeros)
-                .copied()
-                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
-            acc_u128 = acc_u128
-                .checked_mul(factor)
-                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
-        }
-        return Ok(U256::from(acc_u128));
-    }
-
     let mut acc = U256::ZERO;
     let mut chunk_val = 0u64;
     let mut chunk_len = 0usize;
@@ -362,7 +372,7 @@ pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalPar
             .saturating_add(u64::from(b.wrapping_sub(b'0')));
         chunk_len = chunk_len.saturating_add(1);
         if chunk_len == 19 {
-            let mult = U256::from(POW10_U64[19]);
+            let mult = U256::from(POW10_19_U64);
             acc = acc
                 .checked_mul(mult)
                 .and_then(|v| v.checked_add(U256::from(chunk_val)))
@@ -402,6 +412,106 @@ pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalPar
     Ok(acc)
 }
 
+/// Parses an exact base-10 decimal string (e.g. `"10.5"`, `"0.000001"`, `"1000"`) into smallest
+/// `U256` token units using `decimals` with **ZERO floating point** and **ZERO silent truncation**.
+///
+/// # Errors
+///
+/// Returns [`DecimalParseError`] on empty input, negative signs, malformed syntax, fractional
+/// digits exceeding `decimals`, or 256-bit overflow.
+pub fn parse_decimal_to_u256(raw: &str, decimals: u8) -> Result<U256, DecimalParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DecimalParseError::Empty);
+    }
+    if trimmed.starts_with('-') {
+        return Err(DecimalParseError::Negative(trimmed.to_owned()));
+    }
+    let unsigned = trimmed.strip_prefix('+').unwrap_or(trimmed);
+
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => {
+            if i.is_empty() || f.is_empty() || f.contains('.') {
+                return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
+            }
+            (i, f)
+        }
+        None => (unsigned, ""),
+    };
+
+    if int_part.is_empty() {
+        return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
+    }
+
+    let max_decimals = usize::from(decimals);
+    let total_digits = int_part.len().saturating_add(max_decimals);
+    if frac_part.len() <= max_decimals && total_digits <= 19 {
+        // Single-pass `u64` fast path: `total_digits <= 19` guarantees both `int_part + frac_part`
+        // and the padded value fit strictly under `10^19 < u64::MAX`.
+        let mut acc = 0u64;
+        for b in int_part.bytes().chain(frac_part.bytes()) {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
+            }
+            acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
+        }
+        let pad_zeros = max_decimals.saturating_sub(frac_part.len());
+        if pad_zeros > 0 {
+            let factor = POW10_U64
+                .get(pad_zeros)
+                .copied()
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+            acc = acc
+                .checked_mul(factor)
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+        }
+        return Ok(U256::from(acc));
+    }
+
+    if frac_part.len() <= max_decimals && total_digits <= 38 {
+        // Single-pass 19-digit chunked `u128` fast path: `total_digits <= 38` guarantees exact fit
+        // in `u128` (`10^38 - 1 < 3.4e38 = u128::MAX`) with at most one `u128` multiply.
+        let mut acc_u128 = 0u128;
+        let mut chunk_val = 0u64;
+        let mut chunk_len = 0usize;
+        for b in int_part.bytes().chain(frac_part.bytes()) {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
+            }
+            chunk_val = chunk_val.wrapping_mul(10).wrapping_add(u64::from(d));
+            chunk_len = chunk_len.saturating_add(1);
+            if chunk_len == 19 {
+                acc_u128 = acc_u128
+                    .wrapping_mul(POW10_19_U128)
+                    .wrapping_add(u128::from(chunk_val));
+                chunk_val = 0;
+                chunk_len = 0;
+            }
+        }
+        if chunk_len > 0 {
+            let factor = u128::from(POW10_U64.get(chunk_len).copied().unwrap_or(1));
+            acc_u128 = acc_u128
+                .wrapping_mul(factor)
+                .wrapping_add(u128::from(chunk_val));
+        }
+        let pad_zeros = max_decimals.saturating_sub(frac_part.len());
+        if pad_zeros > 0 {
+            let factor = POW10_U128
+                .get(pad_zeros)
+                .copied()
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+            acc_u128 = acc_u128
+                .checked_mul(factor)
+                .ok_or_else(|| DecimalParseError::Overflow(trimmed.to_owned()))?;
+        }
+        return Ok(U256::from(acc_u128));
+    }
+
+    parse_decimal_u256_wide(trimmed, int_part, frac_part, decimals)
+}
+
 /// Parses an exact unsigned 256-bit integer from base-10 decimal or `0x`-prefixed hex string.
 ///
 /// # Errors
@@ -419,16 +529,75 @@ pub fn parse_raw_u256(raw: &str) -> Result<U256, DecimalParseError> {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
-        if hex_digits.is_empty() || !hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes = hex_digits.as_bytes();
+        if bytes.is_empty() {
             return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
         }
-        return U256::from_str_radix(hex_digits, 16)
-            .map_err(|_| DecimalParseError::Overflow(trimmed.to_owned()));
+        let first_nz = bytes.iter().position(|&b| b != b'0').unwrap_or(bytes.len());
+        let sig = bytes.get(first_nz..).unwrap_or(&[]);
+        if sig.len() > 64 {
+            if !sig.iter().all(u8::is_ascii_hexdigit) {
+                return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
+            }
+            return Err(DecimalParseError::Overflow(trimmed.to_owned()));
+        }
+        if sig.len() <= 16 {
+            let lo = parse_hex_u64_chunk(sig)
+                .ok_or_else(|| DecimalParseError::InvalidSyntax(trimmed.to_owned()))?;
+            return Ok(U256::from(lo));
+        }
+        let mut limbs = [0u64; 4];
+        for (limb_idx, chunk) in sig.rchunks(16).enumerate() {
+            let val = parse_hex_u64_chunk(chunk)
+                .ok_or_else(|| DecimalParseError::InvalidSyntax(trimmed.to_owned()))?;
+            if let Some(slot) = limbs.get_mut(limb_idx) {
+                *slot = val;
+            }
+        }
+        return Ok(U256::from_limbs(limbs));
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(DecimalParseError::InvalidSyntax(trimmed.to_owned()));
+
+    let bytes = trimmed.as_bytes();
+    if bytes.len() <= 19 {
+        let val = parse_dec_u64_chunk(bytes)
+            .ok_or_else(|| DecimalParseError::InvalidSyntax(trimmed.to_owned()))?;
+        return Ok(U256::from(val));
     }
-    U256::from_str_radix(trimmed, 10).map_err(|_| DecimalParseError::Overflow(trimmed.to_owned()))
+    if bytes.len() <= 38 {
+        let split = bytes.len().saturating_sub(19);
+        let (hi_bytes, lo_bytes) = bytes.split_at(split);
+        let hi_val = parse_dec_u64_chunk(hi_bytes)
+            .ok_or_else(|| DecimalParseError::InvalidSyntax(trimmed.to_owned()))?;
+        let lo_val = parse_dec_u64_chunk(lo_bytes)
+            .ok_or_else(|| DecimalParseError::InvalidSyntax(trimmed.to_owned()))?;
+        return Ok(U256::from(
+            u128::from(hi_val)
+                .wrapping_mul(POW10_19_U128)
+                .wrapping_add(u128::from(lo_val)),
+        ));
+    }
+
+    let mut acc = U256::ZERO;
+    let mut overflowed = false;
+    for chunk in bytes.chunks(19) {
+        let chunk_val = parse_dec_u64_chunk(chunk)
+            .ok_or_else(|| DecimalParseError::InvalidSyntax(trimmed.to_owned()))?;
+        if !overflowed {
+            let mult = U256::from(POW10_U64.get(chunk.len()).copied().unwrap_or(POW10_19_U64));
+            if let Some(next) = acc
+                .checked_mul(mult)
+                .and_then(|v| v.checked_add(U256::from(chunk_val)))
+            {
+                acc = next;
+            } else {
+                overflowed = true;
+            }
+        }
+    }
+    if overflowed {
+        return Err(DecimalParseError::Overflow(trimmed.to_owned()));
+    }
+    Ok(acc)
 }
 
 /// Declared asset metadata registered from `asset "<name>" { ... }`.
@@ -656,6 +825,240 @@ pub struct EvalEnv {
 pub(crate) type ActionOutputIndex =
     BTreeMap<String, (&'static str, BTreeMap<String, ActionOutputSlot>)>;
 
+/// Minimum `ConstValue::Map` length at which an auxiliary `O(1)` lookup index is built.
+const MAP_INDEX_THRESHOLD: usize = 16;
+
+/// Sentinel slot value marking an empty bucket in [`StringMapIndex`].
+const EMPTY_MAP_SLOT: u32 = u32::MAX;
+
+/// Flat open-addressed `O(1)` lookup index over a `ConstValue::Map`'s string keys.
+///
+/// Stores only `u32` entry indices into the underlying `Vec<(ConstMapKey, ConstValue)>`,
+/// making zero string copies and preserving exact insertion-order & first-key-wins duplicate
+/// semantics with a single `Vec<u32>` allocation per large map.
+#[derive(Debug)]
+struct StringMapIndex {
+    slots: Vec<u32>,
+    mask: u64,
+}
+
+impl StringMapIndex {
+    fn build(entries: &[(ConstMapKey, ConstValue)], hasher: &RandomState) -> Option<Self> {
+        let string_count = entries
+            .iter()
+            .filter(|(k, _)| matches!(k, ConstMapKey::String(_)))
+            .count();
+        if string_count == 0 {
+            return Some(Self {
+                slots: Vec::new(),
+                mask: 0,
+            });
+        }
+        let entries_len_u32 = u32::try_from(entries.len()).ok()?;
+        if entries_len_u32 == EMPTY_MAP_SLOT {
+            return None;
+        }
+        let cap = string_count.checked_mul(2)?.checked_next_power_of_two()?;
+        let mask_usize = cap.saturating_sub(1);
+        let mask = u64::try_from(mask_usize).ok()?;
+        let mut slots = vec![EMPTY_MAP_SLOT; cap];
+
+        for (idx, (key, _)) in entries.iter().enumerate() {
+            let ConstMapKey::String(key_str) = key else {
+                continue;
+            };
+            let idx_u32 = u32::try_from(idx).ok()?;
+            let h = hasher.hash_one(key_str.as_str());
+            let mut pos = usize::try_from(h & mask).ok()?;
+            for _ in 0..cap {
+                let &slot = slots.get(pos)?;
+                if slot == EMPTY_MAP_SLOT {
+                    if let Some(cell) = slots.get_mut(pos) {
+                        *cell = idx_u32;
+                    }
+                    break;
+                }
+                if let Some((ConstMapKey::String(existing), _)) =
+                    usize::try_from(slot).ok().and_then(|i| entries.get(i))
+                    && existing == key_str
+                {
+                    // Preserve exact first-occurrence-wins duplicate-key semantics.
+                    break;
+                }
+                pos = pos.wrapping_add(1) & mask_usize;
+            }
+        }
+
+        Some(Self { slots, mask })
+    }
+
+    fn get_index(
+        &self,
+        entries: &[(ConstMapKey, ConstValue)],
+        name: &str,
+        hasher: &RandomState,
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let cap = self.slots.len();
+        let mask_usize = cap.saturating_sub(1);
+        let h = hasher.hash_one(name);
+        let mut pos = usize::try_from(h & self.mask).ok()?;
+        for _ in 0..cap {
+            let &slot = self.slots.get(pos)?;
+            if slot == EMPTY_MAP_SLOT {
+                return None;
+            }
+            if let Some(entry_idx) = usize::try_from(slot).ok()
+                && let Some((ConstMapKey::String(existing), _)) = entries.get(entry_idx)
+                && existing == name
+            {
+                return Some(entry_idx);
+            }
+            pos = pos.wrapping_add(1) & mask_usize;
+        }
+        None
+    }
+}
+
+/// Result of probing an already-cached [`StringMapIndex`] inside [`ConstMapIndexCache`].
+enum MapCacheProbe {
+    Hit(usize),
+    MissingKey,
+    NotIndexed,
+}
+
+#[derive(Debug)]
+struct MapCacheInner {
+    hasher: RandomState,
+    maps: HashMap<(usize, usize), StringMapIndex>,
+}
+
+/// Lazy auxiliary `O(1)` index cache for large borrowed `ConstValue::Map` instances (`len() >= 16`).
+///
+/// Keyed by the pinned heap buffer identity `(entries.as_ptr().addr(), entries.len())`. Soundness
+/// (zero ABA / zero stale entries) is guaranteed by attaching each cache exclusively to bindings
+/// whose backing `Vec` buffers remain immovably live for the cache's lifetime (and calling
+/// [`Self::clear`] on any environment overwrite).
+///
+/// Construction is `const` and zero-cost (no `RandomState` initialization or heap allocation) until
+/// a large map (`len() >= 16`) is actually looked up.
+#[derive(Debug, Default)]
+pub(crate) struct ConstMapIndexCache {
+    inner: RefCell<Option<MapCacheInner>>,
+}
+
+impl ConstMapIndexCache {
+    /// Creates an empty cache with zero upfront heap allocations or RNG work.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: RefCell::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn indexed_map_count(&self) -> usize {
+        self.inner
+            .borrow()
+            .as_ref()
+            .map_or(0, |inner| inner.maps.len())
+    }
+
+    /// Invalidates all cached map indices (defensive hook on environment overwrite).
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.inner.try_borrow_mut()
+            && let Some(inner) = guard.as_mut()
+        {
+            inner.maps.clear();
+        }
+    }
+
+    fn probe_existing(
+        &self,
+        key: (usize, usize),
+        entries: &[(ConstMapKey, ConstValue)],
+        name: &str,
+    ) -> MapCacheProbe {
+        let Ok(guard) = self.inner.try_borrow() else {
+            return MapCacheProbe::NotIndexed;
+        };
+        let Some(inner) = guard.as_ref() else {
+            return MapCacheProbe::NotIndexed;
+        };
+        let Some(index) = inner.maps.get(&key) else {
+            return MapCacheProbe::NotIndexed;
+        };
+        index
+            .get_index(entries, name, &inner.hasher)
+            .map_or(MapCacheProbe::MissingKey, MapCacheProbe::Hit)
+    }
+
+    fn lookup<'v>(
+        &self,
+        entries: &'v [(ConstMapKey, ConstValue)],
+        name: &str,
+    ) -> Option<&'v ConstValue> {
+        let key = (entries.as_ptr().addr(), entries.len());
+        match self.probe_existing(key, entries, name) {
+            MapCacheProbe::Hit(idx) => return entries.get(idx).map(|(_, v)| v),
+            MapCacheProbe::MissingKey => return None,
+            MapCacheProbe::NotIndexed => {}
+        }
+        let Ok(mut guard) = self.inner.try_borrow_mut() else {
+            return map_entry(entries, name);
+        };
+        let inner = guard.get_or_insert_with(|| MapCacheInner {
+            hasher: RandomState::new(),
+            maps: HashMap::new(),
+        });
+        let Some(built) = StringMapIndex::build(entries, &inner.hasher) else {
+            return map_entry(entries, name);
+        };
+        let found_idx = built.get_index(entries, name, &inner.hasher);
+        inner.maps.insert(key, built);
+        drop(guard);
+        found_idx.and_then(|i| entries.get(i).map(|(_, v)| v))
+    }
+}
+
+/// Lifetime-scoped caching origin for a borrowed binding or constant container.
+#[derive(Clone, Copy)]
+enum BindingOrigin<'a> {
+    /// Pinned for at least the lifetime of `cache` — safe to index lazily in `cache`.
+    Cached(&'a ConstMapIndexCache),
+    /// One-shot / ephemeral value — always uses direct linear scan.
+    Uncached,
+}
+
+/// Borrowed lexical binding value, avoiding owned `TypedValue` materialization for loop items.
+#[derive(Clone, Copy)]
+enum BoundValue<'a> {
+    Typed(&'a TypedValue),
+    Const(&'a ConstValue),
+}
+
+impl<'a> BoundValue<'a> {
+    const fn as_const(self) -> Option<&'a ConstValue> {
+        match self {
+            Self::Typed(tv) => tv.as_const(),
+            Self::Const(c) => Some(c),
+        }
+    }
+
+    fn into_typed_value(self, span: SourceSpan) -> TypedValue {
+        match self {
+            Self::Typed(tv) => {
+                let mut out = tv.clone();
+                out.span = span;
+                out
+            }
+            Self::Const(c) => constant_at(c, span),
+        }
+    }
+}
+
 /// Borrowed lexical binding overlay stacked on top of [`EvalEnv`] with zero heap allocations.
 #[derive(Clone, Copy)]
 enum ScopeOverlay<'a> {
@@ -666,9 +1069,10 @@ enum ScopeOverlay<'a> {
     },
     Loop {
         val_var: &'a str,
-        val: &'a TypedValue,
+        val: &'a ConstValue,
+        val_origin: BindingOrigin<'a>,
         key_var: Option<&'a str>,
-        key: Option<&'a TypedValue>,
+        key: Option<&'a ConstValue>,
         parent: &'a Self,
     },
 }
@@ -678,6 +1082,8 @@ enum ScopeOverlay<'a> {
 pub(crate) struct EvalScope<'a> {
     env: &'a EvalEnv,
     action_output_index: Option<&'a ActionOutputIndex>,
+    env_map_cache: Option<&'a ConstMapIndexCache>,
+    call_map_cache: Option<&'a ConstMapIndexCache>,
     base_overlay: Option<&'a BTreeMap<String, TypedValue>>,
     active_prefix: Option<&'a str>,
     active_module_ns: Option<&'a str>,
@@ -693,6 +1099,8 @@ impl<'a> EvalScope<'a> {
         Self {
             env,
             action_output_index: None,
+            env_map_cache: None,
+            call_map_cache: None,
             base_overlay: None,
             active_prefix: None,
             active_module_ns: None,
@@ -715,6 +1123,8 @@ impl<'a> EvalScope<'a> {
         Self {
             env,
             action_output_index: Some(action_output_index),
+            env_map_cache: None,
+            call_map_cache: None,
             base_overlay,
             active_prefix,
             active_module_ns,
@@ -724,6 +1134,13 @@ impl<'a> EvalScope<'a> {
         }
     }
 
+    /// Attaches a compiler-owned [`ConstMapIndexCache`] for `env.locals` and `env.inputs`.
+    #[must_use]
+    pub(crate) const fn with_map_cache(mut self, cache: &'a ConstMapIndexCache) -> Self {
+        self.env_map_cache = Some(cache);
+        self
+    }
+
     /// Attaches the compiled `workspace.owner` address (when declared) for Stage-0 evaluation.
     #[must_use]
     pub(crate) const fn with_workspace_owner(mut self, owner: Option<Address>) -> Self {
@@ -731,12 +1148,19 @@ impl<'a> EvalScope<'a> {
         self
     }
 
-    /// Attaches a shared step budget cell to bound nested `for` / expression evaluation (`E2013`).
+    /// Attaches call-scoped budget and map caches for the duration of a top-level evaluation.
     #[must_use]
-    const fn with_budget(&self, budget: &'a core::cell::Cell<usize>) -> Self {
+    const fn with_call_state(
+        &self,
+        budget: &'a core::cell::Cell<usize>,
+        env_map_cache: &'a ConstMapIndexCache,
+        call_map_cache: &'a ConstMapIndexCache,
+    ) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
+            env_map_cache: Some(env_map_cache),
+            call_map_cache: Some(call_map_cache),
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
@@ -752,12 +1176,28 @@ impl<'a> EvalScope<'a> {
         self.env
     }
 
+    const fn env_origin(&self) -> BindingOrigin<'a> {
+        match self.env_map_cache {
+            Some(cache) => BindingOrigin::Cached(cache),
+            None => BindingOrigin::Uncached,
+        }
+    }
+
+    const fn call_origin(&self) -> BindingOrigin<'a> {
+        match self.call_map_cache {
+            Some(cache) => BindingOrigin::Cached(cache),
+            None => BindingOrigin::Uncached,
+        }
+    }
+
     /// Pushes a borrowed parameter binding map onto this scope without cloning [`EvalEnv`].
     #[must_use]
     pub(crate) const fn with_map(&'a self, bindings: &'a BTreeMap<String, TypedValue>) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
+            env_map_cache: self.env_map_cache,
+            call_map_cache: self.call_map_cache,
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
@@ -775,13 +1215,16 @@ impl<'a> EvalScope<'a> {
     const fn with_loop(
         &'a self,
         val_var: &'a str,
-        val: &'a TypedValue,
+        val: &'a ConstValue,
+        val_origin: BindingOrigin<'a>,
         key_var: Option<&'a str>,
-        key: Option<&'a TypedValue>,
+        key: Option<&'a ConstValue>,
     ) -> Self {
         Self {
             env: self.env,
             action_output_index: self.action_output_index,
+            env_map_cache: self.env_map_cache,
+            call_map_cache: self.call_map_cache,
             base_overlay: self.base_overlay,
             active_prefix: self.active_prefix,
             active_module_ns: self.active_module_ns,
@@ -789,6 +1232,7 @@ impl<'a> EvalScope<'a> {
             overlay: ScopeOverlay::Loop {
                 val_var,
                 val,
+                val_origin,
                 key_var,
                 key,
                 parent: &self.overlay,
@@ -844,7 +1288,7 @@ impl ScopedKey {
     }
 }
 
-impl EvalScope<'_> {
+impl<'a> EvalScope<'a> {
     pub(crate) fn lookup_scoped<'m, V>(
         &self,
         map: &'m BTreeMap<String, V>,
@@ -865,20 +1309,21 @@ impl EvalScope<'_> {
         map.get_key_value(raw).map(|(k, v)| (k.as_str(), v))
     }
 
-    fn lookup_binding(&self, name: &str) -> Option<&TypedValue> {
+    fn lookup_binding(&self, name: &str) -> Option<(BoundValue<'a>, BindingOrigin<'a>)> {
         let mut cur = &self.overlay;
         loop {
             match cur {
                 ScopeOverlay::None => break,
                 ScopeOverlay::Map { bindings, parent } => {
                     if let Some(v) = bindings.get(name) {
-                        return Some(v);
+                        return Some((BoundValue::Typed(v), self.call_origin()));
                     }
                     cur = parent;
                 }
                 ScopeOverlay::Loop {
                     val_var,
                     val,
+                    val_origin,
                     key_var,
                     key,
                     parent,
@@ -886,10 +1331,10 @@ impl EvalScope<'_> {
                     if *key_var == Some(name)
                         && let Some(kv) = key
                     {
-                        return Some(kv);
+                        return Some((BoundValue::Const(kv), BindingOrigin::Uncached));
                     }
                     if *val_var == name {
-                        return Some(val);
+                        return Some((BoundValue::Const(val), *val_origin));
                     }
                     cur = parent;
                 }
@@ -898,9 +1343,12 @@ impl EvalScope<'_> {
         if let Some(active) = self.base_overlay
             && let Some(v) = active.get(name)
         {
-            return Some(v);
+            return Some((BoundValue::Typed(v), self.call_origin()));
         }
-        self.env.bindings.get(name)
+        self.env
+            .bindings
+            .get(name)
+            .map(|v| (BoundValue::Typed(v), self.call_origin()))
     }
 }
 
@@ -919,11 +1367,17 @@ pub(crate) fn eval_expr_in_scope(
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    if scope.budget.is_some() {
+    if scope.budget.is_some() && scope.env_map_cache.is_some() && scope.call_map_cache.is_some() {
         eval_expr_inner(arena, expr_id, scope, None, diagnostics)
     } else {
         let local_budget = core::cell::Cell::new(MAX_EXPANDED_NODES);
-        let scoped = scope.with_budget(&local_budget);
+        let local_env_cache = ConstMapIndexCache::new();
+        let local_call_cache = ConstMapIndexCache::new();
+        let scoped = scope.with_call_state(
+            scope.budget.unwrap_or(&local_budget),
+            scope.env_map_cache.unwrap_or(&local_env_cache),
+            scope.call_map_cache.unwrap_or(&local_call_cache),
+        );
         eval_expr_inner(arena, expr_id, scoped, None, diagnostics)
     }
 }
@@ -938,11 +1392,17 @@ pub(crate) fn eval_expr_ssa_in_scope(
     sink: &mut SsaEvalSink<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    if scope.budget.is_some() {
+    if scope.budget.is_some() && scope.env_map_cache.is_some() && scope.call_map_cache.is_some() {
         eval_expr_inner(arena, expr_id, scope, Some(sink), diagnostics)
     } else {
         let local_budget = core::cell::Cell::new(MAX_EXPANDED_NODES);
-        let scoped = scope.with_budget(&local_budget);
+        let local_env_cache = ConstMapIndexCache::new();
+        let local_call_cache = ConstMapIndexCache::new();
+        let scoped = scope.with_call_state(
+            scope.budget.unwrap_or(&local_budget),
+            scope.env_map_cache.unwrap_or(&local_env_cache),
+            scope.call_map_cache.unwrap_or(&local_call_cache),
+        );
         eval_expr_inner(arena, expr_id, scoped, Some(sink), diagnostics)
     }
 }
@@ -1146,11 +1606,14 @@ fn eval_var(
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let name = arena.resolve(sym)?;
-    if let Some(bound) = scope.lookup_binding(name) {
-        let mut out = bound.clone();
-        out.span = span;
-        return Some(out);
+    if let Some((bound, _)) = scope.lookup_binding(name) {
+        return Some(bound.into_typed_value(span));
     }
+    emit_unresolved_var_diag(name, span, diagnostics);
+    None
+}
+
+fn emit_unresolved_var_diag(name: &str, span: SourceSpan, diagnostics: &mut DiagnosticEnvelope) {
     diagnostics.push(
         Diagnostic::new(
             DiagCode::E2002,
@@ -1164,7 +1627,6 @@ fn eval_var(
         })
         .with_help("qualify references via `input.<name>`, `var.<name>`, `local.<name>`, `asset.<name>`, `position.<name>`, or `read.<name>.value`"),
     );
-    None
 }
 
 fn eval_array(
@@ -1289,19 +1751,401 @@ fn eval_object(
     })
 }
 
-fn eval_traversal(
+/// Compact borrowed evaluation outcome (zero `TypedValue` boxing, zero large enum variants).
+enum BorrowedTarget<'a> {
+    /// Direct unprojected binding reference (preserves full `TypedValue` metadata if materialized).
+    Binding {
+        base: BoundValue<'a>,
+        origin: BindingOrigin<'a>,
+        span: SourceSpan,
+    },
+    /// Projected constant sub-value inside a borrowed binding.
+    Projected {
+        value: &'a ConstValue,
+        origin: BindingOrigin<'a>,
+        span: SourceSpan,
+    },
+    /// Expression is not backed by a borrowable scope container; caller evaluates owned value.
+    NeedsOwned,
+}
+
+impl<'a> BorrowedTarget<'a> {
+    const fn borrowed_const(&self) -> Option<(&'a ConstValue, BindingOrigin<'a>, SourceSpan)> {
+        match self {
+            Self::Binding {
+                base, origin, span, ..
+            } => match base.as_const() {
+                Some(c) => Some((c, *origin, *span)),
+                None => None,
+            },
+            Self::Projected {
+                value,
+                origin,
+                span,
+            } => Some((*value, *origin, *span)),
+            Self::NeedsOwned => None,
+        }
+    }
+}
+
+/// Returns `true` when `(root, parts)` names a non-binding built-in dotted target (`workspace`,
+/// `asset`, `position`, `read`, or action outputs) rather than a borrowable binding container.
+fn is_non_binding_dotted(root: &str, parts: &[&str]) -> bool {
+    matches!(
+        (root, parts),
+        ("workspace", ["owner"])
+            | ("asset", [_])
+            | ("position", [_] | [_, "receipt"])
+            | ("read", [_, "value"] | [_])
+            | (
+                "deposit"
+                    | "update"
+                    | "withdraw"
+                    | "swap"
+                    | "claim"
+                    | "borrow"
+                    | "repay"
+                    | "bridge"
+                    | "call"
+                    | "action",
+                [_, "outputs", _],
+            )
+    )
+}
+
+/// Attempts to evaluate `expr_id` as a borrowed container reference without cloning.
+///
+/// Returns `Ok(BorrowedTarget::NeedsOwned)` without consuming budget or evaluating sub-expressions
+/// when `expr_id` is not backed by a borrowable scope binding.
+fn try_eval_expr_borrowed<'a>(
+    arena: &'a AstArena,
+    expr_id: ExprId,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<BorrowedTarget<'a>> {
+    let node = arena.get_expr(expr_id)?;
+    let span = node.span;
+    match node.kind {
+        ExprKind::Var(sym) => {
+            if !charge_eval_step(scope, span, diagnostics) {
+                return None;
+            }
+            let name = arena.resolve(sym)?;
+            if let Some((base, origin)) = scope.lookup_binding(name) {
+                return Some(BorrowedTarget::Binding { base, origin, span });
+            }
+            emit_unresolved_var_diag(name, span, diagnostics);
+            None
+        }
+        ExprKind::Traversal { root, ops } => {
+            if !can_borrow_traversal_root(arena, root, ops) {
+                return Some(BorrowedTarget::NeedsOwned);
+            }
+            if !charge_eval_step(scope, span, diagnostics) {
+                return None;
+            }
+            try_eval_traversal_borrowed(arena, root, ops, span, scope, diagnostics)
+        }
+        _ => Some(BorrowedTarget::NeedsOwned),
+    }
+}
+
+/// Conservative side-effect-free check that a traversal's root is a borrowable variable binding
+/// (not a non-binding builtin ref or computed expression).
+fn can_borrow_traversal_root(
     arena: &AstArena,
     root: ExprId,
     ops_range: crate::ast::RangeSlice,
+) -> bool {
+    let Some(root_node) = arena.get_expr(root) else {
+        return false;
+    };
+    let ExprKind::Var(root_sym) = root_node.kind else {
+        return false;
+    };
+    let Some(root_name) = arena.resolve(root_sym) else {
+        return false;
+    };
+    let ops = arena.traversal_ops(ops_range);
+    let mut owned_path: SmallVec<[std::borrow::Cow<'_, str>; 4]> = SmallVec::new();
+    for op in ops {
+        match op.kind {
+            TraversalOpKind::GetAttr(sym) => {
+                if let Some(s) = arena.resolve(sym) {
+                    owned_path.push(std::borrow::Cow::Borrowed(s));
+                }
+            }
+            TraversalOpKind::LegacyIndex(pos) => owned_path.push(legacy_index_name(pos)),
+            TraversalOpKind::Index(_) => break,
+            TraversalOpKind::Splat => return false,
+        }
+    }
+    if owned_path.is_empty() {
+        return true;
+    }
+    let path: SmallVec<[&str; 4]> = owned_path.iter().map(std::borrow::Cow::as_ref).collect();
+    !is_non_binding_dotted(root_name, &path)
+}
+
+fn eval_traversal<'a>(
+    arena: &'a AstArena,
+    root: ExprId,
+    ops_range: crate::ast::RangeSlice,
     span: SourceSpan,
-    scope: EvalScope<'_>,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<TypedValue> {
+    match try_eval_traversal_borrowed(arena, root, ops_range, span, scope, diagnostics)? {
+        BorrowedTarget::Binding { base, .. } => Some(base.into_typed_value(span)),
+        BorrowedTarget::Projected { value, .. } => Some(constant_at(value, span)),
+        BorrowedTarget::NeedsOwned => {
+            eval_traversal_owned(arena, root, ops_range, span, scope, diagnostics)
+        }
+    }
+}
+
+fn try_eval_pure_dotted_borrowed<'a>(
+    arena: &'a AstArena,
+    root_name: &str,
+    ops: &[TraversalOpNode],
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<BorrowedTarget<'a>> {
+    let mut path: SmallVec<[&str; 4]> = SmallVec::with_capacity(ops.len());
+    for op in ops {
+        if let TraversalOpKind::GetAttr(sym) = op.kind {
+            path.push(arena.resolve(sym)?);
+        }
+    }
+    match resolve_dotted_target(root_name, &path, span, scope, diagnostics)? {
+        DottedTarget::Binding {
+            base,
+            origin,
+            fields,
+        } => {
+            if fields.is_empty() {
+                Some(BorrowedTarget::Binding { base, origin, span })
+            } else {
+                let found =
+                    walk_fields_and_projection(base, fields, &[], span, origin, diagnostics)?;
+                Some(BorrowedTarget::Projected {
+                    value: found,
+                    origin,
+                    span,
+                })
+            }
+        }
+        DottedTarget::NonBinding => Some(BorrowedTarget::NeedsOwned),
+    }
+}
+
+enum IndexedFastPath<'a> {
+    Matched(BorrowedTarget<'a>),
+    Failed,
+    Fallthrough,
+}
+
+fn try_eval_indexed_fast_path<'a>(
+    arena: &'a AstArena,
+    root_name: &str,
+    root_span: SourceSpan,
+    ops: &[TraversalOpNode],
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> IndexedFastPath<'a> {
+    // 1-op `x[k]`: avoids `SmallVec<[Step]>`, `Cow`, and `projection`.
+    if let [
+        TraversalOpNode {
+            kind: TraversalOpKind::Index(key_expr),
+            ..
+        },
+    ] = ops
+    {
+        let Some(key) = projection_key(arena, Step::Index(*key_expr), scope, diagnostics) else {
+            return IndexedFastPath::Failed;
+        };
+        if !charge_eval_step(scope, root_span, diagnostics) {
+            return IndexedFastPath::Failed;
+        }
+        let Some((base, origin)) = scope.lookup_binding(root_name) else {
+            emit_unresolved_var_diag(root_name, root_span, diagnostics);
+            return IndexedFastPath::Failed;
+        };
+        let Some(found) = walk_fields_and_projection(base, &[], &[key], span, origin, diagnostics)
+        else {
+            return IndexedFastPath::Failed;
+        };
+        return IndexedFastPath::Matched(BorrowedTarget::Projected {
+            value: found,
+            origin,
+            span,
+        });
+    }
+
+    // 2-op `root.field[k]` (e.g. `local.m[k]`, `local.xs[i]`, `var.m[k]`): avoids `SmallVec`,
+    // `Cow`, and `projection` setup on the hottest lookup shape.
+    if let [
+        TraversalOpNode {
+            kind: TraversalOpKind::GetAttr(field_sym),
+            ..
+        },
+        TraversalOpNode {
+            kind: TraversalOpKind::Index(key_expr),
+            ..
+        },
+    ] = ops
+    {
+        let Some(field_name) = arena.resolve(*field_sym) else {
+            return IndexedFastPath::Failed;
+        };
+        let path = [field_name];
+        if is_non_binding_dotted(root_name, &path) {
+            return IndexedFastPath::Matched(BorrowedTarget::NeedsOwned);
+        }
+        let Some(key) = projection_key(arena, Step::Index(*key_expr), scope, diagnostics) else {
+            return IndexedFastPath::Failed;
+        };
+        let Some(target) = resolve_dotted_target(root_name, &path, span, scope, diagnostics) else {
+            return IndexedFastPath::Failed;
+        };
+        return match target {
+            DottedTarget::Binding {
+                base,
+                origin,
+                fields,
+            } => {
+                let Some(found) =
+                    walk_fields_and_projection(base, fields, &[key], span, origin, diagnostics)
+                else {
+                    return IndexedFastPath::Failed;
+                };
+                IndexedFastPath::Matched(BorrowedTarget::Projected {
+                    value: found,
+                    origin,
+                    span,
+                })
+            }
+            DottedTarget::NonBinding => IndexedFastPath::Matched(BorrowedTarget::NeedsOwned),
+        };
+    }
+
+    IndexedFastPath::Fallthrough
+}
+
+fn try_eval_traversal_borrowed<'a>(
+    arena: &'a AstArena,
+    root: ExprId,
+    ops_range: crate::ast::RangeSlice,
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<BorrowedTarget<'a>> {
+    let root_node = arena.get_expr(root)?;
+    let ExprKind::Var(root_sym) = root_node.kind else {
+        return Some(BorrowedTarget::NeedsOwned);
+    };
+    let root_name = arena.resolve(root_sym)?;
+    let ops = arena.traversal_ops(ops_range);
+
+    if !ops.is_empty()
+        && ops
+            .iter()
+            .all(|op| matches!(op.kind, TraversalOpKind::GetAttr(_)))
+    {
+        return try_eval_pure_dotted_borrowed(arena, root_name, ops, span, scope, diagnostics);
+    }
+
+    match try_eval_indexed_fast_path(
+        arena,
+        root_name,
+        root_node.span,
+        ops,
+        span,
+        scope,
+        diagnostics,
+    ) {
+        IndexedFastPath::Matched(target) => return Some(target),
+        IndexedFastPath::Failed => return None,
+        IndexedFastPath::Fallthrough => {}
+    }
+
+    let steps = ops
+        .iter()
+        .map(|op| traversal_step(arena, op, diagnostics))
+        .collect::<Option<SmallVec<[Step<'_>; 4]>>>()?;
+    let owned_path: SmallVec<[std::borrow::Cow<'_, str>; 4]> =
+        steps.iter().copied().map_while(Step::path_name).collect();
+    let path: SmallVec<[&str; 4]> = owned_path.iter().map(std::borrow::Cow::as_ref).collect();
+    if !path.is_empty() && is_non_binding_dotted(root_name, &path) {
+        return Some(BorrowedTarget::NeedsOwned);
+    }
+    let projection = steps
+        .get(path.len()..)
+        .unwrap_or_default()
+        .iter()
+        .map(|&step| projection_key(arena, step, scope, diagnostics))
+        .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
+
+    if path.is_empty() {
+        if !charge_eval_step(scope, root_node.span, diagnostics) {
+            return None;
+        }
+        let Some((base, origin)) = scope.lookup_binding(root_name) else {
+            emit_unresolved_var_diag(root_name, root_node.span, diagnostics);
+            return None;
+        };
+        if projection.is_empty() {
+            return Some(BorrowedTarget::Binding { base, origin, span });
+        }
+        let found = walk_fields_and_projection(base, &[], &projection, span, origin, diagnostics)?;
+        return Some(BorrowedTarget::Projected {
+            value: found,
+            origin,
+            span,
+        });
+    }
+
+    match resolve_dotted_target(root_name, &path, span, scope, diagnostics)? {
+        DottedTarget::Binding {
+            base,
+            origin,
+            fields,
+        } => {
+            if fields.is_empty() && projection.is_empty() {
+                Some(BorrowedTarget::Binding { base, origin, span })
+            } else {
+                let found = walk_fields_and_projection(
+                    base,
+                    fields,
+                    &projection,
+                    span,
+                    origin,
+                    diagnostics,
+                )?;
+                Some(BorrowedTarget::Projected {
+                    value: found,
+                    origin,
+                    span,
+                })
+            }
+        }
+        DottedTarget::NonBinding => Some(BorrowedTarget::NeedsOwned),
+    }
+}
+
+fn eval_traversal_owned<'a>(
+    arena: &'a AstArena,
+    root: ExprId,
+    ops_range: crate::ast::RangeSlice,
+    span: SourceSpan,
+    scope: EvalScope<'a>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     let root_node = arena.get_expr(root)?;
     let ops = arena.traversal_ops(ops_range);
 
-    // Fast path: pure dotted `Var.a.b...` reference (e.g., `asset.weth_mainnet`,
-    // `position.p.receipt`, `swap.s.outputs.amount_out`) avoids `Step`, `Cow`, and `projection`.
     if let ExprKind::Var(root_sym) = root_node.kind
         && !ops.is_empty()
         && ops
@@ -1324,9 +2168,6 @@ fn eval_traversal(
         .iter()
         .map(|op| traversal_step(arena, op, diagnostics))
         .collect::<Option<SmallVec<[Step<'_>; 4]>>>()?;
-
-    // The attribute path up to the first `[index]` names the value; the steps after it project
-    // into that value (design §3.1).
     let owned_path: SmallVec<[std::borrow::Cow<'_, str>; 4]> =
         steps.iter().copied().map_while(Step::path_name).collect();
     let path: SmallVec<[&str; 4]> = owned_path.iter().map(std::borrow::Cow::as_ref).collect();
@@ -1337,21 +2178,30 @@ fn eval_traversal(
         .map(|&step| projection_key(arena, step, scope, diagnostics))
         .collect::<Option<SmallVec<[Key<'_>; 4]>>>()?;
 
-    let base = if path.is_empty() {
-        // `x[i]`, `f(...)[i]`: the projection below indexes the evaluated root.
-        eval_expr_in_scope(arena, root, scope, diagnostics)?
-    } else if let ExprKind::Var(root_sym) = root_node.kind {
+    if path.is_empty() {
+        let base = eval_expr_in_scope(arena, root, scope, diagnostics)?;
+        let mut value = project_const(base, &projection, span, diagnostics)?;
+        value.span = span;
+        return Some(value);
+    }
+    if let ExprKind::Var(root_sym) = root_node.kind {
         let root_name = arena.resolve(root_sym)?;
-        resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?
-    } else {
-        // Support field projection on evaluated pure expressions (e.g.
-        // `optimal_compound_cadence(...).optimal_net_apy_bps`).
-        let value = eval_expr_in_scope(arena, root, scope, diagnostics)?;
-        project_const_map_fields(&value, &path, span, diagnostics)?
-    };
-    let mut value = project_const(base, &projection, span, diagnostics)?;
-    value.span = span;
-    Some(value)
+        let base = resolve_dotted_reference(root_name, &path, span, scope, diagnostics)?;
+        let mut value = project_const(base, &projection, span, diagnostics)?;
+        value.span = span;
+        return Some(value);
+    }
+
+    let value = eval_expr_in_scope(arena, root, scope, diagnostics)?;
+    let found = walk_fields_and_projection(
+        BoundValue::Typed(&value),
+        &path,
+        &projection,
+        span,
+        BindingOrigin::Uncached,
+        diagnostics,
+    )?;
+    Some(constant_at(found, span))
 }
 
 /// Evaluates an interpolated string/heredoc template in Stage 0 without adding literal quotes.
@@ -1474,15 +2324,21 @@ enum Key<'a> {
     Field(&'a str),
     /// The legacy `.i`: a list position.
     Position(u64),
-    /// `[key]`: an evaluated constant string key or integer position.
+    /// `[key]`: literal string key borrowed directly from `AstArena`.
+    StringRef(&'a str),
+    /// `[key]`: literal `u64` integer position borrowed directly from `AstArena`.
+    Uint(u64),
+    /// `[key]`: constant value borrowed from scope without cloning.
+    Borrowed(&'a ConstValue),
+    /// `[key]`: evaluated owned constant string key or integer position.
     Value(ConstValue),
 }
 
 /// The key a projection step looks up; an `[index]` must be a compile-time constant (`E3004`).
 fn projection_key<'a>(
-    arena: &AstArena,
+    arena: &'a AstArena,
     step: Step<'a>,
-    scope: EvalScope<'_>,
+    scope: EvalScope<'a>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<Key<'a>> {
     let key_expr = match step {
@@ -1490,15 +2346,95 @@ fn projection_key<'a>(
         Step::Position(position) => return Some(Key::Position(position)),
         Step::Index(key_expr) => key_expr,
     };
-    let key = eval_expr_in_scope(arena, key_expr, scope, diagnostics)?;
-    if let EvalPayload::Const(value) = key.payload {
-        return Some(Key::Value(value));
+    let key_node = arena.get_expr(key_expr)?;
+    match key_node.kind {
+        ExprKind::String(sym) | ExprKind::TemplateString(sym) => {
+            if !charge_eval_step(scope, key_node.span, diagnostics) {
+                return None;
+            }
+            return Some(Key::StringRef(arena.resolve(sym)?));
+        }
+        ExprKind::Int { value, .. } => {
+            if !charge_eval_step(scope, key_node.span, diagnostics) {
+                return None;
+            }
+            return Some(Key::Uint(value));
+        }
+        _ => {}
     }
-    diagnostics.push(index_refused(
-        "an index must be a compile-time constant string or integer",
-        key.span,
-    ));
-    None
+    match try_eval_expr_borrowed(arena, key_expr, scope, diagnostics)? {
+        BorrowedTarget::Binding { base, span, .. } => {
+            if let Some(value) = base.as_const() {
+                return Some(Key::Borrowed(value));
+            }
+            diagnostics.push(index_refused(
+                "an index must be a compile-time constant string or integer",
+                span,
+            ));
+            None
+        }
+        BorrowedTarget::Projected { value, .. } => Some(Key::Borrowed(value)),
+        BorrowedTarget::NeedsOwned => {
+            let key = eval_expr_in_scope(arena, key_expr, scope, diagnostics)?;
+            if let EvalPayload::Const(value) = key.payload {
+                return Some(Key::Value(value));
+            }
+            diagnostics.push(index_refused(
+                "an index must be a compile-time constant string or integer",
+                key.span,
+            ));
+            None
+        }
+    }
+}
+
+/// Walks borrowed `fields` (attribute path) followed by `projection` keys on `base`, preserving
+/// exact non-constant error diagnostics and returning a direct reference to the leaf constant.
+fn walk_fields_and_projection<'v>(
+    base: BoundValue<'v>,
+    fields: &[&str],
+    projection: &[Key<'_>],
+    span: SourceSpan,
+    origin: BindingOrigin<'_>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<&'v ConstValue> {
+    let Some(mut current) = base.as_const() else {
+        if fields.is_empty() {
+            diagnostics.push(index_refused(
+                "cannot index a value that is not a compile-time constant",
+                span,
+            ));
+        } else {
+            diagnostics.push(
+                Diagnostic::new(
+                    DiagCode::E3004,
+                    format!(
+                        "cannot project field `.{}` on non-constant expression",
+                        fields.join(".")
+                    ),
+                )
+                .with_span(span),
+            );
+        }
+        return None;
+    };
+
+    for &field in fields {
+        match lookup_const(current, &Key::Field(field), span, origin) {
+            Ok(next) => current = next,
+            Err(diagnostic) => {
+                diagnostics.push(diagnostic);
+                return None;
+            }
+        }
+    }
+    match walk_const_ref(current, projection, span, origin) {
+        Ok(found) => Some(found),
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
+            None
+        }
+    }
 }
 
 /// `base` projected through `keys`, walking the constant by reference and copying only the value
@@ -1519,7 +2455,7 @@ fn project_const(
         ));
         return None;
     };
-    match walk_const(value, keys, span) {
+    match walk_const_ref(value, keys, span, BindingOrigin::Uncached) {
         Ok(found) => Some(constant_at(found, span)),
         Err(diagnostic) => {
             diagnostics.push(diagnostic);
@@ -1537,49 +2473,57 @@ fn constant_at(value: &ConstValue, span: SourceSpan) -> TypedValue {
 
 /// Follows `keys` from `value`: an object entry by name or string key, a list element by
 /// position; `E2002` for a missing entry and `E3004` for every other failed step.
-fn walk_const<'v>(
+fn walk_const_ref<'v>(
     value: &'v ConstValue,
     keys: &[Key<'_>],
     span: SourceSpan,
+    origin: BindingOrigin<'_>,
 ) -> Result<&'v ConstValue, Diagnostic> {
-    keys.iter()
-        .try_fold(value, |current, key| lookup_const(current, key, span))
+    keys.iter().try_fold(value, |current, key| {
+        lookup_const(current, key, span, origin)
+    })
 }
 
 fn lookup_const<'v>(
     value: &'v ConstValue,
     key: &Key<'_>,
     span: SourceSpan,
+    origin: BindingOrigin<'_>,
 ) -> Result<&'v ConstValue, Diagnostic> {
     match (value, key) {
-        (ConstValue::Map(entries), Key::Field(name)) => {
-            map_entry(entries, name).ok_or_else(|| unresolved_diag("field", name, span))
-        }
-        (ConstValue::Map(entries), Key::Value(ConstValue::String(name))) => {
-            map_entry(entries, name).ok_or_else(|| unresolved_diag("key", name, span))
-        }
+        (ConstValue::Map(entries), Key::Field(name)) => lookup_map_entry(entries, name, origin)
+            .ok_or_else(|| unresolved_diag("field", name, span)),
+        (ConstValue::Map(entries), Key::StringRef(name)) => lookup_map_entry(entries, name, origin)
+            .ok_or_else(|| unresolved_diag("key", name, span)),
+        (
+            ConstValue::Map(entries),
+            Key::Borrowed(ConstValue::String(name)) | Key::Value(ConstValue::String(name)),
+        ) => lookup_map_entry(entries, name, origin)
+            .ok_or_else(|| unresolved_diag("key", name, span)),
         (ConstValue::Map(_), _) => Err(index_refused("an object is indexed by a string key", span)),
         (_, Key::Field(name)) => Err(index_refused(
             format!("cannot access field `.{name}` on non-object constant value"),
             span,
         )),
-        (ConstValue::List(items), Key::Position(position)) => {
+        (ConstValue::List(items), Key::Position(position) | Key::Uint(position)) => {
             list_element(items, U256::from(*position), span)
         }
-        (ConstValue::List(items), Key::Value(ConstValue::Uint256(position))) => {
-            list_element(items, *position, span)
-        }
-        (ConstValue::List(_), Key::Value(ConstValue::Int256(position)))
-            if position.is_negative() =>
-        {
-            Err(index_refused(
-                format!("index {position} is negative; a list position is 0 or more"),
-                span,
-            ))
-        }
-        (ConstValue::List(items), Key::Value(ConstValue::Int256(position))) => {
-            list_element(items, position.into_raw(), span)
-        }
+        (
+            ConstValue::List(items),
+            Key::Borrowed(ConstValue::Uint256(position))
+            | Key::Value(ConstValue::Uint256(position)),
+        ) => list_element(items, *position, span),
+        (
+            ConstValue::List(_),
+            Key::Borrowed(ConstValue::Int256(position)) | Key::Value(ConstValue::Int256(position)),
+        ) if position.is_negative() => Err(index_refused(
+            format!("index {position} is negative; a list position is 0 or more"),
+            span,
+        )),
+        (
+            ConstValue::List(items),
+            Key::Borrowed(ConstValue::Int256(position)) | Key::Value(ConstValue::Int256(position)),
+        ) => list_element(items, position.into_raw(), span),
         (ConstValue::List(_), _) => Err(index_refused(
             "a list is indexed by an integer position",
             span,
@@ -1588,6 +2532,20 @@ fn lookup_const<'v>(
             "only a constant list or object can be indexed",
             span,
         )),
+    }
+}
+
+fn lookup_map_entry<'v>(
+    entries: &'v [(ConstMapKey, ConstValue)],
+    name: &str,
+    origin: BindingOrigin<'_>,
+) -> Option<&'v ConstValue> {
+    if entries.len() < MAP_INDEX_THRESHOLD {
+        return map_entry(entries, name);
+    }
+    match origin {
+        BindingOrigin::Cached(cache) => cache.lookup(entries, name),
+        BindingOrigin::Uncached => map_entry(entries, name),
     }
 }
 
@@ -1677,41 +2635,23 @@ fn copy_const_value(val: &ConstValue) -> ConstValue {
 }
 
 fn project_const_map_fields(
-    base: &TypedValue,
+    base: BoundValue<'_>,
     fields: &[&str],
     span: SourceSpan,
+    origin: BindingOrigin<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     if fields.is_empty() {
-        if let Some(c) = base.as_const() {
-            let copied = copy_const_value(c);
-            return Some(TypedValue::constant(copied, base.ty, span));
-        }
-        return None;
+        return match base {
+            BoundValue::Typed(tv) => tv
+                .as_const()
+                .map(|c| TypedValue::constant(copy_const_value(c), tv.ty, span)),
+            BoundValue::Const(c) => Some(constant_at(c, span)),
+        };
     }
 
-    let Some(current) = base.as_const() else {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E3004,
-                format!(
-                    "cannot project field `.{}` on non-constant expression",
-                    fields.join(".")
-                ),
-            )
-            .with_span(span),
-        );
-        return None;
-    };
-
-    let keys: SmallVec<[Key<'_>; 4]> = fields.iter().map(|&field| Key::Field(field)).collect();
-    match walk_const(current, &keys, span) {
-        Ok(found) => Some(constant_at(found, span)),
-        Err(diagnostic) => {
-            diagnostics.push(diagnostic);
-            None
-        }
-    }
+    let found = walk_fields_and_projection(base, fields, &[], span, origin, diagnostics)?;
+    Some(constant_at(found, span))
 }
 
 fn resolve_action_output_ref(
@@ -1863,6 +2803,74 @@ fn resolve_asset_ref(
     ))
 }
 
+enum DottedTarget<'a, 'p> {
+    Binding {
+        base: BoundValue<'a>,
+        origin: BindingOrigin<'a>,
+        fields: &'p [&'p str],
+    },
+    NonBinding,
+}
+
+/// Resolves a dotted `root.parts...` reference to a borrowed binding target (`local`,
+/// `input`/`var`/`param`, or lexical binding) without cloning the underlying container.
+fn resolve_dotted_target<'a, 'p>(
+    root: &str,
+    parts: &'p [&'p str],
+    span: SourceSpan,
+    scope: EvalScope<'a>,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> Option<DottedTarget<'a, 'p>> {
+    if is_non_binding_dotted(root, parts) {
+        return Some(DottedTarget::NonBinding);
+    }
+    let env = scope.env;
+    match (root, parts) {
+        ("input" | "var" | "param", [name, rest @ ..]) => {
+            if let Some((bound, origin)) = scope.lookup_binding(name) {
+                return Some(DottedTarget::Binding {
+                    base: bound,
+                    origin,
+                    fields: rest,
+                });
+            }
+            let Some((_, val)) = scope.lookup_scoped(&env.inputs, name) else {
+                diagnostics.push(unresolved_diag(root, name, span));
+                return None;
+            };
+            Some(DottedTarget::Binding {
+                base: BoundValue::Typed(val),
+                origin: scope.env_origin(),
+                fields: rest,
+            })
+        }
+        ("local" | "locals", [name, rest @ ..]) => {
+            let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
+                diagnostics.push(unresolved_diag("local", name, span));
+                return None;
+            };
+            Some(DottedTarget::Binding {
+                base: BoundValue::Typed(val),
+                origin: scope.env_origin(),
+                fields: rest,
+            })
+        }
+        (bound_name, rest) if !rest.is_empty() => {
+            if let Some((bound, origin)) = scope.lookup_binding(bound_name) {
+                return Some(DottedTarget::Binding {
+                    base: bound,
+                    origin,
+                    fields: rest,
+                });
+            }
+            let full = format!("{bound_name}.{}", rest.join("."));
+            diagnostics.push(unresolved_diag("reference", &full, span));
+            None
+        }
+        _ => Some(DottedTarget::NonBinding),
+    }
+}
+
 fn resolve_dotted_reference(
     root: &str,
     parts: &[&str],
@@ -1875,24 +2883,26 @@ fn resolve_dotted_reference(
         ("workspace", ["owner"]) => resolve_workspace_owner(span, scope, diagnostics),
         ("asset", [name]) => resolve_asset_ref(name, span, scope, diagnostics),
         ("input" | "var" | "param", [name, rest @ ..]) => {
-            if let Some(bound) = scope.lookup_binding(name) {
+            if let Some((bound, origin)) = scope.lookup_binding(name) {
                 if !rest.is_empty() {
-                    return project_const_map_fields(bound, rest, span, diagnostics);
+                    return project_const_map_fields(bound, rest, span, origin, diagnostics);
                 }
-                let mut out = bound.clone();
-                out.span = span;
-                return Some(out);
+                return Some(bound.into_typed_value(span));
             }
             let Some((_, val)) = scope.lookup_scoped(&env.inputs, name) else {
                 diagnostics.push(unresolved_diag(root, name, span));
                 return None;
             };
             if !rest.is_empty() {
-                return project_const_map_fields(val, rest, span, diagnostics);
+                return project_const_map_fields(
+                    BoundValue::Typed(val),
+                    rest,
+                    span,
+                    scope.env_origin(),
+                    diagnostics,
+                );
             }
-            let mut out = val.clone();
-            out.span = span;
-            Some(out)
+            Some(BoundValue::Typed(val).into_typed_value(span))
         }
         ("local" | "locals", [name, rest @ ..]) => {
             let Some((_, val)) = scope.lookup_scoped(&env.locals, name) else {
@@ -1900,11 +2910,15 @@ fn resolve_dotted_reference(
                 return None;
             };
             if !rest.is_empty() {
-                return project_const_map_fields(val, rest, span, diagnostics);
+                return project_const_map_fields(
+                    BoundValue::Typed(val),
+                    rest,
+                    span,
+                    scope.env_origin(),
+                    diagnostics,
+                );
             }
-            let mut out = val.clone();
-            out.span = span;
-            Some(out)
+            Some(BoundValue::Typed(val).into_typed_value(span))
         }
         ("position", [name]) => {
             resolve_position_projection(name, PositionProjection::Handle, span, scope, diagnostics)
@@ -1938,8 +2952,8 @@ fn resolve_dotted_reference(
             [action_name, "outputs", out_name],
         ) => resolve_action_output_ref(verb, action_name, out_name, span, scope, diagnostics),
         (bound_name, rest) if !rest.is_empty() => {
-            if let Some(bound) = scope.lookup_binding(bound_name) {
-                return project_const_map_fields(bound, rest, span, diagnostics);
+            if let Some((bound, origin)) = scope.lookup_binding(bound_name) {
+                return project_const_map_fields(bound, rest, span, origin, diagnostics);
             }
             let full = format!("{bound_name}.{}", rest.join("."));
             diagnostics.push(unresolved_diag("reference", &full, span));
@@ -3425,30 +4439,510 @@ pub struct OptimalCompoundResult {
     pub should_compound: bool,
 }
 
-/// Exact `U256` floor square root $\lfloor \sqrt{n} \rfloor$ via deterministic Newton-Raphson
-/// (zero floats, zero overflow even at `U256::MAX`).
+/// Fixed-point WAD unit (`1e18`) as `u64`.
+const COMPOUND_WAD_U64: u64 = 1_000_000_000_000_000_000;
+
+/// Scaling factor converting basis points (`10_000 = 1.0`) to WAD (`1e18 = 1.0`) as `u64`.
+const COMPOUND_BPS_TO_WAD_U64: u64 = 100_000_000_000_000;
+
+/// Zero-instruction `(lo, hi)` limb split for `u128` (zero `as` casts).
+#[expect(
+    clippy::inline_always,
+    reason = "zero-instruction 128-bit register pair extraction"
+)]
+#[inline(always)]
+fn split_u128(v: u128) -> (u64, u64) {
+    let lo = u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0);
+    let hi = u64::try_from(v >> 64).unwrap_or(0);
+    (lo, hi)
+}
+
+/// Reassembles `(lo, hi)` limbs into a `u128`.
+#[expect(
+    clippy::inline_always,
+    reason = "zero-instruction 128-bit register pair assembly"
+)]
+#[inline(always)]
+fn u128_from_limbs(lo: u64, hi: u64) -> u128 {
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+/// Converts a `U256` to `u128` iff its high two 64-bit limbs are zero.
+#[inline]
+fn u256_as_u128(v: U256) -> Option<u128> {
+    let [l0, l1, l2, l3] = *v.as_limbs();
+    if (l2 | l3) != 0 {
+        return None;
+    }
+    Some(u128_from_limbs(l0, l1))
+}
+
+/// Converts a `U256` to `u64` iff its top three 64-bit limbs are zero.
+#[inline]
+const fn u256_as_u64(v: U256) -> Option<u64> {
+    let [l0, l1, l2, l3] = *v.as_limbs();
+    if (l1 | l2 | l3) != 0 {
+        return None;
+    }
+    Some(l0)
+}
+
+/// Exact widening `u128 * u128 -> (hi: u128, lo: u128)`.
+#[inline]
+fn wide_mul_u128(a: u128, b: u128) -> (u128, u128) {
+    let (a0, a1) = split_u128(a);
+    let (b0, b1) = split_u128(b);
+    let p00 = u128::from(a0) * u128::from(b0);
+    let p01 = u128::from(a0) * u128::from(b1);
+    let p10 = u128::from(a1) * u128::from(b0);
+    let p11 = u128::from(a1) * u128::from(b1);
+    let (p00_lo, p00_hi) = split_u128(p00);
+    let (p01_lo, p01_hi) = split_u128(p01);
+    let (p10_lo, p10_hi) = split_u128(p10);
+    let mid = u128::from(p00_hi) + u128::from(p01_lo) + u128::from(p10_lo);
+    let (mid_lo, mid_hi) = split_u128(mid);
+    let lo = u128_from_limbs(p00_lo, mid_lo);
+    let hi = p11 + u128::from(p01_hi) + u128::from(p10_hi) + u128::from(mid_hi);
+    (hi, lo)
+}
+
+/// Exact widening `u128 * u64 -> (hi: u64, lo: u128)`.
+#[inline]
+fn wide_mul_u128_u64(a: u128, b: u64) -> (u64, u128) {
+    let (a0, a1) = split_u128(a);
+    let b128 = u128::from(b);
+    let p0 = u128::from(a0) * b128;
+    let p1 = u128::from(a1) * b128;
+    let (p0_lo, p0_hi) = split_u128(p0);
+    let mid = p1 + u128::from(p0_hi);
+    let (mid_lo, mid_hi) = split_u128(mid);
+    (mid_hi, u128_from_limbs(p0_lo, mid_lo))
+}
+
+/// Moller & Granlund (2011) Algorithm 3 lookup table for division-free `reciprocal_2by1`.
+const RECIP_2BY1_TABLE: [u16; 256] = [
+    2045, 2037, 2029, 2021, 2013, 2005, 1998, 1990, 1983, 1975, 1968, 1960, 1953, 1946, 1938, 1931,
+    1924, 1917, 1910, 1903, 1896, 1889, 1883, 1876, 1869, 1863, 1856, 1849, 1843, 1836, 1830, 1824,
+    1817, 1811, 1805, 1799, 1792, 1786, 1780, 1774, 1768, 1762, 1756, 1750, 1745, 1739, 1733, 1727,
+    1722, 1716, 1710, 1705, 1699, 1694, 1688, 1683, 1677, 1672, 1667, 1661, 1656, 1651, 1646, 1641,
+    1636, 1630, 1625, 1620, 1615, 1610, 1605, 1600, 1596, 1591, 1586, 1581, 1576, 1572, 1567, 1562,
+    1558, 1553, 1548, 1544, 1539, 1535, 1530, 1526, 1521, 1517, 1513, 1508, 1504, 1500, 1495, 1491,
+    1487, 1483, 1478, 1474, 1470, 1466, 1462, 1458, 1454, 1450, 1446, 1442, 1438, 1434, 1430, 1426,
+    1422, 1418, 1414, 1411, 1407, 1403, 1399, 1396, 1392, 1388, 1384, 1381, 1377, 1374, 1370, 1366,
+    1363, 1359, 1356, 1352, 1349, 1345, 1342, 1338, 1335, 1332, 1328, 1325, 1322, 1318, 1315, 1312,
+    1308, 1305, 1302, 1299, 1295, 1292, 1289, 1286, 1283, 1280, 1276, 1273, 1270, 1267, 1264, 1261,
+    1258, 1255, 1252, 1249, 1246, 1243, 1240, 1237, 1234, 1231, 1228, 1226, 1223, 1220, 1217, 1214,
+    1211, 1209, 1206, 1203, 1200, 1197, 1195, 1192, 1189, 1187, 1184, 1181, 1179, 1176, 1173, 1171,
+    1168, 1165, 1163, 1160, 1158, 1155, 1153, 1150, 1148, 1145, 1143, 1140, 1138, 1135, 1133, 1130,
+    1128, 1125, 1123, 1121, 1118, 1116, 1113, 1111, 1109, 1106, 1104, 1102, 1099, 1097, 1095, 1092,
+    1090, 1088, 1086, 1083, 1081, 1079, 1077, 1074, 1072, 1070, 1068, 1066, 1064, 1061, 1059, 1057,
+    1055, 1053, 1051, 1049, 1047, 1044, 1042, 1040, 1038, 1036, 1034, 1032, 1030, 1028, 1026, 1024,
+];
+
+/// Moller & Granlund (2011) Algorithm 3: exact `floor((2^128 - 1) / d) - 2^64` for `d >= 2^63`.
+#[inline]
+fn reciprocal_2by1(d: u64) -> u64 {
+    let d0 = d & 1;
+    let idx = usize::from((d >> 55).to_le_bytes()[0]);
+    let d40 = (d >> 24).wrapping_add(1);
+    let d63 = (d >> 1).wrapping_add(d0);
+    let v0 = u64::from(RECIP_2BY1_TABLE.get(idx).copied().unwrap_or(1024));
+    let v1 = (v0 << 11)
+        .wrapping_sub((v0.wrapping_mul(v0).wrapping_mul(d40)) >> 40)
+        .wrapping_sub(1);
+    let e1 = (1u64 << 60).wrapping_sub(v1.wrapping_mul(d40));
+    let (v2_corr, _) = split_u128(u128::from(v1).wrapping_mul(u128::from(e1)) >> 47);
+    let v2 = (v1 << 13).wrapping_add(v2_corr);
+    let e = 0u64
+        .wrapping_sub(v2.wrapping_mul(d63))
+        .wrapping_add((v2 >> 1).wrapping_mul(d0));
+    let (_, hi_e) = split_u128(u128::from(v2).wrapping_mul(u128::from(e)));
+    let v3 = (v2 << 31).wrapping_add(hi_e >> 1);
+    let (_, hi_d) = split_u128((u128::from(v3) + 1).wrapping_mul(u128::from(d)));
+    v3.wrapping_sub(hi_d.wrapping_add(d))
+}
+
+/// Moller & Granlund (2011) Algorithm 4: exact `(u1 * 2^64 + u0) / d` for `u1 < d`, `d >= 2^63`.
+#[expect(
+    clippy::inline_always,
+    reason = "2-by-1 normalized division primitive inlined into hot WAD and sweep loops"
+)]
+#[inline(always)]
+fn udiv_2by1_norm(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    let q = u128::from(v)
+        .wrapping_mul(u128::from(u1))
+        .wrapping_add(u128_from_limbs(u0, u1));
+    let (q0, q1_raw) = split_u128(q);
+    let mut q1 = q1_raw.wrapping_add(1);
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r = r.wrapping_sub(d);
+    }
+    (q1, r)
+}
+
+/// Moller & Granlund (2011) Algorithm 6: exact `floor((2^192 - 1) / (d1*2^64 + d0)) - 2^64`
+/// for `d1 >= 2^63`.
+#[inline]
+fn reciprocal_3by2(d1: u64, d0: u64) -> u64 {
+    let mut v = reciprocal_2by1(d1);
+    let mut p = d1.wrapping_mul(v);
+    p = p.wrapping_add(d0);
+    if p < d0 {
+        v = v.wrapping_sub(1);
+        if p >= d1 {
+            v = v.wrapping_sub(1);
+            p = p.wrapping_sub(d1);
+        }
+        p = p.wrapping_sub(d1);
+    }
+    let (t0, t1) = split_u128(u128::from(v).wrapping_mul(u128::from(d0)));
+    p = p.wrapping_add(t1);
+    if p < t1 {
+        v = v.wrapping_sub(1);
+        if p > d1 || (p == d1 && t0 >= d0) {
+            v = v.wrapping_sub(1);
+        }
+    }
+    v
+}
+
+/// Moller & Granlund (2011) Algorithm 5: exact `(u2*2^128 + u1*2^64 + u0) / (d1*2^64 + d0)`
+/// for `(u2, u1) < (d1, d0)` and `d1 >= 2^63`.
+#[inline]
+fn udiv_3by2_norm(u2: u64, u1: u64, u0: u64, d1: u64, d0: u64, recip: u64) -> (u64, u128) {
+    let div = u128_from_limbs(d0, d1);
+    if u2 == d1 {
+        let u_lo = u128_from_limbs(u0, u1);
+        let sub = u128::from(d0) << 64;
+        let (s_lo, s_carry) = u_lo.overflowing_add(div);
+        let (r0, borrow) = s_lo.overflowing_sub(sub);
+        if s_carry == borrow {
+            return (u64::MAX, r0);
+        }
+        return (u64::MAX - 1, r0.wrapping_add(div));
+    }
+    let est = u128::from(recip)
+        .wrapping_mul(u128::from(u2))
+        .wrapping_add(u128_from_limbs(u1, u2));
+    let (q0, q1_raw) = split_u128(est);
+    let r1_init = u1.wrapping_sub(q1_raw.wrapping_mul(d1));
+    let prod_lo = u128::from(d0).wrapping_mul(u128::from(q1_raw));
+    let mut rem = u128_from_limbs(u0, r1_init)
+        .wrapping_sub(prod_lo)
+        .wrapping_sub(div);
+    let mut q1 = q1_raw.wrapping_add(1);
+    let (_, r1_new) = split_u128(rem);
+    if r1_new >= q0 {
+        q1 = q1.wrapping_sub(1);
+        rem = rem.wrapping_add(div);
+    }
+    if rem >= div {
+        q1 = q1.wrapping_add(1);
+        rem = rem.wrapping_sub(div);
+    }
+    (q1, rem)
+}
+
+/// Precomputed invariant 64-bit divisor reciprocal (zero hardware `div` per quotient limb).
+#[derive(Clone, Copy, Debug)]
+struct Recip64 {
+    d: u64,
+    dn: u64,
+    v: u64,
+    shift: u32,
+}
+
+impl Recip64 {
+    #[inline]
+    fn new(d: u64) -> Self {
+        let shift = d.leading_zeros();
+        let dn = d << shift;
+        let v = reciprocal_2by1(dn);
+        Self { d, dn, v, shift }
+    }
+
+    #[inline]
+    fn div_rem_u192_to_u128(self, hi_u64: u64, lo: u128) -> (u128, u64) {
+        let s = self.shift;
+        let (l0, l1) = split_u128(lo);
+        let (u2, u1, u0) = if s == 0 {
+            (hi_u64, l1, l0)
+        } else {
+            let rs = 64 - s;
+            ((hi_u64 << s) | (l1 >> rs), (l1 << s) | (l0 >> rs), l0 << s)
+        };
+        let (q1, r1) = udiv_2by1_norm(u2, u1, self.dn, self.v);
+        let (q0, r0) = udiv_2by1_norm(r1, u0, self.dn, self.v);
+        (u128_from_limbs(q0, q1), r0 >> s)
+    }
+
+    #[inline]
+    fn div_rem_u256(self, n: U256) -> (U256, u64) {
+        let [a0, a1, a2, a3] = *n.as_limbs();
+        let s = self.shift;
+        let (u4, u3, u2, u1, u0) = if s == 0 {
+            (0u64, a3, a2, a1, a0)
+        } else {
+            let rs = 64 - s;
+            (
+                a3 >> rs,
+                (a3 << s) | (a2 >> rs),
+                (a2 << s) | (a1 >> rs),
+                (a1 << s) | (a0 >> rs),
+                a0 << s,
+            )
+        };
+        let (q3, r3) = udiv_2by1_norm(u4, u3, self.dn, self.v);
+        let (q2, r2) = udiv_2by1_norm(r3, u2, self.dn, self.v);
+        let (q1, r1) = udiv_2by1_norm(r2, u1, self.dn, self.v);
+        let (q0, r0) = udiv_2by1_norm(r1, u0, self.dn, self.v);
+        (U256::from_limbs([q0, q1, q2, q3]), r0 >> s)
+    }
+}
+
+/// Precomputed invariant 128-bit divisor reciprocal (`d > u64::MAX`, zero hardware `div`).
+#[derive(Clone, Copy, Debug)]
+struct Recip128 {
+    d: u128,
+    dn_hi: u64,
+    dn_lo: u64,
+    v: u64,
+    shift: u32,
+}
+
+impl Recip128 {
+    /// Constructs a reciprocal for any `d > u64::MAX` (`shift < 64`).
+    #[inline]
+    fn new(d: u128) -> Self {
+        let shift = d.leading_zeros();
+        let dn = d << shift;
+        let (dn_lo, dn_hi) = split_u128(dn);
+        let v = reciprocal_3by2(dn_hi, dn_lo);
+        Self {
+            d,
+            dn_hi,
+            dn_lo,
+            v,
+            shift,
+        }
+    }
+
+    /// Exact `(hi * 2^128 + lo) / d` when `hi < d` and `d > u64::MAX`.
+    #[inline]
+    fn div_rem_u256_to_u128(self, hi: u128, lo: u128) -> Option<(u128, u128)> {
+        if hi >= self.d {
+            return None;
+        }
+        let s = self.shift;
+        let (hi_n, lo_n) = if s == 0 {
+            (hi, lo)
+        } else {
+            ((hi << s) | (lo >> (128 - s)), lo << s)
+        };
+        let (h0, h1) = split_u128(hi_n);
+        let (l0, l1) = split_u128(lo_n);
+        let (q1, rem1) = udiv_3by2_norm(h1, h0, l1, self.dn_hi, self.dn_lo, self.v);
+        let (r1_lo, r1_hi) = split_u128(rem1);
+        let (q0, rem0) = udiv_3by2_norm(r1_hi, r1_lo, l0, self.dn_hi, self.dn_lo, self.v);
+        Some((u128_from_limbs(q0, q1), rem0 >> s))
+    }
+
+    #[inline]
+    fn div_rem_u256(self, n: U256) -> (U256, u128) {
+        let [a0, a1, a2, a3] = *n.as_limbs();
+        let hi = u128_from_limbs(a2, a3);
+        let lo = u128_from_limbs(a0, a1);
+        if let Some((q, rem)) = self.div_rem_u256_to_u128(hi, lo) {
+            return (U256::from(q), rem);
+        }
+        let s = self.shift;
+        let (u4, u3, u2, u1, u0) = if s == 0 {
+            (0u64, a3, a2, a1, a0)
+        } else {
+            let rs = 64 - s;
+            (
+                a3 >> rs,
+                (a3 << s) | (a2 >> rs),
+                (a2 << s) | (a1 >> rs),
+                (a1 << s) | (a0 >> rs),
+                a0 << s,
+            )
+        };
+        let (q2, r2) = udiv_3by2_norm(0, u4, u3, self.dn_hi, self.dn_lo, self.v);
+        let (r2_lo, r2_hi) = split_u128(r2);
+        let (q1, r1) = udiv_3by2_norm(r2_hi, r2_lo, u2, self.dn_hi, self.dn_lo, self.v);
+        let (r1_lo, r1_hi) = split_u128(r1);
+        let (q0_hi, r0_hi) = udiv_3by2_norm(r1_hi, r1_lo, u1, self.dn_hi, self.dn_lo, self.v);
+        let (r0_lo, r0_hi_limb) = split_u128(r0_hi);
+        let (q0, rem) = udiv_3by2_norm(r0_hi_limb, r0_lo, u0, self.dn_hi, self.dn_lo, self.v);
+        (U256::from_limbs([q0, q0_hi, q1, q2]), rem >> s)
+    }
+}
+
+/// Unified invariant 64/128-bit divisor reciprocal.
+#[derive(Clone, Copy, Debug)]
+enum FastRecip {
+    U64(Recip64),
+    U128(Recip128),
+}
+
+impl FastRecip {
+    #[inline]
+    fn new(d: u128) -> Self {
+        u64::try_from(d).map_or_else(
+            |_| Self::U128(Recip128::new(d)),
+            |d64| Self::U64(Recip64::new(d64)),
+        )
+    }
+
+    #[inline]
+    fn div_rem_u256_pair(self, hi: u128, lo: u128) -> (U256, u128) {
+        match self {
+            Self::U64(r) => {
+                if hi < u128::from(r.d) {
+                    let (hi_u64, _) = split_u128(hi);
+                    let (q, rem) = r.div_rem_u192_to_u128(hi_u64, lo);
+                    return (U256::from(q), u128::from(rem));
+                }
+                let (l0, l1) = split_u128(lo);
+                let (h0, h1) = split_u128(hi);
+                let (q, rem) = r.div_rem_u256(U256::from_limbs([l0, l1, h0, h1]));
+                (q, u128::from(rem))
+            }
+            Self::U128(r) => {
+                if let Some((q, rem)) = r.div_rem_u256_to_u128(hi, lo) {
+                    return (U256::from(q), rem);
+                }
+                let (l0, l1) = split_u128(lo);
+                let (h0, h1) = split_u128(hi);
+                r.div_rem_u256(U256::from_limbs([l0, l1, h0, h1]))
+            }
+        }
+    }
+
+    #[inline]
+    fn mul_div_u128_down(self, a: u128, b: u128) -> Option<u128> {
+        let (hi, lo) = wide_mul_u128(a, b);
+        match self {
+            Self::U64(r) => {
+                if hi >= u128::from(r.d) {
+                    return None;
+                }
+                let (hi_u64, _) = split_u128(hi);
+                let (q, _) = r.div_rem_u192_to_u128(hi_u64, lo);
+                Some(q)
+            }
+            Self::U128(r) => r.div_rem_u256_to_u128(hi, lo).map(|(q, _)| q),
+        }
+    }
+}
+
+/// Compile-time normalized reciprocal for `COMPOUND_WAD = 10^18`.
+const RECIP_WAD: Recip64 = Recip64 {
+    d: COMPOUND_WAD_U64,
+    dn: 0xde0b_6b3a_7640_0000,
+    v: 0x2725_dd1d_243a_ba0e,
+    shift: 4,
+};
+
+/// Compile-time normalized reciprocal for `COMPOUND_BPS_TO_WAD = 10^14`.
+const RECIP_BPS_TO_WAD: Recip64 = Recip64 {
+    d: COMPOUND_BPS_TO_WAD_U64,
+    dn: 0xb5e6_20f4_8000_0000,
+    v: 0x6849_b86a_12b9_b01e,
+    shift: 17,
+};
+
+/// Exact `floor(a * b / 10^18)` returning `Some(q)` iff the quotient fits in `u64`.
+#[expect(
+    clippy::inline_always,
+    reason = "hot branchless WAD multiply primitive inlined into ILP wad_pow loops"
+)]
+#[inline(always)]
+fn mul_wad_down_u64(a: u64, b: u64) -> Option<u64> {
+    let prod = u128::from(a) * u128::from(b);
+    let (p0, p1) = split_u128(prod);
+    if p1 >= COMPOUND_WAD_U64 {
+        return None;
+    }
+    let u1 = (p1 << RECIP_WAD.shift) | (p0 >> (64 - RECIP_WAD.shift));
+    let u0 = p0 << RECIP_WAD.shift;
+    let (q, _) = udiv_2by1_norm(u1, u0, RECIP_WAD.dn, RECIP_WAD.v);
+    Some(q)
+}
+
+/// Exact `floor(a * b / 10^18)` returning `Some(q)` iff the quotient fits in `u128`.
+#[inline]
+fn mul_wad_down_u128(a: u128, b: u128) -> Option<u128> {
+    let (hi, lo) = wide_mul_u128(a, b);
+    if hi >= COMPOUND_WAD {
+        return None;
+    }
+    let (hi_u64, _) = split_u128(hi);
+    let (q, _) = RECIP_WAD.div_rem_u192_to_u128(hi_u64, lo);
+    Some(q)
+}
+
+/// Exact `floor(v / 10^14)` without hardware `div`.
+#[inline]
+fn div_u256_by_bps_to_wad(v: U256) -> U256 {
+    if let Some(v128) = u256_as_u128(v) {
+        return U256::from(v128 / COMPOUND_BPS_TO_WAD);
+    }
+    RECIP_BPS_TO_WAD.div_rem_u256(v).0
+}
+
+/// Exact `U256` floor square root $\lfloor \sqrt{n} \rfloor$ via deterministic 64-bit seeded
+/// Newton-Raphson (zero floats, zero overflow even at `U256::MAX`).
 #[must_use]
 pub fn u256_isqrt(n: U256) -> U256 {
-    if n <= U256::from(1u64) {
-        return n;
+    let [l0, l1, l2, l3] = *n.as_limbs();
+    if (l2 | l3) == 0 {
+        return U256::from(u128_from_limbs(l0, l1).isqrt());
     }
-    let shift = n.bit_len().saturating_add(1) / 2;
-    let mut x = U256::from(1u64) << shift;
-    loop {
-        let q = n / x;
-        let next = x.checked_add(q).map_or_else(
-            || {
-                // Defensive unreachable overflow-free midpoint: `(x >> 1) + (q >> 1) + ((x & q) & 1)`.
-                (x >> 1usize)
-                    .saturating_add(q >> 1usize)
-                    .saturating_add((x & q) & U256::from(1u64))
-            },
-            |sum| sum >> 1usize,
-        );
-        if next >= x {
-            return x;
+    let n_lo = u128_from_limbs(l0, l1);
+    let n_hi = u128_from_limbs(l2, l3);
+    // `(2^128 - 1)^2 = (2^128 - 2) * 2^128 + 1`: any `n` at or above this threshold has floor root `u128::MAX`.
+    if n_hi == u128::MAX || (n_hi == u128::MAX - 1 && n_lo >= 1) {
+        return U256::from(u128::MAX);
+    }
+    let bits = 256u32.saturating_sub(n_hi.leading_zeros());
+    let k = (bits.saturating_sub(1)) >> 1;
+    let s = k.saturating_sub(63);
+    let shift = s << 1;
+    let top = if shift == 128 {
+        n_hi
+    } else {
+        (n_hi << (128u32.saturating_sub(shift))) | (n_lo >> shift)
+    };
+    let r_hi = top.isqrt();
+    let mut x = if s == 64 {
+        let r_plus = r_hi.saturating_add(1);
+        if r_plus >= (1u128 << 64) {
+            u128::MAX
+        } else {
+            r_plus << 64
         }
-        x = next;
+    } else {
+        (r_hi + 1) << s
+    };
+    // Proven invariant for `n < u128::MAX^2`: `x > floor(sqrt(n))` and `n_hi < x`, so one Newton
+    // step converges to within `{r, r + 1}` (at most one decrement).
+    if let Some((q, _)) = Recip128::new(x).div_rem_u256_to_u128(n_hi, n_lo) {
+        x = (x >> 1).saturating_add(q >> 1).saturating_add((x & q) & 1);
+    }
+    loop {
+        let (sq_hi, sq_lo) = wide_mul_u128(x, x);
+        if sq_hi < n_hi || (sq_hi == n_hi && sq_lo <= n_lo) {
+            return U256::from(x);
+        }
+        x = x.saturating_sub(1);
     }
 }
 
@@ -3463,9 +4957,14 @@ fn mul_div_u256(
         .map_err(|_| CompoundMathError::Overflow)
 }
 
-fn wad_pow(mut base_wad: U256, mut exp: u64) -> Result<U256, CompoundMathError> {
+#[cold]
+#[inline(never)]
+fn wad_pow_u256_cold(
+    mut acc: U256,
+    mut base_wad: U256,
+    mut exp: u64,
+) -> Result<U256, CompoundMathError> {
     let wad = U256::from(COMPOUND_WAD);
-    let mut acc = wad;
     while exp > 0 {
         if (exp & 1) == 1 {
             acc = mul_div_u256(acc, base_wad, wad, Rounding::Down)?;
@@ -3478,13 +4977,163 @@ fn wad_pow(mut base_wad: U256, mut exp: u64) -> Result<U256, CompoundMathError> 
     Ok(acc)
 }
 
+#[inline]
+fn wad_pow_u128_from(
+    mut acc: u128,
+    mut base_wad: u128,
+    mut exp: u64,
+) -> Result<U256, CompoundMathError> {
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            let Some(next_acc) = mul_wad_down_u128(acc, base_wad) else {
+                return wad_pow_u256_cold(U256::from(acc), U256::from(base_wad), exp);
+            };
+            acc = next_acc;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            let Some(next_base) = mul_wad_down_u128(base_wad, base_wad) else {
+                let wad = U256::from(COMPOUND_WAD);
+                let base_sq = mul_div_u256(
+                    U256::from(base_wad),
+                    U256::from(base_wad),
+                    wad,
+                    Rounding::Down,
+                )?;
+                return wad_pow_u256_cold(U256::from(acc), base_sq, exp);
+            };
+            base_wad = next_base;
+        }
+    }
+    Ok(U256::from(acc))
+}
+
+#[inline]
+fn wad_pow_u64(mut base_wad: u64, mut exp: u64) -> Result<U256, CompoundMathError> {
+    let mut acc = COMPOUND_WAD_U64;
+    while exp > 0 {
+        // Branchless odd-bit factor (`cmov`) eliminates ~50/50 branch mispredictions across
+        // varying `n` while keeping `acc * WAD_U64` strictly within `u64` quotient bounds.
+        let factor = if (exp & 1) != 0 {
+            base_wad
+        } else {
+            COMPOUND_WAD_U64
+        };
+        let Some(next_acc) = mul_wad_down_u64(acc, factor) else {
+            return wad_pow_u128_from(u128::from(acc), u128::from(base_wad), exp);
+        };
+        acc = next_acc;
+        exp >>= 1;
+        if exp > 0 {
+            let Some(next_base) = mul_wad_down_u64(base_wad, base_wad) else {
+                let acc128 = u128::from(acc);
+                let b128 = u128::from(base_wad);
+                let Some(base_sq) = mul_wad_down_u128(b128, b128) else {
+                    let wad = U256::from(COMPOUND_WAD);
+                    let base_sq_u256 =
+                        mul_div_u256(U256::from(b128), U256::from(b128), wad, Rounding::Down)?;
+                    return wad_pow_u256_cold(U256::from(acc128), base_sq_u256, exp);
+                };
+                return wad_pow_u128_from(acc128, base_sq, exp);
+            };
+            base_wad = next_base;
+        }
+    }
+    Ok(U256::from(acc))
+}
+
+/// 2-lane ILP branchless `wad_pow_u64` returning `Some([q0, q1])` when both lanes stay in `u64`.
+/// Interleaves two independent squaring/multiply chains to hide multiplier latency.
+#[inline]
+fn wad_pow_u64_2x(bases: [u64; 2], exps: [u64; 2]) -> Option<[u64; 2]> {
+    let [mut b0, mut b1] = bases;
+    let [mut e0, mut e1] = exps;
+    let mut a0 = COMPOUND_WAD_U64;
+    let mut a1 = COMPOUND_WAD_U64;
+    while (e0 | e1) != 0 {
+        let f0 = if (e0 & 1) != 0 { b0 } else { COMPOUND_WAD_U64 };
+        let f1 = if (e1 & 1) != 0 { b1 } else { COMPOUND_WAD_U64 };
+        a0 = mul_wad_down_u64(a0, f0)?;
+        a1 = mul_wad_down_u64(a1, f1)?;
+        e0 >>= 1;
+        e1 >>= 1;
+        if (e0 | e1) != 0 {
+            let s0 = if e0 != 0 { b0 } else { COMPOUND_WAD_U64 };
+            let s1 = if e1 != 0 { b1 } else { COMPOUND_WAD_U64 };
+            b0 = mul_wad_down_u64(b0, s0)?;
+            b1 = mul_wad_down_u64(b1, s1)?;
+        }
+    }
+    Some([a0, a1])
+}
+
+/// 4-lane ILP branchless `wad_pow_u64` returning `Some([q0, q1, q2, q3])` when all 4 lanes stay
+/// in `u64`, saturating x86-64 multiplier throughput across consecutive candidate evaluations.
+#[inline]
+fn wad_pow_u64_4x(bases: [u64; 4], exps: [u64; 4]) -> Option<[u64; 4]> {
+    let [mut b0, mut b1, mut b2, mut b3] = bases;
+    let [mut e0, mut e1, mut e2, mut e3] = exps;
+    let mut a0 = COMPOUND_WAD_U64;
+    let mut a1 = COMPOUND_WAD_U64;
+    let mut a2 = COMPOUND_WAD_U64;
+    let mut a3 = COMPOUND_WAD_U64;
+    while (e0 | e1 | e2 | e3) != 0 {
+        let f0 = if (e0 & 1) != 0 { b0 } else { COMPOUND_WAD_U64 };
+        let f1 = if (e1 & 1) != 0 { b1 } else { COMPOUND_WAD_U64 };
+        let f2 = if (e2 & 1) != 0 { b2 } else { COMPOUND_WAD_U64 };
+        let f3 = if (e3 & 1) != 0 { b3 } else { COMPOUND_WAD_U64 };
+        a0 = mul_wad_down_u64(a0, f0)?;
+        a1 = mul_wad_down_u64(a1, f1)?;
+        a2 = mul_wad_down_u64(a2, f2)?;
+        a3 = mul_wad_down_u64(a3, f3)?;
+        e0 >>= 1;
+        e1 >>= 1;
+        e2 >>= 1;
+        e3 >>= 1;
+        if (e0 | e1 | e2 | e3) != 0 {
+            let s0 = if e0 != 0 { b0 } else { COMPOUND_WAD_U64 };
+            let s1 = if e1 != 0 { b1 } else { COMPOUND_WAD_U64 };
+            let s2 = if e2 != 0 { b2 } else { COMPOUND_WAD_U64 };
+            let s3 = if e3 != 0 { b3 } else { COMPOUND_WAD_U64 };
+            b0 = mul_wad_down_u64(b0, s0)?;
+            b1 = mul_wad_down_u64(b1, s1)?;
+            b2 = mul_wad_down_u64(b2, s2)?;
+            b3 = mul_wad_down_u64(b3, s3)?;
+        }
+    }
+    Some([a0, a1, a2, a3])
+}
+
+fn wad_pow(base_wad: U256, exp: u64) -> Result<U256, CompoundMathError> {
+    if let Some(b64) = u256_as_u64(base_wad) {
+        return wad_pow_u64(b64, exp);
+    }
+    if let Some(b128) = u256_as_u128(base_wad) {
+        return wad_pow_u128_from(COMPOUND_WAD, b128, exp);
+    }
+    wad_pow_u256_cold(U256::from(COMPOUND_WAD), base_wad, exp)
+}
+
 fn compute_net_apr_bps(gross_apr_bps: U256, swap_fee_bps: U256) -> Result<U256, CompoundMathError> {
     let bps_cap = U256::from(COMPOUND_BPS_SCALE);
     if swap_fee_bps > bps_cap {
         return Err(CompoundMathError::SwapFeeExceedsBpsCap(swap_fee_bps));
     }
-    let keep_bps = bps_cap.saturating_sub(swap_fee_bps);
-    mul_div_u256(gross_apr_bps, keep_bps, bps_cap, Rounding::Down)
+    let keep_bps = COMPOUND_BPS_SCALE.saturating_sub(u256_as_u64(swap_fee_bps).unwrap_or(0));
+    if let Some(gross128) = u256_as_u128(gross_apr_bps) {
+        let keep128 = u128::from(keep_bps);
+        let scale128 = u128::from(COMPOUND_BPS_SCALE);
+        let net128 = gross128.checked_mul(keep128).map_or_else(
+            || {
+                let q = gross128 / scale128;
+                let r = gross128 % scale128;
+                q * keep128 + (r * keep128) / scale128
+            },
+            |prod| prod / scale128,
+        );
+        return Ok(U256::from(net128));
+    }
+    mul_div_u256(gross_apr_bps, U256::from(keep_bps), bps_cap, Rounding::Down)
 }
 
 /// Exact signed 512-bit WAD value used for plateau-free unimodal search (`eval.rs`).
@@ -3508,6 +5157,21 @@ impl SignedWad {
             }
         }
     }
+
+    #[inline]
+    fn from_diff_u256(lhs: U256, rhs: U256) -> Self {
+        if lhs >= rhs {
+            Self {
+                non_negative: true,
+                magnitude: U512::from(lhs.saturating_sub(rhs)),
+            }
+        } else {
+            Self {
+                non_negative: false,
+                magnitude: U512::from(rhs.saturating_sub(lhs)),
+            }
+        }
+    }
 }
 
 impl Ord for SignedWad {
@@ -3527,14 +5191,6 @@ impl PartialOrd for SignedWad {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct DiscreteCompoundEval {
-    signed_wad: SignedWad,
-    net_wad: U256,
-    net_bps: U256,
-    gas_drag_bps: U256,
-}
-
 fn gross_yield_wad_only(net_apr_bps: U256, n: u64) -> Result<U256, CompoundMathError> {
     let bps_to_wad = U256::from(COMPOUND_BPS_TO_WAD);
     let wad = U256::from(COMPOUND_WAD);
@@ -3542,6 +5198,19 @@ fn gross_yield_wad_only(net_apr_bps: U256, n: u64) -> Result<U256, CompoundMathE
         return net_apr_bps
             .checked_mul(bps_to_wad)
             .ok_or(CompoundMathError::Overflow);
+    }
+    if let Some(apr128) = u256_as_u128(net_apr_bps)
+        && let Some(apr_wad) = apr128.checked_mul(COMPOUND_BPS_TO_WAD)
+    {
+        let step = apr_wad / u128::from(n);
+        if let Some(base128) = COMPOUND_WAD.checked_add(step) {
+            let compounded = if let Ok(base64) = u64::try_from(base128) {
+                wad_pow_u64(base64, n)?
+            } else {
+                wad_pow_u128_from(COMPOUND_WAD, base128, n)?
+            };
+            return Ok(compounded.saturating_sub(wad));
+        }
     }
     let step_wad = mul_div_u256(net_apr_bps, bps_to_wad, U256::from(n), Rounding::Down)?;
     let base_wad = wad
@@ -3559,9 +5228,9 @@ const fn u512_to_u256(val: U512) -> Option<U256> {
     Some(U256::from_limbs([l0, l1, l2, l3]))
 }
 
+#[inline]
 fn wide_div_ceil_u512(num: U512, den: U512) -> U512 {
-    let q = num / den;
-    let r = num % den;
+    let (q, r) = num.div_rem(den);
     if r.is_zero() {
         q
     } else {
@@ -3569,66 +5238,336 @@ fn wide_div_ceil_u512(num: U512, den: U512) -> U512 {
     }
 }
 
-/// Evaluates exact WAD (`1e18`) net APY and annualized gas drag in integer bps for a fixed
-/// discrete compounding count `n <= MAX_COMPOUNDS_PER_YEAR` using full 512-bit wide multiply-divide
-/// (`Rounding::Up`) so large `n * gas_cost` intermediates NEVER prematurely overflow `U256`.
-fn eval_discrete_compound_wad_and_bps(
+/// Precomputed invariant context hoisted across all inflection, ternary, and candidate evaluations
+/// in [`optimal_compound_cadence`].
+enum GasDragModel {
+    Zero,
+    PrincipalZero,
+    FastRecip {
+        gas_u128: u128,
+        principal_recip: FastRecip,
+    },
+    Wide {
+        principal: U256,
+        gas_cost: U256,
+    },
+}
+
+enum NetAprWadPrecomp {
+    U64(u64),
+    U128(u128),
+    U256(U256),
+}
+
+/// Maximum `net_apr_bps` (`290%`) for which `(1 + r/n)^n * 1e18 < u64::MAX` (`e^2.914 < 18.446`).
+const MAX_U64_COMPOUND_NET_APR_BPS: u64 = 29_000;
+
+struct CompoundSearchCtx {
+    principal: U256,
+    gas_cost: U256,
+    net_apr_wad: NetAprWadPrecomp,
+    fits_u64_compounded: bool,
+    gas_drag: GasDragModel,
+}
+
+impl CompoundSearchCtx {
+    fn new(principal: U256, net_apr_bps: U256, net_apr_wad_u256: U256, gas_cost: U256) -> Self {
+        let fits_u64_compounded =
+            u256_as_u64(net_apr_bps).is_some_and(|bps| bps <= MAX_U64_COMPOUND_NET_APR_BPS);
+        let net_apr_wad = u256_as_u64(net_apr_wad_u256).map_or_else(
+            || {
+                u256_as_u128(net_apr_wad_u256).map_or(
+                    NetAprWadPrecomp::U256(net_apr_wad_u256),
+                    NetAprWadPrecomp::U128,
+                )
+            },
+            NetAprWadPrecomp::U64,
+        );
+        let gas_drag = if gas_cost.is_zero() {
+            GasDragModel::Zero
+        } else if principal.is_zero() {
+            GasDragModel::PrincipalZero
+        } else if let (Some(p128), Some(g128)) = (u256_as_u128(principal), u256_as_u128(gas_cost)) {
+            GasDragModel::FastRecip {
+                gas_u128: g128,
+                principal_recip: FastRecip::new(p128),
+            }
+        } else {
+            GasDragModel::Wide {
+                principal,
+                gas_cost,
+            }
+        };
+        Self {
+            principal,
+            gas_cost,
+            net_apr_wad,
+            fits_u64_compounded,
+            gas_drag,
+        }
+    }
+
+    #[inline]
+    fn gross_yield_wad(&self, n: u64) -> Result<U256, CompoundMathError> {
+        let wad = U256::from(COMPOUND_WAD);
+        match self.net_apr_wad {
+            NetAprWadPrecomp::U64(apr_w64) => {
+                let step = apr_w64 / n;
+                let compounded = if let Some(base64) = COMPOUND_WAD_U64.checked_add(step) {
+                    wad_pow_u64(base64, n)?
+                } else {
+                    wad_pow_u128_from(COMPOUND_WAD, COMPOUND_WAD + u128::from(step), n)?
+                };
+                Ok(compounded.saturating_sub(wad))
+            }
+            NetAprWadPrecomp::U128(apr_w128) => {
+                let step = apr_w128 / u128::from(n);
+                let compounded = if let Some(base128) = COMPOUND_WAD.checked_add(step) {
+                    if let Ok(base64) = u64::try_from(base128) {
+                        wad_pow_u64(base64, n)?
+                    } else {
+                        wad_pow_u128_from(COMPOUND_WAD, base128, n)?
+                    }
+                } else {
+                    let base_u256 = wad
+                        .checked_add(U256::from(step))
+                        .ok_or(CompoundMathError::Overflow)?;
+                    wad_pow(base_u256, n)?
+                };
+                Ok(compounded.saturating_sub(wad))
+            }
+            NetAprWadPrecomp::U256(apr_w256) => {
+                let step = apr_w256 / U256::from(n);
+                let base_wad = wad.checked_add(step).ok_or(CompoundMathError::Overflow)?;
+                let compounded = wad_pow(base_wad, n)?;
+                Ok(compounded.saturating_sub(wad))
+            }
+        }
+    }
+
+    /// Exact `ceil(gas_cost * n * WAD / principal)` for `1 <= n <= MAX_COMPOUNDS_PER_YEAR`.
+    /// Returns `Ok(U256)` on the fast path (`gas, principal <= u128::MAX` guarantees `drag < 2^201`)
+    /// and `Err(U512)` on the wide fallback.
+    #[inline]
+    fn eval_drag_wad(&self, n: u64) -> Result<U256, U512> {
+        match self.gas_drag {
+            GasDragModel::Zero => Ok(U256::ZERO),
+            GasDragModel::PrincipalZero => Err(U512::MAX),
+            GasDragModel::FastRecip {
+                gas_u128,
+                principal_recip,
+            } => {
+                let n_wad = u128::from(n) * COMPOUND_WAD;
+                let (hi, lo) = u64::try_from(gas_u128).map_or_else(
+                    |_| wide_mul_u128(gas_u128, n_wad),
+                    |g64| {
+                        let (h64, l128) = wide_mul_u128_u64(n_wad, g64);
+                        (u128::from(h64), l128)
+                    },
+                );
+                let (q, rem) = principal_recip.div_rem_u256_pair(hi, lo);
+                Ok(if rem == 0 {
+                    q
+                } else {
+                    q.saturating_add(U256::from(1u64))
+                })
+            }
+            GasDragModel::Wide {
+                principal,
+                gas_cost,
+            } => {
+                let n_wad = U512::from(u128::from(n) * COMPOUND_WAD);
+                let drag = wide_div_ceil_u512(U512::from(gas_cost) * n_wad, U512::from(principal));
+                u512_to_u256(drag).ok_or(drag)
+            }
+        }
+    }
+
+    #[inline]
+    fn base_wad_u64(&self, n: u64) -> Option<u64> {
+        if !self.fits_u64_compounded {
+            return None;
+        }
+        match self.net_apr_wad {
+            NetAprWadPrecomp::U64(apr_w64) => COMPOUND_WAD_U64.checked_add(apr_w64 / n),
+            NetAprWadPrecomp::U128(apr_w128) => {
+                let step = u64::try_from(apr_w128 / u128::from(n)).ok()?;
+                COMPOUND_WAD_U64.checked_add(step)
+            }
+            NetAprWadPrecomp::U256(_) => None,
+        }
+    }
+
+    #[inline]
+    fn eval_signed_wad_pair(
+        &self,
+        n0: u64,
+        n1: u64,
+    ) -> Result<(SignedWad, SignedWad), CompoundMathError> {
+        if let (Some(b0), Some(b1)) = (self.base_wad_u64(n0), self.base_wad_u64(n1))
+            && let Some([c0, c1]) = wad_pow_u64_2x([b0, b1], [n0, n1])
+        {
+            let g0 = U256::from(c0.saturating_sub(COMPOUND_WAD_U64));
+            let g1 = U256::from(c1.saturating_sub(COMPOUND_WAD_U64));
+            let s0 = match self.eval_drag_wad(n0) {
+                Ok(d) => SignedWad::from_diff_u256(g0, d),
+                Err(d512) => SignedWad::from_diff(U512::from(g0), d512),
+            };
+            let s1 = match self.eval_drag_wad(n1) {
+                Ok(d) => SignedWad::from_diff_u256(g1, d),
+                Err(d512) => SignedWad::from_diff(U512::from(g1), d512),
+            };
+            return Ok((s0, s1));
+        }
+        Ok((self.eval_signed_wad(n0)?, self.eval_signed_wad(n1)?))
+    }
+
+    #[inline]
+    fn eval_net_wad_4x(&self, ns: [u64; 4]) -> Result<[U256; 4], CompoundMathError> {
+        if let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
+            self.base_wad_u64(ns[0]),
+            self.base_wad_u64(ns[1]),
+            self.base_wad_u64(ns[2]),
+            self.base_wad_u64(ns[3]),
+        ) && let Some([c0, c1, c2, c3]) = wad_pow_u64_4x([b0, b1, b2, b3], ns)
+        {
+            let sub_drag = |c: u64, n: u64| -> U256 {
+                let g = U256::from(c.saturating_sub(COMPOUND_WAD_U64));
+                match self.eval_drag_wad(n) {
+                    Ok(d) => g.saturating_sub(d),
+                    Err(d512) => {
+                        let g512 = U512::from(g);
+                        if g512 >= d512 {
+                            u512_to_u256(g512.saturating_sub(d512)).unwrap_or(U256::MAX)
+                        } else {
+                            U256::ZERO
+                        }
+                    }
+                }
+            };
+            return Ok([
+                sub_drag(c0, ns[0]),
+                sub_drag(c1, ns[1]),
+                sub_drag(c2, ns[2]),
+                sub_drag(c3, ns[3]),
+            ]);
+        }
+        Ok([
+            self.eval_net_wad(ns[0])?,
+            self.eval_net_wad(ns[1])?,
+            self.eval_net_wad(ns[2])?,
+            self.eval_net_wad(ns[3])?,
+        ])
+    }
+
+    #[inline]
+    fn eval_signed_wad(&self, n: u64) -> Result<SignedWad, CompoundMathError> {
+        let gross = self.gross_yield_wad(n)?;
+        match self.eval_drag_wad(n) {
+            Ok(drag_u256) => Ok(SignedWad::from_diff_u256(gross, drag_u256)),
+            Err(drag_512) => Ok(SignedWad::from_diff(U512::from(gross), drag_512)),
+        }
+    }
+
+    #[inline]
+    fn eval_net_wad(&self, n: u64) -> Result<U256, CompoundMathError> {
+        let gross = self.gross_yield_wad(n)?;
+        match self.eval_drag_wad(n) {
+            Ok(drag_u256) => Ok(gross.saturating_sub(drag_u256)),
+            Err(drag_512) => {
+                let gross_512 = U512::from(gross);
+                if gross_512 >= drag_512 {
+                    Ok(u512_to_u256(gross_512.saturating_sub(drag_512)).unwrap_or(U256::MAX))
+                } else {
+                    Ok(U256::ZERO)
+                }
+            }
+        }
+    }
+
+    fn eval_gas_drag_bps(&self, n: u64) -> U256 {
+        if n == 0 || self.gas_cost.is_zero() {
+            return U256::ZERO;
+        }
+        if self.principal.is_zero() {
+            return U256::MAX;
+        }
+        let n_bps = n.saturating_mul(COMPOUND_BPS_SCALE);
+        if let GasDragModel::FastRecip {
+            gas_u128,
+            principal_recip,
+        } = self.gas_drag
+        {
+            let (hi_u64, lo) = wide_mul_u128_u64(gas_u128, n_bps);
+            let (q, rem) = principal_recip.div_rem_u256_pair(u128::from(hi_u64), lo);
+            return if rem == 0 {
+                q
+            } else {
+                q.checked_add(U256::from(1u64)).unwrap_or(U256::MAX)
+            };
+        }
+        mul_div_u256(
+            self.gas_cost,
+            U256::from(n_bps),
+            self.principal,
+            Rounding::Up,
+        )
+        .unwrap_or(U256::MAX)
+    }
+}
+
+/// Evaluates exact discrete net APY in integer bps for a fixed compounding count
+/// `n <= MAX_COMPOUNDS_PER_YEAR` using full 512-bit wide multiply-divide (`Rounding::Up`)
+/// so large `n * gas_cost` intermediates NEVER prematurely overflow `U256`.
+fn eval_discrete_compound_net_bps(
     principal: U256,
     net_apr_bps: U256,
     gas_cost_per_harvest: U256,
     n: u64,
-) -> Result<DiscreteCompoundEval, CompoundMathError> {
-    let bps_to_wad = U256::from(COMPOUND_BPS_TO_WAD);
-
+) -> Result<U256, CompoundMathError> {
     if n == 0 {
-        let net_wad = gross_yield_wad_only(net_apr_bps, 0)?;
-        return Ok(DiscreteCompoundEval {
-            signed_wad: SignedWad {
-                non_negative: true,
-                magnitude: U512::from(net_wad),
-            },
-            net_wad,
-            net_bps: net_apr_bps,
-            gas_drag_bps: U256::ZERO,
-        });
+        let _ = gross_yield_wad_only(net_apr_bps, 0)?;
+        return Ok(net_apr_bps);
     }
 
     let gross_yield_wad = gross_yield_wad_only(net_apr_bps, n)?;
-    let gross_yield_512 = U512::from(gross_yield_wad);
-
-    let (gas_drag_wad_512, gas_drag_bps) = if gas_cost_per_harvest.is_zero() {
-        (U512::ZERO, U256::ZERO)
+    let net_wad = if gas_cost_per_harvest.is_zero() {
+        gross_yield_wad
     } else if principal.is_zero() {
         // Non-zero harvest gas on zero principal wipes out all yield cleanly (zero panic!).
-        (U512::MAX, U256::MAX)
+        U256::ZERO
+    } else if let (Some(p128), Some(g128)) =
+        (u256_as_u128(principal), u256_as_u128(gas_cost_per_harvest))
+    {
+        let n_wad = u128::from(n) * COMPOUND_WAD;
+        let drag_u256 = g128.checked_mul(n_wad).map_or_else(
+            || {
+                let (hi, lo) = wide_mul_u128(g128, n_wad);
+                let (q, rem) = FastRecip::new(p128).div_rem_u256_pair(hi, lo);
+                if rem == 0 {
+                    q
+                } else {
+                    q.saturating_add(U256::from(1u64))
+                }
+            },
+            |prod| U256::from(prod.div_ceil(p128)),
+        );
+        gross_yield_wad.saturating_sub(drag_u256)
     } else {
-        // `n <= MAX_COMPOUNDS_PER_YEAR (8_760)` guarantees `n * WAD <= 8.76e21 < u128::MAX` and
-        // `n * 10_000 <= 8.76e7 < u64::MAX`, so full 512-bit multiply-divide evaluates
-        // `ceil((gas_cost * n * scale) / principal)` with ZERO intermediate overflow!
-        let n_wad = U256::from(u128::from(n).saturating_mul(COMPOUND_WAD));
-        let n_bps = U256::from(n.saturating_mul(COMPOUND_BPS_SCALE));
+        let n_wad = U512::from(u128::from(n) * COMPOUND_WAD);
         let drag_wad_512 = wide_div_ceil_u512(
-            U512::from(gas_cost_per_harvest) * U512::from(n_wad),
+            U512::from(gas_cost_per_harvest) * n_wad,
             U512::from(principal),
         );
-        let drag_bps =
-            mul_div_u256(gas_cost_per_harvest, n_bps, principal, Rounding::Up).unwrap_or(U256::MAX);
-        (drag_wad_512, drag_bps)
+        let gross_512 = U512::from(gross_yield_wad);
+        if gross_512 >= drag_wad_512 {
+            u512_to_u256(gross_512.saturating_sub(drag_wad_512)).unwrap_or(U256::MAX)
+        } else {
+            U256::ZERO
+        }
     };
 
-    let signed_wad = SignedWad::from_diff(gross_yield_512, gas_drag_wad_512);
-    let net_wad = if signed_wad.non_negative {
-        u512_to_u256(signed_wad.magnitude).unwrap_or(U256::MAX)
-    } else {
-        U256::ZERO
-    };
-    let net_bps = net_wad / bps_to_wad;
-    Ok(DiscreteCompoundEval {
-        signed_wad,
-        net_wad,
-        net_bps,
-        gas_drag_bps,
-    })
+    Ok(div_u256_by_bps_to_wad(net_wad))
 }
 
 /// Computes exact discrete net APY in integer bps after proportional swap friction and fixed
@@ -3649,30 +5588,37 @@ pub fn compound_apy_bps(
     let clamped_n = u64::try_from(compounds_per_year)
         .unwrap_or(MAX_COMPOUNDS_PER_YEAR)
         .min(MAX_COMPOUNDS_PER_YEAR);
-    let eval = eval_discrete_compound_wad_and_bps(
-        principal,
-        net_apr_bps,
-        gas_cost_per_harvest,
-        clamped_n,
-    )?;
-    Ok(eval.net_bps)
+    eval_discrete_compound_net_bps(principal, net_apr_bps, gas_cost_per_harvest, clamped_n)
 }
 
 /// Locates the exact discrete inflection point `n_infl` where `g(n) = (1 + r/n)^n - 1` transitions
 /// from convex to strictly concave. Since `(1 + u) * ln(1 + u) - u < u^2 / 2` for all `u > 0`,
 /// `g''(n) < 0` is mathematically guaranteed for all `n >= ceil(r^2 / 4)`.
-fn find_compound_inflection_point(net_apr_bps: U256) -> Result<u64, CompoundMathError> {
+fn find_compound_inflection_point(
+    net_apr_bps: U256,
+    ctx: &CompoundSearchCtx,
+) -> Result<u64, CompoundMathError> {
     // `r^2 / 4 = net_apr_bps^2 / (4 * 10_000^2) = net_apr_bps^2 / 400_000_000`.
-    let upper_u256 = mul_div_u256(
-        net_apr_bps,
-        net_apr_bps,
-        U256::from(400_000_000u64),
-        Rounding::Up,
-    )
-    .unwrap_or_else(|_| U256::from(MAX_COMPOUNDS_PER_YEAR));
-    let concave_upper = u64::try_from(upper_u256)
-        .unwrap_or(MAX_COMPOUNDS_PER_YEAR)
-        .clamp(1, MAX_COMPOUNDS_PER_YEAR);
+    let concave_upper = u256_as_u64(net_apr_bps).map_or_else(
+        || {
+            let upper_u256 = mul_div_u256(
+                net_apr_bps,
+                net_apr_bps,
+                U256::from(400_000_000u64),
+                Rounding::Up,
+            )
+            .unwrap_or_else(|_| U256::from(MAX_COMPOUNDS_PER_YEAR));
+            u64::try_from(upper_u256)
+                .unwrap_or(MAX_COMPOUNDS_PER_YEAR)
+                .clamp(1, MAX_COMPOUNDS_PER_YEAR)
+        },
+        |apr64| {
+            let sq = u128::from(apr64) * u128::from(apr64);
+            u64::try_from(sq.div_ceil(400_000_000))
+                .unwrap_or(MAX_COMPOUNDS_PER_YEAR)
+                .clamp(1, MAX_COMPOUNDS_PER_YEAR)
+        },
+    );
     if concave_upper <= 1 {
         return Ok(1);
     }
@@ -3681,9 +5627,9 @@ fn find_compound_inflection_point(net_apr_bps: U256) -> Result<u64, CompoundMath
     let mut hi = concave_upper;
     while lo < hi {
         let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-        let g_prev = gross_yield_wad_only(net_apr_bps, mid.saturating_sub(1))?;
-        let g_mid = gross_yield_wad_only(net_apr_bps, mid)?;
-        let g_next = gross_yield_wad_only(net_apr_bps, mid.saturating_add(1))?;
+        let g_prev = ctx.gross_yield_wad(mid.saturating_sub(1))?;
+        let g_mid = ctx.gross_yield_wad(mid)?;
+        let g_next = ctx.gross_yield_wad(mid.saturating_add(1))?;
         if g_next.saturating_sub(g_mid) > g_mid.saturating_sub(g_prev) {
             lo = mid.saturating_add(1);
         } else {
@@ -3697,9 +5643,7 @@ fn find_compound_inflection_point(net_apr_bps: U256) -> Result<u64, CompoundMath
 /// using exact unclamped `SignedWad`, returning a narrow bracket `[lo, hi]` (width `<= 24`)
 /// containing the global discrete optimum.
 fn search_concave_compound_bracket(
-    principal: U256,
-    net_apr_bps: U256,
-    gas_cost_per_harvest: U256,
+    ctx: &CompoundSearchCtx,
     n_infl: u64,
 ) -> Result<(u64, u64), CompoundMathError> {
     let mut lo = n_infl.clamp(1, MAX_COMPOUNDS_PER_YEAR);
@@ -3708,17 +5652,46 @@ fn search_concave_compound_bracket(
         let third = hi.saturating_sub(lo) / 3;
         let mid1 = lo.saturating_add(third);
         let mid2 = hi.saturating_sub(third);
-        let e1 =
-            eval_discrete_compound_wad_and_bps(principal, net_apr_bps, gas_cost_per_harvest, mid1)?;
-        let e2 =
-            eval_discrete_compound_wad_and_bps(principal, net_apr_bps, gas_cost_per_harvest, mid2)?;
-        if e1.signed_wad < e2.signed_wad {
+        let (e1, e2) = ctx.eval_signed_wad_pair(mid1, mid2)?;
+        if e1 < e2 {
             lo = mid1;
         } else {
             hi = mid2;
         }
     }
     Ok((lo, hi))
+}
+
+/// Evaluates sorted deduplicated candidate cadences in 4-way ILP batches, returning the smallest
+/// cadence achieving the strictly maximum net WAD APY over `base_net_wad`.
+fn scan_compound_candidates(
+    ctx: &CompoundSearchCtx,
+    candidates: &[u64],
+    base_net_wad: U256,
+) -> Result<(u64, U256), CompoundMathError> {
+    let mut best_n: u64 = 0;
+    let mut best_wad: U256 = base_net_wad;
+
+    let (chunks, remainder) = candidates.as_chunks::<4>();
+    for &chunk in chunks {
+        let vals = ctx.eval_net_wad_4x(chunk)?;
+        for (cand, net_wad) in chunk.into_iter().zip(vals) {
+            // Strictly greater WAD net APY wins; equal WAD prefers smaller `n` (less gas churn).
+            if net_wad > best_wad {
+                best_n = cand;
+                best_wad = net_wad;
+            }
+        }
+    }
+    for &cand in remainder {
+        let net_wad = ctx.eval_net_wad(cand)?;
+        // Strictly greater WAD net APY wins; equal WAD prefers smaller `n` (less gas churn).
+        if net_wad > best_wad {
+            best_n = cand;
+            best_wad = net_wad;
+        }
+    }
+    Ok((best_n, best_wad))
 }
 
 /// Computes the exact discrete optimal auto-compounding cadence maximizing net APY after swap
@@ -3740,9 +5713,10 @@ pub fn optimal_compound_cadence(
     gas_cost_per_harvest: U256,
 ) -> Result<OptimalCompoundResult, CompoundMathError> {
     let net_apr_bps = compute_net_apr_bps(gross_apr_bps, swap_fee_bps)?;
-    let base_eval =
-        eval_discrete_compound_wad_and_bps(principal, net_apr_bps, gas_cost_per_harvest, 0)?;
-    let uncompounded_net_apr_bps = base_eval.net_bps;
+    let base_net_wad = net_apr_bps
+        .checked_mul(U256::from(COMPOUND_BPS_TO_WAD))
+        .ok_or(CompoundMathError::Overflow)?;
+    let uncompounded_net_apr_bps = net_apr_bps;
 
     if principal.is_zero() || net_apr_bps.is_zero() {
         return Ok(OptimalCompoundResult {
@@ -3760,9 +5734,9 @@ pub fn optimal_compound_cadence(
         });
     }
 
-    let n_infl = find_compound_inflection_point(net_apr_bps)?;
-    let (win_lo, win_hi) =
-        search_concave_compound_bracket(principal, net_apr_bps, gas_cost_per_harvest, n_infl)?;
+    let ctx = CompoundSearchCtx::new(principal, net_apr_bps, base_net_wad, gas_cost_per_harvest);
+    let n_infl = find_compound_inflection_point(net_apr_bps, &ctx)?;
+    let (win_lo, win_hi) = search_concave_compound_bracket(&ctx, n_infl)?;
 
     let mut candidates: SmallVec<[u64; 64]> = SmallVec::new();
     candidates.push(1);
@@ -3778,23 +5752,13 @@ pub fn optimal_compound_cadence(
     candidates.sort_unstable();
     candidates.dedup();
 
-    let mut best_n: u64 = 0;
-    let mut best_wad: U256 = base_eval.net_wad;
-    let mut best_bps: U256 = uncompounded_net_apr_bps;
-    let mut best_gas_drag_bps: U256 = U256::ZERO;
+    let (best_n, best_wad) = scan_compound_candidates(&ctx, &candidates, base_net_wad)?;
 
-    for cand in candidates {
-        let ev =
-            eval_discrete_compound_wad_and_bps(principal, net_apr_bps, gas_cost_per_harvest, cand)?;
-        // Strictly greater WAD net APY wins; equal WAD prefers smaller `n` (less gas churn).
-        if ev.net_wad > best_wad {
-            best_n = cand;
-            best_wad = ev.net_wad;
-            best_bps = ev.net_bps;
-            best_gas_drag_bps = ev.gas_drag_bps;
-        }
-    }
-
+    let best_bps = if best_n == 0 {
+        uncompounded_net_apr_bps
+    } else {
+        div_u256_by_bps_to_wad(best_wad)
+    };
     // Only recommend compounding when it produces a strictly positive integer-bps uplift over
     // uncompounded net APR (`should_compound = n* >= 1 && optimal_net_apy_bps > uncompounded_net_apr_bps`).
     let should_compound = best_n >= 1 && best_bps > uncompounded_net_apr_bps;
@@ -3805,7 +5769,7 @@ pub fn optimal_compound_cadence(
         uncompounded_net_apr_bps
     };
     let final_gas_drag_bps = if should_compound {
-        best_gas_drag_bps
+        ctx.eval_gas_drag_bps(final_n)
     } else {
         U256::ZERO
     };
@@ -3814,8 +5778,23 @@ pub fn optimal_compound_cadence(
     let min_harvest_reward = if final_n == 0 {
         U256::ZERO
     } else {
-        let denom = U256::from(COMPOUND_BPS_SCALE).saturating_mul(U256::from(final_n));
-        mul_div_u256(principal, net_apr_bps, denom, Rounding::Up)?
+        let denom_u64 = COMPOUND_BPS_SCALE.saturating_mul(final_n);
+        if let (Some(p128), Some(apr128)) = (u256_as_u128(principal), u256_as_u128(net_apr_bps)) {
+            if let Some(prod) = p128.checked_mul(apr128) {
+                U256::from(prod.div_ceil(u128::from(denom_u64)))
+            } else {
+                let (hi, lo) = wide_mul_u128(p128, apr128);
+                let (q, rem) = FastRecip::new(u128::from(denom_u64)).div_rem_u256_pair(hi, lo);
+                if rem == 0 {
+                    q
+                } else {
+                    q.checked_add(U256::from(1u64))
+                        .ok_or(CompoundMathError::Overflow)?
+                }
+            }
+        } else {
+            mul_div_u256(principal, net_apr_bps, U256::from(denom_u64), Rounding::Up)?
+        }
     };
 
     Ok(OptimalCompoundResult {
@@ -4178,6 +6157,36 @@ pub enum CompoundSweepError {
     Overflow,
 }
 
+/// Exact `floor(val * bps / 10_000)` with a division-free `u128` fast path for `bps <= 10_000`.
+#[inline]
+fn mul_div_bps_down_fast(val: U256, bps: U256) -> Result<U256, CompoundSweepError> {
+    if let (Some(v128), Some(b64)) = (u256_as_u128(val), u256_as_u64(bps))
+        && b64 <= COMPOUND_BPS_SCALE
+    {
+        let b128 = u128::from(b64);
+        let scale128 = u128::from(COMPOUND_BPS_SCALE);
+        let res = v128.checked_mul(b128).map_or_else(
+            || {
+                let q = v128 / scale128;
+                let r = v128 % scale128;
+                q * b128 + (r * b128) / scale128
+            },
+            |prod| prod / scale128,
+        );
+        return Ok(U256::from(res));
+    }
+    let bps_scale = U256::from(COMPOUND_BPS_SCALE);
+    checked_mul_div_u256(
+        *val.as_limbs(),
+        *bps.as_limbs(),
+        *bps_scale.as_limbs(),
+        Rounding::Down,
+    )
+    .map(U256::from_limbs)
+    .map_err(|_| CompoundSweepError::Overflow)
+}
+
+#[cfg(test)]
 fn compute_max_drift_bps(
     values: &[U256],
     legs: &[CompoundSweepLeg],
@@ -4208,6 +6217,73 @@ fn compute_max_drift_bps(
     Ok(max_drift)
 }
 
+fn compute_max_drift_bps_iter<'a>(
+    legs: &'a [CompoundSweepLeg],
+    allocs: Option<&'a [U256]>,
+) -> Result<(U256, U256), CompoundSweepError> {
+    let mut total = U256::ZERO;
+    if let Some(alloc_slice) = allocs {
+        for (leg, &amt) in legs.iter().zip(alloc_slice.iter()) {
+            let v = leg
+                .current_value
+                .checked_add(amt)
+                .ok_or(CompoundSweepError::Overflow)?;
+            total = total.checked_add(v).ok_or(CompoundSweepError::Overflow)?;
+        }
+    } else {
+        for leg in legs {
+            total = total
+                .checked_add(leg.current_value)
+                .ok_or(CompoundSweepError::Overflow)?;
+        }
+    }
+    if total.is_zero() {
+        return Ok((U256::ZERO, U256::ZERO));
+    }
+    let mut max_drift = U256::ZERO;
+    if let Some(total128) = u256_as_u128(total) {
+        let total_recip = FastRecip::new(total128);
+        let scale128 = u128::from(COMPOUND_BPS_SCALE);
+        for (idx, leg) in legs.iter().enumerate() {
+            let amt = allocs
+                .and_then(|s| s.get(idx).copied())
+                .unwrap_or(U256::ZERO);
+            let val = leg.current_value.saturating_add(amt);
+            let val128 = u256_as_u128(val).unwrap_or(0);
+            let actual_bps = U256::from(
+                total_recip
+                    .mul_div_u128_down(val128, scale128)
+                    .unwrap_or(u128::MAX),
+            );
+            let drift = actual_bps.abs_diff(leg.target_weight_bps);
+            if drift > max_drift {
+                max_drift = drift;
+            }
+        }
+        return Ok((total, max_drift));
+    }
+    let bps_scale = U256::from(COMPOUND_BPS_SCALE);
+    for (idx, leg) in legs.iter().enumerate() {
+        let amt = allocs
+            .and_then(|s| s.get(idx).copied())
+            .unwrap_or(U256::ZERO);
+        let val = leg.current_value.saturating_add(amt);
+        let actual_bps = checked_mul_div_u256(
+            *val.as_limbs(),
+            *bps_scale.as_limbs(),
+            *total.as_limbs(),
+            Rounding::Down,
+        )
+        .map(U256::from_limbs)
+        .map_err(|_| CompoundSweepError::Overflow)?;
+        let drift = actual_bps.abs_diff(leg.target_weight_bps);
+        if drift > max_drift {
+            max_drift = drift;
+        }
+    }
+    Ok((total, max_drift))
+}
+
 /// Evaluates the monotone post-sweep allocation operator for leg `leg` bounded above by `u_i` at
 /// candidate post-sweep portfolio total `t`: `a_i(t) = min(u_i, floor(t * w_i / 10_000) - c_i)`.
 fn eval_leg_cap_alloc(
@@ -4218,15 +6294,7 @@ fn eval_leg_cap_alloc(
     if upper_bound.is_zero() || leg.max_weight_bps.is_zero() {
         return Ok(U256::ZERO);
     }
-    let bps_scale = U256::from(COMPOUND_BPS_SCALE);
-    let max_post = checked_mul_div_u256(
-        *t.as_limbs(),
-        *leg.max_weight_bps.as_limbs(),
-        *bps_scale.as_limbs(),
-        Rounding::Down,
-    )
-    .map(U256::from_limbs)
-    .map_err(|_| CompoundSweepError::Overflow)?;
+    let max_post = mul_div_bps_down_fast(t, leg.max_weight_bps)?;
     Ok(max_post.saturating_sub(leg.current_value).min(upper_bound))
 }
 
@@ -5703,6 +7771,9 @@ impl SweepPrefixCtx<'_> {
                 break;
             }
             let round_budget = remaining;
+            let round_recip = u256_as_u128(weight_sum)
+                .zip(u256_as_u128(round_budget))
+                .map(|(ws, rb)| (FastRecip::new(ws), rb));
             let mut distributed = U256::ZERO;
             let mut capped_weight_sum = U256::ZERO;
             let mut any_capped = false;
@@ -5718,7 +7789,14 @@ impl SweepPrefixCtx<'_> {
                     continue;
                 };
                 let room = self.headroom_at(pos).saturating_sub(*cur_alloc);
-                let share = mul_div_down_exact(round_budget, w, weight_sum)?;
+                let share = if let (Some((recip, rb128)), Some(w128)) =
+                    (round_recip, u256_as_u128(w))
+                    && let Some(q128) = recip.mul_div_u128_down(rb128, w128)
+                {
+                    U256::from(q128)
+                } else {
+                    mul_div_down_exact(round_budget, w, weight_sum)?
+                };
 
                 if share.is_zero() && !room.is_zero() {
                     // Weights are non-increasing and every uncapped leg has positive remaining
@@ -6211,8 +8289,7 @@ pub fn plan_compound_sweep(
         .map_err(|_| CompoundSweepError::Overflow)?
     };
 
-    let before_values: Vec<U256> = legs.iter().map(|l| l.current_value).collect();
-    let max_drift_before_bps = compute_max_drift_bps(&before_values, legs)?;
+    let (total_current, max_drift_before_bps) = compute_max_drift_bps_iter(legs, None)?;
 
     let effective_max_recipients = max_recipients.min(legs.len());
     if reward_pool.is_zero()
@@ -6237,12 +8314,6 @@ pub fn plan_compound_sweep(
         });
     }
 
-    let mut total_current = U256::ZERO;
-    for leg in legs {
-        total_current = total_current
-            .checked_add(leg.current_value)
-            .ok_or(CompoundSweepError::Overflow)?;
-    }
     let total_after = total_current
         .checked_add(reward_pool)
         .ok_or(CompoundSweepError::Overflow)?;
@@ -6255,25 +8326,11 @@ pub fn plan_compound_sweep(
         Vec::new()
     };
     for leg in legs {
-        let max_allowed = checked_mul_div_u256(
-            *total_after.as_limbs(),
-            *leg.max_weight_bps.as_limbs(),
-            *bps_scale.as_limbs(),
-            Rounding::Down,
-        )
-        .map(U256::from_limbs)
-        .map_err(|_| CompoundSweepError::Overflow)?;
+        let max_allowed = mul_div_bps_down_fast(total_after, leg.max_weight_bps)?;
         headrooms.push(max_allowed.saturating_sub(leg.current_value));
 
         if need_deficits {
-            let target_after = checked_mul_div_u256(
-                *total_after.as_limbs(),
-                *leg.target_weight_bps.as_limbs(),
-                *bps_scale.as_limbs(),
-                Rounding::Down,
-            )
-            .map(U256::from_limbs)
-            .map_err(|_| CompoundSweepError::Overflow)?;
+            let target_after = mul_div_bps_down_fast(total_after, leg.target_weight_bps)?;
             deficits.push(target_after.saturating_sub(leg.current_value));
         }
     }
@@ -6413,7 +8470,6 @@ pub fn plan_compound_sweep(
 
     let mut total_allocated = U256::ZERO;
     let mut selected_count = 0usize;
-    let mut after_values: Vec<U256> = Vec::with_capacity(legs.len());
     let mut allocations: Vec<(String, U256)> = Vec::with_capacity(legs.len());
 
     for (leg, &amt) in legs.iter().zip(allocs.iter()) {
@@ -6423,17 +8479,12 @@ pub fn plan_compound_sweep(
                 .checked_add(amt)
                 .ok_or(CompoundSweepError::Overflow)?;
         }
-        let post_val = leg
-            .current_value
-            .checked_add(amt)
-            .ok_or(CompoundSweepError::Overflow)?;
-        after_values.push(post_val);
         allocations.push((String::from(leg.id.as_str()), amt));
     }
 
     let unallocated_dust = reward_pool.saturating_sub(total_allocated);
     let skipped_dust_count = legs.len().saturating_sub(selected_count);
-    let max_drift_after_bps = compute_max_drift_bps(&after_values, legs)?;
+    let (_, max_drift_after_bps) = compute_max_drift_bps_iter(legs, Some(&allocs))?;
     let execute = selected_count > 0 && !total_allocated.is_zero();
 
     Ok(CompoundSweepPlan {
@@ -7447,41 +9498,84 @@ fn eval_for_predicate(
     }
 }
 
+fn emit_for_collection_non_list_diag(span: SourceSpan, diagnostics: &mut DiagnosticEnvelope) {
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E3004,
+            "`for` comprehension collection must evaluate to a compile-time list",
+        )
+        .with_span(span),
+    );
+}
+
+fn check_comprehension_len(
+    len: usize,
+    expr_span: SourceSpan,
+    coll_span: SourceSpan,
+    diagnostics: &mut DiagnosticEnvelope,
+) -> bool {
+    if len <= MAX_COMPREHENSION_ITEMS {
+        return true;
+    }
+    diagnostics.push(
+        Diagnostic::new(
+            DiagCode::E2013,
+            format!(
+                "`for` comprehension over {len} items exceeds compile-time bound ({MAX_COMPREHENSION_ITEMS})"
+            ),
+        )
+        .with_span(expr_span)
+        .with_label(DiagnosticLabel {
+            span: coll_span,
+            message: format!("collection length {len} > {MAX_COMPREHENSION_ITEMS}"),
+            is_primary: true,
+        }),
+    );
+    false
+}
+
 fn eval_for_expr(
     arena: &AstArena,
     args: &ForExprArgs,
     scope: EvalScope<'_>,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
-    let coll_val = eval_expr_in_scope(arena, args.collection, scope, diagnostics)?;
-    let coll_span = coll_val.span;
-    let EvalPayload::Const(ConstValue::List(items)) = coll_val.payload else {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E3004,
-                "`for` comprehension collection must evaluate to a compile-time list",
+    let borrowed_target = try_eval_expr_borrowed(arena, args.collection, scope, diagnostics)?;
+    let owned_coll: Option<TypedValue>;
+    let owned_coll_cache = ConstMapIndexCache::new();
+    let (items, item_origin, coll_span): (&[ConstValue], BindingOrigin<'_>, SourceSpan) =
+        if let Some((c, origin, span)) = borrowed_target.borrowed_const() {
+            let ConstValue::List(items) = c else {
+                emit_for_collection_non_list_diag(span, diagnostics);
+                return None;
+            };
+            (items.as_slice(), origin, span)
+        } else {
+            let coll_span = match borrowed_target {
+                BorrowedTarget::Binding { span, .. } => {
+                    emit_for_collection_non_list_diag(span, diagnostics);
+                    return None;
+                }
+                BorrowedTarget::Projected { .. } | BorrowedTarget::NeedsOwned => {
+                    let tv = eval_expr_in_scope(arena, args.collection, scope, diagnostics)?;
+                    let sp = tv.span;
+                    owned_coll = Some(tv);
+                    sp
+                }
+            };
+            let Some(ConstValue::List(items)) = owned_coll.as_ref().and_then(TypedValue::as_const)
+            else {
+                emit_for_collection_non_list_diag(coll_span, diagnostics);
+                return None;
+            };
+            (
+                items.as_slice(),
+                BindingOrigin::Cached(&owned_coll_cache),
+                coll_span,
             )
-            .with_span(coll_span),
-        );
-        return None;
-    };
+        };
 
-    if items.len() > MAX_COMPREHENSION_ITEMS {
-        diagnostics.push(
-            Diagnostic::new(
-                DiagCode::E2013,
-                format!(
-                    "`for` comprehension over {} items exceeds compile-time bound ({MAX_COMPREHENSION_ITEMS})",
-                    items.len()
-                ),
-            )
-            .with_span(args.span)
-            .with_label(DiagnosticLabel {
-                span: coll_span,
-                message: format!("collection length {} > {MAX_COMPREHENSION_ITEMS}", items.len()),
-                is_primary: true,
-            }),
-        );
+    if !check_comprehension_len(items.len(), args.span, coll_span, diagnostics) {
         return None;
     }
 
@@ -7499,21 +9593,15 @@ fn eval_for_expr(
         Vec::new()
     };
 
-    for (idx, item) in items.into_iter().enumerate() {
+    for (idx, item) in items.iter().enumerate() {
         if !charge_eval_step(scope, args.span, diagnostics) {
             return None;
         }
-        let item_ty = infer_const_type(&item);
-        let item_tv = TypedValue::constant(item, item_ty, args.span);
-        let key_tv = key_var.map(|_| {
+        let key_const = key_var.map(|_| {
             let idx_u64 = u64::try_from(idx).unwrap_or(u64::MAX);
-            TypedValue::constant(
-                ConstValue::Uint256(U256::from(idx_u64)),
-                IrType::Uint256,
-                args.span,
-            )
+            ConstValue::Uint256(U256::from(idx_u64))
         });
-        let iter_scope = scope.with_loop(val_var, &item_tv, key_var, key_tv.as_ref());
+        let iter_scope = scope.with_loop(val_var, item, item_origin, key_var, key_const.as_ref());
 
         if let Some(cond_expr) = args.cond
             && !eval_for_predicate(arena, cond_expr, iter_scope, diagnostics)?
@@ -8373,6 +10461,349 @@ mod compound_sweep_differential_tests {
                 let expected = plan_compound_sweep_reference(pool, gas, drag, max_rec, mode, &legs);
                 let actual = plan_compound_sweep(pool, gas, drag, max_rec, mode, &legs);
                 prop_assert_eq!(actual, expected, "huge u256 mismatch for mode={:?}", mode);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_map_lookup_matches_linear_scan_across_sizes_duplicates_and_asset_keys() {
+        let cache = ConstMapIndexCache::new();
+        let origin = BindingOrigin::Cached(&cache);
+
+        for size in [0usize, 1, 15, 16, 17, 31, 32, 64, 129] {
+            let mut entries: Vec<(ConstMapKey, ConstValue)> = Vec::with_capacity(size + 6);
+            // Interleave an Asset key to verify non-string keys are safely skipped.
+            entries.push((
+                ConstMapKey::Asset {
+                    asset_id: AssetId::native(Chain::Base),
+                    standard: ReceiptStandard::Native,
+                    source_position: None,
+                },
+                ConstValue::Uint256(U256::from(9_999u64)),
+            ));
+            for i in 0..size {
+                entries.push((
+                    ConstMapKey::String(format!("k{i}")),
+                    ConstValue::Uint256(U256::from(u64::try_from(i).unwrap_or(0))),
+                ));
+            }
+            // Append duplicate keys with distinct values: first occurrence MUST win.
+            if size > 0 {
+                entries.push((
+                    ConstMapKey::String(String::from("k0")),
+                    ConstValue::Uint256(U256::from(777_777u64)),
+                ));
+                let last = size.saturating_sub(1);
+                entries.push((
+                    ConstMapKey::String(format!("k{last}")),
+                    ConstValue::Uint256(U256::from(888_888u64)),
+                ));
+            }
+
+            // Probe every present key, duplicated keys, and missing keys twice (build + cache hit).
+            for _pass in 0..2 {
+                for i in 0..size {
+                    let key = format!("k{i}");
+                    let expected = map_entry(&entries, &key);
+                    let got = lookup_map_entry(&entries, &key, origin);
+                    assert_eq!(
+                        got, expected,
+                        "indexed lookup mismatch for key `{key}` at size {size}"
+                    );
+                }
+                for missing in ["", "missing", "k999999", "k-1"] {
+                    assert_eq!(
+                        lookup_map_entry(&entries, missing, origin),
+                        map_entry(&entries, missing),
+                        "missing key `{missing}` mismatch at size {size}"
+                    );
+                }
+            }
+        }
+
+        // Map with >= 16 entries where ALL keys are non-string Asset keys must return None cleanly.
+        let asset_only: Vec<(ConstMapKey, ConstValue)> = (0..24u64)
+            .map(|i| {
+                (
+                    ConstMapKey::Asset {
+                        asset_id: AssetId::native(Chain::EthereumMainnet),
+                        standard: ReceiptStandard::Native,
+                        source_position: Some(format!("pos_{i}")),
+                    },
+                    ConstValue::Uint256(U256::from(i)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            lookup_map_entry(&asset_only, "pos_0", origin),
+            None,
+            "asset-only map must never match string lookup"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive Pre-Codex adversarial verification of reciprocals, u256_isqrt, wad_pow transitions, parsers, and compound cadence parity"
+    )]
+    fn eval_fast_math_and_parsers_adversarial_zero_error_parity() {
+        // 1. Compile-time Recip64 constants & reciprocal_2by1 boundaries (including d = 2^63).
+        let rw = Recip64::new(COMPOUND_WAD_U64);
+        assert_eq!(
+            (RECIP_WAD.d, RECIP_WAD.dn, RECIP_WAD.v, RECIP_WAD.shift),
+            (rw.d, rw.dn, rw.v, rw.shift)
+        );
+        let rb = Recip64::new(COMPOUND_BPS_TO_WAD_U64);
+        assert_eq!(
+            (
+                RECIP_BPS_TO_WAD.d,
+                RECIP_BPS_TO_WAD.dn,
+                RECIP_BPS_TO_WAD.v,
+                RECIP_BPS_TO_WAD.shift
+            ),
+            (rb.d, rb.dn, rb.v, rb.shift)
+        );
+        for off in 0u64..64 {
+            for d in [(1u64 << 63) + off, u64::MAX - off] {
+                let got = reciprocal_2by1(d);
+                let ex = u64::try_from((u128::MAX / u128::from(d)) - (1u128 << 64)).unwrap();
+                assert_eq!(got, ex, "reciprocal_2by1 mismatch at d={d:#x}");
+            }
+        }
+
+        // 2. u256_isqrt across all 64/128/192/256-bit square boundaries & U256::MAX.
+        let roots: [u128; 11] = [
+            0,
+            1,
+            2,
+            u128::from(u64::MAX) - 1,
+            u128::from(u64::MAX),
+            1u128 << 64,
+            (1u128 << 64) + 1,
+            1u128 << 127,
+            (1u128 << 127) + 123_456_789,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        for r in roots {
+            let sq = U256::from(r) * U256::from(r);
+            for n in [
+                sq.saturating_sub(U256::from(1u64)),
+                sq,
+                sq.saturating_add(U256::from(1u64)),
+            ] {
+                let got = u256_isqrt(n);
+                let floor_sq = U512::from(got) * U512::from(got);
+                let next_sq =
+                    U512::from(got + U256::from(1u64)) * U512::from(got + U256::from(1u64));
+                assert!(floor_sq <= U512::from(n), "isqrt overshoot at {n}");
+                assert!(next_sq > U512::from(n), "isqrt undershoot at {n}");
+            }
+        }
+        assert_eq!(u256_isqrt(U256::MAX), U256::from(u128::MAX));
+
+        // 3. wad_pow u64 -> u128 -> U256 transitions (both acc*base and base*base overflow steps).
+        let bases: [U256; 7] = [
+            U256::from(COMPOUND_WAD),
+            U256::from(COMPOUND_WAD + 1),
+            U256::from(3_500_000_000_000_000_000u64),
+            U256::from(18_000_000_000_000_000_000u64),
+            U256::from(u128::from(u64::MAX) * 10),
+            U256::from(1u128 << 100),
+            U256::from(u128::MAX) + U256::from(1u64),
+        ];
+        for base in bases {
+            for exp in [0u64, 1, 2, 3, 5, 7, 11, 16, 31, 64] {
+                let fast = wad_pow(base, exp);
+                let ref_cold = wad_pow_u256_cold(U256::from(COMPOUND_WAD), base, exp);
+                assert_eq!(fast, ref_cold, "wad_pow mismatch base={base} exp={exp}");
+            }
+        }
+
+        // 4. parse_raw_u256 & parse_decimal_to_u256 boundary & error-priority parity.
+        let u256_max_dec = U256::MAX.to_string();
+        let u256_max_hex = format!("0x{}", "f".repeat(64));
+        let zero_hex_70 = format!("0x{}", "0".repeat(70));
+        let valid_raw = [
+            "0",
+            "9999999999999999999",
+            "10000000000000000000",
+            "18446744073709551615",
+            "18446744073709551616",
+            "99999999999999999999999999999999999999",
+            "340282366920938463463374607431768211455",
+            "340282366920938463463374607431768211456",
+            u256_max_dec.as_str(),
+            "0x0",
+            zero_hex_70.as_str(),
+            "0xffffffffffffffff",
+            "0x10000000000000000",
+            u256_max_hex.as_str(),
+        ];
+        for s in valid_raw {
+            let got = parse_raw_u256(s).unwrap();
+            let want = s.strip_prefix("0x").map_or_else(
+                || U256::from_str_radix(s, 10).unwrap(),
+                |h| U256::from_str_radix(h, 16).unwrap(),
+            );
+            assert_eq!(got, want, "parse_raw_u256 mismatch for {s}");
+        }
+        // InvalidSyntax must take priority over Overflow even past 64 hex / 78 dec digits!
+        assert!(matches!(
+            parse_raw_u256(&format!("0x{}g", "f".repeat(70))),
+            Err(DecimalParseError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            parse_raw_u256(&format!("{}a", "9".repeat(80))),
+            Err(DecimalParseError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            parse_raw_u256(&format!("0x1{}", "0".repeat(64))),
+            Err(DecimalParseError::Overflow(_))
+        ));
+        let u256_overflow_dec = (U512::from(U256::MAX) + U512::from(1u64)).to_string();
+        assert!(matches!(
+            parse_raw_u256(&u256_overflow_dec),
+            Err(DecimalParseError::Overflow(_))
+        ));
+        assert!(matches!(
+            parse_raw_u256("+123"),
+            Err(DecimalParseError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            parse_decimal_to_u256("12a.1234567", 6),
+            Err(DecimalParseError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            parse_decimal_to_u256("1.1234567", 6),
+            Err(DecimalParseError::ExcessPrecision { .. })
+        ));
+        assert_eq!(
+            parse_decimal_to_u256("9", 18).unwrap(),
+            U256::from(9_000_000_000_000_000_000u64)
+        );
+        assert_eq!(
+            parse_decimal_to_u256("9999999999999999999", 0).unwrap(),
+            U256::from(9_999_999_999_999_999_999u64)
+        );
+        assert_eq!(
+            parse_decimal_to_u256("10", 18).unwrap(),
+            U256::from(10_000_000_000_000_000_000u128)
+        );
+
+        // 5. Differential parity of optimal_compound_cadence & compound_apy_bps vs U512 ref.
+        let ref_eval = |principal: U256,
+                        apr: U256,
+                        fee: U256,
+                        gas: U256,
+                        n: u64|
+         -> Result<(U256, U256), CompoundMathError> {
+            let bps_cap = U256::from(COMPOUND_BPS_SCALE);
+            if fee > bps_cap {
+                return Err(CompoundMathError::SwapFeeExceedsBpsCap(fee));
+            }
+            let net_apr = mul_div_u256(apr, bps_cap - fee, bps_cap, Rounding::Down)?;
+            let bps_to_wad = U256::from(COMPOUND_BPS_TO_WAD);
+            let wad = U256::from(COMPOUND_WAD);
+            if n == 0 {
+                let net_wad = net_apr
+                    .checked_mul(bps_to_wad)
+                    .ok_or(CompoundMathError::Overflow)?;
+                return Ok((net_wad, net_apr));
+            }
+            let step = mul_div_u256(net_apr, bps_to_wad, U256::from(n), Rounding::Down)?;
+            let base = wad.checked_add(step).ok_or(CompoundMathError::Overflow)?;
+            let comp = wad_pow_u256_cold(wad, base, n)?;
+            let gross = comp.saturating_sub(wad);
+            let drag_512 = if gas.is_zero() {
+                U512::ZERO
+            } else if principal.is_zero() {
+                U512::MAX
+            } else {
+                wide_div_ceil_u512(
+                    U512::from(gas) * U512::from(u128::from(n) * COMPOUND_WAD),
+                    U512::from(principal),
+                )
+            };
+            let g512 = U512::from(gross);
+            let net_wad = if g512 >= drag_512 {
+                u512_to_u256(g512 - drag_512).unwrap_or(U256::MAX)
+            } else {
+                U256::ZERO
+            };
+            Ok((net_wad, net_wad / bps_to_wad))
+        };
+
+        let edge_cases: [(U256, U256, U256, U256); 9] = [
+            (
+                U256::ZERO,
+                U256::from(2_500u64),
+                U256::from(25u64),
+                U256::from(100u64),
+            ),
+            (
+                U256::from(10_000_000_000u64),
+                U256::from(2_500u64),
+                U256::from(10_000u64),
+                U256::from(50_000u64),
+            ),
+            (
+                U256::from(10_000_000_000u64),
+                U256::from(2_500u64),
+                U256::from(0u64),
+                U256::ZERO,
+            ),
+            (
+                U256::from(500_000_000_000u64),
+                U256::from(150_000u64),
+                U256::from(30u64),
+                U256::from(2_000_000u64),
+            ),
+            (
+                U256::from(1u128 << 120),
+                U256::from(30_000u64),
+                U256::from(15u64),
+                U256::from(1u128 << 100),
+            ),
+            (
+                U256::MAX,
+                U256::from(10_000u64),
+                U256::ZERO,
+                U256::MAX / U256::from(100u64),
+            ),
+            (
+                U256::from(1u128 << 100) * U256::from(1u128 << 60),
+                U256::from(25_000u64),
+                U256::from(50u64),
+                U256::from(1u64) << 140usize,
+            ),
+            (
+                U256::from(1_000_000u64),
+                U256::from(500_000u64),
+                U256::from(10u64),
+                U256::from(500u64),
+            ),
+            (
+                U256::from(u128::MAX),
+                U256::from(4_500u64),
+                U256::from(25u64),
+                U256::from(u128::MAX / 10_000),
+            ),
+        ];
+        for (p, apr, fee, gas) in edge_cases {
+            let opt = optimal_compound_cadence(p, apr, fee, gas).unwrap();
+            let n_star = u64::try_from(opt.optimal_compounds_per_year).unwrap();
+            let (_, ref_apy) = ref_eval(p, apr, fee, gas, n_star).unwrap();
+            assert_eq!(opt.optimal_net_apy_bps, ref_apy, "opt apy mismatch");
+            for n in [0u64, 1, 2, 12, 52, 365, 8_760] {
+                let got_bps = compound_apy_bps(p, apr, fee, gas, U256::from(n)).unwrap();
+                let (_, want_bps) = ref_eval(p, apr, fee, gas, n).unwrap();
+                assert_eq!(got_bps, want_bps, "compound_apy_bps mismatch n={n}");
             }
         }
     }

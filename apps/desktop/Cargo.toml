@@ -30,7 +30,6 @@ iced = { version = "0.14.0", default-features = false, features = [
     "qr_code",
     "tokio",
     "crisp",
-    "fira-sans",
     "x11",
     "wayland",
     "advanced",

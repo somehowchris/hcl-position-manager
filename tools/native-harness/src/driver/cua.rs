@@ -215,17 +215,218 @@ struct CuaWindowStateResponse {
     viewport: Option<CuaWireFrame>,
 }
 
-/// Parse a `cua-driver get_window_state` (`tree_format: "elements"`) JSON payload into [`A11yTree`].
-pub fn parse_cua_window_state(
-    raw_json: &Value,
+const fn is_interactive_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("button")
+        || role.eq_ignore_ascii_case("push_button")
+        || role.eq_ignore_ascii_case("link")
+        || role.eq_ignore_ascii_case("text_field")
+        || role.eq_ignore_ascii_case("checkbox")
+        || role.eq_ignore_ascii_case("switch")
+        || role.eq_ignore_ascii_case("tab")
+        || role.eq_ignore_ascii_case("menu_item")
+        || role.eq_ignore_ascii_case("slider")
+}
+
+/// Optional string field decoded directly from a JSON object without cloning the `Value`.
+enum OptionalStringField<'a> {
+    Absent,
+    Present(&'a str),
+    InvalidType,
+}
+
+fn read_opt_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> OptionalStringField<'a> {
+    match obj.get(key) {
+        None | Some(Value::Null) => OptionalStringField::Absent,
+        Some(Value::String(s)) => OptionalStringField::Present(s.as_str()),
+        Some(_) => OptionalStringField::InvalidType,
+    }
+}
+
+fn read_default_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    match obj.get(key) {
+        None => Some(""),
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => None,
+    }
+}
+
+impl<'a> OptionalStringField<'a> {
+    const fn into_result(self) -> Result<Option<&'a str>, ()> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Present(s) => Ok(Some(s)),
+            Self::InvalidType => Err(()),
+        }
+    }
+}
+
+/// Optional frame field decoded directly from a JSON object without cloning the `Value`.
+enum OptionalFrameField {
+    Absent,
+    Present(CuaWireFrame),
+    InvalidType,
+}
+
+impl OptionalFrameField {
+    const fn into_result(self) -> Result<Option<CuaWireFrame>, ()> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Present(f) => Ok(Some(f)),
+            Self::InvalidType => Err(()),
+        }
+    }
+}
+
+fn read_opt_frame(obj: &serde_json::Map<String, Value>, key: &str) -> OptionalFrameField {
+    match obj.get(key) {
+        None | Some(Value::Null) => OptionalFrameField::Absent,
+        Some(Value::Object(frame_obj)) => {
+            let (Some(x), Some(y), Some(width), Some(height)) = (
+                frame_obj.get("x").and_then(Value::as_f64),
+                frame_obj.get("y").and_then(Value::as_f64),
+                frame_obj.get("width").and_then(Value::as_f64),
+                frame_obj.get("height").and_then(Value::as_f64),
+            ) else {
+                return OptionalFrameField::InvalidType;
+            };
+            OptionalFrameField::Present(CuaWireFrame {
+                x,
+                y,
+                width,
+                height,
+            })
+        }
+        Some(_) => OptionalFrameField::InvalidType,
+    }
+}
+
+fn parse_cua_element_fast(item: &Value, snapshot_id: &str, idx: usize) -> Option<A11yNode> {
+    let el = item.as_object()?;
+    let element_token_raw = read_default_str(el, "element_token")?;
+    let identifier = read_opt_str(el, "identifier")
+        .into_result()
+        .ok()?
+        .map(str::to_owned);
+    let role_raw = read_default_str(el, "role")?;
+    let label_field = read_opt_str(el, "label").into_result().ok()?;
+    let name_field = read_opt_str(el, "name").into_result().ok()?;
+    let value = read_opt_str(el, "value")
+        .into_result()
+        .ok()?
+        .map(str::to_owned);
+    let parent_token = read_opt_str(el, "parent")
+        .into_result()
+        .ok()?
+        .map(str::to_owned);
+    let depth = match el.get("depth") {
+        None => 0,
+        Some(Value::Number(n)) => u32::try_from(n.as_u64()?).ok()?,
+        Some(_) => return None,
+    };
+    let enabled = match el.get("enabled") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return None,
+    };
+    let focused = match el.get("focused") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return None,
+    };
+    let has_actions = match el.get("actions") {
+        None => false,
+        Some(Value::Array(arr)) => {
+            if !arr.iter().all(Value::is_string) {
+                return None;
+            }
+            !arr.is_empty()
+        }
+        Some(_) => return None,
+    };
+    let screenshot_frame = read_opt_frame(el, "screenshot_frame").into_result().ok()?;
+    let frame = read_opt_frame(el, "frame").into_result().ok()?;
+
+    let token = if element_token_raw.is_empty() {
+        format!("{snapshot_id}:{idx}")
+    } else {
+        element_token_raw.to_owned()
+    };
+    let label = label_field.or(name_field).unwrap_or("").to_owned();
+    let bounds = screenshot_frame
+        .or(frame)
+        .map_or(A11yRect::new(0.0, 0.0, 0.0, 0.0), |f| {
+            A11yRect::new(f.x, f.y, f.width, f.height)
+        });
+    let interactive = has_actions || is_interactive_role(role_raw);
+
+    Some(A11yNode {
+        element_token: token,
+        identifier,
+        role: if role_raw.is_empty() {
+            "unknown".to_owned()
+        } else {
+            role_raw.to_owned()
+        },
+        label,
+        value,
+        parent_token,
+        depth,
+        bounds,
+        state: A11yState {
+            enabled,
+            focused,
+            interactive,
+        },
+        contrast: None,
+    })
+}
+
+fn parse_cua_window_state_fast(
+    container: &Value,
     platform: &str,
     fallback_width: f64,
     fallback_height: f64,
-) -> HarnessResult<A11yTree> {
-    let container = raw_json.get("structuredContent").unwrap_or(raw_json);
-    let parsed: CuaWindowStateResponse = serde_json::from_value(container.clone())
-        .map_err(|err| HarnessError::json("decoding cua-driver window state", err))?;
+) -> Option<A11yTree> {
+    let obj = container.as_object()?;
+    let snapshot_id_raw = read_default_str(obj, "snapshot_id")?;
+    let viewport = match read_opt_frame(obj, "viewport") {
+        OptionalFrameField::Absent => None,
+        OptionalFrameField::Present(f) => Some(f),
+        OptionalFrameField::InvalidType => return None,
+    };
+    let elements = match obj.get("elements") {
+        None => &[][..],
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(_) => return None,
+    };
 
+    let snapshot_id = if snapshot_id_raw.is_empty() {
+        "s00000001".to_owned()
+    } else {
+        snapshot_id_raw.to_owned()
+    };
+    let (vw, vh) = viewport.map_or((fallback_width, fallback_height), |v| (v.width, v.height));
+
+    let mut nodes = Vec::with_capacity(elements.len());
+    for (idx, item) in elements.iter().enumerate() {
+        nodes.push(parse_cua_element_fast(item, &snapshot_id, idx)?);
+    }
+
+    Some(A11yTree {
+        snapshot_id,
+        platform: platform.to_owned(),
+        viewport_width: vw,
+        viewport_height: vh,
+        nodes,
+    })
+}
+
+fn a11y_tree_from_wire(
+    parsed: CuaWindowStateResponse,
+    platform: &str,
+    fallback_width: f64,
+    fallback_height: f64,
+) -> A11yTree {
     let snapshot_id = if parsed.snapshot_id.is_empty() {
         "s00000001".to_owned()
     } else {
@@ -250,20 +451,7 @@ pub fn parse_cua_window_state(
             .map_or(A11yRect::new(0.0, 0.0, 0.0, 0.0), |f| {
                 A11yRect::new(f.x, f.y, f.width, f.height)
             });
-        let role_lower = el.role.to_ascii_lowercase();
-        let interactive = !el.actions.is_empty()
-            || matches!(
-                role_lower.as_str(),
-                "button"
-                    | "push_button"
-                    | "link"
-                    | "text_field"
-                    | "checkbox"
-                    | "switch"
-                    | "tab"
-                    | "menu_item"
-                    | "slider"
-            );
+        let interactive = !el.actions.is_empty() || is_interactive_role(&el.role);
 
         nodes.push(A11yNode {
             element_token: token,
@@ -287,20 +475,60 @@ pub fn parse_cua_window_state(
         });
     }
 
-    Ok(A11yTree {
+    A11yTree {
         snapshot_id,
         platform: platform.to_owned(),
         viewport_width: vw,
         viewport_height: vh,
         nodes,
-    })
+    }
+}
+
+/// Parse a `cua-driver get_window_state` (`tree_format: "elements"`) JSON payload into [`A11yTree`].
+pub fn parse_cua_window_state(
+    raw_json: &Value,
+    platform: &str,
+    fallback_width: f64,
+    fallback_height: f64,
+) -> HarnessResult<A11yTree> {
+    let container = raw_json.get("structuredContent").unwrap_or(raw_json);
+    if let Some(tree) =
+        parse_cua_window_state_fast(container, platform, fallback_width, fallback_height)
+    {
+        return Ok(tree);
+    }
+    let parsed = CuaWindowStateResponse::deserialize(container)
+        .map_err(|err| HarnessError::json("decoding cua-driver window state", err))?;
+    Ok(a11y_tree_from_wire(
+        parsed,
+        platform,
+        fallback_width,
+        fallback_height,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{CuaClient, parse_cua_window_state};
+    use super::{CuaClient, CuaWindowStateResponse, a11y_tree_from_wire, parse_cua_window_state};
+
+    fn reference_parse(
+        raw_json: &serde_json::Value,
+        platform: &str,
+        fallback_width: f64,
+        fallback_height: f64,
+    ) -> Result<crate::a11y::A11yTree, String> {
+        let container = raw_json.get("structuredContent").unwrap_or(raw_json);
+        let parsed: CuaWindowStateResponse =
+            serde_json::from_value(container.clone()).map_err(|err| err.to_string())?;
+        Ok(a11y_tree_from_wire(
+            parsed,
+            platform,
+            fallback_width,
+            fallback_height,
+        ))
+    }
 
     #[test]
     fn parses_cua_driver_elements_with_snapshot_tokens() {
@@ -354,5 +582,103 @@ mod tests {
             batch.get("observe").and_then(|o| o.get("since")),
             Some(&json!("latest"))
         );
+    }
+
+    #[test]
+    fn fast_cua_parser_matches_serde_reference_across_valid_and_invalid_payloads() {
+        let valid_cases = [
+            json!({}),
+            json!({
+                "snapshot_id": "",
+                "viewport": null,
+                "elements": [
+                    {},
+                    {
+                        "element_token": "",
+                        "identifier": null,
+                        "role": "TEXT_FIELD",
+                        "label": null,
+                        "name": "Wallet Input",
+                        "value": "0x1234",
+                        "parent": "s00000001:0",
+                        "depth": 3,
+                        "enabled": false,
+                        "focused": true,
+                        "actions": [],
+                        "frame": { "x": 1, "y": 2, "width": 100, "height": 40 },
+                        "screenshot_frame": null
+                    },
+                    {
+                        "element_token": "custom:9",
+                        "role": "StaticText",
+                        "label": "Label Wins",
+                        "name": "Name Ignored",
+                        "actions": ["press", "focus"],
+                        "frame": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+                        "screenshot_frame": { "x": 10.5, "y": 20.5, "width": 30.5, "height": 40.5 }
+                    },
+                    {
+                        "role": "Menu_Item"
+                    }
+                ]
+            }),
+            json!({
+                "structuredContent": {
+                    "snapshot_id": "snap-42",
+                    "viewport": { "x": 0, "y": 0, "width": 1440, "height": 900 },
+                    "elements": [
+                        { "role": "Push_Button", "label": "Confirm" },
+                        { "role": "Switch", "enabled": true },
+                        { "role": "Slider", "value": "50%" },
+                        { "role": "CheckBox" },
+                        { "role": "Tab" },
+                        { "role": "Link" }
+                    ]
+                }
+            }),
+        ];
+
+        for case in &valid_cases {
+            let fast = parse_cua_window_state(case, "macos", 1280.0, 720.0)
+                .expect("valid case must parse");
+            let reference = reference_parse(case, "macos", 1280.0, 720.0)
+                .expect("reference parse must succeed");
+            assert_eq!(
+                serde_json::to_value(&fast).expect("fast json"),
+                serde_json::to_value(&reference).expect("ref json"),
+                "parity mismatch on {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_cua_parser_matches_serde_reference_on_invalid_payloads() {
+        let invalid_cases = [
+            json!("not-an-object"),
+            json!({ "snapshot_id": null }),
+            json!({ "snapshot_id": 123 }),
+            json!({ "elements": "bad" }),
+            json!({ "elements": [ { "depth": -1 } ] }),
+            json!({ "elements": [ { "enabled": "yes" } ] }),
+            json!({ "elements": [ { "actions": [123] } ] }),
+            json!({ "elements": [ { "frame": { "x": 1.0, "y": 2.0 } } ] }),
+            json!({
+                "elements": [{
+                    "screenshot_frame": { "x": 1.0, "y": 2.0, "width": 3.0, "height": 4.0 },
+                    "frame": { "x": "bad", "y": 2.0, "width": 3.0, "height": 4.0 }
+                }]
+            }),
+        ];
+
+        for bad in &invalid_cases {
+            assert!(
+                parse_cua_window_state(bad, "linux", 800.0, 600.0).is_err(),
+                "fast parser must reject invalid case {bad}"
+            );
+            assert!(
+                reference_parse(bad, "linux", 800.0, 600.0).is_err(),
+                "reference parser must reject invalid case {bad}"
+            );
+        }
     }
 }

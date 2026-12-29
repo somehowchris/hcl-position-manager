@@ -39,8 +39,9 @@
 //! `${BASE_ANVIL_HOME:-$HOME/.local/share/hpm/base-anvil}/v1.5.1`) and `HPM_BASE_FORK_URL`
 //! (archive-capable; default `https://mainnet.base.org`, never publicnode).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, keccak256};
@@ -59,6 +60,11 @@ use hpm_registry::{
     verify_beacon_runtime_bytecode, verify_live_contract,
 };
 use hpm_rpc::{ErpcClient, SnapshotHeader};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+/// Bounded concurrency for live manifest pin checks so public archive upstreams are not flooded.
+const MAX_CONCURRENT_PINS: usize = 6;
 
 /// Base entries the registry's `SELFDESTRUCT` scan flags only on bytes that cannot run: solc's
 /// data section or metadata after the code's final `INVALID`. Sorted, as the manifest iterates.
@@ -344,48 +350,64 @@ fn returned_address(ret: &[u8]) -> Result<Address, ForkProofError> {
     word_address(word)
 }
 
-/// One manifest entry's reads at `header`.
+/// One manifest entry's reads at `header`, overlapping independent reads via `tokio::try_join!`.
 async fn observe(
     rpc: &ErpcClient,
     header: &SnapshotHeader,
     entry: &VerifiedContract,
 ) -> Result<Observed, ForkProofError> {
     let address = entry.address;
-    let code = rpc.get_code_pinned_uncached(header, address).await?;
+    let code_fut = rpc.get_code_pinned_uncached(header, address);
     let slot = |key: B256| rpc.get_storage_at_pinned(header, address, U256::from_be_bytes(key.0));
     let call = |target: Address, selector: [u8; 4]| {
         rpc.eth_call_pinned(header, target, Bytes::copy_from_slice(&selector))
     };
-    let (implementation, unitroller_slot2, beacon) = match entry.proxy_kind {
+    let (code, implementation, unitroller_slot2, beacon) = match entry.proxy_kind {
         ProxyKind::None | ProxyKind::Eip2535Diamond | ProxyKind::NativePrecompile => {
-            (None, None, None)
+            (code_fut.await?, None, None, None)
         }
-        ProxyKind::Eip1967 => (
-            Some(word_address(slot(EIP1967_IMPLEMENTATION_SLOT).await?)?),
-            None,
-            None,
-        ),
+        ProxyKind::Eip1967 => {
+            let (code, impl_slot) = tokio::try_join!(code_fut, slot(EIP1967_IMPLEMENTATION_SLOT))?;
+            (code, Some(word_address(impl_slot)?), None, None)
+        }
         ProxyKind::Eip1967Beacon => {
-            let beacon = word_address(slot(EIP1967_BEACON_SLOT).await?)?;
-            let beacon_code = rpc.get_code_pinned_uncached(header, beacon).await?;
-            let implementation = returned_address(&call(beacon, IMPLEMENTATION_SELECTOR).await?)?;
-            (Some(implementation), None, Some((beacon, beacon_code)))
+            let (code, beacon_slot) = tokio::try_join!(code_fut, slot(EIP1967_BEACON_SLOT))?;
+            let beacon = word_address(beacon_slot)?;
+            let (beacon_code, impl_ret) = tokio::try_join!(
+                rpc.get_code_pinned_uncached(header, beacon),
+                call(beacon, IMPLEMENTATION_SELECTOR),
+            )?;
+            let implementation = returned_address(&impl_ret)?;
+            (
+                code,
+                Some(implementation),
+                None,
+                Some((beacon, beacon_code)),
+            )
         }
-        ProxyKind::Eip1167Clone => (extract_eip1167_clone_target(&code), None, None),
-        ProxyKind::CompoundMTokenDelegator => (
-            Some(returned_address(
-                &call(address, IMPLEMENTATION_SELECTOR).await?,
-            )?),
-            None,
-            None,
-        ),
-        ProxyKind::CompoundUnitroller => (
-            Some(returned_address(
-                &call(address, COMPTROLLER_IMPL_SELECTOR).await?,
-            )?),
-            Some(word_address(slot(COMPOUND_UNITROLLER_IMPL_SLOT).await?)?),
-            None,
-        ),
+        ProxyKind::Eip1167Clone => {
+            let code = code_fut.await?;
+            let target = extract_eip1167_clone_target(&code);
+            (code, target, None, None)
+        }
+        ProxyKind::CompoundMTokenDelegator => {
+            let (code, impl_ret) =
+                tokio::try_join!(code_fut, call(address, IMPLEMENTATION_SELECTOR))?;
+            (code, Some(returned_address(&impl_ret)?), None, None)
+        }
+        ProxyKind::CompoundUnitroller => {
+            let (code, impl_ret, slot2) = tokio::try_join!(
+                code_fut,
+                call(address, COMPTROLLER_IMPL_SELECTOR),
+                slot(COMPOUND_UNITROLLER_IMPL_SLOT),
+            )?;
+            (
+                code,
+                Some(returned_address(&impl_ret)?),
+                Some(word_address(slot2)?),
+                None,
+            )
+        }
     };
     let implementation_code = match implementation {
         Some(target) => Some(rpc.get_code_pinned_uncached(header, target).await?),
@@ -400,38 +422,129 @@ async fn observe(
     })
 }
 
-/// An entry's `first_block` is its creation block: no code one block before, its pinned code at
-/// it.
-async fn check_first_block(
-    rpc: &ErpcClient,
-    entry: &VerifiedContract,
-    first_block: u64,
-) -> Result<(), ForkProofError> {
-    let before = first_block
-        .checked_sub(1)
-        .ok_or_else(|| ForkProofError::AssertionFailed {
-            detail: format!("{}: first_block 0 has no block before it", entry.id),
-        })?;
-    let chain = Chain::from_chain_id(entry.chain_id.0)?;
-    let header = |number| rpc.fetch_snapshot_header(chain, BlockNumberOrTag::Number(number));
-    let code_before = rpc
-        .get_code_pinned_uncached(&header(before).await?, entry.address)
-        .await?;
-    let code_at = rpc
-        .get_code_pinned_uncached(&header(first_block).await?, entry.address)
-        .await?;
-    let codehash_at = keccak256(&code_at);
-    if code_before.is_empty() && codehash_at == entry.codehash {
-        Ok(())
-    } else {
-        Err(ForkProofError::AssertionFailed {
-            detail: format!(
-                "{}: first_block {first_block} is not its creation block ({} bytes before, codehash {codehash_at} at it)",
-                entry.id,
-                code_before.len(),
-            ),
-        })
+/// Fetches a deduplicated set of block headers under bounded concurrency.
+async fn fetch_first_block_headers(
+    rpc: &Arc<ErpcClient>,
+    sem: &Arc<Semaphore>,
+    needed_headers: BTreeSet<(Chain, u64)>,
+) -> Result<BTreeMap<(Chain, u64), SnapshotHeader>, ForkProofError> {
+    let mut hdr_set = JoinSet::new();
+    for (chain, number) in needed_headers {
+        let permit =
+            Arc::clone(sem)
+                .acquire_owned()
+                .await
+                .map_err(|_| ForkProofError::AssertionFailed {
+                    detail: String::from("header concurrency semaphore closed"),
+                })?;
+        let rpc = Arc::clone(rpc);
+        hdr_set.spawn(async move {
+            let _permit = permit;
+            let header = rpc
+                .fetch_snapshot_header(chain, BlockNumberOrTag::Number(number))
+                .await?;
+            Ok::<_, ForkProofError>(((chain, number), header))
+        });
     }
+    let mut headers: BTreeMap<(Chain, u64), SnapshotHeader> = BTreeMap::new();
+    while let Some(joined) = hdr_set.join_next().await {
+        let (key, header) = joined.map_err(|e| ForkProofError::AssertionFailed {
+            detail: format!("first_block header task failed: {e}"),
+        })??;
+        headers.insert(key, header);
+    }
+    Ok(headers)
+}
+
+/// Checks every entry that declares a `first_block`: deduplicates block header fetches and runs
+/// the `before` and `at` code reads in bounded parallel waves while preserving deterministic order.
+async fn check_first_blocks<'r>(
+    rpc: &Arc<ErpcClient>,
+    entries: &[&'r VerifiedContract],
+) -> Result<Vec<(&'r str, u64)>, ForkProofError> {
+    let mut targets: Vec<(usize, &'r VerifiedContract, Chain, u64, u64)> = Vec::new();
+    let mut needed_headers: BTreeSet<(Chain, u64)> = BTreeSet::new();
+    for (idx, &entry) in entries.iter().enumerate() {
+        let Some(first_block) = entry.first_block else {
+            continue;
+        };
+        let before = first_block
+            .checked_sub(1)
+            .ok_or_else(|| ForkProofError::AssertionFailed {
+                detail: format!("{}: first_block 0 has no block before it", entry.id),
+            })?;
+        let chain = Chain::from_chain_id(entry.chain_id.0)?;
+        needed_headers.insert((chain, before));
+        needed_headers.insert((chain, first_block));
+        targets.push((idx, entry, chain, before, first_block));
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PINS));
+    let headers = fetch_first_block_headers(rpc, &sem, needed_headers).await?;
+
+    let mut code_set = JoinSet::new();
+    for &(idx, entry, chain, before, first_block) in &targets {
+        let before_hdr =
+            *headers
+                .get(&(chain, before))
+                .ok_or_else(|| ForkProofError::AssertionFailed {
+                    detail: format!("missing deduplicated header for block {before}"),
+                })?;
+        let at_hdr =
+            *headers
+                .get(&(chain, first_block))
+                .ok_or_else(|| ForkProofError::AssertionFailed {
+                    detail: format!("missing deduplicated header for block {first_block}"),
+                })?;
+        let permit = Arc::clone(&sem).acquire_owned().await.map_err(|_| {
+            ForkProofError::AssertionFailed {
+                detail: String::from("code concurrency semaphore closed"),
+            }
+        })?;
+        let rpc = Arc::clone(rpc);
+        let address = entry.address;
+        code_set.spawn(async move {
+            let _permit = permit;
+            let (code_before, code_at) = tokio::try_join!(
+                rpc.get_code_pinned_uncached(&before_hdr, address),
+                rpc.get_code_pinned_uncached(&at_hdr, address),
+            )?;
+            Ok::<_, ForkProofError>((idx, code_before, code_at))
+        });
+    }
+    let mut codes: BTreeMap<usize, (Bytes, Bytes)> = BTreeMap::new();
+    while let Some(joined) = code_set.join_next().await {
+        let (idx, code_before, code_at) =
+            joined.map_err(|e| ForkProofError::AssertionFailed {
+                detail: format!("first_block code task failed: {e}"),
+            })??;
+        codes.insert(idx, (code_before, code_at));
+    }
+
+    let mut verified = Vec::with_capacity(targets.len());
+    for (idx, entry, _, _, first_block) in &targets {
+        let (code_before, code_at) =
+            codes
+                .get(idx)
+                .ok_or_else(|| ForkProofError::AssertionFailed {
+                    detail: format!("{}: missing first_block code read", entry.id),
+                })?;
+        let codehash_at = keccak256(code_at);
+        if !(code_before.is_empty() && codehash_at == entry.codehash) {
+            return Err(ForkProofError::AssertionFailed {
+                detail: format!(
+                    "{}: first_block {first_block} is not its creation block ({} bytes before, codehash {codehash_at} at it)",
+                    entry.id,
+                    code_before.len(),
+                ),
+            });
+        }
+        verified.push((entry.id.as_str(), *first_block));
+    }
+    Ok(verified)
 }
 
 /// A node forking Base at the pin, from the pinned base-anvil build. Its `--cache-path` (anvil's
@@ -459,28 +572,64 @@ struct Tally<'r> {
 }
 
 impl<'r> Tally<'r> {
-    /// Reads and verifies `entries` at `head`, one after another (the public RPC behind the node
-    /// rate-limits). A deployed entry pinned after the fork block cannot hold there: the fork pin
-    /// must move first.
+    /// Reads and verifies `entries` at `head` under bounded 6-way concurrency (respecting public
+    /// upstream rate limits) and records outcomes in exact manifest order. A deployed entry pinned
+    /// after the fork block cannot hold there: the fork pin must move first.
     async fn of(
-        rpc: &ErpcClient,
+        rpc: &Arc<ErpcClient>,
         head: &SnapshotHeader,
         entries: &[&'r VerifiedContract],
     ) -> Result<Self, ForkProofError> {
         let mut tally = Self::default();
-        for entry in entries {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PINS));
+        let mut set = JoinSet::new();
+        let mut pre_failed: BTreeMap<usize, String> = BTreeMap::new();
+        for (idx, &entry) in entries.iter().enumerate() {
             let count = tally.by_kind.entry(entry.proxy_kind).or_default();
             *count = count.saturating_add(1);
             if entry.status == DeploymentStatus::Deployed
                 && entry.verified_at_block > head.block_number
             {
-                tally.failures.push(format!(
-                    "{}: pinned at block {}, after the fork block; move the fork pin",
-                    entry.id, entry.verified_at_block
-                ));
+                pre_failed.insert(
+                    idx,
+                    format!(
+                        "{}: pinned at block {}, after the fork block; move the fork pin",
+                        entry.id, entry.verified_at_block
+                    ),
+                );
                 continue;
             }
-            match verify_entry(entry, &observe(rpc, head, entry).await?) {
+            let permit = Arc::clone(&sem).acquire_owned().await.map_err(|_| {
+                ForkProofError::AssertionFailed {
+                    detail: String::from("pin concurrency semaphore closed"),
+                }
+            })?;
+            let rpc = Arc::clone(rpc);
+            let head = *head;
+            let owned = entry.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                let observed = observe(&rpc, &head, &owned).await?;
+                Ok::<_, ForkProofError>((idx, verify_entry(&owned, &observed)))
+            });
+        }
+        let mut verdicts: BTreeMap<usize, Result<Held, RegistryError>> = BTreeMap::new();
+        while let Some(joined) = set.join_next().await {
+            let (idx, verdict) = joined.map_err(|e| ForkProofError::AssertionFailed {
+                detail: format!("manifest pin check task failed: {e}"),
+            })??;
+            verdicts.insert(idx, verdict);
+        }
+        for (idx, &entry) in entries.iter().enumerate() {
+            if let Some(failure) = pre_failed.remove(&idx) {
+                tally.failures.push(failure);
+                continue;
+            }
+            match verdicts
+                .remove(&idx)
+                .ok_or_else(|| ForkProofError::AssertionFailed {
+                    detail: format!("{}: missing pin verdict", entry.id),
+                })? {
                 Ok(verdict) => tally.record(entry.id.as_str(), verdict),
                 Err(err) => tally.failures.push(format!("{}: {err}", entry.id)),
             }
@@ -600,15 +749,14 @@ async fn manifest_live_pins_every_base_entry_holds_at_the_pin() {
     println!("{tally}");
     tally.assert_every_pin_holds(&entries);
 
-    let mut first_blocks = 0_usize;
-    for entry in &entries {
-        if let Some(first_block) = entry.first_block {
-            check_first_block(&rpc, entry, first_block).await.unwrap();
-            println!("  {} created at its first_block {first_block}", entry.id);
-            first_blocks += 1;
-        }
+    let first_blocks = check_first_blocks(&rpc, &entries).await.unwrap();
+    for (id, first_block) in &first_blocks {
+        println!("  {id} created at its first_block {first_block}");
     }
-    assert!(first_blocks > 0, "the bound collections name a first block");
+    assert!(
+        !first_blocks.is_empty(),
+        "the bound collections name a first block"
+    );
 
     // A predicted guard, deployed by its CREATE2 recipe, then holds exactly its pinned code.
     let guards: Vec<&VerifiedContract> = entries
@@ -645,8 +793,12 @@ async fn manifest_live_pins_every_base_entry_holds_at_the_pin() {
 mod offline {
     //! The proof's decisions on canned reads; no node, no network.
 
+    use std::fs;
+    use std::sync::OnceLock;
+
     use hpm_domain::ContractId;
     use hpm_execution_ir::guard_artifact::HPM_POST_CONDITION_GUARD_RUNTIME_CODE;
+    use hpm_registry::ManifestFile;
 
     use super::*;
 
@@ -660,8 +812,27 @@ mod offline {
 
     const VERIFIED: Held = Held::clean(PinOutcome::Verified);
 
-    fn registry() -> ContractRegistry {
-        ContractRegistry::load_from_dir(&workspace_root_dir().join("contracts")).unwrap()
+    fn registry() -> &'static ContractRegistry {
+        const OFFLINE_CONTRACT_IDS: [&str; 8] = [
+            "aero_token_base",
+            "gas_price_oracle_base",
+            "l1_block_base",
+            "moonwell_mweth_base",
+            "moonwell_comptroller_base",
+            "beefy_clm_strategy_base",
+            "pendle_router_v4_base",
+            "hpm_post_condition_guard_v1_base",
+        ];
+        static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| {
+            let dir = workspace_root_dir().join("contracts");
+            let raw = fs::read_to_string(dir.join("manifest.toml")).unwrap();
+            let mut manifest = ManifestFile::from_toml_str(&raw).unwrap();
+            manifest
+                .contracts
+                .retain(|entry| OFFLINE_CONTRACT_IDS.contains(&entry.id.as_str()));
+            ContractRegistry::from_manifest(&dir, &manifest).unwrap()
+        })
     }
 
     fn entry(registry: &ContractRegistry, id: &str) -> VerifiedContract {
@@ -684,7 +855,7 @@ mod offline {
 
     /// A plain entry pinned to `code`, observed holding `code`.
     fn plain(code: &Bytes) -> (VerifiedContract, Observed) {
-        let mut pin = entry(&registry(), "aero_token_base");
+        let mut pin = entry(registry(), "aero_token_base");
         pin.codehash = keccak256(code);
         let observed = Observed {
             code: code.clone(),
@@ -805,7 +976,7 @@ mod offline {
         let registry = registry();
         let id = "gas_price_oracle_base";
         let (mut pin, mut observed) =
-            proxy_running(&registry, id, entry(&registry, id).implementation.unwrap());
+            proxy_running(registry, id, entry(registry, id).implementation.unwrap());
         observed.code = code_with_tail(DATA_SECTION_TAIL);
         pin.codehash = keccak256(&observed.code);
         assert_eq!(
@@ -860,7 +1031,7 @@ mod offline {
         let registry = registry();
         let id = "gas_price_oracle_base";
         let (pin, mut observed) =
-            proxy_running(&registry, id, entry(&registry, id).implementation.unwrap());
+            proxy_running(registry, id, entry(registry, id).implementation.unwrap());
         assert_eq!(verify_entry(&pin, &observed).unwrap(), VERIFIED);
         observed.implementation_code = Some(Bytes::from_static(&[0x60, 0x00]));
         assert!(refused_with(
@@ -896,8 +1067,8 @@ mod offline {
                 PinOutcome::BeaconUnpinned,
             ),
         ] {
-            let pinned = entry(&registry, id).implementation.unwrap();
-            let (pin, at_pin) = proxy_running(&registry, id, pinned);
+            let pinned = entry(registry, id).implementation.unwrap();
+            let (pin, at_pin) = proxy_running(registry, id, pinned);
             assert_eq!(pin.proxy_kind, kind, "{id}");
             assert_eq!(
                 verify_entry(&pin, &at_pin).unwrap(),
@@ -906,7 +1077,7 @@ mod offline {
             );
             let elsewhere = Address::repeat_byte(0x99);
             assert_ne!(pinned, elsewhere);
-            let (pin, moved) = proxy_running(&registry, id, elsewhere);
+            let (pin, moved) = proxy_running(registry, id, elsewhere);
             assert!(
                 refused_with(&verify_entry(&pin, &moved), DiagCode::E3032),
                 "{id} with its implementation code at {elsewhere}"
@@ -920,7 +1091,7 @@ mod offline {
         let registry = registry();
         let implementation = Address::repeat_byte(0x1e);
         let (mut pin, mut observed) =
-            proxy_running(&registry, "beefy_clm_strategy_base", implementation);
+            proxy_running(registry, "beefy_clm_strategy_base", implementation);
         assert_eq!(pin.proxy_kind, ProxyKind::Eip1967Beacon);
         let beacon = Address::repeat_byte(0xbe);
         pin.implementation = Some(implementation);
@@ -973,13 +1144,13 @@ mod offline {
     fn an_unpinned_beacon_is_named_not_verified() {
         let registry = registry();
         let id = "beefy_clm_strategy_base";
-        let manifest = entry(&registry, id);
+        let manifest = entry(registry, id);
         assert_eq!(
             (manifest.beacon_address, manifest.beacon_codehash),
             (None, None)
         );
         assert!(manifest.validate_beacon_pin(None, None).is_err());
-        let (pin, mut observed) = proxy_running(&registry, id, manifest.implementation.unwrap());
+        let (pin, mut observed) = proxy_running(registry, id, manifest.implementation.unwrap());
         for beacon in [
             None,
             Some((Address::repeat_byte(0xab), code_with_tail("07"))),
@@ -995,7 +1166,7 @@ mod offline {
     #[test]
     fn a_diamond_is_checked_by_its_own_code_and_its_waiver_is_named() {
         let registry = registry();
-        let mut pin = entry(&registry, "pendle_router_v4_base");
+        let mut pin = entry(registry, "pendle_router_v4_base");
         assert_eq!(pin.proxy_kind, ProxyKind::Eip2535Diamond);
         let code = code_with_tail("00");
         pin.codehash = keccak256(&code);
@@ -1033,7 +1204,7 @@ mod offline {
 
     #[test]
     fn a_predicted_entry_passes_without_code_or_with_its_pinned_code_only() {
-        let guard = entry(&registry(), "hpm_post_condition_guard_v1_base");
+        let guard = entry(registry(), "hpm_post_condition_guard_v1_base");
         assert_eq!(guard.status, DeploymentStatus::Predicted);
         let holding = |code: Bytes| Observed {
             code,

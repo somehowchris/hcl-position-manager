@@ -7,6 +7,9 @@
  * - Subscribes to BOTH default `onmessage` AND all named Rust `hpm-api` SSE event types.
  * - Tracks monotonic `Last-Event-ID` cursor and coalesces bursts with `requestAnimationFrame`.
  * - Strictly honest offline state: never fabricates fake blocks when `hpm-api` returns `503`.
+ * - On disconnect (`onerror`), immediately notifies disconnect listeners (so client caches evict
+ *   and bypass warm entries while disconnected) and schedules bounded exponential-backoff
+ *   reconnects (`1s -> 2s -> 4s -> ... -> 30s`), cancelling timers cleanly on unmount.
  */
 
 import { useSyncExternalStore } from "react";
@@ -16,7 +19,9 @@ const NAMED_SSE_TOPICS = [
   "heartbeat",
   "plan.created",
   "simulation.completed",
+  "review.updated",
   "portfolio.updated",
+  "block_head",
   "indexer.progress",
   "history.backfill_progress",
   "bridge.arrival_poll",
@@ -24,6 +29,12 @@ const NAMED_SSE_TOPICS = [
   "stream.resync_required",
   "snapshot.pinned",
 ] as const;
+
+export type WorkbenchSseTopic = (typeof NAMED_SSE_TOPICS)[number];
+
+export const SSE_INITIAL_RECONNECT_MS = 1_000;
+export const SSE_MAX_RECONNECT_MS = 30_000;
+const SSE_STABLE_OPEN_MS = 5_000;
 
 export interface SseStoreSnapshot {
   readonly connected: boolean;
@@ -48,11 +59,17 @@ const INITIAL_SNAPSHOT: SseStoreSnapshot = {
 class GlacierSseStore {
   private snapshot: SseStoreSnapshot = INITIAL_SNAPSHOT;
   private topicListeners = new Map<string, Set<() => void>>();
+  private disconnectListeners = new Set<() => void>();
+  private reconnectListeners = new Set<() => void>();
   private listeners = new Set<() => void>();
   private eventSource: EventSource | null = null;
   private pendingEvents: SseTelemetryEvent[] = [];
   private rafScheduled = false;
   private started = false;
+  private hadDisconnect = false;
+  private reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private stableOpenTimer: ReturnType<typeof setTimeout> | null = null;
 
   public subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -61,10 +78,8 @@ class GlacierSseStore {
     }
     return () => {
       this.listeners.delete(listener);
-      if (this.listeners.size === 0 && this.eventSource) {
-        this.eventSource.close();
-        this.eventSource = null;
-        this.started = false;
+      if (this.listeners.size === 0) {
+        this.stop();
       }
     };
   };
@@ -73,13 +88,64 @@ class GlacierSseStore {
 
   public getServerSnapshot = (): SseStoreSnapshot => INITIAL_SNAPSHOT;
 
+  public hasDisconnected = (): boolean => this.hadDisconnect;
+
   // Reuse the shell stream. A burst should trigger at most one query per
   // topic per frame and never open an extra connection for a view.
-  public onTopic = (topic: typeof NAMED_SSE_TOPICS[number], callback: () => void) => {
+  public onTopic = (topic: WorkbenchSseTopic, callback: () => void) => {
     const listeners = this.topicListeners.get(topic) ?? new Set<() => void>();
     this.topicListeners.set(topic, listeners);
     listeners.add(callback);
-    return () => { listeners.delete(callback); };
+    return () => {
+      listeners.delete(callback);
+    };
+  };
+
+  public onDisconnect = (callback: () => void) => {
+    this.disconnectListeners.add(callback);
+    return () => {
+      this.disconnectListeners.delete(callback);
+    };
+  };
+
+  public onReconnect = (callback: () => void) => {
+    this.reconnectListeners.add(callback);
+    return () => {
+      this.reconnectListeners.delete(callback);
+    };
+  };
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.stableOpenTimer !== null) {
+      clearTimeout(this.stableOpenTimer);
+      this.stableOpenTimer = null;
+    }
+  }
+
+  private stop(): void {
+    this.clearTimers();
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    this.started = false;
+    this.reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
+  }
+
+  public resetForTest = (): void => {
+    this.stop();
+    this.snapshot = INITIAL_SNAPSHOT;
+    this.pendingEvents = [];
+    this.rafScheduled = false;
+    this.hadDisconnect = false;
+    this.listeners.clear();
+    this.topicListeners.clear();
+    this.disconnectListeners.clear();
+    this.reconnectListeners.clear();
   };
 
   private emit(): void {
@@ -88,31 +154,59 @@ class GlacierSseStore {
     }
   }
 
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null || this.listeners.size === 0 || typeof window === "undefined") {
+      return;
+    }
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(SSE_MAX_RECONNECT_MS, this.reconnectDelayMs * 2);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.listeners.size === 0) return;
+      this.connect();
+    }, delay);
+  }
+
+  private handleDisconnect(): void {
+    this.clearTimers();
+    this.hadDisconnect = true;
+    this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
+    this.emit();
+    for (const listener of this.disconnectListeners) {
+      listener();
+    }
+    this.scheduleReconnect();
+  }
+
   private scheduleFlush(): void {
     if (this.rafScheduled || typeof requestAnimationFrame === "undefined") return;
     this.rafScheduled = true;
-    requestAnimationFrame(() => {
-      this.rafScheduled = false;
-      if (this.pendingEvents.length === 0) return;
-      const batch = this.pendingEvents.splice(0, this.pendingEvents.length);
-      const last = batch[batch.length - 1]!;
-      const merged = [...batch.reverse(), ...this.snapshot.recentEvents].slice(0, 24);
-      this.snapshot = {
-        ...this.snapshot,
-        connected: true,
-        mode: "live",
-        lastEventId: last.id,
-        latestBlock: last.blockNumber ?? this.snapshot.latestBlock,
-        latestChain: last.chain ?? this.snapshot.latestChain,
-        eventCount: this.snapshot.eventCount + batch.length,
-        recentEvents: merged,
-      };
-      this.emit();
-      for (const topic of new Set(batch.map(event => event.topic))) {
-        this.topicListeners.get(topic)?.forEach(listener => listener());
-      }
-    });
+    requestAnimationFrame(this.flushPending);
   }
+
+  // A hidden tab can suspend animation frames. Drain the same batch on
+  // foregrounding, before a view starts its replacement read.
+  public flushPending = (): void => {
+    this.rafScheduled = false;
+    if (this.pendingEvents.length === 0) return;
+    const batch = this.pendingEvents.splice(0, this.pendingEvents.length);
+    const last = batch[batch.length - 1]!;
+    const merged = [...batch.reverse(), ...this.snapshot.recentEvents].slice(0, 24);
+    this.snapshot = {
+      ...this.snapshot,
+      connected: !this.hadDisconnect,
+      mode: this.hadDisconnect ? "offline" : "live",
+      lastEventId: last.id,
+      latestBlock: last.blockNumber ?? this.snapshot.latestBlock,
+      latestChain: last.chain ?? this.snapshot.latestChain,
+      eventCount: this.snapshot.eventCount + batch.length,
+      recentEvents: merged,
+    };
+    this.emit();
+    for (const topic of new Set(batch.map((event) => event.topic))) {
+      this.topicListeners.get(topic)?.forEach((listener) => listener());
+    }
+  };
 
   private handleIncoming(ev: MessageEvent<string>, explicitTopic?: string): void {
     try {
@@ -151,6 +245,7 @@ class GlacierSseStore {
 
   private connect(): void {
     this.started = true;
+    this.clearTimers();
     if (typeof EventSource === "undefined") return;
 
     try {
@@ -161,35 +256,57 @@ class GlacierSseStore {
       this.eventSource = es;
 
       es.onopen = () => {
+        if (this.eventSource !== es) return;
+        const reconnected = this.hadDisconnect;
+        this.hadDisconnect = false;
+        this.stableOpenTimer = setTimeout(() => {
+          this.stableOpenTimer = null;
+          if (this.eventSource === es) {
+            this.reconnectDelayMs = SSE_INITIAL_RECONNECT_MS;
+          }
+        }, SSE_STABLE_OPEN_MS);
         this.snapshot = { ...this.snapshot, connected: true, mode: "live" };
         this.emit();
+        if (reconnected) {
+          for (const listener of this.reconnectListeners) {
+            listener();
+          }
+        }
       };
 
       es.onmessage = (ev: MessageEvent<string>) => {
+        if (this.eventSource !== es) return;
         this.handleIncoming(ev);
       };
 
       for (const topic of NAMED_SSE_TOPICS) {
         es.addEventListener(topic, (ev: Event) => {
+          if (this.eventSource !== es) return;
           this.handleIncoming(ev as MessageEvent<string>, topic);
         });
       }
 
       es.onerror = () => {
+        if (this.eventSource !== es) return;
         es.close();
         this.eventSource = null;
-        this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
-        this.emit();
+        this.handleDisconnect();
       };
     } catch {
-      this.snapshot = { ...this.snapshot, connected: false, mode: "offline" };
-      this.emit();
+      this.eventSource = null;
+      this.handleDisconnect();
     }
   }
 }
 
 const singletonStore = new GlacierSseStore();
+export const subscribeWorkbenchSse = singletonStore.subscribe;
+export const flushPendingWorkbenchSse = singletonStore.flushPending;
 export const onWorkbenchEvent = singletonStore.onTopic;
+export const onWorkbenchDisconnect = singletonStore.onDisconnect;
+export const onWorkbenchReconnect = singletonStore.onReconnect;
+export const hasWorkbenchSseDisconnected = singletonStore.hasDisconnected;
+export const resetWorkbenchSseForTest = singletonStore.resetForTest;
 
 export function useSseStore(): SseStoreSnapshot {
   return useSyncExternalStore(

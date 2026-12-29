@@ -12,6 +12,7 @@ import {
   normalizePortfolioResponse,
   type HistoryResponse,
 } from "@/lib/api/adapters";
+import { invalidateLatestReviewCache } from "@/lib/api/workbenchCache";
 import {
   MAX_UINT64,
   MAX_UINT256,
@@ -98,9 +99,9 @@ function networkOfflineResult(): ApiResult<never> {
   };
 }
 
-export async function fetchLatestReview(): Promise<ApiResult<LatestReviewPayload>> {
+export async function fetchLatestReview(signal?: AbortSignal): Promise<ApiResult<LatestReviewPayload>> {
   try {
-    const res = await fetch("/api/hpm/v1/review/latest", { cache: "no-store" });
+    const res = await fetch("/api/hpm/v1/review/latest", { cache: "no-store", signal });
     if (!res.ok) return parseErrorResult(res);
     const body = (await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);
@@ -116,9 +117,9 @@ export async function fetchLatestReview(): Promise<ApiResult<LatestReviewPayload
   }
 }
 
-export async function fetchPortfolioPositions(): Promise<ApiResult<PortfolioData>> {
+export async function fetchPortfolioPositions(signal?: AbortSignal): Promise<ApiResult<PortfolioData>> {
   try {
-    const res = await fetch("/api/hpm/v1/positions", { cache: "no-store" });
+    const res = await fetch("/api/hpm/v1/positions", { cache: "no-store", signal });
     if (!res.ok) return parseErrorResult(res);
     const body = (await res.json()) as Record<string, unknown>;
     const source = sourceFromResponse(res, body);
@@ -284,6 +285,7 @@ export async function planHclSource(
     const waves = typeof data.wave_count === "number" ? data.wave_count : 0;
     const bundles = data.dag?.atomic_bundles?.length ?? 0;
     const planId = data.plan_id ?? "—";
+    invalidateLatestReviewCache();
     return {
       ok: true,
       source,
@@ -347,6 +349,7 @@ export async function simulateHclSource(
       typeof data.dual_valuation?.inefficiency_gap_bps === "number"
         ? data.dual_valuation.inefficiency_gap_bps
         : null;
+    invalidateLatestReviewCache();
     return {
       ok: true,
       source,

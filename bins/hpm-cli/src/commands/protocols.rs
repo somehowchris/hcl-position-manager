@@ -242,7 +242,7 @@ pub fn run(
     } else {
         let root = resolve_workspace_root(workspace_root)?;
         let contracts_verified = count_contracts_from_manifest(&root.join("contracts"))?;
-        let protocols = ProtocolModuleRegistry::load_from_workspace(&root)?;
+        let protocols = ProtocolModuleRegistry::load_from_workspace_verified(&root)?;
         (protocols, None, contracts_verified)
     };
 
@@ -443,6 +443,78 @@ source_repo = \"canonical-weth\"
             return Err(String::from(
                 "expected RegistryError::Domain for non-EIP-55 lowercase address",
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn protocols_verify_and_list_still_eagerly_reject_tampered_module() -> Result<(), String> {
+        let ws = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let contracts_dir = ws.path().join("contracts");
+        let protocols_dir = ws.path().join("protocols");
+        fs::create_dir_all(&contracts_dir).map_err(|e| format!("mkdir contracts: {e}"))?;
+        fs::create_dir_all(&protocols_dir).map_err(|e| format!("mkdir protocols: {e}"))?;
+        fs::write(
+            contracts_dir.join("manifest.toml"),
+            "schema_version = \"1.0.0\"\nhash_algorithm = \"sha256\"\ncodehash_algorithm = \"keccak256\"\nverification_policy = \"strict\"\nstandards = []\ncontracts = []\n\n[verified_blocks]\n",
+        )
+        .map_err(|e| format!("write contracts manifest: {e}"))?;
+
+        let good_src = "# clean module\n";
+        let good_sha = hpm_protocols::hcl_modules::sha256_hex(good_src.as_bytes());
+        let expected_tampered_sha =
+            hpm_protocols::hcl_modules::sha256_hex(b"# expected unimported\n");
+        fs::write(protocols_dir.join("clean.hcl"), good_src)
+            .map_err(|e| format!("write clean.hcl: {e}"))?;
+        fs::write(
+            protocols_dir.join("tampered.hcl"),
+            "# tampered unimported\n",
+        )
+        .map_err(|e| format!("write tampered.hcl: {e}"))?;
+        fs::write(
+            protocols_dir.join("manifest.toml"),
+            format!(
+                r#"schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_clean"
+kind = "archetype"
+path = "protocols/clean.hcl"
+version = "1.0.0"
+sha256 = "{good_sha}"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "mod_tampered"
+kind = "archetype"
+path = "protocols/tampered.hcl"
+version = "1.0.0"
+sha256 = "{expected_tampered_sha}"
+depends_on = []
+protocols = []
+"#
+            ),
+        )
+        .map_err(|e| format!("write protocols manifest: {e}"))?;
+
+        let style = TerminalStyle::resolve(ColorMode::Never, CliTheme::GlacierDark);
+        for verify in [false, true] {
+            let args = ProtocolsArgs {
+                verify,
+                json: false,
+            };
+            let err = run(&args, Some(ws.path()), OutputFormat::Human, style)
+                .err()
+                .ok_or_else(|| {
+                    format!("hpm protocols (verify={verify}) must eagerly reject tampered module")
+                })?;
+            if !matches!(err, CliError::Compile { ref detail } if detail.contains("mod_tampered")) {
+                return Err(format!(
+                    "expected CliError::Compile naming mod_tampered for verify={verify}, got: {err:?}"
+                ));
+            }
         }
         Ok(())
     }

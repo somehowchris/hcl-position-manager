@@ -311,18 +311,19 @@ pub fn view<'a>(app: &'a HpmDesktopApp) -> Element<'a, DesktopMessage> {
     }
 
     if sh.command_palette == PanelVisibility::Open {
-        let entries = build_palette_entries(app);
-        layers.push(command_palette(
-            &sh.command_palette_query,
-            &entries,
-            app.palette_selected_index,
-            &theme,
-            DesktopMessage::UpdatePaletteQuery,
-            DesktopMessage::PaletteActivateIndex,
-            DesktopMessage::PaletteConfirmSelection,
-            DesktopMessage::SetCommandPalette(false),
-            DesktopMessage::Noop,
-        ));
+        layers.push(with_cached_palette_entries(app, |entries| {
+            command_palette(
+                &sh.command_palette_query,
+                entries,
+                app.palette_selected_index,
+                &theme,
+                DesktopMessage::UpdatePaletteQuery,
+                DesktopMessage::PaletteActivateIndex,
+                DesktopMessage::PaletteConfirmSelection,
+                DesktopMessage::SetCommandPalette(false),
+                DesktopMessage::Noop,
+            )
+        }));
     }
 
     if app.snapshot.signing_handoff.sheet_visibility == PanelVisibility::Open {
@@ -1059,6 +1060,43 @@ fn build_overlay_inspector<'a>(
         .into()
 }
 
+thread_local! {
+    static INSPECTOR_SELECTION_HINTS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// Validated `O(1)` inspector selection resolver backed by a zero-allocation `Cell<[usize; 4]>`
+/// index hint per selectable route (`0 = RailMap`, `1 = Fleet`, `2 = Sagas`, `3 = Strata`).
+///
+/// Always validates `items.get(hint)` and `id_of(candidate) == id` before returning, guaranteeing
+/// zero stale reads across snapshot updates, filtering, reordering, or multiple app instances.
+fn resolve_selected_cached<'a, T>(
+    slot: usize,
+    items: &'a [T],
+    selected_id: Option<&str>,
+    id_of: fn(&T) -> &str,
+) -> Option<&'a T> {
+    let Some(id) = selected_id else {
+        return items.first();
+    };
+    let hint = INSPECTOR_SELECTION_HINTS.with(|cell| cell.get().get(slot).copied().unwrap_or(0));
+    if let Some(candidate) = items.get(hint)
+        && id_of(candidate) == id
+    {
+        return Some(candidate);
+    }
+    if let Some((idx, found)) = items.iter().enumerate().find(|(_, item)| id_of(item) == id) {
+        INSPECTOR_SELECTION_HINTS.with(|cell| {
+            let mut arr = cell.get();
+            if let Some(entry) = arr.get_mut(slot) {
+                *entry = idx;
+                cell.set(arr);
+            }
+        });
+        return Some(found);
+    }
+    items.first()
+}
+
 /// Flattened opaque `surface` Inspector pane (`296px`, 13"-friendly).
 fn build_inspector<'a>(
     app: &'a HpmDesktopApp,
@@ -1087,13 +1125,12 @@ fn build_inspector<'a>(
     let redacted = app.snapshot.shell.privacy == PrivacyMode::Redacted;
     match app.snapshot.shell.route {
         Route::RailMap => {
-            let selected = app
-                .snapshot
-                .rail_map
-                .selected_node_id
-                .as_deref()
-                .and_then(|id| app.snapshot.rail_map.nodes.iter().find(|n| n.id == id))
-                .or_else(|| app.snapshot.rail_map.nodes.first());
+            let selected = resolve_selected_cached(
+                0,
+                &app.snapshot.rail_map.nodes,
+                app.snapshot.rail_map.selected_node_id.as_deref(),
+                |n| n.id.as_str(),
+            );
             if let Some(n) = selected {
                 let abi_txt = if redacted {
                     redact_monetary_tokens(&n.abi_summary)
@@ -1127,11 +1164,10 @@ fn build_inspector<'a>(
         }
         Route::Fleet => {
             let visible = app.visible_fleet_rows();
-            let selected = app
-                .fleet_selected_row_id
-                .as_deref()
-                .and_then(|id| visible.iter().find(|r| r.id == id))
-                .or_else(|| visible.first());
+            let selected =
+                resolve_selected_cached(1, visible, app.fleet_selected_row_id.as_deref(), |r| {
+                    r.id.as_str()
+                });
             if let Some(r) = selected {
                 body = body
                     .push(
@@ -1289,11 +1325,10 @@ fn build_inspector<'a>(
         Route::Sagas => {
             let sg = &app.snapshot.saga;
             let now_ms = app.snapshot.shell.now_unix_ms;
-            let selected = sg
-                .selected_saga_id
-                .as_deref()
-                .and_then(|id| sg.sagas.iter().find(|s| s.saga_id == id))
-                .or_else(|| sg.sagas.first());
+            let selected =
+                resolve_selected_cached(2, &sg.sagas, sg.selected_saga_id.as_deref(), |s| {
+                    s.saga_id.as_str()
+                });
             if let Some(saga) = selected {
                 let elig = saga.wave1_approval_eligibility(now_ms);
                 body = body
@@ -1344,13 +1379,12 @@ fn build_inspector<'a>(
             }
         }
         Route::Strata => {
-            let selected = app
-                .snapshot
-                .strata
-                .selected_node_id
-                .as_deref()
-                .and_then(|id| app.snapshot.strata.nodes.iter().find(|n| n.id == id))
-                .or_else(|| app.snapshot.strata.nodes.first());
+            let selected = resolve_selected_cached(
+                3,
+                &app.snapshot.strata.nodes,
+                app.snapshot.strata.selected_node_id.as_deref(),
+                |n| n.id.as_str(),
+            );
             if let Some(n) = selected {
                 body = body
                     .push(
@@ -1666,6 +1700,119 @@ fn build_tray_popover<'a>(
         .into()
 }
 
+struct CachedPaletteRowKey {
+    id: String,
+    label: String,
+    protocol: String,
+    chain: String,
+    exit_gap_bps: u32,
+    tone: hpm_app_core::StatusTone,
+}
+
+struct CachedPalette {
+    redacted: bool,
+    operating_mode: OperatingMode,
+    can_export: bool,
+    live_api_url: Option<String>,
+    top_rows: Vec<CachedPaletteRowKey>,
+    entries: Vec<PaletteEntry<DesktopMessage>>,
+}
+
+impl CachedPalette {
+    fn matches_app(&self, app: &HpmDesktopApp) -> bool {
+        let sh = &app.snapshot.shell;
+        let redacted = sh.privacy == PrivacyMode::Redacted;
+        let can_export = app
+            .snapshot
+            .review
+            .export_authorization
+            .can_export_unsigned_json;
+        if self.redacted != redacted
+            || self.operating_mode != sh.operating_mode
+            || self.can_export != can_export
+        {
+            return false;
+        }
+        let expected_url =
+            (sh.operating_mode == OperatingMode::Live).then_some(app.api_base_url.as_str());
+        if self.live_api_url.as_deref() != expected_url {
+            return false;
+        }
+        let rows = app.live_fleet_rows();
+        let top_len = rows.len().min(6);
+        if self.top_rows.len() != top_len {
+            return false;
+        }
+        self.top_rows.iter().zip(rows.iter().take(6)).all(|(k, r)| {
+            k.exit_gap_bps == r.exit_gap_bps
+                && k.tone == r.tone
+                && k.id == r.id
+                && k.label == r.label
+                && k.protocol == r.protocol
+                && k.chain == r.chain
+        })
+    }
+
+    fn from_app(app: &HpmDesktopApp) -> Self {
+        let sh = &app.snapshot.shell;
+        let top_rows = app
+            .live_fleet_rows()
+            .iter()
+            .take(6)
+            .map(|r| CachedPaletteRowKey {
+                id: String::from(r.id.as_str()),
+                label: String::from(r.label.as_str()),
+                protocol: String::from(r.protocol.as_str()),
+                chain: String::from(r.chain.as_str()),
+                exit_gap_bps: r.exit_gap_bps,
+                tone: r.tone,
+            })
+            .collect();
+        Self {
+            redacted: sh.privacy == PrivacyMode::Redacted,
+            operating_mode: sh.operating_mode,
+            can_export: app
+                .snapshot
+                .review
+                .export_authorization
+                .can_export_unsigned_json,
+            live_api_url: (sh.operating_mode == OperatingMode::Live)
+                .then(|| String::from(app.api_base_url.as_str())),
+            top_rows,
+            entries: build_palette_entries(app),
+        }
+    }
+}
+
+thread_local! {
+    static PALETTE_ENTRIES_CACHE: std::cell::RefCell<Option<CachedPalette>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Borrow the cached Command Palette catalog without per-frame heap allocations on steady-state
+/// renders (keystrokes, arrow navigation, hover, and 1 Hz ticks).
+fn with_cached_palette_entries<R>(
+    app: &HpmDesktopApp,
+    f: impl FnOnce(&[PaletteEntry<DesktopMessage>]) -> R,
+) -> R {
+    PALETTE_ENTRIES_CACHE.with(|cell| {
+        let needs_rebuild = cell
+            .borrow()
+            .as_ref()
+            .is_none_or(|cached| !cached.matches_app(app));
+        if needs_rebuild {
+            *cell.borrow_mut() = Some(CachedPalette::from_app(app));
+        }
+        let guard = cell.borrow();
+        if let Some(cached) = guard.as_ref() {
+            f(&cached.entries)
+        } else {
+            drop(guard);
+            let fallback = build_palette_entries(app);
+            f(&fallback)
+        }
+    })
+}
+
 /// Build the deterministic searchable entry catalog for the `Ctrl/Cmd+K` Command Palette
 /// aligned strictly to `SPEC-17` keyboard shortcut order (`Ctrl+1..8`).
 #[must_use]
@@ -1901,7 +2048,7 @@ pub fn build_palette_entries(app: &HpmDesktopApp) -> Vec<PaletteEntry<DesktopMes
         });
     }
 
-    for pos in app.snapshot.fleet.rows.iter().take(6) {
+    for pos in app.live_fleet_rows().iter().take(6) {
         entries.push(PaletteEntry {
             id: format!("pos-{}", pos.id),
             category: "Position".to_owned(),
@@ -2127,5 +2274,172 @@ impl<Message> canvas::Program<Message> for InspectorIconProgram {
             Stroke::default().with_color(self.color).with_width(1.2),
         );
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod shell_cache_parity_tests {
+    use super::*;
+    use hpm_app_core::{StatusTone, TestHarnessConfig};
+
+    fn assert_palette_matches_cold(app: &HpmDesktopApp, label: &str) {
+        let cold = build_palette_entries(app);
+        with_cached_palette_entries(app, |cached| {
+            assert_eq!(cached.len(), cold.len(), "{label}: entry count mismatch");
+            for (idx, (a, b)) in cached.iter().zip(&cold).enumerate() {
+                assert_eq!(a.id, b.id, "{label}[{idx}]: id mismatch");
+                assert_eq!(a.category, b.category, "{label}[{idx}]: category mismatch");
+                assert_eq!(a.title, b.title, "{label}[{idx}]: title mismatch");
+                assert_eq!(a.subtitle, b.subtitle, "{label}[{idx}]: subtitle mismatch");
+                assert_eq!(a.shortcut, b.shortcut, "{label}[{idx}]: shortcut mismatch");
+                assert_eq!(a.symbol, b.symbol, "{label}[{idx}]: symbol mismatch");
+            }
+        });
+    }
+
+    #[test]
+    fn cached_palette_entries_match_cold_across_modes_redaction_export_and_row_mutations() {
+        let mut demo =
+            HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
+        // Prime cache and verify steady-state hit parity.
+        assert_palette_matches_cold(&demo, "demo_initial");
+        assert_palette_matches_cold(&demo, "demo_cache_hit");
+
+        // Privacy redaction toggle must invalidate cached demo subtitle.
+        demo.snapshot.shell.privacy = PrivacyMode::Redacted;
+        assert_palette_matches_cold(&demo, "demo_redacted");
+        demo.snapshot.shell.privacy = PrivacyMode::Visible;
+        assert_palette_matches_cold(&demo, "demo_visible_again");
+
+        // Unsigned export authorization toggle must invalidate cache.
+        demo.snapshot
+            .review
+            .export_authorization
+            .can_export_unsigned_json = true;
+        assert_palette_matches_cold(&demo, "demo_can_export_true");
+        demo.snapshot
+            .review
+            .export_authorization
+            .can_export_unsigned_json = false;
+        assert_palette_matches_cold(&demo, "demo_can_export_false");
+
+        // Direct in-place mutation of top-6 fleet rows (even without bumping fleet_rev) must invalidate!
+        if let Some(first) = demo.snapshot.fleet.rows.first_mut() {
+            first.label = String::from("Mutated Vault Label");
+        }
+        assert_palette_matches_cold(&demo, "mutated_row_label");
+        if let Some(first) = demo.snapshot.fleet.rows.first_mut() {
+            first.protocol = String::from("Morpho Blue");
+        }
+        assert_palette_matches_cold(&demo, "mutated_row_protocol");
+        if let Some(first) = demo.snapshot.fleet.rows.first_mut() {
+            first.chain = String::from("arbitrum");
+        }
+        assert_palette_matches_cold(&demo, "mutated_row_chain");
+        if let Some(first) = demo.snapshot.fleet.rows.first_mut() {
+            first.exit_gap_bps = first.exit_gap_bps.saturating_add(77);
+        }
+        assert_palette_matches_cold(&demo, "mutated_row_gap");
+        if let Some(first) = demo.snapshot.fleet.rows.first_mut() {
+            first.tone = StatusTone::Garnet;
+        }
+        assert_palette_matches_cold(&demo, "mutated_row_tone");
+        if let Some(first) = demo.snapshot.fleet.rows.first_mut() {
+            first.id = String::from("pos-renamed-001");
+        }
+        assert_palette_matches_cold(&demo, "mutated_row_id");
+        demo.snapshot.fleet.rows.truncate(2);
+        assert_palette_matches_cold(&demo, "truncated_rows_2");
+        demo.snapshot.fleet.rows.clear();
+        assert_palette_matches_cold(&demo, "cleared_rows");
+
+        // Switching across Live, WatchOnly, OfflineUnconfigured, and live API URL edits.
+        let mut live = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig::default(),
+            String::from("http://127.0.0.1:8787"),
+            false,
+        );
+        assert_palette_matches_cold(&live, "live_initial");
+        live.api_base_url = String::from("http://127.0.0.1:9999");
+        assert_palette_matches_cold(&live, "live_url_changed");
+        live.snapshot.shell.operating_mode = OperatingMode::WatchOnly;
+        assert_palette_matches_cold(&live, "watch_only");
+        live.snapshot.shell.operating_mode = OperatingMode::OfflineUnconfigured;
+        assert_palette_matches_cold(&live, "offline_unconfigured");
+        // Interleave back to Demo instance to prove cross-instance cache safety.
+        assert_palette_matches_cold(&demo, "interleaved_back_to_demo");
+    }
+
+    #[test]
+    fn resolve_selected_cached_matches_linear_scan_under_reordering_shrinking_and_missing_ids() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Item {
+            id: String,
+            seq: usize,
+        }
+
+        fn reference<'a>(items: &'a [Item], sel: Option<&str>) -> Option<&'a Item> {
+            sel.and_then(|id| items.iter().find(|it| it.id == id))
+                .or_else(|| items.first())
+        }
+
+        let make = |n: usize, offset: usize| -> Vec<Item> {
+            (0..n)
+                .map(|i| Item {
+                    id: format!("item-{:04}", i.saturating_add(offset)),
+                    seq: i,
+                })
+                .collect()
+        };
+
+        for slot in 0..4usize {
+            let empty: Vec<Item> = Vec::new();
+            assert_eq!(
+                resolve_selected_cached(slot, &empty, Some("item-0001"), |x| x.id.as_str()),
+                None
+            );
+            assert_eq!(
+                resolve_selected_cached(slot, &empty, None, |x| x.id.as_str()),
+                None
+            );
+
+            let mut list = make(128, 0);
+            for sel in [
+                None,
+                Some("item-0000"),
+                Some("item-0115"),
+                Some("item-0115"),
+                Some("item-0064"),
+                Some("missing-id"),
+            ] {
+                assert_eq!(
+                    resolve_selected_cached(slot, &list, sel, |x| x.id.as_str()),
+                    reference(&list, sel)
+                );
+            }
+
+            // Reorder in place while hint still points at index 115 / 64.
+            list.reverse();
+            for sel in [Some("item-0064"), Some("item-0115"), Some("item-0000")] {
+                assert_eq!(
+                    resolve_selected_cached(slot, &list, sel, |x| x.id.as_str()),
+                    reference(&list, sel)
+                );
+            }
+
+            // Shrink below cached hint index (tests bounds safety with stale hint >= len).
+            let small = make(5, 100);
+            for sel in [
+                Some("item-0104"),
+                Some("item-0100"),
+                Some("item-0000"),
+                None,
+            ] {
+                assert_eq!(
+                    resolve_selected_cached(slot, &small, sel, |x| x.id.as_str()),
+                    reference(&small, sel)
+                );
+            }
+        }
     }
 }

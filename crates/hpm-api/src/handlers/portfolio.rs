@@ -13,9 +13,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
@@ -44,13 +42,14 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use utoipa::IntoParams;
 
+use crate::analyze_jobs::{AnalyzeJobKey, AnalyzeOutcome};
 use crate::config::RpcOverridePolicy;
 use crate::dto::{
     AnalyzeRequest, AnalyzeResponse, BlockRefDto, ClaimGraphSummaryDto, DualValuationDto,
     HistoricalAnalyticsExportDto, PortfolioSnapshotDto, PositionNodeDto, ProtocolCatalogResponse,
     SagaListResponse, SagaRecordDto, SignedBaseAmountWire, TaxLotDto, parse_chain_param,
 };
-use crate::error::{ApiError, ProblemDetailsDto, map_runtime_error};
+use crate::error::{ApiError, ProblemDetailsDto, map_runtime_error, problem_response};
 use crate::handlers::{
     canonical_usdc_for_chain, extract_trace_id, parse_b256_hex, parse_base_currency,
     parse_evm_address,
@@ -733,20 +732,76 @@ pub async fn get_saga_by_id(
         (status = 503, description = "eRPC or IndexerStore unavailable", body = ProblemDetailsDto)
     )
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "orchestrates request validation, optional loopback RPC binding, runtime analyze_wallet_history, SSE progress, and CSV/JSON response mapping"
-)]
 pub async fn post_analyze(
     State(state): State<ApiState>,
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
     Json(req): Json<AnalyzeRequest>,
-) -> Result<Json<AnalyzeResponse>, ApiError> {
-    let started = Instant::now();
+) -> Result<Response, ApiError> {
     let trace_id = extract_trace_id(ext.as_ref());
     let session_key =
         session_ext.map_or_else(|| String::from("unscoped"), |Extension(s)| s.session_key);
+    let internal = |detail: &str| ApiError::Internal {
+        diag_code: DiagCode::E8001,
+        detail: String::from(detail),
+        instance: String::from("/v1/analyze"),
+        trace_id: String::from(trace_id.as_str()),
+    };
+    let key = AnalyzeJobKey::new(session_key.as_str(), &req)
+        .ok_or_else(|| internal("failed encoding analyze request"))?;
+
+    // The job is separate from this request: a timeout or disconnect here only stops the waiting,
+    // and an identical retry picks the job or its result up again.
+    let worker_state = state.share();
+    let worker_trace_id = String::from(trace_id.as_str());
+    let work = async move { run_analyze(worker_state, worker_trace_id, session_key, req).await };
+    match state.analyze_jobs().run(key, work).await {
+        Some(AnalyzeOutcome::Body(body)) => Ok(json_bytes_response(body)),
+        Some(AnalyzeOutcome::Problem(status, mut problem)) => {
+            problem.trace_id = trace_id;
+            Ok(problem_response(status, *problem))
+        }
+        None => Err(internal("analysis stopped without a result")),
+    }
+}
+
+async fn run_analyze(
+    state: ApiState,
+    trace_id: String,
+    session_key: String,
+    req: AnalyzeRequest,
+) -> AnalyzeOutcome {
+    let encoded = build_analyze_response(&state, String::from(trace_id.as_str()), session_key, req)
+        .await
+        .and_then(|response| {
+            serde_json::to_vec(&response).map_err(|err| ApiError::Internal {
+                diag_code: DiagCode::E8001,
+                detail: format!("failed serializing analyze response: {err}"),
+                instance: String::from("/v1/analyze"),
+                trace_id,
+            })
+        });
+    match encoded {
+        Ok(mut body) => {
+            // The body may be retained, so hold no more than its length.
+            body.shrink_to_fit();
+            AnalyzeOutcome::Body(Bytes::from(body))
+        }
+        Err(err) => AnalyzeOutcome::from(err),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates request validation, optional loopback RPC binding, runtime analyze_wallet_history, SSE progress, and CSV/JSON response mapping"
+)]
+async fn build_analyze_response(
+    state: &ApiState,
+    trace_id: String,
+    session_key: String,
+    req: AnalyzeRequest,
+) -> Result<AnalyzeResponse, ApiError> {
+    let started = Instant::now();
     let instance = String::from("/v1/analyze");
 
     let owner = parse_evm_address(req.address.as_str(), "address", &instance, &trace_id)?;
@@ -856,7 +911,7 @@ pub async fn post_analyze(
 
     let bundle = if let Some(custom_rpc) = req.rpc_url.as_deref() {
         run_analyze_with_loopback_rpc(
-            &state,
+            state,
             custom_rpc,
             chain,
             owner,
@@ -975,7 +1030,7 @@ pub async fn post_analyze(
         }),
     );
 
-    Ok(Json(AnalyzeResponse {
+    Ok(AnalyzeResponse {
         schema_version: String::from(SCHEMA_VERSION),
         address: owner.to_checksum(None),
         chain: String::from(chain.slug()),
@@ -986,32 +1041,7 @@ pub async fn post_analyze(
         lot_accounting_warnings: bundle.lot_accounting_warnings,
         reconciliation_csv: bundle.csv,
         reconciliation_json: bundle.json,
-    }))
-}
-
-static ANALYZE_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary directory guard ensuring `IndexerStore` scratch dirs are ALWAYS cleaned up even
-/// on request cancellation, timeout, or early error return.
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new_unique(prefix: &str) -> Self {
-        let seq = ANALYZE_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let nanos = crate::telemetry::now_unix_nanos();
-        Self {
-            path: std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{seq}")),
-        }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+    })
 }
 
 pub(crate) fn is_strictly_loopback_url(url: &Url) -> bool {
@@ -1378,7 +1408,7 @@ fn build_analyze_runtime_request(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "runs strict loopback-only RPC historical reconstruction with RAII scratch store cleanup"
+    reason = "runs strict loopback-only RPC historical reconstruction with an ephemeral in-memory IndexerStore"
 )]
 async fn run_analyze_with_loopback_rpc(
     state: &ApiState,
@@ -1446,10 +1476,9 @@ async fn run_analyze_with_loopback_rpc(
             trace_id: String::from(trace_id),
         })?;
 
-    let temp_dir_guard = TempDirGuard::new_unique("hpm-api-analyze");
-    let store = IndexerStore::open(&temp_dir_guard.path).map_err(|err| ApiError::Internal {
+    let store = IndexerStore::open_in_memory().map_err(|err| ApiError::Internal {
         diag_code: DiagCode::E8001,
-        detail: format!("failed opening temporary IndexerStore: {err}"),
+        detail: format!("failed opening in-memory IndexerStore: {err}"),
         instance: String::from(instance),
         trace_id: String::from(trace_id),
     })?;
@@ -1521,7 +1550,6 @@ async fn run_analyze_with_loopback_rpc(
     .await;
 
     drop(store);
-    drop(temp_dir_guard);
     outcome.map_err(|e| map_runtime_error(e, String::from(instance), String::from(trace_id)))
 }
 

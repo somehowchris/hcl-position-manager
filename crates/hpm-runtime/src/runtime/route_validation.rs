@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
 use alloy_primitives::{Address, B256, U256};
@@ -248,6 +248,54 @@ impl RouteValidationOutput {
     }
 }
 
+/// Bounded warm-router pool for [`HpmRuntime::validate_top_n_routes`], preserving cached
+/// `GraphRoutingIndex`, `VenueRoutingIndex`, and `RoutingScratchpad` across validation calls
+/// without holding a mutex across `.await` points or leaking policy overrides into `self.router`.
+const MAX_WARM_VALIDATION_ROUTERS: usize = 4;
+
+fn validation_router_pool() -> &'static parking_lot::Mutex<Vec<ConvexRouter>> {
+    static POOL: OnceLock<parking_lot::Mutex<Vec<ConvexRouter>>> = OnceLock::new();
+    POOL.get_or_init(|| parking_lot::Mutex::new(Vec::with_capacity(MAX_WARM_VALIDATION_ROUTERS)))
+}
+
+struct PooledValidationRouter {
+    router: Option<ConvexRouter>,
+}
+
+impl PooledValidationRouter {
+    fn checkout(
+        backend: ExecutionBackendKind,
+        holder_funding: HolderFunding,
+        da: RoutingDaModel,
+    ) -> Self {
+        let mut router = validation_router_pool().lock().pop().unwrap_or_default();
+        router.set_execution_backend(backend);
+        router.set_holder_funding(holder_funding);
+        router.set_gas_pricing(GasPricingMode::Priced, da);
+        router.set_require_executable_venue(true);
+        Self {
+            router: Some(router),
+        }
+    }
+
+    fn as_mut(&mut self) -> Result<&mut ConvexRouter, RuntimeError> {
+        self.router
+            .as_mut()
+            .ok_or_else(|| invalid("validation router checkout unavailable"))
+    }
+}
+
+impl Drop for PooledValidationRouter {
+    fn drop(&mut self) {
+        if let Some(router) = self.router.take() {
+            let mut pool = validation_router_pool().lock();
+            if pool.len() < MAX_WARM_VALIDATION_ROUTERS {
+                pool.push(router);
+            }
+        }
+    }
+}
+
 impl HpmRuntime {
     /// Routes at one pinned block and simulates the entire shortlist with a shared read cache.
     ///
@@ -265,19 +313,20 @@ impl HpmRuntime {
         req.route.l1_base_fee_wei = l1_fee;
         req.route.top_m_candidates = req.limit.get();
         let kind = execution_backend(req.lowering.target, req.holder, req.lowering.executor);
-        let mut router = ConvexRouter::new();
-        router.set_execution_backend(kind);
-        router.set_holder_funding(if req.holder == req.lowering.executor {
+        let holder_funding = if req.holder == req.lowering.executor {
             HolderFunding::ExecutorInventory
         } else {
             HolderFunding::PullFromHolder
-        });
-        router.set_gas_pricing(GasPricingMode::Priced, da);
-        router.set_require_executable_venue(true);
+        };
         if let Some(rpc) = req.rpc {
             self.discover_route_pairs(&mut req.snapshot, rpc, &req.simulation.header, &req.route)
                 .await?;
-            let pools = router.candidate_pools_for_hydration(&req.snapshot, &req.route)?;
+            let pools = {
+                let mut router = PooledValidationRouter::checkout(kind, holder_funding, da);
+                router
+                    .as_mut()?
+                    .candidate_pools_for_hydration(&req.snapshot, &req.route)?
+            };
             if snapshot_needs_candidate_hydration(
                 &req.snapshot,
                 &pools,
@@ -309,7 +358,10 @@ impl HpmRuntime {
                 winner: None,
             });
         }
-        let routing = router.route_v2(&req.snapshot, &req.route)?;
+        let routing = {
+            let mut router = PooledValidationRouter::checkout(kind, holder_funding, da);
+            router.as_mut()?.route_v2(&req.snapshot, &req.route)?
+        };
         let mut output = self.validate_route_finalists(req, routing)?;
         output.cow_netting = cow_netting;
         Ok(output)
@@ -818,12 +870,13 @@ impl HpmRuntime {
             .await?;
             vec![report]
         } else {
-            let registry = self.registry();
-            let store = self.indexer_store();
-            let futures = pairs.into_iter().map(|(src, dst)| async move {
-                let request = PairDiscoveryRequest::new(header.chain, src, dst);
-                discover_pools_for_pair(rpc, header, registry, store, &request).await
-            });
+            let futures = hpm_indexer::pool_discovery::route_pair_discoveries(
+                rpc,
+                header,
+                self.registry(),
+                self.indexer_store(),
+                pairs,
+            );
             try_join_all_pinned(futures).await?
         };
         if let Some(merged_report) = merge_pair_discovery_reports(snapshot, header, reports)? {
@@ -2389,16 +2442,33 @@ impl HpmRuntime {
                 hpm_pool_state::PoolBitmaps::default(),
             ))
         };
-        let gas_quote = req.rpc.fetch_pinned_gas_quote(header).await?;
-        let route = if let Some(mut route) = req.route {
-            route.snapshot_block = header.to_block_ref();
-            route
-        } else {
-            let bundle = req
-                .bundle
-                .ok_or_else(|| invalid("strategy routing requires a concrete bundle"))?;
-            compiled_bundle_route_request(req.program, bundle, req.holder, req.rpc, req.simulation)
+        let (gas_quote, route) = match (req.route, req.bundle) {
+            (Some(mut route), _) => {
+                let gas_quote = req.rpc.fetch_pinned_gas_quote(header).await?;
+                route.snapshot_block = header.to_block_ref();
+                (gas_quote, route)
+            }
+            (None, Some(bundle)) => {
+                // `fetch_pinned_gas_quote` and `compiled_bundle_route_request` both perform
+                // independent read-only RPCs pinned to `header`; overlap them while
+                // short-circuiting immediately on gas-quote failure and preserving gas-quote
+                // error precedence.
+                Box::pin(try_join2_primary(
+                    req.rpc.fetch_pinned_gas_quote(header),
+                    compiled_bundle_route_request(
+                        req.program,
+                        bundle,
+                        req.holder,
+                        req.rpc,
+                        req.simulation,
+                    ),
+                ))
                 .await?
+            }
+            (None, None) => {
+                let _ = req.rpc.fetch_pinned_gas_quote(header).await?;
+                return Err(invalid("strategy routing requires a concrete bundle"));
+            }
         };
         self.validate_top_n_routes(RouteValidationRequest {
             snapshot,
@@ -2688,6 +2758,170 @@ async fn pinned_token_balance_with_calldata(
     Ok(U256::from_be_slice(&raw))
 }
 
+/// Polls two fallible futures concurrently while preserving strict left-hand error precedence:
+/// - If `primary` resolves to `Err(e)`, short-circuits immediately and drops `secondary`.
+/// - If `secondary` resolves first (with `Ok` or `Err`), waits for `primary` so `primary`'s
+///   error always takes precedence over `secondary`'s error.
+async fn try_join2_primary<F1, F2, T1, T2, E1, E2>(
+    primary: F1,
+    secondary: F2,
+) -> Result<(T1, T2), E2>
+where
+    F1: Future<Output = Result<T1, E1>>,
+    F2: Future<Output = Result<T2, E2>>,
+    E2: From<E1>,
+{
+    let mut primary = std::pin::pin!(primary);
+    let mut secondary = std::pin::pin!(secondary);
+    let mut primary_ok: Option<T1> = None;
+    let mut secondary_res: Option<Result<T2, E2>> = None;
+    poll_fn(|cx| {
+        if primary_ok.is_none()
+            && let Poll::Ready(res1) = primary.as_mut().poll(cx)
+        {
+            match res1 {
+                Ok(v1) => primary_ok = Some(v1),
+                Err(err) => return Poll::Ready(Err(E2::from(err))),
+            }
+        }
+        if secondary_res.is_none()
+            && let Poll::Ready(res2) = secondary.as_mut().poll(cx)
+        {
+            secondary_res = Some(res2);
+        }
+        if primary_ok.is_some()
+            && secondary_res.is_some()
+            && let (Some(v1), Some(res2)) = (primary_ok.take(), secondary_res.take())
+        {
+            return Poll::Ready(res2.map(|v2| (v1, v2)));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Maximum concurrent pinned ERC-20 `balanceOf` fallback RPCs polled in flight.
+const MAX_CONCURRENT_BALANCE_FALLBACKS: usize = 16;
+
+/// Polls fallible futures concurrently up to `max_concurrency`, preserving strict
+/// lowest-index error semantics and halting new launches once an earlier failure arrives.
+async fn try_join_ordered_bounded<F, T, E>(
+    max_concurrency: usize,
+    futures: impl IntoIterator<Item = F>,
+) -> Result<Vec<T>, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let limit = max_concurrency.max(1);
+    let mut queued = futures.into_iter().enumerate();
+    let (lower_hint, _) = queued.size_hint();
+    let mut active: Vec<(usize, Pin<Box<F>>)> = Vec::with_capacity(limit.min(lower_hint.max(1)));
+    let mut results: Vec<Option<T>> = Vec::with_capacity(lower_hint);
+    let mut first_error: Option<(usize, E)> = None;
+
+    while active.len() < limit {
+        let Some((idx, fut)) = queued.next() else {
+            break;
+        };
+        if results.len() <= idx {
+            results.resize_with(idx.saturating_add(1), || None);
+        }
+        active.push((idx, Box::pin(fut)));
+    }
+
+    poll_fn(|cx| {
+        let mut cursor = 0;
+        while cursor < active.len() {
+            let poll_res = match active.get_mut(cursor) {
+                Some((_, fut)) => fut.as_mut().poll(cx),
+                None => break,
+            };
+            match poll_res {
+                Poll::Pending => {
+                    cursor = cursor.saturating_add(1);
+                }
+                Poll::Ready(Ok(value)) => {
+                    let (idx, _) = active.swap_remove(cursor);
+                    if first_error.is_none() {
+                        if let Some(slot) = results.get_mut(idx) {
+                            *slot = Some(value);
+                        }
+                        if let Some((next_idx, next_fut)) = queued.next() {
+                            if results.len() <= next_idx {
+                                results.resize_with(next_idx.saturating_add(1), || None);
+                            }
+                            active.push((next_idx, Box::pin(next_fut)));
+                        }
+                    }
+                }
+                Poll::Ready(Err(err)) => {
+                    let (idx, _) = active.swap_remove(cursor);
+                    if first_error
+                        .as_ref()
+                        .is_none_or(|(best_idx, _)| idx < *best_idx)
+                    {
+                        first_error = Some((idx, err));
+                    }
+                    if let Some((best_idx, _)) = first_error.as_ref() {
+                        let cutoff = *best_idx;
+                        // Drop any in-flight futures strictly after `cutoff` immediately; only
+                        // earlier indices can supersede `first_error`. Retain preserves relative
+                        // order so unpolled entries at `>= cursor` are never swapped behind
+                        // `cursor`.
+                        let mut removed_before_cursor = 0usize;
+                        let mut pos = 0usize;
+                        active.retain(|(aid, _)| {
+                            let keep = *aid < cutoff;
+                            if !keep && pos < cursor {
+                                removed_before_cursor = removed_before_cursor.saturating_add(1);
+                            }
+                            pos = pos.saturating_add(1);
+                            keep
+                        });
+                        cursor = cursor.saturating_sub(removed_before_cursor);
+                    }
+                }
+            }
+        }
+
+        if active.is_empty() {
+            if let Some((_, err)) = first_error.take() {
+                Poll::Ready(Err(err))
+            } else {
+                let collected = results.iter_mut().filter_map(Option::take).collect();
+                Poll::Ready(Ok(collected))
+            }
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn pinned_token_balances_concurrent_fallback(
+    rpc: &ErpcClient,
+    header: &SnapshotHeader,
+    tokens: &[(AssetId, Address)],
+    calldata: &PinnedBytes,
+    balances: &mut BTreeMap<AssetId, U256>,
+) -> Result<(), RuntimeError> {
+    let fetched = try_join_ordered_bounded(
+        MAX_CONCURRENT_BALANCE_FALLBACKS,
+        tokens.iter().map(|&(asset, token)| {
+            let calldata = bytes::Bytes::clone(calldata);
+            async move {
+                let bal = pinned_token_balance_with_calldata(rpc, header, token, calldata).await?;
+                Ok::<(AssetId, U256), RuntimeError>((asset, bal))
+            }
+        }),
+    )
+    .await?;
+    for (asset, bal) in fetched {
+        let _ = balances.insert(asset, bal);
+    }
+    Ok(())
+}
+
 async fn pinned_token_balances_batch(
     rpc: &ErpcClient,
     header: &SnapshotHeader,
@@ -2714,38 +2948,45 @@ async fn pinned_token_balances_batch(
 
     match rpc.multicall3_pinned(header, &reqs).await {
         Ok(results) if results.len() == tokens.len() => {
+            // Preserve exact first-failing-index error semantics: any failed subcall before
+            // the first invalid-length successful subcall is checked concurrently first.
+            let mut failed_fallbacks: Vec<(AssetId, Address)> = Vec::new();
+            let mut decode_err = false;
             for (&(asset, token), res) in tokens.iter().zip(results) {
                 if res.succeeded {
                     if res.return_data.len() != 32 {
-                        return Err(invalid("invalid pinned ERC-20 balance"));
+                        decode_err = true;
+                        break;
                     }
                     let _ = balances.insert(asset, U256::from_be_slice(&res.return_data));
                 } else {
-                    // Fallback to direct `eth_call_pinned` on an individual subcall failure so
-                    // exact upstream error / `msg.sender` semantics are preserved.
-                    let bal = pinned_token_balance_with_calldata(
-                        rpc,
-                        header,
-                        token,
-                        bytes::Bytes::clone(&calldata),
-                    )
-                    .await?;
-                    let _ = balances.insert(asset, bal);
+                    failed_fallbacks.push((asset, token));
                 }
+            }
+            if !failed_fallbacks.is_empty() {
+                pinned_token_balances_concurrent_fallback(
+                    rpc,
+                    header,
+                    &failed_fallbacks,
+                    &calldata,
+                    &mut balances,
+                )
+                .await?;
+            }
+            if decode_err {
+                return Err(invalid("invalid pinned ERC-20 balance"));
             }
             Ok(balances)
         }
         Ok(_) => {
-            for &(asset, token) in tokens {
-                let bal = pinned_token_balance_with_calldata(
-                    rpc,
-                    header,
-                    token,
-                    bytes::Bytes::clone(&calldata),
-                )
-                .await?;
-                let _ = balances.insert(asset, bal);
-            }
+            pinned_token_balances_concurrent_fallback(
+                rpc,
+                header,
+                tokens,
+                &calldata,
+                &mut balances,
+            )
+            .await?;
             Ok(balances)
         }
         Err(err)
@@ -2758,16 +2999,14 @@ async fn pinned_token_balances_batch(
         }
         Err(_) => {
             // Graceful fallback when a chain/fork lacks canonical Multicall3 deployment.
-            for &(asset, token) in tokens {
-                let bal = pinned_token_balance_with_calldata(
-                    rpc,
-                    header,
-                    token,
-                    bytes::Bytes::clone(&calldata),
-                )
-                .await?;
-                let _ = balances.insert(asset, bal);
-            }
+            pinned_token_balances_concurrent_fallback(
+                rpc,
+                header,
+                tokens,
+                &calldata,
+                &mut balances,
+            )
+            .await?;
             Ok(balances)
         }
     }
@@ -3009,6 +3248,65 @@ mod tests {
     use hpm_sim::{CallFrame, CallFrameKind};
 
     use super::verify_pool_frames;
+
+    #[test]
+    fn pooled_validation_router_reuses_bounded_pool_and_matches_fresh_router_across_policies() {
+        use super::{ExecutionBackendKind, HolderFunding, RoutingDaModel};
+
+        let pool_before = super::validation_router_pool().lock().len();
+        assert!(pool_before <= super::MAX_WARM_VALIDATION_ROUTERS);
+
+        // Concurrent checkouts beyond pool capacity cleanly cap retained routers on drop.
+        let mut held = Vec::new();
+        for i in 0..(super::MAX_WARM_VALIDATION_ROUTERS + 2) {
+            let backend = if i % 2 == 0 {
+                ExecutionBackendKind::DirectHolderSequence
+            } else {
+                ExecutionBackendKind::PrivateExecutorMulticall
+            };
+            let funding = if i % 2 == 0 {
+                HolderFunding::ExecutorInventory
+            } else {
+                HolderFunding::PullFromHolder
+            };
+            let da = if i % 2 == 0 {
+                RoutingDaModel::None
+            } else {
+                RoutingDaModel::OpStack {
+                    l1_base_fee_wei: 1_000_000_000,
+                    blob_base_fee_wei: 1,
+                    base_fee_scalar: 1_368,
+                    blob_fee_scalar: 810_949,
+                    is_fjord: true,
+                    operator_fee_scalar: 0,
+                    operator_fee_constant: 0,
+                }
+            };
+            held.push(super::PooledValidationRouter::checkout(
+                backend, funding, da,
+            ));
+        }
+        drop(held);
+        let pool_after = super::validation_router_pool().lock().len();
+        assert_eq!(
+            pool_after,
+            super::MAX_WARM_VALIDATION_ROUTERS,
+            "pool must retain at most MAX_WARM_VALIDATION_ROUTERS routers"
+        );
+
+        // Re-checking out a warm router overwrites all policy fields cleanly.
+        let mut warm = super::PooledValidationRouter::checkout(
+            ExecutionBackendKind::DirectHolderSequence,
+            HolderFunding::ExecutorInventory,
+            RoutingDaModel::None,
+        );
+        assert!(warm.as_mut().is_ok());
+        drop(warm);
+        assert_eq!(
+            super::validation_router_pool().lock().len(),
+            super::MAX_WARM_VALIDATION_ROUTERS
+        );
+    }
 
     #[test]
     #[expect(
@@ -3839,5 +4137,381 @@ mod tests {
         let _ = stop_fb.send(());
         assert_eq!(calls_fb.load(Ordering::Relaxed), 7);
         assert_eq!(got_fb, got_mc);
+    }
+
+    #[tokio::test]
+    async fn try_join_ordered_bounded_enforces_concurrency_cap_and_first_index_error_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        // 1. Verify cap enforcement + ordered results on 24 futures with cap = 6.
+        let ok_res: Result<Vec<usize>, usize> = super::try_join_ordered_bounded(
+            6,
+            (0..24usize).map(|idx| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(if idx % 2 == 0 { 6 } else { 2 }))
+                        .await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(idx.saturating_mul(10))
+                }
+            }),
+        )
+        .await;
+        let expected: Vec<usize> = (0..24usize).map(|idx| idx.saturating_mul(10)).collect();
+        assert_eq!(ok_res, Ok(expected));
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=6).contains(&peak),
+            "expected peak concurrency in 2..=6, got {peak}"
+        );
+
+        // 2. Verify lowest-index error wins even when a higher index fails sooner.
+        let err_res: Result<Vec<usize>, usize> = super::try_join_ordered_bounded(
+            8,
+            (0..8usize).map(|idx| async move {
+                match idx {
+                    2 => {
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                        Err(200)
+                    }
+                    5 => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        Err(500)
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        Ok(idx)
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(err_res, Err(200));
+    }
+
+    #[tokio::test]
+    async fn try_join2_primary_short_circuits_on_gas_quote_error_and_preserves_precedence() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // 1. Immediate gas-quote error short-circuits without awaiting a permanently pending route
+        //    future and drops it immediately without even polling it.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let route_polled = Arc::new(AtomicBool::new(false));
+        let guard = DropGuard(Arc::clone(&dropped));
+        let route_fut = {
+            let route_polled = Arc::clone(&route_polled);
+            async move {
+                let _guard = guard;
+                route_polled.store(true, Ordering::Release);
+                std::future::pending::<Result<usize, &'static str>>().await
+            }
+        };
+        let immediate = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::try_join2_primary(async { Err::<usize, _>("gas_err") }, route_fut),
+        )
+        .await;
+        assert_eq!(immediate, Ok(Err("gas_err")));
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "pending route future must be dropped immediately on gas_quote failure"
+        );
+        assert!(
+            !route_polled.load(Ordering::Acquire),
+            "route future should not even start when gas_quote fails immediately"
+        );
+
+        // 2. Gas-quote failing after yielding once cancels an already-polled pending route future.
+        let dropped_in_flight = Arc::new(AtomicBool::new(false));
+        let in_flight_polled = Arc::new(AtomicBool::new(false));
+        let in_flight_guard = DropGuard(Arc::clone(&dropped_in_flight));
+        let in_flight_route = {
+            let in_flight_polled = Arc::clone(&in_flight_polled);
+            async move {
+                let _guard = in_flight_guard;
+                in_flight_polled.store(true, Ordering::Release);
+                std::future::pending::<Result<usize, &'static str>>().await
+            }
+        };
+        let delayed_gas_err = async {
+            tokio::task::yield_now().await;
+            Err::<usize, _>("gas_err_delayed")
+        };
+        let delayed = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::try_join2_primary(delayed_gas_err, in_flight_route),
+        )
+        .await;
+        assert_eq!(delayed, Ok(Err("gas_err_delayed")));
+        assert!(
+            in_flight_polled.load(Ordering::Acquire),
+            "route future must overlap concurrently while gas_quote is in flight"
+        );
+        assert!(
+            dropped_in_flight.load(Ordering::Acquire),
+            "in-flight route future must be dropped when gas_quote fails"
+        );
+
+        // 3. Route failing first still waits for gas_quote so gas_quote error precedence holds.
+        let both_fail = super::try_join2_primary(
+            async {
+                tokio::task::yield_now().await;
+                Err::<usize, _>("gas_err_wins")
+            },
+            async { Err::<usize, _>("route_err_loses") },
+        )
+        .await;
+        assert_eq!(both_fail, Err("gas_err_wins"));
+
+        // 4. Route failing first propagates when gas_quote succeeds.
+        let route_only_fail = super::try_join2_primary(
+            async {
+                tokio::task::yield_now().await;
+                Ok::<usize, &'static str>(42)
+            },
+            async { Err::<usize, _>("route_err") },
+        )
+        .await;
+        assert_eq!(route_only_fail, Err("route_err"));
+
+        // 5. Route succeeding first still yields gas_quote error when gas_quote fails.
+        let gas_only_fail = super::try_join2_primary(
+            async {
+                tokio::task::yield_now().await;
+                Err::<usize, _>("gas_err")
+            },
+            async { Ok::<usize, &'static str>(99) },
+        )
+        .await;
+        assert_eq!(gas_only_fail, Err("gas_err"));
+
+        // 6. Both succeeding returns both outputs.
+        let both_ok = super::try_join2_primary(async { Ok::<usize, &'static str>(42) }, async {
+            Ok::<usize, &'static str>(99)
+        })
+        .await;
+        assert_eq!(both_ok, Ok((42, 99)));
+    }
+
+    #[derive(Clone, Copy)]
+    enum JoinTestScript {
+        OkAt(u8),
+        ErrAt(u8),
+        ForeverPending,
+    }
+
+    struct SteppedJoinFuture {
+        idx: usize,
+        script: JoinTestScript,
+        step: std::rc::Rc<std::cell::Cell<u8>>,
+        active_now: std::rc::Rc<std::cell::Cell<usize>>,
+        peak_active: std::rc::Rc<std::cell::Cell<usize>>,
+        started: bool,
+    }
+
+    impl Drop for SteppedJoinFuture {
+        fn drop(&mut self) {
+            if self.started {
+                self.active_now.set(self.active_now.get().saturating_sub(1));
+            }
+        }
+    }
+
+    impl Future for SteppedJoinFuture {
+        type Output = Result<usize, usize>;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            if !self.started {
+                self.started = true;
+                let now = self.active_now.get().saturating_add(1);
+                self.active_now.set(now);
+                if now > self.peak_active.get() {
+                    self.peak_active.set(now);
+                }
+            }
+            let cur = self.step.get();
+            match self.script {
+                JoinTestScript::OkAt(ready) if cur >= ready => {
+                    std::task::Poll::Ready(Ok(self.idx.saturating_mul(10)))
+                }
+                JoinTestScript::ErrAt(ready) if cur >= ready => {
+                    std::task::Poll::Ready(Err(self.idx))
+                }
+                JoinTestScript::OkAt(_)
+                | JoinTestScript::ErrAt(_)
+                | JoinTestScript::ForeverPending => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn try_join_ordered_bounded_seven_item_pruning_repro_resolves_immediately() {
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        let make_wave = || {
+            let step = std::rc::Rc::new(std::cell::Cell::new(0u8));
+            let active_now = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let peak_active = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            [
+                JoinTestScript::OkAt(0),
+                JoinTestScript::OkAt(0),
+                JoinTestScript::OkAt(0),
+                JoinTestScript::OkAt(0),
+                JoinTestScript::ErrAt(0),
+                JoinTestScript::ForeverPending,
+                JoinTestScript::ForeverPending,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(move |(idx, script)| SteppedJoinFuture {
+                idx,
+                script,
+                step: std::rc::Rc::clone(&step),
+                active_now: std::rc::Rc::clone(&active_now),
+                peak_active: std::rc::Rc::clone(&peak_active),
+                started: false,
+            })
+        };
+
+        let mut single_poll_fut = Box::pin(super::try_join_ordered_bounded(
+            super::MAX_CONCURRENT_BALANCE_FALLBACKS,
+            make_wave(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            single_poll_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(4)),
+            "7-item cancellation wave must poll moved survivors and resolve Err(4) in one poll"
+        );
+
+        let timed = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::try_join_ordered_bounded(super::MAX_CONCURRENT_BALANCE_FALLBACKS, make_wave()),
+        )
+        .await;
+        assert_eq!(timed, Ok(Err(4)));
+    }
+
+    #[test]
+    fn try_join_ordered_bounded_randomized_permutations_preserve_order_and_never_stall() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::task::{Context, Poll, Waker};
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut cx = Context::from_waker(Waker::noop());
+        for case in 0..400usize {
+            let len = usize::try_from(next_u64() % 20)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let concurrency = usize::try_from(next_u64() % 16)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let mut scripts = Vec::with_capacity(len);
+            let mut earliest_err: Option<usize> = None;
+
+            for idx in 0..len {
+                let roll = next_u64() % 100;
+                let ready_step = u8::try_from(next_u64() % 4).unwrap_or(0);
+                let script = if earliest_err.is_some() && roll < 35 {
+                    JoinTestScript::ForeverPending
+                } else if roll < 65 {
+                    JoinTestScript::OkAt(ready_step)
+                } else {
+                    if earliest_err.is_none() {
+                        earliest_err = Some(idx);
+                    }
+                    JoinTestScript::ErrAt(ready_step)
+                };
+                scripts.push(script);
+            }
+
+            let expected: Result<Vec<usize>, usize> = earliest_err.map_or_else(
+                || Ok((0..len).map(|idx| idx.saturating_mul(10)).collect()),
+                Err,
+            );
+            let prefix_len = earliest_err.map_or(scripts.len(), |idx| idx.saturating_add(1));
+            let required_step = scripts
+                .iter()
+                .take(prefix_len)
+                .filter_map(|s| match *s {
+                    JoinTestScript::OkAt(r) | JoinTestScript::ErrAt(r) => Some(r),
+                    JoinTestScript::ForeverPending => None,
+                })
+                .max()
+                .unwrap_or(0);
+
+            let step = Rc::new(Cell::new(0u8));
+            let active_now = Rc::new(Cell::new(0usize));
+            let peak_active = Rc::new(Cell::new(0usize));
+            let futs = scripts
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(idx, script)| SteppedJoinFuture {
+                    idx,
+                    script,
+                    step: Rc::clone(&step),
+                    active_now: Rc::clone(&active_now),
+                    peak_active: Rc::clone(&peak_active),
+                    started: false,
+                });
+
+            let mut join_fut = Box::pin(super::try_join_ordered_bounded(concurrency, futs));
+            let mut result = None;
+            for cur_step in 0..=4u8 {
+                step.set(cur_step);
+                if let Poll::Ready(res) = join_fut.as_mut().poll(&mut cx) {
+                    result = Some((cur_step, res));
+                    break;
+                }
+                assert!(
+                    cur_step < required_step,
+                    "case {case} (len={len}, concurrency={concurrency}): stalled at step {cur_step} >= required_step {required_step}"
+                );
+            }
+
+            assert_eq!(
+                result,
+                Some((required_step, expected)),
+                "case {case} (len={len}, concurrency={concurrency}) resolved unexpectedly"
+            );
+            assert!(
+                peak_active.get() <= concurrency,
+                "case {case}: peak concurrency {} exceeded limit {concurrency}",
+                peak_active.get()
+            );
+            drop(join_fut);
+            assert_eq!(active_now.get(), 0, "case {case}: leaked active futures");
+        }
     }
 }

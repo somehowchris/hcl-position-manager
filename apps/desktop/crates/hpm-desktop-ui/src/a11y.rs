@@ -8,8 +8,6 @@
 //!    layout shifts, WCAG 2.2 luminance contrast, duplicate interactive labels, and the `24px`
 //!    desktop minimum hit-target floor (`WCAG 2.2 SC 2.5.8`) directly against real desktop runs.
 
-use std::collections::BTreeMap;
-
 use accesskit::{
     Action, ActionData, ActionRequest, Live, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate,
 };
@@ -233,8 +231,39 @@ pub struct A11yTreeBuilder {
     viewport_width: f64,
     viewport_height: f64,
     nodes: Vec<A11yNode>,
-    children_map: Vec<Vec<usize>>,
+    children_map: Vec<Vec<NodeId>>,
     focused_index: Option<usize>,
+}
+
+/// Format `<snapshot_id>:<idx>` into an exact-capacity `String` without `core::fmt` overhead.
+fn format_element_token(snapshot_id: &str, idx: usize) -> String {
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    let mut rem = idx;
+    loop {
+        let digit = u8::try_from(rem % 10).unwrap_or(0);
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = digits.get_mut(pos) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        rem /= 10;
+        if rem == 0 {
+            break;
+        }
+    }
+    let num_slice = digits.get(pos..).unwrap_or(&[]);
+    let mut out = String::with_capacity(
+        snapshot_id
+            .len()
+            .saturating_add(1)
+            .saturating_add(num_slice.len()),
+    );
+    out.push_str(snapshot_id);
+    out.push(':');
+    if let Ok(num_str) = core::str::from_utf8(num_slice) {
+        out.push_str(num_str);
+    }
+    out
 }
 
 impl A11yTreeBuilder {
@@ -304,7 +333,7 @@ impl A11yTreeBuilder {
         }
 
         let node = A11yNode {
-            element_token: format!("{}:{idx}", self.snapshot_id),
+            element_token: format_element_token(&self.snapshot_id, idx),
             identifier: Some(spec.identifier),
             role: spec.role.to_owned(),
             label: spec.label,
@@ -324,7 +353,7 @@ impl A11yTreeBuilder {
         self.nodes.push(node);
         self.children_map.push(Vec::new());
         if let Some(children) = self.children_map.get_mut(safe_parent) {
-            children.push(idx);
+            children.push(node_id_for(idx));
         }
         idx
     }
@@ -332,19 +361,19 @@ impl A11yTreeBuilder {
     /// Consume the builder and return both the harness [`A11yTree`] and the native
     /// [`accesskit::TreeUpdate`] (AT-SPI2 / Windows UIA representation).
     #[must_use]
-    pub fn finish(self) -> (A11yTree, TreeUpdate) {
+    pub fn finish(mut self) -> (A11yTree, TreeUpdate) {
         let mut ak_nodes = Vec::with_capacity(self.nodes.len());
         for (idx, n) in self.nodes.iter().enumerate() {
             let mut ak = Node::new(map_role(&n.role));
-            ak.set_label(n.label.clone());
+            ak.set_label(n.label.as_str());
             if let Some(id) = &n.identifier {
-                ak.set_author_id(id.clone());
+                ak.set_author_id(id.as_str());
             }
             if let Some(val) = &n.value {
-                ak.set_value(val.clone());
+                ak.set_value(val.as_str());
             }
             if let Some(desc) = &n.description {
-                ak.set_description(desc.clone());
+                ak.set_description(desc.as_str());
             }
             if !n.state.enabled {
                 ak.set_disabled();
@@ -376,11 +405,10 @@ impl A11yTreeBuilder {
                 LiveRegion::Polite => ak.set_live(Live::Polite),
                 LiveRegion::Assertive => ak.set_live(Live::Assertive),
             }
-            if let Some(kids) = self.children_map.get(idx)
+            if let Some(kids) = self.children_map.get_mut(idx)
                 && !kids.is_empty()
             {
-                let child_ids: Vec<NodeId> = kids.iter().map(|&k| node_id_for(k)).collect();
-                ak.set_children(child_ids);
+                ak.set_children(std::mem::take(kids));
             }
             ak_nodes.push((node_id_for(idx), ak));
         }
@@ -494,6 +522,50 @@ pub enum ResolvedA11yAction {
     },
 }
 
+/// Byte span `[start, end)` inside [`AccessKitBridge::author_arena`]; `start == usize::MAX`
+/// represents `None` so empty strings (`Some("")`) remain distinct from missing identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuthorSpan {
+    start: usize,
+    end: usize,
+}
+
+impl AuthorSpan {
+    const NONE: Self = Self {
+        start: usize::MAX,
+        end: 0,
+    };
+
+    const fn is_present(self) -> bool {
+        self.start != usize::MAX
+    }
+}
+
+/// Fast deterministic 8-byte-chunked `FxHash` for canonical `hpm.*` author IDs.
+#[inline]
+fn hash_author_id(id: &str) -> u32 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::try_from(id.len()).unwrap_or(0);
+    let (chunks, tail) = id.as_bytes().as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if !tail.is_empty() {
+        let mut buf = [0u8; 8];
+        if let Some(dst) = buf.get_mut(..tail.len()) {
+            dst.copy_from_slice(tail);
+        }
+        let word = u64::from_le_bytes(buf);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    let [b0, b1, b2, b3, ..] = h.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
 /// Live AccessKit tree synchronizer & action router (`P0-09`, `SPEC-16 §7.2`).
 ///
 /// Tracks the latest synchronized [`TreeUpdate`] emitted from `AppCore` view-model revisions,
@@ -503,8 +575,10 @@ pub enum ResolvedA11yAction {
 pub struct AccessKitBridge {
     revision: u64,
     latest_update: Option<TreeUpdate>,
-    node_to_author: Vec<Option<String>>,
-    author_to_node: BTreeMap<String, NodeId>,
+    author_arena: String,
+    author_spans: Vec<AuthorSpan>,
+    /// Power-of-two open-addressed table of `(hash32, idx_plus_1)` (`idx_plus_1 == 0` is empty).
+    author_index: Vec<(u32, u32)>,
     focused_index: Option<usize>,
 }
 
@@ -515,35 +589,137 @@ impl AccessKitBridge {
         Self {
             revision: 0,
             latest_update: None,
-            node_to_author: Vec::new(),
-            author_to_node: BTreeMap::new(),
+            author_arena: String::new(),
+            author_spans: Vec::new(),
+            author_index: Vec::new(),
             focused_index: None,
         }
     }
 
+    #[inline]
+    fn author_str_at(&self, idx: usize) -> Option<&str> {
+        let span = self.author_spans.get(idx).copied()?;
+        if !span.is_present() {
+            return None;
+        }
+        self.author_arena.get(span.start..span.end)
+    }
+
     /// Synchronize the live bridge with the latest [`A11yTree`] and [`TreeUpdate`].
     pub fn sync_tree(&mut self, tree: &A11yTree, update: TreeUpdate) {
-        self.node_to_author.clear();
-        if self.node_to_author.capacity() < tree.nodes.len() {
-            self.node_to_author
-                .reserve(tree.nodes.len() - self.node_to_author.len());
-        }
-        self.author_to_node.clear();
-        self.focused_index = None;
-        for (idx, node) in tree.nodes.iter().enumerate() {
-            let nid = node_id_for(idx);
+        let mut total_bytes: usize = 0;
+        let mut id_count: usize = 0;
+        for node in &tree.nodes {
             if let Some(id) = &node.identifier {
-                self.node_to_author.push(Some(id.clone()));
-                self.author_to_node.insert(id.clone(), nid);
+                total_bytes = total_bytes.saturating_add(id.len());
+                id_count = id_count.saturating_add(1);
+            }
+        }
+
+        self.author_arena.clear();
+        if self.author_arena.capacity() < total_bytes {
+            self.author_arena.reserve(total_bytes);
+        }
+        self.author_spans.clear();
+        if self.author_spans.capacity() < tree.nodes.len() {
+            self.author_spans.reserve(tree.nodes.len());
+        }
+        self.focused_index = None;
+
+        if id_count == 0 {
+            self.author_index.clear();
+            self.author_spans.resize(tree.nodes.len(), AuthorSpan::NONE);
+            self.latest_update = Some(update);
+            self.revision = self.revision.saturating_add(1);
+            return;
+        }
+
+        // `id_count <= tree.nodes.len() <= isize::MAX / size_of::<A11yNode>()`, so `id_count * 2`
+        // always has an exact next power of two without overflow.
+        let target_slots = id_count
+            .saturating_mul(2)
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap_or(16);
+        if self.author_index.len() == target_slots {
+            self.author_index.fill((0, 0));
+        } else {
+            self.author_index.clear();
+            self.author_index.resize(target_slots, (0, 0));
+        }
+        let mask = target_slots.saturating_sub(1);
+
+        for (idx, node) in tree.nodes.iter().enumerate() {
+            if let Some(id) = &node.identifier {
+                let start = self.author_arena.len();
+                self.author_arena.push_str(id);
+                let end = self.author_arena.len();
+                self.author_spans.push(AuthorSpan { start, end });
                 if node.state.focused {
                     self.focused_index = Some(idx);
                 }
+                if let Ok(idx_plus_1) = u32::try_from(idx.saturating_add(1)) {
+                    let hash = hash_author_id(id);
+                    let base = usize::try_from(hash).unwrap_or(0);
+                    for step in 0..target_slots {
+                        let slot = base.wrapping_add(step) & mask;
+                        let Some(&(slot_hash, existing)) = self.author_index.get(slot) else {
+                            break;
+                        };
+                        if existing == 0 {
+                            if let Some(entry) = self.author_index.get_mut(slot) {
+                                *entry = (hash, idx_plus_1);
+                            }
+                            break;
+                        }
+                        if slot_hash == hash {
+                            let existing_idx =
+                                usize::try_from(existing.saturating_sub(1)).unwrap_or(usize::MAX);
+                            let matches = self
+                                .author_spans
+                                .get(existing_idx)
+                                .copied()
+                                .filter(|s| s.is_present())
+                                .and_then(|s| self.author_arena.get(s.start..s.end))
+                                == Some(id.as_str());
+                            if matches {
+                                // Last-wins semantics matching BTreeMap::insert for duplicate IDs.
+                                if let Some(entry) = self.author_index.get_mut(slot) {
+                                    entry.1 = idx_plus_1;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
             } else {
-                self.node_to_author.push(None);
+                self.author_spans.push(AuthorSpan::NONE);
             }
         }
         self.latest_update = Some(update);
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Incrementally update a single node's value in-place by canonical `hpm.*` author ID
+    /// without rebuilding the full [`A11yTree`] or index tables (`O(1)` lookup, `O(1)` patch).
+    pub fn update_value_for_author(&mut self, author_id: &str, value: String) -> bool {
+        let Some(nid) = self.node_id_for_author(author_id) else {
+            return false;
+        };
+        let Some(idx) = usize::try_from(nid.0.saturating_sub(1)).ok() else {
+            return false;
+        };
+        let Some(update) = self.latest_update.as_mut() else {
+            return false;
+        };
+        let Some((entry_id, node)) = update.nodes.get_mut(idx) else {
+            return false;
+        };
+        if *entry_id != nid {
+            return false;
+        }
+        node.set_value(value);
+        true
     }
 
     /// Monotonic count of synchronized [`TreeUpdate`] frames.
@@ -561,22 +737,40 @@ impl AccessKitBridge {
     /// Currently focused canonical `hpm.*` author ID, if any.
     #[must_use]
     pub fn focused_author_id(&self) -> Option<&str> {
-        self.focused_index
-            .and_then(|idx| self.node_to_author.get(idx))
-            .and_then(Option::as_deref)
+        self.focused_index.and_then(|idx| self.author_str_at(idx))
     }
 
     /// Look up the canonical `hpm.*` author ID for an AccessKit [`NodeId`].
     #[must_use]
     pub fn author_id_for(&self, id: NodeId) -> Option<&str> {
         let idx = usize::try_from(id.0.checked_sub(1)?).ok()?;
-        self.node_to_author.get(idx)?.as_deref()
+        self.author_str_at(idx)
     }
 
     /// Look up the current AccessKit [`NodeId`] for a canonical `hpm.*` author ID.
     #[must_use]
     pub fn node_id_for_author(&self, author_id: &str) -> Option<NodeId> {
-        self.author_to_node.get(author_id).copied()
+        let table_len = self.author_index.len();
+        if table_len == 0 {
+            return None;
+        }
+        let mask = table_len.saturating_sub(1);
+        let hash = hash_author_id(author_id);
+        let base = usize::try_from(hash).unwrap_or(0);
+        for step in 0..table_len {
+            let slot = base.wrapping_add(step) & mask;
+            let &(slot_hash, idx_plus_1) = self.author_index.get(slot)?;
+            if idx_plus_1 == 0 {
+                return None;
+            }
+            if slot_hash == hash {
+                let idx = usize::try_from(idx_plus_1.saturating_sub(1)).ok()?;
+                if self.author_str_at(idx) == Some(author_id) {
+                    return Some(node_id_for(idx));
+                }
+            }
+        }
+        None
     }
 
     /// Resolve an incoming [`ActionRequest`] into a typed [`ResolvedA11yAction`].
@@ -717,5 +911,161 @@ mod tests {
                 author_id: "hpm.strata.row.n0".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn format_element_token_matches_std_fmt_across_boundaries() {
+        for idx in [0_usize, 1, 9, 10, 99, 100, 9_999, 1_000_000, usize::MAX] {
+            assert_eq!(
+                super::format_element_token("live00000042", idx),
+                format!("live00000042:{idx}")
+            );
+            assert_eq!(super::format_element_token("", idx), format!(":{idx}"));
+        }
+    }
+
+    #[test]
+    fn flat_arena_bridge_preserves_duplicates_empty_none_focus_and_resize_parity() {
+        let mut b = A11yTreeBuilder::new("s2", "linux-desktop", "Glacier", 1440.0, 900.0);
+        let root = b.root();
+        let i_empty = b.push(root, make_spec("", false));
+        let i_none = b.push(root, make_spec("hpm.strata.row.drop", true));
+        let i_dup_first = b.push(root, make_spec("hpm.strata.row.dup", false));
+        let i_8byte = b.push(root, make_spec("12345678", true));
+        let i_16byte = b.push(root, make_spec("1234567890123456", false));
+        let i_long = b.push(
+            root,
+            make_spec(
+                "hpm.strata.row.very_long_canonical_identifier_spanning_multiple_eight_byte_chunks_0123456789",
+                false,
+            ),
+        );
+        let i_utf8 = b.push(root, make_spec("hpm.strata.row.café_λ", false));
+        let i_dup_last = b.push(root, make_spec("hpm.strata.row.dup", false));
+        let (mut tree, update) = b.finish();
+
+        // Mark `i_none` as focused with `identifier: None` — must NOT overwrite focus from `i_8byte`.
+        if let Some(node) = tree.nodes.get_mut(i_none) {
+            node.identifier = None;
+            node.state.focused = true;
+        }
+        if let Some(node) = tree.nodes.get_mut(i_8byte) {
+            node.state.focused = true;
+        }
+
+        let mut bridge = AccessKitBridge::new();
+        bridge.sync_tree(&tree, update);
+
+        // `Some("")` vs `None` distinction.
+        assert_eq!(bridge.author_id_for(node_id_for(i_empty)), Some(""));
+        assert_eq!(bridge.node_id_for_author(""), Some(node_id_for(i_empty)));
+        assert_eq!(bridge.author_id_for(node_id_for(i_none)), None);
+        assert_eq!(bridge.node_id_for_author("hpm.strata.row.drop"), None);
+
+        // Duplicate IDs: last-wins for `node_id_for_author` and `update_value_for_author`,
+        // while `author_id_for` still resolves both nodes.
+        assert_eq!(
+            bridge.author_id_for(node_id_for(i_dup_first)),
+            Some("hpm.strata.row.dup")
+        );
+        assert_eq!(
+            bridge.author_id_for(node_id_for(i_dup_last)),
+            Some("hpm.strata.row.dup")
+        );
+        assert_eq!(
+            bridge.node_id_for_author("hpm.strata.row.dup"),
+            Some(node_id_for(i_dup_last))
+        );
+        assert!(bridge.update_value_for_author("hpm.strata.row.dup", "$777".to_owned()));
+        assert_eq!(
+            bridge
+                .latest_update()
+                .and_then(|u| u.nodes.get(i_dup_last))
+                .and_then(|(_, n)| n.value()),
+            Some("$777")
+        );
+        assert_eq!(
+            bridge
+                .latest_update()
+                .and_then(|u| u.nodes.get(i_dup_first))
+                .and_then(|(_, n)| n.value()),
+            None
+        );
+
+        // Focus ignores `identifier: None` and reports `i_8byte`.
+        assert_eq!(bridge.focused_author_id(), Some("12345678"));
+
+        // Exact 8-byte, 16-byte, long, and UTF-8 author lookups.
+        assert_eq!(
+            bridge.node_id_for_author("12345678"),
+            Some(node_id_for(i_8byte))
+        );
+        assert_eq!(
+            bridge.node_id_for_author("1234567890123456"),
+            Some(node_id_for(i_16byte))
+        );
+        assert_eq!(
+            bridge.node_id_for_author(
+                "hpm.strata.row.very_long_canonical_identifier_spanning_multiple_eight_byte_chunks_0123456789"
+            ),
+            Some(node_id_for(i_long))
+        );
+        assert_eq!(
+            bridge.node_id_for_author("hpm.strata.row.café_λ"),
+            Some(node_id_for(i_utf8))
+        );
+
+        // Grow -> shrink -> empty -> re-populate reuse must leave zero stale entries.
+        let mut big = A11yTreeBuilder::new("s3", "linux-desktop", "Glacier", 1440.0, 900.0);
+        let r_big = big.root();
+        for i in 0..512_usize {
+            big.push(
+                r_big,
+                make_spec(&format!("hpm.strata.row.big_{i}"), i == 400),
+            );
+        }
+        let (big_tree, big_upd) = big.finish();
+        bridge.sync_tree(&big_tree, big_upd);
+        assert_eq!(bridge.node_id_for_author("12345678"), None);
+        assert_eq!(bridge.focused_author_id(), Some("hpm.strata.row.big_400"));
+        for i in 0..512_usize {
+            assert_eq!(
+                bridge.node_id_for_author(&format!("hpm.strata.row.big_{i}")),
+                Some(node_id_for(i + 1))
+            );
+        }
+
+        // Sync empty / all-None tree clears everything cleanly.
+        let empty_tree = super::A11yTree {
+            snapshot_id: "s4".to_owned(),
+            platform: "linux-desktop".to_owned(),
+            viewport_width: 1440.0,
+            viewport_height: 900.0,
+            nodes: Vec::new(),
+        };
+        let empty_upd = accesskit::TreeUpdate {
+            nodes: Vec::new(),
+            tree: None,
+            tree_id: accesskit::TreeId::ROOT,
+            focus: node_id_for(0),
+        };
+        bridge.sync_tree(&empty_tree, empty_upd);
+        assert_eq!(bridge.focused_author_id(), None);
+        assert_eq!(bridge.author_id_for(node_id_for(0)), None);
+        assert_eq!(bridge.node_id_for_author("hpm.strata.row.big_0"), None);
+        assert!(!bridge.update_value_for_author("hpm.strata.row.big_0", "x".to_owned()));
+
+        // Re-populate with a smaller tree after shrinking to empty.
+        let mut small = A11yTreeBuilder::new("s5", "linux-desktop", "Glacier", 1440.0, 900.0);
+        let r_small = small.root();
+        let idx_small = small.push(r_small, make_spec("hpm.strata.row.fresh", true));
+        let (small_tree, small_upd) = small.finish();
+        bridge.sync_tree(&small_tree, small_upd);
+        assert_eq!(
+            bridge.node_id_for_author("hpm.strata.row.fresh"),
+            Some(node_id_for(idx_small))
+        );
+        assert_eq!(bridge.focused_author_id(), Some("hpm.strata.row.fresh"));
+        assert_eq!(bridge.node_id_for_author("hpm.strata.row.big_400"), None);
     }
 }

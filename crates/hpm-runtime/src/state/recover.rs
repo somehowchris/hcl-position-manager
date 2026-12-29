@@ -11,24 +11,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy_primitives::{Address, B256};
 use hpm_domain::{Chain, EarmarkKey, PolicyId, RunId};
 use hpm_execution_ir::model::{
-    ApplyRun, BindingRecord, EarmarkState, Finality, PendingState, RunState, SpendDestination,
+    ApplyRun, BindingRecord, Finality, PendingState, RunState, SpendDestination,
 };
 use redb::{ReadableTable, Table as RedbTable};
 
 use super::codec::{
     ACTIVE_RUN_KEY_LEN, EARMARK_KEY_LEN, EarmarkRow, FinalEntry, ID_KEY_LEN, PendingRow,
     STORE_SCHEMA_VERSION, active_run_id_from_key, active_run_key, binding_key, binding_prefix,
-    check_version, decode, earmark_key, earmark_key_from_holder_index, final_key,
-    landed_pending_block_bounds, parse_landed_pending_key, pending_key, run_key,
+    chain_prefix, check_version, decode, earmark_key, final_key, landed_pending_block_bounds,
+    parse_landed_pending_key, pending_key, run_key,
 };
 use super::store::{
-    EarmarkTables, PendingMove, all_rows, chain_bindings, chain_earmarks, check_earmark,
-    decode_row, get_row, is_open, keyed_address, landed_at, normalized, pending_move, put,
-    release_held, run_holder, stored_version, sync_pending_indexes,
+    EarmarkTables, PendingMove, active_earmark_above_bounds, check_earmark, decode_row,
+    earmark_block_bounds, earmark_key_from_block_index, get_row, is_open, keyed_address, landed_at,
+    landed_pending_above_bounds, normalized, parse_active_earmark_block_key,
+    parse_landed_pending_by_block_key, parse_unsettled_binding_key, pending_move, put,
+    release_held, run_holder, stored_version, sync_pending_indexes, sync_unsettled_binding,
+    unsettled_binding_block_prefix,
 };
 use super::tables::{
-    BINDINGS, EARMARKS, IDX_ACTIVE_EARMARKS, IDX_ACTIVE_RUNS, IDX_INFLIGHT_PENDING,
-    IDX_LANDED_PENDING, META, PENDING, RUNS,
+    BINDINGS, EARMARKS, IDX_ACTIVE_EARMARK_BLOCKS, IDX_ACTIVE_RUNS, IDX_EARMARKS_BY_BLOCK,
+    IDX_INFLIGHT_PENDING, IDX_LANDED_PENDING, IDX_LANDED_PENDING_BY_BLOCK, IDX_UNSETTLED_BINDINGS,
+    META, PENDING, RUNS,
 };
 use super::{ConservationBreach, PendingStateKind, StateError, StateStore, StoreItem, Table};
 
@@ -57,35 +61,42 @@ impl StateStore {
                 |chain: Chain, number: u64| finals.get(&chain).is_none_or(|&safe| number > safe);
 
             let mut sources = Vec::new();
-            for binding in all_rows::<_, BindingRecord>(&txn.open_table(BINDINGS)?)? {
-                if let Finality::Settled { block, block_hash } = binding.finality
-                    && is_unsettled(binding.chain, block)
-                {
-                    sources.push((binding.chain, block_hash, block));
-                }
-            }
-            let landed_idx = txn.open_table(IDX_LANDED_PENDING)?;
-            for entry in landed_idx.iter()? {
+            let unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+            for entry in unsettled_bindings.iter()? {
                 let (idx_key, block) = entry?;
                 let block_number = block.value();
-                if let Some((chain, block_hash, _)) = parse_landed_pending_key(idx_key.value())
+                if let Some((chain, block_hash, _)) = parse_unsettled_binding_key(idx_key.value())
                     && is_unsettled(chain, block_number)
                 {
                     sources.push((chain, block_hash, block_number));
                 }
             }
-            let earmarks_table = txn.open_table(EARMARKS)?;
-            let active_earmarks = txn.open_table(IDX_ACTIVE_EARMARKS)?;
-            for entry in active_earmarks.iter()? {
-                let (idx_key, _) = entry?;
-                if let Some(ek) = earmark_key_from_holder_index(idx_key.value())
-                    && let Some(row) = get_row::<_, EarmarkRow>(&earmarks_table, &ek)?
-                {
-                    let earmark = row.record;
-                    if earmark.state != EarmarkState::Exhausted
-                        && is_unsettled(earmark.key.chain, earmark.block)
+
+            let landed_by_block = txn.open_table(IDX_LANDED_PENDING_BY_BLOCK)?;
+            let active_earmarks = txn.open_table(IDX_ACTIVE_EARMARK_BLOCKS)?;
+            for chain in Chain::ALL {
+                let Some(min_block) = finals
+                    .get(&chain)
+                    .map_or(Some(0), |&safe| safe.checked_add(1))
+                else {
+                    continue;
+                };
+                let (p_first, p_last) = landed_pending_above_bounds(chain, min_block);
+                for entry in landed_by_block.range(&p_first..=&p_last)? {
+                    let (idx_key, _) = entry?;
+                    if let Some((c, block_hash, block_number)) =
+                        parse_landed_pending_by_block_key(idx_key.value())
                     {
-                        sources.push((earmark.key.chain, earmark.block_hash, earmark.block));
+                        sources.push((c, block_hash, block_number));
+                    }
+                }
+                let (e_first, e_last) = active_earmark_above_bounds(chain, min_block);
+                for entry in active_earmarks.range(&e_first..=&e_last)? {
+                    let (idx_key, _) = entry?;
+                    if let Some((c, block_hash, block_number)) =
+                        parse_active_earmark_block_key(idx_key.value())
+                    {
+                        sources.push((c, block_hash, block_number));
                     }
                 }
             }
@@ -127,10 +138,15 @@ impl StateStore {
     /// [`StateError::ReorgUntracked`] for a record whose transaction hash, nonce and export the
     /// store never saw; storage, decoding and version failures. Nothing is written on error.
     pub fn drop_reorged(&self, chain: Chain, block_hash: B256) -> Result<(), StateError> {
+        if !self.block_has_reorg_work(chain, block_hash)? {
+            return Ok(());
+        }
+
         self.write(|txn| {
             let mut pending = txn.open_table(PENDING)?;
             let mut inflight_idx = txn.open_table(IDX_INFLIGHT_PENDING)?;
             let mut landed_idx = txn.open_table(IDX_LANDED_PENDING)?;
+            let mut landed_by_block = txn.open_table(IDX_LANDED_PENDING_BY_BLOCK)?;
             let (first, last) = landed_pending_block_bounds(chain, block_hash);
             let mut reorged = Vec::new();
             for entry in landed_idx.range(&first..=&last)? {
@@ -146,6 +162,7 @@ impl StateStore {
             let txs: BTreeSet<B256> = reorged.iter().filter_map(|row| row.trail.tx_hash).collect();
             let mut reorged_min_step: BTreeMap<RunId, u16> = BTreeMap::new();
             let mut bindings = txn.open_table(BINDINGS)?;
+            let mut unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
             for mut row in reorged {
                 let old_landed = landed_at(&row);
                 let state = rebroadcast(&row)?;
@@ -157,7 +174,7 @@ impl StateStore {
                     });
                 }
                 if let Some(destroyed) = row.destroyed.take() {
-                    restore_binding(&mut bindings, &destroyed)?;
+                    restore_binding(&mut bindings, &mut unsettled_bindings, &destroyed)?;
                 }
                 reorged_min_step
                     .entry(row.record.run)
@@ -171,15 +188,26 @@ impl StateStore {
                     &pending_key(&row.record.executable),
                     &row,
                 )?;
-                sync_pending_indexes(&mut inflight_idx, &mut landed_idx, old_landed, &row)?;
+                sync_pending_indexes(
+                    &mut inflight_idx,
+                    &mut landed_idx,
+                    &mut landed_by_block,
+                    old_landed,
+                    &row,
+                )?;
             }
             drop(pending);
             drop(landed_idx);
+            drop(landed_by_block);
 
             let mut earmarks = EarmarkTables::open(txn)?;
             let mut active_runs = txn.open_table(IDX_ACTIVE_RUNS)?;
             let open_runs = if reorged_min_step.is_empty() {
-                open_run_ids(&active_runs)?
+                if txs.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    open_run_ids(&active_runs)?
+                }
             } else {
                 let mut runs_with_inflight: BTreeSet<RunId> = BTreeSet::new();
                 for entry in inflight_idx.iter()? {
@@ -197,7 +225,7 @@ impl StateStore {
             drop(active_runs);
             drop(inflight_idx);
             drop_earmarks(&mut earmarks, chain, block_hash, &txs, &open_runs)?;
-            drop_bindings(&mut bindings, chain, block_hash)
+            drop_bindings(&mut bindings, &mut unsettled_bindings, chain, block_hash)
         })
     }
 
@@ -209,26 +237,104 @@ impl StateStore {
     ///
     /// Storage, decoding and version failures.
     pub fn mark_final(&self, chain: Chain, safe_block: u64) -> Result<(), StateError> {
+        if !self.mark_final_has_work(chain, safe_block)? {
+            return Ok(());
+        }
+
         self.write(|txn| {
             let mut meta = txn.open_table(META)?;
-            let known = final_entry(&meta, chain)?.map_or(0, |entry| entry.block);
-            let entry = FinalEntry {
-                schema_version: STORE_SCHEMA_VERSION,
-                block: known.max(safe_block),
-            };
-            put(&mut meta, Table::Meta, final_key(chain).as_str(), &entry)?;
+            let existing = final_entry(&meta, chain)?;
+            let known = existing.map_or(0, |entry| entry.block);
+            if existing.is_none() || safe_block > known {
+                let entry = FinalEntry {
+                    schema_version: STORE_SCHEMA_VERSION,
+                    block: known.max(safe_block),
+                };
+                put(&mut meta, Table::Meta, final_key(chain).as_str(), &entry)?;
+            }
             let mut bindings = txn.open_table(BINDINGS)?;
-            let settled = chain_bindings(&bindings, chain)?
-                .into_iter()
-                .filter(|binding| {
-                    matches!(binding.finality, Finality::Settled { block, .. } if block <= safe_block)
-                });
-            for mut binding in settled {
-                binding.finality = Finality::Final;
-                let key = binding_key(binding.chain, binding.holder, &binding.address);
-                put(&mut bindings, Table::Bindings, key.as_slice(), &binding)?;
+            let mut unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+            let prefix = chain_prefix(chain);
+            let mut to_finalize: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for entry in unsettled_bindings.range(prefix.as_slice()..)? {
+                let (idx_key, block) = entry?;
+                if !idx_key.value().starts_with(&prefix) {
+                    break;
+                }
+                if block.value() <= safe_block
+                    && let Some((_, _, primary_key)) = parse_unsettled_binding_key(idx_key.value())
+                {
+                    to_finalize.push((idx_key.value().to_vec(), primary_key.to_vec()));
+                }
+            }
+            for (idx_key, primary_key) in to_finalize {
+                if let Some(mut binding) =
+                    get_row::<_, BindingRecord>(&bindings, primary_key.as_slice())?
+                    && matches!(binding.finality, Finality::Settled { block, .. } if block <= safe_block)
+                {
+                    binding.finality = Finality::Final;
+                    put(&mut bindings, Table::Bindings, primary_key.as_slice(), &binding)?;
+                }
+                unsettled_bindings.remove(idx_key.as_slice())?;
             }
             Ok(())
+        })
+    }
+
+    /// Cheap read-only precheck mirroring [`Self::block_has_reorg_work`]: skips opening a durable
+    /// `redb` write transaction (and synchronous `fsync`) when `final:<chain>` is already at or
+    /// above `safe_block` and zero unsettled bindings on `chain` settle at or below `safe_block`.
+    fn mark_final_has_work(&self, chain: Chain, safe_block: u64) -> Result<bool, StateError> {
+        self.read(|txn| {
+            let meta = txn.open_table(META)?;
+            let Some(existing) = final_entry(&meta, chain)? else {
+                return Ok(true);
+            };
+            if safe_block > existing.block {
+                return Ok(true);
+            }
+            let unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+            let prefix = chain_prefix(chain);
+            for entry in unsettled_bindings.range(prefix.as_slice()..)? {
+                let (idx_key, block) = entry?;
+                if !idx_key.value().starts_with(&prefix) {
+                    break;
+                }
+                if block.value() <= safe_block
+                    && parse_unsettled_binding_key(idx_key.value()).is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    fn block_has_reorg_work(&self, chain: Chain, block_hash: B256) -> Result<bool, StateError> {
+        self.read(|txn| {
+            let landed_idx = txn.open_table(IDX_LANDED_PENDING)?;
+            let (p_first, p_last) = landed_pending_block_bounds(chain, block_hash);
+            if landed_idx.range(&p_first..=&p_last)?.next().is_some() {
+                return Ok(true);
+            }
+            let earmarks_by_block = txn.open_table(IDX_EARMARKS_BY_BLOCK)?;
+            let (e_first, e_last) = earmark_block_bounds(chain, block_hash);
+            if earmarks_by_block
+                .range(&e_first..=&e_last)?
+                .next()
+                .is_some()
+            {
+                return Ok(true);
+            }
+            let unsettled_bindings = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+            let b_prefix = unsettled_binding_block_prefix(chain, block_hash);
+            if let Some(entry) = unsettled_bindings.range(b_prefix.as_slice()..)?.next() {
+                let (idx_key, _) = entry?;
+                if idx_key.value().starts_with(&b_prefix) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 
@@ -306,11 +412,19 @@ const fn rebroadcast(row: &PendingRow) -> Result<PendingState, StateError> {
 /// Writes back a binding a reorged destroy removed, unless the position is bound again.
 fn restore_binding(
     bindings: &mut RedbTable<'_, &'static [u8], &'static [u8]>,
+    unsettled_bindings: &mut RedbTable<'_, &'static [u8], u64>,
     destroyed: &BindingRecord,
 ) -> Result<(), StateError> {
     let key = binding_key(destroyed.chain, destroyed.holder, &destroyed.address);
     if get_row::<_, BindingRecord>(&*bindings, key.as_slice())?.is_none() {
         put(bindings, Table::Bindings, key.as_slice(), destroyed)?;
+        sync_unsettled_binding(
+            unsettled_bindings,
+            destroyed.chain,
+            key.as_slice(),
+            None,
+            Some(destroyed.finality),
+        )?;
     }
     Ok(())
 }
@@ -436,21 +550,48 @@ fn drop_earmarks(
     txs: &BTreeSet<B256>,
     open_runs: &BTreeSet<RunId>,
 ) -> Result<(), StateError> {
-    for mut row in chain_earmarks(&earmarks.primary, chain)? {
-        if row.record.block_hash == block_hash {
+    let (e_first, e_last) = earmark_block_bounds(chain, block_hash);
+    let mut created_keys: Vec<[u8; EARMARK_KEY_LEN]> = Vec::new();
+    for entry in earmarks.by_block.range(&e_first..=&e_last)? {
+        let (idx_key, _) = entry?;
+        if let Some(ek) = earmark_key_from_block_index(idx_key.value()) {
+            created_keys.push(ek);
+        }
+    }
+    for ek in created_keys {
+        if let Some(row) = get_row::<_, EarmarkRow>(&earmarks.primary, &ek)?
+            && row.record.block_hash == block_hash
+        {
             earmarks.remove_row(&row)?;
-            continue;
         }
-        if txs.is_empty() {
-            continue;
+    }
+
+    if txs.is_empty() {
+        return Ok(());
+    }
+
+    let mut spent_keys: BTreeSet<[u8; EARMARK_KEY_LEN]> = BTreeSet::new();
+    for &tx_hash in txs {
+        let (tx_first, tx_last) = earmark_block_bounds(chain, tx_hash);
+        for entry in earmarks.by_spend_tx.range(&tx_first..=&tx_last)? {
+            let (idx_key, _) = entry?;
+            if let Some(ek) = earmark_key_from_block_index(idx_key.value()) {
+                spent_keys.insert(ek);
+            }
         }
+    }
+
+    for ek in spent_keys {
+        let Some(mut row) = get_row::<_, EarmarkRow>(&earmarks.primary, &ek)? else {
+            continue;
+        };
         let prev_reserved = row.record.reserved.map(|(by, _)| by);
         let mut removed_by_run: BTreeMap<RunId, u128> = BTreeMap::new();
-        let mut removed_any = false;
+        let mut removed_txs: BTreeSet<B256> = BTreeSet::new();
         let mut kept = Vec::with_capacity(row.record.spent.len());
         for spend in row.record.spent.drain(..) {
             if txs.contains(&spend.tx_hash) {
-                removed_any = true;
+                removed_txs.insert(spend.tx_hash);
                 let entry = removed_by_run.entry(spend.run).or_default();
                 *entry = entry
                     .checked_add(spend.amount)
@@ -463,7 +604,7 @@ fn drop_earmarks(
             }
         }
         row.record.spent = kept;
-        if removed_any {
+        if !removed_txs.is_empty() {
             for (spend_run, amt) in removed_by_run {
                 if amt == 0 || !open_runs.contains(&spend_run) {
                     continue;
@@ -482,6 +623,7 @@ fn drop_earmarks(
                     Some(_) => {}
                 }
             }
+            earmarks.remove_spend_txs(chain, &row.record.key, &removed_txs)?;
             row.record = normalized(row.record)?;
             earmarks.put_row(&row, prev_reserved)?;
         }
@@ -492,16 +634,24 @@ fn drop_earmarks(
 /// Removes the bindings settled or imported in block `block_hash` of `chain`.
 fn drop_bindings(
     bindings: &mut RedbTable<'_, &'static [u8], &'static [u8]>,
+    unsettled_bindings: &mut RedbTable<'_, &'static [u8], u64>,
     chain: Chain,
     block_hash: B256,
 ) -> Result<(), StateError> {
-    let reorged = chain_bindings(&*bindings, chain)?
-        .into_iter()
-        .filter(|binding| {
-            matches!(binding.finality, Finality::Settled { block_hash: settled, .. } if settled == block_hash)
-        });
-    for binding in reorged {
-        bindings.remove(binding_key(binding.chain, binding.holder, &binding.address).as_slice())?;
+    let prefix = unsettled_binding_block_prefix(chain, block_hash);
+    let mut to_remove: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for entry in unsettled_bindings.range(prefix.as_slice()..)? {
+        let (idx_key, _) = entry?;
+        if !idx_key.value().starts_with(&prefix) {
+            break;
+        }
+        if let Some((_, _, primary_key)) = parse_unsettled_binding_key(idx_key.value()) {
+            to_remove.push((idx_key.value().to_vec(), primary_key.to_vec()));
+        }
+    }
+    for (idx_key, primary_key) in to_remove {
+        bindings.remove(primary_key.as_slice())?;
+        unsettled_bindings.remove(idx_key.as_slice())?;
     }
     Ok(())
 }
@@ -658,5 +808,159 @@ impl Families {
             }),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod mark_final_tests {
+    use alloy_primitives::{Address, B256, Keccak256};
+    use hpm_domain::{Chain, ResourceAddress, ResourceTypeRef};
+    use hpm_execution_ir::model::{
+        BindingIdentity, BindingOrigin, BindingRecord, Finality, Management, RECORD_SCHEMA_VERSION,
+    };
+    use redb::ReadableTable;
+
+    use super::super::codec::final_key;
+    use super::super::tables::{BINDINGS, IDX_UNSETTLED_BINDINGS, META};
+    use super::{StateError, StateStore, final_entry};
+
+    fn test_binding(name: &str, finality: Finality) -> BindingRecord {
+        BindingRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            workspace: "suite".to_owned(),
+            address: ResourceAddress::new(name, None).expect("valid resource address"),
+            type_ref: ResourceTypeRef {
+                module_source: "protocols/weth/provider.hcl".to_owned(),
+                module_sha256: B256::repeat_byte(0xaa),
+                resource: "wrap".to_owned(),
+            },
+            chain: Chain::Base,
+            holder: Address::repeat_byte(0x11),
+            identity: BindingIdentity::Derived {
+                key_digest: B256::repeat_byte(0x44),
+            },
+            management: Management::Managed,
+            origin: BindingOrigin::Imported { block: 100 },
+            basis: None,
+            last_intent: None,
+            finality,
+            updated_at_block: 100,
+            operators: None,
+        }
+    }
+
+    fn store_digest(store: &StateStore) -> B256 {
+        store
+            .read(|txn| {
+                let mut hasher = Keccak256::new();
+                let meta = txn.open_table(META)?;
+                for entry in meta.iter()? {
+                    let (k, v) = entry?;
+                    hasher.update(b"M");
+                    hasher.update(k.value().as_bytes());
+                    hasher.update(v.value());
+                }
+                let bindings = txn.open_table(BINDINGS)?;
+                for entry in bindings.iter()? {
+                    let (k, v) = entry?;
+                    hasher.update(b"B");
+                    hasher.update(k.value());
+                    hasher.update(v.value());
+                }
+                let unsettled = txn.open_table(IDX_UNSETTLED_BINDINGS)?;
+                for entry in unsettled.iter()? {
+                    let (k, v) = entry?;
+                    hasher.update(b"U");
+                    hasher.update(k.value());
+                    hasher.update(v.value().to_be_bytes());
+                }
+                Ok(hasher.finalize())
+            })
+            .expect("digest read")
+    }
+
+    #[test]
+    fn mark_final_noop_fast_path_preserves_initial_zero_late_bindings_and_corrupt_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::open(&dir.path().join("state.redb")).expect("open store");
+
+        // 1. Absent META["final:base"] with safe_block == 0 MUST still write the initial entry.
+        assert!(store.mark_final_has_work(Chain::Base, 0).expect("precheck"));
+        store.mark_final(Chain::Base, 0).expect("initial mark 0");
+        assert!(
+            !store.mark_final_has_work(Chain::Base, 0).expect("noop"),
+            "second mark_final(0) must hit read-only fast path"
+        );
+        let d0 = store_digest(&store);
+        store.mark_final(Chain::Base, 0).expect("repeat mark 0");
+        assert_eq!(store_digest(&store), d0);
+
+        // 2. Advance safe_block to 100 with an unsettled binding at block 150 (above safe_block).
+        let above = test_binding(
+            "above",
+            Finality::Settled {
+                block: 150,
+                block_hash: B256::repeat_byte(0x01),
+            },
+        );
+        store.import_binding(&above).expect("import above");
+        assert!(
+            store
+                .mark_final_has_work(Chain::Base, 100)
+                .expect("advance check")
+        );
+        store.mark_final(Chain::Base, 100).expect("mark 100");
+        assert!(
+            !store.mark_final_has_work(Chain::Base, 100).expect("eq"),
+            "equal safe_block with only above-safe unsettled binding must skip write"
+        );
+        assert!(
+            !store.mark_final_has_work(Chain::Base, 50).expect("lower"),
+            "lower safe_block must skip write"
+        );
+        let d100 = store_digest(&store);
+        store.mark_final(Chain::Base, 100).expect("noop 100");
+        store.mark_final(Chain::Base, 50).expect("noop 50");
+        assert_eq!(store_digest(&store), d100);
+
+        // 3. Late-imported unsettled binding at block 80 <= known safe_block 100 MUST still finalize!
+        let late = test_binding(
+            "late",
+            Finality::Settled {
+                block: 80,
+                block_hash: B256::repeat_byte(0x02),
+            },
+        );
+        store.import_binding(&late).expect("import late");
+        assert!(
+            store
+                .mark_final_has_work(Chain::Base, 100)
+                .expect("late binding needs work")
+        );
+        store.mark_final(Chain::Base, 100).expect("finalize late");
+        assert!(
+            !store
+                .mark_final_has_work(Chain::Base, 100)
+                .expect("post-late noop")
+        );
+        let recorded = store
+            .read(|txn| final_entry(&txn.open_table(META)?, Chain::Base))
+            .expect("read final entry")
+            .expect("final entry present");
+        assert_eq!(recorded.block, 100);
+        store.verify_invariants().expect("invariants hold");
+
+        // 4. Corrupt META entry propagates error identically through mark_final_has_work.
+        store
+            .write(|txn| {
+                let mut meta = txn.open_table(META)?;
+                meta.insert(final_key(Chain::Base).as_str(), b"{bad json".as_slice())?;
+                Ok(())
+            })
+            .expect("inject corrupt meta");
+        assert!(matches!(
+            store.mark_final(Chain::Base, 100),
+            Err(StateError::Corrupt { .. })
+        ));
     }
 }

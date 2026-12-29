@@ -411,15 +411,200 @@ impl fmt::Display for AbiId {
     }
 }
 
-type Eip55ParseCacheSlot = Option<([u8; 42], Address)>;
-type Eip55ParseCacheTable = [Eip55ParseCacheSlot; 128];
+const EIP55_CACHE_SETS: usize = 1_024;
+const EIP55_CACHE_SET_MASK: usize = EIP55_CACHE_SETS - 1;
+const EIP55_CACHE_WAYS: usize = 8;
+const EIP55_CACHE_WAY_MASK: u8 = 7;
+const EIP55_ENTRY_CAP: usize = 4_096;
+const EIP55_ENTRY_MASK: usize = EIP55_ENTRY_CAP - 1;
+
+#[derive(Clone, Copy)]
+struct Eip55Entry {
+    addr: Address,
+    ascii: [u8; 42],
+    occupied: bool,
+}
+
+impl Eip55Entry {
+    const EMPTY: Self = Self {
+        addr: Address::ZERO,
+        ascii: [0u8; 42],
+        occupied: false,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct Eip55IndexSet {
+    tags: [u8; EIP55_CACHE_WAYS],
+    slots: [u16; EIP55_CACHE_WAYS],
+    cursor: u8,
+}
+
+impl Eip55IndexSet {
+    const EMPTY: Self = Self {
+        tags: [0u8; EIP55_CACHE_WAYS],
+        slots: [0u16; EIP55_CACHE_WAYS],
+        cursor: 0,
+    };
+
+    #[inline]
+    fn insert(&mut self, tag: u8, slot: u16) {
+        for (way_tag, way_slot) in self.tags.iter_mut().zip(self.slots.iter_mut()) {
+            if *way_tag == 0 || *way_slot == slot {
+                *way_tag = tag;
+                *way_slot = slot;
+                return;
+            }
+        }
+        let victim = usize::from(self.cursor & EIP55_CACHE_WAY_MASK);
+        if let (Some(way_tag), Some(way_slot)) =
+            (self.tags.get_mut(victim), self.slots.get_mut(victim))
+        {
+            *way_tag = tag;
+            *way_slot = slot;
+        }
+        self.cursor = self.cursor.wrapping_add(1) & EIP55_CACHE_WAY_MASK;
+    }
+}
+
+/// Lazily heap-allocated bidirectional 4,096-entry (1,024×8-way) EIP-55 cache shared across
+/// formatting (`Address -> [u8; 42]`) and strict parsing (`[u8; 42] -> Address`).
+///
+/// Both directions cross-populate the same 4,096-slot entry ring so serializing an address warms
+/// subsequent deserialization (and vice versa), while threads that never format or parse EIP-55
+/// addresses allocate zero heap memory.
+struct Eip55BiCache {
+    entries: Vec<Eip55Entry>,
+    fmt_sets: Vec<Eip55IndexSet>,
+    parse_sets: Vec<Eip55IndexSet>,
+    ring_cursor: usize,
+}
+
+impl Eip55BiCache {
+    fn new() -> Self {
+        Self {
+            entries: vec![Eip55Entry::EMPTY; EIP55_ENTRY_CAP],
+            fmt_sets: vec![Eip55IndexSet::EMPTY; EIP55_CACHE_SETS],
+            parse_sets: vec![Eip55IndexSet::EMPTY; EIP55_CACHE_SETS],
+            ring_cursor: 0,
+        }
+    }
+
+    #[inline]
+    fn lookup_fmt(&self, addr: Address, set_idx: usize, tag: u8) -> Option<[u8; 42]> {
+        let set = self.fmt_sets.get(set_idx)?;
+        for (&way_tag, &slot) in set.tags.iter().zip(set.slots.iter()) {
+            if way_tag == tag
+                && let Some(entry) = self.entries.get(usize::from(slot))
+                && entry.occupied
+                && entry.addr == addr
+            {
+                return Some(entry.ascii);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup_parse(&self, raw: &[u8; 42], set_idx: usize, tag: u8) -> Option<Address> {
+        let set = self.parse_sets.get(set_idx)?;
+        for (&way_tag, &slot) in set.tags.iter().zip(set.slots.iter()) {
+            if way_tag == tag
+                && let Some(entry) = self.entries.get(usize::from(slot))
+                && entry.occupied
+                && entry.ascii == *raw
+            {
+                return Some(entry.addr);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn find_existing_slot(&self, addr: Address, fmt_set: usize, fmt_tag: u8) -> Option<u16> {
+        let set = self.fmt_sets.get(fmt_set)?;
+        for (&way_tag, &slot) in set.tags.iter().zip(set.slots.iter()) {
+            if way_tag == fmt_tag
+                && let Some(entry) = self.entries.get(usize::from(slot))
+                && entry.occupied
+                && entry.addr == addr
+            {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert_pair(&mut self, addr: Address, ascii: [u8; 42]) {
+        let (fmt_set, fmt_tag) = eip55_addr_hash(addr);
+        let (parse_set, parse_tag) = eip55_ascii_hash(&ascii);
+        let slot_u16 = if let Some(existing) = self.find_existing_slot(addr, fmt_set, fmt_tag) {
+            existing
+        } else {
+            let slot_idx = self.ring_cursor;
+            self.ring_cursor = slot_idx.wrapping_add(1) & EIP55_ENTRY_MASK;
+            if let Some(cell) = self.entries.get_mut(slot_idx) {
+                *cell = Eip55Entry {
+                    addr,
+                    ascii,
+                    occupied: true,
+                };
+            }
+            u16::try_from(slot_idx).unwrap_or(0)
+        };
+        if let Some(set) = self.fmt_sets.get_mut(fmt_set) {
+            set.insert(fmt_tag, slot_u16);
+        }
+        if let Some(set) = self.parse_sets.get_mut(parse_set) {
+            set.insert(parse_tag, slot_u16);
+        }
+    }
+}
 
 thread_local! {
-    static EIP55_PARSE_CACHE: RefCell<Eip55ParseCacheTable> = const { RefCell::new([None; 128]) };
+    static EIP55_BI_CACHE: RefCell<Option<Eip55BiCache>> = const { RefCell::new(None) };
 }
 
 #[inline]
-fn eip55_parse_cache_bucket(raw: &[u8; 42]) -> usize {
+fn eip55_addr_hash(addr: Address) -> (usize, u8) {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+    ] = addr.0.0;
+    let lo = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    let mid = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
+    let hi = u64::from(u32::from_le_bytes([b16, b17, b18, b19]));
+    let mut h = lo ^ mid.rotate_left(21) ^ hi.rotate_left(42);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let set_idx =
+        usize::try_from(h & u64::try_from(EIP55_CACHE_SET_MASK).unwrap_or(0)).unwrap_or(0);
+    let tag = u8::try_from((h >> 16) & 0xff).unwrap_or(0) | 1;
+    (set_idx, tag)
+}
+
+#[inline]
+fn eip55_ascii_hash(raw: &[u8; 42]) -> (usize, u8) {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut h: u64 = 0;
     let (chunks, _) = raw.get(2..42).unwrap_or(&[]).as_chunks::<8>();
@@ -428,54 +613,47 @@ fn eip55_parse_cache_bucket(raw: &[u8; 42]) -> usize {
     }
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    usize::try_from((h >> 59) & 31).unwrap_or(0)
+    h ^= h >> 33;
+    let set_idx =
+        usize::try_from(h & u64::try_from(EIP55_CACHE_SET_MASK).unwrap_or(0)).unwrap_or(0);
+    let tag = u8::try_from((h >> 16) & 0xff).unwrap_or(0) | 1;
+    (set_idx, tag)
 }
 
 /// Strictly parses an EIP-55 checksummed EVM address (`0x` + 40 hex chars).
 ///
 /// Rejects missing `0x`, wrong lengths, non-hex digits, and invalid EIP-55 casing (e.g., all-lower
 /// or all-upper addresses whose checksum differs). Validated addresses are memoized in a bounded
-/// 128-slot (32×4-way set-associative) thread-local cache keyed on the exact 42-byte ASCII input;
-/// errors are never cached.
+/// 4,096-entry (1,024×8-way set-associative) thread-local cache keyed on the exact 42-byte ASCII
+/// input and cross-populated with EIP-55 formatting; errors are never cached.
 ///
 /// # Errors
 ///
 /// Returns [`DomainError::InvalidAddress`] if `raw` is not a strictly valid EIP-55 address.
 pub fn parse_eip55_address(raw: &str) -> Result<Address, DomainError> {
-    if raw.len() != 42 || !raw.starts_with("0x") {
-        return Err(DomainError::InvalidAddress(raw.to_owned()));
-    }
     let Ok(raw_bytes) = <[u8; 42]>::try_from(raw.as_bytes()) else {
         return Err(DomainError::InvalidAddress(raw.to_owned()));
     };
-    let base = eip55_parse_cache_bucket(&raw_bytes).wrapping_mul(4);
-    let end = base.wrapping_add(4);
+    if !matches!(raw_bytes, [b'0', b'x', ..]) {
+        return Err(DomainError::InvalidAddress(raw.to_owned()));
+    }
+    let (set_idx, tag) = eip55_ascii_hash(&raw_bytes);
 
-    if let Ok(Some(cached)) = EIP55_PARSE_CACHE.try_with(|cache| {
-        cache.try_borrow().ok().and_then(|entries| {
-            let bucket = entries.get(base..end)?;
-            for entry in bucket.iter().flatten() {
-                if entry.0 == raw_bytes {
-                    return Some(entry.1);
-                }
-            }
-            None
-        })
+    if let Ok(Some(cached)) = EIP55_BI_CACHE.try_with(|cache| {
+        cache
+            .try_borrow()
+            .ok()
+            .and_then(|opt| opt.as_ref()?.lookup_parse(&raw_bytes, set_idx, tag))
     }) {
         return Ok(cached);
     }
 
     let addr = Address::parse_checksummed(raw, None)
         .map_err(|_| DomainError::InvalidAddress(raw.to_owned()))?;
-    let _ = EIP55_PARSE_CACHE.try_with(|cache| {
-        if let Ok(mut entries) = cache.try_borrow_mut()
-            && let Some(bucket) = entries.get_mut(base..end)
-        {
-            // Shift bucket right by 1 (MRU at index 0, LRU evicted from index 3).
-            bucket.rotate_right(1);
-            if let Some(first) = bucket.first_mut() {
-                *first = Some((raw_bytes, addr));
-            }
+    let _ = EIP55_BI_CACHE.try_with(|cache| {
+        if let Ok(mut opt) = cache.try_borrow_mut() {
+            opt.get_or_insert_with(Eip55BiCache::new)
+                .insert_pair(addr, raw_bytes);
         }
     });
     Ok(addr)
@@ -536,16 +714,13 @@ impl AssetId {
         let Some((chain_part, rest)) = raw.split_once(':') else {
             return Err(DomainError::InvalidAssetId(raw.to_owned()));
         };
-        if chain_part.is_empty()
-            || (chain_part.len() > 1 && chain_part.starts_with('0'))
-            || !chain_part.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(DomainError::InvalidAssetId(raw.to_owned()));
-        }
-        let chain_num = chain_part
-            .parse::<u64>()
-            .map_err(|_| DomainError::InvalidAssetId(raw.to_owned()))?;
-        let chain = Chain::from_chain_id(chain_num)?;
+        let chain = match chain_part {
+            "1" => Chain::EthereumMainnet,
+            "10" => Chain::Optimism,
+            "8453" => Chain::Base,
+            "42161" => Chain::ArbitrumOne,
+            _ => parse_chain_slow(raw, chain_part)?,
+        };
 
         if rest == "native" {
             return Ok(Self::native(chain));
@@ -555,82 +730,54 @@ impl AssetId {
     }
 }
 
-type Eip55CacheSlot = Option<(Address, [u8; 42])>;
-type Eip55CacheTable = [Eip55CacheSlot; 64];
-
-thread_local! {
-    static EIP55_CACHE: RefCell<Eip55CacheTable> = const { RefCell::new([None; 64]) };
+#[cold]
+#[inline(never)]
+fn parse_chain_slow(raw: &str, chain_part: &str) -> Result<Chain, DomainError> {
+    if chain_part.is_empty()
+        || (chain_part.len() > 1 && chain_part.starts_with('0'))
+        || !chain_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(DomainError::InvalidAssetId(raw.to_owned()));
+    }
+    let chain_num = chain_part
+        .parse::<u64>()
+        .map_err(|_| DomainError::InvalidAssetId(raw.to_owned()))?;
+    Chain::from_chain_id(chain_num)
 }
 
-/// Formats `addr` as EIP-55 checksummed ASCII (`0x` + 40 hex chars) using a 64-slot
-/// thread-local direct-mapped cache with zero heap allocation.
+/// Formats `addr` as EIP-55 checksummed ASCII (`0x` + 40 hex chars) using the shared 4,096-entry
+/// (1,024×8-way) thread-local cache with zero heap allocation on hits.
 #[inline]
 fn format_address_eip55_cached(addr: Address) -> [u8; 42] {
-    let [
-        b0,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        b10,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        b19,
-    ] = addr.0.0;
-    let slot_idx = usize::from(b0 ^ b10 ^ b19) & 63;
+    let (set_idx, tag) = eip55_addr_hash(addr);
+    if let Ok(Some(cached)) = EIP55_BI_CACHE.try_with(|cache| {
+        cache
+            .try_borrow()
+            .ok()
+            .and_then(|opt| opt.as_ref()?.lookup_fmt(addr, set_idx, tag))
+    }) {
+        return cached;
+    }
 
-    EIP55_CACHE.with(|cache| {
-        if let Ok(mut entries) = cache.try_borrow_mut() {
-            if let Some(Some((cached_addr, formatted))) = entries.get(slot_idx)
-                && *cached_addr == addr
-            {
-                return *formatted;
-            }
-            let mut buf = [0u8; 42];
-            let _ = addr.to_checksum_raw(&mut buf, None);
-            if let Some(slot) = entries.get_mut(slot_idx) {
-                *slot = Some((addr, buf));
-            }
-            return buf;
+    let mut buf = [0u8; 42];
+    let _ = addr.to_checksum_raw(&mut buf, None);
+    let _ = EIP55_BI_CACHE.try_with(|cache| {
+        if let Ok(mut opt) = cache.try_borrow_mut() {
+            opt.get_or_insert_with(Eip55BiCache::new)
+                .insert_pair(addr, buf);
         }
-        let mut buf = [0u8; 42];
-        let _ = addr.to_checksum_raw(&mut buf, None);
-        buf
-    })
+    });
+    buf
 }
 
-/// Writes decimal ASCII digits of `n` into the start of `buf`, returning bytes written (`1..=20`).
 #[inline]
-fn write_u64_decimal(buf: &mut [u8; 64], mut n: u64) -> usize {
-    let mut tmp = [0u8; 20];
-    let mut start = tmp.len();
-    loop {
-        start = start.wrapping_sub(1);
-        let digit = u8::try_from(n.checked_rem(10).unwrap_or(0)).unwrap_or(0);
-        if let Some(slot) = tmp.get_mut(start) {
-            *slot = b'0'.wrapping_add(digit);
-        }
-        n = n.checked_div(10).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
+const fn chain_id_ascii(chain: Chain) -> &'static [u8] {
+    match chain {
+        Chain::EthereumMainnet => b"1",
+        Chain::Optimism => b"10",
+        Chain::Base => b"8453",
+        Chain::ArbitrumOne => b"42161",
     }
-    let len = tmp.len().wrapping_sub(start);
-    if let (Some(src), Some(dst)) = (tmp.get(start..), buf.get_mut(..len)) {
-        dst.copy_from_slice(src);
-    }
-    len
 }
 
 /// Formats `asset` into a stack `[u8; 64]` buffer (`<decimal_chain_id>:native` or
@@ -638,7 +785,11 @@ fn write_u64_decimal(buf: &mut [u8; 64], mut n: u64) -> usize {
 #[inline]
 pub(crate) fn format_asset_id_bytes(asset: AssetId) -> ([u8; 64], usize) {
     let mut buf = [0u8; 64];
-    let mut pos = write_u64_decimal(&mut buf, asset.chain.chain_id().0);
+    let chain_bytes = chain_id_ascii(asset.chain);
+    let mut pos = chain_bytes.len();
+    if let Some(dst) = buf.get_mut(..pos) {
+        dst.copy_from_slice(chain_bytes);
+    }
     if let Some(slot) = buf.get_mut(pos) {
         *slot = b':';
         pos = pos.wrapping_add(1);
@@ -1466,8 +1617,21 @@ impl Serialize for ProtocolId {
 
 impl<'de> Deserialize<'de> for ProtocolId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::from_tag(&raw).map_err(de::Error::custom)
+        struct ProtocolIdVisitor;
+
+        impl de::Visitor<'_> for ProtocolIdVisitor {
+            type Value = ProtocolId;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a canonical ProtocolId tag string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                ProtocolId::from_tag(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(ProtocolIdVisitor)
     }
 }
 
@@ -2350,19 +2514,29 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises 4,096-entry ring wraparound, 9-way collisions in both indices, and invalid checksum rejection"
+    )]
     fn asset_id_parse_eip55_cache_eviction_and_fail_closed_invalid_checksums() {
         use alloy_primitives::Address;
 
-        use super::{AssetId, AssetKind, eip55_parse_cache_bucket, parse_eip55_address};
+        use super::{
+            AssetId, AssetKind, EIP55_ENTRY_CAP, eip55_addr_hash, eip55_ascii_hash,
+            format_address_eip55_cached, parse_eip55_address,
+        };
         use crate::Chain;
 
-        // 1. Cache hit, miss, and full wrap-around eviction across 300 distinct addresses (> 2x 128 slots).
-        let mut valid_samples: Vec<(Address, String, String)> = Vec::with_capacity(300);
-        for i in 0_u16..300 {
+        // 1. Cache hit, miss, cross-population, and full ring wrap-around eviction across
+        //    > EIP55_ENTRY_CAP (4,500 > 4,096) distinct addresses.
+        let sample_count = EIP55_ENTRY_CAP.saturating_add(404);
+        let mut valid_samples: Vec<(Address, String, String)> = Vec::with_capacity(sample_count);
+        for i in 0..sample_count {
             let mut raw = [0_u8; 20];
-            let hi = u8::try_from(i >> 8).unwrap_or(0);
+            let hi = u8::try_from((i >> 8) & 0xff).unwrap_or(0);
             let lo = u8::try_from(i & 0xff).unwrap_or(0);
             raw[0] = lo.wrapping_mul(37).wrapping_add(11);
+            raw[5] = hi.wrapping_mul(53).wrapping_add(3);
             raw[10] = lo.wrapping_mul(73).wrapping_add(5);
             raw[18] = hi;
             raw[19] = lo;
@@ -2372,42 +2546,81 @@ mod tests {
             valid_samples.push((addr, checksum, asset_str));
         }
 
-        // Pass 1 (populates + evicts slots) and Pass 2 (exercises re-population + cache hits).
+        // Pass 1 (populates + wraps ring beyond 4,096) and Pass 2 (re-population + hits +
+        // bidirectional format/parse parity).
         for _pass in 0_u8..2 {
             for (addr, checksum, asset_str) in &valid_samples {
-                let expected = Address::parse_checksummed(checksum, None).unwrap();
-                assert_eq!(expected, *addr);
-                assert_eq!(parse_eip55_address(checksum).unwrap(), expected);
-                assert_eq!(parse_eip55_address(checksum).unwrap(), expected);
+                assert_eq!(parse_eip55_address(checksum).unwrap(), *addr);
+                assert_eq!(
+                    format_address_eip55_cached(*addr).as_slice(),
+                    checksum.as_bytes()
+                );
                 assert_eq!(
                     AssetId::parse(asset_str).unwrap(),
-                    AssetId::erc20(Chain::Base, expected)
+                    AssetId::erc20(Chain::Base, *addr)
                 );
+                assert_eq!(AssetId::erc20(Chain::Base, *addr).to_string(), *asset_str);
             }
         }
 
-        // 2. Explicit same-bucket 5-way collision in the 32x4-way cache must evict cleanly and never alias.
+        // 2. Explicit same-bucket >=9-way collision in BOTH parse_sets and fmt_sets (1,024x8-way)
+        //    must evict cleanly and never alias.
         let (addr_a, checksum_a, _) = valid_samples.first().expect("non-empty sample list");
-        let bucket_a =
-            eip55_parse_cache_bucket(<&[u8; 42]>::try_from(checksum_a.as_bytes()).unwrap());
-        let same_bucket: Vec<&(Address, String, String)> = valid_samples
-            .iter()
-            .skip(1)
-            .filter(|(_, cs, _)| {
-                eip55_parse_cache_bucket(<&[u8; 42]>::try_from(cs.as_bytes()).unwrap()) == bucket_a
-            })
-            .take(5)
-            .collect();
+        let (parse_bucket_a, _) =
+            eip55_ascii_hash(<&[u8; 42]>::try_from(checksum_a.as_bytes()).unwrap());
+        let (fmt_bucket_a, _) = eip55_addr_hash(*addr_a);
+        let mut same_parse_bucket = Vec::new();
+        let mut same_fmt_bucket = Vec::new();
+        for i in 1_u32..50_000 {
+            let mut raw = [0_u8; 20];
+            let b = i.to_le_bytes();
+            raw[0] = b[0];
+            raw[1] = b[1];
+            raw[2] = b[2];
+            raw[19] = b[0].wrapping_mul(97);
+            let addr = Address::from(raw);
+            if addr == *addr_a {
+                continue;
+            }
+            if same_fmt_bucket.len() < 9 && eip55_addr_hash(addr).0 == fmt_bucket_a {
+                same_fmt_bucket.push((addr, addr.to_checksum(None)));
+            }
+            if same_parse_bucket.len() < 9 {
+                let cs = addr.to_checksum(None);
+                if eip55_ascii_hash(<&[u8; 42]>::try_from(cs.as_bytes()).unwrap()).0
+                    == parse_bucket_a
+                {
+                    same_parse_bucket.push((addr, cs));
+                }
+            }
+            if same_fmt_bucket.len() >= 9 && same_parse_bucket.len() >= 9 {
+                break;
+            }
+        }
         assert!(
-            same_bucket.len() >= 4,
-            "300 distinct addresses must produce >=4 same-bucket collisions in 32 buckets"
+            same_parse_bucket.len() >= 9,
+            "found 9 parse bucket collisions"
         );
+        assert!(same_fmt_bucket.len() >= 9, "found 9 fmt bucket collisions");
         assert_eq!(parse_eip55_address(checksum_a).unwrap(), *addr_a);
-        for (other_addr, other_cs, _) in &same_bucket {
-            assert_ne!(*addr_a, *other_addr);
+        for (other_addr, other_cs) in &same_parse_bucket {
             assert_eq!(parse_eip55_address(other_cs).unwrap(), *other_addr);
         }
         assert_eq!(parse_eip55_address(checksum_a).unwrap(), *addr_a);
+        assert_eq!(
+            format_address_eip55_cached(*addr_a).as_slice(),
+            checksum_a.as_bytes()
+        );
+        for (other_addr, other_cs) in &same_fmt_bucket {
+            assert_eq!(
+                format_address_eip55_cached(*other_addr).as_slice(),
+                other_cs.as_bytes()
+            );
+        }
+        assert_eq!(
+            format_address_eip55_cached(*addr_a).as_slice(),
+            checksum_a.as_bytes()
+        );
 
         // 3. Invalid checksum variants (lowercase, uppercase, single-char case flip on an
         //    already-cached valid address) MUST be rejected and NEVER cached.
@@ -2419,7 +2632,6 @@ mod tests {
         let hex_body = target_cs.strip_prefix("0x").expect("0x prefix");
         let all_upper = format!("0x{}", hex_body.to_ascii_uppercase());
         let mut flipped = target_cs.as_bytes().to_vec();
-        // Flip first alphabetic hex char ('f' -> 'F') to break EIP-55 checksum by 1 bit.
         let alpha_pos = flipped
             .iter()
             .enumerate()
@@ -2438,11 +2650,11 @@ mod tests {
             single_flip.as_str(),
             "",
             "0x",
-            "833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // missing 0x
-            "0X833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", // uppercase 0X
-            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA0291", // 41 chars
-            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA029130", // 43 chars
-            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA0291g", // non-hex char
+            "833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "0X833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA0291",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA029130",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA0291g",
         ];
 
         for bad in invalid_cases {
@@ -2456,5 +2668,91 @@ mod tests {
         // Valid cached entry must remain unaffected after failed invalid attempts.
         let parsed = AssetId::parse(&format!("8453:{target_cs}")).unwrap();
         assert_eq!(parsed.kind, AssetKind::Erc20(target_addr));
+    }
+
+    #[test]
+    fn eip55_bi_cache_reentrancy_error_variants_and_protocol_id_visitor_parity() {
+        use alloy_primitives::Address;
+
+        use super::{
+            AssetId, AssetKind, EIP55_BI_CACHE, format_address_eip55_cached, parse_eip55_address,
+        };
+        use crate::{Chain, DomainError};
+
+        // 1. Re-entrancy: holding a mutable RefCell borrow on EIP55_BI_CACHE must fall back cleanly
+        //    without panicking in both parse and format directions.
+        let sample_cs = "0x4200000000000000000000000000000000000006";
+        let sample_addr = Address::parse_checksummed(sample_cs, None).unwrap();
+        EIP55_BI_CACHE.with(|cell| {
+            let _guard = cell.borrow_mut();
+            assert_eq!(parse_eip55_address(sample_cs).unwrap(), sample_addr);
+            assert_eq!(
+                format_address_eip55_cached(sample_addr).as_slice(),
+                sample_cs.as_bytes()
+            );
+            assert!(parse_eip55_address("0x000000000000000000000000000000000000000g").is_err());
+        });
+
+        // 2. Exact AssetId::parse error-variant parity + non-ASCII 42-byte rejection.
+        for bad_asset in [
+            "",
+            "8453",
+            ":native",
+            "01:native",
+            "08453:native",
+            "base:native",
+            "999999999999999999999999999999:native",
+        ] {
+            assert!(
+                matches!(
+                    AssetId::parse(bad_asset),
+                    Err(DomainError::InvalidAssetId(_))
+                ),
+                "expected InvalidAssetId for {bad_asset:?}"
+            );
+        }
+        for unsupported in ["0:native", "137:native", "999999:native"] {
+            assert!(
+                matches!(
+                    AssetId::parse(unsupported),
+                    Err(DomainError::UnsupportedChainId(_))
+                ),
+                "expected UnsupportedChainId for {unsupported:?}"
+            );
+        }
+        // 42-byte non-ASCII UTF-8 string starting with "0x" ("0x" + 20x "é" = 2 + 40 bytes).
+        let utf8_42 = format!("0x{}", "é".repeat(20));
+        assert_eq!(utf8_42.len(), 42);
+        assert!(matches!(
+            parse_eip55_address(&utf8_42),
+            Err(DomainError::InvalidAddress(_))
+        ));
+
+        // 3. All 4 Chain variants native + ERC-20 round-trip via format & parse.
+        for chain in Chain::ALL {
+            let native = AssetId::native(chain);
+            let native_s = native.to_string();
+            assert_eq!(AssetId::parse(&native_s).unwrap(), native);
+            let erc20 = AssetId::erc20(chain, sample_addr);
+            let erc20_s = erc20.to_string();
+            assert_eq!(AssetId::parse(&erc20_s).unwrap(), erc20);
+            assert_eq!(
+                AssetId::parse(&erc20_s).unwrap().kind,
+                AssetKind::Erc20(sample_addr)
+            );
+        }
+
+        // 4. ProtocolId zero-alloc serde visitor: every variant + JSON escape + invalid error.
+        for &proto in &ProtocolId::ALL {
+            let json = serde_json::to_string(&proto).unwrap();
+            let parsed: ProtocolId = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, proto);
+        }
+        assert!(serde_json::from_str::<ProtocolId>(r#""weth\u0020""#).is_err());
+        let from_owned_value: ProtocolId =
+            serde_json::from_value(serde_json::Value::String("weth".to_owned())).unwrap();
+        assert_eq!(from_owned_value, ProtocolId::Weth);
+        assert!(serde_json::from_str::<ProtocolId>(r#""not\u002da\u002dprotocol""#).is_err());
+        assert!(serde_json::from_str::<ProtocolId>(r#""not_a_real_protocol""#).is_err());
     }
 }

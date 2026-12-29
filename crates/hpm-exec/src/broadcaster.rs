@@ -6,7 +6,7 @@
 //! [`hpm_rpc::build_strict_erpc_http_client`] (no redirects, no ambient proxies).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -1020,21 +1020,37 @@ impl Broadcaster {
         })
     }
 
+    async fn first_canonical_attempt_receipt(
+        &self,
+        entry: &JournalEntry,
+    ) -> Result<Option<(B256, CanonicalReceipt)>, RpcError> {
+        let has_superseded = !entry.superseded_attempts.is_empty()
+            || entry
+                .executable
+                .as_ref()
+                .is_some_and(|record| !record.superseded.is_empty());
+        if has_superseded {
+            let hashes: Vec<B256> = attempt_hashes(entry).collect();
+            self.erpc
+                .get_first_canonical_receipt_in_order(entry.chain, &hashes)
+                .await
+        } else {
+            self.erpc
+                .get_first_canonical_receipt_in_order(entry.chain, &[entry.raw_tx_digest])
+                .await
+        }
+    }
+
     async fn ensure_no_attempt_has_receipt(&self, entry: &JournalEntry) -> Result<(), ExecError> {
-        for tx_hash in attempt_hashes(entry) {
-            let maybe_receipt = self
-                .erpc
-                .get_receipt_canonical(entry.chain, tx_hash)
-                .await?;
-            if maybe_receipt.is_some() {
-                return Err(ExecError::JournalTransitionError {
-                    execution_id: entry.execution_id,
-                    tx_index: entry.tx_index,
-                    detail: Cow::Borrowed(
-                        "transaction already has an onchain receipt; reconcile instead of resuming",
-                    ),
-                });
-            }
+        let maybe_receipt = self.first_canonical_attempt_receipt(entry).await?;
+        if maybe_receipt.is_some() {
+            return Err(ExecError::JournalTransitionError {
+                execution_id: entry.execution_id,
+                tx_index: entry.tx_index,
+                detail: Cow::Borrowed(
+                    "transaction already has an onchain receipt; reconcile instead of resuming",
+                ),
+            });
         }
         Ok(())
     }
@@ -1810,7 +1826,193 @@ impl Broadcaster {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "batched multi-chain reconciliation partitioning replaced, confirmed, and pending rows into 2-RTT RPC batches and 1-fsync redb commits"
+        reason = "single-chain 2-RTT batched reconciliation across confirmed headers, canonical receipts, and pinned pending nonces"
+    )]
+    async fn reconcile_single_chain(
+        &self,
+        chain: Chain,
+        confirmed_rows: Vec<ConfirmedEntryRow>,
+        unconfirmed_rows: Vec<(usize, JournalEntry)>,
+        now_unix_secs: u64,
+    ) -> Result<ChainReconcileOutput, ExecError> {
+        if confirmed_rows.is_empty() && unconfirmed_rows.is_empty() {
+            return Ok(ChainReconcileOutput::default());
+        }
+
+        let mut out = ChainReconcileOutput {
+            resolved_outcomes: Vec::with_capacity(
+                confirmed_rows.len().saturating_add(unconfirmed_rows.len()),
+            ),
+            reorgs_to_commit: Vec::new(),
+            confirmations_to_commit: Vec::new(),
+        };
+
+        let confirmed_block_nums: Vec<u64> =
+            confirmed_rows.iter().map(|row| row.block_number).collect();
+        let mut attempt_tx_hashes: Vec<B256> = Vec::with_capacity(unconfirmed_rows.len());
+        for (_, entry) in &unconfirmed_rows {
+            attempt_tx_hashes.extend(attempt_hashes(entry));
+        }
+
+        let confirmed_headers_fut = async {
+            if confirmed_block_nums.is_empty() {
+                Ok(BTreeMap::new())
+            } else {
+                self.erpc
+                    .fetch_headers_by_number_batch(chain, &confirmed_block_nums)
+                    .await
+            }
+        };
+        let receipts_fut = async {
+            if attempt_tx_hashes.is_empty() {
+                Ok(BTreeMap::new())
+            } else {
+                self.erpc
+                    .get_receipts_canonical_batch(chain, &attempt_tx_hashes)
+                    .await
+            }
+        };
+        let latest_hdr_fut = async {
+            if unconfirmed_rows.is_empty() {
+                None
+            } else {
+                Some(
+                    self.erpc
+                        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+                        .await,
+                )
+            }
+        };
+
+        let (confirmed_headers_res, receipts_res, latest_hdr_res) =
+            tokio::join!(confirmed_headers_fut, receipts_fut, latest_hdr_fut);
+
+        let confirmed_headers = confirmed_headers_res?;
+        for row in confirmed_rows {
+            let Some(live_header) = confirmed_headers.get(&row.block_number) else {
+                return Err(ExecError::Rpc(RpcError::BlockNotFound {
+                    chain,
+                    selector: row.block_number.to_string(),
+                }));
+            };
+            if live_header.block_hash == row.block_hash {
+                out.resolved_outcomes.push((
+                    row.slot_idx,
+                    ReconciliationOutcome::Confirmed {
+                        tx_hash: row.tx_hash,
+                        block_hash: row.block_hash,
+                        block_number: row.block_number,
+                        evm_succeeded: row.execution_status.is_succeeded(),
+                        logs: row.logs,
+                    },
+                ));
+            } else {
+                out.reorgs_to_commit.push((
+                    row.execution_id,
+                    row.tx_index,
+                    row.block_hash,
+                    now_unix_secs,
+                ));
+                out.resolved_outcomes.push((
+                    row.slot_idx,
+                    ReconciliationOutcome::Reorged {
+                        tx_hash: row.tx_hash,
+                        evicted_block_hash: row.block_hash,
+                    },
+                ));
+            }
+        }
+
+        if unconfirmed_rows.is_empty() {
+            return Ok(out);
+        }
+        let receipts = map_batch_receipt_error_indexed(receipts_res, chain, &unconfirmed_rows)?;
+        let mut pending_rows: Vec<(usize, Address, u64)> = Vec::new();
+        let mut pending_senders: Vec<Address> = Vec::new();
+
+        for (idx, entry) in unconfirmed_rows {
+            let matched = attempt_hashes(&entry).find_map(|tx_hash| {
+                receipts
+                    .get(&tx_hash)
+                    .and_then(Option::as_ref)
+                    .map(|canonical| (tx_hash, canonical))
+            });
+            if let Some((tx_hash, canonical)) = matched {
+                if canonical.receipt.from != entry.sender {
+                    return Err(ExecError::SenderMismatch {
+                        expected: entry.sender,
+                        signer: canonical.receipt.from,
+                    });
+                }
+                let block_hash = canonical.header.block_hash;
+                let block_number = canonical.header.block_number;
+                let logs = receipt_logs(&canonical.receipt, &entry, block_hash)?;
+                let execution_status = if canonical.receipt.status() {
+                    ReceiptExecutionStatus::Succeeded
+                } else {
+                    ReceiptExecutionStatus::Reverted
+                };
+                out.confirmations_to_commit.push((
+                    idx,
+                    entry.execution_id,
+                    entry.tx_index,
+                    TxConfirmation {
+                        tx_hash,
+                        block_hash,
+                        block_number,
+                        execution_status,
+                        now_unix_secs,
+                        logs,
+                    },
+                ));
+            } else {
+                pending_rows.push((idx, entry.sender, entry.nonce));
+                pending_senders.push(entry.sender);
+            }
+        }
+
+        if !pending_rows.is_empty() {
+            let latest_header = match latest_hdr_res {
+                Some(res) => res?,
+                None => {
+                    self.erpc
+                        .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
+                        .await?
+                }
+            };
+            let nonces = self
+                .erpc
+                .get_transaction_counts_pinned_batch(&latest_header, &pending_senders)
+                .await?;
+            for (idx, sender, leased_nonce) in pending_rows {
+                let Some(&onchain_nonce) = nonces.get(&sender) else {
+                    return Err(ExecError::Rpc(RpcError::RpcCallFailed {
+                        chain,
+                        method: "eth_getTransactionCount",
+                        detail: format!("missing batched nonce result for sender {sender}"),
+                    }));
+                };
+                let outcome = if onchain_nonce > leased_nonce {
+                    ReconciliationOutcome::NonceConsumedByOtherTx {
+                        leased_nonce,
+                        onchain_nonce,
+                    }
+                } else {
+                    ReconciliationOutcome::StillPending {
+                        leased_nonce,
+                        onchain_nonce,
+                    }
+                };
+                out.resolved_outcomes.push((idx, outcome));
+            }
+        }
+
+        Ok(out)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batched multi-chain reconciliation partitioning replaced, confirmed, and pending rows across 4 concurrent chain lanes and 1-fsync redb commits"
     )]
     async fn reconcile_loaded_entries(
         &self,
@@ -1819,11 +2021,13 @@ impl Broadcaster {
     ) -> Result<Vec<ReconciliationOutcome>, ExecError> {
         let count = entries.len();
         let mut outcomes: Vec<Option<ReconciliationOutcome>> = (0..count).map(|_| None).collect();
-        let mut confirmed_by_chain: BTreeMap<Chain, Vec<ConfirmedEntryRow>> = BTreeMap::new();
-        let mut unconfirmed_by_chain: BTreeMap<Chain, Vec<(usize, JournalEntry)>> = BTreeMap::new();
-        let mut all_chains: BTreeSet<Chain> = BTreeSet::new();
+        let mut confirmed_by_chain: [Vec<ConfirmedEntryRow>; CHAIN_SLOT_COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        let mut unconfirmed_by_chain: [Vec<(usize, JournalEntry)>; CHAIN_SLOT_COUNT] =
+            std::array::from_fn(|_| Vec::new());
 
         for (idx, entry) in entries.into_iter().enumerate() {
+            let slot_idx = chain_slot(entry.chain);
             match entry.state {
                 TxJournalState::Replaced {
                     replacement_tx_hash,
@@ -1842,11 +2046,8 @@ impl Broadcaster {
                     execution_status,
                     logs,
                 } => {
-                    all_chains.insert(entry.chain);
-                    confirmed_by_chain
-                        .entry(entry.chain)
-                        .or_default()
-                        .push(ConfirmedEntryRow {
+                    if let Some(bucket) = confirmed_by_chain.get_mut(slot_idx) {
+                        bucket.push(ConfirmedEntryRow {
                             slot_idx: idx,
                             execution_id: entry.execution_id,
                             tx_index: entry.tx_index,
@@ -1856,184 +2057,66 @@ impl Broadcaster {
                             execution_status,
                             logs,
                         });
+                    }
                 }
                 TxJournalState::ReservedPendingBroadcast
                 | TxJournalState::Broadcasted { .. }
                 | TxJournalState::Reorged { .. } => {
-                    all_chains.insert(entry.chain);
-                    unconfirmed_by_chain
-                        .entry(entry.chain)
-                        .or_default()
-                        .push((idx, entry));
+                    if let Some(bucket) = unconfirmed_by_chain.get_mut(slot_idx) {
+                        bucket.push((idx, entry));
+                    }
                 }
             }
         }
+
+        let [eth_conf, base_conf, op_conf, arb_conf] = confirmed_by_chain;
+        let [eth_unconf, base_unconf, op_unconf, arb_unconf] = unconfirmed_by_chain;
+
+        let chain_results: [Result<ChainReconcileOutput, ExecError>; CHAIN_SLOT_COUNT] =
+            tokio::join!(
+                Box::pin(self.reconcile_single_chain(
+                    Chain::EthereumMainnet,
+                    eth_conf,
+                    eth_unconf,
+                    now_unix_secs,
+                )),
+                Box::pin(self.reconcile_single_chain(
+                    Chain::Base,
+                    base_conf,
+                    base_unconf,
+                    now_unix_secs,
+                )),
+                Box::pin(self.reconcile_single_chain(
+                    Chain::Optimism,
+                    op_conf,
+                    op_unconf,
+                    now_unix_secs,
+                )),
+                Box::pin(self.reconcile_single_chain(
+                    Chain::ArbitrumOne,
+                    arb_conf,
+                    arb_unconf,
+                    now_unix_secs,
+                )),
+            )
+            .into();
 
         let mut reorgs_to_commit: Vec<(ExecutionId, u32, B256, u64)> = Vec::new();
         let mut confirmations_to_commit: Vec<(usize, ExecutionId, u32, TxConfirmation)> =
             Vec::new();
 
-        for chain in all_chains {
-            let confirmed_rows = confirmed_by_chain.remove(&chain).unwrap_or_default();
-            let unconfirmed_rows = unconfirmed_by_chain.remove(&chain).unwrap_or_default();
-
-            let confirmed_block_nums: Vec<u64> =
-                confirmed_rows.iter().map(|row| row.block_number).collect();
-            let mut attempt_tx_hashes: Vec<B256> = Vec::with_capacity(unconfirmed_rows.len());
-            for (_, entry) in &unconfirmed_rows {
-                attempt_tx_hashes.extend(attempt_hashes(entry));
-            }
-
-            let confirmed_headers_fut = async {
-                if confirmed_block_nums.is_empty() {
-                    Ok(BTreeMap::new())
-                } else {
-                    self.erpc
-                        .fetch_headers_by_number_batch(chain, &confirmed_block_nums)
-                        .await
-                }
-            };
-            let receipts_fut = async {
-                if attempt_tx_hashes.is_empty() {
-                    Ok(BTreeMap::new())
-                } else {
-                    self.erpc
-                        .get_receipts_canonical_batch(chain, &attempt_tx_hashes)
-                        .await
-                }
-            };
-            let latest_hdr_fut = async {
-                if unconfirmed_rows.is_empty() {
-                    None
-                } else {
-                    Some(
-                        self.erpc
-                            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
-                            .await,
-                    )
-                }
-            };
-
-            let (confirmed_headers_res, receipts_res, latest_hdr_res) =
-                tokio::join!(confirmed_headers_fut, receipts_fut, latest_hdr_fut);
-
-            let confirmed_headers = confirmed_headers_res?;
-            for row in confirmed_rows {
-                let Some(live_header) = confirmed_headers.get(&row.block_number) else {
-                    return Err(ExecError::Rpc(RpcError::BlockNotFound {
-                        chain,
-                        selector: row.block_number.to_string(),
-                    }));
-                };
-                if live_header.block_hash != row.block_hash {
-                    reorgs_to_commit.push((
-                        row.execution_id,
-                        row.tx_index,
-                        row.block_hash,
-                        now_unix_secs,
-                    ));
-                    if let Some(slot) = outcomes.get_mut(row.slot_idx) {
-                        *slot = Some(ReconciliationOutcome::Reorged {
-                            tx_hash: row.tx_hash,
-                            evicted_block_hash: row.block_hash,
-                        });
-                    }
-                } else if let Some(slot) = outcomes.get_mut(row.slot_idx) {
-                    *slot = Some(ReconciliationOutcome::Confirmed {
-                        tx_hash: row.tx_hash,
-                        block_hash: row.block_hash,
-                        block_number: row.block_number,
-                        evm_succeeded: row.execution_status.is_succeeded(),
-                        logs: row.logs,
-                    });
+        // Reduce in canonical `Chain` declaration order (`EthereumMainnet < Base < Optimism <
+        // ArbitrumOne`) so error precedence and commit ordering match sequential execution
+        // bit-for-bit, with zero partial journal writes on any chain error.
+        for chain_res in chain_results {
+            let chain_out = chain_res?;
+            for (idx, outcome) in chain_out.resolved_outcomes {
+                if let Some(slot) = outcomes.get_mut(idx) {
+                    *slot = Some(outcome);
                 }
             }
-
-            if unconfirmed_rows.is_empty() {
-                continue;
-            }
-            let receipts = map_batch_receipt_error_indexed(receipts_res, chain, &unconfirmed_rows)?;
-            let mut pending_rows: Vec<(usize, Address, u64)> = Vec::new();
-            let mut pending_senders: Vec<Address> = Vec::new();
-
-            for (idx, entry) in unconfirmed_rows {
-                let matched = attempt_hashes(&entry).find_map(|tx_hash| {
-                    receipts
-                        .get(&tx_hash)
-                        .and_then(Option::as_ref)
-                        .map(|canonical| (tx_hash, canonical))
-                });
-                if let Some((tx_hash, canonical)) = matched {
-                    if canonical.receipt.from != entry.sender {
-                        return Err(ExecError::SenderMismatch {
-                            expected: entry.sender,
-                            signer: canonical.receipt.from,
-                        });
-                    }
-                    let block_hash = canonical.header.block_hash;
-                    let block_number = canonical.header.block_number;
-                    let logs = receipt_logs(&canonical.receipt, &entry, block_hash)?;
-                    let execution_status = if canonical.receipt.status() {
-                        ReceiptExecutionStatus::Succeeded
-                    } else {
-                        ReceiptExecutionStatus::Reverted
-                    };
-                    confirmations_to_commit.push((
-                        idx,
-                        entry.execution_id,
-                        entry.tx_index,
-                        TxConfirmation {
-                            tx_hash,
-                            block_hash,
-                            block_number,
-                            execution_status,
-                            now_unix_secs,
-                            logs,
-                        },
-                    ));
-                } else {
-                    pending_rows.push((idx, entry.sender, entry.nonce));
-                    pending_senders.push(entry.sender);
-                }
-            }
-
-            if !pending_rows.is_empty() {
-                let latest_header = match latest_hdr_res {
-                    Some(res) => res?,
-                    None => {
-                        self.erpc
-                            .fetch_snapshot_header(chain, BlockNumberOrTag::Latest)
-                            .await?
-                    }
-                };
-                let nonces = self
-                    .erpc
-                    .get_transaction_counts_pinned_batch(&latest_header, &pending_senders)
-                    .await?;
-                for (idx, sender, leased_nonce) in pending_rows {
-                    let Some(&onchain_nonce) = nonces.get(&sender) else {
-                        return Err(ExecError::Rpc(RpcError::RpcCallFailed {
-                            chain,
-                            method: "eth_getTransactionCount",
-                            detail: format!("missing batched nonce result for sender {sender}"),
-                        }));
-                    };
-                    let outcome = if onchain_nonce > leased_nonce {
-                        ReconciliationOutcome::NonceConsumedByOtherTx {
-                            leased_nonce,
-                            onchain_nonce,
-                        }
-                    } else {
-                        ReconciliationOutcome::StillPending {
-                            leased_nonce,
-                            onchain_nonce,
-                        }
-                    };
-                    if let Some(slot) = outcomes.get_mut(idx) {
-                        *slot = Some(outcome);
-                    }
-                }
-            }
+            reorgs_to_commit.extend(chain_out.reorgs_to_commit);
+            confirmations_to_commit.extend(chain_out.confirmations_to_commit);
         }
 
         if !reorgs_to_commit.is_empty() {
@@ -2094,10 +2177,8 @@ impl Broadcaster {
         entry: &JournalEntry,
         now_unix_secs: u64,
     ) -> Result<ReconciliationOutcome, ExecError> {
-        for tx_hash in attempt_hashes(entry) {
-            let canonical = self
-                .erpc
-                .get_receipt_canonical(entry.chain, tx_hash)
+        let found =
+            self.first_canonical_attempt_receipt(entry)
                 .await
                 .map_err(|error| match error {
                     RpcError::InvalidReceipt { .. } => ExecError::BroadcastFailed {
@@ -2107,9 +2188,8 @@ impl Broadcaster {
                     },
                     _ => error.into(),
                 })?;
-            if let Some(canonical) = canonical {
-                return self.confirm_canonical_receipt(entry, tx_hash, &canonical, now_unix_secs);
-            }
+        if let Some((tx_hash, canonical)) = found {
+            return self.confirm_canonical_receipt(entry, tx_hash, &canonical, now_unix_secs);
         }
 
         // No receipt found — inspect canonical latest onchain nonce via EIP-1898-pinned header.
@@ -2587,6 +2667,13 @@ fn classify_post_async_entry(
             Ok(check)
         }
     }
+}
+
+#[derive(Default)]
+struct ChainReconcileOutput {
+    resolved_outcomes: Vec<(usize, ReconciliationOutcome)>,
+    reorgs_to_commit: Vec<(ExecutionId, u32, B256, u64)>,
+    confirmations_to_commit: Vec<(usize, ExecutionId, u32, TxConfirmation)>,
 }
 
 struct ConfirmedEntryRow {
@@ -3068,6 +3155,143 @@ struct RecoveryClaimBatch<'a> {
     has_unbound_replacement: bool,
 }
 
+enum OrderedRecoveryClaimRefs<'a> {
+    Aligned(&'a [crate::journal::PersistedBoundaryClaimRef]),
+    Reordered(Vec<&'a crate::journal::PersistedBoundaryClaimRef>),
+}
+
+impl<'a> OrderedRecoveryClaimRefs<'a> {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Aligned(slice) => slice.len(),
+            Self::Reordered(vec) => vec.len(),
+        }
+    }
+
+    fn get(&self, idx: usize) -> Option<&'a crate::journal::PersistedBoundaryClaimRef> {
+        match self {
+            Self::Aligned(slice) => slice.get(idx),
+            Self::Reordered(vec) => vec.get(idx).copied(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryClaimBindingState {
+    BoundCurrent,
+    Unbound,
+    UnboundReplacement,
+}
+
+fn verify_and_classify_live_recovery_claim(
+    entry: &JournalEntry,
+    claim_ref: &crate::journal::PersistedBoundaryClaimRef,
+    live: &hpm_bridge::ActiveSubmissionClaimRecord,
+) -> Result<RecoveryClaimBindingState, ExecError> {
+    let req_b = claim_ref.boundary_id;
+    if live.approved_spend_amount != claim_ref.approved_spend_amount
+        || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
+    {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: req_b,
+            detail: Cow::Borrowed(
+                "live CrossChainSagaStore claim disagrees with persisted journal metadata",
+            ),
+        });
+    }
+    if live.bound_tx_hashes.is_empty() {
+        return Ok(RecoveryClaimBindingState::Unbound);
+    }
+    if live.is_tx_hash_bound_at(entry.tx_index, entry.raw_tx_digest) {
+        return Ok(RecoveryClaimBindingState::BoundCurrent);
+    }
+    if entry
+        .superseded_attempts
+        .iter()
+        .any(|prev| live.is_tx_hash_bound_at(entry.tx_index, prev.tx_hash))
+    {
+        return Ok(RecoveryClaimBindingState::UnboundReplacement);
+    }
+    Err(ExecError::InvalidBoundaryReservation {
+        boundary_id: req_b,
+        detail: Cow::Borrowed(
+            "live CrossChainSagaStore claim is bound to an unrelated transaction hash",
+        ),
+    })
+}
+
+fn build_recovery_claim_queries<'a>(
+    required_boundaries: &[BoundaryId],
+    claim_refs: &'a [crate::journal::PersistedBoundaryClaimRef],
+    now_unix_secs: u64,
+) -> Result<
+    (
+        OrderedRecoveryClaimRefs<'a>,
+        Vec<hpm_bridge::SubmissionClaimVerificationQuery>,
+    ),
+    ExecError,
+> {
+    // Fast path: `claim_refs` is persisted in the exact order of `required_boundaries`, avoiding
+    // both `BTreeMap` and `ordered_refs` allocations; fall back to `O(B log B)` `BTreeMap` lookup
+    // when reordered while preserving first-match semantics.
+    let aligned = required_boundaries
+        .iter()
+        .zip(claim_refs.iter())
+        .all(|(&req_b, claim_ref)| claim_ref.boundary_id == req_b);
+    let mut queries: Vec<hpm_bridge::SubmissionClaimVerificationQuery> =
+        Vec::with_capacity(required_boundaries.len());
+
+    if aligned {
+        for (&req_b, claim_ref) in required_boundaries.iter().zip(claim_refs.iter()) {
+            if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
+                return Err(ExecError::InvalidBoundaryReservation {
+                    boundary_id: req_b,
+                    detail: Cow::Borrowed(
+                        "persisted boundary approval expired prior to recovery binding",
+                    ),
+                });
+            }
+            queries.push(hpm_bridge::SubmissionClaimVerificationQuery {
+                claim_id: claim_ref.claim_id,
+                saga_id: claim_ref.saga_id,
+                expected_boundary: req_b,
+            });
+        }
+        return Ok((OrderedRecoveryClaimRefs::Aligned(claim_refs), queries));
+    }
+
+    let mut by_boundary: BTreeMap<BoundaryId, &crate::journal::PersistedBoundaryClaimRef> =
+        BTreeMap::new();
+    for claim_ref in claim_refs {
+        let _ = by_boundary
+            .entry(claim_ref.boundary_id)
+            .or_insert(claim_ref);
+    }
+
+    let mut ordered_refs: Vec<&crate::journal::PersistedBoundaryClaimRef> =
+        Vec::with_capacity(required_boundaries.len());
+    for &req_b in required_boundaries {
+        let Some(&claim_ref) = by_boundary.get(&req_b) else {
+            return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
+        };
+        if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: req_b,
+                detail: Cow::Borrowed(
+                    "persisted boundary approval expired prior to recovery binding",
+                ),
+            });
+        }
+        ordered_refs.push(claim_ref);
+        queries.push(hpm_bridge::SubmissionClaimVerificationQuery {
+            claim_id: claim_ref.claim_id,
+            saga_id: claim_ref.saga_id,
+            expected_boundary: req_b,
+        });
+    }
+    Ok((OrderedRecoveryClaimRefs::Reordered(ordered_refs), queries))
+}
+
 fn collect_recovery_claim_batch<'a>(
     execution_id: ExecutionId,
     entry: &JournalEntry,
@@ -3097,67 +3321,51 @@ fn collect_recovery_claim_batch<'a>(
                 .unwrap_or(BoundaryId(0)),
         });
     };
+
+    let (ordered_refs, queries) = build_recovery_claim_queries(
+        &entry.required_boundaries,
+        &entry.boundary_claim_refs,
+        now_unix_secs,
+    )?;
+    let live_claims = store
+        .verify_active_submission_claims_batch(&queries, execution_id, now_unix_secs)
+        .map_err(|err| ExecError::InvalidBoundaryReservation {
+            boundary_id: err.boundary_id,
+            detail: Cow::Borrowed("live CrossChainSagaStore submission claim verification failed"),
+        })?;
+    if live_claims.len() != ordered_refs.len() {
+        return Err(ExecError::InvalidBoundaryReservation {
+            boundary_id: entry
+                .required_boundaries
+                .first()
+                .copied()
+                .unwrap_or(BoundaryId(0)),
+            detail: Cow::Borrowed("live CrossChainSagaStore submission claim verification failed"),
+        });
+    }
+
     let mut all_claims: Vec<RecoveryClaimTarget> =
         Vec::with_capacity(entry.required_boundaries.len());
     let mut has_unbound = false;
     let mut has_unbound_replacement = false;
-    for &req_b in &entry.required_boundaries {
-        let Some(claim_ref) = entry
-            .boundary_claim_refs
-            .iter()
-            .find(|r| r.boundary_id == req_b)
-        else {
-            return Err(ExecError::MissingBoundaryReservation { boundary_id: req_b });
+    for (idx, live) in live_claims.iter().enumerate() {
+        let Some(claim_ref) = ordered_refs.get(idx) else {
+            return Err(ExecError::InvalidBoundaryReservation {
+                boundary_id: entry
+                    .required_boundaries
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(BoundaryId(0)),
+                detail: Cow::Borrowed(
+                    "persisted boundary claim refs missing or disagree with required_boundaries",
+                ),
+            });
         };
-        if now_unix_secs >= claim_ref.approval_expires_at_unix_secs {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "persisted boundary approval expired prior to recovery binding",
-                ),
-            });
-        }
-        let live = store
-            .verify_active_submission_claim(
-                claim_ref.claim_id,
-                claim_ref.saga_id,
-                req_b,
-                execution_id,
-                now_unix_secs,
-            )
-            .map_err(|_| ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "live CrossChainSagaStore submission claim verification failed",
-                ),
-            })?;
-        if live.approved_spend_amount != claim_ref.approved_spend_amount
-            || live.approval_expires_at_unix_secs != claim_ref.approval_expires_at_unix_secs
-        {
-            return Err(ExecError::InvalidBoundaryReservation {
-                boundary_id: req_b,
-                detail: Cow::Borrowed(
-                    "live CrossChainSagaStore claim disagrees with persisted journal metadata",
-                ),
-            });
-        }
-        if live.bound_tx_hashes.is_empty() {
-            has_unbound = true;
-        } else if !live.is_tx_hash_bound_at(entry.tx_index, entry.raw_tx_digest) {
-            if entry
-                .superseded_attempts
-                .iter()
-                .any(|prev| live.is_tx_hash_bound_at(entry.tx_index, prev.tx_hash))
-            {
-                has_unbound_replacement = true;
-            } else {
-                return Err(ExecError::InvalidBoundaryReservation {
-                    boundary_id: req_b,
-                    detail: Cow::Borrowed(
-                        "live CrossChainSagaStore claim is bound to an unrelated transaction hash",
-                    ),
-                });
-            }
+        let req_b = claim_ref.boundary_id;
+        match verify_and_classify_live_recovery_claim(entry, claim_ref, live)? {
+            RecoveryClaimBindingState::BoundCurrent => {}
+            RecoveryClaimBindingState::Unbound => has_unbound = true,
+            RecoveryClaimBindingState::UnboundReplacement => has_unbound_replacement = true,
         }
         all_claims.push(RecoveryClaimTarget {
             boundary: req_b,
@@ -3171,6 +3379,448 @@ fn collect_recovery_claim_batch<'a>(
         has_unbound,
         has_unbound_replacement,
     })
+}
+
+#[cfg(test)]
+fn make_test_saga_record(
+    idx: u32,
+    saga_id: B256,
+    receipt_key: B256,
+    execution_id: ExecutionId,
+    now: u64,
+    expires_at: u64,
+) -> SagaRecord {
+    let sender = Address::repeat_byte(0x22);
+    let emitter = Address::repeat_byte(0x33);
+    let dst_asset = hpm_domain::AssetId::native(Chain::Base);
+    let amount = alloy_primitives::U256::from(1_000_000_000_000_000u64);
+    let dst_block_hash = B256::repeat_byte(0x77);
+    let dst_block_number = 26_515_168u64;
+    SagaRecord {
+        schema_version: hpm_bridge::CURRENT_SAGA_SCHEMA_VERSION,
+        saga_id,
+        boundary_id: BoundaryId(idx.saturating_add(1)),
+        protocol: hpm_bridge::BridgeProtocol::AcrossV3,
+        strategy: hpm_domain::AsyncExecutionStrategy::ParallelPreAsync,
+        pre_async_executed: false,
+        src_chain: Chain::EthereumMainnet,
+        dst_chain: Chain::Base,
+        sender,
+        recipient: sender,
+        expected_src_emitter: emitter,
+        expected_dst_asset: dst_asset,
+        expected_dst_emitter: emitter,
+        expected_source_bridge_id: Some(hpm_bridge::SourceBridgeCorrelationId::AcrossDepositId(
+            alloy_primitives::U256::from(idx.saturating_add(1)),
+        )),
+        source_receipt_verified: true,
+        amount_in: amount,
+        min_amount_out: amount,
+        fill_deadline_unix_secs: now.saturating_add(3_600),
+        sla_timeout_unix_secs: now.saturating_add(1_800),
+        state: hpm_bridge::SagaState::PostAsyncApproved,
+        source_exec_id: Some(ExecutionId(B256::repeat_byte(0xAA))),
+        source_nonce_lease_digest: Some(B256::repeat_byte(0xBB)),
+        source_tx_hash: Some(B256::repeat_byte(0xCC)),
+        source_block_hash: Some(B256::repeat_byte(0xDD)),
+        source_block_number: Some(21_000_000),
+        observed_receipt_key: Some(receipt_key),
+        observed_dst_block_hash: Some(dst_block_hash),
+        observed_dst_block_number: Some(dst_block_number),
+        reserved_receipt_key: Some(receipt_key),
+        reserve_count: 1,
+        verified_delivered_amount: amount,
+        dst_block_hash: Some(dst_block_hash),
+        dst_block_number: Some(dst_block_number),
+        superseded_by: None,
+        post_async_approval: Some(hpm_bridge::PostAsyncApprovalRecord {
+            version: 1,
+            exec_id: execution_id,
+            spend_amt: amount,
+            expires_at_unix_secs: expires_at,
+            approved_at_unix_secs: now.saturating_sub(2),
+        }),
+        post_async_approval_version: 1,
+        post_async_spent: alloy_primitives::U256::ZERO,
+        post_async_tx_hash: None,
+        post_async_block_hash: None,
+        post_async_block_number: None,
+        refund_tx_hash: None,
+        status_note: None,
+        created_at_unix_secs: now.saturating_sub(20),
+        updated_at_unix_secs: now.saturating_sub(2),
+    }
+}
+
+#[cfg(test)]
+fn make_test_saga_and_claim(
+    idx: u32,
+    execution_id: ExecutionId,
+    bound_tx_hashes: Vec<B256>,
+    now: u64,
+    expires_at: u64,
+) -> (
+    SagaRecord,
+    hpm_bridge::ReceiptReservationRecord,
+    hpm_bridge::ActiveSubmissionClaimRecord,
+) {
+    let sender = Address::repeat_byte(0x22);
+    let dst_asset = hpm_domain::AssetId::native(Chain::Base);
+    let amount = alloy_primitives::U256::from(1_000_000_000_000_000u64);
+    let b_id = BoundaryId(idx.saturating_add(1));
+
+    let mut saga_bytes = [0u8; 32];
+    saga_bytes[0] = 0x51;
+    saga_bytes[28..32].copy_from_slice(&idx.to_be_bytes());
+    let saga_id = B256::from(saga_bytes);
+
+    let mut rcpt_bytes = [0u8; 32];
+    rcpt_bytes[0] = 0x61;
+    rcpt_bytes[28..32].copy_from_slice(&idx.to_be_bytes());
+    let receipt_key = B256::from(rcpt_bytes);
+
+    let dst_block_hash = B256::repeat_byte(0x77);
+    let dst_block_number = 26_515_168u64;
+    let envelopes_authenticated = !bound_tx_hashes.is_empty();
+    let saga = make_test_saga_record(idx, saga_id, receipt_key, execution_id, now, expires_at);
+    let receipt_rec = hpm_bridge::ReceiptReservationRecord {
+        receipt_key,
+        owner_saga_id: saga_id,
+        claim_count: 1,
+        protocol: hpm_bridge::BridgeProtocol::AcrossV3,
+        dst_block_hash,
+        dst_block_number,
+        verified_delivered_amount: amount,
+        reserved_at_unix_secs: now.saturating_sub(5),
+    };
+    let mut claim_rec = hpm_bridge::ActiveSubmissionClaimRecord {
+        claim_id: B256::ZERO,
+        saga_id,
+        boundary_id: b_id,
+        receipt_key,
+        exec_id: execution_id,
+        expected_sender: sender,
+        total_bundle_txs: 1,
+        sealed_bundle_digest: B256::repeat_byte(0x44),
+        bound_tx_hashes,
+        bound_nonces: if envelopes_authenticated {
+            vec![7]
+        } else {
+            Vec::new()
+        },
+        bound_replacement_tx_hashes: if envelopes_authenticated {
+            vec![Vec::new()]
+        } else {
+            Vec::new()
+        },
+        envelopes_authenticated,
+        dst_asset,
+        recipient: sender,
+        verified_delivered_amount: amount,
+        approved_spend_amount: amount,
+        certified_debit_amount: amount,
+        simulation_outcome_digest: B256::repeat_byte(0x55),
+        approval_version: 1,
+        approval_expires_at_unix_secs: expires_at,
+        claimed_at_unix_secs: now.saturating_sub(1),
+        dst_block_hash,
+        dst_block_number,
+    };
+    claim_rec.claim_id = claim_rec.compute_claim_id();
+    (saga, receipt_rec, claim_rec)
+}
+
+#[cfg(test)]
+type SeededRecoveryFixture = (
+    CrossChainSagaStore,
+    Vec<BoundaryId>,
+    Vec<crate::journal::PersistedBoundaryClaimRef>,
+);
+
+#[cfg(test)]
+fn seed_recovery_claim_fixture(
+    db_path: &std::path::Path,
+    count: u32,
+    execution_id: ExecutionId,
+    bound_tx_hash: Option<B256>,
+    now: u64,
+    expires_at: u64,
+) -> Result<SeededRecoveryFixture, String> {
+    let db = redb::Database::create(db_path).map_err(|e| format!("create redb: {e}"))?;
+    let sagas_tbl: redb::TableDefinition<'_, &[u8; 32], &[u8]> =
+        redb::TableDefinition::new("bridge_sagas");
+    let receipt_tbl: redb::TableDefinition<'_, &[u8; 32], &[u8]> =
+        redb::TableDefinition::new("receipt_res");
+    let claims_tbl: redb::TableDefinition<'_, &[u8; 32], &[u8]> =
+        redb::TableDefinition::new("submission_claims");
+    let cap = usize::try_from(count).unwrap_or(0);
+    let mut boundaries = Vec::with_capacity(cap);
+    let mut claim_refs = Vec::with_capacity(cap);
+    let wtxn = db.begin_write().map_err(|e| format!("begin_write: {e}"))?;
+    {
+        let mut sagas = wtxn
+            .open_table(sagas_tbl)
+            .map_err(|e| format!("open sagas: {e}"))?;
+        let mut receipts = wtxn
+            .open_table(receipt_tbl)
+            .map_err(|e| format!("open receipts: {e}"))?;
+        let mut claims = wtxn
+            .open_table(claims_tbl)
+            .map_err(|e| format!("open claims: {e}"))?;
+
+        for i in 0..count {
+            let bound = bound_tx_hash.map_or_else(Vec::new, |h| vec![h]);
+            let (saga, rcpt, claim_rec) =
+                make_test_saga_and_claim(i, execution_id, bound, now, expires_at);
+            let saga_json = serde_json::to_vec(&saga).map_err(|e| format!("enc saga: {e}"))?;
+            let rcpt_json = serde_json::to_vec(&rcpt).map_err(|e| format!("enc rcpt: {e}"))?;
+            let claim_json =
+                serde_json::to_vec(&claim_rec).map_err(|e| format!("enc claim: {e}"))?;
+            let _ = sagas
+                .insert(&saga.saga_id.0, saga_json.as_slice())
+                .map_err(|e| format!("ins saga: {e}"))?;
+            let _ = receipts
+                .insert(&rcpt.receipt_key.0, rcpt_json.as_slice())
+                .map_err(|e| format!("ins rcpt: {e}"))?;
+            let _ = claims
+                .insert(&saga.saga_id.0, claim_json.as_slice())
+                .map_err(|e| format!("ins claim: {e}"))?;
+            boundaries.push(saga.boundary_id);
+            claim_refs.push(crate::journal::PersistedBoundaryClaimRef {
+                boundary_id: saga.boundary_id,
+                saga_id: saga.saga_id,
+                claim_id: claim_rec.claim_id,
+                approval_expires_at_unix_secs: expires_at,
+                approved_spend_amount: claim_rec.approved_spend_amount,
+            });
+        }
+    }
+    wtxn.commit().map_err(|e| format!("commit: {e}"))?;
+    drop(db);
+    let store = CrossChainSagaStore::open(db_path).map_err(|e| format!("open store: {e}"))?;
+    store
+        .verify_store_invariants()
+        .map_err(|e| format!("invariants: {e}"))?;
+    Ok((store, boundaries, claim_refs))
+}
+
+#[cfg(test)]
+fn make_recovery_entry(
+    execution_id: ExecutionId,
+    raw_tx_digest: B256,
+    required_boundaries: Vec<BoundaryId>,
+    boundary_claim_refs: Vec<crate::journal::PersistedBoundaryClaimRef>,
+    now: u64,
+    expires_at: u64,
+) -> JournalEntry {
+    JournalEntry {
+        schema_version: CURRENT_JOURNAL_SCHEMA_VERSION,
+        execution_id,
+        tx_index: 0,
+        total_bundle_txs: 1,
+        chain: Chain::Base,
+        sender: Address::repeat_byte(0x22),
+        nonce: 7,
+        tx_envelope_hash: B256::repeat_byte(0x88),
+        raw_tx_digest,
+        raw_eip2718: vec![0x02, 0xc0],
+        bundle_expires_at_unix_secs: expires_at,
+        approval_expires_at_unix_secs: expires_at,
+        wave: 1,
+        required_boundaries,
+        boundary_claim_refs,
+        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: 100_000_000,
+        approved_fee_ceiling: None,
+        created_at_unix_secs: now,
+        updated_at_unix_secs: now,
+        state: TxJournalState::ReservedPendingBroadcast,
+        executable: None,
+        superseded_attempts: Vec::new(),
+        submission_rail: SubmissionRail::PublicRpc,
+    }
+}
+
+#[cfg(test)]
+fn digest_recovery_batch(batch: &RecoveryClaimBatch<'_>) -> B256 {
+    let mut buf = Vec::with_capacity(batch.all_claims.len().saturating_mul(68).saturating_add(2));
+    buf.push(u8::from(batch.has_unbound));
+    buf.push(u8::from(batch.has_unbound_replacement));
+    for c in &batch.all_claims {
+        buf.extend_from_slice(&c.boundary.0.to_be_bytes());
+        buf.extend_from_slice(c.saga.as_slice());
+        buf.extend_from_slice(c.claim.as_slice());
+    }
+    keccak256(&buf)
+}
+
+#[cfg(test)]
+#[test]
+fn collect_recovery_claim_batch_matches_aligned_and_reversed_multi_boundary_claims()
+-> Result<(), String> {
+    let now = 1_764_370_500u64;
+    let expires_at = now.saturating_add(600);
+    let exec_id = ExecutionId(B256::repeat_byte(0x11));
+    let tx_digest = B256::repeat_byte(0x99);
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+
+    let (store, boundaries, claim_refs) = seed_recovery_claim_fixture(
+        &dir.path().join("multi64.redb"),
+        64,
+        exec_id,
+        Some(tx_digest),
+        now,
+        expires_at,
+    )?;
+    let mut reversed_refs = claim_refs.clone();
+    reversed_refs.reverse();
+
+    let aligned_entry = make_recovery_entry(
+        exec_id,
+        tx_digest,
+        boundaries.clone(),
+        claim_refs,
+        now,
+        expires_at,
+    );
+    let reversed_entry = make_recovery_entry(
+        exec_id,
+        tx_digest,
+        boundaries.clone(),
+        reversed_refs,
+        now,
+        expires_at,
+    );
+
+    let aligned_batch = collect_recovery_claim_batch(exec_id, &aligned_entry, Some(&store), now)
+        .map_err(|e| format!("aligned batch: {e}"))?;
+    let reversed_batch = collect_recovery_claim_batch(exec_id, &reversed_entry, Some(&store), now)
+        .map_err(|e| format!("reversed batch: {e}"))?;
+
+    if aligned_batch.all_claims.len() != 64 || reversed_batch.all_claims.len() != 64 {
+        return Err(String::from("expected 64 recovery claims"));
+    }
+    if digest_recovery_batch(&aligned_batch) != digest_recovery_batch(&reversed_batch) {
+        return Err(String::from(
+            "aligned and reversed recovery claim batches must produce identical digests",
+        ));
+    }
+    for (idx, target) in aligned_batch.all_claims.iter().enumerate() {
+        if Some(&target.boundary) != boundaries.get(idx) {
+            return Err(format!("boundary order mismatch at {idx}"));
+        }
+    }
+    if aligned_batch.has_unbound || aligned_batch.has_unbound_replacement {
+        return Err(String::from("bound claims must not flag unbound state"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn collect_recovery_claim_batch_handles_missing_expired_and_binding_states() -> Result<(), String> {
+    let now = 1_764_370_500u64;
+    let expires_at = now.saturating_add(600);
+    let exec_id = ExecutionId(B256::repeat_byte(0x11));
+    let tx_digest = B256::repeat_byte(0x99);
+    let prior_digest = B256::repeat_byte(0x88);
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+
+    // 1. Missing store, missing boundary, expired approval, and unrelated tx hash fail closed.
+    let (store, boundaries, claim_refs) = seed_recovery_claim_fixture(
+        &dir.path().join("errors.redb"),
+        4,
+        exec_id,
+        Some(prior_digest),
+        now,
+        expires_at,
+    )?;
+    let entry_ok = make_recovery_entry(
+        exec_id,
+        prior_digest,
+        boundaries.clone(),
+        claim_refs.clone(),
+        now,
+        expires_at,
+    );
+    if !matches!(
+        collect_recovery_claim_batch(exec_id, &entry_ok, None, now),
+        Err(ExecError::MissingBoundaryReservation { boundary_id }) if boundary_id == BoundaryId(1)
+    ) {
+        return Err(String::from(
+            "missing store must return MissingBoundaryReservation",
+        ));
+    }
+
+    let mut missing_refs = claim_refs.clone();
+    if let (Some(first), Some(last)) = (missing_refs.first().copied(), missing_refs.last_mut()) {
+        *last = first;
+    }
+    let entry_missing = make_recovery_entry(
+        exec_id,
+        prior_digest,
+        boundaries.clone(),
+        missing_refs,
+        now,
+        expires_at,
+    );
+    if !matches!(
+        collect_recovery_claim_batch(exec_id, &entry_missing, Some(&store), now),
+        Err(ExecError::MissingBoundaryReservation { boundary_id }) if boundary_id == BoundaryId(4)
+    ) {
+        return Err(String::from(
+            "missing boundary ref must return MissingBoundaryReservation(4)",
+        ));
+    }
+
+    if !matches!(
+        collect_recovery_claim_batch(exec_id, &entry_ok, Some(&store), expires_at),
+        Err(ExecError::InvalidBoundaryReservation { boundary_id, .. }) if boundary_id == BoundaryId(1)
+    ) {
+        return Err(String::from("expired boundary must fail closed"));
+    }
+
+    // 2. Replacement binding via `superseded_attempts` sets `has_unbound_replacement`.
+    let mut entry_repl =
+        make_recovery_entry(exec_id, tx_digest, boundaries, claim_refs, now, expires_at);
+    if !matches!(
+        collect_recovery_claim_batch(exec_id, &entry_repl, Some(&store), now),
+        Err(ExecError::InvalidBoundaryReservation { boundary_id, .. }) if boundary_id == BoundaryId(1)
+    ) {
+        return Err(String::from("unrelated bound tx hash must fail closed"));
+    }
+    entry_repl
+        .superseded_attempts
+        .push(crate::journal::SupersededAttempt {
+            tx_hash: prior_digest,
+            kind: AttemptKind::Submit,
+            max_fee_per_gas: 900_000_000,
+            max_priority_fee_per_gas: 90_000_000,
+        });
+    let repl_batch = collect_recovery_claim_batch(exec_id, &entry_repl, Some(&store), now)
+        .map_err(|e| format!("replacement batch: {e}"))?;
+    if repl_batch.has_unbound || !repl_batch.has_unbound_replacement {
+        return Err(String::from(
+            "superseded attempt must set has_unbound_replacement",
+        ));
+    }
+
+    // 3. Unbound claims set `has_unbound`.
+    let (unbound_store, ub_bounds, ub_refs) = seed_recovery_claim_fixture(
+        &dir.path().join("unbound.redb"),
+        4,
+        exec_id,
+        None,
+        now,
+        expires_at,
+    )?;
+    let entry_ub = make_recovery_entry(exec_id, tx_digest, ub_bounds, ub_refs, now, expires_at);
+    let ub_batch = collect_recovery_claim_batch(exec_id, &entry_ub, Some(&unbound_store), now)
+        .map_err(|e| format!("unbound batch: {e}"))?;
+    if !ub_batch.has_unbound || ub_batch.has_unbound_replacement {
+        return Err(String::from("unbound claims must set has_unbound"));
+    }
+    Ok(())
 }
 
 fn collect_recovery_bundle_raw_txs(
@@ -3420,39 +4070,1312 @@ fn verify_in_process_signed_envelopes<'a>(
     Ok(verified)
 }
 
-fn verify_all_signed_envelopes<'a>(
-    auth: &BroadcastAuthorization<'_>,
-    ticket: &VerifiedExecutionTicket,
-    raw_eip2718_txs: &'a [Bytes],
+/// Minimum externally signed bundle length before parallelizing pure-Rust `k256` ECDSA
+/// public-key recovery across scoped worker threads (`verify_all_signed_envelopes`).
+const PARALLEL_ENVELOPE_VERIFY_MIN_TXS: usize = 8;
+/// Minimum transactions per worker thread so thread-spawn overhead never outweighs
+/// pure-Rust `k256` ECDSA recovery work.
+const PARALLEL_ENVELOPE_VERIFY_MIN_PER_WORKER: usize = 4;
+/// Upper bound on scoped verification worker threads to avoid oversubscription on
+/// high-core hosts while delivering near-linear multi-core speedup.
+const PARALLEL_ENVELOPE_VERIFY_MAX_WORKERS: usize = 8;
+
+fn verify_signed_envelope_slice<'a>(
+    sealed_slice: &[SealedTxEnvelope],
+    raw_slice: &'a [Bytes],
+    base_idx: usize,
+    chain: Chain,
+    sender: Address,
     fees: Eip1559FeeParams,
 ) -> Result<Vec<(&'a Bytes, B256)>, ExecError> {
-    if raw_eip2718_txs.len() != auth.bundle.transactions.len() {
-        return Err(ExecError::RlpDecodeError(Cow::Owned(format!(
-            "signed tx count {} != sealed bundle tx count {}",
-            raw_eip2718_txs.len(),
-            auth.bundle.transactions.len()
-        ))));
-    }
-
-    let mut verified = Vec::with_capacity(raw_eip2718_txs.len());
-    for (idx, (sealed, raw_bytes)) in auth
-        .bundle
-        .transactions
-        .iter()
-        .zip(raw_eip2718_txs.iter())
-        .enumerate()
-    {
+    let mut verified = Vec::with_capacity(raw_slice.len());
+    for (offset, (sealed, raw_bytes)) in sealed_slice.iter().zip(raw_slice.iter()).enumerate() {
+        let idx = base_idx.saturating_add(offset);
         let tx_index = u32::try_from(idx)
             .map_err(|_| ExecError::IrValidation(hpm_execution_ir::IrError::CapacityExceeded))?;
         let tx_hash = verify_signed_tx_matches_sealed(
             raw_bytes.as_ref(),
             tx_index,
-            ticket.chain(),
-            ticket.sender(),
+            chain,
+            sender,
             sealed,
             fees,
         )?;
         verified.push((raw_bytes, tx_hash));
     }
     Ok(verified)
+}
+
+fn verify_all_signed_envelopes<'a>(
+    auth: &BroadcastAuthorization<'_>,
+    ticket: &VerifiedExecutionTicket,
+    raw_eip2718_txs: &'a [Bytes],
+    fees: Eip1559FeeParams,
+) -> Result<Vec<(&'a Bytes, B256)>, ExecError> {
+    verify_signed_envelopes_parallel(
+        &auth.bundle.transactions,
+        raw_eip2718_txs,
+        ticket.chain(),
+        ticket.sender(),
+        fees,
+    )
+}
+
+fn verify_signed_envelopes_parallel<'a>(
+    sealed_txs: &[SealedTxEnvelope],
+    raw_eip2718_txs: &'a [Bytes],
+    chain: Chain,
+    sender: Address,
+    fees: Eip1559FeeParams,
+) -> Result<Vec<(&'a Bytes, B256)>, ExecError> {
+    let len = raw_eip2718_txs.len();
+    if len != sealed_txs.len() {
+        return Err(ExecError::RlpDecodeError(Cow::Owned(format!(
+            "signed tx count {len} != sealed bundle tx count {}",
+            sealed_txs.len()
+        ))));
+    }
+
+    let workers = if len >= PARALLEL_ENVELOPE_VERIFY_MIN_TXS {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(len / PARALLEL_ENVELOPE_VERIFY_MIN_PER_WORKER)
+            .clamp(1, PARALLEL_ENVELOPE_VERIFY_MAX_WORKERS)
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        return verify_signed_envelope_slice(sealed_txs, raw_eip2718_txs, 0, chain, sender, fees);
+    }
+
+    let chunk_size = len.div_ceil(workers);
+    let mut sealed_chunks = sealed_txs.chunks(chunk_size);
+    let mut raw_chunks = raw_eip2718_txs.chunks(chunk_size);
+    let Some(first_sealed) = sealed_chunks.next() else {
+        return Ok(Vec::new());
+    };
+    let Some(first_raw) = raw_chunks.next() else {
+        return Ok(Vec::new());
+    };
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        let mut base_idx = first_sealed.len();
+        for (sealed_chunk, raw_chunk) in sealed_chunks.zip(raw_chunks) {
+            let chunk_base = base_idx;
+            base_idx = base_idx.saturating_add(sealed_chunk.len());
+            handles.push(scope.spawn(move || {
+                verify_signed_envelope_slice(
+                    sealed_chunk,
+                    raw_chunk,
+                    chunk_base,
+                    chain,
+                    sender,
+                    fees,
+                )
+            }));
+        }
+
+        // Run chunk 0 on the calling thread and reduce strictly in ascending chunk order so the
+        // lowest-index failure always surfaces first (100% sequential error-precedence parity).
+        let first_res =
+            verify_signed_envelope_slice(first_sealed, first_raw, 0, chain, sender, fees);
+        let mut tail_results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let joined = handle.join().map_err(|_| {
+                ExecError::SignerError(Cow::Borrowed(
+                    "signed envelope verification worker thread panicked",
+                ))
+            })?;
+            tail_results.push(joined);
+        }
+
+        let mut verified = Vec::with_capacity(len);
+        verified.extend(first_res?);
+        for chunk_res in tail_results {
+            verified.extend(chunk_res?);
+        }
+        Ok(verified)
+    })
+}
+
+#[cfg(test)]
+mod concurrent_receipt_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
+    use hpm_domain::{BlockRef, Chain, ExecutableId, IntentId, RunId};
+    use hpm_execution_ir::model::{
+        ApprovedExecutable, Envelope, EoaTx, FeeCeiling, GateCertificate, IntentIndex,
+        PlanApproval, SealedExecutable,
+    };
+    use hpm_rpc::{ErpcClient, ErpcConfig, ErpcEndpointPolicy, PathValidationMode};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+    use url::Url;
+
+    use super::{BroadcastClock, Broadcaster, ReconciliationOutcome};
+    use crate::error::ExecError;
+    use crate::gate::{verify_executable_gate, verify_reprice};
+    use crate::journal::{ExecutionJournal, LeaseStatus, executable_row};
+    use crate::signer::{ExecutionSigner, LocalPrivateKeySigner, TxFees, sign_eoa_executable};
+
+    const TEST_NOW: u64 = 1_795_876_200;
+    const TEST_EXPIRES: u64 = TEST_NOW + 3_600;
+    const TEST_BLOCK_NUM: u64 = 26_515_168;
+
+    #[derive(Default)]
+    struct MockState {
+        confirmed_hash: Option<B256>,
+        error_hash: Option<B256>,
+        sender: Address,
+        delay_ms: u64,
+    }
+
+    struct MockRpc {
+        url: Url,
+        state: Arc<Mutex<MockState>>,
+        receipt_calls: Arc<AtomicUsize>,
+        block_calls: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-process HTTP/1.1 JSON-RPC mock server verifying concurrent multi-attempt reconciliation"
+    )]
+    async fn spawn_broadcaster_mock(block_hash: B256) -> MockRpc {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let receipt_calls = Arc::new(AtomicUsize::new(0));
+        let block_calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind broadcaster mock rpc");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let st_srv = Arc::clone(&state);
+        let rc_srv = Arc::clone(&receipt_calls);
+        let bc_srv = Arc::clone(&block_calls);
+        let if_srv = Arc::clone(&in_flight);
+        let mf_srv = Arc::clone(&max_in_flight);
+
+        let block_hash_hex = format!("{block_hash:#x}");
+        let block_num_hex = format!("{TEST_BLOCK_NUM:#x}");
+        let logs_bloom = format!("0x{}", "00".repeat(256));
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let st = Arc::clone(&st_srv);
+                let rc = Arc::clone(&rc_srv);
+                let bc = Arc::clone(&bc_srv);
+                let in_fl = Arc::clone(&if_srv);
+                let max_fl = Arc::clone(&mf_srv);
+                let hash_hex = block_hash_hex.clone();
+                let height_hex = block_num_hex.clone();
+                let bloom = logs_bloom.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut content_len = 0_usize;
+                        loop {
+                            let mut line = String::new();
+                            let Ok(n) = reader.read_line(&mut line).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0_u8; content_len];
+                        if reader.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let resp_val = match method {
+                            "eth_sendRawTransaction" => {
+                                let raw = req
+                                    .get("params")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0x");
+                                let bytes =
+                                    hex::decode(raw.trim_start_matches("0x")).unwrap_or_default();
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": format!("{:#x}", keccak256(&bytes))
+                                })
+                            }
+                            "eth_getTransactionReceipt" => {
+                                let _ = rc.fetch_add(1, Ordering::SeqCst);
+                                let cur = in_fl.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                                let _ = max_fl.fetch_max(cur, Ordering::SeqCst);
+                                let (confirmed, err_hash, sender, delay) = {
+                                    let guard = st.lock().await;
+                                    (
+                                        guard.confirmed_hash,
+                                        guard.error_hash,
+                                        guard.sender,
+                                        guard.delay_ms,
+                                    )
+                                };
+                                if delay > 0 {
+                                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                                }
+                                let _ = in_fl.fetch_sub(1, Ordering::SeqCst);
+                                let req_hash = req
+                                    .get("params")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .parse::<B256>()
+                                    .unwrap_or(B256::ZERO);
+                                if err_hash == Some(req_hash) {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": "injected receipt error" }
+                                    })
+                                } else if confirmed == Some(req_hash) {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "transactionHash": format!("{req_hash:#x}"),
+                                            "transactionIndex": "0x0",
+                                            "blockHash": hash_hex,
+                                            "blockNumber": height_hex,
+                                            "from": format!("{sender:#x}"),
+                                            "to": "0x00000000000000000000000000000000000000a1",
+                                            "cumulativeGasUsed": "0x5208",
+                                            "effectiveGasPrice": "0x3b9aca00",
+                                            "gasUsed": "0x5208",
+                                            "contractAddress": null,
+                                            "logs": [],
+                                            "logsBloom": bloom,
+                                            "status": "0x1",
+                                            "type": "0x2"
+                                        }
+                                    })
+                                } else {
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                                }
+                            }
+                            "eth_getBlockByHash" | "eth_getBlockByNumber" => {
+                                let _ = bc.fetch_add(1, Ordering::SeqCst);
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "number": height_hex,
+                                        "hash": hash_hex,
+                                        "parentHash": format!("{:#x}", B256::repeat_byte(0x10)),
+                                        "nonce": "0x0000000000000000",
+                                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                        "logsBloom": bloom,
+                                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                        "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                        "miner": "0x0000000000000000000000000000000000000000",
+                                        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                        "difficulty": "0x0",
+                                        "extraData": "0x",
+                                        "gasLimit": "0x1c9c380",
+                                        "gasUsed": "0x5208",
+                                        "timestamp": format!("{TEST_NOW:#x}"),
+                                        "baseFeePerGas": "0x3b9aca00",
+                                        "transactions": [],
+                                        "uncles": []
+                                    }
+                                })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                        };
+                        let resp_bytes = resp_val.to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_bytes}",
+                            resp_bytes.len()
+                        );
+                        if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        MockRpc {
+            url: Url::parse(&format!("http://127.0.0.1:{port}")).expect("mock url"),
+            state,
+            receipt_calls,
+            block_calls,
+            max_in_flight,
+            server,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sets up a real journaled executable with N fee-bump attempts for concurrent reconciliation tests"
+    )]
+    async fn setup_multi_attempt_broadcaster(
+        url: &Url,
+        attempts: usize,
+    ) -> (TempDir, Broadcaster, ExecutableId, Address, Vec<B256>) {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = ErpcConfig::from_endpoints(
+            BTreeMap::from([(Chain::Base, url.clone())]),
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("erpc cfg");
+        let erpc = ErpcClient::new(cfg).expect("erpc client");
+        let journal =
+            ExecutionJournal::open(dir.path().join("journal.redb")).expect("open journal");
+        let clock = Arc::new(AtomicU64::new(TEST_NOW));
+        let broadcaster =
+            Broadcaster::with_clock(erpc, journal, BroadcastClock::Deterministic(clock))
+                .expect("broadcaster");
+
+        let mut raw_key = [0x42_u8; 32];
+        let signer = ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut raw_key).expect("signer"),
+        );
+        let intent_id = IntentId(B256::repeat_byte(0x77));
+        let exe = SealedExecutable {
+            id: ExecutableId(keccak256([u8::try_from(attempts).expect("small attempts")])),
+            step: 0,
+            chain: Chain::Base,
+            envelope: Envelope::Eoa(EoaTx {
+                from: signer.address(),
+                nonce: 9,
+                to: address!("00000000000000000000000000000000000000a1"),
+                value: U256::ZERO,
+                data: Bytes::from_static(&[0x09, 0x5e, 0xa7, 0xb3, 0x2a]),
+            }),
+            bounds: Vec::new(),
+            code_pins: Vec::new(),
+            gas_ceiling: 180_000,
+            deadline: TEST_EXPIRES,
+            verify: Vec::new(),
+            intents: vec![IntentIndex(0)],
+        };
+        let approval = PlanApproval {
+            intent_id,
+            executables: vec![ApprovedExecutable {
+                id: exe.id,
+                gas_ceiling: exe.gas_ceiling,
+            }],
+            fee_ceilings: BTreeMap::from([(
+                Chain::Base,
+                FeeCeiling {
+                    max_fee_per_gas: 100_000_000_000_000,
+                    max_priority_fee_per_gas: 10_000_000_000_000,
+                },
+            )]),
+            cancel_fee_ceilings: BTreeMap::from([(
+                Chain::Base,
+                FeeCeiling {
+                    max_fee_per_gas: 200_000_000_000_000,
+                    max_priority_fee_per_gas: 20_000_000_000_000,
+                },
+            )]),
+            expires_at_unix: TEST_EXPIRES,
+            digest: RunId(B256::repeat_byte(0xa9)),
+        };
+
+        let mut max_fee: u128 = 2_000_000_000;
+        let mut prio_fee: u128 = 1_000_000;
+        let original = sign_eoa_executable(
+            &signer,
+            &exe,
+            &TxFees {
+                max_fee_per_gas: max_fee,
+                max_priority_fee_per_gas: prio_fee,
+            },
+            180_000,
+        )
+        .expect("sign original");
+        let cert = GateCertificate {
+            executable: exe.id,
+            intent: intent_id,
+            plan_block: BlockRef {
+                chain: Chain::Base,
+                number: 100,
+                hash: B256::repeat_byte(0x11),
+                parent_hash: B256::repeat_byte(0x10),
+                state_root: B256::repeat_byte(0x12),
+                timestamp: TEST_NOW.saturating_sub(30),
+            },
+            gate_block: BlockRef {
+                chain: Chain::Base,
+                number: 110,
+                hash: B256::repeat_byte(0x13),
+                parent_hash: B256::repeat_byte(0x11),
+                state_root: B256::repeat_byte(0x14),
+                timestamp: TEST_NOW.saturating_sub(10),
+            },
+            signed_tx_hash: Some(original.tx_hash()),
+            gas_used: 150_000,
+            outcome_digest: B256::repeat_byte(0x0d),
+        };
+        let auth = verify_executable_gate(
+            &approval,
+            &exe,
+            &cert,
+            broadcaster.journal(),
+            TEST_NOW,
+            &original,
+        )
+        .expect("verify initial gate");
+        let mut attempt_hashes_oldest_first = Vec::with_capacity(attempts);
+        attempt_hashes_oldest_first.push(original.tx_hash());
+        let _ = broadcaster
+            .submit_executable(&auth, original)
+            .await
+            .expect("submit original");
+
+        for step in 1..attempts {
+            max_fee = max_fee
+                .saturating_mul(12)
+                .checked_div(10)
+                .unwrap_or(max_fee)
+                .saturating_add(1);
+            prio_fee = prio_fee
+                .saturating_mul(12)
+                .checked_div(10)
+                .unwrap_or(prio_fee)
+                .saturating_add(1);
+            let bumped = sign_eoa_executable(
+                &signer,
+                &exe,
+                &TxFees {
+                    max_fee_per_gas: max_fee,
+                    max_priority_fee_per_gas: prio_fee,
+                },
+                180_000,
+            )
+            .expect("sign bumped");
+            let rep_auth = verify_reprice(
+                &approval,
+                &exe,
+                broadcaster.journal(),
+                TEST_NOW.saturating_add(u64::try_from(step).expect("small step")),
+                &bumped,
+            )
+            .expect("verify reprice");
+            attempt_hashes_oldest_first.push(bumped.tx_hash());
+            let _ = broadcaster
+                .submit_replacement(&rep_auth, bumped)
+                .await
+                .expect("submit replacement");
+        }
+
+        (
+            dir,
+            broadcaster,
+            exe.id,
+            signer.address(),
+            attempt_hashes_oldest_first,
+        )
+    }
+
+    #[tokio::test]
+    async fn reconcile_unconfirmed_entry_confirms_oldest_of_16_attempts_concurrently() {
+        let block_hash = B256::repeat_byte(0xab);
+        let mock = spawn_broadcaster_mock(block_hash).await;
+        let (_dir, broadcaster, executable_id, sender, hashes_oldest_first) =
+            setup_multi_attempt_broadcaster(&mock.url, 16).await;
+        let oldest = *hashes_oldest_first.first().expect("oldest attempt hash");
+
+        {
+            let mut guard = mock.state.lock().await;
+            guard.sender = sender;
+            guard.confirmed_hash = Some(oldest);
+            guard.delay_ms = 15;
+        }
+        mock.receipt_calls.store(0, Ordering::SeqCst);
+        mock.block_calls.store(0, Ordering::SeqCst);
+        mock.max_in_flight.store(0, Ordering::SeqCst);
+
+        let (row_execution_id, tx_idx) = executable_row(executable_id);
+        let outcome = broadcaster
+            .reconcile_journal_entry(row_execution_id, tx_idx, TEST_NOW.saturating_add(60))
+            .await
+            .expect("reconcile oldest of 16 attempts");
+        assert_eq!(
+            outcome,
+            ReconciliationOutcome::Confirmed {
+                tx_hash: oldest,
+                block_hash,
+                block_number: TEST_BLOCK_NUM,
+                evm_succeeded: true,
+                logs: Vec::new(),
+            },
+            "oldest of 16 fee-bump attempts must confirm cleanly"
+        );
+        assert_eq!(
+            mock.receipt_calls.load(Ordering::SeqCst),
+            16,
+            "reconcile must probe all 16 attempts"
+        );
+        assert_eq!(
+            mock.block_calls.load(Ordering::SeqCst),
+            2,
+            "canonical block verification must run strictly once for the matched receipt"
+        );
+        assert!(
+            mock.max_in_flight.load(Ordering::SeqCst) >= 8,
+            "16 attempt receipt probes must execute concurrently in one wave"
+        );
+        let lease = broadcaster
+            .journal()
+            .load_nonce_lease(Chain::Base, sender, 9)
+            .expect("load lease")
+            .expect("lease exists");
+        assert_eq!(
+            lease.status,
+            LeaseStatus::ReleasedConfirmed,
+            "confirmed reconciliation must release the nonce lease"
+        );
+        mock.server.abort();
+    }
+
+    #[tokio::test]
+    async fn ensure_no_attempt_has_receipt_enforces_receipt_block_and_error_precedence() {
+        let block_hash = B256::repeat_byte(0xcd);
+        let mock = spawn_broadcaster_mock(block_hash).await;
+        let (_dir, broadcaster, executable_id, sender, hashes_oldest_first) =
+            setup_multi_attempt_broadcaster(&mock.url, 4).await;
+        let oldest = *hashes_oldest_first.first().expect("oldest hash");
+        let newest = *hashes_oldest_first.last().expect("newest hash");
+        let (row_execution_id, tx_idx) = executable_row(executable_id);
+        let entry = broadcaster
+            .journal()
+            .load_entry(row_execution_id, tx_idx)
+            .expect("load entry")
+            .expect("entry exists");
+
+        // 1. No receipt on any attempt -> Ok(()).
+        broadcaster
+            .ensure_no_attempt_has_receipt(&entry)
+            .await
+            .expect("no receipts allows resuming");
+
+        // 2. Oldest superseded attempt has canonical receipt -> rejected with JournalTransitionError.
+        {
+            let mut guard = mock.state.lock().await;
+            guard.sender = sender;
+            guard.confirmed_hash = Some(oldest);
+        }
+        let has_receipt = broadcaster
+            .ensure_no_attempt_has_receipt(&entry)
+            .await
+            .expect_err("superseded receipt must block resume");
+        assert!(
+            matches!(has_receipt, ExecError::JournalTransitionError { .. }),
+            "expected JournalTransitionError when older attempt confirmed, got {has_receipt:?}"
+        );
+
+        // 3. Newest attempt errors while oldest attempt has receipt -> RPC error surfaces first!
+        {
+            let mut guard = mock.state.lock().await;
+            guard.error_hash = Some(newest);
+        }
+        let err_first = broadcaster
+            .ensure_no_attempt_has_receipt(&entry)
+            .await
+            .expect_err("newest attempt RPC error must surface before older attempt receipt");
+        assert!(
+            matches!(err_first, ExecError::Rpc(_)),
+            "expected ExecError::Rpc from newest attempt error, got {err_first:?}"
+        );
+        mock.server.abort();
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "in-process HTTP/1.1 JSON-RPC batch mock server for 4-chain concurrent reconciliation tests"
+    )]
+    async fn spawn_chain_batch_mock(
+        block_hash: B256,
+        sender: Address,
+        confirmed_hash: Arc<Mutex<Option<B256>>>,
+        force_error: Arc<std::sync::atomic::AtomicBool>,
+        delay_ms: Arc<AtomicU64>,
+        shared_in_flight: Arc<AtomicUsize>,
+        shared_max_in_flight: Arc<AtomicUsize>,
+    ) -> (Url, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind multi-chain mock rpc");
+        let port = listener.local_addr().expect("local addr").port();
+        let hash_hex = format!("{block_hash:#x}");
+        let height_hex = format!("{TEST_BLOCK_NUM:#x}");
+        let bloom = format!("0x{}", "00".repeat(256));
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let in_fl = Arc::clone(&shared_in_flight);
+                let max_fl = Arc::clone(&shared_max_in_flight);
+                let conf_slot = Arc::clone(&confirmed_hash);
+                let err_flag = Arc::clone(&force_error);
+                let delay_slot = Arc::clone(&delay_ms);
+                let hash_hex = hash_hex.clone();
+                let height_hex = height_hex.clone();
+                let bloom = bloom.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut content_len = 0_usize;
+                        loop {
+                            let mut line = String::new();
+                            let Ok(n) = reader.read_line(&mut line).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0_u8; content_len];
+                        if reader.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let cur = in_fl.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                        let _ = max_fl.fetch_max(cur, Ordering::SeqCst);
+                        let d_ms = delay_slot.load(Ordering::SeqCst);
+                        if d_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(d_ms)).await;
+                        }
+                        let _ = in_fl.fetch_sub(1, Ordering::SeqCst);
+
+                        let confirmed_val = *conf_slot.lock().await;
+                        let inject_err = err_flag.load(Ordering::SeqCst);
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let handle_one = |req: &Value| -> Value {
+                            let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                            if method == "eth_sendRawTransaction" {
+                                let raw = req
+                                    .get("params")
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("0x");
+                                let raw_bytes =
+                                    hex::decode(raw.trim_start_matches("0x")).unwrap_or_default();
+                                return json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": format!("{:#x}", keccak256(&raw_bytes))
+                                });
+                            }
+                            if inject_err {
+                                return json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32000, "message": "injected chain rpc error" }
+                                });
+                            }
+                            match method {
+                                "eth_getTransactionReceipt" => {
+                                    let req_hash = req
+                                        .get("params")
+                                        .and_then(Value::as_array)
+                                        .and_then(|arr| arr.first())
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .parse::<B256>()
+                                        .unwrap_or(B256::ZERO);
+                                    if confirmed_val == Some(req_hash) {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "transactionHash": format!("{req_hash:#x}"),
+                                                "transactionIndex": "0x0",
+                                                "blockHash": hash_hex,
+                                                "blockNumber": height_hex,
+                                                "from": format!("{sender:#x}"),
+                                                "to": "0x00000000000000000000000000000000000000a1",
+                                                "cumulativeGasUsed": "0x5208",
+                                                "effectiveGasPrice": "0x3b9aca00",
+                                                "gasUsed": "0x5208",
+                                                "contractAddress": null,
+                                                "logs": [],
+                                                "logsBloom": bloom,
+                                                "status": "0x1",
+                                                "type": "0x2"
+                                            }
+                                        })
+                                    } else {
+                                        json!({ "jsonrpc": "2.0", "id": id, "result": null })
+                                    }
+                                }
+                                "eth_getBlockByHash" | "eth_getBlockByNumber" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "number": height_hex,
+                                        "hash": hash_hex,
+                                        "parentHash": format!("{:#x}", B256::repeat_byte(0x10)),
+                                        "nonce": "0x0000000000000000",
+                                        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                        "logsBloom": bloom,
+                                        "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                        "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                        "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                        "miner": "0x0000000000000000000000000000000000000000",
+                                        "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                        "difficulty": "0x0",
+                                        "extraData": "0x",
+                                        "gasLimit": "0x1c9c380",
+                                        "gasUsed": "0x5208",
+                                        "timestamp": format!("{TEST_NOW:#x}"),
+                                        "baseFeePerGas": "0x3b9aca00",
+                                        "transactions": [],
+                                        "uncles": []
+                                    }
+                                }),
+                                "eth_getTransactionCount" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": "0x0"
+                                }),
+                                _ => json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                            }
+                        };
+                        let resp_val = match parsed {
+                            Value::Array(items) => {
+                                Value::Array(items.iter().map(handle_one).collect())
+                            }
+                            other => handle_one(&other),
+                        };
+                        let resp_bytes = resp_val.to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_bytes}",
+                            resp_bytes.len()
+                        );
+                        if reader.get_mut().write_all(http.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (
+            Url::parse(&format!("http://127.0.0.1:{port}")).expect("mock url"),
+            server,
+        )
+    }
+
+    async fn submit_journaled_chain_tx(
+        broadcaster: &Broadcaster,
+        wallet: &ExecutionSigner,
+        chain: Chain,
+        tag_byte: u8,
+        nonce: u64,
+        block_hash: B256,
+    ) -> ((hpm_domain::ExecutionId, u32), B256) {
+        let exe = SealedExecutable {
+            id: ExecutableId(keccak256([tag_byte])),
+            step: 0,
+            chain,
+            envelope: Envelope::Eoa(EoaTx {
+                from: wallet.address(),
+                nonce,
+                to: address!("00000000000000000000000000000000000000a1"),
+                value: U256::ZERO,
+                data: Bytes::from_static(&[0x09, 0x5e, 0xa7, 0xb3, 0x2a]),
+            }),
+            bounds: Vec::new(),
+            code_pins: Vec::new(),
+            gas_ceiling: 180_000,
+            deadline: TEST_EXPIRES,
+            verify: Vec::new(),
+            intents: vec![IntentIndex(0)],
+        };
+        let approval = PlanApproval {
+            intent_id: IntentId(B256::repeat_byte(tag_byte)),
+            executables: vec![ApprovedExecutable {
+                id: exe.id,
+                gas_ceiling: exe.gas_ceiling,
+            }],
+            fee_ceilings: BTreeMap::from([(
+                chain,
+                FeeCeiling {
+                    max_fee_per_gas: 100_000_000_000_000,
+                    max_priority_fee_per_gas: 10_000_000_000_000,
+                },
+            )]),
+            cancel_fee_ceilings: BTreeMap::from([(
+                chain,
+                FeeCeiling {
+                    max_fee_per_gas: 200_000_000_000_000,
+                    max_priority_fee_per_gas: 20_000_000_000_000,
+                },
+            )]),
+            expires_at_unix: TEST_EXPIRES,
+            digest: RunId(B256::repeat_byte(tag_byte)),
+        };
+        let env = sign_eoa_executable(
+            wallet,
+            &exe,
+            &TxFees {
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000,
+            },
+            120_000,
+        )
+        .expect("sign exe");
+        let tx_hash = env.tx_hash();
+        let cert = GateCertificate {
+            executable: exe.id,
+            intent: approval.intent_id,
+            plan_block: BlockRef {
+                chain,
+                number: TEST_BLOCK_NUM.saturating_sub(1),
+                hash: B256::repeat_byte(0x10),
+                parent_hash: B256::repeat_byte(0x0f),
+                state_root: B256::ZERO,
+                timestamp: TEST_NOW.saturating_sub(12),
+            },
+            gate_block: BlockRef {
+                chain,
+                number: TEST_BLOCK_NUM,
+                hash: block_hash,
+                parent_hash: B256::repeat_byte(0x10),
+                state_root: B256::ZERO,
+                timestamp: TEST_NOW,
+            },
+            signed_tx_hash: Some(tx_hash),
+            gas_used: 90_000,
+            outcome_digest: B256::repeat_byte(0x0d),
+        };
+        let auth = verify_executable_gate(
+            &approval,
+            &exe,
+            &cert,
+            broadcaster.journal(),
+            TEST_NOW,
+            &env,
+        )
+        .expect("gate");
+        let _ = broadcaster
+            .submit_executable(&auth, env)
+            .await
+            .expect("submit");
+        (executable_row(exe.id), tx_hash)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 4-chain concurrent RPC reconciliation, input-slot preservation, canonical Chain error precedence, and zero partial journal mutations"
+    )]
+    #[tokio::test]
+    async fn reconcile_journal_entries_batch_runs_all_four_chains_concurrently_and_preserves_chain_error_precedence()
+     {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::journal::TxJournalState;
+
+        let mut raw_key = [0x42_u8; 32];
+        let wallet = ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut raw_key).expect("wallet"),
+        );
+        let sender = wallet.address();
+        let chains = [
+            (Chain::EthereumMainnet, B256::repeat_byte(0x11), 0x11_u8),
+            (Chain::Base, B256::repeat_byte(0x22), 0x22_u8),
+            (Chain::Optimism, B256::repeat_byte(0x33), 0x33_u8),
+            (Chain::ArbitrumOne, B256::repeat_byte(0x44), 0x44_u8),
+        ];
+
+        // 1. Happy path: all 4 chains reconcile concurrently in one wave.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut endpoints = BTreeMap::new();
+        let mut handles = Vec::new();
+        let mut conf_slots = Vec::new();
+        let mut delay_slots = Vec::new();
+        for &(chain, block_hash, _) in &chains {
+            let conf_slot = Arc::new(Mutex::new(None));
+            let err_flag = Arc::new(AtomicBool::new(false));
+            let delay_slot = Arc::new(AtomicU64::new(0));
+            let (url, h) = spawn_chain_batch_mock(
+                block_hash,
+                sender,
+                Arc::clone(&conf_slot),
+                err_flag,
+                Arc::clone(&delay_slot),
+                Arc::clone(&in_flight),
+                Arc::clone(&max_in_flight),
+            )
+            .await;
+            endpoints.insert(chain, url);
+            handles.push(h);
+            conf_slots.push(conf_slot);
+            delay_slots.push(delay_slot);
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = ErpcConfig::from_endpoints(
+            endpoints,
+            ErpcEndpointPolicy::LoopbackOrClusterInternal,
+            PathValidationMode::AllowLocalForkPath,
+        )
+        .expect("erpc cfg");
+        let erpc = ErpcClient::new(cfg).expect("erpc");
+        let journal =
+            ExecutionJournal::open(dir.path().join("journal.redb")).expect("open journal");
+        let broadcaster = Broadcaster::with_clock(
+            erpc,
+            journal,
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(TEST_NOW))),
+        )
+        .expect("broadcaster");
+
+        let mut targets = Vec::new();
+        let mut tx_hashes = Vec::new();
+        for (i, &(chain, block_hash, tag_byte)) in chains.iter().enumerate() {
+            let (entry_key, tx_hash) = submit_journaled_chain_tx(
+                &broadcaster,
+                &wallet,
+                chain,
+                tag_byte,
+                u64::try_from(i).expect("nonce"),
+                block_hash,
+            )
+            .await;
+            if chain != Chain::Optimism {
+                *conf_slots.get(i).expect("conf slot").lock().await = Some(tx_hash);
+            }
+            targets.push(entry_key);
+            tx_hashes.push(tx_hash);
+        }
+
+        max_in_flight.store(0, Ordering::SeqCst);
+        for d in &delay_slots {
+            d.store(25, Ordering::SeqCst);
+        }
+
+        // Pass in reverse chain order to also prove exact input-slot preservation!
+        let reversed_targets: Vec<(hpm_domain::ExecutionId, u32)> =
+            targets.iter().copied().rev().collect();
+        let outcomes = broadcaster
+            .reconcile_journal_entries_batch(&reversed_targets, TEST_NOW.saturating_add(30))
+            .await
+            .expect("reconcile all 4 chains");
+
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "all 4 chains must execute RPC reconciliation concurrently (max_in_flight={})",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(outcomes.len(), 4);
+        assert!(
+            matches!(outcomes.first(), Some(ReconciliationOutcome::Confirmed { tx_hash, .. }) if Some(tx_hash) == tx_hashes.get(3))
+        );
+        assert!(matches!(
+            outcomes.get(1),
+            Some(ReconciliationOutcome::StillPending { .. })
+        ));
+        assert!(
+            matches!(outcomes.get(2), Some(ReconciliationOutcome::Confirmed { tx_hash, .. }) if Some(tx_hash) == tx_hashes.get(1))
+        );
+        assert!(
+            matches!(outcomes.get(3), Some(ReconciliationOutcome::Confirmed { tx_hash, .. }) if Some(tx_hash) == tx_hashes.first())
+        );
+        for h in handles {
+            h.abort();
+        }
+
+        // 2. Error-precedence & zero-partial-journal-write check: Base and ArbitrumOne BOTH fail
+        //    simultaneously while EthereumMainnet succeeds -> Base error must surface strictly
+        //    before ArbitrumOne and EthereumMainnet row must stay Broadcasted!
+        let err_in_flight = Arc::new(AtomicUsize::new(0));
+        let err_max_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut err_endpoints = BTreeMap::new();
+        let mut err_handles = Vec::new();
+        let mut err_conf_slots = Vec::new();
+        let mut err_flags = Vec::new();
+        let mut err_delays = Vec::new();
+        for &(chain, block_hash, _) in &chains {
+            let conf_slot = Arc::new(Mutex::new(None));
+            let err_flag = Arc::new(AtomicBool::new(false));
+            let delay_slot = Arc::new(AtomicU64::new(0));
+            let (url, h) = spawn_chain_batch_mock(
+                block_hash,
+                sender,
+                Arc::clone(&conf_slot),
+                Arc::clone(&err_flag),
+                Arc::clone(&delay_slot),
+                Arc::clone(&err_in_flight),
+                Arc::clone(&err_max_in_flight),
+            )
+            .await;
+            err_endpoints.insert(chain, url);
+            err_handles.push(h);
+            err_conf_slots.push(conf_slot);
+            err_flags.push(err_flag);
+            err_delays.push(delay_slot);
+        }
+
+        let err_dir = TempDir::new().expect("err tempdir");
+        let err_erpc = ErpcClient::new(
+            ErpcConfig::from_endpoints(
+                err_endpoints,
+                ErpcEndpointPolicy::LoopbackOrClusterInternal,
+                PathValidationMode::AllowLocalForkPath,
+            )
+            .expect("err erpc cfg"),
+        )
+        .expect("err erpc");
+        let err_journal =
+            ExecutionJournal::open(err_dir.path().join("err_journal.redb")).expect("open");
+        let err_broadcaster = Broadcaster::with_clock(
+            err_erpc,
+            err_journal,
+            BroadcastClock::Deterministic(Arc::new(AtomicU64::new(TEST_NOW))),
+        )
+        .expect("err broadcaster");
+
+        let mut err_targets = Vec::new();
+        for (i, &(chain, block_hash, tag_byte)) in chains.iter().enumerate() {
+            let (entry_key, tx_hash) = submit_journaled_chain_tx(
+                &err_broadcaster,
+                &wallet,
+                chain,
+                tag_byte.saturating_add(0x40),
+                u64::try_from(i).expect("nonce"),
+                block_hash,
+            )
+            .await;
+            *err_conf_slots.get(i).expect("err conf slot").lock().await = Some(tx_hash);
+            err_targets.push(entry_key);
+        }
+        // Enable errors strictly on Base (idx 1) and ArbitrumOne (idx 3) after submission.
+        err_flags
+            .get(1)
+            .expect("base flag")
+            .store(true, Ordering::SeqCst);
+        err_flags
+            .get(3)
+            .expect("arb flag")
+            .store(true, Ordering::SeqCst);
+        for d in &err_delays {
+            d.store(10, Ordering::SeqCst);
+        }
+
+        let err = err_broadcaster
+            .reconcile_journal_entries_batch(&err_targets, TEST_NOW.saturating_add(30))
+            .await
+            .expect_err("Base/Arbitrum error must fail batch");
+        assert!(
+            matches!(
+                &err,
+                ExecError::Rpc(hpm_rpc::RpcError::RpcCallFailed {
+                    chain: Chain::Base,
+                    ..
+                })
+            ),
+            "canonical Chain order must surface Base error before ArbitrumOne, got {err:?}"
+        );
+        let &(eth_exec_id, eth_tx_idx) = err_targets.first().expect("eth target");
+        let eth_entry = err_broadcaster
+            .journal()
+            .load_entry(eth_exec_id, eth_tx_idx)
+            .expect("load eth entry")
+            .expect("eth entry present");
+        assert!(
+            matches!(eth_entry.state, TxJournalState::Broadcasted { .. }),
+            "failed batch must leave EthereumMainnet journal entry unmutated"
+        );
+        for h in err_handles {
+            h.abort();
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive parity and dual-fault error-precedence test across sequential and parallel envelope verification"
+    )]
+    fn verify_all_signed_envelopes_parallel_matches_sequential_order_and_lowest_index_error_precedence()
+     {
+        use super::verify_signed_envelopes_parallel;
+        use crate::signer::{
+            Eip1559FeeParams, sign_sealed_bundle_to_raw_rlp, verify_signed_tx_matches_sealed,
+        };
+        use hpm_execution_ir::SealedTxEnvelope;
+
+        let mut raw_key = [0x33_u8; 32];
+        let wallet = ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut raw_key).expect("wallet"),
+        );
+        let mut wrong_key = [0x77_u8; 32];
+        let wrong_wallet = ExecutionSigner::LocalPrivateKey(
+            LocalPrivateKeySigner::from_zeroized_bytes(&mut wrong_key).expect("wrong wallet"),
+        );
+        let fees = Eip1559FeeParams {
+            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            gas_limit: 120_000,
+        };
+        let sealed_txs: Vec<SealedTxEnvelope> = (0_u64..24)
+            .map(|i| SealedTxEnvelope {
+                nonce: 100_u64.saturating_add(i),
+                to: address!("0x00000000000000000000000000000000000000b2"),
+                value: U256::ZERO,
+                data: bytes::Bytes::from(vec![0xaa, 0xbb, u8::try_from(i).expect("small")]),
+            })
+            .collect();
+        let signed_bundle = sign_sealed_bundle_to_raw_rlp(&wallet, Chain::Base, &sealed_txs, fees)
+            .expect("sign 24 txs");
+        let raw_txs: Vec<bytes::Bytes> = signed_bundle
+            .iter()
+            .map(|s| bytes::Bytes::clone(&s.raw_eip2718))
+            .collect();
+
+        // 1. Parallel verification matches sequential reference bit-for-bit.
+        let parallel = verify_signed_envelopes_parallel(
+            &sealed_txs,
+            &raw_txs,
+            Chain::Base,
+            wallet.address(),
+            fees,
+        )
+        .expect("parallel verify");
+        assert_eq!(parallel.len(), 24);
+        for (idx, ((raw, hash), sealed)) in parallel.iter().zip(&sealed_txs).enumerate() {
+            let seq_hash = verify_signed_tx_matches_sealed(
+                raw.as_ref(),
+                u32::try_from(idx).expect("idx"),
+                Chain::Base,
+                wallet.address(),
+                sealed,
+                fees,
+            )
+            .expect("seq verify");
+            assert_eq!(*hash, seq_hash);
+        }
+
+        // 2. Dual fault: tx #3 has tampered nonce, tx #19 has wrong signer -> tx #3 MUST surface first!
+        let mut tampered_txs = raw_txs.clone();
+        let mut wrong_nonce_sealed = sealed_txs.get(3).expect("tx 3").clone();
+        wrong_nonce_sealed.nonce = 999_999;
+        let bad_3 = sign_sealed_bundle_to_raw_rlp(
+            &wallet,
+            Chain::Base,
+            core::slice::from_ref(&wrong_nonce_sealed),
+            fees,
+        )
+        .expect("sign bad 3");
+        let bad_19 = sign_sealed_bundle_to_raw_rlp(
+            &wrong_wallet,
+            Chain::Base,
+            core::slice::from_ref(sealed_txs.get(19).expect("tx 19")),
+            fees,
+        )
+        .expect("sign bad 19");
+        *tampered_txs.get_mut(3).expect("slot 3") =
+            bytes::Bytes::clone(&bad_3.first().expect("bad 3").raw_eip2718);
+        *tampered_txs.get_mut(19).expect("slot 19") =
+            bytes::Bytes::clone(&bad_19.first().expect("bad 19").raw_eip2718);
+
+        let err = verify_signed_envelopes_parallel(
+            &sealed_txs,
+            &tampered_txs,
+            Chain::Base,
+            wallet.address(),
+            fees,
+        )
+        .expect_err("tampered bundle must fail");
+        assert!(
+            matches!(
+                err,
+                ExecError::EnvelopeTampered {
+                    tx_index: 3,
+                    field: "nonce"
+                }
+            ),
+            "parallel verification must report lowest-index error first (tx 3 nonce), got {err:?}"
+        );
+
+        // 3. Tail-worker dual fault (chunk 0 clean, tx #9 & tx #19 fail) -> tx #9 MUST win over #19.
+        let mut tail_tampered = raw_txs.clone();
+        let mut wrong_nonce_9 = sealed_txs.get(9).expect("tx 9").clone();
+        wrong_nonce_9.nonce = 888_888;
+        let tampered_ninth = sign_sealed_bundle_to_raw_rlp(
+            &wallet,
+            Chain::Base,
+            core::slice::from_ref(&wrong_nonce_9),
+            fees,
+        )
+        .expect("sign tampered ninth");
+        *tail_tampered.get_mut(9).expect("slot 9") =
+            bytes::Bytes::clone(&tampered_ninth.first().expect("tampered ninth").raw_eip2718);
+        *tail_tampered.get_mut(19).expect("slot 19") =
+            bytes::Bytes::clone(&bad_19.first().expect("bad 19").raw_eip2718);
+        let tail_err = verify_signed_envelopes_parallel(
+            &sealed_txs,
+            &tail_tampered,
+            Chain::Base,
+            wallet.address(),
+            fees,
+        )
+        .expect_err("tail-worker tampered bundle must fail");
+        assert!(
+            matches!(
+                tail_err,
+                ExecError::EnvelopeTampered {
+                    tx_index: 9,
+                    field: "nonce"
+                }
+            ),
+            "parallel verification must report lowest-index worker error first (tx 9 nonce), got {tail_err:?}"
+        );
+
+        // 4. Length mismatch fails closed before spawning workers.
+        let mismatch = verify_signed_envelopes_parallel(
+            &sealed_txs,
+            raw_txs.get(..23).expect("prefix"),
+            Chain::Base,
+            wallet.address(),
+            fees,
+        )
+        .expect_err("length mismatch must fail");
+        assert!(matches!(mismatch, ExecError::RlpDecodeError(_)));
+    }
 }

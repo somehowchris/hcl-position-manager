@@ -4302,7 +4302,7 @@
     },
     "/v1/compile": {
       "post": {
-        "description": "Compiles strategy HCL via the verified `ADR-025` `ProtocolModuleRegistry` + `hpm-hcl`,\nreturning `ProgramId`, structured `miette`-compatible diagnostics with spans, positions,\nIR actions, and concrete `contract_calls`.\n\n#### Errors\n\nReturns `BadRequest` when `source` is empty or `mode` is invalid.",
+        "description": "#### Errors\n\nReturns `BadRequest` when `source` is empty or `mode` is invalid.",
         "operationId": "post_compile",
         "requestBody": {
           "content": {
@@ -4350,7 +4350,7 @@
             "HpmSessionAuth": []
           }
         ],
-        "summary": "Stage-1 HCL compilation endpoint",
+        "summary": "Compiles an HCL strategy via POST /v1/compile, returning ProgramId, structured miette-compatible diagnostics with spans, positions, IR actions, and concrete contract_calls",
         "tags": [
           "strategy"
         ]

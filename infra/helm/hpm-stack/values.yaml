@@ -172,7 +172,8 @@ api:
       cpu: 100m
       memory: 128Mi
     limits:
-      cpu: 1000m
+      # With one CPU, two compiles use up the quota and every request stalls until the next period.
+      cpu: 2000m
       memory: 512Mi
 
 worker:

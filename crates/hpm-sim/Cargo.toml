@@ -16,6 +16,7 @@ alloy-eips.workspace = true
 alloy-evm.workspace = true
 alloy-hardforks.workspace = true
 alloy-primitives.workspace = true
+alloy-rpc-types-eth.workspace = true
 alloy-sol-types.workspace = true
 base-common-chains.workspace = true
 base-common-consensus.workspace = true
@@ -37,6 +38,7 @@ hpm-routing.workspace = true
 hpm-rpc.workspace = true
 parking_lot.workspace = true
 revm.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
@@ -44,7 +46,6 @@ tokio.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
-smallvec.workspace = true
 
 [[bench]]
 name = "revm_sim_bench"

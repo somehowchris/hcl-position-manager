@@ -5456,8 +5456,8 @@ fn weighted_average_dirty_rejoin_near_u256_max_checks_exact_overflow_atomically(
     verify_dirty_rejoin_exceeding_u256_max_fails_atomically(&pos_a, &pos_b);
 }
 
-/// Reference cold prefix MWR implementation matching the pre-optimization naive loop verbatim.
-fn reference_cold_prefix_mwr_series(
+/// Sequential cold prefix MWR reference matching the pre-optimization naive loop verbatim.
+fn reference_cold_prefix_mwr_series_seq(
     checkpoints: &[HistoricalCheckpointInput],
     horizon: MwrHorizon,
 ) -> Vec<MwrOutcome> {
@@ -5499,6 +5499,257 @@ fn reference_cold_prefix_mwr_series(
     outcomes
 }
 
+struct ColdMwrJob {
+    cp_idx: usize,
+    prefix_len: usize,
+    timestamp: u64,
+    cur_nav: U256,
+}
+
+fn collect_cold_mwr_jobs(
+    checkpoints: &[HistoricalCheckpointInput],
+) -> (Vec<WideTimedCashFlow>, Vec<ColdMwrJob>) {
+    let mut base_flows: Vec<WideTimedCashFlow> = Vec::with_capacity(checkpoints.len());
+    let mut jobs: Vec<ColdMwrJob> = Vec::with_capacity(checkpoints.len());
+    let mut has_start_nav = false;
+    for (idx, cp) in checkpoints.iter().enumerate() {
+        let nav_opt = cp.onchain_mark_base.or(cp.swap_realizable_base);
+        if idx == 0 {
+            if let Some(start_nav) = nav_opt {
+                has_start_nav = true;
+                if !start_nav.is_zero() {
+                    base_flows.push(WideTimedCashFlow {
+                        timestamp_unix_secs: cp.block_ref.timestamp,
+                        amount_base: SignedU256::negative(start_nav),
+                    });
+                }
+            }
+            continue;
+        }
+        if !cp.external_cashflow_base.is_zero() {
+            base_flows.push(WideTimedCashFlow {
+                timestamp_unix_secs: cp.block_ref.timestamp,
+                amount_base: cp.external_cashflow_base.negate(),
+            });
+        }
+        if has_start_nav && let Some(cur_nav) = nav_opt {
+            jobs.push(ColdMwrJob {
+                cp_idx: idx,
+                prefix_len: base_flows.len(),
+                timestamp: cp.block_ref.timestamp,
+                cur_nav,
+            });
+        }
+    }
+    (base_flows, jobs)
+}
+
+fn eval_cold_mwr_job(
+    base_flows: &[WideTimedCashFlow],
+    job: &ColdMwrJob,
+    horizon: MwrHorizon,
+    local_flows: &mut Vec<WideTimedCashFlow>,
+) -> MwrOutcome {
+    local_flows.clear();
+    if let Some(prefix) = base_flows.get(..job.prefix_len) {
+        local_flows.extend_from_slice(prefix);
+    }
+    local_flows.push(WideTimedCashFlow {
+        timestamp_unix_secs: job.timestamp,
+        amount_base: SignedU256::positive(job.cur_nav),
+    });
+    compute_mwr_outcome_wide(local_flows, horizon)
+}
+
+/// Maximum scoped worker threads for parallel cold MWR reference evaluation (avoids
+/// oversubscription under parallel `cargo nextest` test runners).
+const MAX_COLD_MWR_WORKERS: usize = 16;
+
+/// Parallelized cold prefix MWR oracle: invokes the exact same independent cold
+/// [`compute_mwr_outcome_wide`] solver on every checkpoint's prefix cashflow slice, dispatched in
+/// longest-prefix-first (LPT) order across a bounded pool of scoped worker threads.
+fn reference_cold_prefix_mwr_series(
+    checkpoints: &[HistoricalCheckpointInput],
+    horizon: MwrHorizon,
+) -> Vec<MwrOutcome> {
+    const PARALLEL_THRESHOLD: usize = 32;
+
+    if checkpoints.len() < PARALLEL_THRESHOLD {
+        return reference_cold_prefix_mwr_series_seq(checkpoints, horizon);
+    }
+
+    let (base_flows, jobs) = collect_cold_mwr_jobs(checkpoints);
+    let mut outcomes = vec![MwrOutcome::InsufficientData; checkpoints.len()];
+    if jobs.is_empty() {
+        return outcomes;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_COLD_MWR_WORKERS)
+        .min(jobs.len());
+    if workers <= 1 {
+        let mut local_flows = Vec::with_capacity(base_flows.len().saturating_add(1));
+        for job in &jobs {
+            if let Some(slot) = outcomes.get_mut(job.cp_idx) {
+                *slot = eval_cold_mwr_job(&base_flows, job, horizon, &mut local_flows);
+            }
+        }
+        return outcomes;
+    }
+
+    let next_from_back = core::sync::atomic::AtomicUsize::new(0);
+    let base_ref = base_flows.as_slice();
+    let jobs_ref = jobs.as_slice();
+    let total_jobs = jobs_ref.len();
+    let worker_results: Vec<Vec<(usize, MwrOutcome)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let counter = &next_from_back;
+            handles.push(scope.spawn(move || {
+                let mut local_flows = Vec::with_capacity(base_ref.len().saturating_add(1));
+                let mut local_out = Vec::with_capacity(total_jobs / workers + 4);
+                loop {
+                    // Dispatch longest cashflow prefixes first (LPT) to avoid tail stragglers.
+                    let claimed = counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if claimed >= total_jobs {
+                        break;
+                    }
+                    let job_idx = total_jobs - 1 - claimed;
+                    let Some(job) = jobs_ref.get(job_idx) else {
+                        break;
+                    };
+                    let outcome = eval_cold_mwr_job(base_ref, job, horizon, &mut local_flows);
+                    local_out.push((job.cp_idx, outcome));
+                }
+                local_out
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("cold MWR reference worker panicked"))
+            .collect()
+    });
+
+    for batch in worker_results {
+        for (cp_idx, outcome) in batch {
+            if let Some(slot) = outcomes.get_mut(cp_idx) {
+                *slot = outcome;
+            }
+        }
+    }
+    outcomes
+}
+
+/// Evaluates both `CumulativeWindow` and `Annualized365Days` warm-started series and their cold
+/// reference oracles on `series` inside a single bounded `std::thread::scope` pool, returning
+/// `[(cum_actual, cum_expected), (ann_actual, ann_expected)]`.
+fn evaluate_both_horizons_parallel(
+    series: &[HistoricalCheckpointInput],
+) -> [(Vec<MwrOutcome>, Vec<MwrOutcome>); 2] {
+    const HORIZONS: [MwrHorizon; 2] = [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days];
+    let (base_flows, jobs) = collect_cold_mwr_jobs(series);
+    let total_pairs = jobs.len().saturating_mul(2);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_COLD_MWR_WORKERS)
+        .min(total_pairs.max(1));
+
+    let next_from_back = core::sync::atomic::AtomicUsize::new(0);
+    let base_ref = base_flows.as_slice();
+    let jobs_ref = jobs.as_slice();
+    let jobs_len = jobs_ref.len();
+    let drain_cold_jobs = || {
+        let mut local_flows = Vec::with_capacity(base_ref.len().saturating_add(1));
+        let mut local_out: Vec<(usize, usize, MwrOutcome)> = Vec::new();
+        loop {
+            let claimed = next_from_back.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if claimed >= total_pairs {
+                break;
+            }
+            // Longest prefix first (LPT), alternating horizons at each prefix length.
+            let horizon_idx = claimed & 1;
+            let job_idx = jobs_len - 1 - (claimed >> 1);
+            let Some(job) = jobs_ref.get(job_idx) else {
+                break;
+            };
+            let Some(&horizon) = HORIZONS.get(horizon_idx) else {
+                break;
+            };
+            let outcome = eval_cold_mwr_job(base_ref, job, horizon, &mut local_flows);
+            local_out.push((horizon_idx, job.cp_idx, outcome));
+        }
+        local_out
+    };
+
+    let (actual_cum, actual_ann, cold_batches) = std::thread::scope(|scope| {
+        let cum_handle = scope.spawn(|| {
+            let actual = compute_prefix_mwr_series(series, MwrHorizon::CumulativeWindow);
+            let extra = drain_cold_jobs();
+            (actual, extra)
+        });
+        let ann_handle = scope.spawn(|| {
+            let actual = compute_prefix_mwr_series(series, MwrHorizon::Annualized365Days);
+            let extra = drain_cold_jobs();
+            (actual, extra)
+        });
+        let extra_workers = workers.saturating_sub(2);
+        let mut handles = Vec::with_capacity(extra_workers);
+        for _ in 0..extra_workers {
+            handles.push(scope.spawn(drain_cold_jobs));
+        }
+        let mut batches: Vec<Vec<(usize, usize, MwrOutcome)>> =
+            Vec::with_capacity(extra_workers.saturating_add(2));
+        for h in handles {
+            batches.push(h.join().expect("cold MWR reference worker panicked"));
+        }
+        let (actual_cum, extra_cum) = cum_handle.join().expect("cumulative MWR worker panicked");
+        let (actual_ann, extra_ann) = ann_handle.join().expect("annualized MWR worker panicked");
+        batches.push(extra_cum);
+        batches.push(extra_ann);
+        (actual_cum, actual_ann, batches)
+    });
+
+    let mut expected_cum = vec![MwrOutcome::InsufficientData; series.len()];
+    let mut expected_ann = vec![MwrOutcome::InsufficientData; series.len()];
+    for batch in cold_batches {
+        for (horizon_idx, cp_idx, outcome) in batch {
+            let target = if horizon_idx == 0 {
+                expected_cum.get_mut(cp_idx)
+            } else {
+                expected_ann.get_mut(cp_idx)
+            };
+            if let Some(slot) = target {
+                *slot = outcome;
+            }
+        }
+    }
+    [(actual_cum, expected_cum), (actual_ann, expected_ann)]
+}
+
+#[test]
+fn parallel_cold_prefix_mwr_reference_matches_sequential_oracle() {
+    let t0 = 1_700_000_000u64;
+    let day = 86_400u64;
+    let full = build_cp1000_cf_every_50(t0, day);
+    let sample = full.get(..120).expect("120 checkpoints");
+    let seq_cum = reference_cold_prefix_mwr_series_seq(sample, MwrHorizon::CumulativeWindow);
+    let seq_ann = reference_cold_prefix_mwr_series_seq(sample, MwrHorizon::Annualized365Days);
+    assert_eq!(
+        reference_cold_prefix_mwr_series(sample, MwrHorizon::CumulativeWindow),
+        seq_cum,
+        "parallel cold oracle must match sequential cold oracle bit-for-bit (CumulativeWindow)"
+    );
+    assert_eq!(
+        reference_cold_prefix_mwr_series(sample, MwrHorizon::Annualized365Days),
+        seq_ann,
+        "parallel cold oracle must match sequential cold oracle bit-for-bit (Annualized365Days)"
+    );
+    let [(_, pair_cum), (_, pair_ann)] = evaluate_both_horizons_parallel(sample);
+    assert_eq!(pair_cum, seq_cum);
+    assert_eq!(pair_ann, seq_ann);
+}
+
 fn make_mwr_cp(ts: u64, num: u64, nav: Option<U256>, cf: SignedU256) -> HistoricalCheckpointInput {
     HistoricalCheckpointInput {
         block_ref: sample_block(Chain::Base, num, ts),
@@ -5515,6 +5766,61 @@ fn make_mwr_cp(ts: u64, num: u64, nav: Option<U256>, cf: SignedU256) -> Historic
         unrealized_pnl_base: SignedU256::ZERO,
         completeness: ValuationCompleteness::Complete,
         position_layers: Vec::new(),
+    }
+}
+
+#[test]
+fn mwr_rolle_limit_counts_net_flows_and_recovers_after_cancellation() {
+    // Nine (-1, +1) pairs have a unique root at zero and need all 16 derivatives.
+    let mut series = vec![make_mwr_cp(0, 0, Some(U256::ONE), SignedU256::ZERO)];
+    for day in 1..=18 {
+        let flow = SignedU256::from_i128(if day % 2 == 0 { 1 } else { -1 });
+        series.push(make_mwr_cp(day * 86_400, day, Some(U256::ZERO), flow));
+    }
+    // Day 18 added a negative term. First cancel it with the temporary
+    // terminal NAV, then permanently with a withdrawal at the same timestamp.
+    let ts = 18 * 86_400;
+    series.push(make_mwr_cp(ts, 19, None, SignedU256::ZERO));
+    series.push(make_mwr_cp(ts, 20, Some(U256::ONE), SignedU256::ZERO));
+    series.push(make_mwr_cp(
+        ts,
+        21,
+        Some(U256::ZERO),
+        SignedU256::from_i128(-1),
+    ));
+    // Adding the terminal NAV to +MAX overflows for just this checkpoint.
+    // A subsequent checked merge can still cancel the withdrawal.
+    series.push(make_mwr_cp(
+        ts,
+        22,
+        Some(U256::ONE),
+        SignedU256::negative(U256::MAX),
+    ));
+    series.push(make_mwr_cp(
+        ts,
+        23,
+        Some(U256::ZERO),
+        SignedU256::positive(U256::MAX),
+    ));
+
+    for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
+        let outcomes = compute_prefix_mwr_series(&series, horizon);
+        assert_eq!(
+            outcomes.get(17..).expect("boundary and recovery"),
+            [
+                MwrOutcome::Solved(0),
+                MwrOutcome::NumericOverflow,
+                MwrOutcome::InsufficientData,
+                MwrOutcome::Solved(0),
+                MwrOutcome::Solved(0),
+                MwrOutcome::NumericOverflow,
+                MwrOutcome::Solved(0),
+            ]
+        );
+        assert_eq!(
+            outcomes,
+            reference_cold_prefix_mwr_series_seq(&series, horizon)
+        );
     }
 }
 
@@ -5672,21 +5978,45 @@ fn differential_prefix_mwr_series_matches_cold_reference_bit_for_bit() {
         ("overflow_series", &overflow_series),
     ];
 
-    for (name, series) in suites {
+    let assert_match = |name: &str,
+                        horizon: MwrHorizon,
+                        actual: &[MwrOutcome],
+                        expected: &[MwrOutcome]| {
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{name} ({horizon:?}): length mismatch"
+        );
+        for (idx, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                got, want,
+                "{name} ({horizon:?}) checkpoint {idx}: incremental warm MWR diverged from cold reference"
+            );
+        }
+    };
+
+    // Run both horizons' warm-started curves and all 1,998 cold oracle solves in one shared
+    // bounded worker pool so the two sequential warm curves overlap cleanly with the cold oracle.
+    let [(cum_actual, cum_expected), (ann_actual, ann_expected)] =
+        evaluate_both_horizons_parallel(&cp1000_cf50);
+    assert_match(
+        "cp1000_cfEvery50",
+        MwrHorizon::CumulativeWindow,
+        &cum_actual,
+        &cum_expected,
+    );
+    assert_match(
+        "cp1000_cfEvery50",
+        MwrHorizon::Annualized365Days,
+        &ann_actual,
+        &ann_expected,
+    );
+
+    for (name, series) in suites.iter().skip(1) {
         for horizon in [MwrHorizon::CumulativeWindow, MwrHorizon::Annualized365Days] {
             let actual = compute_prefix_mwr_series(series, horizon);
             let expected = reference_cold_prefix_mwr_series(series, horizon);
-            assert_eq!(
-                actual.len(),
-                expected.len(),
-                "{name} ({horizon:?}): length mismatch"
-            );
-            for (idx, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
-                assert_eq!(
-                    got, want,
-                    "{name} ({horizon:?}) checkpoint {idx}: incremental warm MWR diverged from cold reference"
-                );
-            }
+            assert_match(name, horizon, &actual, &expected);
         }
     }
 

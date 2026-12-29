@@ -7,13 +7,13 @@
 use std::collections::{HashMap, HashSet};
 
 use alloy_primitives::{Address, U256};
-use alloy_sol_types::{SolCall, SolValue, sol};
+use alloy_sol_types::{SolCall, sol};
 use bytes::Bytes;
 use hpm_domain::DiagCode;
 use hpm_registry::is_empty_or_zero_codehash;
 
 use crate::error::LoweringError;
-use crate::makina::{write_abi_address, write_abi_usize};
+use crate::makina::{abi_padded_len, write_abi_address, write_abi_bytes_padded, write_abi_usize};
 use crate::spec::{
     ArgMutability, CallArg, CallArgRole, CallFailureMode, CallKind, CallerContextRequirement,
     GuardBoundTarget, LoweringCall, PostConditionGuardSpec, ReturnCaptureMode,
@@ -816,7 +816,7 @@ impl<'a> DecodedGuardLookup<'a> {
 pub fn decode_and_verify_guard_calldata(
     calldata: &[u8],
 ) -> Result<DecodedGuardChecks, LoweringError> {
-    decode_and_verify_guard_details(calldata).map(|d| d.summary)
+    decode_and_verify_guard_calldata_zero_alloc(calldata)
 }
 
 /// Decodes and validates concrete `HpmPostConditionGuard` calldata, returning full decoded
@@ -826,22 +826,19 @@ pub fn decode_and_verify_guard_calldata(
 ///
 /// Returns [`LoweringError::MissingMandatoryPostConditionGuard`] (`E5001`) on unallowlisted
 /// selector, invalid ABI encoding, vacuous economic bounds, or empty modular check arrays.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass selector dispatcher for all 9 allowlisted HpmPostConditionGuard entrypoints"
+)]
 pub fn decode_and_verify_guard_details(
     calldata: &[u8],
 ) -> Result<DecodedGuardDetails, LoweringError> {
-    let prefix =
-        calldata
-            .get(0..4)
-            .ok_or_else(|| LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "HpmPostConditionGuard calldata shorter than 4-byte selector".to_owned(),
-            })?;
-    let selector = [
-        prefix.first().copied().unwrap_or(0),
-        prefix.get(1).copied().unwrap_or(0),
-        prefix.get(2).copied().unwrap_or(0),
-        prefix.get(3).copied().unwrap_or(0),
-    ];
+    let Some((selector_ref, body)) = calldata.split_first_chunk::<4>() else {
+        return Err(guard_err(
+            "HpmPostConditionGuard calldata shorter than 4-byte selector",
+        ));
+    };
+    let selector = *selector_ref;
     if !is_allowlisted_guard_selector(selector) {
         return Err(LoweringError::MissingMandatoryPostConditionGuard {
             code: DiagCode::E5001,
@@ -853,440 +850,115 @@ pub fn decode_and_verify_guard_details(
     }
 
     match selector {
-        assertPostConditionsCall::SELECTOR => decode_assert_post_conditions(calldata),
-        assertSnapshotPostConditionsCall::SELECTOR => decode_snapshot_post_conditions(calldata),
-        assertDeadlineCall::SELECTOR => decode_assert_deadline(calldata),
-        assertCodehashesCall::SELECTOR => decode_assert_codehashes(calldata),
-        assertBalanceFloorsCall::SELECTOR => decode_balance_floors(calldata),
-        assertMaxSpendsCall::SELECTOR => decode_max_spends(calldata),
-        assertBalanceDeltasCall::SELECTOR => decode_balance_deltas(calldata),
-        assertZeroAllowancesCall::SELECTOR => decode_zero_allowances(calldata),
-        assertLendingInvariantsCall::SELECTOR => decode_lending_invariants(calldata),
-        _ => Err(LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: "unrecognized guard selector".to_owned(),
-        }),
-    }
-}
-
-fn decode_assert_post_conditions(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertPostConditionsCall::abi_decode(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertPostConditions ABI calldata: {err}"),
+        assertPostConditionsCall::SELECTOR => {
+            decode_bundle_details_direct(body, selector, AbiPaddingMode::Raw)
         }
-    })?;
-    decode_post_condition_bundle(call.bundle, assertPostConditionsCall::SELECTOR, 0)
-}
-
-fn decode_snapshot_post_conditions(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertSnapshotPostConditionsCall::abi_decode_validate(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertSnapshotPostConditions ABI calldata: {err}"),
+        assertSnapshotPostConditionsCall::SELECTOR => {
+            decode_bundle_details_direct(body, selector, AbiPaddingMode::Validate)
         }
-    })?;
-    let b = call.bundle;
-    if b.snapshotMaxSpends
-        .iter()
-        .any(|c| c.account.is_zero() || c.maxSpend == U256::MAX)
-        || b.snapshotBalanceDeltas.iter().any(|c| {
-            c.account.is_zero()
-                || (!c.minIncrease.is_zero() && !c.maxDecrease.is_zero())
-                || c.maxDecrease == U256::MAX
-        })
-    {
-        return Err(LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: "invalid snapshot-based spend or balance delta check".to_owned(),
-        });
-    }
-    let snapshot_checks = b
-        .snapshotMaxSpends
-        .len()
-        .saturating_add(b.snapshotBalanceDeltas.len());
-    decode_post_condition_bundle(
-        PostConditionBundle {
-            deadline: b.deadline,
-            codeChecks: b.codeChecks,
-            beaconChecks: b.beaconChecks,
-            diamondChecks: b.diamondChecks,
-            balanceFloors: b.balanceFloors,
-            zeroAllowances: b.zeroAllowances,
-            aaveHealthChecks: b.aaveHealthChecks,
-            compoundLiquidityChecks: b.compoundLiquidityChecks,
-            debtTokenCaps: b.debtTokenCaps,
-            ..PostConditionBundle::default()
-        },
-        assertSnapshotPostConditionsCall::SELECTOR,
-        snapshot_checks,
-    )
-}
-
-fn decode_post_condition_bundle(
-    b: PostConditionBundle,
-    selector: [u8; 4],
-    snapshot_checks: usize,
-) -> Result<DecodedGuardDetails, LoweringError> {
-    if b.deadline.is_zero() {
-        return Err(LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: "assertPostConditions deadline must be non-zero".to_owned(),
-        });
-    }
-    validate_codehash_entries(&b.codeChecks, &b.beaconChecks, &b.diamondChecks)?;
-    validate_balance_floor_entries(&b.balanceFloors)?;
-    validate_max_spend_entries(&b.maxSpends)?;
-    validate_balance_delta_entries(&b.balanceDeltas)?;
-    validate_zero_allowance_entries(&b.zeroAllowances)?;
-    validate_lending_entries(
-        &b.aaveHealthChecks,
-        &b.compoundLiquidityChecks,
-        &b.debtTokenCaps,
-    )?;
-
-    let min_output_checks = checked_count_sum(&[
-        b.balanceFloors.len(),
-        b.maxSpends.len(),
-        b.balanceDeltas.len(),
-        snapshot_checks,
-    ])?;
-    let health_checks = checked_count_sum(&[
-        b.aaveHealthChecks.len(),
-        b.compoundLiquidityChecks.len(),
-        b.debtTokenCaps.len(),
-    ])?;
-    let codehash_pins = checked_count_sum(&[
-        b.codeChecks.len(),
-        b.beaconChecks.len(),
-        b.diamondChecks.len(),
-    ])?;
-    let zero_allowance_checks = u32::try_from(b.zeroAllowances.len())
-        .map_err(|_| LoweringError::InvalidCallSpec("zeroAllowances count overflow".to_owned()))?;
-
-    let summary = DecodedGuardChecks {
-        selector,
-        min_output_checks,
-        health_checks,
-        codehash_pins,
-        zero_allowance_checks,
-        deadline: Some(b.deadline),
-    };
-    Ok(DecodedGuardDetails {
-        summary,
-        balance_floors: b.balanceFloors,
-        max_spends: b.maxSpends,
-        balance_deltas: b.balanceDeltas,
-        zero_allowances: b.zeroAllowances,
-        aave_health_checks: b.aaveHealthChecks,
-        compound_liquidity_checks: b.compoundLiquidityChecks,
-        debt_token_caps: b.debtTokenCaps,
-    })
-}
-
-fn decode_assert_deadline(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertDeadlineCall::abi_decode(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertDeadline ABI calldata: {err}"),
-        }
-    })?;
-    if call.deadline.is_zero() {
-        return Err(LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: "assertDeadline deadline must be non-zero".to_owned(),
-        });
-    }
-    Ok(DecodedGuardDetails::empty(DecodedGuardChecks {
-        selector: assertDeadlineCall::SELECTOR,
-        min_output_checks: 0,
-        health_checks: 0,
-        codehash_pins: 0,
-        zero_allowance_checks: 0,
-        deadline: Some(call.deadline),
-    }))
-}
-
-fn decode_assert_codehashes(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertCodehashesCall::abi_decode(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertCodehashes ABI calldata: {err}"),
-        }
-    })?;
-    validate_codehash_entries(&call.codeChecks, &call.beaconChecks, &call.diamondChecks)?;
-    let codehash_pins = checked_count_sum(&[
-        call.codeChecks.len(),
-        call.beaconChecks.len(),
-        call.diamondChecks.len(),
-    ])?;
-    if codehash_pins == 0 {
-        return Err(LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: "assertCodehashes requires at least one pinned contract/beacon/diamond check"
-                .to_owned(),
-        });
-    }
-    Ok(DecodedGuardDetails::empty(DecodedGuardChecks {
-        selector: assertCodehashesCall::SELECTOR,
-        min_output_checks: 0,
-        health_checks: 0,
-        codehash_pins,
-        zero_allowance_checks: 0,
-        deadline: None,
-    }))
-}
-
-fn decode_balance_floors(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertBalanceFloorsCall::abi_decode(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertBalanceFloors ABI calldata: {err}"),
-        }
-    })?;
-    validate_balance_floor_entries(&call.checks)?;
-    let count = checked_non_empty_count(call.checks.len(), "assertBalanceFloors")?;
-    let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
-        selector: assertBalanceFloorsCall::SELECTOR,
-        min_output_checks: count,
-        health_checks: 0,
-        codehash_pins: 0,
-        zero_allowance_checks: 0,
-        deadline: None,
-    });
-    details.balance_floors = call.checks;
-    Ok(details)
-}
-
-fn decode_max_spends(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertMaxSpendsCall::abi_decode(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertMaxSpends ABI calldata: {err}"),
-        }
-    })?;
-    validate_max_spend_entries(&call.checks)?;
-    let count = checked_non_empty_count(call.checks.len(), "assertMaxSpends")?;
-    let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
-        selector: assertMaxSpendsCall::SELECTOR,
-        min_output_checks: count,
-        health_checks: 0,
-        codehash_pins: 0,
-        zero_allowance_checks: 0,
-        deadline: None,
-    });
-    details.max_spends = call.checks;
-    Ok(details)
-}
-
-fn decode_balance_deltas(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertBalanceDeltasCall::abi_decode(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertBalanceDeltas ABI calldata: {err}"),
-        }
-    })?;
-    validate_balance_delta_entries(&call.checks)?;
-    let count = checked_non_empty_count(call.checks.len(), "assertBalanceDeltas")?;
-    let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
-        selector: assertBalanceDeltasCall::SELECTOR,
-        min_output_checks: count,
-        health_checks: 0,
-        codehash_pins: 0,
-        zero_allowance_checks: 0,
-        deadline: None,
-    });
-    details.balance_deltas = call.checks;
-    Ok(details)
-}
-
-fn decode_zero_allowances(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertZeroAllowancesCall::abi_decode(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertZeroAllowances ABI calldata: {err}"),
-        }
-    })?;
-    validate_zero_allowance_entries(&call.checks)?;
-    let count = checked_non_empty_count(call.checks.len(), "assertZeroAllowances")?;
-    let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
-        selector: assertZeroAllowancesCall::SELECTOR,
-        min_output_checks: 0,
-        health_checks: 0,
-        codehash_pins: 0,
-        zero_allowance_checks: count,
-        deadline: None,
-    });
-    details.zero_allowances = call.checks;
-    Ok(details)
-}
-
-fn decode_lending_invariants(calldata: &[u8]) -> Result<DecodedGuardDetails, LoweringError> {
-    let call = assertLendingInvariantsCall::abi_decode(calldata).map_err(|err| {
-        LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: format!("invalid assertLendingInvariants ABI calldata: {err}"),
-        }
-    })?;
-    validate_lending_entries(&call.aaveChecks, &call.compoundChecks, &call.debtCaps)?;
-    let health_checks = checked_count_sum(&[
-        call.aaveChecks.len(),
-        call.compoundChecks.len(),
-        call.debtCaps.len(),
-    ])?;
-    if health_checks == 0 {
-        return Err(LoweringError::MissingMandatoryPostConditionGuard {
-            code: DiagCode::E5001,
-            detail: "assertLendingInvariants requires at least one lending or debt-cap check"
-                .to_owned(),
-        });
-    }
-    let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
-        selector: assertLendingInvariantsCall::SELECTOR,
-        min_output_checks: 0,
-        health_checks,
-        codehash_pins: 0,
-        zero_allowance_checks: 0,
-        deadline: None,
-    });
-    details.aave_health_checks = call.aaveChecks;
-    details.compound_liquidity_checks = call.compoundChecks;
-    details.debt_token_caps = call.debtCaps;
-    Ok(details)
-}
-
-fn validate_balance_floor_entries(checks: &[BalanceFloorCheck]) -> Result<(), LoweringError> {
-    for c in checks {
-        if c.account.is_zero() || c.minPostBal.is_zero() {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "vacuous BalanceFloorCheck rejected: requires non-zero account and minPostBal > 0 (M2)"
-                    .to_owned(),
+        assertDeadlineCall::SELECTOR => Ok(DecodedGuardDetails::empty(
+            decode_deadline_summary_zero_alloc(body)?,
+        )),
+        assertCodehashesCall::SELECTOR => Ok(DecodedGuardDetails::empty(
+            decode_codehashes_summary_zero_alloc(body)?,
+        )),
+        assertBalanceFloorsCall::SELECTOR => {
+            let raw =
+                read_fixed_abi_array::<96>(body, 0, "invalid assertBalanceFloors ABI calldata")?;
+            let checks = decode_balance_floors_raw(raw, AbiPaddingMode::Raw)?;
+            let count = checked_non_empty_count(checks.len(), "assertBalanceFloors")?;
+            let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
+                selector,
+                min_output_checks: count,
+                health_checks: 0,
+                codehash_pins: 0,
+                zero_allowance_checks: 0,
+                deadline: None,
             });
+            details.balance_floors = checks;
+            Ok(details)
         }
-    }
-    Ok(())
-}
-
-fn validate_max_spend_entries(checks: &[MaxSpendCheck]) -> Result<(), LoweringError> {
-    for c in checks {
-        if c.account.is_zero() || c.maxSpend == U256::MAX {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "vacuous MaxSpendCheck rejected: requires non-zero account and maxSpend < U256::MAX (M2)"
-                    .to_owned(),
+        assertMaxSpendsCall::SELECTOR => {
+            let raw = read_fixed_abi_array::<128>(body, 0, "invalid assertMaxSpends ABI calldata")?;
+            let checks = decode_max_spends_raw(raw, AbiPaddingMode::Raw)?;
+            let count = checked_non_empty_count(checks.len(), "assertMaxSpends")?;
+            let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
+                selector,
+                min_output_checks: count,
+                health_checks: 0,
+                codehash_pins: 0,
+                zero_allowance_checks: 0,
+                deadline: None,
             });
+            details.max_spends = checks;
+            Ok(details)
         }
-    }
-    Ok(())
-}
-
-fn validate_balance_delta_entries(checks: &[BalanceDeltaCheck]) -> Result<(), LoweringError> {
-    for c in checks {
-        if c.account.is_zero() || (c.minIncrease.is_zero() && c.maxDecrease == U256::MAX) {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "vacuous BalanceDeltaCheck rejected: requires non-zero account and either minIncrease > 0 or maxDecrease < U256::MAX (M2)"
-                    .to_owned(),
+        assertBalanceDeltasCall::SELECTOR => {
+            let raw =
+                read_fixed_abi_array::<160>(body, 0, "invalid assertBalanceDeltas ABI calldata")?;
+            let checks = decode_balance_deltas_raw(raw, AbiPaddingMode::Raw)?;
+            let count = checked_non_empty_count(checks.len(), "assertBalanceDeltas")?;
+            let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
+                selector,
+                min_output_checks: count,
+                health_checks: 0,
+                codehash_pins: 0,
+                zero_allowance_checks: 0,
+                deadline: None,
             });
+            details.balance_deltas = checks;
+            Ok(details)
         }
-    }
-    Ok(())
-}
-
-fn validate_zero_allowance_entries(checks: &[ZeroAllowanceCheck]) -> Result<(), LoweringError> {
-    for c in checks {
-        if c.token.is_zero() || c.owner.is_zero() || c.spender.is_zero() {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "ZeroAllowanceCheck requires non-zero token, owner, and spender".to_owned(),
+        assertZeroAllowancesCall::SELECTOR => {
+            let raw =
+                read_fixed_abi_array::<96>(body, 0, "invalid assertZeroAllowances ABI calldata")?;
+            let checks = decode_zero_allowances_raw(raw, AbiPaddingMode::Raw)?;
+            let count = checked_non_empty_count(checks.len(), "assertZeroAllowances")?;
+            let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
+                selector,
+                min_output_checks: 0,
+                health_checks: 0,
+                codehash_pins: 0,
+                zero_allowance_checks: count,
+                deadline: None,
             });
+            details.zero_allowances = checks;
+            Ok(details)
         }
-    }
-    Ok(())
-}
-
-fn validate_lending_entries(
-    aave_checks: &[AaveHealthCheck],
-    compound_checks: &[CompoundLiquidityCheck],
-    debt_caps: &[DebtTokenCapCheck],
-) -> Result<(), LoweringError> {
-    for c in aave_checks {
-        if c.pool.is_zero()
-            || c.account.is_zero()
-            || (c.minHealthFactor.is_zero() && c.maxTotalDebtBase == U256::MAX)
-        {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "vacuous AaveHealthCheck rejected: requires non-zero pool/account and minHealthFactor > 0 or maxTotalDebtBase < U256::MAX (M2)"
-                    .to_owned(),
+        assertLendingInvariantsCall::SELECTOR => {
+            let err_msg = "invalid assertLendingInvariants ABI calldata";
+            let raw_aave = read_fixed_abi_array::<128>(body, 0, err_msg)?;
+            let raw_comp = read_fixed_abi_array::<128>(body, 32, err_msg)?;
+            let raw_debt = read_fixed_abi_array::<96>(body, 64, err_msg)?;
+            let aave_health_checks = decode_aave_checks_raw(raw_aave, AbiPaddingMode::Raw)?;
+            let compound_liquidity_checks =
+                decode_compound_checks_raw(raw_comp, AbiPaddingMode::Raw)?;
+            let debt_token_caps = decode_debt_caps_raw(raw_debt, AbiPaddingMode::Raw)?;
+            let health_checks = checked_count_sum(&[
+                aave_health_checks.len(),
+                compound_liquidity_checks.len(),
+                debt_token_caps.len(),
+            ])?;
+            if health_checks == 0 {
+                return Err(guard_err(
+                    "assertLendingInvariants requires at least one lending or debt-cap check",
+                ));
+            }
+            let mut details = DecodedGuardDetails::empty(DecodedGuardChecks {
+                selector,
+                min_output_checks: 0,
+                health_checks,
+                codehash_pins: 0,
+                zero_allowance_checks: 0,
+                deadline: None,
             });
+            details.aave_health_checks = aave_health_checks;
+            details.compound_liquidity_checks = compound_liquidity_checks;
+            details.debt_token_caps = debt_token_caps;
+            Ok(details)
         }
+        _ => Err(guard_err("unrecognized guard selector")),
     }
-    for c in compound_checks {
-        if c.comptroller.is_zero()
-            || c.account.is_zero()
-            || (c.minLiquidity.is_zero() && c.maxShortfall == U256::MAX)
-        {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "vacuous CompoundLiquidityCheck rejected: requires non-zero comptroller/account and minLiquidity > 0 or maxShortfall < U256::MAX (M2)"
-                    .to_owned(),
-            });
-        }
-    }
-    for c in debt_caps {
-        if c.debtToken.is_zero() || c.account.is_zero() || c.maxDebtBalance == U256::MAX {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "vacuous DebtTokenCapCheck rejected: requires non-zero debtToken/account and maxDebtBalance < U256::MAX (M2)"
-                    .to_owned(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_codehash_entries(
-    code_checks: &[CodehashCheck],
-    beacon_checks: &[BeaconCodehashCheck],
-    diamond_checks: &[DiamondFacetCheck],
-) -> Result<(), LoweringError> {
-    for c in code_checks {
-        if c.target.is_zero() || is_empty_or_zero_codehash(c.expectedHash) {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "CodehashCheck requires non-zero target and non-empty expectedHash"
-                    .to_owned(),
-            });
-        }
-    }
-    for b in beacon_checks {
-        if b.proxy.is_zero()
-            || b.expectedBeacon.is_zero()
-            || b.beaconLookupSelector == [0u8; 4]
-            || is_empty_or_zero_codehash(b.expectedProxyHash)
-            || is_empty_or_zero_codehash(b.expectedBeaconHash)
-            || is_empty_or_zero_codehash(b.expectedImplHash)
-        {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "BeaconCodehashCheck requires non-zero proxy, selector, beacon, and non-empty proxy/beacon/impl hashes".to_owned(),
-            });
-        }
-    }
-    for d in diamond_checks {
-        if d.diamond.is_zero()
-            || d.selector == [0u8; 4]
-            || is_empty_or_zero_codehash(d.expectedFacetHash)
-        {
-            return Err(LoweringError::MissingMandatoryPostConditionGuard {
-                code: DiagCode::E5001,
-                detail: "DiamondFacetCheck requires non-zero diamond, selector, and non-empty expectedFacetHash".to_owned(),
-            });
-        }
-    }
-    Ok(())
 }
 
 fn checked_count_sum(counts: &[usize]) -> Result<u32, LoweringError> {
@@ -1311,16 +983,280 @@ fn checked_non_empty_count(count: usize, fn_name: &str) -> Result<u32, LoweringE
         .map_err(|_| LoweringError::InvalidCallSpec("guard check count exceeds u32".to_owned()))
 }
 
+#[inline]
+fn write_abi_bytes4(out: &mut Vec<u8>, sel: [u8; 4]) {
+    out.extend_from_slice(&sel);
+    out.extend_from_slice(&[0u8; 28]);
+}
+
+#[inline]
+fn write_abi_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&[0u8; 30]);
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-allocation ABI encoder for all 10 PostConditionBundle check arrays"
+)]
+fn encode_post_condition_bundle_params(b: &PostConditionBundle) -> Bytes {
+    let off_code = 352usize;
+    let off_beacon = off_code
+        .saturating_add(32)
+        .saturating_add(b.codeChecks.len().saturating_mul(64));
+    let off_diamond = off_beacon
+        .saturating_add(32)
+        .saturating_add(b.beaconChecks.len().saturating_mul(192));
+    let off_floors = off_diamond
+        .saturating_add(32)
+        .saturating_add(b.diamondChecks.len().saturating_mul(96));
+    let off_spends = off_floors
+        .saturating_add(32)
+        .saturating_add(b.balanceFloors.len().saturating_mul(96));
+    let off_deltas = off_spends
+        .saturating_add(32)
+        .saturating_add(b.maxSpends.len().saturating_mul(128));
+    let off_zero = off_deltas
+        .saturating_add(32)
+        .saturating_add(b.balanceDeltas.len().saturating_mul(160));
+    let off_aave = off_zero
+        .saturating_add(32)
+        .saturating_add(b.zeroAllowances.len().saturating_mul(96));
+    let off_comp = off_aave
+        .saturating_add(32)
+        .saturating_add(b.aaveHealthChecks.len().saturating_mul(128));
+    let off_debt = off_comp
+        .saturating_add(32)
+        .saturating_add(b.compoundLiquidityChecks.len().saturating_mul(128));
+    let total = off_debt
+        .saturating_add(32)
+        .saturating_add(b.debtTokenCaps.len().saturating_mul(96));
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&b.deadline.to_be_bytes::<32>());
+    write_abi_usize(&mut out, off_code);
+    write_abi_usize(&mut out, off_beacon);
+    write_abi_usize(&mut out, off_diamond);
+    write_abi_usize(&mut out, off_floors);
+    write_abi_usize(&mut out, off_spends);
+    write_abi_usize(&mut out, off_deltas);
+    write_abi_usize(&mut out, off_zero);
+    write_abi_usize(&mut out, off_aave);
+    write_abi_usize(&mut out, off_comp);
+    write_abi_usize(&mut out, off_debt);
+
+    write_abi_usize(&mut out, b.codeChecks.len());
+    for c in &b.codeChecks {
+        write_abi_address(&mut out, c.target);
+        out.extend_from_slice(c.expectedHash.as_slice());
+    }
+    write_abi_usize(&mut out, b.beaconChecks.len());
+    for c in &b.beaconChecks {
+        write_abi_address(&mut out, c.proxy);
+        out.extend_from_slice(c.expectedProxyHash.as_slice());
+        write_abi_bytes4(&mut out, c.beaconLookupSelector.0);
+        write_abi_address(&mut out, c.expectedBeacon);
+        out.extend_from_slice(c.expectedBeaconHash.as_slice());
+        out.extend_from_slice(c.expectedImplHash.as_slice());
+    }
+    write_abi_usize(&mut out, b.diamondChecks.len());
+    for c in &b.diamondChecks {
+        write_abi_address(&mut out, c.diamond);
+        write_abi_bytes4(&mut out, c.selector.0);
+        out.extend_from_slice(c.expectedFacetHash.as_slice());
+    }
+    write_abi_usize(&mut out, b.balanceFloors.len());
+    for c in &b.balanceFloors {
+        write_abi_address(&mut out, c.token);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.minPostBal.to_be_bytes::<32>());
+    }
+    write_abi_usize(&mut out, b.maxSpends.len());
+    for c in &b.maxSpends {
+        write_abi_address(&mut out, c.token);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.preBalance.to_be_bytes::<32>());
+        out.extend_from_slice(&c.maxSpend.to_be_bytes::<32>());
+    }
+    write_abi_usize(&mut out, b.balanceDeltas.len());
+    for c in &b.balanceDeltas {
+        write_abi_address(&mut out, c.token);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.preBalance.to_be_bytes::<32>());
+        out.extend_from_slice(&c.minIncrease.to_be_bytes::<32>());
+        out.extend_from_slice(&c.maxDecrease.to_be_bytes::<32>());
+    }
+    write_abi_usize(&mut out, b.zeroAllowances.len());
+    for c in &b.zeroAllowances {
+        write_abi_address(&mut out, c.token);
+        write_abi_address(&mut out, c.owner);
+        write_abi_address(&mut out, c.spender);
+    }
+    write_abi_usize(&mut out, b.aaveHealthChecks.len());
+    for c in &b.aaveHealthChecks {
+        write_abi_address(&mut out, c.pool);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.minHealthFactor.to_be_bytes::<32>());
+        out.extend_from_slice(&c.maxTotalDebtBase.to_be_bytes::<32>());
+    }
+    write_abi_usize(&mut out, b.compoundLiquidityChecks.len());
+    for c in &b.compoundLiquidityChecks {
+        write_abi_address(&mut out, c.comptroller);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.minLiquidity.to_be_bytes::<32>());
+        out.extend_from_slice(&c.maxShortfall.to_be_bytes::<32>());
+    }
+    write_abi_usize(&mut out, b.debtTokenCaps.len());
+    for c in &b.debtTokenCaps {
+        write_abi_address(&mut out, c.debtToken);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.maxDebtBalance.to_be_bytes::<32>());
+    }
+    Bytes::from(out)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-allocation ABI encoder for all 6 PreconditionBundle sections"
+)]
+fn encode_precondition_bundle_params(b: &PreconditionBundle) -> Bytes {
+    let le_body_bytes = b.staticCallUintLeChecks.iter().fold(
+        b.staticCallUintLeChecks.len().saturating_mul(32),
+        |acc, c| {
+            acc.saturating_add(160)
+                .saturating_add(abi_padded_len(c.callData.len()))
+        },
+    );
+    let ge_body_bytes = b.staticCallUintGeChecks.iter().fold(
+        b.staticCallUintGeChecks.len().saturating_mul(32),
+        |acc, c| {
+            acc.saturating_add(160)
+                .saturating_add(abi_padded_len(c.callData.len()))
+        },
+    );
+    let diff_body_bytes = b.staticCallIntAbsDiffGeChecks.iter().fold(
+        b.staticCallIntAbsDiffGeChecks.len().saturating_mul(32),
+        |acc, c| {
+            acc.saturating_add(288)
+                .saturating_add(abi_padded_len(c.callA.len()))
+                .saturating_add(abi_padded_len(c.callB.len()))
+        },
+    );
+
+    let off_ch = 224usize;
+    let off_bal = off_ch
+        .saturating_add(32)
+        .saturating_add(b.codehashChangedChecks.len().saturating_mul(64));
+    let off_4626 = off_bal
+        .saturating_add(32)
+        .saturating_add(b.erc20BalanceAtMostChecks.len().saturating_mul(96));
+    let off_upper_bounds = off_4626
+        .saturating_add(32)
+        .saturating_add(b.erc4626ShareRateAtMostChecks.len().saturating_mul(96));
+    let off_lower_bounds = off_upper_bounds
+        .saturating_add(32)
+        .saturating_add(le_body_bytes);
+    let off_diff = off_lower_bounds
+        .saturating_add(32)
+        .saturating_add(ge_body_bytes);
+    let total = off_diff.saturating_add(32).saturating_add(diff_body_bytes);
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&b.deadline.to_be_bytes::<32>());
+    write_abi_usize(&mut out, off_ch);
+    write_abi_usize(&mut out, off_bal);
+    write_abi_usize(&mut out, off_4626);
+    write_abi_usize(&mut out, off_upper_bounds);
+    write_abi_usize(&mut out, off_lower_bounds);
+    write_abi_usize(&mut out, off_diff);
+
+    write_abi_usize(&mut out, b.codehashChangedChecks.len());
+    for c in &b.codehashChangedChecks {
+        write_abi_address(&mut out, c.target);
+        out.extend_from_slice(c.expectedOldCodehash.as_slice());
+    }
+    write_abi_usize(&mut out, b.erc20BalanceAtMostChecks.len());
+    for c in &b.erc20BalanceAtMostChecks {
+        write_abi_address(&mut out, c.token);
+        write_abi_address(&mut out, c.account);
+        out.extend_from_slice(&c.maxBalance.to_be_bytes::<32>());
+    }
+    write_abi_usize(&mut out, b.erc4626ShareRateAtMostChecks.len());
+    for c in &b.erc4626ShareRateAtMostChecks {
+        write_abi_address(&mut out, c.vault);
+        out.extend_from_slice(&c.scaleShares.to_be_bytes::<32>());
+        out.extend_from_slice(&c.maxAssetsOut.to_be_bytes::<32>());
+    }
+
+    write_abi_usize(&mut out, b.staticCallUintLeChecks.len());
+    let mut elem_off = b.staticCallUintLeChecks.len().saturating_mul(32);
+    for c in &b.staticCallUintLeChecks {
+        write_abi_usize(&mut out, elem_off);
+        elem_off = elem_off
+            .saturating_add(160)
+            .saturating_add(abi_padded_len(c.callData.len()));
+    }
+    for c in &b.staticCallUintLeChecks {
+        write_abi_address(&mut out, c.target);
+        write_abi_usize(&mut out, 128);
+        write_abi_u16(&mut out, c.wordOffset);
+        out.extend_from_slice(&c.maxValue.to_be_bytes::<32>());
+        write_abi_bytes_padded(&mut out, c.callData.as_ref());
+    }
+
+    write_abi_usize(&mut out, b.staticCallUintGeChecks.len());
+    let mut elem_off = b.staticCallUintGeChecks.len().saturating_mul(32);
+    for c in &b.staticCallUintGeChecks {
+        write_abi_usize(&mut out, elem_off);
+        elem_off = elem_off
+            .saturating_add(160)
+            .saturating_add(abi_padded_len(c.callData.len()));
+    }
+    for c in &b.staticCallUintGeChecks {
+        write_abi_address(&mut out, c.target);
+        write_abi_usize(&mut out, 128);
+        write_abi_u16(&mut out, c.wordOffset);
+        out.extend_from_slice(&c.minValue.to_be_bytes::<32>());
+        write_abi_bytes_padded(&mut out, c.callData.as_ref());
+    }
+
+    write_abi_usize(&mut out, b.staticCallIntAbsDiffGeChecks.len());
+    let mut elem_off = b.staticCallIntAbsDiffGeChecks.len().saturating_mul(32);
+    for c in &b.staticCallIntAbsDiffGeChecks {
+        write_abi_usize(&mut out, elem_off);
+        elem_off = elem_off
+            .saturating_add(288)
+            .saturating_add(abi_padded_len(c.callA.len()))
+            .saturating_add(abi_padded_len(c.callB.len()));
+    }
+    for c in &b.staticCallIntAbsDiffGeChecks {
+        let off_call_b = 224usize
+            .saturating_add(32)
+            .saturating_add(abi_padded_len(c.callA.len()));
+        write_abi_address(&mut out, c.targetA);
+        write_abi_usize(&mut out, 224);
+        write_abi_u16(&mut out, c.offA);
+        write_abi_address(&mut out, c.targetB);
+        write_abi_usize(&mut out, off_call_b);
+        write_abi_u16(&mut out, c.offB);
+        out.extend_from_slice(&c.minAbsDiff.to_be_bytes::<32>());
+        write_abi_bytes_padded(&mut out, c.callA.as_ref());
+        write_abi_bytes_padded(&mut out, c.callB.as_ref());
+    }
+
+    Bytes::from(out)
+}
+
 /// Builds a pinned [`LoweringCall`] invoking `HpmPostConditionGuard.assertPostConditions(bundle)`
 /// that lowers byte-identically on `Multicall3`, `Weiroll`, and `Makina`.
 ///
-/// Encodes directly from `&PostConditionBundle` without cloning its 10 internal check vectors.
+/// Encodes directly from `&PostConditionBundle` in one allocation without cloning its 10 vectors.
 #[must_use]
 pub fn build_assert_post_conditions_call(
     guard_address: Address,
     bundle: &PostConditionBundle,
 ) -> LoweringCall {
-    let tail = Bytes::from(bundle.abi_encode_params());
+    let tail = encode_post_condition_bundle_params(bundle);
     LoweringCall {
         target: guard_address,
         selector: Some(assertPostConditionsCall::SELECTOR),
@@ -1464,7 +1400,7 @@ pub fn build_assert_preconditions_call(
     guard_v2_address: Address,
     bundle: PreconditionBundle,
 ) -> LoweringCall {
-    let tail = Bytes::from(bundle.abi_encode_params());
+    let tail = encode_precondition_bundle_params(&bundle);
     LoweringCall {
         target: guard_v2_address,
         selector: Some(assertPreconditionsCall::SELECTOR),
@@ -1515,6 +1451,2016 @@ fn encode_debt_caps_tail(checks: &[DebtTokenCapCheck]) -> Bytes {
         out.extend_from_slice(&c.maxDebtBalance.to_be_bytes::<32>());
     }
     Bytes::from(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AbiPaddingMode {
+    /// Matches `SolCall::abi_decode` (`validate = false`): ignores address/bytes4 padding bytes.
+    Raw,
+    /// Matches `SolCall::abi_decode_validate` (`validate = true`): requires zero padding bytes
+    /// on `address` (`word[..12] == 0`) and `bytes4` (`word[4..] == 0`).
+    Validate,
+}
+
+fn guard_err(detail: &'static str) -> LoweringError {
+    LoweringError::MissingMandatoryPostConditionGuard {
+        code: DiagCode::E5001,
+        detail: String::from(detail),
+    }
+}
+
+fn read_abi_usize(slice: &[u8], offset: usize) -> Option<usize> {
+    const USIZE_BYTES: usize = size_of::<usize>();
+    const ZERO_PREFIX: usize = 32usize.saturating_sub(USIZE_BYTES);
+    let end = offset.checked_add(32)?;
+    let word = slice.get(offset..end)?;
+    let prefix = word.get(..ZERO_PREFIX)?;
+    if prefix.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let tail = word.last_chunk::<USIZE_BYTES>()?;
+    Some(usize::from_be_bytes(*tail))
+}
+
+fn read_abi_word(slice: &[u8], offset: usize) -> Option<&[u8; 32]> {
+    let end = offset.checked_add(32)?;
+    slice.get(offset..end)?.first_chunk::<32>()
+}
+
+fn read_fixed_abi_array<'a, const ELEM_BYTES: usize>(
+    parent: &'a [u8],
+    head_offset: usize,
+    err_msg: &'static str,
+) -> Result<&'a [[u8; ELEM_BYTES]], LoweringError> {
+    let rel_offset = read_abi_usize(parent, head_offset).ok_or_else(|| guard_err(err_msg))?;
+    let array_tail = parent.get(rel_offset..).ok_or_else(|| guard_err(err_msg))?;
+    let len = read_abi_usize(array_tail, 0).ok_or_else(|| guard_err(err_msg))?;
+    let elems_buf = array_tail.get(32..).ok_or_else(|| guard_err(err_msg))?;
+    let total_bytes = len
+        .checked_mul(ELEM_BYTES)
+        .ok_or_else(|| guard_err(err_msg))?;
+    let elems_slice = elems_buf
+        .get(..total_bytes)
+        .ok_or_else(|| guard_err(err_msg))?;
+    let (chunks, rem) = elems_slice.as_chunks::<ELEM_BYTES>();
+    if !rem.is_empty() {
+        return Err(guard_err(err_msg));
+    }
+    Ok(chunks)
+}
+
+fn check_abi_address(word: &[u8; 32], mode: AbiPaddingMode) -> Result<bool, LoweringError> {
+    let (prefix, addr_bytes) = word
+        .split_first_chunk::<12>()
+        .ok_or_else(|| guard_err("invalid ABI address word"))?;
+    if mode == AbiPaddingMode::Validate && *prefix != [0u8; 12] {
+        return Err(guard_err("invalid non-zero padding in ABI address"));
+    }
+    Ok(addr_bytes.iter().all(|&b| b == 0))
+}
+
+fn check_abi_bytes4(word: &[u8; 32], mode: AbiPaddingMode) -> Result<bool, LoweringError> {
+    let (sel_bytes, suffix) = word
+        .split_first_chunk::<4>()
+        .ok_or_else(|| guard_err("invalid ABI bytes4 word"))?;
+    if mode == AbiPaddingMode::Validate && suffix.iter().any(|&b| b != 0) {
+        return Err(guard_err("invalid non-zero padding in ABI bytes4"));
+    }
+    Ok(*sel_bytes == [0u8; 4])
+}
+
+fn is_word_zero(word: &[u8; 32]) -> bool {
+    *word == [0u8; 32]
+}
+
+fn is_word_u256_max(word: &[u8; 32]) -> bool {
+    *word == [0xFFu8; 32]
+}
+
+fn validate_code_checks_raw(
+    entries: &[[u8; 64]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_target, w_hash] = words else {
+            return Err(guard_err("invalid CodehashCheck ABI encoding"));
+        };
+        let target_zero = check_abi_address(w_target, mode)?;
+        if target_zero || is_empty_or_zero_codehash(alloy_primitives::B256::from(*w_hash)) {
+            return Err(guard_err(
+                "CodehashCheck requires non-zero target and non-empty expectedHash",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_beacon_checks_raw(
+    entries: &[[u8; 192]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [
+            w_proxy,
+            w_proxy_hash,
+            w_sel,
+            w_beacon,
+            w_beacon_hash,
+            w_impl_hash,
+        ] = words
+        else {
+            return Err(guard_err("invalid BeaconCodehashCheck ABI encoding"));
+        };
+        let proxy_zero = check_abi_address(w_proxy, mode)?;
+        let sel_zero = check_abi_bytes4(w_sel, mode)?;
+        let beacon_zero = check_abi_address(w_beacon, mode)?;
+        if proxy_zero
+            || beacon_zero
+            || sel_zero
+            || is_empty_or_zero_codehash(alloy_primitives::B256::from(*w_proxy_hash))
+            || is_empty_or_zero_codehash(alloy_primitives::B256::from(*w_beacon_hash))
+            || is_empty_or_zero_codehash(alloy_primitives::B256::from(*w_impl_hash))
+        {
+            return Err(guard_err(
+                "BeaconCodehashCheck requires non-zero proxy, selector, beacon, and non-empty proxy/beacon/impl hashes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_diamond_checks_raw(
+    entries: &[[u8; 96]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_diamond, w_sel, w_facet_hash] = words else {
+            return Err(guard_err("invalid DiamondFacetCheck ABI encoding"));
+        };
+        let diamond_zero = check_abi_address(w_diamond, mode)?;
+        let sel_zero = check_abi_bytes4(w_sel, mode)?;
+        if diamond_zero
+            || sel_zero
+            || is_empty_or_zero_codehash(alloy_primitives::B256::from(*w_facet_hash))
+        {
+            return Err(guard_err(
+                "DiamondFacetCheck requires non-zero diamond, selector, and non-empty expectedFacetHash",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_balance_floors_raw(
+    entries: &[[u8; 96]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, w_min_post_bal] = words else {
+            return Err(guard_err("invalid BalanceFloorCheck ABI encoding"));
+        };
+        let _ = check_abi_address(w_token, mode)?;
+        let account_zero = check_abi_address(w_account, mode)?;
+        if account_zero || is_word_zero(w_min_post_bal) {
+            return Err(guard_err(
+                "vacuous BalanceFloorCheck rejected: requires non-zero account and minPostBal > 0 (M2)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_max_spends_raw(
+    entries: &[[u8; 128]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, _w_pre_bal, w_max_spend] = words else {
+            return Err(guard_err("invalid MaxSpendCheck ABI encoding"));
+        };
+        let _ = check_abi_address(w_token, mode)?;
+        let account_zero = check_abi_address(w_account, mode)?;
+        if account_zero || is_word_u256_max(w_max_spend) {
+            return Err(guard_err(
+                "vacuous MaxSpendCheck rejected: requires non-zero account and maxSpend < U256::MAX (M2)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_balance_deltas_raw(
+    entries: &[[u8; 160]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, _w_pre_bal, w_min_inc, w_max_dec] = words else {
+            return Err(guard_err("invalid BalanceDeltaCheck ABI encoding"));
+        };
+        let _ = check_abi_address(w_token, mode)?;
+        let account_zero = check_abi_address(w_account, mode)?;
+        if account_zero || (is_word_zero(w_min_inc) && is_word_u256_max(w_max_dec)) {
+            return Err(guard_err(
+                "vacuous BalanceDeltaCheck rejected: requires non-zero account and either minIncrease > 0 or maxDecrease < U256::MAX (M2)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_snapshot_max_spends_raw(
+    entries: &[[u8; 96]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, w_max_spend] = words else {
+            return Err(guard_err("invalid SnapshotMaxSpendCheck ABI encoding"));
+        };
+        let _ = check_abi_address(w_token, mode)?;
+        let account_zero = check_abi_address(w_account, mode)?;
+        if account_zero || is_word_u256_max(w_max_spend) {
+            return Err(guard_err(
+                "invalid snapshot-based spend or balance delta check",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_snapshot_balance_deltas_raw(
+    entries: &[[u8; 128]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, w_min_inc, w_max_dec] = words else {
+            return Err(guard_err("invalid SnapshotBalanceDeltaCheck ABI encoding"));
+        };
+        let _ = check_abi_address(w_token, mode)?;
+        let account_zero = check_abi_address(w_account, mode)?;
+        if account_zero
+            || (!is_word_zero(w_min_inc) && !is_word_zero(w_max_dec))
+            || is_word_u256_max(w_max_dec)
+        {
+            return Err(guard_err(
+                "invalid snapshot-based spend or balance delta check",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_zero_allowances_raw(
+    entries: &[[u8; 96]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_owner, w_spender] = words else {
+            return Err(guard_err("invalid ZeroAllowanceCheck ABI encoding"));
+        };
+        let token_zero = check_abi_address(w_token, mode)?;
+        let owner_zero = check_abi_address(w_owner, mode)?;
+        let spender_zero = check_abi_address(w_spender, mode)?;
+        if token_zero || owner_zero || spender_zero {
+            return Err(guard_err(
+                "ZeroAllowanceCheck requires non-zero token, owner, and spender",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_aave_checks_raw(
+    entries: &[[u8; 128]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_pool, w_account, w_hf_floor, w_debt_cap] = words else {
+            return Err(guard_err("invalid AaveHealthCheck ABI encoding"));
+        };
+        let pool_zero = check_abi_address(w_pool, mode)?;
+        let account_zero = check_abi_address(w_account, mode)?;
+        let vacuous_bound = is_word_zero(w_hf_floor) && is_word_u256_max(w_debt_cap);
+        if pool_zero || account_zero || vacuous_bound {
+            return Err(guard_err(
+                "vacuous AaveHealthCheck rejected: requires non-zero pool/account and minHealthFactor > 0 or maxTotalDebtBase < U256::MAX (M2)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_compound_checks_raw(
+    entries: &[[u8; 128]],
+    mode: AbiPaddingMode,
+) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_comp, w_account, w_liq_floor, w_shortfall_cap] = words else {
+            return Err(guard_err("invalid CompoundLiquidityCheck ABI encoding"));
+        };
+        let comp_zero = check_abi_address(w_comp, mode)?;
+        let account_zero = check_abi_address(w_account, mode)?;
+        let vacuous_bound = is_word_zero(w_liq_floor) && is_word_u256_max(w_shortfall_cap);
+        if comp_zero || account_zero || vacuous_bound {
+            return Err(guard_err(
+                "vacuous CompoundLiquidityCheck rejected: requires non-zero comptroller/account and minLiquidity > 0 or maxShortfall < U256::MAX (M2)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_debt_caps_raw(entries: &[[u8; 96]], mode: AbiPaddingMode) -> Result<(), LoweringError> {
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, w_max_debt] = words else {
+            return Err(guard_err("invalid DebtTokenCapCheck ABI encoding"));
+        };
+        let token_zero = check_abi_address(w_token, mode)?;
+        let account_zero = check_abi_address(w_account, mode)?;
+        if token_zero || account_zero || is_word_u256_max(w_max_debt) {
+            return Err(guard_err(
+                "vacuous DebtTokenCapCheck rejected: requires non-zero debtToken/account and maxDebtBalance < U256::MAX (M2)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn decode_abi_address(word: &[u8; 32], mode: AbiPaddingMode) -> Result<Address, LoweringError> {
+    let (prefix, addr_bytes) = word
+        .split_first_chunk::<12>()
+        .ok_or_else(|| guard_err("invalid ABI address word"))?;
+    if mode == AbiPaddingMode::Validate && *prefix != [0u8; 12] {
+        return Err(guard_err("invalid non-zero padding in ABI address"));
+    }
+    let addr: [u8; 20] = addr_bytes
+        .try_into()
+        .map_err(|_| guard_err("invalid ABI address word"))?;
+    Ok(Address::from(addr))
+}
+
+fn decode_balance_floors_raw(
+    entries: &[[u8; 96]],
+    mode: AbiPaddingMode,
+) -> Result<Vec<BalanceFloorCheck>, LoweringError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, w_min_post_bal] = words else {
+            return Err(guard_err("invalid BalanceFloorCheck ABI encoding"));
+        };
+        let token = decode_abi_address(w_token, mode)?;
+        let account = decode_abi_address(w_account, mode)?;
+        let min_post_bal = U256::from_be_bytes(*w_min_post_bal);
+        if account.is_zero() || min_post_bal.is_zero() {
+            return Err(guard_err(
+                "vacuous BalanceFloorCheck rejected: requires non-zero account and minPostBal > 0 (M2)",
+            ));
+        }
+        out.push(BalanceFloorCheck {
+            token,
+            account,
+            minPostBal: min_post_bal,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_max_spends_raw(
+    entries: &[[u8; 128]],
+    mode: AbiPaddingMode,
+) -> Result<Vec<MaxSpendCheck>, LoweringError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, w_pre_bal, w_max_spend] = words else {
+            return Err(guard_err("invalid MaxSpendCheck ABI encoding"));
+        };
+        let token = decode_abi_address(w_token, mode)?;
+        let account = decode_abi_address(w_account, mode)?;
+        let max_spend = U256::from_be_bytes(*w_max_spend);
+        if account.is_zero() || max_spend == U256::MAX {
+            return Err(guard_err(
+                "vacuous MaxSpendCheck rejected: requires non-zero account and maxSpend < U256::MAX (M2)",
+            ));
+        }
+        out.push(MaxSpendCheck {
+            token,
+            account,
+            preBalance: U256::from_be_bytes(*w_pre_bal),
+            maxSpend: max_spend,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_balance_deltas_raw(
+    entries: &[[u8; 160]],
+    mode: AbiPaddingMode,
+) -> Result<Vec<BalanceDeltaCheck>, LoweringError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, w_pre_bal, w_min_inc, w_max_dec] = words else {
+            return Err(guard_err("invalid BalanceDeltaCheck ABI encoding"));
+        };
+        let token = decode_abi_address(w_token, mode)?;
+        let account = decode_abi_address(w_account, mode)?;
+        let min_increase = U256::from_be_bytes(*w_min_inc);
+        let max_decrease = U256::from_be_bytes(*w_max_dec);
+        if account.is_zero() || (min_increase.is_zero() && max_decrease == U256::MAX) {
+            return Err(guard_err(
+                "vacuous BalanceDeltaCheck rejected: requires non-zero account and either minIncrease > 0 or maxDecrease < U256::MAX (M2)",
+            ));
+        }
+        out.push(BalanceDeltaCheck {
+            token,
+            account,
+            preBalance: U256::from_be_bytes(*w_pre_bal),
+            minIncrease: min_increase,
+            maxDecrease: max_decrease,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_zero_allowances_raw(
+    entries: &[[u8; 96]],
+    mode: AbiPaddingMode,
+) -> Result<Vec<ZeroAllowanceCheck>, LoweringError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_owner, w_spender] = words else {
+            return Err(guard_err("invalid ZeroAllowanceCheck ABI encoding"));
+        };
+        let token = decode_abi_address(w_token, mode)?;
+        let owner = decode_abi_address(w_owner, mode)?;
+        let spender = decode_abi_address(w_spender, mode)?;
+        if token.is_zero() || owner.is_zero() || spender.is_zero() {
+            return Err(guard_err(
+                "ZeroAllowanceCheck requires non-zero token, owner, and spender",
+            ));
+        }
+        out.push(ZeroAllowanceCheck {
+            token,
+            owner,
+            spender,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_aave_checks_raw(
+    entries: &[[u8; 128]],
+    mode: AbiPaddingMode,
+) -> Result<Vec<AaveHealthCheck>, LoweringError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_pool, w_account, w_hf_floor, w_debt_cap] = words else {
+            return Err(guard_err("invalid AaveHealthCheck ABI encoding"));
+        };
+        let pool = decode_abi_address(w_pool, mode)?;
+        let account = decode_abi_address(w_account, mode)?;
+        let min_hf = U256::from_be_bytes(*w_hf_floor);
+        let max_debt = U256::from_be_bytes(*w_debt_cap);
+        if pool.is_zero() || account.is_zero() || (min_hf.is_zero() && max_debt == U256::MAX) {
+            return Err(guard_err(
+                "vacuous AaveHealthCheck rejected: requires non-zero pool/account and minHealthFactor > 0 or maxTotalDebtBase < U256::MAX (M2)",
+            ));
+        }
+        out.push(AaveHealthCheck {
+            pool,
+            account,
+            minHealthFactor: min_hf,
+            maxTotalDebtBase: max_debt,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_compound_checks_raw(
+    entries: &[[u8; 128]],
+    mode: AbiPaddingMode,
+) -> Result<Vec<CompoundLiquidityCheck>, LoweringError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_comp, w_account, w_liq_floor, w_shortfall_cap] = words else {
+            return Err(guard_err("invalid CompoundLiquidityCheck ABI encoding"));
+        };
+        let comptroller = decode_abi_address(w_comp, mode)?;
+        let account = decode_abi_address(w_account, mode)?;
+        let min_liq = U256::from_be_bytes(*w_liq_floor);
+        let max_shortfall = U256::from_be_bytes(*w_shortfall_cap);
+        if comptroller.is_zero()
+            || account.is_zero()
+            || (min_liq.is_zero() && max_shortfall == U256::MAX)
+        {
+            return Err(guard_err(
+                "vacuous CompoundLiquidityCheck rejected: requires non-zero comptroller/account and minLiquidity > 0 or maxShortfall < U256::MAX (M2)",
+            ));
+        }
+        out.push(CompoundLiquidityCheck {
+            comptroller,
+            account,
+            minLiquidity: min_liq,
+            maxShortfall: max_shortfall,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_debt_caps_raw(
+    entries: &[[u8; 96]],
+    mode: AbiPaddingMode,
+) -> Result<Vec<DebtTokenCapCheck>, LoweringError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for elem in entries {
+        let (words, _) = elem.as_chunks::<32>();
+        let [w_token, w_account, w_max_debt] = words else {
+            return Err(guard_err("invalid DebtTokenCapCheck ABI encoding"));
+        };
+        let debt_token = decode_abi_address(w_token, mode)?;
+        let account = decode_abi_address(w_account, mode)?;
+        let max_debt = U256::from_be_bytes(*w_max_debt);
+        if debt_token.is_zero() || account.is_zero() || max_debt == U256::MAX {
+            return Err(guard_err(
+                "vacuous DebtTokenCapCheck rejected: requires non-zero debtToken/account and maxDebtBalance < U256::MAX (M2)",
+            ));
+        }
+        out.push(DebtTokenCapCheck {
+            debtToken: debt_token,
+            account,
+            maxDebtBalance: max_debt,
+        });
+    }
+    Ok(out)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass direct ABI decoder eliminates discarded Vec allocations across both bundle selectors"
+)]
+fn decode_bundle_details_direct(
+    body: &[u8],
+    selector: [u8; 4],
+    mode: AbiPaddingMode,
+) -> Result<DecodedGuardDetails, LoweringError> {
+    let err_msg = if mode == AbiPaddingMode::Validate {
+        "invalid assertSnapshotPostConditions ABI calldata"
+    } else {
+        "invalid assertPostConditions ABI calldata"
+    };
+    let bundle_offset = read_abi_usize(body, 0).ok_or_else(|| guard_err(err_msg))?;
+    let tuple = body
+        .get(bundle_offset..)
+        .ok_or_else(|| guard_err(err_msg))?;
+    if tuple.len() < 352 {
+        return Err(guard_err(err_msg));
+    }
+    let deadline_word = read_abi_word(tuple, 0).ok_or_else(|| guard_err(err_msg))?;
+    let deadline = U256::from_be_bytes(*deadline_word);
+
+    let code_checks = read_fixed_abi_array::<64>(tuple, 32, err_msg)?;
+    let beacon_checks = read_fixed_abi_array::<192>(tuple, 64, err_msg)?;
+    let diamond_checks = read_fixed_abi_array::<96>(tuple, 96, err_msg)?;
+    let raw_floors = read_fixed_abi_array::<96>(tuple, 128, err_msg)?;
+    let raw_zero = read_fixed_abi_array::<96>(tuple, 224, err_msg)?;
+    let raw_aave = read_fixed_abi_array::<128>(tuple, 256, err_msg)?;
+    let raw_comp = read_fixed_abi_array::<128>(tuple, 288, err_msg)?;
+    let raw_debt = read_fixed_abi_array::<96>(tuple, 320, err_msg)?;
+
+    if selector == assertSnapshotPostConditionsCall::SELECTOR {
+        let snap_spends = read_fixed_abi_array::<96>(tuple, 160, err_msg)?;
+        let snap_deltas = read_fixed_abi_array::<128>(tuple, 192, err_msg)?;
+        validate_snapshot_max_spends_raw(snap_spends, mode)?;
+        validate_snapshot_balance_deltas_raw(snap_deltas, mode)?;
+        if deadline.is_zero() {
+            return Err(guard_err("assertPostConditions deadline must be non-zero"));
+        }
+        validate_code_checks_raw(code_checks, mode)?;
+        validate_beacon_checks_raw(beacon_checks, mode)?;
+        validate_diamond_checks_raw(diamond_checks, mode)?;
+        let balance_floors = decode_balance_floors_raw(raw_floors, mode)?;
+        let zero_allowances = decode_zero_allowances_raw(raw_zero, mode)?;
+        let aave_health_checks = decode_aave_checks_raw(raw_aave, mode)?;
+        let compound_liquidity_checks = decode_compound_checks_raw(raw_comp, mode)?;
+        let debt_token_caps = decode_debt_caps_raw(raw_debt, mode)?;
+        let summary = finalize_bundle_summary(
+            selector,
+            deadline,
+            balance_floors.len(),
+            snap_spends.len(),
+            snap_deltas.len(),
+            aave_health_checks.len(),
+            compound_liquidity_checks.len(),
+            debt_token_caps.len(),
+            code_checks.len(),
+            beacon_checks.len(),
+            diamond_checks.len(),
+            zero_allowances.len(),
+        )?;
+        Ok(DecodedGuardDetails {
+            summary,
+            balance_floors,
+            max_spends: Vec::new(),
+            balance_deltas: Vec::new(),
+            zero_allowances,
+            aave_health_checks,
+            compound_liquidity_checks,
+            debt_token_caps,
+        })
+    } else {
+        let raw_spends = read_fixed_abi_array::<128>(tuple, 160, err_msg)?;
+        let raw_deltas = read_fixed_abi_array::<160>(tuple, 192, err_msg)?;
+        if deadline.is_zero() {
+            return Err(guard_err("assertPostConditions deadline must be non-zero"));
+        }
+        validate_code_checks_raw(code_checks, mode)?;
+        validate_beacon_checks_raw(beacon_checks, mode)?;
+        validate_diamond_checks_raw(diamond_checks, mode)?;
+        let balance_floors = decode_balance_floors_raw(raw_floors, mode)?;
+        let max_spends = decode_max_spends_raw(raw_spends, mode)?;
+        let balance_deltas = decode_balance_deltas_raw(raw_deltas, mode)?;
+        let zero_allowances = decode_zero_allowances_raw(raw_zero, mode)?;
+        let aave_health_checks = decode_aave_checks_raw(raw_aave, mode)?;
+        let compound_liquidity_checks = decode_compound_checks_raw(raw_comp, mode)?;
+        let debt_token_caps = decode_debt_caps_raw(raw_debt, mode)?;
+        let summary = finalize_bundle_summary(
+            selector,
+            deadline,
+            balance_floors.len(),
+            max_spends.len(),
+            balance_deltas.len(),
+            aave_health_checks.len(),
+            compound_liquidity_checks.len(),
+            debt_token_caps.len(),
+            code_checks.len(),
+            beacon_checks.len(),
+            diamond_checks.len(),
+            zero_allowances.len(),
+        )?;
+        Ok(DecodedGuardDetails {
+            summary,
+            balance_floors,
+            max_spends,
+            balance_deltas,
+            zero_allowances,
+            aave_health_checks,
+            compound_liquidity_checks,
+            debt_token_caps,
+        })
+    }
+}
+
+fn decode_bundle_summary_zero_alloc(
+    body: &[u8],
+    selector: [u8; 4],
+    mode: AbiPaddingMode,
+) -> Result<DecodedGuardChecks, LoweringError> {
+    let err_msg = if mode == AbiPaddingMode::Validate {
+        "invalid assertSnapshotPostConditions ABI calldata"
+    } else {
+        "invalid assertPostConditions ABI calldata"
+    };
+    let bundle_offset = read_abi_usize(body, 0).ok_or_else(|| guard_err(err_msg))?;
+    let tuple = body
+        .get(bundle_offset..)
+        .ok_or_else(|| guard_err(err_msg))?;
+    if tuple.len() < 352 {
+        return Err(guard_err(err_msg));
+    }
+    let deadline_word = read_abi_word(tuple, 0).ok_or_else(|| guard_err(err_msg))?;
+    let deadline = U256::from_be_bytes(*deadline_word);
+
+    let code_checks = read_fixed_abi_array::<64>(tuple, 32, err_msg)?;
+    let beacon_checks = read_fixed_abi_array::<192>(tuple, 64, err_msg)?;
+    let diamond_checks = read_fixed_abi_array::<96>(tuple, 96, err_msg)?;
+    let balance_floors = read_fixed_abi_array::<96>(tuple, 128, err_msg)?;
+    if selector == assertSnapshotPostConditionsCall::SELECTOR {
+        let snap_spends = read_fixed_abi_array::<96>(tuple, 160, err_msg)?;
+        let snap_deltas = read_fixed_abi_array::<128>(tuple, 192, err_msg)?;
+        let zero_allowances = read_fixed_abi_array::<96>(tuple, 224, err_msg)?;
+        let aave_checks = read_fixed_abi_array::<128>(tuple, 256, err_msg)?;
+        let compound_checks = read_fixed_abi_array::<128>(tuple, 288, err_msg)?;
+        let debt_caps = read_fixed_abi_array::<96>(tuple, 320, err_msg)?;
+
+        validate_snapshot_max_spends_raw(snap_spends, mode)?;
+        validate_snapshot_balance_deltas_raw(snap_deltas, mode)?;
+        if deadline.is_zero() {
+            return Err(guard_err("assertPostConditions deadline must be non-zero"));
+        }
+        validate_code_checks_raw(code_checks, mode)?;
+        validate_beacon_checks_raw(beacon_checks, mode)?;
+        validate_diamond_checks_raw(diamond_checks, mode)?;
+        validate_balance_floors_raw(balance_floors, mode)?;
+        validate_zero_allowances_raw(zero_allowances, mode)?;
+        validate_aave_checks_raw(aave_checks, mode)?;
+        validate_compound_checks_raw(compound_checks, mode)?;
+        validate_debt_caps_raw(debt_caps, mode)?;
+        finalize_bundle_summary(
+            selector,
+            deadline,
+            balance_floors.len(),
+            snap_spends.len(),
+            snap_deltas.len(),
+            aave_checks.len(),
+            compound_checks.len(),
+            debt_caps.len(),
+            code_checks.len(),
+            beacon_checks.len(),
+            diamond_checks.len(),
+            zero_allowances.len(),
+        )
+    } else {
+        let max_spends = read_fixed_abi_array::<128>(tuple, 160, err_msg)?;
+        let balance_deltas = read_fixed_abi_array::<160>(tuple, 192, err_msg)?;
+        let zero_allowances = read_fixed_abi_array::<96>(tuple, 224, err_msg)?;
+        let aave_checks = read_fixed_abi_array::<128>(tuple, 256, err_msg)?;
+        let compound_checks = read_fixed_abi_array::<128>(tuple, 288, err_msg)?;
+        let debt_caps = read_fixed_abi_array::<96>(tuple, 320, err_msg)?;
+
+        if deadline.is_zero() {
+            return Err(guard_err("assertPostConditions deadline must be non-zero"));
+        }
+        validate_code_checks_raw(code_checks, mode)?;
+        validate_beacon_checks_raw(beacon_checks, mode)?;
+        validate_diamond_checks_raw(diamond_checks, mode)?;
+        validate_balance_floors_raw(balance_floors, mode)?;
+        validate_max_spends_raw(max_spends, mode)?;
+        validate_balance_deltas_raw(balance_deltas, mode)?;
+        validate_zero_allowances_raw(zero_allowances, mode)?;
+        validate_aave_checks_raw(aave_checks, mode)?;
+        validate_compound_checks_raw(compound_checks, mode)?;
+        validate_debt_caps_raw(debt_caps, mode)?;
+        finalize_bundle_summary(
+            selector,
+            deadline,
+            balance_floors.len(),
+            max_spends.len(),
+            balance_deltas.len(),
+            aave_checks.len(),
+            compound_checks.len(),
+            debt_caps.len(),
+            code_checks.len(),
+            beacon_checks.len(),
+            diamond_checks.len(),
+            zero_allowances.len(),
+        )
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zero-alloc summary finalizer avoids constructing intermediate slice/struct allocations"
+)]
+fn finalize_bundle_summary(
+    selector: [u8; 4],
+    deadline: U256,
+    balance_floors_len: usize,
+    spends_len: usize,
+    deltas_len: usize,
+    aave_len: usize,
+    compound_len: usize,
+    debt_caps_len: usize,
+    code_len: usize,
+    beacon_len: usize,
+    diamond_len: usize,
+    zero_allowances_len: usize,
+) -> Result<DecodedGuardChecks, LoweringError> {
+    let min_output_checks = checked_count_sum(&[balance_floors_len, spends_len, deltas_len])?;
+    let health_checks = checked_count_sum(&[aave_len, compound_len, debt_caps_len])?;
+    let codehash_pins = checked_count_sum(&[code_len, beacon_len, diamond_len])?;
+    let zero_allowance_checks = u32::try_from(zero_allowances_len).map_err(|_| {
+        LoweringError::InvalidCallSpec(String::from("zeroAllowances count overflow"))
+    })?;
+    Ok(DecodedGuardChecks {
+        selector,
+        min_output_checks,
+        health_checks,
+        codehash_pins,
+        zero_allowance_checks,
+        deadline: Some(deadline),
+    })
+}
+
+fn decode_deadline_summary_zero_alloc(body: &[u8]) -> Result<DecodedGuardChecks, LoweringError> {
+    let word =
+        read_abi_word(body, 0).ok_or_else(|| guard_err("invalid assertDeadline ABI calldata"))?;
+    let deadline = U256::from_be_bytes(*word);
+    if deadline.is_zero() {
+        return Err(guard_err("assertDeadline deadline must be non-zero"));
+    }
+    Ok(DecodedGuardChecks {
+        selector: assertDeadlineCall::SELECTOR,
+        min_output_checks: 0,
+        health_checks: 0,
+        codehash_pins: 0,
+        zero_allowance_checks: 0,
+        deadline: Some(deadline),
+    })
+}
+
+fn decode_codehashes_summary_zero_alloc(body: &[u8]) -> Result<DecodedGuardChecks, LoweringError> {
+    let err_msg = "invalid assertCodehashes ABI calldata";
+    let code_checks = read_fixed_abi_array::<64>(body, 0, err_msg)?;
+    let beacon_checks = read_fixed_abi_array::<192>(body, 32, err_msg)?;
+    let diamond_checks = read_fixed_abi_array::<96>(body, 64, err_msg)?;
+    validate_code_checks_raw(code_checks, AbiPaddingMode::Raw)?;
+    validate_beacon_checks_raw(beacon_checks, AbiPaddingMode::Raw)?;
+    validate_diamond_checks_raw(diamond_checks, AbiPaddingMode::Raw)?;
+    let codehash_pins =
+        checked_count_sum(&[code_checks.len(), beacon_checks.len(), diamond_checks.len()])?;
+    if codehash_pins == 0 {
+        return Err(guard_err(
+            "assertCodehashes requires at least one pinned contract/beacon/diamond check",
+        ));
+    }
+    Ok(DecodedGuardChecks {
+        selector: assertCodehashesCall::SELECTOR,
+        min_output_checks: 0,
+        health_checks: 0,
+        codehash_pins,
+        zero_allowance_checks: 0,
+        deadline: None,
+    })
+}
+
+fn decode_lending_summary_zero_alloc(body: &[u8]) -> Result<DecodedGuardChecks, LoweringError> {
+    let err_msg = "invalid assertLendingInvariants ABI calldata";
+    let aave_checks = read_fixed_abi_array::<128>(body, 0, err_msg)?;
+    let compound_checks = read_fixed_abi_array::<128>(body, 32, err_msg)?;
+    let debt_caps = read_fixed_abi_array::<96>(body, 64, err_msg)?;
+    validate_aave_checks_raw(aave_checks, AbiPaddingMode::Raw)?;
+    validate_compound_checks_raw(compound_checks, AbiPaddingMode::Raw)?;
+    validate_debt_caps_raw(debt_caps, AbiPaddingMode::Raw)?;
+    let health_checks =
+        checked_count_sum(&[aave_checks.len(), compound_checks.len(), debt_caps.len()])?;
+    if health_checks == 0 {
+        return Err(guard_err(
+            "assertLendingInvariants requires at least one lending or debt-cap check",
+        ));
+    }
+    Ok(DecodedGuardChecks {
+        selector: assertLendingInvariantsCall::SELECTOR,
+        min_output_checks: 0,
+        health_checks,
+        codehash_pins: 0,
+        zero_allowance_checks: 0,
+        deadline: None,
+    })
+}
+
+fn decode_single_array_summary_zero_alloc<const ELEM_BYTES: usize>(
+    body: &[u8],
+    selector: [u8; 4],
+    fn_name: &'static str,
+    err_msg: &'static str,
+    validate: fn(&[[u8; ELEM_BYTES]], AbiPaddingMode) -> Result<(), LoweringError>,
+) -> Result<DecodedGuardChecks, LoweringError> {
+    let checks = read_fixed_abi_array::<ELEM_BYTES>(body, 0, err_msg)?;
+    validate(checks, AbiPaddingMode::Raw)?;
+    let count = checked_non_empty_count(checks.len(), fn_name)?;
+    let is_zero_allowance = selector == assertZeroAllowancesCall::SELECTOR;
+    Ok(DecodedGuardChecks {
+        selector,
+        min_output_checks: if is_zero_allowance { 0 } else { count },
+        health_checks: 0,
+        codehash_pins: 0,
+        zero_allowance_checks: if is_zero_allowance { count } else { 0 },
+        deadline: None,
+    })
+}
+
+fn decode_and_verify_guard_calldata_zero_alloc(
+    calldata: &[u8],
+) -> Result<DecodedGuardChecks, LoweringError> {
+    let Some((selector_ref, body)) = calldata.split_first_chunk::<4>() else {
+        return Err(guard_err(
+            "HpmPostConditionGuard calldata shorter than 4-byte selector",
+        ));
+    };
+    let selector = *selector_ref;
+    if !is_allowlisted_guard_selector(selector) {
+        return Err(LoweringError::MissingMandatoryPostConditionGuard {
+            code: DiagCode::E5001,
+            detail: format!(
+                "selector 0x{} is not an allowlisted HpmPostConditionGuard entrypoint",
+                hex::encode(selector)
+            ),
+        });
+    }
+
+    match selector {
+        assertPostConditionsCall::SELECTOR => {
+            decode_bundle_summary_zero_alloc(body, selector, AbiPaddingMode::Raw)
+        }
+        assertSnapshotPostConditionsCall::SELECTOR => {
+            decode_bundle_summary_zero_alloc(body, selector, AbiPaddingMode::Validate)
+        }
+        assertDeadlineCall::SELECTOR => decode_deadline_summary_zero_alloc(body),
+        assertCodehashesCall::SELECTOR => decode_codehashes_summary_zero_alloc(body),
+        assertBalanceFloorsCall::SELECTOR => decode_single_array_summary_zero_alloc(
+            body,
+            selector,
+            "assertBalanceFloors",
+            "invalid assertBalanceFloors ABI calldata",
+            validate_balance_floors_raw,
+        ),
+        assertMaxSpendsCall::SELECTOR => decode_single_array_summary_zero_alloc(
+            body,
+            selector,
+            "assertMaxSpends",
+            "invalid assertMaxSpends ABI calldata",
+            validate_max_spends_raw,
+        ),
+        assertBalanceDeltasCall::SELECTOR => decode_single_array_summary_zero_alloc(
+            body,
+            selector,
+            "assertBalanceDeltas",
+            "invalid assertBalanceDeltas ABI calldata",
+            validate_balance_deltas_raw,
+        ),
+        assertZeroAllowancesCall::SELECTOR => decode_single_array_summary_zero_alloc(
+            body,
+            selector,
+            "assertZeroAllowances",
+            "invalid assertZeroAllowances ABI calldata",
+            validate_zero_allowances_raw,
+        ),
+        assertLendingInvariantsCall::SELECTOR => decode_lending_summary_zero_alloc(body),
+        _ => Err(guard_err("unrecognized guard selector")),
+    }
+}
+
+#[cfg(test)]
+mod zero_alloc_guard_parity_tests {
+    use alloy_primitives::{Address, B256, U256, address, b256};
+    use alloy_sol_types::{SolCall, SolValue};
+
+    use super::*;
+
+    const A1: Address = address!("1111111111111111111111111111111111111111");
+    const A2: Address = address!("2222222222222222222222222222222222222222");
+    const A3: Address = address!("3333333333333333333333333333333333333333");
+    const H1: B256 = b256!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum GuardDetailsOutcomeClass {
+        Ok(Box<DecodedGuardDetails>),
+        MissingGuard(DiagCode),
+        InvalidCallSpec,
+        OtherErr,
+    }
+
+    fn classify_details_outcome(
+        res: &Result<DecodedGuardDetails, LoweringError>,
+    ) -> GuardDetailsOutcomeClass {
+        match res {
+            Ok(details) => GuardDetailsOutcomeClass::Ok(Box::new(details.clone())),
+            Err(LoweringError::MissingMandatoryPostConditionGuard { code, .. }) => {
+                GuardDetailsOutcomeClass::MissingGuard(*code)
+            }
+            Err(LoweringError::InvalidCallSpec(_)) => GuardDetailsOutcomeClass::InvalidCallSpec,
+            Err(_) => GuardDetailsOutcomeClass::OtherErr,
+        }
+    }
+
+    /// Independent `alloy-sol-types` reference oracle for differential verification of BOTH
+    /// `decode_and_verify_guard_calldata` and `decode_and_verify_guard_details`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "independent alloy-sol-types reference oracle covering all 9 guard selectors"
+    )]
+    fn oracle_decode_guard_details_alloy(
+        calldata: &[u8],
+    ) -> Result<DecodedGuardDetails, LoweringError> {
+        let Some((sel_ref, _)) = calldata.split_first_chunk::<4>() else {
+            return Err(guard_err("short calldata"));
+        };
+        let selector = *sel_ref;
+        if !is_allowlisted_guard_selector(selector) {
+            return Err(guard_err("unallowlisted selector"));
+        }
+        let check_code = |cc: &[CodehashCheck],
+                          bc: &[BeaconCodehashCheck],
+                          dc: &[DiamondFacetCheck]|
+         -> Result<(), LoweringError> {
+            if cc
+                .iter()
+                .any(|c| c.target.is_zero() || is_empty_or_zero_codehash(c.expectedHash))
+                || bc.iter().any(|b| {
+                    b.proxy.is_zero()
+                        || b.expectedBeacon.is_zero()
+                        || b.beaconLookupSelector == [0u8; 4]
+                        || is_empty_or_zero_codehash(b.expectedProxyHash)
+                        || is_empty_or_zero_codehash(b.expectedBeaconHash)
+                        || is_empty_or_zero_codehash(b.expectedImplHash)
+                })
+                || dc.iter().any(|d| {
+                    d.diamond.is_zero()
+                        || d.selector == [0u8; 4]
+                        || is_empty_or_zero_codehash(d.expectedFacetHash)
+                })
+            {
+                return Err(guard_err("invalid codehash check"));
+            }
+            Ok(())
+        };
+        let check_floors = |v: &[BalanceFloorCheck]| -> Result<(), LoweringError> {
+            if v.iter()
+                .any(|c| c.account.is_zero() || c.minPostBal.is_zero())
+            {
+                return Err(guard_err("vacuous balance floor"));
+            }
+            Ok(())
+        };
+        let check_spends = |v: &[MaxSpendCheck]| -> Result<(), LoweringError> {
+            if v.iter()
+                .any(|c| c.account.is_zero() || c.maxSpend == U256::MAX)
+            {
+                return Err(guard_err("vacuous max spend"));
+            }
+            Ok(())
+        };
+        let check_deltas = |v: &[BalanceDeltaCheck]| -> Result<(), LoweringError> {
+            if v.iter().any(|c| {
+                c.account.is_zero() || (c.minIncrease.is_zero() && c.maxDecrease == U256::MAX)
+            }) {
+                return Err(guard_err("vacuous balance delta"));
+            }
+            Ok(())
+        };
+        let check_zero = |v: &[ZeroAllowanceCheck]| -> Result<(), LoweringError> {
+            if v.iter()
+                .any(|c| c.token.is_zero() || c.owner.is_zero() || c.spender.is_zero())
+            {
+                return Err(guard_err("vacuous zero allowance"));
+            }
+            Ok(())
+        };
+        let check_lending = |a: &[AaveHealthCheck],
+                             co: &[CompoundLiquidityCheck],
+                             d: &[DebtTokenCapCheck]|
+         -> Result<(), LoweringError> {
+            if a.iter().any(|c| {
+                c.pool.is_zero()
+                    || c.account.is_zero()
+                    || (c.minHealthFactor.is_zero() && c.maxTotalDebtBase == U256::MAX)
+            }) || co.iter().any(|c| {
+                c.comptroller.is_zero()
+                    || c.account.is_zero()
+                    || (c.minLiquidity.is_zero() && c.maxShortfall == U256::MAX)
+            }) || d.iter().any(|c| {
+                c.debtToken.is_zero() || c.account.is_zero() || c.maxDebtBalance == U256::MAX
+            }) {
+                return Err(guard_err("vacuous lending check"));
+            }
+            Ok(())
+        };
+        match selector {
+            assertPostConditionsCall::SELECTOR => {
+                let b = assertPostConditionsCall::abi_decode(calldata)
+                    .map_err(|_| guard_err("abi"))?
+                    .bundle;
+                if b.deadline.is_zero() {
+                    return Err(guard_err("zero deadline"));
+                }
+                check_code(&b.codeChecks, &b.beaconChecks, &b.diamondChecks)?;
+                check_floors(&b.balanceFloors)?;
+                check_spends(&b.maxSpends)?;
+                check_deltas(&b.balanceDeltas)?;
+                check_zero(&b.zeroAllowances)?;
+                check_lending(
+                    &b.aaveHealthChecks,
+                    &b.compoundLiquidityChecks,
+                    &b.debtTokenCaps,
+                )?;
+                let summary = finalize_bundle_summary(
+                    selector,
+                    b.deadline,
+                    b.balanceFloors.len(),
+                    b.maxSpends.len(),
+                    b.balanceDeltas.len(),
+                    b.aaveHealthChecks.len(),
+                    b.compoundLiquidityChecks.len(),
+                    b.debtTokenCaps.len(),
+                    b.codeChecks.len(),
+                    b.beaconChecks.len(),
+                    b.diamondChecks.len(),
+                    b.zeroAllowances.len(),
+                )?;
+                Ok(DecodedGuardDetails {
+                    summary,
+                    balance_floors: b.balanceFloors,
+                    max_spends: b.maxSpends,
+                    balance_deltas: b.balanceDeltas,
+                    zero_allowances: b.zeroAllowances,
+                    aave_health_checks: b.aaveHealthChecks,
+                    compound_liquidity_checks: b.compoundLiquidityChecks,
+                    debt_token_caps: b.debtTokenCaps,
+                })
+            }
+            assertSnapshotPostConditionsCall::SELECTOR => {
+                let b = assertSnapshotPostConditionsCall::abi_decode_validate(calldata)
+                    .map_err(|_| guard_err("abi"))?
+                    .bundle;
+                if b.snapshotMaxSpends
+                    .iter()
+                    .any(|c| c.account.is_zero() || c.maxSpend == U256::MAX)
+                    || b.snapshotBalanceDeltas.iter().any(|c| {
+                        c.account.is_zero()
+                            || (!c.minIncrease.is_zero() && !c.maxDecrease.is_zero())
+                            || c.maxDecrease == U256::MAX
+                    })
+                    || b.deadline.is_zero()
+                {
+                    return Err(guard_err("invalid snapshot"));
+                }
+                check_code(&b.codeChecks, &b.beaconChecks, &b.diamondChecks)?;
+                check_floors(&b.balanceFloors)?;
+                check_zero(&b.zeroAllowances)?;
+                check_lending(
+                    &b.aaveHealthChecks,
+                    &b.compoundLiquidityChecks,
+                    &b.debtTokenCaps,
+                )?;
+                let summary = finalize_bundle_summary(
+                    selector,
+                    b.deadline,
+                    b.balanceFloors.len(),
+                    b.snapshotMaxSpends.len(),
+                    b.snapshotBalanceDeltas.len(),
+                    b.aaveHealthChecks.len(),
+                    b.compoundLiquidityChecks.len(),
+                    b.debtTokenCaps.len(),
+                    b.codeChecks.len(),
+                    b.beaconChecks.len(),
+                    b.diamondChecks.len(),
+                    b.zeroAllowances.len(),
+                )?;
+                Ok(DecodedGuardDetails {
+                    summary,
+                    balance_floors: b.balanceFloors,
+                    max_spends: Vec::new(),
+                    balance_deltas: Vec::new(),
+                    zero_allowances: b.zeroAllowances,
+                    aave_health_checks: b.aaveHealthChecks,
+                    compound_liquidity_checks: b.compoundLiquidityChecks,
+                    debt_token_caps: b.debtTokenCaps,
+                })
+            }
+            assertDeadlineCall::SELECTOR => {
+                let c = assertDeadlineCall::abi_decode(calldata).map_err(|_| guard_err("abi"))?;
+                if c.deadline.is_zero() {
+                    return Err(guard_err("zero deadline"));
+                }
+                Ok(DecodedGuardDetails::empty(DecodedGuardChecks {
+                    selector,
+                    min_output_checks: 0,
+                    health_checks: 0,
+                    codehash_pins: 0,
+                    zero_allowance_checks: 0,
+                    deadline: Some(c.deadline),
+                }))
+            }
+            assertCodehashesCall::SELECTOR => {
+                let c = assertCodehashesCall::abi_decode(calldata).map_err(|_| guard_err("abi"))?;
+                check_code(&c.codeChecks, &c.beaconChecks, &c.diamondChecks)?;
+                let pins = checked_count_sum(&[
+                    c.codeChecks.len(),
+                    c.beaconChecks.len(),
+                    c.diamondChecks.len(),
+                ])?;
+                if pins == 0 {
+                    return Err(guard_err("empty"));
+                }
+                Ok(DecodedGuardDetails::empty(DecodedGuardChecks {
+                    selector,
+                    min_output_checks: 0,
+                    health_checks: 0,
+                    codehash_pins: pins,
+                    zero_allowance_checks: 0,
+                    deadline: None,
+                }))
+            }
+            assertBalanceFloorsCall::SELECTOR => {
+                let c =
+                    assertBalanceFloorsCall::abi_decode(calldata).map_err(|_| guard_err("abi"))?;
+                check_floors(&c.checks)?;
+                let n = checked_non_empty_count(c.checks.len(), "assertBalanceFloors")?;
+                let mut d = DecodedGuardDetails::empty(DecodedGuardChecks {
+                    selector,
+                    min_output_checks: n,
+                    health_checks: 0,
+                    codehash_pins: 0,
+                    zero_allowance_checks: 0,
+                    deadline: None,
+                });
+                d.balance_floors = c.checks;
+                Ok(d)
+            }
+            assertMaxSpendsCall::SELECTOR => {
+                let c = assertMaxSpendsCall::abi_decode(calldata).map_err(|_| guard_err("abi"))?;
+                check_spends(&c.checks)?;
+                let n = checked_non_empty_count(c.checks.len(), "assertMaxSpends")?;
+                let mut d = DecodedGuardDetails::empty(DecodedGuardChecks {
+                    selector,
+                    min_output_checks: n,
+                    health_checks: 0,
+                    codehash_pins: 0,
+                    zero_allowance_checks: 0,
+                    deadline: None,
+                });
+                d.max_spends = c.checks;
+                Ok(d)
+            }
+            assertBalanceDeltasCall::SELECTOR => {
+                let c =
+                    assertBalanceDeltasCall::abi_decode(calldata).map_err(|_| guard_err("abi"))?;
+                check_deltas(&c.checks)?;
+                let n = checked_non_empty_count(c.checks.len(), "assertBalanceDeltas")?;
+                let mut d = DecodedGuardDetails::empty(DecodedGuardChecks {
+                    selector,
+                    min_output_checks: n,
+                    health_checks: 0,
+                    codehash_pins: 0,
+                    zero_allowance_checks: 0,
+                    deadline: None,
+                });
+                d.balance_deltas = c.checks;
+                Ok(d)
+            }
+            assertZeroAllowancesCall::SELECTOR => {
+                let c =
+                    assertZeroAllowancesCall::abi_decode(calldata).map_err(|_| guard_err("abi"))?;
+                check_zero(&c.checks)?;
+                let n = checked_non_empty_count(c.checks.len(), "assertZeroAllowances")?;
+                let mut d = DecodedGuardDetails::empty(DecodedGuardChecks {
+                    selector,
+                    min_output_checks: 0,
+                    health_checks: 0,
+                    codehash_pins: 0,
+                    zero_allowance_checks: n,
+                    deadline: None,
+                });
+                d.zero_allowances = c.checks;
+                Ok(d)
+            }
+            assertLendingInvariantsCall::SELECTOR => {
+                let c = assertLendingInvariantsCall::abi_decode(calldata)
+                    .map_err(|_| guard_err("abi"))?;
+                check_lending(&c.aaveChecks, &c.compoundChecks, &c.debtCaps)?;
+                let h = checked_count_sum(&[
+                    c.aaveChecks.len(),
+                    c.compoundChecks.len(),
+                    c.debtCaps.len(),
+                ])?;
+                if h == 0 {
+                    return Err(guard_err("empty"));
+                }
+                let mut d = DecodedGuardDetails::empty(DecodedGuardChecks {
+                    selector,
+                    min_output_checks: 0,
+                    health_checks: h,
+                    codehash_pins: 0,
+                    zero_allowance_checks: 0,
+                    deadline: None,
+                });
+                d.aave_health_checks = c.aaveChecks;
+                d.compound_liquidity_checks = c.compoundChecks;
+                d.debt_token_caps = c.debtCaps;
+                Ok(d)
+            }
+            _ => Err(guard_err("unknown")),
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum GuardOutcomeClass {
+        Ok(DecodedGuardChecks),
+        MissingGuard(DiagCode),
+        InvalidCallSpec,
+        OtherErr,
+    }
+
+    fn classify_guard_outcome(
+        res: &Result<DecodedGuardChecks, LoweringError>,
+    ) -> GuardOutcomeClass {
+        match res {
+            Ok(summary) => GuardOutcomeClass::Ok(*summary),
+            Err(LoweringError::MissingMandatoryPostConditionGuard { code, .. }) => {
+                GuardOutcomeClass::MissingGuard(*code)
+            }
+            Err(LoweringError::InvalidCallSpec(_)) => GuardOutcomeClass::InvalidCallSpec,
+            Err(_) => GuardOutcomeClass::OtherErr,
+        }
+    }
+
+    fn assert_parity(calldata: &[u8], label: &str) {
+        let fast_summary = classify_guard_outcome(&decode_and_verify_guard_calldata(calldata));
+        let fast_details = decode_and_verify_guard_details(calldata);
+        let oracle_details = oracle_decode_guard_details_alloy(calldata);
+        assert_eq!(
+            classify_details_outcome(&fast_details),
+            classify_details_outcome(&oracle_details),
+            "details parity mismatch vs alloy oracle on {label}"
+        );
+        assert_eq!(
+            fast_summary,
+            classify_guard_outcome(&oracle_details.map(|d| d.summary)),
+            "summary parity mismatch vs alloy oracle on {label}"
+        );
+    }
+
+    #[test]
+    fn direct_bundle_encoders_match_alloy_abi_encode_params_bit_for_bit() {
+        let empty_pc = PostConditionBundle::default();
+        assert_eq!(
+            encode_post_condition_bundle_params(&empty_pc).as_ref(),
+            empty_pc.abi_encode_params().as_slice()
+        );
+        let full_pc = full_post_condition_bundle();
+        assert_eq!(
+            encode_post_condition_bundle_params(&full_pc).as_ref(),
+            full_pc.abi_encode_params().as_slice()
+        );
+
+        let empty_pre = PreconditionBundle::default();
+        assert_eq!(
+            encode_precondition_bundle_params(&empty_pre).as_ref(),
+            empty_pre.abi_encode_params().as_slice()
+        );
+        for len in [0usize, 1, 31, 32, 33, 65] {
+            let payload = alloy_primitives::Bytes::from(vec![0x5a; len]);
+            let pre = PreconditionBundle {
+                deadline: U256::from(1_800_000_000u64),
+                codehashChangedChecks: vec![CodehashChangedCheck {
+                    target: A1,
+                    expectedOldCodehash: H1,
+                }],
+                erc20BalanceAtMostChecks: vec![Erc20BalanceAtMostCheck {
+                    token: A1,
+                    account: A2,
+                    maxBalance: U256::from(777u64),
+                }],
+                erc4626ShareRateAtMostChecks: vec![Erc4626ShareRateAtMostCheck {
+                    vault: A3,
+                    scaleShares: U256::from(1_000u64),
+                    maxAssetsOut: U256::from(999u64),
+                }],
+                staticCallUintLeChecks: vec![
+                    StaticCallUintLeCheck {
+                        target: A1,
+                        callData: payload.clone(),
+                        wordOffset: 0,
+                        maxValue: U256::from(500u64),
+                    },
+                    StaticCallUintLeCheck {
+                        target: A2,
+                        callData: alloy_primitives::Bytes::new(),
+                        wordOffset: 3,
+                        maxValue: U256::from(900u64),
+                    },
+                ],
+                staticCallUintGeChecks: vec![StaticCallUintGeCheck {
+                    target: A2,
+                    callData: payload.clone(),
+                    wordOffset: 2,
+                    minValue: U256::from(100u64),
+                }],
+                staticCallIntAbsDiffGeChecks: vec![StaticCallIntAbsDiffGeCheck {
+                    targetA: A1,
+                    callA: payload,
+                    offA: 1,
+                    targetB: A3,
+                    callB: alloy_primitives::Bytes::from(vec![0xa5; len.saturating_add(5)]),
+                    offB: 4,
+                    minAbsDiff: U256::from(42u64),
+                }],
+            };
+            assert_eq!(
+                encode_precondition_bundle_params(&pre).as_ref(),
+                pre.abi_encode_params().as_slice(),
+                "PreconditionBundle direct encoder mismatch len={len}"
+            );
+        }
+    }
+
+    fn full_post_condition_bundle() -> PostConditionBundle {
+        PostConditionBundle {
+            deadline: U256::from(1_800_000_000u64),
+            codeChecks: vec![CodehashCheck {
+                target: A1,
+                expectedHash: H1,
+            }],
+            beaconChecks: vec![BeaconCodehashCheck {
+                proxy: A1,
+                expectedProxyHash: H1,
+                beaconLookupSelector: [0x5c, 0x60, 0xda, 0x1b].into(),
+                expectedBeacon: A2,
+                expectedBeaconHash: H1,
+                expectedImplHash: H1,
+            }],
+            diamondChecks: vec![DiamondFacetCheck {
+                diamond: A1,
+                selector: [0x12, 0x34, 0x56, 0x78].into(),
+                expectedFacetHash: H1,
+            }],
+            balanceFloors: vec![BalanceFloorCheck {
+                token: A1,
+                account: A2,
+                minPostBal: U256::from(100u64),
+            }],
+            maxSpends: vec![MaxSpendCheck {
+                token: A1,
+                account: A2,
+                preBalance: U256::from(500u64),
+                maxSpend: U256::from(50u64),
+            }],
+            balanceDeltas: vec![BalanceDeltaCheck {
+                token: A1,
+                account: A2,
+                preBalance: U256::from(500u64),
+                minIncrease: U256::from(10u64),
+                maxDecrease: U256::ZERO,
+            }],
+            zeroAllowances: vec![ZeroAllowanceCheck {
+                token: A1,
+                owner: A2,
+                spender: A3,
+            }],
+            aaveHealthChecks: vec![AaveHealthCheck {
+                pool: A1,
+                account: A2,
+                minHealthFactor: U256::from(1_500_000_000_000_000_000u128),
+                maxTotalDebtBase: U256::from(10_000u64),
+            }],
+            compoundLiquidityChecks: vec![CompoundLiquidityCheck {
+                comptroller: A1,
+                account: A2,
+                minLiquidity: U256::from(1u64),
+                maxShortfall: U256::ZERO,
+            }],
+            debtTokenCaps: vec![DebtTokenCapCheck {
+                debtToken: A1,
+                account: A2,
+                maxDebtBalance: U256::from(1_000u64),
+            }],
+        }
+    }
+
+    fn full_snapshot_bundle() -> SnapshotPostConditionBundle {
+        let base = full_post_condition_bundle();
+        SnapshotPostConditionBundle {
+            deadline: base.deadline,
+            codeChecks: base.codeChecks,
+            beaconChecks: base.beaconChecks,
+            diamondChecks: base.diamondChecks,
+            balanceFloors: base.balanceFloors,
+            snapshotMaxSpends: vec![SnapshotMaxSpendCheck {
+                token: A1,
+                account: A2,
+                maxSpend: U256::from(50u64),
+            }],
+            snapshotBalanceDeltas: vec![
+                SnapshotBalanceDeltaCheck {
+                    token: A1,
+                    account: A2,
+                    minIncrease: U256::from(10u64),
+                    maxDecrease: U256::ZERO,
+                },
+                SnapshotBalanceDeltaCheck {
+                    token: A1,
+                    account: A2,
+                    minIncrease: U256::ZERO,
+                    maxDecrease: U256::ZERO,
+                },
+            ],
+            zeroAllowances: base.zeroAllowances,
+            aaveHealthChecks: base.aaveHealthChecks,
+            compoundLiquidityChecks: base.compoundLiquidityChecks,
+            debtTokenCaps: base.debtTokenCaps,
+        }
+    }
+
+    fn valid_samples_all_9_selectors() -> Vec<(&'static str, Vec<u8>)> {
+        let bundle = full_post_condition_bundle();
+        let snap = full_snapshot_bundle();
+        vec![
+            (
+                "assertPostConditions",
+                assertPostConditionsCall {
+                    bundle: bundle.clone(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "assertSnapshotPostConditions",
+                assertSnapshotPostConditionsCall { bundle: snap }.abi_encode(),
+            ),
+            (
+                "assertDeadline",
+                assertDeadlineCall {
+                    deadline: U256::from(1_800_000_000u64),
+                }
+                .abi_encode(),
+            ),
+            (
+                "assertCodehashes",
+                assertCodehashesCall {
+                    codeChecks: bundle.codeChecks.clone(),
+                    beaconChecks: bundle.beaconChecks.clone(),
+                    diamondChecks: bundle.diamondChecks.clone(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "assertBalanceFloors",
+                assertBalanceFloorsCall {
+                    checks: bundle.balanceFloors.clone(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "assertMaxSpends",
+                assertMaxSpendsCall {
+                    checks: bundle.maxSpends.clone(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "assertBalanceDeltas",
+                assertBalanceDeltasCall {
+                    checks: bundle.balanceDeltas.clone(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "assertZeroAllowances",
+                assertZeroAllowancesCall {
+                    checks: bundle.zeroAllowances.clone(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "assertLendingInvariants",
+                assertLendingInvariantsCall {
+                    aaveChecks: bundle.aaveHealthChecks,
+                    compoundChecks: bundle.compoundLiquidityChecks,
+                    debtCaps: bundle.debtTokenCaps,
+                }
+                .abi_encode(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn differential_all_9_selectors_valid_truncated_trailing_and_unknown() {
+        for len in 0..4 {
+            assert_parity(&vec![0xAB; len], &format!("short_{len}"));
+        }
+        assert_parity(&[0x00, 0x00, 0x00, 0x00, 0x00], "zero_selector");
+        assert_parity(&[0xde, 0xad, 0xbe, 0xef, 0x00], "unknown_selector");
+
+        for (name, encoded) in valid_samples_all_9_selectors() {
+            assert!(
+                decode_and_verify_guard_calldata(&encoded).is_ok(),
+                "{name} valid sample must decode Ok"
+            );
+            assert_parity(&encoded, &format!("{name}_valid"));
+
+            // Trailing bytes (1, 31, 32, 64 bytes of 0xFF) must match alloy abi_decode/abi_decode_validate.
+            for extra in [1usize, 31, 32, 64] {
+                let mut trailing = encoded.clone();
+                trailing.extend(core::iter::repeat_n(0xFFu8, extra));
+                assert_parity(&trailing, &format!("{name}_trailing_{extra}"));
+            }
+
+            // Truncation at key boundaries.
+            let len = encoded.len();
+            for cut in [
+                4usize,
+                35,
+                36,
+                len.saturating_sub(33),
+                len.saturating_sub(32),
+                len.saturating_sub(1),
+            ] {
+                if cut < len {
+                    assert_parity(
+                        encoded.get(..cut).unwrap_or(&[]),
+                        &format!("{name}_trunc_{cut}"),
+                    );
+                }
+            }
+        }
+
+        // Empty bundles with valid deadline vs zero deadline.
+        let empty_pc = PostConditionBundle {
+            deadline: U256::from(1u64),
+            ..PostConditionBundle::default()
+        };
+        assert_parity(
+            &assertPostConditionsCall { bundle: empty_pc }.abi_encode(),
+            "empty_pc_valid_deadline",
+        );
+        let empty_snap = SnapshotPostConditionBundle {
+            deadline: U256::from(1u64),
+            ..SnapshotPostConditionBundle::default()
+        };
+        assert_parity(
+            &assertSnapshotPostConditionsCall { bundle: empty_snap }.abi_encode(),
+            "empty_snap_valid_deadline",
+        );
+    }
+
+    fn assert_rejected_with_parity(cases: &[(&str, Vec<u8>)]) {
+        for (label, encoded) in cases {
+            assert!(
+                decode_and_verify_guard_calldata(encoded).is_err(),
+                "{label} must be rejected"
+            );
+            assert_parity(encoded, label);
+        }
+    }
+
+    #[test]
+    fn differential_empty_modular_and_economic_vacuous_checks() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "deadline_zero",
+                assertDeadlineCall {
+                    deadline: U256::ZERO,
+                }
+                .abi_encode(),
+            ),
+            (
+                "codehashes_empty",
+                assertCodehashesCall {
+                    codeChecks: Vec::new(),
+                    beaconChecks: Vec::new(),
+                    diamondChecks: Vec::new(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "balance_floors_empty",
+                assertBalanceFloorsCall { checks: Vec::new() }.abi_encode(),
+            ),
+            (
+                "max_spends_empty",
+                assertMaxSpendsCall { checks: Vec::new() }.abi_encode(),
+            ),
+            (
+                "balance_deltas_empty",
+                assertBalanceDeltasCall { checks: Vec::new() }.abi_encode(),
+            ),
+            (
+                "zero_allowances_empty",
+                assertZeroAllowancesCall { checks: Vec::new() }.abi_encode(),
+            ),
+            (
+                "lending_empty",
+                assertLendingInvariantsCall {
+                    aaveChecks: Vec::new(),
+                    compoundChecks: Vec::new(),
+                    debtCaps: Vec::new(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "vacuous_balance_floor_zero_min",
+                assertBalanceFloorsCall {
+                    checks: vec![BalanceFloorCheck {
+                        token: A1,
+                        account: A2,
+                        minPostBal: U256::ZERO,
+                    }],
+                }
+                .abi_encode(),
+            ),
+            (
+                "vacuous_max_spend_u256_max",
+                assertMaxSpendsCall {
+                    checks: vec![MaxSpendCheck {
+                        token: A1,
+                        account: A2,
+                        preBalance: U256::from(10u64),
+                        maxSpend: U256::MAX,
+                    }],
+                }
+                .abi_encode(),
+            ),
+            (
+                "vacuous_delta_both_unbounded",
+                assertBalanceDeltasCall {
+                    checks: vec![BalanceDeltaCheck {
+                        token: A1,
+                        account: A2,
+                        preBalance: U256::from(10u64),
+                        minIncrease: U256::ZERO,
+                        maxDecrease: U256::MAX,
+                    }],
+                }
+                .abi_encode(),
+            ),
+            (
+                "vacuous_zero_allowance_zero_spender",
+                assertZeroAllowancesCall {
+                    checks: vec![ZeroAllowanceCheck {
+                        token: A1,
+                        owner: A2,
+                        spender: Address::ZERO,
+                    }],
+                }
+                .abi_encode(),
+            ),
+        ];
+        assert_rejected_with_parity(&cases);
+    }
+
+    #[test]
+    fn differential_vacuous_codehash_checks() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "vacuous_codehash_zero_hash",
+                assertCodehashesCall {
+                    codeChecks: vec![CodehashCheck {
+                        target: A1,
+                        expectedHash: B256::ZERO,
+                    }],
+                    beaconChecks: Vec::new(),
+                    diamondChecks: Vec::new(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "vacuous_beacon_zero_selector",
+                assertCodehashesCall {
+                    codeChecks: Vec::new(),
+                    beaconChecks: vec![BeaconCodehashCheck {
+                        proxy: A1,
+                        expectedProxyHash: H1,
+                        beaconLookupSelector: [0u8; 4].into(),
+                        expectedBeacon: A2,
+                        expectedBeaconHash: H1,
+                        expectedImplHash: H1,
+                    }],
+                    diamondChecks: Vec::new(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "vacuous_diamond_zero_selector",
+                assertCodehashesCall {
+                    codeChecks: Vec::new(),
+                    beaconChecks: Vec::new(),
+                    diamondChecks: vec![DiamondFacetCheck {
+                        diamond: A1,
+                        selector: [0u8; 4].into(),
+                        expectedFacetHash: H1,
+                    }],
+                }
+                .abi_encode(),
+            ),
+        ];
+        assert_rejected_with_parity(&cases);
+    }
+
+    #[test]
+    fn differential_vacuous_lending_and_snapshot_checks() {
+        let mut bad_snap_both = full_snapshot_bundle();
+        bad_snap_both.snapshotBalanceDeltas = vec![SnapshotBalanceDeltaCheck {
+            token: A1,
+            account: A2,
+            minIncrease: U256::from(1u64),
+            maxDecrease: U256::from(1u64),
+        }];
+        let mut bad_snap_spend = full_snapshot_bundle();
+        bad_snap_spend.snapshotMaxSpends = vec![SnapshotMaxSpendCheck {
+            token: A1,
+            account: A2,
+            maxSpend: U256::MAX,
+        }];
+        let mut bad_pc_deadline = full_post_condition_bundle();
+        bad_pc_deadline.deadline = U256::ZERO;
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "vacuous_aave_unbounded",
+                assertLendingInvariantsCall {
+                    aaveChecks: vec![AaveHealthCheck {
+                        pool: A1,
+                        account: A2,
+                        minHealthFactor: U256::ZERO,
+                        maxTotalDebtBase: U256::MAX,
+                    }],
+                    compoundChecks: Vec::new(),
+                    debtCaps: Vec::new(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "vacuous_compound_unbounded",
+                assertLendingInvariantsCall {
+                    aaveChecks: Vec::new(),
+                    compoundChecks: vec![CompoundLiquidityCheck {
+                        comptroller: A1,
+                        account: A2,
+                        minLiquidity: U256::ZERO,
+                        maxShortfall: U256::MAX,
+                    }],
+                    debtCaps: Vec::new(),
+                }
+                .abi_encode(),
+            ),
+            (
+                "vacuous_debt_cap_max",
+                assertLendingInvariantsCall {
+                    aaveChecks: Vec::new(),
+                    compoundChecks: Vec::new(),
+                    debtCaps: vec![DebtTokenCapCheck {
+                        debtToken: A1,
+                        account: A2,
+                        maxDebtBalance: U256::MAX,
+                    }],
+                }
+                .abi_encode(),
+            ),
+            (
+                "snap_delta_both_nonzero",
+                assertSnapshotPostConditionsCall {
+                    bundle: bad_snap_both,
+                }
+                .abi_encode(),
+            ),
+            (
+                "snap_spend_max",
+                assertSnapshotPostConditionsCall {
+                    bundle: bad_snap_spend,
+                }
+                .abi_encode(),
+            ),
+            (
+                "pc_deadline_zero",
+                assertPostConditionsCall {
+                    bundle: bad_pc_deadline,
+                }
+                .abi_encode(),
+            ),
+        ];
+        assert_rejected_with_parity(&cases);
+    }
+
+    #[test]
+    fn differential_dirty_address_and_bytes4_padding_parity() {
+        let mut floors_dirty_token = assertBalanceFloorsCall {
+            checks: vec![BalanceFloorCheck {
+                token: A1,
+                account: A2,
+                minPostBal: U256::from(10u64),
+            }],
+        }
+        .abi_encode();
+        if let Some(b) = floors_dirty_token.get_mut(68) {
+            *b = 0xAA;
+        }
+        assert_parity(&floors_dirty_token, "floors_dirty_token_raw_abi_decode");
+
+        let mut floors_dirty_zero_acct = assertBalanceFloorsCall {
+            checks: vec![BalanceFloorCheck {
+                token: A1,
+                account: Address::ZERO,
+                minPostBal: U256::from(10u64),
+            }],
+        }
+        .abi_encode();
+        if let Some(b) = floors_dirty_zero_acct.get_mut(100) {
+            *b = 0x01;
+        }
+        assert_parity(&floors_dirty_zero_acct, "floors_dirty_zero_account_raw");
+
+        let mut diamond_dirty_sel = assertCodehashesCall {
+            codeChecks: Vec::new(),
+            beaconChecks: Vec::new(),
+            diamondChecks: vec![DiamondFacetCheck {
+                diamond: A1,
+                selector: [0x12, 0x34, 0x56, 0x78].into(),
+                expectedFacetHash: H1,
+            }],
+        }
+        .abi_encode();
+        let last_word_start = diamond_dirty_sel.len().saturating_sub(64);
+        if let Some(b) = diamond_dirty_sel.get_mut(last_word_start.saturating_add(31)) {
+            *b = 0xFF;
+        }
+        assert_parity(&diamond_dirty_sel, "diamond_dirty_bytes4_raw");
+
+        let snap_valid = assertSnapshotPostConditionsCall {
+            bundle: SnapshotPostConditionBundle {
+                deadline: U256::from(10u64),
+                balanceFloors: vec![BalanceFloorCheck {
+                    token: A1,
+                    account: A2,
+                    minPostBal: U256::from(1u64),
+                }],
+                diamondChecks: vec![DiamondFacetCheck {
+                    diamond: A1,
+                    selector: [0x11, 0x22, 0x33, 0x44].into(),
+                    expectedFacetHash: H1,
+                }],
+                ..SnapshotPostConditionBundle::default()
+            },
+        }
+        .abi_encode();
+        assert!(decode_and_verify_guard_calldata(&snap_valid).is_ok());
+
+        let mut snap_dirty_addr = snap_valid.clone();
+        if let Some(pos) = snap_dirty_addr
+            .windows(20)
+            .rposition(|w| w == A1.as_slice())
+            && pos >= 12
+            && let Some(b) = snap_dirty_addr.get_mut(pos.saturating_sub(12))
+        {
+            *b = 0x01;
+        }
+        assert!(decode_and_verify_guard_calldata(&snap_dirty_addr).is_err());
+        assert_parity(&snap_dirty_addr, "snap_dirty_address_padding_validate");
+
+        let mut snap_dirty_bytes4 = snap_valid;
+        if let Some(pos) = snap_dirty_bytes4
+            .windows(4)
+            .position(|w| w == [0x11, 0x22, 0x33, 0x44])
+            && let Some(b) = snap_dirty_bytes4.get_mut(pos.saturating_add(31))
+        {
+            *b = 0x01;
+        }
+        assert!(decode_and_verify_guard_calldata(&snap_dirty_bytes4).is_err());
+        assert_parity(&snap_dirty_bytes4, "snap_dirty_bytes4_padding_validate");
+    }
+
+    #[test]
+    fn differential_non_canonical_overlapping_and_overflow_offsets() {
+        let pc_std = assertPostConditionsCall {
+            bundle: full_post_condition_bundle(),
+        }
+        .abi_encode();
+        let mut pc_offset_64 = Vec::with_capacity(pc_std.len().saturating_add(32));
+        pc_offset_64.extend_from_slice(pc_std.get(..4).unwrap_or(&[]));
+        pc_offset_64.extend_from_slice(&U256::from(64u64).to_be_bytes::<32>());
+        pc_offset_64.extend_from_slice(&[0xEEu8; 32]);
+        pc_offset_64.extend_from_slice(pc_std.get(36..).unwrap_or(&[]));
+        assert_parity(&pc_offset_64, "pc_non_canonical_offset_64");
+
+        let mut overlapping = Vec::new();
+        overlapping.extend_from_slice(&assertCodehashesCall::SELECTOR);
+        overlapping.extend_from_slice(&U256::from(96u64).to_be_bytes::<32>());
+        overlapping.extend_from_slice(&U256::from(96u64).to_be_bytes::<32>());
+        overlapping.extend_from_slice(&U256::from(128u64).to_be_bytes::<32>());
+        overlapping.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        overlapping.extend_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+        overlapping.extend_from_slice(A1.into_word().as_slice());
+        let mut sel_word = [0u8; 32];
+        sel_word[0] = 0xaa;
+        overlapping.extend_from_slice(&sel_word);
+        overlapping.extend_from_slice(H1.as_slice());
+        assert_parity(&overlapping, "codehashes_overlapping_empty_offsets");
+
+        for (label, off_word, len_word) in [
+            ("oob_offset", U256::from(9999u64), U256::ZERO),
+            ("high_bit_offset", U256::MAX, U256::ZERO),
+            ("len_u64_max", U256::from(32u64), U256::from(u64::MAX)),
+            ("len_usize_max", U256::from(32u64), U256::from(usize::MAX)),
+            ("len_u256_max", U256::from(32u64), U256::MAX),
+            (
+                "len_mul_overflow",
+                U256::from(32u64),
+                U256::from((usize::MAX / 96).saturating_add(1)),
+            ),
+        ] {
+            let mut bad = Vec::with_capacity(68);
+            bad.extend_from_slice(&assertBalanceFloorsCall::SELECTOR);
+            bad.extend_from_slice(&off_word.to_be_bytes::<32>());
+            bad.extend_from_slice(&len_word.to_be_bytes::<32>());
+            assert!(decode_and_verify_guard_calldata(&bad).is_err());
+            assert_parity(&bad, label);
+        }
+    }
 }
 
 #[cfg(test)]

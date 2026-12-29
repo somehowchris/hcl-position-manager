@@ -24,6 +24,14 @@ import {
 import { AddressChip } from "@/components/glacier/FinancialPrimitives";
 import { fetchLatestReview } from "@/lib/api/client";
 import {
+  getReviewCacheVersion,
+  hydrateLatestReviewCache,
+  reconcileInitialLatestReview,
+  subscribeReviewInvalidation,
+} from "@/lib/api/workbenchCache";
+import { type CanDisplay, useInvalidationRefresh } from "@/lib/api/useInvalidationRefresh";
+import { advanceClock, clockSample } from "@/lib/domain/certificate";
+import {
   assetLabelFromId,
   normalizeAssetChainKey,
   RAIL_LANE_HEIGHT,
@@ -52,6 +60,13 @@ import "./rail-map.css";
 const TEXT_FLOOR_PX = 11.5;
 const METRO_NODE = 56;
 const FIT_PADDING = 16;
+const WINDOW_AFTER_STEPS = 128;
+
+type CanvasWindow = Readonly<{ left: number; right: number }>;
+
+function intersects(range: CanvasWindow | null, left: number, right: number) {
+  return !range || (left <= range.right && right >= range.left);
+}
 
 type Point = Readonly<{ x: number; y: number }>;
 
@@ -1860,22 +1875,83 @@ const RailSelectionBar = React.memo(function RailSelectionBar({
   );
 });
 
-interface RailNodeButtonProps {
+interface RailStepControlProps {
   readonly node: RailNodeData;
   readonly index: number;
-  readonly tier: SemanticZoomTier;
   readonly isSelected: boolean;
+  readonly onSelectStep: (node: RailNodeData) => void;
+  readonly onStepKeys: (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
+}
+
+interface RailStepRowProps extends RailStepControlProps {
+  readonly display: NodeDisplayData | undefined;
+  readonly locale: AppLocale;
+  readonly t: Translator;
+}
+
+// Pass each row its own selection bit so only the old and new rows change on navigation.
+const RailStepRow = React.memo(function RailStepRow({
+  node,
+  index,
+  isSelected,
+  display,
+  locale,
+  t,
+  onSelectStep,
+  onStepKeys,
+}: RailStepRowProps) {
+  return (
+    <tr aria-selected={isSelected} className="rail-step-row">
+      <td className="relative py-3 ps-4 pe-3 type-caption text-ink-2" data-ui-number="true">
+        #{node.stepIndex}
+      </td>
+      <td className="min-w-0 py-1 pe-3">
+        <button
+          type="button"
+          id={stepControlId(node.id)}
+          tabIndex={isSelected ? 0 : -1}
+          onClick={() => onSelectStep(node)}
+          onKeyDown={(ev) => onStepKeys(ev, index)}
+          aria-pressed={isSelected}
+          className="min-h-11 w-full text-start hover:underline"
+        >
+          <span className="block type-body-sm font-medium text-ink">
+            {display?.softLabel ?? softBreakLabel(node.label)}
+          </span>
+          <span className="block type-caption text-ink-2 xl:hidden">
+            {node.chain} · {t("rails.wave")} {node.wave}
+          </span>
+        </button>
+      </td>
+      <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
+        {node.chain} · {t("rails.wave")} {node.wave}
+      </td>
+      <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">{node.bundleId ?? "—"}</td>
+      <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
+        {node.dependsOn.length > 0 ? node.dependsOn.join(" · ") : t("rails.root")}
+      </td>
+      <td className="py-3 pe-3">
+        <StatusGlyph state={node.status} />
+      </td>
+      <td className="hidden py-3 pe-4 text-end type-body-sm text-ink whitespace-nowrap sm:table-cell" data-ui-number="true">
+        {display?.formattedValue ?? formatNodeValue(node, locale)}
+      </td>
+    </tr>
+  );
+});
+
+interface RailNodeButtonProps extends RailStepControlProps {
+  readonly tier: SemanticZoomTier;
   readonly relation: "selected" | "inbound" | "outbound" | "remote";
   readonly isGlowing: boolean;
   readonly nodeW: number;
   readonly nodeH: number;
   readonly compactPx: number;
   readonly compactLine: number;
+  readonly offscreen: boolean;
   readonly display: NodeDisplayData;
   readonly outLabel: string;
   readonly valueLabel: string;
-  readonly onSelectStep: (node: RailNodeData) => void;
-  readonly onStepKeys: (ev: React.KeyboardEvent<HTMLButtonElement>, index: number) => void;
 }
 
 const RailNodeButton = React.memo(function RailNodeButton({
@@ -1889,6 +1965,7 @@ const RailNodeButton = React.memo(function RailNodeButton({
   nodeH,
   compactPx,
   compactLine,
+  offscreen,
   display,
   outLabel,
   valueLabel,
@@ -1897,13 +1974,13 @@ const RailNodeButton = React.memo(function RailNodeButton({
 }: RailNodeButtonProps) {
   return (
     <div
-      style={{
+      style={offscreen ? undefined : {
         left: node.x,
         top: node.y,
         width: nodeW,
         height: nodeH,
       }}
-      className="absolute z-10"
+      className={offscreen ? "contents" : "absolute z-10"}
     >
       <button
         type="button"
@@ -1920,10 +1997,10 @@ const RailNodeButton = React.memo(function RailNodeButton({
         }}
         onKeyDown={(ev) => onStepKeys(ev, index)}
         data-glow={isGlowing ? "true" : undefined}
-        data-tier={tier}
+        data-tier={offscreen ? undefined : tier}
         data-state={node.status}
         data-relation={relation}
-        className={`rail-node h-full w-full text-start ${
+        className={offscreen ? "sr-only" : `rail-node h-full w-full text-start ${
           tier === "metro"
             ? "flex items-center justify-center"
             : tier === "compact"
@@ -1931,7 +2008,7 @@ const RailNodeButton = React.memo(function RailNodeButton({
               : "flex flex-col px-3.5 py-2.5"
         }`}
       >
-        {tier === "metro" ? (
+        {offscreen ? null : tier === "metro" ? (
           <StatusGlyph state={node.status} size={20} decorative />
         ) : tier === "compact" ? (
           <>
@@ -1979,6 +2056,7 @@ const RailNodeButton = React.memo(function RailNodeButton({
 });
 
 interface RailGraphSvgProps {
+  readonly canvasWindow: CanvasWindow | null;
   readonly bundles: readonly RailBundleData[];
   readonly bundleBaseLabels: readonly BundleBaseLabel[];
   readonly edges: readonly RailEdgeData[];
@@ -1995,6 +2073,7 @@ interface RailGraphSvgProps {
 }
 
 const RailGraphSvg = React.memo(function RailGraphSvg({
+  canvasWindow,
   bundles,
   bundleBaseLabels,
   edges,
@@ -2021,11 +2100,13 @@ const RailGraphSvg = React.memo(function RailGraphSvg({
       const src = nodeMap.get(edge.from);
       const dst = nodeMap.get(edge.to);
       if (!src || !dst) continue;
+      // A long dependency can cross the stage with both endpoints out of view.
+      if (!intersects(canvasWindow, Math.min(src.x, dst.x), Math.max(src.x, dst.x) + nodeW)) continue;
       const conn = railConnection(src, dst, edge.kind, nodeW, nodeH);
       out.push({ edge, ...conn });
     }
     return out;
-  }, [edges, nodeMap, nodeW, nodeH]);
+  }, [edges, nodeMap, nodeW, nodeH, canvasWindow]);
 
   const invZoom = 1 / zoom;
   const dotRadius = 3 * invZoom;
@@ -2292,12 +2373,15 @@ const RailInspector = React.memo(function RailInspector({
 });
 
 export interface RailMapViewProps {
-  readonly initialResult: ApiResult<LatestReviewPayload>;
+  readonly initialResult: ApiResult<LatestReviewPayload> | null;
 }
 
 export function RailMapView({ initialResult }: RailMapViewProps) {
   const { locale, t } = usePreferences();
-  const [result, setResult] = useState<ApiResult<LatestReviewPayload>>(initialResult);
+  const [initialResolved] = useState(() => reconcileInitialLatestReview(initialResult));
+  const [result, setResult] = useState<ApiResult<LatestReviewPayload> | null>(
+    initialResolved.result,
+  );
   const [strategyOverride, setStrategyOverride] = useState<{ planId: string; strategy: AsyncStrategy } | null>(null);
   const compactRail = useSyncExternalStore(subscribeCompactRail, compactRailSnapshot, desktopRailSnapshot);
   const [viewOverride, setViewOverride] = useState<RailViewMode | null>(null);
@@ -2309,6 +2393,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const bundleLabelRefCallbacks = useRef<Map<string, (el: SVGTextElement | null) => void>>(new Map());
   const shiftedBundleIdsRef = useRef<Set<string>>(new Set());
   const lastLiveViewportRef = useRef<ViewportState>({ x: 16, y: 12, zoom: 1 });
+  const settledViewportRef = useRef(lastLiveViewportRef.current);
   const liveOverlayDataRef = useRef<{
     bundles: readonly BundleBaseLabel[];
     crossDrops: readonly CrossDrop[];
@@ -2349,7 +2434,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
         const { bundles, crossDrops } = liveOverlayDataRef.current;
         const item = bundles.find((b) => b.bundle.id === id);
         if (item) {
-          applyBundleLabelOffset(item, el, lastLiveViewportRef.current, crossDrops);
+          applyBundleLabelOffset(item, el, settledViewportRef.current, crossDrops);
         }
       } else {
         const prev = bundleLabelRefs.current.get(id);
@@ -2376,20 +2461,37 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     [registerBundleLabelRef],
   );
 
-  // Compositor-only live pan hook: moves ONLY the lightweight lane-label overlay (zero SVG mutations, zero layouts).
-  const syncLaneOverlay = useCallback((vp: ViewportState) => {
+  const windowed = result?.ok && (result.data.railDag?.nodes.length ?? 0) > WINDOW_AFTER_STEPS;
+  const stageWidthRef = useRef(0);
+  // Keep the complete server render until the stage has a measured width.
+  const [canvasWindow, setCanvasWindow] = useState<CanvasWindow | null>(null);
+  const liveWindow = useRef<CanvasWindow | null>(null);
+
+  // Leave one stage on either side in world coordinates. Only replenish the
+  // drawing window when less than half a stage remains in either direction.
+  const syncLaneOverlay = useCallback((vp: ViewportState, stageWidth = stageWidthRef.current) => {
     lastLiveViewportRef.current = vp;
+    stageWidthRef.current = stageWidth;
+    if (windowed && stageWidth) {
+      const width = stageWidth / vp.zoom;
+      const left = -vp.x / vp.zoom;
+      const prev = liveWindow.current;
+      if (!prev || left < prev.left + width / 2 || left + width > prev.right - width / 2) {
+        liveWindow.current = { left: left - width, right: left + 2 * width };
+        setCanvasWindow(liveWindow.current);
+      }
+    }
     const overlay = laneOverlayRef.current;
     if (overlay) {
       const ox = Math.max(0, vp.x);
       overlay.style.transform = `translate3d(${ox.toFixed(2)}px, ${vp.y.toFixed(2)}px, 0)`;
     }
-  }, []);
+  }, [windowed]);
 
   // Deferred settle hook (runs once at drag end / zoom / reset, never during active drag frames).
   const syncBundleLabels = useCallback(
     (vp: ViewportState) => {
-      lastLiveViewportRef.current = vp;
+      settledViewportRef.current = vp;
       const { bundles, crossDrops } = liveOverlayDataRef.current;
       for (const item of bundles) {
         const el = bundleLabelRefs.current.get(item.bundle.id);
@@ -2413,25 +2515,39 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     if (viewMode === "steps") cancelGesture();
   }, [viewMode, cancelGesture]);
 
-  const refresh = useCallback(async () => {
-    const fresh = await fetchLatestReview();
+  const read = useCallback(async (signal: AbortSignal, canDisplay: CanDisplay, version: number) => {
+    const start = clockSample();
+    const fresh = await fetchLatestReview(signal);
+    if (!canDisplay(fresh)) return;
+    if (fresh.ok && fresh.source === "live" && version === getReviewCacheVersion()) {
+      const now = clockSample();
+      const rev = fresh.data.review;
+      const key = rev
+        ? [
+            rev.planId,
+            rev.executionId.trim().toLowerCase(),
+            rev.approvalDigest.trim().toLowerCase(),
+            rev.certificateExpiresAtUnixSecs ?? "no-expiry",
+          ].join("|")
+        : null;
+      hydrateLatestReviewCache(
+        fresh,
+        { start: now, serverMs: advanceClock(fresh.data.serverUnixSecs, start, now), key },
+        version,
+      );
+    }
     setResult(fresh);
   }, []);
+  const refresh = useInvalidationRefresh(
+    initialResolved.shouldFetch,
+    subscribeReviewInvalidation,
+    getReviewCacheVersion,
+    read,
+    "view",
+  );
 
-  // Skip redundant client-side fetch when SSR already delivered live review data.
-  useEffect(() => {
-    if (initialResult.ok && initialResult.source === "live") return undefined;
-    let active = true;
-    void fetchLatestReview().then((fresh) => {
-      if (active) setResult(fresh);
-    });
-    return () => {
-      active = false;
-    };
-  }, [initialResult]);
-
-  const isDemo = result.ok && result.source === "demo";
-  const dag: RailDagData | null = result.ok ? result.data.railDag : null;
+  const isDemo = Boolean(result?.ok && result.source === "demo");
+  const dag: RailDagData | null = result?.ok ? result.data.railDag : null;
   const certifiedStrategy: AsyncStrategy = dag?.asyncStrategy ?? "parallel_pre_async";
   const strategy = strategyOverride && strategyOverride.planId === dag?.planId
     ? strategyOverride.strategy
@@ -2709,28 +2825,31 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   }, [derivedGraph.edges, selectedNode]);
 
   // Content bounds: every lane plus the right edge of the furthest derived node.
-  const contentBounds = useMemo(() => {
-    if (!dag || activeNodes.length === 0) return null;
+  const planId = dag?.planId ?? null;
+  const maxX = useMemo(() => {
+    if (activeNodes.length === 0) return null;
     let maxRight = Number.NEGATIVE_INFINITY;
     for (const n of activeNodes) {
       maxRight = Math.max(maxRight, n.x + RAIL_NODE_W);
     }
-    return { minX: 0, minY: 0, maxX: maxRight + 24, maxY: dag.chains.length * RAIL_LANE_HEIGHT };
-  }, [dag, activeNodes]);
+    return maxRight + 24;
+  }, [activeNodes]);
+  const maxY = (dag?.chains.length ?? 0) * RAIL_LANE_HEIGHT;
 
   const fitCanvas = useCallback(() => {
-    if (contentBounds) fitBounds(contentBounds, FIT_PADDING);
-  }, [contentBounds, fitBounds]);
+    if (maxX !== null) fitBounds({ minX: 0, minY: 0, maxX, maxY }, FIT_PADDING);
+  }, [maxX, maxY, fitBounds]);
 
-  // Fit the mapped plan on arrival and when a layout change resizes the stage.
+  // Re-observing triggers an initial fit. Keep pan and zoom when a refresh
+  // returns a new object for the same plan and layout.
   const stage = viewport.containerRef;
   useEffect(() => {
     const canvas = stage.current;
-    if (!dag || viewMode !== "canvas" || !canvas) return;
+    if (planId === null || viewMode !== "canvas" || !canvas) return;
     const resize = new ResizeObserver(fitCanvas);
     resize.observe(canvas);
     return () => resize.disconnect();
-  }, [dag, strategy, viewMode, fitCanvas, stage]);
+  }, [planId, strategy, viewMode, fitCanvas, stage]);
 
   const zoom = viewport.state.zoom;
   const tier = viewport.zoomTier;
@@ -2770,17 +2889,24 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     [derivedGraph.edges, nodeMap, nodeW],
   );
 
+  const drawWindow = windowed ? canvasWindow : null;
+  const canvasBundles = useMemo(
+    () => drawWindow
+      ? derivedGraph.bundles.filter((b) => intersects(drawWindow, b.x, b.x + b.width))
+      : derivedGraph.bundles,
+    [derivedGraph.bundles, drawWindow],
+  );
   const bundleBaseLabels = useMemo<readonly BundleBaseLabel[]>(() => {
     const baseMinX = 10 / Math.max(zoom, 0.01);
     const out: BundleBaseLabel[] = [];
-    for (const bundle of derivedGraph.bundles) {
+    for (const bundle of canvasBundles) {
       const baseX = computeBundleLabelX(bundle, baseMinX, crossDrops);
       if (baseX !== null) {
         out.push({ bundle, baseX });
       }
     }
     return out;
-  }, [derivedGraph.bundles, crossDrops, zoom]);
+  }, [canvasBundles, crossDrops, zoom]);
 
   liveOverlayDataRef.current = { bundles: bundleBaseLabels, crossDrops };
 
@@ -2800,13 +2926,13 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     }
     shiftedBundleIdsRef.current.clear();
     syncLaneOverlay(lastLiveViewportRef.current);
-    syncBundleLabels(lastLiveViewportRef.current);
+    // Window changes can mount labels mid-drag. Keep their last settled
+    // positions until pointer-up, just like labels that stayed mounted.
+    syncBundleLabels(settledViewportRef.current);
   }, [bundleBaseLabels, syncLaneOverlay, syncBundleLabels]);
 
   const nodeDimsRef = useRef({ nodeW, nodeH });
   nodeDimsRef.current = { nodeW, nodeH };
-  const planId = dag?.planId ?? null;
-
   const selectStep = useCallback(
     (node: RailNodeData) => {
       if (planId) {
@@ -3746,6 +3872,16 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
   const compactPropPx = tier === "compact" ? compactPx : 0;
   const compactPropLine = tier === "compact" ? compactLine : 0;
 
+  if (!result) {
+    return (
+      <div
+        key="rails-loading"
+        className="workbench-content workbench-route-content"
+        aria-busy="true"
+      />
+    );
+  }
+
   if (!result.ok) {
     return (
       <div key="rails-offline" className="workbench-content workbench-route-content space-y-6">
@@ -4018,7 +4154,8 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
 
                 {/* Brackets group atomic bundles. Directional strokes connect their operations. */}
                 <RailGraphSvg
-                  bundles={derivedGraph.bundles}
+                  canvasWindow={drawWindow}
+                  bundles={canvasBundles}
                   bundleBaseLabels={bundleBaseLabels}
                   edges={derivedGraph.edges}
                   nodeMap={nodeMap}
@@ -4058,6 +4195,8 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                 {/* Semantic zoom never changes operation order, selection, or relationship. */}
                 {activeNodes.map((node, index) => {
                   const isSelected = selectedNode.id === node.id;
+                  // Keep the same labelled button mounted for focus and assistive technology.
+                  const draw = isSelected || intersects(drawWindow, node.x, node.x + RAIL_NODE_W);
                   const relation = isSelected ? "selected" : relationships.inbound.has(node.id) ? "inbound"
                     : relationships.outbound.has(node.id) ? "outbound" : "remote";
                   const display = nodeDisplayMap.get(node.id) ?? selectedDisplay;
@@ -4067,14 +4206,15 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                       key={node.id}
                       node={node}
                       index={index}
-                      tier={tier}
+                      offscreen={!draw}
+                      tier={draw ? tier : "metro"}
                       isSelected={isSelected}
                       relation={relation}
                       isGlowing={node.status === "live" && isLiveNodeGlowing}
-                      nodeW={nodeW}
-                      nodeH={nodeH}
-                      compactPx={compactPropPx}
-                      compactLine={compactPropLine}
+                      nodeW={draw ? nodeW : METRO_NODE}
+                      nodeH={draw ? nodeH : METRO_NODE}
+                      compactPx={draw ? compactPropPx : 0}
+                      compactLine={draw ? compactPropLine : 0}
                       display={display}
                       outLabel={outLabel}
                       valueLabel={valueLabel}
@@ -4102,51 +4242,19 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-rule">
-                    {activeNodes.map((node, index) => {
-                      const active = selectedNode.id === node.id;
-                      return (
-                        <tr
-                          key={node.id}
-                          aria-selected={active}
-                          className="rail-step-row"
-                        >
-                          <td className="relative py-3 ps-4 pe-3 type-caption text-ink-2" data-ui-number="true">
-                            #{node.stepIndex}
-                          </td>
-                          <td className="min-w-0 py-1 pe-3">
-                            <button
-                              type="button"
-                              id={stepControlId(node.id)}
-                              tabIndex={active ? 0 : -1}
-                              onClick={() => selectStep(node)}
-                              onKeyDown={(ev) => onStepKeys(ev, index)}
-                              aria-pressed={active}
-                              className="min-h-11 w-full text-start hover:underline"
-                            >
-                              <span className="block type-body-sm font-medium text-ink">
-                                {nodeDisplayMap.get(node.id)?.softLabel ?? softBreakLabel(node.label)}
-                              </span>
-                              <span className="block type-caption text-ink-2 xl:hidden">
-                                {node.chain} · {t("rails.wave")} {node.wave}
-                              </span>
-                            </button>
-                          </td>
-                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
-                            {node.chain} · {t("rails.wave")} {node.wave}
-                          </td>
-                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">{node.bundleId ?? "—"}</td>
-                          <td className="hidden py-3 pe-3 type-caption text-ink-2 xl:table-cell">
-                            {node.dependsOn.length > 0 ? node.dependsOn.join(" · ") : t("rails.root")}
-                          </td>
-                          <td className="py-3 pe-3">
-                            <StatusGlyph state={node.status} />
-                          </td>
-                          <td className="hidden py-3 pe-4 text-end type-body-sm text-ink whitespace-nowrap sm:table-cell" data-ui-number="true">
-                            {nodeDisplayMap.get(node.id)?.formattedValue ?? formatNodeValue(node, locale)}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {activeNodes.map((node, index) => (
+                      <RailStepRow
+                        key={node.id}
+                        node={node}
+                        index={index}
+                        isSelected={selectedNode.id === node.id}
+                        display={nodeDisplayMap.get(node.id)}
+                        locale={locale}
+                        t={t}
+                        onSelectStep={selectStep}
+                        onStepKeys={onStepKeys}
+                      />
+                    ))}
                   </tbody>
                 </table>
               </div>

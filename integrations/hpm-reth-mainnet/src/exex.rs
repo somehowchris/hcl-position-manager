@@ -62,11 +62,12 @@ use hpm_exex_sentinel::{
     FrontrunPreservation, GuardianDispatchTransport, HotExitCacheKey, HotExitPlan,
     IndexerEventOutcome, NativePriceQuote, OnnxAssistConfig, OnnxAssistMode, OnnxClientConfig,
     OnnxInferenceBackend, OnnxRolloutStage, OnnxSidecarClient, OwnedCounterfactualSimSession,
-    PinnedOnnxModelManifest, PositionProbeBatchItem, PositionStateProbe, ProtectEconomics,
-    ProtectPolicySpec, ProtectScope, ProtectTriggers, ProxyOrAdminMutationRule, SentinelEngine,
-    SentinelError, SentinelStateStore, SentinelWatchSnapshot, SharedCounterfactualBatch,
-    SimCandidate, Tier0UnsignedWebhookPayload, TriggerIntentBuildParams, WatchlistRegistry,
-    parse_protect_policies_hcl, select_unwind_pct_bps,
+    PinnedOnnxModelManifest, PositionProbeBatchItem, PositionStateProbe, PrefilterDecision,
+    ProtectEconomics, ProtectPolicySpec, ProtectScope, ProtectTriggers, ProxyOrAdminMutationRule,
+    SentinelEngine, SentinelError, SentinelStateStore, SentinelWatchSnapshot,
+    SharedCounterfactualBatch, SimCandidate, Tier0UnsignedWebhookPayload, TriggerIntentBuildParams,
+    WRAPPER_PROMOTION_MIN_GAS_LIMIT, WatchlistRegistry, parse_protect_policies_hcl,
+    select_unwind_pct_bps,
 };
 use hpm_kernel::ConfirmationTier;
 use hpm_pool_state::{
@@ -830,6 +831,27 @@ pub fn bootstrap_pool_snapshot_from_mdbx(
     Ok((snapshot, hydrated))
 }
 
+enum DecodedBootstrapState {
+    UniV2 {
+        reserve0: u128,
+        reserve1: u128,
+    },
+    Clmm {
+        kind: PoolKindTag,
+        sqrt_price: U256,
+        tick: i32,
+        liquidity: u128,
+    },
+}
+
+struct PreparedBootstrapPool {
+    address: Address,
+    pool_kind: PoolKindTag,
+    record: DiscoveredEntityRecord,
+    init_liq: InitialLiquidity,
+    state: DecodedBootstrapState,
+}
+
 fn hydrate_specs_into_snapshot(
     snapshot: &mut PoolSnapshot,
     head_ref: BlockRef,
@@ -856,7 +878,6 @@ fn hydrate_specs_into_snapshot(
         None
     };
 
-    let mut hydrated_count: usize = 0;
     let mut scratch_delta = ReversibleBlockDelta {
         block_number: head_ref.number,
         block_hash: B256Bytes::from(head_ref.hash),
@@ -866,21 +887,235 @@ fn hydrate_specs_into_snapshot(
     };
     let mut scratch_touched = Vec::new();
 
-    for spec in specs {
-        if hydrate_single_bootstrap_pool(
+    if let [single] = specs {
+        let hydrated = hydrate_single_bootstrap_pool(
             snapshot,
             head_ref,
             reader,
             maybe_session.as_mut(),
-            spec,
+            single,
             &mut scratch_delta,
             &mut scratch_touched,
-        )? {
-            hydrated_count = hydrated_count.saturating_add(1);
+        )?;
+        snapshot.validate_invariants()?;
+        return Ok(usize::from(hydrated));
+    }
+
+    let mut prepared = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if let Some(item) =
+            prepare_bootstrap_pool(snapshot, head_ref, reader, maybe_session.as_mut(), spec)?
+        {
+            prepared.push(item);
         }
     }
 
+    let hydrated_count = materialize_prepared_bootstrap_pools(
+        snapshot,
+        &prepared,
+        &mut scratch_delta,
+        &mut scratch_touched,
+    )?;
+
     snapshot.validate_invariants()?;
+    Ok(hydrated_count)
+}
+
+fn prepare_bootstrap_pool(
+    snapshot: &PoolSnapshot,
+    head_ref: BlockRef,
+    reader: &CanonicalStateReader,
+    maybe_session: Option<&mut Evm2ReplaySession<'_, CanonicalStateReader>>,
+    spec: &BootstrapPoolSpec,
+) -> eyre::Result<Option<PreparedBootstrapPool>> {
+    let Some(acct) = reader.basic_account(spec.address)? else {
+        debug!(
+            target: "hpm::reth_mainnet::bootstrap",
+            pool = %spec.address,
+            block_number = head_ref.number,
+            "bootstrap pool not deployed at head block; skipping"
+        );
+        return Ok(None);
+    };
+    if acct.code_hash == KECCAK256_EMPTY || acct.code_hash.is_zero() {
+        return Ok(None);
+    }
+    // Reject EIP-7702 delegated EOAs (`0xef0100`) masquerading as pools (`E3034`).
+    if let Ok(code) = reader.code_by_hash(acct.code_hash)
+        && code.original_byte_slice().starts_with(&[0xef, 0x01, 0x00])
+    {
+        warn!(
+            target: "hpm::reth_mainnet::bootstrap",
+            pool = %spec.address,
+            "skipping EIP-7702 delegated account during MDBX pool bootstrap"
+        );
+        return Ok(None);
+    }
+    let [tok0, tok1] = spec.tokens;
+    if tok0 == tok1 {
+        return Ok(None);
+    }
+
+    let (init_liq, state) = match spec.pool_kind {
+        PoolKindTag::UniV2 => {
+            let slot8 = reader.storage_at(spec.address, U256::from(8u64))?;
+            let decoded = decode_univ2_slot8(slot8);
+            let init_liq = if decoded.reserve0 > 0 && decoded.reserve1 > 0 {
+                InitialLiquidity::NonZero
+            } else {
+                InitialLiquidity::Empty
+            };
+            (
+                init_liq,
+                DecodedBootstrapState::UniV2 {
+                    reserve0: decoded.reserve0,
+                    reserve1: decoded.reserve1,
+                },
+            )
+        }
+        PoolKindTag::UniV3 | PoolKindTag::AeroCl => {
+            let slot0_word = reader.storage_at(spec.address, U256::ZERO)?;
+            let decoded = decode_univ3_slot0(slot0_word);
+            let liq_word = reader.storage_at(spec.address, U256::from(4u64))?;
+            let liquidity = u128::try_from(liq_word & U256::from(u128::MAX)).unwrap_or(0);
+            let init_liq = if liquidity > 0 && !decoded.sqrt_price_x96.is_zero() {
+                InitialLiquidity::NonZero
+            } else {
+                InitialLiquidity::Empty
+            };
+            let sqrt_price = if decoded.sqrt_price_x96.is_zero() {
+                U256::from(1u128 << 96)
+            } else {
+                decoded.sqrt_price_x96
+            };
+            (
+                init_liq,
+                DecodedBootstrapState::Clmm {
+                    kind: spec.pool_kind,
+                    sqrt_price,
+                    tick: decoded.tick,
+                    liquidity,
+                },
+            )
+        }
+        _ => {
+            debug!(
+                target: "hpm::reth_mainnet::bootstrap",
+                pool = %spec.address,
+                kind = ?spec.pool_kind,
+                "skipping unsupported pool kind during live MDBX bootstrap"
+            );
+            return Ok(None);
+        }
+    };
+
+    let mut record = build_bootstrap_discovery_record(head_ref, acct.code_hash, spec);
+    if let Some(session) = maybe_session {
+        PoolSnapshotMutator::hydrate_discovered_pool_params(snapshot, &mut record, session);
+    }
+
+    Ok(Some(PreparedBootstrapPool {
+        address: spec.address,
+        pool_kind: spec.pool_kind,
+        record,
+        init_liq,
+        state,
+    }))
+}
+
+fn materialize_prepared_bootstrap_pools(
+    snapshot: &mut PoolSnapshot,
+    prepared: &[PreparedBootstrapPool],
+    scratch_delta: &mut ReversibleBlockDelta,
+    scratch_touched: &mut Vec<u32>,
+) -> eyre::Result<usize> {
+    if prepared.is_empty() {
+        return Ok(0);
+    }
+
+    let pre_existing_pools = snapshot.csr.num_pools;
+    let mut pool_addr_index = hpm_exex_indexer::build_pool_addr_index(snapshot);
+    let batch_refs: Vec<(&DiscoveredEntityRecord, Option<_>)> =
+        prepared.iter().map(|item| (&item.record, None)).collect();
+    let admitted = PoolSnapshotMutator::admit_discovered_amm_pools_batch(
+        snapshot,
+        &batch_refs,
+        InitialLiquidity::NonZero,
+        &mut pool_addr_index,
+    )?;
+    if admitted.is_empty() {
+        return Ok(0);
+    }
+
+    let mut applied_newly_admitted = vec![false; admitted.len()];
+    let mut hydrated_count: usize = 0;
+
+    for item in prepared {
+        let Some(&(admitted_kind, row_idx, pid)) =
+            pool_addr_index.get(&AddressBytes::from(item.address))
+        else {
+            continue;
+        };
+        if admitted_kind != item.pool_kind {
+            continue;
+        }
+        let Some(new_offset) = pid.0.checked_sub(pre_existing_pools) else {
+            continue;
+        };
+        let Ok(slot_idx) = usize::try_from(new_offset) else {
+            continue;
+        };
+        let Some(applied_flag) = applied_newly_admitted.get_mut(slot_idx) else {
+            continue;
+        };
+        if *applied_flag {
+            continue;
+        }
+        *applied_flag = true;
+
+        if matches!(item.init_liq, InitialLiquidity::Empty) {
+            if let Ok(pid_us) = usize::try_from(pid.0)
+                && let Some(locator) = snapshot.csr.pool_locator.get_mut(pid_us)
+            {
+                locator.flags = hpm_pool_state::PoolFlags::new(
+                    locator.flags.bits() & !hpm_pool_state::PoolFlags::ACTIVE,
+                );
+            }
+            snapshot.bitmaps.active_pools.remove(pid.0);
+        }
+
+        match item.state {
+            DecodedBootstrapState::UniV2 { reserve0, reserve1 } => {
+                PoolSnapshotMutator::apply_univ2_reserves(
+                    snapshot,
+                    row_idx,
+                    reserve0,
+                    reserve1,
+                    scratch_delta,
+                    scratch_touched,
+                )?;
+            }
+            DecodedBootstrapState::Clmm {
+                kind,
+                sqrt_price,
+                tick,
+                liquidity,
+            } => {
+                PoolSnapshotMutator::apply_clmm_state(
+                    snapshot,
+                    kind,
+                    row_idx,
+                    sqrt_price,
+                    tick,
+                    liquidity,
+                    scratch_delta,
+                    scratch_touched,
+                )?;
+            }
+        }
+        hydrated_count = hydrated_count.saturating_add(1);
+    }
+
     Ok(hydrated_count)
 }
 
@@ -3136,11 +3371,187 @@ where
     if engine.watchlist().is_watched_address(target) {
         return 0;
     }
+    if engine.overlay_pin().canonical_block_hash == pin.canonical_block_hash
+        && let Some(reader) = engine.shared_canonical_reader()
+        && let Ok(account_opt) = reader.basic_account(target)
+    {
+        let Some(acc) = account_opt else {
+            return 0;
+        };
+        let code_hash = acc.normalized_code_hash();
+        if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+            return 0;
+        }
+        if let Ok(code) = reader.code_by_hash(code_hash) {
+            return code.original_byte_slice().len();
+        }
+    }
     ctx.provider()
         .state_by_block_hash(pin.canonical_block_hash)
         .ok()
         .and_then(|state| state.account_code(&target).ok().flatten())
         .map_or(0, |code| code.len())
+}
+
+const EIP7702_DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
+const MEMPOOL_ACCOUNT_META_CACHE_MAX: usize = 4_096;
+
+#[derive(Default)]
+struct MainnetMempoolAccountCache {
+    canonical_block_hash: B256,
+    accounts: HashMap<Address, (usize, bool)>,
+    codes: HashMap<B256, (usize, bool)>,
+}
+
+impl MainnetMempoolAccountCache {
+    fn sync_block(&mut self, canonical_block_hash: B256) {
+        if self.canonical_block_hash != canonical_block_hash {
+            self.canonical_block_hash = canonical_block_hash;
+            self.accounts.clear();
+            self.codes.clear();
+        }
+    }
+
+    fn inspect_canonical(
+        &mut self,
+        canonical_block_hash: B256,
+        reader: &CanonicalStateReader,
+        addr: Address,
+    ) -> (usize, bool) {
+        self.sync_block(canonical_block_hash);
+        if let Some(&cached) = self.accounts.get(&addr) {
+            return cached;
+        }
+        let Ok(account_opt) = reader.basic_account(addr) else {
+            return (0, false);
+        };
+        let meta = if let Some(acc) = account_opt {
+            let code_hash = acc.normalized_code_hash();
+            if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+                (0, false)
+            } else if let Some(&cached_code) = self.codes.get(&code_hash) {
+                cached_code
+            } else {
+                let Ok(code) = reader.code_by_hash(code_hash) else {
+                    return (0, false);
+                };
+                let raw = code.original_byte_slice();
+                let is_eip7702 = code.is_eip7702()
+                    || raw.get(..3).is_some_and(|p| p == EIP7702_DELEGATION_PREFIX);
+                let code_meta = (raw.len(), is_eip7702);
+                if self.codes.len() < MEMPOOL_ACCOUNT_META_CACHE_MAX {
+                    self.codes.insert(code_hash, code_meta);
+                }
+                code_meta
+            }
+        } else {
+            (0, false)
+        };
+        if self.accounts.len() < MEMPOOL_ACCOUNT_META_CACHE_MAX {
+            self.accounts.insert(addr, meta);
+        }
+        meta
+    }
+}
+
+/// Zero-allocation borrowed pre-screen over `ValidPoolTransaction<T>` proving that
+/// `SentinelEngine::on_chain_event(PendingMempoolTx)` would strictly return
+/// `PrefilterDecision::Skip` with zero side effects — avoiding consensus tx cloning,
+/// EIP-2718 RLP encoding, and `PendingTxMeta` heap allocations for >95% of L1 P2P traffic.
+fn can_fast_skip_pool_tx<T>(
+    valid_tx: &ValidPoolTransaction<T>,
+    engine: &SentinelEngine,
+    account_cache: &mut MainnetMempoolAccountCache,
+) -> bool
+where
+    T: PoolTransaction,
+{
+    let watchlist = engine.watchlist();
+    let to = valid_tx.to();
+    if to.is_some_and(|target| watchlist.is_watched_address(target)) {
+        return false;
+    }
+    let from = valid_tx.sender();
+    if watchlist.is_watched_address(from) {
+        return false;
+    }
+    if let Some(list) = valid_tx.transaction.access_list() {
+        let has_watched_addrs = !watchlist.all_watched_addresses().is_empty();
+        for item in &list.0 {
+            if (has_watched_addrs && watchlist.is_watched_address(item.address))
+                || !item.storage_keys.is_empty()
+            {
+                return false;
+            }
+        }
+    }
+
+    if valid_tx.gas_limit() < WRAPPER_PROMOTION_MIN_GAS_LIMIT {
+        return true;
+    }
+
+    let Some(target) = to else {
+        return false;
+    };
+    if valid_tx
+        .transaction
+        .authorization_list()
+        .is_some_and(|auths| !auths.is_empty())
+    {
+        return false;
+    }
+    if !engine.shared_overlay_reader().is_canonical_only() {
+        return false;
+    }
+    let Some(canonical) = engine.shared_canonical_reader() else {
+        return false;
+    };
+    let canonical_block_hash = engine.overlay_pin().canonical_block_hash;
+    let (target_code_len, target_eip7702) =
+        account_cache.inspect_canonical(canonical_block_hash, &canonical, target);
+    if target_eip7702 {
+        return false;
+    }
+    if target_code_len > 0 && !watchlist.is_manifest_pinned(target) {
+        return false;
+    }
+    let (_, from_eip7702) = account_cache.inspect_canonical(canonical_block_hash, &canonical, from);
+    !from_eip7702
+}
+
+/// Screens an incoming L1 P2P pool transaction with zero-allocation fast-skip and lazy
+/// `PendingTxMeta` materialization, returning `Ok(true)` iff the transaction was admitted
+/// into `engine`'s simulation queue (not `PrefilterDecision::Skip`).
+async fn ingest_mainnet_pool_tx<T>(
+    valid_tx: &ValidPoolTransaction<T>,
+    engine: &mut SentinelEngine,
+    pending_meta: &mut HashMap<B256, PendingTxMeta>,
+    account_cache: &mut MainnetMempoolAccountCache,
+    seen_at_unix_ms: u64,
+    now_unix_secs: u64,
+) -> Result<bool, SentinelError>
+where
+    T: PoolTransaction,
+    T::Consensus: Encodable2718,
+{
+    if can_fast_skip_pool_tx(valid_tx, engine, account_cache) {
+        return Ok(false);
+    }
+    let pending_event = translate_pool_transaction(valid_tx, seen_at_unix_ms);
+    let outcome = engine
+        .on_chain_event(pending_event, None, None, now_unix_secs)
+        .await?;
+    if matches!(
+        outcome,
+        ChainEventOutcome::PendingMempoolScreened {
+            decision: PrefilterDecision::Skip,
+            ..
+        }
+    ) {
+        return Ok(false);
+    }
+    pending_meta.insert(*valid_tx.hash(), PendingTxMeta::from_pool_tx(valid_tx));
+    Ok(true)
 }
 
 fn log_candidate_eval_outcome(position_key: B256, tx_hash: B256, outcome: &CandidateEvalOutcome) {
@@ -3548,6 +3959,7 @@ where
 
     let mut pending_tx_rx = ctx.pool().new_transactions_listener();
     let mut pending_meta: HashMap<B256, PendingTxMeta> = HashMap::new();
+    let mut mempool_account_cache = MainnetMempoolAccountCache::default();
     let mut risk_alert_seq: u64 = 0;
     let sim_worker = MainnetSimWorker::spawn();
 
@@ -3619,25 +4031,316 @@ where
             maybe_tx = pending_tx_rx.recv() => {
                 if let Some(new_tx) = maybe_tx {
                     let valid_tx = new_tx.transaction.as_ref();
-                    let tx_hash = *valid_tx.hash();
-                    pending_meta.insert(tx_hash, PendingTxMeta::from_pool_tx(valid_tx));
-                    let pending_event = translate_pool_transaction(valid_tx, current_unix_ms());
-                    let _ = engine
-                        .on_chain_event(pending_event, None, None, current_unix_secs())
-                        .await?;
-                    drain_admitted_mempool_candidates(
-                        &ctx,
+                    if ingest_mainnet_pool_tx(
+                        valid_tx,
                         &mut engine,
-                        &active_positions,
                         &mut pending_meta,
-                        sim_worker.as_ref(),
-                        &bus,
+                        &mut mempool_account_cache,
+                        current_unix_ms(),
+                        current_unix_secs(),
                     )
-                    .await;
+                    .await?
+                    {
+                        drain_admitted_mempool_candidates(
+                            &ctx,
+                            &mut engine,
+                            &active_positions,
+                            &mut pending_meta,
+                            sim_worker.as_ref(),
+                            &bus,
+                        )
+                        .await;
+                    }
                 }
             }
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod mainnet_mempool_prescreen_tests {
+    use alloy_eips::eip2930::{AccessList, AccessListItem};
+    use alloy_primitives::TxKind;
+    use hpm_sim::{CoWStateDelta, OfflineWitnessDb, OfflineWitnessSnapshot, WitnessMissPolicy};
+    use reth_transaction_pool::test_utils::{MockTransaction, MockTransactionFactory};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct TestAddrs {
+        watched_pool: Address,
+        watched_sender: Address,
+        slot_target: Address,
+        watched_slot: B256,
+        pinned_router: Address,
+        fresh_wrapper: Address,
+        mature_contract: Address,
+        eip7702_eoa: Address,
+        plain_eoa: Address,
+        plain_sender: Address,
+    }
+
+    impl TestAddrs {
+        fn new() -> Self {
+            Self {
+                watched_pool: Address::repeat_byte(0xaa),
+                watched_sender: Address::repeat_byte(0xab),
+                slot_target: Address::repeat_byte(0xac),
+                watched_slot: B256::repeat_byte(0x77),
+                pinned_router: Address::repeat_byte(0xb1),
+                fresh_wrapper: Address::repeat_byte(0xb2),
+                mature_contract: Address::repeat_byte(0xb3),
+                eip7702_eoa: Address::repeat_byte(0xb4),
+                plain_eoa: Address::repeat_byte(0xc1),
+                plain_sender: Address::repeat_byte(0xc2),
+            }
+        }
+
+        fn build_snapshot(&self) -> OfflineWitnessSnapshot {
+            let mut snap = OfflineWitnessSnapshot::new();
+            let code = [0x60, 0x00, 0x60, 0x00, 0xf3];
+            snap.insert_contract(self.pinned_router, &code, U256::ZERO, 1);
+            snap.insert_contract(self.fresh_wrapper, &code, U256::ZERO, 1);
+            snap.insert_contract(self.mature_contract, &code, U256::ZERO, 1);
+            let mut eip7702_code = vec![0xef, 0x01, 0x00];
+            eip7702_code.extend_from_slice(self.pinned_router.as_slice());
+            snap.insert_contract(self.eip7702_eoa, &eip7702_code, U256::ZERO, 1);
+            snap.insert_eoa(self.plain_eoa, U256::from(1_000u64), 0);
+            snap.insert_eoa(self.plain_sender, U256::from(1_000u64), 0);
+            snap
+        }
+
+        fn build_watchlist(&self) -> WatchlistRegistry {
+            let mut watchlist = WatchlistRegistry::new(Chain::EthereumMainnet);
+            watchlist.watch_pool(self.watched_pool);
+            watchlist.watch_custody_account(self.watched_sender);
+            watchlist.watch_storage_slot(self.slot_target, self.watched_slot);
+            watchlist.register_manifest_pinned_target(self.pinned_router);
+            watchlist
+        }
+    }
+
+    fn mk_test_engine(
+        dir: &TempDir,
+        snap: OfflineWitnessSnapshot,
+        watchlist: WatchlistRegistry,
+    ) -> eyre::Result<SentinelEngine> {
+        let store = SentinelStateStore::open(dir.path().join("sentinel.redb"))?;
+        let head = BlockRef {
+            chain: Chain::EthereumMainnet,
+            number: 22_000_000,
+            hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
+            state_root: B256::repeat_byte(0x12),
+            timestamp: MAINNET_CANCUN_TIMESTAMP.saturating_add(120),
+        };
+        let pin = OverlayPin::from_block_ref(head, 15_000_000_000, B256::ZERO, 0);
+        let reader = CanonicalStateReader::InMemoryFixture(OfflineWitnessDb::new(
+            snap,
+            WitnessMissPolicy::AllowEmptyAccountLookup,
+        ));
+        let overlay = StateOverlayStack::new(pin, reader);
+        let cfg = MainnetExExConfig::new(dir.path());
+        let engine = SentinelEngine::new(
+            overlay,
+            store,
+            cfg.protect_policy,
+            watchlist,
+            OnnxInferenceBackend::Disabled,
+            GuardianDispatchTransport::Tier0UnsignedOnly,
+        )?;
+        Ok(engine)
+    }
+
+    fn mk_pool_tx(
+        factory: &mut MockTransactionFactory,
+        hash_seed: u8,
+        sender: Address,
+        to: Option<Address>,
+        gas_limit: u64,
+        access_list: AccessList,
+    ) -> ValidPoolTransaction<MockTransaction> {
+        let tx = MockTransaction::Eip1559 {
+            chain_id: 1,
+            hash: B256::repeat_byte(hash_seed),
+            sender,
+            nonce: u64::from(hash_seed),
+            max_fee_per_gas: 20_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            gas_limit,
+            to: to.map_or(TxKind::Create, TxKind::Call),
+            value: U256::ZERO,
+            input: Bytes::from_static(&[0xa9, 0x05, 0x9c, 0xbb, 0x01, 0x02]),
+            access_list,
+            size: 128,
+            cost: U256::ZERO,
+        };
+        factory.validated(tx)
+    }
+
+    fn mk_test_cases(
+        f: &mut MockTransactionFactory,
+        a: &TestAddrs,
+    ) -> Vec<(&'static str, ValidPoolTransaction<MockTransaction>, bool)> {
+        let empty = AccessList::default;
+        let slot_al = AccessList(vec![AccessListItem {
+            address: a.slot_target,
+            storage_keys: vec![a.watched_slot],
+        }]);
+        vec![
+            (
+                "unwatched_low_eoa",
+                mk_pool_tx(f, 1, a.plain_sender, Some(a.plain_eoa), 21_000, empty()),
+                false,
+            ),
+            (
+                "unwatched_high_eoa",
+                mk_pool_tx(f, 2, a.plain_sender, Some(a.plain_eoa), 250_000, empty()),
+                false,
+            ),
+            (
+                "unwatched_high_pinned",
+                mk_pool_tx(
+                    f,
+                    3,
+                    a.plain_sender,
+                    Some(a.pinned_router),
+                    300_000,
+                    empty(),
+                ),
+                false,
+            ),
+            (
+                "unwatched_high_mature",
+                mk_pool_tx(
+                    f,
+                    4,
+                    a.plain_sender,
+                    Some(a.mature_contract),
+                    300_000,
+                    empty(),
+                ),
+                false,
+            ),
+            (
+                "unwatched_high_create",
+                mk_pool_tx(f, 5, a.plain_sender, None, 300_000, empty()),
+                true,
+            ),
+            (
+                "unwatched_high_fresh",
+                mk_pool_tx(
+                    f,
+                    6,
+                    a.plain_sender,
+                    Some(a.fresh_wrapper),
+                    300_000,
+                    empty(),
+                ),
+                true,
+            ),
+            (
+                "unwatched_high_7702_from",
+                mk_pool_tx(f, 7, a.eip7702_eoa, Some(a.pinned_router), 300_000, empty()),
+                true,
+            ),
+            (
+                "unwatched_high_7702_to",
+                mk_pool_tx(f, 8, a.plain_sender, Some(a.eip7702_eoa), 300_000, empty()),
+                true,
+            ),
+            (
+                "watched_to_low",
+                mk_pool_tx(f, 9, a.plain_sender, Some(a.watched_pool), 50_000, empty()),
+                true,
+            ),
+            (
+                "watched_from_low",
+                mk_pool_tx(f, 10, a.watched_sender, Some(a.plain_eoa), 21_000, empty()),
+                true,
+            ),
+            (
+                "watched_slot_low",
+                mk_pool_tx(f, 11, a.plain_sender, Some(a.plain_eoa), 60_000, slot_al),
+                true,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn ingest_mainnet_pool_tx_matches_legacy_screening_across_all_tx_classes()
+    -> eyre::Result<()> {
+        let addrs = TestAddrs::new();
+        let snap = addrs.build_snapshot();
+        let dir_fast = TempDir::new()?;
+        let dir_ref = TempDir::new()?;
+        let mut eng_fast = mk_test_engine(&dir_fast, snap.clone(), addrs.build_watchlist())?;
+        let mut eng_ref = mk_test_engine(&dir_ref, snap, addrs.build_watchlist())?;
+        eng_fast.register_fresh_contract(addrs.fresh_wrapper);
+        eng_ref.register_fresh_contract(addrs.fresh_wrapper);
+
+        let mut factory = MockTransactionFactory::default();
+        let cases = mk_test_cases(&mut factory, &addrs);
+        let mut pending_meta = HashMap::new();
+        let mut account_cache = MainnetMempoolAccountCache::default();
+
+        for (label, tx, expect_admitted) in &cases {
+            let admitted_fast = ingest_mainnet_pool_tx(
+                tx,
+                &mut eng_fast,
+                &mut pending_meta,
+                &mut account_cache,
+                1_750_000_000_000,
+                1_750_000_000,
+            )
+            .await?;
+            let ref_event = translate_pool_transaction(tx, 1_750_000_000_000);
+            let ref_outcome = eng_ref
+                .on_chain_event(ref_event, None, None, 1_750_000_000)
+                .await?;
+            let admitted_ref = !matches!(
+                ref_outcome,
+                ChainEventOutcome::PendingMempoolScreened {
+                    decision: PrefilterDecision::Skip,
+                    ..
+                }
+            );
+            assert_eq!(admitted_fast, *expect_admitted, "case {label}");
+            assert_eq!(admitted_fast, admitted_ref, "parity mismatch on {label}");
+            assert_eq!(
+                pending_meta.contains_key(tx.hash()),
+                *expect_admitted,
+                "pending_meta presence mismatch on {label}"
+            );
+            let fast_cand = eng_fast.pop_next_sim_candidate();
+            let ref_cand = eng_ref.pop_next_sim_candidate();
+            assert_eq!(
+                fast_cand
+                    .as_ref()
+                    .map(|c| (c.tx_hash, c.priority, &c.raw_eip2718)),
+                ref_cand
+                    .as_ref()
+                    .map(|c| (c.tx_hash, c.priority, &c.raw_eip2718)),
+                "queued SimCandidate mismatch on {label}"
+            );
+        }
+
+        // Non-canonical mempool overlay must disable canonical-only high-gas fast-skip.
+        let overlay_tx = mk_pool_tx(
+            &mut factory,
+            99,
+            addrs.plain_sender,
+            Some(addrs.plain_eoa),
+            250_000,
+            AccessList::default(),
+        );
+        eng_fast.apply_pending_mempool_delta(B256::repeat_byte(0x99), CoWStateDelta::default());
+        assert!(
+            !can_fast_skip_pool_tx(&overlay_tx, &eng_fast, &mut account_cache),
+            "non-canonical overlay must bypass canonical account fast-skip"
+        );
+        Ok(())
+    }
 }

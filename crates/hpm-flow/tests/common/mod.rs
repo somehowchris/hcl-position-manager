@@ -25,7 +25,7 @@ use hpm_lowering::{
     LoweringRequest, PostConditionBundle, PostConditionGuardSpec, ReturnCaptureMode, SealedBundle,
     attach_sealed_to_atomic_bundle, build_post_condition_guard_spec, lower_bundle,
 };
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 use hpm_rpc::SnapshotHeader;
 use hpm_sim::{
     BASE_BERYL_TIMESTAMP, BASE_FEE_VAULT, BASE_L1_FEE_VAULT, BASE_OPERATOR_FEE_VAULT,
@@ -69,8 +69,23 @@ pub(super) const MOCK_ERC20_HEX: &str = "608060405234801561000f575f5ffd5b5060043
 pub(super) fn test_registry() -> Result<&'static ContractRegistry, String> {
     static REGISTRY: OnceLock<Result<ContractRegistry, String>> = OnceLock::new();
     let res = REGISTRY.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&dir).map_err(|e| format!("registry load: {e:?}"))
+        // Flow E2E REVM tests intentionally use synthetic contract addresses (`MC3_STUB_ADDR`,
+        // `TEST_SWAP_ROUTER`, `TEST_BRIDGE_SPOKE`, `DEFAULT_ACTION_ADDR`, `GUARD_ADDR`) distinct
+        // from mainnet/Base manifest entries (0 of 201 workspace manifest contracts match). An
+        // empty manifest preserves exact `RequireManifestForCertification` and
+        // `SimulationCertificate` behavior without parsing 201 unrelated ABI JSON files per
+        // `nextest` process.
+        let manifest = ManifestFile {
+            schema_version: "1.0.0".to_owned(),
+            hash_algorithm: "sha256".to_owned(),
+            codehash_algorithm: "keccak256".to_owned(),
+            verification_policy: "rpc-only-codehash-plus-sourcify-abi".to_owned(),
+            verified_blocks: BTreeMap::new(),
+            standards: Vec::new(),
+            contracts: Vec::new(),
+        };
+        ContractRegistry::from_manifest(Path::new("."), &manifest)
+            .map_err(|e| format!("registry load: {e:?}"))
     });
     res.as_ref().map_err(Clone::clone)
 }

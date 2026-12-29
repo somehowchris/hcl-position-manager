@@ -17,7 +17,7 @@ use super::{
     I256Bytes, IndexerError, PmmFlavor, PoolAdmission, PoolId, PoolKindTag, PoolSeed, PoolSnapshot,
     RangeU32, SnapshotHeader, SolCall, TokenId, TokenTables, U256Bytes, WooFiSecondBase,
     WrapperMode, append_pass1_calls, balancer_ext, decode_pass1_pool, hydrate_pass2_pages,
-    is_native_clmm, mc_allow,
+    is_native_clmm,
 };
 use super::{native, solidly_v2_ext, univ3_ext};
 use crate::abi_ext::{pmm_ext, shifted_cp_ext};
@@ -1215,6 +1215,9 @@ fn resize_page(
     let len = u32::try_from(replacement_len).map_err(|_| invalid_row())?;
     let new_end = page.start.checked_add(len).ok_or_else(invalid_row)?;
     let old_end = page.start.checked_add(page.len).ok_or_else(invalid_row)?;
+    if old_end == new_end {
+        return Ok(start..end);
+    }
     for (other_row, other) in pages.iter_mut().enumerate() {
         if other_row == row {
             other.len = len;
@@ -1276,6 +1279,7 @@ impl ExtendedPoolDelta {
         snapshot.bump_state_revision();
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "orders before and after values by replay direction"
@@ -1610,10 +1614,11 @@ async fn refresh_dependencies(
             dependencies.insert(id, binding.vault_address());
         } else {
             pending.push(id);
-            calls.push(mc_allow(
-                address,
-                balancer_ext::getVaultCall {}.abi_encode(),
-            ));
+            calls.push(hpm_rpc::MulticallRequest {
+                target: address,
+                call_data: bytes::Bytes::from_static(&balancer_ext::getVaultCall::SELECTOR),
+                failure_policy: hpm_rpc::MulticallFailurePolicy::AllowIndividualFailure,
+            });
         }
     }
     for ((&id, &address), flavor) in snapshot
@@ -1625,10 +1630,11 @@ async fn refresh_dependencies(
     {
         if *flavor == PmmFlavor::WooFiSpmm {
             pending.push(id);
-            calls.push(mc_allow(
-                address.to_address(),
-                pmm_ext::wooracleCall {}.abi_encode(),
-            ));
+            calls.push(hpm_rpc::MulticallRequest {
+                target: address.to_address(),
+                call_data: bytes::Bytes::from_static(&pmm_ext::wooracleCall::SELECTOR),
+                failure_policy: hpm_rpc::MulticallFailurePolicy::AllowIndividualFailure,
+            });
         }
     }
     let results = client
@@ -1760,6 +1766,65 @@ pub(crate) const fn has_v4_fee_pools(snapshot: &PoolSnapshot) -> bool {
     !snapshot.uni_v4.clmm.pool_ids.is_empty()
 }
 
+fn build_extended_token_map(
+    snapshot: &PoolSnapshot,
+    pool_ids: &[PoolId],
+) -> Result<HashMap<Address, TokenId>, IndexerError> {
+    if snapshot.tokens.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let _ = u32::try_from(snapshot.tokens.len().saturating_sub(1)).map_err(|_| invalid_row())?;
+    let cap = pool_ids.len().saturating_mul(2).min(snapshot.tokens.len());
+    let mut map = HashMap::with_capacity(cap);
+    for &pool in pool_ids {
+        if let Some(tids) = snapshot.csr.tokens_for_pool(pool) {
+            for &tid in tids {
+                if let Ok(idx) = usize::try_from(tid.0)
+                    && let Some(token) = snapshot.tokens.get(idx)
+                {
+                    map.insert(token.address.to_address(), tid);
+                }
+            }
+        }
+        // Defensively ensure PancakeInfinity currency addresses are mapped even if a synthetic
+        // snapshot omits them from CSR adjacency.
+        if let Some(loc) = snapshot.csr.locator(pool)
+            && let Ok(row) = usize::try_from(loc.row_index)
+        {
+            let inf_key = match loc.protocol_tag {
+                PoolKindTag::UniV3 => snapshot
+                    .uni_v3
+                    .pancake_infinity_key
+                    .get(row)
+                    .copied()
+                    .flatten(),
+                PoolKindTag::DiscreteBin => snapshot
+                    .discrete_bin
+                    .pancake_infinity_key
+                    .get(row)
+                    .copied()
+                    .flatten(),
+                _ => None,
+            };
+            if let Some(key) = inf_key {
+                for addr in [key.currency0.to_address(), key.currency1.to_address()] {
+                    if !map.contains_key(&addr)
+                        && let Some((idx, _)) = snapshot
+                            .tokens
+                            .iter()
+                            .enumerate()
+                            .find(|(_, token)| token.address.to_address() == addr)
+                        && let Ok(tid_u32) = u32::try_from(idx)
+                    {
+                        map.insert(addr, TokenId(tid_u32));
+                    }
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "prefetches all extended AMM family RPC views purely read-only before reversible delta construction"
@@ -1827,17 +1892,8 @@ pub(crate) async fn prefetch_extended_pools(
         return Ok(PrefetchedExtendedPools::default());
     }
     let dependencies = refresh_dependencies(client, header, snapshot, refresh_meta).await?;
-    let map = snapshot
-        .tokens
-        .iter()
-        .enumerate()
-        .map(|(idx, token)| {
-            Ok((
-                token.address.to_address(),
-                TokenId(u32::try_from(idx).map_err(|_| invalid_row())?),
-            ))
-        })
-        .collect::<Result<HashMap<_, _>, IndexerError>>()?;
+    let pool_id_vec: Vec<PoolId> = pool_ids.copied().collect();
+    let map = build_extended_token_map(snapshot, &pool_id_vec)?;
     let tables = TokenTables {
         map: &map,
         metas: &snapshot.tokens,
@@ -1849,7 +1905,7 @@ pub(crate) async fn prefetch_extended_pools(
     let mut seeds = Vec::new();
     let mut calls = Vec::new();
     let mut no_seed = Vec::new();
-    for &pool in pool_ids {
+    for pool in pool_id_vec {
         if let Some(seed) = refresh_seed(snapshot, pool, dependencies.get(&pool).copied()) {
             let start = calls.len();
             let protocol = native_protocol(snapshot, pool);
@@ -2023,22 +2079,42 @@ pub(crate) async fn prefetch_solidly_fees(
         })
         .collect();
     let cl = &snapshot.aero_cl;
-    let mut calls = Vec::new();
-    let mut cl_rows = Vec::new();
+    let mut calls = Vec::with_capacity(cl.pool_ids.len().saturating_mul(2));
+    let mut cl_rows = Vec::with_capacity(cl.pool_ids.len());
+    let mut dyn_fee_buf = Vec::new();
+    let mut dyn_fee_slots = Vec::new();
     for (row, (&pool, address)) in cl.pool_ids.iter().zip(&cl.addresses).enumerate() {
         let Some(meta) = snapshot.venue_meta(pool) else {
             continue;
         };
         let address = address.to_address();
         let start = calls.len();
-        calls.push(mc_allow(address, univ3_ext::feeCall {}.abi_encode()));
+        calls.push(hpm_rpc::MulticallRequest {
+            target: address,
+            call_data: bytes::Bytes::from_static(&univ3_ext::feeCall::SELECTOR),
+            failure_policy: hpm_rpc::MulticallFailurePolicy::AllowIndividualFailure,
+        });
         if meta.protocol_id == ProtocolId::AeroMetaDex && header.chain == super::Chain::Base {
-            calls.push(mc_allow(
-                super::AERO_DYNAMIC_SWAP_FEE_HOOK_BASE,
-                solidly_v2_ext::dynamicFeeConfigCall { _pool: address }.abi_encode(),
-            ));
+            let offset = dyn_fee_buf.len();
+            dyn_fee_buf.extend_from_slice(&solidly_v2_ext::dynamicFeeConfigCall::SELECTOR);
+            dyn_fee_buf.extend_from_slice(&[0u8; 12]);
+            dyn_fee_buf.extend_from_slice(address.as_slice());
+            dyn_fee_slots.push((calls.len(), offset));
+            calls.push(hpm_rpc::MulticallRequest {
+                target: super::AERO_DYNAMIC_SWAP_FEE_HOOK_BASE,
+                call_data: bytes::Bytes::new(),
+                failure_policy: hpm_rpc::MulticallFailurePolicy::AllowIndividualFailure,
+            });
         }
         cl_rows.push((row, pool, start..calls.len()));
+    }
+    if !dyn_fee_slots.is_empty() {
+        let slab = bytes::Bytes::from(dyn_fee_buf);
+        for (call_idx, offset) in dyn_fee_slots {
+            if let Some(req) = calls.get_mut(call_idx) {
+                req.call_data = slab.slice(offset..offset.saturating_add(36));
+            }
+        }
     }
     if v2_rows.is_empty() && calls.is_empty() {
         return Ok(PrefetchedSolidlyFees::default());
@@ -2215,8 +2291,9 @@ pub(crate) async fn prefetch_v4_fees(
     configured_view: Option<Address>,
 ) -> Result<PrefetchedV4Fees, IndexerError> {
     let table = &snapshot.uni_v4;
-    let mut requests = Vec::new();
-    let mut rows = Vec::new();
+    let mut call_targets = Vec::with_capacity(table.clmm.pool_ids.len());
+    let mut call_buf = Vec::with_capacity(table.clmm.pool_ids.len().saturating_mul(36));
+    let mut rows = Vec::with_capacity(table.clmm.pool_ids.len());
     for (row, (&pool, &key)) in table.clmm.pool_ids.iter().zip(&table.pool_keys).enumerate() {
         let manager = table
             .clmm
@@ -2234,17 +2311,26 @@ pub(crate) async fn prefetch_v4_fees(
                     .and_then(|venue| venue.lens_or_quoter)
             });
         let Some(view) = view else { continue };
-        requests.push(mc_allow(
-            view,
-            super::uni_v4_abi::getSlot0Call {
-                poolId: super::compute_univ4_pool_id(&key)?,
-            }
-            .abi_encode(),
-        ));
+        let pool_id = super::compute_univ4_pool_id(&key)?;
+        call_buf.extend_from_slice(&super::uni_v4_abi::getSlot0Call::SELECTOR);
+        call_buf.extend_from_slice(pool_id.as_slice());
+        call_targets.push(view);
         rows.push((row, pool, key));
     }
-    if requests.is_empty() {
+    if call_targets.is_empty() {
         return Ok(PrefetchedV4Fees::default());
+    }
+    let slab = bytes::Bytes::from(call_buf);
+    let mut requests = Vec::with_capacity(call_targets.len());
+    let mut offset = 0usize;
+    for target in call_targets {
+        let end = offset.saturating_add(36);
+        requests.push(hpm_rpc::MulticallRequest {
+            target,
+            call_data: slab.slice(offset..end),
+            failure_policy: hpm_rpc::MulticallFailurePolicy::AllowIndividualFailure,
+        });
+        offset = end;
     }
     let results = client
         .multicall3_pinned_concurrent(header, &requests, HYDRATION_MULTICALL_CONCURRENCY)
@@ -2385,6 +2471,27 @@ const fn optional_columns() -> [fn(&mut PoolSnapshot); 34] {
     ]
 }
 
+#[inline]
+fn native_clmm_row_is_cleared(table: &ClmmSoA, row: usize) -> Result<bool, IndexerError> {
+    let range = *table.tick_page_range.get(row).ok_or_else(invalid_row)?;
+    let (ticks, _, _) = table.ticks.page_with_gross(range).ok_or_else(invalid_row)?;
+    let _ = table.fee_ppm.get(row).ok_or_else(invalid_row)?;
+    let sqrt_price = *table.sqrt_price_x96.get(row).ok_or_else(invalid_row)?;
+    let _ = table.tick.get(row).ok_or_else(invalid_row)?;
+    let liquidity = *table.liquidity.get(row).ok_or_else(invalid_row)?;
+    let _ = table.tick_spacing.get(row).ok_or_else(invalid_row)?;
+    let coverage = *table
+        .hydrated_word_bounds
+        .get(row)
+        .ok_or_else(invalid_row)?;
+    let ambient_liq = table.ambient_liq.get(row).copied().unwrap_or_default();
+    Ok(sqrt_price == U256Bytes::default()
+        && liquidity == 0
+        && ambient_liq == 0
+        && coverage == TickWordCoverage::None
+        && ticks.is_empty())
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "records the eligibility derived from the refreshed pool state"
@@ -2395,8 +2502,58 @@ fn build_delta(
     mut next: Option<ExtendedPoolState>,
     liquid: bool,
 ) -> Result<Option<ExtendedPoolDelta>, IndexerError> {
-    let previous = ExtendedPoolState::read(snapshot, pool)?;
+    let loc = snapshot.csr.locator(pool).ok_or_else(invalid_row)?;
+    let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
     let mut refresh_ok = next.is_some();
+
+    if loc.protocol_tag == PoolKindTag::ShiftedCp
+        && let Some(ExtendedPoolState::ShiftedCp {
+            carbon_strategy_id: refreshed,
+            ..
+        }) = next.as_ref()
+    {
+        let prev_id = snapshot
+            .shifted_cp
+            .carbon_strategy_id
+            .get(row)
+            .copied()
+            .unwrap_or_default();
+        if !prev_id.to_u256().is_zero() && prev_id != *refreshed {
+            // A routing edge identified by a confirmed Carbon strategy must never switch identities.
+            next = None;
+            refresh_ok = false;
+        }
+    }
+
+    let flags = loc.flags;
+    let active_before = snapshot.bitmaps.active_pools.contains(pool.0);
+    let active_after = refresh_ok
+        && liquid
+        && flags.contains(PoolFlags::VERIFIED_CODEHASH)
+        && !flags.contains(PoolFlags::PAUSED);
+
+    // Zero-allocation fast path when eligibility is unchanged and the refreshed state matches the
+    // existing snapshot row (common case for the majority of extended pools on every block).
+    if active_before == active_after {
+        match next.as_ref() {
+            Some(state) => {
+                if state.matches_snapshot(snapshot, pool)? {
+                    return Ok(None);
+                }
+            }
+            None if loc.protocol_tag != PoolKindTag::UniV3 => {
+                ExtendedPoolState::validate_snapshot_row(snapshot, loc.protocol_tag, row)?;
+                return Ok(None);
+            }
+            None => {
+                if native_clmm_row_is_cleared(&snapshot.uni_v3, row)? {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    let previous = ExtendedPoolState::read(snapshot, pool)?;
     if next.is_none()
         && let ExtendedPoolState::NativeClmm(ref state) = previous
     {
@@ -2414,29 +2571,6 @@ fn build_delta(
             ticks: Vec::new(),
         }));
     }
-    if let (
-        ExtendedPoolState::ShiftedCp {
-            carbon_strategy_id: prev,
-            ..
-        },
-        Some(ExtendedPoolState::ShiftedCp {
-            carbon_strategy_id: refreshed,
-            ..
-        }),
-    ) = (&previous, &next)
-        && !prev.to_u256().is_zero()
-        && prev != refreshed
-    {
-        // A routing edge identified by a confirmed Carbon strategy must never switch identities.
-        next = None;
-        refresh_ok = false;
-    }
-    let flags = snapshot.csr.locator(pool).ok_or_else(invalid_row)?.flags;
-    let active_before = snapshot.bitmaps.active_pools.contains(pool.0);
-    let active_after = refresh_ok
-        && liquid
-        && flags.contains(PoolFlags::VERIFIED_CODEHASH)
-        && !flags.contains(PoolFlags::PAUSED);
     if active_before == active_after && next.as_ref().is_none_or(|state| *state == previous) {
         return Ok(None);
     }
@@ -2694,6 +2828,161 @@ fn overwrite_discrete_bins_same_len(
 }
 
 impl ExtendedPoolState {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates required SoA row presence across all 14 extended pool families without allocating"
+    )]
+    fn validate_snapshot_row(
+        snapshot: &PoolSnapshot,
+        tag: PoolKindTag,
+        row: usize,
+    ) -> Result<(), IndexerError> {
+        match tag {
+            PoolKindTag::UniV2 => {
+                let table = &snapshot.uni_v2;
+                let _ = table.reserve0.get(row).ok_or_else(invalid_row)?;
+                let _ = table.reserve1.get(row).ok_or_else(invalid_row)?;
+                let _ = table.fee_ppm_01_at(row).ok_or_else(invalid_row)?;
+                let _ = table.fee_ppm_10_at(row).ok_or_else(invalid_row)?;
+                let _ = table.fee_bps.get(row).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::AeroV2 => {
+                let _ = snapshot.aero_v2.fee_ppm.get(row).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::AeroCl => {
+                let _ = snapshot.aero_cl.fee_ppm.get(row).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::UniV3 => {
+                let _ = native_clmm_row_is_cleared(&snapshot.uni_v3, row)?;
+                Ok(())
+            }
+            PoolKindTag::UniV4 => {
+                let _ = snapshot
+                    .uni_v4
+                    .clmm
+                    .fee_ppm
+                    .get(row)
+                    .ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::Balancer
+                if snapshot.balancer.flavor_at(row) == Some(BalancerFlavor::CowBPool) =>
+            {
+                let table = &snapshot.balancer;
+                let std::ops::Range { start, end } =
+                    flat_range(*table.token_range.get(row).ok_or_else(invalid_row)?)?;
+                let _ = table.balances.get(start..end).ok_or_else(invalid_row)?;
+                let _ = table.weights_wad.get(start..end).ok_or_else(invalid_row)?;
+                let _ = table.swap_fee_wad.get(row).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::Erc4626 => {
+                let table = &snapshot.erc4626;
+                match table.mode_at(row) {
+                    Some(WrapperMode::ConvexCurveBooster) => {
+                        let _ = table.total_supply.get(row).ok_or_else(invalid_row)?;
+                    }
+                    Some(WrapperMode::OneWayMintOnly) => {
+                        let _ = table.total_supply.get(row).ok_or_else(invalid_row)?;
+                        let _ = table.entry_fee_bps.get(row).ok_or_else(invalid_row)?;
+                    }
+                    _ => {
+                        let _ = table.entry_fee_bps.get(row).ok_or_else(invalid_row)?;
+                        let _ = table.exit_fee_bps.get(row).ok_or_else(invalid_row)?;
+                    }
+                }
+                Ok(())
+            }
+            PoolKindTag::CurveNg => Ok(()),
+            PoolKindTag::CurveCrypto => {
+                let t = &snapshot.curve_crypto;
+                let std::ops::Range { start, end } =
+                    flat_range(*t.coin_range.get(row).ok_or_else(invalid_row)?)?;
+                let _ = t.balances.get(start..end).ok_or_else(invalid_row)?;
+                let _ = t.price_scale.get(start..end).ok_or_else(invalid_row)?;
+                let _ = t.precisions.get(start..end).ok_or_else(invalid_row)?;
+                let _ = t.a.get(row).ok_or_else(invalid_row)?;
+                let _ = t.gamma.get(row).ok_or_else(invalid_row)?;
+                let _ = t.d.get(row).ok_or_else(invalid_row)?;
+                let _ = t.mid_fee.get(row).ok_or_else(invalid_row)?;
+                let _ = t.out_fee.get(row).ok_or_else(invalid_row)?;
+                let _ = t.fee_gamma.get(row).ok_or_else(invalid_row)?;
+                let _ = t.admin_fee.get(row).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::GyroElliptic => {
+                let t = &snapshot.gyro;
+                let std::ops::Range { start, end } =
+                    flat_range(*t.token_range.get(row).ok_or_else(invalid_row)?)?;
+                let _ = t.balances.get(start..end).ok_or_else(invalid_row)?;
+                let _ = t.scaling_factors.get(start..end).ok_or_else(invalid_row)?;
+                let _ = t.swap_fee_wad.get(row).ok_or_else(invalid_row)?;
+                let _ = t.c.get(row).ok_or_else(invalid_row)?;
+                let _ = t.s.get(row).ok_or_else(invalid_row)?;
+                let _ = t.alpha.get(row).ok_or_else(invalid_row)?;
+                let _ = t.beta.get(row).ok_or_else(invalid_row)?;
+                let _ = t.lambda.get(row).ok_or_else(invalid_row)?;
+                let _ = t.tau_alpha_x.get(row).ok_or_else(invalid_row)?;
+                let _ = t.tau_alpha_y.get(row).ok_or_else(invalid_row)?;
+                let _ = t.tau_beta_x.get(row).ok_or_else(invalid_row)?;
+                let _ = t.tau_beta_y.get(row).ok_or_else(invalid_row)?;
+                let _ = t.u.get(row).ok_or_else(invalid_row)?;
+                let _ = t.v.get(row).ok_or_else(invalid_row)?;
+                let _ = t.w.get(row).ok_or_else(invalid_row)?;
+                let _ = t.z.get(row).ok_or_else(invalid_row)?;
+                let _ = t.d_sq.get(row).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::DiscreteBin => {
+                let t = &snapshot.discrete_bin;
+                let _ = t.active_id.get(row).ok_or_else(invalid_row)?;
+                let _ = t.bin_step.get(row).ok_or_else(invalid_row)?;
+                let _ = t.base_factor.get(row).ok_or_else(invalid_row)?;
+                let _ = t.var_fee_ctl.get(row).ok_or_else(invalid_row)?;
+                let _ = t.vol_accum.get(row).ok_or_else(invalid_row)?;
+                let _ = t.fee_a_in_ppm.get(row).ok_or_else(invalid_row)?;
+                let _ = t.fee_b_in_ppm.get(row).ok_or_else(invalid_row)?;
+                let range = *t.bin_page_range.get(row).ok_or_else(invalid_row)?;
+                let _ = t.bins.page(range).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::ProactivePmm => {
+                let t = &snapshot.proactive_pmm;
+                let _ = t.reserve0.get(row).ok_or_else(invalid_row)?;
+                let _ = t.reserve1.get(row).ok_or_else(invalid_row)?;
+                let _ = t.guide_price_e18.get(row).ok_or_else(invalid_row)?;
+                let _ = t.k_e18.get(row).ok_or_else(invalid_row)?;
+                let _ = t.b0.get(row).ok_or_else(invalid_row)?;
+                let _ = t.q0.get(row).ok_or_else(invalid_row)?;
+                let _ = t.r_state.get(row).ok_or_else(invalid_row)?;
+                let _ = t.lp_fee_e18.get(row).ok_or_else(invalid_row)?;
+                let _ = t.mt_fee_e18.get(row).ok_or_else(invalid_row)?;
+                let _ = t.spread_e18.get(row).ok_or_else(invalid_row)?;
+                let _ = t.coeff_e18.get(row).ok_or_else(invalid_row)?;
+                let _ = t.max_gamma_e18.get(row).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            PoolKindTag::ShiftedCp => {
+                let t = &snapshot.shifted_cp;
+                let _ = t.real_r0.get(row).ok_or_else(invalid_row)?;
+                let _ = t.real_r1.get(row).ok_or_else(invalid_row)?;
+                let _ = t.virtual_r0.get(row).ok_or_else(invalid_row)?;
+                let _ = t.virtual_r1.get(row).ok_or_else(invalid_row)?;
+                let _ = t.fee_ppm_01.get(row).ok_or_else(invalid_row)?;
+                let _ = t.fee_ppm_10.get(row).ok_or_else(invalid_row)?;
+                Ok(())
+            }
+            _ => Err(invalid_row()),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "zero-allocation structural equality against SoA columns across all 14 extended pool variants with full required-row validation"
+    )]
     fn matches_snapshot(
         &self,
         snapshot: &PoolSnapshot,
@@ -2702,8 +2991,211 @@ impl ExtendedPoolState {
         let loc = snapshot.csr.locator(pool).ok_or_else(invalid_row)?;
         let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
         match (self, loc.protocol_tag) {
+            (
+                Self::NativeV2 {
+                    reserves,
+                    fees,
+                    fee_bps,
+                },
+                PoolKindTag::UniV2,
+            ) => {
+                let table = &snapshot.uni_v2;
+                let cur_reserves = [
+                    *table.reserve0.get(row).ok_or_else(invalid_row)?,
+                    *table.reserve1.get(row).ok_or_else(invalid_row)?,
+                ];
+                let cur_fees = [
+                    table.fee_ppm_01_at(row).ok_or_else(invalid_row)?,
+                    table.fee_ppm_10_at(row).ok_or_else(invalid_row)?,
+                ];
+                let cur_bps = *table.fee_bps.get(row).ok_or_else(invalid_row)?;
+                Ok(*reserves == cur_reserves && *fees == cur_fees && *fee_bps == cur_bps)
+            }
+            (Self::SolidlyFee { fee, cap }, PoolKindTag::AeroV2) => {
+                let table = &snapshot.aero_v2;
+                let cur_fee = *table.fee_ppm.get(row).ok_or_else(invalid_row)?;
+                let cur_cap = table.fee_cap_ppm.get(row).copied().unwrap_or(cur_fee);
+                Ok(*fee == cur_fee && *cap == cur_cap)
+            }
+            (Self::SolidlyFee { fee, cap }, PoolKindTag::AeroCl) => {
+                let table = &snapshot.aero_cl;
+                let cur_fee = *table.fee_ppm.get(row).ok_or_else(invalid_row)?;
+                let cur_cap = table.fee_cap_ppm.get(row).copied().unwrap_or(cur_fee);
+                Ok(*fee == cur_fee && *cap == cur_cap)
+            }
             (Self::NativeClmm(expected), PoolKindTag::UniV3) => {
                 expected.matches_table(&snapshot.uni_v3, row)
+            }
+            (
+                Self::UniV4Fees {
+                    lp_fee,
+                    protocol_fees,
+                },
+                PoolKindTag::UniV4,
+            ) => {
+                let table = &snapshot.uni_v4;
+                let cur_lp = *table.clmm.fee_ppm.get(row).ok_or_else(invalid_row)?;
+                let cur_pfees = [
+                    table
+                        .protocol_fee_01_ppm
+                        .get(row)
+                        .copied()
+                        .unwrap_or_default(),
+                    table
+                        .protocol_fee_10_ppm
+                        .get(row)
+                        .copied()
+                        .unwrap_or_default(),
+                ];
+                Ok(*lp_fee == cur_lp && *protocol_fees == cur_pfees)
+            }
+            (
+                Self::CowBPool {
+                    balances,
+                    weights,
+                    fee,
+                },
+                PoolKindTag::Balancer,
+            ) if snapshot.balancer.flavor_at(row) == Some(BalancerFlavor::CowBPool) => {
+                let table = &snapshot.balancer;
+                let std::ops::Range { start, end } =
+                    flat_range(*table.token_range.get(row).ok_or_else(invalid_row)?)?;
+                let cur_balances = table.balances.get(start..end).ok_or_else(invalid_row)?;
+                let cur_weights = table.weights_wad.get(start..end).ok_or_else(invalid_row)?;
+                let cur_fee = *table.swap_fee_wad.get(row).ok_or_else(invalid_row)?;
+                Ok(*fee == cur_fee
+                    && balances.as_slice() == cur_balances
+                    && weights.as_slice() == cur_weights)
+            }
+            (Self::ConvexBooster { supply }, PoolKindTag::Erc4626)
+                if snapshot.erc4626.mode_at(row) == Some(WrapperMode::ConvexCurveBooster) =>
+            {
+                let cur_supply = *snapshot
+                    .erc4626
+                    .total_supply
+                    .get(row)
+                    .ok_or_else(invalid_row)?;
+                Ok(*supply == cur_supply)
+            }
+            (Self::Depositor { supply, entry }, PoolKindTag::Erc4626)
+                if snapshot.erc4626.mode_at(row) == Some(WrapperMode::OneWayMintOnly) =>
+            {
+                let table = &snapshot.erc4626;
+                let cur_supply = *table.total_supply.get(row).ok_or_else(invalid_row)?;
+                let cur_entry = *table.entry_fee_bps.get(row).ok_or_else(invalid_row)?;
+                Ok(*supply == cur_supply && *entry == cur_entry)
+            }
+            (Self::VaultSpreads { entry, exit }, PoolKindTag::Erc4626)
+                if !matches!(
+                    snapshot.erc4626.mode_at(row),
+                    Some(WrapperMode::ConvexCurveBooster | WrapperMode::OneWayMintOnly)
+                ) =>
+            {
+                let table = &snapshot.erc4626;
+                let cur_entry = *table.entry_fee_bps.get(row).ok_or_else(invalid_row)?;
+                let cur_exit = *table.exit_fee_bps.get(row).ok_or_else(invalid_row)?;
+                Ok(*entry == cur_entry && *exit == cur_exit)
+            }
+            (Self::CurveMetadata { supply, base_price }, PoolKindTag::CurveNg) => {
+                let table = &snapshot.curve_ng;
+                let cur_supply = table.lp_total_supply.get(row).copied().unwrap_or_default();
+                let cur_base = table
+                    .base_virtual_price
+                    .get(row)
+                    .copied()
+                    .unwrap_or_default();
+                Ok(*supply == cur_supply && *base_price == cur_base)
+            }
+            (
+                Self::CurveCrypto {
+                    balances,
+                    price_scale,
+                    precisions,
+                    a,
+                    gamma,
+                    d,
+                    mid_fee,
+                    out_fee,
+                    fee_gamma,
+                    admin_fee,
+                    future_a_gamma_time,
+                },
+                PoolKindTag::CurveCrypto,
+            ) => {
+                let t = &snapshot.curve_crypto;
+                let std::ops::Range { start, end } =
+                    flat_range(*t.coin_range.get(row).ok_or_else(invalid_row)?)?;
+                let cur_balances = t.balances.get(start..end).ok_or_else(invalid_row)?;
+                let cur_price_scale = t.price_scale.get(start..end).ok_or_else(invalid_row)?;
+                let cur_precisions = t.precisions.get(start..end).ok_or_else(invalid_row)?;
+                let cur_a = *t.a.get(row).ok_or_else(invalid_row)?;
+                let cur_gamma = *t.gamma.get(row).ok_or_else(invalid_row)?;
+                let cur_d = *t.d.get(row).ok_or_else(invalid_row)?;
+                let cur_mid = *t.mid_fee.get(row).ok_or_else(invalid_row)?;
+                let cur_out = *t.out_fee.get(row).ok_or_else(invalid_row)?;
+                let cur_fg = *t.fee_gamma.get(row).ok_or_else(invalid_row)?;
+                let cur_admin = *t.admin_fee.get(row).ok_or_else(invalid_row)?;
+                let cur_future = t.future_a_gamma_time_at(row);
+                Ok(*a == cur_a
+                    && *gamma == cur_gamma
+                    && *d == cur_d
+                    && *mid_fee == cur_mid
+                    && *out_fee == cur_out
+                    && *fee_gamma == cur_fg
+                    && *admin_fee == cur_admin
+                    && *future_a_gamma_time == cur_future
+                    && balances.as_slice() == cur_balances
+                    && price_scale.as_slice() == cur_price_scale
+                    && precisions.as_slice() == cur_precisions)
+            }
+            (
+                Self::GyroElliptic {
+                    balances,
+                    scaling_factors,
+                    swap_fee_wad,
+                    c,
+                    s,
+                    alpha,
+                    beta,
+                    lambda,
+                    tau_alpha_x,
+                    tau_alpha_y,
+                    tau_beta_x,
+                    tau_beta_y,
+                    u,
+                    v,
+                    w,
+                    z,
+                    d_sq,
+                },
+                PoolKindTag::GyroElliptic,
+            ) => {
+                let t = &snapshot.gyro;
+                let std::ops::Range { start, end } =
+                    flat_range(*t.token_range.get(row).ok_or_else(invalid_row)?)?;
+                let cur_balances = t.balances.get(start..end).ok_or_else(invalid_row)?;
+                let cur_scaling = t.scaling_factors.get(start..end).ok_or_else(invalid_row)?;
+                let cur_fee = *t.swap_fee_wad.get(row).ok_or_else(invalid_row)?;
+                let params_match = *c == *t.c.get(row).ok_or_else(invalid_row)?
+                    && *s == *t.s.get(row).ok_or_else(invalid_row)?
+                    && *alpha == *t.alpha.get(row).ok_or_else(invalid_row)?
+                    && *beta == *t.beta.get(row).ok_or_else(invalid_row)?
+                    && *lambda == *t.lambda.get(row).ok_or_else(invalid_row)?
+                    && *tau_alpha_x == *t.tau_alpha_x.get(row).ok_or_else(invalid_row)?
+                    && *tau_alpha_y == *t.tau_alpha_y.get(row).ok_or_else(invalid_row)?
+                    && *tau_beta_x == *t.tau_beta_x.get(row).ok_or_else(invalid_row)?
+                    && *tau_beta_y == *t.tau_beta_y.get(row).ok_or_else(invalid_row)?
+                    && *u == *t.u.get(row).ok_or_else(invalid_row)?
+                    && *v == *t.v.get(row).ok_or_else(invalid_row)?
+                    && *w == *t.w.get(row).ok_or_else(invalid_row)?
+                    && *z == *t.z.get(row).ok_or_else(invalid_row)?
+                    && *d_sq == *t.d_sq.get(row).ok_or_else(invalid_row)?;
+                // Always validate every required column even if an earlier scalar differed.
+                Self::validate_snapshot_row(snapshot, PoolKindTag::GyroElliptic, row)?;
+                Ok(*swap_fee_wad == cur_fee
+                    && params_match
+                    && balances.as_slice() == cur_balances
+                    && scaling_factors.as_slice() == cur_scaling)
             }
             (
                 Self::DiscreteBin {
@@ -2781,7 +3273,87 @@ impl ExtendedPoolState {
                     .zip(bins.iter())
                     .all(|(((&id, &x), &y), &(bid, bx, by))| id == bid && x == bx && y == by))
             }
-            _ => Ok(Self::read(snapshot, pool)? == *self),
+            (
+                Self::ProactivePmm {
+                    reserve0,
+                    reserve1,
+                    guide_price_e18,
+                    k_e18,
+                    b0,
+                    q0,
+                    r_state,
+                    lp_fee_e18,
+                    mt_fee_e18,
+                    spread_e18,
+                    coeff_e18,
+                    max_gamma_e18,
+                    oracle_decimals,
+                    fee_rate_e5,
+                    max_notional_swap,
+                    woofi_second_base,
+                },
+                PoolKindTag::ProactivePmm,
+            ) => {
+                Self::validate_snapshot_row(snapshot, PoolKindTag::ProactivePmm, row)?;
+                let t = &snapshot.proactive_pmm;
+                Ok(*reserve0 == *t.reserve0.get(row).ok_or_else(invalid_row)?
+                    && *reserve1 == *t.reserve1.get(row).ok_or_else(invalid_row)?
+                    && *guide_price_e18 == *t.guide_price_e18.get(row).ok_or_else(invalid_row)?
+                    && *k_e18 == *t.k_e18.get(row).ok_or_else(invalid_row)?
+                    && *b0 == *t.b0.get(row).ok_or_else(invalid_row)?
+                    && *q0 == *t.q0.get(row).ok_or_else(invalid_row)?
+                    && *r_state == *t.r_state.get(row).ok_or_else(invalid_row)?
+                    && *lp_fee_e18 == *t.lp_fee_e18.get(row).ok_or_else(invalid_row)?
+                    && *mt_fee_e18 == *t.mt_fee_e18.get(row).ok_or_else(invalid_row)?
+                    && *spread_e18 == *t.spread_e18.get(row).ok_or_else(invalid_row)?
+                    && *coeff_e18 == *t.coeff_e18.get(row).ok_or_else(invalid_row)?
+                    && *max_gamma_e18 == *t.max_gamma_e18.get(row).ok_or_else(invalid_row)?
+                    && *oracle_decimals == t.oracle_decimals.get(row).copied().unwrap_or_default()
+                    && *fee_rate_e5 == t.fee_rate_e5.get(row).copied().unwrap_or_default()
+                    && *max_notional_swap
+                        == t.max_notional_swap.get(row).copied().unwrap_or_default()
+                    && *woofi_second_base
+                        == t.woofi_second_base.get(row).copied().unwrap_or_default())
+            }
+            (
+                Self::ShiftedCp {
+                    real_r0,
+                    real_r1,
+                    virtual_r0,
+                    virtual_r1,
+                    fee_ppm_01,
+                    fee_ppm_10,
+                    strategy_id,
+                    carbon_strategy_id,
+                    max_out_0,
+                    max_out_1,
+                    carbon_orders,
+                    fluid_curves,
+                    smardex_fictitious,
+                },
+                PoolKindTag::ShiftedCp,
+            ) => {
+                Self::validate_snapshot_row(snapshot, PoolKindTag::ShiftedCp, row)?;
+                let t = &snapshot.shifted_cp;
+                Ok(*real_r0 == *t.real_r0.get(row).ok_or_else(invalid_row)?
+                    && *real_r1 == *t.real_r1.get(row).ok_or_else(invalid_row)?
+                    && *virtual_r0 == *t.virtual_r0.get(row).ok_or_else(invalid_row)?
+                    && *virtual_r1 == *t.virtual_r1.get(row).ok_or_else(invalid_row)?
+                    && *fee_ppm_01 == *t.fee_ppm_01.get(row).ok_or_else(invalid_row)?
+                    && *fee_ppm_10 == *t.fee_ppm_10.get(row).ok_or_else(invalid_row)?
+                    && *strategy_id == t.strategy_id.get(row).copied().unwrap_or_default()
+                    && *carbon_strategy_id
+                        == t.carbon_strategy_id.get(row).copied().unwrap_or_default()
+                    && *max_out_0 == t.max_out_0.get(row).copied().unwrap_or_default()
+                    && *max_out_1 == t.max_out_1.get(row).copied().unwrap_or_default()
+                    && *carbon_orders == t.carbon_orders_at(row)
+                    && *fluid_curves == t.fluid_curves_at(row)
+                    && *smardex_fictitious == t.smardex_fictitious.get(row).copied().flatten())
+            }
+            _ => {
+                Self::validate_snapshot_row(snapshot, loc.protocol_tag, row)?;
+                Ok(false)
+            }
         }
     }
 
@@ -3148,18 +3720,79 @@ fn commit_native_clmm_batch_plan(
     }
 }
 
-/// Atomic sequential fallback used when any `PoolId` appears more than once in `deltas`
-/// (chained `A -> B -> C` transitions). Rolls back all previously applied deltas on mid-batch
-/// error so `snapshot` remains untouched.
-fn apply_extended_pool_deltas_sequential_atomic(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainedPageKind {
+    None,
+    DiscreteBin,
+    NativeClmm,
+}
+
+struct ChainedPoolTrack {
+    row: usize,
+    initial_page_len: usize,
+    last_idx: usize,
+    last_write_idx: Option<usize>,
+    last_active_after: bool,
+    page_kind: ChainedPageKind,
+}
+
+#[inline]
+fn state_matches_after_write(
+    prev_target: &ExtendedPoolState,
+    expected: &ExtendedPoolState,
+    snapshot: &PoolSnapshot,
+    row: usize,
+) -> bool {
+    match (prev_target, expected) {
+        (ExtendedPoolState::NativeClmm(prev), ExtendedPoolState::NativeClmm(exp)) => {
+            let eff_fee_otz = if snapshot.uni_v3.fee_otz_ppm.get(row).is_none() {
+                prev.fee_ppm
+            } else {
+                prev.fee_otz_ppm
+            };
+            let eff_ambient = if snapshot.uni_v3.ambient_liq.get(row).is_none() {
+                0
+            } else {
+                prev.ambient_liq
+            };
+            prev.sqrt_price == exp.sqrt_price
+                && prev.tick == exp.tick
+                && prev.liquidity == exp.liquidity
+                && eff_ambient == exp.ambient_liq
+                && prev.fee_ppm == exp.fee_ppm
+                && eff_fee_otz == exp.fee_otz_ppm
+                && prev.protocol_fees == exp.protocol_fees
+                && prev.protocol_take == exp.protocol_take
+                && prev.tick_spacing == exp.tick_spacing
+                && prev.coverage == exp.coverage
+                && prev.ticks == exp.ticks
+        }
+        _ => prev_target == expected,
+    }
+}
+
+/// Atomic `O(T + P)` batch applier for chained duplicate-`PoolId` transitions (`A -> B -> C`).
+///
+/// Phase 1 validates every transition in strict replay order without mutating `snapshot` (so any
+/// mid-batch mismatch leaves `snapshot` completely untouched with zero rollback work). Phase 2
+/// collapses per-pool tick/bin page updates to each unique pool's final state in a single
+/// two-sweep compaction while replaying O(1) scalar/optional-column writes in exact step order so
+/// intermediate optional-column materializations match sequential replay bit-for-bit.
+#[expect(
+    clippy::too_many_lines,
+    reason = "atomic read-only chain validation followed by collapsed O(T + P) page compaction and step-ordered scalar writes"
+)]
+fn apply_extended_pool_deltas_chained_batch(
     snapshot: &mut PoolSnapshot,
     deltas: &[ExtendedPoolDelta],
     direction: ExtendedDeltaDirection,
 ) -> Result<(), IndexerError> {
-    let reverse = matches!(direction, ExtendedDeltaDirection::Reverse);
-    let empty_before = previous_empty_columns(snapshot);
-    let mut applied = 0usize;
     let len = deltas.len();
+    let reverse = matches!(direction, ExtendedDeltaDirection::Reverse);
+    let mut chains: HashMap<PoolId, ChainedPoolTrack> = HashMap::with_capacity(len);
+    let mut unique_pools: Vec<PoolId> = Vec::with_capacity(len);
+
+    // Phase 1: strictly read-only chain validation across all steps before mutating `snapshot`.
     for step in 0..len {
         let idx = if reverse {
             len.saturating_sub(1).saturating_sub(step)
@@ -3169,26 +3802,268 @@ fn apply_extended_pool_deltas_sequential_atomic(
         let Some(delta) = deltas.get(idx) else {
             continue;
         };
-        if let Err(err) = delta.apply(snapshot, reverse) {
-            for undo_step in (0..applied).rev() {
-                let undo_idx = if reverse {
-                    len.saturating_sub(1).saturating_sub(undo_step)
-                } else {
-                    undo_step
+        let next = delta.next.as_ref().unwrap_or(&delta.previous);
+        let (expected, target, active_before, active_after) = if reverse {
+            (
+                next,
+                &delta.previous,
+                delta.active_after,
+                delta.active_before,
+            )
+        } else {
+            (
+                &delta.previous,
+                next,
+                delta.active_before,
+                delta.active_after,
+            )
+        };
+
+        match chains.entry(delta.pool) {
+            hashbrown::hash_map::Entry::Vacant(slot) => {
+                if snapshot.bitmaps.active_pools.contains(delta.pool.0) != active_before
+                    || !expected.matches_snapshot(snapshot, delta.pool)?
+                {
+                    return Err(PoolStateError::JournalIntegrity(format!(
+                        "extended AMM row or eligibility mismatch for pool {}",
+                        delta.pool.0,
+                    ))
+                    .into());
+                }
+                let changed = expected != target;
+                if changed {
+                    target.validate_target_write_preconditions(expected, snapshot, delta.pool)?;
+                }
+                let loc = snapshot.csr.locator(delta.pool).ok_or_else(invalid_row)?;
+                let row = usize::try_from(loc.row_index).map_err(|_| invalid_row())?;
+                let (initial_page_len, page_kind) = match expected {
+                    ExtendedPoolState::DiscreteBin { bins, .. } => {
+                        (bins.len(), ChainedPageKind::DiscreteBin)
+                    }
+                    ExtendedPoolState::NativeClmm(state) => {
+                        (state.ticks.len(), ChainedPageKind::NativeClmm)
+                    }
+                    _ => (0, ChainedPageKind::None),
                 };
-                if let Some(prev_delta) = deltas.get(undo_idx) {
-                    let _ = prev_delta.apply(snapshot, !reverse);
-                }
+                unique_pools.push(delta.pool);
+                slot.insert(ChainedPoolTrack {
+                    row,
+                    initial_page_len,
+                    last_idx: idx,
+                    last_write_idx: changed.then_some(idx),
+                    last_active_after: active_after,
+                    page_kind,
+                });
             }
-            for (index, clear_col) in optional_columns().into_iter().enumerate() {
-                if empty_before & (1u64 << index) != 0 {
-                    clear_col(snapshot);
+            hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                let track = entry.get_mut();
+                let prev_delta = deltas.get(track.last_idx).ok_or_else(invalid_row)?;
+                let prev_next = prev_delta.next.as_ref().unwrap_or(&prev_delta.previous);
+                let prev_target = if reverse {
+                    &prev_delta.previous
+                } else {
+                    prev_next
+                };
+                if track.last_active_after != active_before
+                    || !state_matches_after_write(prev_target, expected, snapshot, track.row)
+                {
+                    return Err(PoolStateError::JournalIntegrity(format!(
+                        "extended AMM row or eligibility mismatch for pool {}",
+                        delta.pool.0,
+                    ))
+                    .into());
                 }
+                let changed = expected != target;
+                if changed {
+                    target.validate_target_write_preconditions(expected, snapshot, delta.pool)?;
+                    track.last_write_idx = Some(idx);
+                }
+                track.last_idx = idx;
+                track.last_active_after = active_after;
             }
-            return Err(err);
         }
-        applied = applied.saturating_add(1);
     }
+
+    // Build collapsed O(T + P) in-place compaction plans (still strictly read-only!) using each
+    // unique pool's final bin/tick page length vs its initial snapshot length.
+    let mut bin_ops = Vec::new();
+    let mut clmm_ops = Vec::new();
+    for &pool in &unique_pools {
+        let Some(track) = chains.get(&pool) else {
+            continue;
+        };
+        let Some(final_idx) = track.last_write_idx else {
+            continue;
+        };
+        let Some(final_delta) = deltas.get(final_idx) else {
+            continue;
+        };
+        let final_target = if reverse {
+            &final_delta.previous
+        } else {
+            final_delta.next.as_ref().unwrap_or(&final_delta.previous)
+        };
+        if track.page_kind == ChainedPageKind::DiscreteBin
+            && let ExtendedPoolState::DiscreteBin { bins, .. } = final_target
+            && bins.len() != track.initial_page_len
+        {
+            bin_ops.push((track.row, final_idx, bins.len()));
+        } else if track.page_kind == ChainedPageKind::NativeClmm
+            && let ExtendedPoolState::NativeClmm(state) = final_target
+            && state.ticks.len() != track.initial_page_len
+        {
+            clmm_ops.push((track.row, final_idx, state.ticks.len()));
+        }
+    }
+
+    let bin_plan = if bin_ops.len() >= 2
+        && snapshot.discrete_bin.bins.bin_id.len() == snapshot.discrete_bin.bins.reserve_x.len()
+        && snapshot.discrete_bin.bins.bin_id.len() == snapshot.discrete_bin.bins.reserve_y.len()
+        && is_contiguous_extended_ranges(
+            &snapshot.discrete_bin.bin_page_range,
+            snapshot.discrete_bin.bins.bin_id.len(),
+        ) {
+        Some(prepare_extended_page_batch_plan(
+            &snapshot.discrete_bin.bin_page_range,
+            snapshot.discrete_bin.bins.bin_id.len(),
+            bin_ops,
+        )?)
+    } else {
+        None
+    };
+
+    let clmm_plan = if clmm_ops.len() >= 2
+        && snapshot.uni_v3.ticks.tick_idx.len() == snapshot.uni_v3.ticks.liquidity_net.len()
+        && snapshot.uni_v3.ticks.tick_idx.len() == snapshot.uni_v3.ticks.liquidity_gross.len()
+        && is_contiguous_extended_ranges(
+            &snapshot.uni_v3.tick_page_range,
+            snapshot.uni_v3.ticks.tick_idx.len(),
+        ) {
+        Some(prepare_extended_page_batch_plan(
+            &snapshot.uni_v3.tick_page_range,
+            snapshot.uni_v3.ticks.tick_idx.len(),
+            clmm_ops,
+        )?)
+    } else {
+        None
+    };
+
+    // Phase 2: commit collapsed page compactions first, then replay O(1) scalar/optional writes in
+    // exact step order, then commit remaining final bin/tick pages and active_pools bitmap once
+    // per unique pool.
+    let used_bin_batch = bin_plan.is_some();
+    if let Some(plan) = &bin_plan {
+        commit_discrete_bin_batch_plan(&mut snapshot.discrete_bin, plan, deltas, direction);
+    }
+    let used_clmm_batch = clmm_plan.is_some();
+    if let Some(plan) = &clmm_plan {
+        commit_native_clmm_batch_plan(&mut snapshot.uni_v3, plan, deltas, direction);
+    }
+
+    for step in 0..len {
+        let idx = if reverse {
+            len.saturating_sub(1).saturating_sub(step)
+        } else {
+            step
+        };
+        let Some(delta) = deltas.get(idx) else {
+            continue;
+        };
+        let next = delta.next.as_ref().unwrap_or(&delta.previous);
+        let (expected, target) = if reverse {
+            (next, &delta.previous)
+        } else {
+            (&delta.previous, next)
+        };
+        if expected == target {
+            continue;
+        }
+        let Some(track) = chains.get(&delta.pool) else {
+            continue;
+        };
+        match target {
+            ExtendedPoolState::DiscreteBin { .. } => {
+                target.write_discrete_bin_scalars(&mut snapshot.discrete_bin, track.row)?;
+            }
+            ExtendedPoolState::NativeClmm(tgt_clmm) => {
+                tgt_clmm.write_scalars(&mut snapshot.uni_v3, track.row)?;
+            }
+            _ => {
+                target.write(snapshot, delta.pool)?;
+            }
+        }
+    }
+
+    for &pool in &unique_pools {
+        let Some(track) = chains.get(&pool) else {
+            continue;
+        };
+        if let Some(final_idx) = track.last_write_idx
+            && let Some(final_delta) = deltas.get(final_idx)
+        {
+            let final_target = if reverse {
+                &final_delta.previous
+            } else {
+                final_delta.next.as_ref().unwrap_or(&final_delta.previous)
+            };
+            match final_target {
+                ExtendedPoolState::DiscreteBin { bins, .. } => {
+                    if bins.len() == track.initial_page_len {
+                        overwrite_discrete_bins_same_len(
+                            &mut snapshot.discrete_bin,
+                            track.row,
+                            bins,
+                        )?;
+                    } else if !used_bin_batch {
+                        replace_bins(&mut snapshot.discrete_bin, track.row, bins)?;
+                    }
+                }
+                ExtendedPoolState::NativeClmm(tgt_clmm) => {
+                    if tgt_clmm.ticks.len() == track.initial_page_len {
+                        overwrite_clmm_ticks_same_len(
+                            &mut snapshot.uni_v3,
+                            track.row,
+                            &tgt_clmm.ticks,
+                        )?;
+                    } else if !used_clmm_batch {
+                        let std::ops::Range { start, end } = resize_page(
+                            &mut snapshot.uni_v3.tick_page_range,
+                            track.row,
+                            tgt_clmm.ticks.len(),
+                        )?;
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .tick_idx
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.0)),
+                        );
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .liquidity_net
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.1)),
+                        );
+                        drop(
+                            snapshot
+                                .uni_v3
+                                .ticks
+                                .liquidity_gross
+                                .splice(start..end, tgt_clmm.ticks.iter().map(|t| t.2)),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if track.last_active_after {
+            snapshot.bitmaps.active_pools.insert(pool.0);
+        } else {
+            snapshot.bitmaps.active_pools.remove(pool.0);
+        }
+    }
+    snapshot.bump_state_revision();
     Ok(())
 }
 
@@ -3205,7 +4080,7 @@ fn apply_extended_pool_deltas_batch(
         return Ok(());
     }
     if has_duplicate_extended_pool_ids(deltas) {
-        return apply_extended_pool_deltas_sequential_atomic(snapshot, deltas, direction);
+        return apply_extended_pool_deltas_chained_batch(snapshot, deltas, direction);
     }
 
     let len = deltas.len();
@@ -4077,5 +4952,796 @@ mod extended_refresh_batch_tests {
             mk_clmm_delta(&base, PoolId(3), 60, vec![(0, 2, 2), (60, 3, 3)], act),
         ];
         assert_batch_vs_seq_parity(&base, &deltas, "non_contiguous_fallback");
+    }
+
+    #[test]
+    fn chained_multi_block_aba_optional_columns_and_same_net_len_parity() {
+        let mut base = build_mixed_snapshot(
+            &[
+                &[(10, 1, 2), (11, 3, 4)],
+                &[(20, 5, 6), (21, 7, 8)],
+                &[(30, 9, 10)],
+            ],
+            &[&[(0, 10, 10), (60, 20, 20)], &[(0, 30, 30)]],
+            1,
+        );
+        // Ensure optional columns start empty so A -> B -> A materialization parity is exercised.
+        base.discrete_bin.id_reference.clear();
+        base.uni_v3.fee_otz_ppm.clear();
+        base.uni_v3.ambient_liq.clear();
+
+        let mut sim = base.clone();
+        let act = ActiveAfter::Active;
+        let inact = ActiveAfter::Inactive;
+
+        // Step 1: Pool 0 grows 2 -> 4 and sets optional `id_reference = 42`.
+        let mut d0_1 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            11,
+            vec![(10, 11, 12), (11, 13, 14), (12, 15, 16), (13, 17, 18)],
+            inact,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = d0_1.next.as_mut() {
+            *id_reference = 42;
+        }
+        assert!(d0_1.apply(&mut sim, false).is_ok());
+
+        // Pool 1 grows 2 -> 3.
+        let d1_1 = mk_bin_delta(
+            &sim,
+            PoolId(1),
+            21,
+            vec![(20, 50, 60), (21, 70, 80), (22, 90, 100)],
+            act,
+        );
+        assert!(d1_1.apply(&mut sim, false).is_ok());
+
+        // CLMM Pool 3 grows 2 -> 3.
+        let d3_1 = mk_clmm_delta(
+            &sim,
+            PoolId(3),
+            60,
+            vec![(0, 11, 11), (60, 22, 22), (120, 33, 33)],
+            act,
+        );
+        assert!(d3_1.apply(&mut sim, false).is_ok());
+
+        // CLMM Pool 4 grows 1 -> 2.
+        let d4_1 = mk_clmm_delta(&sim, PoolId(4), 60, vec![(0, 40, 40), (60, 50, 50)], act);
+        assert!(d4_1.apply(&mut sim, false).is_ok());
+
+        // NativeV2 Pool 5 updates twice.
+        let d5_1 = mk_v2_delta(&sim, PoolId(5), 111, 222);
+        assert!(d5_1.apply(&mut sim, false).is_ok());
+
+        // Step 2: Pool 0 returns to 2 bins (initial_page_len == final_len!) and `id_reference = 0`
+        // (A -> B -> A optional column materialization!) and toggles back to Active.
+        let mut d0_2 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            12,
+            vec![(10, 99, 100), (11, 101, 102)],
+            act,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = d0_2.next.as_mut() {
+            *id_reference = 0;
+        }
+        assert!(d0_2.apply(&mut sim, false).is_ok());
+
+        // Pool 1 shrinks 3 -> 1 (net length change vs initial 2).
+        let d1_2 = mk_bin_delta(&sim, PoolId(1), 22, vec![(22, 555, 666)], act);
+        assert!(d1_2.apply(&mut sim, false).is_ok());
+
+        // Pool 2 grows 1 -> 3 so >= 2 unique bin pools change net length (triggers two-sweep plan).
+        let d2_1 = mk_bin_delta(
+            &sim,
+            PoolId(2),
+            31,
+            vec![(30, 1, 2), (31, 3, 4), (32, 5, 6)],
+            act,
+        );
+        assert!(d2_1.apply(&mut sim, false).is_ok());
+
+        // CLMM Pool 3 shrinks 3 -> 1; Pool 4 grows 2 -> 3 (triggers CLMM two-sweep plan).
+        let d3_2 = mk_clmm_delta(&sim, PoolId(3), 120, vec![(120, 77, 77)], act);
+        assert!(d3_2.apply(&mut sim, false).is_ok());
+        let d4_2 = mk_clmm_delta(
+            &sim,
+            PoolId(4),
+            120,
+            vec![(0, 41, 41), (60, 51, 51), (120, 61, 61)],
+            act,
+        );
+        assert!(d4_2.apply(&mut sim, false).is_ok());
+
+        let d5_2 = mk_v2_delta(&sim, PoolId(5), 333, 444);
+        assert!(d5_2.apply(&mut sim, false).is_ok());
+
+        let chained = vec![
+            d0_1, d1_1, d3_1, d4_1, d5_1, d0_2, d1_2, d2_1, d3_2, d4_2, d5_2,
+        ];
+        assert_batch_vs_seq_parity(&base, &chained, "chained_multi_block_aba");
+    }
+
+    #[test]
+    fn chained_mid_batch_broken_link_is_strictly_atomic_with_exact_error_parity() {
+        let mut base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6)]],
+            &[&[(0, 10, 10)]],
+            0,
+        );
+        base.discrete_bin.id_reference.clear();
+
+        let mut sim = base.clone();
+        let act = ActiveAfter::Active;
+        let mut d0_1 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            11,
+            vec![(10, 10, 20), (11, 30, 40), (12, 50, 60)],
+            act,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = d0_1.next.as_mut() {
+            *id_reference = 77;
+        }
+        assert!(d0_1.apply(&mut sim, false).is_ok());
+        let d1_1 = mk_bin_delta(&sim, PoolId(1), 21, vec![(20, 9, 9), (21, 8, 8)], act);
+        assert!(d1_1.apply(&mut sim, false).is_ok());
+
+        // Broken second link for Pool 0: active_before disagrees with d0_1.active_after.
+        let mut bad_d0_2 = mk_bin_delta(&sim, PoolId(0), 12, vec![(12, 99, 99)], act);
+        bad_d0_2.active_before = false;
+
+        let bad_chain = vec![d0_1, d1_1, bad_d0_2];
+        let mut batched = base.clone();
+        let batch_err = ExtendedPoolDelta::apply_batch_forward(&bad_chain, &mut batched);
+
+        let mut seq = base.clone();
+        let mut seq_err = Ok(());
+        for d in &bad_chain {
+            if let Err(err) = d.apply(&mut seq, false) {
+                seq_err = Err(err);
+                break;
+            }
+        }
+        assert!(batch_err.is_err(), "broken chained eligibility must error");
+        assert_eq!(
+            batch_err.err().map(|e| e.to_string()),
+            seq_err.err().map(|e| e.to_string()),
+            "exact error message parity on broken chained link"
+        );
+        assert_eq!(batched.discrete_bin.id_reference.len(), 0);
+        assert_eq!(
+            batched.state_revision(),
+            base.state_revision(),
+            "failed chained batch must not bump state_revision"
+        );
+        assert_eq!(
+            batched.to_rkyv_bytes().expect("batched rkyv").as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+            "failed chained batch must leave snapshot byte-for-byte untouched"
+        );
+    }
+
+    #[test]
+    fn empty_and_single_delta_batch_parity() {
+        let base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)]],
+            &[&[(0, 10, 10), (60, 20, 20)]],
+            1,
+        );
+        // Empty batch must be a strict no-op (including state_revision).
+        let mut empty_snap = base.clone();
+        assert!(ExtendedPoolDelta::apply_batch_forward(&[], &mut empty_snap).is_ok());
+        assert!(ExtendedPoolDelta::apply_batch_reverse(&[], &mut empty_snap).is_ok());
+        assert_eq!(empty_snap.state_revision(), base.state_revision());
+        assert_eq!(
+            empty_snap.to_rkyv_bytes().expect("empty rkyv").as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+        );
+
+        // Single-delta batches across DiscreteBin, NativeClmm, and UniV2.
+        let act = ActiveAfter::Active;
+        let single_bin = vec![mk_bin_delta(
+            &base,
+            PoolId(0),
+            12,
+            vec![(10, 9, 9), (11, 8, 8), (12, 7, 7)],
+            act,
+        )];
+        assert_batch_vs_seq_parity(&base, &single_bin, "single_bin");
+
+        let single_clmm = vec![mk_clmm_delta(
+            &base,
+            PoolId(1),
+            120,
+            vec![(120, 44, 44)],
+            ActiveAfter::Inactive,
+        )];
+        assert_batch_vs_seq_parity(&base, &single_clmm, "single_clmm");
+
+        let single_v2 = vec![mk_v2_delta(&base, PoolId(2), 777, 888)];
+        assert_batch_vs_seq_parity(&base, &single_v2, "single_v2");
+    }
+
+    #[test]
+    fn chained_consecutive_grow_shrink_grow_and_native_clmm_optional_normalization() {
+        let mut base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6), (21, 7, 8)]],
+            &[&[(0, 10, 10), (60, 20, 20)], &[(0, 30, 30), (60, 40, 40)]],
+            0,
+        );
+        // Empty optional columns for NativeClmm fee_otz_ppm and ambient_liq.
+        base.uni_v3.fee_otz_ppm.clear();
+        base.uni_v3.ambient_liq.clear();
+        base.uni_v3.protocol_fee_01_ppm.clear();
+        base.discrete_bin.id_reference.clear();
+
+        let mut sim = base.clone();
+        let act = ActiveAfter::Active;
+
+        // Same DiscreteBin PoolId(0): consecutive grow (2->5) -> shrink (5->1) -> grow (1->4)
+        // plus A -> B -> A optional id_reference materialization.
+        let mut b0_1 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            11,
+            vec![(10, 1, 1), (11, 2, 2), (12, 3, 3), (13, 4, 4), (14, 5, 5)],
+            act,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = b0_1.next.as_mut() {
+            *id_reference = 99;
+        }
+        assert!(b0_1.apply(&mut sim, false).is_ok());
+
+        let mut b0_2 = mk_bin_delta(&sim, PoolId(0), 12, vec![(12, 50, 60)], act);
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = b0_2.next.as_mut() {
+            *id_reference = 0;
+        }
+        assert!(b0_2.apply(&mut sim, false).is_ok());
+
+        let b0_3 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            13,
+            vec![(10, 7, 8), (11, 9, 10), (12, 11, 12), (13, 13, 14)],
+            act,
+        );
+        assert!(b0_3.apply(&mut sim, false).is_ok());
+
+        // Second bin pool changes length too so >= 2 unique pools trigger two-sweep plan.
+        let b1_1 = mk_bin_delta(&sim, PoolId(1), 21, vec![(20, 88, 99)], act);
+        assert!(b1_1.apply(&mut sim, false).is_ok());
+
+        // NativeClmm PoolId(2): grow (2->4) -> shrink (4->1) -> grow (1->3), with empty
+        // `fee_otz_ppm` and `ambient_liq` columns and a step setting non-default values on `next`
+        // (which `write_scalars` drops when the column is empty, so step 2 reads normalized values!).
+        let mut c2_1 = mk_clmm_delta(
+            &sim,
+            PoolId(2),
+            60,
+            vec![(0, 1, 1), (60, 2, 2), (120, 3, 3), (180, 4, 4)],
+            act,
+        );
+        if let Some(ExtendedPoolState::NativeClmm(st)) = c2_1.next.as_mut() {
+            st.fee_ppm = 3000;
+            st.fee_otz_ppm = 9999; // dropped because `fee_otz_ppm` column is empty!
+            st.ambient_liq = 12345; // dropped because `ambient_liq` column is empty!
+            st.protocol_fees = [50, 0]; // materializes `protocol_fee_01_ppm`!
+        }
+        assert!(c2_1.apply(&mut sim, false).is_ok());
+
+        // Step 2 reads back normalized `fee_otz_ppm == 3000` and `ambient_liq == 0` from `sim`!
+        let mut c2_2 = mk_clmm_delta(&sim, PoolId(2), 120, vec![(120, 77, 77)], act);
+        if let Some(ExtendedPoolState::NativeClmm(st)) = c2_2.next.as_mut() {
+            st.protocol_fees = [0, 0]; // A -> B -> A optional column materialization!
+        }
+        assert!(c2_2.apply(&mut sim, false).is_ok());
+
+        let c2_3 = mk_clmm_delta(
+            &sim,
+            PoolId(2),
+            180,
+            vec![(0, 5, 5), (60, 6, 6), (120, 7, 7)],
+            act,
+        );
+        assert!(c2_3.apply(&mut sim, false).is_ok());
+
+        // Second CLMM pool changes length so CLMM two-sweep plan also engages.
+        let c3_1 = mk_clmm_delta(&sim, PoolId(3), 60, vec![(60, 55, 55)], act);
+        assert!(c3_1.apply(&mut sim, false).is_ok());
+
+        let deltas = vec![b0_1, b0_2, b0_3, b1_1, c2_1, c2_2, c2_3, c3_1];
+        // Note: forward parity holds even when step 1 had dropped `fee_otz_ppm`/`ambient_liq`;
+        // reverse requires valid reverse chain (where `next` matches post-write state), so test
+        // forward parity vs sequential directly here!
+        let mut batched = base.clone();
+        let mut sequential = base.clone();
+        assert!(ExtendedPoolDelta::apply_batch_forward(&deltas, &mut batched).is_ok());
+        for d in &deltas {
+            assert!(d.apply(&mut sequential, false).is_ok());
+        }
+        assert_eq!(
+            batched.to_rkyv_bytes().expect("batched rkyv").as_slice(),
+            sequential
+                .to_rkyv_bytes()
+                .expect("sequential rkyv")
+                .as_slice(),
+            "forward parity with grow->shrink->grow and NativeClmm optional normalization"
+        );
+        assert!(
+            batched.state_revision() > base.state_revision(),
+            "chained batch must advance state_revision"
+        );
+    }
+
+    #[test]
+    fn chained_populated_clmm_optional_columns_and_non_contiguous_parity() {
+        let mut pop_base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6), (21, 7, 8)]],
+            &[&[(0, 10, 10), (60, 20, 20)], &[(0, 30, 30), (60, 40, 40)]],
+            0,
+        );
+        let act = ActiveAfter::Active;
+        pop_base.uni_v3.fee_otz_ppm = vec![500, 500];
+        pop_base.uni_v3.ambient_liq = vec![10, 20];
+        let mut pop_sim = pop_base.clone();
+        let mut p2_1 = mk_clmm_delta(
+            &pop_sim,
+            PoolId(2),
+            60,
+            vec![(0, 1, 1), (60, 2, 2), (120, 3, 3)],
+            act,
+        );
+        if let Some(ExtendedPoolState::NativeClmm(st)) = p2_1.next.as_mut() {
+            st.fee_ppm = 3000;
+            st.fee_otz_ppm = 2500;
+            st.ambient_liq = 777;
+        }
+        assert!(p2_1.apply(&mut pop_sim, false).is_ok());
+        let mut p2_2 = mk_clmm_delta(&pop_sim, PoolId(2), 120, vec![(120, 9, 9)], act);
+        if let Some(ExtendedPoolState::NativeClmm(st)) = p2_2.next.as_mut() {
+            st.fee_otz_ppm = 1500;
+            st.ambient_liq = 888;
+        }
+        assert!(p2_2.apply(&mut pop_sim, false).is_ok());
+        let p2_3 = mk_clmm_delta(
+            &pop_sim,
+            PoolId(2),
+            180,
+            vec![(0, 11, 11), (60, 12, 12), (120, 13, 13), (180, 14, 14)],
+            act,
+        );
+        assert!(p2_3.apply(&mut pop_sim, false).is_ok());
+        let p3_1 = mk_clmm_delta(&pop_sim, PoolId(3), 60, vec![(0, 1, 1)], act);
+        assert!(p3_1.apply(&mut pop_sim, false).is_ok());
+
+        assert_batch_vs_seq_parity(
+            &pop_base,
+            &[p2_1, p2_2, p2_3, p3_1],
+            "populated_clmm_chained_roundtrip",
+        );
+
+        // Chained duplicate PoolId on non-contiguous page ranges (fallback to splice).
+        let mut nc_base = build_mixed_snapshot(
+            &[&[(10, 1, 2)], &[(20, 3, 4), (21, 5, 6)]],
+            &[&[(0, 10, 10)], &[(0, 20, 20), (60, 30, 30)]],
+            0,
+        );
+        nc_base.discrete_bin.bin_page_range =
+            vec![RangeU32 { start: 1, len: 2 }, RangeU32 { start: 0, len: 1 }];
+        nc_base.uni_v3.tick_page_range =
+            vec![RangeU32 { start: 1, len: 2 }, RangeU32 { start: 0, len: 1 }];
+        let mut nc_sim = nc_base.clone();
+        let bin_step_one = mk_bin_delta(
+            &nc_sim,
+            PoolId(0),
+            21,
+            vec![(20, 9, 9), (21, 8, 8), (22, 7, 7)],
+            act,
+        );
+        assert!(bin_step_one.apply(&mut nc_sim, false).is_ok());
+        let bin_step_two = mk_bin_delta(&nc_sim, PoolId(0), 22, vec![(22, 77, 88)], act);
+        assert!(bin_step_two.apply(&mut nc_sim, false).is_ok());
+        let clmm_step_one = mk_clmm_delta(&nc_sim, PoolId(2), 60, vec![(0, 1, 1)], act);
+        assert!(clmm_step_one.apply(&mut nc_sim, false).is_ok());
+        let clmm_step_two = mk_clmm_delta(
+            &nc_sim,
+            PoolId(2),
+            120,
+            vec![(0, 2, 2), (60, 3, 3), (120, 4, 4)],
+            act,
+        );
+        assert!(clmm_step_two.apply(&mut nc_sim, false).is_ok());
+        assert_batch_vs_seq_parity(
+            &nc_base,
+            &[bin_step_one, clmm_step_one, bin_step_two, clmm_step_two],
+            "chained_non_contiguous_roundtrip",
+        );
+    }
+
+    #[test]
+    fn chained_mid_batch_error_atomicity_reverse_and_precondition_failure() {
+        let mut base = build_mixed_snapshot(
+            &[&[(10, 1, 2), (11, 3, 4)], &[(20, 5, 6)]],
+            &[&[(0, 10, 10), (60, 20, 20)]],
+            0,
+        );
+        base.uni_v3.tick_spacing_ext = vec![60];
+        base.discrete_bin.id_reference.clear();
+
+        let mut sim = base.clone();
+        let act = ActiveAfter::Active;
+
+        // 1. Precondition failure on step 2 of a chained CLMM pool (negative tick_spacing when
+        //    tick_spacing_ext is populated): snapshot must remain 100% untouched.
+        let mut d0_1 = mk_bin_delta(
+            &sim,
+            PoolId(0),
+            11,
+            vec![(10, 9, 9), (11, 8, 8), (12, 7, 7)],
+            act,
+        );
+        if let Some(ExtendedPoolState::DiscreteBin { id_reference, .. }) = d0_1.next.as_mut() {
+            *id_reference = 55;
+        }
+        assert!(d0_1.apply(&mut sim, false).is_ok());
+        let c2_1 = mk_clmm_delta(&sim, PoolId(2), 60, vec![(0, 11, 11)], act);
+        assert!(c2_1.apply(&mut sim, false).is_ok());
+        let mut bad_c2_2 = mk_clmm_delta(&sim, PoolId(2), 120, vec![(0, 1, 1), (60, 2, 2)], act);
+        if let Some(ExtendedPoolState::NativeClmm(st)) = bad_c2_2.next.as_mut() {
+            st.tick_spacing = -1; // invalid for `u32::try_from` in `tick_spacing_ext`!
+        }
+
+        let bad_precond_batch = vec![d0_1.clone(), c2_1.clone(), bad_c2_2];
+        let mut batched = base.clone();
+        let err = ExtendedPoolDelta::apply_batch_forward(&bad_precond_batch, &mut batched);
+        assert!(err.is_err(), "invalid step-2 precondition must error");
+        assert_eq!(batched.discrete_bin.id_reference.len(), 0);
+        assert_eq!(batched.state_revision(), base.state_revision());
+        assert_eq!(
+            batched.to_rkyv_bytes().expect("batched rkyv").as_slice(),
+            base.to_rkyv_bytes().expect("base rkyv").as_slice(),
+        );
+
+        // 2. Reverse chained mid-batch mismatch: build valid forward end state, corrupt earlier
+        //    link's `next` so reverse fails mid-batch, and verify end state is 100% untouched.
+        let d0_2 = mk_bin_delta(&sim, PoolId(0), 12, vec![(12, 99, 99)], act);
+        assert!(d0_2.apply(&mut sim, false).is_ok());
+        let mut corrupt_rev_first = d0_1;
+        if let Some(ExtendedPoolState::DiscreteBin { active_id, .. }) =
+            corrupt_rev_first.next.as_mut()
+        {
+            *active_id = 999_999; // breaks reverse link from d0_2.previous -> d0_1.next!
+        }
+        let rev_batch = vec![corrupt_rev_first, c2_1, d0_2];
+        let mut rev_snap = sim.clone();
+        let rev_err = ExtendedPoolDelta::apply_batch_reverse(&rev_batch, &mut rev_snap);
+        assert!(rev_err.is_err(), "broken reverse link must error");
+        assert_eq!(rev_snap.state_revision(), sim.state_revision());
+        assert_eq!(
+            rev_snap.to_rkyv_bytes().expect("rev rkyv").as_slice(),
+            sim.to_rkyv_bytes().expect("sim rkyv").as_slice(),
+            "failed reverse chained batch must leave snapshot byte-for-byte untouched"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies zero-alloc matches_snapshot and build_delta parity plus corruption error parity across Vec-backed, scalar, and mismatched variants"
+    )]
+    fn zero_alloc_matches_and_build_delta_parity_and_corruption_errors() {
+        use hpm_pool_state::{
+            BalancerFlavor, BalancerSoA, CurveCryptoSoA, CustodyKind, GyroFlavor, GyroSoA,
+            I256Bytes, ShiftedCpSoA, ShiftedFlavor, TokenFlags, TokenId, TokenMeta,
+        };
+
+        use super::build_delta;
+
+        let flags = PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH);
+        let tokens: Vec<TokenMeta> = (1u32..=6)
+            .map(|i| TokenMeta {
+                address: test_addr(i),
+                decimals: 18,
+                flags: TokenFlags::new(0),
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveCrypto,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::GyroElliptic,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Balancer,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::ShiftedCp,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::Pendle,
+                flags,
+                row_index: 0,
+            },
+        ];
+        let mut bitmaps = PoolBitmaps::default();
+        for p in 0u32..4 {
+            bitmaps.active_pools.insert(p);
+        }
+        // Pool 4 (UniV3) starts inactive & already cleared!
+        let slices: [&[TokenId]; 6] = [
+            &[TokenId(0), TokenId(1), TokenId(2)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(2), TokenId(3)],
+            &[TokenId(4), TokenId(5)],
+            &[TokenId(0), TokenId(5)],
+            &[TokenId(1), TokenId(2)],
+        ];
+        let csr = PoolGraphCsr::build(6, &slices, locators).expect("csr");
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: 8453,
+                block_number: 500,
+                block_hash: B256Bytes::from(B256::ZERO),
+                parent_hash: B256Bytes::from(B256::ZERO),
+                state_root: B256Bytes::from(B256::ZERO),
+                timestamp: 1_750_000_000,
+            },
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        let mut cc = CurveCryptoSoA::default();
+        cc.pool_ids.push(PoolId(0));
+        cc.addresses.push(test_addr(100));
+        cc.token_count.push(3);
+        cc.coin_range.push(RangeU32 { start: 0, len: 3 });
+        for c in 1u64..=3 {
+            cc.balances.push(U256Bytes::from(U256::from(c * 1000)));
+            cc.price_scale.push(U256Bytes::from(U256::from(c * 2000)));
+            cc.precisions.push(U256Bytes::from(U256::from(1u64)));
+        }
+        cc.a.push(U256Bytes::from(U256::from(400_000u64)));
+        cc.gamma.push(U256Bytes::from(U256::from(145u64)));
+        cc.d.push(U256Bytes::from(U256::from(999u64)));
+        cc.mid_fee.push(3_000_000);
+        cc.out_fee.push(30_000_000);
+        cc.fee_gamma.push(U256Bytes::from(U256::from(230u64)));
+        cc.admin_fee.push(5_000_000_000);
+        cc.future_a_gamma_time.push(0);
+        snap.curve_crypto = cc;
+
+        let mut gy = GyroSoA::default();
+        gy.pool_ids.push(PoolId(1));
+        gy.addresses.push(test_addr(101));
+        gy.flavor.push(GyroFlavor::Gyro2);
+        gy.token_range.push(RangeU32 { start: 0, len: 2 });
+        gy.balances.push(U256Bytes::from(U256::from(500u64)));
+        gy.balances.push(U256Bytes::from(U256::from(600u64)));
+        gy.scaling_factors.push(U256Bytes::from(U256::from(1u64)));
+        gy.scaling_factors.push(U256Bytes::from(U256::from(1u64)));
+        gy.swap_fee_wad.push(1_000);
+        gy.vault_version.push(2);
+        gy.v2_pool_id.push(B256Bytes::default());
+        gy.c.push(I256Bytes::default());
+        gy.s.push(I256Bytes::default());
+        gy.alpha.push(I256Bytes::default());
+        gy.beta.push(I256Bytes::default());
+        gy.lambda.push(I256Bytes::default());
+        gy.tau_alpha_x.push(I256Bytes::default());
+        gy.tau_alpha_y.push(I256Bytes::default());
+        gy.tau_beta_x.push(I256Bytes::default());
+        gy.tau_beta_y.push(I256Bytes::default());
+        gy.u.push(I256Bytes::default());
+        gy.v.push(I256Bytes::default());
+        gy.w.push(I256Bytes::default());
+        gy.z.push(I256Bytes::default());
+        gy.d_sq.push(I256Bytes::default());
+        snap.gyro = gy;
+
+        let mut bal = BalancerSoA::default();
+        bal.pool_ids.push(PoolId(2));
+        bal.addresses.push(test_addr(102));
+        bal.token_range.push(RangeU32 { start: 0, len: 2 });
+        bal.balances.push(U256Bytes::from(U256::from(700u64)));
+        bal.balances.push(U256Bytes::from(U256::from(800u64)));
+        bal.weights_wad.push(U256Bytes::from(U256::from(50u64)));
+        bal.weights_wad.push(U256Bytes::from(U256::from(50u64)));
+        bal.scaling_factors.push(U256Bytes::from(U256::from(1u64)));
+        bal.scaling_factors.push(U256Bytes::from(U256::from(1u64)));
+        bal.swap_fee_wad.push(2_000);
+        bal.amplification.push(0);
+        bal.flavor.push(BalancerFlavor::CowBPool);
+        snap.balancer = bal;
+
+        let mut scp = ShiftedCpSoA::default();
+        scp.pool_ids.push(PoolId(3));
+        scp.addresses.push(test_addr(103));
+        scp.flavor.push(ShiftedFlavor::CarbonAsym);
+        scp.real_r0.push(U256Bytes::from(U256::from(100u64)));
+        scp.real_r1.push(U256Bytes::from(U256::from(200u64)));
+        scp.virtual_r0.push(U256Bytes::default());
+        scp.virtual_r1.push(U256Bytes::default());
+        scp.fee_ppm_01.push(300);
+        scp.fee_ppm_10.push(300);
+        scp.strategy_id.push(77);
+        scp.carbon_strategy_id
+            .push(U256Bytes::from(U256::from(77u64)));
+        snap.shifted_cp = scp;
+
+        let mut clmm = ClmmSoA::default();
+        clmm.pool_ids.push(PoolId(4));
+        clmm.addresses.push(test_addr(104));
+        clmm.sqrt_price_x96.push(U256Bytes::default());
+        clmm.tick.push(0);
+        clmm.liquidity.push(0);
+        clmm.fee_ppm.push(500);
+        clmm.fee_cap_ppm.push(10_000);
+        clmm.tick_spacing.push(10);
+        clmm.tick_page_range.push(RangeU32 { start: 0, len: 0 });
+        clmm.hydrated_word_bounds.push(TickWordCoverage::None);
+        snap.uni_v3 = clmm;
+
+        // 1. Exact matches produce Ok(true) and build_delta == Ok(None) across all 4 active pools.
+        for p in 0u32..4 {
+            let pid = PoolId(p);
+            let st = ExtendedPoolState::read(&snap, pid).expect("read");
+            assert!(st.matches_snapshot(&snap, pid).expect("match"));
+            assert!(
+                build_delta(&snap, pid, Some(st), true)
+                    .expect("delta")
+                    .is_none()
+            );
+        }
+
+        // 2. Single-element Vec mutation triggers Ok(false) and emits exact delta.
+        let mut cc_mut = ExtendedPoolState::read(&snap, PoolId(0)).expect("cc");
+        if let ExtendedPoolState::CurveCrypto { balances, .. } = &mut cc_mut
+            && let Some(b) = balances.get_mut(2)
+        {
+            *b = U256Bytes::from(U256::from(999_999u64));
+        }
+        assert!(!cc_mut.matches_snapshot(&snap, PoolId(0)).expect("diff"));
+        assert!(
+            build_delta(&snap, PoolId(0), Some(cc_mut.clone()), true)
+                .expect("delta")
+                .is_some()
+        );
+
+        // 3. Mismatched variant against valid pool returns Ok(false); against unsupported Pendle returns Err.
+        assert!(!cc_mut.matches_snapshot(&snap, PoolId(1)).expect("mismatch"));
+        assert!(cc_mut.matches_snapshot(&snap, PoolId(5)).is_err());
+
+        // 4. Confirmed Carbon strategy-ID switch forces fail-closed deactivation (`next = None`, `active_after = false`).
+        let mut switched_carbon = ExtendedPoolState::read(&snap, PoolId(3)).expect("carbon");
+        if let ExtendedPoolState::ShiftedCp {
+            carbon_strategy_id, ..
+        } = &mut switched_carbon
+        {
+            *carbon_strategy_id = U256Bytes::from(U256::from(88u64));
+        }
+        let carbon_delta = build_delta(&snap, PoolId(3), Some(switched_carbon), true)
+            .expect("carbon delta")
+            .expect("must emit deactivation delta");
+        assert!(carbon_delta.next.is_none());
+        assert!(carbon_delta.active_before);
+        assert!(!carbon_delta.active_after);
+
+        // 5. Already-cleared inactive NativeClmm with `next = None` returns Ok(None) cleanly;
+        //    if liquidity becomes non-zero, `next = None` emits zeroing delta!
+        assert!(
+            build_delta(&snap, PoolId(4), None, false)
+                .expect("cleared")
+                .is_none()
+        );
+        if let Some(liq) = snap.uni_v3.liquidity.first_mut() {
+            *liq = 123;
+        }
+        let clmm_zero_delta = build_delta(&snap, PoolId(4), None, false)
+            .expect("uncleared")
+            .expect("must synthesize zeroing NativeClmm delta");
+        assert!(matches!(
+            clmm_zero_delta.next,
+            Some(ExtendedPoolState::NativeClmm(ref st)) if st.liquidity == 0
+        ));
+
+        // 6. Corrupt / truncated required column MUST still return Err(invalid_row()) even when
+        //    an earlier field differs or variant mismatches!
+        let mut corrupt_gyro = snap.clone();
+        corrupt_gyro.gyro.d_sq.clear();
+        let gy_st = ExtendedPoolState::read(&snap, PoolId(1)).expect("gy");
+        assert!(gy_st.matches_snapshot(&corrupt_gyro, PoolId(1)).is_err());
+        assert!(cc_mut.matches_snapshot(&corrupt_gyro, PoolId(1)).is_err());
+        assert!(build_delta(&corrupt_gyro, PoolId(1), None, false).is_err());
+    }
+
+    #[test]
+    fn build_extended_token_map_matches_full_scan_and_infinity_fallback() {
+        use hpm_pool_state::{CustodyKind, PancakeInfinityPoolKey, TokenFlags, TokenId, TokenMeta};
+
+        use super::build_extended_token_map;
+
+        let tokens: Vec<TokenMeta> = (1u32..=200)
+            .map(|i| TokenMeta {
+                address: test_addr(i),
+                decimals: 18,
+                flags: TokenFlags::new(0),
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 1_000_000_000_000_000_000,
+            })
+            .collect();
+        let flags = PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH);
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::DiscreteBin,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags,
+                row_index: 0,
+            },
+        ];
+        // Pool 0 uses tokens 5 & 17; Pool 1 is a synthetic Infinity CL pool whose CSR has 0 tokens
+        // so the defensive currency0/currency1 fallback scan is directly exercised!
+        let slices: [&[TokenId]; 2] = [&[TokenId(5), TokenId(17)], &[]];
+        let csr = PoolGraphCsr::build(200, &slices, locators).expect("csr");
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader {
+                chain_id: 8453,
+                block_number: 500,
+                block_hash: B256Bytes::from(B256::ZERO),
+                parent_hash: B256Bytes::from(B256::ZERO),
+                state_root: B256Bytes::from(B256::ZERO),
+                timestamp: 1_750_000_000,
+            },
+            tokens,
+            csr,
+            PoolBitmaps::default(),
+        );
+        snap.uni_v3.pool_ids.push(PoolId(1));
+        snap.uni_v3
+            .pancake_infinity_key
+            .push(Some(PancakeInfinityPoolKey {
+                currency0: test_addr(150),
+                currency1: test_addr(199),
+                hooks: AddressBytes::default(),
+                pool_manager: test_addr(999),
+                fee: 500,
+                parameters: B256Bytes::default(),
+            }));
+
+        let scoped = build_extended_token_map(&snap, &[PoolId(0), PoolId(1)]).expect("scoped");
+        assert_eq!(scoped.len(), 4);
+        assert_eq!(scoped.get(&test_addr(6).to_address()), Some(&TokenId(5)));
+        assert_eq!(scoped.get(&test_addr(18).to_address()), Some(&TokenId(17)));
+        assert_eq!(
+            scoped.get(&test_addr(150).to_address()),
+            Some(&TokenId(149))
+        );
+        assert_eq!(
+            scoped.get(&test_addr(199).to_address()),
+            Some(&TokenId(198))
+        );
     }
 }

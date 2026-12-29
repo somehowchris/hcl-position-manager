@@ -33,11 +33,11 @@ spec:
               while true; do
                 if curl -fsS --max-time 5 "http://hpm-api:{{ .Values.api.service.port }}/healthz" >/dev/null \
                   && curl -fsS --max-time 5 "http://erpc:{{ .Values.erpc.service.metricsPort }}/metrics" >/dev/null; then
-                  if /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:{{ .Values.erpc.service.port }}" index --chain "${HPM_WORKER_CHAIN}" --json; then
+                  if /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:{{ .Values.erpc.service.port }}" --format ndjson index --chain "${HPM_WORKER_CHAIN}"; then
                     echo "[hpm-worker] pool snapshot hydrated via eRPC"
                   else
                     echo "[hpm-worker] warn: live RPC hydration degraded; verifying local snapshot status" >&2
-                    /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:{{ .Values.erpc.service.port }}" index --chain "${HPM_WORKER_CHAIN}" --status --json || true
+                    /app/hpm --workspace-root /app --data-dir /var/lib/hpm-worker --erpc-url "http://erpc:{{ .Values.erpc.service.port }}" --format ndjson index --chain "${HPM_WORKER_CHAIN}" --status || true
                   fi
                   date -u +%s > /tmp/worker-healthy
                   next_sleep="${HPM_SYNC_INTERVAL}"
@@ -72,13 +72,23 @@ spec:
             {{- include "hpm-stack.containerSecurityContext" . | nindent 12 }}
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test -f /tmp/worker-healthy
+            initialDelaySeconds: 0
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 120
           livenessProbe:
             exec:
               command:
                 - /bin/sh
                 - -c
                 - test -f /tmp/worker-healthy
-            initialDelaySeconds: 15
+            initialDelaySeconds: 0
             periodSeconds: 20
             timeoutSeconds: 5
             failureThreshold: 6
@@ -88,8 +98,8 @@ spec:
                 - /bin/sh
                 - -c
                 - test -f /tmp/worker-healthy
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            initialDelaySeconds: 0
+            periodSeconds: 2
             timeoutSeconds: 5
             failureThreshold: 6
           volumeMounts:

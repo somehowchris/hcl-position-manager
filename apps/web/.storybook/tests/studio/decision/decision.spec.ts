@@ -1,10 +1,15 @@
-import { expect, test, type Page } from "@playwright/test";
-import { signGates, STUDIO_NOW, studioFixtures, walletVerification, webVerdicts } from "../../../../stories/studio/shared/studioFixtures";
+import { expect, type Page } from "@playwright/test";
+import { signGates, STUDIO_NOW, STUDIO_NOW_MS, studioFixtures, walletVerification, webVerdicts } from "../../../../stories/studio/shared/studioFixtures";
 import {
-  assertSingleGlowClaimant, assertTabularAlignment, assertZeroExternalTraffic, assertZeroOverflowAndClipping,
-  isolateStudio, openStudioStory, runStrictAxeAudit, shouldCaptureStudioScreenshots, studioViewports,
+  assertSingleGlowClaimant, assertTabularAlignment,
+  shouldCaptureStudioScreenshots, studioViewports,
 } from "../shared/auditHelpers";
+import {
+  assertFastOverflowAndClipping, assertFastOverflowAndGlow, createPooledStorybookTest,
+  openFastStudioStory, runFastStrictAxeAudit,
+} from "../shared/fastAudit";
 
+const test = createPooledStorybookTest({ fixedTimeMs: STUDIO_NOW_MS });
 const output = "/tmp/studio-screenshots-r2/w2-decision";
 const families = ["Verdict", "Caution", "Hazard", "LockedStates", "SignRail", "CertificateLatch",
   "HoldToArm", "DigestConfirm", "GuardEvidence"];
@@ -13,28 +18,17 @@ const dark = "scheme:dark;contrast:more;cvd:plus";
 const now = new Date(STUDIO_NOW);
 const root = "main[data-family]";
 
-test.beforeEach(async ({ page }) => {
-  await isolateStudio(page);
-});
-test.afterEach(async ({ page }) => {
-  await assertZeroExternalTraffic(page);
-});
-
 async function open(page: Page, family: string, option: string, globals = "scheme:light", reuseStory = false) {
   const story = option === "compare" ? option : "option-" + option;
   const id = "studio-decision-" + family.toLowerCase() + "--" + story;
-  if (reuseStory && story !== "compare") {
-    await openStudioStory(page, id, globals);
-  } else {
-    await page.goto("/iframe.html?id=" + id + "&viewMode=story&globals=" + globals);
-  }
+  await openFastStudioStory(page, id, globals, { forceFresh: !reuseStory });
   if (story === "compare") {
     await expect(page.locator(".studio-frames iframe")).toHaveCount(3);
-    for (const frame of page.frames().slice(1)) await expect(frame.locator(root)).toBeVisible();
+    await Promise.all(page.frames().slice(1).map((frame) => expect(frame.locator(root)).toBeVisible()));
   } else {
     await expect(page.locator(root)).toHaveAttribute("data-family", family);
   }
-  for (const frame of page.frames()) await frame.evaluate(async () => { await document.fonts.ready; });
+  await Promise.all(page.frames().map((frame) => frame.evaluate(async () => { await document.fonts.ready; })));
 }
 
 async function capture(page: Page, name: string) {
@@ -44,13 +38,11 @@ async function capture(page: Page, name: string) {
 }
 
 async function audit(page: Page) {
-  await assertZeroOverflowAndClipping(page, page.viewportSize()!);
-  await assertSingleGlowClaimant(page);
-  await runStrictAxeAudit(page);
+  await assertFastOverflowAndGlow(page, page.viewportSize()!);
+  await runFastStrictAxeAudit(page);
 }
 
-test("Certificate expiry preserves focus in another comparison frame", async ({ page }) => {
-  await freeze(page);
+test("Certificate expiry preserves focus in another comparison frame", async ({ frozenPage: page }) => {
   await open(page, "CertificateLatch", "compare");
   const first = page.frameLocator("iframe").nth(0);
   const second = page.frameLocator("iframe").nth(1);
@@ -67,7 +59,7 @@ for (const family of families) {
     test.setTimeout(60000);
     await page.clock.setFixedTime(now);
     for (const globals of ["scheme:light", dark]) {
-      await open(page, family, "compare", globals);
+      await open(page, family, "compare", globals, true);
       for (const viewport of studioViewports) {
         await page.setViewportSize(viewport);
         await capture(page, family + "-compare-" + (globals === dark ? "dark-hc-cvd" : "light") + "-" + viewport.width);
@@ -144,8 +136,7 @@ for (const option of options) {
     }
   });
 
-  test("CertificateLatch " + option + " · real deadline and threshold-only announcements", async ({ page }) => {
-    await freeze(page);
+  test("CertificateLatch " + option + " · real deadline and threshold-only announcements", async ({ frozenPage: page }) => {
     await open(page, "CertificateLatch", option);
     await scenario(page, "nominal");
     const timer = page.getByRole("timer");
@@ -184,9 +175,8 @@ for (const option of options) {
   });
 
   if (option !== "c") {
-    test("HoldToArm " + option + " · 719 cancels, 720 completes once, interrupts and expiry abort", async ({ page }) => {
+    test("HoldToArm " + option + " · 719 cancels, 720 completes once, interrupts and expiry abort", async ({ frozenPage: page }) => {
       await page.emulateMedia({ reducedMotion: "no-preference" });
-      await freeze(page);
       await open(page, "HoldToArm", option);
       const progress = page.locator("[data-progress]");
       const main = page.locator(root);
@@ -248,8 +238,7 @@ for (const option of options) {
     await locked(page);
   });
 
-  test("DigestConfirm " + option + " · recoverable mismatch, paste, identity reset and late verification", async ({ page }) => {
-    await freeze(page);
+  test("DigestConfirm " + option + " · recoverable mismatch, paste, identity reset and late verification", async ({ frozenPage: page }) => {
     await open(page, "DigestConfirm", option);
     const input = page.getByRole("textbox");
     const expected = studioFixtures.review.tier_2_caution.approval_digest_suffix;
@@ -298,8 +287,7 @@ for (const option of options) {
     await locked(page);
   });
 
-  test("LockedStates " + option + " · all lock reasons withdraw cached controls", async ({ page }) => {
-    await freeze(page);
+  test("LockedStates " + option + " · all lock reasons withdraw cached controls", async ({ frozenPage: page }) => {
     await open(page, "LockedStates", option);
     for (const key of ["expired", "offline", "preview", "demo", "MissingCertificate", "StaleBlockPin", "SimulationPending", "changed"]) {
       await scenario(page, "clean");
@@ -326,26 +314,25 @@ for (const family of families) {
       await page.clock.setFixedTime(now);
       const session = await page.context().newCDPSession(page);
       await page.emulateMedia({ reducedMotion: "no-preference" });
-      for (const scheme of ["light", "dark"]) {
-        for (const contrast of ["standard", "more"]) {
-          for (const cvd of ["off", "plus"]) {
-            const globals = "scheme:" + scheme + ";contrast:" + contrast + ";cvd:" + cvd;
-            await open(page, family, option, globals, true);
-            await expect(page.locator("html")).toHaveAttribute("data-scheme", scheme);
-            await expect(page.locator("html")).toHaveAttribute("data-contrast", contrast);
-            await expect(page.locator("html")).toHaveAttribute("data-cvd", cvd);
-            for (const viewport of studioViewports) {
-              await page.setViewportSize(viewport);
-              await session.send("Emulation.setTouchEmulationEnabled", { enabled: viewport.width === 375 });
+      for (const viewport of studioViewports) {
+        await page.setViewportSize(viewport);
+        await session.send("Emulation.setTouchEmulationEnabled", { enabled: viewport.width === 375 });
+        for (const scheme of ["light", "dark"]) {
+          for (const contrast of ["standard", "more"]) {
+            for (const cvd of ["off", "plus"]) {
+              const globals = "scheme:" + scheme + ";contrast:" + contrast + ";cvd:" + cvd;
+              await open(page, family, option, globals, true);
+              await expect(page.locator("html")).toHaveAttribute("data-scheme", scheme);
+              await expect(page.locator("html")).toHaveAttribute("data-contrast", contrast);
+              await expect(page.locator("html")).toHaveAttribute("data-cvd", cvd);
               if (family === "SignRail" && option === "a" && viewport.width === 375) {
                 const selector = await page.getByRole("combobox").boundingBox();
                 const rail = await page.locator(".d-rail").boundingBox();
                 expect(selector!.y + selector!.height + 5).toBeLessThanOrEqual(rail!.y);
               }
               await capture(page, [family, option, scheme, contrast, cvd, viewport.width].join("-"));
-              await assertZeroOverflowAndClipping(page, viewport);
-              await assertSingleGlowClaimant(page);
-              if (contrast === "standard" && cvd === "off") await runStrictAxeAudit(page);
+              await assertFastOverflowAndGlow(page, viewport);
+              if (contrast === "standard" && cvd === "off") await runFastStrictAxeAudit(page);
             }
           }
         }
@@ -359,7 +346,7 @@ for (const family of families) {
       await audit(page);
       await capture(page, family + "-" + option + "-forced-open");
       await page.setViewportSize({ width: 320, height: 568 });
-      await assertZeroOverflowAndClipping(page, { width: 320 });
+      await assertFastOverflowAndClipping(page, { width: 320 });
     });
   }
 }
@@ -482,9 +469,9 @@ test("Round 2 winners · dark mobile and light desktop", async ({ page }) => {
   for (const [family, option] of Object.entries(winners)) {
     for (const viewport of studioViewports) {
       await page.setViewportSize(viewport);
-      await open(page, family, option, viewport.width === 375 ? "scheme:dark" : "scheme:light");
+      await open(page, family, option, viewport.width === 375 ? "scheme:dark" : "scheme:light", true);
       await capture(page, family + "-winner-" + viewport.width);
-      await assertZeroOverflowAndClipping(page, viewport);
+      await assertFastOverflowAndClipping(page, viewport);
       if (family === "Verdict" || family === "SignRail" || family === "CertificateLatch" || family === "Caution") {
         const key = family === "Verdict" ? "incomplete" : family === "SignRail" ? "hazard" :
           family === "CertificateLatch" ? "changed" : "warning";
@@ -503,8 +490,7 @@ const nextFixtures: Record<string, string> = {
 };
 
 for (const option of options) {
-  test("Keyboard " + option + " · every fixture change retains a visible focus ring", async ({ page }) => {
-    await freeze(page);
+  test("Keyboard " + option + " · every fixture change retains a visible focus ring", async ({ frozenPage: page }) => {
     await page.setViewportSize(studioViewports[0]);
     await page.emulateMedia({ forcedColors: "active" });
     for (const family of families) {
@@ -523,8 +509,7 @@ for (const option of options) {
     }
   });
 
-  test("Keyboard " + option + " · preview, copy and download retain focus through verification", async ({ page }) => {
-    await freeze(page);
+  test("Keyboard " + option + " · preview, copy and download retain focus through verification", async ({ frozenPage: page }) => {
     await page.setViewportSize(studioViewports[0]);
     for (const family of ["Verdict", "SignRail", "CertificateLatch", "DigestConfirm", "Caution"]) {
       await open(page, family, option, dark);
@@ -554,8 +539,7 @@ for (const option of options) {
     }
   });
 
-  test("Verdict " + option + " · matching a suffix never supplies missing route or certification", async ({ page }) => {
-    await freeze(page);
+  test("Verdict " + option + " · matching a suffix never supplies missing route or certification", async ({ frozenPage: page }) => {
     await open(page, "Verdict", option);
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Ready for unsigned export");
     await expect(page.locator(".d-seal path")).toHaveAttribute("d", "M26 13v13l9 5");
@@ -587,7 +571,7 @@ for (const option of options) {
     }
   });
 
-  test("LockedStates " + option + " · no delayed download on expiry or a different execution", async ({ page }) => {
+  test("LockedStates " + option + " · no delayed download on expiry or a different execution", async ({ freshPage: page }) => {
     await freeze(page);
     await open(page, "LockedStates", option);
     const downloads: string[] = [];
@@ -617,8 +601,7 @@ for (const option of options) {
 }
 
 for (const option of ["a", "b"]) {
-  test("HoldToArm " + option + " · Enter and Space require the full 720 ms and cancel independently", async ({ page }) => {
-    await freeze(page);
+  test("HoldToArm " + option + " · Enter and Space require the full 720 ms and cancel independently", async ({ frozenPage: page }) => {
     await page.emulateMedia({ reducedMotion: "no-preference", forcedColors: "active" });
     await open(page, "HoldToArm", option);
     const hold = page.locator(".d-hold");
@@ -681,8 +664,7 @@ for (const option of ["a", "b"]) {
   });
 }
 
-test("CertificateLatch · prior execution, expiry, recovery and meter semantics", async ({ page }) => {
-  await freeze(page);
+test("CertificateLatch · prior execution, expiry, recovery and meter semantics", async ({ frozenPage: page }) => {
   await open(page, "CertificateLatch", "b");
   const meter = page.getByRole("meter");
   await expect(meter).toHaveAttribute("aria-valuemax", "120");
@@ -717,7 +699,7 @@ test("DigestConfirm and Caution · exact suffix, unchanged text and separate pla
     await page.setViewportSize({ width, height: 812 });
     await hash.selectText();
     expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(digest);
-    await assertZeroOverflowAndClipping(page, { width });
+    await assertFastOverflowAndClipping(page, { width });
   }
   await page.setViewportSize(studioViewports[0]);
   await page.getByRole("textbox").fill(expected);

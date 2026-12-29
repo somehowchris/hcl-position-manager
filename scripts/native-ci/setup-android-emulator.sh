@@ -80,6 +80,11 @@ case "${THEME}" in
   *) echo "ERROR: --theme must be light or dark (got '${THEME}')" >&2; exit 2 ;;
 esac
 
+if ! [[ "${FONT_SCALE}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "ERROR: --font-scale must be a non-negative number (got '${FONT_SCALE}')" >&2
+  exit 2
+fi
+
 detect_sdk_root() {
   local candidate
   for candidate in \
@@ -161,33 +166,38 @@ apply_deterministic_device_settings() {
   [[ "${THEME}" == "dark" ]] && night_flag="yes"
 
   echo "Applying deterministic Android settings on ${serial} (theme=${THEME}, font_scale=${FONT_SCALE}, demo_clock=09:41)..."
-  # 1. Disable all window/transition/animator animations (zero motion flakiness)
-  adb -s "${serial}" shell settings put global window_animation_scale 0
-  adb -s "${serial}" shell settings put global transition_animation_scale 0
-  adb -s "${serial}" shell settings put global animator_duration_scale 0
+  # Batch all 16 deterministic settings/broadcast/uimode commands into a single `adb shell`
+  # invocation (1 host/adbd/device shell fork instead of 16) while preserving exact command order,
+  # fail-fast semantics (`sh -e`), and `|| true` tolerance on optional uimode/keyguard commands.
+  adb -s "${serial}" shell sh -es -- "${night_flag}" "${FONT_SCALE}" <<'ADBEOF'
+# 1. Disable all window/transition/animator animations (zero motion flakiness)
+settings put global window_animation_scale 0
+settings put global transition_animation_scale 0
+settings put global animator_duration_scale 0
 
-  # 2. Keep display awake and suppress soft IME overlay on hardware keyboard
-  adb -s "${serial}" shell settings put global stay_on_while_plugged_in 3
-  adb -s "${serial}" shell settings put secure show_ime_with_hard_keyboard 0
+# 2. Keep display awake and suppress soft IME overlay on hardware keyboard
+settings put global stay_on_while_plugged_in 3
+settings put secure show_ime_with_hard_keyboard 0
 
-  # 3. Deterministic dark/light theme and font scale
-  adb -s "${serial}" shell cmd uimode night "${night_flag}" || true
-  adb -s "${serial}" shell settings put system font_scale "${FONT_SCALE}"
+# 3. Deterministic dark/light theme and font scale
+cmd uimode night "$1" || true
+settings put system font_scale "$2"
 
-  # 4. SystemUI Demo Mode (frozen 09:41 clock, 100% battery, full Wi-Fi/mobile, zero notifications)
-  adb -s "${serial}" shell settings put global sysui_demo_allowed 1
-  adb -s "${serial}" shell am broadcast -a com.android.systemui.demo -e command enter
-  adb -s "${serial}" shell am broadcast -a com.android.systemui.demo -e command clock -e hhmm 0941
-  adb -s "${serial}" shell am broadcast -a com.android.systemui.demo -e command battery -e level 100 -e plugged false
-  adb -s "${serial}" shell am broadcast -a com.android.systemui.demo -e command network \
-    -e wifi show -e level 4 -e mobile show -e datatype none -e level 4
-  adb -s "${serial}" shell am broadcast -a com.android.systemui.demo -e command notifications -e visible false
-  adb -s "${serial}" shell am broadcast -a com.android.systemui.demo -e command status \
-    -e volume hide -e bluetooth disconnected -e location hide -e alarm hide
+# 4. SystemUI Demo Mode (frozen 09:41 clock, 100% battery, full Wi-Fi/mobile, zero notifications)
+settings put global sysui_demo_allowed 1
+am broadcast -a com.android.systemui.demo -e command enter
+am broadcast -a com.android.systemui.demo -e command clock -e hhmm 0941
+am broadcast -a com.android.systemui.demo -e command battery -e level 100 -e plugged false
+am broadcast -a com.android.systemui.demo -e command network \
+  -e wifi show -e level 4 -e mobile show -e datatype none -e level 4
+am broadcast -a com.android.systemui.demo -e command notifications -e visible false
+am broadcast -a com.android.systemui.demo -e command status \
+  -e volume hide -e bluetooth disconnected -e location hide -e alarm hide
 
-  # Dismiss keyguard if still shown
-  adb -s "${serial}" shell wm dismiss-keyguard || true
-  adb -s "${serial}" shell input keyevent 82 || true
+# Dismiss keyguard if still shown
+wm dismiss-keyguard || true
+input keyevent 82 || true
+ADBEOF
 }
 
 if [[ "${STOP_ONLY}" -eq 1 ]]; then

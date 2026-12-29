@@ -15,6 +15,7 @@ use evm2::interpreter::{
     GasTracker, Host, InstrStop, Interpreter, Message, MessageKind, MessageResult, MessageResultExt,
 };
 use evm2::{EvmTypesHost, ExecutionError, Inspector, InspectorConfig};
+use hashbrown::HashSet;
 use smallvec::SmallVec;
 
 /// Canonical fatal abort message emitted when execution exceeds `max_call_frames`.
@@ -541,29 +542,41 @@ impl HpmInspector {
         const EXEC_FROM_MODULE_SEL: [u8; 4] = [0x46, 0x87, 0x21, 0xa7];
         const EXEC_FROM_MODULE_RET_SEL: [u8; 4] = [0x52, 0x29, 0x07, 0x3f];
 
-        let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
+        if verified_safes.is_empty() || (committed_logs.is_empty() && frames.is_empty()) {
+            return Vec::new();
+        }
 
-        for failure in Self::detect_safe_failures_in_logs(committed_logs) {
-            if !verified_safes.contains(&failure.safe_address) {
+        let failure_topic = safe_module_failure_topic();
+        let mut dedup = SafeFailureDedup::new();
+
+        for log in committed_logs {
+            if log.topics().first().copied() != Some(failure_topic) {
                 continue;
             }
+            let module_address = extract_safe_module_address(log);
             if let Some(exp_mod) = expected_module
-                && failure.module_address != exp_mod
+                && module_address != exp_mod
             {
                 continue;
             }
-            if seen.insert((failure.safe_address, failure.module_address)) {
-                out.push(failure);
+            if !verified_safes.contains(&log.address) {
+                continue;
             }
+            dedup.push_unique(SafeModuleFailure {
+                safe_address: log.address,
+                module_address,
+            });
         }
 
         // Also check the actual return value of committed Safe module calls: if a verified Safe
         // committed at the EVM level (no enclosing ancestor reverted) but returned `bool(false)` in
         // word 0, record a failure attributed strictly to the actual `frame.caller` (filtering by
         // `expected_module` when provided so a different caller is never misattributed!).
+        //
+        // Apply O(1) structural prefilters (`committed`, output/input lengths, `expected_module`,
+        // 4-byte Safe selector, and 32-byte zero word0) BEFORE querying `verified_safes`.
         for frame in frames {
-            if !frame.committed || !verified_safes.contains(&frame.target) {
+            if !frame.committed || frame.output.len() < 32 || frame.input.len() < 4 {
                 continue;
             }
             if let Some(exp_mod) = expected_module
@@ -577,20 +590,19 @@ impl HpmInspector {
             if sel != EXEC_FROM_MODULE_SEL && sel != EXEC_FROM_MODULE_RET_SEL {
                 continue;
             }
-            if let Some(word0) = frame.output.get(0..32)
-                && word0.iter().all(|&b| b == 0)
-            {
-                let module_addr = frame.caller;
-                if seen.insert((frame.target, module_addr)) {
-                    out.push(SafeModuleFailure {
-                        safe_address: frame.target,
-                        module_address: module_addr,
-                    });
-                }
+            if frame.output.get(0..32) != Some([0u8; 32].as_slice()) {
+                continue;
             }
+            if !verified_safes.contains(&frame.target) {
+                continue;
+            }
+            dedup.push_unique(SafeModuleFailure {
+                safe_address: frame.target,
+                module_address: frame.caller,
+            });
         }
 
-        out
+        dedup.into_vec()
     }
 
     /// Scans recorded call frames for committed non-read-only ERC-20 `transfer`, `transferFrom`,
@@ -700,6 +712,54 @@ impl HpmInspector {
     }
 }
 
+/// Order-preserving deduplicator for [`SafeModuleFailure`] that avoids heap-allocating a dedup
+/// set for the common `<= 8` failure case and spills to `HashSet` above 8 unique entries.
+struct SafeFailureDedup {
+    out: Vec<SafeModuleFailure>,
+    seen_large: Option<HashSet<(Address, Address)>>,
+}
+
+impl SafeFailureDedup {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            seen_large: None,
+        }
+    }
+
+    #[inline]
+    fn push_unique(&mut self, failure: SafeModuleFailure) {
+        let key = (failure.safe_address, failure.module_address);
+        if let Some(set) = &mut self.seen_large {
+            if set.insert(key) {
+                self.out.push(failure);
+            }
+            return;
+        }
+        if self
+            .out
+            .iter()
+            .any(|f| f.safe_address == key.0 && f.module_address == key.1)
+        {
+            return;
+        }
+        self.out.push(failure);
+        if self.out.len() > 8 {
+            let mut set = HashSet::with_capacity(64);
+            for existing in &self.out {
+                set.insert((existing.safe_address, existing.module_address));
+            }
+            self.seen_large = Some(set);
+        }
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<SafeModuleFailure> {
+        self.out
+    }
+}
+
 fn extract_erc20_bool_selector(input: &[u8]) -> Option<[u8; 4]> {
     let sel = <[u8; 4]>::try_from(input.get(0..4)?).ok()?;
     matches!(
@@ -714,13 +774,15 @@ fn check_frame_erc20_silent_false(
     frame: &CallFrame,
 ) -> Option<Erc20SilentFalseReturn> {
     if !frame.committed
+        || frame.output.len() != 32
         || frame.kind.is_read_only()
         || matches!(frame.kind, CallFrameKind::Create | CallFrameKind::Create2)
+        || frame.output.as_ref() != [0u8; 32]
     {
         return None;
     }
     let selector = extract_erc20_bool_selector(frame.input.as_ref())?;
-    (frame.output.as_ref() == [0u8; 32]).then_some(Erc20SilentFalseReturn {
+    Some(Erc20SilentFalseReturn {
         frame_index,
         token: frame.target,
         caller: frame.caller,
@@ -1619,5 +1681,204 @@ mod tests {
         let events = build_spill_parity_events();
         assert_rollback_parity(&events, InstrStop::Stop);
         assert_rollback_parity(&events, InstrStop::Revert);
+    }
+
+    fn reference_detect_verified_safe_failures(
+        committed_logs: &[Log],
+        frames: &[CallFrame],
+        verified_safes: &BTreeSet<Address>,
+        expected_module: Option<Address>,
+    ) -> Vec<SafeModuleFailure> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for failure in HpmInspector::detect_safe_failures_in_logs(committed_logs) {
+            if !verified_safes.contains(&failure.safe_address) {
+                continue;
+            }
+            if expected_module.is_some_and(|exp| failure.module_address != exp) {
+                continue;
+            }
+            if seen.insert((failure.safe_address, failure.module_address)) {
+                out.push(failure);
+            }
+        }
+        for frame in frames {
+            if !frame.committed || !verified_safes.contains(&frame.target) {
+                continue;
+            }
+            if expected_module.is_some_and(|exp| frame.caller != exp) {
+                continue;
+            }
+            let Some(sel) = frame.input.get(0..4) else {
+                continue;
+            };
+            if sel != [0x46, 0x87, 0x21, 0xa7] && sel != [0x52, 0x29, 0x07, 0x3f] {
+                continue;
+            }
+            if frame
+                .output
+                .get(0..32)
+                .is_some_and(|w| w.iter().all(|&b| b == 0))
+                && seen.insert((frame.target, frame.caller))
+            {
+                out.push(SafeModuleFailure {
+                    safe_address: frame.target,
+                    module_address: frame.caller,
+                });
+            }
+        }
+        out
+    }
+
+    fn synthetic_safe_addr(n: u64) -> Address {
+        let mut a = [0u8; 20];
+        a[12..20].copy_from_slice(&n.to_be_bytes());
+        Address::from(a)
+    }
+
+    fn build_safe_prefilter_logs(mod_a: Address, mod_b: Address) -> Vec<Log> {
+        use alloy_primitives::LogData;
+
+        let mut unindexed_data = vec![0u8; 32];
+        unindexed_data
+            .get_mut(12..32)
+            .expect("32-byte ABI word")
+            .copy_from_slice(mod_b.as_slice());
+
+        let mut logs = vec![
+            Log {
+                address: synthetic_safe_addr(1),
+                data: LogData::new_unchecked(vec![B256::repeat_byte(0x11)], Bytes::new()),
+            },
+            Log {
+                address: synthetic_safe_addr(999),
+                data: LogData::new_unchecked(
+                    vec![SAFE_MODULE_FAILURE_TOPIC, mod_a.into_word()],
+                    Bytes::new(),
+                ),
+            },
+            Log {
+                address: synthetic_safe_addr(2),
+                data: LogData::new_unchecked(
+                    vec![SAFE_MODULE_FAILURE_TOPIC],
+                    Bytes::from(unindexed_data),
+                ),
+            },
+            Log {
+                address: synthetic_safe_addr(3),
+                data: LogData::new_unchecked(vec![SAFE_MODULE_FAILURE_TOPIC], Bytes::new()),
+            },
+        ];
+        for i in 1..=12u64 {
+            logs.push(Log {
+                address: synthetic_safe_addr(i),
+                data: LogData::new_unchecked(
+                    vec![SAFE_MODULE_FAILURE_TOPIC, mod_a.into_word()],
+                    Bytes::new(),
+                ),
+            });
+        }
+        logs
+    }
+
+    fn build_safe_prefilter_frames(mod_a: Address, mod_b: Address) -> Vec<CallFrame> {
+        let mut ret_data_false = vec![0u8; 96];
+        if let Some(last) = ret_data_false.last_mut() {
+            *last = 0xAA;
+        }
+        let mut true_word = [0u8; 32];
+        if let Some(last) = true_word.last_mut() {
+            *last = 1;
+        }
+        let make_frame =
+            |target: Address, caller: Address, input: &[u8], output: &[u8], committed: bool| {
+                CallFrame {
+                    depth: 1,
+                    kind: CallFrameKind::Call,
+                    caller,
+                    target,
+                    bytecode_address: target,
+                    codehash: B256::repeat_byte(0x33),
+                    value: U256::ZERO,
+                    gas_limit: 100_000,
+                    gas_used: 5_000,
+                    input: Bytes::copy_from_slice(input),
+                    output: Bytes::copy_from_slice(output),
+                    succeeded: committed,
+                    committed,
+                }
+            };
+        let mut frames = vec![
+            make_frame(
+                synthetic_safe_addr(1),
+                mod_a,
+                &[0x46, 0x87, 0x21, 0xa7],
+                &[0u8; 32],
+                true,
+            ),
+            make_frame(
+                synthetic_safe_addr(13),
+                mod_a,
+                &[0x46, 0x87, 0x21, 0xa7],
+                &[0u8; 32],
+                false,
+            ),
+            make_frame(
+                synthetic_safe_addr(14),
+                mod_a,
+                &[0x46, 0x87, 0x21, 0xa7],
+                &[0u8; 31],
+                true,
+            ),
+            make_frame(
+                synthetic_safe_addr(15),
+                mod_a,
+                &[0x46, 0x87, 0x21, 0xa7],
+                &true_word,
+                true,
+            ),
+            make_frame(
+                synthetic_safe_addr(16),
+                mod_b,
+                &[0x52, 0x29, 0x07, 0x3f],
+                &ret_data_false,
+                true,
+            ),
+        ];
+        for i in 10..=20u64 {
+            frames.push(make_frame(
+                synthetic_safe_addr(i),
+                mod_b,
+                &[0x46, 0x87, 0x21, 0xa7],
+                &[0u8; 32],
+                true,
+            ));
+        }
+        frames
+    }
+
+    #[test]
+    fn detect_verified_safe_failures_prefilter_matches_reference_oracle_across_edge_cases() {
+        let safes: BTreeSet<Address> = (1..=20u64).map(synthetic_safe_addr).collect();
+        let mod_a = synthetic_safe_addr(900);
+        let mod_b = synthetic_safe_addr(901);
+        let logs = build_safe_prefilter_logs(mod_a, mod_b);
+        let frames = build_safe_prefilter_frames(mod_a, mod_b);
+
+        let empty_safes = BTreeSet::new();
+        assert_eq!(
+            HpmInspector::detect_verified_safe_failures(&logs, &frames, &empty_safes, None),
+            Vec::new()
+        );
+        let unmatched_mod = Address::repeat_byte(0xEE);
+        for exp_mod in [None, Some(mod_a), Some(mod_b), Some(unmatched_mod)] {
+            let actual =
+                HpmInspector::detect_verified_safe_failures(&logs, &frames, &safes, exp_mod);
+            let expected = reference_detect_verified_safe_failures(&logs, &frames, &safes, exp_mod);
+            assert_eq!(
+                actual, expected,
+                "detect_verified_safe_failures mismatch for expected_module={exp_mod:?}"
+            );
+        }
     }
 }

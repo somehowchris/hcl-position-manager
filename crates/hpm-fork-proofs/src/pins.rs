@@ -24,17 +24,22 @@
 //! from them. The workflow keys its RPC cache by this file's hash, so a new or changed pin starts
 //! from a cold cache.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions, Permissions};
+use std::future::{Future, poll_fn};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Output, Stdio};
+use std::task::Poll;
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, b256, keccak256};
+use hpm_rpc::SnapshotHeader;
 use sha2::{Digest, Sha256};
 
 use crate::error::ForkProofError;
@@ -259,9 +264,27 @@ impl PinnedContract {
     /// [`ForkProofError::Rpc`] when the head or the code cannot be read.
     pub async fn check_live(&self, harness: &EphemeralAnvilHarness) -> Result<(), ForkProofError> {
         let head = harness.latest_header().await?;
+        self.check_live_at(harness, &head).await
+    }
+
+    /// Reads the contract's code pinned to `head` (strictly live via `get_code_pinned_uncached`)
+    /// and checks that it hashes to [`Self::codehash`].
+    ///
+    /// Callers checking several pins before a write should fetch one [`SnapshotHeader`] and reuse
+    /// it across the wave with [`Self::check_live_at`] or [`Self::check_all_live_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] when the code differs from the pin, and
+    /// [`ForkProofError::Rpc`] when the code cannot be read.
+    pub async fn check_live_at(
+        &self,
+        harness: &EphemeralAnvilHarness,
+        head: &SnapshotHeader,
+    ) -> Result<(), ForkProofError> {
         let code = harness
             .erpc()
-            .get_code_pinned_uncached(&head, self.address)
+            .get_code_pinned_uncached(head, self.address)
             .await?;
         let found = keccak256(code.as_ref());
         if found == self.codehash {
@@ -275,6 +298,176 @@ impl PinnedContract {
             })
         }
     }
+
+    /// Verifies every pin in `pins` live against a single [`SnapshotHeader`] read from `harness`.
+    ///
+    /// Identical `(address, codehash)` pairs are verified once per immutable `head.block_hash`;
+    /// conflicting codehashes for the same address are never deduplicated and are checked live in
+    /// input order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] on the first pin whose live code differs from
+    /// its pinned codehash, and [`ForkProofError::Rpc`] when the head or any code cannot be read.
+    pub async fn check_all_live(
+        pins: &[&Self],
+        harness: &EphemeralAnvilHarness,
+    ) -> Result<(), ForkProofError> {
+        if pins.is_empty() {
+            return Ok(());
+        }
+        let head = harness.latest_header().await?;
+        Self::check_all_live_at(pins, harness, &head).await
+    }
+
+    /// Verifies every pin in `pins` live at the already-fetched `head` over the warm keep-alive
+    /// RPC connection, deduplicating identical `(address, codehash)` checks at `head.block_hash`
+    /// and dispatching unique checks concurrently in bounded waves.
+    ///
+    /// Every unique `(address, codehash)` entry executes a live uncached `eth_getCode` pinned to
+    /// `head`; conflicting codehashes for the same address are always checked independently, and
+    /// errors are always reported for the earliest failing pin in input order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForkProofError::AssertionFailed`] on the first pin whose live code differs from
+    /// its pinned codehash, and [`ForkProofError::Rpc`] when any code cannot be read.
+    pub async fn check_all_live_at(
+        pins: &[&Self],
+        harness: &EphemeralAnvilHarness,
+        head: &SnapshotHeader,
+    ) -> Result<(), ForkProofError> {
+        if pins.is_empty() {
+            return Ok(());
+        }
+        if let &[single] = pins {
+            return single.check_live_at(harness, head).await;
+        }
+        let unique = deduplicate_pins_in_order(pins);
+        if let &[single] = unique.as_slice() {
+            return single.check_live_at(harness, head).await;
+        }
+        try_join_ordered_bounded(
+            MAX_CONCURRENT_LIVE_PIN_CHECKS,
+            unique
+                .into_iter()
+                .map(|pin| pin.check_live_at(harness, head)),
+        )
+        .await
+    }
+}
+
+/// Bounded concurrency cap for [`PinnedContract::check_all_live_at`] live `eth_getCode` waves.
+const MAX_CONCURRENT_LIVE_PIN_CHECKS: usize = 16;
+
+/// Deduplicates `(address, codehash)` pairs in strict first-occurrence input order.
+/// Small waves (`<= 32` pins) scan the retained prefix without allocating a `HashSet`.
+fn deduplicate_pins_in_order<'a>(pins: &[&'a PinnedContract]) -> Vec<&'a PinnedContract> {
+    let mut unique: Vec<&'a PinnedContract> = Vec::with_capacity(pins.len());
+    if pins.len() <= 32 {
+        for &pin in pins {
+            if !unique
+                .iter()
+                .any(|seen| seen.address == pin.address && seen.codehash == pin.codehash)
+            {
+                unique.push(pin);
+            }
+        }
+        return unique;
+    }
+
+    let mut seen: HashSet<(Address, B256)> = HashSet::with_capacity(pins.len());
+    for &pin in pins {
+        if seen.insert((pin.address, pin.codehash)) {
+            unique.push(pin);
+        }
+    }
+    unique
+}
+
+/// Polls up to `max_concurrency` fallible futures concurrently while preserving strict sequential
+/// first-index error semantics: if index `k` fails, no future `> k` is launched, any active future
+/// `> k` is dropped immediately, and the error from the smallest failing index `<= k` is returned
+/// as soon as all indices `< k` have completed.
+async fn try_join_ordered_bounded<F, E>(
+    max_concurrency: usize,
+    futures: impl IntoIterator<Item = F>,
+) -> Result<(), E>
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let limit = max_concurrency.max(1);
+    let mut queued = futures.into_iter().enumerate();
+    let (lower_hint, _) = queued.size_hint();
+    let mut active: Vec<(usize, Pin<Box<F>>)> = Vec::with_capacity(limit.min(lower_hint.max(1)));
+    let mut first_err: Option<(usize, E)> = None;
+
+    while active.len() < limit {
+        let Some((idx, fut)) = queued.next() else {
+            break;
+        };
+        active.push((idx, Box::pin(fut)));
+    }
+
+    poll_fn(|cx| {
+        let mut cursor = 0usize;
+        while cursor < active.len() {
+            let poll_res = match active.get_mut(cursor) {
+                Some((_, fut)) => fut.as_mut().poll(cx),
+                None => break,
+            };
+            match poll_res {
+                Poll::Pending => {
+                    cursor = cursor.saturating_add(1);
+                }
+                Poll::Ready(Ok(())) => {
+                    let _ = active.swap_remove(cursor);
+                    if first_err.is_none()
+                        && let Some((next_idx, next_fut)) = queued.next()
+                    {
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+                Poll::Ready(Err(err)) => {
+                    let (idx, _) = active.swap_remove(cursor);
+                    let replace = first_err
+                        .as_ref()
+                        .is_none_or(|(best_idx, _)| idx < *best_idx);
+                    if replace {
+                        first_err = Some((idx, err));
+                    }
+                    if let Some((best_idx, _)) = first_err.as_ref() {
+                        let cutoff = *best_idx;
+                        // Drop any in-flight futures strictly after `cutoff` immediately; only
+                        // earlier indices can supersede `first_err`. Retain preserves relative
+                        // order so unpolled entries at `>= cursor` are never swapped behind
+                        // `cursor`.
+                        let mut removed_before_cursor = 0usize;
+                        let mut pos = 0usize;
+                        active.retain(|(aid, _)| {
+                            let keep = *aid <= cutoff;
+                            if !keep && pos < cursor {
+                                removed_before_cursor = removed_before_cursor.saturating_add(1);
+                            }
+                            pos = pos.saturating_add(1);
+                            keep
+                        });
+                        cursor = cursor.saturating_sub(removed_before_cursor);
+                    }
+                }
+            }
+        }
+
+        if active.is_empty() {
+            match first_err.take() {
+                Some((_, err)) => Poll::Ready(Err(err)),
+                None => Poll::Ready(Ok(())),
+            }
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 /// The Base contracts the fact proofs and their funding legs call, with their codehashes at
@@ -3042,6 +3235,410 @@ mod tests {
                 !ran(build.path()),
                 "spawn never ran a build that is not the pin"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_all_live_dedups_identical_pins_and_rejects_conflicting_codehashes() {
+        let harness = EphemeralAnvilHarness::spawn(AnvilLaunchConfig::local_base())
+            .await
+            .unwrap();
+        let suite = harness
+            .deploy_proof_suite(&crate::harness::workspace_root_dir())
+            .await
+            .unwrap();
+
+        let p_guard = PinnedContract::new("guard", suite.guard, suite.guard_codehash);
+        let p_guard_alias = PinnedContract::new("guard-alias", suite.guard, suite.guard_codehash);
+        let p_mc3 = PinnedContract::new("multicall3", suite.multicall3, suite.multicall3_codehash);
+        let p_weth = PinnedContract::new("weth", suite.weth, suite.weth_codehash);
+        let p_vault = PinnedContract::new("vault", suite.vault, suite.vault_codehash);
+        let p_conflict = PinnedContract::new("guard-wrong", suite.guard, B256::repeat_byte(0xAA));
+
+        let head = harness.latest_header().await.unwrap();
+
+        // Empty slice succeeds with zero RPCs.
+        PinnedContract::check_all_live(&[], &harness).await.unwrap();
+        PinnedContract::check_all_live_at(&[], &harness, &head)
+            .await
+            .unwrap();
+
+        // Unique pins and duplicate (address, codehash) entries succeed in both small-slice
+        // (<= 32) and HashSet (> 32) paths.
+        let wave4 = [&p_guard, &p_mc3, &p_weth, &p_vault];
+        PinnedContract::check_all_live(&wave4, &harness)
+            .await
+            .unwrap();
+        PinnedContract::check_all_live_at(&[&p_guard, &p_guard_alias, &p_mc3], &harness, &head)
+            .await
+            .unwrap();
+
+        let mut large_ok: Vec<&PinnedContract> = Vec::with_capacity(40);
+        for _ in 0..10 {
+            large_ok.extend_from_slice(&wave4);
+        }
+        PinnedContract::check_all_live_at(&large_ok, &harness, &head)
+            .await
+            .unwrap();
+
+        // Conflicting codehash for the same address MUST NOT be deduplicated away, in either
+        // order and on both small-slice (<= 32) and HashSet (> 32) paths.
+        let expected_err = p_conflict.check_live_at(&harness, &head).await.unwrap_err();
+        let small_conflict_after =
+            PinnedContract::check_all_live_at(&[&p_guard, &p_conflict], &harness, &head)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            small_conflict_after.to_string(),
+            expected_err.to_string(),
+            "conflicting codehash after a valid pin must fail with exact live mismatch"
+        );
+
+        let small_conflict_before =
+            PinnedContract::check_all_live_at(&[&p_conflict, &p_guard], &harness, &head)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            small_conflict_before.to_string(),
+            expected_err.to_string(),
+            "conflicting codehash before a valid pin must fail immediately"
+        );
+
+        let mut large_conflict = large_ok;
+        large_conflict.push(&p_conflict);
+        let large_conflict_err =
+            PinnedContract::check_all_live_at(&large_conflict, &harness, &head)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            large_conflict_err.to_string(),
+            expected_err.to_string(),
+            "conflicting codehash in >32 wave must fail with exact live mismatch"
+        );
+
+        harness.finish().await.unwrap();
+    }
+
+    #[test]
+    fn deduplicate_pins_in_order_preserves_order_and_conflicting_codehashes() {
+        let a1 = PinnedContract::new("A1", Address::repeat_byte(0x11), B256::repeat_byte(0xaa));
+        let a1_dup = PinnedContract::new(
+            "A1-dup",
+            Address::repeat_byte(0x11),
+            B256::repeat_byte(0xaa),
+        );
+        let a1_conflict = PinnedContract::new(
+            "A1-conflict",
+            Address::repeat_byte(0x11),
+            B256::repeat_byte(0xbb),
+        );
+        let b = PinnedContract::new("B", Address::repeat_byte(0x22), B256::repeat_byte(0xcc));
+
+        let small: Vec<&str> = deduplicate_pins_in_order(&[&a1, &a1_dup, &b, &a1_conflict, &b])
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(small, ["A1", "B", "A1-conflict"]);
+
+        let mut large_in: Vec<&PinnedContract> = Vec::with_capacity(40);
+        for _ in 0..12 {
+            large_in.push(&a1);
+            large_in.push(&b);
+            large_in.push(&a1_dup);
+        }
+        large_in.push(&a1_conflict);
+        let large: Vec<&str> = deduplicate_pins_in_order(&large_in)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(large, ["A1", "B", "A1-conflict"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn try_join_ordered_bounded_enforces_concurrency_cap_and_first_index_error_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Concurrency cap respected while achieving high parallelism on a 32-item wave.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let futs = (0..32usize).map(|_| {
+            let in_flight = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak);
+            let completed = Arc::clone(&completed);
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+                completed.fetch_add(1, Ordering::AcqRel);
+                Ok::<(), usize>(())
+            }
+        });
+        try_join_ordered_bounded(MAX_CONCURRENT_LIVE_PIN_CHECKS, futs)
+            .await
+            .unwrap();
+        assert_eq!(completed.load(Ordering::Acquire), 32);
+        let observed_peak = peak.load(Ordering::Acquire);
+        assert!(
+            (8..=MAX_CONCURRENT_LIVE_PIN_CHECKS).contains(&observed_peak),
+            "expected bounded concurrent wave in 8..={MAX_CONCURRENT_LIVE_PIN_CHECKS}, got {observed_peak}"
+        );
+
+        // 2. Later index failing earlier in wall-clock time MUST NOT shadow an earlier failing index.
+        let err_futs = (0..12usize).map(|idx| async move {
+            match idx {
+                2 => {
+                    tokio::time::sleep(Duration::from_millis(18)).await;
+                    Err(2usize)
+                }
+                5 => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    Err(5usize)
+                }
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                    Ok(())
+                }
+            }
+        });
+        let err = try_join_ordered_bounded(MAX_CONCURRENT_LIVE_PIN_CHECKS, err_futs)
+            .await
+            .unwrap_err();
+        assert_eq!(err, 2, "must report earliest failing pin in input order");
+
+        // 3. Index 0 failing fast cancels remaining active items without polling queued tail.
+        let launched = Arc::new(AtomicUsize::new(0));
+        let fast_fail_futs = (0..32usize).map(|idx| {
+            let launched = Arc::clone(&launched);
+            async move {
+                launched.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    Err(0usize)
+                } else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(())
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        let err0 = try_join_ordered_bounded(MAX_CONCURRENT_LIVE_PIN_CHECKS, fast_fail_futs)
+            .await
+            .unwrap_err();
+        assert_eq!(err0, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "index-0 failure must short-circuit without waiting for later tasks"
+        );
+        assert!(
+            launched.load(Ordering::Acquire) <= MAX_CONCURRENT_LIVE_PIN_CHECKS,
+            "queued tail must not launch after index-0 failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_join_ordered_bounded_seven_pin_pruning_repro_resolves_immediately() {
+        use std::task::{Context, Waker};
+
+        #[derive(Clone, Copy)]
+        enum Outcome {
+            ReadyOk,
+            ReadyErr(usize),
+            ForeverPending,
+        }
+
+        struct ScriptedFuture {
+            outcome: Outcome,
+        }
+
+        impl Future for ScriptedFuture {
+            type Output = Result<(), usize>;
+
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                match self.outcome {
+                    Outcome::ReadyOk => Poll::Ready(Ok(())),
+                    Outcome::ReadyErr(idx) => Poll::Ready(Err(idx)),
+                    Outcome::ForeverPending => Poll::Pending,
+                }
+            }
+        }
+
+        // Exact 7-pin repro: indices 0..=3 ready Ok, index 4 ready Err(4), indices 5..=6 always
+        // Pending (no wake source). Must resolve to Err(4) on the very first poll with zero hang.
+        let make_wave = || {
+            [
+                Outcome::ReadyOk,
+                Outcome::ReadyOk,
+                Outcome::ReadyOk,
+                Outcome::ReadyOk,
+                Outcome::ReadyErr(4),
+                Outcome::ForeverPending,
+                Outcome::ForeverPending,
+            ]
+            .into_iter()
+            .map(|outcome| ScriptedFuture { outcome })
+        };
+
+        let mut single_poll_fut = Box::pin(try_join_ordered_bounded(
+            MAX_CONCURRENT_LIVE_PIN_CHECKS,
+            make_wave(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            single_poll_fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(4)),
+            "7-pin cancellation wave must poll moved survivors and resolve Err(4) in one poll"
+        );
+
+        let timed = tokio::time::timeout(
+            Duration::from_secs(1),
+            try_join_ordered_bounded(MAX_CONCURRENT_LIVE_PIN_CHECKS, make_wave()),
+        )
+        .await
+        .expect("7-pin cancellation wave must not hang");
+        assert_eq!(timed, Err(4));
+    }
+
+    #[derive(Clone, Copy)]
+    enum JoinTestScript {
+        OkAt(u8),
+        ErrAt(u8),
+        ForeverPending,
+    }
+
+    struct SteppedJoinFuture {
+        idx: usize,
+        script: JoinTestScript,
+        step: std::rc::Rc<std::cell::Cell<u8>>,
+        active_now: std::rc::Rc<std::cell::Cell<usize>>,
+        peak_active: std::rc::Rc<std::cell::Cell<usize>>,
+        started: bool,
+    }
+
+    impl Drop for SteppedJoinFuture {
+        fn drop(&mut self) {
+            if self.started {
+                self.active_now.set(self.active_now.get().saturating_sub(1));
+            }
+        }
+    }
+
+    impl Future for SteppedJoinFuture {
+        type Output = Result<(), usize>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+            if !self.started {
+                self.started = true;
+                let now = self.active_now.get().saturating_add(1);
+                self.active_now.set(now);
+                if now > self.peak_active.get() {
+                    self.peak_active.set(now);
+                }
+            }
+            let cur = self.step.get();
+            match self.script {
+                JoinTestScript::OkAt(ready) if cur >= ready => Poll::Ready(Ok(())),
+                JoinTestScript::ErrAt(ready) if cur >= ready => Poll::Ready(Err(self.idx)),
+                JoinTestScript::OkAt(_)
+                | JoinTestScript::ErrAt(_)
+                | JoinTestScript::ForeverPending => Poll::Pending,
+            }
+        }
+    }
+
+    #[test]
+    fn try_join_ordered_bounded_randomized_permutations_preserve_order_and_never_stall() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::task::{Context, Waker};
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut cx = Context::from_waker(Waker::noop());
+        for case in 0..400usize {
+            let len = usize::try_from(next_u64() % 20).unwrap().saturating_add(1);
+            let concurrency = usize::try_from(next_u64() % 16).unwrap().saturating_add(1);
+            let mut scripts = Vec::with_capacity(len);
+            let mut earliest_err: Option<usize> = None;
+
+            for idx in 0..len {
+                let roll = next_u64() % 100;
+                let ready_step = u8::try_from(next_u64() % 4).unwrap();
+                let script = if earliest_err.is_some() && roll < 35 {
+                    JoinTestScript::ForeverPending
+                } else if roll < 65 {
+                    JoinTestScript::OkAt(ready_step)
+                } else {
+                    if earliest_err.is_none() {
+                        earliest_err = Some(idx);
+                    }
+                    JoinTestScript::ErrAt(ready_step)
+                };
+                scripts.push(script);
+            }
+
+            let expected: Result<(), usize> = earliest_err.map_or(Ok(()), Err);
+            let prefix_len = earliest_err.map_or(scripts.len(), |idx| idx.saturating_add(1));
+            let required_step = scripts
+                .iter()
+                .take(prefix_len)
+                .filter_map(|s| match *s {
+                    JoinTestScript::OkAt(r) | JoinTestScript::ErrAt(r) => Some(r),
+                    JoinTestScript::ForeverPending => None,
+                })
+                .max()
+                .unwrap_or(0);
+
+            let step = Rc::new(Cell::new(0u8));
+            let active_now = Rc::new(Cell::new(0usize));
+            let peak_active = Rc::new(Cell::new(0usize));
+            let futs = scripts
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(idx, script)| SteppedJoinFuture {
+                    idx,
+                    script,
+                    step: Rc::clone(&step),
+                    active_now: Rc::clone(&active_now),
+                    peak_active: Rc::clone(&peak_active),
+                    started: false,
+                });
+
+            let mut join_fut = Box::pin(try_join_ordered_bounded(concurrency, futs));
+            let mut result = None;
+            for cur_step in 0..=4u8 {
+                step.set(cur_step);
+                if let Poll::Ready(res) = join_fut.as_mut().poll(&mut cx) {
+                    result = Some((cur_step, res));
+                    break;
+                }
+                assert!(
+                    cur_step < required_step,
+                    "case {case} (len={len}, concurrency={concurrency}): stalled at step {cur_step} >= required_step {required_step}"
+                );
+            }
+
+            assert_eq!(
+                result,
+                Some((required_step, expected)),
+                "case {case} (len={len}, concurrency={concurrency}) resolved unexpectedly"
+            );
+            assert!(
+                peak_active.get() <= concurrency,
+                "case {case}: peak concurrency {} exceeded limit {concurrency}",
+                peak_active.get()
+            );
+            drop(join_fut);
+            assert_eq!(active_now.get(), 0, "case {case}: leaked active futures");
         }
     }
 }

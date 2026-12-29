@@ -10,7 +10,14 @@ import React, {
 } from "react";
 import type { ColorScheme, ContrastMode, CvdMode, DensityMode } from "@/styles/tokens";
 import type { AppLocale } from "@/lib/format/amount";
-import { translate, type MessageKey } from "@/lib/i18n/messages";
+import {
+  getLoadedDeChCatalog,
+  loadDeChCatalog,
+  registerDeChCatalog,
+  translate,
+  type MessageCatalog,
+  type MessageKey,
+} from "@/lib/i18n/messages";
 
 export interface PreferenceState {
   readonly scheme: ColorScheme;
@@ -51,26 +58,50 @@ function htmlLangFor(locale: AppLocale): string {
 
 export interface PreferencesProviderProps {
   readonly initial: PreferenceState;
+  readonly initialDeChMessages?: MessageCatalog;
   readonly children: React.ReactNode;
 }
 
-export function PreferencesProvider({ initial, children }: PreferencesProviderProps) {
+export function PreferencesProvider({
+  initial,
+  initialDeChMessages,
+  children,
+}: PreferencesProviderProps) {
   const [scheme, setSchemeState] = useState<ColorScheme>(initial.scheme);
   const [cvd, setCvdState] = useState<CvdMode>(initial.cvd);
   const [contrast, setContrastState] = useState<ContrastMode>(initial.contrast);
   const [density, setDensityState] = useState<DensityMode>(initial.density);
   const [locale, setLocaleState] = useState<AppLocale>(initial.locale);
+  const [deChMessages, setDeChMessages] = useState<MessageCatalog | null>(() => {
+    if (initialDeChMessages) {
+      registerDeChCatalog(initialDeChMessages);
+      return initialDeChMessages;
+    }
+    return getLoadedDeChCatalog();
+  });
   const [lastChange, setLastChange] = useState<(ChangeMeta & { readonly field: string }) | null>(
     null,
   );
 
-  // Sync DOM attributes cleanly whenever preference state updates
+  // Dynamically load the Swiss-German catalog ONLY when `de-CH` is active and not yet hydrated.
+  useEffect(() => {
+    if (locale !== "de-CH" || deChMessages !== null) return;
+    let active = true;
+    void loadDeChCatalog().then((catalog) => {
+      if (active) setDeChMessages(catalog);
+    });
+    return () => {
+      active = false;
+    };
+  }, [locale, deChMessages]);
+
   useEffect(() => {
     const root = document.documentElement;
-    root.dataset.scheme = scheme;
-    root.dataset.cvd = cvd;
-    root.dataset.contrast = contrast;
-    root.dataset.density = density;
+    // Rewriting unchanged palette attributes makes Fleet redraw its canvas on locale changes.
+    if (root.dataset.scheme !== scheme) root.dataset.scheme = scheme;
+    if (root.dataset.cvd !== cvd) root.dataset.cvd = cvd;
+    if (root.dataset.contrast !== contrast) root.dataset.contrast = contrast;
+    if (root.dataset.density !== density) root.dataset.density = density;
     root.lang = htmlLangFor(locale);
   }, [scheme, cvd, contrast, density, locale]);
 
@@ -118,7 +149,10 @@ export function PreferencesProvider({ initial, children }: PreferencesProviderPr
     if (meta) setLastChange({ ...meta, field: "locale" });
   }, []);
 
-  const t = useCallback((key: MessageKey) => translate(locale, key), [locale]);
+  const t = useCallback(
+    (key: MessageKey) => translate(locale, key, deChMessages),
+    [locale, deChMessages],
+  );
 
   const value = useMemo<PreferencesContextValue>(
     () => ({

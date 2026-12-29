@@ -1270,7 +1270,8 @@ fn manifest_loader_rejects_sha256_tampering_and_dependency_cycles() {
     let proto_dir = base.join("protocols");
     fs::create_dir_all(&proto_dir).unwrap();
 
-    // 1. Tampered SHA-256 on disk MUST fail with `ProtocolModuleHashMismatch`.
+    // 1. Tampered SHA-256 on disk MUST fail with `ProtocolModuleHashMismatch` on first access,
+    // eager verified load, AND be omitted fail-closed from `build_compile_options`.
     fs::write(proto_dir.join("a.hcl"), "# a\n").unwrap();
     fs::write(
         proto_dir.join("manifest.toml"),
@@ -1289,13 +1290,28 @@ protocols = []
 "#,
     )
     .unwrap();
+    let lazy_tampered = ProtocolModuleRegistry::load_from_workspace(&base).unwrap();
     assert!(matches!(
-        ProtocolModuleRegistry::load_from_workspace(&base),
+        lazy_tampered.try_module_source("protocols/a.hcl"),
+        Err(ProtocolError::ProtocolModuleHashMismatch { .. })
+    ));
+    assert!(lazy_tampered.module_source("protocols/a.hcl").is_none());
+    assert!(
+        !lazy_tampered
+            .build_compile_options(CompileMode::Check)
+            .shared_virtual_modules
+            .unwrap()
+            .contains_key("protocols/a.hcl"),
+        "tampered module must be omitted fail-closed from shared_virtual_modules"
+    );
+    assert!(matches!(
+        ProtocolModuleRegistry::load_from_workspace_verified(&base),
         Err(ProtocolError::ProtocolModuleHashMismatch { .. })
     ));
 
     // 2. AST `module { source = "..." }` import edge mismatch vs `manifest.toml` `depends_on`
-    // MUST fail closed with `ProtocolManifestParse` (`R2-M8`).
+    // MUST fail closed with `ProtocolManifestParse` (`R2-M8`) on first access, compile options,
+    // and eager verified load.
     let mut temp_reg = ProtocolModuleRegistry::load_from_workspace(&workspace_root()).unwrap();
     let sha_empty_first = temp_reg
         .register_custom_module("tmp/empty_a.hcl", "# a\n")
@@ -1339,13 +1355,26 @@ protocols = []
         ),
     )
     .unwrap();
+    let lazy_edge_mismatch = ProtocolModuleRegistry::load_from_workspace(&base).unwrap();
     assert!(matches!(
-        ProtocolModuleRegistry::load_from_workspace(&base),
+        lazy_edge_mismatch.try_module_source("protocols/a.hcl"),
+        Err(ProtocolError::ProtocolManifestParse { .. })
+    ));
+    assert!(
+        !lazy_edge_mismatch
+            .build_compile_options(CompileMode::Check)
+            .shared_virtual_modules
+            .unwrap()
+            .contains_key("protocols/a.hcl"),
+        "import-edge mismatched module must be omitted fail-closed from shared_virtual_modules"
+    );
+    assert!(matches!(
+        ProtocolModuleRegistry::load_from_workspace_verified(&base),
         Err(ProtocolError::ProtocolManifestParse { .. })
     ));
 
     // 3. Valid SHA-256s AND matching AST import edges forming a 2-node dependency cycle (a <-> b)
-    // MUST fail with `ProtocolModuleCycle`.
+    // MUST fail eagerly with `ProtocolModuleCycle`.
     let a_cycle_src = r#"
 module "b" {
   source = "protocols/b.hcl"
@@ -1407,8 +1436,8 @@ protocols = []
 
     // 4. Component-by-component parent-directory symlink confinement (`R2-M8`):
     // a symlinked intermediate directory `protocols/linked_dir -> outside_dir` MUST be rejected
-    // by BOTH `ProtocolModuleRegistry::load_from_workspace` AND `hpm_hcl::compile_str` (for both
-    // `module.source` and `contract.abi_file`), even when the leaf file itself is a regular file!
+    // by BOTH `ProtocolModuleRegistry` (on first access & verified load) AND `hpm_hcl::compile_str`
+    // (for both `module.source` and `contract.abi_file`), even when the leaf file itself is a regular file!
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -1446,8 +1475,21 @@ protocols = []
             ),
         )
         .unwrap();
+        let lazy_symlink = ProtocolModuleRegistry::load_from_workspace(&base).unwrap();
         assert!(matches!(
-            ProtocolModuleRegistry::load_from_workspace(&base),
+            lazy_symlink.try_module_source("protocols/linked_dir/evil.hcl"),
+            Err(ProtocolError::ProtocolModuleIo { .. })
+        ));
+        assert!(
+            !lazy_symlink
+                .build_compile_options(CompileMode::Check)
+                .shared_virtual_modules
+                .unwrap()
+                .contains_key("protocols/linked_dir/evil.hcl"),
+            "symlink-escaped module must be omitted fail-closed from shared_virtual_modules"
+        );
+        assert!(matches!(
+            ProtocolModuleRegistry::load_from_workspace_verified(&base),
             Err(ProtocolError::ProtocolModuleIo { .. })
         ));
 
@@ -2551,4 +2593,155 @@ deposit "enter_ok" {{
         "matching explicit action protocol + chain must compile cleanly: {:#?}",
         ok_out.diagnostics.diagnostics
     );
+}
+
+fn setup_lazy_tamper_workspace() -> Result<(PathBuf, String, String), std::io::Error> {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = workspace_root();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = std::env::temp_dir().join(format!("hpm_lazy_tamper_e2e_{nonce}"));
+
+    let tmp_contracts = tmp.join("contracts");
+    let src_contracts = root.join("contracts");
+    fs::create_dir_all(tmp_contracts.join("abis/standards"))?;
+    fs::create_dir_all(tmp_contracts.join("abis/weth"))?;
+    fs::copy(
+        src_contracts.join("manifest.json"),
+        tmp_contracts.join("manifest.json"),
+    )?;
+    let erc20_raw = fs::read_to_string(src_contracts.join("abis/standards/ERC20.json"))?;
+    // Tamper 1 byte inside ERC20.json (valid JSON whitespace still breaks SHA-256 pin).
+    fs::write(
+        tmp_contracts.join("abis/standards/ERC20.json"),
+        format!("{erc20_raw} "),
+    )?;
+    fs::copy(
+        src_contracts.join("abis/weth/WETH9.json"),
+        tmp_contracts.join("abis/weth/WETH9.json"),
+    )?;
+
+    fs::create_dir_all(tmp.join("protocols"))?;
+    let ok_mod_src = "# intact module\n";
+    let ok_sha = hpm_protocols::hcl_modules::sha256_hex(ok_mod_src.as_bytes());
+    let tampered_orig_src = "# tampered module\n";
+    let tampered_sha = hpm_protocols::hcl_modules::sha256_hex(tampered_orig_src.as_bytes());
+    fs::write(tmp.join("protocols/ok.hcl"), ok_mod_src)?;
+    fs::write(
+        tmp.join("protocols/tampered.hcl"),
+        "# attacker modified bytes\n",
+    )?;
+    fs::write(
+        tmp.join("protocols/manifest.toml"),
+        format!(
+            r#"schema_version = "1.0.0"
+hash_algorithm = "sha256"
+
+[[modules]]
+id = "mod_ok"
+kind = "protocol"
+path = "protocols/ok.hcl"
+version = "1.0.0"
+sha256 = "{ok_sha}"
+depends_on = []
+protocols = []
+
+[[modules]]
+id = "mod_tampered"
+kind = "protocol"
+path = "protocols/tampered.hcl"
+version = "1.0.0"
+sha256 = "{tampered_sha}"
+depends_on = []
+protocols = []
+"#
+        ),
+    )?;
+
+    Ok((tmp, ok_sha, tampered_sha))
+}
+
+#[test]
+fn lazy_boot_hard_fails_before_execution_on_tampered_referenced_abi_or_module() {
+    let (tmp, ok_sha, tampered_sha) = setup_lazy_tamper_workspace().unwrap();
+    let lazy_contracts = ContractRegistry::load_from_dir(&tmp.join("contracts")).unwrap();
+    let lazy_protocols = ProtocolModuleRegistry::load_from_workspace(&tmp).unwrap();
+
+    // A. Tampered referenced ABI (`abis/standards/ERC20.json`) hard-fails with E3001.
+    let erc20_contract = lazy_contracts
+        .iter_contracts()
+        .find(|c| c.abi_path == "abis/standards/ERC20.json")
+        .expect("manifest must contain a contract using abis/standards/ERC20.json");
+    let erc20_chain = Chain::from_chain_id(erc20_contract.chain_id.0).unwrap();
+    let strat_ref_tampered_abi = format!(
+        "workspace \"tampered_abi_ref\" {{\n  schema_version = \"1.0.0\"\n  default_backend = \"weiroll\"\n}}\ncontract \"erc20_target\" {{\n  chain = \"{}\"\n  address = \"{}\"\n  registry_ref = \"{}\"\n}}\n",
+        erc20_chain.slug(),
+        erc20_contract.address.to_checksum(None),
+        erc20_contract.id.as_str(),
+    );
+    let abi_outcome = lazy_protocols.compile_strategy_hcl(
+        "strategies/tampered_abi_ref.hcl",
+        &strat_ref_tampered_abi,
+        &lazy_contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        abi_outcome.diagnostics.has_errors()
+            && abi_outcome
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E3001),
+        "tampered referenced ABI must hard-fail compilation with E3001: {:#?}",
+        abi_outcome.diagnostics.diagnostics
+    );
+
+    // B. Tampered referenced HCL module hard-fails compilation with E8001.
+    let strat_ref_tampered_mod = format!(
+        "workspace \"tampered_mod_ref\" {{\n  schema_version = \"1.0.0\"\n  default_backend = \"weiroll\"\n}}\nmodule \"evil\" {{\n  source = \"protocols/tampered.hcl\"\n  sha256 = \"sha256:{tampered_sha}\"\n}}\n"
+    );
+    let mod_outcome = lazy_protocols.compile_strategy_hcl(
+        "strategies/tampered_mod_ref.hcl",
+        &strat_ref_tampered_mod,
+        &lazy_contracts,
+        CompileMode::Plan,
+    );
+    assert!(
+        mod_outcome.diagnostics.has_errors()
+            && mod_outcome
+                .diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::E8001),
+        "tampered referenced HCL module must hard-fail compilation with E8001: {:#?}",
+        mod_outcome.diagnostics.diagnostics
+    );
+    assert!(matches!(
+        lazy_protocols.try_module_source("protocols/tampered.hcl"),
+        Err(ProtocolError::ProtocolModuleHashMismatch { .. })
+    ));
+
+    // C. Strategy referencing only intact ABI & module compiles cleanly while eager gates fail.
+    let strat_clean_only = format!(
+        "workspace \"clean_only\" {{\n  schema_version = \"1.0.0\"\n  default_backend = \"weiroll\"\n}}\nmodule \"ok\" {{\n  source = \"protocols/ok.hcl\"\n  sha256 = \"sha256:{ok_sha}\"\n}}\ncontract \"weth\" {{\n  chain = \"base\"\n  address = \"0x4200000000000000000000000000000000000006\"\n  registry_ref = \"weth_base\"\n}}\n"
+    );
+    let clean_outcome = lazy_protocols.compile_strategy_hcl(
+        "strategies/clean_only.hcl",
+        &strat_clean_only,
+        &lazy_contracts,
+        CompileMode::Check,
+    );
+    assert!(
+        !clean_outcome.diagnostics.has_errors(),
+        "intact strategy should compile cleanly: {:#?}",
+        clean_outcome.diagnostics.diagnostics
+    );
+    assert!(lazy_contracts.verify_all().is_err());
+    assert!(ProtocolModuleRegistry::load_from_workspace_verified(&tmp).is_err());
+    assert!(lazy_protocols.verify_all_modules(&lazy_contracts).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -504,6 +504,110 @@ impl WalletLogFootprint {
             dex_swaps: BTreeMap::new(),
         }
     }
+
+    /// Filters this footprint in place to retain only events observed within the inclusive block
+    /// interval `[from_block, to_block]`, rebuilding `touched_contracts` and `nft_holdings`
+    /// causally without allocating duplicate map entries.
+    pub(crate) fn retain_block_range(&mut self, from_block: u64, to_block: u64) {
+        self.interactions
+            .retain(|inter| inter.block_number >= from_block && inter.block_number <= to_block);
+        self.touched_contracts.clear();
+        for inter in &self.interactions {
+            if inter.token_id.is_some() || is_dex_swap_event_name(inter.event_name) {
+                continue;
+            }
+            self.touched_contracts
+                .entry(inter.emitter)
+                .and_modify(|entry| {
+                    entry.1 = entry.1.min(inter.block_number);
+                    entry.2 = entry.2.max(inter.block_number);
+                })
+                .or_insert((inter.protocol, inter.block_number, inter.block_number));
+        }
+
+        self.nft_transfers
+            .retain(|ev| ev.block_number >= from_block && ev.block_number <= to_block);
+        self.nft_holdings.clear();
+        for &ev in &self.nft_transfers {
+            self.nft_holdings
+                .entry((ev.nfpm, ev.token_id))
+                .and_modify(|entry| {
+                    entry.1 = ev.held_after;
+                    entry.2 = entry.2.min(ev.block_number);
+                    entry.3 = entry.3.max(ev.block_number);
+                })
+                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+        }
+
+        self.erc20_transfer_meta
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+        self.protocol_legs
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+        self.dex_swaps
+            .retain(|&(blk, _, _), _| blk >= from_block && blk <= to_block);
+    }
+
+    /// Extracts the discovery-relevant slice (`interactions`, `touched_contracts`, `nft_holdings`,
+    /// `nft_transfers`) for `[from_block, to_block]` without duplicating cashflow matching tables.
+    pub(crate) fn for_discovery_range(&self, from_block: u64, to_block: u64) -> Self {
+        let mut interactions = Vec::new();
+        let mut touched_contracts: BTreeMap<Address, (ProtocolId, u64, u64)> = BTreeMap::new();
+        for inter in &self.interactions {
+            if inter.block_number < from_block || inter.block_number > to_block {
+                continue;
+            }
+            if inter.token_id.is_none() && !is_dex_swap_event_name(inter.event_name) {
+                touched_contracts
+                    .entry(inter.emitter)
+                    .and_modify(|entry| {
+                        entry.1 = entry.1.min(inter.block_number);
+                        entry.2 = entry.2.max(inter.block_number);
+                    })
+                    .or_insert((inter.protocol, inter.block_number, inter.block_number));
+            }
+            interactions.push(DiscoveredInteraction {
+                block_number: inter.block_number,
+                tx_hash: inter.tx_hash,
+                tx_index: inter.tx_index,
+                log_index: inter.log_index,
+                emitter: inter.emitter,
+                protocol: inter.protocol,
+                event_name: inter.event_name,
+                direction: inter.direction,
+                asset: inter.asset,
+                amount: inter.amount,
+                token_id: inter.token_id,
+            });
+        }
+
+        let mut nft_transfers = Vec::new();
+        let mut nft_holdings: BTreeMap<(Address, U256), (ProtocolId, bool, u64, u64)> =
+            BTreeMap::new();
+        for &ev in &self.nft_transfers {
+            if ev.block_number < from_block || ev.block_number > to_block {
+                continue;
+            }
+            nft_transfers.push(ev);
+            nft_holdings
+                .entry((ev.nfpm, ev.token_id))
+                .and_modify(|entry| {
+                    entry.1 = ev.held_after;
+                    entry.2 = entry.2.min(ev.block_number);
+                    entry.3 = entry.3.max(ev.block_number);
+                })
+                .or_insert((ev.protocol, ev.held_after, ev.block_number, ev.block_number));
+        }
+
+        Self {
+            interactions,
+            touched_contracts,
+            nft_holdings,
+            nft_transfers,
+            erc20_transfer_meta: BTreeMap::new(),
+            protocol_legs: BTreeMap::new(),
+            dex_swaps: BTreeMap::new(),
+        }
+    }
 }
 
 /// Runs generalized, 100% RPC-only arbitrary-wallet position discovery across Top-50 protocols
@@ -2434,6 +2538,54 @@ struct TxTransferEndpoints {
     inflows: Vec<(Address, Address)>,
 }
 
+impl TxTransferEndpoints {
+    fn for_each_swap_counterparty(mut self, mut record: impl FnMut(Address)) {
+        const DIRECT_SCAN_LIMIT: usize = 64;
+        // Each counterparty gets a set of transaction keys, so a run of identical
+        // outflows needs only one probe. Keep the direct scan when either side is small.
+        if self.outflows.len() >= DIRECT_SCAN_LIMIT {
+            self.outflows.dedup();
+        }
+        if self.outflows.len().min(self.inflows.len()) <= DIRECT_SCAN_LIMIT {
+            for &(cp, token) in &self.outflows {
+                if self
+                    .inflows
+                    .iter()
+                    .any(|&(other, asset)| other == cp && asset != token)
+                {
+                    record(cp);
+                }
+            }
+            return;
+        }
+
+        // Index each inflow at most once, stopping early on a hit. Some(token) means
+        // the counterparty has sent only that asset so far. None means at least two
+        // distinct assets, so one must differ from any outflow token.
+        let mut inflow_tokens = BTreeMap::new();
+        let mut unseen = self.inflows.iter();
+        for &(cp, token) in &self.outflows {
+            if inflow_tokens
+                .get(&cp)
+                .is_some_and(|&only| only != Some(token))
+            {
+                record(cp);
+                continue;
+            }
+            for &(other, asset) in unseen.by_ref() {
+                let only = inflow_tokens.entry(other).or_insert(Some(asset));
+                if *only != Some(asset) {
+                    *only = None;
+                }
+                if other == cp && asset != token {
+                    record(cp);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct CounterpartySwapBatch {
     request: LogScanRequest,
@@ -2683,18 +2835,9 @@ fn collect_counterparty_swap_lookups(
         if footprint.dex_swaps.contains_key(&tx_key) {
             continue;
         }
-        for &(out_cp, out_tok) in &endpoints.outflows {
-            if endpoints
-                .inflows
-                .iter()
-                .any(|&(in_cp, in_tok)| in_cp == out_cp && in_tok != out_tok)
-            {
-                lookups
-                    .entry((tx_key.0, out_cp))
-                    .or_default()
-                    .insert(tx_key);
-            }
-        }
+        endpoints.for_each_swap_counterparty(|cp| {
+            lookups.entry((tx_key.0, cp)).or_default().insert(tx_key);
+        });
     }
     lookups
 }
@@ -3581,41 +3724,62 @@ fn extract_aave_v4_legs(
     }
 }
 
-async fn run_bounded_indexed<F, T>(
+/// Construct and pin up to `concurrency.max(1)` jobs now, then pull one replacement
+/// per success. Return values in input order and stop at the first error polled.
+///
+/// Do required preparation before calling this function. Iterator callbacks for
+/// the remaining tail may never run. Dropping the dispatch releases pending jobs,
+/// buffered successes and the iterator without polling or admitting more work.
+pub(crate) fn run_bounded_indexed<F, T>(
     concurrency: usize,
-    futures: impl IntoIterator<Item = F>,
-) -> Result<Vec<T>, IndexerError>
+    futures: impl IntoIterator<Item = F, IntoIter: Send>,
+) -> impl Future<Output = Result<Vec<T>, IndexerError>> + Send
 where
-    F: Future<Output = Result<T, IndexerError>>,
+    T: Send,
+    F: Future<Output = Result<T, IndexerError>> + Send,
 {
-    let limit = concurrency.max(1);
-    let mut queued = futures.into_iter().enumerate();
-    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = queued
-        .by_ref()
-        .take(limit)
-        .map(|(idx, fut)| (idx, Box::pin(fut)))
-        .collect();
-    let mut completed: Vec<(usize, T)> = Vec::new();
+    use std::task::Poll;
 
-    while !active.is_empty() {
-        let (pos, res) = std::future::poll_fn(|cx| {
+    let mut queued = futures
+        .into_iter()
+        .enumerate()
+        .map(|(idx, fut)| (idx, Box::pin(fut)))
+        .fuse();
+    // Reserve at most the usual history window. Larger limits grow on actual items,
+    // independently of the iterator's size hint.
+    let limit = concurrency.max(1);
+    let mut active = Vec::with_capacity(limit.min(16));
+    for item in queued.by_ref().take(limit) {
+        active.push(item);
+    }
+    let mut completed = Vec::with_capacity(active.len());
+
+    std::future::poll_fn(move |cx| {
+        loop {
+            let mut ready_item = None;
             for (pos, (_, fut)) in active.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-                    return std::task::Poll::Ready((pos, res));
+                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    ready_item = Some((pos, res));
+                    break;
                 }
             }
-            std::task::Poll::Pending
-        })
-        .await;
-        let (idx, _) = active.swap_remove(pos);
-        completed.push((idx, res?));
-        if let Some((next_idx, next_fut)) = queued.next() {
-            active.push((next_idx, Box::pin(next_fut)));
+            let Some((pos, res)) = ready_item else {
+                if active.is_empty() {
+                    let mut done = std::mem::take(&mut completed);
+                    done.sort_unstable_by_key(|(idx, _)| *idx);
+                    return Poll::Ready(Ok(done.into_iter().map(|(_, val)| val).collect()));
+                }
+                return Poll::Pending;
+            };
+            // The last active job takes this slot before the replacement joins the
+            // end. This order determines which error wins when several are ready.
+            let (idx, _) = active.swap_remove(pos);
+            completed.push((idx, res?));
+            if let Some(next_item) = queued.next() {
+                active.push(next_item);
+            }
         }
-    }
-
-    completed.sort_unstable_by_key(|(idx, _)| *idx);
-    Ok(completed.into_iter().map(|(_, val)| val).collect())
+    })
 }
 
 #[cfg(test)]
@@ -3623,6 +3787,197 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use hpm_protocols::discovery::all_position_log_filters;
+    use std::sync::Arc;
+
+    #[test]
+    fn bounded_indexed_stalls_at_the_limit_and_cancels_on_drop() {
+        fn assert_send(_: &impl Send) {}
+
+        for (limit, window) in [(0, 1), (16, 16)] {
+            let live = Arc::new(());
+            // This exact size hint would overflow any eager queue or result allocation.
+            let jobs = (0..usize::MAX).map(|_| {
+                assert!(Arc::strong_count(&live) <= window, "pulled past the window");
+                let guard = Arc::clone(&live);
+                async move {
+                    std::future::pending::<()>().await;
+                    Ok(guard)
+                }
+            });
+            let mut task = Box::pin(run_bounded_indexed(limit, jobs));
+            assert_send(&task);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for _ in 0..2 {
+                assert!(task.as_mut().poll(&mut cx).is_pending(), "all jobs stalled");
+                assert_eq!(Arc::strong_count(&live), window + 1);
+            }
+            drop(task);
+            assert_eq!(Arc::strong_count(&live), 1);
+        }
+    }
+
+    #[test]
+    fn bounded_indexed_refills_around_a_slow_job_and_restores_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let release = &tokio::sync::Notify::new();
+        let finished = &AtomicUsize::new(0);
+        let jobs = (0..6).map(|idx| async move {
+            if idx == 0 {
+                release.notified().await;
+            }
+            finished.fetch_add(1, Ordering::Relaxed);
+            Ok(idx)
+        });
+        let mut task = std::pin::pin!(run_bounded_indexed(2, jobs));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            task.as_mut().poll(&mut cx).is_pending(),
+            "first job blocked"
+        );
+        assert_eq!(finished.load(Ordering::Relaxed), 5);
+        release.notify_one();
+        let result = task.as_mut().poll(&mut cx);
+        assert!(
+            matches!(result, std::task::Poll::Ready(Ok(values)) if values == [0, 1, 2, 3, 4, 5]),
+            "results must follow input order"
+        );
+    }
+
+    #[test]
+    fn bounded_indexed_nested_fallback_preserves_poll_order_and_drops_partial_results() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Clone, Copy)]
+        enum Finish {
+            Cancel,
+            Fail,
+            Complete,
+        }
+
+        for finish in [Finish::Cancel, Finish::Fail, Finish::Complete] {
+            // Model factory groups falling back to individual scans. Only group 1
+            // and member 21 of group 2 can finish before the second poll.
+            let groups = [vec![0, 1, 2], vec![10], vec![20, 21, 22, 23], vec![30]];
+            let released = &AtomicBool::new(false);
+            let polls = &parking_lot::Mutex::new(Vec::new());
+            let live = &Arc::new(());
+            let scan = |id| {
+                let guard = Arc::clone(live);
+                async move {
+                    std::future::poll_fn(|cx| {
+                        polls.lock().push(id);
+                        if released.load(Ordering::Relaxed) || matches!(id, 10 | 21) {
+                            Poll::Ready(())
+                        } else {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    if matches!(finish, Finish::Fail) && id == 20 {
+                        return Err(IndexerError::Overflow("member 20"));
+                    }
+                    Ok((id, guard))
+                }
+            };
+            let mut admitted = 0;
+            let jobs = groups.into_iter().map(|members| {
+                admitted += 1;
+                async move { run_bounded_indexed(2, members.into_iter().map(scan)).await }
+            });
+            let mut task = Box::pin(run_bounded_indexed(2, jobs));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(task.as_mut().poll(&mut cx).is_pending(), "siblings blocked");
+            // Traces from the eager scheduler. Four scans are pending, and two
+            // results are held at different levels. No input past either window.
+            assert_eq!(
+                std::mem::take(&mut *polls.lock()),
+                [0, 1, 10, 0, 1, 20, 21, 20, 22]
+            );
+            assert_eq!(Arc::strong_count(live), 1 + 4 + 2);
+            released.store(true, Ordering::Relaxed);
+            match finish {
+                Finish::Cancel => {}
+                Finish::Fail => {
+                    assert!(
+                        matches!(
+                            task.as_mut().poll(&mut cx),
+                            Poll::Ready(Err(IndexerError::Overflow("member 20")))
+                        ),
+                        "inner error must stop both levels"
+                    );
+                    assert_eq!(*polls.lock(), [0, 1, 2, 20]);
+                }
+                Finish::Complete => {
+                    let result = task.as_mut().poll(&mut cx).map_ok(|rows| {
+                        rows.into_iter()
+                            .flatten()
+                            .map(|(id, _)| id)
+                            .collect::<Vec<_>>()
+                    });
+                    assert_eq!(*polls.lock(), [0, 1, 2, 20, 22, 23, 30]);
+                    assert!(
+                        matches!(result, Poll::Ready(Ok(ids)) if ids == [0, 1, 2, 10, 20, 21, 22, 23, 30]),
+                        "both levels must restore input order"
+                    );
+                }
+            }
+            drop(task);
+            if matches!(finish, Finish::Cancel) {
+                assert_eq!(admitted, 3);
+                assert!(polls.lock().is_empty(), "cancellation polled a job");
+            }
+            assert_eq!(Arc::strong_count(live), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_indexed_stops_at_the_first_polled_error_without_refilling() {
+        // Removing the first success swaps job 2 ahead of job 1 in the active window.
+        for (first_fails, expected, pulled) in [(true, "first", 3), (false, "third", 4)] {
+            let live = Arc::new(());
+            let mut constructed = 0;
+            let jobs = (0..10).map(|idx| {
+                constructed += 1;
+                let guard = Arc::clone(&live);
+                async move {
+                    match idx {
+                        0 if first_fails => Err(IndexerError::Overflow("first")),
+                        0 => Ok(guard),
+                        1 => Err(IndexerError::Overflow("second")),
+                        2 => Err(IndexerError::Overflow("third")),
+                        _ => std::future::pending().await,
+                    }
+                }
+            });
+            let result = run_bounded_indexed(3, jobs).await;
+            assert!(
+                matches!(result, Err(IndexerError::Overflow(msg)) if msg == expected),
+                "poll order changed"
+            );
+            assert_eq!(constructed, pulled);
+            assert_eq!(Arc::strong_count(&live), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_indexed_stops_at_first_none_even_with_an_unbounded_limit() {
+        let mut items = [Some(1), None, Some(2)].into_iter();
+        let jobs = std::iter::from_fn(|| items.next().flatten()).map(|i| std::future::ready(Ok(i)));
+        assert_eq!(run_bounded_indexed(usize::MAX, jobs).await.unwrap(), [1]);
+        assert_eq!(items.next(), Some(Some(2)));
+
+        let empty = std::iter::empty::<std::future::Ready<Result<(), IndexerError>>>();
+        assert!(
+            run_bounded_indexed(usize::MAX, empty)
+                .await
+                .unwrap()
+                .is_empty(),
+            "empty input"
+        );
+    }
 
     #[test]
     fn aave_v4_spoke_account_data_unscales_ray_debt_ceil() {
@@ -3762,6 +4117,100 @@ mod tests {
             .map(|r| r.request.topics[0].as_ref().unwrap().len())
             .collect();
         assert_eq!(lengths, vec![64, 64, 2]);
+    }
+
+    #[test]
+    fn swap_counterparties_match_the_pair_scan() {
+        let addr = Address::repeat_byte;
+        let a = addr(10);
+        let b = addr(11);
+        for n in [0, 1, 32, 56, 57, 64, 128, 256] {
+            // Stop at an early hit, resume for a second token, then force a full
+            // miss. Subsequent matches must see the whole previously scanned prefix.
+            let mut endpoints = TxTransferEndpoints {
+                inflows: vec![(addr(5), b), (addr(2), a), (addr(3), b)],
+                outflows: vec![(addr(2), b), (addr(2), a), (addr(4), a)],
+            };
+            endpoints
+                .inflows
+                .extend(std::iter::repeat_n((addr(1), a), n));
+            endpoints
+                .inflows
+                .extend([(addr(2), b), (addr(5), a), (addr(5), b)]);
+            endpoints
+                .outflows
+                .extend(std::iter::repeat_n((addr(1), a), n));
+            endpoints
+                .outflows
+                .extend([(addr(5), b), (addr(3), b), (addr(3), a), (addr(2), a)]);
+            for i in (20..=u8::MAX).take(n) {
+                endpoints.inflows.push((addr(i), a));
+                endpoints
+                    .outflows
+                    .push((addr(i), if i % 2 == 0 { a } else { b }));
+            }
+
+            let mut expected = BTreeSet::new();
+            for &(cp, token) in &endpoints.outflows {
+                if endpoints
+                    .inflows
+                    .iter()
+                    .any(|&(other, asset)| other == cp && asset != token)
+                {
+                    expected.insert(cp);
+                }
+            }
+            let mut actual = BTreeSet::new();
+            endpoints.for_each_swap_counterparty(|cp| {
+                actual.insert(cp);
+            });
+            assert_eq!(actual, expected, "transfer count {n}");
+        }
+    }
+
+    #[test]
+    fn counterparty_lookups_require_metadata_and_skip_existing_swaps() {
+        let cp = Address::repeat_byte(1);
+        let hash = B256::repeat_byte(2);
+        let mut footprint = WalletLogFootprint::default();
+        for tx_index in 0..5 {
+            for (offset, direction, asset) in [
+                (0, InteractionDirection::Outflow, Address::repeat_byte(3)),
+                (1, InteractionDirection::Inflow, Address::repeat_byte(4)),
+            ] {
+                let log_index = tx_index * 2 + offset;
+                footprint.interactions.push(DiscoveredInteraction {
+                    block_number: 42,
+                    tx_hash: if tx_index == 4 { hash } else { B256::ZERO },
+                    tx_index,
+                    log_index,
+                    emitter: asset,
+                    protocol: ProtocolId::Weth,
+                    event_name: "ERC20.Transfer",
+                    direction,
+                    asset,
+                    amount: U256::from(1),
+                    token_id: None,
+                });
+                if (tx_index, offset) != (1, 0) && (tx_index, offset) != (2, 1) {
+                    footprint.erc20_transfer_meta.insert(
+                        (42, tx_index, log_index),
+                        TransferCounterpartyMeta {
+                            from: (offset == 1).then_some(cp),
+                            to: (offset == 0).then_some(cp),
+                        },
+                    );
+                }
+            }
+        }
+        footprint.dex_swaps.insert((42, B256::ZERO, 3), Vec::new());
+        assert_eq!(
+            collect_counterparty_swap_lookups(&footprint),
+            BTreeMap::from([(
+                (42, cp),
+                BTreeSet::from([(42, B256::ZERO, 0), (42, hash, 0)])
+            )])
+        );
     }
 
     #[test]

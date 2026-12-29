@@ -69,11 +69,10 @@ jobs:
 
       - name: Stage 3 — Assemble Stable Rustdoc, Root .md Mirrors & llms*.txt
         run: |
-          # Reuse Stage 1 intermediates for PRs. xtask still recreates the
-          # staging directory and deployed builds keep their original layout.
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            export CARGO_BUILD_BUILD_DIR="$GITHUB_WORKSPACE/target"
-          fi
+          # Reuse Stage 1 Cargo intermediates across all trigger events (PR, push,
+          # workflow_dispatch). xtask still wipes and recreates target/docs-rustdoc-stage
+          # from scratch so the published rustdoc HTML tree is bit-identical.
+          export CARGO_BUILD_BUILD_DIR="$GITHUB_WORKSPACE/target"
           cargo run --locked -p xtask -- docs assemble \
             --base-path "${DOCS_BASE_PATH}" \
             --site-origin "${DOCS_SITE_ORIGIN}"
@@ -119,6 +118,8 @@ jobs:
           echo "Docs smoke test PASS (all HTML, .md, llms*.txt, JSON, OpenAPI, and rustdoc endpoints verified)."
 
       - name: Upload GitHub Pages Artifact
+        # Only main deploys. Keep manual artifacts available for inspection.
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
         with:
           path: apps/docs/docs/dist/public

@@ -34,10 +34,11 @@ use crate::contracts::{
     const_value_to_dyn_sol_value, resolve_abi_call,
 };
 use crate::eval::{
-    ActionOutputIndex, ActionOutputSlot, AssetDef, ConstValue, EvalEnv, EvalPayload, EvalScope,
-    ScopedKey, SsaEvalSink, TypedValue, asset_mismatch_diag, dep_kind_for_provenance,
-    eval_expr_in_scope, eval_expr_ssa_in_scope, is_descriptor_ref, is_null_const, join_provenance,
-    materialize_value_in_graph, parse_decimal_to_u256, parse_raw_u256,
+    ActionOutputIndex, ActionOutputSlot, AssetDef, ConstMapIndexCache, ConstValue, EvalEnv,
+    EvalPayload, EvalScope, ScopedKey, SsaEvalSink, TypedValue, asset_mismatch_diag,
+    dep_kind_for_provenance, eval_expr_in_scope, eval_expr_ssa_in_scope, is_descriptor_ref,
+    is_null_const, join_provenance, materialize_value_in_graph, parse_decimal_to_u256,
+    parse_raw_u256,
 };
 use crate::parser::{ParseOutput, parse_source};
 use crate::schema::{
@@ -563,6 +564,7 @@ struct CompilerState<'a> {
     workspace: WorkspaceMetadata,
     env: EvalEnv,
     action_output_index: ActionOutputIndex,
+    map_index_cache: ConstMapIndexCache,
     active_overlay: Option<Arc<BTreeMap<String, TypedValue>>>,
     active_prefix: Option<Arc<str>>,
     active_module_ns: Option<Arc<str>>,
@@ -640,6 +642,7 @@ impl<'a> CompilerState<'a> {
             workspace: WorkspaceMetadata::default(),
             env: EvalEnv::default(),
             action_output_index: BTreeMap::new(),
+            map_index_cache: ConstMapIndexCache::new(),
             active_overlay: None,
             active_prefix: None,
             active_module_ns: None,
@@ -681,6 +684,7 @@ impl<'a> CompilerState<'a> {
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
         )
+        .with_map_cache(&self.map_index_cache)
         .with_workspace_owner(self.workspace.default_owner)
     }
 
@@ -698,12 +702,25 @@ impl<'a> CompilerState<'a> {
             self.active_prefix.as_deref(),
             self.active_module_ns.as_deref(),
         )
+        .with_map_cache(&self.map_index_cache)
         .with_workspace_owner(self.workspace.default_owner);
         let mut sink = SsaEvalSink {
             graph: &mut self.graph,
             default_chain,
         };
         eval_expr_ssa_in_scope(arena, expr_id, scope, &mut sink, diagnostics)
+    }
+
+    fn insert_input(&mut self, name: String, val: TypedValue) {
+        if self.env.inputs.insert(name, val).is_some() {
+            self.map_index_cache.clear();
+        }
+    }
+
+    fn insert_local(&mut self, name: String, val: TypedValue) {
+        if self.env.locals.insert(name, val).is_some() {
+            self.map_index_cache.clear();
+        }
     }
 
     fn swap_overlay(
@@ -1516,6 +1533,8 @@ impl<'a> CompilerState<'a> {
         blocks: &[ScheduledBlock],
         diagnostics: &mut DiagnosticEnvelope,
     ) {
+        // Root, module and template assets are all final for this pass.
+        let mut decimals = InputDecimals::default();
         for sb in blocks {
             let Some(arena) = arenas.get(sb.arena_idx) else {
                 continue;
@@ -1527,7 +1546,7 @@ impl<'a> CompilerState<'a> {
                 continue;
             }
             let prev = self.swap_block_scope(sb);
-            self.compile_single_input(arena, block, sb, diagnostics);
+            self.compile_single_input(arena, block, sb, &mut decimals, diagnostics);
             self.restore_block_scope(prev);
         }
     }
@@ -1537,6 +1556,7 @@ impl<'a> CompilerState<'a> {
         arena: &AstArena,
         block: &BlockNode,
         sb: &ScheduledBlock,
+        decimals: &mut InputDecimals,
         diagnostics: &mut DiagnosticEnvelope,
     ) {
         let kw = arena.resolve(block.ident).unwrap_or("input");
@@ -1587,10 +1607,10 @@ impl<'a> CompilerState<'a> {
                 declared_ty,
                 bytes_mode,
                 label_span,
-                &self.env,
+                |asset| decimals.get(asset, &self.env.assets),
                 diagnostics,
             ) {
-                self.env.inputs.insert(name, val);
+                self.insert_input(name, val);
             }
             return;
         }
@@ -1601,7 +1621,7 @@ impl<'a> CompilerState<'a> {
             .and_then(|bindings| bindings.get(raw_name))
         {
             if check_type_compat_val(declared_ty, tpl_bound, label_span, diagnostics) {
-                self.env.inputs.insert(name, tpl_bound.clone());
+                self.insert_input(name, tpl_bound.clone());
             }
             return;
         }
@@ -1611,7 +1631,7 @@ impl<'a> CompilerState<'a> {
                 eval_expr_in_scope(arena, def_attr.value, self.eval_scope(), diagnostics)
                 && check_type_compat_val(declared_ty, &val, label_span, diagnostics)
             {
-                self.env.inputs.insert(name, val);
+                self.insert_input(name, val);
             }
             return;
         }
@@ -1676,7 +1696,7 @@ impl<'a> CompilerState<'a> {
             Stage::Const,
             AvailabilityProvenance::const_empty(),
         ) {
-            self.env.inputs.insert(
+            self.insert_input(
                 name.clone(),
                 TypedValue {
                     payload: EvalPayload::ParamHole {
@@ -1756,7 +1776,7 @@ impl<'a> CompilerState<'a> {
             }
             let prev_overlay = self.swap_overlay(item.param_bindings.as_ref());
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
-                self.env.locals.insert(name.to_owned(), val);
+                self.insert_local(name.to_owned(), val);
             }
             self.active_overlay = prev_overlay;
         }
@@ -1778,7 +1798,7 @@ impl<'a> CompilerState<'a> {
             };
             let prev_overlay = core::mem::replace(&mut self.active_overlay, item.param_bindings);
             if let Some(val) = self.eval_ssa(arena, item.expr_id, default_chain, diagnostics) {
-                self.env.locals.insert(item.name, val);
+                self.insert_local(item.name, val);
             }
             self.active_overlay = prev_overlay;
         }
@@ -7824,12 +7844,56 @@ fn parse_bound_bytes_or_word(
     }
 }
 
+/// Cache only requested IDs while lookups are cheap. The first distinct ID
+/// needs no heap allocation.
+#[derive(Default)]
+struct InputDecimals {
+    first: Option<(AssetId, u8)>,
+    by_asset: BTreeMap<AssetId, u8>,
+    scanned: usize,
+}
+
+impl InputDecimals {
+    fn get(&mut self, asset: AssetId, assets: &BTreeMap<String, AssetDef>) -> u8 {
+        if let Some((id, decimals)) = self.first
+            && id == asset
+        {
+            return decimals;
+        }
+        if let Some(&decimals) = self.by_asset.get(&asset) {
+            return decimals;
+        }
+        // Building the tree costs several full scans. Count entries visited
+        // so even many hits near the start of a large catalog stay cheap.
+        if self.scanned < assets.len().saturating_mul(8) {
+            let (visits, decimals) = assets
+                .values()
+                .enumerate()
+                .find(|(_, def)| def.asset_id == asset)
+                .map_or((assets.len(), 18), |(i, def)| (i + 1, def.decimals));
+            self.scanned = self.scanned.saturating_add(visits);
+            if self.first.is_none() {
+                self.first = Some((asset, decimals));
+            } else {
+                self.by_asset.insert(asset, decimals);
+            }
+            return decimals;
+        }
+        // Type resolution only yields declared IDs, so all later lookups hit.
+        // Keep the lexicographically first alias, just as the scan does.
+        for def in assets.values() {
+            self.by_asset.entry(def.asset_id).or_insert(def.decimals);
+        }
+        self.by_asset.get(&asset).copied().unwrap_or(18)
+    }
+}
+
 fn parse_bound_input_value(
     raw: &str,
     expected_ty: IrType,
     bytes_mode: BytesBindingMode,
     span: SourceSpan,
-    env: &EvalEnv,
+    decimals: impl FnOnce(AssetId) -> u8,
     diagnostics: &mut DiagnosticEnvelope,
 ) -> Option<TypedValue> {
     match expected_ty {
@@ -7853,14 +7917,10 @@ fn parse_bound_input_value(
             }
         },
         IrType::Quantity { asset } | IrType::Shares { vault: asset } => {
-            let decimals = env
-                .assets
-                .values()
-                .find(|a| a.asset_id == asset)
-                .map_or(18, |a| a.decimals);
-            let parsed = raw
-                .strip_prefix("raw:")
-                .map_or_else(|| parse_decimal_to_u256(raw, decimals), parse_raw_u256);
+            let parsed = raw.strip_prefix("raw:").map_or_else(
+                || parse_decimal_to_u256(raw, decimals(asset)),
+                parse_raw_u256,
+            );
             match parsed {
                 Ok(u) => Some(TypedValue::constant(
                     ConstValue::Quantity(Quantity::new(asset, u)),
@@ -8298,6 +8358,141 @@ mod tests {
 
     use super::*;
     use crate::compile_str;
+
+    #[test]
+    fn bound_quantities_and_shares_use_first_alias_after_expansion() {
+        // Both root names sort after the aliases added by the module and template.
+        let module = r#"
+asset "coin" {
+  chain = "base"
+  native = true
+  decimals = 6
+}
+"#;
+        let digest = hex::encode(Sha256::digest(module.as_bytes()));
+        let mut opts = CompileOptions {
+            modules: BTreeMap::from([("coins.hcl".to_owned(), module.to_owned())]),
+            input_bindings: BTreeMap::from([
+                ("amount".to_owned(), "1.25".to_owned()),
+                ("receipt".to_owned(), "2.5".to_owned()),
+                ("raw".to_owned(), "raw:0x2a".to_owned()),
+                ("again".to_owned(), "0.001".to_owned()),
+            ]),
+            ..CompileOptions::default()
+        };
+        // Enough distinct bindings to exercise the initial scan for amount
+        // and the full reverse index for receipt.
+        let mut extra = String::new();
+        for i in 1..=24 {
+            let _ = writeln!(
+                extra,
+                r#"asset "t{i}" {{
+  chain = "base"
+  address = "0x{i:040}"
+  decimals = 6
+}}
+input "v{i}" {{ type = "quantity(t{i})" }}"#
+            );
+            opts.input_bindings.insert(format!("v{i}"), "1".to_owned());
+        }
+        let root = format!(
+            r#"
+asset "z_base" {{
+  chain = "base"
+  native = true
+  decimals = 18
+}}
+asset "z_main" {{
+  chain = "mainnet"
+  native = true
+  decimals = 18
+}}
+input "amount" {{ type = "quantity(asset.z_base)" }}
+{extra}
+var "receipt" {{ type = "shares<asset.z_main>" }}
+input "raw" {{ type = "shares(asset.z_base)" }}
+input "again" {{ type = "quantity<asset.z_main>" }}
+module "coins" {{
+  source = "coins.hcl"
+  sha256 = "sha256:{digest}"
+}}
+template "assets" {{
+  asset "coin" {{
+    chain = "mainnet"
+    native = true
+    decimals = 3
+  }}
+}}
+use "desk" {{ template = "assets" }}
+output "amount" {{ value = input.amount }}
+output "receipt" {{ value = var.receipt }}
+output "raw" {{ value = input.raw }}
+output "again" {{ value = input.again }}
+"#
+        );
+        let out = compile_str("root.hcl", root, None, &opts);
+        let program = out.program.expect("mixed bindings compile");
+        let base = AssetId::native(Chain::Base);
+        let main = AssetId::native(Chain::EthereumMainnet);
+        for (name, asset, units, ty) in [
+            (
+                "amount",
+                base,
+                1_250_000_u64,
+                IrType::Quantity { asset: base },
+            ),
+            ("receipt", main, 2_500, IrType::Shares { vault: main }),
+            ("raw", base, 42, IrType::Shares { vault: base }),
+            ("again", main, 1, IrType::Quantity { asset: main }),
+        ] {
+            let output = program.outputs.get(name).expect("compiled output");
+            assert_eq!(output.ty, ty, "type of {name}");
+            let quantity = Quantity::new(asset, U256::from(units));
+            assert_eq!(
+                output.const_value,
+                Some(ConstValue::Quantity(quantity)),
+                "value of {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_input_asset_defaults_to_eighteen_decimals() {
+        let mut decimals = InputDecimals::default();
+        let assets = BTreeMap::new();
+        for i in 0..10 {
+            let asset = AssetId::erc20(Chain::Base, Address::repeat_byte(i));
+            assert_eq!(decimals.get(asset, &assets), 18, "fallback for {asset}");
+        }
+    }
+
+    #[test]
+    fn invalid_raw_binding_skips_decimals_and_keeps_parse_diagnostic() {
+        let span = SourceSpan::new(hpm_domain::FileId(0), 2, 5);
+        let mut diagnostics = DiagnosticEnvelope::new();
+        let mut lookups = 0;
+        let value = parse_bound_input_value(
+            "raw:1.5",
+            IrType::Shares {
+                vault: AssetId::native(Chain::Base),
+            },
+            BytesBindingMode::Utf8String,
+            span,
+            |_| {
+                lookups += 1;
+                6
+            },
+            &mut diagnostics,
+        );
+        assert!(value.is_none(), "raw amounts must be integers");
+        assert_eq!(lookups, 0, "raw amounts never need asset decimals");
+        let error = parse_raw_u256("1.5").unwrap_err();
+        assert_eq!(
+            diagnostics.diagnostics,
+            [Diagnostic::new(DiagCode::E0103, error.to_string()).with_span(span)],
+            "preserve the parser error at the input label"
+        );
+    }
 
     #[test]
     fn shared_virtual_modules_resolves_and_respects_per_call_override() {

@@ -41,7 +41,12 @@
     reason = "the proof prints its ledger of checks and its measurements"
 )]
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use alloy_primitives::aliases::{I24, U160};
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -277,12 +282,19 @@ impl Ledger {
     }
 }
 
+/// Bound on concurrent read-only pin/view RPCs issued in a parallel wave.
+const MAX_CONCURRENT_READS: usize = 16;
+
 /// The harness's typed reads and signed sends, failing loudly.
-struct Fork<'h> {
-    harness: &'h EphemeralAnvilHarness,
+struct Fork {
+    harness: Arc<EphemeralAnvilHarness>,
 }
 
-impl Fork<'_> {
+impl Fork {
+    fn harness_ref(&self) -> &EphemeralAnvilHarness {
+        self.harness.as_ref()
+    }
+
     async fn call_from<C: SolCall + Sync>(
         &self,
         from: Address,
@@ -472,58 +484,81 @@ const CL_CONTRACTS: [&PinnedContract; 13] = [
 
 /// The pinned gauge is the pool's registered, activated and funded gauge, with the penalty the
 /// fixture records.
-async fn check_gauge(fork: &Fork<'_>, ledger: &mut Ledger) {
-    for pinned in CL_CONTRACTS.into_iter().chain([FIXTURE.gauge]) {
-        pinned
-            .check_live(fork.harness)
-            .await
-            .expect("the pinned contract's code is the pin");
-    }
+async fn check_gauge(fork: &Fork, ledger: &mut Ledger) {
     assert_eq!(FIXTURE.pool, &base::USDC_USDT_CL_POOL, "the fixture's pool");
     let gauge = FIXTURE.gauge.address;
     let registry = base::FACTORY_REGISTRY.address;
-    let registered = fork
-        .read(
-            registry,
-            &IFactoryRegistry::targetToGaugeCall {
-                target: FIXTURE.pool.address,
-            },
-        )
-        .await;
+
+    let pins_fut = async {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READS));
+        let mut set = JoinSet::new();
+        for (idx, pinned) in CL_CONTRACTS.into_iter().chain([FIXTURE.gauge]).enumerate() {
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .expect("semaphore open");
+            let harness = Arc::clone(&fork.harness);
+            set.spawn(async move {
+                let _permit = permit;
+                (idx, pinned.check_live(&harness).await)
+            });
+        }
+        let mut results = BTreeMap::new();
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.expect("pin check task joins");
+            results.insert(idx, res);
+        }
+        for (_, res) in results {
+            res.expect("the pinned contract's code is the pin");
+        }
+    };
+
+    let target_to_gauge = IFactoryRegistry::targetToGaugeCall {
+        target: FIXTURE.pool.address,
+    };
+    let is_activated = ILeafVoter::isActivatedCall { gauge };
+    let emission_cap = IFactoryRegistry::emissionCapCall { gauge };
+    let gauge_to_rewards = IFactoryRegistry::gaugeToRewardsCall { gauge };
+    let penalty_cfg = IClGaugeFactory::effectivePenaltyConfigCall { gauge };
+    let (
+        (),
+        (registered, gauge_pool, activated, cap),
+        (manager, attested, spacing, penalty, max_pips),
+    ) = tokio::join!(
+        pins_fut,
+        async {
+            tokio::join!(
+                fork.read(registry, &target_to_gauge),
+                fork.read(gauge, &IClGauge::poolCall {}),
+                fork.read(base::LEAF_VOTER.address, &is_activated),
+                fork.read(registry, &emission_cap),
+            )
+        },
+        async {
+            tokio::join!(
+                fork.read(gauge, &IClGauge::votingRewardsManagerCall {}),
+                fork.read(registry, &gauge_to_rewards),
+                fork.read(FIXTURE.pool.address, &IClPool::tickSpacingCall {}),
+                fork.read(base::CL_GAUGE_FACTORY.address, &penalty_cfg),
+                fork.read(
+                    base::CL_GAUGE_FACTORY.address,
+                    &IClGaugeFactory::MAX_PIPSCall {},
+                ),
+            )
+        },
+    );
+
     assert_eq!(
         registered, gauge,
         "the registry maps the pool to the pinned gauge"
     );
-    assert_eq!(
-        fork.read(gauge, &IClGauge::poolCall {}).await,
-        FIXTURE.pool.address,
-        "the gauge's pool"
-    );
-    assert!(
-        fork.read(
-            base::LEAF_VOTER.address,
-            &ILeafVoter::isActivatedCall { gauge }
-        )
-        .await,
-        "the gauge is activated"
-    );
-    let cap = fork
-        .read(registry, &IFactoryRegistry::emissionCapCall { gauge })
-        .await;
+    assert_eq!(gauge_pool, FIXTURE.pool.address, "the gauge's pool");
+    assert!(activated, "the gauge is activated");
     assert!(cap > 0, "the gauge has an emission cap (funded emissions)");
-    let manager = fork
-        .read(gauge, &IClGauge::votingRewardsManagerCall {})
-        .await;
-    let attested = fork
-        .read(registry, &IFactoryRegistry::gaugeToRewardsCall { gauge })
-        .await;
     assert_eq!(
         manager, attested,
         "the registry attests the gauge's rewards manager"
     );
-    let spacing = fork
-        .read(FIXTURE.pool.address, &IClPool::tickSpacingCall {})
-        .await;
     assert_eq!(
         spacing,
         I24::try_from(1).expect("1 fits int24"),
@@ -533,18 +568,6 @@ async fn check_gauge(fork: &Fork<'_>, ledger: &mut Ledger) {
         "the pinned CL gauge is registered, activated and funded, its rewards manager attested",
     );
 
-    let penalty = fork
-        .read(
-            base::CL_GAUGE_FACTORY.address,
-            &IClGaugeFactory::effectivePenaltyConfigCall { gauge },
-        )
-        .await;
-    let max_pips = fork
-        .read(
-            base::CL_GAUGE_FACTORY.address,
-            &IClGaugeFactory::MAX_PIPSCall {},
-        )
-        .await;
     assert_eq!(
         penalty.minStakeBlocks,
         U256::from(FIXTURE.min_stake_blocks),
@@ -563,9 +586,9 @@ async fn check_gauge(fork: &Fork<'_>, ledger: &mut Ledger) {
 
 /// The holder buys the fixture's USDC by `SwapRouter02` and half of it as USDT by a Metarouter
 /// `CL_SWAP_EXACT_IN` through the fixture pool; the trader buys USDC.
-async fn fund_parties(fork: &Fork<'_>, holder: &FreshKey, trader: &FreshKey) {
+async fn fund_parties(fork: &Fork, holder: &FreshKey, trader: &FreshKey) {
     fund(
-        fork.harness,
+        fork.harness_ref(),
         holder,
         &[
             FundingLeg::Native {
@@ -592,7 +615,7 @@ async fn fund_parties(fork: &Fork<'_>, holder: &FreshKey, trader: &FreshKey) {
     .await
     .expect("the holder is funded");
     fund(
-        fork.harness,
+        fork.harness_ref(),
         trader,
         &[
             FundingLeg::Native {
@@ -614,7 +637,7 @@ async fn fund_parties(fork: &Fork<'_>, holder: &FreshKey, trader: &FreshKey) {
 
 /// Approves exactly what the holder holds of both pool tokens to `spender`.
 async fn approve_both(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     spender: Address,
     ledger: Option<&mut Ledger>,
@@ -632,7 +655,7 @@ async fn approve_both(
 }
 
 /// Revokes what the position manager left of the exact approvals: no allowance survives.
-async fn revoke_both(fork: &Fork<'_>, holder: &FreshKey, mut ledger: Option<&mut Ledger>) {
+async fn revoke_both(fork: &Fork, holder: &FreshKey, mut ledger: Option<&mut Ledger>) {
     let me = holder.address();
     for token in [&base::USDC, &base::USDT] {
         if !fork
@@ -657,7 +680,7 @@ async fn revoke_both(fork: &Fork<'_>, holder: &FreshKey, mut ledger: Option<&mut
 }
 
 /// Mints the fixture's in-range position with everything the holder holds of both tokens.
-async fn mint(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) -> Position {
+async fn mint(fork: &Fork, holder: &FreshKey, ledger: &mut Ledger) -> Position {
     let me = holder.address();
     let slot0 = fork.read(FIXTURE.pool.address, &slot0Call {}).await;
     let tick: i32 = slot0.tick.as_i32();
@@ -721,7 +744,7 @@ async fn mint(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) -> Positi
 
 /// Stakes the position in the gauge; returns the deposit's block.
 async fn stake(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     position: &Position,
     ledger: Option<&mut Ledger>,
@@ -793,7 +816,7 @@ async fn stake(
 /// Inside the penalty window, in a block stamped after the deposit's, `earned` still reads zero
 /// although the stake accrues per second: the gauge nets the forfeit (design §9.5, D2).
 async fn earned_hides_the_window(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     other: &FreshKey,
     deposit: BlockStamp,
@@ -823,7 +846,7 @@ fn rounds_for(blocks: u64) -> u16 {
 /// penalty window's blocks without any clock RPC. Afterwards the position has earned emissions
 /// per second since its deposit.
 async fn trade_through_window(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     trader: &FreshKey,
     deposit: BlockStamp,
@@ -831,7 +854,7 @@ async fn trade_through_window(
 ) -> U256 {
     let route = TradeRoute::new(&base::METAROUTER, FIXTURE.pool, &base::USDC, &base::USDT);
     let report = trade(
-        fork.harness,
+        fork.harness_ref(),
         trader,
         &route,
         rounds_for(FIXTURE.min_stake_blocks),
@@ -872,7 +895,7 @@ async fn trade_through_window(
 /// The fixture's harvest threshold (DD-08) in USDC units and AERO-wei. The cost is design
 /// §5.4.2's: the fixture's harvest gas at the pin's base fee plus the priority fee example 02
 /// sets, plus the L1 data fee bound; the principal is what the mint took.
-async fn threshold(fork: &Fork<'_>, position: &Position) -> Threshold {
+async fn threshold(fork: &Fork, position: &Position) -> Threshold {
     let wei = harvest_cost_wei(
         FIXTURE.harvest_gas,
         FIXTURE.gas_price_wei,
@@ -903,7 +926,7 @@ async fn threshold(fork: &Fork<'_>, position: &Position) -> Threshold {
 /// The one clock advance: emissions cross the fixture's harvest threshold (`ThresholdCrossed`,
 /// ADR-003 C5 policy threshold). Returns the seconds advanced.
 async fn cross_threshold(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     position: &Position,
     rate: U256,
@@ -917,9 +940,9 @@ async fn cross_threshold(
         secs >= FIXTURE.threshold_max_secs / 10 * 9,
         "the threshold advance ({secs} s) is the recorded max_secs within 10 %, not far below it"
     );
-    let clock = ChainClock::new(fork.harness).expect("a loopback clock");
+    let clock = ChainClock::new(fork.harness_ref()).expect("a loopback clock");
     let probe = HarvestProbe {
-        harness: fork.harness,
+        harness: fork.harness_ref(),
         holder: me,
         threshold,
     };
@@ -971,12 +994,7 @@ async fn cross_threshold(
 }
 
 /// `claimEmissions(holder, holder)` pays the emissions by minting AERO to the holder.
-async fn claim(
-    fork: &Fork<'_>,
-    holder: &FreshKey,
-    position: &Position,
-    ledger: &mut Ledger,
-) -> u64 {
+async fn claim(fork: &Fork, holder: &FreshKey, position: &Position, ledger: &mut Ledger) -> u64 {
     let me = holder.address();
     let before = fork.balance(&base::AERO, me).await;
     let earned = fork.earned(me).await;
@@ -1018,7 +1036,7 @@ async fn claim(
 
 /// Compounding's swap leg: all claimed AERO into USDT through two pools in one
 /// `CL_SWAP_EXACT_IN` (AERO → USDC → USDT), with a balance check.
-async fn multi_hop(fork: &Fork<'_>, holder: &FreshKey, ledger: &mut Ledger) {
+async fn multi_hop(fork: &Fork, holder: &FreshKey, ledger: &mut Ledger) {
     let me = holder.address();
     let router = base::METAROUTER.address;
     let aero = fork.balance(&base::AERO, me).await;
@@ -1083,7 +1101,7 @@ fn increase_params(
 /// pays the accrued emissions (and no trading fees, which went to the voters); `increaseLiquidity`
 /// adds the swapped proceeds; the restake starts the penalty window again.
 async fn unstake_increase_restake(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     trader: &FreshKey,
     position: &mut Position,
@@ -1142,7 +1160,7 @@ async fn unstake_increase_restake(
 /// holds (so a missing allowance, `STF`, cannot be why it reverts), reverts with `NG`. Returns
 /// the call, which the caller repeats once the position is unstaked.
 async fn staked_increase_reverts(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     position: &Position,
 ) -> INfpm::increaseLiquidityCall {
@@ -1162,7 +1180,7 @@ async fn staked_increase_reverts(
 /// `gauge.withdraw(id)` unstakes the position and pays the emissions accrued since the claim by
 /// a mint, and no trading fees: neither balances nor `tokensOwed` change.
 async fn withdraw(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     position: &Position,
     claimed_at: u64,
@@ -1236,7 +1254,7 @@ async fn withdraw(
 /// later block, yet the position earned emissions, which the gauge forfeits
 /// (`EarlyWithdrawPenalty`) while minting nothing.
 async fn early_claim_forfeits(
-    fork: &Fork<'_>,
+    fork: &Fork,
     holder: &FreshKey,
     trader: &FreshKey,
     position: &Position,
@@ -1287,7 +1305,7 @@ async fn early_claim_forfeits(
 
 /// The L1 data fee of the harvest path, an upper bound: `getL1FeeUpperBound` of each
 /// transaction's unsigned size at the head's L1 parameters.
-async fn harvest_l1_fee(fork: &Fork<'_>, ledger: &Ledger) -> U256 {
+async fn harvest_l1_fee(fork: &Fork, ledger: &Ledger) -> U256 {
     let mut total = U256::ZERO;
     for tx in &ledger.harvest_txs {
         let input = fork
@@ -1322,7 +1340,6 @@ async fn cl_gauge_facts_hold_from_fresh_keys_on_the_pinned_fork() {
         EphemeralAnvilHarness::spawn(scenario.launch_config().expect("a base-anvil build"))
             .await
             .expect("the pinned base-anvil fork starts and serves its pin");
-    let fork = Fork { harness: &harness };
     let pin = harness.latest_header().await.expect("the pin header");
     assert_eq!(
         pin.timestamp, BASE_DENIM_PIN_TIMESTAMP,
@@ -1340,6 +1357,9 @@ async fn cl_gauge_facts_hold_from_fresh_keys_on_the_pinned_fork() {
         "   priority fee: base-anvil suggests {node_priority} wei per gas; the fixture costs the harvest at Base's {} wei (DD-28 override)",
         FIXTURE.priority_fee_wei
     );
+    let fork = Fork {
+        harness: Arc::new(harness),
+    };
     let mut ledger = Ledger::default();
     let holder = FreshKey::generate(ProofRole::Holder).expect("a fresh holder");
     let trader = FreshKey::generate(ProofRole::Trader).expect("a fresh trader");

@@ -735,6 +735,16 @@ pub fn chain_to_committed_transitions_for_watch(
         .collect())
 }
 
+/// Policy controlling whether transactions classified as [`PrefilterDecision::ProbeOnnxTierA`]
+/// need EIP-2718 encoding when building [`CommittedBlockTransition`]s for `"hpm-sentinel"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TierAProbePolicy {
+    /// Encode both direct watchlist hits and Tier-A probe candidates (ONNX enabled or reorg resync).
+    Include,
+    /// Skip encoding Tier-A probe candidates (ONNX disabled and not suspended for reorg resync).
+    Skip,
+}
+
 /// Converts a Reth [`RethChain<BasePrimitives>`] into exact ascending per-block
 /// [`CommittedBlockTransition`]s for `"hpm-sentinel"`, lazily EIP-2718-encoding ONLY transactions
 /// that pass `watchlist.filter_tx` (zero encoded bytes when the watchlist is empty or no tx
@@ -749,38 +759,125 @@ pub fn chain_to_committed_transitions_for_sentinel(
     chain: &RethChain<BasePrimitives>,
     watchlist: &WatchlistRegistry,
 ) -> Result<Vec<CommittedBlockTransition>, BaseExExError> {
+    chain_to_committed_transitions_for_sentinel_with_policy(
+        chain,
+        watchlist,
+        TierAProbePolicy::Include,
+    )
+}
+
+fn sentinel_should_encode_tx(
+    sender: Address,
+    to: Option<Address>,
+    envelope: &BaseTxEnvelope,
+    watchlist: &WatchlistRegistry,
+    probe_policy: TierAProbePolicy,
+    access_addrs: &mut Vec<Address>,
+    access_slots: &mut Vec<(Address, B256)>,
+) -> bool {
+    access_addrs.clear();
+    access_slots.clear();
+    if let Some(al) = envelope.access_list() {
+        for item in &al.0 {
+            access_addrs.push(item.address);
+            for &key in &item.storage_keys {
+                access_slots.push((item.address, key));
+            }
+        }
+    }
+    let is_eip7702_delegated = envelope
+        .authorization_list()
+        .is_some_and(|auths| !auths.is_empty());
+    let summary = CandidateTxSummary {
+        tx_hash: B256::ZERO,
+        from: sender,
+        to,
+        input: envelope.input(),
+        gas_limit: envelope.gas_limit(),
+        access_list_addresses: access_addrs,
+        access_list_slots: access_slots,
+        target_code_len: 0,
+        target_age_blocks: u64::MAX,
+        is_eip7702_delegated,
+    };
+    match watchlist.filter_tx(&summary) {
+        PrefilterDecision::AdmitDirect { .. } => true,
+        PrefilterDecision::ProbeOnnxTierA { .. } => {
+            matches!(probe_policy, TierAProbePolicy::Include)
+        }
+        PrefilterDecision::Skip => false,
+    }
+}
+
+/// Converts a Reth [`RethChain<BasePrimitives>`] into exact ascending [`CanonicalBlockFrame`]s
+/// for `"hpm-sentinel"` without materializing per-block [`BundleDiffView`]s (which
+/// `SentinelEngine::on_chain_event` never reads), lazily EIP-2718-encoding ONLY candidate
+/// transactions accepted by `watchlist` under `probe_policy`.
+///
+/// # Errors
+///
+/// Returns [`BaseExExError::EmptyChainNotification`] if `chain` has zero blocks.
+pub fn chain_to_block_frames_for_sentinel_with_policy(
+    chain: &RethChain<BasePrimitives>,
+    watchlist: &WatchlistRegistry,
+    probe_policy: TierAProbePolicy,
+) -> Result<Vec<CanonicalBlockFrame>, BaseExExError> {
+    if chain.is_empty() {
+        return Err(BaseExExError::EmptyChainNotification);
+    }
+    if watchlist.all_watched_addresses().is_empty() {
+        return Ok(chain_to_block_frames_filtered(chain, |_, _, _, _, _, _| {
+            false
+        }));
+    }
+    let mut access_addrs: Vec<Address> = Vec::new();
+    let mut access_slots: Vec<(Address, B256)> = Vec::new();
+    Ok(chain_to_block_frames_filtered(
+        chain,
+        |_, _, sender, to, envelope, _| {
+            sentinel_should_encode_tx(
+                sender,
+                to,
+                envelope,
+                watchlist,
+                probe_policy,
+                &mut access_addrs,
+                &mut access_slots,
+            )
+        },
+    ))
+}
+
+/// Policy-aware variant of [`chain_to_committed_transitions_for_sentinel`]: under
+/// [`TierAProbePolicy::Skip`] (`OnnxAssistMode::Disabled` and not suspended for reorg resync),
+/// transactions classified as [`PrefilterDecision::ProbeOnnxTierA`] are also omitted from
+/// EIP-2718 encoding since `evaluate_canonical_block_candidates` skips them immediately.
+///
+/// # Errors
+///
+/// Returns [`BaseExExError::EmptyChainNotification`] if `chain` has zero blocks, or
+/// [`BaseExExError::MissingPerBlockReverts`] if multi-block state diffs lack matching per-block
+/// reverts.
+pub fn chain_to_committed_transitions_for_sentinel_with_policy(
+    chain: &RethChain<BasePrimitives>,
+    watchlist: &WatchlistRegistry,
+    probe_policy: TierAProbePolicy,
+) -> Result<Vec<CommittedBlockTransition>, BaseExExError> {
     if watchlist.all_watched_addresses().is_empty() {
         return chain_to_committed_transitions_filtered(chain, |_, _, _, _, _, _| false);
     }
     let mut access_addrs: Vec<Address> = Vec::new();
     let mut access_slots: Vec<(Address, B256)> = Vec::new();
     chain_to_committed_transitions_filtered(chain, |_, _, sender, to, envelope, _| {
-        access_addrs.clear();
-        access_slots.clear();
-        if let Some(al) = envelope.access_list() {
-            for item in &al.0 {
-                access_addrs.push(item.address);
-                for &key in &item.storage_keys {
-                    access_slots.push((item.address, key));
-                }
-            }
-        }
-        let is_eip7702_delegated = envelope
-            .authorization_list()
-            .is_some_and(|auths| !auths.is_empty());
-        let summary = CandidateTxSummary {
-            tx_hash: B256::ZERO,
-            from: sender,
+        sentinel_should_encode_tx(
+            sender,
             to,
-            input: envelope.input(),
-            gas_limit: envelope.gas_limit(),
-            access_list_addresses: &access_addrs,
-            access_list_slots: &access_slots,
-            target_code_len: 0,
-            target_age_blocks: u64::MAX,
-            is_eip7702_delegated,
-        };
-        !matches!(watchlist.filter_tx(&summary), PrefilterDecision::Skip)
+            envelope,
+            watchlist,
+            probe_policy,
+            &mut access_addrs,
+            &mut access_slots,
+        )
     })
 }
 
@@ -910,7 +1007,8 @@ fn collect_per_block_account_diff_sparse<'a>(
             (info.nonce, info.balance, ch)
         });
 
-    let mut slots: SmallVec<[(U256, U256, U256); 4]> = SmallVec::new();
+    let mut slots: SmallVec<[(U256, U256, U256); 4]> =
+        SmallVec::with_capacity(revert.storage.len());
     for (&slot, &rev_slot) in &revert.storage {
         let prev_val = match rev_slot {
             RevertToSlot::Some(v) => v,
@@ -923,7 +1021,14 @@ fn collect_per_block_account_diff_sparse<'a>(
     }
     if matches!(revert.account, AccountInfoRevert::DeleteIt) || revert.wipe_storage {
         view.for_each_nonzero_slot(|slot, present_val| {
-            if !slots.iter().any(|(s, _, _)| *s == slot) {
+            let already_recorded = revert.storage.get(&slot).is_some_and(|&rev_slot| {
+                let prev_val = match rev_slot {
+                    RevertToSlot::Some(v) => v,
+                    RevertToSlot::Destroyed => U256::ZERO,
+                };
+                prev_val != present_val || revert.wipe_storage || next_info.is_none()
+            });
+            if !already_recorded {
                 slots.push((slot, U256::ZERO, present_val));
             }
         });
@@ -1122,5 +1227,293 @@ fn normalize_codehash(hash: B256) -> B256 {
         KECCAK256_EMPTY
     } else {
         hash
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{BlockBody, Eip658Value, Receipt, Signed, TxEip1559};
+    use alloy_eips::eip2930::{AccessList, AccessListItem};
+    use alloy_primitives::{Signature, TxKind};
+    use reth_primitives_traits::SealedBlock;
+    use revm::database::states::reverts::Reverts;
+    use revm::database::states::{BundleAccount, StorageSlot};
+
+    fn make_test_block(
+        number: u64,
+        parent_hash: B256,
+        txs: Vec<(BaseTxEnvelope, Address)>,
+    ) -> RecoveredBlock<BaseBlock> {
+        let (transactions, senders): (Vec<_>, Vec<_>) = txs.into_iter().unzip();
+        let header = Header {
+            number,
+            parent_hash,
+            timestamp: BASE_DENIM_TIMESTAMP.saturating_add(number),
+            base_fee_per_gas: Some(1_000_000),
+            excess_blob_gas: Some(0),
+            mix_hash: B256::repeat_byte(0x33),
+            ..Default::default()
+        };
+        let block = BaseBlock {
+            header,
+            body: BlockBody {
+                transactions,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        };
+        RecoveredBlock::new_sealed(SealedBlock::seal_slow(block), senders)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises wiped, DeleteIt-with-unchanged-slot, and destroyed sparse revert cases against linear oracle"
+    )]
+    fn sparse_wiped_and_delete_it_storage_parity_across_all_edge_cases() {
+        let addr_wiped = Address::repeat_byte(0xA1);
+        let addr_delete_it = Address::repeat_byte(0xA2);
+        let addr_destroyed = Address::repeat_byte(0xA3);
+
+        let cur_info = AccountInfo {
+            balance: U256::from(100u64),
+            nonce: 2,
+            code_hash: KECCAK256_EMPTY,
+            code: None,
+            account_id: None,
+        };
+
+        let mut wiped_storage = revm::primitives::HashMap::default();
+        let mut wiped_rev = revm::primitives::HashMap::default();
+        for s in 1u64..=64 {
+            let slot = U256::from(s);
+            let val = U256::from(s.saturating_mul(10));
+            wiped_storage.insert(slot, StorageSlot::new_changed(val, val));
+            if s <= 32 {
+                wiped_rev.insert(
+                    slot,
+                    if (s & 1) == 0 {
+                        RevertToSlot::Some(val)
+                    } else {
+                        RevertToSlot::Destroyed
+                    },
+                );
+            }
+        }
+
+        // DeleteIt with wipe_storage=false AND next_info=Some: includes a slot where
+        // rev_slot == Some(present_val) (not emitted in first loop, must be emitted in second loop).
+        let mut del_storage = revm::primitives::HashMap::default();
+        let mut del_rev = revm::primitives::HashMap::default();
+        for s in 1u64..=48 {
+            let slot = U256::from(s);
+            let cur = U256::from(s.saturating_mul(3));
+            del_storage.insert(slot, StorageSlot::new_changed(U256::ZERO, cur));
+            match s & 3 {
+                0 => {
+                    del_rev.insert(slot, RevertToSlot::Some(cur));
+                }
+                1 => {
+                    del_rev.insert(slot, RevertToSlot::Some(cur.saturating_add(U256::ONE)));
+                }
+                2 => {
+                    del_rev.insert(slot, RevertToSlot::Destroyed);
+                }
+                _ => {}
+            }
+        }
+
+        let mut bundle = BundleState::default();
+        bundle.state.insert(
+            addr_wiped,
+            BundleAccount {
+                info: Some(cur_info.clone()),
+                original_info: None,
+                storage: wiped_storage,
+                status: AccountStatus::DestroyedChanged,
+            },
+        );
+        bundle.state.insert(
+            addr_delete_it,
+            BundleAccount {
+                info: Some(cur_info),
+                original_info: None,
+                storage: del_storage,
+                status: AccountStatus::Changed,
+            },
+        );
+        bundle.state.insert(
+            addr_destroyed,
+            BundleAccount {
+                info: None,
+                original_info: None,
+                storage: revm::primitives::HashMap::default(),
+                status: AccountStatus::Destroyed,
+            },
+        );
+
+        let rev_wiped = AccountRevert {
+            account: AccountInfoRevert::DeleteIt,
+            storage: wiped_rev,
+            previous_status: AccountStatus::Loaded,
+            wipe_storage: true,
+        };
+        let rev_del = AccountRevert {
+            account: AccountInfoRevert::DeleteIt,
+            storage: del_rev,
+            previous_status: AccountStatus::Loaded,
+            wipe_storage: false,
+        };
+        let mut dest_rev_storage = revm::primitives::HashMap::default();
+        dest_rev_storage.insert(U256::from(9u64), RevertToSlot::Some(U256::from(99u64)));
+        let rev_destroyed = AccountRevert {
+            account: AccountInfoRevert::RevertTo(AccountInfo {
+                balance: U256::from(5u64),
+                nonce: 1,
+                code_hash: KECCAK256_EMPTY,
+                code: None,
+                account_id: None,
+            }),
+            storage: dest_rev_storage,
+            previous_status: AccountStatus::Loaded,
+            wipe_storage: false,
+        };
+
+        let overlay = SparseRevertOverlay::new(&bundle);
+        for (addr, revert) in [
+            (addr_wiped, &rev_wiped),
+            (addr_delete_it, &rev_del),
+            (addr_destroyed, &rev_destroyed),
+        ] {
+            let mut actual = PerBlockDiffBuffers {
+                contracts_catalog: &bundle.contracts,
+                account_diffs: Vec::new(),
+                storage_diffs: Vec::new(),
+                codes_by_hash: BTreeMap::new(),
+            };
+            collect_per_block_account_diff_sparse(addr, &overlay, revert, &mut actual);
+
+            // Reference linear-scan specification matching the pre-optimization implementation.
+            let view = overlay.account_view(&addr);
+            let next_info = view.info();
+            let mut expected_slots: Vec<(U256, U256, U256)> = Vec::new();
+            for (&slot, &rev_slot) in &revert.storage {
+                let prev_val = match rev_slot {
+                    RevertToSlot::Some(v) => v,
+                    RevertToSlot::Destroyed => U256::ZERO,
+                };
+                let next_val = view.slot_value(slot);
+                if prev_val != next_val || revert.wipe_storage || next_info.is_none() {
+                    expected_slots.push((slot, prev_val, next_val));
+                }
+            }
+            if matches!(revert.account, AccountInfoRevert::DeleteIt) || revert.wipe_storage {
+                view.for_each_nonzero_slot(|slot, present_val| {
+                    if !expected_slots.iter().any(|(s, _, _)| *s == slot) {
+                        expected_slots.push((slot, U256::ZERO, present_val));
+                    }
+                });
+            }
+            expected_slots.sort_unstable_by_key(|(slot, _, _)| *slot);
+            let actual_slots: Vec<(U256, U256, U256)> = actual
+                .storage_diffs
+                .iter()
+                .map(|d| (d.slot, d.prev_value, d.next_value))
+                .collect();
+            assert_eq!(actual_slots, expected_slots, "slot mismatch for {addr}");
+        }
+    }
+
+    #[test]
+    fn sentinel_block_frames_match_committed_transitions_across_policies()
+    -> Result<(), BaseExExError> {
+        let watched_pool = Address::repeat_byte(0xAA);
+        let benign_to = Address::repeat_byte(0x22);
+        let sender = Address::repeat_byte(0x11);
+        let sig = Signature::test_signature();
+
+        let mk_tx = |nonce: u64, to: TxKind, gas_limit: u64, al: AccessList| {
+            BaseTxEnvelope::Eip1559(Signed::new_unhashed(
+                TxEip1559 {
+                    chain_id: BASE_CHAIN.chain_id().0,
+                    nonce,
+                    gas_limit,
+                    max_fee_per_gas: 2_000_000_000,
+                    max_priority_fee_per_gas: 100_000_000,
+                    to,
+                    value: U256::ZERO,
+                    access_list: al,
+                    input: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                },
+                sig,
+            ))
+        };
+
+        let txs = vec![
+            (
+                mk_tx(0, TxKind::Call(benign_to), 50_000, AccessList::default()),
+                sender,
+            ),
+            (
+                mk_tx(1, TxKind::Call(watched_pool), 50_000, AccessList::default()),
+                sender,
+            ),
+            (
+                mk_tx(
+                    2,
+                    TxKind::Call(benign_to),
+                    50_000,
+                    AccessList(vec![AccessListItem {
+                        address: watched_pool,
+                        storage_keys: Vec::new(),
+                    }]),
+                ),
+                sender,
+            ),
+            (
+                mk_tx(3, TxKind::Create, 250_000, AccessList::default()),
+                sender,
+            ),
+        ];
+        let b0 = make_test_block(100, B256::repeat_byte(0x01), txs);
+        let receipts = vec![
+            (0..4)
+                .map(|_| {
+                    BaseReceipt::Eip1559(Receipt {
+                        status: Eip658Value::Eip658(true),
+                        cumulative_gas_used: 50_000,
+                        logs: Vec::new(),
+                    })
+                })
+                .collect(),
+        ];
+        let outcome = ExecutionOutcome::new(
+            BundleState {
+                reverts: Reverts::new(vec![Vec::new()]),
+                ..Default::default()
+            },
+            receipts,
+            100,
+            Vec::new(),
+        );
+        let chain = RethChain::new(vec![b0], outcome, BTreeMap::new());
+
+        let empty_wl = WatchlistRegistry::new(BASE_CHAIN);
+        let mut active_wl = WatchlistRegistry::new(BASE_CHAIN);
+        active_wl.watch_pool(watched_pool);
+
+        for wl in [&empty_wl, &active_wl] {
+            for policy in [TierAProbePolicy::Include, TierAProbePolicy::Skip] {
+                let fast = chain_to_block_frames_for_sentinel_with_policy(&chain, wl, policy)?;
+                let full: Vec<CanonicalBlockFrame> =
+                    chain_to_committed_transitions_for_sentinel_with_policy(&chain, wl, policy)?
+                        .into_iter()
+                        .map(|t| t.frame)
+                        .collect();
+                assert_eq!(fast, full);
+            }
+        }
+        Ok(())
     }
 }

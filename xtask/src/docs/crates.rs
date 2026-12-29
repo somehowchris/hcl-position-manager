@@ -778,11 +778,13 @@ fn collect_crate_scan_jobs(src_dir: &Path, out: &mut Vec<FileScanJob>) -> Result
     Ok(())
 }
 
-fn scan_file_single(path: &Path, module_path: Vec<String>) -> Result<PublicApi, String> {
-    let src =
-        fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-    let parsed = syn::parse_file(&src)
-        .map_err(|e| format!("syn parse failed on {}: {e}", path.display()))?;
+fn scan_file_raw_syn(
+    src: &str,
+    module_path: Vec<String>,
+    path: &Path,
+) -> Result<PublicApi, String> {
+    let parsed =
+        syn::parse_file(src).map_err(|e| format!("syn parse failed on {}: {e}", path.display()))?;
     let mut api = PublicApi {
         current_module: module_path,
         ..PublicApi::default()
@@ -790,6 +792,869 @@ fn scan_file_single(path: &Path, module_path: Vec<String>) -> Result<PublicApi, 
     api.visit_file(&parsed);
     api.current_module.clear();
     Ok(api)
+}
+
+fn scan_file_single(path: &Path, module_path: Vec<String>) -> Result<PublicApi, String> {
+    let src =
+        fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    if let Some(api) = scan_source_fast(&src, &module_path) {
+        return Ok(api);
+    }
+    scan_file_raw_syn(&src, module_path, path)
+}
+
+/// Token slice yielded by the zero-`unsafe` O(N) Rust lexical scanner.
+#[derive(Clone, Copy)]
+enum LexTok<'a> {
+    Ident(&'a str),
+    Punct(u8),
+    Str,
+    Other,
+}
+
+struct RustLexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RustLexer<'a> {
+    fn new(src: &'a str) -> Self {
+        let mut pos: usize = 0;
+        let bytes = src.as_bytes();
+        // Skip UTF-8 BOM if present.
+        if bytes.get(0..3) == Some(&[0xEF, 0xBB, 0xBF]) {
+            pos = 3;
+        }
+        // Skip optional Unix shebang line (`#!` not followed by `[`).
+        if bytes.get(pos..pos.saturating_add(2)) == Some(b"#!")
+            && bytes.get(pos.saturating_add(2)) != Some(&b'[')
+        {
+            pos = pos.saturating_add(2);
+            while let Some(&b) = bytes.get(pos) {
+                pos = pos.saturating_add(1);
+                if b == b'\n' {
+                    break;
+                }
+            }
+        }
+        Self { src, bytes, pos }
+    }
+
+    fn subslice(src: &'a str, start: usize, end: usize) -> Option<Self> {
+        let slice = src.get(start..end)?;
+        Some(Self {
+            src: slice,
+            bytes: slice.as_bytes(),
+            pos: 0,
+        })
+    }
+
+    fn peek_byte(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos.saturating_add(offset)).copied()
+    }
+
+    const fn is_ident_start(b: u8) -> bool {
+        b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+    }
+
+    const fn is_ident_continue(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+    }
+
+    fn skip_ws_and_comments(&mut self) -> bool {
+        loop {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b.is_ascii_whitespace() {
+                    self.pos = self.pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            if self.peek_byte(0) == Some(b'/') {
+                if self.peek_byte(1) == Some(b'/') {
+                    self.pos = self.pos.saturating_add(2);
+                    while let Some(&b) = self.bytes.get(self.pos) {
+                        self.pos = self.pos.saturating_add(1);
+                        if b == b'\n' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if self.peek_byte(1) == Some(b'*') {
+                    self.pos = self.pos.saturating_add(2);
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        let Some(b0) = self.peek_byte(0) else {
+                            return false;
+                        };
+                        if b0 == b'/' && self.peek_byte(1) == Some(b'*') {
+                            depth = depth.saturating_add(1);
+                            self.pos = self.pos.saturating_add(2);
+                        } else if b0 == b'*' && self.peek_byte(1) == Some(b'/') {
+                            depth = depth.saturating_sub(1);
+                            self.pos = self.pos.saturating_add(2);
+                        } else {
+                            self.pos = self.pos.saturating_add(1);
+                        }
+                    }
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+
+    fn skip_quoted_string(&mut self) -> bool {
+        // Assumes `self.bytes[self.pos] == b'"'`.
+        self.pos = self.pos.saturating_add(1);
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos = self.pos.saturating_add(1);
+            if b == b'\\' {
+                if self.pos >= self.bytes.len() {
+                    return false;
+                }
+                self.pos = self.pos.saturating_add(1);
+            } else if b == b'"' {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_skip_raw_string(&mut self, prefix_len: usize) -> Option<bool> {
+        let mut p = self.pos.saturating_add(prefix_len);
+        let mut hashes = 0usize;
+        while self.bytes.get(p) == Some(&b'#') {
+            hashes = hashes.saturating_add(1);
+            p = p.saturating_add(1);
+        }
+        if self.bytes.get(p) != Some(&b'"') {
+            return None;
+        }
+        p = p.saturating_add(1);
+        while let Some(&b) = self.bytes.get(p) {
+            p = p.saturating_add(1);
+            if b == b'"' {
+                let mut matched = 0usize;
+                while matched < hashes && self.bytes.get(p.saturating_add(matched)) == Some(&b'#') {
+                    matched = matched.saturating_add(1);
+                }
+                if matched == hashes {
+                    self.pos = p.saturating_add(hashes);
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    fn skip_char_or_lifetime(&mut self) -> bool {
+        // Assumes `self.bytes[self.pos] == b'\''`.
+        self.pos = self.pos.saturating_add(1);
+        let Some(&first) = self.bytes.get(self.pos) else {
+            return false;
+        };
+        if first == b'\\' {
+            self.pos = self.pos.saturating_add(1);
+            while let Some(&b) = self.bytes.get(self.pos) {
+                self.pos = self.pos.saturating_add(1);
+                if b == b'\'' {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Check if this is a single-scalar character literal `'x'`.
+        if let Some(rest) = self.src.get(self.pos..) {
+            let mut chars = rest.chars();
+            if let Some(ch) = chars.next() {
+                let ch_len = ch.len_utf8();
+                if self.bytes.get(self.pos.saturating_add(ch_len)) == Some(&b'\'') {
+                    self.pos = self.pos.saturating_add(ch_len).saturating_add(1);
+                    return true;
+                }
+            }
+        }
+        // Otherwise it is a lifetime (`'a`, `'static`, `'_`, or raw `'r#ident`).
+        if self.bytes.get(self.pos..self.pos.saturating_add(2)) == Some(b"r#") {
+            self.pos = self.pos.saturating_add(2);
+        }
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if Self::is_ident_continue(b) {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    /// Advances and returns `(token_start, token_end, token)`. Returns `Ok(None)` at EOF,
+    /// `Err(())` on unclosed string/comment.
+    fn next_token(&mut self) -> Result<Option<(usize, usize, LexTok<'a>)>, ()> {
+        if !self.skip_ws_and_comments() {
+            return Err(());
+        }
+        let start = self.pos;
+        let Some(&b) = self.bytes.get(start) else {
+            return Ok(None);
+        };
+
+        if b == b'"' {
+            if !self.skip_quoted_string() {
+                return Err(());
+            }
+            return Ok(Some((start, self.pos, LexTok::Str)));
+        }
+        if b == b'\'' {
+            if !self.skip_char_or_lifetime() {
+                return Err(());
+            }
+            return Ok(Some((start, self.pos, LexTok::Other)));
+        }
+
+        // Byte / C / raw string prefixes and raw identifiers (`r#ident`).
+        if (b == b'b' || b == b'c') && self.peek_byte(1) == Some(b'"') {
+            self.pos = start.saturating_add(1);
+            if !self.skip_quoted_string() {
+                return Err(());
+            }
+            return Ok(Some((start, self.pos, LexTok::Str)));
+        }
+        if b == b'b' && self.peek_byte(1) == Some(b'\'') {
+            self.pos = start.saturating_add(1);
+            if !self.skip_char_or_lifetime() {
+                return Err(());
+            }
+            return Ok(Some((start, self.pos, LexTok::Other)));
+        }
+        if (b == b'b' || b == b'c')
+            && self.peek_byte(1) == Some(b'r')
+            && let Some(ok) = self.try_skip_raw_string(2)
+        {
+            return if ok {
+                Ok(Some((start, self.pos, LexTok::Str)))
+            } else {
+                Err(())
+            };
+        }
+        if b == b'r' {
+            if let Some(ok) = self.try_skip_raw_string(1) {
+                return if ok {
+                    Ok(Some((start, self.pos, LexTok::Str)))
+                } else {
+                    Err(())
+                };
+            }
+            if self.peek_byte(1) == Some(b'#')
+                && self.peek_byte(2).is_some_and(Self::is_ident_start)
+            {
+                self.pos = start.saturating_add(2);
+                while let Some(&c) = self.bytes.get(self.pos) {
+                    if Self::is_ident_continue(c) {
+                        self.pos = self.pos.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                let ident = self.src.get(start..self.pos).ok_or(())?;
+                return Ok(Some((start, self.pos, LexTok::Ident(ident))));
+            }
+        }
+
+        if Self::is_ident_start(b) {
+            self.pos = start.saturating_add(1);
+            while let Some(&c) = self.bytes.get(self.pos) {
+                if Self::is_ident_continue(c) {
+                    self.pos = self.pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            let ident = self.src.get(start..self.pos).ok_or(())?;
+            return Ok(Some((start, self.pos, LexTok::Ident(ident))));
+        }
+
+        if b.is_ascii_digit() {
+            self.pos = start.saturating_add(1);
+            while let Some(&c) = self.bytes.get(self.pos) {
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    self.pos = self.pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            return Ok(Some((start, self.pos, LexTok::Other)));
+        }
+
+        self.pos = start.saturating_add(1);
+        Ok(Some((start, self.pos, LexTok::Punct(b))))
+    }
+
+    fn peek_token(&self) -> Result<Option<(usize, usize, LexTok<'a>)>, ()> {
+        let mut clone = Self {
+            src: self.src,
+            bytes: self.bytes,
+            pos: self.pos,
+        };
+        clone.next_token()
+    }
+
+    /// Skips a balanced group after its opening delimiter (`open`, e.g. `b'('`, `b'['`, `b'{'`),
+    /// returning `(inner_start, inner_end_before_close)`.
+    fn skip_balanced_group(&mut self, open: u8) -> Result<(usize, usize), ()> {
+        let close = match open {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            _ => return Err(()),
+        };
+        let inner_start = self.pos;
+        let mut depth = 1usize;
+        while let Some((tok_start, _tok_end, tok)) = self.next_token()? {
+            if let LexTok::Punct(p) = tok {
+                if p == open {
+                    depth = depth.saturating_add(1);
+                } else if p == close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Ok((inner_start, tok_start));
+                    }
+                }
+            }
+        }
+        Err(())
+    }
+
+    /// Scans a balanced `{ ... }` body (after the opening `{` has been consumed), returning
+    /// `Ok(true)` if any `pub` or `mod` keyword appears at a nesting depth where a nested
+    /// `Item*` could exist (`brace_depth >= min_nested_brace_depth` or inside any `{}` nested
+    /// inside `()` / `[]`).
+    fn scan_braced_for_nested_items(&mut self, min_nested_brace_depth: usize) -> Result<bool, ()> {
+        let mut brace_depth = 1usize;
+        let mut other_depth = 0usize;
+        let mut found = false;
+        while let Some((_, _, tok)) = self.next_token()? {
+            match tok {
+                LexTok::Punct(b'{') => brace_depth = brace_depth.saturating_add(1),
+                LexTok::Punct(b'}') => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    if brace_depth == 0 {
+                        return Ok(found);
+                    }
+                }
+                LexTok::Punct(b'(' | b'[') => other_depth = other_depth.saturating_add(1),
+                LexTok::Punct(b')' | b']') => other_depth = other_depth.saturating_sub(1),
+                LexTok::Ident("pub" | "mod")
+                    if brace_depth >= min_nested_brace_depth
+                        || (other_depth > 0 && brace_depth >= 1) =>
+                {
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        Err(())
+    }
+
+    /// Scans an item ending at `;` at delimiter depth 0 (`use`, `const`, `type`, `static`),
+    /// returning `(end_pos_after_semi, has_nested_pub_or_mod_in_braces)`.
+    fn scan_until_semicolon(&mut self) -> Result<(usize, bool), ()> {
+        let mut brace_depth = 0usize;
+        let mut other_depth = 0usize;
+        let mut found = false;
+        while let Some((_, tok_end, tok)) = self.next_token()? {
+            match tok {
+                LexTok::Punct(b';') if brace_depth == 0 && other_depth == 0 => {
+                    return Ok((tok_end, found));
+                }
+                LexTok::Punct(b'{') => brace_depth = brace_depth.saturating_add(1),
+                LexTok::Punct(b'}') => {
+                    if brace_depth == 0 {
+                        return Err(());
+                    }
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                LexTok::Punct(b'(' | b'[') => other_depth = other_depth.saturating_add(1),
+                LexTok::Punct(b')' | b']') => {
+                    if other_depth == 0 {
+                        return Err(());
+                    }
+                    other_depth = other_depth.saturating_sub(1);
+                }
+                LexTok::Ident("pub" | "mod") if brace_depth >= 1 => {
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        Err(())
+    }
+
+    /// Scans an item whose header ends with either `;` or a `{ ... }` body at delimiter depth 0
+    /// (`struct`, `enum`, `trait`, `fn`, `impl`, `union`).
+    fn scan_header_and_body(&mut self, min_nested_brace_depth: usize) -> Result<bool, ()> {
+        let mut other_depth = 0usize;
+        let mut found = false;
+        while let Some((_, _, tok)) = self.next_token()? {
+            match tok {
+                LexTok::Punct(b';') if other_depth == 0 => return Ok(found),
+                LexTok::Punct(b'{') if other_depth == 0 => {
+                    let body_found = self.scan_braced_for_nested_items(min_nested_brace_depth)?;
+                    return Ok(found || body_found);
+                }
+                LexTok::Punct(b'{') => {
+                    // Brace block inside `(...)` or `[...]` (e.g. const generic expression).
+                    let body_found = self.scan_braced_for_nested_items(1)?;
+                    found = found || body_found;
+                }
+                LexTok::Punct(b'(' | b'[') => other_depth = other_depth.saturating_add(1),
+                LexTok::Punct(b')' | b']') => {
+                    if other_depth == 0 {
+                        return Err(());
+                    }
+                    other_depth = other_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        Err(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgAllMode {
+    AllowAll,
+    InnerOnly,
+}
+
+/// Checks whether the slice inside `#[...]` matches `has_cfg_test_attr` (`cfg(test)` or
+/// `cfg(all(..., test, ...))`), handling comments and whitespace identically to `syn`.
+fn attr_inner_is_cfg_test(src: &str, start: usize, end: usize) -> Result<bool, ()> {
+    let mut lex = RustLexer::subslice(src, start, end).ok_or(())?;
+    let Some((_, _, LexTok::Ident("cfg"))) = lex.next_token()? else {
+        return Ok(false);
+    };
+    let Some((_, _, LexTok::Punct(b'('))) = lex.next_token()? else {
+        return Ok(false);
+    };
+    let (cfg_start, cfg_end) = lex.skip_balanced_group(b'(')?;
+    // Must not have trailing tokens after `cfg(...)`.
+    if lex.next_token()?.is_some() {
+        return Ok(false);
+    }
+    meta_list_has_test(lex.src, cfg_start, cfg_end, CfgAllMode::AllowAll)
+}
+
+fn meta_list_has_test(src: &str, start: usize, end: usize, mode: CfgAllMode) -> Result<bool, ()> {
+    let mut lex = RustLexer::subslice(src, start, end).ok_or(())?;
+    while let Some((_, _, tok)) = lex.next_token()? {
+        if matches!(tok, LexTok::Punct(b',')) {
+            continue;
+        }
+        let LexTok::Ident(ident) = tok else {
+            return Err(());
+        };
+        match lex.peek_token()? {
+            None | Some((_, _, LexTok::Punct(b','))) => {
+                if ident == "test" {
+                    return Ok(true);
+                }
+                if lex.peek_token()?.is_some() {
+                    let _ = lex.next_token()?;
+                }
+            }
+            Some((_, _, LexTok::Punct(b'('))) => {
+                let _ = lex.next_token()?;
+                let (inner_s, inner_e) = lex.skip_balanced_group(b'(')?;
+                if mode == CfgAllMode::AllowAll
+                    && ident == "all"
+                    && meta_list_has_test(lex.src, inner_s, inner_e, CfgAllMode::InnerOnly)?
+                {
+                    return Ok(true);
+                }
+            }
+            Some((_, _, LexTok::Punct(b'='))) => {
+                let _ = lex.next_token()?;
+                // Skip value expression up to next top-level `,` or end of meta list.
+                let mut depth = 0usize;
+                while let Some((_, _, next_tok)) = lex.peek_token()? {
+                    match next_tok {
+                        LexTok::Punct(b',') if depth == 0 => break,
+                        LexTok::Punct(b'(' | b'[' | b'{') => {
+                            let _ = lex.next_token()?;
+                            depth = depth.saturating_add(1);
+                        }
+                        LexTok::Punct(b')' | b']' | b'}') => {
+                            let _ = lex.next_token()?;
+                            depth = depth.saturating_sub(1);
+                        }
+                        _ => {
+                            let _ = lex.next_token()?;
+                        }
+                    }
+                }
+            }
+            Some((_, _, LexTok::Punct(b':'))) => {
+                // Path meta like `foo::bar(...)` — skip rest of meta entry up to comma.
+                let mut depth = 0usize;
+                while let Some((_, _, next_tok)) = lex.peek_token()? {
+                    match next_tok {
+                        LexTok::Punct(b',') if depth == 0 => break,
+                        LexTok::Punct(b'(' | b'[' | b'{') => {
+                            let _ = lex.next_token()?;
+                            depth = depth.saturating_add(1);
+                        }
+                        LexTok::Punct(b')' | b']' | b'}') => {
+                            let _ = lex.next_token()?;
+                            depth = depth.saturating_sub(1);
+                        }
+                        _ => {
+                            let _ = lex.next_token()?;
+                        }
+                    }
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(false)
+}
+
+/// Fast zero-`unsafe` O(N) lexical scanner for [`PublicApi`].
+///
+/// Extracts `pub struct`/`enum`/`fn`/`const`/`type`/`trait`, `mod`/`pub mod` trees, and crate-root
+/// `pub use` re-exports directly without constructing a full `syn::File` AST for function bodies,
+/// `impl` blocks, comments, or `#[cfg(test)]` modules. Returns `None` on any construct where a
+/// nested item inside an expression/body or exotic syntax requires full `syn::parse_file` fallback.
+fn scan_source_fast(src: &str, module_path: &[String]) -> Option<PublicApi> {
+    let mut api = PublicApi {
+        current_module: module_path.to_vec(),
+        ..PublicApi::default()
+    };
+    let mut root_uses = String::new();
+    let mut lex = RustLexer::new(src);
+    scan_module_items(&mut lex, &mut api, &mut root_uses).ok()?;
+
+    if !root_uses.is_empty() {
+        let parsed_uses = syn::parse_file(&root_uses).ok()?;
+        let mut use_api = PublicApi::default();
+        use_api.visit_file(&parsed_uses);
+        api.root_reexports.extend(use_api.root_reexports);
+        api.root_glob_reexports.extend(use_api.root_glob_reexports);
+    }
+    api.current_module.clear();
+    Some(api)
+}
+
+fn child_module_path(parent: &[String], child: &str) -> Vec<String> {
+    let mut path = Vec::with_capacity(parent.len().saturating_add(1));
+    for seg in parent {
+        path.push(seg.as_str().to_owned());
+    }
+    path.push(child.to_owned());
+    path
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass Rust module-item dispatcher with explicit fallback on exotic forms"
+)]
+fn scan_module_items(
+    lex: &mut RustLexer<'_>,
+    api: &mut PublicApi,
+    root_uses: &mut String,
+) -> Result<(), ()> {
+    loop {
+        let mut is_cfg_test = false;
+        // 1. Parse zero or more inner (`#![...]`) or outer (`#[...]`) attributes.
+        loop {
+            let Some((_, _, tok)) = lex.peek_token()? else {
+                return Ok(());
+            };
+            if !matches!(tok, LexTok::Punct(b'#')) {
+                break;
+            }
+            let _ = lex.next_token()?;
+            let is_inner = matches!(lex.peek_token()?, Some((_, _, LexTok::Punct(b'!'))));
+            if is_inner {
+                let _ = lex.next_token()?;
+            }
+            let Some((_, _, LexTok::Punct(b'['))) = lex.next_token()? else {
+                return Err(());
+            };
+            let (attr_s, attr_e) = lex.skip_balanced_group(b'[')?;
+            if !is_inner && !is_cfg_test && attr_inner_is_cfg_test(lex.src, attr_s, attr_e)? {
+                is_cfg_test = true;
+            }
+        }
+
+        // Skip stray empty `;` item statements.
+        if matches!(lex.peek_token()?, Some((_, _, LexTok::Punct(b';')))) {
+            let _ = lex.next_token()?;
+            continue;
+        }
+        let Some((item_start, _, first_tok)) = lex.next_token()? else {
+            return Ok(());
+        };
+
+        // 2. Optional visibility (`pub` vs `pub(...)`).
+        let mut is_public = false;
+        let mut kw_tok = if matches!(first_tok, LexTok::Ident("pub")) {
+            if matches!(lex.peek_token()?, Some((_, _, LexTok::Punct(b'(')))) {
+                let _ = lex.next_token()?;
+                let _ = lex.skip_balanced_group(b'(')?;
+            } else {
+                is_public = true;
+            }
+            let Some((_, _, next_kw)) = lex.next_token()? else {
+                return Err(());
+            };
+            next_kw
+        } else {
+            first_tok
+        };
+
+        // 3. Optional item qualifiers (`default`, `const`, `async`, `unsafe`, `auto`, `extern`).
+        loop {
+            match kw_tok {
+                LexTok::Ident("default" | "async" | "unsafe" | "auto") => {
+                    let Some((_, _, next_kw)) = lex.next_token()? else {
+                        return Err(());
+                    };
+                    kw_tok = next_kw;
+                }
+                LexTok::Ident("const") => {
+                    // `const fn` / `const unsafe fn` vs `const NAME: T = ...;`
+                    if matches!(
+                        lex.peek_token()?,
+                        Some((_, _, LexTok::Ident("fn" | "unsafe" | "extern")))
+                    ) {
+                        let Some((_, _, next_kw)) = lex.next_token()? else {
+                            return Err(());
+                        };
+                        kw_tok = next_kw;
+                    } else {
+                        break;
+                    }
+                }
+                LexTok::Ident("extern") => {
+                    if matches!(lex.peek_token()?, Some((_, _, LexTok::Str))) {
+                        let _ = lex.next_token()?;
+                    }
+                    match lex.peek_token()? {
+                        Some((_, _, LexTok::Punct(b'{'))) => {
+                            let _ = lex.next_token()?;
+                            let _ = lex.skip_balanced_group(b'{')?;
+                            kw_tok = LexTok::Punct(b';');
+                            break;
+                        }
+                        Some((_, _, LexTok::Ident("crate"))) => {
+                            let _ = lex.next_token()?;
+                            let _ = lex.scan_until_semicolon()?;
+                            kw_tok = LexTok::Punct(b';');
+                            break;
+                        }
+                        Some((_, _, LexTok::Ident("fn"))) => {
+                            let Some((_, _, next_kw)) = lex.next_token()? else {
+                                return Err(());
+                            };
+                            kw_tok = next_kw;
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        if matches!(kw_tok, LexTok::Punct(b';')) {
+            continue;
+        }
+
+        // 4. Dispatch by item keyword.
+        let LexTok::Ident(kw) = kw_tok else {
+            return Err(());
+        };
+
+        match kw {
+            "struct" | "enum" | "trait" => {
+                let Some((_, _, LexTok::Ident(raw_name))) = lex.next_token()? else {
+                    return Err(());
+                };
+                let nested = lex.scan_header_and_body(2)?;
+                if is_cfg_test {
+                    continue;
+                }
+                if nested {
+                    return Err(());
+                }
+                if is_public {
+                    match kw {
+                        "struct" => {
+                            api.record("struct", raw_name);
+                            api.structs.insert(raw_name.to_owned());
+                        }
+                        "enum" => {
+                            api.record("enum", raw_name);
+                            api.enums.insert(raw_name.to_owned());
+                        }
+                        _ => {
+                            api.record("trait", raw_name);
+                            api.traits.insert(raw_name.to_owned());
+                        }
+                    }
+                }
+            }
+            "fn" => {
+                let Some((_, _, LexTok::Ident(raw_name))) = lex.next_token()? else {
+                    return Err(());
+                };
+                let nested = lex.scan_header_and_body(1)?;
+                if is_cfg_test {
+                    continue;
+                }
+                if nested {
+                    return Err(());
+                }
+                if is_public {
+                    api.record("fn", raw_name);
+                    api.fns.insert(raw_name.to_owned());
+                }
+            }
+            "const" | "type" => {
+                let Some((_, _, LexTok::Ident(raw_name))) = lex.next_token()? else {
+                    return Err(());
+                };
+                let (_, nested) = lex.scan_until_semicolon()?;
+                if is_cfg_test {
+                    continue;
+                }
+                if nested {
+                    return Err(());
+                }
+                if is_public {
+                    if kw == "const" {
+                        api.record("constant", raw_name);
+                        api.consts.insert(raw_name.to_owned());
+                    } else {
+                        api.record("type", raw_name);
+                        api.types.insert(raw_name.to_owned());
+                    }
+                }
+            }
+            "static" => {
+                let (_, nested) = lex.scan_until_semicolon()?;
+                if nested {
+                    return Err(());
+                }
+            }
+            "union" | "impl" => {
+                let nested = lex.scan_header_and_body(2)?;
+                if nested {
+                    return Err(());
+                }
+            }
+            "mod" => {
+                let Some((_, _, LexTok::Ident(raw_name))) = lex.next_token()? else {
+                    return Err(());
+                };
+                match lex.next_token()? {
+                    Some((_, _, LexTok::Punct(b';'))) => {
+                        if !is_cfg_test {
+                            let path = child_module_path(&api.current_module, raw_name);
+                            api.module_is_pub.insert(path, is_public);
+                        }
+                    }
+                    Some((_, _, LexTok::Punct(b'{'))) => {
+                        let (inner_s, inner_e) = lex.skip_balanced_group(b'{')?;
+                        if !is_cfg_test {
+                            let key = child_module_path(&api.current_module, raw_name);
+                            api.module_is_pub.insert(key, is_public);
+                            api.current_module.push(raw_name.to_owned());
+                            let mut sub_lex =
+                                RustLexer::subslice(lex.src, inner_s, inner_e).ok_or(())?;
+                            let sub_res = scan_module_items(&mut sub_lex, api, root_uses);
+                            api.current_module.pop();
+                            sub_res?;
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
+            "use" => {
+                let (end_pos, _) = lex.scan_until_semicolon()?;
+                if !is_cfg_test && is_public && api.current_module.is_empty() {
+                    let slice = lex.src.get(item_start..end_pos).ok_or(())?;
+                    root_uses.push_str(slice);
+                    root_uses.push('\n');
+                }
+            }
+            "macro_rules" => {
+                if !matches!(lex.next_token()?, Some((_, _, LexTok::Punct(b'!')))) {
+                    return Err(());
+                }
+                let Some((_, _, LexTok::Ident(_))) = lex.next_token()? else {
+                    return Err(());
+                };
+                match lex.next_token()? {
+                    Some((_, _, LexTok::Punct(b'{'))) => {
+                        let _ = lex.skip_balanced_group(b'{')?;
+                    }
+                    Some((_, _, LexTok::Punct(open @ (b'(' | b'[')))) => {
+                        let _ = lex.skip_balanced_group(open)?;
+                        if !matches!(lex.next_token()?, Some((_, _, LexTok::Punct(b';')))) {
+                            return Err(());
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
+            _ => {
+                // Path-qualified macro invocation (`foo::bar!(...);` or `foo! { ... }`).
+                if is_public {
+                    return Err(());
+                }
+                loop {
+                    match lex.next_token()? {
+                        Some((_, _, LexTok::Punct(b':'))) => {
+                            if !matches!(lex.next_token()?, Some((_, _, LexTok::Punct(b':')))) {
+                                return Err(());
+                            }
+                            if !matches!(lex.next_token()?, Some((_, _, LexTok::Ident(_)))) {
+                                return Err(());
+                            }
+                        }
+                        Some((_, _, LexTok::Punct(b'!'))) => {
+                            // Optional macro_rules-like ident before delimiter (rare).
+                            if matches!(lex.peek_token()?, Some((_, _, LexTok::Ident(_)))) {
+                                let _ = lex.next_token()?;
+                            }
+                            match lex.next_token()? {
+                                Some((_, _, LexTok::Punct(b'{'))) => {
+                                    let _ = lex.skip_balanced_group(b'{')?;
+                                }
+                                Some((_, _, LexTok::Punct(open @ (b'(' | b'[')))) => {
+                                    let _ = lex.skip_balanced_group(open)?;
+                                    if !matches!(
+                                        lex.next_token()?,
+                                        Some((_, _, LexTok::Punct(b';')))
+                                    ) {
+                                        return Err(());
+                                    }
+                                }
+                                _ => return Err(()),
+                            }
+                            break;
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Parses and visits `jobs` in parallel using LPT (largest-file-first) scheduling, returning
@@ -1361,7 +2226,7 @@ mod tests {
     use super::{
         CRATE_LAYERS, CRATE_PAGE_EXTRAS, CRATE_SUMMARIES, HeadingSlugger, PublicApi,
         TEST_ONLY_NOTES, collect_crate_scan_jobs, file_module_path, markdown_heading,
-        scan_crate_public_api, scan_file_single,
+        scan_crate_public_api, scan_file_raw_syn, scan_file_single, scan_source_fast,
     };
     use crate::scratch::Scratch;
 
@@ -1583,5 +2448,162 @@ mod tests {
         }
         let domain_par = scan_crate_public_api(&domain_src).expect("domain par");
         assert_public_api_eq(&domain_par, &domain_seq);
+    }
+
+    #[test]
+    fn fast_lexical_scanner_matches_raw_syn_on_edge_cases() {
+        let edge_cases = [
+            (
+                "edge_cfg_and_literals.rs",
+                vec![],
+                r###"
+                // pub struct CommentFake;
+                /* outer /* nested pub struct NestedCommentFake; */ still comment */
+                pub const RAW: &str = r##"pub struct FakeInRaw; } {"##;
+                pub const BYTE_S: &[u8] = b"pub fn fake_in_bytes() {}";
+                pub const C_S: &core::ffi::CStr = c"pub enum FakeInC {}";
+                pub const CH1: char = '"';
+                pub const CH2: char = '{';
+                pub const CH3: char = '\'';
+                pub struct LifetimeHolder<'a, const N: usize> {
+                    pub field: &'a [u8; N],
+                }
+                pub(crate) struct CrateOnly;
+                pub(super) fn super_only() {}
+                #[cfg(test)]
+                mod tests {
+                    pub struct HiddenTestStruct;
+                }
+                #[cfg(all(unix, test))]
+                pub fn hidden_all_test() {}
+                #[cfg(not(test))]
+                pub struct VisibleNotTest;
+                #[cfg(all(not(test), feature = "x"))]
+                pub fn visible_all_not_test() {}
+                pub unsafe trait UnsafeApi {
+                    fn default_method(&self) -> usize { 42 }
+                }
+                pub const unsafe fn const_unsafe_fn() {}
+                pub async fn async_fn() {}
+                pub extern "C" fn extern_fn() {}
+                extern "C" {
+                    pub fn foreign_fn_ignored();
+                }
+                pub mod inline_mod {
+                    pub enum InnerEnum { A, B }
+                    pub type InnerAlias = u32;
+                    pub use crate::ignored_non_root::Thing;
+                }
+                pub use inline_mod::{InnerEnum as RenamedEnum, InnerAlias};
+                pub use self::inline_mod::*;
+                pub struct r#match;
+                impl<'a, const N: usize> LifetimeHolder<'a, N> {
+                    pub fn method_ignored(&self) -> usize { N }
+                }
+                macro_rules! ignore_me {
+                    () => { pub struct InsideMacroIgnored; };
+                }
+                ignore_me!();
+                "###,
+            ),
+            (
+                "edge_nested_fallback.rs",
+                vec![String::from("sub")],
+                r"
+                pub fn fn_with_nested_item() {
+                    pub struct InsideFnStruct;
+                }
+                pub struct OuterStruct;
+                ",
+            ),
+        ];
+
+        for (name, module_path, src) in edge_cases {
+            let raw = scan_file_raw_syn(src, module_path.clone(), Path::new(name))
+                .expect("raw syn edge case");
+            let fast_or_fallback = scan_source_fast(src, &module_path).unwrap_or_else(|| {
+                scan_file_raw_syn(src, module_path.clone(), Path::new(name))
+                    .expect("fallback syn edge case")
+            });
+            assert_public_api_eq(&fast_or_fallback, &raw);
+        }
+    }
+
+    #[test]
+    fn fast_lexical_scanner_matches_raw_syn_across_every_workspace_source_file() {
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ws_root = manifest_dir.parent().unwrap_or(&manifest_dir);
+        let mut all_jobs = Vec::new();
+        for entry in std::fs::read_dir(ws_root.join("crates")).expect("read crates dir") {
+            let dir = entry.expect("crate entry").path().join("src");
+            collect_crate_scan_jobs(&dir, &mut all_jobs).expect("collect crate jobs");
+        }
+        collect_crate_scan_jobs(&ws_root.join("bins/hpm-cli/src"), &mut all_jobs)
+            .expect("collect cli jobs");
+
+        assert!(
+            all_jobs.len() >= 250,
+            "expected >= 250 workspace .rs files, found {}",
+            all_jobs.len()
+        );
+
+        // Schedule largest files first (LPT) so heavy syn parses never become a tail straggler.
+        all_jobs.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(super::MAX_WORKERS)
+            .min(all_jobs.len());
+        let cursor = AtomicUsize::new(0);
+        let fast_hits = AtomicUsize::new(0);
+
+        std::thread::scope(|scope| {
+            let jobs = &all_jobs;
+            let cursor = &cursor;
+            let fast_hits = &fast_hits;
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || {
+                        let mut src = String::with_capacity(64 * 1024);
+                        let mut local_hits = 0usize;
+                        loop {
+                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                            let Some(job) = jobs.get(idx) else {
+                                break;
+                            };
+                            src.clear();
+                            let mut file = std::fs::File::open(&job.path).expect("open ws file");
+                            file.read_to_string(&mut src).expect("read ws file");
+                            let raw = scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
+                                .expect("raw syn ws file");
+                            let actual = scan_source_fast(&src, &job.module_path).map_or_else(
+                                || {
+                                    scan_file_raw_syn(&src, job.module_path.clone(), &job.path)
+                                        .expect("fallback syn ws file")
+                                },
+                                |api| {
+                                    local_hits = local_hits.saturating_add(1);
+                                    api
+                                },
+                            );
+                            assert_public_api_eq(&actual, &raw);
+                        }
+                        fast_hits.fetch_add(local_hits, Ordering::Relaxed);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("syn parity worker panicked");
+            }
+        });
+
+        let fast_hits = fast_hits.load(Ordering::Relaxed);
+        assert!(
+            fast_hits.saturating_mul(100) >= all_jobs.len().saturating_mul(95),
+            "expected >= 95% fast lexical scan hit rate across workspace, got {fast_hits}/{}",
+            all_jobs.len()
+        );
     }
 }

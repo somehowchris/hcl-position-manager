@@ -45,6 +45,7 @@ public struct PrivacyRedactedText: View {
 /// - Honest `—` + `unpriced` badge for `ValuationAvailability.unpriced`.
 public struct FormattedAmountText: View {
     @Environment(\.glacierTheme) private var theme
+    @Environment(\.redactionReasons) private var redactionReasons
 
     public let rawUnits: Int64?
     public let scale: Int
@@ -99,14 +100,17 @@ public struct FormattedAmountText: View {
             }
         case .priced, .incomplete:
             if let rawUnits {
-                let formatted = GlacierNumberFormatter.formatSignedScaled(
-                    rawUnits,
-                    scale: scale,
-                    symbol: symbol,
-                    showPlus: showPlus,
-                    incomplete: availability == .incomplete,
-                    locale: locale
-                )
+                let shouldSkipFormatting = redacted || redactionReasons.contains(.privacy)
+                let formatted = shouldSkipFormatting
+                    ? ""
+                    : GlacierNumberFormatter.formatSignedScaled(
+                        rawUnits,
+                        scale: scale,
+                        symbol: symbol,
+                        showPlus: showPlus,
+                        incomplete: availability == .incomplete,
+                        locale: locale
+                    )
                 HStack(spacing: GlacierSpacing.unit) {
                     if availability == .incomplete {
                         GlacierStatusGlyphView(.incomplete, size: 13)

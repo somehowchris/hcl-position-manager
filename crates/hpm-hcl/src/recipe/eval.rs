@@ -8,22 +8,24 @@
 //! reading as zero. Maps iterate in ascending key order, so a result never depends
 //! on the order values were built in. An ABI call site evaluates to its calldata.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 
-use alloy_primitives::{Address, B256, Bytes, I256, U256};
+use alloy_primitives::{Address, B256, Bytes, I256, U256, keccak256};
 use hpm_domain::{AssetId, AssetKind, BlockRef, Bps, Chain, DiagCode};
 use hpm_execution_ir::model::{
-    AbiValue, InitialFunding, Observed, ReadEntry, ReadValues, Reversibility,
+    AbiScalar, AbiShape, AbiValue, InitialFunding, Observed, ReadEntry, ReadValues, Reversibility,
 };
+use hpm_kernel::Rounding;
 use smallvec::SmallVec;
 
 use super::{
     BinaryOp, COLLECTION_CODE, Coercion, Literal, MAX_COLLECTION, MAX_WORK, Node, PlanVar, Slot,
     TypedExpr, TypedFor, builtins,
 };
-use crate::abi_shape::{AbiShapeError, encode_call};
+use crate::abi_shape::{AbiFunction, AbiShapeError, encode_call};
 
 /// A recipe value.
 #[expect(clippy::exhaustive_enums, reason = "closed recipe value kinds")]
@@ -567,8 +569,9 @@ impl<'a> Scope<'a> {
 pub fn eval(expr: &TypedExpr, scope: &Scope<'_>) -> Result<RecipeValue, RecipeError> {
     Evaluator {
         scope,
-        locals: Vec::new(),
-        verified_keyed_reads: Vec::new(),
+        locals: SmallVec::new(),
+        verified_keyed_reads: SmallVec::new(),
+        checksum_cache: ChecksumCache::default(),
         work: 0,
     }
     .value(expr)
@@ -642,12 +645,42 @@ struct KeyedReadRef<'e, 's> {
     entries: &'s BTreeMap<String, Observed<AbiValue>>,
 }
 
+/// Stack-resident 8-entry ring cache of EIP-55 checksummed addresses (`0x` + 40 ASCII bytes),
+/// eliminating repeated Keccak-256 hashing and `String` allocations across comprehensions.
+#[derive(Default)]
+struct ChecksumCache {
+    entries: SmallVec<[(Address, [u8; 42]); 8]>,
+    next_evict: usize,
+}
+
+impl ChecksumCache {
+    fn get_or_insert(&mut self, addr: Address) -> [u8; 42] {
+        for &(cached_addr, bytes) in &self.entries {
+            if cached_addr == addr {
+                return bytes;
+            }
+        }
+        let formatted = format_eip55_stack(addr);
+        if self.entries.len() < 8 {
+            self.entries.push((addr, formatted));
+        } else {
+            let slot = self.next_evict & 7;
+            self.next_evict = self.next_evict.wrapping_add(1) & 7;
+            if let Some(entry) = self.entries.get_mut(slot) {
+                *entry = (addr, formatted);
+            }
+        }
+        formatted
+    }
+}
+
 struct Evaluator<'e, 's> {
     scope: &'s Scope<'s>,
-    locals: Vec<(&'e str, LocalVal<'s>)>,
+    locals: SmallVec<[(&'e str, LocalVal<'s>); 8]>,
     /// Keyed reads/quotes already verified free of `Observed::Unavailable` (`E6001`) during this
     /// evaluation (sound because `scope` is immutable for the lifetime of `eval`).
-    verified_keyed_reads: Vec<(&'static str, &'e str)>,
+    verified_keyed_reads: SmallVec<[(&'static str, &'e str); 4]>,
+    checksum_cache: ChecksumCache,
     /// Elements produced so far, against [`MAX_WORK`].
     work: usize,
 }
@@ -792,33 +825,8 @@ impl<'e, 's> Evaluator<'e, 's> {
             }),
             Node::Index { base, key } => {
                 // Fast path: `read.<x>[key]` / `quote.<x>[key]` with a single map lookup.
-                if let Some(KeyedReadRef {
-                    root,
-                    name,
-                    entries,
-                }) = self.keyed_read_of(base)
-                {
-                    if matches!(&key.node, Node::Slot(Slot::EachKey)) {
-                        let (each_key, _) = self.scope.each.ok_or_else(|| unbound("each"))?;
-                        let entry =
-                            entries
-                                .get(each_key)
-                                .ok_or_else(|| RecipeError::MissingKey {
-                                    key: String::from(each_key),
-                                })?;
-                        return known(entry, root, name).map(|abi| Some(RefVal::Abi(abi)));
-                    }
-                    if let Some(key_ref) = self.resolve_scope_ref(key)? {
-                        return keyed_index_ref_borrowed(entries, key_ref, root, name)
-                            .map(|abi| Some(RefVal::Abi(abi)));
-                    }
-                    if let Some(local_key) = self.resolve_local_ref(key) {
-                        return keyed_index_ref_borrowed(entries, local_key?, root, name)
-                            .map(|abi| Some(RefVal::Abi(abi)));
-                    }
-                    let key_val = self.value(key)?;
-                    return keyed_index_ref(entries, MaybeRef::Owned(key_val), root, name)
-                        .map(|abi| Some(RefVal::Abi(abi)));
+                if let Some(kr) = self.keyed_read_of(base) {
+                    return self.resolve_keyed_read_index(kr, key).map(Some);
                 }
                 if !self.is_scope_borrowable(base) {
                     return Ok(None);
@@ -830,6 +838,44 @@ impl<'e, 's> Evaluator<'e, 's> {
             }
             _ => Ok(None),
         }
+    }
+
+    fn resolve_keyed_read_index(
+        &mut self,
+        kr: KeyedReadRef<'e, 's>,
+        key: &'e TypedExpr,
+    ) -> Result<RefVal<'s>, RecipeError> {
+        let KeyedReadRef {
+            root,
+            name,
+            entries,
+        } = kr;
+        if matches!(&key.node, Node::Slot(Slot::EachKey)) {
+            let (each_key, _) = self.scope.each.ok_or_else(|| unbound("each"))?;
+            let entry = entries
+                .get(each_key)
+                .ok_or_else(|| RecipeError::MissingKey {
+                    key: String::from(each_key),
+                })?;
+            return known(entry, root, name).map(RefVal::Abi);
+        }
+        if let Some(bytes) = self.eval_coerced_address_key(key)? {
+            let key_str = std::str::from_utf8(&bytes).unwrap_or("");
+            let entry = entries
+                .get(key_str)
+                .ok_or_else(|| RecipeError::MissingKey {
+                    key: String::from(key_str),
+                })?;
+            return known(entry, root, name).map(RefVal::Abi);
+        }
+        if let Some(key_ref) = self.resolve_scope_ref(key)? {
+            return keyed_index_ref_borrowed(entries, key_ref, root, name).map(RefVal::Abi);
+        }
+        if let Some(local_key) = self.resolve_local_ref(key) {
+            return keyed_index_ref_borrowed(entries, local_key?, root, name).map(RefVal::Abi);
+        }
+        let key_val = self.value(key)?;
+        keyed_index_ref(entries, MaybeRef::Owned(key_val), root, name).map(RefVal::Abi)
     }
 
     /// Borrows a `Node::Local` + `Node::Field` chain directly from `self.locals` (covering
@@ -858,29 +904,57 @@ impl<'e, 's> Evaluator<'e, 's> {
         }
     }
 
+    fn eval_coerced_address_key(
+        &mut self,
+        expr: &'e TypedExpr,
+    ) -> Result<Option<[u8; 42]>, RecipeError> {
+        let Node::Coerce {
+            coercion: Coercion::AddressToText,
+            inner,
+        } = &expr.node
+        else {
+            return Ok(None);
+        };
+        let addr = self.eval_address_for_coerce(inner)?;
+        Ok(Some(self.checksum_cache.get_or_insert(addr)))
+    }
+
+    fn eval_address_for_coerce(&mut self, expr: &'e TypedExpr) -> Result<Address, RecipeError> {
+        self.eval_address::<true>(expr)
+    }
+
     fn eval_maybe_ref(&mut self, expr: &'e TypedExpr) -> Result<MaybeRef<'s>, RecipeError> {
-        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+        if let Node::Literal(Literal::Uint(number)) = &expr.node {
+            return Ok(MaybeRef::Ref(RefVal::Uint(*number)));
+        }
+        if is_ref_candidate(expr)
+            && let Some(borrowed) = self.resolve_scope_ref(expr)?
+        {
             return Ok(MaybeRef::Ref(borrowed));
         }
         self.value(expr).map(MaybeRef::Owned)
     }
 
     fn eval_map_key(&mut self, expr: &'e TypedExpr) -> Result<MapKey, RecipeError> {
-        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
-            return ref_to_map_key(borrowed);
-        }
-        if let Some(res) = self.resolve_local_ref(expr) {
-            return ref_to_map_key(res?);
+        if is_ref_candidate(expr) {
+            if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+                return ref_to_map_key(borrowed);
+            }
+            if let Some(res) = self.resolve_local_ref(expr) {
+                return ref_to_map_key(res?);
+            }
         }
         MapKey::from_value(self.value(expr)?)
     }
 
     fn value(&mut self, expr: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
-        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
-            return Ok(ref_to_owned(borrowed));
-        }
-        if let Some(borrowed) = self.resolve_local_ref(expr) {
-            return borrowed.map(ref_to_owned);
+        if is_ref_candidate(expr) {
+            if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+                return Ok(ref_to_owned(borrowed));
+            }
+            if let Some(borrowed) = self.resolve_local_ref(expr) {
+                return borrowed.map(ref_to_owned);
+            }
         }
         match &expr.node {
             Node::Literal(literal) => Ok(literal_value(literal)),
@@ -912,28 +986,68 @@ impl<'e, 's> Evaluator<'e, 's> {
                 .map(RecipeValue::Tuple),
             Node::For(comprehension) => self.comprehension(comprehension),
             Node::Builtin { id, args } => self.eval_builtin(*id, args),
-            Node::Call { function, args } => {
-                let mut abi_args: SmallVec<[AbiValue; 8]> = SmallVec::with_capacity(args.len());
-                for arg in args {
-                    abi_args.push(self.value(arg)?.into_abi()?);
-                }
-                Ok(RecipeValue::Call(encode_call(
-                    function.selector,
-                    &abi_args,
-                    &function.inputs,
-                )?))
+            Node::Call { function, args } => self.eval_call(function, args),
+            Node::Coerce {
+                coercion: Coercion::AddressToText,
+                inner,
+            } => {
+                let addr = self.eval_address_for_coerce(inner)?;
+                let bytes = self.checksum_cache.get_or_insert(addr);
+                Ok(RecipeValue::Text(String::from(
+                    std::str::from_utf8(&bytes).unwrap_or(""),
+                )))
             }
             Node::Coerce { coercion, inner } => {
-                if let Some(borrowed) = self.resolve_scope_ref(inner)? {
-                    coerce_ref(*coercion, borrowed, self.scope.chain())
-                } else if let Some(res) = self.resolve_local_ref(inner) {
-                    coerce_ref(*coercion, res?, self.scope.chain())
-                } else {
-                    coerce(*coercion, self.value(inner)?, self.scope.chain())
+                if is_ref_candidate(inner) {
+                    if let Some(borrowed) = self.resolve_scope_ref(inner)? {
+                        return coerce_ref(*coercion, borrowed, self.scope.chain());
+                    }
+                    if let Some(res) = self.resolve_local_ref(inner) {
+                        return coerce_ref(*coercion, res?, self.scope.chain());
+                    }
                 }
+                coerce(*coercion, self.value(inner)?, self.scope.chain())
             }
             Node::Local(name) => Err(unbound(name)),
         }
+    }
+
+    fn eval_call(
+        &mut self,
+        function: &AbiFunction,
+        args: &'e [TypedExpr],
+    ) -> Result<RecipeValue, RecipeError> {
+        if let [single] = args
+            && let Some(local_res) = self.resolve_local_ref(single)
+        {
+            let local_ref = local_res?;
+            if let Some(calldata) =
+                try_encode_ref_call_slice(function.selector, &[local_ref], &function.inputs)
+            {
+                return Ok(RecipeValue::Call(calldata));
+            }
+        }
+        let mut arg_vals: SmallVec<[MaybeRef<'s>; 8]> = SmallVec::with_capacity(args.len());
+        for arg in args {
+            arg_vals.push(self.eval_maybe_ref(arg)?);
+        }
+        {
+            let refs: SmallVec<[RefVal<'_>; 8]> = arg_vals.iter().map(MaybeRef::as_ref).collect();
+            if let Some(calldata) =
+                try_encode_ref_call_slice(function.selector, &refs, &function.inputs)
+            {
+                return Ok(RecipeValue::Call(calldata));
+            }
+        }
+        let mut abi_args: SmallVec<[AbiValue; 8]> = SmallVec::with_capacity(arg_vals.len());
+        for val in arg_vals {
+            abi_args.push(maybe_ref_into_abi(val)?);
+        }
+        Ok(RecipeValue::Call(encode_call(
+            function.selector,
+            &abi_args,
+            &function.inputs,
+        )?))
     }
 
     /// Counts `elements` against the evaluation's work budget.
@@ -954,12 +1068,76 @@ impl<'e, 's> Evaluator<'e, 's> {
         Ok(out)
     }
 
-    fn bool(&mut self, expr: &'e TypedExpr) -> Result<bool, RecipeError> {
+    #[inline]
+    fn find_local(&self, name: &str) -> Result<RefVal<'_>, RecipeError> {
+        self.locals
+            .iter()
+            .rev()
+            .find(|(local, _)| *local == name)
+            .map(|(_, value)| value.as_ref())
+            .ok_or_else(|| unbound(name))
+    }
+
+    #[inline]
+    fn eval_scalar_ref<T>(
+        &mut self,
+        expr: &'e TypedExpr,
+        extract: impl FnOnce(RefVal<'_>) -> Result<T, RecipeError>,
+    ) -> Result<Option<T>, RecipeError> {
+        if let Node::Field {
+            base,
+            position,
+            name,
+        } = &expr.node
+            && let Node::Local(local_name) = &base.node
+        {
+            let val = self.find_local(local_name)?;
+            return ref_field(val, *position, name.as_deref())
+                .and_then(extract)
+                .map(Some);
+        }
         if let Some(borrowed) = self.resolve_scope_ref(expr)? {
-            return ref_as_bool(borrowed);
+            return extract(borrowed).map(Some);
         }
         if let Some(borrowed) = self.resolve_local_ref(expr) {
-            return ref_as_bool(borrowed?);
+            return extract(borrowed?).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn bool(&mut self, expr: &'e TypedExpr) -> Result<bool, RecipeError> {
+        match &expr.node {
+            Node::Literal(Literal::Bool(flag)) => return Ok(*flag),
+            Node::Not(operand) => return Ok(!self.bool(operand)?),
+            Node::Binary { op, lhs, rhs } => match *op {
+                BinaryOp::And => return Ok(self.bool(lhs)? && self.bool(rhs)?),
+                BinaryOp::Or => return Ok(self.bool(lhs)? || self.bool(rhs)?),
+                BinaryOp::Eq => return self.eval_eq(lhs, rhs),
+                BinaryOp::NotEq => return Ok(!self.eval_eq(lhs, rhs)?),
+                BinaryOp::Less => return Ok(self.eval_cmp(lhs, rhs)?.is_lt()),
+                BinaryOp::LessEq => return Ok(self.eval_cmp(lhs, rhs)?.is_le()),
+                BinaryOp::Greater => return Ok(self.eval_cmp(lhs, rhs)?.is_gt()),
+                BinaryOp::GreaterEq => return Ok(self.eval_cmp(lhs, rhs)?.is_ge()),
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {}
+            },
+            Node::Local(name) => return ref_as_bool(self.find_local(name)?),
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                return if self.bool(condition)? {
+                    self.bool(then)
+                } else {
+                    self.bool(otherwise)
+                };
+            }
+            Node::Field { .. } | Node::Slot(_) | Node::Index { .. } => {
+                if let Some(flag) = self.eval_scalar_ref(expr, ref_as_bool)? {
+                    return Ok(flag);
+                }
+            }
+            _ => {}
         }
         match self.value(expr)? {
             RecipeValue::Bool(flag) => Ok(flag),
@@ -968,11 +1146,50 @@ impl<'e, 's> Evaluator<'e, 's> {
     }
 
     fn uint(&mut self, expr: &'e TypedExpr) -> Result<U256, RecipeError> {
-        if let Some(borrowed) = self.resolve_scope_ref(expr)? {
-            return ref_as_uint(borrowed);
-        }
-        if let Some(borrowed) = self.resolve_local_ref(expr) {
-            return ref_as_uint(borrowed?);
+        match &expr.node {
+            Node::Literal(Literal::Uint(number)) => return Ok(*number),
+            Node::Local(name) => return ref_as_uint(self.find_local(name)?),
+            Node::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div),
+                lhs,
+                rhs,
+            } => {
+                let left = self.uint(lhs)?;
+                let right = self.uint(rhs)?;
+                return arithmetic(*op, left, right);
+            }
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                return if self.bool(condition)? {
+                    self.uint(then)
+                } else {
+                    self.uint(otherwise)
+                };
+            }
+            Node::Builtin { id, args } => {
+                if let Some(u) = self.eval_uint_builtin(*id, args)? {
+                    return Ok(u);
+                }
+            }
+            Node::Slot(Slot::Chain) => return Ok(U256::from(self.scope.chain().chain_id().0)),
+            Node::Slot(Slot::Timestamp) => return Ok(U256::from(self.scope.block.timestamp)),
+            Node::Slot(Slot::Number) => return Ok(U256::from(self.scope.block.number)),
+            Node::Slot(Slot::Plan(var)) => {
+                return self
+                    .scope
+                    .plan
+                    .get(*var)
+                    .ok_or_else(|| unbound("a plan variable"));
+            }
+            Node::Field { .. } | Node::Slot(_) | Node::Index { .. } => {
+                if let Some(number) = self.eval_scalar_ref(expr, ref_as_uint)? {
+                    return Ok(number);
+                }
+            }
+            _ => {}
         }
         match self.value(expr)? {
             RecipeValue::Uint(number) => Ok(number),
@@ -1170,31 +1387,232 @@ impl<'e, 's> Evaluator<'e, 's> {
         compare(left, self.value(rhs)?)
     }
 
+    #[inline]
+    fn address(&mut self, expr: &'e TypedExpr) -> Result<Address, RecipeError> {
+        self.eval_address::<false>(expr)
+    }
+
+    #[inline]
+    fn eval_address<const COERCE: bool>(
+        &mut self,
+        expr: &'e TypedExpr,
+    ) -> Result<Address, RecipeError> {
+        let expected = if COERCE {
+            "a value the coercion converts"
+        } else {
+            "an address"
+        };
+        match &expr.node {
+            Node::Literal(Literal::Address(addr)) => return Ok(*addr),
+            Node::Local(name) => return ref_as_address_mode::<COERCE>(self.find_local(name)?),
+            Node::Slot(Slot::Account) => return Ok(self.scope.account),
+            Node::Slot(Slot::Contract(name)) => {
+                return address(self.scope.contracts, name, "contract");
+            }
+            Node::Slot(Slot::Deployment(name)) => {
+                return address(self.scope.deployments, name, "deployment");
+            }
+            Node::Slot(Slot::LogEmitter) => {
+                return Ok(self.scope.log.ok_or_else(|| unbound("log"))?.emitter);
+            }
+            Node::Slot(Slot::PoolAddress) => {
+                return Ok(self.scope.pool.ok_or_else(|| unbound("pool"))?.address);
+            }
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                return if self.bool(condition)? {
+                    self.eval_address::<COERCE>(then)
+                } else {
+                    self.eval_address::<COERCE>(otherwise)
+                };
+            }
+            Node::Field { .. } | Node::Slot(_) | Node::Index { .. } => {
+                if let Some(addr) = self.eval_scalar_ref(expr, ref_as_address_mode::<COERCE>)? {
+                    return Ok(addr);
+                }
+            }
+            _ => {}
+        }
+        match self.value(expr)? {
+            RecipeValue::Address(addr) => Ok(addr),
+            _ => Err(RecipeError::Kind { expected }),
+        }
+    }
+
+    fn eval_text_then<R, F>(&mut self, expr: &'e TypedExpr, f: F) -> Result<R, RecipeError>
+    where
+        F: FnOnce(&str) -> Result<R, RecipeError>,
+    {
+        if let Node::Literal(Literal::Text(text)) = &expr.node {
+            return f(text.as_str());
+        }
+        if is_ref_candidate(expr) {
+            if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+                return f(ref_as_str(borrowed)?);
+            }
+            if let Some(borrowed) = self.resolve_local_ref(expr) {
+                return f(ref_as_str(borrowed?)?);
+            }
+        }
+        match self.value(expr)? {
+            RecipeValue::Text(text) => f(text.as_str()),
+            _ => Err(RecipeError::Kind {
+                expected: "a string",
+            }),
+        }
+    }
+
+    #[inline]
+    fn eval_uint_builtin(
+        &mut self,
+        id: builtins::BuiltinId,
+        args: &'e [TypedExpr],
+    ) -> Result<Option<U256>, RecipeError> {
+        match (id, args) {
+            (builtins::BuiltinId::Min, [a, b]) => Ok(Some(self.uint(a)?.min(self.uint(b)?))),
+            (builtins::BuiltinId::Max, [a, b]) => Ok(Some(self.uint(a)?.max(self.uint(b)?))),
+            (builtins::BuiltinId::MulDiv, [a, b, d]) => {
+                let (va, vb, vd) = (self.uint(a)?, self.uint(b)?, self.uint(d)?);
+                builtins::mul_div_u256(id.name(), va, vb, vd, Rounding::Down).map(Some)
+            }
+            (builtins::BuiltinId::MulDivUp, [a, b, d]) => {
+                let (va, vb, vd) = (self.uint(a)?, self.uint(b)?, self.uint(d)?);
+                builtins::mul_div_u256(id.name(), va, vb, vd, Rounding::Up).map(Some)
+            }
+            (builtins::BuiltinId::ApplyBps, [amount, bps]) => {
+                let (va, vb) = (self.uint(amount)?, self.uint(bps)?);
+                builtins::apply_bps_u256(id.name(), va, vb).map(Some)
+            }
+            (builtins::BuiltinId::MinOut, [x]) => {
+                let vx = self.uint(x)?;
+                builtins::min_out_u256(id.name(), vx, self.scope.max_slippage_bps()).map(Some)
+            }
+            (builtins::BuiltinId::MaxIn, [x]) => {
+                let vx = self.uint(x)?;
+                builtins::max_in_u256(id.name(), vx, self.scope.max_slippage_bps()).map(Some)
+            }
+            (builtins::BuiltinId::MaxUint256, []) => Ok(Some(U256::MAX)),
+            (builtins::BuiltinId::Uint, [text]) => {
+                let name = id.name();
+                self.eval_text_then(text, |raw| {
+                    super::decimal(raw)
+                        .ok_or_else(|| RecipeError::invalid(name, "not canonical decimal text"))
+                })
+                .map(Some)
+            }
+            (builtins::BuiltinId::Len, [coll]) => self.builtin_len_u256(coll).map(Some),
+            (builtins::BuiltinId::Sum, [list]) => self.builtin_sum_u256(list).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     fn eval_builtin(
         &mut self,
         id: builtins::BuiltinId,
         args: &'e [TypedExpr],
     ) -> Result<RecipeValue, RecipeError> {
-        match (id, args) {
-            (builtins::BuiltinId::Len, [coll]) => return self.builtin_len(coll),
-            (builtins::BuiltinId::Sum, [list]) => return self.builtin_sum(list),
-            (builtins::BuiltinId::Keys, [coll]) => return self.builtin_keys(coll),
-            (builtins::BuiltinId::Values, [coll]) => return self.builtin_values(coll),
-            (builtins::BuiltinId::Contains, [coll, needle]) => {
-                return self.builtin_contains(coll, needle);
-            }
-            (builtins::BuiltinId::Get, [map, key, default]) => {
-                return self.builtin_get(map, key, default);
-            }
-            _ => {}
+        if let Some(number) = self.eval_uint_builtin(id, args)? {
+            return Ok(RecipeValue::Uint(number));
         }
-        let evaluated = self.values(args)?;
-        let value = builtins::apply(id, evaluated, self.scope)?;
-        self.spend(builtins::produced(id, &value))?;
-        Ok(value)
+        match (id, args) {
+            (builtins::BuiltinId::NativeIf, [cond, token]) => {
+                let native = self.bool(cond)?;
+                let addr = self.address(token)?;
+                let chain = self.scope.chain();
+                Ok(RecipeValue::Asset(if native {
+                    AssetId::native(chain)
+                } else {
+                    AssetId::erc20(chain, addr)
+                }))
+            }
+            (builtins::BuiltinId::Keys, [coll]) => self.builtin_keys(coll),
+            (builtins::BuiltinId::Values, [coll]) => self.builtin_values(coll),
+            (builtins::BuiltinId::Contains, [coll, needle]) => self.builtin_contains(coll, needle),
+            (builtins::BuiltinId::Get, [map, key, default]) => self.builtin_get(map, key, default),
+            (builtins::BuiltinId::JoinKey, [lhs, rhs]) => self.builtin_join_key(lhs, rhs),
+            (builtins::BuiltinId::SameSet, [lhs, rhs]) => self.builtin_same_set(lhs, rhs),
+            (builtins::BuiltinId::Concat, [lhs, rhs]) => self.builtin_concat(lhs, rhs),
+            (builtins::BuiltinId::Flatten, [lists]) => self.builtin_flatten(lists),
+            (builtins::BuiltinId::Merge, [maps]) => self.builtin_merge(maps),
+            _ => self.eval_other_builtin(id, args),
+        }
     }
 
-    fn builtin_len(&mut self, coll: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+    fn eval_other_builtin(
+        &mut self,
+        id: builtins::BuiltinId,
+        args: &'e [TypedExpr],
+    ) -> Result<RecipeValue, RecipeError> {
+        match (id, args) {
+            (builtins::BuiltinId::ZeroAddress, []) => Ok(RecipeValue::Address(Address::ZERO)),
+            (builtins::BuiltinId::Bytes32Zero, []) => Ok(RecipeValue::FixedBytes(B256::ZERO, 32)),
+            (builtins::BuiltinId::Bytes, [text]) => {
+                let name = id.name();
+                self.eval_text_then(text, |raw| {
+                    builtins::decode_hex(raw)
+                        .map(RecipeValue::Bytes)
+                        .ok_or_else(|| RecipeError::invalid(name, "not hex text"))
+                })
+            }
+            (builtins::BuiltinId::Range, [end]) => {
+                let len = usize::try_from(self.uint(end)?).unwrap_or(usize::MAX);
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                Ok(RecipeValue::List(
+                    (0..len)
+                        .map(|index| RecipeValue::Uint(U256::from(index)))
+                        .collect(),
+                ))
+            }
+            (builtins::BuiltinId::Reversible, []) => {
+                Ok(RecipeValue::Reversibility(Reversibility::Reversible))
+            }
+            (builtins::BuiltinId::Permanent, []) => {
+                Ok(RecipeValue::Reversibility(Reversibility::Permanent))
+            }
+            (builtins::BuiltinId::LockedUntil, [ts]) => {
+                let secs = u64::try_from(self.uint(ts)?)
+                    .map_err(|_| RecipeError::Overflow { op: id.name() })?;
+                Ok(RecipeValue::Reversibility(Reversibility::LockedUntil(secs)))
+            }
+            (builtins::BuiltinId::QueuedExit, [delay]) => {
+                let delay_secs = u64::try_from(self.uint(delay)?)
+                    .map_err(|_| RecipeError::Overflow { op: id.name() })?;
+                Ok(RecipeValue::Reversibility(Reversibility::QueuedExit {
+                    delay_secs,
+                }))
+            }
+            _ => {
+                let evaluated = self.values(args)?;
+                let value = builtins::apply(id, evaluated, self.scope)?;
+                self.spend(builtins::produced(id, &value))?;
+                Ok(value)
+            }
+        }
+    }
+
+    fn builtin_len_u256(&mut self, coll: &'e TypedExpr) -> Result<U256, RecipeError> {
+        // Zero-alloc `len(concat(a, b))` and `len(flatten(lists))` preserving exact evaluation
+        // order, type checks, and work-budget accounting.
+        if let Node::Builtin { id, args } = &coll.node {
+            match (id, args.as_slice()) {
+                (builtins::BuiltinId::Concat, [lhs, rhs]) => {
+                    return self.builtin_len_concat(lhs, rhs);
+                }
+                (builtins::BuiltinId::Flatten, [lists]) => {
+                    return self.builtin_len_flatten(lists);
+                }
+                _ => {}
+            }
+        }
         let len = if let Some(KeyedReadRef {
             root,
             name,
@@ -1218,19 +1636,697 @@ impl<'e, 's> Evaluator<'e, 's> {
                 }
             }
         };
-        Ok(RecipeValue::Uint(U256::from(len)))
+        Ok(U256::from(len))
     }
 
-    fn builtin_sum(&mut self, list: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
-        let total = if let Some(borrowed) = self.resolve_scope_ref(list)? {
-            ref_sum(borrowed)?
-        } else if let Some(res) = self.resolve_local_ref(list) {
-            ref_sum(res?)?
+    fn eval_list_len_arg(
+        &mut self,
+        expr: &'e TypedExpr,
+    ) -> Result<Result<usize, RecipeError>, RecipeError> {
+        if let Node::List(items) = &expr.node {
+            for item in items {
+                let _ = self.eval_maybe_ref(item)?;
+            }
+            return Ok(Ok(items.len()));
+        }
+        if is_ref_candidate(expr) {
+            if let Some(r) = self.resolve_scope_ref(expr)? {
+                return Ok(ref_list_len(r));
+            }
+            if let Some(r_res) = self.resolve_local_ref(expr) {
+                return Ok(ref_list_len(r_res?));
+            }
+        }
+        Ok(match self.value(expr)? {
+            RecipeValue::List(items) => Ok(items.len()),
+            _ => Err(RecipeError::Kind { expected: "a list" }),
+        })
+    }
+
+    fn builtin_len_concat(
+        &mut self,
+        lhs: &'e TypedExpr,
+        rhs: &'e TypedExpr,
+    ) -> Result<U256, RecipeError> {
+        // Evaluate both arguments left-to-right before type-checking, matching `self.values(args)`.
+        let left_res = self.eval_list_len_arg(lhs)?;
+        let right_res = self.eval_list_len_arg(rhs)?;
+        let total = left_res?.saturating_add(right_res?);
+        self.spend(total)?;
+        Ok(U256::from(total))
+    }
+
+    fn builtin_len_flatten(&mut self, lists: &'e TypedExpr) -> Result<U256, RecipeError> {
+        let total = if let Some(borrowed) = self.resolve_scope_ref(lists)? {
+            ref_flatten_total_len(borrowed)?
+        } else if let Some(res) = self.resolve_local_ref(lists) {
+            ref_flatten_total_len(res?)?
+        } else {
+            let val = self.value(lists)?;
+            ref_flatten_total_len(RefVal::Recipe(&val))?
+        };
+        self.spend(total)?;
+        Ok(U256::from(total))
+    }
+
+    fn builtin_sum_u256(&mut self, list: &'e TypedExpr) -> Result<U256, RecipeError> {
+        if let Node::For(comp) = &list.node
+            && comp.key.is_none()
+        {
+            let mut acc = SumAcc::default();
+            self.eval_sum_comprehension(comp, &mut acc)?;
+            return acc.finish();
+        }
+        if let Node::Builtin {
+            id: builtins::BuiltinId::Flatten,
+            args,
+        } = &list.node
+            && let [inner_expr] = args.as_slice()
+        {
+            if let Node::For(outer) = &inner_expr.node
+                && outer.key.is_none()
+                && let Node::For(inner) = &outer.value.node
+                && inner.key.is_none()
+            {
+                let mut acc = SumAcc::default();
+                self.for_each_comprehension_step(outer, |ev| {
+                    ev.eval_sum_comprehension(inner, &mut acc)
+                })?;
+                self.spend(acc.count)?;
+                return acc.finish();
+            }
+            if is_ref_candidate(inner_expr) {
+                if let Some(borrowed) = self.resolve_scope_ref(inner_expr)? {
+                    let mut acc = SumAcc::default();
+                    ref_flatten_sum(borrowed, &mut acc)?;
+                    self.spend(acc.count)?;
+                    return acc.finish();
+                }
+                if let Some(res) = self.resolve_local_ref(inner_expr) {
+                    let mut acc = SumAcc::default();
+                    ref_flatten_sum(res?, &mut acc)?;
+                    self.spend(acc.count)?;
+                    return acc.finish();
+                }
+            }
+        }
+        let total = if is_ref_candidate(list) {
+            if let Some(borrowed) = self.resolve_scope_ref(list)? {
+                ref_sum(borrowed)?
+            } else if let Some(res) = self.resolve_local_ref(list) {
+                ref_sum(res?)?
+            } else {
+                let val = self.value(list)?;
+                ref_sum(RefVal::Recipe(&val))?
+            }
         } else {
             let val = self.value(list)?;
             ref_sum(RefVal::Recipe(&val))?
         };
-        Ok(RecipeValue::Uint(total))
+        Ok(total)
+    }
+
+    fn eval_sum_comprehension(
+        &mut self,
+        c: &'e TypedFor,
+        acc: &mut SumAcc,
+    ) -> Result<(), RecipeError> {
+        self.for_each_comprehension_step(c, |ev| ev.eval_sum_for_item(&c.value, acc))
+    }
+
+    fn eval_sum_for_item(
+        &mut self,
+        expr: &'e TypedExpr,
+        acc: &mut SumAcc,
+    ) -> Result<(), RecipeError> {
+        match &expr.node {
+            Node::Literal(Literal::Uint(number)) => {
+                acc.push_uint(*number);
+                return Ok(());
+            }
+            Node::Binary {
+                op: op @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div),
+                lhs,
+                rhs,
+            } => {
+                let left = self.uint(lhs)?;
+                let right = self.uint(rhs)?;
+                acc.push_uint(arithmetic(*op, left, right)?);
+                return Ok(());
+            }
+            Node::Conditional {
+                condition,
+                then,
+                otherwise,
+            } => {
+                return if self.bool(condition)? {
+                    self.eval_sum_for_item(then, acc)
+                } else {
+                    self.eval_sum_for_item(otherwise, acc)
+                };
+            }
+            Node::Builtin { id, args } => {
+                if let Some(number) = self.eval_uint_builtin(*id, args)? {
+                    acc.push_uint(number);
+                    return Ok(());
+                }
+            }
+            Node::Local(name) => {
+                acc.push_ref(self.find_local(name)?);
+                return Ok(());
+            }
+            Node::Slot(_) | Node::Field { .. } | Node::Index { .. }
+                if self
+                    .eval_scalar_ref(expr, |val| {
+                        acc.push_ref(val);
+                        Ok(())
+                    })?
+                    .is_some() =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        let val = self.value(expr)?;
+        acc.push_ref(RefVal::Recipe(&val));
+        Ok(())
+    }
+
+    fn for_each_comprehension_step<F>(
+        &mut self,
+        c: &'e TypedFor,
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+    {
+        let depth = self.locals.len();
+        if let Node::Builtin {
+            id: builtins::BuiltinId::Range,
+            args,
+        } = &c.collection.node
+            && let [end_expr] = args.as_slice()
+        {
+            let end = self.uint(end_expr)?;
+            let len = usize::try_from(end).unwrap_or(usize::MAX);
+            if len > MAX_COLLECTION {
+                return Err(RecipeError::TooLarge {
+                    len,
+                    max: MAX_COLLECTION,
+                });
+            }
+            self.spend(len)?;
+            self.spend(len)?;
+            for index in 0..len {
+                let idx = U256::from(index);
+                if let Some(key_var) = &c.key_var {
+                    self.locals.push((key_var, LocalVal::UintKey(idx)));
+                }
+                self.locals.push((&c.value_var, LocalVal::UintKey(idx)));
+                let res = self.run_filtered_step(c, &mut on_kept);
+                self.locals.truncate(depth);
+                res?;
+            }
+            return Ok(());
+        }
+        if let Some(KeyedReadRef {
+            root,
+            name,
+            entries,
+        }) = self.keyed_read_of(&c.collection)
+        {
+            self.ensure_keyed_all_known(root, name, entries)?;
+            let len = entries.len();
+            if len > MAX_COLLECTION {
+                return Err(RecipeError::TooLarge {
+                    len,
+                    max: MAX_COLLECTION,
+                });
+            }
+            self.spend(len)?;
+            for (key, observed) in entries {
+                let abi = known(observed, root, name)?;
+                if let Some(key_var) = &c.key_var {
+                    self.locals
+                        .push((key_var, LocalVal::BorrowedTextKey(key.as_str())));
+                }
+                self.locals.push((&c.value_var, LocalVal::BorrowedAbi(abi)));
+                let res = self.run_filtered_step(c, &mut on_kept);
+                self.locals.truncate(depth);
+                res?;
+            }
+            return Ok(());
+        }
+        if let Some(coll) = self.resolve_scope_ref(&c.collection)? {
+            return self.for_each_borrowed_step(c, coll, depth, on_kept);
+        }
+        self.for_each_owned_step(c, depth, on_kept)
+    }
+
+    #[inline]
+    fn run_filtered_step<F>(&mut self, c: &'e TypedFor, on_kept: &mut F) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+    {
+        if let Some(filter) = &c.filter
+            && !self.bool(filter)?
+        {
+            return Ok(());
+        }
+        on_kept(self)
+    }
+
+    #[inline]
+    fn for_each_inplace_local<T, F>(
+        &mut self,
+        c: &'e TypedFor,
+        depth: usize,
+        items: &'s [T],
+        mut wrap: impl FnMut(&'s T) -> LocalVal<'s>,
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+    {
+        self.locals
+            .push((&c.value_var, LocalVal::UintKey(U256::ZERO)));
+        let res = if let Some(filter) = &c.filter {
+            items.iter().try_for_each(|item| {
+                if let Some((_, slot)) = self.locals.get_mut(depth) {
+                    *slot = wrap(item);
+                }
+                if self.bool(filter)? {
+                    on_kept(self)
+                } else {
+                    Ok(())
+                }
+            })
+        } else {
+            items.iter().try_for_each(|item| {
+                if let Some((_, slot)) = self.locals.get_mut(depth) {
+                    *slot = wrap(item);
+                }
+                on_kept(self)
+            })
+        };
+        self.locals.truncate(depth);
+        res
+    }
+
+    fn for_each_borrowed_step<F>(
+        &mut self,
+        c: &'e TypedFor,
+        coll: RefVal<'s>,
+        depth: usize,
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+    {
+        match coll {
+            RefVal::Recipe(RecipeValue::List(items)) => {
+                let len = items.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                if c.key_var.is_none() {
+                    return self.for_each_inplace_local(
+                        c,
+                        depth,
+                        items,
+                        LocalVal::Borrowed,
+                        on_kept,
+                    );
+                }
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals
+                            .push((key_var, LocalVal::UintKey(U256::from(index))));
+                    }
+                    self.locals.push((&c.value_var, LocalVal::Borrowed(item)));
+                    let res = self.run_filtered_step(c, &mut on_kept);
+                    self.locals.truncate(depth);
+                    res?;
+                }
+            }
+            RefVal::Recipe(RecipeValue::Map(entries)) => {
+                let len = entries.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                for (key, value) in entries {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals.push((key_var, LocalVal::BorrowedKey(key)));
+                    }
+                    self.locals.push((&c.value_var, LocalVal::Borrowed(value)));
+                    let res = self.run_filtered_step(c, &mut on_kept);
+                    self.locals.truncate(depth);
+                    res?;
+                }
+            }
+            RefVal::Abi(AbiValue::Array(items)) => {
+                let len = items.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                if c.key_var.is_none() {
+                    return self.for_each_inplace_local(
+                        c,
+                        depth,
+                        items,
+                        LocalVal::BorrowedAbi,
+                        on_kept,
+                    );
+                }
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals
+                            .push((key_var, LocalVal::UintKey(U256::from(index))));
+                    }
+                    self.locals
+                        .push((&c.value_var, LocalVal::BorrowedAbi(item)));
+                    let res = self.run_filtered_step(c, &mut on_kept);
+                    self.locals.truncate(depth);
+                    res?;
+                }
+            }
+            _ => {
+                return Err(RecipeError::Kind {
+                    expected: "a list or a map",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn for_each_owned_step<F>(
+        &mut self,
+        c: &'e TypedFor,
+        depth: usize,
+        mut on_kept: F,
+    ) -> Result<(), RecipeError>
+    where
+        F: FnMut(&mut Self) -> Result<(), RecipeError>,
+    {
+        match self.value(&c.collection)? {
+            RecipeValue::List(items) => {
+                let len = items.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                for (index, item) in items.into_iter().enumerate() {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals
+                            .push((key_var, LocalVal::UintKey(U256::from(index))));
+                    }
+                    self.locals.push((&c.value_var, LocalVal::Owned(item)));
+                    let res = self.run_filtered_step(c, &mut on_kept);
+                    self.locals.truncate(depth);
+                    res?;
+                }
+            }
+            RecipeValue::Map(entries) => {
+                let len = entries.len();
+                if len > MAX_COLLECTION {
+                    return Err(RecipeError::TooLarge {
+                        len,
+                        max: MAX_COLLECTION,
+                    });
+                }
+                self.spend(len)?;
+                for (key, value) in entries {
+                    if let Some(key_var) = &c.key_var {
+                        self.locals
+                            .push((key_var, LocalVal::Owned(key.into_value())));
+                    }
+                    self.locals.push((&c.value_var, LocalVal::Owned(value)));
+                    let res = self.run_filtered_step(c, &mut on_kept);
+                    self.locals.truncate(depth);
+                    res?;
+                }
+            }
+            _ => {
+                return Err(RecipeError::Kind {
+                    expected: "a list or a map",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn builtin_join_key(
+        &mut self,
+        lhs: &'e TypedExpr,
+        rhs: &'e TypedExpr,
+    ) -> Result<RecipeValue, RecipeError> {
+        let left = self.eval_join_part(lhs)?;
+        let right = self.eval_join_part(rhs)?;
+        let mut l_u256_buf = [0_u8; 78];
+        let mut r_u256_buf = [0_u8; 78];
+        let l_str = left.as_str(&mut l_u256_buf);
+        let r_str = right.as_str(&mut r_u256_buf);
+        let mut out =
+            String::with_capacity(l_str.len().saturating_add(1).saturating_add(r_str.len()));
+        out.push_str(l_str);
+        out.push('/');
+        out.push_str(r_str);
+        Ok(RecipeValue::Text(out))
+    }
+
+    fn eval_join_part(&mut self, expr: &'e TypedExpr) -> Result<JoinPart<'s>, RecipeError> {
+        match &expr.node {
+            Node::Slot(Slot::Account) => {
+                return Ok(JoinPart::Addr(
+                    self.checksum_cache.get_or_insert(self.scope.account),
+                ));
+            }
+            Node::Slot(Slot::Contract(name)) => {
+                let addr = address(self.scope.contracts, name, "contract")?;
+                return Ok(JoinPart::Addr(self.checksum_cache.get_or_insert(addr)));
+            }
+            Node::Slot(Slot::Deployment(name)) => {
+                let addr = address(self.scope.deployments, name, "deployment")?;
+                return Ok(JoinPart::Addr(self.checksum_cache.get_or_insert(addr)));
+            }
+            Node::Literal(Literal::Uint(number)) => return Ok(JoinPart::Uint(*number)),
+            Node::Literal(Literal::Address(addr)) => {
+                return Ok(JoinPart::Addr(self.checksum_cache.get_or_insert(*addr)));
+            }
+            _ => {}
+        }
+        if is_ref_candidate(expr) {
+            if let Some(borrowed) = self.resolve_scope_ref(expr)? {
+                return self.ref_to_join_part(borrowed);
+            }
+            if let Some(res) = self.resolve_local_ref(expr) {
+                return match res? {
+                    RefVal::Uint(n) => Ok(JoinPart::Uint(n)),
+                    RefVal::Recipe(RecipeValue::Uint(n))
+                    | RefVal::MapKey(MapKey::Uint(n))
+                    | RefVal::Abi(AbiValue::Uint(n, _)) => Ok(JoinPart::Uint(*n)),
+                    RefVal::Recipe(RecipeValue::Address(a))
+                    | RefVal::MapKey(MapKey::Address(a))
+                    | RefVal::Abi(AbiValue::Address(a)) => {
+                        let addr = *a;
+                        Ok(JoinPart::Addr(self.checksum_cache.get_or_insert(addr)))
+                    }
+                    RefVal::Text(t) => Ok(JoinPart::Owned(String::from(t))),
+                    RefVal::Recipe(RecipeValue::Text(t))
+                    | RefVal::MapKey(MapKey::Text(t))
+                    | RefVal::Abi(AbiValue::Text(t)) => {
+                        Ok(JoinPart::Owned(String::from(t.as_str())))
+                    }
+                    _ => Err(RecipeError::Kind {
+                        expected: "a string, an address or a uint",
+                    }),
+                };
+            }
+        }
+        match self.value(expr)? {
+            RecipeValue::Text(text) => Ok(JoinPart::Owned(text)),
+            RecipeValue::Address(addr) => {
+                Ok(JoinPart::Addr(self.checksum_cache.get_or_insert(addr)))
+            }
+            RecipeValue::Uint(number) => Ok(JoinPart::Uint(number)),
+            _ => Err(RecipeError::Kind {
+                expected: "a string, an address or a uint",
+            }),
+        }
+    }
+
+    fn ref_to_join_part(&mut self, val: RefVal<'s>) -> Result<JoinPart<'s>, RecipeError> {
+        match val {
+            RefVal::Text(text) => Ok(JoinPart::Borrowed(text)),
+            RefVal::Recipe(RecipeValue::Text(text))
+            | RefVal::MapKey(MapKey::Text(text))
+            | RefVal::Abi(AbiValue::Text(text)) => Ok(JoinPart::Borrowed(text.as_str())),
+            RefVal::Uint(number) => Ok(JoinPart::Uint(number)),
+            RefVal::Recipe(RecipeValue::Uint(number))
+            | RefVal::MapKey(MapKey::Uint(number))
+            | RefVal::Abi(AbiValue::Uint(number, _)) => Ok(JoinPart::Uint(*number)),
+            RefVal::Recipe(RecipeValue::Address(addr))
+            | RefVal::MapKey(MapKey::Address(addr))
+            | RefVal::Abi(AbiValue::Address(addr)) => {
+                Ok(JoinPart::Addr(self.checksum_cache.get_or_insert(*addr)))
+            }
+            _ => Err(RecipeError::Kind {
+                expected: "a string, an address or a uint",
+            }),
+        }
+    }
+
+    fn builtin_same_set(
+        &mut self,
+        lhs: &'e TypedExpr,
+        rhs: &'e TypedExpr,
+    ) -> Result<RecipeValue, RecipeError> {
+        let left = self.eval_maybe_ref(lhs)?;
+        let right = self.eval_maybe_ref(rhs)?;
+        same_address_set_ref(left.as_ref(), right.as_ref()).map(RecipeValue::Bool)
+    }
+
+    fn builtin_concat(
+        &mut self,
+        lhs: &'e TypedExpr,
+        rhs: &'e TypedExpr,
+    ) -> Result<RecipeValue, RecipeError> {
+        let left = self.eval_maybe_ref(lhs)?;
+        let right = self.eval_maybe_ref(rhs)?;
+        let r_len = ref_list_len(right.as_ref())?;
+        let mut out = match left {
+            MaybeRef::Owned(RecipeValue::List(mut items)) => {
+                items.reserve_exact(r_len);
+                items
+            }
+            MaybeRef::Owned(_) => return Err(RecipeError::Kind { expected: "a list" }),
+            MaybeRef::Ref(l_ref) => {
+                let l_len = ref_list_len(l_ref)?;
+                let mut vec = Vec::with_capacity(l_len.saturating_add(r_len));
+                push_ref_list(&mut vec, l_ref)?;
+                vec
+            }
+        };
+        match right {
+            MaybeRef::Owned(RecipeValue::List(items)) => out.extend(items),
+            MaybeRef::Owned(_) => return Err(RecipeError::Kind { expected: "a list" }),
+            MaybeRef::Ref(r_ref) => push_ref_list(&mut out, r_ref)?,
+        }
+        self.spend(out.len())?;
+        Ok(RecipeValue::List(out))
+    }
+
+    fn builtin_flatten(&mut self, lists: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+        let val = self.eval_maybe_ref(lists)?;
+        let flat = match val {
+            MaybeRef::Owned(RecipeValue::List(items)) => {
+                let mut total = 0_usize;
+                for item in &items {
+                    let RecipeValue::List(inner) = item else {
+                        return Err(RecipeError::Kind { expected: "a list" });
+                    };
+                    total = total.saturating_add(inner.len());
+                }
+                let mut out = Vec::with_capacity(total);
+                for item in items {
+                    if let RecipeValue::List(inner) = item {
+                        out.extend(inner);
+                    }
+                }
+                out
+            }
+            MaybeRef::Owned(_) => return Err(RecipeError::Kind { expected: "a list" }),
+            MaybeRef::Ref(r) => {
+                let total = ref_flatten_total_len(r)?;
+                let mut out = Vec::with_capacity(total);
+                match r {
+                    RefVal::Recipe(RecipeValue::List(outer)) => {
+                        for item in outer {
+                            push_ref_list(&mut out, RefVal::Recipe(item))?;
+                        }
+                    }
+                    RefVal::Abi(AbiValue::Array(outer)) => {
+                        for item in outer {
+                            push_ref_list(&mut out, RefVal::Abi(item))?;
+                        }
+                    }
+                    _ => return Err(RecipeError::Kind { expected: "a list" }),
+                }
+                out
+            }
+        };
+        self.spend(flat.len())?;
+        Ok(RecipeValue::List(flat))
+    }
+
+    fn builtin_merge(&mut self, maps: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
+        let val = self.eval_maybe_ref(maps)?;
+        let mut merged = BTreeMap::new();
+        match val {
+            MaybeRef::Owned(RecipeValue::List(items)) => {
+                for map in items {
+                    let RecipeValue::Map(entries) = map else {
+                        return Err(RecipeError::Kind { expected: "a map" });
+                    };
+                    for (key, value) in entries {
+                        match merged.entry(key) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(value);
+                            }
+                            Entry::Occupied(slot) => {
+                                return Err(RecipeError::DuplicateKey {
+                                    key: slot.key().to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            MaybeRef::Ref(RefVal::Recipe(RecipeValue::List(items))) => {
+                for map in items {
+                    let RecipeValue::Map(entries) = map else {
+                        return Err(RecipeError::Kind { expected: "a map" });
+                    };
+                    for (key, value) in entries {
+                        match merged.entry(clone_map_key(key)) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(clone_recipe_value(value));
+                            }
+                            Entry::Occupied(slot) => {
+                                return Err(RecipeError::DuplicateKey {
+                                    key: slot.key().to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            MaybeRef::Ref(RefVal::Abi(AbiValue::Array(items))) => {
+                if !items.is_empty() {
+                    return Err(RecipeError::Kind { expected: "a map" });
+                }
+            }
+            MaybeRef::Owned(_) | MaybeRef::Ref(_) => {
+                return Err(RecipeError::Kind { expected: "a list" });
+            }
+        }
+        self.spend(merged.len())?;
+        Ok(RecipeValue::Map(merged))
     }
 
     fn builtin_keys(&mut self, coll: &'e TypedExpr) -> Result<RecipeValue, RecipeError> {
@@ -1309,6 +2405,10 @@ impl<'e, 's> Evaluator<'e, 's> {
         }) = self.keyed_read_of(coll)
         {
             self.ensure_keyed_all_known(root, name, entries)?;
+            if let Some(bytes) = self.eval_coerced_address_key(needle)? {
+                let key_str = std::str::from_utf8(&bytes).unwrap_or("");
+                return Ok(RecipeValue::Bool(entries.contains_key(key_str)));
+            }
             let found = if let Some(borrowed) = self.resolve_scope_ref(needle)? {
                 keyed_contains_ref(entries, borrowed)?
             } else if let Some(res) = self.resolve_local_ref(needle) {
@@ -1380,6 +2480,20 @@ impl<'e, 's> Evaluator<'e, 's> {
         }) = self.keyed_read_of(map)
         {
             self.ensure_keyed_all_known(root, name, entries)?;
+            if let Some(bytes) = self.eval_coerced_address_key(key)? {
+                let eager_default = if lazy_default {
+                    None
+                } else {
+                    Some(self.value(default)?)
+                };
+                let key_str = std::str::from_utf8(&bytes).unwrap_or("");
+                let hit = entries
+                    .get(key_str)
+                    .map(|obs| known(obs, root, name))
+                    .transpose()?
+                    .map(RecipeValue::from_abi);
+                return self.finish_get(hit, eager_default, default);
+            }
             let key_val = self.eval_maybe_ref(key)?;
             let eager_default = if lazy_default {
                 None
@@ -1533,6 +2647,18 @@ impl<'e, 's> Evaluator<'e, 's> {
                 if prealloc_list {
                     list.reserve_exact(len);
                 }
+                if c.key.is_none() && c.key_var.is_none() {
+                    return self.for_each_inplace_local(
+                        c,
+                        depth,
+                        items,
+                        LocalVal::Borrowed,
+                        |ev| {
+                            list.push(ev.value(&c.value)?);
+                            Ok(())
+                        },
+                    );
+                }
                 for (index, item) in items.iter().enumerate() {
                     if let Some(key_var) = &c.key_var {
                         self.locals
@@ -1573,6 +2699,18 @@ impl<'e, 's> Evaluator<'e, 's> {
                 self.spend(len)?;
                 if prealloc_list {
                     list.reserve_exact(len);
+                }
+                if c.key.is_none() && c.key_var.is_none() {
+                    return self.for_each_inplace_local(
+                        c,
+                        depth,
+                        items,
+                        LocalVal::BorrowedAbi,
+                        |ev| {
+                            list.push(ev.value(&c.value)?);
+                            Ok(())
+                        },
+                    );
                 }
                 for (index, item) in items.iter().enumerate() {
                     if let Some(key_var) = &c.key_var {
@@ -1660,6 +2798,14 @@ impl<'e, 's> Evaluator<'e, 's> {
         list: &mut Vec<RecipeValue>,
         map: &mut BTreeMap<MapKey, RecipeValue>,
     ) -> Result<(), RecipeError> {
+        if c.key.is_none() {
+            let res = self.run_filtered_step(c, &mut |ev| {
+                list.push(ev.value(&c.value)?);
+                Ok(())
+            });
+            self.locals.truncate(depth);
+            return res;
+        }
         let kept = self.comprehension_entry(c);
         self.locals.truncate(depth);
         match kept? {
@@ -2555,6 +3701,1500 @@ fn coerce(
         _ => Err(RecipeError::Kind {
             expected: "a value the coercion converts",
         }),
+    }
+}
+
+#[inline]
+const fn is_ref_candidate(expr: &TypedExpr) -> bool {
+    matches!(
+        expr.node,
+        Node::Slot(_) | Node::Local(_) | Node::Field { .. } | Node::Index { .. }
+    )
+}
+
+fn format_eip55_stack(address: Address) -> [u8; 42] {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut lower = [0_u8; 40];
+    let raw = address.as_slice();
+    for i in 0..20 {
+        let byte = raw.get(i).copied().unwrap_or(0);
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let Some(slot) = lower.get_mut(i.saturating_mul(2)) {
+            *slot = HEX_LOWER.get(hi).copied().unwrap_or(b'0');
+        }
+        if let Some(slot) = lower.get_mut(i.saturating_mul(2).saturating_add(1)) {
+            *slot = HEX_LOWER.get(lo).copied().unwrap_or(b'0');
+        }
+    }
+    let hash = keccak256(lower);
+    let h_slice = hash.as_slice();
+    let mut out = [0_u8; 42];
+    if let Some(prefix) = out.get_mut(..2) {
+        prefix.copy_from_slice(b"0x");
+    }
+    for i in 0..20 {
+        let byte = raw.get(i).copied().unwrap_or(0);
+        let h_byte = h_slice.get(i).copied().unwrap_or(0);
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        let hi_tbl = if hi >= 10 && (h_byte >> 4) >= 8 {
+            HEX_UPPER
+        } else {
+            HEX_LOWER
+        };
+        let lo_tbl = if lo >= 10 && (h_byte & 0x0f) >= 8 {
+            HEX_UPPER
+        } else {
+            HEX_LOWER
+        };
+        let base = 2_usize.saturating_add(i.saturating_mul(2));
+        if let Some(slot) = out.get_mut(base) {
+            *slot = hi_tbl.get(hi).copied().unwrap_or(b'0');
+        }
+        if let Some(slot) = out.get_mut(base.saturating_add(1)) {
+            *slot = lo_tbl.get(lo).copied().unwrap_or(b'0');
+        }
+    }
+    out
+}
+
+fn format_u256_stack(val: U256, buf: &mut [u8; 78]) -> &str {
+    if val.is_zero() {
+        return "0";
+    }
+    let mut pos = buf.len();
+    let limbs = val.as_limbs();
+    if limbs.get(1).copied() == Some(0)
+        && limbs.get(2).copied() == Some(0)
+        && limbs.get(3).copied() == Some(0)
+    {
+        let mut n = limbs.first().copied().unwrap_or(0);
+        while n > 0 {
+            let rem = u8::try_from(n % 10).unwrap_or(0);
+            n /= 10;
+            pos = pos.saturating_sub(1);
+            if let Some(slot) = buf.get_mut(pos) {
+                *slot = b'0'.saturating_add(rem);
+            }
+        }
+        return std::str::from_utf8(buf.get(pos..).unwrap_or(&[])).unwrap_or("0");
+    }
+    let base = U256::from(10_000_000_000_000_000_000_u64);
+    let mut rem_val = val;
+    while !rem_val.is_zero() {
+        let (quot, rem) = rem_val.div_rem(base);
+        let mut chunk = rem.as_limbs().first().copied().unwrap_or(0);
+        rem_val = quot;
+        if rem_val.is_zero() {
+            while chunk > 0 {
+                let d = u8::try_from(chunk % 10).unwrap_or(0);
+                chunk /= 10;
+                pos = pos.saturating_sub(1);
+                if let Some(slot) = buf.get_mut(pos) {
+                    *slot = b'0'.saturating_add(d);
+                }
+            }
+        } else {
+            for _ in 0..19 {
+                let d = u8::try_from(chunk % 10).unwrap_or(0);
+                chunk /= 10;
+                pos = pos.saturating_sub(1);
+                if let Some(slot) = buf.get_mut(pos) {
+                    *slot = b'0'.saturating_add(d);
+                }
+            }
+        }
+    }
+    std::str::from_utf8(buf.get(pos..).unwrap_or(&[])).unwrap_or("0")
+}
+
+enum JoinPart<'s> {
+    Borrowed(&'s str),
+    Owned(String),
+    Addr([u8; 42]),
+    Uint(U256),
+}
+
+impl JoinPart<'_> {
+    fn as_str<'a>(&'a self, u256_buf: &'a mut [u8; 78]) -> &'a str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s.as_str(),
+            Self::Addr(bytes) => std::str::from_utf8(bytes).unwrap_or(""),
+            Self::Uint(n) => format_u256_stack(*n, u256_buf),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SumAcc {
+    total: U256,
+    count: usize,
+    first_err: Option<RecipeError>,
+}
+
+impl SumAcc {
+    #[inline]
+    fn push_uint(&mut self, number: U256) {
+        self.count = self.count.saturating_add(1);
+        if self.first_err.is_none() {
+            if let Some(next) = self.total.checked_add(number) {
+                self.total = next;
+            } else {
+                self.first_err = Some(RecipeError::Overflow { op: "sum" });
+            }
+        }
+    }
+
+    #[inline]
+    fn push_ref(&mut self, value: RefVal<'_>) {
+        match value {
+            RefVal::Uint(n) => self.push_uint(n),
+            RefVal::Recipe(RecipeValue::Uint(n))
+            | RefVal::MapKey(MapKey::Uint(n))
+            | RefVal::Abi(AbiValue::Uint(n, _)) => self.push_uint(*n),
+            _ => {
+                self.count = self.count.saturating_add(1);
+                if self.first_err.is_none() {
+                    self.first_err = Some(RecipeError::Kind { expected: "a uint" });
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<U256, RecipeError> {
+        if let Some(err) = self.first_err {
+            return Err(err);
+        }
+        Ok(self.total)
+    }
+}
+
+const fn ref_list_len(val: RefVal<'_>) -> Result<usize, RecipeError> {
+    match val {
+        RefVal::Recipe(RecipeValue::List(items)) => Ok(items.len()),
+        RefVal::Abi(AbiValue::Array(items)) => Ok(items.len()),
+        _ => Err(RecipeError::Kind { expected: "a list" }),
+    }
+}
+
+fn push_ref_list(out: &mut Vec<RecipeValue>, val: RefVal<'_>) -> Result<(), RecipeError> {
+    match val {
+        RefVal::Recipe(RecipeValue::List(items)) => {
+            for item in items {
+                out.push(clone_recipe_value(item));
+            }
+            Ok(())
+        }
+        RefVal::Abi(AbiValue::Array(items)) => {
+            for item in items {
+                out.push(RecipeValue::from_abi(item));
+            }
+            Ok(())
+        }
+        _ => Err(RecipeError::Kind { expected: "a list" }),
+    }
+}
+
+fn ref_flatten_total_len(val: RefVal<'_>) -> Result<usize, RecipeError> {
+    let mut total = 0_usize;
+    match val {
+        RefVal::Recipe(RecipeValue::List(outer)) => {
+            for item in outer {
+                let RecipeValue::List(inner) = item else {
+                    return Err(RecipeError::Kind { expected: "a list" });
+                };
+                total = total.saturating_add(inner.len());
+            }
+        }
+        RefVal::Abi(AbiValue::Array(outer)) => {
+            for item in outer {
+                let AbiValue::Array(inner) = item else {
+                    return Err(RecipeError::Kind { expected: "a list" });
+                };
+                total = total.saturating_add(inner.len());
+            }
+        }
+        _ => return Err(RecipeError::Kind { expected: "a list" }),
+    }
+    Ok(total)
+}
+
+fn ref_flatten_sum(val: RefVal<'_>, acc: &mut SumAcc) -> Result<(), RecipeError> {
+    match val {
+        RefVal::Recipe(RecipeValue::List(outer)) => {
+            for item in outer {
+                let RecipeValue::List(inner) = item else {
+                    return Err(RecipeError::Kind { expected: "a list" });
+                };
+                for elem in inner {
+                    acc.push_ref(RefVal::Recipe(elem));
+                }
+            }
+        }
+        RefVal::Abi(AbiValue::Array(outer)) => {
+            for item in outer {
+                let AbiValue::Array(inner) = item else {
+                    return Err(RecipeError::Kind { expected: "a list" });
+                };
+                for elem in inner {
+                    acc.push_ref(RefVal::Abi(elem));
+                }
+            }
+        }
+        _ => return Err(RecipeError::Kind { expected: "a list" }),
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct EvalAddressHasher(u64);
+
+impl Hasher for EvalAddressHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h ^ u64::from_ne_bytes(chunk)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        for &byte in remainder {
+            h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h ^ (h >> 33);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EvalAddressBuildHasher;
+
+impl BuildHasher for EvalAddressBuildHasher {
+    type Hasher = EvalAddressHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        EvalAddressHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+const fn ref_as_address_mode<const COERCE: bool>(val: RefVal<'_>) -> Result<Address, RecipeError> {
+    match val {
+        RefVal::Recipe(RecipeValue::Address(a))
+        | RefVal::MapKey(MapKey::Address(a))
+        | RefVal::Abi(AbiValue::Address(a)) => Ok(*a),
+        _ => Err(RecipeError::Kind {
+            expected: if COERCE {
+                "a value the coercion converts"
+            } else {
+                "an address"
+            },
+        }),
+    }
+}
+
+const fn ref_as_address(val: RefVal<'_>) -> Result<Address, RecipeError> {
+    ref_as_address_mode::<false>(val)
+}
+
+const fn ref_as_str(val: RefVal<'_>) -> Result<&str, RecipeError> {
+    match val {
+        RefVal::Text(s) => Ok(s),
+        RefVal::Recipe(RecipeValue::Text(s))
+        | RefVal::MapKey(MapKey::Text(s))
+        | RefVal::Abi(AbiValue::Text(s)) => Ok(s.as_str()),
+        _ => Err(RecipeError::Kind {
+            expected: "a string",
+        }),
+    }
+}
+
+fn same_address_set_ref(left: RefVal<'_>, right: RefVal<'_>) -> Result<bool, RecipeError> {
+    let left_arr = RefArray::from_ref(left).ok_or(RecipeError::Kind { expected: "a list" })?;
+    let right_arr = RefArray::from_ref(right).ok_or(RecipeError::Kind { expected: "a list" })?;
+    if left_arr.len() <= 32 && right_arr.len() <= 32 {
+        let mut left_addrs: SmallVec<[Address; 32]> = SmallVec::with_capacity(left_arr.len());
+        for i in 0..left_arr.len() {
+            if let Some(item) = left_arr.get(i) {
+                left_addrs.push(ref_as_address(item)?);
+            }
+        }
+        let mut right_addrs: SmallVec<[Address; 32]> = SmallVec::with_capacity(right_arr.len());
+        for i in 0..right_arr.len() {
+            if let Some(item) = right_arr.get(i) {
+                right_addrs.push(ref_as_address(item)?);
+            }
+        }
+        left_addrs.sort_unstable();
+        left_addrs.dedup();
+        right_addrs.sort_unstable();
+        right_addrs.dedup();
+        return Ok(left_addrs.as_slice() == right_addrs.as_slice());
+    }
+    let mut seen: HashMap<Address, bool, EvalAddressBuildHasher> =
+        HashMap::with_capacity_and_hasher(left_arr.len(), EvalAddressBuildHasher);
+    for i in 0..left_arr.len() {
+        if let Some(item) = left_arr.get(i) {
+            seen.insert(ref_as_address(item)?, false);
+        }
+    }
+    let mut unmatched = seen.len();
+    for i in 0..right_arr.len() {
+        let Some(item) = right_arr.get(i) else {
+            continue;
+        };
+        let addr = ref_as_address(item)?;
+        let Some(matched) = seen.get_mut(&addr) else {
+            for j in i.saturating_add(1)..right_arr.len() {
+                if let Some(rest) = right_arr.get(j) {
+                    let _ = ref_as_address(rest)?;
+                }
+            }
+            return Ok(false);
+        };
+        if !*matched {
+            *matched = true;
+            unmatched = unmatched.saturating_sub(1);
+        }
+    }
+    Ok(unmatched == 0)
+}
+
+fn maybe_ref_into_abi(val: MaybeRef<'_>) -> Result<AbiValue, RecipeError> {
+    match val {
+        MaybeRef::Owned(v) => v.into_abi(),
+        MaybeRef::Ref(r) => ref_to_owned(r).into_abi(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zero-clone direct ABI call encoder over borrowed `RefVal` arguments
+// ---------------------------------------------------------------------------------------------
+
+const ABI_WORD: usize = 32;
+const CALL_POS_ORDER: usize = usize::MAX;
+const CALL_PENDING_ORDER: usize = usize::MAX.saturating_sub(1);
+
+#[derive(Clone, Copy)]
+enum RefArray<'a> {
+    Recipe(&'a [RecipeValue]),
+    Abi(&'a [AbiValue]),
+}
+
+impl<'a> RefArray<'a> {
+    fn from_ref(val: RefVal<'a>) -> Option<Self> {
+        match val {
+            RefVal::Recipe(RecipeValue::List(items)) => Some(Self::Recipe(items)),
+            RefVal::Abi(AbiValue::Array(items)) => Some(Self::Abi(items)),
+            _ => None,
+        }
+    }
+
+    const fn len(self) -> usize {
+        match self {
+            Self::Recipe(s) => s.len(),
+            Self::Abi(s) => s.len(),
+        }
+    }
+
+    fn get(self, idx: usize) -> Option<RefVal<'a>> {
+        match self {
+            Self::Recipe(s) => s.get(idx).map(RefVal::Recipe),
+            Self::Abi(s) => s.get(idx).map(RefVal::Abi),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RefTuple<'a> {
+    Recipe(&'a [(Option<String>, RecipeValue)]),
+    Abi(&'a [(Option<String>, AbiValue)]),
+}
+
+impl<'a> RefTuple<'a> {
+    fn from_ref(val: RefVal<'a>) -> Option<Self> {
+        match val {
+            RefVal::Recipe(RecipeValue::Tuple(fields)) => Some(Self::Recipe(fields)),
+            RefVal::Abi(AbiValue::Tuple(fields)) => Some(Self::Abi(fields)),
+            _ => None,
+        }
+    }
+
+    const fn len(self) -> usize {
+        match self {
+            Self::Recipe(s) => s.len(),
+            Self::Abi(s) => s.len(),
+        }
+    }
+
+    fn get(self, idx: usize) -> Option<(Option<&'a str>, RefVal<'a>)> {
+        match self {
+            Self::Recipe(s) => s.get(idx).map(|(n, v)| (n.as_deref(), RefVal::Recipe(v))),
+            Self::Abi(s) => s.get(idx).map(|(n, v)| (n.as_deref(), RefVal::Abi(v))),
+        }
+    }
+
+    fn name_at(self, idx: usize) -> Option<&'a str> {
+        match self {
+            Self::Recipe(s) => s.get(idx).and_then(|(n, _)| n.as_deref()),
+            Self::Abi(s) => s.get(idx).and_then(|(n, _)| n.as_deref()),
+        }
+    }
+
+    fn all_unnamed(self) -> bool {
+        match self {
+            Self::Recipe(s) => s.iter().all(|(n, _)| n.is_none()),
+            Self::Abi(s) => s.iter().all(|(n, _)| n.is_none()),
+        }
+    }
+}
+
+#[inline]
+fn valid_scalar_shape(scalar: AbiScalar) -> bool {
+    match scalar {
+        AbiScalar::Bool | AbiScalar::Address | AbiScalar::Bytes | AbiScalar::String => true,
+        AbiScalar::Uint(bits) | AbiScalar::Int(bits) => (8..=256).contains(&bits) && bits % 8 == 0,
+        AbiScalar::FixedBytes(len) => (1..=32).contains(&len),
+    }
+}
+
+fn fits_signed_ref(value: I256, bits: u16) -> bool {
+    if bits >= 256 {
+        return true;
+    }
+    let Some(half) = usize::from(bits)
+        .checked_sub(1)
+        .and_then(|shift| U256::from(1_u8).checked_shl(shift))
+    else {
+        return false;
+    };
+    if value.is_negative() {
+        value.unsigned_abs() <= half
+    } else {
+        value.into_raw() < half
+    }
+}
+
+fn tail_is_zero_ref(word: &B256, len: u8) -> bool {
+    word.as_slice()
+        .get(usize::from(len)..)
+        .is_some_and(|tail| tail.iter().all(|byte| *byte == 0))
+}
+
+#[inline]
+fn padded_abi_bytes(len: usize) -> Option<usize> {
+    ABI_WORD.checked_add(len.div_ceil(ABI_WORD).checked_mul(ABI_WORD)?)
+}
+
+#[inline]
+fn write_abi_word(out: &mut [u8], pos: usize, bytes: &[u8; ABI_WORD]) {
+    if let Some(slot) = out.get_mut(pos..pos.saturating_add(ABI_WORD)) {
+        slot.copy_from_slice(bytes);
+    }
+}
+
+#[inline]
+fn write_abi_usize(out: &mut [u8], pos: usize, value: usize) {
+    const USIZE_BYTES: usize = size_of::<usize>();
+    const OFFSET: usize = ABI_WORD.saturating_sub(USIZE_BYTES);
+    let start = pos.saturating_add(OFFSET);
+    if let Some(slot) = out.get_mut(start..pos.saturating_add(ABI_WORD)) {
+        slot.copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+#[inline]
+fn write_abi_dyn_bytes(out: &mut [u8], pos: usize, raw: &[u8]) -> usize {
+    write_abi_usize(out, pos, raw.len());
+    let data_start = pos.saturating_add(ABI_WORD);
+    if let Some(slot) = out.get_mut(data_start..data_start.saturating_add(raw.len())) {
+        slot.copy_from_slice(raw);
+    }
+    ABI_WORD.saturating_add(raw.len().div_ceil(ABI_WORD).saturating_mul(ABI_WORD))
+}
+
+#[inline]
+fn write_validated_ref_static_scalar(
+    out: &mut [u8],
+    pos: usize,
+    value: RefVal<'_>,
+    scalar: AbiScalar,
+) -> bool {
+    match (scalar, value) {
+        (
+            AbiScalar::Bool,
+            RefVal::Recipe(RecipeValue::Bool(flag)) | RefVal::Abi(AbiValue::Bool(flag)),
+        ) => {
+            if let Some(slot) = out.get_mut(pos.saturating_add(31)) {
+                *slot = u8::from(*flag);
+            }
+            true
+        }
+        (
+            AbiScalar::Address,
+            RefVal::Recipe(RecipeValue::Address(addr))
+            | RefVal::MapKey(MapKey::Address(addr))
+            | RefVal::Abi(AbiValue::Address(addr)),
+        ) => {
+            if let Some(slot) = out.get_mut(pos.saturating_add(12)..pos.saturating_add(ABI_WORD)) {
+                slot.copy_from_slice(addr.as_slice());
+            }
+            true
+        }
+        (AbiScalar::Uint(bits), RefVal::Uint(word)) => {
+            if word.bit_len() > usize::from(bits) {
+                return false;
+            }
+            write_abi_word(out, pos, &word.to_be_bytes::<ABI_WORD>());
+            true
+        }
+        (
+            AbiScalar::Uint(bits),
+            RefVal::Recipe(RecipeValue::Uint(word))
+            | RefVal::MapKey(MapKey::Uint(word))
+            | RefVal::Abi(AbiValue::Uint(word, _)),
+        ) => {
+            if word.bit_len() > usize::from(bits) {
+                return false;
+            }
+            write_abi_word(out, pos, &word.to_be_bytes::<ABI_WORD>());
+            true
+        }
+        (
+            AbiScalar::Int(bits),
+            RefVal::Recipe(RecipeValue::Int(word)) | RefVal::Abi(AbiValue::Int(word, _)),
+        ) => {
+            if !fits_signed_ref(*word, bits) {
+                return false;
+            }
+            write_abi_word(out, pos, &word.into_raw().to_be_bytes::<ABI_WORD>());
+            true
+        }
+        (
+            AbiScalar::FixedBytes(len),
+            RefVal::Recipe(RecipeValue::FixedBytes(word, vl))
+            | RefVal::Abi(AbiValue::FixedBytes(word, vl)),
+        ) => {
+            if *vl != len || !tail_is_zero_ref(word, len) {
+                return false;
+            }
+            write_abi_word(out, pos, &word.0);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn measure_ref_scalar(value: RefVal<'_>, scalar: AbiScalar) -> Option<usize> {
+    match (scalar, value) {
+        (
+            AbiScalar::Bool,
+            RefVal::Recipe(RecipeValue::Bool(_)) | RefVal::Abi(AbiValue::Bool(_)),
+        )
+        | (
+            AbiScalar::Address,
+            RefVal::Recipe(RecipeValue::Address(_))
+            | RefVal::MapKey(MapKey::Address(_))
+            | RefVal::Abi(AbiValue::Address(_)),
+        ) => Some(ABI_WORD),
+        (AbiScalar::Uint(bits), RefVal::Uint(word)) => {
+            (word.bit_len() <= usize::from(bits)).then_some(ABI_WORD)
+        }
+        (
+            AbiScalar::Uint(bits),
+            RefVal::Recipe(RecipeValue::Uint(word))
+            | RefVal::MapKey(MapKey::Uint(word))
+            | RefVal::Abi(AbiValue::Uint(word, _)),
+        ) => (word.bit_len() <= usize::from(bits)).then_some(ABI_WORD),
+        (
+            AbiScalar::Int(bits),
+            RefVal::Recipe(RecipeValue::Int(word)) | RefVal::Abi(AbiValue::Int(word, _)),
+        ) => fits_signed_ref(*word, bits).then_some(ABI_WORD),
+        (
+            AbiScalar::FixedBytes(len),
+            RefVal::Recipe(RecipeValue::FixedBytes(word, vl))
+            | RefVal::Abi(AbiValue::FixedBytes(word, vl)),
+        ) => (*vl == len && tail_is_zero_ref(word, len)).then_some(ABI_WORD),
+        (
+            AbiScalar::Bytes,
+            RefVal::Recipe(RecipeValue::Bytes(raw)) | RefVal::Abi(AbiValue::Bytes(raw)),
+        ) => padded_abi_bytes(raw.len()),
+        (AbiScalar::String, RefVal::Text(text)) => padded_abi_bytes(text.len()),
+        (
+            AbiScalar::String,
+            RefVal::Recipe(RecipeValue::Text(text))
+            | RefVal::MapKey(MapKey::Text(text))
+            | RefVal::Abi(AbiValue::Text(text)),
+        ) => padded_abi_bytes(text.len()),
+        _ => None,
+    }
+}
+
+struct CallShapePlan<'a> {
+    nodes: SmallVec<[CallPlanNode; 16]>,
+    children: SmallVec<[CallPlanChild<'a>; 16]>,
+}
+
+struct CallPlanNode {
+    is_dynamic: bool,
+    static_size: Option<usize>,
+    kind: CallPlanKind,
+}
+
+#[derive(Clone, Copy)]
+struct CallPlanChild<'a> {
+    name: Option<&'a str>,
+    node: usize,
+}
+
+#[derive(Clone, Copy)]
+enum CallPlanKind {
+    Scalar(AbiScalar),
+    Array {
+        elem: usize,
+    },
+    FixedArray {
+        elem: usize,
+        len: u16,
+    },
+    Tuple {
+        start: usize,
+        len: usize,
+        heads_len: usize,
+        any_dynamic: bool,
+        cached_perm_start: usize,
+    },
+}
+
+impl<'a> CallShapePlan<'a> {
+    fn compile(params: &'a [(Option<String>, AbiShape)]) -> Option<Self> {
+        let mut plan = Self {
+            nodes: SmallVec::new(),
+            children: SmallVec::new(),
+        };
+        plan.nodes.push(CallPlanNode {
+            is_dynamic: false,
+            static_size: Some(0),
+            kind: CallPlanKind::Tuple {
+                start: 0,
+                len: 0,
+                heads_len: 0,
+                any_dynamic: false,
+                cached_perm_start: usize::MAX,
+            },
+        });
+        let mut child_ids: SmallVec<[CallPlanChild<'a>; 16]> =
+            SmallVec::with_capacity(params.len());
+        let mut any_dynamic = false;
+        let mut heads_len = 0_usize;
+        for (name, param) in params {
+            let child_node = plan.compile_node(param)?;
+            let node = plan.nodes.get(child_node)?;
+            if node.is_dynamic {
+                any_dynamic = true;
+                heads_len = heads_len.checked_add(ABI_WORD)?;
+            } else {
+                heads_len = heads_len.checked_add(node.static_size?)?;
+            }
+            child_ids.push(CallPlanChild {
+                name: name.as_deref(),
+                node: child_node,
+            });
+        }
+        let start = plan.children.len();
+        plan.children.extend(child_ids);
+        let root = plan.nodes.get_mut(0)?;
+        root.is_dynamic = any_dynamic;
+        root.static_size = (!any_dynamic).then_some(heads_len);
+        root.kind = CallPlanKind::Tuple {
+            start,
+            len: params.len(),
+            heads_len,
+            any_dynamic,
+            cached_perm_start: usize::MAX,
+        };
+        Some(plan)
+    }
+
+    fn compile_node(&mut self, shape: &'a AbiShape) -> Option<usize> {
+        match shape {
+            AbiShape::Scalar(scalar) => {
+                if !valid_scalar_shape(*scalar) {
+                    return None;
+                }
+                let is_dyn = matches!(scalar, AbiScalar::Bytes | AbiScalar::String);
+                let idx = self.nodes.len();
+                self.nodes.push(CallPlanNode {
+                    is_dynamic: is_dyn,
+                    static_size: (!is_dyn).then_some(ABI_WORD),
+                    kind: CallPlanKind::Scalar(*scalar),
+                });
+                Some(idx)
+            }
+            AbiShape::Array(element) => {
+                let elem = self.compile_node(element)?;
+                let idx = self.nodes.len();
+                self.nodes.push(CallPlanNode {
+                    is_dynamic: true,
+                    static_size: None,
+                    kind: CallPlanKind::Array { elem },
+                });
+                Some(idx)
+            }
+            AbiShape::FixedArray(element, len) => {
+                if *len == 0 {
+                    return None;
+                }
+                let elem = self.compile_node(element)?;
+                let elem_node = self.nodes.get(elem)?;
+                let elem_dyn = elem_node.is_dynamic;
+                let static_size = if elem_dyn {
+                    None
+                } else {
+                    Some(elem_node.static_size?.checked_mul(usize::from(*len))?)
+                };
+                let idx = self.nodes.len();
+                self.nodes.push(CallPlanNode {
+                    is_dynamic: elem_dyn,
+                    static_size,
+                    kind: CallPlanKind::FixedArray { elem, len: *len },
+                });
+                Some(idx)
+            }
+            AbiShape::Tuple(components) => {
+                if components.is_empty() {
+                    return None;
+                }
+                let idx = self.nodes.len();
+                self.nodes.push(CallPlanNode {
+                    is_dynamic: false,
+                    static_size: None,
+                    kind: CallPlanKind::Tuple {
+                        start: 0,
+                        len: 0,
+                        heads_len: 0,
+                        any_dynamic: false,
+                        cached_perm_start: usize::MAX,
+                    },
+                });
+                let mut child_ids: SmallVec<[CallPlanChild<'a>; 16]> =
+                    SmallVec::with_capacity(components.len());
+                let mut any_dynamic = false;
+                let mut heads_len = 0_usize;
+                for (name, component) in components {
+                    let child_node = self.compile_node(component)?;
+                    let node = self.nodes.get(child_node)?;
+                    if node.is_dynamic {
+                        any_dynamic = true;
+                        heads_len = heads_len.checked_add(ABI_WORD)?;
+                    } else {
+                        heads_len = heads_len.checked_add(node.static_size?)?;
+                    }
+                    child_ids.push(CallPlanChild {
+                        name: name.as_deref(),
+                        node: child_node,
+                    });
+                }
+                let start = self.children.len();
+                self.children.extend(child_ids);
+                let slot = self.nodes.get_mut(idx)?;
+                slot.is_dynamic = any_dynamic;
+                slot.static_size = (!any_dynamic).then_some(heads_len);
+                slot.kind = CallPlanKind::Tuple {
+                    start,
+                    len: components.len(),
+                    heads_len,
+                    any_dynamic,
+                    cached_perm_start: usize::MAX,
+                };
+                Some(idx)
+            }
+        }
+    }
+
+    #[inline]
+    fn children_slice(&self, start: usize, len: usize) -> &[CallPlanChild<'a>] {
+        self.children
+            .get(start..start.saturating_add(len))
+            .unwrap_or(&[])
+    }
+}
+
+#[derive(Default)]
+struct CallOrderLog {
+    runs: SmallVec<[(usize, usize); 8]>,
+    indices: SmallVec<[usize; 32]>,
+}
+
+impl CallOrderLog {
+    #[inline]
+    fn push_run(&mut self, perm_start: usize) {
+        if let Some((last_perm, count)) = self.runs.last_mut()
+            && *last_perm == perm_start
+        {
+            *count = count.saturating_add(1);
+        } else {
+            self.runs.push((perm_start, 1));
+        }
+    }
+
+    #[inline]
+    fn reserve_fresh(&mut self) -> usize {
+        let idx = self.runs.len();
+        self.runs.push((CALL_PENDING_ORDER, 1));
+        idx
+    }
+
+    #[inline]
+    fn patch_reserved(&mut self, idx: usize, perm_start: usize) {
+        if let Some((slot, _)) = self.runs.get_mut(idx) {
+            *slot = perm_start;
+        }
+    }
+}
+
+struct CallOrderCursor<'a> {
+    log: &'a CallOrderLog,
+    run_idx: usize,
+    remaining: usize,
+    current_perm: usize,
+}
+
+impl<'a> CallOrderCursor<'a> {
+    const fn new(log: &'a CallOrderLog) -> Self {
+        Self {
+            log,
+            run_idx: 0,
+            remaining: 0,
+            current_perm: CALL_POS_ORDER,
+        }
+    }
+
+    #[inline]
+    fn next_order(&mut self, len: usize) -> Option<&'a [usize]> {
+        if self.remaining == 0 {
+            let &(perm, count) = self.log.runs.get(self.run_idx)?;
+            self.run_idx = self.run_idx.saturating_add(1);
+            self.current_perm = perm;
+            self.remaining = count;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.current_perm == CALL_POS_ORDER {
+            None
+        } else {
+            self.log
+                .indices
+                .get(self.current_perm..self.current_perm.saturating_add(len))
+        }
+    }
+}
+
+#[inline]
+fn fnv1a_field32(text: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in text.as_bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn try_encode_ref_call_slice(
+    selector: [u8; 4],
+    args: &[RefVal<'_>],
+    inputs: &AbiShape,
+) -> Option<Bytes> {
+    let AbiShape::Tuple(params) = inputs else {
+        return None;
+    };
+    if params.len() != args.len() {
+        return None;
+    }
+    // Fast path: flat static-scalar signatures (`approve`, `transfer`, `balanceOf`, ...).
+    let all_static_scalars = params.iter().all(|(_, shape)| {
+        matches!(
+            shape,
+            AbiShape::Scalar(
+                AbiScalar::Bool
+                    | AbiScalar::Address
+                    | AbiScalar::Uint(_)
+                    | AbiScalar::Int(_)
+                    | AbiScalar::FixedBytes(_)
+            )
+        )
+    });
+    if all_static_scalars {
+        for (_, shape) in params {
+            if let AbiShape::Scalar(scalar) = *shape
+                && !valid_scalar_shape(scalar)
+            {
+                return None;
+            }
+        }
+        let body_size = params.len().checked_mul(ABI_WORD)?;
+        let total_len = 4_usize.checked_add(body_size)?;
+        let mut out = vec![0_u8; total_len];
+        if let Some(head) = out.get_mut(..4) {
+            head.copy_from_slice(&selector);
+        }
+        let mut pos = 4_usize;
+        for ((_, shape), &arg) in params.iter().zip(args) {
+            let AbiShape::Scalar(scalar) = *shape else {
+                return None;
+            };
+            if !write_validated_ref_static_scalar(&mut out, pos, arg, scalar) {
+                return None;
+            }
+            pos = pos.saturating_add(ABI_WORD);
+        }
+        return Some(Bytes::from(out));
+    }
+
+    let mut plan = CallShapePlan::compile(params)?;
+    let mut orders = CallOrderLog::default();
+    let (body_size, any_dynamic) = measure_call_sequence(&mut plan, args, &mut orders)?;
+    let total_len = 4_usize.checked_add(body_size)?;
+    let mut out = vec![0_u8; total_len];
+    if let Some(head) = out.get_mut(..4) {
+        head.copy_from_slice(&selector);
+    }
+    let mut cursor = CallOrderCursor::new(&orders);
+    if any_dynamic {
+        write_call_sequence(&mut out, 4, &plan, args, &mut cursor);
+    } else {
+        write_call_static_sequence(&mut out, 4, &plan, args, &mut cursor);
+    }
+    Some(Bytes::from(out))
+}
+
+fn measure_call_sequence(
+    plan: &mut CallShapePlan<'_>,
+    args: &[RefVal<'_>],
+    orders: &mut CallOrderLog,
+) -> Option<(usize, bool)> {
+    let CallPlanKind::Tuple {
+        start,
+        len,
+        any_dynamic,
+        ..
+    } = plan.nodes.first()?.kind
+    else {
+        return None;
+    };
+    let mut total = 0_usize;
+    for pos in 0..len {
+        let child = *plan.children.get(start.saturating_add(pos))?;
+        let arg = *args.get(pos)?;
+        let (bytes, child_dyn) = measure_call_child(plan, child.node, arg, orders)?;
+        let slot = if child_dyn {
+            ABI_WORD.checked_add(bytes)?
+        } else {
+            bytes
+        };
+        total = total.checked_add(slot)?;
+    }
+    Some((total, any_dynamic))
+}
+
+#[inline]
+fn measure_call_child(
+    plan: &mut CallShapePlan<'_>,
+    node_id: usize,
+    value: RefVal<'_>,
+    orders: &mut CallOrderLog,
+) -> Option<(usize, bool)> {
+    let node = plan.nodes.get(node_id)?;
+    let is_dyn = node.is_dynamic;
+    if let CallPlanKind::Scalar(scalar) = node.kind {
+        return Some((measure_ref_scalar(value, scalar)?, is_dyn));
+    }
+    Some((measure_call_value(plan, node_id, value, orders)?, is_dyn))
+}
+
+fn measure_call_value(
+    plan: &mut CallShapePlan<'_>,
+    node_id: usize,
+    value: RefVal<'_>,
+    orders: &mut CallOrderLog,
+) -> Option<usize> {
+    match plan.nodes.get(node_id)?.kind {
+        CallPlanKind::Scalar(scalar) => measure_ref_scalar(value, scalar),
+        CallPlanKind::Array { elem } => {
+            let items = RefArray::from_ref(value)?;
+            let body = measure_call_array(plan, elem, items, orders)?;
+            ABI_WORD.checked_add(body)
+        }
+        CallPlanKind::FixedArray { elem, len } => {
+            let items = RefArray::from_ref(value)?;
+            if items.len() != usize::from(len) {
+                return None;
+            }
+            measure_call_array(plan, elem, items, orders)
+        }
+        CallPlanKind::Tuple { .. } => {
+            let fields = RefTuple::from_ref(value)?;
+            measure_call_tuple(plan, node_id, fields, orders)
+        }
+    }
+}
+
+fn measure_call_array(
+    plan: &mut CallShapePlan<'_>,
+    elem_id: usize,
+    items: RefArray<'_>,
+    orders: &mut CallOrderLog,
+) -> Option<usize> {
+    let elem_node = plan.nodes.get(elem_id)?;
+    let elem_dyn = elem_node.is_dynamic;
+    let elem_scalar = match elem_node.kind {
+        CallPlanKind::Scalar(s) => Some(s),
+        _ => None,
+    };
+    let mut total = 0_usize;
+    if let Some(scalar) = elem_scalar {
+        for i in 0..items.len() {
+            let bytes = measure_ref_scalar(items.get(i)?, scalar)?;
+            let slot = if elem_dyn {
+                ABI_WORD.checked_add(bytes)?
+            } else {
+                bytes
+            };
+            total = total.checked_add(slot)?;
+        }
+        return Some(total);
+    }
+    for i in 0..items.len() {
+        let bytes = measure_call_value(plan, elem_id, items.get(i)?, orders)?;
+        let slot = if elem_dyn {
+            ABI_WORD.checked_add(bytes)?
+        } else {
+            bytes
+        };
+        total = total.checked_add(slot)?;
+    }
+    Some(total)
+}
+
+fn measure_call_tuple(
+    plan: &mut CallShapePlan<'_>,
+    node_id: usize,
+    fields: RefTuple<'_>,
+    orders: &mut CallOrderLog,
+) -> Option<usize> {
+    let CallPlanKind::Tuple {
+        start,
+        len,
+        cached_perm_start,
+        ..
+    } = plan.nodes.get(node_id)?.kind
+    else {
+        return None;
+    };
+    let children = plan.children_slice(start, len);
+    let positional = fields.all_unnamed()
+        || (fields.len() == len
+            && children
+                .iter()
+                .enumerate()
+                .all(|(i, child)| fields.name_at(i) == child.name));
+    if positional {
+        if fields.len() != len {
+            return None;
+        }
+        orders.push_run(CALL_POS_ORDER);
+        let mut total = 0_usize;
+        for pos in 0..len {
+            let child = *plan.children.get(start.saturating_add(pos))?;
+            let (_, val) = fields.get(pos)?;
+            let (bytes, child_dyn) = measure_call_child(plan, child.node, val, orders)?;
+            let slot = if child_dyn {
+                ABI_WORD.checked_add(bytes)?
+            } else {
+                bytes
+            };
+            total = total.checked_add(slot)?;
+        }
+        return Some(total);
+    }
+    if cached_perm_start != usize::MAX
+        && fields.len() == len
+        && orders
+            .indices
+            .get(cached_perm_start..cached_perm_start.saturating_add(len))
+            .is_some_and(|perm| {
+                perm.iter()
+                    .zip(children)
+                    .all(|(&f_idx, child)| fields.name_at(f_idx) == child.name)
+            })
+    {
+        orders.push_run(cached_perm_start);
+        let mut total = 0_usize;
+        for pos in 0..len {
+            let child = *plan.children.get(start.saturating_add(pos))?;
+            let f_idx = *orders.indices.get(cached_perm_start.saturating_add(pos))?;
+            let (_, val) = fields.get(f_idx)?;
+            let (bytes, child_dyn) = measure_call_child(plan, child.node, val, orders)?;
+            let slot = if child_dyn {
+                ABI_WORD.checked_add(bytes)?
+            } else {
+                bytes
+            };
+            total = total.checked_add(slot)?;
+        }
+        return Some(total);
+    }
+    measure_call_tuple_named(plan, node_id, start, len, fields, orders)
+}
+
+fn measure_call_tuple_named(
+    plan: &mut CallShapePlan<'_>,
+    node_id: usize,
+    start: usize,
+    len: usize,
+    fields: RefTuple<'_>,
+    orders: &mut CallOrderLog,
+) -> Option<usize> {
+    if fields.len() != len || len > 32 {
+        return None;
+    }
+    let mut table = [u8::MAX; 64];
+    let mut hashes = [0_u32; 32];
+    for idx in 0..len {
+        let name = fields.name_at(idx)?;
+        let hash = fnv1a_field32(name);
+        let mut slot = usize::try_from(hash & 63).unwrap_or(0);
+        loop {
+            let entry = table.get(slot).copied().unwrap_or(u8::MAX);
+            if entry == u8::MAX {
+                if let Some(cell) = table.get_mut(slot) {
+                    *cell = u8::try_from(idx).ok()?;
+                }
+                if let Some(h_slot) = hashes.get_mut(idx) {
+                    *h_slot = hash;
+                }
+                break;
+            }
+            let existing = usize::from(entry);
+            if hashes.get(existing).copied() == Some(hash) && fields.name_at(existing) == Some(name)
+            {
+                return None;
+            }
+            slot = slot.wrapping_add(1) & 63;
+        }
+    }
+    let run_idx = orders.reserve_fresh();
+    let mut matched: SmallVec<[usize; 32]> = SmallVec::with_capacity(len);
+    let mut used_mask = 0_u32;
+    let mut total = 0_usize;
+    for pos in 0..len {
+        let child = *plan.children.get(start.saturating_add(pos))?;
+        let name = child.name?;
+        let hash = fnv1a_field32(name);
+        let mut slot = usize::try_from(hash & 63).unwrap_or(0);
+        let f_idx = loop {
+            let entry = table.get(slot).copied().unwrap_or(u8::MAX);
+            if entry == u8::MAX {
+                return None;
+            }
+            let idx = usize::from(entry);
+            if hashes.get(idx).copied() == Some(hash) && fields.name_at(idx) == Some(name) {
+                let bit = 1_u32.checked_shl(u32::try_from(idx).ok()?)?;
+                if (used_mask & bit) != 0 {
+                    return None;
+                }
+                used_mask |= bit;
+                break idx;
+            }
+            slot = slot.wrapping_add(1) & 63;
+        };
+        matched.push(f_idx);
+        let (_, val) = fields.get(f_idx)?;
+        let (bytes, child_dyn) = measure_call_child(plan, child.node, val, orders)?;
+        let slot_bytes = if child_dyn {
+            ABI_WORD.checked_add(bytes)?
+        } else {
+            bytes
+        };
+        total = total.checked_add(slot_bytes)?;
+    }
+    let order_start = orders.indices.len();
+    orders.indices.extend_from_slice(&matched);
+    orders.patch_reserved(run_idx, order_start);
+    if let Some(CallPlanNode {
+        kind: CallPlanKind::Tuple {
+            cached_perm_start: slot,
+            ..
+        },
+        ..
+    }) = plan.nodes.get_mut(node_id)
+    {
+        *slot = order_start;
+    }
+    Some(total)
+}
+
+fn write_call_sequence(
+    out: &mut [u8],
+    base: usize,
+    plan: &CallShapePlan<'_>,
+    args: &[RefVal<'_>],
+    orders: &mut CallOrderCursor<'_>,
+) {
+    let Some(CallPlanKind::Tuple {
+        start,
+        len,
+        heads_len,
+        ..
+    }) = plan.nodes.first().map(|n| n.kind)
+    else {
+        return;
+    };
+    let mut head_cursor = base;
+    let mut tail_cursor = base.saturating_add(heads_len);
+    for (child, &arg) in plan.children_slice(start, len).iter().zip(args) {
+        let Some(child_node) = plan.nodes.get(child.node) else {
+            continue;
+        };
+        if child_node.is_dynamic {
+            write_abi_usize(out, head_cursor, tail_cursor.saturating_sub(base));
+            head_cursor = head_cursor.saturating_add(ABI_WORD);
+            let written = write_call_dynamic(out, tail_cursor, plan, child.node, arg, orders);
+            tail_cursor = tail_cursor.saturating_add(written);
+        } else {
+            let written = write_call_static(out, head_cursor, plan, child.node, arg, orders);
+            head_cursor = head_cursor.saturating_add(written);
+        }
+    }
+}
+
+fn write_call_static_sequence(
+    out: &mut [u8],
+    base: usize,
+    plan: &CallShapePlan<'_>,
+    args: &[RefVal<'_>],
+    orders: &mut CallOrderCursor<'_>,
+) {
+    let Some(CallPlanKind::Tuple { start, len, .. }) = plan.nodes.first().map(|n| n.kind) else {
+        return;
+    };
+    let mut cursor = base;
+    for (child, &arg) in plan.children_slice(start, len).iter().zip(args) {
+        let written = write_call_static(out, cursor, plan, child.node, arg, orders);
+        cursor = cursor.saturating_add(written);
+    }
+}
+
+fn write_call_tuple_fields(
+    out: &mut [u8],
+    base: usize,
+    plan: &CallShapePlan<'_>,
+    node_id: usize,
+    fields: RefTuple<'_>,
+    orders: &mut CallOrderCursor<'_>,
+) -> usize {
+    let Some(CallPlanKind::Tuple {
+        start,
+        len,
+        heads_len,
+        ..
+    }) = plan.nodes.get(node_id).map(|n| n.kind)
+    else {
+        return 0;
+    };
+    let children = plan.children_slice(start, len);
+    let mut head_cursor = base;
+    let mut tail_cursor = base.saturating_add(heads_len);
+    if let Some(order) = orders.next_order(len) {
+        for (child, &f_idx) in children.iter().zip(order) {
+            let Some((_, val)) = fields.get(f_idx) else {
+                continue;
+            };
+            let Some(child_node) = plan.nodes.get(child.node) else {
+                continue;
+            };
+            if child_node.is_dynamic {
+                write_abi_usize(out, head_cursor, tail_cursor.saturating_sub(base));
+                head_cursor = head_cursor.saturating_add(ABI_WORD);
+                let written = write_call_dynamic(out, tail_cursor, plan, child.node, val, orders);
+                tail_cursor = tail_cursor.saturating_add(written);
+            } else {
+                let written = write_call_static(out, head_cursor, plan, child.node, val, orders);
+                head_cursor = head_cursor.saturating_add(written);
+            }
+        }
+    } else {
+        for (pos, child) in children.iter().enumerate() {
+            let Some((_, val)) = fields.get(pos) else {
+                continue;
+            };
+            let Some(child_node) = plan.nodes.get(child.node) else {
+                continue;
+            };
+            if child_node.is_dynamic {
+                write_abi_usize(out, head_cursor, tail_cursor.saturating_sub(base));
+                head_cursor = head_cursor.saturating_add(ABI_WORD);
+                let written = write_call_dynamic(out, tail_cursor, plan, child.node, val, orders);
+                tail_cursor = tail_cursor.saturating_add(written);
+            } else {
+                let written = write_call_static(out, head_cursor, plan, child.node, val, orders);
+                head_cursor = head_cursor.saturating_add(written);
+            }
+        }
+    }
+    tail_cursor.saturating_sub(base)
+}
+
+fn write_call_array_body(
+    out: &mut [u8],
+    base: usize,
+    plan: &CallShapePlan<'_>,
+    elem_id: usize,
+    items: RefArray<'_>,
+    orders: &mut CallOrderCursor<'_>,
+) -> usize {
+    if items.len() == 0 {
+        return 0;
+    }
+    let Some(elem_node) = plan.nodes.get(elem_id) else {
+        return 0;
+    };
+    if elem_node.is_dynamic {
+        let heads_len = items.len().saturating_mul(ABI_WORD);
+        let mut head_cursor = base;
+        let mut tail_cursor = base.saturating_add(heads_len);
+        for i in 0..items.len() {
+            let Some(item) = items.get(i) else {
+                continue;
+            };
+            write_abi_usize(out, head_cursor, tail_cursor.saturating_sub(base));
+            head_cursor = head_cursor.saturating_add(ABI_WORD);
+            let written = write_call_dynamic(out, tail_cursor, plan, elem_id, item, orders);
+            tail_cursor = tail_cursor.saturating_add(written);
+        }
+        tail_cursor.saturating_sub(base)
+    } else {
+        let mut cursor = base;
+        for i in 0..items.len() {
+            let Some(item) = items.get(i) else {
+                continue;
+            };
+            let written = write_call_static(out, cursor, plan, elem_id, item, orders);
+            cursor = cursor.saturating_add(written);
+        }
+        cursor.saturating_sub(base)
+    }
+}
+
+fn write_call_dynamic(
+    out: &mut [u8],
+    pos: usize,
+    plan: &CallShapePlan<'_>,
+    node_id: usize,
+    value: RefVal<'_>,
+    orders: &mut CallOrderCursor<'_>,
+) -> usize {
+    let Some(node) = plan.nodes.get(node_id) else {
+        return 0;
+    };
+    match node.kind {
+        CallPlanKind::Scalar(AbiScalar::Bytes) => match value {
+            RefVal::Recipe(RecipeValue::Bytes(raw)) | RefVal::Abi(AbiValue::Bytes(raw)) => {
+                write_abi_dyn_bytes(out, pos, raw.as_ref())
+            }
+            _ => 0,
+        },
+        CallPlanKind::Scalar(AbiScalar::String) => match value {
+            RefVal::Text(text) => write_abi_dyn_bytes(out, pos, text.as_bytes()),
+            RefVal::Recipe(RecipeValue::Text(text))
+            | RefVal::MapKey(MapKey::Text(text))
+            | RefVal::Abi(AbiValue::Text(text)) => write_abi_dyn_bytes(out, pos, text.as_bytes()),
+            _ => 0,
+        },
+        CallPlanKind::Array { elem } => {
+            let Some(items) = RefArray::from_ref(value) else {
+                return 0;
+            };
+            write_abi_usize(out, pos, items.len());
+            let body =
+                write_call_array_body(out, pos.saturating_add(ABI_WORD), plan, elem, items, orders);
+            ABI_WORD.saturating_add(body)
+        }
+        CallPlanKind::FixedArray { elem, .. } => {
+            let Some(items) = RefArray::from_ref(value) else {
+                return 0;
+            };
+            write_call_array_body(out, pos, plan, elem, items, orders)
+        }
+        CallPlanKind::Tuple { .. } => {
+            let Some(fields) = RefTuple::from_ref(value) else {
+                return 0;
+            };
+            write_call_tuple_fields(out, pos, plan, node_id, fields, orders)
+        }
+        CallPlanKind::Scalar(_) => 0,
+    }
+}
+
+fn write_call_static(
+    out: &mut [u8],
+    pos: usize,
+    plan: &CallShapePlan<'_>,
+    node_id: usize,
+    value: RefVal<'_>,
+    orders: &mut CallOrderCursor<'_>,
+) -> usize {
+    let Some(node) = plan.nodes.get(node_id) else {
+        return 0;
+    };
+    match node.kind {
+        CallPlanKind::Scalar(scalar) => {
+            let _ = write_validated_ref_static_scalar(out, pos, value, scalar);
+            ABI_WORD
+        }
+        CallPlanKind::FixedArray { elem, .. } => {
+            let Some(items) = RefArray::from_ref(value) else {
+                return 0;
+            };
+            let mut cursor = pos;
+            for i in 0..items.len() {
+                if let Some(item) = items.get(i) {
+                    let written = write_call_static(out, cursor, plan, elem, item, orders);
+                    cursor = cursor.saturating_add(written);
+                }
+            }
+            cursor.saturating_sub(pos)
+        }
+        CallPlanKind::Tuple { start, len, .. } => {
+            let Some(fields) = RefTuple::from_ref(value) else {
+                return 0;
+            };
+            let children = plan.children_slice(start, len);
+            let mut cursor = pos;
+            if let Some(order) = orders.next_order(len) {
+                for (child, &f_idx) in children.iter().zip(order) {
+                    if let Some((_, val)) = fields.get(f_idx) {
+                        let written = write_call_static(out, cursor, plan, child.node, val, orders);
+                        cursor = cursor.saturating_add(written);
+                    }
+                }
+            } else {
+                for (idx, child) in children.iter().enumerate() {
+                    if let Some((_, val)) = fields.get(idx) {
+                        let written = write_call_static(out, cursor, plan, child.node, val, orders);
+                        cursor = cursor.saturating_add(written);
+                    }
+                }
+            }
+            cursor.saturating_sub(pos)
+        }
+        CallPlanKind::Array { .. } => 0,
     }
 }
 
@@ -3559,5 +6199,159 @@ mod tests {
                 what: String::from("quote.shared"),
             })
         );
+    }
+
+    #[test]
+    fn direct_scalar_builtins_preserve_semantics() {
+        assert_eq!(value("uint(\"123456\")"), uint(123_456));
+        assert_eq!(
+            failure("uint(\"01\")"),
+            RecipeError::invalid("uint", "not canonical decimal text")
+        );
+        assert_eq!(
+            value("bytes(\"0xabcd\")"),
+            RecipeValue::Bytes(Bytes::from_static(&[0xab, 0xcd]))
+        );
+        assert_eq!(value("zero_address()"), RecipeValue::Address(Address::ZERO));
+        assert_eq!(
+            value("bytes32_zero()"),
+            RecipeValue::FixedBytes(B256::ZERO, 32)
+        );
+        assert_eq!(value("max_uint256()"), RecipeValue::Uint(U256::MAX));
+        assert_eq!(
+            value("range(3)"),
+            RecipeValue::List(vec![uint(0), uint(1), uint(2)])
+        );
+        assert_eq!(
+            value("reversible()"),
+            RecipeValue::Reversibility(Reversibility::Reversible)
+        );
+        assert_eq!(
+            value("permanent()"),
+            RecipeValue::Reversibility(Reversibility::Permanent)
+        );
+        assert_eq!(
+            value("locked_until(99)"),
+            RecipeValue::Reversibility(Reversibility::LockedUntil(99))
+        );
+        assert_eq!(
+            value("queued_exit(60)"),
+            RecipeValue::Reversibility(Reversibility::QueuedExit { delay_secs: 60 })
+        );
+        assert_eq!(
+            failure("locked_until(max_uint256())"),
+            RecipeError::Overflow { op: "locked_until" }
+        );
+    }
+
+    fn make_scalar_test_row(amt: u64, cap: u64, bps: u64, token: Address) -> AbiValue {
+        AbiValue::Tuple(vec![
+            (
+                Some(String::from("amt")),
+                AbiValue::Uint(U256::from(amt), 256),
+            ),
+            (
+                Some(String::from("cap")),
+                AbiValue::Uint(U256::from(cap), 256),
+            ),
+            (
+                Some(String::from("bps")),
+                AbiValue::Uint(U256::from(bps), 256),
+            ),
+            (
+                Some(String::from("bad_bps")),
+                AbiValue::Uint(U256::from(10_001_u64), 256),
+            ),
+            (Some(String::from("active")), AbiValue::Bool(amt > cap)),
+            (Some(String::from("token")), AbiValue::Address(token)),
+        ])
+    }
+
+    #[test]
+    fn inplace_comprehensions_preserve_semantics_and_unwind_on_error() {
+        let block = Fixture::new().block;
+        let row_ty = RecipeType::Tuple(vec![
+            (Some(String::from("amt")), RecipeType::Uint),
+            (Some(String::from("cap")), RecipeType::Uint),
+            (Some(String::from("bps")), RecipeType::Bps),
+            (Some(String::from("bad_bps")), RecipeType::Bps),
+            (Some(String::from("active")), RecipeType::Bool),
+            (Some(String::from("token")), RecipeType::address()),
+        ]);
+        let mut env = create();
+        env.reads.insert(
+            String::from("abi_rows"),
+            RecipeType::List(Box::new(row_ty.clone())),
+        );
+        env.vars.insert(
+            String::from("list_rows"),
+            RecipeType::List(Box::new(row_ty)),
+        );
+
+        let abi_rows = AbiValue::Array(vec![
+            make_scalar_test_row(10_000, 8_000, 2_500, TOKEN),
+            make_scalar_test_row(5_000, 9_000, 5_000, POOL),
+        ]);
+        let vars = BTreeMap::from([(String::from("list_rows"), RecipeValue::from_abi(&abi_rows))]);
+        let reads = ReadValues::from(BTreeMap::from([(
+            String::from("abi_rows"),
+            ReadEntry::Single(Observed::Known(abi_rows)),
+        )]));
+        let scope = Scope::new(HOLDER, &block, Bps::new(50).expect("bps"))
+            .with_reads(&reads)
+            .with_vars(&vars);
+        let run = |expr: &str| eval(&checked(expr, &env).expect(expr), &scope);
+
+        for src in ["read.abi_rows", "vars.list_rows"] {
+            assert_eq!(
+                run(&format!(
+                    "sum([for r in {src} : r.active ? min(r.amt, r.cap) : max(r.amt, r.cap)])"
+                )),
+                Ok(uint(8_000 + 9_000)),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!(
+                    "sum([for r in {src} : mul_div(r.amt, 2500, 10000) + mul_div_up(r.cap, 1, 3)])"
+                )),
+                Ok(uint(2_500 + 2_667 + 1_250 + 3_000)),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!(
+                    "[for r in {src} : apply_bps(r.amt, r.bps) + min_out(r.amt) + max_in(r.cap)]"
+                )),
+                Ok(RecipeValue::List(vec![
+                    uint(2_500 + 9_950 + 8_040),
+                    uint(2_500 + 4_975 + 9_045),
+                ])),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!(
+                    "[for r in {src} : native_if(!r.active, r.active ? r.token : self.account)]"
+                )),
+                Ok(RecipeValue::List(vec![
+                    RecipeValue::Asset(AssetId::erc20(block.chain, TOKEN)),
+                    RecipeValue::Asset(AssetId::native(block.chain)),
+                ])),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!("[for r in {src} : mul_div(r.amt, 1, 0)]")),
+                Err(RecipeError::DivisionByZero),
+                "{src}"
+            );
+            assert_eq!(
+                run(&format!(
+                    "sum([for r in {src} : apply_bps(r.amt, r.bad_bps)])"
+                )),
+                Err(RecipeError::invalid(
+                    "apply_bps",
+                    "basis points exceed 10000"
+                )),
+                "{src}"
+            );
+        }
     }
 }

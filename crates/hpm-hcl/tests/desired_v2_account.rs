@@ -14,7 +14,7 @@ use hpm_hcl::{
     CompileMode, CompileOptions, CompiledFile, CompiledStrategy, ModuleResolutionPolicy,
     compile_any,
 };
-use hpm_registry::ContractRegistry;
+use hpm_registry::{ContractRegistry, ManifestFile};
 use sha2::{Digest, Sha256};
 
 const SYNTHETIC_PROVIDER_PATH: &str = "protocols/synthetic/provider.hcl";
@@ -28,7 +28,14 @@ fn registry() -> &'static ContractRegistry {
     static REGISTRY: OnceLock<ContractRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
         let contracts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-        ContractRegistry::load_from_dir(&contracts).expect("canonical repository contracts")
+        let raw = std::fs::read_to_string(contracts.join("manifest.toml"))
+            .expect("read contracts/manifest.toml");
+        let mut manifest = ManifestFile::from_toml_str(&raw).expect("parse manifest.toml");
+        // All tests in this binary compile `synthetic_erc4626.hcl`, which references only
+        // `standards/ERC20` and `standards/ERC4626`.
+        manifest.contracts.clear();
+        ContractRegistry::from_manifest(&contracts, &manifest)
+            .expect("standards-only contract registry")
     })
 }
 
@@ -116,6 +123,46 @@ position "vault_usdc" {
   amount = units("25000", asset.usdc)
 }
 "#;
+
+#[test]
+fn nested_position_lookups_match_inline_values_across_source_edits() -> Result<(), String> {
+    let digest = |body: &str| -> Result<B256, String> {
+        let text = valid_base_strategy("", "", "", body);
+        let outcome = compile_v2_with_provider(&text, SYNTHETIC_PROVIDER_TEXT);
+        let Some(CompiledFile::V2(strategy)) = outcome.file else {
+            return Err(format!("unexpected diagnostics: {:?}", outcome.diagnostics));
+        };
+        Ok(strategy.program_digest)
+    };
+    let mapped = r#"
+locals {
+  targets = {
+    a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8, i=9, j=10, k=11, l=12, m=13, n=14, o=15
+    selected = { vault = "0x2222222222222222222222222222222222222222", asset = asset.usdc, amount = "25000" }
+  }
+  target_asset = local.targets.selected.asset
+}
+position "vault_usdc" {
+  type   = sv.vault_position
+  chain  = "base"
+  vault  = local.targets.selected.vault
+  asset  = local.target_asset
+  amount = local.targets["selected"].amount
+}
+"#;
+    for (key, amount) in [
+        ("selected", "25000"),
+        ("replaced", "12500"),
+        ("selected", "25000"),
+    ] {
+        let inline = digest(&DEFAULT_POSITION.replace("25000", amount))?;
+        let indexed = digest(&mapped.replace("selected", key).replace("25000", amount))?;
+        if indexed != inline {
+            return Err(format!("digest for {key} was {indexed}, expected {inline}"));
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn valid_v2_strategy_compiles_with_mandate_defaults_reserves_and_program_digest()
