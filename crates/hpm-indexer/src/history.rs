@@ -2660,6 +2660,7 @@ async fn reconstruct_wallet_history_core(
             Err(err) => return Err(err),
         };
 
+        drop(oracle_headers);
         drop(footprint.nft_transfers);
         let mut all_cashflows = Vec::with_capacity(external_indices.len());
         for idx in external_indices {
@@ -2694,6 +2695,9 @@ async fn reconstruct_wallet_history_core(
                 amount_base,
             });
         }
+        // Later assembly and final reorg verification only need the owned cashflows.
+        drop(footprint.interactions);
+        drop(block_hdr_map);
         all_cashflows.sort_unstable_by_key(|c| (c.block_number, c.log_index));
 
         let mut cold_slots: Vec<Option<(Known<U256>, Vec<DiscoveredPosition>)>> =
@@ -3584,9 +3588,17 @@ async fn fetch_optional_oracle_pricing(
 }
 
 impl<'a> ColdCheckpointPlan<'a> {
-    fn into_tasks(mut self) -> impl Iterator<Item = ColdCheckpointTask> + 'a {
-        self.headers.into_iter().map(move |(header, checked)| {
-            let footprint = self.sweep.at_block(header.block_number);
+    fn into_tasks(self) -> impl Iterator<Item = ColdCheckpointTask> + 'a {
+        let mut pending = Some((self.headers.into_iter(), self.sweep));
+        std::iter::from_fn(move || {
+            let (headers, sweep) = pending.as_mut()?;
+            let (header, checked) = headers.next()?;
+            let footprint = sweep.at_block(header.block_number);
+            // The dispatcher can hold an exhausted iterator while an earlier
+            // probe stalls. Release the header buffer and cursor's map now.
+            if headers.as_slice().is_empty() {
+                pending = None;
+            }
             let cp_fingerprint = checked.unwrap_or_else(|| {
                 compute_checkpoint_probe_fingerprint(
                     self.probe_fingerprint,
@@ -3594,26 +3606,26 @@ impl<'a> ColdCheckpointPlan<'a> {
                     &footprint,
                 )
             });
-            ColdCheckpointTask {
+            Some(ColdCheckpointTask {
                 header,
                 footprint,
                 cp_fingerprint,
-            }
+            })
         })
     }
 }
 
 /// Keep the task iterator lazy. The dispatcher takes inputs in ledger order
 /// as slots open, even when the probes themselves finish out of order.
-fn run_cold_checkpoint_tasks<T, F>(
+async fn run_cold_checkpoint_tasks<T, F>(
     tasks: impl Iterator<Item = ColdCheckpointTask> + Send,
     probe: impl FnMut(ColdCheckpointTask) -> F + Send,
-) -> impl Future<Output = Result<Vec<T>, IndexerError>> + Send
+) -> Result<Vec<T>, IndexerError>
 where
     T: Send,
     F: Future<Output = Result<T, IndexerError>> + Send,
 {
-    run_bounded_indexed(HISTORY_RPC_CONCURRENCY, tasks.map(probe))
+    run_bounded_indexed(HISTORY_RPC_CONCURRENCY, tasks.map(probe)).await
 }
 
 async fn run_cold_checkpoint_probes(
@@ -4723,6 +4735,55 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_footprints_compact_both_ledgers_without_reordering_evidence() {
+        use crate::discovery::NftTransferRecord;
+
+        let mut fp = WalletLogFootprint::default();
+        for block in (0..64).rev() {
+            let protocol = if block == 32 {
+                ProtocolId::Weth
+            } else {
+                ProtocolId::UniswapV3
+            };
+            fp.interactions.push(checkpoint_interaction(
+                block,
+                test_addr(1),
+                protocol,
+                "ERC20.Transfer",
+                None,
+            ));
+            for held_after in [true, false] {
+                fp.nft_transfers.push(NftTransferRecord {
+                    block_number: block,
+                    nfpm: test_addr(2),
+                    protocol,
+                    token_id: U256::from(1),
+                    held_after,
+                });
+            }
+        }
+        let expected = fp.for_discovery_range(31, 32);
+        let sizes = (fp.interactions.capacity(), fp.nft_transfers.capacity());
+        fp.retain_block_range(31, 32);
+        assert!(fp.interactions.capacity() < sizes.0);
+        assert!(fp.nft_transfers.capacity() < sizes.1);
+        let ledger = fp.into_checkpoint_ledger();
+        let mut cache = ledger.checkpoint_footprints();
+        let _ = cache.for_fingerprint(32);
+        let mut cold = cache.fork();
+        for block in [30, 31, 32, 31, 63] {
+            let baseline = expected.at_block(block);
+            let actual = cold.at_block(block);
+            assert_eq!(actual.touched_contracts, baseline.touched_contracts);
+            assert_eq!(actual.nft_holdings, baseline.nft_holdings);
+            assert_eq!(
+                compute_checkpoint_probe_fingerprint([7; 32], 31, &cache.for_fingerprint(block)),
+                compute_checkpoint_probe_fingerprint([7; 32], 31, &baseline)
+            );
+        }
+    }
+
+    #[test]
     fn checkpoint_footprints_share_only_unchanged_probe_evidence() {
         use std::sync::Arc;
 
@@ -5087,6 +5148,47 @@ mod tests {
             snapshots.iter().all(|s| s.strong_count() == 0),
             "all snapshots released"
         );
+    }
+
+    #[test]
+    fn checkpoint_window_owns_only_pending_inputs_on_cancel() {
+        use std::sync::Arc;
+        use std::task::{Context, Waker};
+
+        let fp = many_contracts(1);
+        // Drop before polling, with the first window full, or after all but
+        // the first probe finish. Every input has a distinct last-seen height.
+        for stalled in [0, HISTORY_RPC_CONCURRENCY, 1] {
+            let live = parking_lot::Mutex::new(Vec::new());
+            let plan = ColdCheckpointPlan {
+                sweep: fp.checkpoint_footprints(),
+                headers: (0..64).map(|b| (checkpoint_header(b), None)).collect(),
+                probe_fingerprint: [7; 32],
+                scan_from: 0,
+            };
+            let tasks = plan.into_tasks().inspect(|task| {
+                live.lock().push(Arc::downgrade(&task.footprint));
+            });
+            let mut job = Box::pin(run_cold_checkpoint_tasks(tasks, |task| async move {
+                if usize::try_from(task.header.block_number).unwrap() < stalled {
+                    std::future::pending::<()>().await;
+                }
+                Ok(task.footprint.touched_contracts.len())
+            }));
+            assert!(live.lock().is_empty(), "no inputs before the first poll");
+            if stalled != 0 {
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(job.as_mut().poll(&mut cx).is_pending());
+                let maps = live.lock();
+                assert_eq!(maps.len(), if stalled == 1 { 64 } else { stalled });
+                assert_eq!(
+                    maps.iter().filter(|m| m.strong_count() > 0).count(),
+                    stalled
+                );
+            }
+            drop(job);
+            assert!(live.lock().iter().all(|m| m.strong_count() == 0));
+        }
     }
 
     #[test]

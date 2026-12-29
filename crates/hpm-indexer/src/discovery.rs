@@ -541,6 +541,16 @@ impl CheckpointFootprints<'_> {
     }
 }
 
+/// A narrow history slice can otherwise retain the entire shared scan's
+/// allocation across RPC awaits. Bound any reallocation copy by the rows removed.
+fn retain_ledger_rows<T>(rows: &mut Vec<T>, keep: impl FnMut(&T) -> bool) {
+    let original = rows.len();
+    rows.retain(keep);
+    if rows.len() <= original / 2 {
+        rows.shrink_to_fit();
+    }
+}
+
 impl WalletLogFootprint {
     /// After cashflow classification history needs only the two ordered ledgers.
     /// Release the full-range maps before building the first checkpoint.
@@ -607,8 +617,9 @@ impl WalletLogFootprint {
     /// interval `[from_block, to_block]`, rebuilding `touched_contracts` and `nft_holdings`
     /// causally without allocating duplicate map entries.
     pub(crate) fn retain_block_range(&mut self, from_block: u64, to_block: u64) {
-        self.interactions
-            .retain(|inter| inter.block_number >= from_block && inter.block_number <= to_block);
+        retain_ledger_rows(&mut self.interactions, |inter| {
+            inter.block_number >= from_block && inter.block_number <= to_block
+        });
         self.touched_contracts.clear();
         for inter in &self.interactions {
             if inter.token_id.is_some() || is_dex_swap_event_name(inter.event_name) {
@@ -625,8 +636,9 @@ impl WalletLogFootprint {
 
         self.checkpoint_contract_count = Some(self.touched_contracts.len());
 
-        self.nft_transfers
-            .retain(|ev| ev.block_number >= from_block && ev.block_number <= to_block);
+        retain_ledger_rows(&mut self.nft_transfers, |ev| {
+            ev.block_number >= from_block && ev.block_number <= to_block
+        });
         self.nft_holdings.clear();
         for &ev in &self.nft_transfers {
             self.nft_holdings
