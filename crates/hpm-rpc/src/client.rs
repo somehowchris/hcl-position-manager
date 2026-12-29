@@ -868,7 +868,13 @@ impl ErpcClient {
         Ok(ordered)
     }
 
-    async fn fetch_snapshot_header_uncached(
+    /// Like [`Self::fetch_snapshot_header`], but never answered from the gateway's cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::UnconfiguredChain`], [`RpcError::RpcCallFailed`], or
+    /// [`RpcError::BlockNotFound`].
+    pub async fn fetch_snapshot_header_uncached(
         &self,
         chain: Chain,
         block: BlockNumberOrTag,

@@ -15,12 +15,12 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures_util::{SinkExt as _, StreamExt as _, stream};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, stream};
 use hpm_domain::DiagCode;
 use hpm_hcl::{CompileMode, compile_str};
 use serde::{Deserialize, Serialize};
@@ -453,11 +453,22 @@ fn encode_ws_event_frame(ev: &StreamEventEnvelope) -> Result<String, serde_json:
     )
 )]
 pub async fn get_ws(
-    State(state): State<ApiState>,
+    state: State<ApiState>,
     headers: HeaderMap,
     ext: Option<Extension<TraceContext>>,
     session_ext: Option<Extension<AuthenticatedSession>>,
     ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    websocket_response(state, &headers, ext.as_ref(), session_ext, ws, None)
+}
+
+pub(crate) fn websocket_response(
+    State(state): State<ApiState>,
+    headers: &HeaderMap,
+    ext: Option<&Extension<TraceContext>>,
+    session_ext: Option<Extension<AuthenticatedSession>>,
+    ws: WebSocketUpgrade,
+    mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<Response, ApiError> {
     let Some(origin_header) = headers.get(header::ORIGIN) else {
         return Err(ApiError::Forbidden {
@@ -467,7 +478,7 @@ pub async fn get_ws(
                 "WebSocket upgrade strictly requires an `Origin` header matching server allowed_origins (CSWSH protection)",
             ),
             instance: String::from("/v1/ws"),
-            trace_id: extract_trace_id(ext.as_ref()),
+            trace_id: extract_trace_id(ext),
         });
     };
     let Ok(origin) = origin_header.to_str() else {
@@ -476,7 +487,7 @@ pub async fn get_ws(
             title: "Cross-Origin WebSocket Rejected",
             detail: String::from("malformed non-ASCII `Origin` header on WebSocket upgrade"),
             instance: String::from("/v1/ws"),
-            trace_id: extract_trace_id(ext.as_ref()),
+            trace_id: extract_trace_id(ext),
         });
     };
     let allowed = state
@@ -492,7 +503,7 @@ pub async fn get_ws(
                 "WebSocket `Origin` `{origin}` is not present in server allowed_origins allowlist"
             ),
             instance: String::from("/v1/ws"),
-            trace_id: extract_trace_id(ext.as_ref()),
+            trace_id: extract_trace_id(ext),
         });
     }
     let session_key =
@@ -500,10 +511,34 @@ pub async fn get_ws(
     let max_bytes = state.config().ws_max_message_bytes;
     Ok(ws
         .max_message_size(max_bytes)
-        .on_upgrade(move |socket| handle_ws_socket(socket, state, session_key)))
+        .on_upgrade(move |socket| async move {
+            let (mut sender, receiver) = socket.split();
+            let handler = handle_ws_socket(&mut sender, receiver, state, session_key);
+            let Some(signal) = &mut shutdown else {
+                return handler.await;
+            };
+            // Race the whole handler, including a blocked replay. Check the
+            // current value first in case shutdown won before the upgrade.
+            tokio::select! {
+                biased;
+                _ = signal.wait_for(|stop| *stop) => {}
+                () = handler => return,
+            }
+            // Poll once: never wait for a stalled reader or a close handshake.
+            let close = CloseFrame {
+                code: close_code::AWAY,
+                reason: "server shutdown".into(),
+            };
+            let _ = sender.send(Message::Close(Some(close))).now_or_never();
+        }))
 }
 
-async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: String) {
+async fn handle_ws_socket(
+    sender: &mut stream::SplitSink<WebSocket, Message>,
+    mut receiver: stream::SplitStream<WebSocket>,
+    state: ApiState,
+    session_key: String,
+) {
     struct WsClientGuard {
         state: ApiState,
     }
@@ -515,13 +550,12 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
     state.metrics().adjust_ws_clients(1);
     let guard = WsClientGuard { state };
 
-    let (mut sender, mut receiver) = socket.split();
     let mut live_rx = guard.state.events().subscribe();
 
     let hello = WsServerMessageRef::Connected {
         latest_seq: guard.state.events().latest_seq(),
     };
-    if send_ws_json(&mut sender, &hello).await.is_err() {
+    if send_ws_json(sender, &hello).await.is_err() {
         return;
     }
 
@@ -534,7 +568,7 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
                             &guard.state,
                             session_key.as_str(),
                             text.as_str(),
-                            &mut sender,
+                            sender,
                         )
                         .await
                         .is_err()
@@ -557,14 +591,14 @@ async fn handle_ws_socket(socket: WebSocket, state: ApiState, session_key: Strin
                         if !ev.is_visible_to_session(session_key.as_str()) {
                             continue;
                         }
-                        if send_ws_event(&mut sender, ev.as_ref()).await.is_err() {
+                        if send_ws_event(sender, ev.as_ref()).await.is_err() {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let latest = guard.state.events().latest_seq();
                         let envelope = resync_required_event(latest, latest, now_unix_ms());
-                        if send_ws_event(&mut sender, &envelope).await.is_err() {
+                        if send_ws_event(sender, &envelope).await.is_err() {
                             break;
                         }
                     }
