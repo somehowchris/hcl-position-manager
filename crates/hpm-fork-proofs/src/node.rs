@@ -1062,9 +1062,19 @@ impl Drop for NodeProcess {
 /// sends the addresses of its first `Listening on` line. Every other line, the dev keys of the
 /// banner included, is discarded.
 fn drain_stdout(stdout: ChildStdout, announce: &OnceLock<String>, notify: &Notify) {
+    drain_stdout_from(stdout, announce, notify);
+}
+
+/// Generic reader implementation of [`drain_stdout`] so unit tests can exercise arbitrary stdout
+/// streams directly.
+///
+/// Once the first `Listening on` line has been recorded (or if `announce` is already populated),
+/// the line buffer and `BufReader` are dropped and the remaining stream is drained directly into a
+/// fixed stack buffer with zero heap allocations and zero newline scanning.
+fn drain_stdout_from<R: io::Read>(stdout: R, announce: &OnceLock<String>, notify: &Notify) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
-    loop {
+    while announce.get().is_none() {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => {
@@ -1072,13 +1082,29 @@ fn drain_stdout(stdout: ChildStdout, announce: &OnceLock<String>, notify: &Notif
                 return;
             }
             Ok(_) => {
-                if announce.get().is_none()
-                    && let Some(addresses) = listening_addresses(&line)
-                {
+                if let Some(addresses) = listening_addresses(&line) {
                     // Only the first line counts; a later one cannot replace it.
                     let _first = announce.set(addresses);
                     notify.notify_waiters();
+                    break;
                 }
+            }
+        }
+    }
+    drop(line);
+    let mut raw = reader.into_inner();
+    let mut discard = [0_u8; 16 * 1024];
+    loop {
+        match io::Read::read(&mut raw, &mut discard) {
+            Ok(0) => {
+                notify.notify_waiters();
+                return;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                notify.notify_waiters();
+                return;
             }
         }
     }
@@ -1086,10 +1112,13 @@ fn drain_stdout(stdout: ChildStdout, announce: &OnceLock<String>, notify: &Notif
 
 /// The addresses of an anvil `Listening on <addresses>` line (anvil prints it at column 0).
 fn listening_addresses(line: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(line);
-    text.trim_end()
-        .strip_prefix(LISTENING_PREFIX)
-        .map(|addresses| String::from(addresses.trim()))
+    let rest = line.strip_prefix(LISTENING_PREFIX.as_bytes())?;
+    let text = String::from_utf8_lossy(rest);
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(String::from(trimmed.trim_start()))
 }
 
 fn spawn_error(program: &Path, e: &io::Error) -> ForkProofError {
@@ -1566,14 +1595,107 @@ mod tests {
             listening_addresses(b"Listening on 127.0.0.1:1, [::1]:1\r\n").as_deref(),
             Some("127.0.0.1:1, [::1]:1")
         );
+        let ideographic_space_line = [&b"Listening on "[..], &[0xE3, 0x80, 0x80, b'\n']].concat();
         for other in [
             &b"Available Accounts\n"[..],
             b"  Listening on 127.0.0.1:1 (quoted)\n",
+            b"Listening on\n",
+            b"Listening on \n",
+            b"Listening on   \t\r\n",
+            ideographic_space_line.as_slice(),
             b"\xff\xfe\n",
             b"",
         ] {
             assert_eq!(listening_addresses(other), None, "{other:?}");
         }
+        assert_eq!(
+            listening_addresses(b"Listening on  127.0.0.1:8545  \r\n").as_deref(),
+            Some("127.0.0.1:8545")
+        );
+        assert_eq!(
+            listening_addresses(b"Listening on \xff\n").as_deref(),
+            Some("\u{FFFD}")
+        );
+    }
+
+    #[test]
+    fn listening_addresses_matches_lossy_reference_across_edge_cases() {
+        let reference = |line: &[u8]| -> Option<String> {
+            let text = String::from_utf8_lossy(line);
+            text.trim_end()
+                .strip_prefix(LISTENING_PREFIX)
+                .map(|addresses| String::from(addresses.trim()))
+        };
+        let ideographic_space_crlf =
+            [&b"Listening on "[..], &[0xE3, 0x80, 0x80, b'\r', b'\n']].concat();
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\xff\xfeListening on 127.0.0.1:8545\n",
+            b"Listening on",
+            b"Listening on ",
+            b"Listening on \n",
+            b"Listening on   \t\r\n",
+            ideographic_space_crlf.as_slice(),
+            b"Listening on 127.0.0.1:8545\n",
+            b"Listening on  127.0.0.1:8545, [::1]:8545  \r\n",
+            b"Listening on \xff\n",
+            b"Listening on \n\0",
+            b"Available Accounts\n",
+            b"  Listening on 127.0.0.1:8545\n",
+        ];
+        for &case in cases {
+            assert_eq!(
+                listening_addresses(case),
+                reference(case),
+                "parity mismatch on {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_stdout_from_records_first_announcement_and_drains_large_trailing_stream() {
+        struct InterleavedRead {
+            chunks: Vec<Result<Vec<u8>, io::ErrorKind>>,
+            idx: usize,
+        }
+
+        impl io::Read for InterleavedRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(item) = self.chunks.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.idx = self.idx.saturating_add(1);
+                match item {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        if let (Some(dst), Some(src)) = (buf.get_mut(..n), bytes.get(..n)) {
+                            dst.copy_from_slice(src);
+                        }
+                        Ok(n)
+                    }
+                    Err(kind) => Err(io::Error::from(*kind)),
+                }
+            }
+        }
+
+        let reader = InterleavedRead {
+            chunks: vec![
+                Ok(b"Available Accounts\n(0) 0x0000\n".to_vec()),
+                Ok(b"Listening on 127.0.0.1:51234\n".to_vec()),
+                // Second announcement must NOT overwrite the first; EINTR must be retried;
+                // huge newline-free post-announcement chunk must drain completely.
+                Ok(b"Listening on 127.0.0.1:99999\n".to_vec()),
+                Err(io::ErrorKind::Interrupted),
+                Ok(vec![b'x'; 16 * 1024]),
+                Ok(vec![b'y'; 16 * 1024]),
+            ],
+            idx: 0,
+        };
+        let announce = OnceLock::new();
+        let notify = Notify::new();
+        drain_stdout_from(reader, &announce, &notify);
+        assert_eq!(announce.get().map(String::as_str), Some("127.0.0.1:51234"));
     }
 
     /// P2-6: a stock anvil, launched as the harness launches it, announces exactly its reserved
