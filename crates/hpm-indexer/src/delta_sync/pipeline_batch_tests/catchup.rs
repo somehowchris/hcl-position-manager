@@ -4,30 +4,86 @@ use super::*;
 use hpm_rpc::RpcError;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Served,
+    Dropped,
+    TooLarge,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Overflow {
+    Declared,
+    Streamed,
+}
+
+impl Overflow {
+    pub(super) async fn send(self, stream: &mut tokio::net::TcpStream) {
+        let head = match self {
+            Self::Declared => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 8388609\r\nConnection: close\r\n\r\n"
+            }
+            Self::Streamed => "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+        };
+        let _ = stream.write_all(head.as_bytes()).await;
+        if matches!(self, Self::Streamed) {
+            // No Content-Length. Cross the limit without building a giant fixture.
+            for _ in 0..1_025 {
+                if stream.write_all(&[b' '; 8192]).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Gateway {
     posts: Vec<usize>,
     delay: Duration,
-    drop_first: bool,
+    drop_at: Option<u64>,
+    trace: Option<BTreeMap<u64, Vec<Outcome>>>,
     drop_after: Option<usize>,
     max_batch: Option<usize>,
     transactions: usize,
+    sparse_until: u64,
     batch_errors: BTreeMap<u64, (i64, &'static str)>,
     omit: Option<u64>,
+    duplicate: bool,
+    pub(super) overflow: Option<Overflow>,
 }
 
 impl Gateway {
     pub(super) fn accept(&mut self, request: &Value) -> (Duration, bool, bool) {
         let array = request.as_array();
         self.posts.push(array.map_or(1, Vec::len));
-        let drop_reply =
-            self.drop_first && array.map_or(request, |items| &items[0])["params"][0] == "0x3e9";
+        let calls = array.map_or_else(|| std::slice::from_ref(request), Vec::as_slice);
+        let drop_reply = self.drop_at.is_some_and(|n| Self::height(&calls[0]) == n);
         if drop_reply {
-            self.drop_first = false;
+            self.drop_at = None;
         }
         let drop_reply = drop_reply || self.drop_after.is_some_and(|n| self.posts.len() > n);
         let too_large = array.is_some_and(|items| self.max_batch.is_some_and(|n| items.len() > n));
+        if let Some(trace) = &mut self.trace {
+            for call in calls {
+                trace
+                    .entry(Self::height(call))
+                    .or_default()
+                    .push(if drop_reply {
+                        Outcome::Dropped
+                    } else if too_large {
+                        Outcome::TooLarge
+                    } else {
+                        Outcome::Served
+                    });
+            }
+        }
         (self.delay, drop_reply, too_large)
+    }
+
+    fn height(call: &Value) -> u64 {
+        let tag = call["params"][0].as_str().unwrap();
+        u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap()
     }
 }
 
@@ -35,8 +91,7 @@ impl TestRpc {
     pub(super) fn reply(&self, request: &Value) -> Value {
         if let Some(items) = request.as_array() {
             let replies = items.iter().rev().filter_map(|item| {
-                let tag = item["params"][0].as_str().unwrap();
-                let height = u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap();
+                let height = Gateway::height(item);
                 if self.gateway.omit == Some(height) {
                     return None;
                 }
@@ -46,7 +101,11 @@ impl TestRpc {
                 }
                 Some(self.reply(item))
             });
-            return Value::Array(replies.collect());
+            let mut replies: Vec<_> = replies.collect();
+            if self.gateway.duplicate {
+                replies.push(replies.last().unwrap().clone());
+            }
+            return Value::Array(replies);
         }
         let method = request["method"].as_str().unwrap();
         let params = request["params"].as_array().unwrap();
@@ -56,8 +115,20 @@ impl TestRpc {
             if let Some(block) = result.as_mut()
                 && self.gateway.transactions != 0
             {
-                block["transactions"] =
-                    json!(vec![B256::repeat_byte(1); self.gateway.transactions]);
+                let height = Gateway::height(request);
+                let count = if height <= self.gateway.sparse_until {
+                    4
+                } else {
+                    self.gateway.transactions
+                };
+                block["transactions"] = Value::Array(
+                    (0..count)
+                        .map(|index| {
+                            let seed = (u128::from(height) << 64) | u128::try_from(index).unwrap();
+                            json!(keccak256(seed.to_be_bytes()))
+                        })
+                        .collect(),
+                );
             }
         } else if result.is_none() {
             return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":method}});
@@ -98,8 +169,9 @@ async fn catchup_probe() {
     let ms = setting("HPM_PROBE_MS", 75);
     let (mut rpc, base, tip) = chain(n);
     rpc.gateway.delay = Duration::from_millis(ms);
-    rpc.gateway.drop_first = setting("HPM_PROBE_DROP", 0) != 0;
+    rpc.gateway.drop_at = (setting("HPM_PROBE_DROP", 0) != 0).then_some(base.number + 1);
     rpc.gateway.transactions = usize::try_from(setting("HPM_PROBE_TXS", 0)).unwrap();
+    rpc.gateway.sparse_until = base.number + setting("HPM_PROBE_SPARSE", 0);
     rpc.gateway.max_batch = std::env::var("HPM_PROBE_LIMIT")
         .ok()
         .map(|v| v.parse().unwrap());
@@ -151,7 +223,7 @@ async fn catchup_probe() {
         .unwrap();
     let elapsed = start.elapsed();
     let rpc = shared.read();
-    assert!(!rpc.gateway.drop_first);
+    assert_eq!(rpc.gateway.drop_at, None);
     assert_eq!(report.blocks_applied, usize::try_from(n).unwrap());
     assert_eq!(report.logs_processed, rpc.logs.len());
     assert_eq!(report.uni_v2_updates, rpc.logs.len());
@@ -237,7 +309,7 @@ async fn earlier_broken_link_beats_later_missing_height_and_rpc_failure() {
 
 #[tokio::test]
 async fn missing_and_malformed_headers_fail_closed_without_single_replay() {
-    for case in ["null", "height", "hard", "omitted"] {
+    for case in ["null", "height", "hard", "omitted", "duplicate"] {
         let (mut rpc, base, _) = chain(128);
         match case {
             "null" => {
@@ -249,6 +321,7 @@ async fn missing_and_malformed_headers_fail_closed_without_single_replay() {
                     .batch_errors
                     .insert(1_004, (-32_000, "header not found"));
             }
+            "duplicate" => rpc.gateway.duplicate = true,
             _ => rpc.gateway.omit = Some(1_004),
         }
         rpc.blocks_by_num.get_mut(&1_011).unwrap().parent_hash = B256::ZERO;
@@ -298,7 +371,7 @@ async fn partial_rejection_does_not_retry_later_null_or_hide_first_error() {
 #[tokio::test]
 async fn drop_and_payload_limits_recover_without_disabling_the_chain() {
     let (mut rpc, base, tip) = chain(512);
-    rpc.gateway.drop_first = true;
+    rpc.gateway.drop_at = Some(1_001);
     rpc.gateway.max_batch = Some(20);
     rpc.gateway.transactions = 128;
     let rpc = Arc::new(RwLock::new(rpc));
@@ -520,4 +593,52 @@ async fn hash_heavy_probe_shrinks_subsequent_arrays() {
     assert_eq!(mismatch, None);
     assert_eq!(headers.len(), 96);
     assert_eq!(rpc.read().gateway.posts, [16; 6]);
+}
+
+#[tokio::test]
+async fn sparse_probe_then_dense_replies_retry_only_failed_heights() {
+    use Outcome::{Dropped, Served, TooLarge};
+
+    let (mut rpc, base, tip) = chain(182);
+    rpc.gateway.transactions = 1_024;
+    rpc.gateway.sparse_until = base.number + 16;
+    rpc.gateway.trace = Some(BTreeMap::new());
+    rpc.gateway.max_batch = Some(20);
+    // Two 50-member arrays get 413, the middle one disconnects. The tail succeeds.
+    rpc.gateway.drop_at = Some(1_067);
+    let rpc = Arc::new(RwLock::new(rpc));
+    let client = serve_test_rpc(Arc::clone(&rpc)).await;
+    let (headers, mismatch) =
+        fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_182, base.hash)
+            .await
+            .unwrap();
+    assert_eq!(mismatch, None);
+    assert_eq!(headers.len(), 182);
+    assert_eq!(headers.last().unwrap().block_hash, tip);
+    let rpc = rpc.read();
+    let trace = rpc.gateway.trace.as_ref().unwrap();
+    assert_eq!(trace.len(), 182);
+    for height in 1_001..=1_182 {
+        let expected: &[Outcome] = match height {
+            1_017..=1_066 | 1_117..=1_166 => &[TooLarge, Served],
+            1_067..=1_116 => &[Dropped, Served],
+            _ => &[Served],
+        };
+        assert_eq!(trace[&height], expected, "unexpected replay at {height}");
+    }
+}
+
+#[tokio::test]
+async fn locally_oversized_array_fails_without_replaying_any_height() {
+    for overflow in [Overflow::Declared, Overflow::Streamed] {
+        let (mut rpc, base, _) = chain(64);
+        rpc.gateway.overflow = Some(overflow);
+        let rpc = Arc::new(RwLock::new(rpc));
+        let client = serve_test_rpc(Arc::clone(&rpc)).await;
+        let result = fetch_contiguous_headers(&client, Chain::Base, 1_001, 1_064, base.hash).await;
+        assert!(
+            matches!(result, Err(IndexerError::Rpc(RpcError::RpcCallFailed { detail, .. })) if detail.contains("8 MiB response limit"))
+        );
+        assert_eq!(rpc.read().gateway.posts, [16]);
+    }
 }

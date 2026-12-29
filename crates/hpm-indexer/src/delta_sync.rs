@@ -10819,6 +10819,11 @@ mod pipeline_batch_tests {
                     if drop_reply {
                         return;
                     }
+                    let overflow = rpc.read().gateway.overflow;
+                    if let Some(overflow) = overflow {
+                        overflow.send(&mut stream).await;
+                        return;
+                    }
                     let (status, reply) = if too_large {
                         ("413 Payload Too Large", String::from("payload too large"))
                     } else {
