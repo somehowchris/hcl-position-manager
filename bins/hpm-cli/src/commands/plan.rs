@@ -15,8 +15,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use clap::Args;
 use hpm_domain::{
-    AssetId, AssetKind, Chain, ExecutionTarget, FileId, Known, PlanResponse, RawCalldataPolicy,
-    SourceFile,
+    AssetId, AssetKind, Chain, ExecutionTarget, FileId, PlanResponse, RawCalldataPolicy, SourceFile,
 };
 use hpm_execution_ir::{IrOp, SealedCodePin, SealedProxyExpectation};
 use hpm_hcl::{CompileMode, CompiledProgram, compile_source, render_envelope};
