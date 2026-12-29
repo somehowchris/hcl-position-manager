@@ -263,7 +263,7 @@ mod tests {
         //    --base-currency is also invalid.
         let banned_args = ServeArgs {
             bind,
-            rpc_mainnet: Some(String::from("https://api.etherscan.io/api")),
+            rpc_mainnet: Some(String::from("https://etherscan.example/api")),
             rpc_base: None,
             cors_origins: Vec::new(),
         };
