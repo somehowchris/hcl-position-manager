@@ -541,34 +541,45 @@ fn summarize_lot_ledger(
     }
 }
 
-/// Appends RFC 4180 `lot_accounting_complete,lot_accounting_warnings` columns to every row of
-/// the deterministic historical CSV so incomplete lot accounting is never hidden in CSV exports.
-fn enrich_reconcile_csv(base_csv: &str, lot_summary: &LotLedgerSummary) -> String {
-    let warnings_joined = lot_summary.accounting_warnings.join(" | ");
-    let warnings_escaped = format!("\"{}\"", warnings_joined.replace('"', "\"\""));
-    let complete_str = if lot_summary.accounting_complete {
-        "true"
-    } else {
-        "false"
-    };
+/// Append the same escaped lot warnings to every data row without holding the expanded CSV.
+fn write_reconcile_csv(
+    writer: impl std::io::Write,
+    base_csv: &str,
+    lot_summary: &LotLedgerSummary,
+) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write as _};
 
-    let mut out = String::with_capacity(base_csv.len().saturating_add(256));
+    let suffix = format!(
+        ",{},\"{}\"\r\n",
+        lot_summary.accounting_complete,
+        lot_summary
+            .accounting_warnings
+            .join(" | ")
+            .replace('"', "\"\"")
+    );
+    let mut out = BufWriter::with_capacity(64 * 1024, writer);
     for (idx, line) in base_csv.lines().enumerate() {
         if line.is_empty() {
             continue;
         }
-        out.push_str(line);
+        out.write_all(line.as_bytes())?;
         if idx == 0 {
-            out.push_str(",lot_accounting_complete,lot_accounting_warnings\r\n");
+            out.write_all(b",lot_accounting_complete,lot_accounting_warnings\r\n")?;
         } else {
-            out.push(',');
-            out.push_str(complete_str);
-            out.push(',');
-            out.push_str(&warnings_escaped);
-            out.push_str("\r\n");
+            out.write_all(suffix.as_bytes())?;
         }
     }
-    out
+    out.flush()
+}
+
+fn write_reconcile_csv_file(
+    path: &Path,
+    base_csv: &str,
+    lot_summary: &LotLedgerSummary,
+) -> Result<(), CliError> {
+    fs::File::create(path)
+        .and_then(|file| write_reconcile_csv(file, base_csv, lot_summary))
+        .map_err(|e| CliError::io("write reconcile CSV", e))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -954,13 +965,12 @@ fn write_reconciliation_exports(
     // CSV repeats every accounting warning on every row. Only enrich requested formats.
     let ext = target.extension().unwrap_or_default();
     if ext.eq_ignore_ascii_case("csv") {
-        let csv = enrich_reconcile_csv(base_csv, lot_summary);
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(|e| CliError::io("create reconcile dir", e))?;
         }
-        fs::write(target, csv).map_err(|e| CliError::io("write reconcile CSV", e))?;
+        write_reconcile_csv_file(target, base_csv, lot_summary)?;
         return Ok(ExportedArtifacts {
             csv_path: Some(format!("{}", target.display())),
             json_path: None,
@@ -982,14 +992,13 @@ fn write_reconciliation_exports(
         });
     }
 
-    let csv = enrich_reconcile_csv(base_csv, lot_summary);
     fs::create_dir_all(target).map_err(|e| CliError::io("create reconcile export dir", e))?;
     let stem = format!("reconcile_{}_{:x}", chain_slug(chain), owner);
     let csv_path = target.join(format!("{stem}.csv"));
     let json_path = target.join(format!("{stem}.json"));
     let summary_path = target.join(format!("{stem}_summary.json"));
 
-    fs::write(&csv_path, csv).map_err(|e| CliError::io("write reconcile CSV", e))?;
+    write_reconcile_csv_file(&csv_path, base_csv, lot_summary)?;
     fs::write(&json_path, json).map_err(|e| CliError::io("write reconcile JSON", e))?;
 
     let summary_doc = SummaryArtifact {
@@ -1212,7 +1221,7 @@ mod tests {
     use hpm_runtime::runtime::populate_wallet_lot_ledger;
 
     use super::{
-        enrich_reconcile_csv, enrich_reconcile_json, parse_cost_basis_arg, summarize_lot_ledger,
+        enrich_reconcile_json, parse_cost_basis_arg, summarize_lot_ledger, write_reconcile_csv,
     };
     use crate::error::CliError;
 
@@ -1375,6 +1384,84 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_csv_repeats_escaped_warnings_and_skips_blank_lines() {
+        let mut summary = sample_lot_ledger_summary();
+        summary.accounting_warnings = vec!["missing \"price\", ETH".into(), "line\n二".into()];
+        let mut csv = Vec::new();
+        write_reconcile_csv(&mut csv, "block\n120\r\n\r\n121", &summary).expect("CSV export");
+        assert_eq!(
+            csv,
+            concat!(
+                "block,lot_accounting_complete,lot_accounting_warnings\r\n",
+                "120,false,\"missing \"\"price\"\", ETH | line\n二\"\r\n",
+                "121,false,\"missing \"\"price\"\", ETH | line\n二\"\r\n",
+            )
+            .as_bytes(),
+            "each row must contain the complete quoted warning field"
+        );
+    }
+
+    #[test]
+    fn reconcile_csv_handles_empty_and_complete_exports() {
+        let mut summary = sample_lot_ledger_summary();
+        summary.accounting_warnings.clear();
+        summary.accounting_complete = true;
+        let header = "block,lot_accounting_complete,lot_accounting_warnings\r\n";
+        for (input, expected) in [
+            ("", String::new()),
+            ("block", header.to_owned()),
+            ("block\r\n120\r\n", format!("{header}120,true,\"\"\r\n")),
+        ] {
+            let mut csv = Vec::new();
+            write_reconcile_csv(&mut csv, input, &summary).expect("CSV export");
+            assert_eq!(csv, expected.as_bytes(), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn reconcile_csv_streams_over_128_mib_and_propagates_flush_errors() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: usize,
+            largest_write: usize,
+        }
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes += buf.len();
+                self.largest_write = self.largest_write.max(buf.len());
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        let mut summary = sample_lot_ledger_summary();
+        summary.accounting_warnings = vec!["w".repeat(128 * 1024)];
+        let input = format!("block\n{}", "120\n".repeat(1024));
+        let mut sink = Sink::default();
+        let error = write_reconcile_csv(&mut sink, &input, &summary).expect_err("flush failure");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "flush error");
+        let header_len = b"block,lot_accounting_complete,lot_accounting_warnings\r\n".len();
+        let row_len = b"120,false,\"\"\r\n".len() + 128 * 1024;
+        assert_eq!(sink.bytes, header_len + 1024 * row_len, "all bytes sent");
+        assert!(sink.largest_write <= row_len, "one warning field at a time");
+    }
+
+    #[test]
+    fn reconcile_csv_reports_write_failure() {
+        let mut full = [0_u8; 1];
+        let error = write_reconcile_csv(
+            full.as_mut_slice(),
+            "block\n120",
+            &sample_lot_ledger_summary(),
+        )
+        .expect_err("short destination");
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero, "write error");
+    }
+
+    #[test]
     fn reconcile_json_only_preserves_compact_bytes() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("nested/wallet.JsOn");
@@ -1395,6 +1482,10 @@ mod tests {
     #[test]
     fn reconcile_directory_writes_both_formats_and_summary() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        let single = tmp.path().join("single.csv");
+        std::fs::write(&single, [b'x'; 256]).expect("seed longer file");
+        write_sample_export(&single, "{}").expect("replace single CSV");
+        let single_csv = std::fs::read_to_string(single).expect("read single CSV");
         let stem = format!(
             "reconcile_base_{:x}",
             alloy_primitives::Address::repeat_byte(1)
@@ -1410,12 +1501,46 @@ mod tests {
                 let expected = dir.join(format!("{stem}{suffix}"));
                 assert_eq!(path.as_deref(), expected.to_str(), "artifact path");
                 let content = std::fs::read_to_string(expected).expect("read artifact");
+                if suffix == ".csv" {
+                    assert_eq!(content, single_csv, "directory and single CSV must match");
+                }
                 assert!(
                     content.contains("missing oracle quote at block 120"),
                     "{suffix} warning"
                 );
             }
         }
+    }
+
+    #[test]
+    fn reconcile_csv_create_error_stops_directory_export() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stem = format!(
+            "reconcile_base_{:x}",
+            alloy_primitives::Address::repeat_byte(1)
+        );
+        let blocked = tmp.path().join(format!("{stem}.csv"));
+        std::fs::create_dir(&blocked).expect("block CSV creation");
+        for target in [&blocked, tmp.path()] {
+            let error = write_sample_export(target, "{}").expect_err("CSV create failure");
+            assert!(
+                matches!(
+                    error,
+                    CliError::Io {
+                        context: "write reconcile CSV",
+                        ..
+                    }
+                ),
+                "preserve CSV error context for {target:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(tmp.path())
+                .expect("read directory")
+                .count(),
+            1,
+            "no JSON artifacts after a failed CSV"
+        );
     }
 
     #[test]
@@ -1644,7 +1769,10 @@ mod tests {
             return Err(String::from("expected explicit accounting warning"));
         }
 
-        let csv = enrich_reconcile_csv("col_a,col_b\r\n1,2\r\n", &summary);
+        let mut bytes = Vec::new();
+        write_reconcile_csv(&mut bytes, "col_a,col_b\r\n1,2\r\n", &summary)
+            .map_err(|e| format!("write CSV: {e}"))?;
+        let csv = std::str::from_utf8(&bytes).map_err(|e| format!("CSV encoding: {e}"))?;
         let lines: Vec<&str> = csv.lines().collect();
         if lines.len() != 2 {
             return Err(format!("expected 2 CSV lines, got {}", lines.len()));
