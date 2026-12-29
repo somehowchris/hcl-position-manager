@@ -382,7 +382,7 @@ impl ErpcClient {
                     if is_pruned == Ok(true) {
                         Some(UnavailableReason::ArchiveUnavailable)
                     } else {
-                        error.note("a node that may have this state gave no usable answer; ");
+                        error.note(self.doubt_about(header).await);
                         None
                     }
                 }

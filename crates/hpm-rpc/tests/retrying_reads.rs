@@ -119,6 +119,8 @@ const NO_CODE: Reply = Reply::Output("0x");
 const CODE: Reply = Reply::Output("0x6001");
 /// How many balances are read before a state counts as pruned.
 const SURVEY: usize = 20;
+/// As above, once nodes differed or a question got no reply.
+const SURVEY_IF_MIXED: usize = 60;
 const PRUNED: &str = "missing trie node 0b1e (path ) state 0xab is not available";
 
 impl Default for Node {
@@ -1081,6 +1083,15 @@ async fn a_later_read_of_a_state_withdraws_that_it_is_pruned() {
         .unwrap_err();
     assert!(!error.is_chain_answer(), "{error}");
     assert_eq!(node.reads.load(Ordering::SeqCst), FIRST.len());
+    let shown = error.public_message();
+    assert!(shown.contains("left out by mistake; repeat"), "{shown}");
+    // The node that had the state is gone. Users of the API have to know that waiting helps.
+    let read = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await;
+    let shown = read.unwrap_err().public_message();
+    assert!(shown.contains("after at most 10 minutes"), "{shown}");
+    assert!(!shown.contains(PRUNED), "{shown}");
 }
 
 /// eRPC sends 429 if one of its nodes was rate limited, with the text of the others.
@@ -1114,25 +1125,60 @@ async fn a_refused_range_is_narrowed_at_once_even_with_the_status_of_a_rate_limi
     }
 }
 
-/// The reads that need the survey wait, so one question must not use up their time. More than one may
-/// have gone to a slow node that has the state, so then all questions are asked again.
+/// The reads that need the survey wait, so one question must not use up their time. A few more
+/// questions then replace it. If many got no reply, a slow node may have the state.
 #[tokio::test]
-async fn only_one_question_of_a_survey_may_get_no_reply() {
+async fn only_few_questions_of_a_survey_may_get_no_reply() {
     const MISSING: Reply = Reply::Rpc(-32014, PRUNED);
     const LATE: Reply = Reply::Slow(Duration::from_secs(100));
-    const ONE: &[Reply] = &[MISSING, MISSING, MISSING, LATE];
-    const TWO: &[Reply] = &[MISSING, MISSING, LATE, LATE];
-    let ask = async |first: &'static [Reply]| {
-        let (client, node) = node(Duration::from_secs(12), Script(first, MISSING)).await;
+    const ONE: &[Reply] = &[MISSING, LATE];
+    const TWO: &[Reply] = &[MISSING, LATE, LATE];
+    const THREE: &[Reply] = &[MISSING, LATE, LATE, LATE];
+    // The node that has the state answers one of the additional questions, and then the read.
+    const FOUND: &[Reply] = &{
+        let mut replies = [MISSING; 2 * SURVEY];
+        replies[1] = LATE;
+        replies[2 * SURVEY - 1] = Reply::Good;
+        replies
+    };
+    let ask = async |first: &'static [Reply], later| {
+        let (client, node) = node(Duration::from_secs(12), Script(first, later)).await;
         let read = client
             .multicall3_pinned_retrying(&header(), &calls(1))
             .await;
-        assert!(read.unwrap_err().is_chain_answer());
-        node.reads.load(Ordering::SeqCst)
+        let is_pruned = read.map_err(|error| assert!(error.is_chain_answer(), "{error}"));
+        (is_pruned.is_err(), node.reads.load(Ordering::SeqCst))
     };
-    let (one, two) = tokio::join!(ask(ONE), ask(TWO));
-    assert_eq!(one, SURVEY + 2);
-    assert!(two > 2 * SURVEY, "{two}");
+    let (one, two, three, found) = tokio::join!(
+        ask(ONE, MISSING),
+        ask(TWO, MISSING),
+        ask(THREE, MISSING),
+        ask(FOUND, Reply::Good)
+    );
+    assert_eq!(one, (true, 1 + SURVEY_IF_MIXED));
+    assert_eq!(two, (true, 1 + SURVEY_IF_MIXED));
+    // The read and all questions are repeated.
+    assert_eq!(three, (true, 1 + SURVEY + 1 + SURVEY_IF_MIXED));
+    assert!(!found.0, "{found:?}");
+}
+
+/// Each repeat of a read would need a survey otherwise.
+#[tokio::test]
+async fn reads_share_that_a_survey_found_a_node_with_the_state() {
+    const AT_ONCE: usize = 4;
+    let node = Node {
+        script: Script(&[], Reply::Rpc(-32014, PRUNED)),
+        balance: Some(Reply::Good),
+        ..Node::default()
+    };
+    let (client, node) = client_of(node, Duration::from_secs(2)).await;
+    let error = client
+        .multicall3_pinned_retrying(&header(), &calls(1))
+        .await
+        .unwrap_err();
+    assert!(!error.is_chain_answer(), "{error}");
+    assert!(node.reads.load(Ordering::SeqCst) > 2);
+    assert!(node.checks.load(Ordering::SeqCst) <= AT_ONCE);
 }
 
 #[tokio::test]

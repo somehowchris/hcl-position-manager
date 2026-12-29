@@ -7,7 +7,6 @@
 //! withdraws that, see [`ErpcClient::newest_pruned_since`].
 
 use core::hash::{BuildHasher, Hasher};
-use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::hash::RandomState;
@@ -26,7 +25,9 @@ use crate::client::{CHAIN_SLOT_COUNT, ErpcClient, chain_slot};
 use crate::guard::build_strict_erpc_http_client_with_timeouts;
 use crate::retry::FailedAttempt;
 use crate::transport::{ask_once, do_all_nodes_answer};
-use crate::types::{RpcError, SnapshotHeader};
+use crate::types::{
+    LEFT_OUT_BY_MISTAKE, MAY_HAVE_STATE, RpcError, SnapshotHeader, WAS_READ_BEFORE,
+};
 
 const METHOD: &str = "eth_getBalance";
 /// Questions in a survey. If one in five replies of a load balancer comes from a node with the state,
@@ -36,8 +37,9 @@ const METHOD: &str = "eth_getBalance";
 /// still passes one in ten requests on to such a node and then names it in a header, so 20 requests
 /// miss it in about 1 of 8 surveys, or fewer if there are several such nodes.
 const QUESTIONS: u64 = 20;
-/// As above, once a survey found a node with the state although another node lacked it. The first
-/// one is then unlikely to miss, and later ones miss it in fewer than 1 of 600,000.
+/// As above, once a survey found a node with the state although another node lacked it, or once a
+/// question got no reply. If one in five replies comes from a node with the state, fewer than 1 of
+/// 600,000 surveys miss it.
 const QUESTIONS_IF_MIXED: u64 = 60;
 /// The rate limits in the shipped gateway configuration allow this, although eRPC asks a node twice.
 const QUESTIONS_AT_ONCE: usize = 4;
@@ -46,12 +48,15 @@ const FIRST_WAIT: Duration = Duration::from_millis(200);
 const MAX_WAIT: Duration = Duration::from_secs(1);
 /// Then the survey ends, since the read that needs it may work again by now.
 const MAX_ATTEMPTS: u32 = 4;
-/// A question without a reply is repeated after this time. Otherwise one lost reply would use up the
+/// A question without a reply is given up after this time. Otherwise one lost reply would use up the
 /// time of the read that needs the survey.
 const REPLY_TIME: Duration = Duration::from_secs(9);
-/// More questions than this without a reply may come from a slow node that has the state, while
-/// their repeats reach nodes that lack it.
-const MAX_LOST_REPLIES: u32 = 1;
+/// More questions than this without a reply, of [`QUESTIONS_IF_MIXED`], may have gone to a slow node
+/// that has the state. A line that loses one in a hundred replies loses more in 1 of 45 surveys.
+const MAX_LOST_REPLIES: u32 = 2;
+/// How long reads take the word of a survey that found a node with the state. They only have to reach
+/// that node then. Otherwise each repeat of each read could need another survey.
+const FOUND_VALID_FOR: Duration = Duration::from_secs(5);
 /// How long a confirmed lack of state counts. A gateway may be given another node later.
 const PRUNED_VALID_FOR: Duration = Duration::from_secs(60);
 /// A state that was read less than this ago cannot be pruned by now. That is only wrong for a node
@@ -114,8 +119,10 @@ impl StateRead {
 #[derive(Default)]
 struct Findings {
     endpoint: Endpoint,
-    /// Some nodes have a state that others lack.
+    /// Some nodes have a state that others lack, or a question got no reply.
     is_mixed: bool,
+    /// Block whose state a survey found on a node, and when.
+    found: Option<(u64, Instant)>,
     oldest_read: Option<StateRead>,
     /// Newest block whose state all nodes lack, and when the survey that found this began.
     confirmed: Option<(u64, Instant)>,
@@ -142,6 +149,12 @@ impl Findings {
             && self
                 .oldest_read
                 .is_some_and(|read| read.is_recent() && header.timestamp >= read.oldest_kept())
+    }
+
+    /// Whether a survey just found a node that has the state of `block`.
+    fn is_found(&self, block: u64) -> bool {
+        self.found
+            .is_some_and(|(from, seen)| block >= from && seen.elapsed() < FOUND_VALID_FOR)
     }
 
     fn confirm(&mut self, block: u64, began: Instant) {
@@ -240,7 +253,7 @@ impl Pruning {
     /// The verdict about `header` if it needs no survey.
     async fn known_verdict(&self, header: &SnapshotHeader) -> Option<bool> {
         let mut found = self.findings.get_async(&header.chain).await?;
-        if found.is_refuted(header) {
+        if found.is_refuted(header) || found.is_found(header.block_number) {
             return Some(false);
         }
         found.is_confirmed(header.block_number).then(|| {
@@ -257,6 +270,8 @@ enum Reply {
     Lacks(Option<Nodes>),
     /// None replied, nor did the endpoint.
     NoAnswer,
+    /// Nothing came back in [`REPLY_TIME`].
+    Lost,
 }
 
 /// Counts in a reply by a gateway.
@@ -304,6 +319,16 @@ impl ErpcClient {
             found.tell(header);
         }
         is_pruned
+    }
+
+    /// Why the state of `header` does not count as pruned, for the error of a read that needs it.
+    pub(crate) async fn doubt_about(&self, header: &SnapshotHeader) -> &'static str {
+        let findings = &self.evidence().pruning.findings;
+        let is_refuted = |_: &Chain, found: &Findings| found.is_refuted(header);
+        match findings.read_async(&header.chain, is_refuted).await {
+            Some(true) => WAS_READ_BEFORE,
+            _ => MAY_HAVE_STATE,
+        }
     }
 
     /// What the endpoint is, if all of its nodes lack the state of `header`.
@@ -356,45 +381,47 @@ impl ErpcClient {
         let is_mixed = findings
             .read_async(&header.chain, |_, found| found.is_mixed)
             .await;
-        let questions = if is_mixed == Some(true) {
-            QUESTIONS_IF_MIXED
-        } else {
-            QUESTIONS
-        };
+        let mut is_mixed = is_mixed == Some(true);
         let first = RandomState::new().build_hasher().finish();
-        let lost = AtomicU32::new(0);
-        let mut replies = stream::iter(0..questions)
-            .map(|question| {
-                let account = first.wrapping_add(question).to_be_bytes();
-                ask(
-                    http,
-                    url,
-                    header,
-                    Address::left_padding_from(&account),
-                    &lost,
-                )
-            })
-            .buffer_unordered(QUESTIONS_AT_ONCE);
         let mut lacking = None;
         let mut asked = 0;
-        while let Some(reply) = replies.next().await {
-            match reply {
-                Reply::HasState => {
-                    pruning.note_state(header).await;
-                    let mut found = findings.entry_async(header.chain).await.or_default();
-                    found.is_mixed = true;
-                    return Err(Doubt::MayExist);
-                }
-                Reply::NoAnswer => return Err(Doubt::NoAnswer),
-                Reply::Lacks(None) => {}
-                Reply::Lacks(Some(nodes)) => {
-                    lacking = lacking.max(Some(nodes.lacking));
-                    asked = asked.max(nodes.asked);
+        let mut lost: u32 = 0;
+        for questions in [0..QUESTIONS, QUESTIONS..QUESTIONS_IF_MIXED] {
+            if questions.start > 0 && !is_mixed {
+                break;
+            }
+            let mut replies = stream::iter(questions)
+                .map(|question| {
+                    let account = first.wrapping_add(question).to_be_bytes();
+                    ask(http, url, header, Address::left_padding_from(&account))
+                })
+                .buffer_unordered(QUESTIONS_AT_ONCE);
+            while let Some(reply) = replies.next().await {
+                match reply {
+                    Reply::HasState => {
+                        pruning.note_state(header).await;
+                        let mut found = findings.entry_async(header.chain).await.or_default();
+                        found.is_mixed = true;
+                        found.found = Some((header.block_number, Instant::now()));
+                        return Err(Doubt::MayExist);
+                    }
+                    Reply::NoAnswer => return Err(Doubt::NoAnswer),
+                    Reply::Lost => {
+                        is_mixed = true;
+                        let mut found = findings.entry_async(header.chain).await.or_default();
+                        found.is_mixed = true;
+                        lost = lost.saturating_add(1);
+                        if lost > MAX_LOST_REPLIES {
+                            return Err(Doubt::NoAnswer);
+                        }
+                    }
+                    Reply::Lacks(None) => {}
+                    Reply::Lacks(Some(nodes)) => {
+                        lacking = lacking.max(Some(nodes.lacking));
+                        asked = asked.max(nodes.asked);
+                    }
                 }
             }
-        }
-        if lost.load(Ordering::Relaxed) > MAX_LOST_REPLIES {
-            return Err(Doubt::NoAnswer);
         }
         if asked > lacking.unwrap_or(0) {
             pruning.note_silence(header.chain, asked).await;
@@ -425,11 +452,11 @@ impl ErpcClient {
         from_block: u64,
     ) -> Result<Option<u64>, RpcError> {
         let pruning = &self.evidence().pruning;
-        let doubtful = |detail: String| RpcError::ReadUnanswered {
+        let doubtful = || RpcError::ReadUnanswered {
             chain,
             method: METHOD,
             attempts: 1,
-            detail,
+            detail: String::from(LEFT_OUT_BY_MISTAKE),
         };
         let newest = async || {
             let Some(found) = pruning.findings.get_async(&chain).await else {
@@ -437,9 +464,7 @@ impl ErpcClient {
             };
             let mut withdrawn = found.withdrawn.range(from_block..);
             if withdrawn.any(|(_, &verdict)| verdict > mark.0) {
-                return Err(doubtful(String::from(
-                    "a node lacks the state of old blocks, but another one has it or may have it, so values were left out by mistake; repeat the command",
-                )));
+                return Err(doubtful());
             }
             let mut told = found.told.range(from_block..).rev();
             let newest = told.find(|&(_, &(verdict, _))| verdict > mark.0);
@@ -472,10 +497,7 @@ impl ErpcClient {
                 }
             };
             if !matches!(tokio::time::timeout(window, check).await, Ok(Ok(_))) {
-                return Err(doubtful(format!(
-                    "a node lacks the state of block {}, but another one has it or may have it, so values were left out by mistake; repeat the command",
-                    header.block_number
-                )));
+                return Err(doubtful());
             }
             let still = newest().await?;
             if let Some(mut found) = findings.get_async(&chain).await
@@ -489,13 +511,12 @@ impl ErpcClient {
     }
 }
 
-/// Repeats the question if it gets no answer. Counts the replies that never came in `lost`.
+/// Repeats the question if it gets no answer, unless the time for that is over.
 async fn ask(
     http: &reqwest::Client,
     url: &Url,
     header: &SnapshotHeader,
     account: Address,
-    lost: &AtomicU32,
 ) -> Reply {
     let mut wait = FIRST_WAIT;
     for _ in 0..MAX_ATTEMPTS {
@@ -506,8 +527,7 @@ async fn ask(
                 let Ok(reply) =
                     tokio::time::timeout(REPLY_TIME, ask_once(http, url, request)).await
                 else {
-                    let _ = lost.fetch_add(1, Ordering::Relaxed);
-                    continue;
+                    return Reply::Lost;
                 };
                 reply
             }
@@ -682,6 +702,18 @@ mod tests {
         confirm(&pruning, Endpoint::Plain, &block(100)).await;
         assert_eq!(pruning.known_verdict(&block(101)).await, None);
         tokio::time::advance(PRUNED_VALID_FOR).await;
+        assert_eq!(pruning.known_verdict(&block(100)).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_with_the_state_is_taken_for_present_for_a_few_seconds() {
+        let pruning = Pruning::default();
+        let mut found = pruning.findings.entry_async(CHAIN).await.or_default();
+        found.found = Some((100, Instant::now()));
+        drop(found);
+        assert_eq!(pruning.known_verdict(&block(99)).await, None);
+        assert_eq!(pruning.known_verdict(&block(100)).await, Some(false));
+        tokio::time::advance(FOUND_VALID_FOR).await;
         assert_eq!(pruning.known_verdict(&block(100)).await, None);
     }
 }

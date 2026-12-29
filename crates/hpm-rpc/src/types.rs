@@ -323,6 +323,12 @@ pub enum RpcError {
     TransportBuild(String),
 }
 
+/// Reasons for a doubt about missing state that start the detail of [`RpcError::ReadUnanswered`].
+/// They quote nothing, so [`RpcError::public_message`] shows them.
+pub(crate) const MAY_HAVE_STATE: &str = "a node that may have this state gave no usable answer";
+pub(crate) const WAS_READ_BEFORE: &str = "this state was there a few minutes ago, and now a node lacks it. If the node that had it is gone for good, its values count as missing after at most 10 minutes, so wait and repeat this";
+pub(crate) const LEFT_OUT_BY_MISTAKE: &str = "a node lacks the state of old blocks, but another one has it or may have it, so values were left out by mistake; repeat this";
+
 impl RpcError {
     /// Maps this RPC failure to its canonical HPM [`DiagCode`].
     #[must_use]
@@ -358,9 +364,16 @@ impl RpcError {
                 chain,
                 method,
                 attempts,
-                ..
+                detail,
             } => {
-                format!("eRPC call '{method}' on {chain} got no answer after {attempts} attempt(s)")
+                let failed = format!(
+                    "eRPC call '{method}' on {chain} got no answer after {attempts} attempt(s)"
+                );
+                let known = [MAY_HAVE_STATE, WAS_READ_BEFORE, LEFT_OUT_BY_MISTAKE];
+                match known.into_iter().find(|why| detail.starts_with(why)) {
+                    Some(why) => format!("{failed}: {why}"),
+                    None => failed,
+                }
             }
             Self::ChunkLimitExhausted { block, .. } => {
                 format!("adaptive eth_getLogs exhausted minimum 1-block chunk at block {block}")
@@ -372,6 +385,7 @@ impl RpcError {
     /// Puts `text` before what the upstream sent.
     pub(crate) fn note(&mut self, text: &str) {
         if let Self::RpcCallFailed { detail, .. } = self {
+            detail.insert_str(0, "; ");
             detail.insert_str(0, text);
         }
     }
