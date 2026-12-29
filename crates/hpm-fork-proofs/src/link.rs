@@ -584,34 +584,314 @@ impl NodeLink {
     }
 }
 
+/// Fixed stack read buffer size for streaming `/proc/<pid>/net/tcp` (`PAGE_SIZE` on Linux,
+/// avoiding over-reading past the `0A` LISTEN prefix into `ehash`).
+const PROC_TCP_READ_BUF_LEN: usize = 4096;
+
+/// Classification of one data line from Linux `/proc/<pid>/net/tcp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcTcpLine {
+    /// Non-matching LISTEN (`0A`) line or blank/malformed line; keep scanning.
+    Continue,
+    /// First non-LISTEN (`state != 0A`) line. Linux `net/ipv4/tcp_ipv4.c` (`tcp_seq_next`)
+    /// exhausts `TCP_SEQ_STATE_LISTENING` (`0A`) before entering `TCP_SEQ_STATE_ESTABLISHED`, so
+    /// no subsequent line can be a listening socket.
+    EndOfListenSection,
+    /// Matching `127.0.0.1:<port>` listening socket and its parsed inode.
+    Match(u64),
+}
+
+const fn hex_nibble_upper(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0'.saturating_add(nibble)
+    } else {
+        b'A'.saturating_add(nibble.saturating_sub(10))
+    }
+}
+
+const fn format_port_hex_upper(port: u16) -> [u8; 4] {
+    let [hi, lo] = port.to_be_bytes();
+    [
+        hex_nibble_upper(hi >> 4),
+        hex_nibble_upper(hi & 0x0F),
+        hex_nibble_upper(lo >> 4),
+        hex_nibble_upper(lo & 0x0F),
+    ]
+}
+
+fn write_decimal_u32(dst: &mut [u8], mut pos: usize, mut n: u32) -> usize {
+    let mut digits = [0u8; 10];
+    let mut len = 0usize;
+    loop {
+        let rem = u8::try_from(n % 10).unwrap_or(0);
+        if let Some(slot) = digits.get_mut(len) {
+            *slot = b'0'.saturating_add(rem);
+        }
+        len = len.saturating_add(1);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    while len > 0 {
+        len = len.saturating_sub(1);
+        if let (Some(out), Some(&d)) = (dst.get_mut(pos), digits.get(len)) {
+            *out = d;
+            pos = pos.saturating_add(1);
+        }
+    }
+    pos
+}
+
+fn format_proc_subpath(dst: &mut [u8; 32], pid: u32, suffix: &[u8]) -> usize {
+    let pos = copy_bytes(dst, 0, b"/proc/");
+    let pos = write_decimal_u32(dst, pos, pid);
+    copy_bytes(dst, pos, suffix)
+}
+
+fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let digit = u64::from(b.saturating_sub(b'0'));
+        val = val.checked_mul(10)?.checked_add(digit)?;
+    }
+    Some(val)
+}
+
+fn parse_socket_inode(target: &Path) -> Option<u64> {
+    let s = target.to_str()?;
+    let inner = s.strip_prefix("socket:[")?.strip_suffix(']')?;
+    parse_ascii_u64(inner.as_bytes())
+}
+
+fn next_ws_token<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if b.is_ascii_whitespace() {
+            *bytes = rest;
+        } else {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    let len = bytes
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(bytes.len());
+    let token = bytes.get(..len)?;
+    *bytes = bytes.get(len..).unwrap_or_default();
+    Some(token)
+}
+
+fn classify_proc_tcp_line(mut line: &[u8], port_hex: [u8; 4]) -> ProcTcpLine {
+    let Some(_slot) = next_ws_token(&mut line) else {
+        return ProcTcpLine::Continue;
+    };
+    let Some(local_addr) = next_ws_token(&mut line) else {
+        return ProcTcpLine::Continue;
+    };
+    let Some(_rem_addr) = next_ws_token(&mut line) else {
+        return ProcTcpLine::Continue;
+    };
+    let Some(state) = next_ws_token(&mut line) else {
+        return ProcTcpLine::Continue;
+    };
+    if state != b"0A" {
+        return ProcTcpLine::EndOfListenSection;
+    }
+    let Some(colon) = local_addr.iter().position(|&b| b == b':') else {
+        return ProcTcpLine::Continue;
+    };
+    let ip = local_addr.get(..colon).unwrap_or_default();
+    let local_port = local_addr
+        .get(colon.saturating_add(1)..)
+        .unwrap_or_default();
+    let loopback = ip == b"0100007F" || ip == b"7F000001";
+    if !loopback || local_port != port_hex.as_slice() {
+        return ProcTcpLine::Continue;
+    }
+    // Columns 4..=8: tx_queue:rx_queue, tr:tm->when, retrnsmt, uid, timeout.
+    for _ in 0..5 {
+        if next_ws_token(&mut line).is_none() {
+            return ProcTcpLine::Continue;
+        }
+    }
+    let Some(inode_tok) = next_ws_token(&mut line) else {
+        return ProcTcpLine::Continue;
+    };
+    parse_ascii_u64(inode_tok).map_or(ProcTcpLine::Continue, ProcTcpLine::Match)
+}
+
+/// Streams `/proc/<pid>/net/tcp` in `PAGE_SIZE` stack chunks with zero heap allocations, stopping
+/// as soon as `127.0.0.1:<port>` (`0A`) is matched or the LISTEN prefix ends.
+fn find_listening_inode_in_reader<R: io::Read>(
+    mut reader: R,
+    port: u16,
+) -> io::Result<Option<u64>> {
+    let port_hex = format_port_hex_upper(port);
+    let mut buf = [0u8; PROC_TCP_READ_BUF_LEN];
+    let mut valid = 0usize;
+    let mut skipped_header = false;
+    let mut skipping_overlong = false;
+
+    loop {
+        let Some(free_space) = buf.get_mut(valid..) else {
+            return Ok(None);
+        };
+        let n = match reader.read(free_space) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let total = valid.saturating_add(n);
+        let mut cursor = 0usize;
+
+        while let Some(chunk) = buf.get(cursor..total) {
+            let Some(nl_rel) = chunk.iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let line = chunk.get(..nl_rel).unwrap_or_default();
+            cursor = cursor.saturating_add(nl_rel).saturating_add(1);
+
+            if skipping_overlong {
+                skipping_overlong = false;
+                continue;
+            }
+            if !skipped_header {
+                skipped_header = true;
+                continue;
+            }
+            match classify_proc_tcp_line(line, port_hex) {
+                ProcTcpLine::Match(inode) => return Ok(Some(inode)),
+                ProcTcpLine::EndOfListenSection => return Ok(None),
+                ProcTcpLine::Continue => {}
+            }
+        }
+
+        if n == 0 {
+            if !skipping_overlong && skipped_header && cursor < total {
+                let tail = buf.get(cursor..total).unwrap_or_default();
+                if let ProcTcpLine::Match(inode) = classify_proc_tcp_line(tail, port_hex) {
+                    return Ok(Some(inode));
+                }
+            }
+            return Ok(None);
+        }
+
+        let remaining = total.saturating_sub(cursor);
+        if remaining == PROC_TCP_READ_BUF_LEN {
+            if !skipped_header {
+                skipped_header = true;
+            }
+            skipping_overlong = true;
+            valid = 0;
+        } else {
+            if cursor > 0 && remaining > 0 {
+                buf.copy_within(cursor..total, 0);
+            }
+            valid = remaining;
+        }
+    }
+}
+
+/// Collects `(fd, socket_inode)` pairs currently held by `pid` from `/proc/<pid>/fd`, reusing one
+/// path buffer so processes with zero open sockets skip `/proc/<pid>/net/tcp` entirely.
+fn collect_socket_fds(pid: u32) -> io::Result<Vec<(u64, u64)>> {
+    let mut dir_buf = [0u8; 32];
+    let dir_len = format_proc_subpath(&mut dir_buf, pid, b"/fd");
+    let dir_str =
+        std::str::from_utf8(dir_buf.get(..dir_len).unwrap_or_default()).unwrap_or_default();
+    let mut fd_path = PathBuf::with_capacity(dir_len.saturating_add(16));
+    fd_path.push(dir_str);
+
+    let mut sockets = Vec::new();
+    for entry in std::fs::read_dir(&fd_path)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(fd) = file_name
+            .to_str()
+            .and_then(|name| parse_ascii_u64(name.as_bytes()))
+        else {
+            continue;
+        };
+        fd_path.push(&file_name);
+        let link = std::fs::read_link(&fd_path);
+        fd_path.pop();
+        if let Ok(target) = link
+            && let Some(inode) = parse_socket_inode(&target)
+        {
+            sockets.push((fd, inode));
+        }
+    }
+    Ok(sockets)
+}
+
+/// Scans `/proc/<pid>/fd` for `expected_link = socket:[<inode>]`, reusing one path buffer and
+/// pre-formatted symlink target so non-matching descriptors allocate zero [`Listener`]s.
+fn find_fd_holding_inode(pid: u32, inode: u64) -> io::Result<Option<Listener>> {
+    let mut dir_buf = [0u8; 32];
+    let dir_len = format_proc_subpath(&mut dir_buf, pid, b"/fd");
+    let dir_str =
+        std::str::from_utf8(dir_buf.get(..dir_len).unwrap_or_default()).unwrap_or_default();
+    let mut fd_path = PathBuf::with_capacity(dir_len.saturating_add(16));
+    fd_path.push(dir_str);
+    let expected_link = OsString::from(format!("socket:[{inode}]"));
+
+    for entry in std::fs::read_dir(&fd_path)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        if file_name
+            .to_str()
+            .is_none_or(|name| parse_ascii_u64(name.as_bytes()).is_none())
+        {
+            continue;
+        }
+        fd_path.push(&file_name);
+        let matched = std::fs::read_link(&fd_path)
+            .is_ok_and(|link| link.as_os_str() == expected_link.as_os_str());
+        if matched {
+            return Ok(Some(Listener {
+                fd_path,
+                expected_link,
+            }));
+        }
+        fd_path.pop();
+    }
+    Ok(None)
+}
+
 /// The child's listening TCP socket on `127.0.0.1:<port>`: its inode from
 /// `/proc/<pid>/net/tcp` (state `0A`, LISTEN), and the child's descriptor that names it.
 fn listening_socket(pid: u32, port: u16) -> io::Result<Option<Listener>> {
-    let table = std::fs::read_to_string(format!("/proc/{pid}/net/tcp"))?;
-    let port_hex = format!("{port:04X}");
-    let inode = table.lines().skip(1).find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let (ip, local_port) = fields.get(1)?.split_once(':')?;
-        let loopback = ip == "0100007F" || ip == "7F000001";
-        let listening = fields.get(3).is_some_and(|state| *state == "0A");
-        (loopback && listening && local_port == port_hex)
-            .then(|| fields.get(9)?.parse::<u64>().ok())
-            .flatten()
-    });
-    let Some(inode) = inode else {
+    let socket_fds = collect_socket_fds(pid)?;
+    if socket_fds.is_empty() {
+        return Ok(None);
+    }
+    let mut tcp_buf = [0u8; 32];
+    let tcp_len = format_proc_subpath(&mut tcp_buf, pid, b"/net/tcp");
+    let tcp_path =
+        std::str::from_utf8(tcp_buf.get(..tcp_len).unwrap_or_default()).unwrap_or_default();
+    let file = std::fs::File::open(tcp_path)?;
+    let Some(inode) = find_listening_inode_in_reader(file, port)? else {
         return Ok(None);
     };
-    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
-        let entry = entry?;
-        let Some(fd) = entry.file_name().to_str().and_then(|fd| fd.parse().ok()) else {
-            continue;
-        };
+    if let Some(&(fd, _)) = socket_fds
+        .iter()
+        .find(|&&(_, sock_inode)| sock_inode == inode)
+    {
         let candidate = Listener::new(pid, fd, inode);
         if holds_listener(&candidate) {
             return Ok(Some(candidate));
         }
     }
-    Ok(None)
+    find_fd_holding_inode(pid, inode)
 }
 
 /// Whether the child's witnessed descriptor still names its socket inode. An exiting process
@@ -1890,5 +2170,168 @@ mod tests {
         assert_eq!(recovered, "0x1");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reference_find_listening_inode(table: &str, port: u16) -> Option<u64> {
+        let port_hex = format!("{port:04X}");
+        table.lines().skip(1).find_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (ip, local_port) = fields.get(1)?.split_once(':')?;
+            let loopback = ip == "0100007F" || ip == "7F000001";
+            let listening = fields.get(3).is_some_and(|state| *state == "0A");
+            (loopback && listening && local_port == port_hex)
+                .then(|| fields.get(9)?.parse::<u64>().ok())
+                .flatten()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ChunkedCountingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        max_chunk: usize,
+        bytes_read: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl io::Read for ChunkedCountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = self.data.get(self.pos..).unwrap_or_default();
+            let n = rem.len().min(buf.len()).min(self.max_chunk);
+            if let (Some(dst), Some(src)) = (buf.get_mut(..n), rem.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+            self.pos = self.pos.saturating_add(n);
+            self.bytes_read = self.bytes_read.saturating_add(n);
+            Ok(n)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn streaming_proc_tcp_parser_matches_reference_on_live_table() {
+        let sock_a = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sock_b = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port_a = sock_a.local_addr().unwrap().port();
+        let port_b = sock_b.local_addr().unwrap().port();
+        let unbound_port = {
+            let tmp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+
+        let live_table = std::fs::read_to_string("/proc/self/net/tcp").unwrap();
+        for port in [port_a, port_b, unbound_port, 0_u16, 80_u16, 65_535_u16] {
+            let expected = reference_find_listening_inode(&live_table, port);
+            for chunk_size in [1_usize, 7, 64, 512, 4096, 65_536] {
+                let reader = ChunkedCountingReader {
+                    data: live_table.as_bytes(),
+                    pos: 0,
+                    max_chunk: chunk_size,
+                    bytes_read: 0,
+                };
+                let actual = find_listening_inode_in_reader(reader, port).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "live /proc/self/net/tcp mismatch for port {port} at chunk_size={chunk_size}"
+                );
+            }
+        }
+        assert!(
+            listening_socket(std::process::id(), unbound_port)
+                .unwrap()
+                .is_none(),
+            "unbound loopback port must return Ok(None)"
+        );
+        assert!(
+            find_fd_holding_inode(std::process::id(), u64::MAX)
+                .unwrap()
+                .is_none(),
+            "non-existent socket inode must return Ok(None)"
+        );
+        drop((sock_a, sock_b));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn streaming_proc_tcp_parser_stops_early_and_handles_edge_cases() {
+        use std::fmt::Write as _;
+
+        let mut synthetic = String::from(concat!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+            "\n",
+            "   0: 00000000:2161 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 11111 1 0\n",
+            "   1: 7F000001:2161 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 22222 1 0\n",
+            "   2: MALFORMED 00000000:0000 0A 0 0 0 0 0 33333\n",
+            "   3: 0100007F:2162 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 notanumber 1 0\n",
+            "   4: 0100007F:2162 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 44444 1 0\n",
+        ));
+        for i in 0_u32..200 {
+            let _ = writeln!(
+                synthetic,
+                "  {i}: 0100007F:9999 0100007F:8888 06 00000000:00000000 03:00000001 00000000     0        0 0 3 0000000000000000"
+            );
+        }
+
+        for port in [0x2161_u16, 0x2162_u16, 0x9999_u16, 0x1234_u16] {
+            let expected = reference_find_listening_inode(&synthetic, port);
+            for chunk_size in [1_usize, 13, 128, 4096] {
+                let mut reader = ChunkedCountingReader {
+                    data: synthetic.as_bytes(),
+                    pos: 0,
+                    max_chunk: chunk_size,
+                    bytes_read: 0,
+                };
+                let actual = find_listening_inode_in_reader(&mut reader, port).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "synthetic /proc/net/tcp mismatch for port {port:#06x} at chunk_size={chunk_size}"
+                );
+                if chunk_size <= 4096 {
+                    assert!(
+                        reader.bytes_read <= 4096,
+                        "streaming parser must stop at end of 0A section without reading trailing ehash (read {} of {} bytes)",
+                        reader.bytes_read,
+                        synthetic.len()
+                    );
+                }
+            }
+        }
+
+        let mut with_overlong = String::from("header\n");
+        with_overlong.push_str(&"x".repeat(5000));
+        with_overlong.push('\n');
+        with_overlong.push_str(
+            "   0: 0100007F:BEEF 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 77777 1 0",
+        );
+        assert_eq!(
+            find_listening_inode_in_reader(with_overlong.as_bytes(), 0xBEEF).unwrap(),
+            Some(77_777),
+            "must recover after overlong line and match trailing line without newline"
+        );
+
+        let mut zero_listen = String::from("header\n");
+        for i in 0_u32..200 {
+            let _ = writeln!(
+                zero_listen,
+                "  {i}: 0100007F:BEEF 0100007F:CAFE 01 00000000:00000000 00:00000000 00000000  1000        0 88888 1 0"
+            );
+        }
+        let mut reader = ChunkedCountingReader {
+            data: zero_listen.as_bytes(),
+            pos: 0,
+            max_chunk: 4096,
+            bytes_read: 0,
+        };
+        assert_eq!(
+            find_listening_inode_in_reader(&mut reader, 0xBEEF).unwrap(),
+            None,
+            "zero-LISTEN table must return None"
+        );
+        assert!(
+            reader.bytes_read <= 4096,
+            "zero-LISTEN table must stop after first 4 KiB page (read {} bytes)",
+            reader.bytes_read
+        );
     }
 }
