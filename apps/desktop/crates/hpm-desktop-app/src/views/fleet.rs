@@ -93,16 +93,7 @@ pub fn view<'a>(app: &'a HpmDesktopApp, theme: &DesktopTheme) -> Element<'a, Des
         .rsplit_once(' ')
         .map_or((nav_full, ""), |(n, u)| (n, u));
 
-    let in_transit_str = if fl.in_transit_usdc_display.is_empty() {
-        "0.00 USDC".to_owned()
-    } else {
-        fl.in_transit_usdc_display.clone()
-    };
-    let wave1_str = if fl.awaiting_wave1_usdc_display.is_empty() {
-        "0.00 USDC".to_owned()
-    } else {
-        fl.awaiting_wave1_usdc_display.clone()
-    };
+    let [in_transit_str, wave1_str] = app.fleet_transit_displays();
 
     // Full-bleed dark panorama header band (`ui-v3/fleet-1440.png`)
     let locale = app.snapshot.shell.locale;

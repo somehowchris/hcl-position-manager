@@ -795,6 +795,8 @@ pub struct HpmDesktopApp {
     fleet_last_reply_seq: Option<u64>,
     /// Owner of the last successfully hydrated portfolio.
     fleet_owner: Option<[u8; 20]>,
+    /// The core retains bridge totals when a positions reply omits tracked sagas.
+    fleet_transit_stale: bool,
     /// Full set of known chains across unfiltered Fleet rows (so filter chips never vanish!).
     pub all_known_chains: Vec<String>,
     /// Selected Fleet row ID highlighted in the scatter plot and table.
@@ -977,6 +979,7 @@ impl HpmDesktopApp {
             fleet_source_generation: 0,
             fleet_last_reply_seq: None,
             fleet_owner: None,
+            fleet_transit_stale: false,
             all_known_chains,
             fleet_selected_row_id: initial_fleet_row_id,
             rail_zoom: 1.0,
@@ -1561,6 +1564,9 @@ impl HpmDesktopApp {
                     .iter()
                     .any(|effect| matches!(effect, AppEffect::RefreshPortfolioSnapshot { .. })));
         let resumed = hydrating && self.fleet_awaiting_snapshot();
+        if hydrating && output.dirty.contains(DirtySlices::SAGA) {
+            self.fleet_transit_stale = false;
+        }
         let privacy_changed = prev_shell_sig.privacy != self.snapshot.shell.privacy;
         if source_changed {
             if connecting && let Some(base) = &self.snapshot.shell.api_base_url {
@@ -3416,6 +3422,10 @@ impl HpmDesktopApp {
                 Task::none()
             }
             DesktopMessage::SelectFleetRow(id) => {
+                // A click queued by the old backend must not select a new account's row.
+                if self.fleet_awaiting_snapshot() {
+                    return Task::none();
+                }
                 let matched_pos = self.visible_fleet_rows().iter().position(|r| r.id == id);
                 if let Some(pos) = matched_pos
                     && (pos < self.fleet_window_start
@@ -3820,10 +3830,11 @@ impl HpmDesktopApp {
         self.fleet_source_generation = self.fleet_source_generation.wrapping_add(1);
         self.fleet_last_reply_seq = None;
         self.fleet_owner = None;
-        self.reset_fleet_view(if !fleet_replaced && self.snapshot.fleet.total_count != 0 {
-            FleetRowSource::AwaitingSnapshot
-        } else {
+        // Even an empty live slice can have a previously selected row held by a freeze.
+        self.reset_fleet_view(if fleet_replaced {
             FleetRowSource::Live
+        } else {
+            FleetRowSource::AwaitingSnapshot
         });
     }
 
@@ -3831,7 +3842,9 @@ impl HpmDesktopApp {
         // A single backend can serve a different portfolio without reconnecting.
         // Missing or masked addresses cannot establish continuity for frozen rows.
         let owner_changed = self.fleet_owner != owner
-            && (self.fleet_owner.is_some() || self.snapshot.fleet.total_count != 0);
+            && (self.fleet_owner.is_some()
+                || self.snapshot.fleet.total_count != 0
+                || !self.snapshot.saga.sagas.is_empty());
         let unverified_freeze = self.fleet_owner.is_none()
             && matches!(
                 self.fleet_row_source,
@@ -3853,11 +3866,27 @@ impl HpmDesktopApp {
         self.fleet_window_start = 0;
         self.all_known_chains.clear();
         self.fleet_row_source = source;
+        self.fleet_transit_stale =
+            self.fleet_awaiting_snapshot() && !self.snapshot.saga.sagas.is_empty();
     }
 
     /// A backend switch can precede the first snapshot from the new source.
     pub const fn fleet_awaiting_snapshot(&self) -> bool {
         matches!(self.fleet_row_source, FleetRowSource::AwaitingSnapshot)
+    }
+
+    /// Bridge amounts for the current Fleet header.
+    #[must_use]
+    pub fn fleet_transit_displays(&self) -> [&str; 2] {
+        if self.fleet_transit_stale {
+            return ["—"; 2];
+        }
+        let fleet = &self.snapshot.fleet;
+        [
+            fleet.in_transit_usdc_display.as_str(),
+            fleet.awaiting_wave1_usdc_display.as_str(),
+        ]
+        .map(|value| if value.is_empty() { "0.00 USDC" } else { value })
     }
 
     const fn snapshot_row_source(&self) -> FleetRowSource {
@@ -3889,6 +3918,12 @@ impl HpmDesktopApp {
         }
         if rows_changed || self.cached_fleet_gap_projection().is_none() {
             self.refresh_fleet_gap_dots_cache();
+        }
+        if rows_changed && self.snapshot.shell.route == Route::Fleet {
+            // Refreezing can replace every visible value without changing the live
+            // revision, row count, selection or freeze flag in the sync key.
+            self.last_a11y_sync_key = None;
+            self.sync_live_accesskit();
         }
         Task::none()
     }
@@ -6403,16 +6438,63 @@ mod fleet_freeze_tests {
         app
     }
 
+    fn replacement() -> LiveSnapshotPayload {
+        let mut next = snapshot("Replacement", 310);
+        let row = next.fleet_rows.first_mut().expect("one position");
+        row.id = "fresh".into();
+        row.firn_mark_raw = 10_000_000_000;
+        row.ice_realizable_raw = 9_690_000_000;
+        next
+    }
+
+    // Check the actual published tree. Building a fresh one would hide a missed sync.
+    fn accessible_value<'a>(app: &'a HpmDesktopApp, author: &str) -> Option<&'a str> {
+        let bridge = &app.accesskit_bridge;
+        let id = bridge.node_id_for_author(author)?;
+        let (_, node) = bridge
+            .latest_update()?
+            .nodes
+            .iter()
+            .find(|(node_id, _)| *node_id == id)?;
+        node.value()
+    }
+
+    fn assert_replacement(app: &HpmDesktopApp) {
+        let row = app.visible_fleet_rows().first().expect("replacement");
+        assert_eq!(row.id, "fresh");
+        assert_eq!(row.realizable_raw, 9_690_000_000);
+        assert_eq!(
+            app.visible_fleet_rows(),
+            app.core.lock().snapshot().fleet.rows
+        );
+        assert_eq!(accessible_value(app, "hpm.fleet.row.position"), None);
+        assert_eq!(
+            accessible_value(app, "hpm.fleet.row.fresh").expect("accessible replacement"),
+            format!("{} · 310 bps", row.ice_realizable.display)
+        );
+        assert_eq!(
+            app.tray_model().net_realizable_display,
+            row.ice_realizable.display
+        );
+        assert_eq!(app.fleet_gap_selected_idx, Some(0));
+        assert_projection(app);
+    }
+
     #[test]
     fn owner_change_at_one_endpoint_releases_frozen_rows_even_if_live_rows_match() {
         let mut app = live();
         let generation = app.fleet_source_generation;
+        let _ = app.update(DesktopMessage::FleetSearchChanged("Ori".into()));
+        let _ = app.update(DesktopMessage::FleetSearchChanged("Original".into()));
         let _ = app.update(DesktopMessage::SetFleetStillWater(true));
         let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
+        let _ = app.update(DesktopMessage::FleetSearchChanged("Repl".into()));
+        assert_eq!(app.live_fleet_rows(), []);
         let _ = app.update(DesktopMessage::FleetSort(FleetSortBy::LabelAsc));
-        let next = snapshot("New", 310);
+        let next = replacement();
         complete(&mut app, 2, Some([1; 20]), next.clone());
         assert!(app.fleet_still_water_frozen);
+        assert!(accessible_value(&app, "hpm.fleet.row.position").is_some());
         assert_eq!(app.fleet_gap_counts.nominal, 1);
         assert_eq!(app.fleet_pending_moves, 1);
 
@@ -6421,9 +6503,8 @@ mod fleet_freeze_tests {
         assert!(!app.fleet_still_water_frozen);
         assert_eq!(app.fleet_pending_sort, None);
         assert_eq!(app.fleet_selected_row_id, None);
-        assert_eq!(app.visible_fleet_rows(), app.snapshot.fleet.rows);
         assert_eq!(app.fleet_gap_counts.critical, 1);
-        assert_projection(&app);
+        assert_replacement(&app);
 
         // An older success or failure cannot roll the account or connectivity back.
         let revision = app.snapshot.revision;
@@ -6435,6 +6516,8 @@ mod fleet_freeze_tests {
         });
         assert_eq!(app.snapshot.revision, revision);
         assert_eq!(app.fleet_owner, Some([2; 20]));
+        let _ = app.update(DesktopMessage::FleetSearchChanged(String::new()));
+        assert_replacement(&app);
         let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
             source_generation: generation,
             request_seq: 5,
@@ -6448,6 +6531,96 @@ mod fleet_freeze_tests {
             "Latest"
         );
         assert_projection(&app);
+    }
+
+    #[test]
+    fn reconnect_after_the_selected_position_disappears_rejects_old_input() {
+        let mut app = live();
+        let previous = app.fleet_source_generation;
+        let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        let mut empty = snapshot("Original", 30);
+        empty.fleet_rows.clear();
+        complete(&mut app, 2, Some([1; 20]), empty);
+        assert_eq!(app.live_fleet_rows(), []);
+        assert!(accessible_value(&app, "hpm.fleet.row.position").is_some());
+
+        let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
+            api_base_url: "http://127.0.0.1:9123".into(),
+        });
+        assert!(app.fleet_awaiting_snapshot());
+        assert_eq!(accessible_value(&app, "hpm.fleet.row.position"), None);
+        assert_eq!(
+            accessible_value(&app, "hpm.fleet.kpi-strip"),
+            Some(super::FLEET_WAITING)
+        );
+        let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
+        let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+        assert_eq!(app.fleet_selected_row_id, None);
+        assert!(!app.fleet_still_water_frozen);
+        complete(&mut app, 1, None, replacement());
+        assert_eq!(app.fleet_selected_row_id, None);
+        assert!(!app.fleet_still_water_frozen);
+        assert_replacement(&app);
+
+        let _ = app.update(DesktopMessage::LiveSnapshotLoaded {
+            source_generation: previous,
+            request_seq: 99,
+            result: Ok(FetchedLiveSnapshot {
+                owner: Some([1; 20]),
+                payload: snapshot("Original", 30),
+            }),
+        });
+        assert_eq!(app.fleet_owner, None);
+        assert_replacement(&app);
+    }
+
+    #[test]
+    fn fleet_hides_unreplaced_bridge_amounts_across_accounts() {
+        let mut old = snapshot("Original", 30);
+        let mut saga = demo().snapshot.saga.sagas.pop().expect("fixture saga");
+        saga.state = hpm_app_core::BridgeSagaState::SourceConfirmed;
+        saga.expected_amount_raw = 123_000_000;
+        saga.actual_delivered_amount_raw = None;
+        old.sagas.push(saga.clone());
+        for reconnect in [false, true] {
+            let mut app = live();
+            complete(&mut app, 2, Some([1; 20]), old.clone());
+            let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            complete(&mut app, 3, Some([1; 20]), replacement());
+            assert_eq!(app.fleet_transit_displays(), ["123.00 USDC", "0.00 USDC"]);
+            if reconnect {
+                let _ = app.dispatch_core(AppCommand::ConnectLiveBackend {
+                    api_base_url: "http://127.0.0.1:9123".into(),
+                });
+            }
+            complete(&mut app, 4, Some([2; 20]), replacement());
+            assert_replacement(&app);
+            assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
+            complete(&mut app, 3, Some([1; 20]), old.clone());
+            assert_eq!(app.fleet_transit_displays(), ["—", "—"]);
+            let mut fresh = replacement();
+            let mut current = saga.clone();
+            current.state = hpm_app_core::BridgeSagaState::SettledReserved;
+            current.actual_delivered_amount_raw = Some(110_000_000);
+            fresh.sagas.push(current);
+            complete(&mut app, 5, Some([2; 20]), fresh);
+            assert_eq!(app.fleet_transit_displays(), ["0.00 USDC", "110.00 USDC"]);
+        }
+    }
+
+    #[test]
+    fn thaw_and_refreeze_publish_the_new_accessible_row_when_selection_disappears() {
+        for frozen in [false, true] {
+            let mut app = live();
+            let _ = app.update(DesktopMessage::SelectFleetRow("position".into()));
+            let _ = app.update(DesktopMessage::SetFleetStillWater(true));
+            complete(&mut app, 2, Some([1; 20]), replacement());
+            assert!(accessible_value(&app, "hpm.fleet.row.position").is_some());
+            let _ = app.update(DesktopMessage::SetFleetStillWater(frozen));
+            assert_replacement(&app);
+        }
     }
 
     #[test]
