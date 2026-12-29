@@ -69,6 +69,7 @@ use crate::types::{
 #[derive(Debug)]
 pub struct ConvexRouter {
     scratch: RoutingScratchpad,
+    portfolio_workers: Vec<Option<PortfolioWorker>>,
     clock: SolveClock,
     policy: ExecutionPolicy,
 }
@@ -131,6 +132,7 @@ impl ConvexRouter {
     pub fn with_scratchpad_bytes(bytes: usize) -> Self {
         Self {
             scratch: RoutingScratchpad::with_capacity(bytes),
+            portfolio_workers: Vec::new(),
             clock: SolveClock::default(),
             policy: ExecutionPolicy::default(),
         }
@@ -141,6 +143,7 @@ impl ConvexRouter {
     pub fn with_clock(clock: SolveClock) -> Self {
         Self {
             scratch: RoutingScratchpad::new(),
+            portfolio_workers: Vec::new(),
             clock,
             policy: ExecutionPolicy::default(),
         }
@@ -288,6 +291,7 @@ impl ConvexRouter {
     ) -> Result<RoutingResult, RoutingError> {
         let Self {
             scratch,
+            portfolio_workers,
             clock,
             policy,
         } = self;
@@ -358,6 +362,7 @@ impl ConvexRouter {
         // through ONE shared mutable PoolStateOverlay so shared hub pools NEVER double-quote!
         Self::route_multi_net_trades(
             scratch,
+            portfolio_workers,
             &ctx,
             snapshot,
             &cow,
@@ -393,6 +398,7 @@ impl ConvexRouter {
     ) -> Result<RoutingResultV2, RoutingError> {
         let Self {
             scratch,
+            portfolio_workers,
             clock,
             policy,
         } = self;
@@ -456,6 +462,7 @@ impl ConvexRouter {
         } else {
             let mut portfolio = search_portfolio(
                 scratch,
+                portfolio_workers,
                 &ctx,
                 snapshot,
                 &residuals.trades,
@@ -594,6 +601,7 @@ impl ConvexRouter {
 
     fn route_multi_net_trades(
         scratch: &mut RoutingScratchpad,
+        portfolio_workers: &mut Vec<Option<PortfolioWorker>>,
         ctx: &SolveCtx<'_, '_>,
         snapshot: &PoolSnapshot,
         cow: &CowNettingOutcome,
@@ -602,6 +610,7 @@ impl ConvexRouter {
     ) -> Result<RoutingResult, RoutingError> {
         let portfolio = search_portfolio(
             scratch,
+            portfolio_workers,
             ctx,
             snapshot,
             &cow.external_trades,
@@ -751,6 +760,7 @@ fn unroutable_trade(
     })
 }
 
+#[derive(Debug)]
 struct PortfolioWorker {
     scratch: RoutingScratchpad,
 }
@@ -972,6 +982,7 @@ fn cached_available_parallelism() -> usize {
 )]
 fn search_portfolio(
     scratch: &mut RoutingScratchpad,
+    workers: &mut Vec<Option<PortfolioWorker>>,
     ctx: &SolveCtx<'_, '_>,
     snapshot: &PoolSnapshot,
     trades: &[NetExternalTrade],
@@ -990,7 +1001,6 @@ fn search_portfolio(
         } else {
             None
         };
-    let mut workers: Vec<Option<PortfolioWorker>> = Vec::new();
     let base_graph = (trades.len() >= 2).then(|| scratch.ensure_graph_index(snapshot));
     let curve_base_index = CurveBasePoolIndex::build(snapshot);
     let mut overlay = PoolOverlay::new(snapshot);
@@ -1057,7 +1067,7 @@ fn search_portfolio(
                     .collect();
                 evaluate_portfolio_prefixes(
                     snapshot,
-                    &mut workers,
+                    workers,
                     &prior_lists,
                     shared_params,
                     trade,
@@ -2055,11 +2065,11 @@ fn search_cover_shapes<'s>(
                 break;
             }
             split_shapes = split_shapes.saturating_add(1);
-            memo.search(
+            memo.search_with_known_point(
                 fill.shape,
                 ConvexBackendUsed::CapacitySplit,
+                fill.full_at.min(ceiling),
                 Some(fill.full_at.min(ceiling)),
-                None,
                 hop_cache,
             );
         }
@@ -2435,6 +2445,94 @@ impl<'s> CoverMemo<'s> {
         outcome
     }
 
+    /// Searches `shape` using an exact 2-probe proof around `known_at` when every leg is
+    /// strictly monotone and pool-disjoint (e.g. a `FillSplit` at `full_at` or a Stage-3 split at
+    /// `scale`), falling back cleanly to full `search_least_cover` otherwise.
+    fn search_with_known_point(
+        &mut self,
+        shape: SplitShape,
+        backend: ConvexBackendUsed,
+        known_at: U256,
+        hint: Option<U256>,
+        hop_cache: &mut PreparedHopQuoteCache<'s>,
+    ) -> Option<CoverOutcome> {
+        let shape = canonical_shape(shape, None)?;
+        if let Some(known) = self.searched.iter().find(|known| known.shape == shape) {
+            return known.outcome;
+        }
+        let outcome = self.search_canonical_with_known_point(&shape, known_at, hint, hop_cache);
+        self.searched.push(SearchedShape {
+            shape,
+            backend,
+            outcome,
+        });
+        outcome
+    }
+
+    fn search_canonical_with_known_point(
+        &self,
+        shape: &SplitShape,
+        known_at: U256,
+        hint: Option<U256>,
+        hop_cache: &mut PreparedHopQuoteCache<'s>,
+    ) -> Option<CoverOutcome> {
+        let cap = self.ceiling.min(U256::from(u128::MAX));
+        let one = U256::from(1u64);
+        let mut probe = ShapeProbe::new_with_cache(self.view, shape, hop_cache)
+            .with_hop_slippage(self.slippage_bps);
+        if known_at >= one && known_at <= cap && shape_is_monotone_disjoint(self.view, shape) {
+            match probe.quote(known_at, self.slippage_bps) {
+                Ok(out_k) if out_k.floor >= self.target => {
+                    if known_at == one {
+                        return Some(CoverOutcome::Covered(ExactOutSolution {
+                            amount_in: one,
+                            amount_out: out_k.floor,
+                            iterations: 0,
+                        }));
+                    }
+                    let prev = known_at.saturating_sub(one);
+                    match probe.quote(prev, self.slippage_bps) {
+                        Ok(out_p) if out_p.floor < self.target => {
+                            return Some(CoverOutcome::Covered(ExactOutSolution {
+                                amount_in: known_at,
+                                amount_out: out_k.floor,
+                                iterations: 1,
+                            }));
+                        }
+                        Ok(out_p) => {
+                            let est = crate::num::u256_mul_div_ceil(prev, self.target, out_p.floor)
+                                .unwrap_or(prev)
+                                .clamp(one, prev);
+                            return search_least_cover(self.target, prev, Some(est), |amount_in| {
+                                probe
+                                    .quote(amount_in, self.slippage_bps)
+                                    .map(|out| out.floor)
+                            })
+                            .ok();
+                        }
+                        Err(err) if err.is_trade_local() => {}
+                        Err(_) => return None,
+                    }
+                }
+                Ok(out_k) if known_at == cap => {
+                    return Some(CoverOutcome::Unreachable {
+                        max_feasible_in: cap,
+                        max_out: out_k.floor,
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if err.is_trade_local() => {}
+                Err(_) => return None,
+            }
+        }
+        search_least_cover(self.target, self.ceiling, hint, |amount_in| {
+            probe
+                .quote(amount_in, self.slippage_bps)
+                .map(|out| out.floor)
+        })
+        .ok()
+    }
+
     /// Searches every path alone, each search starting at the least cover found so far, and
     /// returns the capacity of every path that cannot cover.
     #[cfg_attr(
@@ -2502,21 +2600,35 @@ impl<'s> CoverMemo<'s> {
         let cap = self.ceiling.min(U256::from(u128::MAX));
         let one = U256::from(1u64);
         let mut capacities: SmallVec<[PathCapacity; MAX_CANDIDATE_PATHS]> = SmallVec::new();
+        let mut capped_first_hops: SmallVec<[(crate::subgraph::PathHop, U256); 16]> =
+            SmallVec::new();
+        let mut first_hop_memo = FirstHopProbeMemo::new();
         let mut tracker = SinglePathCoverTracker::new(self.least_cover(), top_m);
 
         for (_, orig_idx) in order {
             let Some(path) = paths.get(orig_idx) else {
                 continue;
             };
-            let Some(shape) = canonical_shape(single_path_shape(path), None) else {
-                continue;
-            };
-            if let Some(known) = self.searched.iter().find(|known| known.shape == shape) {
+            if let Some(known) = self.searched.iter().find(|known| {
+                known.shape.paths.len() == 1
+                    && known
+                        .shape
+                        .paths
+                        .first()
+                        .is_some_and(|p| p.hops == path.hops)
+            }) {
                 if let Some(CoverOutcome::Unreachable {
                     max_feasible_in,
                     max_out,
                 }) = known.outcome
                 {
+                    if path.hops.len() == 1
+                        && max_feasible_in < cap
+                        && monotone_path_safe(self.view, path)
+                        && let Some(&first_hop) = path.hops.first()
+                    {
+                        capped_first_hops.push((first_hop, max_feasible_in));
+                    }
                     capacities.push(PathCapacity {
                         index: orig_idx,
                         max_in: max_feasible_in,
@@ -2528,6 +2640,9 @@ impl<'s> CoverMemo<'s> {
 
             // Fail closed to full unpruned `search_least_cover` for any non-monotone pool kind.
             if !monotone_path_safe(self.view, path) {
+                let Some(shape) = canonical_shape(single_path_shape(path), None) else {
+                    continue;
+                };
                 let outcome = run_single_path_full_search(
                     self.view,
                     &shape,
@@ -2569,6 +2684,39 @@ impl<'s> CoverMemo<'s> {
                 continue;
             }
 
+            // Exact 1-hop capped-prefix ceiling propagation: because `order` visits 1-hop paths
+            // before multi-hop paths and `monotone_path_safe` has upward-closed rejections, any
+            // multi-hop path starting with an already-capped first hop `h0` rejects for every
+            // input `> m0` and has effective ceiling `path_cap = min(cap, m0)`.
+            let path_cap = if path.hops.len() > 1
+                && let Some(&first_hop) = path.hops.first()
+                && let Some(&(_, first_cap)) =
+                    capped_first_hops.iter().find(|&&(h, _)| h == first_hop)
+            {
+                cap.min(first_cap)
+            } else {
+                cap
+            };
+            if path_cap.is_zero() {
+                if let Some(shape) = canonical_shape(single_path_shape(path), None) {
+                    let outcome = CoverOutcome::Unreachable {
+                        max_feasible_in: U256::ZERO,
+                        max_out: U256::ZERO,
+                    };
+                    self.searched.push(SearchedShape {
+                        shape,
+                        backend: ConvexBackendUsed::SinglePathIncumbent,
+                        outcome: Some(outcome),
+                    });
+                }
+                capacities.push(PathCapacity {
+                    index: orig_idx,
+                    max_in: U256::ZERO,
+                    max_out: U256::ZERO,
+                });
+                continue;
+            }
+
             if let Some(worst_cost) = tracker.worst_cost() {
                 let g_min = pricing.fee_floor_for_single_path(self.view.snapshot(), pricer, path);
                 let cost_bound = worst_cost.saturating_sub(g_min);
@@ -2577,45 +2725,54 @@ impl<'s> CoverMemo<'s> {
                 let bound = tracker
                     .least_in
                     .map_or(cost_bound, |lc| cost_bound.max(lc))
-                    .min(cap)
+                    .min(path_cap)
                     .max(one);
 
-                let probe_bound =
-                    probe_single_point(self.view, &shape, bound, self.slippage_bps, hop_cache);
+                let probe_bound = probe_readonly_single_path(
+                    path,
+                    bound,
+                    self.slippage_bps,
+                    hop_cache,
+                    &mut first_hop_memo,
+                );
                 match probe_bound {
                     SingleProbeResult::Fatal => {
-                        self.searched.push(SearchedShape {
-                            shape,
-                            backend: ConvexBackendUsed::SinglePathIncumbent,
-                            outcome: None,
-                        });
-                    }
-                    SingleProbeResult::Feasible(out_b) if out_b.floor < self.target => {
-                        if bound == cap {
-                            let outcome = CoverOutcome::Unreachable {
-                                max_feasible_in: cap,
-                                max_out: out_b.floor,
-                            };
+                        if let Some(shape) = canonical_shape(single_path_shape(path), None) {
                             self.searched.push(SearchedShape {
                                 shape,
                                 backend: ConvexBackendUsed::SinglePathIncumbent,
-                                outcome: Some(outcome),
+                                outcome: None,
                             });
+                        }
+                    }
+                    SingleProbeResult::Feasible(out_b) if out_b.floor < self.target => {
+                        if bound == path_cap {
+                            let outcome = CoverOutcome::Unreachable {
+                                max_feasible_in: path_cap,
+                                max_out: out_b.floor,
+                            };
+                            if let Some(shape) = canonical_shape(single_path_shape(path), None) {
+                                self.searched.push(SearchedShape {
+                                    shape,
+                                    backend: ConvexBackendUsed::SinglePathIncumbent,
+                                    outcome: Some(outcome),
+                                });
+                            }
                             capacities.push(PathCapacity {
                                 index: orig_idx,
-                                max_in: cap,
+                                max_in: path_cap,
                                 max_out: out_b.floor,
                             });
                         } else {
                             // Strictly dominated (`x >= bound + 1 => cost > worst_cost` AND
-                            // `x > least_in`). One probe at `cap` classifies uncapped-cover (skip!)
-                            // vs uncapped-unreachable (`capacities`) vs capped (full search).
-                            match probe_single_point(
-                                self.view,
-                                &shape,
-                                cap,
+                            // `x > least_in`). One probe at `path_cap` classifies uncapped-cover
+                            // (skip!) vs unreachable (`capacities`) vs capped (full search).
+                            match probe_readonly_single_path(
+                                path,
+                                path_cap,
                                 self.slippage_bps,
                                 hop_cache,
+                                &mut first_hop_memo,
                             ) {
                                 SingleProbeResult::Feasible(out_c)
                                     if out_c.floor >= self.target =>
@@ -2624,27 +2781,36 @@ impl<'s> CoverMemo<'s> {
                                 }
                                 SingleProbeResult::Feasible(out_c) => {
                                     let outcome = CoverOutcome::Unreachable {
-                                        max_feasible_in: cap,
+                                        max_feasible_in: path_cap,
                                         max_out: out_c.floor,
                                     };
-                                    self.searched.push(SearchedShape {
-                                        shape,
-                                        backend: ConvexBackendUsed::SinglePathIncumbent,
-                                        outcome: Some(outcome),
-                                    });
+                                    if let Some(shape) =
+                                        canonical_shape(single_path_shape(path), None)
+                                    {
+                                        self.searched.push(SearchedShape {
+                                            shape,
+                                            backend: ConvexBackendUsed::SinglePathIncumbent,
+                                            outcome: Some(outcome),
+                                        });
+                                    }
                                     capacities.push(PathCapacity {
                                         index: orig_idx,
-                                        max_in: cap,
+                                        max_in: path_cap,
                                         max_out: out_c.floor,
                                     });
                                 }
                                 SingleProbeResult::Rejected => {
-                                    // Capped below `cap`: run full search to recover exact `max_in`.
+                                    let Some(shape) =
+                                        canonical_shape(single_path_shape(path), None)
+                                    else {
+                                        continue;
+                                    };
+                                    // Capped below `path_cap`: recover exact `max_in` in `1..=path_cap`.
                                     let outcome = run_single_path_full_search(
                                         self.view,
                                         &shape,
                                         self.target,
-                                        self.ceiling,
+                                        path_cap,
                                         Some(bound),
                                         self.slippage_bps,
                                         hop_cache,
@@ -2670,6 +2836,13 @@ impl<'s> CoverMemo<'s> {
                                             max_feasible_in,
                                             max_out,
                                         }) => {
+                                            if path.hops.len() == 1
+                                                && max_feasible_in < cap
+                                                && let Some(&first_hop) = path.hops.first()
+                                            {
+                                                capped_first_hops
+                                                    .push((first_hop, max_feasible_in));
+                                            }
                                             capacities.push(PathCapacity {
                                                 index: orig_idx,
                                                 max_in: max_feasible_in,
@@ -2680,16 +2853,23 @@ impl<'s> CoverMemo<'s> {
                                     }
                                 }
                                 SingleProbeResult::Fatal => {
-                                    self.searched.push(SearchedShape {
-                                        shape,
-                                        backend: ConvexBackendUsed::SinglePathIncumbent,
-                                        outcome: None,
-                                    });
+                                    if let Some(shape) =
+                                        canonical_shape(single_path_shape(path), None)
+                                    {
+                                        self.searched.push(SearchedShape {
+                                            shape,
+                                            backend: ConvexBackendUsed::SinglePathIncumbent,
+                                            outcome: None,
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
                     SingleProbeResult::Feasible(out_b) => {
+                        let Some(shape) = canonical_shape(single_path_shape(path), None) else {
+                            continue;
+                        };
                         // `bound` covers! Check `bound - 1` for an exact 2-probe tie proof.
                         if bound == one {
                             let solution = ExactOutSolution {
@@ -2713,12 +2893,12 @@ impl<'s> CoverMemo<'s> {
                             );
                         } else {
                             let prev = bound.saturating_sub(one);
-                            match probe_single_point(
-                                self.view,
-                                &shape,
+                            match probe_readonly_single_path(
+                                path,
                                 prev,
                                 self.slippage_bps,
                                 hop_cache,
+                                &mut first_hop_memo,
                             ) {
                                 SingleProbeResult::Feasible(out_prev)
                                     if out_prev.floor < self.target =>
@@ -2823,12 +3003,15 @@ impl<'s> CoverMemo<'s> {
                         }
                     }
                     SingleProbeResult::Rejected => {
+                        let Some(shape) = canonical_shape(single_path_shape(path), None) else {
+                            continue;
+                        };
                         let outcome = run_single_path_full_search(
                             self.view,
                             &shape,
                             self.target,
-                            self.ceiling,
-                            tracker.least_in,
+                            path_cap,
+                            tracker.least_in.map(|lc| lc.min(path_cap)),
                             self.slippage_bps,
                             hop_cache,
                         );
@@ -2853,6 +3036,12 @@ impl<'s> CoverMemo<'s> {
                                 max_feasible_in,
                                 max_out,
                             }) => {
+                                if path.hops.len() == 1
+                                    && max_feasible_in < cap
+                                    && let Some(&first_hop) = path.hops.first()
+                                {
+                                    capped_first_hops.push((first_hop, max_feasible_in));
+                                }
                                 capacities.push(PathCapacity {
                                     index: orig_idx,
                                     max_in: max_feasible_in,
@@ -2864,32 +3053,43 @@ impl<'s> CoverMemo<'s> {
                     }
                 }
             } else {
-                // Fewer than `top_m` admissible single-path covers so far: 1 probe at `cap`
+                // Fewer than `top_m` admissible single-path covers so far: 1 probe at `path_cap`
                 // short-circuits unreachable monotone paths in 1 probe instead of `cap_bits`!
-                match probe_single_point(self.view, &shape, cap, self.slippage_bps, hop_cache) {
+                match probe_readonly_single_path(
+                    path,
+                    path_cap,
+                    self.slippage_bps,
+                    hop_cache,
+                    &mut first_hop_memo,
+                ) {
                     SingleProbeResult::Feasible(out_c) if out_c.floor < self.target => {
                         let outcome = CoverOutcome::Unreachable {
-                            max_feasible_in: cap,
+                            max_feasible_in: path_cap,
                             max_out: out_c.floor,
                         };
-                        self.searched.push(SearchedShape {
-                            shape,
-                            backend: ConvexBackendUsed::SinglePathIncumbent,
-                            outcome: Some(outcome),
-                        });
+                        if let Some(shape) = canonical_shape(single_path_shape(path), None) {
+                            self.searched.push(SearchedShape {
+                                shape,
+                                backend: ConvexBackendUsed::SinglePathIncumbent,
+                                outcome: Some(outcome),
+                            });
+                        }
                         capacities.push(PathCapacity {
                             index: orig_idx,
-                            max_in: cap,
+                            max_in: path_cap,
                             max_out: out_c.floor,
                         });
                     }
                     SingleProbeResult::Feasible(_) | SingleProbeResult::Rejected => {
+                        let Some(shape) = canonical_shape(single_path_shape(path), None) else {
+                            continue;
+                        };
                         let outcome = run_single_path_full_search(
                             self.view,
                             &shape,
                             self.target,
-                            self.ceiling,
-                            tracker.least_in,
+                            path_cap,
+                            tracker.least_in.map(|lc| lc.min(path_cap)),
                             self.slippage_bps,
                             hop_cache,
                         );
@@ -2914,6 +3114,12 @@ impl<'s> CoverMemo<'s> {
                                 max_feasible_in,
                                 max_out,
                             }) => {
+                                if path.hops.len() == 1
+                                    && max_feasible_in < cap
+                                    && let Some(&first_hop) = path.hops.first()
+                                {
+                                    capped_first_hops.push((first_hop, max_feasible_in));
+                                }
                                 capacities.push(PathCapacity {
                                     index: orig_idx,
                                     max_in: max_feasible_in,
@@ -2924,11 +3130,13 @@ impl<'s> CoverMemo<'s> {
                         }
                     }
                     SingleProbeResult::Fatal => {
-                        self.searched.push(SearchedShape {
-                            shape,
-                            backend: ConvexBackendUsed::SinglePathIncumbent,
-                            outcome: None,
-                        });
+                        if let Some(shape) = canonical_shape(single_path_shape(path), None) {
+                            self.searched.push(SearchedShape {
+                                shape,
+                                backend: ConvexBackendUsed::SinglePathIncumbent,
+                                outcome: None,
+                            });
+                        }
                     }
                 }
             }
@@ -2962,7 +3170,12 @@ impl<'s> CoverMemo<'s> {
                 break;
             }
             *split_shapes = split_shapes.saturating_add(1);
-            self.search(shape, eval.backend, hint, None, hop_cache);
+            let outcome = self.search_canonical_with_known_point(&shape, at, hint, hop_cache);
+            self.searched.push(SearchedShape {
+                shape,
+                backend: eval.backend,
+                outcome,
+            });
         }
     }
 
@@ -3200,6 +3413,10 @@ fn fill_split_shapes_with_pricer<'s>(
 /// `target` alone for least below `range` (each candidate's search starting at the least found
 /// so far), weighted by that input; with the rest and that input. `None` when `head` is empty,
 /// spends the range, or no path buys the rest.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exact 1-probe unreachable and 2-probe dominance/tie classification over monotone remainder paths"
+)]
 fn with_remainder<'s>(
     view: SnapshotView<'s>,
     paths: &[CandidatePath],
@@ -3222,23 +3439,143 @@ fn with_remainder<'s>(
     let slippage = pricing
         .as_ref()
         .map_or(0, |(params, _)| params.slippage_bps);
-    let mut best: Option<(&CandidatePath, U256, U256)> = None;
-    for path in paths {
-        if !head.iter().all(|leg| pool_disjoint(leg.path, path)) {
-            continue;
-        }
-        let alone = single_path_shape(path);
-        let mut probe =
-            ShapeProbe::new_with_cache(view, &alone, hop_cache).with_hop_slippage(slippage);
-        let hint = best.map(|(_, least, _)| least);
-        let Ok(CoverOutcome::Covered(solution)) =
-            search_least_cover(rest, budget, hint, |amount_in| {
-                probe.quote(amount_in, slippage).map(|out| out.floor)
-            })
-        else {
+    let one = U256::from(1u64);
+
+    // Scan pool-disjoint remainder candidates shortest-hop-first to establish a tight `cheapest`
+    // incumbent immediately, while preserving exact `(cost, input, orig_idx)` tie-breaking.
+    let mut order: SmallVec<[(usize, usize); MAX_CANDIDATE_PATHS]> = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| head.iter().all(|leg| pool_disjoint(leg.path, p)))
+        .map(|(idx, p)| (p.hops.len(), idx))
+        .collect();
+    order.sort_unstable();
+
+    let mut best: Option<(usize, &CandidatePath, U256, U256)> = None;
+    let mut first_hop_memo = FirstHopProbeMemo::new();
+    for (_, orig_idx) in order {
+        let Some(path) = paths.get(orig_idx) else {
             continue;
         };
-        let input = solution.amount_in;
+        let input = if !monotone_path_safe(view, path) {
+            let alone = single_path_shape(path);
+            let hint = best.map(|(_, _, least, _)| least);
+            let Some(CoverOutcome::Covered(solution)) =
+                run_single_path_full_search(view, &alone, rest, budget, hint, slippage, hop_cache)
+            else {
+                continue;
+            };
+            solution.amount_in
+        } else if let Some((best_idx, _, least, cheapest)) = best {
+            // Sound input upper bound: since `cost = spent + input + fee_tokens` with
+            // `fee_tokens >= 0`, any `input > cheapest - spent` has `cost > cheapest` strictly.
+            // Without pricing (`fee_tokens == 0`), a higher `orig_idx` also needs `input < least`.
+            let raw_bound = if pricing.is_none() && orig_idx > best_idx {
+                least.saturating_sub(one)
+            } else {
+                cheapest.saturating_sub(spent)
+            };
+            let bound = raw_bound.min(budget);
+            if bound.is_zero() {
+                continue;
+            }
+            match probe_readonly_single_path(path, bound, slippage, hop_cache, &mut first_hop_memo)
+            {
+                SingleProbeResult::Fatal => continue,
+                SingleProbeResult::Feasible(out_b) if out_b.floor < rest => {
+                    // Strictly dominated (`input >= bound + 1 => cost > cheapest` or `> budget`).
+                    continue;
+                }
+                SingleProbeResult::Feasible(_) => {
+                    if bound == one {
+                        one
+                    } else {
+                        let prev = bound.saturating_sub(one);
+                        match probe_readonly_single_path(
+                            path,
+                            prev,
+                            slippage,
+                            hop_cache,
+                            &mut first_hop_memo,
+                        ) {
+                            SingleProbeResult::Feasible(out_p) if out_p.floor < rest => bound,
+                            SingleProbeResult::Feasible(_) => {
+                                let alone = single_path_shape(path);
+                                let Some(CoverOutcome::Covered(solution)) =
+                                    run_single_path_full_search(
+                                        view,
+                                        &alone,
+                                        rest,
+                                        prev,
+                                        Some(least.min(prev)),
+                                        slippage,
+                                        hop_cache,
+                                    )
+                                else {
+                                    continue;
+                                };
+                                solution.amount_in
+                            }
+                            SingleProbeResult::Rejected => {
+                                let alone = single_path_shape(path);
+                                let Some(CoverOutcome::Covered(solution)) =
+                                    run_single_path_full_search(
+                                        view,
+                                        &alone,
+                                        rest,
+                                        budget,
+                                        Some(least),
+                                        slippage,
+                                        hop_cache,
+                                    )
+                                else {
+                                    continue;
+                                };
+                                solution.amount_in
+                            }
+                            SingleProbeResult::Fatal => continue,
+                        }
+                    }
+                }
+                SingleProbeResult::Rejected => {
+                    // Upward-closed rejection: no input `>= bound` can succeed either.
+                    if bound <= one {
+                        continue;
+                    }
+                    let prev = bound.saturating_sub(one);
+                    let alone = single_path_shape(path);
+                    let Some(CoverOutcome::Covered(solution)) = run_single_path_full_search(
+                        view,
+                        &alone,
+                        rest,
+                        prev,
+                        Some(least.min(prev)),
+                        slippage,
+                        hop_cache,
+                    ) else {
+                        continue;
+                    };
+                    solution.amount_in
+                }
+            }
+        } else {
+            // No remainder incumbent yet: 1 probe at `budget` eliminates unreachable monotone paths.
+            match probe_readonly_single_path(path, budget, slippage, hop_cache, &mut first_hop_memo)
+            {
+                SingleProbeResult::Fatal => continue,
+                SingleProbeResult::Feasible(out_c) if out_c.floor < rest => continue,
+                SingleProbeResult::Feasible(_) | SingleProbeResult::Rejected => {
+                    let alone = single_path_shape(path);
+                    let Some(CoverOutcome::Covered(solution)) = run_single_path_full_search(
+                        view, &alone, rest, budget, None, slippage, hop_cache,
+                    ) else {
+                        continue;
+                    };
+                    solution.amount_in
+                }
+            }
+        };
+
         let cost = if let Some((params, pricer)) = pricing.as_mut() {
             let paths: SmallVec<[&CandidatePath; 8]> = head
                 .iter()
@@ -3257,11 +3594,13 @@ fn with_remainder<'s>(
         } else {
             spent.saturating_add(input)
         };
-        if best.is_none_or(|(_, least, cheapest)| (cost, input) < (cheapest, least)) {
-            best = Some((path, input, cost));
+        if best.is_none_or(|(best_idx, _, least, cheapest)| {
+            (cost, input, orig_idx) < (cheapest, least, best_idx)
+        }) {
+            best = Some((orig_idx, path, input, cost));
         }
     }
-    let (remainder, least, _) = best?;
+    let (_, remainder, least, _) = best?;
     let remainder_weight = u128::try_from(least).ok()?;
     let fill = FillSplit {
         shape: SplitShape {
@@ -3446,20 +3785,137 @@ enum SingleProbeResult {
     Fatal,
 }
 
-fn probe_single_point<'s>(
-    view: SnapshotView<'s>,
-    shape: &SplitShape,
+#[derive(Clone, Copy)]
+enum FirstHopOutcome {
+    Out(U256),
+    Rejected,
+    Fatal,
+}
+
+/// Zero-heap stack memo caching exact first-hop `(PathHop, amount_in)` swap quotes across
+/// multi-hop candidate paths probed at the same `bound` or `cap`.
+struct FirstHopProbeMemo {
+    entries: SmallVec<[(crate::subgraph::PathHop, U256, FirstHopOutcome); 32]>,
+}
+
+impl FirstHopProbeMemo {
+    fn new() -> Self {
+        Self {
+            entries: SmallVec::new(),
+        }
+    }
+
+    fn quote_first_hop(
+        &mut self,
+        hop: crate::subgraph::PathHop,
+        amount_in: U256,
+        hop_cache: &mut PreparedHopQuoteCache<'_>,
+    ) -> FirstHopOutcome {
+        if let Some(&(_, _, outcome)) = self
+            .entries
+            .iter()
+            .find(|&&(h, amt, _)| h == hop && amt == amount_in)
+        {
+            return outcome;
+        }
+        let outcome =
+            match hop_cache.quote_swap(hop.pool_id, hop.token_in, hop.token_out, amount_in) {
+                Ok(q) => FirstHopOutcome::Out(q.amount_out),
+                Err(err) => {
+                    let re = RoutingError::from_protocol_error(hop.pool_id, err);
+                    if re.is_trade_local() {
+                        FirstHopOutcome::Rejected
+                    } else {
+                        FirstHopOutcome::Fatal
+                    }
+                }
+            };
+        if self.entries.len() < 32 {
+            self.entries.push((hop, amount_in, outcome));
+        }
+        outcome
+    }
+}
+
+/// Direct zero-clone readonly probe for a single `monotone_path_safe` candidate path, matching
+/// `ShapeProbe::quote` bit-for-bit without cloning `CandidatePath` or allocating `SplitShape`.
+fn probe_readonly_single_path(
+    path: &CandidatePath,
     amount_in: U256,
     slippage_bps: u16,
-    hop_cache: &mut PreparedHopQuoteCache<'s>,
+    hop_cache: &mut PreparedHopQuoteCache<'_>,
+    first_hop_memo: &mut FirstHopProbeMemo,
 ) -> SingleProbeResult {
-    let mut probe =
-        ShapeProbe::new_with_cache(view, shape, hop_cache).with_hop_slippage(slippage_bps);
-    match probe.quote(amount_in, slippage_bps) {
-        Ok(out) => SingleProbeResult::Feasible(out),
-        Err(err) if err.is_trade_local() => SingleProbeResult::Rejected,
-        Err(_) => SingleProbeResult::Fatal,
+    if path.hops.is_empty() || amount_in.is_zero() {
+        return SingleProbeResult::Rejected;
     }
+    let mut amount = amount_in;
+    let hop_count = path.hops.len();
+    for (idx, &hop) in path.hops.iter().enumerate() {
+        if amount.is_zero() {
+            return SingleProbeResult::Feasible(ProbeOutput::default());
+        }
+        let out = if idx == 0 && hop_count > 1 {
+            match first_hop_memo.quote_first_hop(hop, amount, hop_cache) {
+                FirstHopOutcome::Out(o) => o,
+                FirstHopOutcome::Rejected => return SingleProbeResult::Rejected,
+                FirstHopOutcome::Fatal => return SingleProbeResult::Fatal,
+            }
+        } else {
+            match hop_cache.quote_swap(hop.pool_id, hop.token_in, hop.token_out, amount) {
+                Ok(q) => q.amount_out,
+                Err(err) => {
+                    let re = RoutingError::from_protocol_error(hop.pool_id, err);
+                    return if re.is_trade_local() {
+                        SingleProbeResult::Rejected
+                    } else {
+                        SingleProbeResult::Fatal
+                    };
+                }
+            }
+        };
+        amount = if idx.saturating_add(1) < hop_count {
+            match crate::replay::apply_slippage_floor(out, slippage_bps) {
+                Ok(v) => v,
+                Err(err) if err.is_trade_local() => return SingleProbeResult::Rejected,
+                Err(_) => return SingleProbeResult::Fatal,
+            }
+        } else {
+            out
+        };
+    }
+    if amount.is_zero() {
+        return SingleProbeResult::Feasible(ProbeOutput::default());
+    }
+    let floor = if slippage_bps == 0 {
+        amount
+    } else {
+        match crate::replay::apply_slippage_floor(amount, slippage_bps) {
+            Ok(v) => v,
+            Err(err) if err.is_trade_local() => return SingleProbeResult::Rejected,
+            Err(_) => return SingleProbeResult::Fatal,
+        }
+    };
+    SingleProbeResult::Feasible(ProbeOutput { amount, floor })
+}
+
+/// Returns `true` iff every leg of `shape` is `monotone_path_safe` and all legs are pairwise
+/// pool-disjoint (guaranteeing monotone non-decreasing total output under highest-averages splits).
+fn shape_is_monotone_disjoint(view: SnapshotView<'_>, shape: &SplitShape) -> bool {
+    if shape.paths.is_empty() {
+        return false;
+    }
+    for (idx, path) in shape.paths.iter().enumerate() {
+        if !monotone_path_safe(view, path) {
+            return false;
+        }
+        for other in shape.paths.get(idx.saturating_add(1)..).unwrap_or(&[]) {
+            if !pool_disjoint(path, other) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn run_single_path_full_search<'s>(
@@ -7505,5 +7961,552 @@ mod tests {
             );
         }
         assert_eq!(opt_res.finalists.len(), ref_prefixes.len());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential parity oracle for bounded with_remainder, first-hop memo, tie-breaking, non-monotone fallback, and search_with_known_point"
+    )]
+    fn with_remainder_bounded_dominance_tie_break_and_known_point_fill_match_unpruned() {
+        use hpm_pool_state::{RangeU32, TickWordCoverage};
+
+        const WAD: u128 = 1_000_000_000_000_000_000;
+        const USDC: u128 = 1_000_000;
+        let block = BlockRef {
+            chain: Chain::Base,
+            number: 63_500_001,
+            hash: B256::repeat_byte(0x78),
+            parent_hash: B256::repeat_byte(0x77),
+            state_root: B256::repeat_byte(0x76),
+            timestamp: 1_795_100_012,
+        };
+        let addr = |b: u8| Address::repeat_byte(b);
+        let tokens = vec![
+            TokenMeta {
+                address: AddressBytes::from(addr(0x91)),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: 3_000u128 * WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(addr(0x92)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(addr(0x93)),
+                decimals: 6,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::FungibleErc20,
+                base_price_hint_e18: WAD,
+            },
+            TokenMeta {
+                address: AddressBytes::from(Address::ZERO),
+                decimals: 18,
+                flags: TokenFlags::NONE,
+                custody_kind: CustodyKind::Native,
+                base_price_hint_e18: 3_000u128 * WAD,
+            },
+        ];
+        let flags =
+            PoolFlags::new(PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE);
+
+        // Pool 0: capped UniV3 WETH/USDC (head leg)
+        // Pool 1 & Pool 2: identical UniV2 WETH/USDC (exact tie-break verification!)
+        // Pool 3: thin unreachable UniV2 WETH/USDC
+        // Pool 4: UniV2 WETH/USDT (shared first hop for 2-hop dominated tails)
+        // Pool 5 & Pool 6: UniV2 USDT/USDC (dominated 2-hop second hops)
+        // Pool 7: CurveNg USDT/USDC (non-monotone fail-closed path)
+        let pairs: [&[TokenId]; 8] = [
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(1)],
+            &[TokenId(0), TokenId(2)],
+            &[TokenId(2), TokenId(1)],
+            &[TokenId(2), TokenId(1)],
+            &[TokenId(2), TokenId(1)],
+        ];
+        let locators = vec![
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV3,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 0,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 1,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 2,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 3,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 4,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::UniV2,
+                flags,
+                row_index: 5,
+            },
+            PoolLocator {
+                protocol_tag: PoolKindTag::CurveNg,
+                flags,
+                row_index: 0,
+            },
+        ];
+        let csr = PoolGraphCsr::build(4, &pairs, locators).unwrap();
+        let mut bitmaps = PoolBitmaps::from_csr(&csr);
+        bitmaps.liquid_tier_pools.insert_range(0..8);
+        let mut snap = PoolSnapshot::new(
+            PoolSnapshotHeader::from_block_ref(block),
+            tokens,
+            csr,
+            bitmaps,
+        );
+
+        let v2_rows: [(u32, u128, u128, u16); 6] = [
+            // Pools 1 & 2 identical reserves & fees (test orig_idx tie-breaking!)
+            (1, 500 * WAD, 1_500_000 * USDC, 30),
+            (2, 500 * WAD, 1_500_000 * USDC, 30),
+            // Pool 3: thin unreachable
+            (3, 2 * WAD, 6_000 * USDC, 30),
+            // Pool 4 + Pools 5, 6: dominated 2-hop tails sharing first hop Pool 4
+            (4, 250 * WAD, 750_000 * USDC, 30),
+            (5, 500_000 * USDC, 495_000 * USDC, 30),
+            (6, 400_000 * USDC, 392_000 * USDC, 30),
+        ];
+        for (pid, r0, r1, fee) in v2_rows {
+            snap.uni_v2.pool_ids.push(PoolId(pid));
+            snap.uni_v2
+                .addresses
+                .push(AddressBytes::from(addr(0xB0 + u8::try_from(pid).unwrap())));
+            snap.uni_v2.reserve0.push(r0);
+            snap.uni_v2.reserve1.push(r1);
+            snap.uni_v2.fee_bps.push(fee);
+            snap.uni_v2.gas_overhead.push(95_000);
+        }
+
+        // Pool 0: capped UniV3 around ~3k USDC/WETH with narrow hydrated window
+        let active_tick = -196_255i32;
+        let sqrt_p = crate::math::clmm_sqrt_ratio_at_tick(active_tick).unwrap();
+        let r_v3 = snap
+            .uni_v3
+            .ticks
+            .push_page(&[
+                (-196_300, 1_000_000_000_000_000i128),
+                (-196_200, -1_000_000_000_000_000i128),
+            ])
+            .unwrap();
+        snap.uni_v3.pool_ids.push(PoolId(0));
+        snap.uni_v3.addresses.push(AddressBytes::from(addr(0xB0)));
+        snap.uni_v3.sqrt_price_x96.push(U256Bytes::from(sqrt_p));
+        snap.uni_v3.tick.push(active_tick);
+        snap.uni_v3.liquidity.push(1_000_000_000_000_000u128);
+        snap.uni_v3.fee_ppm.push(500);
+        snap.uni_v3.tick_spacing.push(10);
+        snap.uni_v3.tick_page_range.push(r_v3);
+        snap.uni_v3
+            .hydrated_word_bounds
+            .push(TickWordCoverage::inclusive(-80, -73));
+
+        // Pool 7: CurveNg USDT/USDC
+        let usdc_scale = U256::from(1_000_000_000_000u128) * U256::from(WAD);
+        snap.curve_ng.pool_ids.push(PoolId(7));
+        snap.curve_ng.addresses.push(AddressBytes::from(addr(0xB7)));
+        snap.curve_ng.coin_range.push(RangeU32 { start: 0, len: 2 });
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(3_000_000 * USDC)));
+        snap.curve_ng
+            .balances
+            .push(U256Bytes::from(U256::from(3_000_000 * USDC)));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(usdc_scale));
+        snap.curve_ng.stored_rates.push(U256Bytes::from(usdc_scale));
+        snap.curve_ng.initial_a.push(20_000);
+        snap.curve_ng.future_a.push(20_000);
+        snap.curve_ng.initial_a_time.push(0);
+        snap.curve_ng.future_a_time.push(0);
+        snap.curve_ng.fee.push(1_000_000);
+        snap.curve_ng.offpeg_fee_multiplier.push(20_000_000_000);
+        snap.curve_ng.admin_fee.push(5_000_000_000);
+
+        let weth = AssetId::erc20(Chain::Base, addr(0x91));
+        let stable_out = AssetId::erc20(Chain::Base, addr(0x92));
+        let ceiling = U256::from(200 * WAD);
+        let target_out = U256::from(120_000 * USDC);
+        let mut req = RouteRequest::single_swap(
+            block,
+            TokenDemand::cover_deficit(weth, stable_out, ceiling, target_out, U256::ZERO),
+            stable_out,
+            50_000_000,
+        );
+        req.netting = NettingMode::FlowOnly;
+        req.budget = SolveBudget::DETERMINISTIC;
+
+        let clock = SolveClock::default();
+        let gate = BudgetGate::new(req.budget, &clock);
+        let eligible = filter_eligible_pools(
+            &snap,
+            req.exclude_protocols,
+            req.filter_flags,
+            req.allowed_pools.as_ref(),
+        );
+        let ctx = SolveCtx {
+            gate: &gate,
+            chain: Chain::Base,
+            request: &req,
+            eligible: &eligible,
+            pricing_snapshot: &snap,
+            policy: ExecutionPolicy::default(),
+        };
+        let residuals = flow_only_residuals(&snap, &req.demands).unwrap();
+        let trade = residuals.trades.first().unwrap();
+        let mut scratch = RoutingScratchpad::new();
+        let paths = trade_paths(&mut scratch, &ctx, &snap, trade).unwrap();
+        let view = SnapshotView::base(&snap);
+
+        // Reference unpruned linear scan for both `pricing = None` and `pricing = Some(...)`.
+        for use_pricing in [false, true] {
+            let slippage = if use_pricing {
+                cover_pricing(&ctx, trade).slippage_bps
+            } else {
+                0
+            };
+            let mut hop_cache = PreparedHopQuoteCache::new(&snap);
+            let mut memo = CoverMemo::new(view, target_out, ceiling);
+            memo.slippage_bps = slippage;
+            let caps = memo.search_single_paths(&paths.subgraph.paths, &mut hop_cache);
+            let v3_cap = caps
+                .iter()
+                .find(|c| {
+                    paths.subgraph.paths.get(c.index).is_some_and(|p| {
+                        p.hops.len() == 1 && p.hops.first().is_some_and(|h| h.pool_id == PoolId(0))
+                    })
+                })
+                .copied()
+                .expect("capped UniV3 pool 0 must be in capacities");
+            assert!(v3_cap.max_in < ceiling && v3_cap.max_out < target_out);
+
+            let head = [CappedLeg {
+                path: paths
+                    .subgraph
+                    .paths
+                    .get(v3_cap.index)
+                    .expect("v3 cap index in bounds"),
+                cap: v3_cap,
+                weight: u128::try_from(v3_cap.max_in).unwrap(),
+            }];
+
+            let mut pricer_opt = ResolvedGasPricer::new(&snap);
+            let mut cache_opt = PreparedHopQuoteCache::new(&snap);
+            let pricing_opt = use_pricing.then(|| (cover_pricing(&ctx, trade), &mut pricer_opt));
+            let opt = with_remainder(
+                view,
+                &paths.subgraph.paths,
+                &head,
+                target_out,
+                ceiling,
+                pricing_opt,
+                &mut cache_opt,
+            )
+            .expect("opt remainder");
+
+            let spent = v3_cap.max_in;
+            let rest = target_out.saturating_sub(v3_cap.max_out);
+            let budget = ceiling.saturating_sub(spent);
+            let mut pricer_ref = ResolvedGasPricer::new(&snap);
+            let mut cache_ref = PreparedHopQuoteCache::new(&snap);
+            let mut best_ref: Option<(&CandidatePath, U256, U256)> = None;
+            for path in &paths.subgraph.paths {
+                if !head.iter().all(|leg| pool_disjoint(leg.path, path)) {
+                    continue;
+                }
+                let alone = single_path_shape(path);
+                let mut probe = ShapeProbe::new_with_cache(view, &alone, &mut cache_ref)
+                    .with_hop_slippage(slippage);
+                let Ok(CoverOutcome::Covered(sol)) =
+                    search_least_cover(rest, budget, None, |amt| {
+                        probe.quote(amt, slippage).map(|o| o.floor)
+                    })
+                else {
+                    continue;
+                };
+                let cost = if use_pricing {
+                    let ps = [head[0].path, path];
+                    let amts = [head[0].cap.max_in, sol.amount_in];
+                    cover_pricing(&ctx, trade)
+                        .cost_with_pricer(view, &mut pricer_ref, &ps, &amts)
+                        .unwrap()
+                } else {
+                    spent.saturating_add(sol.amount_in)
+                };
+                if best_ref
+                    .is_none_or(|(_, least, cheapest)| (cost, sol.amount_in) < (cheapest, least))
+                {
+                    best_ref = Some((path, sol.amount_in, cost));
+                }
+            }
+            let (ref_path, ref_least, _) = best_ref.expect("ref remainder");
+            assert_eq!(
+                opt.0.shape.paths.last(),
+                Some(ref_path),
+                "use_pricing={use_pricing}"
+            );
+            assert_eq!(
+                opt.2, ref_least,
+                "least input parity use_pricing={use_pricing}"
+            );
+            assert_eq!(
+                opt.0.full_at,
+                spent.saturating_add(ref_least),
+                "full_at parity use_pricing={use_pricing}"
+            );
+
+            // Also verify `search_with_known_point` matches unpruned `search` bit-for-bit
+            // both at the exact `full_at` fast-path and when `known_at` misses (fallback)!
+            for known_at in [
+                opt.0.full_at.min(ceiling),
+                opt.0.full_at.saturating_sub(U256::from(10_000u64)),
+            ] {
+                let mut m_fast = CoverMemo::new(view, target_out, ceiling);
+                m_fast.slippage_bps = slippage;
+                let mut m_plain = CoverMemo::new(view, target_out, ceiling);
+                m_plain.slippage_bps = slippage;
+                let fast_out = m_fast.search_with_known_point(
+                    opt.0.shape.clone(),
+                    ConvexBackendUsed::CapacitySplit,
+                    known_at,
+                    Some(opt.0.full_at.min(ceiling)),
+                    &mut cache_opt,
+                );
+                let plain_out = m_plain.search(
+                    opt.0.shape.clone(),
+                    ConvexBackendUsed::CapacitySplit,
+                    Some(opt.0.full_at.min(ceiling)),
+                    None,
+                    &mut cache_ref,
+                );
+                assert!(
+                    matches!(
+                        (fast_out, plain_out),
+                        (
+                            Some(CoverOutcome::Covered(_)),
+                            Some(CoverOutcome::Covered(_))
+                        )
+                    ),
+                    "expected identical Covered outcomes: {fast_out:?} vs {plain_out:?}"
+                );
+                if let (Some(CoverOutcome::Covered(a)), Some(CoverOutcome::Covered(b))) =
+                    (fast_out, plain_out)
+                {
+                    assert_eq!(a.amount_in, b.amount_in);
+                    assert_eq!(a.amount_out, b.amount_out);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs two distinct snapshots to prove persistent portfolio workers are stateless across requests"
+    )]
+    fn persistent_portfolio_workers_are_stateless_across_distinct_snapshots() {
+        const WAD: u128 = 1_000_000_000_000_000_000;
+        const USDC: u128 = 1_000_000;
+        let make_snap = |block_num: u64, hash_byte: u8, reserve_scale: u128| {
+            let block = BlockRef {
+                chain: Chain::Base,
+                number: block_num,
+                hash: B256::repeat_byte(hash_byte),
+                parent_hash: B256::repeat_byte(hash_byte.saturating_sub(1)),
+                state_root: B256::repeat_byte(hash_byte.wrapping_add(1)),
+                timestamp: 1_760_000_200 + block_num,
+            };
+            let addr = |b: u8| Address::repeat_byte(b);
+            let tokens = vec![
+                TokenMeta {
+                    address: AddressBytes::from(addr(0xC1)),
+                    decimals: 18,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: 3_000u128 * WAD,
+                },
+                TokenMeta {
+                    address: AddressBytes::from(addr(0xC2)),
+                    decimals: 6,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: WAD,
+                },
+                TokenMeta {
+                    address: AddressBytes::from(addr(0xC3)),
+                    decimals: 6,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::FungibleErc20,
+                    base_price_hint_e18: WAD,
+                },
+                TokenMeta {
+                    address: AddressBytes::from(Address::ZERO),
+                    decimals: 18,
+                    flags: TokenFlags::NONE,
+                    custody_kind: CustodyKind::Native,
+                    base_price_hint_e18: 3_000u128 * WAD,
+                },
+            ];
+            let flags = PoolFlags::new(
+                PoolFlags::ACTIVE | PoolFlags::VERIFIED_CODEHASH | PoolFlags::HOOK_SAFE,
+            );
+            let pairs: [&[TokenId]; 6] = [
+                &[TokenId(0), TokenId(1)],
+                &[TokenId(0), TokenId(1)],
+                &[TokenId(0), TokenId(2)],
+                &[TokenId(0), TokenId(2)],
+                &[TokenId(2), TokenId(1)],
+                &[TokenId(2), TokenId(1)],
+            ];
+            let locators: Vec<PoolLocator> = (0u32..6)
+                .map(|row_index| PoolLocator {
+                    protocol_tag: PoolKindTag::UniV2,
+                    flags,
+                    row_index,
+                })
+                .collect();
+            let csr = PoolGraphCsr::build(4, &pairs, locators).unwrap();
+            let mut bitmaps = PoolBitmaps::from_csr(&csr);
+            bitmaps.liquid_tier_pools.insert_range(0..6);
+            let mut snap = PoolSnapshot::new(
+                PoolSnapshotHeader::from_block_ref(block),
+                tokens,
+                csr,
+                bitmaps,
+            );
+            let specs = [
+                (
+                    0u32,
+                    300 * WAD * reserve_scale,
+                    900_000 * USDC * reserve_scale,
+                    30u16,
+                ),
+                (
+                    1u32,
+                    220 * WAD * reserve_scale,
+                    658_000 * USDC * reserve_scale,
+                    25u16,
+                ),
+                (
+                    2u32,
+                    280 * WAD * reserve_scale,
+                    840_000 * USDC * reserve_scale,
+                    30u16,
+                ),
+                (
+                    3u32,
+                    210 * WAD * reserve_scale,
+                    628_000 * USDC * reserve_scale,
+                    25u16,
+                ),
+                (
+                    4u32,
+                    900_000 * USDC * reserve_scale,
+                    900_000 * USDC * reserve_scale,
+                    10u16,
+                ),
+                (
+                    5u32,
+                    700_000 * USDC * reserve_scale,
+                    699_000 * USDC * reserve_scale,
+                    15u16,
+                ),
+            ];
+            for (pid, r0, r1, fee) in specs {
+                snap.uni_v2.pool_ids.push(PoolId(pid));
+                snap.uni_v2
+                    .addresses
+                    .push(AddressBytes::from(addr(0xD0 + u8::try_from(pid).unwrap())));
+                snap.uni_v2.reserve0.push(r0);
+                snap.uni_v2.reserve1.push(r1);
+                snap.uni_v2.fee_bps.push(fee);
+                snap.uni_v2.gas_overhead.push(95_000);
+            }
+            let weth = AssetId::erc20(Chain::Base, addr(0xC1));
+            let stable_a = AssetId::erc20(Chain::Base, addr(0xC2));
+            let stable_b = AssetId::erc20(Chain::Base, addr(0xC3));
+            let mut req = RouteRequest::single_swap(
+                block,
+                TokenDemand::simple(weth, stable_a, U256::from(20 * WAD), U256::ZERO),
+                stable_a,
+                50_000_000,
+            );
+            req.netting = NettingMode::FlowOnly;
+            req.budget = SolveBudget::DETERMINISTIC;
+            req.demands.push(TokenDemand::simple(
+                weth,
+                stable_b,
+                U256::from(15 * WAD),
+                U256::ZERO,
+            ));
+            req.demands.push(TokenDemand::cover_deficit(
+                stable_b,
+                stable_a,
+                U256::from(100_000 * USDC),
+                U256::from(25_000 * USDC),
+                U256::ZERO,
+            ));
+            (snap, req)
+        };
+
+        let (snap_a, req_a) = make_snap(100, 0xA1, 1);
+        let (snap_b, req_b) = make_snap(101, 0xB2, 2);
+
+        let mut reused = ConvexRouter::new();
+        for (snap, req) in [
+            (&snap_a, &req_a),
+            (&snap_b, &req_b),
+            (&snap_a, &req_a),
+            (&snap_b, &req_b),
+        ] {
+            let mut fresh = ConvexRouter::new();
+            let got = reused.route_v2(snap, req).expect("reused route_v2");
+            let want = fresh.route_v2(snap, req).expect("fresh route_v2");
+            assert_eq!(got.trades.len(), want.trades.len());
+            assert_eq!(got.finalists.len(), want.finalists.len());
+            for (g, w) in got.trades.iter().zip(want.trades.iter()) {
+                assert!(
+                    matches!((g, w), (TradeOutcome::Routed(_), TradeOutcome::Routed(_))),
+                    "expected identical Routed trades"
+                );
+                if let (TradeOutcome::Routed(gr), TradeOutcome::Routed(wr)) = (g, w) {
+                    assert_eq!(gr.amount_in, wr.amount_in);
+                    assert_eq!(gr.amount_out, wr.amount_out);
+                    assert_eq!(gr.min_amount_out, wr.min_amount_out);
+                    assert_eq!(gr.gas_cost_out_token, wr.gas_cost_out_token);
+                    assert_eq!(gr.legs, wr.legs);
+                }
+            }
+        }
+        assert!(
+            !reused.portfolio_workers.is_empty(),
+            "reused router should retain portfolio worker scratchpads across calls"
+        );
     }
 }
