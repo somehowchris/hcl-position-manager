@@ -52,7 +52,7 @@ use crate::subgraph::{
     CandidatePath, CandidateSubgraph, CurveBasePoolIndex, DirectScreenContext, GraphRoutingIndex,
     MAX_CANDIDATE_PATHS, RoutingScratchpad, Stage1PrefixCache, TradeSubgraphRequest,
     extract_candidate_subgraph_for_trade_with_cache, extract_hydration_subgraph,
-    normalized_pool_score_in_view,
+    normalized_pool_score_in_view, validate_path_endpoints,
 };
 use crate::types::{
     ConvexBackendUsed, FinalistLimit, NettingMode, PortfolioFinalist, RevmVerificationState,
@@ -408,15 +408,25 @@ impl ConvexRouter {
 
         let residuals = flow_only_residuals(snapshot, &request.demands)?;
         let s1_t0 = gate.now_us();
-        let mut eligible = scratch.filter_eligible_pools_for_request(
-            snapshot,
-            request.exclude_protocols,
-            request.exclude_protocol_ids,
-            request.filter_flags,
-            request.allowed_pools.as_ref(),
-        );
-        if policy.require_executable_venue {
-            scratch.retain_executable_venues(snapshot, &mut eligible);
+        // Every path needs a pool at both ends. Only an empty row in the full CSR proves
+        // isolation. An unavailable row or a pool missing from a screening index does not.
+        let isolated = |token| matches!(snapshot.pools_for_token(token), Some([]));
+        let mut eligible = RoaringBitmap::new();
+        if residuals
+            .trades
+            .iter()
+            .any(|trade| !isolated(trade.token_in_id) && !isolated(trade.token_out_id))
+        {
+            eligible = scratch.filter_eligible_pools_for_request(
+                snapshot,
+                request.exclude_protocols,
+                request.exclude_protocol_ids,
+                request.filter_flags,
+                request.allowed_pools.as_ref(),
+            );
+            if policy.require_executable_venue {
+                scratch.retain_executable_venues(snapshot, &mut eligible);
+            }
         }
         let ctx = SolveCtx {
             gate: &gate,
@@ -432,17 +442,29 @@ impl ConvexRouter {
             total_start,
         };
 
-        let mut portfolio = search_portfolio(
-            scratch,
-            &ctx,
-            snapshot,
-            &residuals.trades,
-            progress,
-            PortfolioFloors::Reference,
-        )?;
         let block_hash = snapshot.header.block_hash.to_b256();
-        let finalists = portfolio.finalists(block_hash);
-        let mut trades = portfolio.take_best_outcomes(&residuals.trades)?;
+        let (mut trades, finalists) = if eligible.is_empty() {
+            let mut trades = Vec::with_capacity(residuals.trades.len());
+            for trade in &residuals.trades {
+                validate_path_endpoints(snapshot, trade.token_in_id, trade.token_out_id)?;
+                trades.push(unroutable_trade(
+                    trade,
+                    no_eligible_paths(trade, request.max_hops),
+                )?);
+            }
+            (trades, Vec::new())
+        } else {
+            let mut portfolio = search_portfolio(
+                scratch,
+                &ctx,
+                snapshot,
+                &residuals.trades,
+                progress,
+                PortfolioFloors::Reference,
+            )?;
+            let finalists = portfolio.finalists(block_hash);
+            (portfolio.take_best_outcomes(&residuals.trades)?, finalists)
+        };
         for &demand_index in &residuals.absent {
             trades.push(TradeOutcome::Unroutable {
                 contributors: contributor_indices(core::iter::once(demand_index))?,
@@ -709,12 +731,7 @@ impl PortfolioSearch {
                     Some(PortfolioStep::Routed(routed)) => {
                         Ok(TradeOutcome::Routed(Box::new(routed.as_ref().clone())))
                     }
-                    Some(PortfolioStep::Unroutable(reason)) => Ok(TradeOutcome::Unroutable {
-                        contributors: contributor_indices(
-                            trade.contributors.iter().map(|&(idx, _)| idx),
-                        )?,
-                        reason,
-                    }),
+                    Some(PortfolioStep::Unroutable(reason)) => unroutable_trade(trade, reason),
                     None => Err(RoutingError::InvariantViolated(
                         "portfolio result is missing a trade",
                     )),
@@ -722,6 +739,16 @@ impl PortfolioSearch {
             )
             .collect()
     }
+}
+
+fn unroutable_trade(
+    trade: &NetExternalTrade,
+    reason: RoutingError,
+) -> Result<TradeOutcome, RoutingError> {
+    Ok(TradeOutcome::Unroutable {
+        contributors: contributor_indices(trade.contributors.iter().map(|&(idx, _)| idx))?,
+        reason,
+    })
 }
 
 struct PortfolioWorker {
@@ -1438,15 +1465,19 @@ fn trade_paths_with_pricer<'s>(
     )?;
     let stage1_us = ctx.gate.elapsed_us(s1_t0);
     if subgraph.paths.is_empty() {
-        return Err(RoutingError::Infeasible(format!(
-            "no eligible paths between {:?} and {:?} within {} hops",
-            trade.token_in, trade.token_out, request.max_hops
-        )));
+        return Err(no_eligible_paths(trade, request.max_hops));
     }
     Ok(TradePaths {
         subgraph,
         stage1_us,
     })
+}
+
+fn no_eligible_paths(trade: &NetExternalTrade, max_hops: u8) -> RoutingError {
+    RoutingError::Infeasible(format!(
+        "no eligible paths between {:?} and {:?} within {max_hops} hops",
+        trade.token_in, trade.token_out
+    ))
 }
 
 /// Runs Stages 2 and 3 for `amount_in` of `trade` over `subgraph` on `snapshot`, returning up

@@ -2195,6 +2195,22 @@ fn extract_candidate_subgraph_with_pricer<'s>(
     )
 }
 
+pub(crate) fn validate_path_endpoints(
+    snapshot: &PoolSnapshot,
+    src: TokenId,
+    dst: TokenId,
+) -> Result<(), RoutingError> {
+    if src == dst {
+        return Err(RoutingError::InvalidRequest(
+            "source and destination tokens must differ",
+        ));
+    }
+    if src.0 >= snapshot.csr.num_tokens || dst.0 >= snapshot.csr.num_tokens {
+        return Err(RoutingError::InvalidRequest("token_id out of CSR bounds"));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -2221,19 +2237,8 @@ fn extract_candidate_subgraph_with_graph<'s>(
             "max_hops must be within 1..=4",
         ));
     }
-    if src == dst {
-        return Err(RoutingError::InvalidRequest(
-            "source and destination tokens must differ",
-        ));
-    }
-
+    validate_path_endpoints(snapshot, src, dst)?;
     scratch.reset();
-    let num_tokens = usize::try_from(snapshot.csr.num_tokens).unwrap_or(0);
-    if usize::try_from(src.0).unwrap_or(usize::MAX) >= num_tokens
-        || usize::try_from(dst.0).unwrap_or(usize::MAX) >= num_tokens
-    {
-        return Err(RoutingError::InvalidRequest("token_id out of CSR bounds"));
-    }
 
     let use_index = graph_index
         .filter(|idx| !(matches!(query.depth, DepthMode::AllowColdBins) && idx.has_cold_bins));
