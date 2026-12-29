@@ -507,16 +507,11 @@ async fn handle_relay_connection_with_config(
 
         let (status_code, resp_bytes) = loop {
             attempt = attempt.saturating_add(1);
-            let mut request = http
+            let request = http
                 .post(upstream.as_str())
-                .header("content-type", "application/json");
-            if directives.skip_cache_read {
-                request = request.header(ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_CACHE_READ);
-            }
-            if directives.skip_recent_nodes {
-                request = request.header(ERPC_USE_UPSTREAM_HEADER, ERPC_SKIP_RECENT_NODES);
-            }
-            let send_res = request.body(bytes::Bytes::clone(&body)).send().await;
+                .header("content-type", "application/json")
+                .body(bytes::Bytes::clone(&body));
+            let send_res = directives.add_to(request).send().await;
 
             match send_res {
                 Ok(resp) => {
@@ -761,6 +756,16 @@ impl ErpcDirectives {
             found.skip_recent_nodes |= is(ERPC_USE_UPSTREAM_HEADER, ERPC_SKIP_RECENT_NODES);
         }
         found
+    }
+
+    fn add_to(self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.skip_cache_read {
+            request = request.header(ERPC_SKIP_CACHE_READ_HEADER, ERPC_SKIP_CACHE_READ);
+        }
+        if self.skip_recent_nodes {
+            request = request.header(ERPC_USE_UPSTREAM_HEADER, ERPC_SKIP_RECENT_NODES);
+        }
+        request
     }
 }
 

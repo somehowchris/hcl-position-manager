@@ -2,8 +2,8 @@
 //! which header, and how often. Refusals are copied from eRPC 0.5.0 and 0.7.0.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use hpm_domain::Chain;
 use hpm_rpc::{
@@ -12,6 +12,7 @@ use hpm_rpc::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use url::Url;
 
 const HEAD: u64 = 21_000_000;
@@ -53,8 +54,8 @@ struct Gateway {
 
 impl Gateway {
     /// Returns the requests seen since the last call.
-    fn take(&self) -> Vec<Post> {
-        std::mem::take(&mut *self.posts.lock().unwrap_or_else(PoisonError::into_inner))
+    async fn take(&self) -> Vec<Post> {
+        std::mem::take(&mut *self.posts.lock().await)
     }
 
     async fn scan(&self, from: u64, to: u64, width: u64) -> Result<Vec<u64>, RpcError> {
@@ -188,13 +189,11 @@ where
                         })
                         .collect();
                     let post = count.fetch_add(1, Ordering::SeqCst);
-                    seen.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(Post {
-                            skips_recent,
-                            is_batch,
-                            windows: windows.clone(),
-                        });
+                    seen.lock().await.push(Post {
+                        skips_recent,
+                        is_batch,
+                        windows: windows.clone(),
+                    });
                     let mut replies: Vec<Value> = items
                         .iter()
                         .zip(windows)
@@ -237,11 +236,18 @@ where
     Ok(Gateway { client, posts })
 }
 
-fn single(skips_recent: bool, from: u64, to: u64) -> Post {
+fn plain(from: u64, to: u64) -> Post {
     Post {
-        skips_recent,
+        skips_recent: false,
         is_batch: false,
         windows: vec![(from, to)],
+    }
+}
+
+fn skipping(from: u64, to: u64) -> Post {
+    Post {
+        skips_recent: true,
+        ..plain(from, to)
     }
 }
 
@@ -283,8 +289,8 @@ async fn a_refused_old_read_is_repeated_once_without_recent_nodes() -> Check {
             .await
             .map_err(|e| e.to_string())?;
         expect("logs", &logs, &vec![from])?;
-        let want = vec![single(false, from, to), single(true, from, to)];
-        expect("requests", &gateway.take(), &want)?;
+        let want = vec![plain(from, to), skipping(from, to)];
+        expect("requests", &gateway.take().await, &want)?;
     }
     Ok(())
 }
@@ -301,11 +307,11 @@ async fn later_old_windows_skip_recent_nodes_at_once_and_the_newest_never_do() -
             .await
             .map_err(|e| e.to_string())?;
         expect("logs", &logs, &want)?;
-        let seen = gateway.take();
+        let seen = gateway.take().await;
         expect(scan, &seen.len(), &posts)?;
-        for post in &seen {
+        for (i, post) in seen.iter().enumerate() {
             let newest = post.windows.iter().any(|w| w.0 + KEPT >= HEAD);
-            if newest == post.skips_recent && !(scan == "first" && post == &seen[0]) {
+            if newest == post.skips_recent && !(scan == "first" && i == 0) {
                 return Err(format!("wrong header in the {scan} scan: {seen:?}"));
             }
         }
@@ -322,12 +328,12 @@ async fn nothing_changes_while_no_read_is_refused() -> Check {
         .await
         .map_err(|e| e.to_string())?;
     expect("logs", &logs.len(), &60)?;
-    let posts = gateway.take();
+    let posts = gateway.take().await;
     if posts.iter().any(|post| post.skips_recent) {
         return Err(format!("a header without need: {posts:?}"));
     }
-    let windows: Vec<_> = posts.into_iter().flat_map(|post| post.windows).collect();
-    expect("each window is read once", &windows.len(), &60)
+    let windows: usize = posts.iter().map(|post| post.windows.len()).sum();
+    expect("each window is read once", &windows, &60)
 }
 
 #[tokio::test]
@@ -350,7 +356,7 @@ async fn a_mixed_batch_repeats_only_its_refused_old_windows() -> Check {
     let want: Vec<u64> = (0..61).map(|i| from + i * 1_000).collect();
     expect("logs", &logs, &want)?;
 
-    let posts = gateway.take();
+    let posts = gateway.take().await;
     let is_newest = |w: &(u64, u64)| w.0 + KEPT >= HEAD;
     let newest: Vec<&Post> = posts
         .iter()
@@ -389,7 +395,7 @@ async fn a_failing_repeat_ends_with_the_first_error_after_two_requests() -> Chec
     if !error.contains("ErrUpstreamBlockUnavailable") {
         return Err(format!("the first error is lost: {error}"));
     }
-    expect("requests", &gateway.take().len(), &2)
+    expect("requests", &gateway.take().await.len(), &2)
 }
 
 #[tokio::test]
@@ -438,6 +444,7 @@ async fn a_read_that_fails_without_recent_nodes_still_gets_the_usual_try() -> Ch
         expect("logs", &logs, &vec![from])?;
         let sent: Vec<bool> = gateway
             .take()
+            .await
             .iter()
             .map(|post| post.skips_recent)
             .collect();
@@ -463,14 +470,14 @@ async fn a_failed_node_is_avoided_for_old_windows_only() -> Check {
             .await
             .map_err(|e| e.to_string())?;
         expect("logs", &logs, &vec![from])?;
-        expect("old", &gateway.take().len(), &2)?;
+        expect("old", &gateway.take().await.len(), &2)?;
         if gateway.scan(HEAD - 100, HEAD, 2_000).await.is_ok() {
             return Err(String::from("the newest blocks were read"));
         }
         expect(
             "newest",
-            &gateway.take(),
-            &vec![single(false, HEAD - 100, HEAD)],
+            &gateway.take().await,
+            &vec![plain(HEAD - 100, HEAD)],
         )?;
     }
     Ok(())
@@ -492,7 +499,7 @@ async fn errors_that_no_other_node_can_cure_get_no_second_request() -> Check {
         {
             return Err(String::from("unexpected logs"));
         }
-        expect(message, &gateway.take().len(), &1)?;
+        expect(message, &gateway.take().await.len(), &1)?;
     }
     Ok(())
 }
