@@ -166,22 +166,8 @@ impl SagaTransitTotals {
     }
 }
 
-/// Raw unformatted fleet position data used to re-project `FleetSlice` cleanly on locale/privacy/sort changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RawFleetRow {
-    pub id: String,
-    pub label: String,
-    pub protocol: String,
-    pub chain: String,
-    pub firn_mark_raw: i128,
-    pub ice_realizable_raw: i128,
-    pub delta_24h_raw: i128,
-    pub exit_gap_bps: u32,
-    pub health_factor_bps: Option<u32>,
-    pub needs_attention: bool,
-    pub attention_reason: Option<String>,
-    pub tone: StatusTone,
-}
+/// Keep the original inputs so derived equality covers every field used for projection.
+pub(crate) type RawFleetRow = crate::engine::LiveFleetRowInput;
 
 /// Raw unformatted Strata claim-graph row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1226,12 +1212,31 @@ fn format_fleet_row_view(
     spec: AmountFormatSpec<'_>,
     delta_spec: AmountFormatSpec<'_>,
     locale: Locale,
+    previous: Option<RawFleetRow>,
 ) -> FleetRowView {
+    // A row at the same source position can be unrelated. Match each string
+    // independently and always format amounts from the incoming row.
+    fn reuse_text(current: &str, previous: String) -> String {
+        if previous == current {
+            previous
+        } else {
+            String::from(current)
+        }
+    }
+    let (id, label, protocol, chain, reason) = previous.map_or_default(|old| {
+        (
+            old.id,
+            old.label,
+            old.protocol,
+            old.chain,
+            old.attention_reason,
+        )
+    });
     FleetRowView {
-        id: String::from(row.id.as_str()),
-        label: String::from(row.label.as_str()),
-        protocol: String::from(row.protocol.as_str()),
-        chain: String::from(row.chain.as_str()),
+        id: reuse_text(&row.id, id),
+        label: reuse_text(&row.label, label),
+        protocol: reuse_text(&row.protocol, protocol),
+        chain: reuse_text(&row.chain, chain),
         firn_mark: format_amount_i128(row.firn_mark_raw, spec),
         ice_realizable: format_amount_i128(row.ice_realizable_raw, spec),
         realizable_raw: row.ice_realizable_raw,
@@ -1243,7 +1248,10 @@ fn format_fleet_row_view(
             |hf| format_health_factor_bps(hf, locale),
         ),
         needs_attention: row.needs_attention,
-        attention_reason: row.attention_reason.as_deref().map(String::from),
+        attention_reason: row
+            .attention_reason
+            .as_deref()
+            .map(|value| reuse_text(value, reason.unwrap_or_default())),
         tone: row.tone,
     }
 }
@@ -1322,6 +1330,71 @@ pub(crate) fn apply_fleet_filter_in_place(
     fleet.sort_by = sort_by;
 }
 
+pub(crate) enum FleetProjection {
+    Reuse(Vec<FleetRowView>, Vec<FleetRowView>),
+    Rebuild(Vec<RawFleetRow>),
+}
+
+/// Reuse the formatted partitions only when one replacement has an unambiguous slot.
+pub(crate) fn replace_fleet_row(
+    fleet: &mut FleetSlice,
+    hidden: &mut Vec<FleetRowView>,
+    before: &RawFleetRow,
+    after: &RawFleetRow,
+    locale: Locale,
+    privacy: PrivacyMode,
+) -> Option<FleetProjection> {
+    let visible = |row: &RawFleetRow| {
+        matches_fleet_fields(
+            &row.id,
+            &row.label,
+            &row.protocol,
+            &row.chain,
+            fleet.search_query.trim(),
+            fleet.chain_filter.as_deref(),
+        )
+    };
+    let was_visible = visible(before);
+    if before.id != after.id || was_visible != visible(after) {
+        return None;
+    }
+    let sort_by = fleet.sort_by;
+    let rows = if was_visible {
+        &mut fleet.rows
+    } else {
+        &mut *hidden
+    };
+    // Every sort ends with the ID. Tied rows must therefore be adjacent with
+    // the same ID. Rebuild if a fresh unstable sort could permute any tie, or
+    // if the changed ID does not identify a unique slot in this partition.
+    let mut previous_id = None;
+    let mut slot = None;
+    for (index, row) in rows.iter().enumerate() {
+        if was_visible && previous_id == Some(&row.id) {
+            return None;
+        }
+        previous_id = Some(&row.id);
+        if row.id == before.id && slot.replace(index).is_some() {
+            return None;
+        }
+    }
+    let slot = rows.get_mut(slot?)?;
+    *slot = format_fleet_row_view(
+        after,
+        AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy),
+        AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy),
+        locale,
+        None,
+    );
+    if was_visible {
+        sort_fleet_rows(rows, sort_by);
+    }
+    Some(FleetProjection::Reuse(
+        std::mem::take(&mut fleet.rows),
+        std::mem::take(hidden),
+    ))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal slice projector taking owned filter, pin, transit, and formatting inputs"
@@ -1335,9 +1408,9 @@ pub(crate) fn project_fleet_slice_partitioned(
     transit: SagaTransitTotals,
     locale: Locale,
     privacy: PrivacyMode,
+    projection: FleetProjection,
 ) -> (FleetSlice, Vec<FleetRowView>) {
-    let needle = search_query.trim();
-    let chain = chain_filter.as_deref();
+    // Recompute even after a single replacement. Saturating sums depend on source order.
     let mut total_mark: i128 = 0;
     let mut total_real: i128 = 0;
     let mut total_delta: i128 = 0;
@@ -1368,20 +1441,30 @@ pub(crate) fn project_fleet_slice_partitioned(
     let spec = AmountFormatSpec::usdc(locale, SignDisplay::Standard, privacy);
     let delta_spec = AmountFormatSpec::usdc(locale, SignDisplay::ExplicitPlus, privacy);
 
-    let unfiltered = needle.is_empty() && chain.is_none();
-    let mut rows = Vec::with_capacity(if unfiltered { raw_rows.len() } else { 0 });
-    let mut hidden_rows = Vec::new();
+    let (rows, hidden_rows) = match projection {
+        FleetProjection::Reuse(rows, hidden) => (rows, hidden),
+        FleetProjection::Rebuild(previous) => {
+            let mut previous = previous.into_iter();
+            let needle = search_query.trim();
+            let chain = chain_filter.as_deref();
+            let unfiltered = needle.is_empty() && chain.is_none();
+            let mut rows = Vec::with_capacity(if unfiltered { raw_rows.len() } else { 0 });
+            let mut hidden_rows = Vec::new();
 
-    for row in raw_rows {
-        let view = format_fleet_row_view(row, spec, delta_spec, locale);
-        if unfiltered || matches_fleet_filter_view(&view, needle, chain) {
-            rows.push(view);
-        } else {
-            hidden_rows.push(view);
+            for row in raw_rows {
+                let view = format_fleet_row_view(row, spec, delta_spec, locale, previous.next());
+                if unfiltered || matches_fleet_filter_view(&view, needle, chain) {
+                    rows.push(view);
+                } else {
+                    hidden_rows.push(view);
+                }
+            }
+
+            sort_fleet_rows(&mut rows, sort_by);
+
+            (rows, hidden_rows)
         }
-    }
-
-    sort_fleet_rows(&mut rows, sort_by);
+    };
 
     let (in_transit_usdc_display, awaiting_wave1_usdc_display) =
         transit.format_displays(locale, privacy);
@@ -1431,6 +1514,7 @@ pub(crate) fn project_fleet_slice(
         transit,
         locale,
         privacy,
+        FleetProjection::Rebuild(Vec::new()),
     )
     .0
 }

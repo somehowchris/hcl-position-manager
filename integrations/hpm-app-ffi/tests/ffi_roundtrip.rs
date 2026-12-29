@@ -1394,6 +1394,94 @@ fn dispatch_ffi_and_assert_dirty_slice_parity(
 }
 
 #[test]
+fn live_fleet_deltas_keep_mask_and_revision_consumers_in_sync() {
+    use hpm_app_core::{
+        AppCommand, AppCore, BridgeSagaState, FleetSortBy, LiveSnapshotPayload, Locale,
+    };
+
+    let handle = HpmCoreHandle::new_live(String::new(), String::from("http://127.0.0.1"))
+        .expect("live handle");
+    let mut by_mask: Value =
+        serde_json::from_str(&handle.snapshot_json().expect("boot")).expect("initial snapshot");
+    let mut by_revision = by_mask.clone();
+    let mut covered = std::collections::BTreeSet::new();
+    let mut dispatch = |cmd: AppCommand| {
+        let rev = |snapshot: &Value| {
+            snapshot
+                .pointer("/slice_revs/fleet_rev")
+                .and_then(Value::as_u64)
+                .expect("fleet revision")
+        };
+        let prev = rev(&by_revision);
+        let _ = dispatch_ffi_and_assert_dirty_slice_parity(
+            &handle,
+            &mut by_mask,
+            &mut by_revision,
+            &mut covered,
+            &cmd,
+        );
+        rev(&by_revision) != prev
+    };
+    let mut payload: LiveSnapshotPayload =
+        serde_json::from_str(&build_hydrate_live_snapshot_json(5)).expect("live snapshot");
+    let hydrate = |p: &LiveSnapshotPayload| AppCommand::HydrateLiveSnapshot(Box::new(p.clone()));
+    assert!(dispatch(hydrate(&payload)));
+    payload.block_number += 1;
+    assert!(!dispatch(hydrate(&payload)));
+    assert!(dispatch(AppCommand::UpdateFleetFilter {
+        search_query: String::from("  aERO  "),
+        chain_filter: Some(String::from("base")),
+        sort_by: FleetSortBy::LabelAsc,
+    }));
+    assert!(dispatch(hydrate(&payload)));
+    assert!(!dispatch(hydrate(&payload)));
+
+    // Only the hidden view changes. Clearing the filter must restore the replacement.
+    payload.fleet_rows.get_mut(1).expect("hidden").label = String::from("Updated vault");
+    assert!(dispatch(hydrate(&payload)));
+    assert!(!dispatch(hydrate(&payload)));
+    assert!(dispatch(AppCommand::UpdateFleetFilter {
+        search_query: String::new(),
+        chain_filter: None,
+        sort_by: FleetSortBy::RealizableDesc,
+    }));
+    assert!(
+        handle
+            .slice_json(String::from("fleet"))
+            .expect("unfiltered fleet")
+            .contains("Updated vault")
+    );
+    assert!(dispatch(hydrate(&payload)));
+    assert!(dispatch(AppCommand::SetLocale {
+        locale: Locale::DeCh
+    }));
+    payload
+        .fleet_rows
+        .last_mut()
+        .expect("visible")
+        .ice_realizable_raw = 0;
+    assert!(dispatch(hydrate(&payload)));
+    assert!(!dispatch(hydrate(&payload)));
+
+    payload.sagas = AppCore::with_fixture_demo(TestHarnessConfig::fixture_default())
+        .snapshot()
+        .saga
+        .sagas
+        .clone();
+    assert!(dispatch(hydrate(&payload)));
+    assert!(!dispatch(hydrate(&payload)));
+    assert!(dispatch(AppCommand::TogglePrivacyMode));
+    payload.sagas.first_mut().expect("transit").state = BridgeSagaState::SettledReserved;
+    assert!(!dispatch(hydrate(&payload)));
+    assert!(dispatch(AppCommand::TogglePrivacyMode));
+    assert!(!dispatch(hydrate(&payload)));
+    assert_eq!(
+        by_revision.pointer("/fleet/awaiting_wave1_usdc_display"),
+        by_revision.pointer("/saga/awaiting_wave1_usdc_display")
+    );
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "verifies all 86 AppCommand variants through UniFFI dirty_slices_payload_json and dirty_slices_if_changed_json against cold snapshot_json"

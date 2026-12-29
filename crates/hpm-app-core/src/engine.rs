@@ -10,11 +10,11 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::fixtures::{
-    HistoryDataOrigin, RawFleetRow, RawHistoryPoint, RawReviewAmounts, RawStrataRow,
-    ReviewProjectionFlags, SagaTransitTotals, apply_fleet_filter_in_place, build_demo_bundle,
-    build_demo_rail_map, build_empty_snapshot, compute_ttl_display, format_sentinel_at_risk_usdc,
-    project_fleet_slice_partitioned, project_history_slice, project_review_slice,
-    project_strata_slice, scenario_payload,
+    FleetProjection, HistoryDataOrigin, RawFleetRow, RawHistoryPoint, RawReviewAmounts,
+    RawStrataRow, ReviewProjectionFlags, SagaTransitTotals, apply_fleet_filter_in_place,
+    build_demo_bundle, build_demo_rail_map, build_empty_snapshot, compute_ttl_display,
+    format_sentinel_at_risk_usdc, project_fleet_slice_partitioned, project_history_slice,
+    project_review_slice, project_strata_slice, replace_fleet_row, scenario_payload,
 };
 use crate::format::{
     abbreviate_hex_id, format_grouped_u128, format_ttl_clock, is_valid_evm_address,
@@ -1170,6 +1170,8 @@ pub struct AppCore {
     raw_review: RawReviewAmounts,
     raw_fleet: Vec<RawFleetRow>,
     hidden_fleet_rows: Vec<FleetRowView>,
+    // Even an empty fleet needs a first live projection after bootstrap or a mode reset.
+    live_fleet_projected: bool,
     raw_strata: Vec<RawStrataRow>,
     strata_index: HashMap<String, usize>,
     raw_history: Vec<RawHistoryPoint>,
@@ -1202,6 +1204,7 @@ impl AppCore {
             raw_review: RawReviewAmounts::empty(),
             raw_fleet: Vec::new(),
             hidden_fleet_rows: Vec::new(),
+            live_fleet_projected: false,
             raw_strata: Vec::new(),
             strata_index: HashMap::new(),
             raw_history: Vec::new(),
@@ -1267,6 +1270,7 @@ impl AppCore {
             raw_review,
             raw_fleet,
             hidden_fleet_rows: Vec::new(),
+            live_fleet_projected: false,
             raw_strata,
             strata_index,
             raw_history,
@@ -1660,6 +1664,9 @@ impl AppCore {
                     chain_filter,
                     sort_by,
                 );
+                // In-place swaps can change the order of duplicate IDs with equal sort keys.
+                // Restore the source-based partition on the next live snapshot.
+                self.live_fleet_projected = false;
                 dirty.mark(DirtySlices::FLEET);
             }
             AppCommand::ToggleFleetPin { position_id } => {
@@ -2596,6 +2603,7 @@ impl AppCore {
         self.raw_review = raw_review;
         self.raw_fleet = raw_fleet;
         self.hidden_fleet_rows.clear();
+        self.live_fleet_projected = false;
         self.strata_index = rebuild_strata_index(&raw_strata);
         self.raw_strata = raw_strata;
         self.raw_history = raw_history;
@@ -2652,6 +2660,7 @@ impl AppCore {
         // The next hydration builds fresh buffers. Don't retain the previous account's capacity.
         self.raw_fleet = Vec::new();
         self.hidden_fleet_rows.clear();
+        self.live_fleet_projected = false;
         self.raw_strata.clear();
         self.hidden_fleet_rows.shrink_to_fit();
         self.raw_strata.shrink_to_fit();
@@ -2697,35 +2706,62 @@ impl AppCore {
         self.snapshot.shell.block_pin.observed_at_unix_ms = payload.server_now_unix_ms;
         self.refresh_block_pin_age();
 
-        self.raw_fleet = payload
-            .fleet_rows
-            .into_iter()
-            .map(|r| RawFleetRow {
-                id: r.id,
-                label: r.label,
-                protocol: r.protocol,
-                chain: r.chain,
-                firn_mark_raw: r.firn_mark_raw,
-                ice_realizable_raw: r.ice_realizable_raw,
-                delta_24h_raw: r.delta_24h_raw,
-                exit_gap_bps: r.exit_gap_bps,
-                health_factor_bps: r.health_factor_bps,
-                needs_attention: r.needs_attention,
-                attention_reason: r.attention_reason,
-                tone: r.tone,
-            })
-            .collect();
         if !payload.sagas.is_empty() {
             self.snapshot.saga.sagas = payload.sagas;
             self.saga_index = build_saga_index(&self.snapshot.saga.sagas);
-            let _ = self.refresh_saga_counters();
+            if self.refresh_saga_counters() {
+                dirty.mark(DirtySlices::FLEET);
+            }
             dirty.mark(DirtySlices::SAGA);
         }
+        if self.refresh_live_fleet(payload.fleet_rows) {
+            dirty.mark(DirtySlices::FLEET);
+        }
+        self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
+        self.recompute_review_gate(dirty);
+        dirty.mark(DirtySlices::SHELL);
+        effects.push(AppEffect::PushWatchSnapshot(Box::new(
+            self.project_watch_snapshot_v1(),
+        )));
+    }
+
+    fn refresh_live_fleet(&mut self, incoming: Vec<RawFleetRow>) -> bool {
+        // Compare all fields in source order, including hidden rows. A second
+        // difference is enough to discard the old projection and stop comparing.
+        let mut partitions = None;
+        if self.live_fleet_projected && self.raw_fleet.len() == incoming.len() {
+            let mut changes = self.raw_fleet.iter().zip(&incoming).filter(|(a, b)| a != b);
+            let Some((before, after)) = changes.next() else {
+                return false;
+            };
+            if changes.next().is_none() {
+                partitions = replace_fleet_row(
+                    &mut self.snapshot.fleet,
+                    &mut self.hidden_fleet_rows,
+                    before,
+                    after,
+                    self.snapshot.shell.locale,
+                    self.snapshot.shell.privacy,
+                );
+            }
+        }
+        let previous = std::mem::replace(&mut self.raw_fleet, incoming);
+        let projection = partitions.unwrap_or_else(|| {
+            // Release the old views first. Their raw inputs can supply matching strings.
+            self.snapshot.fleet.rows = Vec::new();
+            self.hidden_fleet_rows = Vec::new();
+            FleetProjection::Rebuild(previous)
+        });
+        self.reproject_fleet(self.saga_counters.transit_totals(), projection);
+        self.live_fleet_projected = true;
+        true
+    }
+
+    fn reproject_fleet(&mut self, transit: SagaTransitTotals, projection: FleetProjection) {
         let query = std::mem::take(&mut self.snapshot.fleet.search_query);
         let chain_filter = self.snapshot.fleet.chain_filter.take();
         let sort_by = self.snapshot.fleet.sort_by;
         let pinned = std::mem::take(&mut self.snapshot.fleet.pinned_ids);
-        let transit = self.saga_counters.transit_totals();
         let (fleet, hidden_rows) = project_fleet_slice_partitioned(
             &self.raw_fleet,
             query,
@@ -2735,15 +2771,10 @@ impl AppCore {
             transit,
             self.snapshot.shell.locale,
             self.snapshot.shell.privacy,
+            projection,
         );
         self.snapshot.fleet = fleet;
         self.hidden_fleet_rows = hidden_rows;
-        self.saga_display_key = (self.snapshot.shell.locale, self.snapshot.shell.privacy);
-        self.recompute_review_gate(dirty);
-        dirty.mark(DirtySlices::FLEET | DirtySlices::SHELL);
-        effects.push(AppEffect::PushWatchSnapshot(Box::new(
-            self.project_watch_snapshot_v1(),
-        )));
     }
 
     fn handle_set_watch_only_address(
@@ -2970,23 +3001,8 @@ impl AppCore {
             locale,
             privacy,
         );
-        let query = std::mem::take(&mut self.snapshot.fleet.search_query);
-        let chain_filter = self.snapshot.fleet.chain_filter.take();
-        let sort_by = self.snapshot.fleet.sort_by;
-        let pinned = std::mem::take(&mut self.snapshot.fleet.pinned_ids);
         let transit = self.saga_counters.transit_totals();
-        let (fleet, hidden_rows) = project_fleet_slice_partitioned(
-            &self.raw_fleet,
-            query,
-            chain_filter,
-            sort_by,
-            pinned,
-            transit,
-            locale,
-            privacy,
-        );
-        self.snapshot.fleet = fleet;
-        self.hidden_fleet_rows = hidden_rows;
+        self.reproject_fleet(transit, FleetProjection::Rebuild(Vec::new()));
         let (saga_in_transit, saga_awaiting) = transit.format_displays(locale, privacy);
         self.snapshot.saga.in_transit_usdc_display = saga_in_transit;
         self.snapshot.saga.awaiting_wave1_usdc_display = saga_awaiting;
