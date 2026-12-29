@@ -1869,6 +1869,7 @@ function tokenBoundsAt(source: string, cursor: number): {
 
 /**
  * Pure TypeScript fallback for `hover`.
+ * Only quantities and references need the document index. Build spans only on hits.
  */
 export function hoverFallback(
   req: HclCursorRequest,
@@ -1876,7 +1877,6 @@ export function hoverFallback(
 ): HclHoverResponse {
   const { source, cursor_utf16 } = req;
   const cursor = Math.max(0, Math.min(cursor_utf16, source.length));
-  const { blocks } = scanSyntaxAndBlocks(source);
 
   // Check if inside a quoted string (e.g. template name)
   const lineStart = source.lastIndexOf("\n", Math.max(0, cursor - 1)) + 1;
@@ -1892,7 +1892,7 @@ export function hoverFallback(
     const qEnd = qm.index + qm[0].length;
     if (relPos >= qStart && relPos <= qEnd) {
       const inner = qm[1] ?? "";
-      const tpl = KNOWN_TEMPLATES.find((t) => t.name === inner);
+      const tpl = KNOWN_TEMPLATE_BY_NAME.get(inner);
       if (tpl) {
         const hover: HoverInfoDto = {
           title: tpl.name,
@@ -1931,10 +1931,11 @@ export function hoverFallback(
 
   const tok = tokenBoundsAt(source, cursor);
   if (!tok.text) return { hover: null };
-  const span = spanFromUtf16(source, tok.start, tok.end);
 
   // Raw wei / base-unit integer literal scaling
   if (/^\d{6,}$/.test(tok.text)) {
+    // A numeric label in the header also inherits the block's template.
+    const { blocks } = getCachedFallbackDocIndex(source);
     const enclosing = blocks.find((b) => cursor >= b.start && cursor <= b.end);
     const tpl = enclosing ? getAttr(enclosing, "template")?.stringValue : null;
     const isUsdc = Boolean(tpl && /usdc|usdt/i.test(tpl));
@@ -1952,18 +1953,23 @@ export function hoverFallback(
         signature: `uint256(${tok.text})`,
         summary: "Exact integer smallest-unit literal (zero floating-point rounding).",
         facts,
-        span,
+        span: spanFromUtf16(source, tok.start, tok.end),
       },
     };
   }
 
-  // Namespace reference: asset.*, position.*, module.*
+  // A block kind cannot start with a digit, so decimals need no lookup.
   const dotIdx = tok.text.indexOf(".");
-  if (dotIdx > 0) {
+  if (dotIdx > 0 && !/^\d/.test(tok.text)) {
     const ns = tok.text.slice(0, dotIdx);
     const name = tok.text.slice(dotIdx + 1);
     const targetKind = ns === "var" ? "variable" : ns;
-    const decl = blocks.find((b) => b.kind === targetKind && b.label === name);
+    const index = getCachedFallbackDocIndex(source);
+    // The label index skips empty strings, but `asset.` can match `asset ""`.
+    const decl =
+      name === ""
+        ? index.blocksByKind.get(targetKind)?.find((b) => b.label === "")
+        : index.firstBlockByKindLabel.get(targetKind)?.get(name);
     if (decl) {
       const facts: HoverFactDto[] = decl.attrs
         .filter((a) => a.key !== "params")
@@ -1976,7 +1982,7 @@ export function hoverFallback(
           signature: `${targetKind} "${name}"`,
           summary: `Declared ${targetKind} block in current strategy.`,
           facts,
-          span,
+          span: spanFromUtf16(source, tok.start, tok.end),
         },
       };
     }
@@ -1995,7 +2001,7 @@ export function hoverFallback(
           { key: "Return type", value: builtin.returnType },
           { key: "Evaluation", value: "Stage 0 (Const)" },
         ],
-        span,
+        span: spanFromUtf16(source, tok.start, tok.end),
       },
     };
   }
