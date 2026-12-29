@@ -361,7 +361,7 @@ impl LiveBatch<'_> {
     ) -> Result<(reqwest::StatusCode, Option<Vec<u8>>), reqwest::Error> {
         let mut response = self
             .http
-            .post(self.url.clone())
+            .post(self.url.as_str())
             .json(requests)
             .send()
             .await?;
