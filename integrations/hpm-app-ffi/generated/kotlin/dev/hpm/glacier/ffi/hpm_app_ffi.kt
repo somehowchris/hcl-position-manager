@@ -706,6 +706,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_watch_snapshot_v1(
     ): Int
+    external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_selection_snapshot_json(
+    ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_sign_gate_json(
     ): Int
     external fun uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_slice_json(
@@ -796,6 +798,8 @@ external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_dispatch_json(`ptr`: Lon
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_authorization_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_watch_snapshot_v1(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_selection_snapshot_json(`ptr`: Long,`positionId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun uniffi_hpm_app_ffi_fn_method_hpmcorehandle_sign_gate_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1062,6 +1066,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_export_watch_snapshot_v1() != 15174) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_selection_snapshot_json() != 45626) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_hpm_app_ffi_checksum_method_hpmcorehandle_sign_gate_json() != 44428) {
@@ -1704,6 +1711,18 @@ public interface HpmCoreHandleInterface {
     fun `exportWatchSnapshotV1`(): kotlin.ByteArray
     
     /**
+     * Atomically reads the revision and all slice counters alongside either Fleet pin
+     * membership for `position_id` or, for `None`, the selected History point. No rows
+     * or points are serialized. Clients must verify continuity with their cached snapshot
+     * and the dispatch result before reusing the rest of either slice.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] if encoding fails.
+     */
+    fun `selectionSnapshotJson`(`positionId`: kotlin.String?): kotlin.String
+    
+    /**
      * Serializes the single authoritative fail-closed `SignGateState` as compact JSON.
      *
      * # Errors
@@ -2034,6 +2053,30 @@ open class HpmCoreHandle: Disposable, AutoCloseable, HpmCoreHandleInterface
     UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmcorehandle_export_watch_snapshot_v1(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Atomically reads the revision and all slice counters alongside either Fleet pin
+     * membership for `position_id` or, for `None`, the selected History point. No rows
+     * or points are serialized. Clients must verify continuity with their cached snapshot
+     * and the dispatch result before reusing the rest of either slice.
+     *
+     * # Errors
+     *
+     * Returns [`HpmFfiError::Serialization`] if encoding fails.
+     */
+    @Throws(HpmFfiException::class)override fun `selectionSnapshotJson`(`positionId`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(HpmFfiException) { _status ->
+    UniffiLib.uniffi_hpm_app_ffi_fn_method_hpmcorehandle_selection_snapshot_json(
+        it,
+        FfiConverterOptionalString.lower(`positionId`),_status)
 }
     }
     )

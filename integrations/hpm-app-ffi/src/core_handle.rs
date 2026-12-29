@@ -632,6 +632,51 @@ impl HpmCoreHandle {
         Ok(String::from(cached))
     }
 
+    /// Atomically reads the revision and all slice counters alongside either Fleet pin
+    /// membership for `position_id` or, for `None`, the selected History point. No rows
+    /// or points are serialized. Clients must verify continuity with their cached snapshot
+    /// and the dispatch result before reusing the rest of either slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HpmFfiError::Serialization`] if encoding fails.
+    pub fn selection_snapshot_json(
+        &self,
+        position_id: Option<String>,
+    ) -> Result<String, HpmFfiError> {
+        #[derive(serde::Serialize)]
+        #[serde(untagged)]
+        enum Selection<'a> {
+            Fleet { position_id: &'a str, pinned: bool },
+            History { selected_point_index: Option<usize> },
+        }
+        #[derive(serde::Serialize)]
+        struct Snapshot<'a> {
+            revision: u64,
+            slice_revs: &'a SliceRevisions,
+            #[serde(flatten)]
+            selection: Selection<'a>,
+        }
+
+        let guard = self.state.lock();
+        let snap = guard.core.snapshot();
+        let selection = position_id.as_ref().map_or(
+            Selection::History {
+                selected_point_index: snap.history.selected_point_index,
+            },
+            |id| Selection::Fleet {
+                position_id: id,
+                pinned: snap.fleet.pinned_ids.contains(id),
+            },
+        );
+        serde_json::to_string(&Snapshot {
+            revision: snap.revision,
+            slice_revs: &snap.slice_revs,
+            selection,
+        })
+        .map_err(|err| HpmFfiError::from_serde(&err))
+    }
+
     /// Atomically serializes `revision`, `slice_revs`, and ONLY the coarse slices selected by
     /// `dirty_mask` in a single lock acquisition and single FFI round-trip, avoiding full-snapshot
     /// serialization of unchanged slices (such as large `fleet` tables) on high-frequency ticks.
@@ -992,6 +1037,57 @@ mod tests {
             return Err(format!("{label}: export_authorization_json mismatch"));
         }
         verify_slice_views(h, label)
+    }
+
+    #[test]
+    fn selection_reads_match_core_and_only_selection_fields_change() -> Result<(), String> {
+        let handle =
+            HpmCoreHandle::new_fixture_demo(String::from("{}")).map_err(|e| e.to_string())?;
+        let id = String::from("synthetic-🧊\"");
+        let pin = serde_json::json!({"cmd": "toggle_fleet_pin", "position_id": id});
+        for (cmd, key) in [
+            (pin.to_string(), Some(id.clone())),
+            (pin.to_string(), Some(id)),
+            (
+                String::from(r#"{"cmd":"select_history_point","index":0}"#),
+                None,
+            ),
+            (
+                String::from(r#"{"cmd":"select_history_point","index":null}"#),
+                None,
+            ),
+        ] {
+            let mut before = handle.state.lock().core.snapshot().clone();
+            let out = handle.dispatch_json(cmd).map_err(|e| e.to_string())?;
+            let raw = handle
+                .selection_snapshot_json(key.clone())
+                .map_err(|e| e.to_string())?;
+            let actual: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let guard = handle.state.lock();
+            let snap = guard.core.snapshot();
+            before.revision = out.revision;
+            before.slice_revs = snap.slice_revs;
+            let expected = if let Some(position_id) = key {
+                before.fleet.pinned_ids.clone_from(&snap.fleet.pinned_ids);
+                serde_json::json!({
+                    "revision": snap.revision, "slice_revs": snap.slice_revs,
+                    "position_id": position_id, "pinned": snap.fleet.pinned_ids.contains(&position_id),
+                })
+            } else {
+                before.history.selected_point_index = snap.history.selected_point_index;
+                serde_json::json!({
+                    "revision": snap.revision, "slice_revs": snap.slice_revs,
+                    "selected_point_index": snap.history.selected_point_index,
+                })
+            };
+            if actual != expected || &before != snap {
+                return Err(format!(
+                    "selection projection diverged from the core: {raw}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[test]

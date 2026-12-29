@@ -77,6 +77,8 @@ private class DirectUniFfiCoreBridge(
     override fun dirtySlicesPayloadJson(dirtyMask: Int): String =
         handle.dirtySlicesPayloadJson(dirtyMask.coerceIn(0, 0xFFFF).toUShort())
 
+    override fun selectionSnapshotJson(positionId: String?): String = handle.selectionSnapshotJson(positionId)
+
     override fun dirtySlicesIfChangedJson(sinceRevision: Long, sinceSliceRevsJson: String): String? =
         handle.dirtySlicesIfChangedJson(
             sinceRevision.coerceAtLeast(0L).toULong(),

@@ -113,7 +113,9 @@ object RustWireAdapter {
      * Encodes Kotlin [SliceRevisions] into canonical Rust `snake_case` `SliceRevisions` JSON
      * for pull-by-revision incremental delta queries (`dirty_slices_if_changed_json`).
      */
-    fun encodeSliceRevisionsJson(revs: SliceRevisions): String = buildJsonObject {
+    fun encodeSliceRevisionsJson(revs: SliceRevisions): String = sliceRevisionsObject(revs).toString()
+
+    internal fun sliceRevisionsObject(revs: SliceRevisions): JsonObject = buildJsonObject {
         put("review_rev", revs.reviewRev)
         put("rail_map_rev", revs.railMapRev)
         put("strata_rev", revs.strataRev)
@@ -124,7 +126,7 @@ object RustWireAdapter {
         put("saga_rev", revs.sagaRev)
         put("handoff_rev", revs.handoffRev)
         put("shell_rev", revs.shellRev)
-    }.toString()
+    }
 
     /**
      * Decodes `FfiDispatchResult.dirty_slices_json` (a JSON array of canonical `snake_case` slice names).
