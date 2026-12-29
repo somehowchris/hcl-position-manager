@@ -1393,6 +1393,12 @@ impl PersistedDiscoveredToken {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FactoryResumeState {
+    pub(crate) watermark: Option<u64>,
+    pub(crate) cursor: Option<(u64, u64)>,
+}
+
 /// Durable `rkyv` record of a factory pool-creation log observed during incremental
 /// `DeltaSyncEngine` sync (automatically pruned on reorg rollback).
 #[derive(Clone, Debug, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -3742,15 +3748,7 @@ impl IndexerStore {
         let table = read
             .open_table(FACTORY_INDEX_CURSOR_TABLE)
             .map_err(factory_cursor_error)?;
-        let prefix = (chain.chain_id().0, factory.into_array());
-        let range = (prefix.0, prefix.1, 0)..=(prefix.0, prefix.1, u64::MAX);
-        table
-            .range(range)
-            .map_err(factory_cursor_error)?
-            .next_back()
-            .transpose()
-            .map_err(factory_cursor_error)
-            .map(|result| result.map(|(key, value)| (key.value().2, value.value())))
+        read_factory_index_cursor(&table, (chain.chain_id().0, factory.into_array()))
     }
 
     #[cfg(test)]
@@ -3786,11 +3784,39 @@ impl IndexerStore {
         let table = read_txn.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
             IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
         })?;
-        let val = table
-            .get((cid, factory_address.into_array()))
-            .map_err(|e| IndexerError::Store(Cow::Owned(format!("get factory watermark: {e}"))))?
-            .map(|g| g.value());
-        Ok(val)
+        read_factory_watermark(&table, (cid, factory_address.into_array()))
+    }
+
+    /// Reads both resume markers from one snapshot, shared by all adapters at a factory.
+    pub(crate) fn load_factory_resume_states(
+        &self,
+        chain: Chain,
+        factories: impl Iterator<Item = Address>,
+    ) -> Result<HashMap<Address, FactoryResumeState>, IndexerError> {
+        let mut factories = factories.peekable();
+        if factories.peek().is_none() {
+            return Ok(HashMap::new());
+        }
+        let read = self.meta_db.begin_read().map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("begin factory resume read: {e}")))
+        })?;
+        let watermarks = read.open_table(FACTORY_WATERMARK_TABLE).map_err(|e| {
+            IndexerError::Store(Cow::Owned(format!("open factory watermark table: {e}")))
+        })?;
+        let cursors = read
+            .open_table(FACTORY_INDEX_CURSOR_TABLE)
+            .map_err(factory_cursor_error)?;
+        let mut states = HashMap::new();
+        for factory in factories {
+            if let hashbrown::hash_map::Entry::Vacant(entry) = states.entry(factory) {
+                let key = (chain.chain_id().0, factory.into_array());
+                entry.insert(FactoryResumeState {
+                    watermark: read_factory_watermark(&watermarks, key)?,
+                    cursor: read_factory_index_cursor(&cursors, key)?,
+                });
+            }
+        }
+        Ok(states)
     }
 
     /// Persists the last scanned block watermark for `(chain, factory_address)`.
@@ -6122,6 +6148,29 @@ fn clear_factory_registry_parents(
         )
         .map_err(factory_cursor_error)?;
     Ok(())
+}
+
+fn read_factory_watermark(
+    table: &redb::ReadOnlyTable<(u64, [u8; 20]), u64>,
+    key: (u64, [u8; 20]),
+) -> Result<Option<u64>, IndexerError> {
+    table
+        .get(key)
+        .map_err(|e| IndexerError::Store(Cow::Owned(format!("get factory watermark: {e}"))))
+        .map(|value| value.map(|g| g.value()))
+}
+
+fn read_factory_index_cursor(
+    table: &redb::ReadOnlyTable<(u64, [u8; 20], u64), u64>,
+    (cid, factory): (u64, [u8; 20]),
+) -> Result<Option<(u64, u64)>, IndexerError> {
+    table
+        .range((cid, factory, 0)..=(cid, factory, u64::MAX))
+        .map_err(factory_cursor_error)?
+        .next_back()
+        .transpose()
+        .map_err(factory_cursor_error)
+        .map(|result| result.map(|(key, value)| (key.value().2, value.value())))
 }
 
 fn factory_cursor_error(error: impl std::fmt::Display) -> IndexerError {

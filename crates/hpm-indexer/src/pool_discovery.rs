@@ -1744,67 +1744,15 @@ pub async fn discover_chain_pools(
         .find(|v| v.discovery_adapter == DiscoveryAdapterKind::CurveMetaRegistry)
         .map(|v| v.factory_or_vault);
 
-    let mut factories_scanned: usize = 0;
-    let mut factories_resumed: usize = 0;
     let mut newly_persisted: Vec<PersistedDiscoveredPool> = Vec::new();
     let mut watermarks_to_save = Vec::new();
 
     // 3. Collect active venue scan plans and coalesce creation `eth_getLogs` across factories
     //    sharing `(scan_from, topic0)` (and singleton topics sharing `scan_from`) into multi-address
     //    `LogScanRequest`s, routing returned logs strictly by `(log.address(), topic0)`!
-    let mut venue_plans: Vec<ActiveVenuePlan<'_>> = Vec::with_capacity(venues.len());
-    for venue in &venues {
-        if matches!(
-            venue.discovery_adapter,
-            DiscoveryAdapterKind::SolidlyFactoryRegistry
-                | DiscoveryAdapterKind::CurveAddressProvider
-                | DiscoveryAdapterKind::Erc4626OrLst
-        ) {
-            continue;
-        }
-        factories_scanned = factories_scanned.saturating_add(1);
-
-        let persisted_wm = if config.full_rescan {
-            None
-        } else if let Some(st) = store {
-            st.get_factory_watermark(chain, venue.factory_or_vault)?
-        } else {
-            None
-        };
-        if persisted_wm.is_some() && config.from_block.is_none() {
-            factories_resumed = factories_resumed.saturating_add(1);
-        }
-
-        let scan_from = config.from_block.unwrap_or_else(|| {
-            persisted_wm.map_or_else(
-                || {
-                    header
-                        .block_number
-                        .saturating_sub(config.default_log_lookback_blocks)
-                },
-                |wm| wm.saturating_add(1),
-            )
-        });
-
-        let index_start = if config.full_rescan {
-            None
-        } else {
-            store
-                .map(|st| st.get_factory_index_cursor(chain, venue.factory_or_vault))
-                .transpose()?
-                .flatten()
-                .filter(|(block, _)| *block <= header.block_number)
-                .map(|(_, next)| next)
-        };
-        let effective_state_view = venue.lens_or_quoter.or(state_view_addr);
-        venue_plans.push(ActiveVenuePlan {
-            venue,
-            persisted_wm,
-            scan_from,
-            index_start,
-            effective_state_view,
-        });
-    }
+    let (venue_plans, factories_resumed) =
+        plan_active_venues(&venues, store, config, header.block_number, state_view_addr)?;
+    let factories_scanned = venue_plans.len();
 
     // Overlap coalesced creation-log pre-scan + venue probing with manifest direct pool discovery.
     let (venue_results, manifest_seeds) = tokio::try_join!(
@@ -2306,6 +2254,65 @@ struct ActiveVenuePlan<'a> {
     scan_from: u64,
     index_start: Option<u64>,
     effective_state_view: Option<Address>,
+}
+
+fn plan_active_venues<'a>(
+    venues: &'a [ComposedDiscoveryVenue],
+    store: Option<&IndexerStore>,
+    config: &PoolDiscoveryConfig,
+    block_number: u64,
+    state_view_addr: Option<Address>,
+) -> Result<(Vec<ActiveVenuePlan<'a>>, usize), IndexerError> {
+    let active = venues.iter().filter(|venue| {
+        !matches!(
+            venue.discovery_adapter,
+            DiscoveryAdapterKind::SolidlyFactoryRegistry
+                | DiscoveryAdapterKind::CurveAddressProvider
+                | DiscoveryAdapterKind::Erc4626OrLst
+        )
+    });
+    let states = store
+        .filter(|_| !config.full_rescan)
+        .map(|store| {
+            store.load_factory_resume_states(
+                config.chain,
+                active.clone().map(|v| v.factory_or_vault),
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    let mut plans = Vec::with_capacity(venues.len());
+    let mut resumed = 0;
+    for venue in active {
+        let state = states
+            .get(&venue.factory_or_vault)
+            .copied()
+            .unwrap_or_default();
+        let persisted_wm = state.watermark;
+        if persisted_wm.is_some() && config.from_block.is_none() {
+            resumed += 1;
+        }
+        let scan_from = config.from_block.unwrap_or_else(|| {
+            persisted_wm.map_or_else(
+                || block_number.saturating_sub(config.default_log_lookback_blocks),
+                |wm| wm.saturating_add(1),
+            )
+        });
+        // Discard a future cursor outright, even if an older one exists at this pin.
+        let index_start = state
+            .cursor
+            .filter(|(block, _)| *block <= block_number)
+            .map(|(_, next)| next);
+        plans.push(ActiveVenuePlan {
+            venue,
+            persisted_wm,
+            scan_from,
+            index_start,
+            effective_state_view: venue.lens_or_quoter.or(state_view_addr),
+        });
+    }
+    Ok((plans, resumed))
 }
 
 /// Returns the creation event `topic0`(s) scanned via `eth_getLogs` for `venue` (stack-allocated,
@@ -7704,6 +7711,95 @@ mod tests {
 
     const BASE_WETH: Address = address!("4200000000000000000000000000000000000006");
     const BASE_USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+
+    #[test]
+    fn factory_resume_plans_match_scalar_reads_for_each_active_venue() {
+        use super::{ComposedDiscoveryVenue, DiscoveryAdapterKind, plan_active_venues};
+
+        let dir = TempDir::new().unwrap();
+        let store = IndexerStore::open(dir.path()).unwrap();
+        let chain = Chain::Base;
+        let zero = Address::repeat_byte(1);
+        let future = Address::repeat_byte(2);
+        let missing = Address::repeat_byte(3);
+        store
+            .advance_factory_watermarks_and_cursors_batch(
+                chain,
+                50_000,
+                &[(zero, 0), (future, 45_000)],
+                &[(zero, 0), (future, 7)],
+            )
+            .unwrap();
+        store
+            .set_factory_index_cursor(chain, future, 50_001, 8)
+            .unwrap();
+        store
+            .set_factory_watermark(Chain::Optimism, missing, 1)
+            .unwrap();
+
+        let descriptor = super::venues_for_chain(chain).next().unwrap();
+        let venue = |factory_or_vault, discovery_adapter| ComposedDiscoveryVenue {
+            discovery_adapter,
+            factory_or_vault,
+            ..ComposedDiscoveryVenue::from_amm_descriptor(descriptor, false)
+        };
+        let active = [
+            venue(zero, DiscoveryAdapterKind::UniV2Factory),
+            venue(missing, DiscoveryAdapterKind::UniV2Factory),
+            venue(future, DiscoveryAdapterKind::UniV2Factory),
+            venue(zero, DiscoveryAdapterKind::UniV3Factory),
+        ];
+        let skipped = [
+            venue(zero, DiscoveryAdapterKind::SolidlyFactoryRegistry),
+            venue(zero, DiscoveryAdapterKind::CurveAddressProvider),
+            venue(zero, DiscoveryAdapterKind::Erc4626OrLst),
+        ];
+        let venues = [skipped.as_slice(), active.as_slice()].concat();
+        let mut config = PoolDiscoveryConfig::new(chain);
+        config.default_log_lookback_blocks = 20_000;
+        let (plans, resumed) =
+            plan_active_venues(&skipped, Some(&store), &config, 50_000, None).unwrap();
+        assert_eq!((plans.len(), resumed), (0, 0));
+        for from_block in [None, Some(42)] {
+            config.from_block = from_block;
+            let (plans, resumed) =
+                plan_active_venues(&venues, Some(&store), &config, 50_000, None).unwrap();
+            assert_eq!(resumed, if from_block.is_some() { 0 } else { 3 });
+            assert_eq!(plans.len(), active.len());
+            for (plan, expected) in plans.iter().zip(active) {
+                let factory = expected.factory_or_vault;
+                let watermark = store.get_factory_watermark(chain, factory).unwrap();
+                let cursor = store.get_factory_index_cursor(chain, factory).unwrap();
+                assert_eq!(*plan.venue, expected);
+                assert_eq!(plan.persisted_wm, watermark);
+                assert_eq!(
+                    plan.scan_from,
+                    from_block.unwrap_or_else(|| watermark.map_or(30_000, |wm| wm + 1))
+                );
+                assert_eq!(
+                    plan.index_start,
+                    cursor
+                        .filter(|(block, _)| *block <= 50_000)
+                        .map(|(_, next)| next)
+                );
+            }
+        }
+
+        config.from_block = None;
+        for source in [None, Some(&store)] {
+            config.full_rescan = source.is_some();
+            let (plans, resumed) =
+                plan_active_venues(&venues, source, &config, 50_000, None).unwrap();
+            assert_eq!(resumed, 0);
+            assert_eq!(plans.len(), active.len());
+            for plan in plans {
+                assert_eq!(
+                    (plan.persisted_wm, plan.index_start, plan.scan_from),
+                    (None, None, 30_000)
+                );
+            }
+        }
+    }
 
     #[derive(Default)]
     struct MockDiscoveryRpc {
