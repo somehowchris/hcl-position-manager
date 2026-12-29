@@ -3,7 +3,7 @@ import test, { type TestContext } from "node:test";
 import type { ApiResult, DataSourceKind } from "./types";
 import { createInvalidationRefresh } from "./useInvalidationRefresh";
 
-function setup(t: TestContext) {
+function setup(t: TestContext, owner: "view" | "cache" = "view") {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let now = 0;
   t.mock.method(performance, "now", () => now);
@@ -32,11 +32,15 @@ function setup(t: TestContext) {
       });
       if (canDisplay(result)) applied.push(result.ok ? result.data : "offline");
     },
+    owner,
   );
   return {
     ...scheduler,
     reads,
     applied,
+    evict() {
+      version++;
+    },
     event() {
       version++;
       scheduler.invalidate();
@@ -53,6 +57,9 @@ function setup(t: TestContext) {
     tick(ms: number) {
       now += ms;
       t.mock.timers.tick(ms);
+    },
+    elapseWithoutRunningTimers(ms: number) {
+      now += ms;
     },
   };
 }
@@ -96,6 +103,7 @@ test("manual retry replaces queued work and supersedes even a same-version read"
   s.event();
   const previous = s.refresh();
   const retry = s.refresh();
+  assert.equal(s.reads[0]!.signal.aborted, true);
   s.tick(1000);
   assert.equal(s.reads.length, 2);
   await s.reads[0]!.finish("stale");
@@ -123,7 +131,7 @@ test("disconnect replaces an interrupted load once without waiting for reconnect
 });
 
 test("cleanup drops timers and detaches from a shared read across StrictMode effect replay", async (t) => {
-  const s = setup(t);
+  const s = setup(t, "cache");
   const mount = s.refresh();
   s.reset();
   assert.equal(s.reads[0]!.signal.aborted, false);
@@ -137,6 +145,78 @@ test("cleanup drops timers and detaches from a shared read across StrictMode eff
   await replay;
   assert.equal(s.reads.length, 2);
   assert.deepEqual(s.applied, []);
+});
+
+test("a warm mount catches eviction before subscription, including StrictMode replay", async (t) => {
+  const s = setup(t);
+  s.mount(false);
+  s.tick(0);
+  assert.equal(s.reads.length, 0);
+  s.reset();
+  s.evict();
+  s.mount(false);
+  s.reset();
+  s.mount(false);
+  s.tick(0);
+  assert.deepEqual(s.reads.map((r) => r.version), [1]);
+  s.reset();
+  assert.equal(s.reads[0]!.signal.aborted, true);
+  await s.reads[0]!.finish("detached");
+  assert.deepEqual(s.applied, []);
+});
+
+test("leaving Positions aborts a discarded cache fill and drops its queued successor", async (t) => {
+  const s = setup(t, "cache");
+  s.event();
+  s.tick(0);
+  s.tick(100);
+  s.event();
+  s.tick(0);
+  s.tick(100);
+  s.event();
+  s.reset();
+  assert.equal(s.reads[1]!.signal.aborted, true);
+  await s.reads[1]!.finish("discarded");
+  s.tick(1000);
+  assert.equal(s.reads.length, 2);
+  assert.deepEqual(s.applied, []);
+});
+
+test("catch-up waits two observed intervals, ignoring paired topics and retaining backoff", async (t) => {
+  const s = setup(t);
+  for (let frame = 0; frame < 11; frame++) {
+    s.event();
+    s.event();
+    s.tick(0);
+    s.tick(100);
+  }
+  s.tick(99);
+  assert.equal(s.reads.length, 2);
+  s.tick(1);
+  assert.equal(s.reads[1]!.signal.aborted, true);
+  assert.equal(s.reads[2]!.version, 22);
+  s.event();
+  s.tick(800);
+  assert.equal(s.reads[2]!.signal.aborted, false);
+  await s.reads[2]!.finish("progress");
+  s.tick(0);
+  await s.reads[3]!.finish("latest");
+  assert.deepEqual(s.applied, ["progress", "latest"]);
+});
+
+test("a delayed timer cannot let a late interim snapshot appear after the stream stops", async (t) => {
+  const s = setup(t);
+  for (let frame = 0; frame < 20; frame++) {
+    s.event();
+    s.tick(0);
+    s.tick(50);
+  }
+  s.elapseWithoutRunningTimers(75);
+  await s.reads[1]!.finish("stale");
+  assert.deepEqual(s.applied, []);
+  s.tick(0);
+  await s.reads[2]!.finish("current");
+  assert.deepEqual(s.applied, ["current"]);
 });
 
 test("slow reads progress during sustained invalidations, then catch up to the final generation", async (t) => {

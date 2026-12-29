@@ -268,6 +268,7 @@ export function StrataView({ initialResult }: StrataViewProps) {
     subscribePortfolioInvalidation,
     getPortfolioCacheVersion,
     read,
+    "cache",
   );
 
   const treeControlPrefix = useId();

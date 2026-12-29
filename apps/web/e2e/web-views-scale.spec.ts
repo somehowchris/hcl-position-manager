@@ -270,6 +270,26 @@ for (const route of ["/rails", "/positions"] as const) {
       await page.clock.runFor(100);
       await expect(zoom).not.toHaveText("100%");
     }
+
+    // Navigate with a GET still in flight. Only the portfolio request
+    // belongs to the cache and can serve the next view.
+    const next = reads.length;
+    await sendFrames(1, 100);
+    await expect.poll(() => reads.length).toBe(next + 1);
+    const pending = reads[next]!;
+    const cancelled = rails
+      ? page.waitForEvent("requestfailed", (request) => request === pending.request())
+      : null;
+    await page.clock.resume();
+    await page.locator('nav[aria-label="Primary workstation views"] a[href="/fleet"]').first().click();
+    await expect(page).toHaveURL(/\/fleet$/);
+    if (cancelled) {
+      await cancelled;
+    } else {
+      await pending.fulfill({ json: snapshot("Shared portfolio") });
+      await expect(page.getByTestId("fleet-virtual-list")).toContainText("Shared portfolio");
+    }
+    expect(reads).toHaveLength(next + 1);
   });
 }
 

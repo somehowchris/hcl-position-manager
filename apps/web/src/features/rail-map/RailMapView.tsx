@@ -2452,6 +2452,7 @@ export function RailMapView({ initialResult }: RailMapViewProps) {
     subscribeReviewInvalidation,
     getReviewCacheVersion,
     read,
+    "view",
   );
 
   const isDemo = Boolean(result?.ok && result.source === "demo");

@@ -10,30 +10,38 @@ const MAX_GRACE_MS = 10_000; // the proxy's non-streaming deadline
 
 export type CanDisplay = (result: ApiResult<unknown>) => boolean;
 type Read = (signal: AbortSignal, canDisplay: CanDisplay, version: number) => Promise<void>;
+type ReadOwner = "view" | "cache";
 
 interface ActiveRead {
   readonly controller: AbortController;
-  pending: { version: number; sustained: boolean } | null;
+  pending: { version: number; sustained: boolean; longestGap: number } | null;
 }
 
 /** Per mounted view. Cache eviction and generation changes stay synchronous. */
-export function createInvalidationRefresh(getVersion: () => number, read: Read) {
+export function createInvalidationRefresh(getVersion: () => number, read: Read, owner: ReadOwner) {
+  const initialVersion = getVersion();
   let current: ActiveRead | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastStart = -Infinity;
+  let lastEvent = -Infinity;
   let due = 0;
   let interruptedAt: number | null = null;
   let grace = MAX_WAIT_MS;
 
-  function reset() {
+  function reset(invalidated = false) {
     clearTimeout(timer);
     timer = undefined;
     lastStart = -Infinity;
+    lastEvent = -Infinity;
     interruptedAt = null;
     grace = MAX_WAIT_MS;
-    // A same-generation portfolio read can be shared with Fleet or a StrictMode
-    // remount. Detach this consumer without aborting a still-valid cache fill.
+    // Fleet or a StrictMode remount can still use a valid portfolio fill.
+    // A private Rails read or a discarded generation has no such consumer.
+    const detached = current;
     current = null;
+    if (detached && (invalidated || owner === "view" || detached.pending)) {
+      detached.controller.abort();
+    }
   }
 
   async function start() {
@@ -44,14 +52,14 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read) 
     current = request;
     const version = getVersion();
     const canDisplay: CanDisplay = (result) => {
-      if (current !== request) return false;
+      if (current !== request || request.controller.signal.aborted) return false;
       const latest = getVersion();
       if (version === latest) return true;
       // During sustained traffic, allow the newest completed live snapshot
       // in this read-only view while another read is owed. Never use this
       // exception to hydrate a cache, advance a clock, or display an error.
       return request.pending?.version === latest && request.pending.sustained &&
-        result.ok && result.source === "live";
+        performance.now() < due && result.ok && result.source === "live";
     };
     try {
       await read(request.controller.signal, canDisplay, version);
@@ -81,12 +89,22 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read) 
 
   function invalidate() {
     const now = performance.now();
+    const gap = now - lastEvent;
+    lastEvent = now;
     if (current && interruptedAt !== null) {
       // After one cancellation, let the follow-up finish. Any number of
       // invalidations during it require just one fresh read on settlement.
-      current.pending = { version: getVersion(), sustained: now - interruptedAt >= MAX_WAIT_MS };
+      const longestGap = Math.max(current.pending?.longestGap ?? 0, gap);
+      const sustained = now - interruptedAt >= MAX_WAIT_MS;
+      current.pending = { version: getVersion(), sustained, longestGap };
       if (timer === undefined || due > now) {
-        schedule(Math.min(now + grace, lastStart + MAX_GRACE_MS));
+        // After a steady stream, two missed intervals can signal quiet much
+        // sooner. Paired topics cannot shorten the longest observed gap.
+        // If that replacement also stalls, keep the full backoff.
+        const wait = sustained && grace === MAX_WAIT_MS
+          ? Math.min(grace, Math.max(QUIET_MS, 2 * longestGap))
+          : grace;
+        schedule(Math.min(now + wait, lastStart + MAX_GRACE_MS));
       }
       return;
     }
@@ -107,8 +125,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read) 
     // The cache evicts on either transition. Never carry interim results or
     // a delayed replacement across a disconnect or reconnect.
     if (!current && timer === undefined) return;
-    current?.controller.abort();
-    reset();
+    reset(true);
     invalidate();
   }
 
@@ -117,7 +134,13 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read) 
     return start();
   }
 
-  return { refresh, invalidate, connectionChanged, reset };
+  function mount(shouldFetch: boolean) {
+    // Navigation can invalidate a warm snapshot between render and subscribe.
+    if (shouldFetch) void refresh();
+    else if (getVersion() !== initialVersion) invalidate();
+  }
+
+  return { mount, refresh, invalidate, connectionChanged, reset };
 }
 
 export function useInvalidationRefresh(
@@ -125,13 +148,17 @@ export function useInvalidationRefresh(
   subscribe: (invalidate: () => void) => () => void,
   getVersion: () => number,
   read: Read,
+  owner: ReadOwner,
 ) {
-  const scheduler = useMemo(() => createInvalidationRefresh(getVersion, read), [getVersion, read]);
+  const scheduler = useMemo(
+    () => createInvalidationRefresh(getVersion, read, owner),
+    [getVersion, read, owner],
+  );
   useEffect(() => {
     const unsubscribe = subscribe(scheduler.invalidate);
     const unsubscribeDisconnect = onWorkbenchDisconnect(scheduler.connectionChanged);
     const unsubscribeReconnect = onWorkbenchReconnect(scheduler.connectionChanged);
-    if (shouldFetch) void scheduler.refresh();
+    scheduler.mount(shouldFetch);
     return () => {
       unsubscribe();
       unsubscribeDisconnect();
