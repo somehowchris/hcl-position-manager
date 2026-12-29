@@ -899,6 +899,45 @@ mod tests {
     }
 
     #[test]
+    fn handoff_borrows_verified_json_and_rechecks_export_permission() {
+        let mut app = HpmDesktopApp::with_live_backend(
+            TestHarnessConfig {
+                frozen_clock_ms: Some(hpm_app_core::DEFAULT_FROZEN_CLOCK_MS),
+                ..TestHarnessConfig::default()
+            },
+            DEFAULT_API_BASE_URL.to_owned(),
+            false,
+        );
+        certify_live_app(&mut app, 116_000, false);
+        send(&mut app, DesktopMessage::OpenCertificateInspect);
+        for expanded in [false, true] {
+            app.handoff_show_raw_payload = expanded;
+            let props = app.handoff_sheet_props();
+            assert_eq!(props.show_raw_payload, expanded);
+            let verified = app
+                .snapshot
+                .review
+                .unsigned_execution
+                .as_ref()
+                .expect("certified simulation");
+            assert!(std::ptr::eq(
+                props.unsigned_payload_json.expect("authorized preview"),
+                verified.unsigned_payload_json.as_str(),
+            ));
+        }
+
+        // A retained execution alone must never authorize the drawer or clipboard.
+        app.snapshot
+            .review
+            .export_authorization
+            .can_export_unsigned_json = false;
+        assert!(app.handoff_sheet_props().unsigned_payload_json.is_none());
+        let copy = app.update(DesktopMessage::CopyUnsignedJson);
+        assert!(iced_runtime::task::into_stream(copy).is_none());
+        assert!(!app.unsigned_json_copied);
+    }
+
+    #[test]
     fn palette_keyboard_navigation_offline_a11y_and_handoff_humanization() {
         let mut app = HpmDesktopApp::from_config(TestHarnessConfig::fixture_default(), None, false);
 
@@ -927,6 +966,8 @@ mod tests {
         assert_eq!(props.sas_code.len(), 7);
         assert_eq!(props.sas_code.get(3..4), Some("-"));
         assert!(!props.show_raw_payload);
+        assert!(props.show_pairing_qr && !props.qr_payload.is_empty());
+        assert!(std::ptr::eq(props.qr_payload, app.link_qr_payload.as_str()));
         assert!(
             props.unsigned_payload_json.is_none(),
             "DemoLocked must NEVER expose unsigned JSON"
