@@ -21,9 +21,9 @@ const METHOD: &str = "eth_getBlockByNumber";
 // unsupported endpoint therefore never speculatively receives the entire schedule.
 const SINGLE_WINDOW: usize = 16;
 // Match the gateway's batchMaxSize. Bound simultaneous response bodies independently of
-// schedule length: even with full transaction hash arrays, at most five 2 MiB buffers.
+// schedule length: even with full transaction hash arrays, at most four 2 MiB buffers.
 const BATCH_SIZE: usize = 50;
-const BATCH_WINDOW: usize = 5;
+const BATCH_WINDOW: usize = 4;
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 struct LiveBatch<'a> {
@@ -101,6 +101,12 @@ impl ErpcClient {
                 .iter()
                 .any(|(_, mode)| matches!(mode, Single::RejectedBatch));
             let recovering = !pending.is_empty();
+            let mut pending = pending.into_iter();
+            // If every POST in a multi-batch wave failed transiently, retry the first
+            // original slot alone before exposing a whole window of singles to the outage.
+            if !rejected && wave.len() > BATCH_SIZE && pending.len() == wave.len() {
+                self.verify_live_singles(pending.next()).await?;
+            }
             self.verify_live_singles(pending).await?;
             // One clean array is required before widening again. Two consecutive failures
             // are enough to stop probing this schedule, without poisoning future calls.

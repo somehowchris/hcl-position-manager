@@ -322,7 +322,7 @@ const FIRST_WIDE_HEIGHT: &str = "0x253"; // 595
 #[tokio::test]
 async fn rejected_wave_then_disconnect_keeps_the_original_budget() {
     let mut config = fixture(|_| {});
-    // 16 clean, then 250 rejected with HTTP 413. Only the first fallback stays down.
+    // 16 clean, then 200 rejected with HTTP 413. Only the first fallback stays down.
     config.max_batch_items.store(16, SeqCst);
     config.live.drop_when =
         Some(|req| req.pointer("/params/0").and_then(Value::as_str) == Some(FIRST_WIDE_HEIGHT));
@@ -332,9 +332,9 @@ async fn rejected_wave_then_disconnect_keeps_the_original_budget() {
         Err(RpcError::RpcCallFailed { .. })
     ));
     let (_, batches, items) = counts(&state);
-    assert_eq!(batches, 6);
+    assert_eq!(batches, 5);
     assert!(
-        items <= 266 + 15 + 3,
+        items <= 216 + 15 + 3,
         "sent {items} items despite a stalled first fallback"
     );
     assert_eq!(state.live.dropped.load(SeqCst), 3);
@@ -374,18 +374,53 @@ async fn fallback_errors_follow_input_order_even_when_the_first_retry_backs_off(
     assert_eq!(counts(&state), (3, 1, 18));
 }
 
+fn first_batch_height(req: &Value) -> Option<u64> {
+    super::parse_hex_u64(req.pointer("/0/params/0")?.as_str()?).ok()
+}
+
+#[tokio::test]
+async fn fully_dropped_late_wave_recovers_every_slot_before_advancing() {
+    for reorg in [false, true] {
+        let mut config = fixture(|_| {});
+        config.live.drop_when =
+            Some(|req| first_batch_height(req).is_some_and(|n| (196..=395).contains(&n)));
+        if reorg {
+            config.mismatch_block = 196;
+        }
+        let (client, state) = start(config).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.verify_headers_canonical(&headers(512)),
+        )
+        .await
+        .unwrap();
+        if reorg {
+            assert!(
+                matches!(result, Err(RpcError::ReorgDetected { expected, .. }) if expected == hash_for_block(196))
+            );
+            assert_eq!(counts(&state), (209, 9, 616));
+        } else {
+            result.unwrap();
+            assert_eq!(counts(&state), (212, 12, 712));
+            assert_eq!(client.telemetry().canonical_checks, 512);
+        }
+        assert_eq!(state.live.dropped.load(SeqCst), 4);
+        assert!(client.is_json_rpc_batch_supported(Chain::Base));
+    }
+}
+
 #[tokio::test]
 async fn later_batch_terminal_error_prevents_replaying_a_dropped_sibling() {
     for missing in [false, true] {
         let mut config = fixture(|_| {});
-        // Drop the first 50-item POST in wave two. Fail the last POST in that wave.
-        config.live.drop_when = Some(|req| {
-            req.pointer("/0/params/0").and_then(Value::as_str) == Some(FIRST_WIDE_HEIGHT)
-        });
+        // After 216 successes, the first three POSTs disconnect. The final slot of
+        // the fourth POST must still win over recovery of all 150 missing replies.
+        config.live.drop_when =
+            Some(|req| first_batch_height(req).is_some_and(|n| (246..=395).contains(&n)));
         if missing {
-            config.missing_block = 395;
+            config.missing_block = 196;
         } else {
-            config.mismatch_block = 395;
+            config.mismatch_block = 196;
         }
         let (client, state) = start(config).await.unwrap();
         let error = client
@@ -396,11 +431,11 @@ async fn later_batch_terminal_error_prevents_replaying_a_dropped_sibling() {
             assert!(matches!(error, RpcError::BlockNotFound { .. }));
         } else {
             assert!(
-                matches!(error, RpcError::ReorgDetected {expected,..} if expected == hash_for_block(395))
+                matches!(error, RpcError::ReorgDetected {expected,..} if expected == hash_for_block(196))
             );
         }
-        assert_eq!(counts(&state), (6, 6, 266));
-        assert_eq!(state.live.dropped.load(SeqCst), 1);
+        assert_eq!(counts(&state), (9, 9, 416));
+        assert_eq!(state.live.dropped.load(SeqCst), 3);
     }
 }
 
