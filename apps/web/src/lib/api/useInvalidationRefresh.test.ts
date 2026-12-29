@@ -12,7 +12,7 @@ function setup(t: TestContext, owner: "view" | "cache" = "view") {
   const reads: {
     version: number;
     signal: AbortSignal;
-    finish: (payload: string | null, source?: DataSourceKind) => Promise<void>;
+    finish: (payload: string | null | 401 | 403, source?: DataSourceKind) => Promise<void>;
   }[] = [];
   const scheduler = createInvalidationRefresh(
     () => version,
@@ -23,14 +23,14 @@ function setup(t: TestContext, owner: "view" | "cache" = "view") {
           version,
           signal,
           async finish(payload, source = "live") {
-            resolve(payload === null
-              ? { ok: false, status: 503, offline: true, code: "offline", title: "", detail: "" }
-              : { ok: true, source, data: payload });
+            resolve(typeof payload === "string"
+              ? { ok: true, source, data: payload }
+              : { ok: false, status: payload ?? 503, offline: payload === null, code: "", title: "", detail: "" });
             await new Promise<void>((done) => setImmediate(done));
           },
         });
       });
-      if (canDisplay(result)) applied.push(result.ok ? result.data : "offline");
+      if (canDisplay(result)) applied.push(result.ok ? result.data : String(result.status));
     },
     owner,
   );
@@ -47,12 +47,12 @@ function setup(t: TestContext, owner: "view" | "cache" = "view") {
     },
     disconnect() {
       version++;
-      scheduler.connectionChanged();
+      scheduler.connectionChanged("offline");
     },
     reconnect() {
       version++;
       scheduler.invalidate(); // The cache notifies before the view's reconnect listener.
-      scheduler.connectionChanged();
+      scheduler.connectionChanged("online");
     },
     tick(ms: number) {
       now += ms;
@@ -130,6 +130,40 @@ test("disconnect replaces an interrupted load once without waiting for reconnect
   assert.deepEqual(s.applied, ["while down", "reconnected"]);
 });
 
+test("stream loss checks an idle snapshot once, then waits for reconnect", async (t) => {
+  const s = setup(t);
+  s.mount(false);
+  s.disconnect();
+  s.tick(0);
+  await s.reads[0]!.finish(null);
+  s.disconnect();
+  s.tick(1000);
+  assert.equal(s.reads.length, 1);
+  s.reconnect();
+  s.tick(0);
+  await s.reads[1]!.finish("restored");
+  assert.deepEqual(s.applied, ["503", "restored"]);
+});
+
+test("a session rejection or repeated offline replies displace stale data during a burst", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(0);
+  s.tick(100);
+  s.event();
+  await s.reads[0]!.finish(403); // Superseded, even if the transport ignored abort.
+  for (const reply of [null, null, 401] as const) {
+    s.tick(0);
+    s.tick(100);
+    s.event();
+    await s.reads.at(-1)!.finish(reply);
+  }
+  assert.deepEqual(s.applied, ["503", "401"]);
+  s.tick(0);
+  await s.reads.at(-1)!.finish("new session");
+  assert.deepEqual(s.applied, ["503", "401", "new session"]);
+});
+
 test("cleanup drops timers and detaches from a shared read across StrictMode effect replay", async (t) => {
   const s = setup(t, "cache");
   const mount = s.refresh();
@@ -202,6 +236,30 @@ test("catch-up waits two observed intervals, ignoring paired topics and retainin
   s.tick(0);
   await s.reads[3]!.finish("latest");
   assert.deepEqual(s.applied, ["progress", "latest"]);
+});
+
+test("interim completion preserves an observed gap, but resync discards the interrupted read", async (t) => {
+  const s = setup(t);
+  s.event();
+  s.tick(0);
+  for (const gap of [100, 300, 100, 100, 100, 100, 100]) {
+    s.tick(gap);
+    s.event();
+    s.tick(0);
+  }
+  await s.reads[1]!.finish("progress");
+  s.tick(0);
+  s.tick(100);
+  s.event();
+  s.tick(300); // A familiar pause, even after the previous response.
+  assert.equal(s.reads[2]!.signal.aborted, false);
+  s.event();
+  s.connectionChanged("resync");
+  assert.equal(s.reads[2]!.signal.aborted, true);
+  s.tick(0);
+  await s.reads[2]!.finish("pre-resync");
+  await s.reads[3]!.finish("resynced");
+  assert.deepEqual(s.applied, ["progress", "resynced"]);
 });
 
 test("a delayed timer cannot let a late interim snapshot appear after the stream stops", async (t) => {

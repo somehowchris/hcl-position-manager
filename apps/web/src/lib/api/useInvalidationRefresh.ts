@@ -1,7 +1,12 @@
 "use client";
 
 import { useEffect, useMemo } from "react";
-import { onWorkbenchDisconnect, onWorkbenchReconnect } from "./sse-store";
+import {
+  hasWorkbenchSseDisconnected,
+  onWorkbenchDisconnect,
+  onWorkbenchEvent,
+  onWorkbenchReconnect,
+} from "./sse-store";
 import type { ApiResult } from "./types";
 
 const QUIET_MS = 75;
@@ -25,7 +30,8 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
   let lastStart = -Infinity;
   let lastEvent = -Infinity;
   let due = 0;
-  let interruptedAt: number | null = null;
+  let burst: { interruptedAt: number; previousGap: number; lastReadOffline: boolean } | null = null;
+  let streamDown = hasWorkbenchSseDisconnected();
   let grace = MAX_WAIT_MS;
 
   function reset(invalidated = false) {
@@ -33,7 +39,7 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     timer = undefined;
     lastStart = -Infinity;
     lastEvent = -Infinity;
-    interruptedAt = null;
+    burst = null;
     grace = MAX_WAIT_MS;
     // Fleet or a StrictMode remount can still use a valid portfolio fill.
     // A private Rails read or a discarded generation has no such consumer.
@@ -51,15 +57,21 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     const request: ActiveRead = { controller: new AbortController(), pending: null };
     current = request;
     const version = getVersion();
+    let offline = false;
     const canDisplay: CanDisplay = (result) => {
       if (current !== request || request.controller.signal.aborted) return false;
       const latest = getVersion();
       if (version === latest) return true;
-      // During sustained traffic, allow the newest completed live snapshot
-      // in this read-only view while another read is owed. Never use this
-      // exception to hydrate a cache, advance a clock, or display an error.
-      return request.pending?.version === latest && request.pending.sustained &&
-        performance.now() < due && result.ok && result.source === "live";
+      if (!burst || request.pending?.version !== latest || performance.now() >= due) return false;
+      // Don't leave an old snapshot on screen indefinitely if the session is
+      // rejected or the API stays offline. Tolerate one dropped interim read.
+      if (!result.ok) {
+        offline = result.offline;
+        return result.status === 401 || result.status === 403 || (burst.lastReadOffline && offline);
+      }
+      // Interim progress is display-only. Cache and clock writes still
+      // require the generation captured at the start of this read.
+      return request.pending.sustained && result.source === "live";
     };
     try {
       await read(request.controller.signal, canDisplay, version);
@@ -67,8 +79,13 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
       if (current === request) {
         current = null;
         grace = MAX_WAIT_MS;
-        if (request.pending) schedule(performance.now());
-        else interruptedAt = null;
+        if (request.pending && burst) {
+          burst.previousGap = request.pending.longestGap;
+          burst.lastReadOffline = offline;
+          schedule(performance.now());
+        } else {
+          burst = null;
+        }
       }
     }
   }
@@ -91,25 +108,23 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
     const now = performance.now();
     const gap = now - lastEvent;
     lastEvent = now;
-    if (current && interruptedAt !== null) {
-      // After one cancellation, let the follow-up finish. Any number of
-      // invalidations during it require just one fresh read on settlement.
+    if (current && burst) {
       const longestGap = Math.max(current.pending?.longestGap ?? 0, gap);
-      const sustained = now - interruptedAt >= MAX_WAIT_MS;
+      const sustained = now - burst.interruptedAt >= MAX_WAIT_MS;
       current.pending = { version: getVersion(), sustained, longestGap };
       if (timer === undefined || due > now) {
-        // After a steady stream, two missed intervals can signal quiet much
-        // sooner. Paired topics cannot shorten the longest observed gap.
-        // If that replacement also stalls, keep the full backoff.
+        // Cover recurring pauses across a response boundary. Keep just one
+        // previous read so an isolated pause doesn't slow the entire burst.
+        const interval = Math.max(longestGap, burst.previousGap);
         const wait = sustained && grace === MAX_WAIT_MS
-          ? Math.min(grace, Math.max(QUIET_MS, 2 * longestGap))
+          ? Math.min(grace, Math.max(QUIET_MS, 2 * interval))
           : grace;
         schedule(Math.min(now + wait, lastStart + MAX_GRACE_MS));
       }
       return;
     }
     if (current) {
-      interruptedAt = now;
+      burst = { interruptedAt: now, previousGap: 0, lastReadOffline: false };
       current.controller.abort();
       current = null;
     }
@@ -121,10 +136,11 @@ export function createInvalidationRefresh(getVersion: () => number, read: Read, 
       : Math.min(now + QUIET_MS, lastStart + MAX_WAIT_MS));
   }
 
-  function connectionChanged() {
-    // The cache evicts on either transition. Never carry interim results or
-    // a delayed replacement across a disconnect or reconnect.
-    if (!current && timer === undefined) return;
+  function connectionChanged(state: "offline" | "online" | "resync") {
+    // Check even an idle snapshot once on stream loss. Failed reconnect
+    // attempts must not turn into a second polling loop.
+    if (state === "offline" && streamDown && !current && timer === undefined) return;
+    if (state !== "resync") streamDown = state === "offline";
     reset(true);
     invalidate();
   }
@@ -156,13 +172,17 @@ export function useInvalidationRefresh(
   );
   useEffect(() => {
     const unsubscribe = subscribe(scheduler.invalidate);
-    const unsubscribeDisconnect = onWorkbenchDisconnect(scheduler.connectionChanged);
-    const unsubscribeReconnect = onWorkbenchReconnect(scheduler.connectionChanged);
+    const unsubscribeDisconnect = onWorkbenchDisconnect(() => scheduler.connectionChanged("offline"));
+    const unsubscribeReconnect = onWorkbenchReconnect(() => scheduler.connectionChanged("online"));
+    const unsubscribeResync = onWorkbenchEvent("stream.resync_required", () =>
+      scheduler.connectionChanged("resync"),
+    );
     scheduler.mount(shouldFetch);
     return () => {
       unsubscribe();
       unsubscribeDisconnect();
       unsubscribeReconnect();
+      unsubscribeResync();
       scheduler.reset();
     };
   }, [scheduler, shouldFetch, subscribe]);
