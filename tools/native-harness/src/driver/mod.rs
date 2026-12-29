@@ -26,6 +26,21 @@ use self::macos::MacOsDriver;
 use self::synthetic::SyntheticDriver;
 use self::windows::WindowsDriver;
 
+// Run the installed shell directly. A newly written executable can still be
+// open for writing in another test's child process, causing ETXTBSY on Linux.
+#[cfg(all(test, unix))]
+fn delayed_command(delay: &str, label: &str, exit_code: u8) -> Vec<String> {
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        r#"sleep "$1" || exit 2; echo "$2" >&2; exit "$3""#.to_owned(),
+        "fixture".to_owned(),
+        delay.to_owned(),
+        label.to_owned(),
+        exit_code.to_string(),
+    ]
+}
+
 /// Observation returned by a platform driver after executing a step.
 #[derive(Debug, Clone)]
 pub struct DriverObservation {

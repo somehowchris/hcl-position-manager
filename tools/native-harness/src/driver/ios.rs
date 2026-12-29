@@ -573,93 +573,49 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_simctl_plan_enforces_boot_barrier_trace_order_and_first_error() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
+        use crate::driver::delayed_command;
 
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let marker = tmp.path().join("booted.flag");
         let script = tmp.path().join("fake-xcrun.sh");
-        fs::write(
+        std::fs::write(
             &script,
-            format!(
-                "#!/bin/sh\n\
-                 case \"$2\" in\n\
-                   bootstatus)\n\
-                     sleep 0.05\n\
-                     : > '{}'\n\
-                     ;;\n\
-                   status_bar)\n\
-                     [ -f '{}' ] || {{ echo 'boot barrier violated' >&2; exit 2; }}\n\
-                     sleep 0.06\n\
-                     ;;\n\
-                   ui)\n\
-                     [ -f '{}' ] || {{ echo 'boot barrier violated' >&2; exit 2; }}\n\
-                     sleep 0.01\n\
-                     ;;\n\
-                   spawn)\n\
-                     [ -f '{}' ] || {{ echo 'boot barrier violated' >&2; exit 2; }}\n\
-                     sleep 0.03\n\
-                     ;;\n\
-                 esac\n",
-                marker.display(),
-                marker.display(),
-                marker.display(),
-                marker.display()
-            ),
+            r#"
+if [ "$1" = bootstatus ]; then
+    sleep "$3"
+    : > "$2"
+else
+    [ -f "$2" ] || { echo 'boot barrier violated' >&2; exit 2; }
+    sleep "$3"
+fi
+"#,
         )
         .expect("write fake-xcrun");
-        let mut perms = fs::metadata(&script).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).expect("chmod");
-        let bin = script.display().to_string();
 
-        let plan = vec![
+        // Keep the simctl verb in argv[2] so the real boot barrier is exercised.
+        let command = |verb: &str, delay: &str| {
             vec![
-                bin.clone(),
-                "simctl".to_owned(),
-                "bootstatus".to_owned(),
-                "UDID".to_owned(),
-            ],
-            vec![
-                bin.clone(),
-                "simctl".to_owned(),
-                "status_bar".to_owned(),
-                "UDID".to_owned(),
-            ],
-            vec![
-                bin.clone(),
-                "simctl".to_owned(),
-                "ui".to_owned(),
-                "UDID".to_owned(),
-                "appearance".to_owned(),
-            ],
-            vec![
-                bin,
-                "simctl".to_owned(),
-                "spawn".to_owned(),
-                "UDID".to_owned(),
-                "defaults".to_owned(),
-            ],
+                "/bin/sh".to_owned(),
+                script.display().to_string(),
+                verb.to_owned(),
+                marker.display().to_string(),
+                delay.to_owned(),
+            ]
+        };
+        let plan = [
+            command("bootstatus", "0.05"),
+            command("status_bar", "0.06"),
+            command("ui", "0.01"),
+            command("spawn", "0.03"),
         ];
         let trace = run_simctl_plan(&plan).expect("plan succeeds with boot barrier");
         let expected: Vec<String> = plan.iter().map(|c| c.join(" ")).collect();
         assert_eq!(trace, expected);
 
         // First-error-by-index: slower index-0 error must win over faster index-1 error
-        let fail_script = tmp.path().join("fail.sh");
-        fs::write(
-            &fail_script,
-            "#!/bin/sh\nsleep \"$1\"\necho \"$2\" >&2\nexit 1\n",
-        )
-        .expect("write fail.sh");
-        let mut fperms = fs::metadata(&fail_script).expect("meta").permissions();
-        fperms.set_mode(0o755);
-        fs::set_permissions(&fail_script, fperms).expect("chmod");
-        let fbin = fail_script.display().to_string();
-
         let err = run_argv_parallel(&[
-            vec![fbin.clone(), "0.06".to_owned(), "ios-err-first".to_owned()],
-            vec![fbin, "0.01".to_owned(), "ios-err-second".to_owned()],
+            delayed_command("0.06", "ios-err-first", 1),
+            delayed_command("0.01", "ios-err-second", 1),
         ])
         .expect_err("must fail");
         assert!(
