@@ -628,7 +628,21 @@ fn handle_single_rpc(state: &MockRpcState, item: &Value) -> Value {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BatchFault {
+    DropSocket,
+    BadGateway,
+    Unprocessable,
+}
+
 async fn spawn_mock_rpc(state: Arc<MockRpcState>) -> u16 {
+    spawn_mock_rpc_with_faults(state, &[]).await
+}
+
+async fn spawn_mock_rpc_with_faults(
+    state: Arc<MockRpcState>,
+    faults: &'static [BatchFault],
+) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback");
@@ -668,8 +682,25 @@ async fn spawn_mock_rpc(state: Arc<MockRpcState>) -> u16 {
                     if reader.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    st.http_requests.fetch_add(1, Ordering::Relaxed);
+                    let request_index = st.http_requests.fetch_add(1, Ordering::Relaxed);
                     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    if !faults.is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    if parsed.is_array()
+                        && let Some(fault) = faults.get(request_index)
+                    {
+                        let status = match fault {
+                            BatchFault::DropSocket => return,
+                            BatchFault::BadGateway => "502 Bad Gateway",
+                            BatchFault::Unprocessable => "422 Unprocessable Content",
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = write_half.write_all(response.as_bytes()).await;
+                        return;
+                    }
                     let resp_val = match parsed {
                         Value::Array(_) if st.behavior.reject_batches.load(Ordering::Acquire) => {
                             json!({
@@ -1225,6 +1256,96 @@ fn block_hash_h_minus_64_speculative_batch_and_fc08_reorg_fallback() {
         !client_nb.is_json_rpc_batch_supported(Chain::EthereumMainnet),
         "batch rejection must disable JSON-RPC batching on client"
     );
+}
+
+#[test]
+fn block_hash_retries_transient_header_batches_before_walking_parents() {
+    use BatchFault::{BadGateway, DropSocket};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    // A persistent drop must still use the exact parent walk after four batch attempts.
+    let cases: &[(u64, &'static [BatchFault], usize, usize)] = &[
+        (256, &[DropSocket], 2, 0),
+        (64, &[DropSocket], 2, 0),
+        (64, &[BadGateway], 2, 0),
+        (8, &[DropSocket; 4], 4 + 7, 7),
+    ];
+    for &(offset, faults, posts, parent_reads) in cases {
+        let (state, header, _) = build_fixture_state();
+        let target = header.block_number - offset;
+        let port = rt.block_on(spawn_mock_rpc_with_faults(Arc::clone(&state), faults));
+        let client = new_fork_client(port);
+        let db = ErpcForkDb::new(Arc::clone(&client), header, BTreeMap::new()).expect("db");
+        assert_eq!(
+            db.block_hash(target).expect("target hash"),
+            state.blocks_by_number.get(&target).expect("target").hash
+        );
+        assert_eq!(
+            state.http_requests.load(Ordering::Relaxed),
+            posts,
+            "{faults:?}"
+        );
+        assert_eq!(state.by_hash_calls.load(Ordering::Relaxed), parent_reads);
+        assert!(client.is_json_rpc_batch_supported(header.chain));
+        for number in target..header.block_number {
+            assert_eq!(
+                db.block_hash(number).expect("cached hash"),
+                state.blocks_by_number.get(&number).expect("ancestor").hash
+            );
+        }
+        assert_eq!(state.http_requests.load(Ordering::Relaxed), posts);
+    }
+}
+
+#[tokio::test]
+async fn speculative_headers_do_not_retry_terminal_errors_or_missing_blocks() {
+    let (state, header, _) = build_fixture_state();
+    let missing = header.block_number - 2;
+    state
+        .behavior
+        .drop_block_height
+        .store(missing, Ordering::Release);
+    let port = spawn_mock_rpc_with_faults(Arc::clone(&state), &[BatchFault::Unprocessable]).await;
+    let client = new_fork_client(port);
+    let heights = missing..=(header.block_number - 1);
+    let err = client
+        .fetch_headers_by_range_batch(header.chain, heights.clone())
+        .await
+        .expect_err("HTTP 422 is terminal");
+    assert!(err.to_string().contains("422"));
+    assert_eq!(state.http_requests.load(Ordering::Relaxed), 1);
+
+    let headers = client
+        .fetch_headers_by_range_batch(header.chain, heights)
+        .await
+        .expect("null headers are omitted");
+    assert_eq!(headers.len(), 1);
+    assert!(!headers.contains_key(&missing));
+    assert_eq!(state.http_requests.load(Ordering::Relaxed), 2);
+    assert!(client.is_json_rpc_batch_supported(header.chain));
+}
+
+#[tokio::test]
+async fn speculative_header_send_and_partial_retries_share_one_budget() {
+    let (state, header, _) = build_fixture_state();
+    state.behavior.fault_every_n.store(2, Ordering::Release);
+    let port = spawn_mock_rpc_with_faults(Arc::clone(&state), &[BatchFault::DropSocket]).await;
+    let client = new_fork_client(port);
+    let heights = (header.block_number - 8)..=(header.block_number - 1);
+    // The dropped POST leaves only three attempts for the lagging replica. Each successful
+    // response resolves half the outstanding heights, leaving one unresolved after attempt 4.
+    let err = client
+        .fetch_headers_by_range_batch(header.chain, heights)
+        .await
+        .expect_err("must not renew the retry budget");
+    assert!(err.to_string().contains("header not found"));
+    assert_eq!(state.http_requests.load(Ordering::Relaxed), 4);
+    assert_eq!(state.rpc_calls.load(Ordering::Relaxed), 8 + 4 + 2);
+    assert!(client.is_json_rpc_batch_supported(header.chain));
 }
 
 #[test]
